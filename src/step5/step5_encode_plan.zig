@@ -7,9 +7,9 @@ const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const encode_media = plan_host.encode_media;
 const Ops = @import("../tensor_ops.zig").Ops;
 const step5_config = @import("step5_config.zig");
-const step5_vision = @import("step5_vision.zig");
-const Tower = step5_vision.Tower;
-const Plans = @import("step5_plan.zig").Plans;
+const types = @import("step5_types.zig");
+const Tower = types.Tower;
+const Plans = types.Plans;
 const Arr = api.Arr;
 
 pub const Grid = encode_media.Grid;
@@ -19,7 +19,7 @@ pub const Grid = encode_media.Grid;
 pub fn probeGrids(gpa: std.mem.Allocator, t: *const Tower, max_patches: u64) ![]Grid {
     _ = max_patches;
     const base = t.v.baseGrid();
-    const crop = step5_vision.cropGrid(base);
+    const crop = types.cropGrid(base);
     if (crop != base and crop > 0) {
         const out = try gpa.alloc(Grid, 2);
         out[0] = .{ .h = base, .w = base };

@@ -1,0 +1,342 @@
+//! Pure data-layout and leaf helper module for Mistral 5 (`mistral5` / `mistral_large5`).
+//!
+//! Shared by BOTH `mistral5_forward.o` (`src/mistral5/forward_unit.zig`) and `mistral5.o`
+//! (`src/mistral5/unit.zig`). Imports ONLY Tier-0/Tier-1 leaf modules (`mistral5_config`,
+//! `tensor/api`, `tensor_ops`, `unit_call`, `model`) — NEVER any forward/kernel/stream/
+//! weights/vision/mtp/offload/calib implementation files.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
+const unit_call = @import("../unit_call.zig");
+const ModelConfig = @import("../model.zig").ModelConfig;
+const cfg_mod = @import("mistral5_config.zig");
+const Allocator = std.mem.Allocator;
+const Arr = api.Arr;
+
+// ── Opaque handles for types owned by `mistral5_forward.o` ──
+pub const ModelOpaque = opaque {};
+pub const TowerOpaque = opaque {};
+pub const OffloadRuntimeOpaque = opaque {};
+
+// ── Shared constants ──
+pub const mtp_checkpoint_depth: usize = 3;
+pub const mtp_depth: usize = 7;
+pub const mtp_max_rows: usize = mtp_depth + 1;
+pub const verify_max: usize = @max(12, mtp_max_rows);
+pub const max_batch: usize = 64;
+pub const index_name = "model.safetensors.index.json";
+
+pub fn decodeTokensG17(expert_hidden: usize) c_int {
+    return if (expert_hidden <= 4096) 16 else 4;
+}
+pub const max_group_rows: usize = max_batch;
+pub const max_slots_cap: usize = 64;
+pub const max_dsa_layers: usize = 33; // max_dsa (32) + 1 MTP
+pub const store_index_name = "consolidated.safetensors.index.json";
+
+pub const Mode = enum { last, all, hidden, greedy, greedy_rows };
+
+// ── Pure GDP leaf geometry & cache types (copied verbatim from `mistral5_gdp.zig` / `mistral5_gdp_trace.zig`) ──
+pub const gdp_dk = 128;
+pub const gdp_dv = 64;
+pub const gdp_updates = 3;
+pub const gdp_l2_eps: f32 = 1e-6;
+
+pub const GdpGeometry = struct {
+    heads: u32,
+    q_dim: u32,
+    k_dim: u32,
+    output_dim: u32,
+    channels: u32,
+    projected: u32,
+    gate_dim: u32,
+
+    pub fn init(n_heads: u32) GdpGeometry {
+        const q = n_heads * gdp_dk;
+        const k = gdp_updates * q;
+        const o = n_heads * gdp_dv;
+        const ch = q + k + gdp_updates * o;
+        return .{
+            .heads = n_heads,
+            .q_dim = q,
+            .k_dim = k,
+            .output_dim = o,
+            .channels = ch,
+            .projected = ch + o,
+            .gate_dim = n_heads * (1 + gdp_updates),
+        };
+    }
+};
+
+pub const GdpCache = struct {
+    state: Arr = api.none,
+    hist: Arr = api.none,
+    cold: bool = false,
+
+    pub fn deinit(self: *GdpCache) void {
+        if (self.state.ctx != null) api.free(self.state);
+        if (self.hist.ctx != null) api.free(self.hist);
+        self.* = .{};
+    }
+};
+
+pub const GdpReplay = struct {
+    post: Arr = api.none,
+    post_hist: Arr = api.none,
+    z: Arr = api.none,
+    decay: Arr = api.none,
+    beta: Arr = api.none,
+    alog: Arr = api.none,
+    bias: Arr = api.none,
+    is_packed: bool = false,
+    lower_bound: ?f32 = null,
+
+    pub fn deinit(self: *GdpReplay) void {
+        for ([_]Arr{ self.post, self.post_hist, self.z, self.decay, self.beta, self.alog, self.bias }) |a| api.free(a);
+        self.* = .{};
+    }
+};
+
+// ── Pure MTP Draft result (copied verbatim from `mistral5_mtp.zig`) ──
+pub const Draft = struct {
+    allocator: Allocator,
+    ids: []u32,
+    conf: []f32,
+    logits: []f32 = &.{},
+
+    pub fn deinit(self: *Draft) void {
+        self.allocator.free(self.ids);
+        self.allocator.free(self.conf);
+        self.allocator.free(self.logits);
+    }
+};
+
+// ── Pure billing constants (copied verbatim from `mistral5_pair1_moe.zig` & `mistral5_shortlist.zig`) ──
+pub const pair1_single_int8_rows = 512;
+pub const pair1_decode_tokens = 24;
+
+pub fn pair1DecodeTokensG17(expert_hidden: usize) c_int {
+    return if (expert_hidden <= 4096) 16 else 4;
+}
+
+pub const pair1_decode_splits = [_]struct { min_k: comptime_int, max_rows: comptime_int, parts: comptime_int }{
+    .{ .min_k = 4096, .max_rows = 80, .parts = 4 },
+    .{ .min_k = 256, .max_rows = 160, .parts = 2 },
+};
+
+pub const shortlist_buckets = 1024;
+
+pub fn shortlistCoarseGeometry(v: u32, d: u32) bool {
+    return v >= shortlist_buckets and v <= std.math.maxInt(c_int) / 32 and d > 0 and d <= 8192 and d % 128 == 0;
+}
+
+pub fn shortlistBf16Coarse() bool {
+    return !@import("sushi_device").current().has(.matrix_g17);
+}
+
+// ── Pure streaming check (copied verbatim from `mistral5_load.zig`) ──
+/// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
+pub fn isStreamingActive(config: *const ModelConfig) bool {
+    if (cfg_mod.Config.ofPtr(config)) |c| if (c.hybridProbe()) return false;
+    return config.expert_streaming and !config.expert_resident;
+}
+
+// ── Pure Vision leaf constants, config & math (copied verbatim from `mistral5_vision.zig` & `mistral5_media.zig`) ──
+const vision_d = 2048;
+const vision_ff = 6144;
+const vision_layers = 30;
+const vision_heads = 16;
+const vision_hd = vision_d / vision_heads;
+const vision_eps: f32 = 1e-5;
+const vision_stripe = 128;
+
+pub const vision_patch = 14;
+pub const vision_merge = 2;
+pub const vision_edge = 1540;
+pub const vision_features = 3 * vision_patch * vision_patch;
+pub const vision_image_id = 10;
+pub const vision_break_id = 12;
+pub const vision_end_id = 13;
+
+pub const VisionConfig = struct {
+    dim: u32,
+    norm_eps: f32 = vision_eps,
+    vision_encoder: Encoder,
+
+    pub const Encoder = struct {
+        hidden_size: u32,
+        intermediate_size: u32,
+        num_hidden_layers: u32,
+        num_attention_heads: u32,
+        num_channels: u32,
+        patch_size: u32,
+        max_image_size: u32,
+        spatial_merge_size: u32,
+        rope_theta: f32,
+        add_pre_mm_projector_layer_norm: bool,
+        mm_projector_id: enum { patch_merge },
+        adapter_bias: bool,
+        projector_gelu_tanh_approximate: bool,
+        image_token_id: u32,
+        image_break_token_id: u32,
+        image_end_token_id: u32,
+    };
+    const supported: Encoder = .{
+        .hidden_size = vision_d,
+        .intermediate_size = vision_ff,
+        .num_hidden_layers = vision_layers,
+        .num_attention_heads = vision_heads,
+        .num_channels = 3,
+        .patch_size = vision_patch,
+        .max_image_size = vision_edge,
+        .spatial_merge_size = vision_merge,
+        .rope_theta = 10000,
+        .add_pre_mm_projector_layer_norm = true,
+        .mm_projector_id = .patch_merge,
+        .adapter_bias = false,
+        .projector_gelu_tanh_approximate = true,
+        .image_token_id = vision_image_id,
+        .image_break_token_id = vision_break_id,
+        .image_end_token_id = vision_end_id,
+    };
+
+    pub fn init(dim: u32, norm_eps: f32) !VisionConfig {
+        if ((dim != 3072 and dim != 5632) or !(norm_eps > 0) or !std.math.isFinite(norm_eps)) return error.InvalidVisionConfig;
+        return .{ .dim = dim, .norm_eps = norm_eps, .vision_encoder = supported };
+    }
+
+    pub fn parseParamsJson(a: Allocator, raw: []const u8) !VisionConfig {
+        const parsed = try std.json.parseFromSlice(VisionConfig, a, raw, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        return parsed.value.validated();
+    }
+
+    pub fn validated(v: VisionConfig) !VisionConfig {
+        if (!std.meta.eql(v.vision_encoder, supported)) return error.InvalidVisionConfig;
+        return init(v.dim, v.norm_eps);
+    }
+
+    pub fn parseParamsObject(a: Allocator, obj: std.json.ObjectMap) !VisionConfig {
+        const parsed = try std.json.parseFromValue(VisionConfig, a, .{ .object = obj }, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        return parsed.value.validated();
+    }
+
+    pub fn apply(self: VisionConfig, config: anytype) void {
+        config.has_vision = true;
+        config.image_token_id = vision_image_id;
+        config.qv_depth = vision_layers;
+        config.qv_hidden = vision_d;
+        config.qv_heads = vision_heads;
+        config.qv_head_dim = vision_hd;
+        config.qv_intermediate = vision_ff;
+        config.qv_patch = vision_patch;
+        config.qv_temporal_patch = 1;
+        config.qv_merge = vision_merge;
+        config.qv_out_hidden = self.dim;
+        config.qv_min_pixels = vision_patch * vision_patch * vision_merge * vision_merge;
+        config.qv_max_pixels = vision_edge * vision_edge;
+    }
+};
+
+pub fn visionRowsOf(h: u32, w: u32) !usize {
+    if (h == 0 or w == 0 or h > vision_edge / vision_patch or w > vision_edge / vision_patch or h % vision_merge != 0 or w % vision_merge != 0) return error.InvalidImageGrid;
+    return (h / vision_merge) * (w / vision_merge);
+}
+
+/// Peak live tensor payload by phase. The caller prices the input and destination separately.
+pub fn visionScratchBytes(n: u64, dim: u32) u64 {
+    if (n > (vision_edge / vision_patch) * (vision_edge / vision_patch)) return std.math.maxInt(u64);
+    const b = n * vision_d * 2;
+    const f = n * vision_ff * 4;
+    const common = n * (vision_hd * 4 + vision_features * 2) + 2 * b;
+    const rotate_peak = 4 * b + 2 * b + 11 * b;
+    const q: u64 = @min(n, vision_stripe);
+    const scores = 3 * vision_heads * q * n * 4;
+    const attn = 5 * b + 6 * b + b + scores + q * vision_d * (4 + 4 + 2);
+    const ffn = 5 * b + 3 * f / 2 + 5 * f;
+    const adapter = 3 * b + b / 4 + (n / 4) * dim * (3 * 2 + 10 * 4);
+    return common + @max(rotate_peak, attn, ffn, adapter);
+}
+
+pub const VisionRows = struct { rows: Arr, offset: usize = 0 };
+
+pub fn spliceIndices(ids: []const u32, dst: []u32) usize {
+    var count: usize = 0;
+    for (ids, dst, 0..) |id, *idx, i| {
+        idx.* = @intCast(if (id == vision_image_id) ids.len + count else i);
+        count += @intFromBool(id == vision_image_id);
+    }
+    return count;
+}
+
+/// Splice a prefill chunk. Offset counts already consumed IMG rows, excluding delimiters.
+/// Returns an owned array with the same shape and dtype as the text embeddings.
+pub fn scatter(a: Allocator, text: Arr, ids: []const u32, image: VisionRows) !Arr {
+    const shape = api.getShape(text);
+    if (shape.len < 2 or shape.len > 3 or (shape.len == 3 and shape[0] != 1) or shape[shape.len - 2] != ids.len) return error.ImageSpliceMismatch;
+    const dim = shape[shape.len - 1];
+    const sh = api.getShape(image.rows);
+    if (dim <= 0 or sh.len < 2 or sh.len > 3 or (sh.len == 3 and sh[0] != 1) or sh[sh.len - 1] != dim) return error.ImageSpliceMismatch;
+    if (std.mem.indexOfScalar(u32, ids, vision_image_id) == null) return api.retain(text);
+    const idx = try a.alloc(u32, ids.len);
+    defer a.free(idx);
+    const count = spliceIndices(ids, idx);
+    const end = try std.math.add(usize, image.offset, count);
+    if (sh[sh.len - 2] < 0 or end > @as(usize, @intCast(sh[sh.len - 2]))) return error.ImageSpliceMismatch;
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    const flat = try o.reshape(image.rows, &.{ -1, dim });
+    const slice = try o.slice(flat, 0, @intCast(image.offset), @intCast(end));
+    const both = try o.concat(&.{ try o.reshape(text, &.{ -1, dim }), try o.cast(slice, api.dtype(text)) }, 0);
+    const take = try o.own(try api.newData(idx.ptr, &.{@intCast(ids.len)}, .uint32));
+    return o.result(try o.reshape(try o.take(both, take, 0), shape));
+}
+
+// ── Shared array slice/copy helpers (copied verbatim from `mistral5_model.zig`) ──
+pub fn bytes(a: Arr) u64 {
+    return if (a.ctx != null) api.size(a) * api.itemsize(a) else 0;
+}
+
+pub fn rows(x: Arr, start: usize, end: usize) !Arr {
+    if (start == 0 and end == api.getShape(x)[0]) return api.retain(x);
+    return api.slice(x, &.{ @intCast(start), 0 }, &.{ @intCast(end), api.getShape(x)[1] }, &.{ 1, 1 });
+}
+
+pub fn copyRows(dst: Arr, src: Arr, n: usize) !void {
+    const from = try rows(src, 0, n);
+    defer api.free(from);
+    const to = try rows(dst, 0, n);
+    defer api.free(to);
+    try api.copyInto(to, from);
+}
+
+// ── Offload sidecar/restore binding metadata ──
+pub const SidecarBinding = struct { cache_key: usize = 0, captured_pos: usize = 0, slot_gen: u32 = 0 };
+
+// ── Core hooks exported by `mistral5_forward.o` for `mistral5_state.zig` (`State` & `Request`) ──
+pub const CoreHookSigs = struct {
+    pub const modelDeinit = fn (*ModelOpaque) void;
+    pub const modelServedWarmBegin = fn (*ModelOpaque) void;
+    pub const modelServedWarmEnd = fn (*ModelOpaque) void;
+    pub const modelMtpEnabled = fn (*const ModelOpaque) bool;
+    pub const offloadAllocSlot = fn (*OffloadRuntimeOpaque) anyerror!u8;
+    pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
+    pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;
+    pub const offloadTruncateSlot = fn (*OffloadRuntimeOpaque, u8, usize, usize) anyerror!void;
+};
+
+pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@field(CoreHookSigs, name))) @typeInfo(@field(CoreHookSigs, name)).@"fn".return_type.? {
+    return unit_call.callTyped("sushi_mistral5_forward_" ++ name, @field(CoreHookSigs, name), args);
+}
+
+/// Upper hooks exported by `mistral5.o` (`arch.zig`) and invoked by `mistral5_forward.o`.
+pub const UpperHookSigs = struct {
+    pub const unpinKvp = fn (?*anyopaque, u64) void;
+};
+
+pub inline fn callUpper(comptime name: []const u8, args: std.meta.ArgsTuple(@field(UpperHookSigs, name))) @typeInfo(@field(UpperHookSigs, name)).@"fn".return_type.? {
+    return unit_call.callTyped("sushi_mistral5_upper_" ++ name, @field(UpperHookSigs, name), args);
+}

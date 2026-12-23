@@ -166,9 +166,7 @@ pub const decode_tokens = 24;
 /// `dim=3072, expert_hidden_dim=4096`) stay in L2 through `m=16` on FP32 decode; larger
 /// experts (`max_h > 4096`, e.g. Flash STQ `dim=5632, expert_hidden_dim=7168`) switch to
 /// INT8 NAX after `m=4`.
-pub fn decodeTokensG17(expert_hidden: usize) c_int {
-    return if (expert_hidden <= 4096) 16 else 4;
-}
+pub const decodeTokensG17 = @import("mistral5_types.zig").decodeTokensG17;
 /// Legacy split-K table retained for conservative scratch billing (`mistral5_bill.zig`)
 /// and optional `SUSHI_M5_P1_SPLITK=1` A/B overrides; OT2 + `NSG=16` runs single-pass (`parts=1`).
 pub const decode_splits = [_]struct { min_k: comptime_int, max_rows: comptime_int, parts: comptime_int }{
@@ -1526,4 +1524,31 @@ test "M5 PAIR1 BM=64 TG and KPAR=4/8 INT8 NAX GPU parity across ragged counts 1.
             }
         }
     }
+}
+
+test "M5 PAIR1 Flash bank prefix and byte counts cover the last expert" {
+    const t = std.testing;
+    const tiles = 7168 * 1536 / 256;
+    for ([_]u32{ 52, 64 }, [_]u32{ 44, 64 }) |up, down| {
+        var layout = Layout{ .width = 1536 };
+        try layout.append(512, 7168, up, down);
+        const tag = layout.entries[511].prefix(511);
+        try t.expectEqual(511, tag[0] & 511);
+        try t.expectEqual(7168, ((tag[0] >> 9) & 63) * 128);
+        try t.expectEqual(511 * 7168, (tag[0] >> 15) * 128);
+        try t.expectEqual(512 * 7168, layout.signs);
+        for (tag[1..], [_]u32{ up, down }, [_]u32{ layout.up_words, layout.down_words }) |packed_word, n, words| {
+            try t.expectEqual(n, ((packed_word & 31) + 1) * 2);
+            try t.expectEqual(511 * tiles * (n / 2), packed_word & ~@as(u32, 31));
+            try t.expectEqual(512 * tiles * (n / 2), words);
+            try t.expect(words * 2 <= std.math.maxInt(i32));
+        }
+        try t.expect(@as(u64, layout.up_words) * 4 > std.math.maxInt(i32));
+    }
+    var bank = Layout{ .width = 1536 };
+    for (0..21) |i| {
+        const n: u32 = @intCast(24 + i * 2);
+        try bank.append(1, 128, n, 88 - n);
+    }
+    for ([_]u32{ 22, 43, 66 }) |n| try expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
 }

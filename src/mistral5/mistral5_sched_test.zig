@@ -14,6 +14,7 @@ const sched_types = @import("../arch/sched_types.zig");
 const Slot = sched_types.SlotView;
 const expectError = @import("../test_expect.zig").expectError;
 const model = @import("mistral5_model.zig");
+const mtp = @import("mistral5_mtp.zig");
 const state = @import("mistral5_state.zig");
 const drafter = @import("mistral5_drafter.zig");
 const m5_sched = @import("mistral5_sched.zig");
@@ -255,7 +256,7 @@ test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
         arch_sched.batchCtx(&sch),
         std.testing.allocator,
         &xfm,
-        &m,
+        @ptrCast(&m),
         &gs,
         &.{ &v0, &v1 },
         &.{ &s0.ctx, &s1.ctx },
@@ -281,7 +282,7 @@ test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
         arch_sched.batchCtx(&sch),
         std.testing.allocator,
         &xfm,
-        &m,
+        @ptrCast(&m),
         &gs,
         &.{ &v0, &v1 },
         &.{ &s0.ctx, &s1.ctx },
@@ -335,7 +336,7 @@ test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVe
     xfm.arch = .mistral5;
     xfm.config = .{ .model_type = "mistral5" };
     xfm.arch_state = .{};
-    @import("mistral5_state.zig").of(&xfm).model = &m;
+    @import("mistral5_state.zig").of(&xfm).model = @ptrCast(&m);
 
     var cfg: Config = .{ .model_type = "mistral5" };
     var lm: model_registry.LoadedModel = undefined;
@@ -462,4 +463,346 @@ test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVe
     try t.expectEqual(@as(?mtp_plan.EndPoint, .taken), m5_sched.takeDecodeEndPoint(&sv, hc, gp));
     try t.expectEqual(@as(usize, 1), gp.ssm_checkpoints.items.len);
     try t.expectEqual(prompt_ids.len + tool_reply.len, gp.ssm_checkpoints.items[0].pos);
+}
+
+test "mistral5 drafter window uses the loaded context limit" {
+    const dr = @import("../drafter_round.zig");
+    var xfm: @import("../trunk.zig").Trunk = undefined;
+    xfm.arch_state = .{};
+    try std.testing.expectEqual(dr.default_drafter_window, drafter.Hooks.drafterWindow(&xfm));
+    var m: model.Model = undefined;
+    m.config = std.mem.zeroes(@TypeOf(m.config));
+    m.config.max_pos = 8192;
+    @import("mistral5_state.zig").of(&xfm).model = @ptrCast(&m);
+    try std.testing.expectEqual(8192, drafter.Hooks.drafterWindow(&xfm));
+}
+
+test "mistral5 joined decode matches independent slots and resumes solo MTP" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+    var c = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    var layout = try @import("mistral5_config.zig").parseHybridPattern(a, "M-*E");
+    defer layout.deinit(a);
+    c.n_blocks = 2;
+    c.n_sublayers = 4;
+    @memcpy(c.layers_buf[0..2], layout.layers);
+    @memcpy(c.sublayer_buf[0..4], layout.sublayer_to_block);
+    c.num_gdp_blocks = 1;
+    c.num_dsa_blocks = 1;
+    c.num_dense_blocks = 1;
+    c.num_moe_blocks = 1;
+    c.gdp.n_v_heads = 2;
+    c.gdp.n_qk_heads = 2;
+    c.n_heads = 2;
+    c.dim = 128;
+    c.hidden_dim = 256;
+    c.vocab_size = 64;
+    c.moe.num_experts = 4;
+    c.moe.top_k = 2;
+    c.moe.latent_dim = 128;
+    c.moe.expert_hidden_dim = 128;
+    c.fp8_trunk = false;
+
+    const Reader = struct {
+        o: @import("../tensor_ops.zig").Ops,
+        rng: std.Random.DefaultPrng = .init(42),
+
+        fn fast6(self: *@This(), n: c_int) !@import("mistral5_weights.zig").DenseLin {
+            return .{
+                .mode = .fast6_g1,
+                .weight = try self.get("", "", &.{ n, @import("mistral5_weights.zig").fast6Words(128) }, .i32),
+                .scales = try self.get("", "scales", &.{ 1, n }, .f32),
+            };
+        }
+
+        pub fn conv(self: *@This(), p: []const u8, dims: [3]c_int, k: c_int) !api.Arr {
+            return self.get(p, "conv", &.{ try @import("mistral5_weights.zig").convRows(dims), k }, .bf16);
+        }
+
+        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, kind: @import("mistral5_weights.zig").Kind) !api.Arr {
+            const core = api.core_mod;
+            const t = try core.freshHost(kind.dtype(), shape);
+            const result = try self.o.own(core.handle(t));
+            const buf = try core.hostBytes(t);
+            switch (kind) {
+                .bf16 => {
+                    for (std.mem.bytesAsSlice(u16, buf)) |*v| {
+                        const f: f32 = if (shape.len == 1) 1 else (self.rng.random().float(f32) - 0.5) / 8;
+                        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+                    }
+                },
+                .experts => if (std.mem.endsWith(u8, name, "_scale")) @memset(buf, 120) else self.rng.random().bytes(buf),
+                .i32 => self.rng.random().bytes(buf),
+                .widen, .f32 => @memset(std.mem.bytesAsSlice(f32, buf), if (std.mem.eql(u8, name, "scales")) 0.002 else 0),
+                else => unreachable,
+            }
+            return result;
+        }
+    };
+    var reader: Reader = .{ .o = .{ .s = api.stream() } };
+    defer reader.o.deinit();
+    const empty: model.Request = .{ .spec = state.Spec.fromConfig(&c), .dim = c.dim, .limit = 32, .mtp_enabled = true };
+    var m: model.Model = .{ .allocator = a, .config = c, .storage = @import("../trunk.zig").Weights.init(a), .weights = try @import("mistral5_weights.zig").describe(a, &c, &reader, false), .s = api.stream(), .mtp_enabled = true, .own = empty };
+    defer m.storage.deinit();
+    defer m.weights.deinit(a);
+    const lengths = [_]usize{ 1, 5, 11, 19 };
+    const ids = [_]u32{ 3, 9, 12, 17 };
+    var slots: [4]model.Request = @splat(empty);
+    defer for (&slots) |*r| r.deinit();
+    var reqs: [4]*model.Request = undefined;
+    var mixed: [4]model.Request = @splat(empty);
+    defer for (&mixed) |*item| item.deinit();
+    var expected: [4][64]f32 = undefined;
+    for (&slots, lengths, ids, 0..) |*r, n, id, i| {
+        reqs[i] = r;
+        const prompt: [19]u32 = @splat(id + 1);
+        var serial = empty;
+        defer serial.deinit();
+        try r.reserve(32);
+        api.free(try m.forward(r, prompt[0..n], null, .last));
+        mixed[i].cache = try r.cache.clone();
+        mixed[i].hidden = try api.retain(r.hidden);
+        serial.cache = try r.cache.clone();
+        serial.hidden = try api.retain(r.hidden);
+        const logits = try m.forwardPlain(&serial, id);
+        defer api.free(logits);
+        @memcpy(&expected[i], try api.hostResult(f32, logits, null));
+    }
+    // A draft may have populated the first uncommitted KV and index rows.
+    var stale = try mtp.draft(&m, reqs[3], ids[3], 1);
+    defer stale.deinit();
+    const joined = try m.forwardBatch(&reqs, &ids);
+    defer api.free(joined);
+    try std.testing.expectEqualSlices(c_int, &.{ 4, 64 }, api.getShape(joined));
+    try std.testing.expectEqual(api.Dtype.float32, api.dtype(joined));
+    const actual = try api.hostResult(f32, joined, null);
+    for (reqs, lengths, expected, 0..) |r, n, ref, i| {
+        try std.testing.expectEqual(n + 1, r.cache.pos);
+        try std.testing.expect(r.hidden.ctx == null);
+        try std.testing.expect(std.mem.min(f32, &ref) < std.mem.max(f32, &ref));
+        for (ref, actual[i * 64 ..][0..64]) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
+    }
+    const r = reqs[3];
+    const head = r.cache.dsa[r.spec.dsa_count];
+    for ([_]api.Arr{ head.kv, head.index }) |layer| {
+        const cleared = try @import("mistral5_types.zig").rows(layer, 18, 19);
+        defer api.free(cleared);
+        try std.testing.expect(std.mem.allEqual(u8, try api.data(u8, cleared), 0));
+    }
+    api.free(try m.forwardPlain(r, 7));
+    try std.testing.expect(r.hidden.ctx != null);
+    var draft = try mtp.draft(&m, r, 8, 1);
+    defer draft.deinit();
+    try std.testing.expectEqual(2, draft.ids.len);
+    try r.beginVerify(draft.ids);
+    api.free(try m.forward(r, draft.ids, null, .all));
+    try m.finishVerify(r, 0);
+    try std.testing.expectEqual(22, r.cache.pos);
+    try std.testing.expect(r.verify == null and r.hidden.ctx != null);
+
+    // Compare the same projections used for prefill. Packed FAST6 switches from A16 to A8 above eight rows.
+    {
+        const widths = [_]usize{ 3, 1, 4, 2 };
+        const accepted = [_]usize{ 1, 0, 0, 1 };
+        const tokens = [_]u32{ 3, 4, 5, 9, 12, 13, 14, 15, 17, 18 };
+        var groups: [4]model.GroupSpec = undefined;
+        var refs: [10 * 64]f32 = undefined;
+        var next_refs: [4][64]f32 = undefined;
+        var off: usize = 0;
+        for (&mixed, widths, accepted, &groups, &next_refs) |*item, n, keep, *group, *next_ref| {
+            const seq = tokens[off..][0..n];
+            group.* = .{ .req = item, .ids = seq };
+            var serial = empty;
+            defer serial.deinit();
+            serial.cache = try item.cache.clone();
+            serial.hidden = try api.retain(item.hidden);
+            if (n > 1) {
+                try serial.beginVerify(seq);
+                try item.beginVerify(seq);
+            }
+            const ref = if (n > 1) try m.forward(&serial, seq, null, .all) else try m.forwardPlain(&serial, seq[0]);
+            defer api.free(ref);
+            @memcpy(refs[off * 64 ..][0 .. n * 64], try api.hostResult(f32, ref, null));
+            if (n > 1) try m.finishVerify(&serial, keep);
+            const after = try m.forwardPlain(&serial, 6);
+            defer api.free(after);
+            @memcpy(next_ref, try api.hostResult(f32, after, null));
+            off += n;
+        }
+        const result = try m.forwardGroups(&groups);
+        defer api.free(result);
+        try std.testing.expectEqualSlices(c_int, &.{ 10, 64 }, api.getShape(result));
+        for (refs, try api.hostResult(f32, result, null)) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
+        for (&mixed, widths, accepted, lengths, next_refs) |*item, n, keep, pos, ref| {
+            try std.testing.expectEqual(pos + n, item.cache.pos);
+            if (n > 1) {
+                try std.testing.expect(item.verify.?.recorded);
+                try m.finishVerify(item, keep);
+            }
+            try std.testing.expect(item.hidden.ctx != null);
+            try std.testing.expectEqual(pos + keep + 1, item.cache.pos);
+            const after = try m.forwardPlain(item, 6);
+            defer api.free(after);
+            for (ref, try api.hostResult(f32, after, null)) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
+        }
+    }
+    // Exercise the packed projections and the scheduler-to-sampler boundary at both widths.
+    const g = @import("mistral5_gdp.zig").Geometry.init(c.gdp.n_v_heads);
+    m.weights.blocks[0].attention.gdp.in_proj = try reader.fast6(@intCast(g.projected + g.gate_dim));
+    m.weights.blocks[1].attention.dsa.qkv_proj = try reader.fast6(@intCast((c.n_heads + 2) * c.head_dim));
+    const sampler = @import("../sampler.zig");
+    var xfm = @import("../test_support.zig").testTrunk("mistral5");
+    xfm.s = m.s;
+    xfm.expert_stream = null;
+    xfm.config = .{ .model_type = "mistral5" };
+    @import("mistral5_config.zig").Config.set(&xfm.config, c);
+    state.of(&xfm).model = @ptrCast(&m);
+    m.mtp_enabled = false;
+    var copies: [model.max_batch]model.Request = @splat(.{ .spec = empty.spec, .dim = c.dim, .limit = 32 });
+    defer for (&copies) |*copy| copy.deinit();
+    const SlotBox = struct {
+        cache: @import("../trunk.zig").KVCache = undefined,
+        moe_seq_offset: usize = 0,
+        request: ?sched_types.NativeRequest = null,
+        ctx: @import("../trunk.zig").ForwardCtx = undefined,
+        legacy_gen: ?@import("../generate.zig").Generator = null,
+        error_code: ?[]const u8 = null,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        out_buf: std.ArrayList(u32) = .empty,
+        allocator: std.mem.Allocator = undefined,
+
+        fn initView(self: *@This(), x: *@import("../trunk.zig").Trunk, alloc: std.mem.Allocator) sched_types.SlotView {
+            self.allocator = alloc;
+            self.cache = .{ .entries = &.{}, .step = 0, .allocator = alloc, .config = .dense };
+            self.ctx = .{
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+            };
+            return .{
+                .raw = @ptrCast(self),
+                .model = .{ .config = &x.config, .trunk = x },
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .request = &self.request,
+                .ctx = &self.ctx,
+                .legacy_gen = &self.legacy_gen,
+                .error_code = &self.error_code,
+                .cancelled = &self.cancelled,
+            };
+        }
+    };
+    const max_batch = model.max_batch;
+    const boxes = try a.alloc(SlotBox, max_batch);
+    defer a.free(boxes);
+    const live = try a.alloc(sched_types.SlotView, max_batch);
+    defer a.free(live);
+    var batch: [max_batch]*sched_types.SlotView = undefined;
+    var ctxs: [max_batch]*@import("../trunk.zig").ForwardCtx = undefined;
+    for (&copies, boxes, live, 0..) |*copy, *box, *slot, i| {
+        if (i == 0) {
+            try copy.reserve(4);
+            api.free(try m.forwardPlain(copy, 4));
+        } else copy.cache = try copies[0].cache.clone();
+        box.* = .{};
+        slot.* = box.initView(&xfm, a);
+        box.cache.step = copy.cache.pos;
+        state.ctxOf(&box.ctx).request = copy;
+        batch[i] = slot;
+        ctxs[i] = &box.ctx;
+    }
+    defer for (boxes) |*box| box.out_buf.deinit(a);
+    const PublishCb = struct {
+        fn publish(_: *anyopaque, slot_raw: *anyopaque, _: *@import("../generate.zig").Generator, tokens: []const u32) void {
+            const box: *SlotBox = @ptrCast(@alignCast(slot_raw));
+            box.out_buf.appendSlice(box.allocator, tokens) catch {};
+        }
+    };
+    var dummy_sch: u8 = 0;
+    const sch: sched_types.BatchCtx = .{
+        .io = std.testing.io,
+        .sch_raw = @ptrCast(&dummy_sch),
+        .publish_spec_block_fn = PublishCb.publish,
+    };
+    var next: [max_batch]u32 = undefined;
+    for (&next, 0..) |*id, i| id.* = @intCast(i + 1);
+    var params: [max_batch]sampler.SamplingParams = @splat(.{ .temperature = 0 });
+    var sampled: [max_batch]i32 = undefined;
+    for ([_]usize{ 8, 16 }) |n| {
+        var group = batch[0..n];
+        const arm = m5_sched.batchArm(&xfm, ctxs[0..n]).?;
+        const logits = try m5_sched.batchedForward(sch, a, &xfm, &group, next[0..n], ctxs[0..n], &.{}, arm, null);
+        defer a.free(logits);
+        defer for (logits) |row| api.free(row);
+        try sampler.sampleRows(sampled[0..n], logits, params[0..n], m.s);
+        for (logits, 0..) |row, i| {
+            try std.testing.expectEqualSlices(c_int, &.{ 1, 1, 64 }, api.getShape(row));
+            try std.testing.expectEqual(@as(usize, if (n == 16 and i < 8) 3 else 2), ctxs[i].cache.step);
+            try std.testing.expectEqual(std.mem.indexOfMax(f32, try api.data(f32, row)), @as(usize, @intCast(sampled[i])));
+        }
+    }
+
+    // Greedy, sampled and lookup proposals share a ten-row packed verify.
+    m.mtp_enabled = true;
+    xfm.config.vocab_size = c.vocab_size;
+    const before = state.group_ticks_for_test;
+    for (boxes[0..3], live[0..3], 0..) |*box, *slot, i| {
+        box.cache.step = mixed[i].cache.pos;
+        state.ctxOf(&box.ctx).request = &mixed[i];
+        slot.max_tokens = 8;
+        slot.is_decoding = true;
+        box.legacy_gen = @import("../generate.zig").Generator.initForTest(&xfm, box.ctx, &.{}, std.testing.io);
+        const gen = slot.decodeState().?;
+        gen.next_token_id = next[i];
+        gen.max_tokens = slot.max_tokens;
+        gen.sampling = .{ .temperature = if (i == 1) 0.8 else 0, .draw_root = 123 };
+        gen.drafter_on = true;
+        gen.drafter_copy = false;
+        gen.drafter_policy.range = .{ .min_rows = 2, .max_rows = 2 };
+    }
+    defer for (live[0..3]) |*slot| {
+        slot.decodeState().?.generated_ids.deinit(a);
+    };
+    const Lines = struct {
+        pub fn hasNewline(_: @This(), _: u32) bool {
+            return false;
+        }
+    };
+    var history: [43]u32 = undefined;
+    for (history[0..25], 1..) |*token, i| token.* = @intCast(i);
+    @memcpy(history[25..], history[0..18]);
+    const lookup = live[2].decodeState().?;
+    lookup.drafter_copy = true;
+    lookup.drafter_policy.range = .{ .min_rows = 6, .max_rows = 6 };
+    lookup.next_token_id = 19;
+    next[2] = lookup.next_token_id;
+    lookup.prompt_ids_owned = &history;
+    lookup.mtp_lookup.idx = @import("../mtp_lookup.zig").Index.init(a);
+    defer lookup.mtp_lookup.idx.?.deinit();
+    try lookup.mtp_lookup.idx.?.extend(&history, Lines{});
+    var active: []*sched_types.SlotView = batch[0..3];
+    const result = try m5_sched.batchedForward(sch, a, &xfm, &active, next[0..3], ctxs[0..3], &.{}, m5_sched.batchArm(&xfm, ctxs[0..3]).?, null);
+    defer a.free(result);
+    defer for (result) |row| api.free(row);
+    try std.testing.expectEqual(before + 1, state.group_ticks_for_test);
+    try std.testing.expectEqual(0, active.len);
+    try std.testing.expectEqual(0, result.len);
+    try std.testing.expectEqual(5, lookup.drafter_stats.copy_drafted);
+    try std.testing.expectEqual(0, lookup.drafter_stats.draft_ns);
+    for (boxes[0..3], live[0..3], 0..) |*box, *slot, i| {
+        const gen = slot.decodeState().?;
+        try std.testing.expectEqual(1, gen.drafter_stats.rounds);
+        try std.testing.expectEqual(next[i], box.out_buf.items[0]);
+        try std.testing.expectEqual(mixed[i].cache.pos, slot.cache.step);
+        try std.testing.expect(mixed[i].verify == null);
+        if (i == 1) try std.testing.expectEqual(gen.completion_tokens, gen.sampling.draw);
+    }
 }

@@ -3,19 +3,21 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
 const state = @import("mistral5_state.zig");
+const types = @import("mistral5_types.zig");
 const config = @import("mistral5_config.zig");
 const schema = @import("mistral5_weights.zig");
 const mtp = @import("mistral5_mtp.zig");
 const fwd = @import("mistral5_forward.zig");
-const media = @import("mistral5_media.zig");
-const vision_mod = @import("mistral5_vision.zig");
-const load_mod = @import("mistral5_load.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
-const Mode = enum { last, all, hidden, greedy, greedy_rows };
+const Mode = types.Mode;
+
+inline fn asOffload(op: *types.OffloadRuntimeOpaque) *offload.Runtime {
+    return @ptrCast(@alignCast(op));
+}
 
 fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
     if (ctx.skip_lm_head) return .hidden;
@@ -24,38 +26,10 @@ fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
     return .last;
 }
 
-const verify_max = @max(12, mtp.max_rows);
+const verify_max = types.verify_max;
 const prime_tail_max = 512;
-
-const Verify = struct {
-    mark_pos: usize,
-    gdp_cold: [state.max_gdp]bool = @splat(false),
-    hidden: Arr,
-    ids: [verify_max]u32 = undefined,
-    n: usize,
-    emb_seq: Arr = api.none,
-    hidden_seq: Arr = api.none,
-    // The forward slot holds a single post-state and compact replay inputs.
-    gdp_state_seq: [state.max_gdp]@import("mistral5_gdp_trace.zig").Replay = @splat(.{}),
-    gdp_hist_seq: [state.max_gdp]Arr = @splat(api.none),
-    gdp_count: u16 = 0,
-    recorded: bool = false,
-
-    pub fn clearSlot(v: *Verify, slot: usize) void {
-        v.gdp_state_seq[slot].deinit();
-        api.free(v.gdp_hist_seq[slot]);
-        v.gdp_hist_seq[slot] = api.none;
-    }
-
-    fn commitPos(v: *const Verify, accepted: usize) !usize {
-        if (accepted >= v.n) return error.SpecDecodeUnsupported;
-        return v.mark_pos + accepted + 1;
-    }
-};
-
-fn bytes(a: Arr) u64 {
-    return if (a.ctx != null) api.size(a) * api.itemsize(a) else 0;
-}
+const Verify = state.Verify;
+const bytes = types.bytes;
 
 fn restoreRow(comptime rank: usize, dst: Arr, seq: Arr, checkpoint: usize) !void {
     const shape = api.getShape(dst);
@@ -81,147 +55,7 @@ fn restoreRow(comptime rank: usize, dst: Arr, seq: Arr, checkpoint: usize) !void
     try api.copyInto(dst, view);
 }
 
-pub const Request = struct {
-    spec: state.Spec = .{},
-    dim: u32 = 3072,
-    cache: state.Cache = .{},
-    hidden: Arr = api.none,
-    plain_keep_hidden: bool = true,
-    verify: ?Verify = null,
-    mtp_enabled: bool = false,
-    limit: usize = 0,
-    offload_rt: ?*offload.Runtime = null,
-    offload_slot: ?u8 = null,
-    last_kvp_restored_entry: u64 = 0,
-
-    pub fn init(_: Allocator, _: usize) !Request {
-        return .{};
-    }
-
-    pub fn attachOffload(self: *Request, rt: *offload.Runtime) !u8 {
-        self.offload_rt = rt;
-        if (self.offload_slot) |slot| return slot;
-        const slot = try rt.allocSlot();
-        self.offload_slot = slot;
-        return slot;
-    }
-
-    pub fn detachOffload(self: *Request) void {
-        if (self.offload_slot) |slot| {
-            if (self.offload_rt) |rt| rt.freeSlot(slot);
-            self.offload_slot = null;
-        }
-    }
-
-    pub fn position(self: *const Request) usize {
-        return self.cache.pos;
-    }
-
-    pub fn residentBytes(self: *const Request) u64 {
-        var total = self.cache.residentBytes() + bytes(self.hidden);
-        if (self.verify) |*v| {
-            total += bytes(v.hidden_seq) + bytes(v.emb_seq);
-            if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += bytes(v.hidden);
-            for (0..v.gdp_count) |i| {
-                const saved = &v.gdp_state_seq[i];
-                total += bytes(saved.post) + bytes(saved.post_hist) + bytes(saved.z) + bytes(saved.decay) + bytes(saved.beta) + bytes(v.gdp_hist_seq[i]);
-            }
-        }
-        return total;
-    }
-
-    pub fn reserve(self: *Request, need: usize) !void {
-        if (need > self.limit) return error.Mistral5ContextExceeded;
-        if (self.offload_rt) |rt| {
-            if (self.offload_slot == null) _ = try self.attachOffload(rt);
-        }
-        const want_offload = self.offload_rt != null;
-        if (need <= self.cache.capacity and self.cache.offload_kv == want_offload) return;
-        // Only the initial forward may grow an open round, before any trace runs.
-        if (self.verify) |*v| {
-            if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
-        }
-        var next = try state.Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
-        errdefer next.deinit();
-        if (self.cache.pos != 0) {
-            for (self.cache.dsaSlice(), next.dsaSlice(), 0..) |src, dst, i| {
-                if (src.index.ctx == null) continue;
-                const committed = self.cache.pos - @as(usize, @intFromBool(i == self.spec.dsa_count));
-                if (committed == 0) continue;
-                if (src.kv.ctx != null and dst.kv.ctx != null) try copyRows(dst.kv, src.kv, committed);
-                try copyRows(dst.index, src.index, committed);
-            }
-            for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
-            next.pos = self.cache.pos;
-        }
-        self.cache.deinit();
-        self.cache = next;
-    }
-
-    fn dropVerify(self: *Request) void {
-        if (self.verify) |*v| {
-            api.free(v.hidden);
-            api.free(v.emb_seq);
-            api.free(v.hidden_seq);
-            for (0..v.gdp_count) |i| v.clearSlot(i);
-            self.verify = null;
-        }
-    }
-
-    pub fn reset(self: *Request) void {
-        self.dropVerify();
-        api.free(self.hidden);
-        self.hidden = api.none;
-        self.cache.reset();
-        self.last_kvp_restored_entry = 0;
-        // Release the offload slot immediately on `releaseState -> request.reset()` so the next
-        // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
-        self.detachOffload();
-    }
-
-    fn clearMtpRows(self: *Request, lo: usize, hi: usize) !void {
-        try self.cache.dsa[self.spec.dsa_count].clearRows(lo, hi);
-        if (self.offload_rt) |rt| if (self.offload_slot) |slot| try rt.clearRows(slot, @intCast(self.spec.dsa_count), lo, hi);
-    }
-
-    pub fn deinit(self: *Request) void {
-        self.reset();
-        self.cache.deinit();
-    }
-
-    pub fn beginVerify(self: *Request, ids: []const u32) !void {
-        if (self.verify != null) return error.Mistral5VerifyOpen;
-        if (ids.len == 0 or ids.len > verify_max) return error.SpecDecodeUnsupported;
-        if (self.cache.pos + ids.len > self.limit) return error.Mistral5ContextExceeded;
-        if (self.spec.gdp_count > state.max_gdp) return error.TensorShape;
-        self.verify = .{
-            .mark_pos = self.cache.pos,
-            .hidden = if (self.hidden.ctx != null) try api.retain(self.hidden) else api.none,
-            .n = ids.len,
-            .gdp_count = self.spec.gdp_count,
-        };
-        const v = &self.verify.?;
-        for (self.cache.gdp[0..v.gdp_count], 0..) |layer, i|
-            v.gdp_cold[i] = self.cache.capacity == 0 or layer.cold;
-        @memcpy(v.ids[0..ids.len], ids);
-    }
-
-    pub fn abortVerify(self: *Request) void {
-        const v = if (self.verify) |*p| p else return;
-        const mark_pos = v.mark_pos;
-        for (self.cache.gdp[0..v.gdp_count], 0..) |*layer, i| {
-            layer.cold = v.gdp_cold[i];
-        }
-        self.cache.pos = mark_pos;
-        api.free(self.hidden);
-        self.hidden = v.hidden;
-        v.hidden = api.none;
-        self.dropVerify();
-        if (self.offload_rt) |rt| {
-            if (self.offload_slot) |slot| rt.truncateSlot(slot, mark_pos, mark_pos -| 1) catch {};
-        }
-    }
-};
+pub const Request = state.Request;
 
 const warm_index_rows = blk: {
     const idx = @import("mistral5_index.zig");
@@ -875,26 +709,17 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
     }
 }
 
-pub fn rows(x: Arr, start: usize, end: usize) !Arr {
-    if (start == 0 and end == api.getShape(x)[0]) return api.retain(x);
-    return api.slice(x, &.{ @intCast(start), 0 }, &.{ @intCast(end), api.getShape(x)[1] }, &.{ 1, 1 });
-}
-
-pub fn copyRows(dst: Arr, src: Arr, n: usize) !void {
-    const from = try rows(src, 0, n);
-    defer api.free(from);
-    const to = try rows(dst, 0, n);
-    defer api.free(to);
-    try api.copyInto(to, from);
-}
+pub const rows = types.rows;
+pub const copyRows = types.copyRows;
 
 pub fn of(xfm: *const trunk.Trunk) !*Model {
-    return state.ofConst(xfm).model orelse error.Mistral5ModelMissing;
+    const op = state.ofConst(xfm).model orelse return error.Mistral5ModelMissing;
+    return @ptrCast(@alignCast(op));
 }
 
-pub const max_batch = 64;
-pub const max_group_rows: usize = max_batch;
-pub const GroupSpec = struct { req: *Request, ids: []const u32 };
+pub const max_batch = types.max_batch;
+pub const max_group_rows = types.max_group_rows;
+pub const GroupSpec = state.GroupSpec;
 
 pub const Model = struct {
     allocator: Allocator,
@@ -911,8 +736,8 @@ pub const Model = struct {
     sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
     restore_slots: [offload.max_slots_cap]RestoreBinding = @splat(.{}),
 
-    const SidecarBinding = struct { cache_key: usize = 0, captured_pos: usize = 0, slot_gen: u32 = 0 };
-    const RestoreBinding = struct { cache_key: usize = 0, request: ?*Request = null, entry_id: u64 = 0 };
+    const SidecarBinding = types.SidecarBinding;
+    const RestoreBinding = state.RestoreBinding;
 
     pub fn unbindSidecarKey(self: *Model, cache_key: usize) void {
         for (&self.sidecar_slots) |*entry| {
@@ -952,7 +777,7 @@ pub const Model = struct {
     }
 
     pub fn bindRestore(self: *Model, key: usize, r: *Request) void {
-        r.offload_rt = self.kv_offload orelse return;
+        r.offload_rt = if (self.kv_offload) |rt| @ptrCast(rt) else return;
         const entry = self.restoreBinding(key) orelse self.restoreBinding(0) orelse return;
         entry.* = .{ .cache_key = key, .request = r };
     }
@@ -967,7 +792,7 @@ pub const Model = struct {
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
         if (!cfg.stream_mtp_head) c.mtp = null;
-        const streaming = load_mod.isStreamingActive(cfg);
+        const streaming = types.isStreamingActive(cfg);
         const m = try a.create(Model);
         errdefer a.destroy(m);
         var vision_keys: std.ArrayList([]const u8) = .empty;
@@ -1070,7 +895,7 @@ pub const Model = struct {
                 .dim = c.dim,
                 .limit = c.max_pos,
                 .mtp_enabled = c.mtp != null,
-                .offload_rt = kv_off,
+                .offload_rt = if (kv_off) |rt| @ptrCast(rt) else null,
             },
         };
         w.* = remaining;
@@ -1088,7 +913,7 @@ pub const Model = struct {
 
     pub fn ensureOffload(self: *Model, r: *Request) !void {
         if (self.kv_offload) |rt| {
-            _ = try r.attachOffload(rt);
+            _ = try r.attachOffload(@ptrCast(rt));
         }
     }
 
@@ -1338,7 +1163,7 @@ pub const Model = struct {
         }
     }
 
-    pub fn forward(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode) !Arr {
+    pub fn forward(self: *Model, r: *Request, ids: []const u32, vision: ?types.VisionRows, mode: Mode) !Arr {
         return self.forwardChunk(r, ids, vision, mode, 0, null);
     }
 
@@ -1375,11 +1200,11 @@ pub const Model = struct {
         try r.reserve(r.cache.pos + n);
     }
 
-    fn forwardChunk(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode, rest: usize, suppress: ?Arr) !Arr {
+    fn forwardChunk(self: *Model, r: *Request, ids: []const u32, vision: ?types.VisionRows, mode: Mode, rest: usize, suppress: ?Arr) !Arr {
         try self.reserveForward(r, ids.len);
         const text_emb = try self.embed(ids);
         defer api.free(text_emb);
-        const emb = if (vision) |v| try media.scatter(self.allocator, text_emb, ids, v) else try api.retain(text_emb);
+        const emb = if (vision) |v| try types.scatter(self.allocator, text_emb, ids, v) else try api.retain(text_emb);
         defer api.free(emb);
         return self.forwardEmbedded(r, emb, ids.len, mode, rest, suppress);
     }
@@ -1394,7 +1219,7 @@ pub const Model = struct {
         try self.updateHistory(r, emb, h, n, rest, mtp.prime);
         try r.cache.advance(n);
         if (n > 1 and rest == 0 and r.verify == null) {
-            if (r.offload_rt) |rt| if (r.offload_slot) |slot| rt.warmPrefillTail(slot, r.cache.pos, r.cache.pos -| 1);
+            if (r.offload_rt) |raw_rt| if (r.offload_slot) |slot| asOffload(raw_rt).warmPrefillTail(slot, r.cache.pos, r.cache.pos -| 1);
         }
         const take = if (mode == .all or mode == .greedy_rows) n else 1;
         const selected = try rows(h, n - take, n);
@@ -1442,12 +1267,12 @@ pub const Model = struct {
             if (accepted + 1 != v.n or replay.post_hist.ctx == null) {
                 try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
             }
-            try replay.commit(layer, accepted + 1, v.n);
+            try @import("mistral5_gdp_trace.zig").commitReplay(replay, layer, accepted + 1, v.n);
         }
         r.cache.pos = pos;
         r.dropVerify();
-        if (r.offload_rt) |rt| {
-            if (r.offload_slot) |slot| try rt.truncateSlot(slot, pos, pos -| 1);
+        if (r.offload_rt) |raw_rt| {
+            if (r.offload_slot) |slot| try asOffload(raw_rt).truncateSlot(slot, pos, pos -| 1);
         }
         // Submit prime + GDP rollback asynchronously so the GPU does not wait until draft setup.
         if (api.streamIsGpu(self.s)) try api.asyncEval(&.{});
@@ -1473,7 +1298,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
     if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
-    const vision: ?media.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
+    const vision: ?types.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{
         .kind = if (shape[1] > 1) .prefill else .decode,
         .active_slots = 1,
@@ -1496,7 +1321,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const out = try m.forwardChunk(r, tokens, vision, mode, primeRest(ctx), xfm.suppress_mask);
     ctx.cache.step = r.cache.pos;
     if (vision != null) {
-        ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{vision_mod.image_id});
+        ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{types.vision_image_id});
     }
     if (mode == .hidden) api.core_mod.close();
     return out;
@@ -1780,10 +1605,8 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     ctx.holds_point = true;
     try m.updateHistory(&r, e, h, 12, primeRest(&ctx), recordPairs);
     r.cache.pos = 14;
-    var cp = try @import("mistral5_prefix.zig").captureRequest(std.testing.allocator, &r, r.cache.pos, api.stream());
-    defer cp.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(u8, &tokens, (try api.data(u8, cp.layers[0].conv_state))[1..]);
-    try std.testing.expectEqualSlices(u8, states[1..12], (try api.data(u8, cp.layers[0].ssm_state))[2..]);
+    try std.testing.expectEqualSlices(u8, &tokens, (try api.data(u8, slot.kv))[1..13]);
+    try std.testing.expectEqualSlices(u8, states[1..12], (try api.data(u8, slot.index))[2..13]);
     r.cache.pos = 2;
     ctx.holds_point = false;
     try m.updateHistory(&r, e, h, 12, primeRest(&ctx), recordPairs);
@@ -1825,337 +1648,6 @@ test "mistral5 recorded verify queues large settled rollback rows on GPU" {
     try restoreRow(2, hist, seq, 1);
     try std.testing.expectEqual(before + 1, api.core_mod.stats().dispatches);
     try std.testing.expectEqual(@as(f32, 2), (try api.data(f32, hist))[3 * ch - 1]);
-}
-
-test "mistral5 joined decode matches independent slots and resumes solo MTP" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
-    const a = std.testing.allocator;
-    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
-    defer c.deinit(a);
-    var layout = try config.parseHybridPattern(a, "M-*E");
-    defer layout.deinit(a);
-    c.n_blocks = 2;
-    c.n_sublayers = 4;
-    @memcpy(c.layers_buf[0..2], layout.layers);
-    @memcpy(c.sublayer_buf[0..4], layout.sublayer_to_block);
-    c.num_gdp_blocks = 1;
-    c.num_dsa_blocks = 1;
-    c.num_dense_blocks = 1;
-    c.num_moe_blocks = 1;
-    c.gdp.n_v_heads = 2;
-    c.gdp.n_qk_heads = 2;
-    c.n_heads = 2;
-    c.dim = 128;
-    c.hidden_dim = 256;
-    c.vocab_size = 64;
-    c.moe.num_experts = 4;
-    c.moe.top_k = 2;
-    c.moe.latent_dim = 128;
-    c.moe.expert_hidden_dim = 128;
-    c.fp8_trunk = false;
-
-    const Reader = struct {
-        o: @import("../tensor_ops.zig").Ops,
-        rng: std.Random.DefaultPrng = .init(42),
-
-        fn fast6(self: *@This(), n: c_int) !schema.DenseLin {
-            return .{
-                .mode = .fast6_g1,
-                .weight = try self.get("", "", &.{ n, schema.fast6Words(128) }, .i32),
-                .scales = try self.get("", "scales", &.{ 1, n }, .f32),
-            };
-        }
-
-        pub fn conv(self: *@This(), p: []const u8, dims: [3]c_int, k: c_int) !Arr {
-            return self.get(p, "conv", &.{ try schema.convRows(dims), k }, .bf16);
-        }
-
-        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !Arr {
-            const core = api.core_mod;
-            const t = try core.freshHost(kind.dtype(), shape);
-            const result = try self.o.own(core.handle(t));
-            const buf = try core.hostBytes(t);
-            switch (kind) {
-                .bf16 => {
-                    for (std.mem.bytesAsSlice(u16, buf)) |*v| {
-                        const f: f32 = if (shape.len == 1) 1 else (self.rng.random().float(f32) - 0.5) / 8;
-                        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
-                    }
-                },
-                .experts => if (std.mem.endsWith(u8, name, "_scale")) @memset(buf, 120) else self.rng.random().bytes(buf),
-                .i32 => self.rng.random().bytes(buf),
-                .widen, .f32 => @memset(std.mem.bytesAsSlice(f32, buf), if (std.mem.eql(u8, name, "scales")) 0.002 else 0),
-                else => unreachable,
-            }
-            return result;
-        }
-    };
-    var reader: Reader = .{ .o = .{ .s = api.stream() } };
-    defer reader.o.deinit();
-    const empty: Request = .{ .spec = state.Spec.fromConfig(&c), .dim = c.dim, .limit = 32, .mtp_enabled = true };
-    var m: Model = .{ .allocator = a, .config = c, .storage = trunk.Weights.init(a), .weights = try schema.describe(a, &c, &reader, false), .s = api.stream(), .mtp_enabled = true, .own = empty };
-    defer m.storage.deinit();
-    defer m.weights.deinit(a);
-    const lengths = [_]usize{ 1, 5, 11, 19 };
-    const ids = [_]u32{ 3, 9, 12, 17 };
-    var slots: [4]Request = @splat(empty);
-    defer for (&slots) |*r| r.deinit();
-    var reqs: [4]*Request = undefined;
-    var mixed: [4]Request = @splat(empty);
-    defer for (&mixed) |*item| item.deinit();
-    var expected: [4][64]f32 = undefined;
-    for (&slots, lengths, ids, 0..) |*r, n, id, i| {
-        reqs[i] = r;
-        const prompt: [19]u32 = @splat(id + 1);
-        var serial = empty;
-        defer serial.deinit();
-        try r.reserve(32);
-        api.free(try m.forward(r, prompt[0..n], null, .last));
-        mixed[i].cache = try r.cache.clone();
-        mixed[i].hidden = try api.retain(r.hidden);
-        serial.cache = try r.cache.clone();
-        serial.hidden = try api.retain(r.hidden);
-        const logits = try m.forwardPlain(&serial, id);
-        defer api.free(logits);
-        @memcpy(&expected[i], try api.hostResult(f32, logits, null));
-    }
-    // A draft may have populated the first uncommitted KV and index rows.
-    var stale = try mtp.draft(&m, reqs[3], ids[3], 1);
-    defer stale.deinit();
-    const joined = try m.forwardBatch(&reqs, &ids);
-    defer api.free(joined);
-    try std.testing.expectEqualSlices(c_int, &.{ 4, 64 }, api.getShape(joined));
-    try std.testing.expectEqual(api.Dtype.float32, api.dtype(joined));
-    const actual = try api.hostResult(f32, joined, null);
-    for (reqs, lengths, expected, 0..) |r, n, ref, i| {
-        try std.testing.expectEqual(n + 1, r.cache.pos);
-        try std.testing.expect(r.hidden.ctx == null);
-        try std.testing.expect(std.mem.min(f32, &ref) < std.mem.max(f32, &ref));
-        for (ref, actual[i * 64 ..][0..64]) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
-    }
-    const r = reqs[3];
-    const head = r.cache.dsa[r.spec.dsa_count];
-    for ([_]Arr{ head.kv, head.index }) |layer| {
-        const cleared = try rows(layer, 18, 19);
-        defer api.free(cleared);
-        try std.testing.expect(std.mem.allEqual(u8, try api.data(u8, cleared), 0));
-    }
-    api.free(try m.forwardPlain(r, 7));
-    try std.testing.expect(r.hidden.ctx != null);
-    var draft = try mtp.draft(&m, r, 8, 1);
-    defer draft.deinit();
-    try std.testing.expectEqual(2, draft.ids.len);
-    try r.beginVerify(draft.ids);
-    api.free(try m.forward(r, draft.ids, null, .all));
-    try m.finishVerify(r, 0);
-    try std.testing.expectEqual(22, r.cache.pos);
-    try std.testing.expect(r.verify == null and r.hidden.ctx != null);
-
-    // Compare the same projections used for prefill. Packed FAST6 switches from A16 to A8 above eight rows.
-    {
-        const widths = [_]usize{ 3, 1, 4, 2 };
-        const accepted = [_]usize{ 1, 0, 0, 1 };
-        const tokens = [_]u32{ 3, 4, 5, 9, 12, 13, 14, 15, 17, 18 };
-        var groups: [4]GroupSpec = undefined;
-        var refs: [10 * 64]f32 = undefined;
-        var next_refs: [4][64]f32 = undefined;
-        var off: usize = 0;
-        for (&mixed, widths, accepted, &groups, &next_refs) |*item, n, keep, *group, *next_ref| {
-            const seq = tokens[off..][0..n];
-            group.* = .{ .req = item, .ids = seq };
-            var serial = empty;
-            defer serial.deinit();
-            serial.cache = try item.cache.clone();
-            serial.hidden = try api.retain(item.hidden);
-            if (n > 1) {
-                try serial.beginVerify(seq);
-                try item.beginVerify(seq);
-            }
-            const ref = if (n > 1) try m.forward(&serial, seq, null, .all) else try m.forwardPlain(&serial, seq[0]);
-            defer api.free(ref);
-            @memcpy(refs[off * 64 ..][0 .. n * 64], try api.hostResult(f32, ref, null));
-            if (n > 1) try m.finishVerify(&serial, keep);
-            const after = try m.forwardPlain(&serial, 6);
-            defer api.free(after);
-            @memcpy(next_ref, try api.hostResult(f32, after, null));
-            off += n;
-        }
-        const result = try m.forwardGroups(&groups);
-        defer api.free(result);
-        try std.testing.expectEqualSlices(c_int, &.{ 10, 64 }, api.getShape(result));
-        for (refs, try api.hostResult(f32, result, null)) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
-        for (&mixed, widths, accepted, lengths, next_refs) |*item, n, keep, pos, ref| {
-            try std.testing.expectEqual(pos + n, item.cache.pos);
-            if (n > 1) {
-                try std.testing.expect(item.verify.?.recorded);
-                try m.finishVerify(item, keep);
-            }
-            try std.testing.expect(item.hidden.ctx != null);
-            try std.testing.expectEqual(pos + keep + 1, item.cache.pos);
-            const after = try m.forwardPlain(item, 6);
-            defer api.free(after);
-            for (ref, try api.hostResult(f32, after, null)) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
-        }
-    }
-    // Exercise the packed projections and the scheduler-to-sampler boundary at both widths.
-    const g = @import("mistral5_gdp.zig").Geometry.init(c.gdp.n_v_heads);
-    m.weights.blocks[0].attention.gdp.in_proj = try reader.fast6(@intCast(g.projected + g.gate_dim));
-    m.weights.blocks[1].attention.dsa.qkv_proj = try reader.fast6(@intCast((c.n_heads + 2) * c.head_dim));
-    const m5_sched = @import("mistral5_sched.zig");
-    const sched_types = @import("../arch/sched_types.zig");
-    const sampler = @import("../sampler.zig");
-    var xfm = @import("../test_support.zig").testTrunk("mistral5");
-    xfm.s = m.s;
-    xfm.expert_stream = null;
-    xfm.config = .{ .model_type = "mistral5" };
-    config.Config.set(&xfm.config, c);
-    state.of(&xfm).model = &m;
-    m.mtp_enabled = false;
-    var copies: [max_batch]Request = @splat(.{ .spec = empty.spec, .dim = c.dim, .limit = 32 });
-    defer for (&copies) |*copy| copy.deinit();
-    const SlotBox = struct {
-        cache: trunk.KVCache = undefined,
-        moe_seq_offset: usize = 0,
-        request: ?sched_types.NativeRequest = null,
-        ctx: trunk.ForwardCtx = undefined,
-        legacy_gen: ?@import("../generate.zig").Generator = null,
-        error_code: ?[]const u8 = null,
-        cancelled: std.atomic.Value(bool) = .init(false),
-        out_buf: std.ArrayList(u32) = .empty,
-        allocator: Allocator = undefined,
-
-        fn initView(self: *@This(), x: *trunk.Trunk, alloc: Allocator) sched_types.SlotView {
-            self.allocator = alloc;
-            self.cache = .{ .entries = &.{}, .step = 0, .allocator = alloc, .config = .dense };
-            self.ctx = .{
-                .cache = &self.cache,
-                .moe_seq_offset = &self.moe_seq_offset,
-                .ssm_entries = null,
-                .capture_hidden = null,
-                .vision_embeddings = null,
-            };
-            return .{
-                .raw = @ptrCast(self),
-                .model = .{ .config = &x.config, .trunk = x },
-                .cache = &self.cache,
-                .moe_seq_offset = &self.moe_seq_offset,
-                .request = &self.request,
-                .ctx = &self.ctx,
-                .legacy_gen = &self.legacy_gen,
-                .error_code = &self.error_code,
-                .cancelled = &self.cancelled,
-            };
-        }
-    };
-    const boxes = try a.alloc(SlotBox, max_batch);
-    defer a.free(boxes);
-    const live = try a.alloc(sched_types.SlotView, max_batch);
-    defer a.free(live);
-    var batch: [max_batch]*sched_types.SlotView = undefined;
-    var ctxs: [max_batch]*trunk.ForwardCtx = undefined;
-    for (&copies, boxes, live, 0..) |*copy, *box, *slot, i| {
-        if (i == 0) {
-            try copy.reserve(4);
-            api.free(try m.forwardPlain(copy, 4));
-        } else copy.cache = try copies[0].cache.clone();
-        box.* = .{};
-        slot.* = box.initView(&xfm, a);
-        box.cache.step = copy.cache.pos;
-        state.ctxOf(&box.ctx).request = copy;
-        batch[i] = slot;
-        ctxs[i] = &box.ctx;
-    }
-    defer for (boxes) |*box| box.out_buf.deinit(a);
-    const PublishCb = struct {
-        fn publish(_: *anyopaque, slot_raw: *anyopaque, _: *@import("../generate.zig").Generator, tokens: []const u32) void {
-            const box: *SlotBox = @ptrCast(@alignCast(slot_raw));
-            box.out_buf.appendSlice(box.allocator, tokens) catch {};
-        }
-    };
-    var dummy_sch: u8 = 0;
-    const sch: sched_types.BatchCtx = .{
-        .io = std.testing.io,
-        .sch_raw = @ptrCast(&dummy_sch),
-        .publish_spec_block_fn = PublishCb.publish,
-    };
-    var next: [max_batch]u32 = undefined;
-    for (&next, 0..) |*id, i| id.* = @intCast(i + 1);
-    var params: [max_batch]sampler.SamplingParams = @splat(.{ .temperature = 0 });
-    var sampled: [max_batch]i32 = undefined;
-    for ([_]usize{ 8, 16 }) |n| {
-        var group = batch[0..n];
-        const arm = m5_sched.batchArm(&xfm, ctxs[0..n]).?;
-        const logits = try m5_sched.batchedForward(sch, a, &xfm, &group, next[0..n], ctxs[0..n], &.{}, arm, null);
-        defer a.free(logits);
-        defer for (logits) |row| api.free(row);
-        try sampler.sampleRows(sampled[0..n], logits, params[0..n], m.s);
-        for (logits, 0..) |row, i| {
-            try std.testing.expectEqualSlices(c_int, &.{ 1, 1, 64 }, api.getShape(row));
-            try std.testing.expectEqual(@as(usize, if (n == 16 and i < 8) 3 else 2), ctxs[i].cache.step);
-            try std.testing.expectEqual(std.mem.indexOfMax(f32, try api.data(f32, row)), @as(usize, @intCast(sampled[i])));
-        }
-    }
-
-    // Greedy, sampled and lookup proposals share a ten-row packed verify.
-    m.mtp_enabled = true;
-    xfm.config.vocab_size = c.vocab_size;
-    const before = state.group_ticks_for_test;
-    for (boxes[0..3], live[0..3], 0..) |*box, *slot, i| {
-        box.cache.step = mixed[i].cache.pos;
-        state.ctxOf(&box.ctx).request = &mixed[i];
-        slot.max_tokens = 8;
-        slot.is_decoding = true;
-        box.legacy_gen = @import("../generate.zig").Generator.initForTest(&xfm, box.ctx, &.{}, std.testing.io);
-        const gen = slot.decodeState().?;
-        gen.next_token_id = next[i];
-        gen.max_tokens = slot.max_tokens;
-        gen.sampling = .{ .temperature = if (i == 1) 0.8 else 0, .draw_root = 123 };
-        gen.drafter_on = true;
-        gen.drafter_copy = false;
-        gen.drafter_policy.range = .{ .min_rows = 2, .max_rows = 2 };
-    }
-    defer for (live[0..3]) |*slot| {
-        slot.decodeState().?.generated_ids.deinit(a);
-    };
-    const Lines = struct {
-        pub fn hasNewline(_: @This(), _: u32) bool {
-            return false;
-        }
-    };
-    var history: [43]u32 = undefined;
-    for (history[0..25], 1..) |*token, i| token.* = @intCast(i);
-    @memcpy(history[25..], history[0..18]);
-    const lookup = live[2].decodeState().?;
-    lookup.drafter_copy = true;
-    lookup.drafter_policy.range = .{ .min_rows = 6, .max_rows = 6 };
-    lookup.next_token_id = 19;
-    next[2] = lookup.next_token_id;
-    lookup.prompt_ids_owned = &history;
-    lookup.mtp_lookup.idx = @import("../mtp_lookup.zig").Index.init(a);
-    defer lookup.mtp_lookup.idx.?.deinit();
-    try lookup.mtp_lookup.idx.?.extend(&history, Lines{});
-    var active: []*sched_types.SlotView = batch[0..3];
-    const result = try m5_sched.batchedForward(sch, a, &xfm, &active, next[0..3], ctxs[0..3], &.{}, m5_sched.batchArm(&xfm, ctxs[0..3]).?, null);
-    defer a.free(result);
-    defer for (result) |row| api.free(row);
-    try std.testing.expectEqual(before + 1, state.group_ticks_for_test);
-    try std.testing.expectEqual(0, active.len);
-    try std.testing.expectEqual(0, result.len);
-    try std.testing.expectEqual(5, lookup.drafter_stats.copy_drafted);
-    try std.testing.expectEqual(0, lookup.drafter_stats.draft_ns);
-    for (boxes[0..3], live[0..3], 0..) |*box, *slot, i| {
-        const gen = slot.decodeState().?;
-        try std.testing.expectEqual(1, gen.drafter_stats.rounds);
-        try std.testing.expectEqual(next[i], box.out_buf.items[0]);
-        try std.testing.expectEqual(mixed[i].cache.pos, slot.cache.step);
-        try std.testing.expect(mixed[i].verify == null);
-        if (i == 1) try std.testing.expectEqual(gen.completion_tokens, gen.sampling.draw);
-    }
 }
 
 test "mistral5 greedy head CPU gate" {
@@ -2338,8 +1830,8 @@ test "mistral5 GDP verify waves share one replay store and match serial prefixes
             }
             const pre_hist_key = api.core_mod.storeKey(batch[i].hist);
             const post_hist_key = api.core_mod.storeKey(holds[i].post_hist);
-            try saved.commit(&ref, kept, t);
-            try holds[i].commit(&batch[i], kept, t);
+            try trace.commitReplay(&saved, &ref, kept, t);
+            try trace.commitReplay(&holds[i], &batch[i], kept, t);
             try std.testing.expectEqualSlices(c_int, &.{ t, 3, g.channels }, api.getShape(histories[i]));
             try std.testing.expectEqualSlices(u16, try api.data(u16, expected), (try api.data(u16, out))[i * t * g.output_dim ..][0 .. t * g.output_dim]);
             try std.testing.expectEqualSlices(f32, try api.data(f32, hist), try api.data(f32, histories[i]));
@@ -2384,12 +1876,12 @@ test "mistral5 GDP replay commit swaps standalone post_hist only on full accept"
     const pre_h_key = core.storeKey(cache.hist);
 
     // Partial accept must leave standalone post_hist unswapped.
-    try @import("../test_expect.zig").expectError(error.TensorShape, replay.commit(&cache, 0, 3));
+    try @import("../test_expect.zig").expectError(error.TensorShape, trace.commitReplay(&replay, &cache, 0, 3));
     try std.testing.expectEqual(pre_h_key, core.storeKey(cache.hist));
     try std.testing.expectEqual(post_h_key, core.storeKey(replay.post_hist));
 
     // Full accept swaps both state and post_hist by handle without copying.
-    try replay.commit(&cache, 3, 3);
+    try trace.commitReplay(&replay, &cache, 3, 3);
     try std.testing.expectEqual(post_s_key, core.storeKey(cache.state));
     try std.testing.expectEqual(post_h_key, core.storeKey(cache.hist));
     try std.testing.expectEqual(pre_s_key, core.storeKey(replay.post));
@@ -2574,4 +2066,15 @@ test "mistral5 warmNonNaxLatePipelines precompiles FAST6-G1 bm1_nr2 with zero la
     defer api.free(y_bf);
     try api.evalAll(&.{ y_f32, y_bf });
     try std.testing.expectEqual(before, api.engine.pipelinesMade().count);
+}
+
+test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
+    var m: Model = undefined;
+    m.mtp_enabled = false;
+    var requests: [max_batch]Request = @splat(.{});
+    var reqs: [max_batch]*Request = undefined;
+    for (&requests, 0..) |*r, i| reqs[i] = r;
+    reqs[reqs.len - 1] = reqs[0];
+    const ids: [reqs.len]u32 = @splat(1);
+    try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
 }

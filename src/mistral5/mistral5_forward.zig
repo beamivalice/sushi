@@ -4,13 +4,20 @@ const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const Arr = api.Arr;
 const cfg = @import("mistral5_config.zig");
+const types = @import("mistral5_types.zig");
+const state = @import("mistral5_state.zig");
 const W = @import("mistral5_weights.zig");
 const wide = @import("mistral5_wide_res.zig");
 const mlp = @import("mistral5_mlp.zig");
 const model = @import("mistral5_model.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const offload_mod = @import("mistral5_offload.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const core = api.core_mod;
+
+inline fn asOffload(op: *types.OffloadRuntimeOpaque) *offload_mod.Runtime {
+    return @ptrCast(@alignCast(op));
+}
 
 fn packedWords(w: Arr) !Arr {
     const t = try core.take(w);
@@ -285,7 +292,7 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
     return run(m, r, null, embeddings, null);
 }
 
-pub const Group = struct { req: *model.Request, rows: usize };
+pub const Group = state.Group;
 
 fn singleRows(reqs: []const *model.Request, buf: *[model.max_batch]Group, x_shape: []const c_int) ![]const Group {
     if (reqs.len == 0 or reqs.len > buf.len or x_shape.len != 2 or x_shape[0] != reqs.len) return error.InvalidMistral5Input;
@@ -550,7 +557,8 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
                 const cache = &r.cache.dsaSlice()[slot];
                 const p: c_int = @intCast(r.cache.pos);
                 picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
-                if (r.offload_rt) |rt| {
+                if (r.offload_rt) |raw_rt| {
+                    const rt = asOffload(raw_rt);
                     if (batch_rt == null) batch_rt = rt;
                     const req_slot = r.offload_slot orelse return error.InvalidSlot;
                     const is_verify = r.verify != null;
@@ -571,7 +579,8 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
                 var tmp: Ops = .{ .s = o.s };
                 defer tmp.deinit();
                 const a = try rowViews(&tmp, qkv, off, end);
-                if (r.offload_rt) |rt| {
+                if (r.offload_rt) |raw_rt| {
+                    const rt = asOffload(raw_rt);
                     const is_verify = r.verify != null;
                     const is_prefill = g.rows > 1 and !is_verify;
                     const dst = try tmp.own(try model.rows(out, off, end));
@@ -690,7 +699,8 @@ fn attentionImpl(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
     const cache = &req.cache.dsaSlice()[slot];
     const picks = try indexPicks(o, x, w, cache.index, p, dsa_cfg);
     defer if (picks) |ids| api.free(ids);
-    if (req.offload_rt) |rt| {
+    if (req.offload_rt) |raw_rt| {
+        const rt = asOffload(raw_rt);
         const req_slot = req.offload_slot orelse return error.InvalidSlot;
         const n_rows: usize = @intCast(api.getShape(x)[0]);
         const is_verify = req.verify != null;

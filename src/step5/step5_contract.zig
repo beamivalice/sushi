@@ -6,7 +6,7 @@ const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const contract_util = @import("../arch/contract_util.zig");
 const step5_state = @import("step5_state.zig");
-const step5_store = @import("step5_store.zig");
+const types = @import("step5_types.zig");
 
 pub const fixtures = [_][:0]const u8{"STEP5_BF16_TINY"};
 
@@ -85,7 +85,7 @@ pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(ap
                 }
                 if (d.pending_len > 0) {
                     for ([_]?api.Arr{ d.pending_k_buf, d.pending_z_buf }) |maybe| if (maybe) |x| {
-                        const view = try step5_store.headRows(x, d.pending_len, m.s);
+                        const view = try types.headRows(x, d.pending_len, m.s);
                         defer api.free(view);
                         try contract_util.appendContiguous(a, &out, view, m.s);
                     };

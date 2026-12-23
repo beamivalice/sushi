@@ -616,123 +616,6 @@ test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical 
     }
 }
 
-test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, multi-group, and wide prefill (STEP5_STQ_TINY)" {
-    const dir_ptr = std.c.getenv("STEP5_STQ_TINY") orelse return error.SkipZigTest;
-    const dir = std.mem.span(dir_ptr);
-    try api.requireGpu();
-
-    const step5_load = @import("step5_load.zig");
-    const step5_model = @import("step5_model.zig");
-    const model_parse = @import("../model_parse.zig");
-    const expert_plan = @import("../expert_plan_types.zig");
-    const expert_stream = @import("../expert_stream_types.zig");
-    const test_support = @import("../test_support.zig");
-
-    @import("../test_rest.zig").releaseHeld();
-    const was = api.engine.isEnabled();
-    const was_own = api.engine.ownWeights();
-    defer {
-        api.engine.setOwnWeights(was_own);
-        test_support.restoreEngine(was);
-    }
-    api.engine.enabled = true;
-    api.engine.setOwnWeights(true);
-    defer {
-        api.engine.close();
-        api.engine.trim();
-    }
-
-    const es = api.stream();
-    const scope = api.enter(es);
-    defer scope.end();
-
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var cfg = try model_parse.parseConfig(io, a, dir);
-    defer cfg.deinit(a);
-    const own = @import("step5_config.zig").of(&cfg) orelse return error.Step5ConfigMissing;
-    const quant = try readQuant(io, a, dir);
-    if (quant.expert) |dec| try exl3.kernels.prepareGemmNax(dec, .tile_major, es);
-    if (quant.trunk) |dec| try exl3.kernels.prepareGemmNax(dec, .pack, es);
-
-    // 1. Resident STQ baseline (`moeStqRouted`, rounds routed sum to BF16).
-    cfg.expert_streaming = false;
-    var w_res = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
-    defer w_res.deinit();
-    var m_res = try step5_model.Model.initWith(a, own, &w_res, es, .{ .quant = quant });
-    defer m_res.deinit();
-
-    // 2. Streamed STQ geometry & per-expert byte size (`Model.initWith` mutates its weights map on pack/drop).
-    cfg.expert_streaming = true;
-    const per_exp = (try expert_plan.expertBillFor(a, dir, cfg.expertGeometry(), .trellis_k4)).expert_bytes;
-
-    const runLogitsBits = struct {
-        fn run(alloc: std.mem.Allocator, mdl: *step5_model.Model, eng: ?*expert_stream.Engine, ids: []const u32) ![]u32 {
-            mdl.reset();
-            if (eng) |e| e.beginForward();
-            defer if (eng) |e| e.finishForward(ids.len);
-            const logits = try mdl.forwardReadout(ids, .all);
-            defer api.free(logits);
-            const c = try api.contiguous(logits);
-            defer api.free(c);
-            const n = api.size(c);
-            const raw = (try api.data(f32, c))[0..n];
-            const out = try alloc.alloc(u32, n);
-            for (raw, out) |v, *d| d.* = @bitCast(v);
-            return out;
-        }
-    }.run;
-
-    const ids_1 = [_]u32{7};
-    const ids_4 = [_]u32{ 3, 19, 42, 107 };
-    var ids_20: [20]u32 = undefined;
-    for (&ids_20, 0..) |*id, i| id.* = @intCast((i * 17 + 5) % own.vocab_size);
-
-    const res_1 = try runLogitsBits(a, m_res, null, &ids_1);
-    defer a.free(res_1);
-    const res_4 = try runLogitsBits(a, m_res, null, &ids_4);
-    defer a.free(res_4);
-    const res_20 = try runLogitsBits(a, m_res, null, &ids_20);
-    defer a.free(res_20);
-
-    // Case A: Single-group streamed (`slots = 4 < 8`, exercises Branch 2 on 1-row decode & Branch 1/3 on 20-row prefill).
-    {
-        var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
-        defer w_str.deinit();
-        const cache_bytes = 4 * @as(u64, cfg.expertLayerCount()) * per_exp;
-        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .trellis_k4, .tile_major = true });
-        defer eng.deinit();
-        try testing.expect(!eng.plan.resident);
-        var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
-        defer m_str.deinit();
-
-        const str_1 = try runLogitsBits(a, m_str, &eng, &ids_1);
-        defer a.free(str_1);
-        try testing.expectEqualSlices(u32, res_1, str_1);
-
-        const str_20 = try runLogitsBits(a, m_str, &eng, &ids_20);
-        defer a.free(str_20);
-        try testing.expectEqualSlices(u32, res_20, str_20);
-    }
-
-    // Case B: Tight cache (`slots = 2 < 8`) forcing multi-group accumulation (`n_groups > 1`, Branch 3) on 4-row batch.
-    {
-        var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
-        defer w_str.deinit();
-        const cache_bytes = 2 * @as(u64, cfg.expertLayerCount()) * per_exp;
-        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .trellis_k4, .tile_major = true });
-        defer eng.deinit();
-        try testing.expect(!eng.plan.resident);
-        try testing.expect(eng.slotsPerLayer() <= 2);
-        var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
-        defer m_str.deinit();
-
-        const str_4 = try runLogitsBits(a, m_str, &eng, &ids_4);
-        defer a.free(str_4);
-        try testing.expectEqualSlices(u32, res_4, str_4);
-    }
-}
-
 test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI8 with parity and clean fallback" {
     try api.requireGpu();
     const test_support = @import("../test_support.zig");
@@ -857,4 +740,22 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
             }
         }
     }
+}
+
+test "step5 model: initWith refuses non-whole STQ swiglu_limits and missing tensors with Step-5 named errors" {
+    const a = testing.allocator;
+    const s = api.nonGpuStream();
+    const step5_model = @import("step5_model.zig");
+
+    var w = @import("../model_weights.zig").Weights.init(a);
+    defer w.deinit();
+
+    var cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
+    try expectError(error.Step5TensorMissing, step5_model.Model.initWith(a, cfg, &w, s, .{}));
+
+    cfg.swiglu_limits[3] = 7.5;
+    const q = try parseQuantText(a,
+        \\{"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
+    );
+    try expectError(error.SwigluLimitNotWhole, step5_model.Model.initWith(a, cfg, &w, s, .{ .quant = q }));
 }

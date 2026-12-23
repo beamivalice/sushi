@@ -7,13 +7,13 @@ const vt = @import("../safetensors.zig");
 const trunk = @import("../trunk.zig");
 const pc = @import("../prefix_cache_client.zig");
 const disk = @import("../kv_disk_client.zig");
-const model = @import("mistral5_model.zig");
+const fwd_call = @import("mistral5_forward_call.zig");
+const types = @import("mistral5_types.zig");
 const native = @import("mistral5_state.zig");
-const offload = @import("mistral5_offload.zig");
 const Allocator = std.mem.Allocator;
 const Checkpoint = trunk.SSMCheckpoint;
 const Hash = std.crypto.hash.sha2.Sha256;
-pub const State = *model.Request;
+pub const State = *native.Request;
 
 pub fn checkpointsRequired(_: *const @import("../model.zig").ModelConfig) bool {
     return true;
@@ -132,7 +132,7 @@ fn committed(pos: usize, i: usize, dsa_count: usize) usize {
 }
 
 fn captureRows(a: api.Arr, n: usize) !api.Arr {
-    const view = try model.rows(a, 0, n);
+    const view = try types.rows(a, 0, n);
     defer api.free(view);
     return api.copyOwned(view);
 }
@@ -171,7 +171,7 @@ fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, inclu
                 const width: usize = @intCast(r.cache.kvWidth(i));
                 const host_buf = try a.alloc(u8, n * width);
                 defer a.free(host_buf);
-                try rt.readRowsHost(slot, @intCast(i), n, host_buf);
+                try fwd_call.offloadReadRowsHost(rt, slot, @intCast(i), n, host_buf);
                 l.conv_state = try api.newData(host_buf.ptr, &.{ @intCast(n), @intCast(width) }, .uint8);
             } else {
                 l.conv_state = api.none;
@@ -190,11 +190,11 @@ pub fn omitOffloadedKv(config: *const @import("../model.zig").ModelConfig, to_ss
 }
 
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
-    const m = try model.of(xfm);
-    const r = m.request(ctx);
+    const m = try fwd_call.of(xfm);
+    const r = fwd_call.modelRequest(m, ctx);
     const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
-    const cp = try captureRequestWithKv(a, r, pos, m.s, !omit_offloaded_kv);
-    m.bindSidecarSlot(@intFromPtr(ctx.cache), r.offload_slot, pos);
+    const cp = try captureRequestWithKv(a, r, pos, fwd_call.modelStream(m), !omit_offloaded_kv);
+    fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
     return cp;
 }
 
@@ -213,13 +213,13 @@ pub fn captureDecodeEndPoint(
 ) @import("../mtp_plan.zig").EndPoint {
     const mtp_plan = @import("../mtp_plan.zig");
     if (has_pending) return .serial_finish;
-    const m = model.of(xfm) catch return .failed;
-    const r = m.request(ctx);
+    const m = fwd_call.of(xfm) catch return .failed;
+    const r = fwd_call.modelRequest(m, ctx);
     if (r.verify != null or r.cache.pos != ctx.cache.step) return .serial_finish;
     if (!mtp_plan.endPointStands(trunk_stands_at, r.cache.pos, pos)) return .serial_finish;
     if (r.mtp_enabled and r.hidden.ctx == null) return .serial_finish;
     if (out.items.len > 0 and out.items[out.items.len - 1].pos >= pos) return .taken;
-    const scope = api.enter(m.s);
+    const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
     const had_error = mlx.errorPending();
     const cp = (captureCheckpoint(a, xfm, ctx, pos, to_ssd) catch |err| {
@@ -282,13 +282,13 @@ fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
                 try checkRows(l.conv_state, n, r.cache.kvWidth(i), borrowed);
                 const slot = r.offload_slot orelse return error.InvalidSlot;
                 const raw = try api.data(u8, l.conv_state);
-                try rt.writeRowsHost(slot, @intCast(i), n, raw);
+                try fwd_call.offloadWriteRowsHost(rt, slot, @intCast(i), n, raw);
             }
         } else {
             try checkRows(l.conv_state, n, r.cache.kvWidth(i), borrowed);
-            try model.copyRows(r.cache.dsaSlice()[i].kv, l.conv_state, n);
+            try types.copyRows(r.cache.dsaSlice()[i].kv, l.conv_state, n);
         }
-        try model.copyRows(r.cache.dsaSlice()[i].index, l.ssm_state, n);
+        try types.copyRows(r.cache.dsaSlice()[i].index, l.ssm_state, n);
     }
     if (r.mtp_enabled) {
         try check(cp.layers[0].aux_state, .bfloat16, &.{ 1, @intCast(r.dim) });
@@ -397,12 +397,12 @@ const DiskInto = struct {
     }
 };
 
-fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+pub fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
     const tier: *disk.DiskTier = @ptrCast(@alignCast(ctx.?));
     tier.unpinKvpEntry(entry_id);
 }
 
-fn fillRowCounts(n_trunk: usize, mtp_on: bool, pos: usize, out: *[offload.max_dsa_layers]usize) []const usize {
+fn fillRowCounts(n_trunk: usize, mtp_on: bool, pos: usize, out: *[types.max_dsa_layers]usize) []const usize {
     const total = n_trunk + @as(usize, @intFromBool(mtp_on));
     for (0..n_trunk) |i| out[i] = pos;
     if (mtp_on) out[n_trunk] = pos -| 1;
@@ -417,13 +417,14 @@ fn restoreOffloadKvp(r: State, tier: *disk.DiskTier, entry_id: u64, pos: usize) 
     try tier.pinKvpEntry(entry_id);
     var pin_owned = true;
     errdefer if (pin_owned) tier.unpinKvpEntry(entry_id);
-    var counts: [offload.max_dsa_layers]usize = @splat(0);
-    const slice = fillRowCounts(rt.n_trunk, rt.mtp_enabled, pos, &counts);
-    const attached_base = try rt.restoreSlotFromKvp(slot, kvp_dir, entry_id, slice);
+    const info = fwd_call.offloadSlotInfo(rt, slot);
+    var counts: [types.max_dsa_layers]usize = @splat(0);
+    const slice = fillRowCounts(info.n_trunk, info.mtp_enabled, pos, &counts);
+    const attached_base = try fwd_call.offloadRestoreSlotFromKvp(rt, slot, kvp_dir, entry_id, slice);
     if (attached_base) {
-        rt.setKvpPin(slot, .{ .ctx = tier, .entry_id = entry_id, .unpin_fn = unpinKvp });
+        fwd_call.offloadSetKvpPin(rt, slot, tier, entry_id);
         pin_owned = false;
-        rt.warmPrefillTail(slot, pos, pos -| 1);
+        fwd_call.offloadWarmPrefillTail(rt, slot, pos, pos -| 1);
     } else {
         tier.unpinKvpEntry(entry_id);
         pin_owned = false;
@@ -443,23 +444,25 @@ pub fn commitKvOffloadSidecar(
     limit_pos: usize,
     _: api.Stream,
 ) void {
-    const m = model.of(xfm) catch return;
-    const rt = m.kv_offload orelse return;
-    const bound = m.lookupSidecarSlot(@intFromPtr(kv));
+    const m = fwd_call.of(xfm) catch return;
+    const rt = fwd_call.modelKvOffload(m) orelse return;
+    const bound = fwd_call.modelLookupSidecarSlot(m, @intFromPtr(kv));
+    const own = fwd_call.modelOwn(m);
     const slot = bound orelse blk: {
         if (kv != &xfm.cache) return;
-        break :blk m.own.offload_slot orelse return;
+        break :blk own.offload_slot orelse return;
     };
-    const raw_pos = if (limit_pos > 0) limit_pos else if (bound != null) m.sidecar_slots[slot].captured_pos else m.own.cache.pos;
+    const raw_pos = if (limit_pos > 0) limit_pos else if (bound != null) fwd_call.modelSidecarCapturedPos(m, slot) else own.cache.pos;
     const pos = for (tier.entries.items) |*e| {
         if (e.id == entry_id) break @min(raw_pos, @as(usize, e.kv_len));
     } else raw_pos;
-    if (pos == 0 or slot >= rt.max_slots or rt.slot_free[slot]) return;
+    const info = fwd_call.offloadSlotInfo(rt, slot);
+    if (pos == 0 or !info.active) return;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = tier.kvpDirPath(&dir_buf) catch return;
-    var counts: [offload.max_dsa_layers]usize = @splat(0);
-    const slice = fillRowCounts(rt.n_trunk, rt.mtp_enabled, pos, &counts);
-    const wrote = rt.snapshotSlotToKvp(slot, kvp_dir, entry_id, slice) catch |err| {
+    var counts: [types.max_dsa_layers]usize = @splat(0);
+    const slice = fillRowCounts(info.n_trunk, info.mtp_enabled, pos, &counts);
+    const wrote = fwd_call.offloadSnapshotSlotToKvp(rt, slot, kvp_dir, entry_id, slice) catch |err| {
         log.warn("[mistral5-prefix] .kvp sidecar e{d} snapshot failed: {s}\n", .{ entry_id, @errorName(err) });
         return;
     };
@@ -483,9 +486,9 @@ pub fn restoreKvOffloadSidecar(
     _: usize,
     _: api.Stream,
 ) !bool {
-    const m = model.of(xfm) catch return false;
-    if (m.kv_offload == null) return false;
-    const binding = m.restoreBinding(@intFromPtr(kv)) orelse return false;
+    const m = fwd_call.of(xfm) catch return false;
+    const rt = fwd_call.modelKvOffload(m) orelse return false;
+    const binding = fwd_call.modelRestoreBinding(m, @intFromPtr(kv)) orelse return false;
     const r = binding.request orelse {
         const matched = entry_id != 0 and binding.entry_id == entry_id;
         binding.* = .{};
@@ -496,7 +499,7 @@ pub fn restoreKvOffloadSidecar(
         return true;
     }
     if (restored_tokens == 0) return false;
-    r.offload_rt = m.kv_offload;
+    r.offload_rt = rt;
     try restoreOffloadKvp(r, tier, entry_id, restored_tokens);
     r.last_kvp_restored_entry = 0;
     return true;
@@ -671,18 +674,18 @@ pub fn stateDigest(r: State, h: *Hash, s: api.Stream) !void {
         if (r.offload_rt) |rt| {
             const slot = r.offload_slot orelse return error.InvalidSlot;
             const width: usize = @intCast(r.cache.kvWidth(i));
-            const buf = try rt.gpa.alloc(u8, n * width);
-            defer rt.gpa.free(buf);
-            try rt.readRowsHost(slot, @intCast(i), n, buf);
+            const buf = try std.heap.c_allocator.alloc(u8, n * width);
+            defer std.heap.c_allocator.free(buf);
+            try fwd_call.offloadReadRowsHost(rt, slot, @intCast(i), n, buf);
             const kv_arr = try api.newData(buf.ptr, &.{ @intCast(n), @intCast(width) }, .uint8);
             defer api.free(kv_arr);
             try feed(h, kv_arr, s);
-            const idx_view = try model.rows(d.index, 0, n);
+            const idx_view = try types.rows(d.index, 0, n);
             defer api.free(idx_view);
             try feed(h, idx_view, s);
         } else {
             for ([_]api.Arr{ d.kv, d.index }) |a| {
-                const view = try model.rows(a, 0, n);
+                const view = try types.rows(a, 0, n);
                 defer api.free(view);
                 try feed(h, view, s);
             }
@@ -704,7 +707,7 @@ test "mistral5 head cache trails the target by one token across prefix boundarie
 }
 
 test "mistral5 prefix digest tags absent MTP history after plain decode" {
-    var r: model.Request = .{ .mtp_enabled = true, .plain_keep_hidden = false };
+    var r: native.Request = .{ .mtp_enabled = true, .plain_keep_hidden = false };
     r.cache.spec = .{ .gdp_count = 0, .dsa_count = 0 };
     r.cache.pos = 1;
     var actual = Hash.init(.{});
@@ -716,13 +719,13 @@ test "mistral5 prefix digest tags absent MTP history after plain decode" {
 
 test "mistral5 prefix request hooks follow per-arch dispatch without GLM-5 fixed stride bleed" {
     const prefix_arch = @import("../arch/prefix.zig");
-    var r: model.Request = .{ .limit = 4096 };
+    var r: native.Request = .{ .limit = 4096 };
     const ref = @import("../arch/handles.zig").RequestRef{
         .tag = .mistral5,
         .ptr = &r,
         .position_fn = &struct {
             fn f(p: *const anyopaque) usize {
-                return @as(*const model.Request, @ptrCast(@alignCast(p))).cache.pos;
+                return @as(*const native.Request, @ptrCast(@alignCast(p))).cache.pos;
             }
         }.f,
     };
@@ -780,7 +783,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
     var tokens: [max_len]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
 
-    var src = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+    var src = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
     defer src.deinit();
     try src.reserve(max_len);
     // Populate deterministic GDP, trunk DSA, MTP DSA, and hidden state.
@@ -827,10 +830,10 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         defer api.free(kv1_a);
         const idx1_a = try api.newData(idx1.ptr, &.{ max_len, native.index_width }, .uint8);
         defer api.free(idx1_a);
-        try model.copyRows(src.cache.dsaSlice()[0].kv, kv0_a, max_len);
-        try model.copyRows(src.cache.dsaSlice()[0].index, idx0_a, max_len);
-        try model.copyRows(src.cache.dsaSlice()[1].kv, kv1_a, max_len);
-        try model.copyRows(src.cache.dsaSlice()[1].index, idx1_a, max_len);
+        try types.copyRows(src.cache.dsaSlice()[0].kv, kv0_a, max_len);
+        try types.copyRows(src.cache.dsaSlice()[0].index, idx0_a, max_len);
+        try types.copyRows(src.cache.dsaSlice()[1].kv, kv1_a, max_len);
+        try types.copyRows(src.cache.dsaSlice()[1].index, idx1_a, max_len);
 
         const hid_bf16 = [_]u16{ 0x3F00, 0xBF80, 0x4000, 0xBE80 };
         src.hidden = try api.newData(&hid_bf16, &.{ 1, 4 }, .bfloat16);
@@ -865,7 +868,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
 
         // RAM hit via lookupImpl.
         {
-            var dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+            var dst = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
             defer dst.deinit();
             var dst_kv = try trunk.KVCache.init(a, 0);
             defer dst_kv.deinit();
@@ -886,7 +889,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         hc.evictAtNoSpill(0, "test");
         try t.expectEqual(@as(usize, 0), hc.entryCount());
         {
-            var dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+            var dst = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
             defer dst.deinit();
             var dst_kv = try trunk.KVCache.init(a, 0);
             defer dst_kv.deinit();
@@ -928,7 +931,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         hc.disk.?.drainWriter();
         try t.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
 
-        var dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+        var dst = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
         defer dst.deinit();
         var dst_kv = try trunk.KVCache.init(a, 0);
         defer dst_kv.deinit();
@@ -949,7 +952,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
 
         // Stepped planDiskRestore matches synchronous restore byte-for-byte across multiple units.
         {
-            var stepped_dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+            var stepped_dst = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
             defer stepped_dst.deinit();
             var stepped_kv = try trunk.KVCache.init(a, 0);
             defer stepped_kv.deinit();
@@ -974,7 +977,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
     // Mid-restore cancel frees readied buffers with zero pool asks and leaves the SSD entry intact.
     {
         const pos: usize = 720;
-        var cancel_dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+        var cancel_dst = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
         defer cancel_dst.deinit();
         var cancel_kv = try trunk.KVCache.init(a, 0);
         defer cancel_kv.deinit();
@@ -993,7 +996,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
 }
 
 /// A request of `rows` deterministic attention rows, for the tests that commit points off it.
-fn testRequest(a: Allocator, r: *model.Request, rows: usize) !void {
+fn testRequest(a: Allocator, r: *native.Request, rows: usize) !void {
     try r.reserve(rows);
     for (r.cache.dsaSlice(), 0..) |d, li| for ([_]api.Arr{ d.kv, d.index }, 0..) |arr, which| {
         const width: usize = @intCast(api.getShape(arr)[1]);
@@ -1002,13 +1005,13 @@ fn testRequest(a: Allocator, r: *model.Request, rows: usize) !void {
         for (bytes, 0..) |*b, i| b.* = @truncate((i * (13 + 4 * li + 2 * which) + 7) % 251);
         const fresh = try api.newData(bytes.ptr, &.{ @intCast(rows), @intCast(width) }, .uint8);
         defer api.free(fresh);
-        try model.copyRows(arr, fresh, rows);
+        try types.copyRows(arr, fresh, rows);
     };
     r.cache.gdpSlice()[0].cold = false;
 }
 
 /// Stamps `r`'s fixed GDP state and MTP handover from `seed` and sets `r.cache.pos = pos`.
-fn stampPoint(a: Allocator, r: *model.Request, pos: usize, seed: u16) !void {
+fn stampPoint(a: Allocator, r: *native.Request, pos: usize, seed: u16) !void {
     const g = &r.cache.gdpSlice()[0];
     for ([_]api.Arr{ g.hist, g.state }) |arr| {
         var n: usize = 1;
@@ -1028,7 +1031,7 @@ fn stampPoint(a: Allocator, r: *model.Request, pos: usize, seed: u16) !void {
 }
 
 /// The one-point list of a turn that ends its prompt at `pos`, its fixed state set from `seed`.
-fn testTurn(a: Allocator, r: *model.Request, pos: usize, seed: u16, s: api.Stream) ![]Checkpoint {
+fn testTurn(a: Allocator, r: *native.Request, pos: usize, seed: u16, s: api.Stream) ![]Checkpoint {
     try stampPoint(a, r, pos, seed);
     const cps = try a.alloc(Checkpoint, 1);
     errdefer a.free(cps);
@@ -1040,7 +1043,7 @@ const test_spec: native.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1
 
 /// What a lookup of `prompt` restores, and the digest of the state it left.
 fn testLookup(hc: *pc.HotPrefixCache, prompt: []const u32, s: api.Stream) !struct { matched: usize, from_disk: bool, digest: [Hash.digest_length]u8 } {
-    var dst = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    var dst = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
     defer dst.deinit();
     var dst_kv = try trunk.KVCache.init(std.testing.allocator, 0);
     defer dst_kv.deinit();
@@ -1068,7 +1071,7 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
     cfg.model_type = "mistral5";
     var tokens: [700]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
-    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    var src = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
     defer src.deinit();
     try testRequest(a, &src, tokens.len);
     var empty_kv = try trunk.KVCache.init(a, 0);
@@ -1228,7 +1231,7 @@ test "mistral5 prefix: a long prefill leaves points a prompt that parts ways bef
     cfg.model_type = "mistral5";
     var tokens: [700]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
-    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    var src = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
     defer src.deinit();
     try testRequest(a, &src, tokens.len);
     var empty_kv = try trunk.KVCache.init(a, 0);
@@ -1299,14 +1302,14 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
     cfg.model_type = "mistral5";
     var tokens: [700]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
-    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    var src = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
     defer src.deinit();
     try testRequest(a, &src, tokens.len);
     var empty_kv = try trunk.KVCache.init(a, 0);
     defer empty_kv.deinit();
 
     const makeLeanPair = struct {
-        fn build(al: Allocator, r: *model.Request, st: api.Stream, lean_fn: ?prefix_arch.LeanPoints, cap: u32) ![]Checkpoint {
+        fn build(al: Allocator, r: *native.Request, st: api.Stream, lean_fn: ?prefix_arch.LeanPoints, cap: u32) ![]Checkpoint {
             var held: std.ArrayList(Checkpoint) = .empty;
             errdefer {
                 for (held.items) |*cp| cp.deinit(al);
@@ -1387,306 +1390,4 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
     if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0) return null;
     return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
-}
-
-test "mistral5 prefix: captureDecodeEndPoint enforces exact pos, pending, verify, hidden, and idempotency" {
-    try api.requireGpu();
-    const t = std.testing;
-    const a = t.allocator;
-    const mtp_plan = @import("../mtp_plan.zig");
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
-
-    var m: model.Model = undefined;
-    m.s = s;
-    m.kv_offload = null;
-    m.sidecar_slots = @splat(.{});
-
-    var xfm: trunk.Trunk = undefined;
-    xfm.config = .{ .model_type = "mistral5" };
-    xfm.arch_state = .{};
-    native.of(&xfm).model = &m;
-
-    var empty_kv = try trunk.KVCache.init(a, 0);
-    defer empty_kv.deinit();
-
-    var r = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
-    defer r.deinit();
-    try testRequest(a, &r, 64);
-    try stampPoint(a, &r, 32, 7);
-    empty_kv.step = 32;
-
-    var moe_off: usize = 0;
-    var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    native.ctxOf(&ctx).request = &r;
-
-    var cps: std.ArrayList(Checkpoint) = .empty;
-    defer {
-        for (cps.items) |*cp| cp.deinit(a);
-        cps.deinit(a);
-    }
-
-    // Pending serial forward rejected.
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, 32, true, 32, false, &cps));
-    try t.expectEqual(@as(usize, 0), cps.items.len);
-
-    // Serial-ahead / drifted trunk_stands_at / null trunk_stands_at rejected.
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, null, false, 32, false, &cps));
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, 30, false, 32, false, &cps));
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, 31, false, 31, false, &cps));
-    empty_kv.step = 31;
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, 32, false, 32, false, &cps));
-    empty_kv.step = 32;
-
-    // Open verify rejected.
-    r.verify = .{ .mark_pos = 30, .hidden = api.none, .n = 2 };
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, 32, false, 32, false, &cps));
-    r.verify = null;
-
-    // MTP enabled with missing r.hidden (as after verifyPlain / joinPlain(keep=false)) rejected.
-    const saved_hidden = r.hidden;
-    r.hidden = api.none;
-    try t.expectEqual(mtp_plan.EndPoint.serial_finish, captureDecodeEndPoint(a, &xfm, &ctx, 32, false, 32, false, &cps));
-    // With MTP disabled (--no-mtp), missing r.hidden succeeds cleanly.
-    r.mtp_enabled = false;
-    try t.expectEqual(mtp_plan.EndPoint.taken, captureDecodeEndPoint(a, &xfm, &ctx, 32, false, 32, false, &cps));
-    try t.expectEqual(@as(usize, 1), cps.items.len);
-    try t.expectEqual(@as(usize, 32), cps.items[0].pos);
-    // Idempotent at same pos.
-    try t.expectEqual(mtp_plan.EndPoint.taken, captureDecodeEndPoint(a, &xfm, &ctx, 32, false, 32, false, &cps));
-    try t.expectEqual(@as(usize, 1), cps.items.len);
-    cps.items[0].deinit(a);
-    cps.clearRetainingCapacity();
-
-    // MTP enabled with live r.hidden succeeds cleanly.
-    r.mtp_enabled = true;
-    r.hidden = saved_hidden;
-    try t.expectEqual(mtp_plan.EndPoint.taken, captureDecodeEndPoint(a, &xfm, &ctx, 32, false, 32, false, &cps));
-    try t.expectEqual(@as(usize, 1), cps.items.len);
-    try t.expectEqual(@as(usize, 32), cps.items[0].pos);
-    try t.expect(cps.items[0].layers[0].aux_state.ctx != null);
-}
-
-test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SSD, and SSD-only while preserving lean prompt-end" {
-    try api.requireGpu();
-    const t = std.testing;
-    const a = t.allocator;
-    const prefix_arch = @import("../arch/prefix.zig");
-    const mtp_plan = @import("../mtp_plan.zig");
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
-
-    var cfg: @import("../model.zig").ModelConfig = .{ .model_type = "mistral5" };
-    var m: model.Model = undefined;
-    m.s = s;
-    m.kv_offload = null;
-    m.sidecar_slots = @splat(.{});
-    var xfm: trunk.Trunk = undefined;
-    xfm.config = cfg;
-    xfm.arch_state = .{};
-    native.of(&xfm).model = &m;
-
-    var tokens: [700]u32 = undefined;
-    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
-    const prompt_len: usize = 550;
-    const prompt_cp_pos: usize = 549;
-    const decode_end_pos: usize = 620;
-
-    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
-    defer src.deinit();
-    try testRequest(a, &src, tokens.len);
-
-    var empty_kv = try trunk.KVCache.init(a, 0);
-    defer empty_kv.deinit();
-    var moe_off: usize = 0;
-    var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    native.ctxOf(&ctx).request = &src;
-
-    // Capture prompt-end digest at 549, then decode-end digest at 620.
-    try stampPoint(a, &src, prompt_cp_pos, 3);
-    var h_prompt = Hash.init(.{});
-    try stateDigest(&src, &h_prompt, s);
-    const prompt_digest = h_prompt.finalResult();
-
-    try stampPoint(a, &src, decode_end_pos, 9);
-    var h_end = Hash.init(.{});
-    try stateDigest(&src, &h_end, s);
-    const end_digest = h_end.finalResult();
-
-    const buildTurnCheckpoints = struct {
-        fn run(al: Allocator, x: *trunk.Trunk, c: *trunk.ForwardCtx, r: *model.Request, st: api.Stream) ![]Checkpoint {
-            var list: std.ArrayList(Checkpoint) = .empty;
-            errdefer {
-                for (list.items) |*cp| cp.deinit(al);
-                list.deinit(al);
-            }
-            try stampPoint(al, r, prompt_cp_pos, 3);
-            c.cache.step = prompt_cp_pos;
-            try list.append(al, try captureRequest(al, r, prompt_cp_pos, st));
-            try stampPoint(al, r, decode_end_pos, 9);
-            c.cache.step = decode_end_pos;
-            try t.expectEqual(mtp_plan.EndPoint.taken, captureDecodeEndPoint(al, x, c, decode_end_pos, false, decode_end_pos, false, &list));
-            return list.toOwnedSlice(al);
-        }
-    }.run;
-
-    var tmp = t.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const base = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-    const test_divs = [_]u32{ 0, 1 };
-    const trunk_row_bytes: u64 = @intCast(native.fp8_kv_width + native.index_width);
-
-    // 1. RAM-only: append-only Turn 2 hits decode_end (lost 0), diverging Turn 2 hits lean prompt_end.
-    {
-        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
-        hc.arrays_on = s;
-        defer hc.deinit();
-        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
-        hc.lean_points = prefix_arch.leanPoints(&cfg);
-
-        const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
-        const e = &hc.entries.items[0];
-        try t.expectEqualStrings("taken", e.end_note);
-        try t.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
-        try t.expect(e.ssm_checkpoints.?[0].lean and e.ssm_checkpoints.?[0].pos == prompt_cp_pos);
-        try t.expect(!e.ssm_checkpoints.?[1].lean and e.ssm_checkpoints.?[1].pos == decode_end_pos);
-
-        // Append-only Turn 2 (prompt + assistant reply + next user turn): matched == 620 (lost 0!).
-        const turn2 = try testLookup(&hc, tokens[0..660], s);
-        try t.expectEqual(decode_end_pos, turn2.matched);
-        try t.expectEqualSlices(u8, &end_digest, &turn2.digest);
-        try t.expectEqualStrings("", pc.HotPrefixCache.lostReason(e, decode_end_pos, turn2.matched));
-
-        // Diverging Turn 2 (matches prompt 0..550, diverges right after): restores lean prompt_end at 549!
-        var forked: [580]u32 = undefined;
-        @memcpy(forked[0..prompt_len], tokens[0..prompt_len]);
-        for (forked[prompt_len..], 0..) |*tok, i| tok.* = @intCast(9000 + i);
-        const turn2_div = try testLookup(&hc, &forked, s);
-        try t.expectEqual(prompt_cp_pos, turn2_div.matched);
-        try t.expectEqualSlices(u8, &prompt_digest, &turn2_div.digest);
-    }
-
-    // 2. RAM+SSD (lazy flush -> clear RAM -> SSD restore at decode_end with lost 0).
-    {
-        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
-        hc.arrays_on = s;
-        hc.disk = try disk.DiskTier.init(a, t.io, base, "m5-end-ram-ssd", 64 << 20, 128);
-        defer hc.deinit();
-        hc.disk.?.arrays_on = s;
-        hc.disk.?.points_hold_state = true;
-        try hc.disk.?.setGrownSpec(256, &test_divs, trunk_row_bytes);
-        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
-        hc.lean_points = prefix_arch.leanPoints(&cfg);
-        hc.lazy_disk_persist = true;
-
-        const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
-        hc.flushDirtyEntries(s, "test");
-        hc.clearRamEntries("force SSD decode-end restore");
-
-        const turn2 = try testLookup(&hc, tokens[0..660], s);
-        try t.expectEqual(decode_end_pos, turn2.matched);
-        try t.expectEqualSlices(u8, &end_digest, &turn2.digest);
-    }
-
-    // 3. SSD-only (ram_enabled = false): persists decode_end and restores with lost 0.
-    {
-        var hc = pc.HotPrefixCache.initWithMem(a, 0, 0);
-        hc.arrays_on = s;
-        hc.disk = try disk.DiskTier.init(a, t.io, base, "m5-end-ssd-only", 64 << 20, 128);
-        defer hc.deinit();
-        hc.disk.?.arrays_on = s;
-        hc.disk.?.points_hold_state = true;
-        hc.disk.?.enableBackgroundWriter();
-        try hc.disk.?.setGrownSpec(256, &test_divs, trunk_row_bytes);
-
-        const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
-        hc.flushPendingDisk(s);
-        if (hc.disk.?.writer) |w| w.fence(null);
-
-        const turn2 = try testLookup(&hc, tokens[0..660], s);
-        try t.expectEqual(decode_end_pos, turn2.matched);
-        try t.expectEqualSlices(u8, &end_digest, &turn2.digest);
-    }
-
-    // 4. P1-1 regression: [FULL@prompt_end, FULL@decode_end] with 0.5*budget < full_cp < budget
-    //    and lazy_disk_persist=true leans prompt_end BEFORE budget check so it commits decode_end
-    //    without triggering a false oversized trim or eager SSD spill; conversely, when
-    //    FULL@prompt_end <= budget < FULL@decode_end, prompt_end stays full for trim fallback.
-    {
-        const probe_cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        const full_prompt_bytes = trunk.ssmCheckpointBytes(&probe_cps[0]);
-        const full_end_bytes = trunk.ssmCheckpointBytes(&probe_cps[1]);
-        var lean_probe = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        leanPoints(lean_probe);
-        const lean_prompt_bytes = trunk.ssmCheckpointBytes(&lean_probe[0]);
-        for (probe_cps) |*cp| cp.deinit(a);
-        a.free(probe_cps);
-        for (lean_probe) |*cp| cp.deinit(a);
-        a.free(lean_probe);
-        try t.expect(lean_prompt_bytes + full_end_bytes < full_prompt_bytes + full_end_bytes);
-
-        // 4a. Tight budget: lean@prompt_end + FULL@decode_end <= budget < FULL@prompt_end + FULL@decode_end.
-        const tight_budget = lean_prompt_bytes + full_end_bytes + 64;
-        try t.expect(tight_budget < full_prompt_bytes + full_end_bytes);
-        var hc = pc.HotPrefixCache.initWithMem(a, 4, tight_budget);
-        hc.arrays_on = s;
-        hc.cp_thin = .min_span_recency;
-        hc.disk = try disk.DiskTier.init(a, t.io, base, "m5-end-tight-lazy", 64 << 20, 128);
-        defer hc.deinit();
-        hc.disk.?.arrays_on = s;
-        hc.disk.?.points_hold_state = true;
-        try hc.disk.?.setGrownSpec(256, &test_divs, trunk_row_bytes);
-        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
-        hc.lean_points = prefix_arch.leanPoints(&cfg);
-        hc.lazy_disk_persist = true;
-
-        const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
-        // Must stay lazy in RAM (no spurious eager pending_disk capture) with both points retained.
-        try t.expect(hc.pending_disk == null);
-        try t.expectEqual(@as(usize, 1), hc.entryCount());
-        const e = &hc.entries.items[0];
-        try t.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
-        try t.expect(e.ssm_checkpoints.?[0].lean and e.ssm_checkpoints.?[0].pos == prompt_cp_pos);
-        try t.expect(!e.ssm_checkpoints.?[1].lean and e.ssm_checkpoints.?[1].pos == decode_end_pos);
-
-        // 4b. Inverse case: FULL@prompt_end <= budget < FULL@decode_end must NOT lean prompt_end
-        //     early, so oversized trim falls back cleanly to prompt_end instead of declining.
-        try t.expect(full_prompt_bytes < full_end_bytes);
-        const fallback_budget = full_prompt_bytes + (full_end_bytes - full_prompt_bytes) / 2;
-        var hc_fb = pc.HotPrefixCache.initWithMem(a, 4, fallback_budget);
-        hc_fb.arrays_on = s;
-        hc_fb.cp_thin = .min_span_recency;
-        defer hc_fb.deinit();
-        hc_fb.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
-        hc_fb.lean_points = prefix_arch.leanPoints(&cfg);
-
-        const fb_cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        empty_kv.step = decode_end_pos;
-        try t.expectEqual(pc.CommitStatus{ .ok = prompt_cp_pos }, try hc_fb.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, fb_cps, null, prompt_len));
-        try t.expectEqual(@as(usize, 1), hc_fb.entryCount());
-        const fb_turn = try testLookup(&hc_fb, tokens[0..prompt_len], s);
-        try t.expectEqual(prompt_cp_pos, fb_turn.matched);
-        try t.expectEqualSlices(u8, &prompt_digest, &fb_turn.digest);
-    }
 }

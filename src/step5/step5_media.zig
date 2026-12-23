@@ -17,7 +17,7 @@ const arch_media = @import("../arch/media.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const step5_config = @import("step5_config.zig");
 const step5_state = @import("step5_state.zig");
-const step5_vision = @import("step5_vision.zig");
+const types = @import("step5_types.zig");
 const step5_encode_plan = @import("step5_encode_plan.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -65,7 +65,7 @@ pub const TileRgb = struct {
 };
 
 pub const Tower = struct {
-    tower: step5_vision.Tower,
+    tower: types.Tower,
     out_hidden: u32,
 
     pub fn deinit(self: *Tower) void {
@@ -152,7 +152,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
 pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     const v = (step5_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision_config orelse return error.MissingVisionWeights;
     if (weights.get("vision_model.conv1.weight") == null) return error.MissingVisionWeights;
-    var tower = try step5_vision.Tower.init(allocator, v, weights);
+    var tower = try types.Tower.init(allocator, v, weights);
     errdefer tower.deinit();
     try tower.warmEngine();
     log.info("Vision encoder: Step-5 Perception ViT (depth={d}, width={d}, heads={d}, patch={d}, image_size={d}, out_hidden={d})\n", .{
@@ -168,7 +168,7 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     const d: u64 = v.width;
     const h: u64 = v.heads;
     const mlp: u64 = v.mlp_inter;
-    const q_rows: u64 = @min(patches, step5_vision.attn_query_rows);
+    const q_rows: u64 = @min(patches, types.vision_attn_query_rows);
     const qkv_bytes = patches * d * 3 * 2 * 2;
     const attn_bytes = h * q_rows * patches * 4 * 2;
     const mlp_bytes = patches * mlp * 2 * 2;
@@ -192,7 +192,7 @@ fn squareSide(vp: chat.VisionPreproc) u32 {
 pub fn cropSide(vp: chat.VisionPreproc) u32 {
     const side = squareSide(vp);
     if (side == 0 or vp.patch == 0) return 0;
-    return step5_vision.cropGrid(side / vp.patch) * vp.patch;
+    return types.cropGrid(side / vp.patch) * vp.patch;
 }
 
 pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
@@ -209,7 +209,7 @@ pub fn maxImageRows(vp: chat.VisionPreproc) usize {
     const base_g: u32 = side / vp.patch;
     const crop_g: u32 = cs / vp.patch;
     const max_patches = maxPatchesFor(side, cs);
-    return @as(usize, @intCast(max_patches)) * step5_vision.Tower.rowsOf(crop_g, crop_g) + step5_vision.Tower.rowsOf(base_g, base_g);
+    return @as(usize, @intCast(max_patches)) * types.Tower.rowsOf(crop_g, crop_g) + types.Tower.rowsOf(base_g, base_g);
 }
 
 pub fn plannedImageRows(vp: chat.VisionPreproc, im: chat.ImageData) usize {
@@ -219,7 +219,7 @@ pub fn plannedImageRows(vp: chat.VisionPreproc, im: chat.ImageData) usize {
     const base_g: u32 = side / vp.patch;
     const crop_g: u32 = cs / vp.patch;
     const plan = planPatchesWithDetail(im.width, im.height, side, cs, im.detail);
-    return @as(usize, plan.numPatches()) * step5_vision.Tower.rowsOf(crop_g, crop_g) + step5_vision.Tower.rowsOf(base_g, base_g);
+    return @as(usize, plan.numPatches()) * types.Tower.rowsOf(crop_g, crop_g) + types.Tower.rowsOf(base_g, base_g);
 }
 
 fn maxPatchesFor(image_size: u32, crop_side: u32) u64 {
@@ -230,7 +230,7 @@ fn maxPatchesFor(image_size: u32, crop_side: u32) u64 {
 }
 
 pub fn imageRows(_: u32, grid_h: u32, grid_w: u32) usize {
-    return step5_vision.Tower.rowsOf(grid_h, grid_w);
+    return types.Tower.rowsOf(grid_h, grid_w);
 }
 
 /// Every sampled video frame on Step-5 resizes to the fixed global overview square (`728x728`, no sub-crops).
@@ -296,7 +296,7 @@ pub fn expandVideo(
     const c = step5_config.ofPtr(config) orelse return error.MediaLayoutUnsupported;
     const tok = tokenizer orelse return error.MediaLayoutUnsupported;
     if (video.grid_t == 0) return error.MediaLayoutUnsupported;
-    const ov_rows = step5_vision.Tower.rowsOf(video.grid_h, video.grid_w);
+    const ov_rows = types.Tower.rowsOf(video.grid_h, video.grid_w);
     if (ov_rows != c.image_token_len or rows != @as(usize, video.grid_t) * ov_rows) return error.MediaLayoutUnsupported;
     const im_start = validSpecial(tok, "<im_start>", c.vocab_size) orelse return error.MediaLayoutUnsupported;
     const im_end = validSpecial(tok, "<im_end>", c.vocab_size) orelse return error.MediaLayoutUnsupported;
@@ -430,9 +430,9 @@ pub fn expandImage(
     const v = c.vision_config orelse return error.MediaLayoutUnsupported;
     const tok = tokenizer orelse return error.MediaLayoutUnsupported;
     const base = v.baseGrid();
-    const crop_g = step5_vision.cropGrid(base);
-    const ov_rows = step5_vision.Tower.rowsOf(base, base);
-    const crop_rows = step5_vision.Tower.rowsOf(crop_g, crop_g);
+    const crop_g = types.cropGrid(base);
+    const ov_rows = types.Tower.rowsOf(base, base);
+    const crop_rows = types.Tower.rowsOf(crop_g, crop_g);
     if (ov_rows != c.image_token_len) return error.MediaLayoutUnsupported;
 
     const plan = planPatchesWithDetail(im.width, im.height, v.image_size, crop_g * v.patch_size, im.detail);
@@ -1280,14 +1280,14 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
     try putBf16(&w, "vit_large_projector.weight", &.{ @intCast(v.out_hidden), 4 * d }, 23);
 
     var tower = Tower{
-        .tower = try step5_vision.Tower.init(a, v, &w),
+        .tower = try types.Tower.init(a, v, &w),
         .out_hidden = v.out_hidden,
     };
     defer tower.deinit();
 
     const grid_t: u32 = 3;
     const g: u32 = v.baseGrid(); // 4
-    const rows_per_frame = step5_vision.Tower.rowsOf(g, g); // 1
+    const rows_per_frame = types.Tower.rowsOf(g, g); // 1
     const frame_floats: usize = 3 * 16 * 16;
     const host = try a.alloc(f32, grid_t * frame_floats);
     defer a.free(host);
@@ -1334,9 +1334,9 @@ test "R2L-05: step5 planPatchesWithDetail bounds local crops within maxImageRows
     const vp = preproc(&cfg);
     const max_rows = maxImageRows(vp);
     const base_g = squareSide(vp) / vp.patch;
-    const crop_g = step5_vision.cropGrid(base_g);
-    const ov_rows = step5_vision.Tower.rowsOf(base_g, base_g);
-    const crop_rows = step5_vision.Tower.rowsOf(crop_g, crop_g);
+    const crop_g = types.cropGrid(base_g);
+    const ov_rows = types.Tower.rowsOf(base_g, base_g);
+    const crop_rows = types.Tower.rowsOf(crop_g, crop_g);
 
     const cases = [_][2]u32{ .{ 16384, 32 }, .{ 32, 16384 }, .{ 3024, 32 }, .{ 8192, 32 }, .{ 3024, 83 }, .{ 1280, 32 } };
     var prng = std.Random.DefaultPrng.init(0x57E5_0005);
@@ -1441,7 +1441,7 @@ test "step5 media: maxPatchesFor preserves local crops when max_image_size <= im
         const tiles = try buildTilesRgbWithDetail(a, rgb, c[1], c[0], vp, detail);
         defer freeTilesRgb(a, tiles);
         var rows: usize = 0;
-        for (tiles) |t| rows += step5_vision.Tower.rowsOf(t.grid_h, t.grid_w);
+        for (tiles) |t| rows += types.Tower.rowsOf(t.grid_h, t.grid_w);
         const im = chat.ImageData{ .pixels = &.{}, .width = c[0], .height = c[1], .detail = detail };
         try testing.expectEqual(plannedImageRows(vp, im), rows);
         try testing.expect(rows <= maxImageRows(vp));
