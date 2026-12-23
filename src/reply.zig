@@ -14,14 +14,14 @@ const json_text = @import("text/json_text.zig");
 const abi = @import("text_chat_abi.zig");
 
 /// Tool-call argument auto-correct (`--no-tool-autocorrect` turns it off).
-pub const autocorrect_cell = shared_cell.SharedOwned(.text_chat, bool, "tool_autocorrect", true);
+pub const autocorrect_cell = shared_cell.SharedOwned(.text_chat, std.atomic.Value(bool), "tool_autocorrect", std.atomic.Value(bool).init(true));
 
 pub fn setToolAutocorrect(enabled: bool) void {
-    autocorrect_cell.get().* = enabled;
+    autocorrect_cell.get().store(enabled, .release);
 }
 
 pub fn getToolAutocorrect() bool {
-    return autocorrect_cell.get().*;
+    return autocorrect_cell.get().load(.acquire);
 }
 
 /// Finish reason for a response whose generated text yielded tool calls.
@@ -387,7 +387,7 @@ pub fn parseToolCallsForRequest(
     const calls = try tool_schema.parseForRequest(allocator, body, tools_json, .{
         .reading = origin.reading,
         .allow_parallel = allow_parallel,
-        .autocorrect = autocorrect_cell.get().*,
+        .autocorrect = getToolAutocorrect(),
         .dialect = origin.dialect,
     });
     errdefer if (calls) |cs| {
@@ -453,8 +453,8 @@ test "parseToolCallsForRequest: --no-tool-autocorrect leaves args verbatim" {
     const text = "<tool_call>\n<function=Edit>\n<parameter=replace_all>\nFalse\n</parameter>\n" ++
         "<parameter=file_path>\n/tmp/x\n</parameter>\n</function>\n</tool_call>";
 
-    autocorrect_cell.get().* = false;
-    defer autocorrect_cell.get().* = true; // restore the default for other tests
+    setToolAutocorrect(false);
+    defer setToolAutocorrect(true); // restore the default for other tests
     const calls = (try parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })).?;
     defer {
         for (calls) |tc| {
@@ -1994,4 +1994,29 @@ test "R5C-02: closed <think>...</think> block mentioning <channel|> must not exe
     defer settled.deinit(a);
     // The entire <tool_call> lived inside a CLOSED <think>...</think> block; no tool call may be extracted.
     try std.testing.expect(settled.reply == null);
+}
+
+test "tool autocorrect cell uses atomic storage and stays safe under concurrent toggle" {
+    comptime {
+        if (autocorrect_cell.Value != std.atomic.Value(bool)) {
+            @compileError("autocorrect_cell must be std.atomic.Value(bool)");
+        }
+    }
+    const saved = getToolAutocorrect();
+    defer setToolAutocorrect(saved);
+
+    const Worker = struct {
+        fn toggle(val: bool) void {
+            for (0..256) |_| {
+                setToolAutocorrect(val);
+                _ = getToolAutocorrect();
+            }
+        }
+    };
+    const t1 = try std.Thread.spawn(.{}, Worker.toggle, .{false});
+    const t2 = try std.Thread.spawn(.{}, Worker.toggle, .{true});
+    t1.join();
+    t2.join();
+    setToolAutocorrect(true);
+    try testing.expect(getToolAutocorrect());
 }

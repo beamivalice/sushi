@@ -2985,3 +2985,15 @@ test "loadTokenizer: falls back to tekken.json and populates special_tokens for 
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 15) == null); // [THINK]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 16) == null); // [/THINK]
 }
+
+test "byteTokenizerForTests frees partial maps on OOM without leaking" {
+    const Runner = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var tok = try byteTokenizerForTests(gpa, arena.allocator(), &.{ "<think>", "</think>" });
+            deinitTestTokenizer(&tok);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Runner.run, .{});
+}

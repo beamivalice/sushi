@@ -178,6 +178,15 @@ def _allow_gen_metallib(path):
     return False
 
 
+def _allow_metallib_resolve(path):
+    if _allow_gen_metallib(path):
+        return True
+    return path in (
+        "src/metallib_resolve_unit.zig",
+        "src/metallib_resolve_root.zig",
+    )
+
+
 def _allow_cooler(path):
     if path in COMMON_LEAVES:
         return True
@@ -265,7 +274,6 @@ TEXT_CHAT_IMPL_FILES = (
 TEXT_CHAT_SHARED_TEXT_LEAVES = (
     "src/text/tokenizer_types.zig",
     "src/text/tag_lead.zig",
-    "src/text/chat_format.zig",
     "src/text/json_text.zig",
     "src/text/utf8_seq.zig",
 )
@@ -802,7 +810,7 @@ def _make_bento_arch_allow(arch):
     def _allow(path):
         if path in COMMON_LEAVES:
             return True
-        if path == "src/arch/registry.zig":
+        if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
             return False
         if _matches_any(path, HOST_ONLY_PREFIXES):
             return False
@@ -1005,6 +1013,8 @@ def _allow_scheduler(path):
         return True
     if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
+    if path == "src/arch/registry.zig":
+        return False
     if path in MLB_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES:
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
@@ -1019,6 +1029,8 @@ def _allow_model_load_billing(path):
         return True
     if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
+    if path == "src/arch/registry.zig":
+        return False
     if path in SCHEDULER_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES:
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
@@ -1032,6 +1044,8 @@ def _allow_trunk_kld(path):
     if path in COMMON_LEAVES:
         return True
     if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
         return False
     if path in SCHEDULER_IMPL_FILES or path in TRUNK_KLD_FORBIDDEN_SCHED_FILES or path in MLB_IMPL_FILES:
         return False
@@ -1178,6 +1192,12 @@ UNITS = {
         "allow": _allow_gen_metallib,
         "max_files": 70,
         "target_note": "<= 70 files (zero-host MSL + trellis/sources)",
+    },
+    "metallib_resolve": {
+        "root": "src/metallib_resolve_unit.zig",
+        "allow": _allow_metallib_resolve,
+        "max_files": 85,
+        "target_note": "<= 85 files (zero-host metallib resolver unit)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",
@@ -1356,6 +1376,7 @@ UNIT_ORDER = (
     "shared_cells",
     "sushibar",
     "gen-metallib",
+    "metallib_resolve",
     "cooler",
     "trellis",
     "text_chat",
@@ -1391,32 +1412,99 @@ UNIT_ORDER = (
 
 
 def strip_line_comments(src):
-    """Strip Zig `//` comments while preserving line count and avoiding `\\\\` strings."""
+    """Strip Zig `//` comments and `\\\\` multiline strings while preserving line count and tracking char/string literals."""
     out = []
     for line in src.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("\\\\") or stripped.startswith("//"):
             out.append("")
             continue
-        # Remove trailing // comments outside double-quoted string literals.
         in_str = False
+        in_char = False
         esc = False
         cut = len(line)
         for i, ch in enumerate(line):
             if esc:
                 esc = False
                 continue
-            if ch == "\\" and in_str:
+            if ch == "\\" and (in_str or in_char):
                 esc = True
                 continue
-            if ch == '"':
-                in_str = not in_str
+            if in_char:
+                if ch == "'":
+                    in_char = False
                 continue
-            if not in_str and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            if in_str:
+                if ch == '"':
+                    in_str = False
+                continue
+            if ch == "'":
+                in_char = True
+                continue
+            if ch == '"':
+                in_str = True
+                continue
+            if ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
                 cut = i
                 break
         out.append(line[:cut])
     return "\n".join(out)
+
+
+def extract_imports_from_source(src):
+    """Extract `(spec, line_no)` pairs for real `@import("...")` expressions outside comments and string/char literals."""
+    cleaned = strip_line_comments(src)
+    specs = []
+    n = len(cleaned)
+    i = 0
+    line = 1
+    in_str = False
+    in_char = False
+    esc = False
+    while i < n:
+        ch = cleaned[i]
+        if ch == "\n":
+            line += 1
+            in_str = False
+            in_char = False
+            esc = False
+            i += 1
+            continue
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and (in_str or in_char):
+            esc = True
+            i += 1
+            continue
+        if in_char:
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
+        if in_str:
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "'":
+            in_char = True
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "@" and cleaned.startswith("@import", i):
+            m = IMP_RE.match(cleaned, i)
+            if m:
+                specs.append((m.group(1), line))
+                line += cleaned.count("\n", i, m.end())
+                i = m.end()
+                continue
+        i += 1
+    return specs
 
 
 _raw_imports_cache = {}
@@ -1430,10 +1518,7 @@ def _raw_file_imports(path):
     except OSError:
         _raw_imports_cache[path] = []
         return []
-    cleaned = strip_line_comments(raw)
-    specs = []
-    for m in IMP_RE.finditer(cleaned):
-        specs.append((m.group(1), cleaned.count("\n", 0, m.start()) + 1))
+    specs = extract_imports_from_source(raw)
     _raw_imports_cache[path] = specs
     return specs
 
@@ -1618,6 +1703,34 @@ def check_bento_dag():
     return bento_files, sccs, violations
 
 
+def run_self_test():
+    # 1. Char literal '"' before // comment must not leave comment unstripped.
+    assert extract_imports_from_source('const q = \'"\'; // @import("qwen4/arch.zig")\n') == []
+    # 2. Char literal '"' before real @import must keep real @import.
+    assert extract_imports_from_source('const q = \'"\'; const x = @import("qwen4/arch.zig"); // trailing\n') == [("qwen4/arch.zig", 1)]
+    # 3. String literal mentioning @import("...") must not create phantom edges.
+    assert extract_imports_from_source('const msg = "bad @import(\\"qwen4/arch.zig\\") and \'@import(\\"x.zig\\")\'";\n') == []
+    # 4. Multiline @import(\n "foo.zig" \n) is extracted with correct line number.
+    assert extract_imports_from_source('const a = 1;\nconst x = @import(\n    "foo.zig"\n);\n') == [("foo.zig", 2)]
+    # 5. Boundary predicates block text_chat_impl in bento_<arch> and arch/registry.zig in engine/host_http units.
+    for u in ("bento_qwen4", "bento_dsv41", "bento_step5", "bento_mistral5"):
+        assert not UNITS[u]["allow"]("src/chat.zig"), f"{u} must forbid src/chat.zig"
+    for u in ("scheduler", "model_load_billing", "trunk_kld", "host_http"):
+        assert not UNITS[u]["allow"]("src/arch/registry.zig"), f"{u} must forbid src/arch/registry.zig"
+    assert "metallib_resolve" in UNITS and "metallib_resolve" in UNIT_ORDER
+    # 6. Missing unit root must fail both --strict and --enforce (never silent exit 0).
+    import contextlib, io
+    orig = UNITS["metallib_resolve"]["root"]
+    try:
+        UNITS["metallib_resolve"]["root"] = "src/__definitely_missing_unit_root__.zig"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert main(["unit_closure.py", "--strict", "metallib_resolve"]) == 1
+            assert main(["unit_closure.py", "--summary", "--enforce", "metallib_resolve", "metallib_resolve"]) == 1
+    finally:
+        UNITS["metallib_resolve"]["root"] = orig
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
@@ -1625,11 +1738,15 @@ def main(argv):
     mode.add_argument("--strict", action="store_true", help="Fail (exit 1) if any selected unit has forbidden cross-unit edges")
     mode.add_argument("--summary", action="store_true", help="Print one summary line per unit (exits 0)")
     mode.add_argument("--bento-dag", action="store_true", help="Fail (exit 1) if src/bento/**/*.zig has any cycle, upward layer edge, or cross-arch import")
+    mode.add_argument("--self-test", action="store_true", help="Run built-in closure guard regression tests and exit")
     parser.add_argument("--except", dest="except_units", default="", help="Comma-separated unit names to skip")
     parser.add_argument("--enforce", dest="enforce_units", default="", help="Comma-separated unit names strictly enforced even in --report/--summary mode (0 leaks, max_files, max_scc)")
     parser.add_argument("--max-leaks", type=int, default=8, help="Max sample leak edges printed per unit in --report (default: 8)")
     parser.add_argument("units", nargs="*", help=f"Units to inspect (default: all: {', '.join(UNIT_ORDER)})")
     args = parser.parse_args(argv[1:])
+
+    if args.self_test:
+        return run_self_test()
 
     skipped = {u.strip() for u in args.except_units.split(",") if u.strip()}
     enforced = {u.strip() for u in args.enforce_units.split(",") if u.strip()}
@@ -1692,8 +1809,13 @@ def main(argv):
         name = res["name"]
         cfg = UNITS[name]
         if res["missing"]:
+            bad_units += 1
+            if name in enforced:
+                enforce_failures.append((name, [f"missing unit root: {res['root']}"], []))
             if is_summary or is_report:
                 print(f"{name:<14} {res['root']:<28} {'MISS':>6} {'-':>6} {'-':>6}")
+            elif is_strict:
+                print(f"[{name}] missing unit root: {res['root']}")
             continue
 
         n_reach = len(res["reachable"])
