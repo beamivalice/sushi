@@ -12,18 +12,16 @@ const kv_quant = @import("../kv_quant.zig");
 const mtp_mod = @import("../mtp.zig");
 const spec_types = @import("../spec_types.zig");
 const unit_call = @import("../unit_call.zig");
+const shared_cell = @import("../shared_cell.zig");
 const fwd_call = @import("qwen4_forward_call.zig");
 const policy_exports = @import("forward_host_policy_exports.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_mtp_batch = @import("qwen4_mtp_batch.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const gdn_decode = @import("gdn_decode.zig");
-const qwen4_qsa = @import("qwen4_qsa.zig");
-const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
-const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
-const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 
 const Trunk = trunk_mod.Trunk;
@@ -35,9 +33,14 @@ const SSMCacheEntrySnapshot = trunk_mod.SSMCacheEntrySnapshot;
 const Weights = trunk_mod.Weights;
 const QsaHeadMark = qwen4_qsa_state.QsaHeadMark;
 
+pub const qwen4_forward_cells = .{
+    qwen4_common.state_cell,
+};
+
 pub const fns = struct {
     // qwen4_forward
     pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) anyerror!mlx.mlx_array {
+        shared_cell.keepAll(qwen4_forward_cells);
         return qwen4_forward.forwardQwen4With(self, ctx, token_ids);
     }
     pub fn forwardQwen4DecodeRows(self: *Trunk, next_tokens: []const u32, ctxs: []const *ForwardCtx, hidden_rows: ?*?[]mlx.mlx_array) anyerror![]mlx.mlx_array {
@@ -160,30 +163,13 @@ pub const fns = struct {
     pub fn prepareFoldAndReplay(g: fwd_call.GdnGeometry, max_seq: c_int, state_dtype: mlx.mlx_dtype, gate_dtype: mlx.mlx_dtype, a_log_dtype: mlx.mlx_dtype, swish: bool, q_scale: mlx.mlx_array, k_scale: mlx.mlx_array, eps: mlx.mlx_array, s: mlx.mlx_stream) anyerror!void {
         return gdn_decode.prepareFoldAndReplay(g, max_seq, state_dtype, gate_dtype, a_log_dtype, swish, q_scale, k_scale, eps, s);
     }
-
-    // qwen4_qsa*
-    pub fn warmPackedGather(xfm: *Trunk) anyerror!void {
-        return qwen4_qsa.warmPackedGather(xfm);
-    }
-    pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const ModelConfig, kv: KVQuantConfig) anyerror!void {
-        return qwen4_qsa_attn.settleQsaAttnWidth(s, cfg, kv);
-    }
-    pub fn settleQsaAttnSlabWidth(s: mlx.mlx_stream, cfg: *const ModelConfig, kv: KVQuantConfig) anyerror!void {
-        return qwen4_qsa_attn.settleQsaAttnSlabWidth(s, cfg, kv);
-    }
-    pub fn qsaNaxArm(s: mlx.mlx_stream) anyerror!void {
-        return qwen4_qsa_gather.qsaNaxArm(s);
-    }
-    pub fn qsaScoreFusedArm(s: mlx.mlx_stream) anyerror!void {
-        return qwen4_qsa_select.qsaScoreFusedArm(s);
-    }
-    pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
-        return qwen4_qsa_select.makeSelectAhead(s, kb);
-    }
 };
 
 pub fn exportAll() void {
-    policy_exports.exportAll();
-    unit_call.verifySigs(fwd_call.Sigs, fns);
-    unit_call.exportAll("sushi_qwen4_forward_", fns);
+    comptime {
+        shared_cell.validateRegistry(qwen4_forward_cells);
+        policy_exports.exportAll();
+        unit_call.verifySigs(fwd_call.Sigs, fns);
+        unit_call.exportAll("sushi_qwen4_forward_", fns);
+    }
 }

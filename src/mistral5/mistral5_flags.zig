@@ -25,7 +25,7 @@ fn setMtpHeadKvQuant(_: []const u8) bool {
 
 pub const think_rank = 1;
 pub const think_help = "Mistral 5 low|high|max (default high);\n";
-pub const max_verify_drafts: u32 = @import("mistral5_mtp.zig").depth;
+pub const max_verify_drafts: u32 = @import("mistral5_types.zig").mtp_depth;
 pub const kv_quant_choices = [_][]const u8{"8"};
 
 pub fn storesKv(kv: KVQuantConfig) bool {
@@ -56,7 +56,7 @@ test "mistral5 flags cap the shared MTP layer at recurrent depth" {
     try std.testing.expect(mtpDepthCap(&config) == null);
     M5Config.set(&config, try M5Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config));
     defer if (M5Config.ofMut(&config)) |c| c.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@import("mistral5_mtp.zig").depth, mtpDepthCap(&config).?.max_depth);
+    try std.testing.expectEqual(@import("mistral5_types.zig").mtp_depth, mtpDepthCap(&config).?.max_depth);
     M5Config.ofMut(&config).?.mtp.?.depth = 0;
     try std.testing.expect(mtpDepthCap(&config) == null);
     M5Config.ofMut(&config).?.mtp = null;

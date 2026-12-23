@@ -1568,6 +1568,7 @@ pub fn modelObject(self: *const Settings, model_path: []const u8) ?std.json.Obje
 /// The family's effort table as the file holds it, checked as a load checks it: a bad field or a default left
 /// unoffered is skipped, each with a log line when `log_problems`.
 pub fn effortEdits(file: *const Settings, f: effort.Family, log_problems: bool) effort.Edits {
+    if (!effort.isRegistered(f)) return .{};
     const p = file.parsed orelse return .{};
     if (p.value != .object) return .{};
     var buf: [64]u8 = undefined;
@@ -1581,6 +1582,7 @@ pub fn effortEdits(file: *const Settings, f: effort.Family, log_problems: bool) 
 /// Publishes every family's table from the file: what a start serves until a settings save replaces it.
 pub fn publishEffortTables(file: *const Settings) void {
     for (effort.families) |f| {
+        if (!effort.isRegistered(f)) continue;
         const e = effortEdits(file, f, true);
         effort.publish(f, e);
         if (!std.meta.eql(e, effort.Edits{})) log.info("[effort] {s}: table from model-settings.json\n", .{@tagName(f)});

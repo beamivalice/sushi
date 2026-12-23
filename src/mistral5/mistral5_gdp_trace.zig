@@ -271,55 +271,40 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     }
     saved.alog = try api.retain(p.a_log);
     saved.bias = try api.retain(p.dt_bias);
-    try saved.run(cache, saved.z, y);
+    try runReplay(&saved, cache, saved.z, y);
     const result = try gdp.applyGate(y, wo_gate, p.o_norm, rows, n_heads, is_packed, opts);
     hold.* = saved;
     return result;
 }
 
-pub const Replay = struct {
-    post: Arr = api.none,
-    post_hist: Arr = api.none,
-    z: Arr = api.none,
-    decay: Arr = api.none,
-    beta: Arr = api.none,
-    alog: Arr = api.none,
-    bias: Arr = api.none,
-    is_packed: bool = false,
-    lower_bound: ?f32 = null,
+pub const Replay = @import("mistral5_types.zig").GdpReplay;
 
-    pub fn deinit(self: *Replay) void {
-        for ([_]Arr{ self.post, self.post_hist, self.z, self.decay, self.beta, self.alog, self.bias }) |a| api.free(a);
-        self.* = .{};
-    }
+fn runReplay(self: *const Replay, cache: *gdp.Cache, z: Arr, y: Arr) !void {
+    const heads = api.getShape(cache.state)[0];
+    var step = stepConfig(heads * gdp.dv);
+    try step.addOutput(api.getShape(cache.state), .float32);
+    try step.addOutput(api.getShape(y), .float32);
+    try step.addOutput(api.getShape(self.post), .float32);
+    try gdp.addStepTemplates(&step, heads, cache.cold, self.lower_bound, self.is_packed);
+    const beta = if (self.is_packed) self.decay else self.beta;
+    try api.launchInPlace(try mlp.kernel(specs[1]), &.{ z, self.decay, beta, self.alog, self.bias }, &step, &.{ cache.state, y, self.post });
+}
 
-    fn run(self: *const Replay, cache: *gdp.Cache, z: Arr, y: Arr) !void {
-        const heads = api.getShape(cache.state)[0];
-        var step = stepConfig(heads * gdp.dv);
-        try step.addOutput(api.getShape(cache.state), .float32);
-        try step.addOutput(api.getShape(y), .float32);
-        try step.addOutput(api.getShape(self.post), .float32);
-        try gdp.addStepTemplates(&step, heads, cache.cold, self.lower_bound, self.is_packed);
-        const beta = if (self.is_packed) self.decay else self.beta;
-        try api.launchInPlace(try mlp.kernel(specs[1]), &.{ z, self.decay, beta, self.alog, self.bias }, &step, &.{ cache.state, y, self.post });
+pub fn commitReplay(self: *Replay, cache: *gdp.Cache, kept: usize, total: usize) !void {
+    if (self.post.ctx == null or api.getShape(self.z)[0] != total or kept == 0 or kept > total) return error.TensorShape;
+    if (kept == total) {
+        std.mem.swap(Arr, &cache.state, &self.post);
+        if (self.post_hist.ctx != null) std.mem.swap(Arr, &cache.hist, &self.post_hist);
+    } else {
+        const prefix = try api.slice(self.z, &.{ 0, 0 }, &.{ @intCast(kept), api.getShape(self.z)[1] }, &.{ 1, 1 });
+        defer api.free(prefix);
+        // The replay branch never writes the result slot.
+        const unused = try gdp.fresh(&.{1});
+        defer api.free(unused);
+        try runReplay(self, cache, prefix, unused);
     }
-
-    pub fn commit(self: *Replay, cache: *gdp.Cache, kept: usize, total: usize) !void {
-        if (self.post.ctx == null or api.getShape(self.z)[0] != total or kept == 0 or kept > total) return error.TensorShape;
-        if (kept == total) {
-            std.mem.swap(Arr, &cache.state, &self.post);
-            if (self.post_hist.ctx != null) std.mem.swap(Arr, &cache.hist, &self.post_hist);
-        } else {
-            const prefix = try api.slice(self.z, &.{ 0, 0 }, &.{ @intCast(kept), api.getShape(self.z)[1] }, &.{ 1, 1 });
-            defer api.free(prefix);
-            // The replay branch never writes the result slot.
-            const unused = try gdp.fresh(&.{1});
-            defer api.free(unused);
-            try self.run(cache, prefix, unused);
-        }
-        cache.cold = false;
-    }
-};
+    cache.cold = false;
+}
 
 pub fn checkTraceShapes() !void {
     for ([_]c_int{ 24, 40 }) |heads| {

@@ -33,6 +33,7 @@ const forbidden_string_substrings = [_][]const u8{
     "qwen4",
     "qwen4_exp",
     "step5_vl",
+    "mistral_large5",
     "glm5_next",
     "mimo_v2",
 };
@@ -63,9 +64,12 @@ const ConstBinding = struct {
 
 fn isArchUnitShim(path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, "_unit.zig")) return false;
-    const rest = path["src/".len .. path.len - "_unit.zig".len];
-    if (std.mem.indexOfScalar(u8, rest, '/') != null) return false;
-    return !std.mem.eql(u8, rest, "cooler") and !std.mem.eql(u8, rest, "host") and !std.mem.eql(u8, rest, "trellis") and !std.mem.eql(u8, rest, "bento");
+    var stem = path["src/".len .. path.len - "_unit.zig".len];
+    if (std.mem.indexOfScalar(u8, stem, '/') != null) return false;
+    if (std.mem.endsWith(u8, stem, "_forward")) {
+        stem = stem[0 .. stem.len - "_forward".len];
+    }
+    return matchArchTerm(stem) != null or std.mem.eql(u8, stem, "mistral5");
 }
 
 fn isExemptFile(path: []const u8) bool {

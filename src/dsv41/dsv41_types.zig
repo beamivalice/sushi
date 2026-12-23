@@ -32,6 +32,9 @@ const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 const engram = @import("dsv41_engram.zig");
+const qat_mod = @import("dsv41_qat.zig");
+const hck = @import("../hc_kernels.zig");
+const sel = @import("../sparse_select.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 
@@ -2846,18 +2849,75 @@ pub fn nextCoveringTotal(cur: usize, limit: usize) usize {
     return @min(((cur / 32) + 1) * 32, limit);
 }
 
-/// Upward C-ABI hooks exported by `dsv41.o` (`arch.zig`) and called by `dsv41_warm.zig` /
-/// `dsv41_packed_prefill.zig` / `dsv41_macro.zig` inside `dsv41_forward.o` (0 reverse imports).
+/// Plan test counters and test-seam flags owned by `dsv41_kld_aux.o` (`dsv41_plan.zig`).
+pub const PlanSharedState = struct {
+    group_wide_ticks_for_test: usize = 0,
+    group_plan_ticks_for_test: usize = 0,
+    force_alias_for_test: bool = false,
+};
+pub const plan_state_cell = shared_cell.SharedOwned(.dsv41_kld_aux, PlanSharedState, "dsv41_plan_state", .{});
+pub const envelope_arch = "dsv41-halves-v4";
+
+pub const StartStreams = struct { A, A };
+pub const HcSplit = hck.HcSplit;
+pub const topk_splits = sel.topk_splits;
+
+pub const Routes = struct {
+    idx: A,
+    wts: A,
+    logits: A = .{ .ctx = null },
+    local: A = .{ .ctx = null },
+};
+
+pub const RouteSplit = struct { routes: Routes, split: HcSplit, scores: A = .{ .ctx = null } };
+pub const MarkovRowOut = struct { row: A, conf: A };
+
+pub const HcMix = struct {
+    sp: ?qat_mod.Split = null,
+    z: A = none,
+
+    pub fn splitOnce(self: *HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
+        self.sp = try self.split(sc, c);
+        return self.sp.?;
+    }
+
+    pub fn split(self: HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
+        if (self.sp) |s| return s;
+        if (@import("build_options").host_tier) unreachable;
+        return unit_call.callTyped("sushi_dsv41_forward_hcMixSplitZ", fn (*Scope, A, *const Config) anyerror!qat_mod.Split, .{ sc, self.z, c });
+    }
+};
+
+pub const HcPre = struct { mix: HcMix, h: A, x1: A };
+pub const HcPrev = struct { y: A, prev: HcMix };
+pub const RideSplit = struct { z: A, out: *?qat_mod.Split, x: A, expanded: *bool, allow_expand: bool = true };
+
+pub const WarmSpec = struct {
+    heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    o_groups: usize,
+    act: mlx.mlx_dtype,
+    sink_dt: mlx.mlx_dtype,
+    qat_on: bool,
+    attn_nax: bool,
+};
+
+/// Upward C-ABI hooks exported by `dsv41.o` (`arch.zig`) and called by `dsv41_forward.o` /
+/// `dsv41_kld_aux.o` (`dsv41_packed_prefill`, `dsv41_macro`, `dsv41_vision`, `dsv41_plan`,
+/// `kld_capture`) with zero reverse imports into `DSV41_UPPER_FILES`.
 pub const UpperHookSigs = struct {
-    pub const ensureSpecFixed = fn (*Model) anyerror!void;
-    pub const makeGroupPipelines = fn (*Model, std.mem.Allocator) anyerror!bool;
-    pub const enterWarm = fn (u64, u64, *const Config) void;
-    pub const enterWarmRows = fn ([]const u64, *const Config) void;
-    pub const enterWarmGroupRows = fn ([]const u64, []const u64, *const Config) void;
     pub const modelOf = fn (*const @import("../trunk.zig").Trunk) ?*Model;
+    pub const expertsOf = fn (*const @import("../trunk.zig").Trunk) ?*StreamOpaque;
     pub const requestOf = fn (*const @import("../trunk.zig").ForwardCtx) ?*Request;
     pub const loopCdFor = fn (*const @import("../trunk.zig").ForwardCtx, ?*Request) bool;
     pub const forwardDsv41With = fn (*@import("../trunk.zig").Trunk, *@import("../trunk.zig").ForwardCtx, A, *Model) anyerror!A;
+    pub const visionBilled = fn () bool;
+    pub const enterVision = fn (u64, *const @import("../model.zig").ModelConfig) void;
+    pub const leaveVision = fn (*const @import("../model.zig").ModelConfig) void;
+    pub const poolRamCapPtr = fn () *u64;
+    pub const coolerRows = fn (*const @import("../model.zig").ModelConfig) usize;
+    pub const engramHostBytes = fn (*const @import("../model.zig").ModelConfig) u64;
 };
 
 pub const upper = struct {
@@ -2865,23 +2925,11 @@ pub const upper = struct {
         return unit_call.callTyped("sushi_dsv41_upper_" ++ name, @field(UpperHookSigs, name), args);
     }
 
-    pub fn ensureSpecFixed(m: *Model) anyerror!void {
-        return call("ensureSpecFixed", .{m});
-    }
-    pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) anyerror!bool {
-        return call("makeGroupPipelines", .{ m, gpa });
-    }
-    pub fn enterWarm(rows: u64, seq: u64, c: *const Config) void {
-        return call("enterWarm", .{ rows, seq, c });
-    }
-    pub fn enterWarmRows(seqs: []const u64, c: *const Config) void {
-        return call("enterWarmRows", .{ seqs, c });
-    }
-    pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const Config) void {
-        return call("enterWarmGroupRows", .{ rows, seqs, c });
-    }
     pub fn modelOf(t: *const @import("../trunk.zig").Trunk) ?*Model {
         return call("modelOf", .{t});
+    }
+    pub fn expertsOf(t: *const @import("../trunk.zig").Trunk) ?*StreamOpaque {
+        return call("expertsOf", .{t});
     }
     pub fn requestOf(ctx: *const @import("../trunk.zig").ForwardCtx) ?*Request {
         return call("requestOf", .{ctx});
@@ -2891,5 +2939,23 @@ pub const upper = struct {
     }
     pub fn forwardDsv41With(xfm: *@import("../trunk.zig").Trunk, ctx: *@import("../trunk.zig").ForwardCtx, tokens: A, m: *Model) anyerror!A {
         return call("forwardDsv41With", .{ xfm, ctx, tokens, m });
+    }
+    pub fn visionBilled() bool {
+        return call("visionBilled", .{});
+    }
+    pub fn enterVision(bytes: u64, cfg: *const @import("../model.zig").ModelConfig) void {
+        return call("enterVision", .{ bytes, cfg });
+    }
+    pub fn leaveVision(cfg: *const @import("../model.zig").ModelConfig) void {
+        return call("leaveVision", .{cfg});
+    }
+    pub fn poolRamCapPtr() *u64 {
+        return call("poolRamCapPtr", .{});
+    }
+    pub fn coolerRows(cfg: *const @import("../model.zig").ModelConfig) usize {
+        return call("coolerRows", .{cfg});
+    }
+    pub fn engramHostBytes(cfg: *const @import("../model.zig").ModelConfig) u64 {
+        return call("engramHostBytes", .{cfg});
     }
 };

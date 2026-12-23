@@ -2,7 +2,7 @@
 //!
 //! Covers:
 //! - `dsv41_gate` (SIMD router logits, bf16 & f32, multi-row L=1,3,16,17,32 + row independence + width invariance)
-//! - `dsv41_gate_logits_nax` (NAX 64x64 router logits, full-tile + boundary TG-staged + non-multiple BK + row independence)
+//! - `sushi_router_pf_nax` (shared NAX 64x64 router logits, full-tile + boundary TG-staged + non-multiple BK + row independence)
 //! - `dsv41_attn_nax_kt32` (multi-tile KT=32 NAX attention over window + compressed KV with N_KV >= 133, OT=f32 plain & OT=bf16 EPI inverse-RoPE)
 const std = @import("std");
 const h = @import("harness.zig");
@@ -191,10 +191,10 @@ fn runGateNaxOnce(
     out_host: []f32,
 ) !void {
     const res = try ctx.resolveCatalog(
-        "dsv41_gate_logits_nax",
+        "sushi_router_pf_nax",
         &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
         &.{.float32},
-        &.{},
+        &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }},
     );
     const pipe = try ctx.pipelineFromResolved(&res);
     defer pipe.release();
@@ -245,17 +245,17 @@ fn testGateLogitsNax(ctx: *Context) !void {
     for ([_]usize{ 1, 3, 16, 17, 32, 64 }) |L| {
         const got = try a.alloc(f32, L * E);
         try runGateNaxOnce(ctx, x_bf[0 .. L * D], w_bf, L, E, D, got);
-        try ctx.expectStats(math.compareF32(got, ref_all[0 .. L * E], 5e-4, 5e-4), "dsv41_gate_logits_nax vs f32 ref");
+        try ctx.expectStats(math.compareF32(got, ref_all[0 .. L * E], 5e-4, 5e-4), "sushi_router_pf_nax vs f32 ref");
         if (L == 1) {
             @memcpy(row0_l1, got[0..E]);
         } else {
             // Width invariance across boundary TG-staged tiles AND full 64x64 direct-device tiles.
-            try ctx.expectEqualBytes(std.mem.sliceAsBytes(got[0..E]), std.mem.sliceAsBytes(row0_l1), "dsv41_gate_logits_nax width invariance row0");
+            try ctx.expectEqualBytes(std.mem.sliceAsBytes(got[0..E]), std.mem.sliceAsBytes(row0_l1), "sushi_router_pf_nax width invariance row0");
         }
         if (L == 3) {
             @memcpy(rows_l3, got[0 .. 3 * E]);
         } else if (L > 3) {
-            try ctx.expectEqualBytes(std.mem.sliceAsBytes(got[0 .. 3 * E]), std.mem.sliceAsBytes(rows_l3), "dsv41_gate_logits_nax width invariance rows 0..2");
+            try ctx.expectEqualBytes(std.mem.sliceAsBytes(got[0 .. 3 * E]), std.mem.sliceAsBytes(rows_l3), "sushi_router_pf_nax width invariance rows 0..2");
         }
     }
 
@@ -264,8 +264,8 @@ fn testGateLogitsNax(ctx: *Context) !void {
     for (x_mut[D .. 2 * D], 0..) |*v, k| v.* = math.f32ToBf16Bits(if (k % 2 == 0) 96.0 else -96.0);
     const got_mut = try a.alloc(f32, 3 * E);
     try runGateNaxOnce(ctx, x_mut, w_bf, 3, E, D, got_mut);
-    try ctx.expectEqualBytes(std.mem.sliceAsBytes(got_mut[0..E]), std.mem.sliceAsBytes(rows_l3[0..E]), "dsv41_gate_logits_nax row-indep row0");
-    try ctx.expectEqualBytes(std.mem.sliceAsBytes(got_mut[2 * E .. 3 * E]), std.mem.sliceAsBytes(rows_l3[2 * E .. 3 * E]), "dsv41_gate_logits_nax row-indep row2");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(got_mut[0..E]), std.mem.sliceAsBytes(rows_l3[0..E]), "sushi_router_pf_nax row-indep row0");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(got_mut[2 * E .. 3 * E]), std.mem.sliceAsBytes(rows_l3[2 * E .. 3 * E]), "sushi_router_pf_nax row-indep row2");
 
     // Non-multiple-of-64 D tail (D=136, E=64, L=17) forces boundary TG-staged K-tail path.
     const D2: usize = 136;
@@ -279,7 +279,7 @@ fn testGateLogitsNax(ctx: *Context) !void {
     cpuMatmulBf16ToF32(x2, w2, ref2, L2, E2, D2);
     const got2 = try a.alloc(f32, L2 * E2);
     try runGateNaxOnce(ctx, x2, w2, L2, E2, D2, got2);
-    try ctx.expectStats(math.compareF32(got2, ref2, 5e-4, 5e-4), "dsv41_gate_logits_nax D=136 tail vs f32 ref");
+    try ctx.expectStats(math.compareF32(got2, ref2, 5e-4, 5e-4), "sushi_router_pf_nax D=136 tail vs f32 ref");
 }
 
 fn cpuAttnKt32Ref(

@@ -24,7 +24,7 @@ const dsv41_snapshot = @import("dsv41_forward_call.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const log = @import("../log.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 
 const Slot = sched.SlotView;
 const LoadedView = sched.LoadedView;

@@ -5,12 +5,13 @@
 const sushi_trellis = @import("sushi_trellis");
 const fp8_block = @import("../fp8_block.zig");
 const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+const router_pf_nax = @import("../router_pf_nax.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 pub const gate_tile_rows: u64 = 2048;
 pub const attn_span: u64 = 256;
 pub const default_hoist_fp4_max_nc: u64 = 131072;
 pub const prefill_pipe_depth: usize = 2;
-pub const index_stream_tile: u64 = 32768;
+pub const index_stream_tile: u64 = 65536;
 
 /// The arms `c` bills: a config no parse or load gave them is a bug, never this GPU's guess.
 fn armsOf(c: anytype) @TypeOf(c.wide_arms.?) {
@@ -313,7 +314,8 @@ fn hcPreNaxActive(c: anytype) bool {
 
 /// Whether `gateLogitsNax` serves wide router logits directly from BF16 without casting `[L, D]` / `[E, D]` to f32.
 fn gateNaxActive(c: anytype) bool {
-    return armsOf(c).grouped_heads and c.experts <= 1024 and c.dim > 0 and c.dim % 8 == 0 and sushi_trellis.device.current().has(.matrix_g17);
+    return armsOf(c).grouped_heads and c.experts <= 1024 and c.dim > 0 and c.dim % 8 == 0 and
+        sushi_trellis.device.current().has(.matrix_g17) and router_pf_nax.enabled();
 }
 
 /// A stage's hyper-connection mixes on a wide block: `[L, (2 + hc) hc]` mixes (freed inside `hcPreNax`/`hcPreExNax`
@@ -369,16 +371,19 @@ pub fn attention(c: anytype, li: usize, L: u64, p0: u64) u64 {
     // Every span's heads stay to the output projections.
     var heads: Tally = .{};
     var span: u64 = 0;
+    var span_hoisted: u64 = 0;
     if (grouped) {
         heads.t(1, L * H * hd * act);
         var start: u64 = 0;
         while (start < L) : (start += attn_span) {
-            span = @max(span, spanBytes(c, li, L, p0, start, true));
+            span = @max(span, spanBytesWith(c, li, L, p0, start, true, false));
+            span_hoisted = @max(span_hoisted, spanBytesWith(c, li, L, p0, start, true, true));
         }
     } else {
         var a: u64 = 0;
         while (a < last) : (a += attn_span) heads.t(1, attn_span * H * hd * act);
-        span = spanBytes(c, li, L, p0, last, false);
+        span = spanBytesWith(c, li, L, p0, last, false, false);
+        span_hoisted = spanBytesWith(c, li, L, p0, last, false, true);
     }
     var out: Tally = .{};
     if (!grouped) out.t(1, L * H * hd * act);
@@ -473,7 +478,31 @@ pub fn attention(c: anytype, li: usize, L: u64, p0: u64) u64 {
         }
         break :blk .{ hb, fs.bytes };
     };
-    const span_peak = hoist_bytes + @max(span, full_span_bytes);
+    // `fullSpanHeads` hoists indexer `iw.wq_b` + `ropeQ` (in child `q_sc` so `raw_q` frees before spans) and `wts_all`
+    // across all `n_spans > 1` spans inside `pre_sc`, then releases `pre_sc` before `fsc` runs `tryHoistFp4Comp`.
+    const pre_q_peak: u64, const pre_span_peak: u64 = blk: {
+        const r: u64 = c.ratios[li];
+        if (!fusedHeads(c) or n_spans <= 1 or !c.isIndexSource(li) or r == 0 or (p0 + L) / r == 0) break :blk .{ 0, 0 };
+        const ih: u64 = c.index_heads;
+        const ihd: u64 = c.index_head_dim;
+        const idx_out: u64 = ih * ihd;
+        const raw_q_bytes = pool_class.poolBytes(@intCast(L * idx_out * act));
+        const q_all_bytes = pool_class.poolBytes(@intCast(L * idx_out * f32b));
+        const wts_all_bytes = pool_class.poolBytes(@intCast(L * ih * act));
+        const iw_proj_peak: u64 = if (c.trunk_dec != null) blk_iw: {
+            const idx_i8 = trunkProjInt8Active(c, c.q_lora, idx_out);
+            const idx_dec = decodedTrunkWeight(c, L, c.q_lora, idx_out, 1);
+            break :blk_iw stqProjPeak(prepPeakBytes(idx_i8, L, c.q_lora), idx_dec, raw_q_bytes, idx_i8 and idx_dec > 0);
+        } else blk_fp8: {
+            const idx_scratch = if (mxfp8_int8 and c.q_lora % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, c.q_lora, idx_out))
+                fp8_int8_nax.scratchBytes(L, c.q_lora)
+            else
+                0;
+            break :blk_fp8 raw_q_bytes + idx_scratch;
+        };
+        break :blk .{ @max(iw_proj_peak, raw_q_bytes + q_all_bytes), q_all_bytes + wts_all_bytes + span_hoisted };
+    };
+    const span_peak = @max(@max(pre_q_peak, pre_span_peak), hoist_bytes + @max(span, full_span_bytes));
     return @max(@max(wq_a_peak, wq_b_peak), t.bytes + heads.bytes + @max(span_peak, last_heads + out.bytes));
 }
 
@@ -554,7 +583,7 @@ fn compress(t: *Tally, c: anytype, li: usize, L: u64) void {
 
 /// One span's scope at its heads' end: the window band, the indexer's scores against every key (or one tile of a
 /// streamed scan), the picks, and the head kernel's or the composed core's intermediates.
-fn spanBytes(c: anytype, li: usize, L: u64, p0: u64, a: u64, grouped: bool) u64 {
+fn spanBytesWith(c: anytype, li: usize, L: u64, p0: u64, a: u64, grouped: bool, hoisted_pre: bool) u64 {
     const H: u64 = c.heads;
     const hd: u64 = c.head_dim;
     const w: u64 = c.window;
@@ -582,9 +611,11 @@ fn spanBytes(c: anytype, li: usize, L: u64, p0: u64, a: u64, grouped: bool) u64 
             const ih: u64 = c.index_heads;
             const ihd: u64 = c.index_head_dim;
             const keys = @min(nb, index_stream_tile);
-            t.t(1, ls * ih * ihd * act);
-            t.t(1, ls * ih * ihd * f32b);
-            t.t(1, ls * ih * act);
+            if (!hoisted_pre) {
+                t.t(1, ls * ih * ihd * act);
+                t.t(1, ls * ih * ihd * f32b);
+                t.t(1, ls * ih * act);
+            }
             t.t(1, 4);
             t.t(1, keys * ihd * act);
             t.t(1, ls * ih * ihd * act);

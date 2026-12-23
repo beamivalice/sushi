@@ -6,13 +6,11 @@ const model = @import("../model.zig");
 const api = @import("../tensor/api.zig");
 const kv_quant = @import("../kv_quant.zig");
 const step5_config = @import("step5_config.zig");
-const step5_model = @import("step5_model.zig");
+const types = @import("step5_types.zig");
 const step5_prefix = @import("step5_prefix.zig");
 const step5_plan = @import("step5_plan.zig");
 const step5_flags = @import("step5_flags.zig");
 const step5_state = @import("step5_state.zig");
-const step5_forward = @import("step5_forward.zig");
-const step5_mtp = @import("step5_mtp.zig");
 const step5_drafter = @import("step5_drafter.zig");
 const arch_sched = @import("../arch/sched_types.zig");
 const Slot = arch_sched.SlotView;
@@ -22,9 +20,9 @@ const cooler_kit = @import("../arch/cooler_kit.zig");
 
 var groups_on_for_test: bool = true;
 
-pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?step5_model.Request {
-    if (step5_config.of(config)) |c| return step5_model.Request.initServed(allocator, c, @import("../billing/policy.zig").configuredKvQuantFor(config));
-    return try step5_model.Request.init(allocator, 0);
+pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?types.Request {
+    if (step5_config.of(config)) |c| return types.Request.initServed(allocator, c, @import("../billing/policy.zig").configuredKvQuantFor(config));
+    return try types.Request.init(allocator, 0);
 }
 
 pub fn checkKvQuant(_: *const model.ModelConfig, kv: kv_quant.KVQuantConfig) !void {
@@ -39,18 +37,18 @@ const SchedSpec = struct {
     pub const prefix_log_tag = "[step5-prefix]";
     pub const group_engaged_log = "[step5-groups] grouped MTP-3 engaged";
     pub const resident_note = "each row its own request's exact step; a next turn restores from the SSD tier";
-    pub const Model = step5_model.Model;
-    pub const Request = step5_model.Request;
-    pub const Seg = step5_model.Model.Seg;
-    pub const Group = step5_model.Model.Group;
-    pub const Draft = step5_mtp.Draft;
+    pub const Model = types.Model;
+    pub const Request = types.Request;
+    pub const Seg = types.Model.Seg;
+    pub const Group = types.Model.Group;
+    pub const Draft = types.Draft;
     pub const prefix_mod = step5_prefix;
     pub const plan_mod = step5_plan;
     pub const state_mod = step5_state;
     pub const drafter_mod = step5_drafter;
-    pub const max_concurrent_slots: usize = step5_forward.max_joined_slots;
-    pub const verify_rows_max = step5_forward.verify_rows_max;
-    pub const sample_joined_cap: usize = step5_forward.max_joined_slots;
+    pub const max_concurrent_slots: usize = types.max_joined_slots;
+    pub const verify_rows_max = types.verify_rows_max;
+    pub const sample_joined_cap: usize = types.max_joined_slots;
     pub const ModelMissingErr = error.Step5ModelMissing;
     pub const NoRequestErr = error.Step5NoRequest;
     pub const NoGeneratorErr = error.Step5NoGenerator;
@@ -70,23 +68,23 @@ const SchedSpec = struct {
     }
 
     pub fn defaultJoinedCap() usize {
-        return @intCast(step5_forward.joinedRowsMax());
+        return @intCast(types.joinedRowsMax());
     }
 
-    pub fn plainRowsCap(_: *step5_model.Model) usize {
-        return step5_forward.max_joined_slots;
+    pub fn plainRowsCap(_: *types.Model) usize {
+        return types.max_joined_slots;
     }
 
-    pub fn draftBlockLen(m: *const step5_model.Model) usize {
+    pub fn draftBlockLen(m: *const types.Model) usize {
         if (m.mtp_layers > 0) return m.mtp_layers;
-        return @min(@as(usize, m.config.num_nextn_predict_layers), step5_mtp.max_layers);
+        return @min(@as(usize, m.config.num_nextn_predict_layers), types.mtp_max_layers);
     }
 
     pub fn groupBudget(drafts: usize, cap: usize, slots: usize) usize {
-        return step5_forward.groupRows(drafts, cap, slots);
+        return types.groupRows(drafts, cap, slots);
     }
 
-    pub fn lmHeadNaxEligible(m: *const step5_model.Model) bool {
+    pub fn lmHeadNaxEligible(m: *const types.Model) bool {
         return m.lm_head.stq != null;
     }
 
@@ -98,7 +96,7 @@ const SchedSpec = struct {
         step5_state.group_ticks_for_test += 1;
     }
 
-    pub fn prepareRestoreRequest(m: *step5_model.Model, slot: *Slot) void {
+    pub fn prepareRestoreRequest(m: *types.Model, slot: *Slot) void {
         const r = m.req();
         if (r.pos == 0 and !std.meta.eql(r.kv, slot.cache.config)) {
             r.kv = slot.cache.config;
@@ -106,17 +104,17 @@ const SchedSpec = struct {
         }
     }
 
-    pub fn extendRows(m: *step5_model.Model, segs: []const Seg) !api.Arr {
+    pub fn extendRows(m: *types.Model, segs: []const Seg) !api.Arr {
         return m.extendRows(segs);
     }
 
-    pub fn extendGroups(m: *step5_model.Model, groups: []const Group) !api.Arr {
+    pub fn extendGroups(m: *types.Model, groups: []const Group) !api.Arr {
         return m.extendGroups(groups);
     }
 
-    pub fn writeGroupBlock(m: *step5_model.Model, req: *step5_model.Request, joined: api.Arr, start: c_int, end: c_int, w_k: usize, s: api.Stream) !api.Arr {
+    pub fn writeGroupBlock(m: *types.Model, req: *types.Request, joined: api.Arr, start: c_int, end: c_int, w_k: usize, s: api.Stream) !api.Arr {
         const cap_rows = @max(m.requestLogitsRows(), @as(c_int, @intCast(w_k)));
-        return step5_model.writeGroupBlock(req, joined, start, end, cap_rows, s);
+        return types.writeGroupBlock(req, joined, start, end, cap_rows, s);
     }
 };
 
@@ -155,7 +153,7 @@ pub const releaseParked = Kit.releaseParked;
 pub const parkedStateBytes = Kit.parkedStateBytes;
 
 test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with working-set headroom" {
-    const want: usize = @intCast(step5_forward.joinedRowsMax());
+    const want: usize = @intCast(types.joinedRowsMax());
     var config = model.ModelConfig{ .model_type = "step5_vl" };
     config.expert_resident = true;
     const resident = coolerRows(&config);
@@ -189,10 +187,10 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         try std.testing.expectEqual(@as(usize, 64), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&na_cfg));
         try std.testing.expectEqual(@as(usize, 16), max_concurrent_slots);
-        try std.testing.expectEqual(@as(c_int, 64), step5_forward.joinedRowsMax());
-        try std.testing.expectEqual(@as(usize, 4), step5_forward.groupRows(3, 32, 8));
-        try std.testing.expectEqual(@as(usize, 2), step5_forward.groupRows(3, 32, 16));
-        try std.testing.expectEqual(@as(usize, 1), step5_forward.groupRows(3, 32, 17));
+        try std.testing.expectEqual(@as(c_int, 64), types.joinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 4), types.groupRows(3, 32, 8));
+        try std.testing.expectEqual(@as(usize, 2), types.groupRows(3, 32, 16));
+        try std.testing.expectEqual(@as(usize, 1), types.groupRows(3, 32, 17));
         na_cfg.expert_resident = false;
         step5_config.set(&na_cfg, step5_config.of(&config));
         na_cfg.expert_cache_slots = 128;
@@ -213,7 +211,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         try std.testing.expectEqual(@as(usize, 16), arch_sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(usize, 16), coolerRows(&simd_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&simd_cfg));
-        try std.testing.expectEqual(@as(c_int, 16), step5_forward.joinedRowsMax());
+        try std.testing.expectEqual(@as(c_int, 16), types.joinedRowsMax());
     }
 }
 

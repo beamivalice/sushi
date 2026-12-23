@@ -403,7 +403,7 @@ fn prepareHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const 
     const kv: c_int = offset + seq_len;
     entry.qsa_ratio = ratio;
     if (!qsaEntrySatisfiesForward(entry, offset)) return error.QsaHistoryGap;
-    if (diagEnvOnCached(&qwen4_common.qwen4_no_pooled_env, "QWEN4_NO_POOLED")) return error.QsaPooledRequired;
+    if (diagEnvOnCached(&qwen4_common.shared().qwen4_no_pooled_env, "QWEN4_NO_POOLED")) return error.QsaPooledRequired;
     const nb: c_int = @divTrunc(kv, ratio);
     const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
     if (nb > nb_cached) {
@@ -563,7 +563,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     }
 
     // Pooled block keys: mean of leftover + this chunk, already appended above.
-    if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
+    if (diagEnvOnCached(&qwen4_common.shared().qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         const qs = mlx.getShape(entry.qsa_pooled);
         std.debug.print("[qsa] kv={d} nb={d} pooled shape {any} keys {any}\n", .{ kv, nb, qs, mlx.getShape(keys) });
     }
@@ -592,7 +592,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.
-        const prof = diagEnvOnCached(&qwen4_common.qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
+        const prof = diagEnvOnCached(&qwen4_common.shared().qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
         var clk: ProfClock = undefined;
         if (prof) {
             if (k32.ctx != null) try mlx.check(mlx.mlx_array_eval(k32));
@@ -617,7 +617,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     const scores = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
     defer _ = mlx.mlx_array_free(scores);
 
-    if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
+    if (diagEnvOnCached(&qwen4_common.shared().qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         var f = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f);
         try mlx.check(mlx.mlx_astype(&f, scores, .float32, self.s));

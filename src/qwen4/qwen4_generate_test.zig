@@ -406,7 +406,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const verify_moe_mod = @import("../verify_moe.zig");
     const coarse_before = verify_moe_mod.mtp_coarse_pair_dispatches;
-    const verify_kernel_before = verify_moe_mod.mtp_verify_kernel_calls;
+    const verify_kernel_before = verify_moe_mod.shared().mtp_verify_kernel_calls;
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
     var tok = Tokenizer.initEmpty(a);
@@ -533,9 +533,9 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
         const affine_trunk = config.trunk_quant == null;
         const affine_experts = config.expert_layout == .quantized_split;
         try testing.expectEqual(coarse_3b_head, verify_moe_mod.mtp_coarse_pair_dispatches > coarse_before);
-        try testing.expectEqual(affine_trunk, verify_moe_mod.mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
-        try testing.expect(verify_moe_mod.mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
-        try testing.expectEqual(affine_experts, verify_moe_mod.mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
+        try testing.expectEqual(affine_trunk, verify_moe_mod.shared().mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
+        try testing.expect(verify_moe_mod.shared().mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
+        try testing.expectEqual(affine_experts, verify_moe_mod.shared().mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
     }
 }
 

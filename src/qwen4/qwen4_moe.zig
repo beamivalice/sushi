@@ -115,7 +115,7 @@ fn moeMlpWithLoraMode(
         _ = mlx.mlx_array_free(r);
     };
     if (l.moe_gate.present()) {
-        var rl = try mw.router.apply(self.linearCtx(), x);
+        var rl = try @import("../trunk_moe.zig").moeRouterLogits(self, x, mw);
         errdefer _ = mlx.mlx_array_free(rl);
         try qwen4_common.applyStackedMidUpInto(self.s, &rl, mid, l.moe_gate);
         router_override = rl;

@@ -1672,6 +1672,28 @@ fn maxRelErr(got: []const f32, want: []const f32) f64 {
     return worst / peak;
 }
 
+/// Exact 1-ULP step of a finite BF16 value widened to f32.
+fn bf16Ulp(v: f32) f32 {
+    const a = @abs(v);
+    const bits: u32 = @bitCast(a);
+    return @as(f32, @bitCast(bits + 0x10000)) - a;
+}
+
+/// Only P rounds to half in NVFP4 `unpack_f16` NAX (`MODE == 2`): normalized error is bounded by
+/// half a half-ULP times `peak(|V|)` plus `attn_nax_bar`, plus 1 BF16 ULP when outputs round to BF16.
+fn expectNvfp4Pv(got: []const f32, ref: []const f32, window: []const f32, comp: []const f32, bf16_out: bool) !void {
+    var peak: f32 = 0;
+    for (window) |v| peak = @max(peak, @abs(v));
+    for (comp) |v| peak = @max(peak, @abs(v));
+    const pv_bound = peak * @as(f32, @floatCast(1.0 / 2048.0 + kernels.attn_nax_bar));
+    try testing.expectEqual(ref.len, got.len);
+    for (got, ref) |g, r| {
+        try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+        const tol = if (bf16_out) pv_bound + bf16Ulp(@max(@abs(g), @abs(r))) else pv_bound;
+        try testing.expectApproxEqAbs(r, g, tol);
+    }
+}
+
 /// How far the fused kernel's error, relative to the peak, may sit above the composed core's, in f32 ulps: the
 /// two accumulate the same sums in another order.
 const NO_WORSE_F32_ULPS = 128;
@@ -1752,7 +1774,8 @@ test "dsv41 packed picks: the fused kernel reading the picked rows packed gives 
         defer rows.deinit();
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
         var heads_a: [2][2]?A = .{ .{ null, null }, .{ null, null } };
-        var batch: [4]A = undefined;
+        var gathered_nax_a: ?A = null;
+        var batch: [7]A = undefined;
         var nb: usize = 0;
         for ([_]bool{ false, true }, 0..) |nax, ni| {
             if (nax and !kernels.attnNaxFits(c.H, c.hd)) continue;
@@ -1764,13 +1787,41 @@ test "dsv41 packed picks: the fused kernel reading the picked rows packed gives 
                 batch[nb] = h;
                 nb += 1;
             }
+            if (nax) {
+                const n_ids = c.L * c.K;
+                const flat_idx = try sc.reshape(try sc.maximum(d.topk, try sc.i(0)), &.{ci(n_ids)});
+                const g_codes = try sc.take(rows.buf.array, flat_idx, 0);
+                const g_scales = try sc.take(rows.sbuf.array, flat_idx, 0);
+                const seq = try sc.reshape(try sc.arange(0, n_ids), &.{ ci(c.L), ci(c.K) });
+                const g_ids = try sc.where(try sc.ge(d.topk, try sc.i(0)), seq, d.topk);
+                const gh = try sc.astype(try kernels.attnFusedPacked(&sc, d.sink, d.q, d.keys, c.wp, c.window, g_codes, g_scales, .fp4_e4m3, 16, g_ids, scale, .bfloat16, null, true), .float32);
+                gathered_nax_a = gh;
+                batch[nb] = gh;
+                nb += 1;
+            }
         }
+        const keys_f32_a = try sc.astype(d.keys, .float32);
+        const vals_f32_a = try sc.astype(try rows.rows(&sc, c.nc), .float32);
+        batch[nb] = keys_f32_a;
+        nb += 1;
+        batch[nb] = vals_f32_a;
+        nb += 1;
         try evalBatch(batch[0..nb]);
+        const keys_f32 = try sc_mod.hostF32(keys_f32_a);
+        const vals_f32 = try sc_mod.hostF32(vals_f32_a);
         for ([_]bool{ false, true }, 0..) |nax, ni| {
             const h0 = heads_a[ni][0] orelse continue;
             const h1 = heads_a[ni][1].?;
             errdefer std.debug.print("case {d} nax {}\n", .{ ci_, nax });
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try sc_mod.hostF32(h0)), std.mem.sliceAsBytes(try sc_mod.hostF32(h1)));
+            if (!nax) {
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try sc_mod.hostF32(h0)), std.mem.sliceAsBytes(try sc_mod.hostF32(h1)));
+            } else {
+                // Packed NAX (`unpack_f16`) runs 1-pass half P vs unpacked 2-pass bfloat NAX:
+                // indexed vs gathered packed NVFP4 stays byte-identical, and packed vs unpacked stays within half-P + 1 BF16 ULP.
+                const packed_f = try sc_mod.hostF32(h1);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(packed_f), std.mem.sliceAsBytes(try sc_mod.hostF32(gathered_nax_a.?)));
+                try expectNvfp4Pv(packed_f, try sc_mod.hostF32(h0), keys_f32, vals_f32, true);
+            }
         }
     }
 }
@@ -3197,27 +3248,39 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     defer _ = mlx.mlx_stream_free(cpu);
     var cs = Scope.plain(testing.allocator, cpu);
     defer cs.deinit();
-    const c = AttnCase{ .L = 17, .wp = 5, .K = 65, .nc = 53 };
-    const d = try attnCaseData(&sc, c, 0xa540);
-    var ids: [c.L * c.K]i32 = undefined;
-    for (&ids, 0..) |*id, i| {
-        const k = i % c.K;
-        id.* = if ((k >= 9 and k < 46) or k % 7 == 0) -1 else @intCast((11 * i + 5) % c.nc);
-    }
-    const topk = try sc.ints(&ids, &.{ c.L, c.K });
-    var rows = try packedStore(&sc, d.comp);
-    defer rows.deinit();
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
-    const values = try rows.rows(&sc, c.nc);
-    const truth = blk: {
-        const exact = mlx.engine.exactF32();
-        defer exact.end();
-        break :blk try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+    const cases = [_]struct { K: usize, mask_lo: usize, mask_hi: usize, seed: u64 }{
+        .{ .K = 65, .mask_lo = 9, .mask_hi = 46, .seed = 0xa540 },
+        .{ .K = 97, .mask_lo = 32, .mask_hi = 64, .seed = 0xa541 },
     };
-    const actual = try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, try packedPicks(&sc, &rows, topk, true), scale, .float32, null, true);
-    const err = maxRelErr(try sc_mod.hostF32(actual), truth);
-    errdefer std.debug.print("relative error {e}\n", .{err});
-    try testing.expect(err < kernels.attn_nax_bar);
+    for (cases) |tc| {
+        const c = AttnCase{ .L = 17, .wp = 5, .K = tc.K, .nc = 53 };
+        const d = try attnCaseData(&sc, c, tc.seed);
+        const ids = try sc.a.alloc(i32, c.L * c.K);
+        defer sc.a.free(ids);
+        for (ids, 0..) |*id, i| {
+            const k = i % c.K;
+            id.* = if ((k >= tc.mask_lo and k < tc.mask_hi) or k % 7 == 0) -1 else @intCast((11 * i + 5) % c.nc);
+        }
+        const topk = try sc.ints(ids, &.{ ci(c.L), ci(c.K) });
+        var rows = try packedStore(&sc, d.comp);
+        defer rows.deinit();
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
+        const values = try rows.rows(&sc, c.nc);
+        const truth = blk: {
+            const exact = mlx.engine.exactF32();
+            defer exact.end();
+            break :blk try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+        };
+        const actual = try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, try packedPicks(&sc, &rows, topk, true), scale, .float32, null, true);
+        const actual_f32 = try sc_mod.hostF32(actual);
+        const keys_f32 = try sc_mod.hostF32(try sc.astype(d.keys, .float32));
+        const vals_f32 = try sc_mod.hostF32(try sc.astype(values, .float32));
+        const err = maxRelErr(actual_f32, truth);
+        errdefer std.debug.print("K={d} relative error {e}\n", .{ tc.K, err });
+        // Packed NAX (`unpack_f16`, MODE == 2) rounds P to half (<= peak(|V|)/2048 + attn_nax_bar).
+        try expectNvfp4Pv(actual_f32, truth, keys_f32, vals_f32, false);
+        try testing.expect(err < 1e-3);
+    }
 }
 
 test "dsv41 Shared caches unpacked compressed picks per span and invalidates cleanly" {

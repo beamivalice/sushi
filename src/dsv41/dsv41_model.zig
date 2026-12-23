@@ -852,7 +852,7 @@ pub const Pass = types.Pass;
 pub const VisionRows = types.VisionRows;
 
 /// The residual streams before layer 0 (the embedding in every hyper-connection copy) and the first pre-mix weights.
-pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !struct { A, A } {
+pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !types.StartStreams {
     const c = &m.cfg;
     const token_rows = if (active) |a| try projection.project(sc, emb, a) else emb;
     const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(token_rows, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));

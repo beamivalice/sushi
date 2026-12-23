@@ -1162,6 +1162,22 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }},
     },
 
+    // ── src/router_pf_nax.zig (1 NAX kernel) ──
+    .{
+        .name = "sushi_router_pf_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/router_pf_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/router_pf_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "w", .ty = par("T") },
+        },
+        .outputs = &.{.{ .name = "logits", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+        },
+    },
+
     // ── src/moe_router.zig (2 fc_dtype kernels) ──
     .{
         .name = "sushi_moe_router_softmax",
@@ -2558,4 +2574,18 @@ test "FAST6-G1 resolves quantization, both GEMVs, NAX, fallback and row operatio
     for ([_]i32{ 64, 128 }) |bm| try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_tgnax", &inputs, &.{.bfloat16}, &.{ t, .{ .name = "BM_TILE", .value = ci(bm) } }, &out));
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_dequant_rows", &.{ w, sc, .{ .name = "r0", .dtype = .int32, .scalar = true } }, &.{.bfloat16}, &.{}, &out));
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_score_shortlist", &.{ x, w, sc, .{ .name = "ids", .dtype = .uint32 } }, &.{.bfloat16}, &.{ t, .{ .name = "IT", .value = cd(.uint32) } }, &out));
+}
+
+test "shared sushi_router_pf_nax resolves bf16 and f16 to f32 logits" {
+    var out: custom.Resolved = undefined;
+    for (f16s) |dt| {
+        try std.testing.expect(custom.resolveSpecs(
+            specs,
+            "sushi_router_pf_nax",
+            &.{ .{ .name = "x", .dtype = dt }, .{ .name = "w", .dtype = dt } },
+            &.{.float32},
+            &.{.{ .name = "T", .value = cd(dt) }},
+            &out,
+        ));
+    }
 }

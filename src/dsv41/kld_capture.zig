@@ -19,7 +19,6 @@
 //! and a rerun of the same command truncates to the committed windows and continues.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
@@ -112,7 +111,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
     const loop_spec = @import("../loop_spec.zig");
     const dsv41_loop = @import("dsv41_loop.zig");
     try xfm.resetCache();
-    const m = dsv41_state.modelOf(xfm) orelse return error.Dsv41NoModel;
+    const m = dsv_w.upper.modelOf(xfm) orelse return error.Dsv41NoModel;
     try dsv.setLoopParams(m, arm.depth, arm.cd_omega, arm.cd_ref, arm.exit_cos);
     if (xfm.expert_stream) |engine| {
         if (m.loop) |lp| {
@@ -219,7 +218,7 @@ fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig,
     const dc = dsv_cfg.of(cfg).?;
     // What the load's plan bills resident: the trunk, the Engram row caches and the MLX buffer pool. The DSpark stages
     // and the vision tower stay out of a kld load.
-    const resident = try dsv_source.residentBytes(io, a, model_dir) +| @import("dsv41_bill.zig").engramHostPlanForConfig(cfg).totalBytes() +| cfg.expertPoolBytes();
+    const resident = try dsv_source.residentBytes(io, a, model_dir) +| dsv_w.upper.engramHostBytes(cfg) +| cfg.expertPoolBytes();
     return floorBudget(&dc, resident, try dsv_stream.expertBytes(&dc));
 }
 
@@ -798,8 +797,8 @@ pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Opt
 
 pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
     _ = try mode.check();
-    const m = dsv41_state.modelOf(&l.xfm) orelse return error.Dsv41ModelMissing;
-    const stream = dsv41_state.expertsOf(&l.xfm) orelse return error.Dsv41ModelMissing;
+    const m = dsv_w.upper.modelOf(&l.xfm) orelse return error.Dsv41ModelMissing;
+    const stream = dsv_w.upper.expertsOf(&l.xfm) orelse return error.Dsv41ModelMissing;
     const dc = &m.cfg;
     const cwd = std.Io.Dir.cwd();
     if (cwd.access(io, opts.out_dir, .{})) |_| return error.Dsv41CaptureOutputExists else |err| if (err != error.FileNotFound) return err;
@@ -1360,7 +1359,7 @@ test "deepseek_v41 layer-major capture equals the window-major forward byte for 
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const m = dsv41_state.modelOf(&tiny.loaded.xfm).?;
+    const m = dsv_w.upper.modelOf(&tiny.loaded.xfm).?;
     const layers = m.cfg.layers;
 
     var first_dir: ?[]const u8 = null;
@@ -1431,7 +1430,7 @@ test "deepseek_v41 layer-major capture equals the window-major forward byte for 
             }
         }
     }
-    try testing.expect(dsv_stream.streamPinnedLeases(dsv41_state.expertsOf(&tiny.loaded.xfm).?) > 0);
+    try testing.expect(dsv_stream.streamPinnedLeases(dsv_w.upper.expertsOf(&tiny.loaded.xfm).?) > 0);
 }
 
 test "deepseek_v41 layer-major logits are the generic window-major capture's fixture, file for file (DSV41_TINY)" {
@@ -1495,7 +1494,7 @@ test "deepseek_v41 layer-major capture interrupted inside a batch resumes to the
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const layers = dsv41_state.modelOf(&tiny.loaded.xfm).?.cfg.layers;
+    const layers = dsv_w.upper.modelOf(&tiny.loaded.xfm).?.cfg.layers;
 
     try runTiny(a, io, root, tiny, "t1747-whole", 3, 4);
     // Batch one is windows 0..2: 2 + 4 + 3 chunk passes per layer.
@@ -1684,7 +1683,7 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const m = dsv41_state.modelOf(&tiny.loaded.xfm).?;
+    const m = dsv_w.upper.modelOf(&tiny.loaded.xfm).?;
     const layers = m.cfg.layers;
     var tokens: usize = 0;
     for (windows) |w| tokens += w.len;
@@ -1810,7 +1809,7 @@ test "deepseek_v41 layer-major capture on the composed op chains writes the imat
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const m = dsv41_state.modelOf(&tiny.loaded.xfm).?;
+    const m = dsv_w.upper.modelOf(&tiny.loaded.xfm).?;
     const orig_fused = m.fused;
     m.fused = false;
     defer m.fused = orig_fused;
@@ -1996,7 +1995,7 @@ test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY
 
     var quiet: kld.Out = .{ .silent = true };
     const teacher = try std.fmt.allocPrint(arena, "{s}/teacher", .{root});
-    dsv41_model.setFused(dsv41_state.modelOf(&loaded.xfm).?, true);
+    dsv41_model.setFused(dsv_w.upper.modelOf(&loaded.xfm).?, true);
     try kld.runCapture(io, allocator, &loaded, .{ .model_dir = root, .prompts = try std.fmt.allocPrint(arena, "{s}/prompts.jsonl", .{root}), .out_dir = teacher, .tokens = 4, .no_template = true }, &quiet);
     var base = try fixture_mod.readBaseline(allocator, io, teacher);
     defer base.deinit();

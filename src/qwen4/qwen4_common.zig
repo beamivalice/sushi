@@ -9,6 +9,7 @@ pub fn fcQ8Enabled() bool {
 }
 
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../tensor.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -27,12 +28,14 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const QsaHeadMarkSet = trunk_mod.QsaHeadMarkSet;
 const ProfClock = trunk_mod.ProfClock;
 const constTableAs = trunk_mod.constTableAs;
+const decodeRowsProjection = trunk_mod.decodeRowsProjection;
 const diagEnvOn = trunk_mod.diagEnvOn;
 const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const log = trunk_mod.log;
 const ropeAngleRows = trunk_mod.ropeAngleRows;
 const scalarOf = trunk_mod.scalarOf;
 const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
+const VerifyProjectionKind = trunk_mod.VerifyProjectionKind;
 
 /// Maximum summed decode/verify tokens eligible for joined projections and a single joined lm_head projection
 /// on Sushi Cooler (64 on M5 NAX, 32 on SIMD).
@@ -52,16 +55,36 @@ pub var mtp_verify_moe_group_last_ops: u64 = 0;
 pub var mtp_head_force_batched_override: ?bool = null;
 pub var mtp_verify_gdn_rows_calls: u64 = 0;
 pub var mtp_verify_gdn_output_calls: u64 = 0;
-pub var mtp_verify_attn_rows_calls: u64 = 0;
-pub var mtp_verify_attn_output_calls: u64 = 0;
 pub var mtp_verify_lmhead_rows_calls: u64 = 0;
-/// Joined row groups whose trellis projections ran as one launch over every row.
-pub var trellis_rows_joined: u64 = 0;
 pub var qwen4_rows_logged: bool = false;
 pub var verify_fault_after_ple_row: ?usize = null;
 pub var qwen4_batched_ladder_engaged = false;
 /// One-shot `[batched-prefill]` engaged line for packed multi-prompt prefill (`forwardQwen4PrefillRows`).
 pub var qwen4_packed_prefill_logged: bool = false;
+
+/// Cross-unit shared Qwen4 trace, standin, env-cache, and verify-row counters (`qwen4_forward.o` <-> `qwen4_attn.o`).
+pub const SharedState = struct {
+    qwen4_trace: ?*Qwen4Trace = null,
+    standin_cached: ?Standin = null,
+    qwen4_standin_override: if (@import("build_options").test_seams) ?Standin else void = if (@import("build_options").test_seams) null else {},
+    qwen4_no_pooled_env: ?bool = null,
+    qwen4_debug_scores_env: ?bool = null,
+    qwen4_profile_qsa_env: ?bool = null,
+    trellis_rows_joined: u64 = 0,
+    mtp_verify_attn_rows_calls: u64 = 0,
+    mtp_verify_attn_output_calls: u64 = 0,
+    attn_prof_on: ?bool = null,
+    attn_prof_active: bool = false,
+    attn_prof_clock: ProfClock = undefined,
+    attn_prof_ns: [4]u64 = @splat(0),
+    attn_prof_layers: u32 = 0,
+};
+
+pub const state_cell = shared_cell.SharedOwned(.qwen4_forward, SharedState, "qwen4_common_state", .{});
+
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 // ── Pointers to one MTP head's live runtime (shared with qwen4_store) ──
 
@@ -206,10 +229,6 @@ pub fn qkAngleFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional
 
 // ── Trace, standins & profiling diagnostics ──
 
-/// Test hook: layer-0 intermediates of the qwen4 forward (fixture bisect).
-/// The oracle test's per-layer tap of the forward's intermediates; null outside it.
-pub var qwen4_trace: ?*Qwen4Trace = null;
-
 pub const Qwen4Trace = struct {
     mixed_attn: mlx.mlx_array = .{ .ctx = null },
     inj_attn: mlx.mlx_array = .{ .ctx = null },
@@ -249,12 +268,10 @@ pub const Qwen4Trace = struct {
 /// in-situ fwd-ubench reports what that block costs. Diagnostic only.
 pub const Standin = packed struct(u16) { gdn: bool = false, attn: bool = false, mlp: bool = false, gdn_recur: bool = false, gdn_proj: bool = false, attn_qsa: bool = false, attn_sdpa: bool = false, hc: bool = false, moe_shared: bool = false, moe_router: bool = false, moe_gateup: bool = false, moe_down: bool = false, _pad: u4 = 0 };
 
-pub var standin_cached: ?Standin = null;
-pub var qwen4_standin_override: if (@import("build_options").test_seams) ?Standin else void = if (@import("build_options").test_seams) null else {};
-
 pub fn qwen4Standin() Standin {
-    if (comptime @import("build_options").test_seams) if (qwen4_standin_override) |v| return v;
-    if (standin_cached) |v| return v;
+    const st = shared();
+    if (comptime @import("build_options").test_seams) if (st.qwen4_standin_override) |v| return v;
+    if (st.standin_cached) |v| return v;
     var v = Standin{};
     if (std.c.getenv("QWEN4_STANDIN")) |raw| {
         var it = std.mem.splitScalar(u8, std.mem.sliceTo(raw, 0), ',');
@@ -273,7 +290,7 @@ pub fn qwen4Standin() Standin {
             if (std.mem.eql(u8, tok, "moe_down")) v.moe_down = true;
         }
     }
-    standin_cached = v;
+    st.standin_cached = v;
     return v;
 }
 
@@ -283,10 +300,7 @@ pub fn qwen4Standin() Standin {
 pub var qwen4_stream_f32_env: ?bool = null;
 
 /// Caches for the qwen4 per-layer diagnostic switches: a `getenv` per layer per forward is a libc scan of the environ block.
-pub var qwen4_no_pooled_env: ?bool = null;
-pub var qwen4_debug_scores_env: ?bool = null;
 pub var qwen4_profile_fwd_env: ?bool = null;
-pub var qwen4_profile_qsa_env: ?bool = null;
 pub var expert_defer_sync_env: ?bool = null;
 var qwen4_opcount_env: ?bool = null;
 
@@ -378,11 +392,14 @@ pub const Qwen4FwdProf = struct {
 
 pub const Qwen4AttnProf = struct {
     pub const Stage = enum(u2) { indexer, proj, qsa, tail };
-    pub var on: ?bool = null;
-    pub var active = false;
-    pub var clock: ProfClock = undefined;
-    pub var ns: [4]u64 = @splat(0);
-    pub var layers: u32 = 0;
+
+    pub inline fn isActive() bool {
+        return shared().attn_prof_active;
+    }
+
+    pub inline fn setActive(v: bool) void {
+        shared().attn_prof_active = v;
+    }
 
     pub fn sync(arr: mlx.mlx_array) void {
         if (arr.ctx == null) return;
@@ -390,35 +407,39 @@ pub const Qwen4AttnProf = struct {
     }
 
     pub fn begin(x: mlx.mlx_array, seq_len: c_int) bool {
-        if (on == null) on = diagEnvOn("SUSHI_PROFILE_ATTN");
-        if (!on.? or seq_len <= 16) return false;
+        const st = shared();
+        if (st.attn_prof_on == null) st.attn_prof_on = diagEnvOn("SUSHI_PROFILE_ATTN");
+        if (!st.attn_prof_on.? or seq_len <= 16) return false;
         sync(x);
-        clock = ProfClock.init();
-        active = true;
-        layers += 1;
+        st.attn_prof_clock = ProfClock.init();
+        st.attn_prof_active = true;
+        st.attn_prof_layers += 1;
         return true;
     }
 
     pub fn lap(arr: mlx.mlx_array, stage: Stage) void {
+        const st = shared();
         sync(arr);
-        ns[@backingInt(stage)] += clock.lap();
+        st.attn_prof_ns[@backingInt(stage)] += st.attn_prof_clock.lap();
     }
 
     pub fn flush(seq_len: c_int, kv: usize) void {
-        if (layers == 0) return;
+        const st = shared();
+        if (st.attn_prof_layers == 0) return;
         const ms = struct {
             fn f(n: u64) f64 {
                 return @as(f64, @floatFromInt(n)) / 1e6;
             }
         }.f;
-        log.info("[qwen4-attn] S={d} kv={d} layers={d} indexer {d:.3} ms  proj+rope+kv {d:.3} ms  qsa {d:.3} ms  gate+o_proj {d:.3} ms\n", .{ seq_len, kv, layers, ms(ns[0]), ms(ns[1]), ms(ns[2]), ms(ns[3]) });
+        log.info("[qwen4-attn] S={d} kv={d} layers={d} indexer {d:.3} ms  proj+rope+kv {d:.3} ms  qsa {d:.3} ms  gate+o_proj {d:.3} ms\n", .{ seq_len, kv, st.attn_prof_layers, ms(st.attn_prof_ns[0]), ms(st.attn_prof_ns[1]), ms(st.attn_prof_ns[2]), ms(st.attn_prof_ns[3]) });
         reset();
     }
 
     pub fn reset() void {
-        active = false;
-        ns = @splat(0);
-        layers = 0;
+        const st = shared();
+        st.attn_prof_active = false;
+        st.attn_prof_ns = @splat(0);
+        st.attn_prof_layers = 0;
     }
 };
 
@@ -817,4 +838,77 @@ pub fn applyStandaloneLoraInto(s: mlx.mlx_stream, base: *mlx.mlx_array, x: mlx.m
     var p = pair;
     p.r_off = 0;
     try applyStackedMidUpInto(s, base, mid, p);
+}
+
+// ── Joined decode/verify projection helpers shared between `qwen4_forward.o` and `qwen4_attn.o` ──
+
+pub const VerifyRowsKind = enum { attention, gdn };
+
+pub const AttnVerifyInputs = struct {
+    q: mlx.mlx_array = .{},
+    k: mlx.mlx_array = .{},
+    v: mlx.mlx_array = .{},
+
+    pub fn deinit(self: *AttnVerifyInputs) void {
+        inline for (.{ "q", "k", "v" }) |name| {
+            if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
+        }
+    }
+
+    pub fn slice(self: *const AttnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !AttnVerifyInputs {
+        var result: AttnVerifyInputs = .{};
+        errdefer result.deinit();
+        inline for (.{ "q", "k", "v" }) |name| {
+            const value = @field(self, name);
+            try mlx.check(mlx.mlx_slice(&@field(result, name), value, &.{ 0, start, 0 }, 3, &.{ 1, start + width, mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+        }
+        return result;
+    }
+};
+
+/// Loop passes feed these projections back into the router. Keep the dynamic
+/// joined pipeline but use the exact row chunks for unstacked banks too.
+pub fn projectJoinedTrellisWith(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, loop_active: bool) !mlx.mlx_array {
+    if (loop_active) return self.qmatmul(x, lin);
+    return self.qmatmulJoinedTrellis(x, lin);
+}
+
+/// Keep the stacked inputs to repeated loop passes on the solo BF16 path
+/// without disabling the width-independent pipelines for joined rows.
+pub fn projectJoinedStackWith(self: *Trunk, comptime kind: VerifyRowsKind, joined: mlx.mlx_array, w: anytype, projections: anytype, loop_active: bool) !bool {
+    const stack = (if (kind == .attention) w.qkv_stack else w.qkvz_stack) orelse return true;
+    const names = if (kind == .attention) .{ "q", "k", "v" } else .{ "qkv", "z" };
+    const dec = self.config.trunk_quant orelse return error.TrunkQuantMissing;
+    const shape = mlx.getShape(joined);
+    var outs: [names.len]mlx.mlx_array = undefined;
+    if (shape[1] > sushi_trellis.project_rows.ROWS_NAX_BF16_MAX and loop_active) {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, joined, &.{ shape[1], shape[2] }, 2, self.s));
+        try sushi_trellis.linear.linearSharedWith(self.s, flat, stack, dec, &outs, .{
+            .rows = .{ .exact = true, .wide = true, .i8_row32 = false },
+        });
+        defer for (outs) |out| {
+            _ = mlx.mlx_array_free(out);
+        };
+        inline for (names, outs) |name, out| {
+            try mlx.check(mlx.mlx_reshape(&@field(projections.*, name), out, &.{ 1, shape[1], mlx.getShape(out)[1] }, 3, self.s));
+        }
+    } else {
+        if (!try trunk_stq.sharedProject(self.s, joined, stack, dec, &outs, self.wideRows())) return false;
+        inline for (names, outs) |name, out| @field(projections.*, name) = out;
+    }
+    return true;
+}
+
+pub fn projectRows(s: mlx.mlx_stream, comptime decode: bool, comptime kind: VerifyRowsKind, x: mlx.mlx_array, lin: *const Linear, widths: []const c_int) !?mlx.mlx_array {
+    const pk: VerifyProjectionKind = switch (kind) {
+        .attention => .attention,
+        .gdn => .gdn,
+    };
+    const a = switch (lin.*) {
+        .affine => |a| a,
+        else => return null,
+    };
+    return if (decode) decodeRowsProjection(s, x, a.w, a.s, a.b, widths) else verifyJoinedProjection(s, x, a.w, a.s, a.b, widths, pk);
 }

@@ -99,10 +99,10 @@ pub fn qsaScoreFusedOffGuard() struct {
 /// The incidents these bills reproduce ran an engine that rebuilt the whole kv8 cache per layer.
 pub fn qsaWholeRebuildGuard() struct {
     pub fn deinit(_: @This()) void {
-        qwen4_qsa_state.qsa_attn_kernel_override = null;
+        qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
     }
 } {
-    qwen4_qsa_state.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     return .{};
 }
 
@@ -1180,9 +1180,9 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     // A short prompt never rebuilds more than it stores.
     try t.expectEqual(@as(u64, 1000) * layer_bytes, kvDequantScratchBytes(&cfg, 1000, 16));
     // Either kill switch brings the whole-cache rebuild (the generic term) back.
-    qwen4_qsa_state.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
-    qwen4_qsa_state.qsa_attn_kernel_override = null;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
     qwen4_qsa_gather.qsa_gather_override = false;
     defer qwen4_qsa_gather.qsa_gather_override = null;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
@@ -4558,4 +4558,46 @@ test "qwen4 cross-unit seam: OffloadVTable uses err_name.Result / C-ABI and qwen
     try t.expect(!@hasDecl(qwen4_offload, "registerForTrunk"));
     try t.expect(!@hasDecl(qwen4_offload, "runtimeForTrunk"));
     try t.expect(!@hasDecl(qwen4_offload, "unregisterForTrunk"));
+}
+
+test "qwen4 router_pf_nax switch invalidates warm pipelines" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const cfg = coolerFlashNext();
+    const scope = @import("arch.zig").coolerPipelineScope;
+    const t = std.testing;
+    const name: [*:0]const u8 = "SUSHI_ROUTER_PF_NAX";
+    const prev = if (std.c.getenv(name)) |p| try t.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer if (prev) |p| t.allocator.free(p);
+    defer _ = if (prev) |p| env.setenv(name, p, 1) else env.unsetenv(name);
+    try t.expectEqual(0, env.setenv(name, "0", 1));
+    const off = scope(&cfg);
+    try t.expectEqual(0, env.setenv(name, "1", 1));
+    try t.expect(!std.mem.eql(u8, &off, &scope(&cfg)));
+}
+
+test "router_pf_nax rejects bad K alignment and signed tile overflow" {
+    const rpf = @import("../router_pf_nax.zig");
+    const t = std.testing;
+    try t.expect(rpf.layoutOk(77, 136, 70, rpf.MIN_ROWS));
+    try t.expect(rpf.layoutOk(1, 8, 1, 1));
+    try t.expect(!rpf.layoutOk(64, 2048, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 124, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(std.math.maxInt(c_int), 2048, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, std.math.maxInt(c_int) - 7, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 2048, std.math.maxInt(c_int), rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 1 << 27, 64, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 64, 1 << 27, rpf.MIN_ROWS));
+}
+
+test "router_pf_nax keeps softmax normalization in logits precision before the expert cast" {
+    const score = @import("../trunk_moe.zig").routingScoreDtype;
+    const dt = @import("../tensor.zig").mlx_dtype;
+    for ([_]dt{ .bfloat16, .float16 }) |activation| {
+        try std.testing.expectEqual(dt.float32, score(false, .float32));
+        try std.testing.expectEqual(activation, score(false, activation));
+        try std.testing.expectEqual(dt.float32, score(true, activation));
+    }
 }

@@ -35,7 +35,6 @@ const msvQmvRows = moe_gqmv.msvQmvRows;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 
 pub var mtp_coarse_pair_dispatches: u64 = 0;
-pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
 
 const bf16Trunc = test_support.bf16Trunc;
 const evalToF32 = test_support.evalToF32;
@@ -358,7 +357,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
     }
     if (total != xs[1] or total > 64) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
-    mtp_verify_kernel_calls[0] +%= 1;
+    shared().mtp_verify_kernel_calls[0] +%= 1;
     return value;
 }
 
@@ -1585,10 +1584,10 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
             const total: usize = c.slots * @as(usize, @intCast(c.width));
             const gx = try mlx.newData(gxh.ptr, &.{ 1, @intCast(total), gk }, .bfloat16);
             defer _ = mlx.mlx_array_free(gx);
-            const calls_before = mtp_verify_kernel_calls[0];
+            const calls_before = shared().mtp_verify_kernel_calls[0];
             const joined = (try verifyJoinedProjection(s, gx, gw, gsc, gbi, wts[0..c.slots], .gdn)) orelse return error.VerifyJoinedDeclined;
             defer _ = mlx.mlx_array_free(joined);
-            try testing.expect(mtp_verify_kernel_calls[0] > calls_before);
+            try testing.expect(shared().mtp_verify_kernel_calls[0] > calls_before);
             const gx4 = try mlx.newData(gxh.ptr, &.{ 1, 1, @intCast(total), gk }, .bfloat16);
             defer _ = mlx.mlx_array_free(gx4);
             const serial_g4 = try serialRows(s, gx4, gw, gsc, gbi, 8, 64, total);

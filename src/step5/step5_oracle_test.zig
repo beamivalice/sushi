@@ -492,7 +492,7 @@ fn verifyTextOracle(use_gpu_kernels: bool, force_nax_mode: ?bool, strict_e2e_tok
     // 3. Full end-to-end prefill + 8 greedy decode steps.
     var req = model.newRequest(.dense);
     defer req.deinit();
-    const prefill_logits = try model.forward(&o, &req, ids, .{ .all_logits = false });
+    const prefill_logits = try step5_model.forwardImpl(model, &o, &req, ids, .{ .all_logits = false });
     const pl_h = try hostF32(&o, prefill_logits);
     var cur_tok = argmaxRow(pl_h[0..vocab]);
     try testing.expectEqual(@as(u32, @intCast(dec_ids_i32[0])), cur_tok);
@@ -501,7 +501,7 @@ fn verifyTextOracle(use_gpu_kernels: bool, force_nax_mode: ?bool, strict_e2e_tok
         var so: Ops = .{ .s = s };
         defer so.deinit();
         const tok_s = [_]u32{if (strict_e2e_tokens) cur_tok else @intCast(dec_ids_i32[step])};
-        const sl = try model.forward(&so, &req, &tok_s, .{ .all_logits = true });
+        const sl = try step5_model.forwardImpl(model, &so, &req, &tok_s, .{ .all_logits = true });
         const sl_h = try hostF32(&so, sl);
         const nxt = argmaxRow(sl_h[0..vocab]);
         if (step + 1 < dec_ids_i32.len) {
@@ -632,13 +632,13 @@ test "step5 oracle: chunked prefill across sliding window and DSA region boundar
     // 2. End-to-end chunked prefill + 4 greedy decode steps match single-chunk & oracle!
     var req_full = model.newRequest(.dense);
     defer req_full.deinit();
-    _ = try model.forward(&o, &req_full, ids, .{ .all_logits = false });
+    _ = try step5_model.forwardImpl(model, &o, &req_full, ids, .{ .all_logits = false });
 
     var req_chunk = model.newRequest(.dense);
     defer req_chunk.deinit();
     var last_chunk_logits: Arr = undefined;
     for (spans) |sp| {
-        last_chunk_logits = try model.forward(&o, &req_chunk, ids[sp[0]..sp[1]], .{ .all_logits = false });
+        last_chunk_logits = try step5_model.forwardImpl(model, &o, &req_chunk, ids[sp[0]..sp[1]], .{ .all_logits = false });
     }
     const cl_h = try hostF32(&o, last_chunk_logits);
     var cur_tok = argmaxRow(cl_h[0..vocab]);
@@ -648,8 +648,8 @@ test "step5 oracle: chunked prefill across sliding window and DSA region boundar
         var so: Ops = .{ .s = s };
         defer so.deinit();
         const tok_s = [_]u32{cur_tok};
-        const dec_full = try model.forward(&so, &req_full, &tok_s, .{ .all_logits = true });
-        const dec_chunk = try model.forward(&so, &req_chunk, &tok_s, .{ .all_logits = true });
+        const dec_full = try step5_model.forwardImpl(model, &so, &req_full, &tok_s, .{ .all_logits = true });
+        const dec_chunk = try step5_model.forwardImpl(model, &so, &req_chunk, &tok_s, .{ .all_logits = true });
         try expectL2Close("chunked_vs_single_decode_logits", &so, dec_chunk, dec_full, 2.5e-2);
         const nxt = argmaxRow((try hostF32(&so, dec_chunk))[0..vocab]);
         try testing.expectEqual(@as(u32, @intCast(dec_ids_i32[step + 1])), nxt);
@@ -722,16 +722,16 @@ test "step5 oracle: KV quantization (kv8, kv6, kv4) stays close to BF16 prefill 
     // 2. Full E2E 2-chunk prefill + decode for kv8 matches BF16 2-chunk closely with identical greedy argmax!
     var req_bf = model.newRequest(.dense);
     defer req_bf.deinit();
-    _ = try model.forward(&o, &req_bf, ids[0..24], .{ .all_logits = false });
-    _ = try model.forward(&o, &req_bf, ids[24..], .{ .all_logits = false });
-    const ref_dec = try model.forward(&o, &req_bf, &tok0, .{ .all_logits = true });
+    _ = try step5_model.forwardImpl(model, &o, &req_bf, ids[0..24], .{ .all_logits = false });
+    _ = try step5_model.forwardImpl(model, &o, &req_bf, ids[24..], .{ .all_logits = false });
+    const ref_dec = try step5_model.forwardImpl(model, &o, &req_bf, &tok0, .{ .all_logits = true });
     const ref_pred = argmaxRow((try hostF32(&o, ref_dec))[0..vocab]);
 
     var req_q8 = model.newRequest(.{ .scheme = .affine, .bits = 8, .group_size = 64 });
     defer req_q8.deinit();
-    _ = try model.forward(&o, &req_q8, ids[0..24], .{ .all_logits = false });
-    _ = try model.forward(&o, &req_q8, ids[24..], .{ .all_logits = false });
-    const q8_dec = try model.forward(&o, &req_q8, &tok0, .{ .all_logits = true });
+    _ = try step5_model.forwardImpl(model, &o, &req_q8, ids[0..24], .{ .all_logits = false });
+    _ = try step5_model.forwardImpl(model, &o, &req_q8, ids[24..], .{ .all_logits = false });
+    const q8_dec = try step5_model.forwardImpl(model, &o, &req_q8, &tok0, .{ .all_logits = true });
     try expectL2Close("kv8_e2e_decode", &o, q8_dec, ref_dec, 5e-2);
     try testing.expectEqual(ref_pred, argmaxRow((try hostF32(&o, q8_dec))[0..vocab]));
 }
@@ -763,7 +763,7 @@ test "step5 oracle: vision tower (overview + bilinear crop), projector, multimod
     // 1. Overview stage-by-stage parity (grid == base_grid = 8x8).
     var ov_blocks: [2]Arr = undefined;
     var ov_stages: step5_vision.Stages = .{ .blocks = &ov_blocks };
-    const ov_proj = try model.encodeImages(&o, ov_px, &ov_stages);
+    const ov_proj = try step5_model.encodeImagesImpl(model, &o, ov_px, &ov_stages);
     try expectRelClose("overview_ln_pre", &o, ov_stages.ln_pre.?, try tiny.vref("overview_ln_pre_out", .{}), 2e-2);
     try expectRelClose("overview_block_0", &o, ov_blocks[0], try tiny.vref("overview_block_0_out", .{}), 2.5e-2);
     try expectRelClose("overview_block_1", &o, ov_blocks[1], try tiny.vref("overview_block_1_out", .{}), 2.5e-2);
@@ -775,7 +775,7 @@ test "step5 oracle: vision tower (overview + bilinear crop), projector, multimod
     // 2. Crop stage-by-stage parity (grid = 4x4 != base_grid = 8x8 -> exercises bilinear posemb resample!).
     var cr_blocks: [2]Arr = undefined;
     var cr_stages: step5_vision.Stages = .{ .blocks = &cr_blocks };
-    const cr_proj = try model.encodeImages(&o, crop_px, &cr_stages);
+    const cr_proj = try step5_model.encodeImagesImpl(model, &o, crop_px, &cr_stages);
     try expectRelClose("crop_ln_pre", &o, cr_stages.ln_pre.?, try tiny.vref("crop_ln_pre_out", .{}), 2e-2);
     try expectRelClose("crop_block_0", &o, cr_blocks[0], try tiny.vref("crop_block_0_out", .{}), 2.5e-2);
     try expectRelClose("crop_block_1", &o, cr_blocks[1], try tiny.vref("crop_block_1_out", .{}), 2.5e-2);
@@ -785,7 +785,7 @@ test "step5 oracle: vision tower (overview + bilinear crop), projector, multimod
     try expectRelClose("crop_proj", &o, cr_proj, try tiny.vref("crop_proj_out", .{}), 2.5e-2);
 
     // 3. Merged multimodal embeddings [crop0, crop1, overview].
-    const merged = try model.getMultimodalEmbeddings(&o, ov_px, crop_px, np_u32);
+    const merged = try step5_model.getMultimodalEmbeddingsImpl(model, &o, ov_px, crop_px, np_u32);
     try expectRelClose("merged_image_embeds", &o, merged, try tiny.vref("merged_image_embeds", .{}), 2.5e-2);
 
     // 4. Full multimodal spliced prefill + 4 greedy decode steps (all 4 tokens must match PyTorch oracle!).
@@ -797,7 +797,7 @@ test "step5 oracle: vision tower (overview + bilinear crop), projector, multimod
 
     var req = model.newRequest(.dense);
     defer req.deinit();
-    const mm_logits = try model.forwardSpliced(&o, &req, mm_ids, merged, .{ .all_logits = true });
+    const mm_logits = try step5_model.forwardSplicedImpl(model, &o, &req, mm_ids, merged, .{ .all_logits = true });
 
     const vocab: usize = tiny.config.vocab_size;
     const ml_host = try hostF32(&o, mm_logits);
@@ -808,7 +808,7 @@ test "step5 oracle: vision tower (overview + bilinear crop), projector, multimod
         var so: Ops = .{ .s = s };
         defer so.deinit();
         const tok_slice = [_]u32{cur_tok};
-        const sl = try model.forward(&so, &req, &tok_slice, .{ .all_logits = true });
+        const sl = try step5_model.forwardImpl(model, &so, &req, &tok_slice, .{ .all_logits = true });
         const sl_host = try hostF32(&so, sl);
         const next_tok = argmaxRow(sl_host[0..vocab]);
         if (step + 1 < mm_dec_i32.len) {

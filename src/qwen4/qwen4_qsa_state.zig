@@ -6,6 +6,7 @@ const arch_msl = @import("msl.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const err_name = @import("../err_name.zig");
 const mlx = @import("../tensor.zig");
 const mlx_pages = @import("../tensor_pages.zig");
@@ -2057,10 +2058,20 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
 
 // ── Shared Tier 0 QSA arm meters, switches, and probe utilities ──
 
-pub var qsa_attn_kernel_override: ?bool = null;
+pub const StateGlobals = struct {
+    qsa_attn_kernel_override: ?bool = null,
+    qsa_engaged_bits: OneShotBits = .{},
+    qsa_score_incremental_appends: usize = 0,
+};
+
+pub const state_cell = shared_cell.SharedOwned(.qwen4_attn, StateGlobals, "qwen4_qsa_state_globals", .{});
+
+pub inline fn shared() *StateGlobals {
+    return state_cell.get();
+}
 
 pub fn qsaAttnKernelEnabled() bool {
-    return qsa_attn_kernel_override orelse true;
+    return shared().qsa_attn_kernel_override orelse true;
 }
 
 /// One-shot gate keyed by a small bit index. `take` returns true the FIRST
@@ -2134,8 +2145,6 @@ pub const QsaDecline = struct {
 pub const QsaArmCounts = qwen4_state.QsaArmCounts;
 
 /// Engagement meters, one-shot per (arm, width bucket): bit = arm*4 + bucket.
-pub var qsa_engaged_bits: OneShotBits = .{};
-
 pub fn qsaEngagedBit(arm: QsaArm, seq_len: c_int) u5 {
     return @as(u5, @backingInt(arm)) * 4 + @as(u5, qsaWidthBucket(seq_len));
 }
@@ -2162,8 +2171,6 @@ pub fn qsaProbeBitEqual(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) b
 }
 
 // ── Live QSA ring, pooled-bank, and score-bank buffer management ──
-
-pub var qsa_score_incremental_appends: usize = 0;
 
 /// `n` columns of the block-score matmul's key operand: `[B, 1, hd, n]` f32, the pooled
 /// bank transposed and up-cast.
@@ -2211,7 +2218,7 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
             defer _ = mlx.mlx_array_free(cols);
             try capBufAppend(self.s, &acc.score_buf, &acc.score_bank, &acc.score_blocks, cols, 3, hold, ratio);
             qwen4_state.of(self).qsa_score_bank_builds += 1;
-            qsa_score_incremental_appends += 1;
+            shared().qsa_score_incremental_appends += 1;
             return acc.score_bank;
         }
     }
@@ -5325,7 +5332,7 @@ test "qsa score bank: incremental column append matches a from-scratch rebuild" 
     var incr: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qsaAccelSlot(.{ .end_rows = test_request_end }) };
     defer ssmFreeQsaState(&incr);
 
-    const before = qsa_score_incremental_appends;
+    const before = shared().qsa_score_incremental_appends;
     var nb: c_int = 0;
     var step_i: usize = 0;
     while (step_i < 24) : (step_i += 1) {
@@ -5337,7 +5344,7 @@ test "qsa score bank: incremental column append matches a from-scratch rebuild" 
         nb += add;
         _ = try qsaScoreBank(&t, &incr, batch, nb, hd);
     }
-    try testing.expectEqual(before + 23, qsa_score_incremental_appends);
+    try testing.expectEqual(before + 23, shared().qsa_score_incremental_appends);
     try testing.expect(mlx.getShape(qsaAccelConst(&incr).score_buf.array)[3] > nb);
     const bank_inc = try qsaScoreBank(&t, &incr, batch, nb, hd);
     const bank_scratch = try qsaScoreBank(&t, &scratch, batch, nb, hd);
@@ -5356,7 +5363,7 @@ test "qsa score bank: incremental column append matches a from-scratch rebuild" 
         try mlx.check(mlx.mlx_astype(&k32, kt, .float32, s));
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(bank_inc, k32, s));
     }
-    try testing.expect(qsa_score_incremental_appends > before);
+    try testing.expect(shared().qsa_score_incremental_appends > before);
 }
 
 test "qsa history: a restore-shaped re-seed lands AT the reservation, so the append never grows" {

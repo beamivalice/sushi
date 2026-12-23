@@ -3,7 +3,7 @@
 
 Parses `size -m <unit.o>` `__text` bytes and enforces `--max-mib` (default 1.35 MiB,
 skipping `bento*.o` unless `--all` is passed), and verifies zero `crypto.tls` symbols
-outside `host_http.o` (or `host.o` before Wave C2a splits `host_http.o` out of `host.o`).
+outside `host_net_tls.o` (or `host_http.o` / `host.o` on earlier splits).
 
 Usage:
   python3 scripts/unit_text_budget.py [--max-mib 1.35] [--all] [zig-out/units]
@@ -90,7 +90,7 @@ def main(argv):
         return 2
 
     basenames = {os.path.basename(p) for p in objs}
-    tls_owner = "host_http.o" if "host_http.o" in basenames else "host.o"
+    tls_owner = "host_net_tls.o" if "host_net_tls.o" in basenames else ("host_http.o" if "host_http.o" in basenames else "host.o")
     max_bytes = int(args.max_mib * 1024 * 1024)
 
     rows = []

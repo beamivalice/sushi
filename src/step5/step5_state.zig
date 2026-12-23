@@ -7,22 +7,17 @@ const api = @import("../tensor/api.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const step5_config = @import("step5_config.zig");
-const step5_model = @import("step5_model.zig");
-const step5_mtp = @import("step5_mtp.zig");
-const expectError = @import("../test_expect.zig").expectError;
+const types = @import("step5_types.zig");
+const fwd_call = @import("step5_forward_call.zig");
 
 pub var joined_ticks_for_test: u64 = 0;
 pub var group_ticks_for_test: u64 = 0;
 
 /// An open speculative verify round's rollback mark and verified token block (`[t1, drafts...]`).
-pub const Verify = struct {
-    mark: ?step5_model.Model.Mark = null,
-    ids: [16]u32 = @splat(0),
-    n: usize = 0,
-};
+pub const Verify = types.Verify;
 
 pub const Ctx = struct {
-    request: ?*step5_model.Request = null,
+    request: ?*types.Request = null,
 
     pub fn verifyRowsMax(config: *const @import("../model.zig").ModelConfig) usize {
         const max_d: usize = if (step5_config.ofPtr(config)) |c|
@@ -52,20 +47,20 @@ pub fn ctxOfConst(c: *const trunk.ForwardCtx) *const Ctx {
     return c.arch_ctx.get(Ctx) orelse &empty_ctx;
 }
 
-pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*step5_model.Request {
+pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*types.Request {
     return if (ctx.arch_ctx.get(Ctx)) |c| c.request else null;
 }
 
 pub const State = struct {
-    model: ?*step5_model.Model = null,
+    model: ?*types.Model = null,
     weights: ?*model_weights.Weights = null,
     /// The loader's map, keeping the vision tower and projector tensors (`takeWeights`) for as long as the model.
     loader_weights: ?*const model_weights.Weights = null,
     /// MTP-3 drafter, when the checkpoint ships MTP weights and MTP is enabled.
-    drafter: ?step5_mtp.Drafter = null,
+    drafter: ?types.Drafter = null,
     /// Prefill meter mark (`SUSHI_PREFILL_UBENCH_KV`).
-    ubench_mark: ?step5_model.Model.Mark = null,
-    own_run: ?step5_model.Model.Lent = null,
+    ubench_mark: ?types.Model.Mark = null,
+    own_run: ?types.Model.Lent = null,
     /// Per-model grouped speculative scheduler state (`group_sched.Runtime`).
     group_sched: @import("../group_spec_policy.zig").GroupSchedState = .{},
 
@@ -87,9 +82,9 @@ pub const State = struct {
         }
         if (self.model) |m| {
             // Both failed loads and normal unloads detach every DSA layer before freeing its runtime.
-            const rt = @import("step5_offload.zig").unregisterForModel(m);
+            const rt = fwd_call.offloadUnregisterForModel(m);
             m.deinit();
-            if (rt) |r| r.destroy();
+            if (rt) |r| fwd_call.offloadDestroy(r);
             self.model = null;
         }
         if (self.weights) |w| {
@@ -136,12 +131,12 @@ pub fn takeWeights(allocator: std.mem.Allocator, from: *model_weights.Weights, c
 /// Drops an open verify's mark, if any; with `reset`, resets model state too (round failed mid-way).
 pub fn dropVerify(st: *State, reset: bool) void {
     const m = st.model orelse return;
-    const own: ?step5_model.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
+    const own: ?types.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
     defer if (own) |l| l.end();
     dropVerifyReq(m, m.req(), reset);
 }
 
-pub fn dropVerifyReq(m: *step5_model.Model, r: *step5_model.Request, reset: bool) void {
+pub fn dropVerifyReq(m: *types.Model, r: *types.Request, reset: bool) void {
     var v = r.verify orelse return;
     r.verify = null;
     if (v.mark) |*mk| m.dropMark(mk);
@@ -176,20 +171,20 @@ test "step5 state: takeWeights moves text tensors and leaves vision tower and pr
 
 test "step5 request: requestOf reads the bound step5_model.Request from ForwardCtx" {
     const testing = std.testing;
-    var req = try step5_model.Request.init(testing.allocator, 0);
+    var req = try types.Request.init(testing.allocator, 0);
     defer req.deinit();
     var ctx: trunk.ForwardCtx = undefined;
     ctx.arch_ctx = .{};
-    try testing.expectEqual(@as(?*step5_model.Request, null), requestOf(&ctx));
+    try testing.expectEqual(@as(?*types.Request, null), requestOf(&ctx));
     ctxOf(&ctx).request = &req;
-    try testing.expectEqual(@as(?*step5_model.Request, &req), requestOf(&ctx));
+    try testing.expectEqual(@as(?*types.Request, &req), requestOf(&ctx));
     try testing.expectEqual(@as(usize, 0), req.position());
     try testing.expectEqual(@as(u64, 0), req.residentBytes());
 }
 
 test "step5 state: Ctx.verifyRowsMax reflects num_nextn_predict_layers capped at max_mtp_layers" {
     const testing = std.testing;
-    comptime std.debug.assert(step5_config.max_mtp_layers == step5_mtp.max_layers);
+    comptime std.debug.assert(step5_config.max_mtp_layers == types.mtp_max_layers);
     const model_mod = @import("../model.zig");
     var cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl" };
     try testing.expectEqual(@as(usize, 4), Ctx.verifyRowsMax(&cfg));
@@ -206,8 +201,8 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
 
     // Build a lightweight Model shell with 2 seats (no weights needed to exercise seat lifecycle).
     const makeShell = struct {
-        fn build(alloc: std.mem.Allocator, c: step5_config.Config) !*step5_model.Model {
-            const m = try alloc.create(step5_model.Model);
+        fn build(alloc: std.mem.Allocator, c: step5_config.Config) !*types.Model {
+            const m = try alloc.create(types.Model);
             m.* = .{
                 .gpa = alloc,
                 .config = c,
@@ -225,20 +220,20 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
         const m = try makeShell(a, cfg);
         defer m.deinit();
 
-        var r1 = try step5_model.Request.init(a, 0);
+        var r1 = try types.Request.init(a, 0);
         m.takeSeat(&r1, 0);
         m.bind(&r1);
         r1.pos = 5;
         try testing.expectEqual(@as(?u8, 0), r1.seat);
-        try testing.expectEqual(@as(?*step5_model.Request, &r1), m.seats[0].holder);
+        try testing.expectEqual(@as(?*types.Request, &r1), m.seats[0].holder);
         r1.deinit();
 
-        try testing.expectEqual(@as(?*step5_model.Request, null), m.seats[0].holder);
-        try testing.expectEqual(@as(?*step5_model.Request, null), m.bound);
+        try testing.expectEqual(@as(?*types.Request, null), m.seats[0].holder);
+        try testing.expectEqual(@as(?*types.Request, null), m.bound);
         try testing.expectEqual(@as(usize, 5), m.seats[0].req.pos);
 
         // Seat 0 is clean and can be taken by a new request.
-        var r2 = try step5_model.Request.init(a, 0);
+        var r2 = try types.Request.init(a, 0);
         defer r2.deinit();
         m.takeSeat(&r2, 0);
         try testing.expectEqual(@as(usize, 5), r2.pos);
@@ -248,7 +243,7 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
     {
         const m = try makeShell(a, cfg);
 
-        var holder = try step5_model.Request.init(a, 0);
+        var holder = try types.Request.init(a, 0);
         defer holder.deinit();
         m.takeSeat(&holder, 1);
         m.bind(&holder);
@@ -256,26 +251,6 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
 
         m.deinit();
         try testing.expectEqual(@as(?u8, null), holder.seat);
-        try testing.expectEqual(@as(?*step5_model.Model, null), holder.model);
+        try testing.expectEqual(@as(?*types.Model, null), holder.model);
     }
-}
-
-test "step5 model: initWith refuses non-whole STQ swiglu_limits and missing tensors with Step-5 named errors" {
-    const testing = std.testing;
-    const a = testing.allocator;
-    const s = api.nonGpuStream();
-
-    var w = model_weights.Weights.init(a);
-    defer w.deinit();
-
-    var cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
-    // Missing weight surfaces Step5TensorMissing (not bare MissingWeight).
-    try expectError(error.Step5TensorMissing, step5_model.Model.initWith(a, cfg, &w, s, .{}));
-
-    // Non-whole swiglu_limits on an STQ expert pack fails at load time with SwigluLimitNotWhole.
-    cfg.swiglu_limits[3] = 7.5;
-    const q = try @import("step5_stq.zig").parseQuantText(a,
-        \\{"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
-    );
-    try expectError(error.SwigluLimitNotWhole, step5_model.Model.initWith(a, cfg, &w, s, .{ .quant = q }));
 }

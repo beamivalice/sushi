@@ -18,99 +18,17 @@ const hd = 128;
 const ff = 6144;
 const layers = 30;
 const eps = 1e-5;
-pub const patch = 14;
-pub const merge = 2;
-pub const edge = 1540;
-pub const features = 3 * patch * patch;
-pub const image_id = 10;
-pub const break_id = 12;
-pub const end_id = 13;
+const types = @import("mistral5_types.zig");
+pub const patch = types.vision_patch;
+pub const merge = types.vision_merge;
+pub const edge = types.vision_edge;
+pub const features = types.vision_features;
+pub const image_id = types.vision_image_id;
+pub const break_id = types.vision_break_id;
+pub const end_id = types.vision_end_id;
 
-pub const VisionConfig = struct {
-    dim: u32,
-    norm_eps: f32 = eps,
-    vision_encoder: Encoder,
-
-    pub const Encoder = struct {
-        hidden_size: u32,
-        intermediate_size: u32,
-        num_hidden_layers: u32,
-        num_attention_heads: u32,
-        num_channels: u32,
-        patch_size: u32,
-        max_image_size: u32,
-        spatial_merge_size: u32,
-        rope_theta: f32,
-        add_pre_mm_projector_layer_norm: bool,
-        mm_projector_id: enum { patch_merge },
-        adapter_bias: bool,
-        projector_gelu_tanh_approximate: bool,
-        image_token_id: u32,
-        image_break_token_id: u32,
-        image_end_token_id: u32,
-    };
-    const supported: Encoder = .{
-        .hidden_size = d,
-        .intermediate_size = ff,
-        .num_hidden_layers = layers,
-        .num_attention_heads = heads,
-        .num_channels = 3,
-        .patch_size = patch,
-        .max_image_size = edge,
-        .spatial_merge_size = merge,
-        .rope_theta = 10000,
-        .add_pre_mm_projector_layer_norm = true,
-        .mm_projector_id = .patch_merge,
-        .adapter_bias = false,
-        .projector_gelu_tanh_approximate = true,
-        .image_token_id = image_id,
-        .image_break_token_id = break_id,
-        .image_end_token_id = end_id,
-    };
-
-    pub fn init(dim: u32, norm_eps: f32) !VisionConfig {
-        if ((dim != 3072 and dim != 5632) or !(norm_eps > 0) or !std.math.isFinite(norm_eps)) return error.InvalidVisionConfig;
-        return .{ .dim = dim, .norm_eps = norm_eps, .vision_encoder = supported };
-    }
-
-    pub fn parseParamsJson(a: Allocator, bytes: []const u8) !VisionConfig {
-        const parsed = try std.json.parseFromSlice(VisionConfig, a, bytes, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        return parsed.value.validated();
-    }
-
-    fn validated(v: VisionConfig) !VisionConfig {
-        if (!std.meta.eql(v.vision_encoder, supported)) return error.InvalidVisionConfig;
-        return init(v.dim, v.norm_eps);
-    }
-
-    pub fn parseParamsObject(a: Allocator, obj: std.json.ObjectMap) !VisionConfig {
-        const parsed = try std.json.parseFromValue(VisionConfig, a, .{ .object = obj }, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        return parsed.value.validated();
-    }
-
-    pub fn apply(self: VisionConfig, config: anytype) void {
-        config.has_vision = true;
-        config.image_token_id = image_id;
-        config.qv_depth = layers;
-        config.qv_hidden = d;
-        config.qv_heads = heads;
-        config.qv_head_dim = hd;
-        config.qv_intermediate = ff;
-        config.qv_patch = patch;
-        config.qv_temporal_patch = 1;
-        config.qv_merge = merge;
-        config.qv_out_hidden = self.dim;
-        config.qv_min_pixels = patch * patch * merge * merge;
-        config.qv_max_pixels = edge * edge;
-    }
-};
-
-pub fn rowsOf(h: u32, w: u32) !usize {
-    if (h == 0 or w == 0 or h > edge / patch or w > edge / patch or h % merge != 0 or w % merge != 0) return error.InvalidImageGrid;
-    return (h / merge) * (w / merge);
-}
+pub const VisionConfig = types.VisionConfig;
+pub const rowsOf = types.visionRowsOf;
 
 // The same manifest drives validation, resident billing, positional reads and tower binding.
 const count = 6 + layers * 9;
@@ -320,19 +238,7 @@ fn rotate(x: Arr, r: Rope, n: c_int) !Arr {
 const stripe = 128;
 
 /// Peak live tensor payload by phase. The caller prices the input and destination separately.
-pub fn scratchBytes(n: u64, dim: u32) u64 {
-    if (n > (edge / patch) * (edge / patch)) return std.math.maxInt(u64);
-    const b = n * d * 2;
-    const f = n * ff * 4;
-    const common = n * (hd * 4 + features * 2) + 2 * b; // RoPE, patch cast, projection, initial norm
-    const rotate_peak = 4 * b + 2 * b + 11 * b; // x, norm, Q/K, rotated Q, pair operations
-    const q: u64 = @min(n, stripe);
-    const scores = 3 * heads * q * n * 4; // dot, scale, softmax
-    const attn = 5 * b + 6 * b + b + scores + q * d * (4 + 4 + 2);
-    const ffn = 5 * b + 3 * f / 2 + 5 * f; // residuals, norm, down, output; BF16 and FP32 intermediates
-    const adapter = 3 * b + b / 4 + (n / 4) * dim * (3 * 2 + 10 * 4);
-    return common + @max(rotate_peak, attn, ffn, adapter);
-}
+pub const scratchBytes = types.visionScratchBytes;
 
 fn attention(o: *Ops, q: Arr, k: Arr, v: Arr, n: c_int) !Arr {
     const exact = api.engine.exactF32();

@@ -381,3 +381,35 @@ test "dsv41 wide bytes prices engram.wkv decodeDenseI8 across L=32..256 and trun
     try std.testing.expectEqual(pool_class.poolBytes(cap * 2), decodedTrunkWeight(&c, min_f16, 8192, 16384, 1));
     try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, min_f16, engram_in, engram_out, 1));
 }
+
+test "dsv41 wide bytes prices hoisted PreIdx across L=512, 1024, 8192 and index_stream_tile=65536 boundary" {
+    const c = try cfg_mod.releaseStqForTest();
+    try std.testing.expectEqual(@as(u64, 65536), wb.index_stream_tile);
+    // Layer 2 is a ratio=2 index source (`index_heads = 32, index_head_dim = 128`).
+    const li: usize = 2;
+    try std.testing.expect(c.isIndexSource(li));
+    try std.testing.expectEqual(@as(u32, 2), c.ratios[li]);
+    const idx_out: u64 = @as(u64, c.index_heads) * c.index_head_dim;
+
+    for ([_]u64{ 512, 1024, 8192 }) |L| {
+        const raw_q = pool_class.poolBytes(@intCast(L * idx_out * act));
+        const q_all = pool_class.poolBytes(@intCast(L * idx_out * 4));
+        const wts_all = pool_class.poolBytes(@intCast(L * c.index_heads * act));
+        const idx_i8 = trunkInt8Active(&c) and c.q_lora % 128 == 0 and idx_out % 128 == 0;
+        const idx_dec = decodedTrunkWeight(&c, L, c.q_lora, idx_out, 1);
+        const iw_peak = stqProjPeak(prepPeakBytes(idx_i8, L, c.q_lora), idx_dec, raw_q, idx_i8 and idx_dec > 0);
+        const pre_q_peak = @max(iw_peak, raw_q + q_all);
+        const attn_peak = attention(&c, li, L, L);
+        try std.testing.expect(attn_peak >= pre_q_peak);
+        try std.testing.expect(attn_peak >= q_all + wts_all);
+    }
+
+    // `index_stream_tile = 65536` boundary: crossing `nb = 65536` -> `65537` enables running top-k buffers in `spanBytes`
+    // while `keys` stays capped at `65536` and `hoist_bytes` stays monotone.
+    const L_tile: u64 = 512;
+    const seq_at_tile: u64 = wb.index_stream_tile * c.ratios[li];
+    const seq_past_tile: u64 = (wb.index_stream_tile + 1) * c.ratios[li];
+    const attn_at = attention(&c, li, L_tile, seq_at_tile - L_tile);
+    const attn_past = attention(&c, li, L_tile, seq_past_tile - L_tile);
+    try std.testing.expect(attn_past > attn_at);
+}

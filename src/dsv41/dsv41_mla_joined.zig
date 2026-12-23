@@ -81,9 +81,13 @@ pub const ATTN_DEC_NAX_SPAN_SOURCE: [:0]const u8 = replaceExact(
 );
 
 pub const ATTN_DEC_NAX_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
-    kernels.ATTN_DEC_NAX_PACKED_SOURCE,
-    "device OT* dst_head = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + cc0;",
-    "device OT* dst_head = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + cc0;",
+    replaceExact(
+        kernels.ATTN_DEC_NAX_PACKED_SOURCE,
+        "device OT* dst_head = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + cc0;",
+        "device OT* dst_head = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + cc0;",
+    ),
+    "device OT* dst = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + ks * 32 + int(fcol);",
+    "device OT* dst = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + ks * 32 + int(fcol);",
 );
 
 pub const ATTN_DEC_SMAT_SPAN_SOURCE: [:0]const u8 = arch_msl.mj.ATTN_DEC_SMAT_SPAN_SOURCE;
@@ -1206,16 +1210,7 @@ pub fn kvRowRingBatchInPlace(
 }
 
 /// Geometry and dtype specification for prewarming every `dsv41_mla_joined` Metal PSO before `core.seal()`.
-pub const WarmSpec = struct {
-    heads: usize,
-    head_dim: usize,
-    rope_dim: usize,
-    o_groups: usize,
-    act: mlx.mlx_dtype,
-    sink_dt: mlx.mlx_dtype,
-    qat_on: bool,
-    attn_nax: bool,
-};
+pub const WarmSpec = @import("dsv41_types.zig").WarmSpec;
 
 /// Precompiles every joined MLA span, multi-query KV-share, compressed-KV dedup/unpack, and batched-ring
 /// Metal pipeline for `spec` before `core.seal()`:
@@ -2376,18 +2371,76 @@ test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode
         defer _ = mlx.mlx_vector_array_free(ev_vec);
         try mlx.check(mlx.mlx_eval(ev_vec));
         for (0..8) |idx| {
+            const packed_mode = idx >= 4;
+            const qat_fp8 = (idx % 4) < 2;
             const got_f = try sc_mod.hostF32(got_arrs[idx]);
             const ref_f = try sc_mod.hostF32(ref_arrs[idx]);
             try testing.expectEqual(ref_f.len, got_f.len);
+            // Packed MQ (`dsv41_attn_dec_nax_packed_span_mq`) uses 2-pass bfloat NAX matching unpacked single-Q `attnDecode`.
+            if (packed_mode) {
+                const unp_ref_f = try sc_mod.hostF32(ref_arrs[idx - 4]);
+                try testing.expectEqual(unp_ref_f.len, got_f.len);
+                var unp_peak: f64 = 1e-6;
+                var unp_max_err: f64 = 0.0;
+                for (unp_ref_f, got_f) |r, g| {
+                    try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                    unp_peak = @max(unp_peak, @abs(@as(f64, r)));
+                    unp_max_err = @max(unp_max_err, @abs(@as(f64, r) - @as(f64, g)));
+                }
+                try testing.expect(unp_max_err / unp_peak <= 0.015);
+            }
             var peak: f64 = 1e-6;
             var max_err: f64 = 0.0;
+            var sq_err: f64 = 0.0;
             for (ref_f, got_f) |r, g| {
+                try testing.expect(!std.math.isNan(r) and !std.math.isInf(r));
                 try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
                 peak = @max(peak, @abs(@as(f64, r)));
-                max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
+                const d = @abs(@as(f64, r) - @as(f64, g));
+                max_err = @max(max_err, d);
+                sq_err += d * d;
             }
-            // BF16 outputs differ at most ~1 BF16 ULP from tile-boundary / NSG reduction order.
-            try testing.expect(max_err / peak <= 0.015);
+            if (packed_mode and qat_fp8) {
+                // Single-Q packed NAX (`unpack_f16`) rounds P to 1-pass half (~2e-4 pre-QAT delta vs 2-pass bfloat MQ),
+                // so isolated elements on FP8 E4M3 quantization midpoints can flip by 1 FP8 ULP (32/448 = 7.14%).
+                const rms = @sqrt(sq_err / @as(f64, @floatFromInt(ref_f.len)));
+                try testing.expect(max_err / peak <= 0.125);
+                try testing.expect(rms / peak <= 0.01);
+            } else {
+                // BF16 outputs differ at most ~1 BF16 ULP from tile-boundary / NSG reduction order.
+                try testing.expect(max_err / peak <= 0.015);
+            }
+        }
+        // Direct bit-exact parity for non-MQ `dsv41_attn_dec_nax_packed_span` (`unpack_f16`, `meta[7] > 0`, `OG = 8`, `QAT = 1`).
+        {
+            const seg1_q = try sc.slice(q_all, 0, seg_rows[0], seg_rows[0] + seg_rows[1]);
+            const span_args: kernels.DecodeArgs = .{
+                .q = seg1_q,
+                .ring = rings[1],
+                .comp = pk_codes[1],
+                .comp_scales = pk_scales[1],
+                .comp_n = comp_ns[1],
+                .pack_mode = .fp4_e4m3,
+                .pack_group = 16,
+                .topk = topks_pk[1],
+                .sink = sink,
+                .p0 = seg_p0s[1],
+                .window = window,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = rd,
+                .qat_fp8 = true,
+                .out_dt = .bfloat16,
+                .ratio = seg_ratios[1],
+                .groups = geo.og,
+                .nax = true,
+            };
+            const ref_u16 = try sc.astype(try kernels.attnDecode(&sc, span_args), .float32);
+            const span_u16 = try attnDecodeSpan(&sc, span_args, .{ .into = sc_mod.none, .first = 1, .rows = 1 + seg_rows[1] });
+            const got_u16 = try sc.astype(try sc.slice(span_u16, 1, 1, 1 + seg_rows[1]), .float32);
+            const ref_bytes = std.mem.sliceAsBytes(try sc_mod.hostF32(ref_u16));
+            const got_bytes = std.mem.sliceAsBytes(try sc_mod.hostF32(got_u16));
+            try testing.expectEqualSlices(u8, ref_bytes, got_bytes);
         }
     }
 }
