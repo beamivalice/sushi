@@ -934,7 +934,7 @@ pub const SharedState = struct {
     /// Test seam: `false` leaves a completed round's stash unconsumed by a successor pre-draft.
     mtp_predraft_enabled: bool = true,
 };
-pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "mtp_round_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "mtp_round_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

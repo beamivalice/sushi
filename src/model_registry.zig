@@ -32,7 +32,7 @@ const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
 const io_util = @import("io_util.zig");
 const err_name = @import("err_name.zig");
-const generate_mod = @import("generate.zig");
+const arch_drafter = @import("arch/drafter.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
 const runtime_state = @import("runtime_state.zig");
@@ -83,7 +83,7 @@ pub const ModelConfig = model_mod.ModelConfig;
 pub const Tokenizer = tokenizer_mod.Tokenizer;
 pub const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
-const mtp_mod = @import("mtp.zig");
+const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
 const HotPrefixCache = prefix_cache_mod.HotPrefixCache;
 const TokenizeCache = tokenize_cache_mod.TokenizeCache;
 
@@ -310,9 +310,9 @@ pub const LoadedModel = struct {
     /// The model's MTP head, when it has one: a Qwen sidecar / in-checkpoint
     /// head auto-loaded from the model dir, or an arch whose head is part of
     /// its own trunk. Null when neither is present.
-    mtp: ?generate_mod.MtpHeadRef = null,
+    mtp: ?arch_drafter.Drafter = null,
     /// Default draft depth for MTP rounds (CLI `--mtp-max-depth`).
-    mtp_depth: u32 = mtp_mod.DEFAULT_DEPTH,
+    mtp_depth: u32 = mtp_depth_bounds.DEFAULT_DEPTH,
     /// Per-model hot prefix cache — plan 05 drops the module-global hot
     /// cache. `model_id`-keyed isolation falls out of "one cache per
     /// LoadedModel" by construction.

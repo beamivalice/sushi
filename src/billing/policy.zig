@@ -17,7 +17,7 @@ const prefix_policy = @import("../prefix_policy.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const expert_plan = @import("../expert_plan.zig");
-const mtp_mod = @import("../mtp.zig");
+const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -709,7 +709,7 @@ pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model
 /// and keeps its MTP head resident (`config.stream_mtp_head`); 0 for every other arch or when MTP is off.
 pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig) u64 {
     if (!arch_config.hasDraftRerank(config) or !config.stream_mtp_head) return 0;
-    return rerankCoarseBill(split, config, true, mtp_mod.rerankCoarseBits());
+    return rerankCoarseBill(split, config, true, mtp_depth_bounds.rerankCoarseBits());
 }
 
 /// What a load's warmup allocates above its billed weights: the measured peak over the billed bytes at
@@ -917,7 +917,7 @@ pub fn headBilled(config: *const model_mod.ModelConfig, warm: WarmPrefix) bool {
 /// Rows a speculative round writes past the reply's last row: the drafts of its widest verify.
 /// The trunk's cache, its history and the head's grow to them.
 pub fn speculativeRowsPastEnd(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
-    if (headBilled(config, warm)) return mtp_mod.MAX_DEPTH;
+    if (headBilled(config, warm)) return mtp_depth_bounds.MAX_DEPTH;
     return 0;
 }
 

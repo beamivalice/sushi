@@ -16,6 +16,9 @@ pub const media_backend = @import("media_backend.zig");
 pub const text_chat_backend = struct {};
 pub const engram_backend = struct {};
 pub const engine_backend = struct {};
+pub const scheduler_backend = struct {};
+pub const model_load_billing_backend = struct {};
+pub const trunk_kld_backend = struct {};
 pub const arch_registry_test = struct {};
 
 const shared_cell = @import("shared_cell.zig");

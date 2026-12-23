@@ -1,7 +1,6 @@
 //! Pure engine-side offline single-prompt runner (`sushi --model <dir>` without `--serve`).
 //! Kept free of `cli_flags.zig` and host/HTTP imports so it compiles cleanly inside `engine.o`.
 const std = @import("std");
-const bills_policy = @import("billing/policy.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
@@ -10,8 +9,8 @@ const trunk = @import("trunk.zig");
 const round_cost_mod = @import("round_cost.zig");
 const prefill_job = @import("prefill_job.zig");
 const chat_mod = @import("text_chat.zig").chat;
-const load_settings = @import("model_load/settings.zig");
-const load_weights = @import("model_load/weights.zig");
+const split = @import("unit_split.zig");
+const mlb_call = @import("model_load_billing_call.zig");
 const log = @import("log.zig");
 const sampler = @import("sampler.zig");
 
@@ -30,41 +29,48 @@ pub fn runOfflinePrompt(
         log.err("This checkpoint requires expert streaming. Use `run <model>` or `--serve`.\n", .{});
         return error.ExpertStreamingRequired;
     }
-    var launch_buf: [384]u8 = undefined;
-    if (load_settings.launchRefusalFor(&launch_buf, config, opts.kv_quant_flag, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
-        log.err("{s}\n", .{r.line});
-        return r.err;
-    }
-    load_settings.logIgnoredSettings(config);
-    log.info("Loading weights...\n", .{});
-    const load_vision = config.has_vision and !opts.no_vision;
     var weights: model_weights.Weights = undefined;
     var xfm: trunk.Trunk = undefined;
-    try load_weights.loadTrunkCore(io, allocator, .{
-        .profile = .offline,
-        .model_dir = opts.model_dir,
-        .config = config,
-        .load_vision = load_vision,
-        .out_weights = &weights,
-        .out_xfm = &xfm,
-    });
+    if (comptime split.call_model_load_billing_extern) {
+        try mlb_call.modelLoadOfflineLoadAndSetup(io, allocator, opts, config, tok, chat_config, &weights, &xfm);
+    } else {
+        const mlb = @import("module_root").model_load_billing_backend;
+        var launch_buf: [384]u8 = undefined;
+        if (mlb.load_settings.launchRefusalFor(&launch_buf, config, opts.kv_quant_flag, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
+            log.err("{s}\n", .{r.line});
+            return r.err;
+        }
+        mlb.load_settings.logIgnoredSettings(config);
+        log.info("Loading weights...\n", .{});
+        const load_vision = config.has_vision and !opts.no_vision;
+        try mlb.load_weights.loadTrunkCore(io, allocator, .{
+            .profile = .offline,
+            .model_dir = opts.model_dir,
+            .config = config,
+            .load_vision = load_vision,
+            .out_weights = &weights,
+            .out_xfm = &xfm,
+        });
+        errdefer {
+            xfm.deinit();
+            weights.deinit();
+        }
+        try mlb.load_weights.bindTokenizerRuntime(config, tok, chat_config, &xfm);
+        const kv_cache = mlb.billing_policy.kvCacheForLaunch(config, opts.kv_quant_flag);
+        log.info("[kv-cache] {s} ({s})\n", .{ kv_cache.label(), kv_cache.sourceName() });
+        const mtp_choice = mlb.load_settings.mtpChoiceFor(opts.mtp_flag, config);
+        log.info("[mtp] {s} ({s})\n", .{ mtp_choice.label(), mtp_choice.sourceName() });
+        try mlb.load_weights.applyRuntimeSetup(.{
+            .profile = .offline,
+            .config = config,
+            .xfm = &xfm,
+            .kv_quant = kv_cache.config,
+        });
+    }
     defer weights.deinit();
     defer xfm.deinit();
 
     xfm.spec.round_cost.layout = round_cost_mod.layoutFor(.{ .layout = config.costLayout() });
-
-    try load_weights.bindTokenizerRuntime(config, tok, chat_config, &xfm);
-
-    const kv_cache = bills_policy.kvCacheForLaunch(config, opts.kv_quant_flag);
-    log.info("[kv-cache] {s} ({s})\n", .{ kv_cache.label(), kv_cache.sourceName() });
-    const mtp_choice = load_settings.mtpChoiceFor(opts.mtp_flag, config);
-    log.info("[mtp] {s} ({s})\n", .{ mtp_choice.label(), mtp_choice.sourceName() });
-    try load_weights.applyRuntimeSetup(.{
-        .profile = .offline,
-        .config = config,
-        .xfm = &xfm,
-        .kv_quant = kv_cache.config,
-    });
     log.info("Model ready.\n", .{});
 
     const user_prompt = opts.prompt orelse "What is 2+2? Answer in one sentence.";

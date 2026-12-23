@@ -9,7 +9,7 @@ const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
 const disk_placement = @import("../disk_placement.zig");
-const mtp_mod = @import("../mtp.zig");
+const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_store_mod = @import("../expert_store.zig");
 const expert_usage = @import("../expert_usage.zig");
@@ -399,7 +399,7 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
 
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
     const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, true);
-    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
+    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_depth_bounds.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
 pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
@@ -409,7 +409,7 @@ pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_di
     const catalog = load_clock.beginCatalog();
     defer catalog.end();
     const split = try model_weights.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, true);
-    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
+    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_depth_bounds.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
 /// The serving bill a cold load reserves.

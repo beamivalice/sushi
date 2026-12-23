@@ -56,12 +56,12 @@ pub fn keepUnitSharedCells() void {
         const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
         const keep_tc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_text_chat_keep_shared" });
         const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
-        const keep_engine = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_engine_keep_shared" });
+        const keep_scheduler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_scheduler_keep_shared" });
         const keep_media = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_media_keep_shared" });
         keep_sc();
         keep_tc();
         keep_cooler();
-        keep_engine();
+        keep_scheduler();
         keep_media();
     }
 }

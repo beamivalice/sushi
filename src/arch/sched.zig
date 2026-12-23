@@ -22,10 +22,11 @@ const model = @import("../model.zig");
 const model_handle = @import("../model_handle.zig");
 const model_registry = @import("../model_registry.zig");
 const pc = @import("../prefix_cache.zig");
-const sampler = @import("../sampler.zig");
+const sampler = @import("../sampler_types.zig");
 const scheduler = @import("../scheduler/state.zig");
 const vision_queue = @import("../media_types.zig");
-const static_bill = @import("../billing/static_bill.zig");
+const split = @import("../unit_split.zig");
+const billing_call = @import("../billing/engine_call.zig");
 const trunk = @import("../trunk.zig");
 
 const Tag = meta.Tag;
@@ -60,7 +61,11 @@ pub const BatchCtx = sched_types.BatchCtx;
 
 fn syncParkedRaw(raw: *anyopaque) void {
     const entry: *model_registry.LoadedModel = @ptrCast(@alignCast(raw));
-    static_bill.syncParked(entry);
+    if (comptime split.call_model_load_billing_extern) {
+        billing_call.staticBillSyncParked(entry);
+    } else {
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+    }
 }
 
 fn setFusedSampleRaw(raw: *anyopaque, token: ?i32) void {
@@ -71,7 +76,7 @@ fn setFusedSampleRaw(raw: *anyopaque, token: ?i32) void {
 fn publishSpecBlockRaw(sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *Generator, tokens: []const u32) void {
     const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
     const slot: *Slot = @ptrCast(@alignCast(slot_raw));
-    @import("module_root").engine_backend.scheduler.publishSpeculativeBlock(sch, slot, gen, tokens);
+    @import("module_root").scheduler_backend.scheduler.publishSpeculativeBlock(sch, slot, gen, tokens);
 }
 
 pub fn batchCtx(sch: *Scheduler) BatchCtx {

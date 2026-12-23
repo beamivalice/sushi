@@ -14,7 +14,8 @@ const slot_outcome = @import("../slot_outcome.zig");
 const vision_queue = @import("../media_types.zig");
 const build_options = @import("build_options");
 const arch_handle = @import("../arch/handle.zig");
-const bills_ledger = @import("../billing/ledger_plan.zig");
+const split = @import("../unit_split.zig");
+const billing_call = @import("../billing/engine_call.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
@@ -572,7 +573,10 @@ fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64)
     // request never asks for more than it was admitted with.
     var next_max_tokens = slot.max_tokens;
     if (res.tokens.len > slot.full_prompt.len) {
-        var limit: u64 = if (cfg) |c| bills_ledger.getEffectiveContextLength(c) else std.math.maxInt(u64);
+        var limit: u64 = if (cfg) |c| (if (comptime split.call_model_load_billing_extern)
+            billing_call.billingGetEffectiveContextLength(c)
+        else
+            @import("module_root").model_load_billing_backend.billing_ledger_plan.getEffectiveContextLength(c)) else std.math.maxInt(u64);
         if (cfg) |c| if (c.max_kv_tokens > 0) {
             limit = @min(limit, c.max_kv_tokens);
         };

@@ -19,7 +19,6 @@ const test_note = @import("test_note.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
 const model_settings = @import("model_settings.zig");
-const mtp = @import("mtp.zig");
 const expert_stream_store = @import("expert_stream/store.zig");
 const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -1690,6 +1689,31 @@ pub fn readStubMetaCached(io: std.Io, allocator: std.mem.Allocator, abs_path: []
     return meta;
 }
 
+const checkpoint_header_limit: usize = 64 * 1024 * 1024;
+
+/// Read a file under `dir` fully (bounded); null on absence or overflow.
+fn readDirFileAlloc(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, sub_path: []const u8, limit: usize) ?[]u8 {
+    const f = dir.openFile(io, sub_path, .{}) catch return null;
+    defer f.close(io);
+    var rb: [8192]u8 = undefined;
+    var rs = f.reader(io, &rb);
+    return rs.interface.allocRemaining(allocator, .limited(limit)) catch null;
+}
+
+/// Advertisement probe: does the checkpoint carry a head some built arch ships in its index.
+pub fn dirAdvertisesMtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
+    const markers = arch_config.mtpHeadMarkers();
+    if (markers.len == 0) return false;
+    const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse
+        readDirFileAlloc(io, allocator, dir, "consolidated.safetensors.index.json", checkpoint_header_limit) orelse
+        return false;
+    defer allocator.free(bytes);
+    for (markers) |marker| {
+        if (std.mem.indexOf(u8, bytes, marker) != null) return true;
+    }
+    return false;
+}
+
 /// `readStubMeta` over an already-open model dir (`abs_path` is only passed to
 /// the settings-aware config parse, which reads `~/.sushi/model-settings.json`).
 fn readStubMetaInDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8, dir: std.Io.Dir) StubMeta {
@@ -1702,7 +1726,7 @@ fn readStubMetaInDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
     defer allocator.free(bytes);
 
     var meta = parseStubMeta(allocator, bytes, hasChatTemplate(io, allocator, dir));
-    meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
+    meta.has_mtp = dirAdvertisesMtp(io, allocator, dir);
     if (@import("model_parse.zig").parseConfigText(io, allocator, trimmed, bytes)) |parsed| {
         var cfg = parsed;
         defer cfg.deinit(allocator);

@@ -19,7 +19,9 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const degenerate = @import("degenerate.zig");
 const testing = std.testing;
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
+const split = @import("unit_split.zig");
+const billing_call = @import("billing/engine_call.zig");
 const token_sink = @import("scheduler/token_sink.zig");
 const Scheduler = scheduler_state.Scheduler;
 const Slot = scheduler_state.Slot;
@@ -608,7 +610,11 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             // already has a complete copy to spill into.
             hc.spillIdleEntries(s);
             if (hc.hasDirtyEntries()) sch.live_unflushed.store(true, .release);
-            @import("billing/static_bill.zig").syncParked(slot.model);
+            if (comptime split.call_model_load_billing_extern) {
+                billing_call.staticBillSyncParked(slot.model);
+            } else {
+                @import("module_root").model_load_billing_backend.static_bill.syncParked(slot.model);
+            }
             publishHotCacheResidency(sch);
             logDiskUsage(slot.model);
         }

@@ -16,6 +16,9 @@ pub const unit_call = @import("unit_call.zig");
 pub const engram_backend = @import("engram_backend.zig");
 pub const text_chat_backend = struct {};
 pub const engine_backend = struct {};
+pub const scheduler_backend = struct {};
+pub const model_load_billing_backend = struct {};
+pub const trunk_kld_backend = struct {};
 pub const arch_registry_test = struct {};
 
 comptime {

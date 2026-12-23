@@ -32,7 +32,8 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
         .bounds => |b| effectiveLedgerChunkMax(config, b),
         .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
     } else 0;
-    const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| @import("../mtp_policy.zig").mtpVerifyDraftsMax(config) +| 1;
+    const verify_drafts: u64 = if (@import("../arch/handle.zig").verifyRowsMax(config)) |rows| @as(u64, rows - 1) else @import("../mtp_depth_bounds.zig").MAX_DEPTH;
+    const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| verify_drafts +| 1;
     const two_chunks: u64 = if (chunk_cap > 0) 2 *| chunk_cap +| 128 else 0;
     return @intCast(@min(@as(u64, cap), @max(@as(u64, manual), @max(warm, two_chunks))));
 }

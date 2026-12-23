@@ -265,7 +265,7 @@ pub const PrefillHost = struct {
 pub const SharedState = struct {
     prefill_interleave_cached: std.atomic.Value(u8) = .init(0),
 };
-pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "prefill_driver_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "prefill_driver_state", .{});
 inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -808,9 +808,15 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         /// Drives one unit of `slot`'s prefill state machine (`restore -> encode -> plan -> chunks`).
         pub fn phases(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
-            const policy = @import("../billing/policy.zig");
-            const previous_ablation = policy.priceAblation(slot.ablated);
-            defer policy.setPricingAblation(previous_ablation);
+            const split_mod = @import("../unit_split.zig");
+            const previous_ablation = if (comptime split_mod.call_model_load_billing_extern)
+                @import("../billing/engine_call.zig").billingPriceAblation(slot.ablated)
+            else
+                @import("module_root").model_load_billing_backend.billing_policy.priceAblation(slot.ablated);
+            defer if (comptime split_mod.call_model_load_billing_extern)
+                @import("../billing/engine_call.zig").billingSetPricingAblation(previous_ablation)
+            else
+                @import("module_root").model_load_billing_backend.billing_policy.setPricingAblation(previous_ablation);
             sp.looked_up = false;
             // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
