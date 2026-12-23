@@ -4458,3 +4458,16 @@ test "indirect dispatch gate accepts narrow and wide, rejects short views and re
     try core.beginNoKick();
     core.endNoKick();
 }
+
+test "core.shouldQuarantineExternalSlab retains slabs while timeout cap or synced work is incomplete" {
+    const t = std.testing;
+    // Timed-out queue always quarantines, even on NoSync batch teardown.
+    try t.expect(core.shouldQuarantineExternalSlab(3, false, 5, 3, 0, std.math.maxInt(u64)));
+    try t.expect(core.shouldQuarantineExternalSlab(3, true, 5, 4, 0, std.math.maxInt(u64)));
+    // Synced path quarantines if GPU or RDMA work remained incomplete after syncState failed.
+    try t.expect(core.shouldQuarantineExternalSlab(null, true, 5, 3, 0, std.math.maxInt(u64)));
+    try t.expect(core.shouldQuarantineExternalSlab(null, true, 5, 4, 2, 1));
+    // Clean completed state permits freeing.
+    try t.expect(!core.shouldQuarantineExternalSlab(null, true, 5, 4, 2, 2));
+    try t.expect(!core.shouldQuarantineExternalSlab(null, false, 5, 3, 0, std.math.maxInt(u64)));
+}

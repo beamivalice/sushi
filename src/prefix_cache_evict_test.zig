@@ -1846,6 +1846,7 @@ test "restore by move ON DEMAND: a partial share taken over keeps the shared pre
     try testing.expectEqual(@as(usize, 500), hc.entries.items[0].tokens.len);
     try testWriteCacheLayer(&slot, s, 0, 500, 108);
 
+    hc.commit_slot = 42;
     _ = try hc.commit(&slot, &prompt, false);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const e = &hc.entries.items[0];
@@ -1918,6 +1919,7 @@ test "restore by move: a commit RECLAIMS the checked-out entry with the grown bu
     try testing.expect(hc.entries.items[0].checkout != null);
     try testWriteCacheLayer(&slot, s, 0, 600, 8);
 
+    hc.commit_slot = 42;
     _ = try hc.commit(&slot, &prompt, false);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const e = &hc.entries.items[0];

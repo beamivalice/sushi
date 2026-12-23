@@ -4304,3 +4304,34 @@ test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestChec
         try testing.expectEqual(@as(usize, 300), kept[1].pos);
     }
 }
+
+test "HotPrefixCache: commit with commit_slot=null must not hijack another slot's checked-out entry" {
+    const cpu = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.arrays_on = cpu;
+    defer hc.deinit();
+
+    const prefix = [_]u32{ 10, 11, 12, 13 };
+    try pcAppendCheckedOut(&hc, &prefix, 4096, 1);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(?usize, 1), if (hc.entries.items[0].checkout) |c| c.slot else null);
+
+    const longer = [_]u32{ 10, 11, 12, 13, 14, 15 };
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try testFillCache(&cache, cpu, 3, longer.len);
+    hc.commit_slot = null;
+    _ = try hc.commit(&cache, &longer, false);
+
+    var slot1_checkout_intact = false;
+    for (hc.entries.items) |*e| {
+        if (e.checkout) |c| {
+            if (c.slot == 1 and std.mem.eql(u8, std.mem.sliceAsBytes(e.tokens), std.mem.sliceAsBytes(&prefix))) {
+                slot1_checkout_intact = true;
+            }
+        }
+    }
+    try testing.expect(slot1_checkout_intact);
+}

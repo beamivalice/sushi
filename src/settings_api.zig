@@ -2431,7 +2431,10 @@ pub fn applyModelEditsOnEntryWithResolver(
             const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
             if (!livePrefixFitsLedger(c, null, off_ask)) continue;
             if (entry.prefix_cache) |*hc| {
-                if (hc.ssd_first) continue;
+                if (hc.ssd_first or hc.pending_restore != null) continue;
+                if (hc.disk) |*d| {
+                    if (d.kvp_required or d.kvpAnyPinned()) continue;
+                }
                 if (hc.detachDisk()) |d| {
                     out.detached_disk = d;
                 }
@@ -2442,6 +2445,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             c.prefix_cache.setModelDiskGb(0);
             c.prefix_cache.setDiskDeclined(false);
             c.overrides.prefix_cache_disk_gb = 0;
+            static_bill.syncParked(entry);
             if (xfm) |x| {
                 if (&x.config != c) {
                     x.config.prefix_cache.setDiskAsk(off_ask);
@@ -6977,4 +6981,62 @@ test "settings api: Hugging Face cache snapshot settings persist across revision
     var cleared = model_settings.load(a, io, path);
     defer cleared.deinit();
     try testing.expectEqual(@as(usize, 0), cleared.parsed.?.value.object.count());
+}
+
+test "settings api: live prefix_cache_disk_gb=0 refuses to detach kvp_required or pinned disk tier" {
+    const a = testing.allocator;
+    const empty_locks: model_settings.LaunchLocks = .{};
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "dsv41",
+        .max_concurrent = 2,
+    };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.setDiskAsk(.{ .mode = .cap, .bytes = 2 << 30, .source = .model_key });
+
+    var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("kvp-live-detach", "/tmp/kvp-live-detach", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 0, 0);
+    defer {
+        if (entry.prefix_cache) |*hc| {
+            hc.disk = null;
+            hc.deinit();
+        }
+        entry.prefix_cache = null;
+        entry.config = null;
+    }
+
+    var fake_disk_kvp: kv_disk_cache.DiskTier = undefined;
+    fake_disk_kvp.ssd_first = false;
+    fake_disk_kvp.kvp_required = true;
+    fake_disk_kvp.kvp_pins = .{};
+    fake_disk_kvp.writer = null;
+    entry.prefix_cache.?.ssd_first = false;
+    entry.prefix_cache.?.ram_enabled = false;
+    entry.prefix_cache.?.disk = fake_disk_kvp;
+
+    const r = applyModelEditsOnEntry(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_disk_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+    );
+    try testing.expectEqual(@as(usize, 0), r.applied);
+    try testing.expect(r.detached_disk == null);
+    try testing.expect(entry.prefix_cache.?.disk != null);
+
+    // Also refuse when kvp_required is false but a kvp entry is actively pinned.
+    entry.prefix_cache.?.disk.?.kvp_required = false;
+    try entry.prefix_cache.?.disk.?.kvp_pins.pin(42);
+    const r_pinned = applyModelEditsOnEntry(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_disk_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+    );
+    try testing.expectEqual(@as(usize, 0), r_pinned.applied);
+    try testing.expect(r_pinned.detached_disk == null);
+    try testing.expect(entry.prefix_cache.?.disk != null);
 }

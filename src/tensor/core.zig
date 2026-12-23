@@ -578,9 +578,35 @@ pub fn freeExternalSlab(slab: *ExternalSlab) void {
     freeExternalSlabInner(slab, true);
 }
 
+/// Returns true if releasing/unmapping an external slab must be deferred because a timed-out
+/// Metal 4 pass or uncompleted synced GPU/RDMA work may still reference its pages.
+pub fn shouldQuarantineExternalSlab(
+    timeout_done_cap: ?u64,
+    do_sync: bool,
+    sched_seq: u64,
+    sched_done: u64,
+    rdma_submitted: u64,
+    rdma_done: u64,
+) bool {
+    if (timeout_done_cap != null) return true;
+    return do_sync and (sched_seq -| 1 > sched_done or rdma_submitted > rdma_done);
+}
+
 fn freeExternalSlabInner(slab: *ExternalSlab, do_sync: bool) void {
     if (do_sync) {
         if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+    }
+    if (state) |*s| {
+        if (shouldQuarantineExternalSlab(
+            s.sched.timeout_done_cap,
+            do_sync,
+            s.sched.seq,
+            s.sched.done,
+            s.sched.rdma.rdma_seq_submitted,
+            pass_mod.RdmaState.doneCached(rdma_sync),
+        )) {
+            return;
+        }
     }
     for (failed_external_slabs.items, 0..) |item, idx| {
         if (item == slab) {
@@ -1018,6 +1044,7 @@ fn dropStore(store: *Store) void {
                         s.sched.commitOpenRdmaPass(execEnv(s)) catch {};
                         rs.wait(pending) catch {};
                     };
+                    if (pool_mod.Pool.storeStillBound(store, &s.sched, rdma_sync)) return;
                     freeAlias(s, store);
                 };
             } else freeAlias(s, store);

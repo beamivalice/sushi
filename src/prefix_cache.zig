@@ -407,17 +407,30 @@ pub const HotPrefixCache = struct {
         prefix_cache_types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
     }
 
+    fn dropUncheckedOutEntries(self: *HotPrefixCache) void {
+        var kept: usize = 0;
+        var kept_bytes: u64 = 0;
+        for (self.entries.items) |*e| {
+            if (e.checkout != null) {
+                self.entries.items[kept] = e.*;
+                kept_bytes +|= e.kv_bytes;
+                kept += 1;
+                continue;
+            }
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.entries.shrinkRetainingCapacity(kept);
+        self.current_kv_bytes = kept_bytes;
+    }
+
     /// Drop all RAM-resident entries while leaving `self.disk` and its on-disk entries intact.
     /// Used when disabling RAM prefix caching live (`prefix_cache_mem_gb: 0`) after verifying no
-    /// dirty RAM entries remain (`!hasDirtyEntries()`).
+    /// dirty RAM entries remain (`!hasDirtyEntries()`). Entries currently checked out by a slot
+    /// are preserved so the active request's backing state is never freed mid-flight.
     pub fn clearRamEntries(self: *HotPrefixCache, reason: []const u8) void {
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] clearing {d} RAM entries: {s}\n", .{ self.entries.items.len, reason });
-        for (self.entries.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
-        }
-        self.entries.clearRetainingCapacity();
-        self.current_kv_bytes = 0;
+        self.dropUncheckedOutEntries();
     }
 
     /// Detach the SSD tier for teardown outside locks, freeing any queued disk-only flush snapshot
@@ -448,7 +461,8 @@ pub const HotPrefixCache = struct {
     }
 
     /// Drop all entries. Called when the cache is suspect (pad-only generation, image-bearing
-    /// prompt, tools toggle change).
+    /// prompt, tools toggle change). Checked-out entries are preserved, mirroring
+    /// `DiskTier.invalidateAll` sparing pinned/restoring entries.
     pub fn invalidateAll(self: *HotPrefixCache, reason: []const u8) void {
         // Suspect state must die on both tiers.
         if (self.disk) |*d| d.invalidateAll();
@@ -465,11 +479,7 @@ pub const HotPrefixCache = struct {
         }
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
-        for (self.entries.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
-        }
-        self.entries.clearRetainingCapacity();
-        self.current_kv_bytes = 0;
+        self.dropUncheckedOutEntries();
     }
 
     pub fn restorePending(self: *const HotPrefixCache) bool {
@@ -904,4 +914,54 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
     try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.entries.items[0].disk_restored);
     try testing.expectEqual(@as(?u64, null), hc.entries.items[0].disk_written_id);
     try testing.expect(!hc.hasDirtyEntries());
+}
+
+test "HotPrefixCache: clearRamEntries and invalidateAll preserve checked-out entries" {
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 1 << 20);
+    defer hc.deinit();
+
+    const t_live = try testing.allocator.dupe(u32, &.{ 1, 2, 3 });
+    try hc.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = t_live,
+        .has_tools = false,
+        .quant_config = .dense,
+        .kv_bytes = 512,
+        .last_used = 1,
+        .checkout = .{ .slot = 1, .kind = .whole },
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+    });
+    const t_idle = try testing.allocator.dupe(u32, &.{ 4, 5 });
+    try hc.entries.append(testing.allocator, .{
+        .id = 2,
+        .tokens = t_idle,
+        .has_tools = false,
+        .quant_config = .dense,
+        .kv_bytes = 256,
+        .last_used = 2,
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+    });
+    hc.current_kv_bytes = 768;
+
+    hc.clearRamEntries("disable ram");
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 512), hc.current_kv_bytes);
+
+    const t_idle2 = try testing.allocator.dupe(u32, &.{ 6, 7 });
+    try hc.entries.append(testing.allocator, .{
+        .id = 3,
+        .tokens = t_idle2,
+        .has_tools = false,
+        .quant_config = .dense,
+        .kv_bytes = 128,
+        .last_used = 3,
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+    });
+    hc.current_kv_bytes = 640;
+
+    hc.invalidateAll("suspect");
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 512), hc.current_kv_bytes);
 }

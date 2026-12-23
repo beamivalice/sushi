@@ -464,6 +464,13 @@ pub const Pool = struct {
         return stats.pool_bytes <= bytes or (reuse != null and reuse.?.index != null);
     }
 
+    /// Returns true if a store whose fallback wait returned still cannot be safely released
+    /// (an uncompleted GPU pass or RDMA operation still binds it, e.g. under a Metal 4 timeout).
+    pub fn storeStillBound(store: *const Store, sched: *const Scheduler, rdma_cfg: ?RdmaSync) bool {
+        const rseq = store.rdma.get().last();
+        return store.seq > sched.done or (rseq > 0 and rseq > RdmaState.doneCached(rdma_cfg));
+    }
+
     pub fn dropPoolStore(
         self: *Pool,
         store: *Store,
@@ -490,6 +497,12 @@ pub const Pool = struct {
                 sched.commitOpenRdmaPass(env) catch {};
                 rs.wait(rseq) catch {};
             };
+            if (storeStillBound(store, sched, env.rdma_cfg)) {
+                // Uncompleted GPU/RDMA pass (e.g. timed-out Metal 4 pass): never release or
+                // destroy a still-bound store. Retain without allocating on the OOM path.
+                peaks.publishPool(env.stats);
+                return;
+            }
             _ = sched.writers.remove(store);
             store.buffer.release();
             env.stats.pool_bytes -= classBytes(class);
@@ -605,4 +618,15 @@ test "tensor budget eviction reuses only a completed matching store" {
     try std.testing.expectEqual(bytes, stats.pool_bytes);
     try std.testing.expectEqual(bytes, stats.pool_free);
     try std.testing.expectEqual(0, stats.pool_evictions);
+}
+
+test "Pool.storeStillBound guards uncompleted timed-out passes" {
+    var store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 1, .origin = .{ .pool = 0 }, .seq = 5, .refs = 0 };
+    var sched: Scheduler = .{ .seq = 8, .done = 3, .timeout_done_cap = 3 };
+    try std.testing.expect(Pool.storeStillBound(&store, &sched, null));
+    sched.done = 5;
+    sched.timeout_done_cap = null;
+    try std.testing.expect(!Pool.storeStillBound(&store, &sched, null));
+    store.seq = 0;
+    try std.testing.expect(!Pool.storeStillBound(&store, &sched, null));
 }
