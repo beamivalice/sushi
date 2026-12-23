@@ -81,9 +81,13 @@ pub const ATTN_DEC_NAX_SPAN_SOURCE: [:0]const u8 = replaceExact(
 );
 
 pub const ATTN_DEC_NAX_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
-    kernels.ATTN_DEC_NAX_PACKED_SOURCE,
-    "device OT* dst_head = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + cc0;",
-    "device OT* dst_head = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + cc0;",
+    replaceExact(
+        kernels.ATTN_DEC_NAX_PACKED_SOURCE,
+        "device OT* dst_head = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + cc0;",
+        "device OT* dst_head = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + cc0;",
+    ),
+    "device OT* dst = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + ks * 32 + int(fcol);",
+    "device OT* dst = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + ks * 32 + int(fcol);",
 );
 
 pub const ATTN_DEC_SMAT_SPAN_SOURCE: [:0]const u8 = arch_msl.mj.ATTN_DEC_SMAT_SPAN_SOURCE;

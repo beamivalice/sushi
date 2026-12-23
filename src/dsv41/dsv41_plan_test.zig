@@ -2294,7 +2294,14 @@ test "dsv41 plan: effectiveHoistMaxNc mirrors FP4 hoist eligibility across geome
     m.attn_nax = true;
 
     // Real DSv4.1 geometry (`head_dim = 512`, `heads = 64`, `index_topk = 512`):
+    // NAX bypasses BF16 hoisting for `fp4_e4m3` NVFP4 (zero-hoist inline `unpack_f16`).
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 2048));
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, dsv41_weights.NARROW_ROWS));
+
+    // Non-NAX M1-M4 Macs still hoist FP4 -> BF16:
     // 512 * 512 / 4 = 65536 (below 131072 cap); 2048 * 512 / 4 = 262144 -> clamped to 131072.
+    m.attn_nax = false;
     try testing.expectEqual(@as(usize, 65_536), dsv41_plan.effectiveHoistMaxNc(&m, 512));
     try testing.expectEqual(kernels.default_hoist_fp4_max_nc, dsv41_plan.effectiveHoistMaxNc(&m, 2048));
     try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, dsv41_weights.NARROW_ROWS));

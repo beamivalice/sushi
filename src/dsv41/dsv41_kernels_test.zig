@@ -6497,3 +6497,68 @@ test "dsv41 smat: GPU parity for ATTN_SMAT vs scalar SIMD and 0-ULP bit-exactnes
         }
     }
 }
+
+test "dsv41 NVFP4 unpack_f16: all 2032 (E2M1, E4M3) pairs exact in f16 and QSAFE rescale guards Q overflow" {
+    const e2m1 = [_]f64{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0 };
+    var checked: usize = 0;
+    for (0..127) |sb| {
+        const e: u32 = @intCast((sb >> 3) & 15);
+        const m: u32 = @intCast(sb & 7);
+        const sc_f64: f64 = if (e == 0) @as(f64, @floatFromInt(m)) * 0.001953125 else std.math.ldexp(@as(f64, 1.0) + @as(f64, @floatFromInt(m)) * 0.125, @as(i32, @intCast(e)) - 7);
+        const sc_h: f16 = @floatCast(sc_f64);
+        try testing.expectEqual(sc_f64, @as(f64, sc_h));
+        for (e2m1) |v| {
+            const v_h: f16 = @floatCast(v);
+            try testing.expectEqual(v, @as(f64, v_h));
+            const prod_f64 = v * sc_f64;
+            const prod_h: f16 = v_h * sc_h;
+            try testing.expectEqual(prod_f64, @as(f64, prod_h));
+            checked += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2032), checked);
+
+    // Verify `QSAFE` prologue rescale (`|Q| > 16384 && isfinite(mx)`) preserves finite dot products.
+    const q_cases = [_]struct { q: f32, want_ov: bool }{
+        .{ .q = 12.5, .want_ov = false },
+        .{ .q = 16384.0, .want_ov = false },
+        .{ .q = 120000.0, .want_ov = true },
+        .{ .q = std.math.inf(f32), .want_ov = false },
+        .{ .q = std.math.nan(f32), .want_ov = false },
+    };
+    const k_val: f32 = 2.5;
+    for (q_cases) |tc| {
+        const mx = @abs(tc.q);
+        const ov = (mx > 16384.0) and std.math.isFinite(mx);
+        try testing.expectEqual(tc.want_ov, ov);
+        const qs: f32 = if (ov) 16384.0 / mx else 1.0;
+        const qu: f32 = if (ov) mx / 16384.0 else 1.0;
+        if (std.math.isFinite(tc.q)) {
+            const q_h: f16 = @floatCast(tc.q * qs);
+            try testing.expect(std.math.isFinite(q_h));
+            try testing.expect(@abs(@as(f32, q_h)) <= 16384.0);
+            const dot = @as(f32, q_h) * k_val * qu;
+            try testing.expectApproxEqRel(tc.q * k_val, dot, 1e-3);
+        }
+    }
+}
+
+test "dsv41 NVFP4 unpack_f16: DSV41_E4M3_LUT matches exact E4M3 scale formula for all 128 entries" {
+    const msl = @import("msl.zig");
+    const hdr = msl.k.ATTN_NAX_FP4_LUT_HEADER;
+    const start = std.mem.indexOf(u8, hdr, "DSV41_E4M3_LUT[128] = {").?;
+    const body = hdr[start + "DSV41_E4M3_LUT[128] = {".len ..];
+    const end = std.mem.indexOfScalar(u8, body, '}').?;
+    var it = std.mem.tokenizeAny(u8, body[0..end], " ,\n\t\r");
+    var idx: usize = 0;
+    while (it.next()) |tok| {
+        try testing.expect(std.mem.endsWith(u8, tok, "h"));
+        const got = try std.fmt.parseFloat(f64, tok[0 .. tok.len - 1]);
+        const e: u32 = @intCast((idx >> 3) & 15);
+        const m: u32 = @intCast(idx & 7);
+        const want: f64 = if (e == 0) @as(f64, @floatFromInt(m)) * 0.001953125 else std.math.ldexp(@as(f64, 1.0) + @as(f64, @floatFromInt(m)) * 0.125, @as(i32, @intCast(e)) - 7);
+        try testing.expectEqual(want, got);
+        idx += 1;
+    }
+    try testing.expectEqual(@as(usize, 128), idx);
+}
