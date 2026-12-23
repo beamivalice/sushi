@@ -1,10 +1,9 @@
-//! Opt-in zero-barrier inner-stage repeat hook (`SUSHI_REP_STAGE` / `SUSHI_REP_N`).
+//! Opt-in inner-stage repeat hook (`SUSHI_REP_STAGE` / `SUSHI_REP_N`).
 //!
-//! Default OFF = single atomic acquire load (zero overhead when unset).
+//! Default OFF uses one cached atomic load per scope.
 //! When active, `enter(stage)` wraps idempotent inner prefill compute dispatches so
 //! `core.dispatch` / `core.dispatchGroups` re-issue each dispatch `N` times in-place
-//! with zero extra command-buffer barriers: `(T_Nx - T_1x) / (N - 1)` isolates the exact
-//! GPU cost of the stage inside a real forward pass.
+//! without a host wait. Device barriers protect shared destinations between copies.
 //!
 //! Never wrap stages that accumulate into in-place residual buffers, increment atomic
 //! counters, or mutate recurrent KV/SSM state without a scratch target.
@@ -32,14 +31,14 @@ pub const Stage = enum(u4) {
 };
 
 pub fn stageBit(stage: Stage) u16 {
-    return @as(u16, 1) << @intFromEnum(stage);
+    return @as(u16, 1) << @backingInt(stage);
 }
 
 pub fn parseStageName(raw: []const u8) ?Stage {
     const s = std.mem.trim(u8, raw, " \t\r\n");
     if (s.len == 0) return null;
     inline for (@typeInfo(Stage).@"enum".field_names, @typeInfo(Stage).@"enum".field_values) |name, val| {
-        if (std.ascii.eqlIgnoreCase(s, name)) return @enumFromInt(val);
+        if (std.ascii.eqlIgnoreCase(s, name)) return @fromBackingInt(@intCast(val));
     }
     return null;
 }
@@ -128,7 +127,7 @@ pub const Guard = struct {
     }
 };
 
-/// Enters a repeat scope for `stage`. Zero-overhead no-op when `SUSHI_REP_STAGE` is off or doesn't match.
+/// Enters a repeat scope for `stage`. No dispatch changes when `SUSHI_REP_STAGE` is off or doesn't match.
 pub inline fn enter(stage: Stage) Guard {
     const n = repeatCount(stage);
     if (n <= 1) return .{ .active = false, .prev = 1 };
@@ -170,15 +169,16 @@ test "rep_stage: parses single, comma-separated, case-insensitive, and disabled 
 
     const all_mask = parseStageMask("all");
     inline for (@typeInfo(Stage).@"enum".field_values) |val| {
-        const st: Stage = @enumFromInt(val);
+        const st: Stage = @fromBackingInt(@intCast(val));
         try t.expect((all_mask & stageBit(st)) != 0);
     }
 
     // All 12 distinct stage names map cleanly (router is shared between mistral5 & qwen4).
     const names = [_][]const u8{
-        "indexer",   "attn_sparse", "routed",
-        "dsa_index", "dsa_attend",  "gdp",        "router",
-        "qsa_index", "qsa_select",  "qsa_attend", "gdn",    "hc_prefill",
+        "indexer",    "attn_sparse", "routed",
+        "dsa_index",  "dsa_attend",  "gdp",
+        "router",     "qsa_index",   "qsa_select",
+        "qsa_attend", "gdn",         "hc_prefill",
     };
     for (names) |name| {
         try t.expect(parseStageName(name) != null);
@@ -217,4 +217,29 @@ test "rep_stage: repeat count parsing, clamping, and guard scoping" {
     try t.expectEqual(@as(u32, 5), route.setRepStage(5));
     g_on.end();
     try t.expectEqual(@as(u32, 1), route.setRepStage(1));
+}
+
+test "rep_stage: dry planning and nested error unwind" {
+    const plan = @import("tensor/plan/plan_api.zig");
+    const saved = plan.current().*;
+    defer plan.current().* = saved;
+    const prev = route.setRepStage(1);
+    defer _ = route.setRepStage(prev);
+    {
+        const outer = enterCount(3);
+        defer outer.end();
+        const Probe = struct {
+            fn fail() error{Stop}!void {
+                const inner = enterCount(6);
+                defer inner.end();
+                return error.Stop;
+            }
+        };
+        try @import("test_expect.zig").expectError(error.Stop, Probe.fail());
+        try std.testing.expectEqual(3, route.setRepStage(3));
+    }
+    plan.current().* = .{ .mode = .dry };
+    const dry = enterCount(64);
+    defer dry.end();
+    try std.testing.expectEqual(1, route.setRepStage(1));
 }

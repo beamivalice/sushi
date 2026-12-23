@@ -1481,8 +1481,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     const v_rows: u16 = @intCast(@min(st.verify_len, std.math.maxInt(u16)));
     const prev_pp = mlx.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
     defer _ = mlx.engine.setPassPhase(prev_pp);
-    const record_rows = mtp_policy.verifyRowsEnabled();
-    const verify_watch: ?io_util.Stopwatch = if (!tracing and record_rows) io_util.Stopwatch.init(self.timer.io) else null;
+    const verify_watch: ?io_util.Stopwatch = if (tracing or mtp_policy.verifyRowsEnabled(self)) io_util.Stopwatch.init(self.timer.io) else null;
     const tl_build_t0 = if (timeline.enabled()) timeline.nowNs() else 0;
     var verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
         self.ctx.lazy_ids = false;
@@ -1494,6 +1493,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     self.ctx.lazy_ids = false;
     self.ctx.capture_ssm_seq = false;
     xfm.spec.verify_laps.ple_sync_ns = 0;
+    const measured_ns = if (verify_watch) |watch| watch.read() else null;
     if (tl_build_t0 != 0) {
         const now = timeline.nowNs();
         if (now > tl_build_t0) timeline.recordCpuSpan("cpu.verify_build", now - tl_build_t0, -1);
@@ -1503,10 +1503,6 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
         self.mtp_trace.add(.verify, build_ns);
         self.mtp_trace.addSub(.build, build_ns);
         st.ph.reset();
-        self.verify_rows_hist.record(st.verify_len, build_ns);
-    } else if (verify_watch) |vw| {
-        var w = vw;
-        self.verify_rows_hist.record(st.verify_len, w.read());
     }
     const ple_lap = SubLap.start(tracing, self.timer.io);
     defer {
@@ -1528,6 +1524,11 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     st.verify_logits = verify_logits;
     st.new_hidden = new_hidden;
     st.verify_hidden_all = verify_hidden_all;
+    if (measured_ns) |ns| self.verify_rows_hist.record(st.verify_len, ns);
+}
+
+fn recordVerifyBuild(hist: *spec_types.VerifyRowsHist, rows: usize, row: Trunk.VerifyLaps.Row) void {
+    hist.record(rows, row.build_ns);
 }
 
 pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) !void {
@@ -1550,9 +1551,9 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
     var rollback: [MTP_GROUP_ROWS_MAX]Trunk.VerifyRollback = undefined;
     const retain_rollback = n > 1 and arch_state.rowVerify(&xfm.arch_state);
     for (gens, states) |gen, st| st.verify_ctx = &gen.ctx;
-    var row_ns: [MTP_GROUP_ROWS_MAX]u64 = undefined;
+    var row_ns: [MTP_GROUP_ROWS_MAX]Trunk.VerifyLaps.Row = undefined;
     var tracing_any = false;
-    const record_rows = mtp_policy.verifyRowsEnabled();
+    const record_rows = mtp_policy.verifyRowsEnabled(gens[0]);
     for (states[0..n]) |st| {
         if (st.tracing) tracing_any = true;
     }
@@ -1569,14 +1570,19 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
     var shifted_any = false;
     for (gens[0..n], states[0..n], 0..) |gen, st, i| {
         if (try gen.penaltyShiftRows(&st.verify_logits, st.verify_input)) shifted_any = true;
-        if (record_rows) gen.verify_rows_hist.record(st.verify_len, row_ns[i]);
+
         if (st.tracing) {
-            gen.mtp_trace.add(.verify, row_ns[i]);
+            gen.mtp_trace.add(.verify, row_ns[i].total());
             const laps = xfm.spec.verify_laps;
             gen.mtp_trace.addSub(.build, laps.build_ns);
             gen.mtp_trace.addSub(.ple, laps.ple_ns);
             gen.mtp_trace.addSub(.ple_sync, laps.ple_sync_ns);
             st.ph.reset();
+        }
+    }
+    if (record_rows or tracing_any) {
+        for (gens, states, row_ns[0..n]) |gen, st, row| {
+            if (record_rows or st.tracing) recordVerifyBuild(&gen.verify_rows_hist, st.verify_len, row);
         }
     }
     // The joined block holds the lm_head's unshifted rows.
@@ -3845,4 +3851,12 @@ test "MTP proof-anchored: third_pad_bypassed, missing_reset, and safe zero-resid
     defer _ = mlx.mlx_array_free(q_arr);
     const tok = try sampler.sampleResidual(p_arr, q_arr, .{ .temperature = 1.0, .seed = 7, .draw_root = 7 }, s);
     try testing.expectEqual(@as(u32, 3), tok);
+}
+
+test "VerifyRowsHist: grouped MTP excludes snapshot and deferred costs from build" {
+    const row: Trunk.VerifyLaps.Row = .{ .build_ns = 5_000_000, .overhead_ns = 3_000_000 };
+    var hist: spec_types.VerifyRowsHist = .{};
+    recordVerifyBuild(&hist, 3, row);
+    try std.testing.expectEqual(5.0, hist.bucketStats(3).?.mean_ms);
+    try std.testing.expectEqual(8_000_000, row.total());
 }

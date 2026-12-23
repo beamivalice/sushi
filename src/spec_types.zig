@@ -279,7 +279,7 @@ pub const VerifyRowsHist = struct {
         sum_ns: u64 = 0,
         min_ns: u64 = 0,
         max_ns: u64 = 0,
-        samples_ms: [MAX_SAMPLES]f32 = @splat(0),
+        samples_ns: [MAX_SAMPLES]u64 = undefined,
         sample_head: u8 = 0,
         sample_len: u8 = 0,
     };
@@ -293,48 +293,52 @@ pub const VerifyRowsHist = struct {
         max_ms: f64,
     };
 
-    buckets: [MAX_ROWS]Bucket = @splat(.{}),
+    populated: u8 = 0,
+    buckets: [MAX_ROWS]Bucket = undefined,
+    stage_enabled: ?bool = null,
+
+    fn bit(rows: usize) u8 {
+        return @as(u8, 1) << @intCast(rows - 1);
+    }
 
     pub fn record(self: *VerifyRowsHist, rows: usize, dur_ns: u64) void {
         if (rows == 0 or rows > MAX_ROWS) return;
         const b = &self.buckets[rows - 1];
-        if (b.count == 0 or dur_ns < b.min_ns) b.min_ns = dur_ns;
+        if (self.populated & bit(rows) == 0) {
+            self.populated |= bit(rows);
+            b.* = .{ .min_ns = dur_ns };
+        }
+        b.min_ns = @min(b.min_ns, dur_ns);
         if (dur_ns > b.max_ns) b.max_ns = dur_ns;
         b.count +|= 1;
         b.sum_ns +|= dur_ns;
-        const ms: f32 = @floatCast(@as(f64, @floatFromInt(dur_ns)) / 1e6);
-        b.samples_ms[b.sample_head] = ms;
+        b.samples_ns[b.sample_head] = dur_ns;
         b.sample_head = @intCast((@as(usize, b.sample_head) + 1) % MAX_SAMPLES);
         if (b.sample_len < MAX_SAMPLES) b.sample_len += 1;
     }
 
     pub fn bucketStats(self: *const VerifyRowsHist, rows: usize) ?Stats {
         if (rows == 0 or rows > MAX_ROWS) return null;
+        if (self.populated & bit(rows) == 0) return null;
         const b = &self.buckets[rows - 1];
-        if (b.count == 0) return null;
-        var sorted: [MAX_SAMPLES]f32 = undefined;
+        var sorted: [MAX_SAMPLES]u64 = undefined;
         const n: usize = b.sample_len;
-        @memcpy(sorted[0..n], b.samples_ms[0..n]);
-        std.mem.sort(f32, sorted[0..n], {}, std.sort.asc(f32));
-        const p50: f64 = if (n == 0)
-            0.0
-        else if (n % 2 == 1)
-            @as(f64, sorted[n / 2])
-        else
-            (@as(f64, sorted[n / 2 - 1]) + @as(f64, sorted[n / 2])) * 0.5;
+        @memcpy(sorted[0..n], b.samples_ns[0..n]);
+        std.mem.sort(u64, sorted[0..n], {}, std.sort.asc(u64));
+        const lo: f64 = @floatFromInt(sorted[(n - 1) / 2]);
+        const hi: f64 = @floatFromInt(sorted[n / 2]);
         return .{
             .rows = rows,
             .count = b.count,
             .mean_ms = (@as(f64, @floatFromInt(b.sum_ns)) / @as(f64, @floatFromInt(b.count))) / 1e6,
-            .p50_ms = p50,
+            .p50_ms = (lo + hi) / 2e6,
             .min_ms = @as(f64, @floatFromInt(b.min_ns)) / 1e6,
             .max_ms = @as(f64, @floatFromInt(b.max_ns)) / 1e6,
         };
     }
 
     pub fn hasAny(self: *const VerifyRowsHist) bool {
-        for (self.buckets) |b| if (b.count > 0) return true;
-        return false;
+        return self.populated != 0;
     }
 
     /// Formats `verify ms by rows: 1=12.34(10,p50=12.10) 4=15.67(40,p50=15.40)`.
@@ -352,14 +356,12 @@ pub const VerifyRowsHist = struct {
         self.* = .{};
     }
 
-    pub fn stageEnvEnabled(stage_env_cache: *?bool, stage_env: ?[:0]const u8) bool {
-        if (@import("timeline_trace.zig").enabled()) return true;
+    pub fn stageEnvEnabled(self: *VerifyRowsHist, stage_env: ?[:0]const u8) bool {
+        if (self.stage_enabled) |on| return on;
         const io_util = @import("io_util.zig");
-        if (stage_env_cache.*) |v| return v;
-        const on = io_util.diagEnvOn("SUSHI_SPEC_STAGE_TIMES") or
-            io_util.diagEnvOn("SUSHI_MTP_STAGE_TIMES") or
+        const on = @import("timeline_trace.zig").enabled() or io_util.diagEnvOn("SUSHI_SPEC_STAGE_TIMES") or
             (if (stage_env) |env| io_util.diagEnvOn(env) else false);
-        stage_env_cache.* = on;
+        self.stage_enabled = on;
         return on;
     }
 };
@@ -670,4 +672,19 @@ test "VerifyRowsHist: buckets rows 1..8, computes mean/p50/min/max, ignores OOB,
 
     h.reset();
     try testing.expect(!h.hasAny());
+}
+
+test "VerifyRowsHist: retains the newest 32 precise samples across wraps" {
+    var h: VerifyRowsHist = .{};
+    for (1..9) |rows| {
+        for (0..67) |i| h.record(rows, 100_000_000 * rows + i);
+        const stats = h.bucketStats(rows).?;
+        const base: f64 = @floatFromInt(100 * rows);
+        try testing.expectApproxEqAbs(base + 0.0000505, stats.p50_ms, 1e-10);
+        try testing.expectApproxEqAbs(base + 0.000033, stats.mean_ms, 1e-10);
+    }
+    h.reset();
+    h.record(1, 17);
+    try testing.expectEqual(1, h.bucketStats(1).?.count);
+    try testing.expect(h.bucketStats(8) == null);
 }

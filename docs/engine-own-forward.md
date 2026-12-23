@@ -4,6 +4,12 @@ The engine of our own ships as **Sushi Cooler**: users see that name in Settings
 
 Sushi Cooler runs decode, prefill, vision, and sampling directly on our own Metal queue (`src/tensor/`), behind `src/tensor.zig` (and via native zero-MLX `src/tensor/api.zig`) so shared trunk and model code speaks one stream seam. Core implementation splits across `src/tensor/{types,core,pool,pass,storage,route,ops,kernel,stock,matmul,quantized,gather_mm,attention,reduce,sort,scan,random,chains,loop_ops,packed_copy,pipeline_cache,pipeline_registry}.zig` and `src/tensor/plan/`.
 
+## Stage timing
+
+`SUSHI_REP_STAGE` and `SUSHI_REP_N` repeat selected dispatches inside their existing pass. The scheduler orders copies with device barriers and holds input, output and arena dependencies through the last copy. There is no added host wait. The timing delta includes ordering costs and covers only the wired kernel paths. Avoid combining with `SUSHI_ENGINE_KERNEL_DOUBLE`.
+
+The GDP probe reuses the result buffer with state stores disabled by a Metal function constant. Only the last dispatch commits the recurrence. Dry discovery includes both pipelines with the same buffers and no repeated GPU work.
+
 ## Where it serves
 
 Every supported architecture runs exclusively on Sushi Cooler with no per-forward fallback: a failed engine forward fails the request. `cooler_side.formatGap` (`src/cooler_side.zig`) delegates to an arch's optional `coolerGap` hook to reject unsupported checkpoint formats before loading weights.

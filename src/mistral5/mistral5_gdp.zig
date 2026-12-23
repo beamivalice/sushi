@@ -351,15 +351,14 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         const gdp_rep = rep_stage.repeatCount(.gdp);
         if (gdp_rep > 1) {
             @branchHint(.unlikely);
-            // Repeat N-1 times against a scratch state copy so `cache.state` is never double-updated.
-            const scratch_state = try api.copy(cache.state);
-            defer api.free(scratch_state);
-            const scratch_y = try fresh(&.{ rows, out_dim });
-            defer api.free(scratch_y);
+            // Reuse the result allocation and read the original state on every pass.
+            var probe = step;
+            try probe.addTemplate("COMMIT_STATE", .{ .boolean = false });
             const rep_g = rep_stage.enterCount(gdp_rep - 1);
             defer rep_g.end();
-            try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ scratch_state, scratch_y });
+            try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &probe, &.{ cache.state, y });
         }
+        try step.addTemplate("COMMIT_STATE", .{ .boolean = true });
         try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
     }
     cache.cold = false;
@@ -711,6 +710,8 @@ test "mistral5_gdp non-NAX shared_step rows 2..15 matches specs[1] bit-for-bit (
             defer api.free(ref_out);
 
             const got_out = blk: {
+                const saved = rep_stage.setStateForTest(rep_stage.stageBit(.gdp), if (rows == 5) 4 else 1);
+                defer rep_stage.restoreStateForTest(saved);
                 const simd_scope = device.withProfile(device.simdOnly());
                 defer simd_scope.end();
                 break :blk try applyPacked(&got_cache, x, p, opts);

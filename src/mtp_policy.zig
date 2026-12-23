@@ -1329,10 +1329,8 @@ pub fn updateMtpEvRound(self: *Generator, drafted: u32, accepted: u32) void {
     }
 }
 
-var mtp_verify_rows_env_cache: ?bool = null;
-
-pub fn verifyRowsEnabled() bool {
-    return mtpTraceEnabled() or spec_types.VerifyRowsHist.stageEnvEnabled(&mtp_verify_rows_env_cache, "SUSHI_MTP_STAGE_TIMES");
+pub fn verifyRowsEnabled(self: *Generator) bool {
+    return self.verify_rows_hist.stageEnvEnabled("SUSHI_MTP_STAGE_TIMES");
 }
 
 /// Close one traced round; emits + resets the summary at the cadence.

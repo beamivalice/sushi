@@ -1160,8 +1160,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                         const rep = rep_stage.enter(.attn_sparse);
                         defer rep.end();
                         break :blk try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
-                    }
-                    else blk: {
+                    } else blk: {
                         // Only this fallback reads the band: the fused and wide arms build it in the kernel.
                         const band = try windowBand(&sub_sc, wk, sLs, p0 + sa - lo, window);
                         break :blk try attnCore(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, band, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
@@ -1205,8 +1204,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                 const rep = rep_stage.enter(.attn_sparse);
                 defer rep.end();
                 break :blk try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act);
-            }
-            else blk: {
+            } else blk: {
                 // Only this fallback reads the band: the fused and wide arms build it in the kernel.
                 const band = try windowBand(&ssc, wk, Ls, p0 + a - lo, window);
                 break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
