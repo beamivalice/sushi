@@ -307,6 +307,8 @@ test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     try t.expectEqual(dense * 17 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(8)));
     try t.expectEqual(dense * 13 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(6)));
     try t.expectEqual(dense * 9 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(4)));
+    try t.expectEqual(dense, policy.kvBytesPerTokenForConfig(dense, .{ .scheme = .affine, .bits = 16, .group_size = 64 }));
+    try t.expectEqual(std.math.maxInt(u64), policy.kvBytesPerTokenForConfig(std.math.maxInt(u64), .{ .scheme = .sym_i8, .bits = 8, .group_size = 1 }));
 }
 
 test "prefix cache defaults: no RAM retention, an unnamed SSD tier on" {

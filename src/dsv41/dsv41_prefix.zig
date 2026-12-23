@@ -658,11 +658,9 @@ pub fn bindRows(xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, end
     try model.bindRequest(m, end, ctx.cache.step == 0);
 }
 
-/// Effective offload check matching `dsv41_bill.pageGeometryFor` (inlined because `dsv41_bill` imports this file).
+/// Effective offload check delegated to `dsv41_bill.pageGeometryFor` (single source of truth).
 fn offloadActiveFor(config: *const @import("../model.zig").ModelConfig, c: *const cfg_mod.Config) bool {
-    if (!config.kv_offload_active or c.comp_i8 or c.index_topk == 0) return false;
-    for (0..c.layers) |li| if (c.isKvSource(li)) return true;
-    return false;
+    return config.kv_offload_active and @import("dsv41_bill.zig").pageGeometryFor(c).offloaded_layers > 0;
 }
 
 pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, pos: usize, to_ssd: bool) !?SSMCheckpoint {

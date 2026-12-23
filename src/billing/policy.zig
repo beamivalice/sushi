@@ -588,13 +588,15 @@ pub fn kvBytesPerTokenForConfig(dense: u64, cfg: trunk.KVQuantConfig) u64 {
     return switch (cfg.scheme) {
         .off => dense,
         .sym_i8 => blk: {
+            if (cfg.bits >= 16) return dense;
             const gs: u128 = @max(cfg.group_size, 1);
-            break :blk @intCast((@as(u128, dense) * (gs + 2)) / (2 * gs));
+            break :blk @intCast(@min((@as(u128, dense) * (gs + 2)) / (2 * gs), std.math.maxInt(u64)));
         },
         .affine => blk: {
+            if (cfg.bits >= 16) return dense;
             const gs: u128 = @max(cfg.group_size, 1);
             const bits: u128 = cfg.bits;
-            break :blk @intCast((@as(u128, dense) * (bits * gs + 32)) / (16 * gs));
+            break :blk @intCast(@min((@as(u128, dense) * (bits * gs + 32)) / (16 * gs), std.math.maxInt(u64)));
         },
     };
 }
