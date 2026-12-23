@@ -204,10 +204,56 @@ if (K > 0 && nc > 0) {
   auto kb  = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
   auto pa  = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
   auto vb  = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
+  // QSAFE: compute per-head max across all D (4 lanes/row x NSG simdgroups) in sp[0..NSG*HB-1]
+  // before casting BF16 queries to half, folding qscale back into Phase-2 logits only.
+  float qmax0 = 0.0f, qmax1 = 0.0f;
   #pragma clang loop unroll(full)
-  for (int i = 0; i < 16; ++i) {
-    qa0[i] = half(metal::clamp(float(qb0[i]), -65504.0f, 65504.0f));
-    qa1[i] = half(metal::clamp(float(qb1[i]), -65504.0f, 65504.0f));
+  for (int j = 0; j < 4; ++j) {
+    const float v0a = float(qb0[j]), v0b = float(qb0[8 + j]);
+    const float v1a = float(qb0[4 + j]), v1b = float(qb0[12 + j]);
+    if (metal::isfinite(v0a)) qmax0 = metal::max(qmax0, metal::fabs(v0a));
+    if (metal::isfinite(v0b)) qmax0 = metal::max(qmax0, metal::fabs(v0b));
+    if (metal::isfinite(v1a)) qmax1 = metal::max(qmax1, metal::fabs(v1a));
+    if (metal::isfinite(v1b)) qmax1 = metal::max(qmax1, metal::fabs(v1b));
+    if (QS > 1) {
+      const float w0a = float(qb1[j]), w0b = float(qb1[8 + j]);
+      const float w1a = float(qb1[4 + j]), w1b = float(qb1[12 + j]);
+      if (metal::isfinite(w0a)) qmax0 = metal::max(qmax0, metal::fabs(w0a));
+      if (metal::isfinite(w0b)) qmax0 = metal::max(qmax0, metal::fabs(w0b));
+      if (metal::isfinite(w1a)) qmax1 = metal::max(qmax1, metal::fabs(w1a));
+      if (metal::isfinite(w1b)) qmax1 = metal::max(qmax1, metal::fabs(w1b));
+    }
+  }
+  qmax0 = metal::max(qmax0, metal::simd_shuffle_xor(qmax0, ushort(1)));
+  qmax0 = metal::max(qmax0, metal::simd_shuffle_xor(qmax0, ushort(8)));
+  qmax1 = metal::max(qmax1, metal::simd_shuffle_xor(qmax1, ushort(1)));
+  qmax1 = metal::max(qmax1, metal::simd_shuffle_xor(qmax1, ushort(8)));
+  if (nc0 == 0) {
+    sp[int(sg) * HB + int(nr0)] = qmax0;
+    sp[int(sg) * HB + int(nr0) + 8] = qmax1;
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  float mh0 = 0.0f, mh1 = 0.0f, mhh = 0.0f;
+  #pragma clang loop unroll(full)
+  for (int g = 0; g < NSG; ++g) {
+    mh0 = metal::max(mh0, sp[g * HB + int(nr0)]);
+    mh1 = metal::max(mh1, sp[g * HB + int(nr0) + 8]);
+    mhh = metal::max(mhh, sp[g * HB + hh]);
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  const float inv_qs0 = 1.0f / metal::max(1.0f, mh0 * (1.0f / 16384.0f));
+  const float inv_qs1 = 1.0f / metal::max(1.0f, mh1 * (1.0f / 16384.0f));
+  const float scale_p2 = scale * metal::max(1.0f, mhh * (1.0f / 16384.0f));
+  #pragma clang loop unroll(full)
+  for (int j = 0; j < 4; ++j) {
+    qa0[j] = half(float(qb0[j]) * inv_qs0);
+    qa0[4 + j] = half(float(qb0[4 + j]) * inv_qs1);
+    qa0[8 + j] = half(float(qb0[8 + j]) * inv_qs0);
+    qa0[12 + j] = half(float(qb0[12 + j]) * inv_qs1);
+    qa1[j] = half(float(qb1[j]) * inv_qs0);
+    qa1[4 + j] = half(float(qb1[4 + j]) * inv_qs1);
+    qa1[8 + j] = half(float(qb1[8 + j]) * inv_qs0);
+    qa1[12 + j] = half(float(qb1[12 + j]) * inv_qs1);
   }
   const int g0 = kd0 / G;
   const int g1 = kd1 / G;
@@ -273,7 +319,7 @@ if (K > 0 && nc > 0) {
         float a_sum = 0.0f;
         #pragma clang loop unroll(full)
         for (int g = 0; g < NSG; ++g) a_sum += sp[(g * HB + hh) * KT + (j ^ sw(hh))];
-        v = a_sum * scale;
+        v = a_sum * scale_p2;
         if (!metal::isfinite(v)) v = -INFINITY;
       }
       sv[jj] = v; tmax = metal::max(tmax, v);

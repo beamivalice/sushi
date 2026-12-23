@@ -83,6 +83,7 @@ pub const KVQuantConfig = struct {
                 if (std.mem.eql(u8, s, "4")) return affine(4);
                 if (std.mem.eql(u8, s, "6")) return affine(6);
                 if (std.mem.eql(u8, s, "8")) return symI8();
+                if (std.mem.eql(u8, s, "affine8")) return affine(8);
                 return null;
             },
             .integer => |i| {
@@ -112,7 +113,7 @@ pub const KVQuantConfig = struct {
             .affine => switch (self.bits) {
                 4 => "4",
                 6 => "6",
-                else => "8",
+                else => "affine8",
             },
         };
     }

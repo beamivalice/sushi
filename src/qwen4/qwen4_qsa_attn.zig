@@ -430,7 +430,7 @@ fn splitAttnWith(
     const bits: u8 = if (quant) kv_view.bits else 8;
     const gs: u32 = if (quant) kv_view.group_size else 64;
     if (!KVQuantConfig.supportedBits(bits)) return null;
-    if (sym_i8 and bits != 8) return null;
+    if (sym_i8 and (bits != 8 or gs != 16)) return null;
     if (gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
     const arrays = if (sym_i8)
         [_]mlx.mlx_array{ kv_view.k_triple_q, kv_view.k_triple_scales, kv_view.k_triple_scales, kv_view.v_triple_q, kv_view.v_triple_scales, kv_view.v_triple_scales }
@@ -1407,7 +1407,7 @@ pub fn qsaPackedGatherServesView(view: *const DenseKVView, gqa: c_int, seq_len: 
     if (!view.has_quant_triple or seq_len <= 0 or kv < seq_len or kb <= 0 or ratio <= 0) return false;
     if (qsaPackedGatherServes(seq_len, kv, kb, ratio)) return true;
     return gqa > 8 and gqa <= 16 and view.scheme == .sym_i8 and view.bits == 8 and view.group_size == 16 and
-        trunk_mod.verifyQmmNaxAvailable() and qwen4_qsa_gather.qsaNaxEnabled();
+        trunk_mod.verifyQmmNaxAvailable() and trunk_mod.qsaNaxOsOk() and qwen4_qsa_gather.qsaNaxSymI8Enabled();
 }
 
 /// One batched call serves every slot in the group with the SAME arm (the
@@ -1587,7 +1587,7 @@ fn splitSlotsImpl(
     const bits: u8 = if (quant) views[0].bits else 8;
     const gs: u32 = if (quant) views[0].group_size else 64;
     const sym_i8 = quant and views[0].scheme == .sym_i8;
-    if (sym_i8 and bits != 8) return null;
+    if (sym_i8 and (bits != 8 or gs != 16)) return null;
     const first_k = if (quant) views[0].k_triple_q else views[0].k;
     if (first_k.ctx == null) return null;
     if (!KVQuantConfig.supportedBits(bits) or gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
@@ -4825,8 +4825,60 @@ test "sym_i8 packed prefill respects the QSA NAX gate, gqa > 8 paired boundary, 
     // GQA 8 keeps paired BF16 NAX (`sushi_qsa_nax_precise`) at <= 64k and takes direct sym_i8 NAX past 64k.
     try std.testing.expect(!qsaPackedGatherServesView(&view, 8, 4096, 65536, 512, 4));
     try std.testing.expect(qsaPackedGatherServesView(&view, 8, 4096, 65537, 512, 4));
-    // GQA 12 (unpaired BF16) takes direct sym_i8 NAX at <= 64k when NAX is available.
-    try std.testing.expectEqual(trunk_mod.verifyQmmNaxAvailable() and qwen4_qsa_gather.qsaNaxEnabled(), qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4));
+    // GQA 12 (unpaired BF16) takes direct sym_i8 NAX at <= 64k when sym_i8 NAX is available.
+    try std.testing.expectEqual(
+        trunk_mod.verifyQmmNaxAvailable() and trunk_mod.qsaNaxOsOk() and qwen4_qsa_gather.qsaNaxSymI8Enabled(),
+        qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4),
+    );
+    // Flipping sym_i8 NAX probe off disables sym_i8 packed gather without disabling affine/BF16 qsaNaxEnabled().
+    if (trunk_mod.verifyQmmNaxAvailable() and trunk_mod.qsaNaxOsOk()) {
+        const saved_fail = qwen4_qsa_gather.qsa_nax_probe_fail_override;
+        const saved_flip = qwen4_qsa_gather.qsa_nax_probe_flip_sym_i8;
+        defer {
+            qwen4_qsa_gather.qsa_nax_probe_fail_override = saved_fail;
+            qwen4_qsa_gather.qsa_nax_probe_flip_sym_i8 = saved_flip;
+            qwen4_qsa_gather.qsaNaxProbeReset();
+        }
+        qwen4_qsa_gather.qsa_nax_probe_fail_override = false;
+        qwen4_qsa_gather.qsa_nax_probe_flip_sym_i8 = true;
+        qwen4_qsa_gather.qsaNaxProbeReset();
+        try qwen4_qsa_gather.qsaNaxArm(mlx.gpuStream());
+        try std.testing.expect(qwen4_qsa_gather.qsaNaxEnabled());
+        try std.testing.expect(!qwen4_qsa_gather.qsaNaxSymI8Enabled());
+        try std.testing.expect(!qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4));
+    }
     // Beyond sym_i8 NAX gqa cap (> 16), keep <= 64k on dense rebuild.
     try std.testing.expect(!qsaPackedGatherServesView(&view, 24, 4096, 65536, 512, 4));
+}
+
+test "splitAttnWith declines sym_i8 with group_size != 16" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var q_h: [1 * 8 * 1 * 256]u16 = @splat(0);
+    const q = try mlx.newData(&q_h, &[_]c_int{ 1, 8, 1, 256 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(q);
+    var kq_h: [1 * 2 * 4 * 64]u32 = @splat(0);
+    const kq = try mlx.newData(&kq_h, &[_]c_int{ 1, 2, 4, 64 }, .uint32);
+    defer _ = mlx.mlx_array_free(kq);
+    var ks_h: [1 * 2 * 4 * 8]u16 = @splat(0x3c00);
+    const ks = try mlx.newData(&ks_h, &[_]c_int{ 1, 2, 4, 8 }, .float16);
+    defer _ = mlx.mlx_array_free(ks);
+    const view = DenseKVView{
+        .k = .{},
+        .v = .{},
+        .owned = false,
+        .has_quant_triple = true,
+        .scheme = .sym_i8,
+        .bits = 8,
+        .group_size = 32,
+        .k_triple_q = kq,
+        .k_triple_scales = ks,
+        .v_triple_q = kq,
+        .v_triple_scales = ks,
+    };
+    const out = try splitAttnWith(s, q, &view, .{}, 0, 1.0 / 16.0, false);
+    defer if (out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try std.testing.expect(out == null);
 }

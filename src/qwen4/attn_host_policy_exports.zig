@@ -25,6 +25,9 @@ pub const fns = struct {
     pub fn qsaNaxEnabled() bool {
         return qwen4_qsa_gather.qsaNaxEnabled();
     }
+    pub fn qsaNaxSymI8Enabled() bool {
+        return qwen4_qsa_gather.qsaNaxSymI8Enabled();
+    }
     pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
         return qwen4_qsa_select.qsaScoreFusedActiveFor(batch, n_idx, idx_hd);
     }

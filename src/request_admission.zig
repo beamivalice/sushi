@@ -575,8 +575,8 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
     const t = std.testing;
     const Case = struct { own: trunk.KVQuantConfig, asked: trunk.KVQuantConfig, serves: []const u8 };
     const cases = [_]Case{
-        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.dense, .serves = "serves only kv_quant 8" },
-        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.affine(4), .serves = "serves only kv_quant 8" },
+        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.dense, .serves = "serves only kv_quant affine8" },
+        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.affine(4), .serves = "serves only kv_quant affine8" },
         .{ .own = trunk.KVQuantConfig.dense, .asked = trunk.KVQuantConfig.affine(8), .serves = "serves only kv_quant off" },
     };
     for (cases) |c| {

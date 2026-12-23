@@ -658,6 +658,11 @@ pub fn bindRows(xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, end
     try model.bindRequest(m, end, ctx.cache.step == 0);
 }
 
+/// Effective offload check delegated to `dsv41_bill.pageGeometryFor` (single source of truth).
+fn offloadActiveFor(config: *const @import("../model.zig").ModelConfig, c: *const cfg_mod.Config) bool {
+    return config.kv_offload_active and @import("dsv41_bill.zig").pageGeometryFor(c).offloaded_layers > 0;
+}
+
 pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, pos: usize, to_ssd: bool) !?SSMCheckpoint {
     const m = dsv41_state.modelOf(xfm) orelse return null;
     const lent = model.lendFor(m, dsv41_state.requestOf(ctx));
@@ -670,7 +675,7 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
     }
     // Under KV-offload, omit offloaded `ls.comp` rows even when `to_ssd == false` (short turns,
     // thought points, packed rows with tails), while still owning non-offloaded arrays.
-    if (xfm.config.kv_offload_active or m.kv_offload != null) {
+    if (m.kv_offload != null or offloadActiveFor(&xfm.config, &m.cfg)) {
         return try captureOwnedForDisk(allocator, m, pos);
     }
     return try capture(allocator, m, pos);
@@ -703,7 +708,7 @@ pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @i
     const c = cfg_mod.ofPtr(config) orelse return;
     const divs = try rowDivisorsWithExtra(allocator, c, config.drafterOn(), extra_layers);
     defer allocator.free(divs);
-    if (config.kv_offload_active) {
+    if (offloadActiveFor(config, c)) {
         // Offloaded `ls.comp` rows live in the `.kvp` sidecar, not `g*.safetensors`: zero their
         // divisors (only `idx_k` at 4*li+3 stays grown) and require the sidecar for a match.
         disk.kvp_required = true;
@@ -800,7 +805,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const base_key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const base_key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or offloadActiveFor(config, &m.cfg));
     const key = if (m.cfg.comp_i8) blk: {
         defer allocator.free(base_key);
         const qat_suffix: []const u8 = if (m.cfg.comp_i8_keep_fp4_qat) "-qat" else "";

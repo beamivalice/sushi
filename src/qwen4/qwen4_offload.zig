@@ -499,6 +499,7 @@ pub const Runtime = struct {
         if (opts.offloaded_layers == 0 or opts.offloaded_layers > max_offload_layers) return error.InvalidSlot;
 
         if (opts.trunk_kv.scheme == .sym_i8) return error.KvOffloadSymI8Unsupported;
+        if (opts.trunk_kv.scheme == .affine and opts.trunk_kv.group_size != 64) return error.InvalidGeometry;
         const trunk_bits: u8 = if (opts.trunk_kv.isQuant()) opts.trunk_kv.bits else 16;
         const trunk_layout = try SlabLayout.init(opts.hkv, opts.head_dim, trunk_bits, opts.ratio);
         if (trunk_layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;
@@ -506,11 +507,13 @@ pub const Runtime = struct {
         var layer_layouts: [max_offload_layers]SlabLayout = @splat(trunk_layout);
         if (opts.mtp_kv) |mkv| {
             if (mkv.scheme == .sym_i8) return error.KvOffloadSymI8Unsupported;
+            if (mkv.scheme == .affine and mkv.group_size != 64) return error.InvalidGeometry;
             const mtp_bits: u8 = if (mkv.isQuant()) mkv.bits else 16;
             const mtp_layout = try SlabLayout.init(opts.hkv, opts.head_dim, mtp_bits, opts.ratio);
             if (mtp_layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;
             const mtp_ord: usize = opts.mtp_layer_ord orelse (opts.offloaded_layers - 1);
-            if (mtp_ord < opts.offloaded_layers) layer_layouts[mtp_ord] = mtp_layout;
+            if (mtp_ord >= opts.offloaded_layers) return error.InvalidSlot;
+            layer_layouts[mtp_ord] = mtp_layout;
         }
 
         const entries_per_window: u32 = @max(opts.entries_per_window, 64);

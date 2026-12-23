@@ -581,6 +581,26 @@ pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
     return @intCast((@as(u128, dense) * (2 * kv_bits + 1)) / 32);
 }
 
+/// Exact KV bytes per token for a full `KVQuantConfig`: distinguishes `sym_i8`
+/// (`(gs + 2) / (2 * gs)` = `9/16` at gs=16) from affine (`(bits * gs + 32) / (16 * gs)` =
+/// `17/32` for affine(8) gs=64).
+pub fn kvBytesPerTokenForConfig(dense: u64, cfg: trunk.KVQuantConfig) u64 {
+    return switch (cfg.scheme) {
+        .off => dense,
+        .sym_i8 => blk: {
+            if (cfg.bits >= 16) return dense;
+            const gs: u128 = @max(cfg.group_size, 1);
+            break :blk @intCast(@min((@as(u128, dense) * (gs + 2)) / (2 * gs), std.math.maxInt(u64)));
+        },
+        .affine => blk: {
+            if (cfg.bits >= 16) return dense;
+            const gs: u128 = @max(cfg.group_size, 1);
+            const bits: u128 = cfg.bits;
+            break :blk @intCast(@min((@as(u128, dense) * (bits * gs + 32)) / (16 * gs), std.math.maxInt(u64)));
+        },
+    };
+}
+
 /// Context-INDEPENDENT bytes one live slot holds beside its per-token KV: the
 /// qwen4 QSA raw-key ring (not kv-quantized) and a ringed sliding layer's
 /// retained window plus every checkpoint a slot holds (`SLOT_RING_CHECKPOINTS`;

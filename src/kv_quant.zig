@@ -754,8 +754,8 @@ test "kv6 is a first-class wire value: parsed, named and served by GLM's latent 
     try t.expectEqual(@as(?KVQuantConfig, null), KVQuantConfig.fromJsonValue(.{ .integer = 7 }));
     try t.expectEqualStrings("6", six.wireName());
     try t.expectEqualStrings("kv6", (KvCacheChoice{ .config = six, .source = .default }).label());
-    // Every wire name parses back to its default config (8 -> sym_i8 gs=16).
-    for ([_]KVQuantConfig{ KVQuantConfig.dense, KVQuantConfig.affine(4), six, KVQuantConfig.symI8() }) |c| {
+    // Every wire name parses back to its config (8 -> sym_i8 gs=16, affine8 -> affine(8) gs=64).
+    for ([_]KVQuantConfig{ KVQuantConfig.dense, KVQuantConfig.affine(4), six, KVQuantConfig.affine(8), KVQuantConfig.symI8() }) |c| {
         try t.expectEqual(c, KVQuantConfig.fromJsonValue(.{ .string = c.wireName() }).?);
     }
 }
@@ -1187,4 +1187,31 @@ test "quantizeSymI8 + dequantizeSymI8 round-trip at gs=16 (D=256 and D=192) with
     try testing.expectEqual(62 * scale, out[65]);
     try testing.expectEqual(-62 * scale, out[66]);
     for (out) |v| try testing.expect(std.math.isFinite(v));
+}
+
+test "dequantizeSymI8 sanitizes non-finite fp16 scales to zero" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const q_words: [4]u32 = @splat(0x01010101); // int8 value +1 everywhere
+    const q = try mlx.newData(&q_words, &.{ 1, 1, 1, 4 }, .uint32);
+    defer _ = mlx.mlx_array_free(q);
+    // fp16 bit patterns: +Inf = 0x7c00, -Inf = 0xfc00, NaN = 0x7e00, finite 1.0 = 0x3c00
+    // Test each non-finite scale in its own row (gs=16, D=16 -> 4 u32 words, 1 scale/row).
+    const q_rows = [_]u32{
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+    };
+    const qr = try mlx.newData(&q_rows, &.{ 1, 1, 4, 4 }, .uint32);
+    defer _ = mlx.mlx_array_free(qr);
+    const sc_bits = [_]u16{ 0x7e00, 0x7c00, 0xfc00, 0x3c00 };
+    const sc = try mlx.newData(&sc_bits, &.{ 1, 1, 4, 1 }, .float16);
+    defer _ = mlx.mlx_array_free(sc);
+    const de = try dequantizeSymI8(s, qr, sc, 16, .float32);
+    defer _ = mlx.mlx_array_free(de);
+    const out = try readF32Flat(s, de, testing.allocator);
+    defer testing.allocator.free(out);
+    for (out[0..48]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    for (out[48..64]) |v| try testing.expectEqual(@as(f32, 1.0), v);
 }
