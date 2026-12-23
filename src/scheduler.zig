@@ -227,6 +227,7 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .decode_state = slot.decodeStateSlot(),
         .facts = slot.facts,
         .full_prompt = slot.full_prompt,
+        .prediction_ids = slot.prediction_ids,
         .sampling = slot.sampling,
         .eos_token_ids = slot.eos_token_ids,
         .max_tokens = slot.max_tokens,

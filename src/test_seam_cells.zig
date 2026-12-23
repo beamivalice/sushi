@@ -29,6 +29,14 @@ pub const TpDigestEnvForTest = struct {
     wired_limit_mb: ?u64 = null,
     wired_margin_gib: ?u64 = null,
     loop_ring_window: ?[]const u8 = null,
+    burst_edit: ?[]const u8 = null,
+    burst_max_rows: ?[]const u8 = null,
+};
+
+pub const BurstEditOverride = struct {
+    enabled: bool = false,
+    max_rows: u32 = 16,
+    exact_t0: bool = true,
 };
 
 pub const State = struct {
@@ -48,6 +56,7 @@ pub const State = struct {
     cooler_plan_envelope: bool = false,
     cooler_verify_plan: bool = false,
     stochastic_draft_override: ?bool = null,
+    burst_edit_override: ?BurstEditOverride = null,
     tp_sp_sim: ?usize = null,
     force_tp_microbatch: bool = false,
     tp_microbatch_min_rows: ?usize = null,

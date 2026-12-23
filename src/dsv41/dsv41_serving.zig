@@ -295,6 +295,14 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);
+    const burst_cfg = dsv41_config.burstEditConfig();
+    if (burst_cfg.enabled and mdl.hasVerifySlack()) {
+        mdl.logits_rows = @intCast(burst_cfg.max_rows);
+        log.info("[dsv41] burst-edit enabled (SUSHI_DSV41_BURST_EDIT): max_verify_rows={d}, exact_t0={}\n", .{
+            burst_cfg.max_rows,
+            burst_cfg.exact_t0,
+        });
+    }
     if (mdl.lookup_spec and mdl.dspark == null) {
         const lp = @import("../lookup_spec.zig").params();
         const extra_kb = (mdl.cfg.stateFixedBytesWith(false, true) -| mdl.cfg.stateFixedBytesWith(false, false)) >> 10;
@@ -371,7 +379,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                     .max_slots = admitted_c,
                     .max_pages = max_pages,
                     .dir = dir,
-                    .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.ring_slack))),
+                    .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.verifySlack()))),
                     .gov = governor_mod.global(),
                 }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
                 mdl.kv_offload = rt;
@@ -573,7 +581,7 @@ fn planFits(plan: []const usize, width: usize) bool {
 pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     const host = mlx.engine.enter(s);
     defer host.end();
-    if (rows == 0 or rows > dsv41_config.ring_slack) return error.SpecDecodeUnsupported;
+    if (rows == 0 or rows > dsv41_config.verifySlack()) return error.SpecDecodeUnsupported;
     if (host.own) {
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
@@ -582,7 +590,7 @@ pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, row
         defer _ = mlx.mlx_array_free(rows2d);
         return sampler.engineDraws(rows2d, sampling, s);
     }
-    var draws: [dsv41_config.ring_slack]mlx.mlx_array = undefined;
+    var draws: [dsv41_config.max_verify_slack]mlx.mlx_array = undefined;
     const probs = try sampler.probsAllPositions(logits, sampling, s);
     defer _ = mlx.mlx_array_free(probs);
     const rows2d = try spec_types.verifyRows2d(probs, @intCast(rows - 1), s);

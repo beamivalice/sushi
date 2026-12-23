@@ -3634,3 +3634,25 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
     try std.testing.expect(st.held == null);
     try std.testing.expect(st.pinned == null);
 }
+
+test "dsv41 tpConfigDigest distinguishes SUSHI_DSV41_BURST_EDIT and SUSHI_DSV41_BURST_MAX_ROWS" {
+    const t = std.testing;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
+
+    const ov = model_mod.ModelConfig.tpDigestEnvForTestPtr();
+    const saved = ov.*;
+    defer ov.* = saved;
+
+    ov.* = .{ .burst_edit = "0", .burst_max_rows = "64" };
+    const d_off = cfg.tpConfigDigest();
+
+    ov.* = .{ .burst_edit = "1", .burst_max_rows = "64" };
+    const d_64 = cfg.tpConfigDigest();
+    try t.expect(!std.mem.eql(u8, &d_off, &d_64));
+
+    ov.* = .{ .burst_edit = "1", .burst_max_rows = "32" };
+    const d_32 = cfg.tpConfigDigest();
+    try t.expect(!std.mem.eql(u8, &d_64, &d_32));
+    try t.expect(!std.mem.eql(u8, &d_off, &d_32));
+}

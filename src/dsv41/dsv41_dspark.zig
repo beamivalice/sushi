@@ -55,6 +55,33 @@ pub const Hooks = struct {
         return .{ .exact_rows = m.exactVerifyRows(), .block = m.cfg.dspark.block };
     }
 
+    /// BurstEdit & wide-verify arm (`SUSHI_DSV41_BURST_EDIT=1`): returns null when disabled so baseline runs stay untouched.
+    /// On M5 Ultra NAX, allows up to `min(verifySlack(), NAX_ROWS_MAX)` (64) verify rows for unseeded sampled requests
+    /// (exact point-mass rejection sampling) while keeping `T=0`/seeded requests capped at `exactVerifyRows()` (16)
+    /// unless `SUSHI_DSV41_BURST_EXACT_T0=0`.
+    pub fn burstArm(xfm: *Trunk, sampling: @import("../sampler.zig").SamplingParams) ?drafter_round.BurstArm {
+        const cfg = dsv41_config.burstEditConfig();
+        if (!cfg.enabled) return null;
+        const m = dsv41_state.modelOf(xfm) orelse return null;
+        if (!m.widthExact() or !m.hasVerifySlack()) return null;
+        const exl3 = @import("sushi_trellis");
+        const hw_rows: usize = @intCast(exl3.project_rows.rowsMax(m.rowsOf(.verify)));
+        const exact_rows = m.exactVerifyRows();
+        const strict_exact = cfg.exact_t0 and (@import("../sampler.zig").isGreedyTemperature(sampling.temperature) or sampling.seed != null);
+        const max_rows = @min(@as(usize, cfg.max_rows), if (strict_exact) exact_rows else hw_rows);
+        if (max_rows <= 1) return null;
+        const resident = switch (m.experts) {
+            .resident => true,
+            .hook => |hk| if (hk.all_resident) |f| f(hk.ctx) else false,
+        };
+        return .{
+            .max_rows = max_rows,
+            .exact_rows = exact_rows,
+            .block = m.cfg.dspark.block,
+            .resident = resident,
+        };
+    }
+
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (m.plans == null) return null;

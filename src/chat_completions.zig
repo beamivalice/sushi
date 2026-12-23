@@ -52,6 +52,40 @@ fn continueFinalMessageRequested(req: request_fields.Checked(.chat), messages: [
     return chat_mod.continuationRequested(messages);
 }
 
+/// Extracts the plain text from OpenAI `prediction: {"type": "content", "content": string | [{type: "text", text}]}`.
+/// Returns `null` when absent, non-content, or empty. Never fails on unknown shapes so requests remain compatible.
+pub fn parsePredictionContent(allocator: std.mem.Allocator, val_opt: ?std.json.Value) !?[]u8 {
+    const val = val_opt orelse return null;
+    if (val != .object) return null;
+    const ty = val.object.get("type") orelse return null;
+    if (ty != .string or !std.mem.eql(u8, ty.string, "content")) return null;
+    const content = val.object.get("content") orelse return null;
+    switch (content) {
+        .string => |s| {
+            if (s.len == 0) return null;
+            return try allocator.dupe(u8, s);
+        },
+        .array => |arr| {
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            for (arr.items) |item| {
+                if (item != .object) continue;
+                const it_ty = item.object.get("type") orelse continue;
+                if (it_ty != .string or !std.mem.eql(u8, it_ty.string, "text")) continue;
+                const txt = item.object.get("text") orelse continue;
+                if (txt != .string or txt.string.len == 0) continue;
+                try out.appendSlice(allocator, txt.string);
+            }
+            if (out.items.len == 0) {
+                out.deinit(allocator);
+                return null;
+            }
+            return try out.toOwnedSlice(allocator);
+        },
+        else => return null,
+    }
+}
+
 pub fn handleChatCompletions(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -156,6 +190,26 @@ pub fn handleChatCompletions(
     var stop_sequences = std.ArrayList([]const u8).empty;
     defer stop_sequences.deinit(allocator);
     try req.stops(allocator, &stop_sequences);
+
+    // OpenAI Predicted Outputs (`prediction: {type: "content", content: "..." | [{type: "text", text: "..."}]}`).
+    // Pure lossless lookup hint: tokenized without special tokens and passed to BurstEdit/lookup index only.
+    const prediction_text = try parsePredictionContent(allocator, root.get("prediction"));
+    defer if (prediction_text) |pt| allocator.free(pt);
+    var prediction_ids: []u32 = &.{};
+    defer if (prediction_ids.len > 0) allocator.free(prediction_ids);
+    if (prediction_text) |pt| {
+        if (pt.len > 0) {
+            const cap_bytes = @min(pt.len, 256 * 1024);
+            if (tok.encode(allocator, pt[0..cap_bytes])) |enc| {
+                if (enc.len > 65536) {
+                    prediction_ids = allocator.dupe(u32, enc[0..65536]) catch &.{};
+                    allocator.free(enc);
+                } else {
+                    prediction_ids = enc;
+                }
+            } else |_| {}
+        }
+    }
 
     // Always report the pack that actually serves this request (never echo an alias or raw path).
     const model_name_raw = request_policy.servedModelId(lm, config);
@@ -415,6 +469,7 @@ pub fn handleChatCompletions(
         .thought = armed.thoughtPtr(),
         .request_id = req_id,
         .return_progress = return_progress,
+        .prediction_ids = prediction_ids,
     };
     if (is_stream) {
         handleStreamingGeneration(allocator, stream, job, include_usage) catch |err| {
@@ -1996,4 +2051,33 @@ test "issue #698: handleChatCompletions honors chat_template_kwargs.reasoning_ef
         try std.testing.expect(std.mem.indexOf(u8, driver.captured_prompt.?, tc.want_header) != null);
         try std.testing.expectEqual(tc.want_notice, std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice:") != null);
     }
+}
+
+test "chat_completions: parsePredictionContent supports OpenAI string, text-parts array, and ignores empty/unknown" {
+    const a = std.testing.allocator;
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"content\",\"content\":\"fn main() {}\"}", .{});
+        defer p.deinit();
+        const got = (try parsePredictionContent(a, p.value)).?;
+        defer a.free(got);
+        try std.testing.expectEqualStrings("fn main() {}", got);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"line1\\n\"},{\"type\":\"image\",\"text\":\"skip\"},{\"type\":\"text\",\"text\":\"line2\"}]}", .{});
+        defer p.deinit();
+        const got = (try parsePredictionContent(a, p.value)).?;
+        defer a.free(got);
+        try std.testing.expectEqualStrings("line1\nline2", got);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"other\",\"content\":\"abc\"}", .{});
+        defer p.deinit();
+        try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"content\",\"content\":\"\"}", .{});
+        defer p.deinit();
+        try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
+    }
+    try std.testing.expect((try parsePredictionContent(a, null)) == null);
 }

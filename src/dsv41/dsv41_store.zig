@@ -1255,16 +1255,18 @@ pub fn ensureFixedOwnersWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_
         if (c.isKvSource(li) and r > 1) {
             if (ls.pend_kv_buf == null) ls.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
             if (ls.pend_gate_buf == null) ls.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
+            const vslack = cfg_mod.verifySlack();
             if (slack_on) {
-                if (st.verify_pend_kv[li] == null) st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
-                if (st.verify_pend_gate[li] == null) st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
+                if (st.verify_pend_kv[li] == null) st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
+                if (st.verify_pend_gate[li] == null) st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
             }
         }
     }
+    const vslack = cfg_mod.verifySlack();
     if (has_dspark and st.verify_mh == null) {
-        st.verify_mh = (try mlx_pages.ringBuffer(&.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, act, s)).array;
+        st.verify_mh = (try mlx_pages.ringBuffer(&.{ ci(vslack), ci(c.dspark.n_targets * c.dim) }, act, s)).array;
     }
-    const slack: usize = if (slack_on) cfg_mod.ring_slack else 0;
+    const slack: usize = if (slack_on) vslack else 0;
     const win_cap = c.window + slack;
     if (st.spec_undo.win.cap != win_cap) {
         if (st.spec_undo.win.cap > 0) st.spec_undo.win.deinit();
@@ -1287,8 +1289,8 @@ pub fn ensureFixedOwnersWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_
         if (st.spec_undo.pend_kv_buf == null) st.spec_undo.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
         if (st.spec_undo.pend_gate_buf == null) st.spec_undo.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
         if (slack_on) {
-            if (st.spec_undo.verify_kv_buf == null) st.spec_undo.verify_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
-            if (st.spec_undo.verify_gate_buf == null) st.spec_undo.verify_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
+            if (st.spec_undo.verify_kv_buf == null) st.spec_undo.verify_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
+            if (st.spec_undo.verify_gate_buf == null) st.spec_undo.verify_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
         }
     }
     if (st.points == null) {

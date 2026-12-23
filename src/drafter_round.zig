@@ -38,6 +38,15 @@ pub const RoundMeter = @import("round_meter.zig").RoundMeter;
 /// What a copy round may verify: the widest verify whose rows are the serial step's, and the stage block.
 pub const CopyArm = struct { exact_rows: usize, block: usize };
 
+/// What a BurstEdit round may verify (`SUSHI_DSV41_BURST_EDIT=1`): wide verify cap, exact cap, stage block, and
+/// whether routed experts are resident (bypassing SSD-streamed `copy_narrow` throttling).
+pub const BurstArm = struct {
+    max_rows: usize,
+    exact_rows: usize,
+    block: usize,
+    resident: bool,
+};
+
 /// Default sliding attention window for block drafters that opt into blind-zone PLD via `drafterWindow`.
 pub const default_drafter_window: usize = 4096;
 
@@ -138,12 +147,17 @@ pub fn Rounds(comptime A: type) type {
             return null;
         }
 
+        fn burstArmFor(xfm: *Trunk, sampling: sampler.SamplingParams) ?BurstArm {
+            if (comptime @hasDecl(A, "burstArm")) return A.burstArm(xfm, sampling);
+            return null;
+        }
+
         fn copyVerifyCap(self: *const Generator, arm: CopyArm, buf_len: usize, think_room: ?u32) usize {
+            const limit_rows: usize = if (burstArmFor(self.xfm, self.sampling)) |ba| ba.max_rows else @min(@as(usize, max_verify_rows), arm.exact_rows);
             var cap: usize = @min(
                 buf_len,
-                max_verify_rows,
-                self.drafter_copy_rows orelse max_verify_rows,
-                arm.exact_rows,
+                limit_rows,
+                self.drafter_copy_rows orelse limit_rows,
                 self.max_tokens -| self.completion_tokens,
             );
             if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
@@ -252,6 +266,27 @@ pub fn Rounds(comptime A: type) type {
                 }
             }
             return lookup_spec.hsaFallbackDraft(hist, drafts, cap);
+        }
+
+        /// BurstEdit arm (`SUSHI_DSV41_BURST_EDIT=1`): dual-order prompt/history/prediction cursor + AIMD burst sizing.
+        /// Returns `{ .drafts, .cap }` when BurstEdit is active, or `null` when inactive (falling back to stock `drafterCopyDrafts`).
+        fn drafterBurstDrafts(self: *Generator, allocator: std.mem.Allocator, t1: u32, drafts: []u32, think_room: ?u32) !?struct { drafts: usize, cap: usize } {
+            const ba = burstArmFor(self.xfm, self.sampling) orelse return null;
+            const remaining = self.max_tokens -| self.completion_tokens;
+            var rows: usize = self.drafter_copy_rows orelse ba.max_rows;
+            rows = @min(rows, ba.max_rows);
+            if (suspendedNarrowCap(self.xfm)) |vmax| rows = @min(rows, vmax);
+            if (think_room) |r| rows = @min(rows, @max(@as(usize, 1), r));
+            const cap = @min(drafts.len, remaining -| 1, rows -| 1);
+            const copy_floor: usize = @min(ba.block, drafter_rows.default_block);
+            if (cap == 0) return .{ .drafts = 0, .cap = 0 };
+            const idx = try self.ensureLookupIndex(allocator);
+            const bm = idx.matchBurst(t1, @intCast(cap), copy_floor) orelse return .{ .drafts = 0, .cap = cap };
+            const n = self.drafter_burst.propose(bm, cap, copy_floor, ba.resident, copy_narrow);
+            if (n == 0) return .{ .drafts = 0, .cap = cap };
+            @memcpy(drafts[0..n], bm.match.draft[0..n]);
+            idx.lockBurst(bm);
+            return .{ .drafts = n, .cap = cap };
         }
 
         /// The copy arm: the context's continuation after `t1` into `drafts`, as many as a copy round verifies, or 0 for a stage
@@ -501,12 +536,18 @@ pub fn Rounds(comptime A: type) type {
                 if (self.drafter_copy and !self.opts.lookup_disabled and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
                     lookup_pick = try lookupDrafts(self, allocator, t1, ids_buf[1..], think_room);
             }
+            var burst_cap: usize = 0;
+            var burst_round: bool = false;
             const copied: usize = if (lookup_mode)
                 lookup_pick.k
-            else if (self.drafter_copy and !self.opts.lookup_disabled and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
-                try drafterCopyDrafts(self, allocator, t1, ids_buf[1..])
-            else
-                0;
+            else if (self.drafter_copy and !self.opts.lookup_disabled and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1) blk_cp: {
+                if (try drafterBurstDrafts(self, allocator, t1, ids_buf[1..], think_room)) |br| {
+                    burst_cap = br.cap;
+                    burst_round = br.drafts > 0;
+                    break :blk_cp br.drafts;
+                }
+                break :blk_cp try drafterCopyDrafts(self, allocator, t1, ids_buf[1..]);
+            } else 0;
             const copy_backoff_skipped = copied == 0 and self.drafter_copy_backoff.owed < copy_backoff_owed_before;
             const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
             const gated = fixed_rows == null or gate_non_exact;
@@ -707,7 +748,11 @@ pub fn Rounds(comptime A: type) type {
                     }
                 } else if (copy_round) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
-                    self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
+                    if (burst_round) {
+                        self.drafter_burst.observe(rows - 1, accepted, @max(burst_cap, rows - 1));
+                    } else {
+                        self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
+                    }
                 } else {
                     const pld_extended = rows > 1 + stage_conf_len;
                     if (!pld_extended) self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
@@ -805,7 +850,11 @@ pub fn Rounds(comptime A: type) type {
                 const slot_ms: f32 = (ms(draft_ns) + ms(verify_ns)) / slot_share;
                 if (opts.is_copy) {
                     if (!epoch_moved and rows > 1) {
-                        self.drafter_copy_backoff.observeCopy(rows - 1, accepted, slot_ms, copy_narrow);
+                        if (burstArmFor(self.xfm, self.sampling)) |ba| {
+                            self.drafter_burst.observe(rows - 1, accepted, ba.max_rows -| 1);
+                        } else {
+                            self.drafter_copy_backoff.observeCopy(rows - 1, accepted, slot_ms, copy_narrow);
+                        }
                     }
                 } else {
                     const copy_extended = conf.len > 0 and rows > 1 + conf.len;

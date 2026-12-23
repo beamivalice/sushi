@@ -188,20 +188,22 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
             if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
             v.pend_kv[li] = .{ .ctx = null };
             v.pend_gate[li] = .{ .ctx = null };
+            const vslack = cfg_mod.verifySlack();
             if (st.verify_pend_kv[li] == null) {
-                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
             if (st.verify_pend_gate[li] == null) {
-                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
             v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, s);
             v.pend_gate[li] = try store_mod.headRows(st.verify_pend_gate[li].?, total, s);
         }
         if (m.drafting(st)) {
+            const vslack = cfg_mod.verifySlack();
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = .{ .ctx = null };
             if (st.verify_mh == null) {
-                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(cfg_mod.ring_slack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
+                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(vslack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
             }
             v.mh = try store_mod.headRows(st.verify_mh.?, rows, s);
         }
@@ -422,7 +424,7 @@ const PrepState = struct {
     own_seeded: *bool,
     probe_suppress: *?mlx.mlx_array,
     make_fixed_blocks: bool,
-    seg_ids: *[store_mod.max_joined_slots][cfg_mod.ring_slack]u32,
+    seg_ids: *[store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32,
     segs: *[store_mod.max_joined_slots]dsv41_forward.Seg,
     rptrs: *[store_mod.max_joined_slots]*dsv41_model.Request,
     t1s: *[store_mod.max_joined_slots]u32,
@@ -653,7 +655,7 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
     const own_seeded: *bool = if (opts.cache) |c| &c.own_seeded else &local_own_seeded;
     const probe_suppress: *?mlx.mlx_array = if (opts.cache) |c| &c.probe_suppress else &local_probe_suppress;
 
-    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
+    var seg_ids: [store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32 = undefined;
     var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
     var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
     var t1s: [store_mod.max_joined_slots]u32 = undefined;
@@ -2762,7 +2764,7 @@ pub const DrySession = struct {
             s: *DrySession,
             probe: Probe,
             ids_kind: Ids,
-            seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined,
+            seg_ids: [store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32 = undefined,
             segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined,
             rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined,
             t1s: [store_mod.max_joined_slots]u32 = undefined,
