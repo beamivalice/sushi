@@ -210,6 +210,88 @@ pub const k = struct {
     ;
     pub const ROUTE_SPLIT_SOURCE = ROUTE_SPLIT_PRE ++ ROUTE_SOURCE;
     pub const ROUTE_SPLIT_SLOTS_SOURCE = ROUTE_SPLIT_PRE ++ ROUTE_SLOTS_SOURCE;
+    /// Verify-consensus singleton-tail MoE expert pruning ("Swift Routing"):
+    /// counts global expert frequency `u_cnt[e]` across all `R * K` slots in one simdgroup,
+    /// unconditionally keeps ranks `0..min_rank-1` and any expert shared across `>= 2` rows (`u_cnt >= 2`),
+    /// prunes remaining singleton tail slots (optionally after cumulative kept weight reaches `ratio * w_orig`)
+    /// by writing sentinel `0xffffffffu` (`idx_out`/`local_out`) and `0.0f` weight (`wts_out`),
+    /// and renormalizes remaining kept weights per row so their sum matches the original top-K weight sum.
+    /// Operates on global expert IDs (`0..E-1`) before local slot mapping so TP2 ranks stay bit-identical
+    /// with zero extra collective communication.
+    pub const SWIFT_PRUNE_SOURCE: [:0]const u8 =
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint R = uint(idx_shape[0]);
+        \\const uint K = uint(idx_shape[1]);
+        \\const uint N = R * K;
+        \\const uint min_rank = uint(cfg[0]);
+        \\const float ratio = as_type<float>(uint(cfg[1]));
+        \\const uint map_mode = uint(cfg[2]);
+        \\const uint n_experts = uint(cfg[3]);
+        \\const uint e_cap = (n_experts < 1024u) ? n_experts : 1024u;
+        \\threadgroup metal::atomic_uint u_cnt[1024];
+        \\for (uint i = lane; i < e_cap; i += 32u) {
+        \\  metal::atomic_store_explicit(&u_cnt[i], 0u, metal::memory_order_relaxed);
+        \\}
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\for (uint i = lane; i < N; i += 32u) {
+        \\  const uint e = idx[i];
+        \\  if (e < e_cap) {
+        \\    metal::atomic_fetch_add_explicit(&u_cnt[e], 1u, metal::memory_order_relaxed);
+        \\  }
+        \\}
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\for (uint row = lane; row < R; row += 32u) {
+        \\  const uint base = row * K;
+        \\  uint r_idx[32];
+        \\  float r_w[32];
+        \\  bool keep[32];
+        \\  float w_orig = 0.0f;
+        \\  float w_kept = 0.0f;
+        \\  for (uint k = 0u; k < K; ++k) {
+        \\    const uint e = idx[base + k];
+        \\    const float w = wts[base + k];
+        \\    r_idx[k] = e;
+        \\    r_w[k] = w;
+        \\    w_orig += w;
+        \\    const uint cnt = (e < e_cap) ? metal::atomic_load_explicit(&u_cnt[e], metal::memory_order_relaxed) : 0u;
+        \\    const bool uncond = (k < min_rank) || (cnt >= 2u);
+        \\    keep[k] = uncond;
+        \\    if (uncond) w_kept += w;
+        \\  }
+        \\  bool any_pruned = false;
+        \\  const float target = ratio * w_orig;
+        \\  for (uint k = min_rank; k < K; ++k) {
+        \\    if (!keep[k]) {
+        \\      if (ratio > 0.0f && w_kept < target) {
+        \\        keep[k] = true;
+        \\        w_kept += r_w[k];
+        \\      } else {
+        \\        any_pruned = true;
+        \\      }
+        \\    }
+        \\  }
+        \\  const float renorm = (any_pruned && w_kept > 0.0f) ? (w_orig / w_kept) : 1.0f;
+        \\  for (uint k = 0u; k < K; ++k) {
+        \\    const uint pos = base + k;
+        \\    if (keep[k]) {
+        \\      const uint e = r_idx[k];
+        \\      idx_out[pos] = e;
+        \\      wts_out[pos] = any_pruned ? (r_w[k] * renorm) : r_w[k];
+        \\      int loc = int(e);
+        \\      if (map_mode == 1u) {
+        \\        loc = map[pos];
+        \\      } else if (map_mode == 2u) {
+        \\        loc = map[e];
+        \\      }
+        \\      local_out[pos] = uint(loc);
+        \\    } else {
+        \\      idx_out[pos] = 0xffffffffu;
+        \\      wts_out[pos] = 0.0f;
+        \\      local_out[pos] = 0xffffffffu;
+        \\    }
+        \\  }
+        \\}
+    ;
     pub const BLOCK_MAX_PIN_SOURCE: [:0]const u8 =
         \\const int b = int(thread_position_in_grid.x), l = int(thread_position_in_grid.y);
         \\const int L = scores_shape[0], nb = scores_shape[1], bs = meta[0];

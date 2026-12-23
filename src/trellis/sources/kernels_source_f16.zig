@@ -1575,10 +1575,11 @@ pub const REDUCE_SOURCE: [:0]const u8 =
     \\const uint base = block * 128u;
     \\const uint slot = row * uint(TOPK) + sg;
     \\const uint eid = uint(slots[slot]);
+    \\const bool active_slot = (eid != 0xffffffffu);
     \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
     \\const float scv = 0.08838834764831845f;
-    \\float4 v = float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u]));
+    \\float4 v = active_slot ? float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u])) : float4(0.0f);
     \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
     \\  const float p0 = simd_shuffle_xor(v.x, bit);
     \\  const float p1 = simd_shuffle_xor(v.y, bit);
@@ -1594,10 +1595,10 @@ pub const REDUCE_SOURCE: [:0]const u8 =
     \\const float s1 = v.x - v.y;
     \\const float s2 = v.z + v.w;
     \\const float s3 = v.z - v.w;
-    \\vals[sg * 128u + lane] = (s0 + s2) * scv * float(svh[sb + lane]);
-    \\vals[sg * 128u + lane + 32u] = (s1 + s3) * scv * float(svh[sb + lane + 32u]);
-    \\vals[sg * 128u + lane + 64u] = (s0 - s2) * scv * float(svh[sb + lane + 64u]);
-    \\vals[sg * 128u + lane + 96u] = (s1 - s3) * scv * float(svh[sb + lane + 96u]);
+    \\vals[sg * 128u + lane] = active_slot ? (s0 + s2) * scv * float(svh[sb + lane]) : 0.0f;
+    \\vals[sg * 128u + lane + 32u] = active_slot ? (s1 + s3) * scv * float(svh[sb + lane + 32u]) : 0.0f;
+    \\vals[sg * 128u + lane + 64u] = active_slot ? (s0 - s2) * scv * float(svh[sb + lane + 64u]) : 0.0f;
+    \\vals[sg * 128u + lane + 96u] = active_slot ? (s1 - s3) * scv * float(svh[sb + lane + 96u]) : 0.0f;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\if (uint(TOPK) >= 4u) {
     \\  if (sg < 4u) {
@@ -1649,19 +1650,18 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
     );
 };
 
-pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(
-    REDUCE_SHARED_SOURCE,
+pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(REDUCE_SHARED_SOURCE,
     \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
     \\const float scv = 0.08838834764831845f;
-    \\float4 v = float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u]));
+    \\float4 v = active_slot ? float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u])) : float4(0.0f);
 ,
     \\const int at = redo[slot];
     \\const device half *rows_in = at >= 0 ? part : inner;
     \\const size_t xb = (size_t)(at >= 0 ? uint(at) : slot) * (size_t)(ODIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
     \\const float scv = 0.08838834764831845f;
-    \\float4 v = float4(float(rows_in[xb + lane]), float(rows_in[xb + lane + 32u]), float(rows_in[xb + lane + 64u]), float(rows_in[xb + lane + 96u]));
+    \\float4 v = active_slot ? float4(float(rows_in[xb + lane]), float(rows_in[xb + lane + 32u]), float(rows_in[xb + lane + 64u]), float(rows_in[xb + lane + 96u])) : float4(0.0f);
 );
 
 /// `REDUCE_SHARED_SOURCE` fused with 4-copy hyper-connection stream expand (`[rows, 4, ODIM]`, element type `XT`):

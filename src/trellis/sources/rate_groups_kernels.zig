@@ -424,7 +424,9 @@ const REDUCE_COORDS =
     \\const bool own = sg >= uint(TOPK);
     \\const uint slot = own ? row : row * uint(TOPK) + sg;
     \\const device half *scale = own ? s_svh : svh;
-    \\const size_t sb = own ? (size_t)base : (size_t)uint(slots[slot]) * (size_t)(ODIM) + base;
+    \\const uint eid = own ? 0u : uint(slots[slot]);
+    \\const bool active_slot = own || (eid != 0xffffffffu);
+    \\const size_t sb = own ? (size_t)base : (active_slot ? (size_t)eid * (size_t)(ODIM) + base : 0u);
     \\
 ;
 
@@ -436,7 +438,7 @@ const REDUCE_LOAD_VEC4 =
     \\    const size_t xbs = ((size_t)slot * uint(S_DOWN_NSPLIT) + sp) * (size_t)(ODIM) + base + lane4;
     \\    v += float4(float(s_inner[xbs]), float(s_inner[xbs + 1u]), float(s_inner[xbs + 2u]), float(s_inner[xbs + 3u]));
     \\  }
-    \\} else {
+    \\} else if (active_slot) {
     \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base + lane4;
     \\  v = float4(*(const device half4 *)(inner + xb));
     \\}
@@ -450,7 +452,7 @@ const REDUCE_LOAD_PLAIN =
     \\    const size_t xbs = ((size_t)slot * uint(S_DOWN_NSPLIT) + sp) * (size_t)(ODIM) + base;
     \\    v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));
     \\  }
-    \\} else {
+    \\} else if (active_slot) {
     \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
     \\  v = float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u]));
     \\}
@@ -464,7 +466,7 @@ const REDUCE_LOAD_REDO =
     \\    const size_t xbs = ((size_t)slot * uint(S_DOWN_NSPLIT) + sp) * (size_t)(ODIM) + base;
     \\    v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));
     \\  }
-    \\} else {
+    \\} else if (active_slot) {
     \\  const int at = redo[slot];
     \\  const device half *rows_in = at >= 0 ? part : inner;
     \\  const size_t xb = (size_t)(at >= 0 ? uint(at) : slot) * (size_t)(ODIM) + base;
@@ -495,7 +497,7 @@ const REDUCE_BUTTERFLY_VEC4 =
     \\  v.z = lower ? v.z + p2 : p2 - v.z;
     \\  v.w = lower ? v.w + p3 : p3 - v.w;
     \\}
-    \\const float4 sv = float4(*(const device half4 *)(scale + sb + lane4));
+    \\const float4 sv = active_slot ? float4(*(const device half4 *)(scale + sb + lane4)) : float4(0.0f);
     \\
 ;
 
@@ -516,10 +518,10 @@ const REDUCE_TRANSFORM =
     \\const float s1 = v.x - v.y;
     \\const float s2 = v.z + v.w;
     \\const float s3 = v.z - v.w;
-    \\vals[sg * 128u + lane] = (s0 + s2) * scv * float(scale[sb + lane]);
-    \\vals[sg * 128u + lane + 32u] = (s1 + s3) * scv * float(scale[sb + lane + 32u]);
-    \\vals[sg * 128u + lane + 64u] = (s0 - s2) * scv * float(scale[sb + lane + 64u]);
-    \\vals[sg * 128u + lane + 96u] = (s1 - s3) * scv * float(scale[sb + lane + 96u]);
+    \\vals[sg * 128u + lane] = active_slot ? (s0 + s2) * scv * float(scale[sb + lane]) : 0.0f;
+    \\vals[sg * 128u + lane + 32u] = active_slot ? (s1 + s3) * scv * float(scale[sb + lane + 32u]) : 0.0f;
+    \\vals[sg * 128u + lane + 64u] = active_slot ? (s0 - s2) * scv * float(scale[sb + lane + 64u]) : 0.0f;
+    \\vals[sg * 128u + lane + 96u] = active_slot ? (s1 - s3) * scv * float(scale[sb + lane + 96u]) : 0.0f;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
 ;

@@ -322,7 +322,6 @@ pub const ROUTE_SOURCE = arch_msl.k.ROUTE_SOURCE;
 /// `ROUTE_SOURCE` that also writes `local[i] = map[pick]` beside each pick: a resident layer's slot of the expert.
 pub const ROUTE_SLOTS_SOURCE = arch_msl.k.ROUTE_SLOTS_SOURCE;
 
-
 /// Address-space-agnostic vector loads (`device` on engine and large MLX buffers; `constant` on small MLX buffers).
 pub const VEC_LOAD_HEADER = arch_msl.k.VEC_LOAD_HEADER;
 
@@ -370,9 +369,9 @@ pub const DENSE_F32X_SOURCE =
 
 /// `ROUTE_SOURCE` beside the hc split of the row's mixes `z` (`HC_SPLIT_BODY`), which the router does not wait for or
 /// feed: the grid's second threadgroup of a row is the split, so the two run on different cores as two launches did.
-
 pub const ROUTE_SPLIT_SOURCE = arch_msl.k.ROUTE_SPLIT_SOURCE;
 pub const ROUTE_SPLIT_SLOTS_SOURCE = arch_msl.k.ROUTE_SPLIT_SLOTS_SOURCE;
+pub const SWIFT_PRUNE_SOURCE = arch_msl.k.SWIFT_PRUNE_SOURCE;
 
 var gate_def = Def{ .name = "dsv41_gate", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_SOURCE };
 
@@ -400,6 +399,7 @@ pub fn gateLogitsNax(sc: *Scope, x: A, w: A) !A {
 var route_def = Def{ .name = "dsv41_route", .ins = &.{ "logits", "bias", "scal" }, .outs = &.{ "idx", "wts" }, .source = ROUTE_SOURCE };
 var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bias", "scal", "z", "eps" }, .outs = &.{ "idx", "wts", "pre", "post", "comb" }, .source = ROUTE_SPLIT_SOURCE };
 var route_split_slots_def = Def{ .name = "dsv41_route_split_slots", .ins = &.{ "logits", "bias", "scal", "z", "eps", "map" }, .outs = &.{ "idx", "wts", "pre", "post", "comb", "local" }, .source = ROUTE_SPLIT_SLOTS_SOURCE };
+var swift_prune_def = Def{ .name = "dsv41_swift_prune", .ins = &.{ "idx", "wts", "map", "cfg" }, .outs = &.{ "idx_out", "wts_out", "local_out" }, .source = SWIFT_PRUNE_SOURCE };
 var dense_f32x_def = Def{ .name = "dsv41_dense_f32x", .ins = &.{ "x", "w" }, .outs = &.{"out"}, .source = DENSE_F32X_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// Simdgroups per gate threadgroup: the K-split inside one expert's dot (`SGS` at launch). One expert
@@ -475,6 +475,47 @@ pub fn routeSplitSlots(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, sca
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .int32 },
     }, .{ 2 * tg, L, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "K", .v = ci(k) }, .{ .name = "NORM", .v = @intFromBool(norm) }, .{ .name = "HC", .v = ci(hc) }, .{ .name = "ITERS", .v = ci(iters) } }, &.{}, &o);
     return .{ .routes = .{ .idx = o[0], .wts = o[1], .local = o[5] }, .split = .{ .pre = o[2], .post = o[3], .comb = o[4] } };
+}
+
+pub const SwiftMapMode = enum(u32) {
+    identity = 0,
+    local = 1,
+    slot_map = 2,
+};
+
+/// Verify-consensus singleton-tail MoE expert pruning ("Swift Routing"): counts global expert IDs in `idx`
+/// (`[R, K]` uint32) across all rows in the batch, keeps ranks `0..min_rank-1` and any expert shared across
+/// `>= 2` rows, prunes remaining singleton tail slots (optionally after kept weight reaches `ratio * w_orig`)
+/// to sentinel `0xffffffffu` with `0.0f` weight, and renormalizes kept weights per row to match the original sum.
+pub fn swiftPrune(
+    sc: *Scope,
+    idx: A,
+    wts: A,
+    map: A,
+    map_mode: SwiftMapMode,
+    n_experts: usize,
+    min_rank: usize,
+    ratio: f32,
+) !Routes {
+    const R = dim(idx, 0);
+    const K = dim(idx, 1);
+    if (R == 0 or K == 0 or K > ROUTE_MAX_K or n_experts == 0 or n_experts > 1024) return error.RouteTooWide;
+    const idx_u32 = try sc.astype(idx, .uint32);
+    const wts_f32 = try sc.astype(wts, .float32);
+    const map_i32 = if (map_mode == .identity) try sc.ints(&.{0}, &.{1}) else try sc.astype(map, .int32);
+    const cfg = try sc.ints(&.{
+        @intCast(min_rank),
+        @bitCast(ratio),
+        @intCast(@backingInt(map_mode)),
+        @intCast(n_experts),
+    }, &.{4});
+    var o: [3]A = undefined;
+    try launch(sc, &swift_prune_def, &.{ idx_u32, wts_f32, map_i32, cfg }, &.{
+        .{ .shape = &.{ ci(R), ci(K) }, .dt = .uint32 },
+        .{ .shape = &.{ ci(R), ci(K) }, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(K) }, .dt = .uint32 },
+    }, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &.{}, &.{}, &o);
+    return .{ .idx = o[0], .wts = o[1], .local = o[2] };
 }
 
 /// `sparse_select.topkSplits`.
@@ -976,7 +1017,6 @@ pub fn compressPoolRms(sc: *Scope, kv: A, gate: A, w: A, groups: usize, ratio: u
 /// decoded in registers to `KT` bit-identically), f32 online softmax split over NSG simdgroups, the sink in the
 /// denominator only. meta = {p0, L, K, window, cap, n_comp, ratio}; `topk` entries < 0 or >= n_comp are skipped,
 /// and a row under a ratio splits only its own min(K, (pos + 1) / ratio) picks.
-
 const ATTN_DEC_BODY = arch_msl.k.ATTN_DEC_BODY;
 const ATTN_DEC_PACKED_BODY = arch_msl.k.ATTN_DEC_PACKED_BODY;
 const ATTN_DEC_TAIL =
@@ -1005,7 +1045,6 @@ pub const ATTN_DEC_PACKED_SOURCE = ATTN_DEC_PACKED_BODY ++ ATTN_DEC_TAIL;
 /// The inverse rotation of the tail channel `d` of a head row the attention just wrote (`v`, at position `pos`):
 /// pairs are adjacent lanes, so every lane of the simdgroup must call it. `P`: MLX passes a small input as a
 /// constant pointer, else a device one.
-
 pub const HEAD_AT_HEADER = arch_msl.k.HEAD_AT_HEADER;
 
 /// UNROPE_HEADER and the fp8 activation round trip of a simdgroup's 32 channels (one dsv41_qat group), for the
@@ -1688,7 +1727,6 @@ const ATTN_NAX_LOAD_FRAGMENT = arch_msl.k.ATTN_NAX_LOAD_FRAGMENT;
 
 /// Branchless register-only FP4 E2M1 x E4M3 decode into `half4`: every E2M1*E4M3 product has at most 5 mantissa bits
 /// and magnitude in [2^-10, 2880], so fp16 holds it with zero rounding and casts bit-exactly to `bfloat` / `float`.
-
 /// Direct-to-register key fragment load for NAX attention with FP4-packed compressed rows (`keys` + `ccodes`/`cscales`).
 pub const ATTN_NAX_LOAD_FP4 = arch_msl.k.ATTN_NAX_LOAD_FP4;
 
@@ -1878,7 +1916,6 @@ var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "cc
 /// - Both `packed_comp = false` (used directly for BF16 and after `dsv41_dequant_comp_fp4` pre-dequant) and
 ///   `packed_comp = true` (inline FP4 fallback for small `L <= 16` or low reuse) execute the exact same `KT = 32`
 ///   reduction order, guaranteeing byte-exact `attnFusedPacked == unpackPicks + attnFused` across all shapes.
-
 pub const ATTN_NAX_KT32_SOURCE = arch_msl.k.ATTN_NAX_KT32_SOURCE;
 pub const ATTN_NAX_FP4_KT32_SOURCE = arch_msl.k.ATTN_NAX_FP4_KT32_SOURCE;
 pub const ATTN_NAX_I8_KT32_SOURCE: [:0]const u8 = @embedFile("../kernels/dsv41/dsv41_attn_nax_i8_kt32.metal");
@@ -4079,7 +4116,6 @@ pub fn hcSplitZ(sc: *Scope, z: A, hc: usize, iters: usize, eps: A) !HcSplit {
 
 pub const SEG_FFN_IN_HEADER = arch_msl.k.SEG_FFN_IN_HEADER;
 
-
 pub const SEG_FFN_IN_EXP_SOURCE = arch_msl.k.SEG_FFN_IN_EXP_SOURCE;
 pub const SEG_FFN_IN_EXP_R1_SOURCE = arch_msl.k.SEG_FFN_IN_EXP_R1_SOURCE;
 pub const SEG_FFN_IN_PLAIN_SOURCE = arch_msl.k.SEG_FFN_IN_PLAIN_SOURCE;
@@ -4262,7 +4298,6 @@ pub fn segFfnIn(
 /// Fused router GEMV + Top-K + riding HC split in one counted launch (`gateLogits` + `routeSplitSlots`),
 /// reading pre-normed `h2` `[R, D]` directly (zero redundant `hcExpand`/`RMSNorm`) while `R` parallel TGs
 /// finish `hcSplitZ(z)` concurrently with the router TGs.
-
 pub const SEG_GATE_ROUTE_SPLIT_SOURCE = arch_msl.k.SEG_GATE_ROUTE_SPLIT_SOURCE;
 pub const SEG_GATE_ROUTE_SPLIT_R4_SOURCE = arch_msl.k.SEG_GATE_ROUTE_SPLIT_R4_SOURCE;
 
@@ -4418,7 +4453,6 @@ pub const HC_FN_SPLIT_SOURCE = arch_msl.k.HC_FN_SPLIT_SOURCE;
 /// The fused expand and pre-all launches use four SIMD groups (4 * 16 * 26 floats = 6656 B).
 /// The standalone mix retains eight groups. Each variant reads `x` (`[L, 4, D]`) once.
 /// Writes `z` (`[L, 24]`), unnormalized collapsed `h_tmp` (`[L, D]`), `inv_h` (`[L]`), and (`expand`) `x1_out`.
-
 /// Zero-barrier 128-bit RMS scale + `HC_SPLIT_BODY`: applies `h_tmp * inv_h * w -> h_out` while `sg == 0` splits `z`.
 pub const HC_RMS_SPLIT_SOURCE = arch_msl.k.HC_RMS_SPLIT_SOURCE;
 
@@ -4431,7 +4465,6 @@ pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE = arch_msl.k.HC_EXPAND_MIX_COLLAPSE_
 /// `h_tmp -> h_out` and the simdgroups split `z` into `pre/post/comb` (Sinkhorn `HC_SPLIT_BODY`), never
 /// bouncing `z`, `h_tmp`, `inv_h` through DRAM. Plain arm only (`ex == null`, the per-layer attention
 /// pre-stage every prefill block runs at `hc_mult = 4, D = 5120`).
-
 /// `hcMixCollapseNaxSource(false, true)` plus the rms/split epilogue: one launch for the whole plain pre-stage.
 pub const HC_PRE_ALL_NAX_SOURCE = arch_msl.k.HC_PRE_ALL_NAX_SOURCE;
 

@@ -175,6 +175,7 @@ pub const SharedState = struct {
     spec_rebuilt_picks: u64 = 0,
     prefetch_predicted: u64 = 0,
     engram_diag_last: std.Io.Timestamp = .{ .nanoseconds = 0 },
+    swift_cfg: ?SwiftPruneConfig = null,
 };
 pub const state_cell = shared_cell.SharedOwned(.dsv41_forward, SharedState, "dsv41_moe_state", .{});
 pub inline fn shared() *SharedState {
@@ -871,6 +872,204 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
 
+/// Sentinel written to pruned MoE slot/expert indices (`idx_out`, `local_out`) so trellis decode/verify
+/// kernels return immediately without loading the pruned expert's weights or scales from DRAM.
+pub const SWIFT_PRUNED_SLOT: u32 = 0xffffffff;
+
+/// Verify-consensus singleton-tail MoE expert pruning ("Swift Routing") configuration.
+/// Default is completely off (`enabled = false`, 100% untouched).
+/// Opt-in env vars:
+/// - `SUSHI_DSV41_SWIFT_PRUNE`: `1`/`true`/`on` (or a float in `(0, 1)` to enable with that ratio); `0`/`false`/`off` disables.
+/// - `SUSHI_DSV41_SWIFT_RATIO`: optional cumulative kept-weight floor in `[0.0, 1.0]` (default `0.0` = prune all singletons at `k >= min_rank`).
+/// - `SUSHI_DSV41_SWIFT_MIN_RANK`: top ranks `0..min_rank-1` always kept (default `3`, range `1..32`).
+/// - `SUSHI_DSV41_SWIFT_MIN_ROWS`: minimum batch rows to engage (default `2`, so M=1 is untouched unless explicitly set to `1`).
+/// - `SUSHI_DSV41_SWIFT_MAX_ROWS`: maximum batch rows to engage (default `16`, so prefill is untouched).
+/// - `SUSHI_DSV41_SWIFT_MIN_LAYER`: minimum backbone layer index to prune (default `0`).
+pub const SwiftPruneConfig = struct {
+    enabled: bool = false,
+    min_rank: u32 = 3,
+    ratio: f32 = 0.0,
+    min_rows: u32 = 2,
+    max_rows: u32 = @intCast(exl3.kernels.DECODE_ROWS_MAX),
+    min_layer: u32 = 0,
+
+    fn isExplicitOff(sl: []const u8) bool {
+        return std.mem.eql(u8, sl, "0") or std.mem.eql(u8, sl, "false") or std.mem.eql(u8, sl, "off");
+    }
+
+    fn isExplicitOn(sl: []const u8) bool {
+        return std.mem.eql(u8, sl, "1") or std.mem.eql(u8, sl, "true") or std.mem.eql(u8, sl, "on");
+    }
+
+    fn parseRatio(raw: ?[]const u8) ?f32 {
+        const sl = raw orelse return null;
+        const v = std.fmt.parseFloat(f32, sl) catch return null;
+        if (!std.math.isFinite(v)) return null;
+        return std.math.clamp(v, 0.0, 1.0);
+    }
+
+    fn parseU32Clamped(raw: ?[]const u8, lo: u32, hi: u32, default_val: u32) u32 {
+        const sl = raw orelse return default_val;
+        const v = std.fmt.parseInt(u32, sl, 10) catch return default_val;
+        return std.math.clamp(v, lo, hi);
+    }
+
+    pub fn parseFromRaw(
+        prune_raw: ?[]const u8,
+        ratio_raw: ?[]const u8,
+        min_rank_raw: ?[]const u8,
+        min_rows_raw: ?[]const u8,
+        max_rows_raw: ?[]const u8,
+        min_layer_raw: ?[]const u8,
+    ) SwiftPruneConfig {
+        var cfg: SwiftPruneConfig = .{};
+        if (prune_raw) |pr| {
+            if (isExplicitOff(pr)) return cfg;
+            if (isExplicitOn(pr)) {
+                cfg.enabled = true;
+            } else if (parseRatio(pr)) |r| {
+                if (r > 0.0) {
+                    cfg.enabled = true;
+                    cfg.ratio = r;
+                } else {
+                    return cfg;
+                }
+            } else {
+                return cfg;
+            }
+        }
+        if (parseRatio(ratio_raw)) |r| {
+            cfg.ratio = r;
+            if (prune_raw == null and r > 0.0 and r < 1.0) cfg.enabled = true;
+        }
+        if (!cfg.enabled) return .{};
+        cfg.min_rank = parseU32Clamped(min_rank_raw, 1, @intCast(kernels.ROUTE_MAX_K), 3);
+        cfg.min_rows = parseU32Clamped(min_rows_raw, 1, 64, 2);
+        cfg.max_rows = parseU32Clamped(max_rows_raw, cfg.min_rows, 64, @max(cfg.min_rows, @as(u32, @intCast(exl3.kernels.DECODE_ROWS_MAX))));
+        cfg.min_layer = parseU32Clamped(min_layer_raw, 0, @intCast(cfg_mod.max_layers), 0);
+        return cfg;
+    }
+
+    pub fn fromEnv() SwiftPruneConfig {
+        const get = struct {
+            fn f(name: [*:0]const u8) ?[]const u8 {
+                const p_env = std.c.getenv(name) orelse return null;
+                return std.mem.span(p_env);
+            }
+        }.f;
+        return parseFromRaw(
+            get("SUSHI_DSV41_SWIFT_PRUNE"),
+            get("SUSHI_DSV41_SWIFT_RATIO"),
+            get("SUSHI_DSV41_SWIFT_MIN_RANK"),
+            get("SUSHI_DSV41_SWIFT_MIN_ROWS"),
+            get("SUSHI_DSV41_SWIFT_MAX_ROWS"),
+            get("SUSHI_DSV41_SWIFT_MIN_LAYER"),
+        );
+    }
+
+    pub fn shouldApply(self: SwiftPruneConfig, layer: usize, rows: usize, top_k: usize, n_experts: usize) bool {
+        if (!self.enabled) return false;
+        if (layer < self.min_layer) return false;
+        if (rows < self.min_rows or rows > self.max_rows) return false;
+        if (top_k <= self.min_rank or top_k > kernels.ROUTE_MAX_K) return false;
+        if (n_experts == 0 or n_experts > 1024) return false;
+        return true;
+    }
+};
+
+pub fn swiftPruneConfig() SwiftPruneConfig {
+    const st = shared();
+    if (st.swift_cfg) |cfg| return cfg;
+    const cfg = SwiftPruneConfig.fromEnv();
+    st.swift_cfg = cfg;
+    if (cfg.enabled and plan_api.current().mode != .dry) {
+        log.info("[dsv41] swift-prune active: min_rank={d} ratio={d:.3} rows={d}..{d} min_layer={d}\n", .{
+            cfg.min_rank,
+            cfg.ratio,
+            cfg.min_rows,
+            cfg.max_rows,
+            cfg.min_layer,
+        });
+    }
+    return cfg;
+}
+
+/// Pure-CPU reference implementation of Verify-Consensus Singleton-Tail MoE Expert Pruning ("Swift Routing"),
+/// matching `dsv41_swift_prune` (`msl.zig:SWIFT_PRUNE_SOURCE`) step-for-step.
+/// `map_opt`: optional `[n_experts]` local slot map (e.g. rate-group slots or TP2 rank-local map where remote
+/// experts are `-1`); when null, `local_out` receives the global expert ID (or `SWIFT_PRUNED_SLOT` when pruned).
+pub fn swiftPruneCpu(
+    cfg: SwiftPruneConfig,
+    layer: usize,
+    rows: usize,
+    top_k: usize,
+    n_experts: usize,
+    idx_in: []const u32,
+    wts_in: []const f32,
+    map_opt: ?[]const i32,
+    idx_out: []u32,
+    wts_out: []f32,
+    local_out: []u32,
+) void {
+    const n = rows * top_k;
+    std.debug.assert(idx_in.len == n and wts_in.len == n);
+    std.debug.assert(idx_out.len == n and wts_out.len == n and local_out.len == n);
+    if (!cfg.shouldApply(layer, rows, top_k, n_experts)) {
+        @memcpy(idx_out, idx_in);
+        @memcpy(wts_out, wts_in);
+        for (idx_in, local_out) |e, *lo| {
+            lo.* = if (map_opt) |mp| @bitCast(mp[e]) else e;
+        }
+        return;
+    }
+    var u_cnt: [1024]u32 = @splat(0);
+    const e_cap = @min(n_experts, u_cnt.len);
+    for (idx_in) |e| {
+        if (e < e_cap) u_cnt[e] += 1;
+    }
+    for (0..rows) |r| {
+        const base = r * top_k;
+        var keep: [kernels.ROUTE_MAX_K]bool = @splat(false);
+        var w_orig: f32 = 0.0;
+        var w_kept: f32 = 0.0;
+        for (0..top_k) |k| {
+            const e = idx_in[base + k];
+            const w = wts_in[base + k];
+            w_orig += w;
+            const cnt = if (e < e_cap) u_cnt[e] else 0;
+            const uncond = (k < cfg.min_rank) or (cnt >= 2);
+            keep[k] = uncond;
+            if (uncond) w_kept += w;
+        }
+        var any_pruned = false;
+        const target = cfg.ratio * w_orig;
+        for (cfg.min_rank..top_k) |k| {
+            if (!keep[k]) {
+                if (cfg.ratio > 0.0 and w_kept < target) {
+                    keep[k] = true;
+                    w_kept += wts_in[base + k];
+                } else {
+                    any_pruned = true;
+                }
+            }
+        }
+        const renorm: f32 = if (any_pruned and w_kept > 0.0) (w_orig / w_kept) else 1.0;
+        for (0..top_k) |k| {
+            const pos = base + k;
+            if (keep[k]) {
+                const e = idx_in[pos];
+                idx_out[pos] = e;
+                wts_out[pos] = if (any_pruned) (wts_in[pos] * renorm) else wts_in[pos];
+                local_out[pos] = if (map_opt) |mp| @bitCast(mp[e]) else e;
+            } else {
+                idx_out[pos] = SWIFT_PRUNED_SLOT;
+                wts_out[pos] = 0.0;
+                local_out[pos] = SWIFT_PRUNED_SLOT;
+            }
+        }
+    }
+}
+
 /// `r`: the router's picks, made in the caller's scope so the hc split they may carry outlives this one.
 /// `ride`: arrays independent of the router (the FFN's hc split) that go out with its picks.
 /// `expand`: the stream the sum is expanded into, which the route-spec queue and a resident layer take (`foldsExpand`);
@@ -941,8 +1140,22 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             if (early and !resident) try w_mod.submit(sa);
             if (pf) |p| try p.mark(.shared, &.{sa});
         }
+        const swift = swiftPruneConfig();
+        const r_eff: kernels.Routes = if (resident and ctx.fusedOn(sc) and swift.shouldApply(li, rows, ly.top_k, c.experts)) blk: {
+            const slot_map = if (r.local.ctx == null) (if (hk.slot_map) |f| f(hk.ctx, li, false) else none) else none;
+            const map_mode: kernels.SwiftMapMode = if (r.local.ctx != null)
+                .local
+            else if (slot_map.ctx != null)
+                .slot_map
+            else
+                .identity;
+            const map_in = if (map_mode == .local) r.local else slot_map;
+            var pruned = try kernels.swiftPrune(sc, r.idx, r.wts, map_in, map_mode, c.experts, swift.min_rank, swift.ratio);
+            pruned.logits = r.logits;
+            break :blk pruned;
+        } else r;
         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
-        const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy), ctx.act);
+        const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r_eff.idx, r_eff.wts, r_eff.logits, r_eff.local, sy), ctx.act);
         if (pf) |p| {
             try p.mark(.routed, &.{out});
             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
@@ -2124,4 +2337,228 @@ test "dsv41 sqrtSoftplus matches sqrt(log1p(exp(x))) across finite, extreme, and
     try testing.expectEqual(@as(f32, 0.0), sqrtSoftplus(-std.math.inf(f32)));
     try testing.expect(std.math.isPositiveInf(sqrtSoftplus(std.math.inf(f32))));
     try testing.expect(std.math.isNan(sqrtSoftplus(std.math.nan(f32))));
+}
+
+test "dsv41 swift-prune: flag off is 100% untouched and env parsing respects bounds" {
+    const t = std.testing;
+    // Default / off variants.
+    const off_default = SwiftPruneConfig.parseFromRaw(null, null, null, null, null, null);
+    try t.expect(!off_default.enabled);
+    try t.expect(!off_default.shouldApply(0, 6, 6, 384));
+
+    for ([_][]const u8{ "0", "false", "off", "0.0", "invalid" }) |v| {
+        const c = SwiftPruneConfig.parseFromRaw(v, "0.90", "3", "2", "16", "0");
+        try t.expect(!c.enabled);
+        try t.expect(!c.shouldApply(10, 6, 6, 384));
+    }
+
+    // Opt-in via SUSHI_DSV41_SWIFT_PRUNE=1 with default min_rank=3, rows=2..16, ratio=0.0.
+    const on1 = SwiftPruneConfig.parseFromRaw("1", null, null, null, null, null);
+    try t.expect(on1.enabled);
+    try t.expectEqual(@as(u32, 3), on1.min_rank);
+    try t.expectEqual(@as(f32, 0.0), on1.ratio);
+    try t.expectEqual(@as(u32, 2), on1.min_rows);
+    try t.expectEqual(@as(u32, 16), on1.max_rows);
+    try t.expectEqual(@as(u32, 0), on1.min_layer);
+    try t.expect(!on1.shouldApply(0, 1, 6, 384)); // M=1 excluded by default
+    try t.expect(on1.shouldApply(0, 2, 6, 384));
+    try t.expect(on1.shouldApply(39, 16, 6, 384));
+    try t.expect(!on1.shouldApply(0, 17, 6, 384)); // Prefill excluded by default
+    try t.expect(!on1.shouldApply(0, 6, 3, 384)); // K <= min_rank: nothing to prune
+
+    // Opt-in via float directly in SUSHI_DSV41_SWIFT_PRUNE or SUSHI_DSV41_SWIFT_RATIO.
+    const on_float = SwiftPruneConfig.parseFromRaw("0.90", null, "4", "1", "8", "5");
+    try t.expect(on_float.enabled);
+    try t.expectApproxEqAbs(@as(f32, 0.90), on_float.ratio, 1e-6);
+    try t.expectEqual(@as(u32, 4), on_float.min_rank);
+    try t.expectEqual(@as(u32, 1), on_float.min_rows);
+    try t.expectEqual(@as(u32, 8), on_float.max_rows);
+    try t.expectEqual(@as(u32, 5), on_float.min_layer);
+    try t.expect(!on_float.shouldApply(4, 4, 6, 384));
+    try t.expect(on_float.shouldApply(5, 1, 6, 384)); // M=1 explicit opt-in
+    try t.expect(!on_float.shouldApply(5, 9, 6, 384));
+
+    const on_ratio_only = SwiftPruneConfig.parseFromRaw(null, "0.85", null, null, null, null);
+    try t.expect(on_ratio_only.enabled);
+    try t.expectApproxEqAbs(@as(f32, 0.85), on_ratio_only.ratio, 1e-6);
+
+    // Flag off leaves outputs bit-for-bit identical.
+    const idx_in = [_]u32{ 10, 20, 30, 40, 50, 60, 10, 70, 80, 90, 100, 110 };
+    const wts_in = [_]f32{ 0.70, 0.55, 0.45, 0.35, 0.25, 0.20, 0.80, 0.50, 0.40, 0.35, 0.25, 0.20 };
+    var idx_out: [12]u32 = undefined;
+    var wts_out: [12]f32 = undefined;
+    var loc_out: [12]u32 = undefined;
+    swiftPruneCpu(off_default, 0, 2, 6, 384, &idx_in, &wts_in, null, &idx_out, &wts_out, &loc_out);
+    try t.expectEqualSlices(u32, &idx_in, &idx_out);
+    try t.expectEqualSlices(f32, &wts_in, &wts_out);
+    try t.expectEqualSlices(u32, &idx_in, &loc_out);
+}
+
+test "dsv41 swift-prune: shared experts never pruned even at rank K-1; singletons pruned & weights renormalized" {
+    const t = std.testing;
+    const cfg = SwiftPruneConfig.parseFromRaw("1", null, "3", "2", "16", "0");
+    // 3 verify rows, K=6, E=384, original row sum = 2.5 (route_scale).
+    // Expert 99 appears at rank 5 (K-1) of row 0 and rank 4 of row 1 -> u_cnt[99] = 2 (MUST BE KEPT in both!).
+    // Expert 42 appears at rank 0 of row 0, rank 3 of row 1, rank 5 of row 2 -> u_cnt[42] = 3 (MUST BE KEPT in all!).
+    // Row 0: [42(shared), 10(sing), 11(sing), 12(sing->PRUNE), 13(sing->PRUNE), 99(shared->KEEP)]
+    // Row 1: [20(sing), 21(sing), 22(sing), 42(shared->KEEP), 99(shared->KEEP), 23(sing->PRUNE)]
+    // Row 2: [30(sing), 31(sing), 32(sing), 33(sing->PRUNE), 34(sing->PRUNE), 42(shared->KEEP)]
+    const idx_in = [_]u32{
+        42, 10, 11, 12, 13, 99,
+        20, 21, 22, 42, 99, 23,
+        30, 31, 32, 33, 34, 42,
+    };
+    const wts_in = [_]f32{
+        0.70, 0.55, 0.45, 0.35, 0.25, 0.20,
+        0.65, 0.55, 0.45, 0.35, 0.30, 0.20,
+        0.75, 0.55, 0.45, 0.30, 0.25, 0.20,
+    };
+    var idx_out: [18]u32 = undefined;
+    var wts_out: [18]f32 = undefined;
+    var loc_out: [18]u32 = undefined;
+    swiftPruneCpu(cfg, 12, 3, 6, 384, &idx_in, &wts_in, null, &idx_out, &wts_out, &loc_out);
+
+    const expected_idx = [_]u32{
+        42, 10, 11, SWIFT_PRUNED_SLOT, SWIFT_PRUNED_SLOT, 99,
+        20, 21, 22, 42,                99,                SWIFT_PRUNED_SLOT,
+        30, 31, 32, SWIFT_PRUNED_SLOT, SWIFT_PRUNED_SLOT, 42,
+    };
+    try t.expectEqualSlices(u32, &expected_idx, &idx_out);
+    try t.expectEqualSlices(u32, &expected_idx, &loc_out);
+
+    // Every pruned slot has exact 0.0 weight; every row's renormalized kept weights sum to 2.50.
+    for (0..3) |r| {
+        var orig_sum: f32 = 0.0;
+        var new_sum: f32 = 0.0;
+        var kept_orig: f32 = 0.0;
+        for (0..6) |k| {
+            const p = r * 6 + k;
+            orig_sum += wts_in[p];
+            new_sum += wts_out[p];
+            if (idx_out[p] == SWIFT_PRUNED_SLOT) {
+                try t.expectEqual(@as(f32, 0.0), wts_out[p]);
+            } else {
+                kept_orig += wts_in[p];
+            }
+        }
+        try t.expectApproxEqAbs(orig_sum, new_sum, 1e-5);
+        const expected_scale = orig_sum / kept_orig;
+        for (0..6) |k| {
+            const p = r * 6 + k;
+            if (idx_out[p] != SWIFT_PRUNED_SLOT) {
+                try t.expectApproxEqAbs(wts_in[p] * expected_scale, wts_out[p], 1e-5);
+            }
+        }
+    }
+}
+
+test "dsv41 swift-prune: cumulative weight ratio guards low-confidence rows and preserves bit-exact unpruned rows" {
+    const t = std.testing;
+    const cfg = SwiftPruneConfig.parseFromRaw("1", "0.85", "3", "2", "16", "0");
+    // Row 0 (confident): top-3 weights = 0.50 + 0.25 + 0.15 = 0.90 >= 0.85 * 1.00 -> singletons at k=3,4,5 all pruned.
+    // Row 1 (flat/uncertain): top-3 weights = 0.22 + 0.20 + 0.18 = 0.60 < 0.85 -> keeps k=3 (0.16 -> 0.76 < 0.85)
+    //   and k=4 (0.14 -> 0.90 >= 0.85), then prunes k=5 (0.10)!
+    // Row 2 (all tail experts shared with row 2/3 -> nothing pruned -> bit-for-bit identical weights!).
+    const idx_in = [_]u32{
+        1,  2,  3,  4,  5,  6,
+        11, 12, 13, 14, 15, 16,
+        21, 22, 23, 24, 25, 26,
+        31, 32, 33, 24, 25, 26,
+    };
+    const wts_in = [_]f32{
+        0.50, 0.25, 0.15, 0.05, 0.03, 0.02,
+        0.22, 0.20, 0.18, 0.16, 0.14, 0.10,
+        0.30, 0.20, 0.15, 0.15, 0.10, 0.10,
+        0.30, 0.20, 0.15, 0.15, 0.10, 0.10,
+    };
+    var idx_out: [24]u32 = undefined;
+    var wts_out: [24]f32 = undefined;
+    var loc_out: [24]u32 = undefined;
+    swiftPruneCpu(cfg, 0, 4, 6, 384, &idx_in, &wts_in, null, &idx_out, &wts_out, &loc_out);
+
+    // Row 0: k=3,4,5 pruned.
+    try t.expectEqualSlices(u32, &.{ 1, 2, 3, SWIFT_PRUNED_SLOT, SWIFT_PRUNED_SLOT, SWIFT_PRUNED_SLOT }, idx_out[0..6]);
+    // Row 1: k=3,4 kept by 0.85 weight floor; only k=5 pruned.
+    try t.expectEqualSlices(u32, &.{ 11, 12, 13, 14, 15, SWIFT_PRUNED_SLOT }, idx_out[6..12]);
+    try t.expectApproxEqAbs(@as(f32, 1.0), wts_out[6] + wts_out[7] + wts_out[8] + wts_out[9] + wts_out[10], 1e-6);
+    try t.expectEqual(@as(f32, 0.0), wts_out[11]);
+    // Row 2 & 3: all tail slots shared -> zero pruned -> exact bit-for-bit original weights.
+    try t.expectEqualSlices(u32, idx_in[12..24], idx_out[12..24]);
+    try t.expectEqualSlices(f32, wts_in[12..24], wts_out[12..24]);
+}
+
+test "dsv41 swift-prune: TP2 rank 0 and rank 1 agree identically on global pruning and weights" {
+    const t = std.testing;
+    const cfg = SwiftPruneConfig.parseFromRaw("1", "0.80", "3", "2", "16", "0");
+    // Simulate both TP2 layouts:
+    // (1) Expert-sharded map: rank 0 owns [0..192), rank 1 owns [192..384) (-1 for remote experts).
+    // (2) Inter-sharded resident map: both ranks own all 384 experts with different rate-group slot orders.
+    var ep_map_r0: [384]i32 = undefined;
+    var ep_map_r1: [384]i32 = undefined;
+    var tp_map_r0: [384]i32 = undefined;
+    var tp_map_r1: [384]i32 = undefined;
+    for (0..384) |e| {
+        ep_map_r0[e] = if (e < 192) @intCast(e) else -1;
+        ep_map_r1[e] = if (e >= 192) @intCast(e - 192) else -1;
+        tp_map_r0[e] = @intCast(e);
+        tp_map_r1[e] = @intCast(383 - e);
+    }
+
+    // 4 verify rows spanning both [0..192) and [192..384), with cross-half shared experts (50, 250).
+    const idx_in = [_]u32{
+        10,  200, 50,  15,  250, 300,
+        210, 20,  250, 310, 50,  320,
+        30,  220, 40,  120, 260, 270,
+        230, 45,  240, 130, 140, 250,
+    };
+    const wts_in = [_]f32{
+        0.80, 0.60, 0.50, 0.25, 0.20, 0.15,
+        0.75, 0.65, 0.45, 0.25, 0.25, 0.15,
+        0.55, 0.50, 0.45, 0.40, 0.35, 0.25,
+        0.85, 0.60, 0.45, 0.25, 0.20, 0.15,
+    };
+
+    var ep_idx0: [24]u32 = undefined;
+    var ep_wts0: [24]f32 = undefined;
+    var ep_loc0: [24]u32 = undefined;
+    var ep_idx1: [24]u32 = undefined;
+    var ep_wts1: [24]f32 = undefined;
+    var ep_loc1: [24]u32 = undefined;
+    swiftPruneCpu(cfg, 10, 4, 6, 384, &idx_in, &wts_in, &ep_map_r0, &ep_idx0, &ep_wts0, &ep_loc0);
+    swiftPruneCpu(cfg, 10, 4, 6, 384, &idx_in, &wts_in, &ep_map_r1, &ep_idx1, &ep_wts1, &ep_loc1);
+
+    // Global pruned IDs and renormalized weights MUST be bit-for-bit identical across TP2 ranks!
+    try t.expectEqualSlices(u32, &ep_idx0, &ep_idx1);
+    try t.expectEqualSlices(f32, &ep_wts0, &ep_wts1);
+    // Pruned slots map to SWIFT_PRUNED_SLOT on BOTH ranks; kept slots map to exactly one rank in EP mode.
+    for (0..24) |i| {
+        if (ep_idx0[i] == SWIFT_PRUNED_SLOT) {
+            try t.expectEqual(SWIFT_PRUNED_SLOT, ep_loc0[i]);
+            try t.expectEqual(SWIFT_PRUNED_SLOT, ep_loc1[i]);
+        } else {
+            const on_r0 = ep_loc0[i] != SWIFT_PRUNED_SLOT;
+            const on_r1 = ep_loc1[i] != SWIFT_PRUNED_SLOT;
+            try t.expect(on_r0 != on_r1);
+        }
+    }
+
+    var tp_idx0: [24]u32 = undefined;
+    var tp_wts0: [24]f32 = undefined;
+    var tp_loc0: [24]u32 = undefined;
+    var tp_idx1: [24]u32 = undefined;
+    var tp_wts1: [24]f32 = undefined;
+    var tp_loc1: [24]u32 = undefined;
+    swiftPruneCpu(cfg, 10, 4, 6, 384, &idx_in, &wts_in, &tp_map_r0, &tp_idx0, &tp_wts0, &tp_loc0);
+    swiftPruneCpu(cfg, 10, 4, 6, 384, &idx_in, &wts_in, &tp_map_r1, &tp_idx1, &tp_wts1, &tp_loc1);
+    try t.expectEqualSlices(u32, &tp_idx0, &tp_idx1);
+    try t.expectEqualSlices(f32, &tp_wts0, &tp_wts1);
+    for (0..24) |i| {
+        if (tp_idx0[i] == SWIFT_PRUNED_SLOT) {
+            try t.expectEqual(SWIFT_PRUNED_SLOT, tp_loc0[i]);
+            try t.expectEqual(SWIFT_PRUNED_SLOT, tp_loc1[i]);
+        } else {
+            try t.expectEqual(tp_idx0[i], tp_loc0[i]);
+            try t.expectEqual(383 - tp_idx0[i], tp_loc1[i]);
+        }
+    }
 }

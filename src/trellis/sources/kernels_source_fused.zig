@@ -48,6 +48,7 @@ fn indexedCoopBody(comptime split_decl: []const u8, comptime lane_quad: bool) [:
         \\constexpr uint SGS = 4u;
         \\constexpr uint SPLITS = 1u;
         \\const uint eid = uint(slots[slot]);
+        \\if (eid == 0xffffffffu) return;
         \\const uint tiles_per_split = (IT + SPLITS - 1u) / SPLITS;
         \\const uint tk0 = split * tiles_per_split;
         \\const uint tk1 = min(tk0 + tiles_per_split, IT);
@@ -147,6 +148,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\constexpr uint SGS = 4u;
     \\constexpr uint SPLITS = 1u;
     \\const uint eid = uint(slots[slot]);
+    \\if (eid == 0xffffffffu) return;
     \\const float sc = 0.08838834764831845f;
     \\const uint nblocks = uint(IDIM) / 128u;
     \\for (uint block = sg; block < nblocks; block += SGS) {
@@ -356,6 +358,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\const uint tk0 = split * tiles_per_split;
     \\const uint tk1 = min(tk0 + tiles_per_split, IT);
     \\const uint eid = uint(slots[slot]);
+    \\if (eid == 0xffffffffu) return;
     \\constexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);
     \\threadgroup half prepared[2u * KSPAN];
     \\{
@@ -500,6 +503,7 @@ pub const DECODE_MID_LINEAR_SOURCE: [:0]const u8 = blk: {
         \\const uint sg = uint(threadgroup_position_in_grid.x);
         \\const uint lane = uint(thread_index_in_simdgroup);
         \\const uint eid = uint(slots[slot]);
+        \\if (eid == 0xffffffffu) return;
         \\constexpr uint SGS = uint(IDIM) / 128u;
     ;
     break :blk head ++ "\n" ++ src_f16.metalReplaceAll(DOWN_FUSED_SOURCE[start..end], "prepared[base", "prepared[(size_t)slot * uint(IDIM) + base");
@@ -787,12 +791,12 @@ fn preparedSingleSource(comptime is_pair: bool) [:0]const u8 {
             "constexpr uint IT = uint(IDIM) / TILE;\nconstexpr uint OT = uint(ODIM) / TILE;\nconstexpr uint SGS = 4u;\n";
         const setup = if (is_pair)
             "const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);\nconst uint tk0 = split * tiles_per_split;\nconst uint tk1 = min(tk0 + tiles_per_split, IT);\n" ++
-                "const uint eid = uint(slots[slot]);\nconstexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);\n" ++
+                "const uint eid = uint(slots[slot]);\nif (eid == 0xffffffffu) return;\nconstexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);\n" ++
                 "const device half *prepared = prep + (size_t)slot * 2u * uint(IDIM) + tk0 * TILE;\nconst uint prow = (lane & 3u) * 2u;\nconst uint pcol = lane >> 2u;\n" ++
                 "for (uint proj = 0u; proj < 2u; proj++) {\n  const uint xb = proj * uint(IDIM);\n  const device ushort *trellis = (proj == 0u) ? tg : tu;\n  device float *y = (proj == 0u) ? yg : yu;\n" ++
                 "  float acc[OTPT_CAP][4] = {};\n  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);\n"
         else
-            "constexpr uint SPLITS = 1u;\nconst uint eid = uint(slots[slot]);\nconst device half *prepared = middle + (size_t)slot * uint(IDIM);\n" ++
+            "constexpr uint SPLITS = 1u;\nconst uint eid = uint(slots[slot]);\nif (eid == 0xffffffffu) return;\nconst device half *prepared = middle + (size_t)slot * uint(IDIM);\n" ++
                 "const uint tiles_per_split = (IT + SPLITS - 1u) / SPLITS;\nconst uint tk0 = split * tiles_per_split;\nconst uint tk1 = min(tk0 + tiles_per_split, IT);\n" ++
                 "const uint prow = (lane & 3u) * 2u;\nconst uint pcol = lane >> 2u;\nfloat acc[OTPT_CAP][4] = {};\n" ++
                 "const device uint* trellis_e = (const device uint*)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);\n";
@@ -821,6 +825,7 @@ pub const GROUP_SELECT_SOURCE =
     \\const uint grp_nslots = uint(threadgroups_per_grid.y);
     \\const uint NW = (grp_nslots + 31u) / 32u;
     \\const uint eid = uint(slots[first]);
+    \\if (eid == 0xffffffffu) return;
     \\uint members[GROUP];
     \\#pragma clang loop unroll(full)
     \\for (uint j = 0u; j < uint(GROUP); j++) members[j] = first;
@@ -1581,6 +1586,7 @@ fn appendGroupSelectRegSource(out: *std.ArrayList(u8), a: std.mem.Allocator, g: 
         "const uint grp_nslots = uint(threadgroups_per_grid.y);\n" ++
             "const uint NW = (grp_nslots + 31u) / 32u;\n" ++
             "const uint eid = uint(slots[first]);\n" ++
+            "if (eid == 0xffffffffu) return;\n" ++
             "{s} members = {s}(first);\n" ++
             "uint rank = 0u;\n" ++
             "uint m = 1u;\n" ++
@@ -1696,6 +1702,7 @@ pub const PAIR_PREP_SOURCE: [:0]const u8 =
     \\const uint slot = uint(threadgroup_position_in_grid.y);
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\const uint eid = uint(slots[slot]);
+    \\if (eid == 0xffffffffu) return;
     \\const uint pbase = block * 128u;
     \\const size_t xr = (size_t)(slot / uint(TOPK)) * (size_t)(IDIM) + pbase;
     \\const size_t sr = (size_t)eid * (size_t)(IDIM) + pbase;
@@ -1858,6 +1865,7 @@ pub const CLAMPED_MIDDLE_DOWN_SOURCE: [:0]const u8 = blk: {
         \\{
         \\ const uint slot = threadgroup_position_in_grid.y;
         \\ const uint eid = uint(slots[slot]);
+        \\ if (eid == 0xffffffffu) return;
         \\ const ushort lane = thread_index_in_simdgroup;
         \\ for (uint block = simdgroup_index_in_threadgroup; block < uint(IDIM)/128u; block += 4u) {
         \\  const uint base = block * 128u;

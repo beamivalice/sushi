@@ -12,6 +12,7 @@ const MEMBERS =
     \\const uint first=uint(threadgroup_position_in_grid.y);
     \\const uint group_lane=uint(thread_index_in_simdgroup);
     \\const uint group_eid=uint(slots[first]);
+    \\if (group_eid == 0xffffffffu) return;
     \\uint rank=0u, partner=first;
     \\for(uint b=0u;b<uint(NSLOTS);b+=32u) {
     \\ const bool hit=b+group_lane<uint(NSLOTS) && uint(slots[b+group_lane])==group_eid;
@@ -31,6 +32,7 @@ const THREE_MEMBERS =
     \\const uint first=uint(threadgroup_position_in_grid.y);
     \\const uint group_lane=uint(thread_index_in_simdgroup);
     \\const uint group_eid=uint(slots[first]);
+    \\if (group_eid == 0xffffffffu) return;
     \\const bool hit=group_lane<uint(NSLOTS) && uint(slots[group_lane])==group_eid;
     \\const uint mask=uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
     \\const uint rank=popcount(mask&((1u<<first)-1u));

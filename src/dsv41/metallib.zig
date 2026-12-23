@@ -916,6 +916,21 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_swift_prune",
+        .source = k.SWIFT_PRUNE_SOURCE,
+        .inputs = &.{
+            .{ .name = "idx", .ty = fix(.uint32) },
+            .{ .name = "wts", .ty = fix(.float32) },
+            .{ .name = "map", .ty = fix(.int32) },
+            .{ .name = "cfg", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "idx_out", .ty = fix(.uint32) },
+            .{ .name = "wts_out", .ty = fix(.float32) },
+            .{ .name = "local_out", .ty = fix(.uint32) },
+        },
+    },
+    .{
         .name = "dsv41_dense_f32x",
         .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_dense_f32x.metal") else "",
         .inputs = &.{
