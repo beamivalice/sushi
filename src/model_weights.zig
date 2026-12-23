@@ -18,6 +18,7 @@ const arch_vtable = @import("arch/vtable.zig");
 const model = @import("model.zig");
 const unit_split = @import("unit_split.zig");
 const trunk_kld_call = @import("trunk_kld_call.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const ModelConfig = model.ModelConfig;
 
 /// Holds all loaded weights as mlx arrays, keyed by name.
@@ -646,6 +647,11 @@ pub fn loadWeightsStreaming(io: std.Io, allocator: std.mem.Allocator, model_dir:
 /// sidecar files that live beside the trunk shards (e.g. a root-level
 /// `mtp.safetensors`), where a directory scan would sweep in the trunk.
 pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8) !Weights {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("weights_loadSingleFile", @TypeOf(loadWeightsSingleFileImpl), .{ allocator, abs_path });
+    return loadWeightsSingleFileImpl(allocator, abs_path);
+}
+
+pub fn loadWeightsSingleFileImpl(allocator: std.mem.Allocator, abs_path: []const u8) anyerror!Weights {
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
@@ -913,6 +919,17 @@ pub fn loadSafetensorsFile(
     s: mlx.mlx_stream,
     load_vision: bool,
 ) !void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("weights_loadSafetensorsFile", @TypeOf(loadSafetensorsFileImpl), .{ allocator, weights, path, s, load_vision });
+    return loadSafetensorsFileImpl(allocator, weights, path, s, load_vision);
+}
+
+pub fn loadSafetensorsFileImpl(
+    allocator: std.mem.Allocator,
+    weights: *Weights,
+    path: [*:0]const u8,
+    s: mlx.mlx_stream,
+    load_vision: bool,
+) anyerror!void {
     var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
     defer io_pool.deinit();
     return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);

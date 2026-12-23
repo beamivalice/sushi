@@ -11,6 +11,7 @@ const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const expert_plan = @import("expert_plan_types.zig");
 const split = @import("unit_split.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const mlb_kld_call = @import("mlb_kld_call.zig");
 const checkpoint_catalog = @import("checkpoint_catalog.zig");
 const model_settings_mod = @import("model_settings.zig");
@@ -459,7 +460,8 @@ pub fn resolveKldBudget(config: *model_mod.ModelConfig, opts: Options) !kldMlbBa
     );
 }
 
-pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Loaded {
+pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerror!*Loaded {
+    if (comptime split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("kld_loadModel", @TypeOf(loadModel), .{ io, allocator, opts });
     const self = try allocator.create(Loaded);
     errdefer allocator.destroy(self);
     model_mod.shared().qwen_gdn_f32 = opts.qwen_gdn_f32;

@@ -63,6 +63,7 @@ COMMON_LEAVES = (
     "src/metallib_path.zig",
     "src/unit_split.zig",
     "src/unit_call.zig",
+    "src/trunk_kld_abi.zig",
     "src/cli_error.zig",
     "src/http_head.zig",
     "src/test_expect.zig",
