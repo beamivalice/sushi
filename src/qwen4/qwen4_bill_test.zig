@@ -1562,9 +1562,9 @@ test "the tail-merge gate reads the ARCH, not the installed hook (serve installs
     // builds the slot state the way `serve` does and asserts the two answers differ.
     const t = std.testing;
     const admission: @import("../scheduler/services.zig").AdmissionHooks = .{
-        .adapt = &adaptivePrefillWidthNow,
-        .widen_ok = &adaptivePrefillWidenStillFits,
-        .adaptive_enabled = &adaptivePrefillChunkEnabled,
+        .adapt = @import("../scheduler/services.zig").AdmissionHooks.wrapAdapt(adaptivePrefillWidthNow),
+        .widen_ok = @import("../scheduler/services.zig").AdmissionHooks.wrapWidenOk(adaptivePrefillWidenStillFits),
+        .adaptive_enabled = @import("../scheduler/services.zig").AdmissionHooks.wrapAdaptiveEnabled(adaptivePrefillChunkEnabled),
     };
 
     const hook_installed = admission.adapt != null;
@@ -2696,7 +2696,7 @@ test "Flash-Next on Cooler: the advertised context is admitted when asked under 
 
 /// The load preflight's context terms (`model_load/settings.preflightServing`) with the serving bill the server installs.
 fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills_machine.SushiAvailable) model_load_settings.PreflightServing {
-    return model_load_settings.preflightServing(cfg, weights, false, a, &bills.loadServingBill);
+    return model_load_settings.preflightServing(cfg, weights, false, a, @import("../arch/sched_abi.zig").wrapLoadServingBill(bills.loadServingBill));
 }
 
 /// Whether a request of `prompt` + `reply` tokens is admitted at `available`, at the width admission picks.

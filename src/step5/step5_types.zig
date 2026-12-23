@@ -26,6 +26,7 @@ const plan_host = @import("../tensor/plan/plan_host.zig");
 const fixed_ring = plan_host.fixed_ring;
 const tp_mod = @import("../tp_types.zig");
 const unit_call = @import("../unit_call.zig");
+const err_name = @import("../err_name.zig");
 const step5_config = @import("step5_config.zig");
 const step5_bill = @import("step5_bill.zig");
 
@@ -725,7 +726,7 @@ pub const Layer = struct {
 };
 
 /// Calibration tap points for `step5_layer_major.zig` (STQ/AWQ/Hessian capture).
-pub const TapKind = enum {
+pub const TapKind = enum(u8) {
     attn_in,
     o_in,
     ffn_in,
@@ -735,9 +736,45 @@ pub const TapKind = enum {
 
 pub const Tap = struct {
     ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, picks: []const u32, weights: Arr) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts: []const u32) anyerror!void,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) callconv(.c) err_name.CResult,
+    routes: *const fn (ctx: *anyopaque, layer: usize, picks_ptr: [*]const u32, picks_len: usize, weights: Arr) callconv(.c) err_name.CResult,
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts_ptr: [*]const u32, experts_len: usize) callconv(.c) err_name.CResult,
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
+
+    pub fn init(
+        ctx: *anyopaque,
+        comptime input_fn: anytype,
+        comptime routes_fn: anytype,
+        comptime expert_act_fn: anytype,
+    ) Tap {
+        const Wrap = struct {
+            fn input(c: *anyopaque, layer: usize, kind: TapKind, x: Arr) callconv(.c) err_name.CResult {
+                return err_name.CResult.from(input_fn(c, layer, kind, x));
+            }
+            fn routes(c: *anyopaque, layer: usize, picks_ptr: [*]const u32, picks_len: usize, weights: Arr) callconv(.c) err_name.CResult {
+                return err_name.CResult.from(routes_fn(c, layer, picks_ptr[0..picks_len], weights));
+            }
+            fn expertAct(c: *anyopaque, layer: usize, act: Arr, experts_ptr: [*]const u32, experts_len: usize) callconv(.c) err_name.CResult {
+                return err_name.CResult.from(expert_act_fn(c, layer, act, experts_ptr[0..experts_len]));
+            }
+        };
+        return .{ .ctx = ctx, .input = Wrap.input, .routes = Wrap.routes, .expert_act = Wrap.expertAct };
+    }
+
+    pub inline fn callInput(self: *const Tap, layer: usize, kind: TapKind, x: Arr) !void {
+        return self.input(self.ctx, layer, kind, x).unwrap();
+    }
+
+    pub inline fn callRoutes(self: *const Tap, layer: usize, picks: []const u32, weights: Arr) !void {
+        return self.routes(self.ctx, layer, picks.ptr, picks.len, weights).unwrap();
+    }
+
+    pub inline fn callExpertAct(self: *const Tap, layer: usize, act: Arr, experts: []const u32) !void {
+        return self.expert_act(self.ctx, layer, act, experts.ptr, experts.len).unwrap();
+    }
 };
 
 pub const At = struct {
@@ -745,7 +782,7 @@ pub const At = struct {
     layer: usize,
 
     pub fn input(at: ?At, kind: TapKind, x: Arr) !void {
-        if (at) |a| try a.tap.input(a.tap.ctx, a.layer, kind, x);
+        if (at) |a| try a.tap.callInput(a.layer, kind, x);
     }
 };
 

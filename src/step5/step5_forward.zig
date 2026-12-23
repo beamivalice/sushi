@@ -1602,7 +1602,7 @@ pub fn forwardBf16Banks(
             ci(p_len),
             limit,
         ));
-        if (at) |a| try a.tap.expert_act(a.tap.ctx, a.layer, act, pl.experts_sorted);
+        if (at) |a| try a.tap.callExpertAct(a.layer, act, pl.experts_sorted);
         const slot_out = try o.own(try step5_expert_mv.product(
             o.s,
             down_bank,
@@ -1660,7 +1660,7 @@ fn forwardMoe(
 
     const ids_host = try hostPicks(gpa, o, routed.picks, @intCast(e_num));
     defer gpa.free(ids_host);
-    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, ids_host, routed.weights);
+    if (at) |a| try a.tap.callRoutes(a.layer, ids_host, routed.weights);
 
     const moe_out = try forwardBf16Banks(
         o,
@@ -2108,7 +2108,7 @@ fn moeRef(
             const act = try clampedSwiglu(&lo, g_out, u_out, limit);
             if (at) |a| {
                 const ex_arr = [_]u32{e};
-                try a.tap.expert_act(a.tap.ctx, a.layer, act, &ex_arr);
+                try a.tap.callExpertAct(a.layer, act, &ex_arr);
             }
             const contrib = try lo.contiguous(try lo.cast(try lo.binary(.mm, act, try lo.transpose(dw, &.{ 1, 0 })), .float32));
             const cd = (try api.data(f32, contrib))[0..h];

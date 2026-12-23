@@ -90,8 +90,8 @@ pub const Services = services_mod.Services;
 pub const ModelRuntime = state_mod.ModelRuntime;
 
 pub const default_spec_hooks: services_mod.SpecHooks = .{
-    .resume_after_forced = spec_dispatch.resumeAfterForced,
-    .observe_plain_tick = spec_dispatch.observePlainTick,
+    .resume_after_forced = services_mod.SpecHooks.wrapResumeAfterForced(spec_dispatch.resumeAfterForced),
+    .observe_plain_tick = services_mod.SpecHooks.wrapObservePlainTick(spec_dispatch.observePlainTick),
 };
 
 pub const SubmitParams = slot_mod.SubmitParams;

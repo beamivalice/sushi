@@ -2161,7 +2161,7 @@ const TestListener = struct {
     /// Stands in for a release the device refused somewhere inside the formation.
     refuse_release: bool = false,
 
-    fn ready(ctx: *anyopaque) void {
+    fn ready(ctx: *anyopaque) callconv(.c) void {
         const self: *TestListener = @ptrCast(@alignCast(ctx));
         self.reports += 1;
         if (self.refuse_release) _ = jaccl.shared().release_failures.fetchAdd(1, .monotonic);
@@ -3194,7 +3194,7 @@ test "tp: on_lost_hook invokes on live TP loss only and resets cleanly" {
     const t = std.testing;
     const Counter = struct {
         var calls: std.atomic.Value(u32) = .init(0);
-        fn hit() void {
+        fn hit() callconv(.c) void {
             _ = calls.fetchAdd(1, .acq_rel);
         }
     };

@@ -401,7 +401,7 @@ pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, ne
 /// at its chunk's choice (D98), after its weights, and refuses there by name.
 pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills_machine.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
-    const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
+    const serving = if (bill_fn) |bill| @import("../arch/sched_abi.zig").callLoadServingBill(bill, config, if (avail.bytes) |b| b -| resident else 0) else null;
     return .{ .serving = serving, .needed = bills_ledger.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
 }
 

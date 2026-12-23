@@ -654,7 +654,7 @@ pub const fns = struct {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         self.unpinKvpEntry(id);
     }
-    pub fn kdc_writeSegments(raw: *anyopaque, dir_abs: []const u8, letter: u8, list: *std.ArrayList(kv_call.NamedTensor), rows: u32, growthOf: *const fn ([]const u8, u32) ?kv_disk_types.Growth, ratio: u32, prev: kv_disk_types.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) anyerror!kv_disk_types.SegResult {
+    pub fn kdc_writeSegments(raw: *anyopaque, dir_abs: []const u8, letter: u8, list: *std.ArrayList(kv_call.NamedTensor), rows: u32, growthOf: kv_disk_types.GrowthAbiFn, ratio: u32, prev: kv_disk_types.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) anyerror!kv_disk_types.SegResult {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         return self.writeSegments(dir_abs, letter, @ptrCast(list), rows, growthOf, ratio, prev, kind, s);
     }
@@ -670,7 +670,7 @@ pub const fns = struct {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         return self.saveNamed(path, @ptrCast(list), meta, kind, s);
     }
-    pub fn kdc_joinSegments(raw: *anyopaque, tail: *const safetensors.Loaded, id: u64, letter: u8, n: usize, growthOf: *const fn ([]const u8, u32) ?kv_disk_types.Growth, ratio: u32, cpu: mlx.mlx_stream) ?safetensors.Loaded {
+    pub fn kdc_joinSegments(raw: *anyopaque, tail: *const safetensors.Loaded, id: u64, letter: u8, n: usize, growthOf: kv_disk_types.GrowthAbiFn, ratio: u32, cpu: mlx.mlx_stream) ?safetensors.Loaded {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         return self.joinSegments(tail, id, letter, n, growthOf, ratio, cpu);
     }
@@ -835,7 +835,7 @@ pub const fns = struct {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         self.flushDeferredEvicts(caller_stream);
     }
-    pub fn hc_evictLruToAdmitProtecting(raw: *anyopaque, seq_tokens: u64, ctx: ?*anyopaque, fits: *const fn (?*anyopaque) bool, protect_ids: []const u64) prefix_cache_types.EvictionReport {
+    pub fn hc_evictLruToAdmitProtecting(raw: *anyopaque, seq_tokens: u64, ctx: ?*anyopaque, fits: *const fn (?*anyopaque) callconv(.c) bool, protect_ids: []const u64) prefix_cache_types.EvictionReport {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         return self.evictLruToAdmitProtecting(seq_tokens, ctx, fits, protect_ids);
     }

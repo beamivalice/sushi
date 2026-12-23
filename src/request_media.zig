@@ -1181,7 +1181,7 @@ fn keyMedia(
     if (!any_undecoded) return mediaChain(allocator, placed, images, videos, null);
     shared().key_window_gate.acquire();
     defer shared().key_window_gate.release();
-    var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = &decodeEncodedImage, .images = views };
+    var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = ms.VisionHooks.wrapImageDecode(decodeEncodedImage), .images = views };
     defer window.deinit();
     defer media_decode_ns += window.decode_ns;
     return mediaChain(allocator, placed, images, videos, &window) catch |err| {

@@ -796,3 +796,82 @@ test "kv_cache_io and expert_io_tp: verifySigs parity and comptime layout verifi
         try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
     }
 }
+
+test "cross-unit callback structs and export params use callconv(.c) and zero raw errors" {
+    const services = @import("scheduler/services.zig");
+    const media_state = @import("media_state.zig");
+    const mcp_types = @import("mcp_types.zig");
+    const kv_call = @import("kv_cache_io_call.zig");
+    const exp_call = @import("expert_io_tp_call.zig");
+    const reg_mod = @import("model_registry.zig");
+
+    const Check = struct {
+        fn isCabiFnPtr(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            return c.@"fn".attrs.@"callconv".eql(.c);
+        }
+
+        fn returnsRawError(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return false;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return false;
+            const rt = c.@"fn".return_type orelse return false;
+            return @typeInfo(rt) == .error_union;
+        }
+
+        fn checkStruct(comptime S: type) usize {
+            var bad: usize = 0;
+            const st = @typeInfo(S).@"struct";
+            inline for (st.field_types) |ftype| {
+                if (!isCabiFnPtr(ftype)) bad += 1;
+                if (returnsRawError(ftype)) bad += 1;
+            }
+            return bad;
+        }
+    };
+
+    var violations: usize = 0;
+    violations += Check.checkStruct(services.AdmissionHooks);
+    violations += Check.checkStruct(media_state.VisionHooks);
+    violations += Check.checkStruct(services.StorageHooks);
+    violations += Check.checkStruct(services.ThinkingHooks);
+    violations += Check.checkStruct(services.ActivityHooks);
+    violations += Check.checkStruct(services.SpecHooks);
+    violations += Check.checkStruct(mcp_types.ServerHooks);
+
+    // model_registry gate callbacks cross host -> model_load_billing.
+    inline for (.{ "load_gate", "active_download_gate", "active_download_any" }) |fname| {
+        const FT = @FieldType(reg_mod.ModelRegistry, fname);
+        if (!Check.isCabiFnPtr(FT)) violations += 1;
+        if (Check.returnsRawError(FT)) violations += 1;
+    }
+
+    // Raw callback parameters on kv_cache_io_call and expert_io_tp_call.
+    inline for (.{
+        @typeInfo(kv_call.Sigs.hc_evictLruToAdmitProtecting).@"fn".param_types[3].?,
+        @typeInfo(kv_call.Sigs.kdc_writeSegments).@"fn".param_types[5].?,
+        @typeInfo(kv_call.Sigs.kdc_joinSegments).@"fn".param_types[5].?,
+        @typeInfo(exp_call.Sigs.tp_form).@"fn".param_types[8].?,
+    }) |PT| {
+        if (!Check.isCabiFnPtr(PT)) violations += 1;
+        if (Check.returnsRawError(PT)) violations += 1;
+    }
+
+    // Check tp_types on_lost hook.
+    const tp_cells = @import("expert_io_tp_cells.zig");
+    if (!Check.isCabiFnPtr(tp_cells.OnLostFn)) violations += 1;
+
+    try std.testing.expectEqual(@as(usize, 0), violations);
+}

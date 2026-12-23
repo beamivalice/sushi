@@ -32,7 +32,7 @@ pub const DEFAULT_FORMATION_DEADLINE_MS: i64 = 1900;
 
 pub const Listening = struct {
     ctx: *anyopaque,
-    ready: *const fn (ctx: *anyopaque) void,
+    ready: *const fn (ctx: *anyopaque) callconv(.c) void,
 };
 
 pub const GatheredBytes = struct {
@@ -210,7 +210,7 @@ pub fn init(allocator: std.mem.Allocator) !void {
 
 pub fn form(allocator: std.mem.Allocator, spec: FormSpec) !void {
     const l_ctx: ?*anyopaque = if (spec.listening) |l| l.ctx else null;
-    const l_fn: ?*const fn (*anyopaque) void = if (spec.listening) |l| l.ready else null;
+    const l_fn: ?*const fn (*anyopaque) callconv(.c) void = if (spec.listening) |l| l.ready else null;
     return call_mod.call("tp_form", .{ allocator, spec.rank, spec.world_size, spec.coordinator, spec.ibv_devices, spec.config_digest, spec.deadline_ms, l_ctx, l_fn });
 }
 

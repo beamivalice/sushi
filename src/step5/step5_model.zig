@@ -620,7 +620,7 @@ fn moeBf16Resident(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, a
     const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, null, null);
     const ids_host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(e_num));
     defer self.gpa.free(ids_host);
-    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, ids_host, routed.weights);
+    if (at) |a| try a.tap.callRoutes(a.layer, ids_host, routed.weights);
     const moe_out = try fwd.forwardBf16Banks(o, self.gpa, ffn_in, ids_host, routed.weights, moe.gate_proj, moe.up_proj, moe.down_proj, top_k, limit, .bfloat16, at);
     const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
     return o.binary(.add, try o.cast(moe_out, .float32), try o.cast(shared_out, .float32));
@@ -635,7 +635,7 @@ fn moeBf16Streamed(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, e
     const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, pen, null);
     const ids_host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(e_num));
     defer self.gpa.free(ids_host);
-    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, ids_host, routed.weights);
+    if (at) |a| try a.tap.callRoutes(a.layer, ids_host, routed.weights);
 
     // Model.Pinned all-experts layer (layer-major capture).
     if (self.pinned) |*p| if (p.layer == l) {
@@ -761,7 +761,7 @@ fn moeStqRouted(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, rb: 
     if (at) |a| {
         const host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(self.config.moe_num_experts));
         defer self.gpa.free(host);
-        try a.tap.routes(a.tap.ctx, a.layer, host, routed.weights);
+        try a.tap.callRoutes(a.layer, host, routed.weights);
     }
     const slots = routed.slots orelse routed.picks;
     const limit = self.config.swigluLimit(l);
@@ -836,7 +836,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, en
         try fwd.hostPicksInto(self.gpa, &self.stream_scratch.picks, o, picks_c, e_num)
     else
         try fwd.hostPicksAsyncInto(self.gpa, &self.stream_scratch.picks, o, picks_c, e_num);
-    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, host, routed.weights);
+    if (at) |a| try a.tap.callRoutes(a.layer, host, routed.weights);
 
     const occurrences = try StreamScratch.ensure(u16, &self.stream_scratch.occurrences, self.gpa, host.len);
     const slots = try StreamScratch.ensure(u32, &self.stream_scratch.slots, self.gpa, host.len);

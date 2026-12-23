@@ -151,7 +151,7 @@ pub const Impl = struct {
         return tp.init(allocator);
     }
 
-    pub fn tp_form(allocator: std.mem.Allocator, rank: u32, world_size: u32, coordinator: []const u8, ibv_devices: []const u8, config_digest: [16]u8, deadline_ms: i64, listening_ctx: ?*anyopaque, listening_fn: ?*const fn (*anyopaque) void) anyerror!void {
+    pub fn tp_form(allocator: std.mem.Allocator, rank: u32, world_size: u32, coordinator: []const u8, ibv_devices: []const u8, config_digest: [16]u8, deadline_ms: i64, listening_ctx: ?*anyopaque, listening_fn: ?*const fn (*anyopaque) callconv(.c) void) anyerror!void {
         const listening: ?tp.jaccl.Listening = if (listening_ctx != null and listening_fn != null)
             .{ .ctx = listening_ctx.?, .ready = listening_fn.? }
         else

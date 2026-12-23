@@ -1085,7 +1085,7 @@ test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via Thin
     defer fix.deinit();
     var target = fix.target();
     var ops = TestGuardOps{ .commit_emitted = &.{ 99, 100 } };
-    const thinking: services_mod.ThinkingHooks = .{ .loop_close_bound = &Hook.closeBound };
+    const thinking: services_mod.ThinkingHooks = .{ .loop_close_bound = services_mod.ThinkingHooks.wrapLoopCloseBound(Hook.closeBound) };
 
     try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, thinking, ops.guardOps()));
     try testing.expectEqual(@as(u32, 1), Hook.calls);

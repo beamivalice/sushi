@@ -48,7 +48,6 @@ const Match = types.Match;
 const HybridMatch = types.HybridMatch;
 const RingMatch = types.RingMatch;
 const SpecMeta = types.SpecMeta;
-const Growth = types.Growth;
 const specGrowth = types.specGrowth;
 const commonPrefixLen = types.commonPrefixLen;
 
@@ -1409,7 +1408,7 @@ pub fn joinSegmentsFromFs(
     id: u64,
     letter: u8,
     n: usize,
-    growthOf: *const fn ([]const u8, u32) ?Growth,
+    growthOf: types.GrowthAbiFn,
     ratio: u32,
     cpu: mlx.mlx_stream,
 ) ?safetensors.Loaded {
@@ -1435,7 +1434,7 @@ pub fn joinSegmentsFromFs(
         while (tit.next()) |e| {
             const k = e.key_ptr.*;
             const val = e.value_ptr.*;
-            if (val.ctx == null or growthOf(k, ratio) != null) continue;
+            if (val.ctx == null or types.callGrowth(growthOf, k, ratio) != null) continue;
             out.putRetained(k, val) catch return null;
         }
     }
@@ -1444,12 +1443,12 @@ pub fn joinSegmentsFromFs(
         var tail_it = tail.tensors.iterator();
         while (tail_it.next()) |te| {
             if (te.value_ptr.ctx == null) continue;
-            if (growthOf(te.key_ptr.*, ratio) != null and segs[0].get(te.key_ptr.*) == null) return null;
+            if (types.callGrowth(growthOf, te.key_ptr.*, ratio) != null and segs[0].get(te.key_ptr.*) == null) return null;
         }
         var tit = segs[0].tensors.iterator();
         while (tit.next()) |e| {
             const k = e.key_ptr.*;
-            const g = growthOf(k, ratio) orelse continue;
+            const g = types.callGrowth(growthOf, k, ratio) orelse continue;
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             for (segs) |*m| {
@@ -1504,7 +1503,7 @@ pub fn loadSpecSnapFromFs(
     defer loaded.deinit();
     if (e.spec_segs.len > 0) {
         const ratio: u32 = if (meta.head) |h| @intCast(@max(h.ratio, 1)) else 1;
-        const joined = joinSegmentsFromFs(allocator, fs, root, &loaded, e.id, 'p', e.spec_segs.len, specGrowth, ratio, cpu) orelse {
+        const joined = joinSegmentsFromFs(allocator, fs, root, &loaded, e.id, 'p', e.spec_segs.len, types.wrapGrowth(specGrowth), ratio, cpu) orelse {
             log.info("  [disk-cache] spec sidecar declined (a segment is unreadable)\n", .{});
             return null;
         };
@@ -2237,7 +2236,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             id: u64,
             letter: u8,
             n: usize,
-            growthOf: *const fn ([]const u8, u32) ?Growth,
+            growthOf: types.GrowthAbiFn,
             ratio: u32,
             cpu: mlx.mlx_stream,
         ) ?safetensors.Loaded {

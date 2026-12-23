@@ -2041,7 +2041,7 @@ test "ModelRegistry: a symlinked models folder pointed elsewhere: the entry's id
     const link_root = try std.fmt.bufPrint(&lb, "{s}/models", .{real});
     const reg = try ModelRegistry.init(testing.allocator, io, try model_discovery.discoverModelsMany(io, testing.allocator, &.{link_root}), 2, 0, null);
     defer reg.deinit();
-    reg.load_gate = &markerGate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(markerGate);
     const e = reg.peek("beamster/P") orelse return error.TestExpectedResult;
     // The user points the models link at another disk (or swaps the external drive behind it).
     try tmp.dir.deleteFile(io, "models");
@@ -2549,7 +2549,7 @@ test "ModelRegistry: a folder a pull writes is never dropped for its config, and
     const root = try tmpRoot(io, tmp.dir, &rb);
     const reg = try ModelRegistry.init(testing.allocator, io, try model_discovery.discoverModelsMany(io, testing.allocator, &.{root}), 2, 0, null);
     defer reg.deinit();
-    reg.load_gate = &markerGate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(markerGate);
     const e = reg.peek("beamster/P") orelse return error.TestExpectedResult;
     // The pull rewrites the folder: its config.json is half written.
     try tmp.dir.writeFile(io, .{ .sub_path = "beamster/P/.pull-incomplete", .data = "" });
@@ -3352,8 +3352,8 @@ test "model_registry.deleteModelWithSettings: deletes inside models_dir, unlinks
     };
     GateCtx.blocked_folder = try FolderId.of(io, active_dl_path);
     defer GateCtx.blocked_folder = .unset;
-    reg.load_gate = &GateCtx.strictLoadGate;
-    reg.active_download_gate = &GateCtx.activeDownload;
+    reg.load_gate = ModelRegistry.wrapLoadGate(GateCtx.strictLoadGate);
+    reg.active_download_gate = ModelRegistry.wrapActiveDownloadGate(GateCtx.activeDownload);
 
     const e_a = try reg.registerStubWithArch("org/PackA", pack_a_path, 1234, "mistral5");
     e_a.bytes_total = 5678;
@@ -3559,8 +3559,8 @@ test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/p
             return false;
         }
     };
-    reg.load_gate = &ProdGate.loadGate;
-    reg.active_download_gate = &ProdGate.activeDownload;
+    reg.load_gate = ModelRegistry.wrapLoadGate(ProdGate.loadGate);
+    reg.active_download_gate = ModelRegistry.wrapActiveDownloadGate(ProdGate.activeDownload);
 
     reg.peek("LoadedPack").?.state = .ready;
     // Also register a synthetic stub whose path never existed on disk: prune must leave it alone.

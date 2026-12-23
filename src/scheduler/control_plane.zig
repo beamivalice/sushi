@@ -724,8 +724,8 @@ test "control_plane: a cold load takes the SSD ask and checkpoint stride the set
         }
     };
     const storage: services_mod.StorageHooks = .{
-        .disk_ask = &State.ask,
-        .effective_ssm_stride = &State.stride,
+        .disk_ask = services_mod.StorageHooks.wrapDiskAsk(State.ask),
+        .effective_ssm_stride = services_mod.StorageHooks.wrapEffectiveSsmStride(State.stride),
     };
     var cfg: model_mod.ModelConfig = .{};
 

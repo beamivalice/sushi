@@ -409,7 +409,7 @@ test "cooler contract: a served Qwen turn whose partial share fits once an idle 
             defer sv.sch.services.admission.fits = fits_was;
             cache = hc;
             defer cache = null;
-            sv.sch.services.admission.fits = fitsAlone;
+            sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsAlone);
             var got = try sv.request(next.items, 16, &f);
             defer got.deinit(a);
             try testing.expect(sv.reused > 0);
@@ -436,7 +436,7 @@ test "cooler contract: a served Qwen conversation of takeovers, partial, regener
             var f: u32 = 0;
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             var prompt = try heldPrompt(a, ids, 544, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
@@ -517,7 +517,7 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             if (sh.cut > 0 and sh.say > 0) try testing.expect(said.items[0] != e[e.len - sh.cut]);
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             var f: u32 = 0;
             var got = try sv.request(prompt.items, 2, &f);
             defer got.deinit(a);
@@ -564,7 +564,7 @@ test "cooler contract: a served Qwen takeover turn cancelled as its prefill ends
             {
                 const fits_was = sv.sch.services.admission.fits;
                 defer sv.sch.services.admission.fits = fits_was;
-                if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+                if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
                 const sch = &sv.sch;
                 const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = c.third.items, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 8 });
                 _ = sch.pending.orderedRemove(0);
@@ -622,7 +622,7 @@ test "cooler contract: a served speculative Qwen conversation of takeovers, part
             var f: u32 = 0;
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             var prompt = try heldPrompt(a, ids, 600, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
@@ -687,7 +687,7 @@ test "cooler contract: a served Qwen partial takeover refused before it donates 
             if (refused_turn) {
                 const fits_was = sv.sch.services.admission.fits;
                 defer sv.sch.services.admission.fits = fits_was;
-                sv.sch.services.admission.fits = fitsNoWarm;
+                sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsNoWarm);
                 _ = try sv.requestToCleanup(c.third.items, 8, false);
                 // Refused before its append donated: turn 2's entry is back, whole.
                 try testing.expect(takeoverAtRest(hc));
@@ -1042,7 +1042,7 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
             try next.appendSlice(a, more.items);
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = onlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(onlyTaken);
             var got = try sv.request(next.items, 2, &f);
             errdefer got.deinit(a);
             reused.* = sv.reused;
@@ -1125,7 +1125,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
             defer conv.deinit();
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            sv.sch.services.admission.fits = fitsTaken;
+            sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsTaken);
             defer taken = null;
             // A whole take (turn 3 extends turn 2's entry), then a partial one (turn 4 re-renders turn 3's tail).
             var third: std.ArrayList(u32) = .empty;

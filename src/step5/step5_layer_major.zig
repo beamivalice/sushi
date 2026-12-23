@@ -317,7 +317,7 @@ pub const Capture = struct {
 
     /// Binds `step5_forward.Tap` to this capture's address.
     pub fn bind(self: *Capture) *const fwd.Tap {
-        self.tap_value = .{ .ctx = self, .input = Bind.input, .routes = Bind.routes, .expert_act = Bind.expertAct };
+        self.tap_value = fwd.Tap.init(self, Bind.input, Bind.routes, Bind.expertAct);
         return &self.tap_value;
     }
 
@@ -1147,7 +1147,7 @@ const HeadSink = struct {
     tap: fwd.Tap = undefined,
 
     fn bind(self: *HeadSink) *const fwd.Tap {
-        self.tap = .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        self.tap = fwd.Tap.init(self, input, routes, expertAct);
         return &self.tap;
     }
 

@@ -231,7 +231,7 @@ fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SS
     for (list.items) |*t| if (qsaGrowth(t.key, ratio)) |g| {
         t.rows = .{ .axis = @intCast(g.axis), .per_row = g.div };
     };
-    const seg = try self.writeSegments(dir_rel, 'q', &list, @intCast(DiskTier.qsaHistoryRowsOf(cp)), qsaGrowth, ratio, prev, .qsa, s);
+    const seg = try self.writeSegments(dir_rel, 'q', &list, @intCast(DiskTier.qsaHistoryRowsOf(cp)), @import("../kv_disk_types.zig").wrapGrowth(qsaGrowth), ratio, prev, .qsa, s);
     errdefer {
         if (seg.segs.len > prev.own.len) self.deleteSegFiles(dir_rel, 'q', prev.own.len, seg.segs.len);
         self.allocator.free(seg.segs);
@@ -282,7 +282,7 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
         entry_max_rows = e.qsa_history_rows;
         if (e.qsa_segs.len == 0) break;
         const ratio: u32 = @intCast((try qsaMetaInt(loaded.getMeta("qsa_ratio"), 1)) orelse 4);
-        const joined = self.joinSegments(&loaded, id, 'q', e.qsa_segs.len, qsaGrowth, ratio, cpu) orelse return error.DiskCacheQsaHistoryGap;
+        const joined = self.joinSegments(&loaded, id, 'q', e.qsa_segs.len, @import("../kv_disk_types.zig").wrapGrowth(qsaGrowth), ratio, cpu) orelse return error.DiskCacheQsaHistoryGap;
         loaded.deinit();
         loaded = joined;
         break;

@@ -190,14 +190,22 @@ pub const HttpMcpServer = struct {
         self.hooks_mu.lockUncancelable(self.io);
         defer self.hooks_mu.unlock(self.io);
         const f = self.server_hooks.resolve_fast_model orelse return null;
-        return f(self.server_hooks.ctx, primary_model, out_buf);
+        var out_len: usize = 0;
+        if (!f(self.server_hooks.ctx, primary_model.ptr, primary_model.len, out_buf.ptr, out_buf.len, &out_len)) return null;
+        return out_buf[0..out_len];
     }
 
     fn snapshotFastModelStatus(self: *HttpMcpServer, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution {
         self.hooks_mu.lockUncancelable(self.io);
         defer self.hooks_mu.unlock(self.io);
         if (self.server_hooks.fast_model_status) |f| {
-            return f(self.server_hooks.ctx, cfg_buf, active_buf);
+            var abi: mcp_types.FastModelStatusAbi = .{};
+            f(self.server_hooks.ctx, cfg_buf.ptr, cfg_buf.len, active_buf.ptr, active_buf.len, &abi);
+            return .{
+                .configured = if (abi.has_configured) cfg_buf[0..abi.configured_len] else null,
+                .active = if (abi.has_active) active_buf[0..abi.active_len] else null,
+                .mode = std.enums.fromInt(fast_model.FastModelMode, abi.mode) orelse .default_primary,
+            };
         }
         return .{ .configured = null, .active = null, .mode = .default_primary };
     }
@@ -206,7 +214,13 @@ pub const HttpMcpServer = struct {
         self.hooks_mu.lockUncancelable(self.io);
         defer self.hooks_mu.unlock(self.io);
         if (self.server_hooks.board_defaults) |f| {
-            return f(self.server_hooks.ctx);
+            var abi: mcp_types.BoardSpawnDefaultsAbi = .{};
+            f(self.server_hooks.ctx, &abi);
+            return .{
+                .compact_threshold_pct = abi.compact_threshold_pct,
+                .max_turns = abi.max_turns,
+                .access_mode = std.enums.fromInt(mcp_types.AccessMode, abi.access_mode) orelse .read_only,
+            };
         }
         return .{};
     }
@@ -516,7 +530,18 @@ pub const HttpMcpServer = struct {
             self.hooks_mu.lockUncancelable(self.io);
             defer self.hooks_mu.unlock(self.io);
             if (self.server_hooks.resolve_loaded_model) |f| {
-                return f(self.server_hooks.ctx, requested, out_id_buf);
+                var abi: mcp_types.LoadedModelQueryAbi = .{};
+                const req_ptr: ?[*]const u8 = if (requested) |r| r.ptr else null;
+                const req_len: usize = if (requested) |r| r.len else 0;
+                f(self.server_hooks.ctx, req_ptr, req_len, out_id_buf.ptr, out_id_buf.len, &abi);
+                return switch (abi.tag) {
+                    0 => .{ .ok = .{
+                        .id = out_id_buf[0..abi.id_len],
+                        .max_context_tokens = if (abi.has_max_context_tokens) abi.max_context_tokens else null,
+                    } },
+                    2 => .model_not_loaded,
+                    else => .no_model_loaded,
+                };
             }
         }
         // 2. Fallback: query `/v1/models` on `self.ctx.url` and verify `"loaded": true`.

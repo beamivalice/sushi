@@ -485,7 +485,7 @@ pub fn chunkWidenConfirmCb(opaque_ctx: *anyopaque, pos: usize, want: u32) bool {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return false;
     const ok = wc.widen_ok orelse return false;
-    return ok(cfg, wc.kv_bits, pos, want, wc.loop_end, wc.room, chunkWidthStagedBytes(wc));
+    return ok(cfg, wc.kv_bits, pos, want, wc.loop_end != null, wc.loop_end orelse 0, &wc.room, chunkWidthStagedBytes(wc));
 }
 
 pub fn chunkWidthCb(
@@ -1122,9 +1122,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                         enable_mtp: bool,
                         checkpoints: services_mod.CheckpointPlan,
                         fits: services_mod.AdmissionFitsFn,
-                        fn call(ctx: ?*anyopaque) bool {
+                        fn call(ctx: ?*anyopaque) callconv(.c) bool {
                             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-                            return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.unchunked, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp, self.checkpoints);
+                            return self.fits(self.cfg, self.seq, self.max_tokens, &self.kv_cfg, self.unchunked, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp, &self.checkpoints);
                         }
                         fn keeping(ctx: ?*anyopaque, n: u32) bool {
                             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -1166,7 +1166,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     };
                     if (!fits) {
                         if (host.admission.request_chunk) |pick_pre| {
-                            admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                            admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, &slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
                         }
                         var protect: std.ArrayList(u64) = .empty;
                         defer protect.deinit(host.allocator);
@@ -1203,7 +1203,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                         if (!report.admitted and kept == null) {
                             log.warn("[scheduler] prefill refused: {d} tokens do not fit after evicting every hot-cache entry but the one it restores from\n", .{slot.full_prompt.len});
                             if (host.admission.refused_log) |report_fn| {
-                                slot.memory_context_refusal.* = report_fn(cfg, slot.model, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp, probe.checkpoints);
+                                var refusal: @import("../model_registry.zig").MemoryContextRefusal = undefined;
+                                slot.memory_context_refusal.* = if (report_fn(cfg, slot.model, slot.full_prompt.len, slot.max_tokens, &slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp, &probe.checkpoints, &refusal)) refusal else null;
                             }
                             return error.PrefillDoesNotFit;
                         }
@@ -1218,7 +1219,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     cfg,
                     slot.full_prompt.len,
                     slot.max_tokens,
-                    slot.cache.config,
+                    &slot.cache.config,
                     prefill_plan.visionPrefillUnchunked(slot.vision_embeddings.* != null),
                     hot_matched,
                     slot.cache.residentCapacityTokens(),

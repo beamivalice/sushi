@@ -416,7 +416,7 @@ pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_di
 /// The serving bill a cold load reserves.
 fn coldServingBillBytes(config: *const ModelConfig, bill_fn: ?services_mod.LoadServingBillFn) u64 {
     const bill = bill_fn orelse return 0;
-    return if (bill(config, std.math.maxInt(u64))) |b| b.needed else 0;
+    return if (@import("../arch/sched_abi.zig").callLoadServingBill(bill, config, std.math.maxInt(u64))) |b| b.needed else 0;
 }
 
 /// What a resident cold load reserves in the registry: the requirement its load preflight

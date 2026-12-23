@@ -186,7 +186,29 @@ pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
     return prefix_policy.commonPrefixLen(a, b, @min(a.len, b.len));
 }
 
-pub const Growth = struct { axis: usize, div: u32 };
+pub const Growth = extern struct { axis: usize, div: u32 };
+
+/// C-ABI callback signature for `DiskTier.{writeSegments,joinSegments}` crossing `kv_cache_io.o`.
+pub const GrowthAbiFn = *const fn (key_ptr: [*]const u8, key_len: usize, ratio: u32, out: *Growth) callconv(.c) bool;
+
+/// Wraps a Zig `fn ([]const u8, u32) ?Growth` function into a `callconv(.c)` `GrowthAbiFn`.
+pub fn wrapGrowth(comptime f: fn ([]const u8, u32) ?Growth) GrowthAbiFn {
+    return struct {
+        fn call(key_ptr: [*]const u8, key_len: usize, ratio: u32, out: *Growth) callconv(.c) bool {
+            if (f(key_ptr[0..key_len], ratio)) |g| {
+                out.* = g;
+                return true;
+            }
+            return false;
+        }
+    }.call;
+}
+
+pub inline fn callGrowth(f: GrowthAbiFn, key: []const u8, ratio: u32) ?Growth {
+    var out: Growth = undefined;
+    if (!f(key.ptr, key.len, ratio, &out)) return null;
+    return out;
+}
 
 /// The MTP history's KV rows and the head's pooled bank grow; the head's ring and leftovers do not.
 pub fn specGrowth(key: []const u8, ratio: u32) ?Growth {
