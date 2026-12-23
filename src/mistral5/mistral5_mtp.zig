@@ -512,11 +512,11 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
     }
 }
 
-var indirect_env_cache: ?bool = null;
-var reported_fallback: bool = false;
+var indirect_env_cached: ?bool = null;
+var fallback_warned: bool = false;
 
 fn indirectEnabled() bool {
-    return mtp_gate.envEnabled(&indirect_env_cache, "SUSHI_MISTRAL5_MTP_INDIRECT");
+    return mtp_gate.envEnabled(&indirect_env_cached, "SUSHI_MISTRAL5_MTP_INDIRECT");
 }
 
 /// Encodes all `cap` draft steps into a single Cooler command buffer using GPU indirect-dispatch
@@ -611,8 +611,8 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     // `gate_k` sees the exact recorded indirect grids for step `k + 1`.
     try api.writeSharedWords(full_buf, 0, full_cpu);
 
-    if (bad_total > 0 and !reported_fallback) {
-        reported_fallback = true;
+    if (bad_total > 0 and !fallback_warned) {
+        fallback_warned = true;
         @import("../log.zig").warn("[mistral5-mtp] indirect gate encountered {d} non-indirectable dispatch(es); using direct dispatch for this round\n", .{bad_total});
     }
 

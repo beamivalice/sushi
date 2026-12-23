@@ -10,11 +10,11 @@ const A = api.Arr;
 pub const max_gate_slots: u32 = 256;
 pub const step_state_words: usize = 4;
 
-var step_def_cache: ?api.Kernel = null;
-var chain_def_cache: ?api.Kernel = null;
+var step_kernel: ?api.Kernel = null;
+var chain_kernel: ?api.Kernel = null;
 
 pub fn stepKernel() !api.Kernel {
-    if (step_def_cache) |k| return k;
+    if (step_kernel) |k| return k;
     const k = try api.createKernel(
         "sushi_mtp_indirect_gate_step",
         &.{ "tok_in", "conf_in", "full", "params" },
@@ -24,12 +24,12 @@ pub fn stepKernel() !api.Kernel {
         true,
         false,
     );
-    step_def_cache = k;
+    step_kernel = k;
     return k;
 }
 
 pub fn chainKernel() !api.Kernel {
-    if (chain_def_cache) |k| return k;
+    if (chain_kernel) |k| return k;
     const k = try api.createKernel(
         "sushi_mtp_indirect_gate_chain",
         &.{ "confs", "full", "params" },
@@ -39,7 +39,7 @@ pub fn chainKernel() !api.Kernel {
         true,
         false,
     );
-    chain_def_cache = k;
+    chain_kernel = k;
     return k;
 }
 

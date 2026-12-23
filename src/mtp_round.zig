@@ -82,7 +82,7 @@ pub fn draftConfidenceGraph(logits: mlx.mlx_array, draft_id: mlx.mlx_array, s: m
 }
 
 var indirect_chain_env: ?bool = null;
-var reported_fallback: bool = false;
+var fallback_warned: bool = false;
 
 /// Encodes Qwen4 (`qwen4_exp` + `qwen4_moe`) chunk-B drafting immediately after chunk A behind
 /// `sushi_mtp_indirect_gate_chain` so there is zero mid-draft CPU round-trip between chunk A and chunk B.
@@ -146,8 +146,8 @@ pub fn extendChunkIndirect(
 
     try api.writeSharedWords(full_buf, 0, full_cpu);
 
-    if (gate_res.bad > 0 and !reported_fallback) {
-        reported_fallback = true;
+    if (gate_res.bad > 0 and !fallback_warned) {
+        fallback_warned = true;
         log.warn("[mtp] indirect chain gate encountered {d} non-indirectable dispatch(es); using direct dispatch for this round\n", .{gate_res.bad});
     }
 
