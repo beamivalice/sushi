@@ -2,10 +2,187 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const cfg = @import("mistral5_config.zig");
-const linear = @import("mistral5_gdp.zig");
-const model_mod = @import("mistral5_model.zig");
+const types = @import("mistral5_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
+const Allocator = std.mem.Allocator;
+
+pub const ModelOpaque = types.ModelOpaque;
+pub const OffloadRuntimeOpaque = types.OffloadRuntimeOpaque;
+pub const GdpCache = types.GdpCache;
+pub const GdpGeometry = types.GdpGeometry;
+pub const GdpReplay = types.GdpReplay;
+pub const Verify = struct {
+    mark_pos: usize,
+    gdp_cold: [max_gdp]bool = @splat(false),
+    hidden: Arr,
+    ids: [types.verify_max]u32 = undefined,
+    n: usize,
+    emb_seq: Arr = api.none,
+    hidden_seq: Arr = api.none,
+    // The forward slot holds a single post-state and compact replay inputs.
+    gdp_state_seq: [max_gdp]GdpReplay = @splat(.{}),
+    gdp_hist_seq: [max_gdp]Arr = @splat(api.none),
+    gdp_count: u16 = 0,
+    recorded: bool = false,
+
+    pub fn clearSlot(v: *Verify, slot: usize) void {
+        v.gdp_state_seq[slot].deinit();
+        api.free(v.gdp_hist_seq[slot]);
+        v.gdp_hist_seq[slot] = api.none;
+    }
+
+    pub fn commitPos(v: *const Verify, accepted: usize) !usize {
+        if (accepted >= v.n) return error.SpecDecodeUnsupported;
+        return v.mark_pos + accepted + 1;
+    }
+};
+
+pub const Request = struct {
+    spec: Spec = .{},
+    dim: u32 = 3072,
+    cache: Cache = .{},
+    hidden: Arr = api.none,
+    plain_keep_hidden: bool = true,
+    verify: ?Verify = null,
+    mtp_enabled: bool = false,
+    limit: usize = 0,
+    offload_rt: ?*OffloadRuntimeOpaque = null,
+    offload_slot: ?u8 = null,
+    last_kvp_restored_entry: u64 = 0,
+
+    pub fn init(_: Allocator, _: usize) !Request {
+        return .{};
+    }
+
+    pub fn attachOffload(self: *Request, rt: *OffloadRuntimeOpaque) !u8 {
+        self.offload_rt = rt;
+        if (self.offload_slot) |slot| return slot;
+        const slot = try types.callCore("offloadAllocSlot", .{rt});
+        self.offload_slot = slot;
+        return slot;
+    }
+
+    pub fn detachOffload(self: *Request) void {
+        if (self.offload_slot) |slot| {
+            if (self.offload_rt) |rt| types.callCore("offloadFreeSlot", .{ rt, slot });
+            self.offload_slot = null;
+        }
+    }
+
+    pub fn position(self: *const Request) usize {
+        return self.cache.pos;
+    }
+
+    pub fn residentBytes(self: *const Request) u64 {
+        var total = self.cache.residentBytes() + types.bytes(self.hidden);
+        if (self.verify) |*v| {
+            total += types.bytes(v.hidden_seq) + types.bytes(v.emb_seq);
+            if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += types.bytes(v.hidden);
+            for (0..v.gdp_count) |i| {
+                const saved = &v.gdp_state_seq[i];
+                total += types.bytes(saved.post) + types.bytes(saved.post_hist) + types.bytes(saved.z) + types.bytes(saved.decay) + types.bytes(saved.beta) + types.bytes(v.gdp_hist_seq[i]);
+            }
+        }
+        return total;
+    }
+
+    pub fn reserve(self: *Request, need: usize) !void {
+        if (need > self.limit) return error.Mistral5ContextExceeded;
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot == null) _ = try self.attachOffload(rt);
+        }
+        const want_offload = self.offload_rt != null;
+        if (need <= self.cache.capacity and self.cache.offload_kv == want_offload) return;
+        // Only the initial forward may grow an open round, before any trace runs.
+        if (self.verify) |*v| {
+            if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
+        }
+        var next = try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
+        errdefer next.deinit();
+        if (self.cache.pos != 0) {
+            for (self.cache.dsaSlice(), next.dsaSlice(), 0..) |src, dst, i| {
+                if (src.index.ctx == null) continue;
+                const committed = self.cache.pos - @as(usize, @intFromBool(i == self.spec.dsa_count));
+                if (committed == 0) continue;
+                if (src.kv.ctx != null and dst.kv.ctx != null) try types.copyRows(dst.kv, src.kv, committed);
+                try types.copyRows(dst.index, src.index, committed);
+            }
+            for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
+            next.pos = self.cache.pos;
+        }
+        self.cache.deinit();
+        self.cache = next;
+    }
+
+    pub fn dropVerify(self: *Request) void {
+        if (self.verify) |*v| {
+            api.free(v.hidden);
+            api.free(v.emb_seq);
+            api.free(v.hidden_seq);
+            for (0..v.gdp_count) |i| v.clearSlot(i);
+            self.verify = null;
+        }
+    }
+
+    pub fn reset(self: *Request) void {
+        self.dropVerify();
+        api.free(self.hidden);
+        self.hidden = api.none;
+        self.cache.reset();
+        self.last_kvp_restored_entry = 0;
+        // Release the offload slot immediately on `releaseState -> request.reset()` so the next
+        // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
+        self.detachOffload();
+    }
+
+    pub fn clearMtpRows(self: *Request, lo: usize, hi: usize) !void {
+        try self.cache.dsa[self.spec.dsa_count].clearRows(lo, hi);
+        if (self.offload_rt) |rt| if (self.offload_slot) |slot| try types.callCore("offloadClearRows", .{ rt, slot, @as(u8, @intCast(self.spec.dsa_count)), lo, hi });
+    }
+
+    pub fn deinit(self: *Request) void {
+        self.reset();
+        self.cache.deinit();
+    }
+
+    pub fn beginVerify(self: *Request, ids: []const u32) !void {
+        if (self.verify != null) return error.Mistral5VerifyOpen;
+        if (ids.len == 0 or ids.len > types.verify_max) return error.SpecDecodeUnsupported;
+        if (self.cache.pos + ids.len > self.limit) return error.Mistral5ContextExceeded;
+        if (self.spec.gdp_count > max_gdp) return error.TensorShape;
+        self.verify = .{
+            .mark_pos = self.cache.pos,
+            .hidden = if (self.hidden.ctx != null) try api.retain(self.hidden) else api.none,
+            .n = ids.len,
+            .gdp_count = self.spec.gdp_count,
+        };
+        const v = &self.verify.?;
+        for (self.cache.gdp[0..v.gdp_count], 0..) |layer, i|
+            v.gdp_cold[i] = self.cache.capacity == 0 or layer.cold;
+        @memcpy(v.ids[0..ids.len], ids);
+    }
+
+    pub fn abortVerify(self: *Request) void {
+        const v = if (self.verify) |*p| p else return;
+        const mark_pos = v.mark_pos;
+        for (self.cache.gdp[0..v.gdp_count], 0..) |*layer, i| {
+            layer.cold = v.gdp_cold[i];
+        }
+        self.cache.pos = mark_pos;
+        api.free(self.hidden);
+        self.hidden = v.hidden;
+        v.hidden = api.none;
+        self.dropVerify();
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot) |slot| types.callCore("offloadTruncateSlot", .{ rt, slot, mark_pos, mark_pos -| 1 }) catch {};
+        }
+    }
+};
+
+pub const GroupSpec = struct { req: *Request, ids: []const u32 };
+pub const Group = struct { req: *Request, rows: usize };
+pub const RestoreBinding = struct { cache_key: usize = 0, request: ?*Request = null, entry_id: u64 = 0 };
 
 pub const max_gdp: usize = 64;
 pub const max_dsa: usize = 32;
@@ -36,8 +213,8 @@ pub const Spec = struct {
     }
 
     pub fn fixedBytes(self: Spec) u64 {
-        const g = linear.Geometry.init(self.gdp_heads);
-        return @as(u64, self.gdp_count) *| (@as(u64, g.output_dim) *| linear.dk +| 3 *| @as(u64, g.channels)) *| @sizeOf(f32);
+        const g = GdpGeometry.init(self.gdp_heads);
+        return @as(u64, self.gdp_count) *| (@as(u64, g.output_dim) *| types.gdp_dk +| 3 *| @as(u64, g.channels)) *| @sizeOf(f32);
     }
 
     pub fn perTokenBytes(self: Spec, mtp: bool) u64 {
@@ -67,10 +244,10 @@ pub fn bytesForConfig(c: *const cfg.Config, capacity: u64, mtp: bool) u64 {
 }
 
 pub const Ctx = struct {
-    request: ?*model_mod.Request = null,
+    request: ?*Request = null,
 
     pub fn verifyRowsMax(_: *const @import("../model.zig").ModelConfig) usize {
-        return @import("mistral5_mtp.zig").max_rows;
+        return types.mtp_max_rows;
     }
 };
 
@@ -96,18 +273,18 @@ pub fn ctxOfConst(c: *const @import("../trunk.zig").ForwardCtx) *const Ctx {
     return c.arch_ctx.get(Ctx) orelse &empty_ctx;
 }
 
-pub fn requestOf(ctx: *const @import("../trunk.zig").ForwardCtx) ?*model_mod.Request {
+pub fn requestOf(ctx: *const @import("../trunk.zig").ForwardCtx) ?*Request {
     return if (ctx.arch_ctx.get(Ctx)) |c| c.request else null;
 }
 
 pub const State = struct {
     group_sched: @import("../group_spec_policy.zig").GroupSchedState = .{},
-    model: ?*model_mod.Model = null,
+    model: ?*ModelOpaque = null,
     /// Borrowed from model.storage.
     weights: ?*@import("../model_weights.zig").Weights = null,
 
     pub fn deinit(self: *State, _: std.mem.Allocator) void {
-        if (self.model) |m| m.deinit();
+        if (self.model) |m| types.callCore("modelDeinit", .{m});
         self.* = .{};
     }
 
@@ -118,19 +295,16 @@ pub const State = struct {
     /// The served warm's forwards are synthetic: the adaptive bias controller must not see them.
     pub fn servedWarmBegin(self: *State) void {
         const m = self.model orelse return;
-        if (m.stream) |st| st.served_warm = true;
+        types.callCore("modelServedWarmBegin", .{m});
     }
 
     pub fn servedWarmEnd(self: *State) void {
         const m = self.model orelse return;
-        if (m.stream) |st| {
-            st.served_warm = false;
-            st.resetBiasAdaptive();
-        }
+        types.callCore("modelServedWarmEnd", .{m});
     }
 
     pub fn specRollsBack(self: *const State) bool {
-        return if (self.model) |m| m.mtp_enabled else false;
+        return if (self.model) |m| types.callCore("modelMtpEnabled", .{m}) else false;
     }
 };
 
@@ -149,7 +323,7 @@ pub const Dsa = struct {
         defer api.free(scalar);
         for ([_]Arr{ self.kv, self.index }) |a| {
             if (a.ctx == null) continue;
-            const dst = try model_mod.rows(a, start, end);
+            const dst = try types.rows(a, start, end);
             defer api.free(dst);
             const zero = api.core_mod.handle(try api.ops_mod.broadcastTo(api.core_mod.of(scalar), api.getShape(dst)));
             defer api.free(zero);
@@ -164,7 +338,7 @@ pub const Dsa = struct {
     }
 };
 
-fn copyLayers(dst: []linear.Cache, src: []const linear.Cache) !void {
+fn copyLayers(dst: []GdpCache, src: []const GdpCache) !void {
     std.debug.assert(dst.len == src.len);
     for (dst, src) |*to, *from| {
         to.state = if (from.cold) try reserve(api.getShape(from.state), .float32) else try api.copyOwned(from.state);
@@ -175,11 +349,11 @@ fn copyLayers(dst: []linear.Cache, src: []const linear.Cache) !void {
 
 /// Verification only appends to KV. Restoring the cursor hides the rejected suffix.
 pub const Snapshot = struct {
-    gdp: [max_gdp]linear.Cache = @splat(.{}),
+    gdp: [max_gdp]GdpCache = @splat(.{}),
     gdp_count: u16 = 0,
     pos: usize,
 
-    pub fn gdpSlice(self: *const Snapshot) []const linear.Cache {
+    pub fn gdpSlice(self: *const Snapshot) []const GdpCache {
         return self.gdp[0..self.gdp_count];
     }
 
@@ -191,7 +365,7 @@ pub const Snapshot = struct {
 
 pub const Cache = struct {
     spec: Spec = .{},
-    gdp: [max_gdp]linear.Cache = @splat(.{}),
+    gdp: [max_gdp]GdpCache = @splat(.{}),
     dsa: [max_dsa + 1]Dsa = @splat(.{}),
     capacity: usize = 0,
     pos: usize = 0,
@@ -218,22 +392,22 @@ pub const Cache = struct {
     pub fn initWithOffload(spec: Spec, capacity: usize, mtp: bool, offload_kv: bool) !Cache {
         var out = try allocateRows(spec, capacity, mtp, offload_kv);
         errdefer out.deinit();
-        const g = linear.Geometry.init(spec.gdp_heads);
+        const g = GdpGeometry.init(spec.gdp_heads);
         const heads: c_int = @intCast(spec.gdp_heads);
         const ch: c_int = @intCast(g.channels);
         for (out.gdpSlice()) |*layer| {
-            layer.state = try reserve(&.{ heads, linear.dv, linear.dk }, .float32);
+            layer.state = try reserve(&.{ heads, types.gdp_dv, types.gdp_dk }, .float32);
             layer.hist = try reserve(&.{ 3, ch }, .float32);
             layer.cold = true;
         }
         return out;
     }
 
-    pub fn gdpSlice(self: *Cache) []linear.Cache {
+    pub fn gdpSlice(self: *Cache) []GdpCache {
         return self.gdp[0..self.spec.gdp_count];
     }
 
-    pub fn gdpConst(self: *const Cache) []const linear.Cache {
+    pub fn gdpConst(self: *const Cache) []const GdpCache {
         return self.gdp[0..self.spec.gdp_count];
     }
 
@@ -296,7 +470,7 @@ pub const Cache = struct {
         if (mark.gdp_count > 0) std.debug.assert(mark.gdp[0].state.ctx != null);
         self.pos = mark.pos;
         for (self.gdpSlice(), mark.gdp[0..mark.gdp_count]) |*a, *b| {
-            std.mem.swap(linear.Cache, a, b);
+            std.mem.swap(GdpCache, a, b);
         }
         mark.deinit();
     }
@@ -312,8 +486,8 @@ pub const Cache = struct {
             for (out.dsaSlice(), self.dsaConst(), 0..) |*dst, *src, i| {
                 const committed = if (i == self.spec.dsa_count) n - 1 else n;
                 if (committed == 0) continue;
-                if (dst.kv.ctx != null and src.kv.ctx != null) try model_mod.copyRows(dst.kv, src.kv, committed);
-                try model_mod.copyRows(dst.index, src.index, committed);
+                if (dst.kv.ctx != null and src.kv.ctx != null) try types.copyRows(dst.kv, src.kv, committed);
+                try types.copyRows(dst.index, src.index, committed);
             }
         }
         return out;

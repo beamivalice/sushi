@@ -314,7 +314,7 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
         try cold.reserve(s);
         var caps: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&caps) |*c| c.deinit();
-        var draft = try drafter.draftBlockDebug(m, &cold, t1, h_target_last, 3, &caps);
+        var draft = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &cold, t1, h_target_last, 3, &caps);
         defer draft.deinit();
         try checkDraftParity("solo", &o, &draft, &caps, &tiny, "solo_", &want_solo, solo_bars);
         try testing.expectEqual(@as(usize, 0), cold.committed_pos);
@@ -333,7 +333,7 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
     var r1_caps: [3]step5_mtp.StepCapture = @splat(.{});
     defer for (&r1_caps) |*c| c.deinit();
     {
-        var draft = try drafter.draftBlockDebug(m, &st, t1, h_target_last, 3, &r1_caps);
+        var draft = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &st, t1, h_target_last, 3, &r1_caps);
         defer draft.deinit();
         try checkDraftParity("round1", &o, &draft, &r1_caps, &tiny, "", &want_r1, chain_bars);
         // draftBlock must leave committed state and layer positions completely untouched.
@@ -357,7 +357,7 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
         try testing.expectEqual(prompt_len, off);
         var caps: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&caps) |*c| c.deinit();
-        var draft = try drafter.draftBlockDebug(m, &chunked, t1, null, 3, &caps);
+        var draft = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &chunked, t1, null, 3, &caps);
         defer draft.deinit();
         try checkDraftParity("chunked", &o, &draft, &caps, &tiny, "", &want_r1, chain_bars);
         // Direct Metal-vs-Metal parity: chunked sync matches full-prompt sync to GEMM BF16 rounding!
@@ -382,7 +382,7 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
 
         var caps: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&caps) |*c| c.deinit();
-        var draft = try drafter.draftBlockDebug(m, &st, r2_t1_buf[0], r2_h_last, 3, &caps);
+        var draft = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &st, r2_t1_buf[0], r2_h_last, 3, &caps);
         defer draft.deinit();
         try checkDraftParity("round2", &o, &draft, &caps, &tiny, "round2_", &want_r2, chain_bars);
     }
@@ -393,7 +393,7 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
         var req = m.newRequest(.dense);
         defer req.deinit();
         var dbgs: [step5_config.max_layers]fwd.LayerDebug = @splat(.{});
-        _ = try m.forward(&o, &req, prompt_ids, .{ .all_logits = false, .debug = dbgs[0..tiny.config.num_hidden_layers] });
+        _ = try step5_model.forwardImpl(m, &o, &req, prompt_ids, .{ .all_logits = false, .debug = dbgs[0..tiny.config.num_hidden_layers] });
         const live_h_all = dbgs[tiny.config.num_hidden_layers - 1].layer_out orelse return error.MissingBackboneHidden;
         var live_st = drafter.newState(tiny.config, .dense);
         defer live_st.deinit();
@@ -417,7 +417,7 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
         try ref_st.syncCommitted(&drafter, m, prompt_ids, h_target_all);
         var caps: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&caps) |*c| c.deinit();
-        var draft = try drafter.draftBlockDebug(m, &ref_st, t1, h_target_last, 3, &caps);
+        var draft = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &ref_st, t1, h_target_last, 3, &caps);
         defer draft.deinit();
         try checkDraftParity("ref_round1", &o, &draft, &caps, &tiny, "", &want_r1, chain_bars);
     }
@@ -489,7 +489,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
 
         var ref_caps1: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&ref_caps1) |*c| c.deinit();
-        var ref_d1 = try drafter.draftBlockDebug(m, &st, t1_buf[0], h_last, 3, &ref_caps1);
+        var ref_d1 = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &st, t1_buf[0], h_last, 3, &ref_caps1);
         defer ref_d1.deinit();
 
         // Advance past another full sliding window wrap (2 + 10 = 12 tokens > window = 8), drafting in between.
@@ -505,7 +505,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
         try testing.expectEqual(prompt_len, st.committed_pos);
         var got_caps1: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&got_caps1) |*c| c.deinit();
-        var got_d1 = try drafter.draftBlockDebug(m, &st, t1_buf[0], h_last, 3, &got_caps1);
+        var got_d1 = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &st, t1_buf[0], h_last, 3, &got_caps1);
         defer got_d1.deinit();
 
         try testing.expectEqualSlices(u32, ref_d1.ids, got_d1.ids);
@@ -520,7 +520,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
         const mk2 = try st.mark(s);
         var ref_caps2: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&ref_caps2) |*c| c.deinit();
-        var ref_d2 = try drafter.draftBlockDebug(m, &st, r2_t1_buf[0], r2_h_last, 3, &ref_caps2);
+        var ref_d2 = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &st, r2_t1_buf[0], r2_h_last, 3, &ref_caps2);
         defer ref_d2.deinit();
         if (arm.bits == 16) try testing.expectEqualSlices(u32, &want_r2, ref_d2.drafts());
 
@@ -528,7 +528,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
         try st.rollback(&mk2, s);
         var got_caps2: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&got_caps2) |*c| c.deinit();
-        var got_d2 = try drafter.draftBlockDebug(m, &st, r2_t1_buf[0], r2_h_last, 3, &got_caps2);
+        var got_d2 = try step5_mtp.drafterDraftBlockDebug(&drafter, m, &st, r2_t1_buf[0], r2_h_last, 3, &got_caps2);
         defer got_d2.deinit();
 
         try testing.expectEqualSlices(u32, ref_d2.ids, got_d2.ids);

@@ -12,12 +12,10 @@ const arch_handle = @import("../arch/handle.zig");
 const traits = @import("../arch/traits.zig");
 const config_file = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
-const step5_model = @import("step5_model.zig");
-const step5_mtp = @import("step5_mtp.zig");
-const step5_offload = @import("step5_offload.zig");
+const types = @import("step5_types.zig");
+const fwd_call = @import("step5_forward_call.zig");
 const step5_plan = @import("step5_plan.zig");
 const step5_state = @import("step5_state.zig");
-const step5_stq = @import("step5_stq.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
@@ -50,7 +48,6 @@ pub const sched = @import("step5_sched.zig");
 pub const prefix = @import("step5_prefix.zig");
 pub const bill = @import("step5_bill.zig");
 pub const kv_offload = bill.kv_offload;
-pub const offload = step5_offload;
 pub const media = @import("step5_media.zig");
 pub const load = @import("step5_load.zig");
 pub const step5_config = config_file;
@@ -140,14 +137,14 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     st.weights = try step5_state.takeWeights(allocator, weights, &own);
     st.loader_weights = weights;
 
-    const quant: step5_stq.Quant = if (config.expert_source_dir) |dir|
-        try step5_stq.readQuant(io, allocator, dir)
+    const quant: types.Quant = if (config.expert_source_dir) |dir|
+        try fwd_call.stqReadQuant(io, allocator, dir)
     else
         .{};
 
     try arch_host.prepareStqNax(&config, quant.expert, .tile_major, quant.trunk, model_stream);
 
-    st.model = try step5_model.Model.initWith(allocator, own, st.weights.?, model_stream, .{
+    st.model = try types.Model.initWith(allocator, own, st.weights.?, model_stream, .{
         .experts = shell.expert_stream,
         .dir = config.expert_source_dir,
         .quant = quant,
@@ -168,11 +165,11 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
                 const dir = resolveOffloadDir(io, &dir_buf);
                 @import("../io_util.zig").makeDirPath(io, dir) catch {};
                 const admitted_c = bill.offloadAdmittedConcurrency(&own, kv_bits, config.kv_offload_slab_bytes, @max(config.max_concurrent, 1), 4);
-                if (admitted_c < @max(config.max_concurrent, 1) or admitted_c > step5_offload.max_slots_cap) return error.KvOffloadSlabTooSmall;
+                if (admitted_c < @max(config.max_concurrent, 1) or admitted_c > types.max_slots_cap) return error.KvOffloadSlabTooSmall;
                 const max_slots: u8 = @intCast(admitted_c);
                 const max_ctx: u64 = @max(config.contextCap(), config.max_position_embeddings);
                 const max_pages: u32 = @intCast((max_ctx + geom.page_tokens - 1) / geom.page_tokens + 64);
-                const rt = step5_offload.Runtime.create(allocator, .{
+                const rt = fwd_call.offloadCreate(allocator, .{
                     .cfg = own,
                     .kv_cfg = st.model.?.own.kv,
                     .geometry = geom,
@@ -181,18 +178,18 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
                     .max_pages = max_pages,
                     .dir = dir,
                 }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
-                step5_offload.registerForModel(st.model.?, rt) catch |err| {
-                    rt.destroy();
+                fwd_call.offloadRegisterForModel(st.model.?, rt) catch |err| {
+                    fwd_call.offloadDestroy(rt);
                     return err;
                 };
-                try attachModelRequests(st.model.?, rt);
+                try fwd_call.offloadAttachModelRequests(st.model.?, rt);
             } else return error.KvOffloadSlabTooSmall;
         }
     }
 
     // Load MTP-3 drafter when enabled and present in checkpoint weights (gracefully null on packs without MTP).
     if (drafterOn(&config)) {
-        st.drafter = try step5_mtp.Drafter.init(allocator, &own, st.weights.?, quant, model_stream);
+        st.drafter = try types.Drafter.init(allocator, &own, st.weights.?, quant, model_stream);
         if (st.drafter) |*d| {
             st.model.?.keep_hidden = true;
             st.model.?.mtp_layers = d.num_layers;
@@ -211,7 +208,7 @@ const prefetch_lead_rows: u8 = 1;
 
 const HostSpec = struct {
     pub const arch_field = "step5";
-    pub const Model = step5_model.Model;
+    pub const Model = types.Model;
     pub const plan_mod = step5_plan;
     pub const sample_plan = @import("step5_sample_plan.zig");
     pub const state_mod = step5_state;
@@ -220,36 +217,32 @@ const HostSpec = struct {
     pub const InvalidInputErr = error.InvalidStep5Input;
     pub const reserveWhenPlanned = true;
 
-    pub fn saveEnvelope(_: *step5_model.Model, p: *step5_plan.Plans) void {
+    pub fn saveEnvelope(_: *types.Model, p: *step5_plan.Plans) void {
         step5_plan.saveEnvelope(p);
     }
 
-    pub fn resetColdRequest(m: *step5_model.Model, r: *step5_model.Request, kv: @import("../kv_quant.zig").KVQuantConfig) !void {
+    pub fn resetColdRequest(m: *types.Model, r: *types.Request, kv: @import("../kv_quant.zig").KVQuantConfig) !void {
         r.kv = try kvWidth(kv, m.config.head_dim);
         m.reset();
         m.dropLive();
-        if (step5_offload.runtimeForModel(m)) |rt| {
-            const slot = r.seat orelse 0;
-            if (slot < rt.max_slots and rt.slot_active[slot]) _ = try rt.endRequest(slot, null);
-            try attachRequestOffload(r, rt, slot);
-        }
+        try fwd_call.offloadResetRequest(m, r);
     }
 
-    pub fn imageTokenId(m: *const step5_model.Model) u32 {
+    pub fn imageTokenId(m: *const types.Model) u32 {
         return m.config.image_token_id;
     }
 
-    pub fn beforeRunPrime(xfm: *const Trunk, m: *step5_model.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
+    pub fn beforeRunPrime(xfm: *const Trunk, m: *types.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
         const want = spec_rounds.primeTailWant(xfm, m, n, prefill_rest, spliced);
         m.prime_tail_want = want;
         return want;
     }
 
-    pub fn clearPrime(m: *step5_model.Model) void {
+    pub fn clearPrime(m: *types.Model) void {
         m.clearPrimeTail();
     }
 
-    pub fn afterRunPrime(xfm: *Trunk, m: *step5_model.Model, r: *step5_model.Request, host: []const u32, want: usize) !void {
+    pub fn afterRunPrime(xfm: *Trunk, m: *types.Model, r: *types.Request, host: []const u32, want: usize) !void {
         try spec_rounds.primeAfterForward(xfm, m, r, host, want);
     }
 };
@@ -268,31 +261,8 @@ fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
 }
 
 /// Attaches every sparse layer of `req` to `rt` under `req_slot`, starting the slot if inactive.
-pub fn attachRequestOffload(req: *step5_model.Request, rt: *step5_offload.Runtime, req_slot: u8) !void {
-    if (req_slot >= rt.max_slots) return error.InvalidSlot;
-    if (!rt.slot_active[req_slot]) {
-        const next_gen = rt.slot_gen[req_slot] +% 1;
-        try rt.beginRequest(req_slot, if (next_gen == 0) 1 else next_gen, null);
-    }
-    var ord: u8 = 0;
-    for (0..req.num_layers) |l| {
-        if (!req.config.isSparseLayer(l)) continue;
-        defer ord += 1;
-        if (req.state[l] == .dsa) {
-            req.state[l].dsa.attachOffload(rt, req_slot, ord);
-        }
-    }
-}
-
-fn attachModelRequests(m: *step5_model.Model, rt: *step5_offload.Runtime) !void {
-    if (m.seats.len == 0) {
-        try attachRequestOffload(&m.own, rt, 0);
-        return;
-    }
-    for (m.seats, 0..) |*seat, i| {
-        if (i >= rt.max_slots) break;
-        try attachRequestOffload(&seat.req, rt, @intCast(i));
-    }
+pub fn attachRequestOffload(req: *types.Request, rt: anytype, req_slot: u8) !void {
+    try fwd_call.offloadAttachRequest(req, @ptrCast(rt), req_slot);
 }
 
 pub const resetColdRequest = HostSpec.resetColdRequest;
@@ -302,11 +272,7 @@ pub fn resetCache(xfm: Model) !void {
     const seat = if (model) |m| if (m.bound) |r| r.seat else null else null;
     try planHost().resetCache(xfm);
     const m = model orelse return;
-    const rt = step5_offload.runtimeForModel(m) orelse return;
-    const slot = if (m.seats.len == 0) 0 else seat orelse return;
-    const req = if (m.seats.len == 0) &m.own else &m.seats[slot].req;
-    if (slot < rt.max_slots and rt.slot_active[slot]) _ = try rt.endRequest(slot, null);
-    try attachRequestOffload(req, rt, slot);
+    try fwd_call.offloadResetCacheSeat(m, seat);
 }
 
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
@@ -339,7 +305,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
         .{ "mtp", @intFromBool(drafterOn(config)) },
-        .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
+        .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, types.mtp_max_layers) else 0 },
         .{ "ssd prefetch", @intFromBool(config.ssdPrefetchOn()) },
         .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "vision layers", if (c.vision_config) |v| v.layers else 0 },
@@ -383,7 +349,7 @@ pub fn archWarmMarkerFor(
     var d: manifest.Digest = .{};
     cooler_pipelines.addCommonWarmScope(&d, "scope", scope, joined, kv, engine, config);
     d.addInt("mtp", @intFromBool(drafterOn(config)));
-    d.addInt("mtp layers", if (c) |sc| (if (drafterOn(config)) @min(sc.num_nextn_predict_layers, step5_mtp.max_layers) else 0) else 0);
+    d.addInt("mtp layers", if (c) |sc| (if (drafterOn(config)) @min(sc.num_nextn_predict_layers, types.mtp_max_layers) else 0) else 0);
     cooler_pipelines.addQuantConfigDigest(&d, config);
     d.addInt("expert cache", config.expert_cache_bytes);
     d.addInt("ssd budget", config.expert_ssd_budget_bytes);
@@ -395,10 +361,10 @@ pub fn archWarmMarkerFor(
     return d.hex();
 }
 
-fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
+fn trunkRates(m: *const types.Model, out: []u64) []const u64 {
     var n: usize = 0;
     const push = struct {
-        fn add(dst: []u64, idx: *usize, lin: @import("step5_forward.zig").Lin) void {
+        fn add(dst: []u64, idx: *usize, lin: types.Lin) void {
             if (idx.* >= dst.len) return;
             const sh: []const c_int = if (lin.stq) |b| api.getShape(b.w) else &.{};
             dst[idx.*] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
@@ -440,7 +406,7 @@ pub fn warmup(xfm: Model) !void {
         null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
     if (st.model) |m| {
-        const mtp_drafter: ?*const step5_mtp.Drafter = if (st.drafter) |*d| d else null;
+        const mtp_drafter: ?*const types.Drafter = if (st.drafter) |*d| d else null;
         try m.warmAll(joined, kv, mtp_drafter);
     }
     try arch_host.warmupHost(xfm);
@@ -453,9 +419,9 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     if (m.plans != null or m.recorded != null) return;
     const bills_policy = @import("../billing/policy.zig");
     const bills_ledger = @import("../billing/ledger_plan.zig");
-    const drafter_ptr: ?*const step5_mtp.Drafter = if (st.drafter) |*d| d else null;
+    const drafter_ptr: ?*const types.Drafter = if (st.drafter) |*d| d else null;
     const v = m.config.vision_config;
-    const tower_ptr: ?*const @import("step5_vision.zig").Tower = if (loaded_tower) |lt|
+    const tower_ptr: ?*const types.Tower = if (loaded_tower) |lt|
         (if (lt.as(.step5, media.Tower)) |t| &t.tower else null)
     else
         null;
@@ -468,8 +434,9 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const masks: @import("step5_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const offload_env: cooler_pipelines.EnvelopeKvOffload = if (step5_offload.runtimeForModel(m)) |rt|
-        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(kv_offload.policy), rt.n_slabs)
+    const off_info = fwd_call.offloadEnvelopeInfo(m);
+    const offload_env: cooler_pipelines.EnvelopeKvOffload = if (off_info.active)
+        cooler_pipelines.EnvelopeKvOffload.on(@intCast(off_info.page_bytes), @backingInt(kv_offload.policy), off_info.n_slabs)
     else if (xfm.config.kv_offload_active and xfm.config.kv_offload_slab_bytes > 0) blk: {
         const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
         const g = bill.pageGeometryFor(&m.config, kv_bits);
@@ -491,10 +458,10 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         }
     }
 
-    var temp_tower: ?@import("step5_vision.zig").Tower = null;
+    var temp_tower: ?types.Tower = null;
     defer if (temp_tower) |*t| t.deinit();
-    const encode_tower: ?*const @import("step5_vision.zig").Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
-        temp_tower = try @import("step5_vision.zig").Tower.init(xfm.allocator, v.?, st.loader_weights.?);
+    const encode_tower: ?*const types.Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
+        temp_tower = try types.Tower.init(xfm.allocator, v.?, st.loader_weights.?);
         break :blk &temp_tower.?;
     } else null;
     const encode: ?step5_plan.Encode = if (encode_tower) |t| .{ .tower = t, .max_patches = max_patches } else null;
@@ -625,10 +592,10 @@ pub const kernel_traits: traits.KernelTraits = .{};
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
     const m = step5_state.ofConst(xfm).model orelse return true;
-    if (step5_offload.runtimeForModel(m)) |rt| {
-        if (!rt.canAccommodateConcurrency(n)) return false;
+    if (fwd_call.offloadRuntimeForModel(m)) |rt| {
+        if (!fwd_call.offloadCanAccommodateConcurrency(rt, n)) return false;
         m.setSeats(n) catch return false;
-        attachModelRequests(m, rt) catch return false;
+        fwd_call.offloadAttachModelRequests(m, rt) catch return false;
         return true;
     }
     m.setSeats(n) catch return false;
@@ -665,6 +632,14 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.CacheState);
+pub const host_prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .disk_layout_key = prefix.diskLayoutKey,
+    },
+);
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{
@@ -689,6 +664,15 @@ pub const prefix_traits: PrefixTypes = traits.make(
 );
 
 pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const host_spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .uses_drafter_rounds = drafter.uses_drafter_rounds,
+        .solo_cost_priors = drafter.soloCostPriors,
+    },
+);
 pub const spec_traits: SpecTypes = traits.make(
     SpecTypes,
     .{
@@ -711,7 +695,7 @@ test "step5 arch: planRecord refuses keeps_tower without vision weights and avoi
     const own = try releaseOwn();
     var w = @import("../model_weights.zig").Weights.init(std.testing.allocator);
     defer w.deinit();
-    var m: step5_model.Model = undefined;
+    var m: types.Model = undefined;
     m.config = own;
     m.plans = null;
     m.recorded = null;
@@ -842,4 +826,48 @@ test "step5 arch: kvWidth refuses quantized KV when head_dim is not divisible by
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(4), 192);
     try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(8), 96));
     try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(4), 32));
+}
+
+pub fn exportUpperHooks() void {
+    comptime {
+        const unit_call = @import("../unit_call.zig");
+        const UpperHooks = struct {
+            pub fn requestHeldBytes(r: *const types.Request) u64 {
+                return prefix.requestHeldBytes(r);
+            }
+            pub fn planRun(m: *types.Model, ids: []const u32, vision: ?types.Model.VisionRows, readout: types.Model.Readout) anyerror!api.Arr {
+                return step5_plan.run(m, ids, vision, readout);
+            }
+            pub fn windowBytes(m: *types.Model, gpa: std.mem.Allocator, rows: u64, chunk: u64) anyerror!u64 {
+                const plan_api = @import("../tensor/plan/plan_api.zig");
+                try m.probeWide();
+                var most: plan_api.region.Need = .{};
+                var at: u64 = 0;
+                while (at < rows) : (at += chunk) {
+                    var passes = try step5_plan.recordChecked(m, gpa, .{
+                        .rows = @intCast(@min(chunk, rows - at)),
+                        .readout = .none,
+                        .kv = .dense,
+                        .n = @intCast(at),
+                        .phase = .wide,
+                    }, @intCast(rows));
+                    defer passes.deinit();
+                    for (passes.traces) |*t| most = most.max(try plan_api.region.need(gpa, t, plan_api.region.default_alignment));
+                }
+                return most.scratch +| most.host;
+            }
+            pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
+                return step5_plan.groupDraftWidth(drafts, joined, slots);
+            }
+            pub fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+                prefix.unpinKvp(ctx, entry_id);
+            }
+        };
+        unit_call.verifySigs(types.UpperHookSigs, UpperHooks);
+        unit_call.exportAll("sushi_step5_upper_", UpperHooks);
+    }
+}
+
+comptime {
+    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.step5)) exportUpperHooks();
 }

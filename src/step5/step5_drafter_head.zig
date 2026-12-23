@@ -6,7 +6,7 @@ const std = @import("std");
 const drafter_rows = @import("../drafter_rows.zig");
 const spec_kind = @import("../spec_kind.zig");
 const trunk_mod = @import("../trunk.zig");
-const step5_mtp = @import("step5_mtp.zig");
+const types = @import("step5_types.zig");
 const step5_state = @import("step5_state.zig");
 
 const Trunk = trunk_mod.Trunk;
@@ -25,7 +25,7 @@ pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
 }
 
 /// Widest verify block for MTP-3: pending token `t1` plus up to `step5_mtp.max_layers` (3) drafted tokens.
-pub const max_rows: usize = 1 + step5_mtp.max_layers;
+pub const max_rows: usize = 1 + types.mtp_max_layers;
 
 pub fn drafterDiag() drafter_rows.Diag {
     const raw = std.c.getenv("SUSHI_STEP5_MTP_ROWS") orelse return .off;
@@ -36,9 +36,9 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     const st = step5_state.ofConst(xfm);
     if (st.drafter) |d| return @intCast(d.num_layers);
     if (st.model) |m| if (m.config.num_nextn_predict_layers > 0) {
-        return @min(m.config.num_nextn_predict_layers, @as(u32, step5_mtp.max_layers));
+        return @min(m.config.num_nextn_predict_layers, @as(u32, types.mtp_max_layers));
     };
-    return @intCast(step5_mtp.max_layers);
+    return @intCast(types.mtp_max_layers);
 }
 
 /// Resident Step-5 MTP-3 verify/draft cost priors (`step5_sched` resident `CostPriors`);

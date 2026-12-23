@@ -4,12 +4,11 @@ const api = @import("../tensor/api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const sample_arena = plan_host.sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");
-const step5_model = @import("step5_model.zig");
-const fwd = @import("step5_forward.zig");
+const types = @import("step5_types.zig");
 
 const Spec = struct {
-    pub const Model = step5_model.Model;
-    pub const Plans = @import("step5_plan.zig").Plans;
+    pub const Model = types.Model;
+    pub const Plans = types.Plans;
     pub const Rounds = @import("step5_drafter.zig").rounds;
     pub const max_verdict_rows: usize = 16;
     pub const probe_mix_err = error.Step5SampleProbeMix;
@@ -27,7 +26,7 @@ const Spec = struct {
     pub fn rowsMax(m: *const Model, p: *const Plans) u8 {
         return sample_arena.sampleRowsMax(
             p.drafter != null,
-            @min(@as(usize, @intCast(fwd.verify_rows_max)), Spec.max_verdict_rows),
+            @min(@as(usize, @intCast(types.verify_rows_max)), Spec.max_verdict_rows),
             p.joined,
             m.logits_rows,
             Binding.max_group_verdict_rows,
@@ -37,7 +36,7 @@ const Spec = struct {
     pub fn groupedVerdictSpec(m: *const Model, p: *const Plans) ?sample_binding.GroupedVerdictSpec {
         const d = p.drafter orelse return null;
         if (p.joined < 4 or d.num_layers == 0) return null;
-        return .{ .draft = d.num_layers, .verify_cap = @intCast(fwd.verify_rows_max), .logits_rows = m.logits_rows };
+        return .{ .draft = d.num_layers, .verify_cap = @intCast(types.verify_rows_max), .logits_rows = m.logits_rows };
     }
 };
 
@@ -65,7 +64,7 @@ pub const record = Binding.record;
 test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped joined rows" {
     const testing = std.testing;
     const s = api.nonGpuStream();
-    var m = step5_model.Model{
+    var m = types.Model{
         .gpa = testing.allocator,
         .config = .{ .num_hidden_layers = 0, .sliding_window = 8, .vocab_size = 256, .hidden_size = 128 },
         .s = s,
@@ -80,7 +79,7 @@ test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped j
     };
     try testing.expectEqual(@as(u8, 0), sampleRowsMax(&m, &p));
 
-    const dummy_drafter: @import("step5_mtp.zig").Drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
+    const dummy_drafter: types.Drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
     p.drafter = &dummy_drafter;
     try testing.expectEqual(@as(u8, 16), sampleRowsMax(&m, &p));
 
@@ -97,6 +96,6 @@ test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped j
     for (ms) |mx| try testing.expect(mx.rows <= max_verdict_rows);
 
     p.joined = 0;
-    m.logits_rows = fwd.verify_rows_max;
-    try testing.expectEqual(@as(u8, @intCast(fwd.verify_rows_max)), sampleRowsMax(&m, &p));
+    m.logits_rows = types.verify_rows_max;
+    try testing.expectEqual(@as(u8, @intCast(types.verify_rows_max)), sampleRowsMax(&m, &p));
 }

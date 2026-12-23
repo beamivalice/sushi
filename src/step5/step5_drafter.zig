@@ -10,9 +10,7 @@ const trunk_mod = @import("../trunk.zig");
 const drafter_round = @import("../drafter_round.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
 const step5_drafter_head = @import("step5_drafter_head.zig");
-const step5_forward = @import("step5_forward.zig");
-const step5_mtp = @import("step5_mtp.zig");
-const step5_model = @import("step5_model.zig");
+const types = @import("step5_types.zig");
 const step5_plan = @import("step5_plan.zig");
 const step5_state = @import("step5_state.zig");
 const Trunk = trunk_mod.Trunk;
@@ -28,11 +26,11 @@ const Spec = struct {
     pub const state_mod = step5_state;
     pub const plan_mod = step5_plan;
     pub const head_mod = step5_drafter_head;
-    pub const Request = step5_model.Request;
-    pub const Draft = step5_mtp.Draft;
+    pub const Request = types.Request;
+    pub const Draft = types.Draft;
     pub const Verify = step5_state.Verify;
     pub const max_rows: usize = step5_drafter_head.max_rows;
-    pub const max_batch_slots: usize = step5_mtp.max_batch_slots;
+    pub const max_batch_slots: usize = types.mtp_max_batch_slots;
     pub const max_verdict_rows: usize = @import("step5_sample_plan.zig").max_verdict_rows;
     pub const diag_env = "SUSHI_STEP5_MTP_ROWS";
     pub const copy_narrow: usize = step5_drafter_head.max_rows - 1;
@@ -45,25 +43,25 @@ const Spec = struct {
     pub const VerifyOpenErr = error.Step5VerifyOpen;
     pub const VerifyNotOpenErr = error.Step5VerifyNotOpen;
 
-    pub fn clampBatchDrafts(d: *const step5_mtp.Drafter, max_drafts: usize) usize {
+    pub fn clampBatchDrafts(d: *const types.Drafter, max_drafts: usize) usize {
         return @min(max_drafts, d.num_layers);
     }
 
-    pub fn resolveDraftLimit(d: *const step5_mtp.Drafter, limit: ?u32) ?usize {
+    pub fn resolveDraftLimit(d: *const types.Drafter, limit: ?u32) ?usize {
         return if (limit) |l| @min(@as(usize, l), d.num_layers) else d.num_layers;
     }
 
-    pub fn ensureVerifyReserve(m: *step5_model.Model, r: *step5_model.Request, ctx: *ForwardCtx, need: usize) !void {
+    pub fn ensureVerifyReserve(m: *types.Model, r: *types.Request, ctx: *ForwardCtx, need: usize) !void {
         if (r.needsReserve(r.pos + need)) {
             try m.reserveFor(@max(ctx.cache.end_tokens, @max(r.reach, r.pos + need)));
         }
     }
 
-    pub fn onPlainDropHidden(r: *step5_model.Request) void {
+    pub fn onPlainDropHidden(r: *types.Request) void {
         if (r.mtp_state.committed_pos > 0) r.mtp_state.empty();
     }
 
-    pub fn afterFinishVerify(st: *step5_state.State, m: *step5_model.Model, r: *step5_model.Request, kept_ids: []const u32) !void {
+    pub fn afterFinishVerify(st: *step5_state.State, m: *types.Model, r: *types.Request, kept_ids: []const u32) !void {
         if (st.drafter) |*d| if (m.takeVerifyHiddens(r, kept_ids.len)) |vh| {
             defer api.free(vh);
             const mtp_st = try m.ensureMtpState(r, d.num_layers);
@@ -114,9 +112,9 @@ pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
 
 /// How many trailing tokens of the current forward (`ids.len == n`) should be primed into `MtpRequestState`,
 /// skipping early prefill chunks strictly before the final `step5_mtp.prime_tail_max` (512) prompt tokens.
-pub fn primeTailWant(xfm: *const Trunk, m: *const step5_model.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
+pub fn primeTailWant(xfm: *const Trunk, m: *const types.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
     if (n == 0 or spliced or !m.keep_hidden or step5_state.ofConst(xfm).drafter == null or api.engine.dryOn()) return 0;
-    return @min(n, step5_mtp.prime_tail_max -| prefill_rest);
+    return @min(n, types.mtp_prime_tail_max -| prefill_rest);
 }
 
 /// Syncs `tail_rows` trailing host FP32 backbone residuals `h_tail` (`[tail_rows, H]`) and their matching tail of
@@ -124,8 +122,8 @@ pub fn primeTailWant(xfm: *const Trunk, m: *const step5_model.Model, n: usize, p
 /// zero closed-pool allocations or late Metal pipelines occur).
 pub fn primeTail(
     xfm: *Trunk,
-    m: *step5_model.Model,
-    r: *step5_model.Request,
+    m: *types.Model,
+    r: *types.Request,
     ids: []const u32,
     h_tail: []const f32,
     tail_rows: usize,
@@ -140,7 +138,7 @@ pub fn primeTail(
     if (n_rows < ids.len and mtp_st.committed_pos > 0) mtp_st.empty();
 
     const sync_ids = ids[ids.len - n_rows ..];
-    const chunk_max: usize = @intCast(step5_forward.verify_rows_max);
+    const chunk_max: usize = @intCast(types.verify_rows_max);
     r.verify_hiddens_len = 0;
     var off: usize = 0;
     while (off < n_rows) : (off += chunk_max) {
@@ -165,8 +163,8 @@ pub fn primeTail(
 /// `m.prime_tail_buf` through narrow `<= verify_rows_max` chunks when `ids.len > verify_rows_max`.
 pub fn primeAfterForward(
     xfm: *Trunk,
-    m: *step5_model.Model,
-    r: *step5_model.Request,
+    m: *types.Model,
+    r: *types.Request,
     ids: []const u32,
     want_prime: usize,
 ) !void {
@@ -174,7 +172,7 @@ pub fn primeAfterForward(
     const tail_n = @min(want_prime, ids.len);
     if (tail_n == 0) return;
 
-    if (comptime @hasField(step5_model.Model, "prime_tail_buf")) {
+    if (comptime @hasField(types.Model, "prime_tail_buf")) {
         if (m.prime_tail_rows > 0) {
             const buf = m.prime_tail_buf orelse return;
             const n_rows = @min(m.prime_tail_rows, tail_n);

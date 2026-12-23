@@ -3,31 +3,31 @@ const build_options = @import("build_options");
 const group_sched = @import("../group_sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const state = @import("mistral5_state.zig");
-const mtp = @import("mistral5_mtp.zig");
+const types = @import("mistral5_types.zig");
+const fwd_call = @import("mistral5_forward_call.zig");
+const mtp = fwd_call.drafter;
 const drafter = @import("mistral5_drafter.zig");
 const generate = @import("../generate.zig");
 const Generator = generate.Generator;
 const Stopwatch = @import("../io_util.zig").Stopwatch;
 const max_rows = group_policy.max_rows;
-pub const max_concurrent_slots = model.max_batch;
+pub const max_concurrent_slots = types.max_batch;
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const mlx = @import("../tensor.zig");
 const ForwardCtx = @import("../trunk.zig").ForwardCtx;
-const model = @import("mistral5_model.zig");
 const Config = @import("../model.zig").ModelConfig;
 const M5Config = @import("mistral5_config.zig").Config;
 const sched = @import("../arch/sched_types.zig");
-const expectError = @import("../test_expect.zig").expectError;
 const Slot = sched.SlotView;
 const SlotConst = sched.SlotConstView;
 const BatchCtx = sched.BatchCtx;
 const Trunk = @import("../trunk.zig").Trunk;
 
-pub fn initRequest(_: std.mem.Allocator, config: *const Config) !?model.Request {
+pub fn initRequest(_: std.mem.Allocator, config: *const Config) !?state.Request {
     const c = M5Config.ofPtr(config) orelse return error.Mistral5ConfigMissing;
     return .{
-        .spec = @import("mistral5_state.zig").Spec.fromConfig(c),
+        .spec = state.Spec.fromConfig(c),
         .dim = c.dim,
         .limit = c.max_pos,
         .mtp_enabled = config.stream_mtp_head and c.mtp != null,
@@ -45,7 +45,7 @@ pub const row_cap_override: sched.RowCapOverride = .{
 pub const joined_rows_min = GroupTraits.joined_rows_min;
 
 pub fn coolerRows(config: *const Config) sched.CoolerRows {
-    const resident = !@import("mistral5_load.zig").isStreamingActive(config);
+    const resident = !types.isStreamingActive(config);
     var result = sched.joinedCoolerRows(.{
         .expert_resident = resident,
         .experts = if (M5Config.ofPtr(config)) |c| c.moe.num_experts else 0,
@@ -65,7 +65,7 @@ pub fn batches(config: *const Config) bool {
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
-    return batches(&xfm.config) and (model.of(xfm) catch null) != null;
+    return batches(&xfm.config) and (fwd_call.of(xfm) catch null) != null;
 }
 
 pub fn rowCap(config: *const Config) ?usize {
@@ -73,15 +73,14 @@ pub fn rowCap(config: *const Config) ?usize {
 }
 
 const PrefilledRow = @import("../model_handle.zig").PrefilledRow;
-const fwd = @import("mistral5_forward.zig");
 
 pub fn packedMaxTokens(xfm: *const Trunk) usize {
-    const m = model.of(xfm) catch return 0;
+    const m = fwd_call.of(xfm) catch return 0;
     const cfg = &xfm.config;
-    var limit: usize = model.max_group_rows;
-    if (m.stream) |stream| {
+    var limit: usize = types.max_group_rows;
+    if (fwd_call.modelHasStream(m)) {
         // Cache-biased routing depends on which earlier prompts populated the slots.
-        if (stream.cache_bias != 0) return 0;
+        if (fwd_call.modelStreamCacheBias(m) != 0) return 0;
         limit = @min(limit, coolerRows(cfg).rows);
         if (limit < 2) return 0;
     }
@@ -98,17 +97,16 @@ pub fn packedPrefillEligible(slot: *const SlotConst) bool {
     if (slot.has_vision_embeddings or slot.has_deferred_media or slot.media_start != null or
         slot.media_chain.len != 0 or slot.mrope_pos != null or slot.top_logprobs != null) return false;
     if (slot.prefill_driver_started or slot.prefill_hot_matched) return false;
-    const req = if (slot.request.*) |*r| r.asConst(.mistral5, model.Request) orelse return false else return false;
+    const req = if (slot.request.*) |*r| r.asConst(.mistral5, state.Request) orelse return false else return false;
     return req.verify == null;
 }
 
 // A packed span is shorter than the prime window. Pair its first token only with
 // this request's handover, never with the preceding prompt in the joined tensor.
-fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start: usize, end: usize, last: api.Arr) !void {
+fn primeSpan(m: *fwd_call.ModelOpaque, r: *state.Request, emb: api.Arr, h: api.Arr, start: usize, end: usize, last: api.Arr) !void {
     const base = r.cache.pos;
-    if (end == start + 1 and !(m.plain_keep_hidden and r.plain_keep_hidden)) {
-        try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, base);
-        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, base);
+    if (end == start + 1 and !(fwd_call.modelPlainKeepHiddenPtr(m).* and r.plain_keep_hidden)) {
+        try r.clearMtpRows(base -| 1, base);
         api.free(r.hidden);
         r.hidden = api.none;
         return;
@@ -116,12 +114,11 @@ fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start
     const from_prev = base != 0 and r.hidden.ctx != null;
     const first = start + @as(usize, @intFromBool(!from_prev));
     const pos = if (from_prev) base - 1 else base;
-    try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
-    if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
+    try r.clearMtpRows(base -| 1, pos);
     if (first < end) {
-        const e = try model.rows(emb, first, end);
+        const e = try types.rows(emb, first, end);
         defer api.free(e);
-        const seq = if (end > start + 1) try model.rows(h, start, end - 1) else api.none;
+        const seq = if (end > start + 1) try types.rows(h, start, end - 1) else api.none;
         defer api.free(seq);
         const history = if (!from_prev)
             try api.retain(seq)
@@ -138,12 +135,12 @@ fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start
 }
 
 pub const PackedLayout = struct {
-    groups: [model.max_batch]fwd.Group = undefined,
+    groups: [types.max_batch]state.Group = undefined,
     count: usize = 0,
     total: usize = 0,
     limit: usize,
 
-    pub fn append(self: *PackedLayout, r: *model.Request, step: usize, len: usize) !usize {
+    pub fn append(self: *PackedLayout, r: *state.Request, step: usize, len: usize) !usize {
         if (len == 0 or self.count == self.groups.len or len > self.limit - self.total) return error.PackedPrefillUnsupported;
         for (self.groups[0..self.count]) |g| if (g.req == r) return error.InvalidMistral5Input;
         if (len > r.limit -| step) return error.Mistral5ContextExceeded;
@@ -158,11 +155,13 @@ pub const PackedLayout = struct {
 pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []const *ForwardCtx, rows: []const *PrefilledRow) !void {
     const n = tokens.len;
     const limit = packedMaxTokens(xfm);
-    if (n == 0 or n > model.max_batch or n != ctxs.len or n != rows.len or limit == 0) return error.PackedPrefillUnsupported;
-    const m = try model.of(xfm);
-    const scope = api.enter(m.s);
+    if (n == 0 or n > types.max_batch or n != ctxs.len or n != rows.len or limit == 0) return error.PackedPrefillUnsupported;
+    const m = try fwd_call.of(xfm);
+    const m_cfg = fwd_call.modelConfig(m);
+    const m_mtp = fwd_call.modelMtpEnabled(m);
+    const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
-    var ids: [model.max_group_rows]u32 = undefined;
+    var ids: [types.max_group_rows]u32 = undefined;
     var layout: PackedLayout = .{ .limit = limit };
     for (tokens, ctxs, rows, 0..) |a, ctx, row, i| {
         const shape = api.getShape(a);
@@ -170,14 +169,14 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         const len: usize = @intCast(shape[1]);
         if (ctx.vision_embeddings != null or ctx.skip_lm_head != ctxs[0].skip_lm_head or
             row.n_spans >= row.spans.len) return error.PackedPrefillUnsupported;
-        const r = @import("mistral5_state.zig").ctxOf(ctx).request orelse return error.Mistral5NoRequest;
+        const r = state.ctxOf(ctx).request orelse return error.Mistral5NoRequest;
         for (rows[0..i], ctxs[0..i]) |prev_row, prev_ctx| if (prev_row == row or prev_ctx.cache == ctx.cache) return error.InvalidMistral5Input;
-        if (r.verify != null or r.mtp_enabled != m.mtp_enabled or
+        if (r.verify != null or r.mtp_enabled != m_mtp or
             (ctx.cache.step != 0 and r.cache.pos != ctx.cache.step)) return error.Mistral5CachePositionMismatch;
         const start = try layout.append(r, ctx.cache.step, len);
         // PackedGroup slices a flat int32 array. Negative ids fail embed's unsigned vocabulary check.
         if (api.dtype(a) != .int32 and api.dtype(a) != .uint32) return error.InvalidMistral5Input;
-        @memcpy(ids[start..layout.total], try api.hostResult(u32, a, m.config.vocab_size));
+        @memcpy(ids[start..layout.total], try api.hostResult(u32, a, m_cfg.vocab_size));
     }
 
     const groups = layout.groups[0..n];
@@ -190,30 +189,30 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     };
     for (groups, ctxs) |g, ctx| {
         if (ctx.cache.step == 0) g.req.reset();
-        try m.ensureOffload(g.req);
+        try fwd_call.modelEnsureOffload(m, g.req);
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
-    const emb = try m.embed(ids[0..total]);
+    const emb = try fwd_call.modelEmbed(m, ids[0..total]);
     defer api.free(emb);
-    const h = try fwd.forwardGroups(m, groups, emb);
+    const h = try fwd_call.forwardGroupsRaw(m, groups, emb);
     defer api.free(h);
     var start: usize = 0;
     for (groups, ctxs, rows) |g, ctx, row| {
         const end = start + g.rows;
-        const last = try model.rows(h, end - 1, end);
+        const last = try types.rows(h, end - 1, end);
         defer api.free(last);
-        if (m.mtp_enabled) try primeSpan(m, g.req, emb, h, start, end, last);
+        if (m_mtp) try primeSpan(m, g.req, emb, h, start, end, last);
         try g.req.cache.advance(g.rows);
         if (g.rows > 1) {
-            if (g.req.offload_rt) |rt| if (g.req.offload_slot) |slot| rt.warmPrefillTail(slot, g.req.cache.pos, g.req.cache.pos -| 1);
+            if (g.req.offload_rt) |rt| if (g.req.offload_slot) |slot| fwd_call.offloadWarmPrefillTail(rt, slot, g.req.cache.pos, g.req.cache.pos -| 1);
         }
         ctx.cache.step = g.req.cache.pos;
         const span = &row.spans[row.n_spans];
         span.len = g.rows;
         if (!ctx.skip_lm_head) {
-            const logits = try m.lmHead(last);
+            const logits = try fwd_call.modelLmHead(m, last);
             defer api.free(logits);
-            span.logits = try api.reshape(logits, &.{ 1, 1, @intCast(m.config.vocab_size) });
+            span.logits = try api.reshape(logits, &.{ 1, 1, @intCast(m_cfg.vocab_size) });
         }
         row.n_spans += 1;
         start = end;
@@ -262,9 +261,17 @@ fn sameSuppressMask(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
 /// every slot strictly greedy (`temp < 0.01`, no penalties/grammar/call_force/think_bound/logprobs),
 /// and a single shared `suppress_mask` handle across all slots in `batch`.
 /// MXFP4 (`.fast8`) is intentionally excluded so it stays bit-exact on its W8A8 head.
-pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
+inline fn isFast6GreedyHead(m: anytype) bool {
+    const T = @TypeOf(m);
+    if (T == *const fwd_call.ModelOpaque or T == *fwd_call.ModelOpaque) {
+        return fwd_call.modelFast6GreedyHead(m);
+    }
+    return m.weights.output.mode == .fast6_g1 and m.greedyHeadSupported();
+}
+
+pub fn plainGreedyBatchEligible(m: anytype, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
     if (batch.len == 0 or batch.len > 8) return null;
-    if (m.weights.output.mode != .fast6_g1 or !m.greedyHeadSupported()) return null;
+    if (!isFast6GreedyHead(m)) return null;
     const sampler_mod = @import("../sampler.zig");
     var common_suppress: ?mlx.mlx_array = null;
     for (batch, 0..) |slot, i| {
@@ -292,12 +299,12 @@ pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?st
 /// weights multiple times), and every slot strictly verifying (`seg.len >= 2`, so no plain 1-row
 /// slot expects FP32 logits in `evalGroupVerdictsWithPlain` or `decode_tick`).
 pub fn verifyGreedyBatchEligible(
-    m: *const model.Model,
+    m: anytype,
     scope_greedy_ok: bool,
     ids: []const []const u32,
     total: usize,
 ) bool {
-    if (!scope_greedy_ok or m.weights.output.mode != .fast6_g1 or !m.greedyHeadSupported()) return false;
+    if (!scope_greedy_ok or !isFast6GreedyHead(m)) return false;
     if (ids.len == 0 or ids.len > 8 or total < 2 or total > 8) return false;
     var sum: usize = 0;
     for (ids) |seg| {
@@ -324,7 +331,7 @@ pub fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
     const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
     if (!is_pair1 or !has_g17) return GroupTraits.cost_policy;
-    const cliff_rows: usize = @intCast(@max(0, @import("mistral5_pair1_moe.zig").decodeTokensG17(c.moe.expert_hidden_dim)));
+    const cliff_rows: usize = @intCast(@max(0, types.decodeTokensG17(c.moe.expert_hidden_dim)));
     const resident: group_policy.CostPriors = if (c.moe.expert_hidden_dim <= 4096)
         .{ .base_ms = 7.2, .row_ms = 0.9, .draft_ms = 1.5, .cliff_rows = cliff_rows, .outlier_cap_mult = 1.5 }
     else
@@ -416,8 +423,8 @@ fn shouldSkipPredraft(
 }
 
 pub const GroupTraits = struct {
-    pub const Model = *model.Model;
-    pub const Request = *model.Request;
+    pub const Model = *fwd_call.ModelOpaque;
+    pub const Request = *state.Request;
     pub const Rounds = drafter.rounds;
     pub const joined_rows_min = 2;
     pub const deferred_tick_obs = true;
@@ -448,7 +455,7 @@ pub const GroupTraits = struct {
     }
 
     pub fn hasDrafter(xfm: *const Trunk) bool {
-        return if (modelOf(xfm)) |m| m.mtp_enabled else false;
+        return if (modelOf(xfm)) |m| fwd_call.modelMtpEnabled(m) else false;
     }
 
     pub fn groupsOnForTest() bool {
@@ -472,7 +479,7 @@ pub const GroupTraits = struct {
     }
 
     pub fn groupFitsCap(_: Model, cap: usize, n: usize) bool {
-        return n <= model.max_batch and draftBudget(cap) >= 2 * n;
+        return n <= types.max_batch and draftBudget(cap) >= 2 * n;
     }
 
     pub fn groupEligible(gen: *const Generator) bool {
@@ -482,7 +489,7 @@ pub const GroupTraits = struct {
     }
 
     pub fn slotReadyToDraft(m: Model, gen: *const Generator, ctx: *const ForwardCtx, req: Request) bool {
-        return m.plain_keep_hidden and req.plain_keep_hidden and req.mtp_enabled and req.hidden.ctx != null and
+        return fwd_call.modelPlainKeepHiddenPtr(m).* and req.plain_keep_hidden and req.mtp_enabled and req.hidden.ctx != null and
             req.cache.pos == ctx.cache.step and req.limit -| req.cache.pos > 1 and group_sched.slotWantsGroupDraft(gen, groupEligible(gen));
     }
 
@@ -532,9 +539,9 @@ pub const GroupTraits = struct {
             defer _ = mlx.engine.setPassPhase(prev);
             forwarded.* = true;
             const keep = groupsAllowed(xfm) and groupFitsCap(m, joinedCap(xfm, m), n);
-            const picked = try m.joinPlainGreedy(reqs, ids, keep, g.suppress);
+            const picked = try fwd_call.modelJoinPlainGreedy(m, reqs, ids, keep, g.suppress);
             defer api.free(picked);
-            const host_ids = try api.hostResult(u32, picked, m.config.vocab_size);
+            const host_ids = try api.hostResult(u32, picked, fwd_call.modelConfig(m).vocab_size);
             if (host_ids.len != n) return error.InvalidMistral5Input;
             const out = try allocator.alloc(mlx.mlx_array, n);
             for (batch, host_ids, 0..) |slot, tok, i| {
@@ -561,19 +568,19 @@ pub const GroupTraits = struct {
         defer _ = mlx.engine.setPassPhase(prev);
         forwarded.* = true;
         const keep = groupsAllowed(xfm) and groupFitsCap(m, joinedCap(xfm, m), n);
-        const joined = try m.joinPlain(reqs, ids, keep);
+        const joined = try fwd_call.modelJoinPlain(m, reqs, ids, keep);
         defer api.free(joined);
-        const shaped = try api.reshape(joined, &.{ @intCast(n), 1, @intCast(m.config.vocab_size) });
+        const shaped = try api.reshape(joined, &.{ @intCast(n), 1, @intCast(fwd_call.modelConfig(m).vocab_size) });
         defer api.free(shaped);
-        return .{ .out = try Trunk.sliceBatchRows(allocator, m.s, shaped, n) };
+        return .{ .out = try Trunk.sliceBatchRows(allocator, fwd_call.modelStream(m), shaped, n) };
     }
 
     pub const DraftScope = struct {
-        blocks: [model.max_batch]mtp.Draft = undefined,
-        copies: [model.max_batch][mtp.max_rows]u32 = undefined,
-        copy_len: [model.max_batch]usize = @splat(0),
-        strong: [model.max_batch]bool = @splat(false),
-        slot_draft_idx: [model.max_batch]?usize = @splat(null),
+        blocks: [types.max_batch]mtp.Draft = undefined,
+        copies: [types.max_batch][mtp.max_rows]u32 = undefined,
+        copy_len: [types.max_batch]usize = @splat(0),
+        strong: [types.max_batch]bool = @splat(false),
+        slot_draft_idx: [types.max_batch]?usize = @splat(null),
         predraft_gated_slots: [max_rows]bool = @splat(false),
         greedy_batch_ok: bool = false,
         greedy_suppress: ?mlx.mlx_array = null,
@@ -625,12 +632,12 @@ pub const GroupTraits = struct {
         const n = batch.len;
         const copy_arm = drafter.Hooks.copyArm(xfm);
         const layout_exact = copy_arm != null;
-        const stream_exact = mlx.engine.isStream(m.s) and layout_exact;
-        var greedy_slot_idx: [model.max_batch]usize = undefined;
-        var greedy_reqs: [model.max_batch]*model.Request = undefined;
-        var greedy_ids: [model.max_batch]u32 = undefined;
-        var greedy_limits: [model.max_batch]usize = undefined;
-        var greedy_priors: [model.max_batch]f32 = undefined;
+        const stream_exact = mlx.engine.isStream(fwd_call.modelStream(m)) and layout_exact;
+        var greedy_slot_idx: [types.max_batch]usize = undefined;
+        var greedy_reqs: [types.max_batch]*state.Request = undefined;
+        var greedy_ids: [types.max_batch]u32 = undefined;
+        var greedy_limits: [types.max_batch]usize = undefined;
+        var greedy_priors: [types.max_batch]f32 = undefined;
         var greedy_n: usize = 0;
         var max_greedy_limit: usize = 0;
         var any_greedy_forced = false;
@@ -690,8 +697,8 @@ pub const GroupTraits = struct {
                 return null;
             }
             var timer = Stopwatch.init(sch.io);
-            var out: [model.max_batch]mtp.Draft = undefined;
-            const api_scope = api.enter(m.s);
+            var out: [types.max_batch]mtp.Draft = undefined;
+            const api_scope = api.enter(fwd_call.modelStream(m));
             defer api_scope.end();
             const prev_pp = mlx.engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = @intCast(greedy_n), .total_rows = @intCast(greedy_n) });
             defer _ = mlx.engine.setPassPhase(prev_pp);
@@ -839,13 +846,13 @@ pub const GroupTraits = struct {
         rollback_reset: *bool,
         views: []api.Arr,
     ) !api.Arr {
-        var groups: [model.max_batch]model.GroupSpec = undefined;
+        var groups: [types.max_batch]state.GroupSpec = undefined;
         for (perm, 0..) |orig, k| groups[k] = .{ .req = reqs[orig], .ids = ids[orig] };
         const prev = mlx.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = @intCast(reqs.len), .total_rows = @intCast(total), .verify_rows = @intCast(total) });
         defer _ = mlx.engine.setPassPhase(prev);
         rollback_reset.* = true;
         if (verifyGreedyBatchEligible(m, scope.greedy_batch_ok, ids, total)) {
-            const picked = try m.forwardGroupsGreedy(groups[0..reqs.len], scope.greedy_suppress);
+            const picked = try fwd_call.modelForwardGroupsGreedy(m, groups[0..reqs.len], scope.greedy_suppress);
             errdefer api.free(picked);
             var off: usize = 0;
             for (perm) |orig| {
@@ -858,14 +865,15 @@ pub const GroupTraits = struct {
             }
             return picked;
         }
-        const joined = try m.forwardGroups(groups[0..reqs.len]);
+        const joined = try fwd_call.modelForwardGroups(m, groups[0..reqs.len]);
         errdefer api.free(joined);
+        const vocab_size = fwd_call.modelConfig(m).vocab_size;
         var off: usize = 0;
         for (perm) |orig| {
             const n = ids[orig].len;
-            const block = try model.rows(joined, off, off + n);
+            const block = try types.rows(joined, off, off + n);
             defer api.free(block);
-            views[orig] = try api.reshape(block, &.{ 1, @intCast(n), @intCast(m.config.vocab_size) });
+            views[orig] = try api.reshape(block, &.{ 1, @intCast(n), @intCast(vocab_size) });
             off += n;
         }
         return joined;
@@ -935,10 +943,10 @@ pub fn batchedForward(
 ) ![]mlx.mlx_array {
     if (hidden_rows) |out| out.* = null;
     if (ctxs.len != batch.len or ctxs.len != next_tokens.len or ctxs.len > max_concurrent_slots) return error.InvalidMistral5Input;
-    const m = try model.of(xfm);
-    const scope = api.enter(m.s);
+    const m = try fwd_call.of(xfm);
+    const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
-    GroupTraits.groupSched(xfm).ensure(costPolicyFor(&xfm.config), !@import("mistral5_load.zig").isStreamingActive(&xfm.config));
+    GroupTraits.groupSched(xfm).ensure(costPolicyFor(&xfm.config), !types.isStreamingActive(&xfm.config));
     return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
 }
 
@@ -948,9 +956,9 @@ pub fn facts(_: *const Config) sched.Facts {
 
 pub fn prepareCommit(slot: *Slot) !void {
     const xfm = slot.model.trunk orelse return;
-    const m = model.of(xfm) catch return;
-    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse &m.own else &m.own;
-    m.bindSidecarSlot(@intFromPtr(slot.cache), r.offload_slot, r.cache.pos);
+    const m = fwd_call.of(xfm) catch return;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse fwd_call.modelOwn(m) else fwd_call.modelOwn(m);
+    fwd_call.modelBindSidecarSlot(m, @intFromPtr(slot.cache), r.offload_slot, r.cache.pos);
 }
 
 pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) void {
@@ -983,24 +991,24 @@ pub fn takeDecodeEndPoint(slot: *Slot, hc: *@import("../prefix_cache_client.zig"
 }
 
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
-    const m = model.of(xfm) catch return null;
-    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse return null else &m.own;
+    const m = fwd_call.of(xfm) catch return null;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse return null else fwd_call.modelOwn(m);
     r.last_kvp_restored_entry = 0;
-    m.bindRestore(@intFromPtr(slot.cache), r);
+    fwd_call.modelBindRestore(m, @intFromPtr(slot.cache), r);
     return .{ .rec = @import("../arch/prefix.zig").recurrent("mistral5", r), .log_tag = "[mistral5-prefix]" };
 }
 
 pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
-    const m = model.of(xfm) catch return;
-    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse return else &m.own;
-    m.bindRestore(@intFromPtr(slot.cache), r);
+    const m = fwd_call.of(xfm) catch return;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse return else fwd_call.modelOwn(m);
+    fwd_call.modelBindRestore(m, @intFromPtr(slot.cache), r);
 }
 
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
-    const m = model.of(xfm) catch return;
-    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse &m.own else &m.own;
+    const m = fwd_call.of(xfm) catch return;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse fwd_call.modelOwn(m) else fwd_call.modelOwn(m);
     const key = @intFromPtr(slot.cache);
-    if (m.restoreBinding(key)) |binding| {
+    if (fwd_call.modelRestoreBinding(m, key)) |binding| {
         // The scheduler verifies the sidecar after ending the request's restore scope.
         const id = r.last_kvp_restored_entry;
         binding.* = if (id == 0) .{} else .{ .cache_key = key, .entry_id = id };
@@ -1066,13 +1074,14 @@ test "mistral5 joined decode eligibility and per-slot cache positions" {
         .error_code = &err_code,
         .cancelled = &cancelled,
     };
-    var r: model.Request = .{ .limit = 32 };
+    var r: state.Request = .{ .limit = 32 };
     state.ctxOf(&ctx).request = &r;
     const group = [_]*ForwardCtx{&ctx};
     try std.testing.expect(!modelBatches(&xfm));
     try std.testing.expect(batchArm(&xfm, &group) == null);
-    var m: model.Model = undefined;
-    state.of(&xfm).model = &m;
+    var dummy_m: u8 = 0;
+    const m: *types.ModelOpaque = @ptrCast(&dummy_m);
+    state.of(&xfm).model = m;
     for ([_]bool{ false, true }) |stream| {
         xfm.config.expert_streaming = stream;
         xfm.config.expert_cache_slots = 128;
@@ -1135,30 +1144,20 @@ test "mistral5 grouped costs and deferred observations belong to the loaded mode
 }
 
 test "mistral5 joined draft budget stays independent of plain slots" {
-    var m: model.Model = undefined;
+    var dummy_m: u8 = 0;
+    const m: *types.ModelOpaque = @ptrCast(&dummy_m);
     const matrix = @import("sushi_trellis").device.forceMatrix(true);
     defer matrix.end();
     var xfm: Trunk = undefined;
     xfm.config = .{ .model_type = "mistral5", .expert_resident = true };
-    const cap = GroupTraits.joinedCap(&xfm, &m);
+    const cap = GroupTraits.joinedCap(&xfm, m);
     try std.testing.expectEqual(32, cap);
     for ([_]usize{ 4, 8, 16, 17, 32, 64 }, [_]usize{ 7, 3, 1, 0, 0, 0 }) |n, depth| {
-        try std.testing.expect(n <= GroupTraits.plainRowsCap(&m));
+        try std.testing.expect(n <= GroupTraits.plainRowsCap(m));
         try std.testing.expectEqual(depth, cap / n -| 1);
-        try std.testing.expectEqual(depth != 0, GroupTraits.groupFitsCap(&m, cap, n));
+        try std.testing.expectEqual(depth != 0, GroupTraits.groupFitsCap(m, cap, n));
     }
     try std.testing.expectEqual(12, draftBudget(12));
-}
-
-test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
-    var m: model.Model = undefined;
-    m.mtp_enabled = false;
-    var requests: [model.max_batch]model.Request = @splat(.{});
-    var reqs: [model.max_batch]*model.Request = undefined;
-    for (&requests, 0..) |*r, i| reqs[i] = r;
-    reqs[reqs.len - 1] = reqs[0];
-    const ids: [reqs.len]u32 = @splat(1);
-    try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
 }
 
 test "mistral5 costPolicyFor matches Nano and Flash G17 cliffs and falls back otherwise" {
@@ -1281,14 +1280,15 @@ test "mistral5 shouldSkipPredraft and finalizeWidths prevent unprofitable draft 
     const probs: [4][]const f32 = @splat(&p61);
     var perm = [_]usize{ 0, 1, 2, 3 };
     var final_rows: [4]usize = @splat(1);
-    var dummy_m: model.Model = undefined;
+    var dummy_m_byte: u8 = 0;
+    const dummy_m: *types.ModelOpaque = @ptrCast(&dummy_m_byte);
 
     fgs.cost.sunk_draft_ms = 0;
-    const without_sunk = GroupTraits.finalizeWidths(&dummy_m, &fgs, 4, 32, false, &mins, &maxs, &probs, &desired, &perm, &final_rows);
+    const without_sunk = GroupTraits.finalizeWidths(dummy_m, &fgs, 4, 32, false, &mins, &maxs, &probs, &desired, &perm, &final_rows);
     try std.testing.expect(without_sunk == .plain_fallback);
 
     fgs.cost.sunk_draft_ms = 12.0;
-    const with_sunk = GroupTraits.finalizeWidths(&dummy_m, &fgs, 4, 32, false, &mins, &maxs, &probs, &desired, &perm, &final_rows);
+    const with_sunk = GroupTraits.finalizeWidths(dummy_m, &fgs, 4, 32, false, &mins, &maxs, &probs, &desired, &perm, &final_rows);
     try std.testing.expect(with_sunk == .proceed);
     // Pure measured plain_ms[4] must remain untouched.
     try std.testing.expectApproxEqAbs(@as(f64, 30.0), fgs.cost.plain_ms[4], 1e-9);

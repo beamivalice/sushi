@@ -455,7 +455,7 @@ test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallba
         fwd.kernels_on = true;
         var req_gpu = m.newRequest(.dense);
         defer req_gpu.deinit();
-        const lg_gpu = try m.forward(&o, &req_gpu, &ids, .{ .all_logits = false });
+        const lg_gpu = try step5_model.forwardImpl(m, &o, &req_gpu, &ids, .{ .all_logits = false });
         const gc = try o.contiguous(try o.cast(lg_gpu, .float32));
         try mlx.check(mlx.mlx_array_eval(gc));
         const gpu_vals = try testing.allocator.dupe(f32, (mlx.mlx_array_data_float32(gc) orelse return error.HostRead)[0..mlx.mlx_array_size(gc)]);
@@ -464,7 +464,7 @@ test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallba
         fwd.kernels_on = false;
         var req_ref = m.newRequest(.dense);
         defer req_ref.deinit();
-        const lg_ref = try m.forward(&o, &req_ref, &ids, .{ .all_logits = false });
+        const lg_ref = try step5_model.forwardImpl(m, &o, &req_ref, &ids, .{ .all_logits = false });
         const rc = try o.contiguous(try o.cast(lg_ref, .float32));
         try mlx.check(mlx.mlx_array_eval(rc));
         const ref_vals = (mlx.mlx_array_data_float32(rc) orelse return error.HostRead)[0..mlx.mlx_array_size(rc)];
@@ -1376,4 +1376,119 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
     try expectError(error.BadTrellisShape, bad_gpu.rows(a, es, &.{0}));
     try expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
+}
+
+test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, multi-group, and wide prefill (STEP5_STQ_TINY)" {
+    const dir_ptr = std.c.getenv("STEP5_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(dir_ptr);
+    try api.requireGpu();
+
+    const step5_load = @import("step5_load.zig");
+    const model_parse = @import("../model_parse.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
+
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
+    const was_own = api.engine.ownWeights();
+    defer {
+        api.engine.setOwnWeights(was_own);
+        test_support.restoreEngine(was);
+    }
+    api.engine.enabled = true;
+    api.engine.setOwnWeights(true);
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
+
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var cfg = try model_parse.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    const own = @import("step5_config.zig").of(&cfg) orelse return error.Step5ConfigMissing;
+    const quant = try @import("step5_stq.zig").readQuant(io, a, dir);
+    if (quant.expert) |dec| try @import("sushi_trellis").kernels.prepareGemmNax(dec, .tile_major, es);
+    if (quant.trunk) |dec| try @import("sushi_trellis").kernels.prepareGemmNax(dec, .pack, es);
+
+    // 1. Resident STQ baseline (`moeStqRouted`, rounds routed sum to BF16).
+    cfg.expert_streaming = false;
+    var w_res = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
+    defer w_res.deinit();
+    var m_res = try step5_model.Model.initWith(a, own, &w_res, es, .{ .quant = quant });
+    defer m_res.deinit();
+
+    // 2. Streamed STQ geometry & per-expert byte size (`Model.initWith` mutates its weights map on pack/drop).
+    cfg.expert_streaming = true;
+    const per_exp = (try expert_plan.expertBillFor(a, dir, cfg.expertGeometry(), .trellis_k4)).expert_bytes;
+
+    const runLogitsBits = struct {
+        fn run(alloc: std.mem.Allocator, mdl: *step5_model.Model, eng: ?*expert_stream.Engine, ids: []const u32) ![]u32 {
+            mdl.reset();
+            if (eng) |e| e.beginForward();
+            defer if (eng) |e| e.finishForward(ids.len);
+            const logits = try mdl.forwardReadout(ids, .all);
+            defer api.free(logits);
+            const c = try api.contiguous(logits);
+            defer api.free(c);
+            const n = api.size(c);
+            const raw = (try api.data(f32, c))[0..n];
+            const out = try alloc.alloc(u32, n);
+            for (raw, out) |v, *d| d.* = @bitCast(v);
+            return out;
+        }
+    }.run;
+
+    const ids_1 = [_]u32{7};
+    const ids_4 = [_]u32{ 3, 19, 42, 107 };
+    var ids_20: [20]u32 = undefined;
+    for (&ids_20, 0..) |*id, i| id.* = @intCast((i * 17 + 5) % own.vocab_size);
+
+    const res_1 = try runLogitsBits(a, m_res, null, &ids_1);
+    defer a.free(res_1);
+    const res_4 = try runLogitsBits(a, m_res, null, &ids_4);
+    defer a.free(res_4);
+    const res_20 = try runLogitsBits(a, m_res, null, &ids_20);
+    defer a.free(res_20);
+
+    // Case A: Single-group streamed (`slots = 4 < 8`, exercises Branch 2 on 1-row decode & Branch 1/3 on 20-row prefill).
+    {
+        var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
+        defer w_str.deinit();
+        const cache_bytes = 4 * @as(u64, cfg.expertLayerCount()) * per_exp;
+        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .trellis_k4, .tile_major = true });
+        defer eng.deinit();
+        try testing.expect(!eng.plan.resident);
+        var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
+        defer m_str.deinit();
+
+        const str_1 = try runLogitsBits(a, m_str, &eng, &ids_1);
+        defer a.free(str_1);
+        try testing.expectEqualSlices(u32, res_1, str_1);
+
+        const str_20 = try runLogitsBits(a, m_str, &eng, &ids_20);
+        defer a.free(str_20);
+        try testing.expectEqualSlices(u32, res_20, str_20);
+    }
+
+    // Case B: Tight cache (`slots = 2 < 8`) forcing multi-group accumulation (`n_groups > 1`, Branch 3) on 4-row batch.
+    {
+        var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
+        defer w_str.deinit();
+        const cache_bytes = 2 * @as(u64, cfg.expertLayerCount()) * per_exp;
+        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .trellis_k4, .tile_major = true });
+        defer eng.deinit();
+        try testing.expect(!eng.plan.resident);
+        try testing.expect(eng.slotsPerLayer() <= 2);
+        var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
+        defer m_str.deinit();
+
+        const str_4 = try runLogitsBits(a, m_str, &eng, &ids_4);
+        defer a.free(str_4);
+        try testing.expectEqualSlices(u32, res_4, str_4);
+    }
 }

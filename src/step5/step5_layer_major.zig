@@ -34,7 +34,7 @@ const expert_metrics = @import("../expert_stream_types.zig");
 const step5_config = @import("step5_config.zig");
 const step5_bill = @import("step5_bill.zig");
 const step5_model = @import("step5_model.zig");
-const step5_state = @import("step5_state.zig");
+const types = @import("step5_types.zig");
 const step5_store = @import("step5_store.zig");
 const fwd = @import("step5_forward.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -48,7 +48,7 @@ pub const MlpInDtype = enum { bf16, f32 };
 pub var mlp_in_dtype: MlpInDtype = .bf16;
 
 /// Whether `step5_model.Model` carries the Wave-2 serving/streaming methods (`pin`, `passLayer`, `readout`, etc.).
-const has_runtime = @hasDecl(step5_model.Model, "passLayer");
+const has_runtime = @hasDecl(step5_model, "passLayerImpl");
 
 /// The trunk inputs the sums cover, matching `step5_forward.TapKind`.
 pub const Kind = enum {
@@ -121,30 +121,7 @@ pub fn reserveBytes(c: *const step5_config.Config, rows: u64, window: u64) u64 {
 
 /// Peak scratch asked past state by a window of `rows` tokens run in `chunk`-row pieces at BF16 KV (dry recording, D104).
 pub fn windowBytes(m: *step5_model.Model, gpa: std.mem.Allocator, rows: u64, chunk: u64) !u64 {
-    if (comptime @hasDecl(step5_model, "plan") and @hasDecl(step5_model.Model, "probeWide")) {
-        const step5_plan = step5_model.plan;
-        const plan = @import("../tensor/plan/plan_api.zig");
-        try m.probeWide();
-        var most: plan.region.Need = .{};
-        var at: u64 = 0;
-        while (at < rows) : (at += chunk) {
-            var passes = try step5_plan.recordChecked(m, gpa, .{
-                .rows = @intCast(@min(chunk, rows - at)),
-                .readout = .none,
-                .kv = .dense,
-                .n = @intCast(at),
-                .phase = .wide,
-            }, @intCast(rows));
-            defer passes.deinit();
-            for (passes.traces) |*t| most = most.max(try plan.region.need(gpa, t, plan.region.default_alignment));
-        }
-        return most.scratch +| most.host;
-    } else {
-        const c = &m.config;
-        const piece = @min(chunk, rows);
-        const wide: u64 = @max(@as(u64, c.qSize()), @max(@as(u64, c.intermediate_size), @as(u64, c.hidden_size)));
-        return piece * (wide * 8 + @as(u64, c.hidden_size) * 16);
-    }
+    return types.callUpper("windowBytes", .{ m, gpa, rows, chunk });
 }
 
 /// Cheapest streamed budget with a whole MoE layer's union pinned beside the cache floor
@@ -407,8 +384,7 @@ fn layoutOf(c: *const step5_config.Config, bf16: bool, mode: Mode) Layout {
 }
 
 /// Layer-major capture on a loaded `kld.Loaded` model (`sushi kld capture --layer-major --tokens 1`).
-pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
-    const m = step5_state.ofConst(&l.xfm).model orelse return error.Step5ModelMissing;
+pub fn runLoadedModel(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, m: *step5_model.Model, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
     const rope = kld.ropeOf(&l.config);
     const budget_gb = kld.capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes);
     return runInternal(a, io, m, &l.tok, rope, budget_gb, opts, batch, chunk, out, mode, if (comptime has_runtime) m.experts else null);
@@ -557,7 +533,7 @@ const Run = struct {
 
     fn embedPiece(self: *Run, ids: []const u32) !Arr {
         if (comptime has_runtime) {
-            return self.m.embedRows(ids);
+            return step5_model.embedRowsImpl(self.m, ids);
         } else {
             var o: Ops = .{ .s = self.m.s };
             defer o.deinit();
@@ -572,7 +548,7 @@ const Run = struct {
 
     fn readoutPiece(self: *Run, hs: Arr, last: bool) !Arr {
         if (comptime has_runtime) {
-            return self.m.readout(hs, if (last) .last else .none);
+            return step5_model.readoutImpl(self.m, hs, if (last) .last else .none);
         } else {
             var o: Ops = .{ .s = self.m.s };
             defer o.deinit();
@@ -678,13 +654,13 @@ const Run = struct {
             for (counts) |n| {
                 for (pieces[k .. k + n]) |*p| {
                     try interruptForTest();
-                    const next = try m.passLayer(li, p.hs, p.p0);
+                    const next = try step5_model.passLayerImpl(m, li, p.hs, p.p0);
                     errdefer api.free(next);
                     try api.eval(next);
                     api.free(p.hs);
                     p.hs = next;
                 }
-                m.releaseLayer(li);
+                step5_model.releaseLayerImpl(m, li);
                 k += n;
             }
         } else unreachable;
@@ -1272,12 +1248,12 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
             while (at + chunk < ids.len) : (at += chunk) {
                 var o: Ops = .{ .s = mm.s };
                 defer o.deinit();
-                const drop = try mm.forward(&o, &req, ids[at .. at + chunk], .{ .all_logits = false, .tap = tap });
+                const drop = try step5_model.forwardImpl(mm, &o, &req, ids[at .. at + chunk], .{ .all_logits = false, .tap = tap });
                 try api.eval(drop);
             }
             var o: Ops = .{ .s = mm.s };
             defer o.deinit();
-            const logits = try mm.forward(&o, &req, ids[at..], .{ .all_logits = false, .tap = tap });
+            const logits = try step5_model.forwardImpl(mm, &o, &req, ids[at..], .{ .all_logits = false, .tap = tap });
             return calib.hostBytes(al, mm.s, logits);
         }
     };

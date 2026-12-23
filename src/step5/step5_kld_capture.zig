@@ -18,7 +18,7 @@ const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const step5_config = @import("step5_config.zig");
 const step5_flags = @import("step5_flags.zig");
 const step5_state = @import("step5_state.zig");
-const layer_major = @import("step5_layer_major.zig");
+const fwd_call = @import("step5_forward_call.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 fn isStep5Model(config: *const model.ModelConfig) bool {
@@ -89,7 +89,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
     const c = step5_config.ofPtr(&cfg) orelse return error.Step5ConfigMissing;
-    const mode = try layer_major.modeFromOpts(opts);
+    const mode = try fwd_call.layerMajorModeFromOpts(opts);
     layerMajorLoad(&cfg);
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const chunk = kld.promptChunk(&cfg);
@@ -100,10 +100,10 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     const loaded = try kld.loadModel(io, a, loadOptions(opts, floor));
     defer loaded.deinit();
     const m = step5_state.ofConst(&loaded.xfm).model orelse return error.Step5ModelMissing;
-    const window = try layer_major.windowBytes(m, a, rows, chunk);
-    const batch = if (opts.batch_windows != 0) opts.batch_windows else try layer_major.batchWindows(c, budget, floor, rows, window);
-    try layer_major.checkBatch(c, budget, floor, rows, window, batch);
-    try layer_major.runLoaded(a, io, loaded, opts, batch, chunk, out, mode);
+    const window = try fwd_call.layerMajorWindowBytes(m, a, rows, chunk);
+    const batch = if (opts.batch_windows != 0) opts.batch_windows else try fwd_call.layerMajorBatchWindows(c, budget, floor, rows, window);
+    try fwd_call.layerMajorCheckBatch(c, budget, floor, rows, window, batch);
+    try fwd_call.layerMajorRunLoaded(a, io, @ptrCast(loaded), m, opts, batch, chunk, out, mode);
     return true;
 }
 
@@ -154,7 +154,7 @@ pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelCon
     var shape = expert_plan.servedShape(geo, bill.shape);
     shape.pool_bytes = cfg.expertPoolBytes();
     shape.kept_bytes = if (cfg.expertKeepsScales()) bill.shape.scale_bytes else 0;
-    return layer_major.floorBudget(c, split.trunk, bill.expert_bytes, shape);
+    return fwd_call.layerMajorFloorBudget(c, split.trunk, bill.expert_bytes, shape);
 }
 
 /// Standalone floor computation directly from `step5_config.Config` and checkpoint directory (`bf16_split` or `trellis_k4`).
@@ -199,7 +199,7 @@ pub fn captureFloorForConfig(io: std.Io, a: std.mem.Allocator, c: *const step5_c
     const bill = try expert_plan.expertBillFor(a, model_dir, geo, layout);
     const shape = expert_plan.servedShape(geo, bill.shape);
     return .{
-        .floor = try layer_major.floorBudget(c, resident_bytes, bill.expert_bytes, shape),
+        .floor = try fwd_call.layerMajorFloorBudget(c, resident_bytes, bill.expert_bytes, shape),
         .per_expert = bill.expert_bytes,
         .layout = layout,
         .shape = shape,
@@ -470,7 +470,7 @@ test "kld: step5 captureFloorForConfig on grouped STQ (trellis_k4) pack bills un
         streamed_shape,
     ));
     // Confirm the old unshaped formula would fail `SsdBudgetBelowResident` on this grouped STQ pack.
-    const old_unshaped_floor = try layer_major.floorBudget(&c, resident, got.per_expert, .{});
+    const old_unshaped_floor = try fwd_call.layerMajorFloorBudget(&c, resident, got.per_expert, .{});
     try testing.expect(old_unshaped_floor < got.floor);
     try expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
         old_unshaped_floor,

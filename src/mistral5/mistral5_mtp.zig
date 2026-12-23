@@ -7,6 +7,8 @@ const fwd = @import("mistral5_forward.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const Arr = api.Arr;
+const types = @import("mistral5_types.zig");
+const offload = @import("mistral5_offload.zig");
 const model_mod = @import("mistral5_model.zig");
 const Model = model_mod.Model;
 const Request = model_mod.Request;
@@ -17,14 +19,18 @@ pub const kinds = [_]kind.Kind{.mtp};
 pub const head_kind: kind.Kind = .mtp;
 pub const uses_drafter_rounds = true;
 pub const Head = *Trunk;
-pub const checkpoint_depth = 3;
-pub const depth: usize = 7;
-pub const max_rows: usize = depth + 1;
+pub const checkpoint_depth = types.mtp_checkpoint_depth;
+pub const depth: usize = types.mtp_depth;
+pub const max_rows: usize = types.mtp_max_rows;
+
+inline fn asOffload(op: *types.OffloadRuntimeOpaque) *offload.Runtime {
+    return @ptrCast(@alignCast(op));
+}
 
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
     if (!enabled) return null;
     const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return null;
-    return if (model.mtp_enabled) xfm else null;
+    return if (types.callCore("modelMtpEnabled", .{model})) xfm else null;
 }
 
 pub const diag_env = "SUSHI_MISTRAL5_MTP_ROWS";
@@ -106,18 +112,7 @@ const Sample = struct {
     }
 };
 
-pub const Draft = struct {
-    allocator: std.mem.Allocator,
-    ids: []u32,
-    conf: []f32,
-    logits: []f32 = &.{},
-
-    pub fn deinit(self: *Draft) void {
-        self.allocator.free(self.ids);
-        self.allocator.free(self.conf);
-        self.allocator.free(self.logits);
-    }
-};
+pub const Draft = types.Draft;
 
 fn earlyStopThresholds() struct { cum_p: f32, step_p: f32 } {
     return if (@import("sushi_device").current().has(.matrix_g17))
@@ -226,7 +221,8 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
             const qkv = try projectQkv(&o, attn_in, aw);
             break :blk .{ qkv[1], qkv[2] };
         } else .{ try fwd.linear(&o, attn_in, aw.wk), try fwd.linear(&o, attn_in, aw.wv) };
-        if (reqs[0].offload_rt) |rt| {
+        if (reqs[0].offload_rt) |raw_rt| {
+            const rt = asOffload(raw_rt);
             const req_slot = reqs[0].offload_slot orelse return error.InvalidSlot;
             try rt.appendKv(req_slot, @intCast(mtp_slot), kv_pair[0], kv_pair[1], pos_or_step);
         } else {
@@ -285,7 +281,6 @@ pub fn needsScores(reqs: []const *Request, step: usize) bool {
 fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Arr) !Arr {
     const w = m.weights.mtp.?.attention;
     const mtp_slot = m.config.num_dsa_blocks;
-    const offload = @import("mistral5_offload.zig");
     var any_offload = false;
     for (reqs) |req| {
         if (req.offload_rt != null) {
@@ -316,7 +311,8 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
                 const cache = &req.cache.dsaSlice()[mtp_slot];
                 const pos_u = req.cache.pos - 1 + step;
                 picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, @intCast(pos_u));
-                if (req.offload_rt) |rt| {
+                if (req.offload_rt) |raw_rt| {
+                    const rt = asOffload(raw_rt);
                     if (batch_rt == null) batch_rt = rt;
                     const req_slot = req.offload_slot orelse return error.InvalidSlot;
                     preps[i] = try rt.prepareAttentionDeferred(req_slot, @intCast(mtp_slot), pos_u, 1, picks_arr[i], false, false, defer_unpin);
@@ -333,7 +329,8 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
                 defer tmp.deinit();
                 var a: [3]Arr = undefined;
                 for (qkv, &a) |v, *dst| dst.* = try tmp.own(try model_mod.rows(v, b, b + 1));
-                if (req.offload_rt) |rt| {
+                if (req.offload_rt) |raw_rt| {
+                    const rt = asOffload(raw_rt);
                     const dst = try tmp.own(try model_mod.rows(out, b, b + 1));
                     api.free(try rt.finishAttention(&preps[i], a[0], a[1], a[2], picks_arr[i], dst, false, false));
                 } else {
