@@ -179,7 +179,8 @@ pub const PrefillHooks = struct {
     /// Returns skipped soft-token rows when every deferred media block lies inside the restored prefix; null if any block remains.
     skipped_media_all: *const fn (deferred_media: *anyopaque, consumed: usize) ?usize = noopSkippedMedia,
     free_vision_array: *const fn (ve: mlx.mlx_array) void = noopFreeVision,
-    begin_media_encode: *const fn (media_out: *anyopaque, sch: *anyopaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void = noopBeginMedia,
+    /// `media` must already be initialized (e.g. `.{}`): `begin()` may call `end()` first to release a live handle.
+    begin_media_encode: *const fn (media: *anyopaque, sch: *anyopaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void = noopBeginMedia,
     admit_static_ledger: *const fn (sch: *anyopaque, slot: *anyopaque) anyerror!void = noopAdmitLedger,
     bind_mrope: *const fn (slot: *anyopaque) anyerror!void = noopBindMrope,
     release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void = noopReleaseGroup,

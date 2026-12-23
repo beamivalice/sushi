@@ -437,14 +437,14 @@ const PrefillBridge = struct {
         vision_queue.freeVisionArray(ve);
     }
     fn beginMediaEncode(
-        media_out: *anyopaque,
+        media: *anyopaque,
         sch_raw: *anyopaque,
         model: *LoadedModel,
         deferred_raw: *anyopaque,
         consumed: usize,
         cancel: *const std.atomic.Value(bool),
     ) anyerror!void {
-        const m: *vision_queue.MediaEncode = @ptrCast(@alignCast(media_out));
+        const m: *vision_queue.MediaEncode = @ptrCast(@alignCast(media));
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
         try m.begin(sch, model, d, consumed, .{ .cancel = cancel });
