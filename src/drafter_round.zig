@@ -382,6 +382,7 @@ pub fn Rounds(comptime A: type) type {
             st.plain += 1;
             st.rows_hist[1] += 1;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled()) self.verify_rows_hist.record(1, verify_ns);
             observePipelinedPlainTiming(self, verify_ns);
             if (drafterDiag() != .off) log.info("  [drafter-round] ctx={d} rows=1 accepted=0 draft_ms=0.0 verify_ms={d:.1} gate={s} conf={{}}\n", .{
                 ctx_before,
@@ -426,6 +427,13 @@ pub fn Rounds(comptime A: type) type {
                 plainAfter(self, fixed_rows, 1);
             const keep_after_next = !plainAfter(self, fixed_rows, 2) or self.step + 2 >= self.max_tokens or (think_room != null and think_room.? <= 2);
             return drafterPlainPipelineRun(self, allocator, &timer, ctx_before, !can_continue, keep_after_next);
+        }
+
+        var verify_rows_env_cache: ?bool = null;
+
+        fn verifyRowsEnabled() bool {
+            const stage_env: ?[:0]const u8 = if (comptime @hasDecl(A, "meter_env")) A.meter_env else null;
+            return @import("spec_types.zig").VerifyRowsHist.stageEnvEnabled(&verify_rows_env_cache, stage_env);
         }
 
         pub fn meterConfig() RoundMeter.Config {
@@ -677,6 +685,7 @@ pub fn Rounds(comptime A: type) type {
             st.copy_accepted += if (copy_round) accepted else 0;
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled()) self.verify_rows_hist.record(rows, verify_ns);
             const epoch_moved = self.epoch_moved;
             self.epoch_moved = false;
             if (diag == .off or diag == .log) {
@@ -785,6 +794,7 @@ pub fn Rounds(comptime A: type) type {
             }
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled()) self.verify_rows_hist.record(rows, verify_ns);
             const epoch_moved = self.epoch_moved;
             self.epoch_moved = false;
             if (diag == .off or diag == .log) {

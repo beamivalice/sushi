@@ -1329,6 +1329,12 @@ pub fn updateMtpEvRound(self: *Generator, drafted: u32, accepted: u32) void {
     }
 }
 
+var mtp_verify_rows_env_cache: ?bool = null;
+
+pub fn verifyRowsEnabled() bool {
+    return mtpTraceEnabled() or spec_types.VerifyRowsHist.stageEnvEnabled(&mtp_verify_rows_env_cache, "SUSHI_MTP_STAGE_TIMES");
+}
+
 /// Close one traced round; emits + resets the summary at the cadence.
 pub fn mtpTraceRoundEnd(self: *Generator, m: u32, accepted: u32, m_lo: u32) void {
     if (!mtpTraceEnabled()) return;
@@ -1362,6 +1368,10 @@ pub fn mtpTraceRoundEnd(self: *Generator, m: u32, accepted: u32, m_lo: u32) void
             t.subAvgMs(.chain),
         },
     );
+    if (self.verify_rows_hist.hasAny()) {
+        var vrbuf: [384]u8 = undefined;
+        log.info("  [mtp-trace] {s}\n", .{self.verify_rows_hist.formatLine(&vrbuf)});
+    }
     t.reset();
 }
 

@@ -4,6 +4,7 @@ const api = @import("../tensor/api.zig");
 
 const Arr = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
+const rep_stage = @import("../rep_stage.zig");
 const kernel = mlp.kernel;
 
 pub const dk = 128;
@@ -347,6 +348,18 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
         const step_k = if (shared_step) try kernel(prefill.specs[0]) else try kernel(specs[1]);
+        const gdp_rep = rep_stage.repeatCount(.gdp);
+        if (gdp_rep > 1) {
+            @branchHint(.unlikely);
+            // Repeat N-1 times against a scratch state copy so `cache.state` is never double-updated.
+            const scratch_state = try api.copy(cache.state);
+            defer api.free(scratch_state);
+            const scratch_y = try fresh(&.{ rows, out_dim });
+            defer api.free(scratch_y);
+            const rep_g = rep_stage.enterCount(gdp_rep - 1);
+            defer rep_g.end();
+            try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ scratch_state, scratch_y });
+        }
         try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
     }
     cache.cold = false;

@@ -11,6 +11,7 @@ const attn_kernels = @import("../attn_kernels.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const rep_stage = @import("../rep_stage.zig");
 const std = @import("std");
 const device = @import("sushi_device");
 const mlx = @import("../tensor.zig");
@@ -468,7 +469,11 @@ fn splitAttnWith(
         .ratio = ratio,
         .dtype = .bfloat16,
     };
-    const out = (try splitKAttnDispatch(s, q_rope, blocks, arrays, attn_scale, key)) orelse return null;
+    const out = blk: {
+        const rep = rep_stage.enter(.qsa_attend);
+        defer rep.end();
+        break :blk (try splitKAttnDispatch(s, q_rope, blocks, arrays, attn_scale, key)) orelse return null;
+    };
     if (qsa_attn_engaged_bits.take(qsaWidthBucket(seq_len))) {
         log.info(
             "[qsa-attn] engaged (S={d} kv={d} quant={d}/gs{d} gqa={d} bk={d} nsplit={d} tgs={d})\n",

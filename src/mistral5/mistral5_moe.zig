@@ -5,6 +5,7 @@ const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
+const rep_stage = @import("../rep_stage.zig");
 
 pub const max_experts: c_int = 512;
 pub const max_top_k: u32 = 16;
@@ -65,6 +66,8 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     try cfg.addTemplate("TOPK", .{ .int = topk });
     try cfg.addTemplate("ROUTED_SCALE", .{ .int = @bitCast(opts.routed_scale) });
     try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
+    const rep = rep_stage.enter(.router);
+    defer rep.end();
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
@@ -289,6 +292,8 @@ pub fn gateLogits(shortcut: A, gate: A) !A {
     var cfg = gateConfig(dims[0], t);
     try cfg.addOutput(&.{ t, dims[0] }, .float32);
     const kernel = if (t < gate_mma_min_rows) try mlp.kernel(specs[3]) else try mlp.kernel(specs[4]);
+    const rep = rep_stage.enter(.router);
+    defer rep.end();
     return api.launch1(kernel, &.{ shortcut, gate }, &cfg);
 }
 

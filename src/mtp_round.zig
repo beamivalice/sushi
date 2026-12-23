@@ -1481,6 +1481,8 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     const v_rows: u16 = @intCast(@min(st.verify_len, std.math.maxInt(u16)));
     const prev_pp = mlx.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
     defer _ = mlx.engine.setPassPhase(prev_pp);
+    const record_rows = mtp_policy.verifyRowsEnabled();
+    const verify_watch: ?io_util.Stopwatch = if (!tracing and record_rows) io_util.Stopwatch.init(self.timer.io) else null;
     const tl_build_t0 = if (timeline.enabled()) timeline.nowNs() else 0;
     var verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
         self.ctx.lazy_ids = false;
@@ -1501,6 +1503,10 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
         self.mtp_trace.add(.verify, build_ns);
         self.mtp_trace.addSub(.build, build_ns);
         st.ph.reset();
+        self.verify_rows_hist.record(st.verify_len, build_ns);
+    } else if (verify_watch) |vw| {
+        var w = vw;
+        self.verify_rows_hist.record(st.verify_len, w.read());
     }
     const ple_lap = SubLap.start(tracing, self.timer.io);
     defer {
@@ -1546,10 +1552,11 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
     for (gens, states) |gen, st| st.verify_ctx = &gen.ctx;
     var row_ns: [MTP_GROUP_ROWS_MAX]u64 = undefined;
     var tracing_any = false;
+    const record_rows = mtp_policy.verifyRowsEnabled();
     for (states[0..n]) |st| {
         if (st.tracing) tracing_any = true;
     }
-    try xfm.forwardRowAxisVerify(rows[0..n], ctxs[0..n], out_logits[0..n], out_last[0..n], out_all[0..n], if (tracing_any) row_ns[0..n] else null, if (retain_rollback) rollback[0..n] else null);
+    try xfm.forwardRowAxisVerify(rows[0..n], ctxs[0..n], out_logits[0..n], out_last[0..n], out_all[0..n], if (tracing_any or record_rows) row_ns[0..n] else null, if (retain_rollback) rollback[0..n] else null);
     // Every row owns its outputs before any shift may fail, so the round's unwind frees them all.
     for (states[0..n], 0..) |st, i| {
         if (retain_rollback) st.verify_rollback = rollback[i];
@@ -1562,6 +1569,7 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
     var shifted_any = false;
     for (gens[0..n], states[0..n], 0..) |gen, st, i| {
         if (try gen.penaltyShiftRows(&st.verify_logits, st.verify_input)) shifted_any = true;
+        if (record_rows) gen.verify_rows_hist.record(st.verify_len, row_ns[i]);
         if (st.tracing) {
             gen.mtp_trace.add(.verify, row_ns[i]);
             const laps = xfm.spec.verify_laps;

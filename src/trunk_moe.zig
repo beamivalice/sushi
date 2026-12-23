@@ -16,6 +16,7 @@ const mlx_util = @import("tensor_util.zig");
 const ssm_cache = @import("ssm_cache.zig");
 const verify_moe = @import("verify_moe.zig");
 const moe_router = @import("moe_router.zig");
+const rep_stage = @import("rep_stage.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const expert_bf16 = @import("expert_bf16_kernels.zig");
 const moe_stream_compute = @import("moe_stream_compute.zig");
@@ -254,6 +255,8 @@ pub fn moeJoinedRouter(self: *Trunk, joined_input: mlx.mlx_array, total_tokens: 
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    const rep = rep_stage.enter(.router);
+    defer rep.end();
     return mw.router.apply(self.linearCtx(), router_x);
 }
 

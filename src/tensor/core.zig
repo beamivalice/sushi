@@ -192,6 +192,16 @@ pub var kernel_prof_hook: ?bool = null;
 pub var kernel_double_hook: ?[]const u8 = null;
 /// Tests set this; otherwise `SUSHI_ENGINE_POOL_PEAK_TRACE` decides, read once.
 pub var peak_trace_hook: ?bool = null;
+/// Active zero-barrier dispatch repeat count (`SUSHI_REP_STAGE` / `SUSHI_REP_N`). `1` = disabled.
+pub var rep_stage_n: u32 = 1;
+
+pub fn setRepStage(n: u32) u32 {
+    const prev = rep_stage_n;
+    const clamped: u32 = if (n > 1) n else 1;
+    rep_stage_n = clamped;
+    if (state) |*s| s.sched.pass_flags.rep_on = clamped > 1;
+    return prev;
+}
 
 /// An execution's passes on the arena: max dispatches per pass and max passes in flight. Tests set them.
 pub var execution_pass_bounds: pass_mod.PassBounds = .{};
@@ -1889,6 +1899,7 @@ pub fn pass() Error!metal.Pass {
         .kernel_prof_on = prof,
         .recording_on = rec,
         .doubling_on = dbl,
+        .rep_on = rep_stage_n > 1,
     };
     if (dry) return .{ .cmd = null, .encoder = null, .rec = &dry_rec };
     return s.sched.openPass(execEnv(s), prof);
@@ -1961,6 +1972,14 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
             p.dispatch(grid, group);
         }
     }
+    if (flags.rep_on) {
+        @branchHint(.unlikely);
+        var r: u32 = 1;
+        while (r < rep_stage_n) : (r += 1) {
+            s.sched.doubledLevel();
+            p.dispatch(grid, group);
+        }
+    }
 }
 
 /// `dispatch` with `grid` in threadgroups.
@@ -1978,6 +1997,14 @@ pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
         @branchHint(.unlikely);
         const hook = if (comptime build_options.test_seams) kernel_double_hook else null;
         if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatchGroups(grid, group);
+        }
+    }
+    if (flags.rep_on) {
+        @branchHint(.unlikely);
+        var r: u32 = 1;
+        while (r < rep_stage_n) : (r += 1) {
             s.sched.doubledLevel();
             p.dispatchGroups(grid, group);
         }

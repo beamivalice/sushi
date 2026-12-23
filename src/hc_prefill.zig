@@ -3,6 +3,7 @@ const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const testing = std.testing;
 const prefill_plan = @import("prefill_plan.zig");
+const rep_stage = @import("rep_stage.zig");
 
 const settings_resolve = @import("settings_resolve.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -90,7 +91,11 @@ pub fn norm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, iw: mlx.mlx_a
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(0), ins, cfg, s));
+    {
+        const rep = rep_stage.enter(.hc_prefill);
+        defer rep.end();
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(0), ins, cfg, s));
+    }
     var normalized = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(normalized);
     var stream = mlx.mlx_array_new();
@@ -157,7 +162,11 @@ pub fn mix(s: mlx.mlx_stream, up: mlx.mlx_array, normalized: mlx.mlx_array, batc
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(1), ins, cfg, s));
+    {
+        const rep = rep_stage.enter(.hc_prefill);
+        defer rep.end();
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(1), ins, cfg, s));
+    }
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));

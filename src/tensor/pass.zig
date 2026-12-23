@@ -817,7 +817,8 @@ pub const PassFlags = packed struct(u8) {
     kernel_prof_on: bool = false,
     recording_on: bool = false,
     doubling_on: bool = false,
-    _pad: u4 = 0,
+    rep_on: bool = false,
+    _pad: u3 = 0,
 };
 
 pub const Scheduler = struct {

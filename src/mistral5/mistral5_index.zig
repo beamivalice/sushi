@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
+const rep_stage = @import("../rep_stage.zig");
 
 const sparse = @import("../sparse_select.zig");
 pub const topk = 2048;
@@ -356,7 +357,11 @@ fn selectTile(s: api.Stream, fq: A, cache: A, weights: A, start: A, p0: c_int, t
     try cfg.addOutput(&.{ t, n }, .float32);
     try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
     try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
-    const scores = try api.launch1(kernel, &.{ fq, cache, weights, start }, &cfg);
+    const scores = blk: {
+        const rep = rep_stage.enter(.dsa_index);
+        defer rep.end();
+        break :blk try api.launch1(kernel, &.{ fq, cache, weights, start }, &cfg);
+    };
     defer api.free(scores);
     if (p0 < topk - 1) {
         const lens = try api.arange(@floatFromInt(p0 + 1), @floatFromInt(p0 + t + 1), 1, .int32);

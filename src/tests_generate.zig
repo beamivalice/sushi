@@ -52,6 +52,7 @@ test {
     _ = @import("mtp_tick.zig");
     _ = @import("prefill_job.zig");
     _ = @import("prefill_plan.zig");
+    _ = @import("rep_stage.zig");
     _ = @import("restore_dump.zig");
     _ = @import("row_store.zig");
     _ = @import("sampler_test.zig");

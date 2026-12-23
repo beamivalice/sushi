@@ -1021,6 +1021,13 @@ pub fn setPassPhase(now: PassPhase) PassPhase {
     core.pass_phase = now;
     return prev;
 }
+
+/// Sets the active zero-barrier dispatch repeat count for `SUSHI_REP_STAGE`, returning the previous count.
+/// Values `<= 1` disable repetition.
+pub fn setRepStage(n: u32) u32 {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_setRepStage", @TypeOf(setRepStage), .{n});
+    return core.setRepStage(n);
+}
 pub const trim = core.trim;
 pub const makeCopiesAhead = ops.makeCopiesAhead;
 

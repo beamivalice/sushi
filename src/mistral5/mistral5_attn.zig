@@ -5,6 +5,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
+const rep_stage = @import("../rep_stage.zig");
 
 const idx = @import("mistral5_index.zig");
 pub const fp8_row_bytes: c_int = 528;
@@ -249,6 +250,8 @@ fn dispatchCausal(
     const spec_base = if (slab) 6 else 1;
     if (p0 >= 255 or !usesSplit(t, n_heads, p0)) {
         const inputs = if (slab) [_]A{ q, cache, page_lut, ids orelse meta, meta } else [_]A{ q, cache, ids orelse meta, meta };
+        const rep = rep_stage.enter(.dsa_attend);
+        defer rep.end();
         return dispatchAttention(spec_base, &inputs, t, n_heads, fp8, p0, dst);
     }
 
