@@ -872,7 +872,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     host.hooks.free_vision_array(old);
                     slot.vision_embeddings.* = null;
                 }
-                sp.media = @as(MediaEncode, undefined);
+                sp.media = .{};
                 host.hooks.begin_media_encode(&sp.media.?, host.raw, slot.model, d, sp.vision_consumed, slot.cancelled) catch |e| {
                     sp.media = null;
                     return e;
