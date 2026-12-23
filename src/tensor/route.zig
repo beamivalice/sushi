@@ -1022,6 +1022,9 @@ pub fn setPassPhase(now: PassPhase) PassPhase {
     return prev;
 }
 
+/// Maximum in-pass dispatch repeat factor (`SUSHI_REP_STAGE` / `SUSHI_REP_N`).
+pub const max_repeat_n: u32 = core.max_repeat_n;
+
 /// Sets the active zero-barrier dispatch repeat count for `SUSHI_REP_STAGE`, returning the previous count.
 /// Values `<= 1` disable repetition.
 pub fn setRepStage(n: u32) u32 {

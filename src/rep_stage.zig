@@ -8,9 +8,10 @@
 //! Never wrap stages that accumulate into in-place residual buffers, increment atomic
 //! counters, or mutate recurrent KV/SSM state without a scratch target.
 const std = @import("std");
+const kernel_cells = @import("kernel_cells.zig");
 const route = @import("tensor/route.zig");
 
-pub const max_repeat_n: u32 = 64;
+pub const max_repeat_n: u32 = route.max_repeat_n;
 
 pub const Stage = enum(u4) {
     // dsv41
@@ -79,11 +80,13 @@ pub fn effectiveRepeatCount(mask: u16, n: u32, stage: Stage) u32 {
     return @min(n, max_repeat_n);
 }
 
-// Encoded atomic state:
+// Encoded atomic state (process-wide cell in `shared_cells.o` so `-Dunits` units share one state):
 //   0 => uninitialized
 //   1 => disabled (fast path)
 //   else => (mask << 8) | n   (n in 2..=64, mask != 0)
-var cached_state: std.atomic.Value(u32) = .init(0);
+fn stateCell() *std.atomic.Value(u32) {
+    return &kernel_cells.rep_stage_state_cell.get().cached_state;
+}
 
 fn encodeState(mask: u16, n: u32) u32 {
     if (mask == 0 or n <= 1) return 1;
@@ -92,14 +95,15 @@ fn encodeState(mask: u16, n: u32) u32 {
 }
 
 fn loadState() u32 {
-    const s = cached_state.load(.acquire);
+    const cell = stateCell();
+    const s = cell.load(.acquire);
     if (s != 0) return s;
     const stage_raw = std.c.getenv("SUSHI_REP_STAGE");
     const n_raw = std.c.getenv("SUSHI_REP_N");
     const mask = parseStageMask(if (stage_raw) |p| std.mem.span(p) else null);
     const n = parseRepeatN(if (n_raw) |p| std.mem.span(p) else null);
     const enc = encodeState(mask, n);
-    cached_state.store(enc, .release);
+    cell.store(enc, .release);
     return enc;
 }
 
@@ -146,11 +150,11 @@ fn enterSlow(n: u32) Guard {
 }
 
 pub fn setStateForTest(mask: u16, n: u32) u32 {
-    return cached_state.swap(encodeState(mask, n), .acq_rel);
+    return stateCell().swap(encodeState(mask, n), .acq_rel);
 }
 
 pub fn restoreStateForTest(prev: u32) void {
-    cached_state.store(prev, .release);
+    stateCell().store(prev, .release);
 }
 
 test "rep_stage: parses single, comma-separated, case-insensitive, and disabled env values" {

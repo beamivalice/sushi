@@ -192,12 +192,14 @@ pub var kernel_prof_hook: ?bool = null;
 pub var kernel_double_hook: ?[]const u8 = null;
 /// Tests set this; otherwise `SUSHI_ENGINE_POOL_PEAK_TRACE` decides, read once.
 pub var peak_trace_hook: ?bool = null;
+/// Maximum in-pass dispatch repeat factor (`SUSHI_REP_STAGE` / `SUSHI_REP_N`).
+pub const max_repeat_n: u32 = 64;
 /// Active in-pass dispatch repeat count (`SUSHI_REP_STAGE` / `SUSHI_REP_N`). `1` = disabled.
 var rep_stage_n: u32 = 1;
 
 pub fn setRepStage(n: u32) u32 {
     const prev = rep_stage_n;
-    const clamped = if (dryOn()) 1 else std.math.clamp(n, 1, @import("../rep_stage.zig").max_repeat_n);
+    const clamped = if (dryOn()) 1 else std.math.clamp(n, 1, max_repeat_n);
     rep_stage_n = clamped;
     if (state) |*s| s.sched.setRepeat(clamped);
     return prev;
