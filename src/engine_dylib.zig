@@ -551,9 +551,7 @@ fn drive(req: *Req) void {
         const nr = slot.waitNextTimeout(cancel_poll_ms) orelse continue;
         switch (nr) {
             .token => |t| {
-                delivered += 1;
-                if (!req.prefilled.load(.monotonic)) stopped = prefilled(req, slot, req.prompt.len);
-                if (!stopped) stopped = req.emit(.{ .kind = .tokens, .tokens = .of(&.{t}) }) == .stop;
+                stopped = deliverToken(req, slot, t, &delivered);
             },
             .done => break,
             .cancelled => {
@@ -623,6 +621,16 @@ fn formatPerfBracket(buf: []u8, prompt_tokens: u32, cached_tokens: u32, completi
     else
         std.fmt.bufPrint(buf, "prefill: {d:.1} tok/s, decode: {d:.1} tok/s", .{ p_tps, d_tps });
     return s catch buf[0..0];
+}
+
+fn deliverToken(req: *Req, slot: *const scheduler_mod.Slot, t: u32, delivered: *u32) bool {
+    var stopped = false;
+    if (!req.prefilled.load(.monotonic)) stopped = prefilled(req, slot, req.prompt.len);
+    if (!stopped) {
+        delivered.* += 1;
+        stopped = req.emit(.{ .kind = .tokens, .tokens = .of(&.{t}) }) == .stop;
+    }
+    return stopped;
 }
 
 fn prefilled(req: *Req, slot: *const scheduler_mod.Slot, prompt_len: usize) bool {
@@ -775,4 +783,56 @@ test "engine dylib: prefilled reports settled cached tokens even when prefill_pr
     try testing.expect(req.prefilled.load(.acquire));
     try testing.expectEqual(@as(u32, 128), cap.prompt_tokens);
     try testing.expectEqual(@as(u32, 96), cap.cached);
+}
+
+test "engine dylib: stopping on prefilled reports zero delivered tokens" {
+    const Capture = struct {
+        prefill_action: abi.Action = .stop,
+        token_action: abi.Action = .go,
+        tokens_emitted: u32 = 0,
+        fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev.kind) {
+                .prefilled => return self.prefill_action,
+                .tokens => {
+                    self.tokens_emitted += 1;
+                    return self.token_action;
+                },
+                else => return .go,
+            }
+        }
+    };
+    var prompt = [_]u32{ 1, 2, 3 };
+    var cap: Capture = .{ .prefill_action = .stop };
+    var req: Req = .{
+        .id = 8,
+        .sink = .{ .ctx = &cap, .event = &Capture.onEvent },
+        .prompt = &prompt,
+        .eos = &.{},
+        .max_tokens = 4,
+        .sampling = .{},
+        .no_drafts = false,
+    };
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
+    slot.prompt_tokens = 3;
+    var delivered: u32 = 0;
+    try testing.expect(deliverToken(&req, &slot, 42, &delivered));
+    try testing.expectEqual(@as(u32, 0), cap.tokens_emitted);
+    try testing.expectEqual(@as(u32, 0), delivered);
+
+    // When prefilled continues and the token sink stops after receiving the token, delivered == 1.
+    var cap2: Capture = .{ .prefill_action = .go, .token_action = .stop };
+    var req2: Req = .{
+        .id = 9,
+        .sink = .{ .ctx = &cap2, .event = &Capture.onEvent },
+        .prompt = &prompt,
+        .eos = &.{},
+        .max_tokens = 4,
+        .sampling = .{},
+        .no_drafts = false,
+    };
+    var delivered2: u32 = 0;
+    try testing.expect(deliverToken(&req2, &slot, 42, &delivered2));
+    try testing.expectEqual(@as(u32, 1), cap2.tokens_emitted);
+    try testing.expectEqual(@as(u32, 1), delivered2);
 }
