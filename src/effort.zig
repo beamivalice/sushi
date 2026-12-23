@@ -112,6 +112,15 @@ pub const Row = effort_types.Row;
 pub const Table = effort_types.Table;
 pub const Arms = effort_types.Arms;
 
+/// Whether `f`'s arch chat face is registered at runtime (guards `-Dunits=true -Darchs=<subset>`
+/// where arch-independent units compile with all `families` enabled at comptime, but only linked
+/// archs register their `ChatVTable` at startup).
+pub fn isRegistered(f: Family) bool {
+    return switch (f) {
+        inline else => |c| arch_chat.tableSpec(@tagName(c)) != null,
+    };
+}
+
 /// A family's engine-own table (its arch's). Its built-in folds are served at a near word, with a notice.
 pub fn builtin(f: Family) Table {
     return f.spec().table;
@@ -120,7 +129,10 @@ pub fn builtin(f: Family) Table {
 fn builtinArms() *const [all_families.len]Arms {
     const st = shared();
     if (!st.builtin_arms_ready.load(.acquire)) {
-        for (families) |f| st.builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
+        for (families) |f| {
+            if (!isRegistered(f)) continue;
+            st.builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
+        }
         st.builtin_arms_ready.store(true, .release);
     }
     return &st.builtin_arms_buf;
@@ -826,4 +838,45 @@ test "effort.servable guarantees checkTable passes for fold rows and sends=.none
             }
         }
     }
+}
+
+test "effort: unregistered arch family under -Dunits -Darchs subset does not panic in builtinArms" {
+    const chat_vtable = @import("arch/chat_vtable.zig");
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "step5")) return;
+    chat_vtable.ensureRegistered();
+    const tbl = chat_vtable.table_cell.get();
+    const saved_entries = tbl.entries;
+    const saved_ordered = tbl.ordered;
+    const saved_count = tbl.count;
+    const st = shared();
+    const saved_ready = st.builtin_arms_ready.load(.acquire);
+    const saved_buf = st.builtin_arms_buf;
+    defer {
+        tbl.entries = saved_entries;
+        tbl.ordered = saved_ordered;
+        tbl.count = saved_count;
+        st.builtin_arms_buf = saved_buf;
+        st.builtin_arms_ready.store(saved_ready, .release);
+    }
+
+    // Drop qwen4 from the runtime chat_vtable (simulating `-Dunits=true -Darchs=step5`).
+    const qwen_idx = @intFromEnum(@field(arch_meta.Tag, "qwen4"));
+    tbl.entries[qwen_idx] = null;
+    var n: usize = 0;
+    for (tbl.entries) |opt| {
+        if (opt) |vt| {
+            tbl.ordered[n] = vt;
+            n += 1;
+        }
+    }
+    tbl.count = n;
+    st.builtin_arms_ready.store(false, .release);
+
+    // Calling effortArms for a registered arch must not panic on unregistered families.
+    try testing.expect(!isRegistered(.qwen4_exp));
+    try testing.expect(!isRegistered(.qwen4_moe));
+    try testing.expect(isRegistered(.step5_vl));
+    const arms = effortArms("step5_vl") orelse return error.TestUnexpectedResult;
+    try testing.expect(arms.len > 0);
+    try testing.expect(effortArms("qwen4_exp") == null);
 }

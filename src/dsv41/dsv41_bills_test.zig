@@ -3557,9 +3557,9 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
     }
 
     // Behavioral round-trip: Tap.init -> Model.tapSink() -> callInput/callRoutes/callExpertAct marshals
-    // both Known errors (OutOfMemory) and unknown errors (StageTapOutOfOrder -> EngineFailed + err_name.last()).
+    // both Known errors (OutOfMemory, StageTapOutOfOrder) and unknown errors (SyntheticUnmappedTapFault -> EngineFailed + err_name.last()).
     const ProbeTap = struct {
-        mode: enum { ok, oom, unmapped } = .ok,
+        mode: enum { ok, oom, mapped_tap, unmapped } = .ok,
         calls: usize = 0,
         fn input(raw: *anyopaque, _: usize, _: types.TapKind, _: mlx.mlx_array) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3567,7 +3567,8 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
             return switch (self.mode) {
                 .ok => {},
                 .oom => error.OutOfMemory,
-                .unmapped => error.StageTapOutOfOrder,
+                .mapped_tap => error.StageTapOutOfOrder,
+                .unmapped => error.SyntheticUnmappedTapFault,
             };
         }
         fn routes(raw: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {
@@ -3578,7 +3579,11 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
         fn expertAct(raw: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            if (self.mode == .unmapped) return error.StageTapOutOfOrder;
+            return switch (self.mode) {
+                .mapped_tap => error.StageTapOutOfOrder,
+                .unmapped => error.SyntheticUnmappedTapFault,
+                else => {},
+            };
         }
     };
     var probe: ProbeTap = .{};
@@ -3595,11 +3600,15 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
     try expectError(error.OutOfMemory, sink.callInput(0, .ffn_in, none));
     try expectError(error.OutOfMemory, sink.callRoutes(0, none, none));
 
+    probe.mode = .mapped_tap;
+    try expectError(error.StageTapOutOfOrder, sink.callInput(0, .dspark_in, none));
+    try expectError(error.StageTapOutOfOrder, sink.callExpertAct(0, none, none));
+
     probe.mode = .unmapped;
     try expectError(error.EngineFailed, sink.callInput(0, .dspark_in, none));
-    try std.testing.expectEqualStrings("StageTapOutOfOrder", err_name.last());
+    try std.testing.expectEqualStrings("SyntheticUnmappedTapFault", err_name.last());
     try expectError(error.EngineFailed, sink.callExpertAct(0, none, none));
-    try std.testing.expectEqualStrings("StageTapOutOfOrder", err_name.last());
+    try std.testing.expectEqualStrings("SyntheticUnmappedTapFault", err_name.last());
 
     // 2. dsv41.o must route `fixSpec` through `dsv41_forward_call.Sigs` instead of invoking `hk.fix_spec` raw anyerror!void across units.
     try std.testing.expect(@hasDecl(fwd_call.Sigs, "fixSpec"));
