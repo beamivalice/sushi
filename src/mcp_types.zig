@@ -67,14 +67,121 @@ pub const LoadedModelQuery = union(enum) {
     model_not_loaded,
 };
 
+pub const FastModelStatusAbi = extern struct {
+    has_configured: bool = false,
+    configured_len: usize = 0,
+    has_active: bool = false,
+    active_len: usize = 0,
+    mode: u8 = 0,
+};
+
+pub const LoadedModelQueryAbi = extern struct {
+    tag: u8 = 1, // 0 = ok, 1 = no_model_loaded, 2 = model_not_loaded
+    id_len: usize = 0,
+    has_max_context_tokens: bool = false,
+    max_context_tokens: u64 = 0,
+};
+
+pub const BoardSpawnDefaultsAbi = extern struct {
+    compact_threshold_pct: u8 = DEFAULT_COMPACT_THRESHOLD_PCT,
+    max_turns: u64 = MAX_TURNS_PER_BURST,
+    access_mode: u8 = 0, // 0 = read_only, 1 = full_access
+};
+
+pub const ResolveFastModelFn = *const fn (ctx: ?*anyopaque, primary_ptr: [*]const u8, primary_len: usize, out_ptr: [*]u8, out_cap: usize, out_len: *usize) callconv(.c) bool;
+pub const FastModelStatusFn = *const fn (ctx: ?*anyopaque, cfg_ptr: [*]u8, cfg_cap: usize, active_ptr: [*]u8, active_cap: usize, out: *FastModelStatusAbi) callconv(.c) void;
+pub const ResolveLoadedModelFn = *const fn (ctx: ?*anyopaque, req_ptr: ?[*]const u8, req_len: usize, out_id_ptr: [*]u8, out_id_cap: usize, out: *LoadedModelQueryAbi) callconv(.c) void;
+pub const BoardDefaultsFn = *const fn (ctx: ?*anyopaque, out: *BoardSpawnDefaultsAbi) callconv(.c) void;
+
 /// Optional host-server callbacks wired by `server.zig` once `ModelRegistry` is live (and cleared before
 /// `ModelRegistry` teardown). Keeps `src/mcp/*` 100% MLX-free and host-testable.
 pub const ServerHooks = struct {
     ctx: ?*anyopaque = null,
-    resolve_fast_model: ?*const fn (ctx: ?*anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 = null,
-    fast_model_status: ?*const fn (ctx: ?*anyopaque, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution = null,
-    resolve_loaded_model: ?*const fn (ctx: ?*anyopaque, requested: ?[]const u8, out_id_buf: []u8) LoadedModelQuery = null,
-    board_defaults: ?*const fn (ctx: ?*anyopaque) BoardSpawnDefaults = null,
+    resolve_fast_model: ?ResolveFastModelFn = null,
+    fast_model_status: ?FastModelStatusFn = null,
+    resolve_loaded_model: ?ResolveLoadedModelFn = null,
+    board_defaults: ?BoardDefaultsFn = null,
+
+    fn copyToOut(dst_ptr: [*]u8, dst_cap: usize, s: []const u8) ?usize {
+        if (s.len > dst_cap) return null;
+        if (s.len > 0 and s.ptr != dst_ptr) {
+            const dst_addr = @intFromPtr(dst_ptr);
+            const src_addr = @intFromPtr(s.ptr);
+            if (src_addr < dst_addr) {
+                std.mem.copyBackwards(u8, dst_ptr[0..s.len], s);
+            } else {
+                std.mem.copyForwards(u8, dst_ptr[0..s.len], s);
+            }
+        }
+        return s.len;
+    }
+
+    pub fn wrapResolveFastModel(comptime f: fn (?*anyopaque, []const u8, []u8) ?[]const u8) ResolveFastModelFn {
+        return struct {
+            fn call(ctx: ?*anyopaque, primary_ptr: [*]const u8, primary_len: usize, out_ptr: [*]u8, out_cap: usize, out_len: *usize) callconv(.c) bool {
+                if (f(ctx, primary_ptr[0..primary_len], out_ptr[0..out_cap])) |s| {
+                    if (copyToOut(out_ptr, out_cap, s)) |n| {
+                        out_len.* = n;
+                        return true;
+                    }
+                }
+                out_len.* = 0;
+                return false;
+            }
+        }.call;
+    }
+
+    pub fn wrapFastModelStatus(comptime f: fn (?*anyopaque, []u8, []u8) fast_model.FastModelResolution) FastModelStatusFn {
+        return struct {
+            fn call(ctx: ?*anyopaque, cfg_ptr: [*]u8, cfg_cap: usize, active_ptr: [*]u8, active_cap: usize, out: *FastModelStatusAbi) callconv(.c) void {
+                const res = f(ctx, cfg_ptr[0..cfg_cap], active_ptr[0..active_cap]);
+                const cfg_len = if (res.configured) |c| copyToOut(cfg_ptr, cfg_cap, c) else null;
+                const act_len = if (res.active) |a| copyToOut(active_ptr, active_cap, a) else null;
+                out.* = .{
+                    .has_configured = cfg_len != null,
+                    .configured_len = cfg_len orelse 0,
+                    .has_active = act_len != null,
+                    .active_len = act_len orelse 0,
+                    .mode = @intFromEnum(res.mode),
+                };
+            }
+        }.call;
+    }
+
+    pub fn wrapResolveLoadedModel(comptime f: fn (?*anyopaque, ?[]const u8, []u8) LoadedModelQuery) ResolveLoadedModelFn {
+        return struct {
+            fn call(ctx: ?*anyopaque, req_ptr: ?[*]const u8, req_len: usize, out_id_ptr: [*]u8, out_id_cap: usize, out: *LoadedModelQueryAbi) callconv(.c) void {
+                const req: ?[]const u8 = if (req_ptr) |p| p[0..req_len] else null;
+                switch (f(ctx, req, out_id_ptr[0..out_id_cap])) {
+                    .ok => |ok| if (copyToOut(out_id_ptr, out_id_cap, ok.id)) |n| {
+                        out.* = .{
+                            .tag = 0,
+                            .id_len = n,
+                            .has_max_context_tokens = ok.max_context_tokens != null,
+                            .max_context_tokens = ok.max_context_tokens orelse 0,
+                        };
+                    } else {
+                        out.* = .{ .tag = 2 };
+                    },
+                    .no_model_loaded => out.* = .{ .tag = 1 },
+                    .model_not_loaded => out.* = .{ .tag = 2 },
+                }
+            }
+        }.call;
+    }
+
+    pub fn wrapBoardDefaults(comptime f: fn (?*anyopaque) BoardSpawnDefaults) BoardDefaultsFn {
+        return struct {
+            fn call(ctx: ?*anyopaque, out: *BoardSpawnDefaultsAbi) callconv(.c) void {
+                const d = f(ctx);
+                out.* = .{
+                    .compact_threshold_pct = d.compact_threshold_pct,
+                    .max_turns = d.max_turns,
+                    .access_mode = @intFromEnum(d.access_mode),
+                };
+            }
+        }.call;
+    }
 };
 
 comptime {

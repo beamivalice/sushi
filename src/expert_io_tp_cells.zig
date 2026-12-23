@@ -77,7 +77,7 @@ pub const expert_plan_state_cell = shared_cell.SharedOwned(
     .{},
 );
 
-pub const OnLostFn = *const fn () void;
+pub const OnLostFn = *const fn () callconv(.c) void;
 pub const QueueErrorInt = @TypeOf(@intFromError(error.TpLost));
 
 /// Lock-free first-error name latch shared across `.o` compile units via `Shared(TpHotState)`.

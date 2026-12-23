@@ -379,7 +379,7 @@ test "admission combines Qwen and peer-model reservations in either order" {
     var b = a;
     b.model = &peer;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = @import("../scheduler/services.zig").AdmissionHooks.wrapNumbers(Probe.numbers);
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};

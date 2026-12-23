@@ -834,7 +834,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     try testing.expect(hc.last_restored_entry_id != 0);
 
     const Never = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             _ = ctx;
             return false;
         }
@@ -910,7 +910,7 @@ test "a trivial share of a whole session is a LIEN, and the admission pass gets 
 
     // ...so the admission pass reclaims it, and reclaims real bytes.
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -953,7 +953,7 @@ test "a PROPORTIONATE share still restores, and is still protected" {
     try t.expect(hc.last_restored_entry_id != 0);
 
     const Never = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             _ = ctx;
             return false;
         }
@@ -1037,7 +1037,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
 
     // The admission pass takes the decoy first, then the entry that delivered nothing.
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -1171,7 +1171,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
 
     // ...and the admission pass gets real bytes back for it.
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -1226,7 +1226,7 @@ test "the admission pass weighs an eviction after the GPU work still reading the
     src_live = false;
 
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -1979,7 +1979,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
 
     // Eviction cannot take it.
     const Never = struct {
-        fn fits(_: ?*anyopaque) bool {
+        fn fits(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
     };
@@ -2230,7 +2230,7 @@ test "HotPrefixCache: entries evicted to admit a prefill are hot-tier evictions"
     defer cache.deinit();
     try appendCounterStubs(&cache);
     const Never = struct {
-        fn call(_: ?*anyopaque) bool {
+        fn call(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
     };
@@ -2740,7 +2740,7 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
     // Prefiller 1 restores its saved record and runs eviction: A must stay protected despite its bumped last_used!
     hc.setLastRestored(saved1);
     const Never = struct {
-        fn call(_: ?*anyopaque) bool {
+        fn call(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
     };

@@ -2174,6 +2174,32 @@ pub inline fn checkOut(comptime E: type, ok: bool, err_name_val: []const u8) (E 
     if (!ok) return toErrorSet(E, err_name_val);
 }
 
+/// Cross-unit C-ABI error-safe void return value for `callconv(.c)` callbacks.
+pub const CResult = extern struct {
+    ok: bool = true,
+    err_ptr: [*]const u8 = "",
+    err_len: usize = 0,
+
+    pub inline fn success() CResult {
+        return .{ .ok = true };
+    }
+
+    pub inline fn fail(err: anyerror) CResult {
+        const name = format(err);
+        return .{ .ok = false, .err_ptr = name.ptr, .err_len = name.len };
+    }
+
+    pub inline fn from(res: anyerror!void) CResult {
+        res catch |err| return fail(err);
+        return success();
+    }
+
+    pub inline fn unwrap(self: CResult) Known!void {
+        if (self.ok) return;
+        return toError(self.err_ptr[0..self.err_len]);
+    }
+};
+
 /// Cross-unit error-safe return value for vtable function pointers (`ArchVTable`, `ChatVTable`,
 /// `ssm_cache.ReplayVTable`, `ssm_cache.AuxHooks`). Marshals errors by `@errorName` slice instead
 /// of raw `u16` `anyerror` IDs so callers in another `.o` unit recover the exact error via `unwrap()`.

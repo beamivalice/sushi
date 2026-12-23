@@ -10,6 +10,7 @@ const io_util = @import("io_util.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
 const mt = @import("media_types.zig");
+const media_state = @import("media_state.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
@@ -82,7 +83,7 @@ pub const MediaEncode = struct {
         self.req.images = self.pix;
         self.req.videos = self.vids;
         self.req.order = self.order;
-        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
+        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| media_state.VisionHooks.callEncodeBill(bill, cfg, self.images, self.videos, rows) else 0;
         self.run = EncodeRun.begin(ctx, &self.req);
     }
 
@@ -143,7 +144,7 @@ pub const MediaEncode = struct {
             // A refusal for memory is the request's own 503, as a prefill's is.
             if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
             if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
-            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.ctx.vision.fit_fault) |f| f(cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
+            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.ctx.vision.fit_fault) |f| media_state.VisionHooks.callFitFault(f, cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
             refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
             return error.MediaRefused;
         }
@@ -321,7 +322,7 @@ fn estimatedDecodedPatchBytes(src: VisionImagePixels, config: ?*const model_mod.
 }
 
 /// An `undecoded` image's file to its pixels; null cannot decode.
-pub const ImageDecodeFn = *const fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat_mod.ImageData;
+pub const ImageDecodeFn = media_state.VisionImageDecodeFn;
 
 /// Decodes the `undecoded` images of a request `decode_workers` at a time, one thread each, and frees
 /// each decoded image once its reader (the media key, the tower call) is done with it: a request of
@@ -365,7 +366,7 @@ pub const ImageDecodeWindow = struct {
                         w.skipped[i] = true;
                         continue;
                     };
-                    w.slots[i] = decode(w.allocator, src.pixels, config);
+                    w.slots[i] = media_state.VisionHooks.callImageDecode(decode, w.allocator, src.pixels, config);
                 }
             }
         }
@@ -408,7 +409,7 @@ pub const ImageDecodeWindow = struct {
             self.skipped[slot_idx] = false;
             const started = nowNs();
             if (self.decode) |decode| if (self.config) |config| {
-                self.slots[slot_idx] = decode(self.allocator, src.pixels, config);
+                self.slots[slot_idx] = media_state.VisionHooks.callImageDecode(decode, self.allocator, src.pixels, config);
             };
             self.decode_ns += nowNs() - started;
         }
@@ -833,7 +834,7 @@ test "H-01: ImageDecodeWindow bounds concurrent decoded patch buffers for large 
     var w = ImageDecodeWindow{
         .allocator = testing.allocator,
         .config = &cfg,
-        .decode = Probe.decode,
+        .decode = media_state.VisionHooks.wrapImageDecode(Probe.decode),
         .images = &images,
     };
     defer w.deinit();
@@ -879,7 +880,7 @@ test "ImageDecodeWindow skips cached undecoded images and lazily decodes if evic
     var w = ImageDecodeWindow{
         .allocator = testing.allocator,
         .config = &cfg,
-        .decode = Probe.decode,
+        .decode = media_state.VisionHooks.wrapImageDecode(Probe.decode),
         .images = &images,
         .emb_cache = &cache,
     };
@@ -974,7 +975,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     const sch = EncodeContext{
         .allocator = testing.allocator,
         .io = testing.io,
-        .vision = .{ .image_decode = Probe.decode },
+        .vision = .{ .image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decode) },
     };
 
     var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_patch = 16, .qv_temporal_patch = 2 };

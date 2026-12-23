@@ -1300,7 +1300,7 @@ const FolderFixture = struct {
         model_settings.shared().launch_locks.models_dir.pin("{s}", .{self.root});
         const found = try md.discoverModelsMany(io, testing.allocator, &.{self.root});
         self.reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, found, 2, 0, null);
-        self.reg.load_gate = &loadGate;
+        self.reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
         self.prev_reg = server_state.shared().global_registry;
         server_state.shared().global_registry = self.reg;
     }
@@ -1458,7 +1458,7 @@ test "downloads: a loaded pack folder renamed in case only still refuses an upda
     s.prev = server_state.shared().global_registry;
     server_state.shared().global_registry = s.reg;
     defer s.deinit();
-    s.reg.load_gate = &loadGate;
+    s.reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
     const e = s.reg.peek("beamster/Pack") orelse return error.PackNotDiscovered;
     e.state = .ready;
     defer e.state = .unloaded;
@@ -1508,7 +1508,7 @@ test "downloads: a symlinked models folder pointed at a stopped pull's copy: the
     s.prev = server_state.shared().global_registry;
     server_state.shared().global_registry = s.reg;
     defer s.deinit();
-    s.reg.load_gate = &loadGate;
+    s.reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
     const e = s.reg.peek("beamster/P") orelse return error.PackNotDiscovered;
     try s.tmp.dir.deleteFile(io, "models");
     try s.tmp.dir.symLink(io, "diskB", "models", .{ .is_directory = true });
@@ -1812,7 +1812,7 @@ test "downloads: the boot's startup load refuses a folder a stopped pull left" {
     const root = rb[0..try tmp.dir.realPath(io, &rb)];
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
-    reg.load_gate = &loadGate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
     // `--model <folder>` registers its folder whatever discovery lists.
     const pack = try std.fmt.allocPrint(testing.allocator, "{s}/beamster/Legacy", .{root});
     defer testing.allocator.free(pack);

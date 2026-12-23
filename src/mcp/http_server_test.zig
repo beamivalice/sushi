@@ -1525,9 +1525,9 @@ test "mcp_http_server: 1.10 fleet endpoints (namer/suggest, spawn, enriched work
         .mcp_root = root_real,
         .server_hooks = .{
             .ctx = &hstate,
-            .fast_model_status = HookState.fastStatus,
-            .resolve_loaded_model = HookState.resolveLoaded,
-            .board_defaults = HookState.defaults,
+            .fast_model_status = sut.ServerHooks.wrapFastModelStatus(HookState.fastStatus),
+            .resolve_loaded_model = sut.ServerHooks.wrapResolveLoadedModel(HookState.resolveLoaded),
+            .board_defaults = sut.ServerHooks.wrapBoardDefaults(HookState.defaults),
         },
     });
     defer srv.stopAndDeinit();

@@ -28,6 +28,7 @@ const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const sched = @import("arch/sched.zig");
 const slot_admission = @import("slot_admission.zig");
 const slot_outcome = @import("slot_outcome.zig");
+const services_mod = @import("scheduler/services.zig");
 const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("media_types.zig");
 const scheduler = @import("scheduler.zig");
@@ -2628,7 +2629,7 @@ test "a cold load ended before the inference thread takes it returns its model a
     Gate.reg_ = reg;
     Gate.sch_ = &sch;
     Gate.failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    reg.load_gate = Gate.check;
+    reg.load_gate = ModelRegistry.wrapLoadGate(Gate.check);
 
     // Refused at the queue: the shutdown was asked, or the queue could not grow.
     var shutdown_flag = std.atomic.Value(bool).init(false);
@@ -2690,7 +2691,7 @@ test "ensureLoaded: a load whose files fail to read stores the failure only on a
         }
     };
     Meanwhile.r = reg;
-    reg.load_gate = Meanwhile.gate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(Meanwhile.gate);
     for ([_]model_registry_mod.LoadState{ .ready, .loading }) |state| {
         Meanwhile.to = state;
         try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
@@ -2995,7 +2996,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
         }
     };
     Gate.r = reg;
-    reg.load_gate = Gate.check;
+    reg.load_gate = ModelRegistry.wrapLoadGate(Gate.check);
     try expectError(error.PackDownloading, sch.ensureLoadedFresh("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
     try testing.expectEqualStrings("TrellisShardStampMismatch", target.error_name.?);
@@ -4711,13 +4712,13 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
     try testing.expect(sch_b.services.shutdown_flag == null);
 
     sch_a.services = .{
-        .admission = .{ .fits = &Probes.fitsTrue },
-        .activity = .{ .note_activity = &Probes.noteA },
+        .admission = .{ .fits = services_mod.AdmissionHooks.wrapFits(Probes.fitsTrue) },
+        .activity = .{ .note_activity = services_mod.ActivityHooks.wrapNoteActivity(Probes.noteA) },
         .shutdown_flag = &shutdown_a,
     };
     sch_b.services = .{
-        .admission = .{ .fits = &Probes.fitsFalse },
-        .activity = .{ .note_activity = &Probes.noteB },
+        .admission = .{ .fits = services_mod.AdmissionHooks.wrapFits(Probes.fitsFalse) },
+        .activity = .{ .note_activity = services_mod.ActivityHooks.wrapNoteActivity(Probes.noteB) },
         .shutdown_flag = &shutdown_b,
     };
 
@@ -4725,8 +4726,10 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
     sch_b.setCancelAfterChunksForTest(2);
 
     var cfg: model_mod.ModelConfig = .{};
-    try testing.expect(sch_a.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try testing.expect(!sch_b.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    const dense = trunk.KVQuantConfig.dense;
+    const empty_cp: services_mod.CheckpointPlan = .{};
+    try testing.expect(sch_a.services.admission.fits.?(&cfg, 0, 8, &dense, false, 0, 0, false, false, &empty_cp));
+    try testing.expect(!sch_b.services.admission.fits.?(&cfg, 0, 8, &dense, false, 0, 0, false, false, &empty_cp));
     try testing.expect(!sch_a.services.shutdownRequested());
     try testing.expect(sch_b.services.shutdownRequested());
 
@@ -4756,8 +4759,8 @@ test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the se
 
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.storage = .{
-        .disk_ask = &bills_policy.diskAskFor,
-        .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
+        .disk_ask = services_mod.StorageHooks.wrapDiskAsk(bills_policy.diskAskFor),
+        .effective_ssm_stride = services_mod.StorageHooks.wrapEffectiveSsmStride(bills_policy.effectiveSsmCheckpointStride),
     };
     var cfg: model_mod.ModelConfig = .{};
 
@@ -6610,7 +6613,7 @@ test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on f
     const Hook = struct {
         var calls: std.atomic.Value(u32) = .init(0);
         var saw_shutdown_false: std.atomic.Value(bool) = .init(false);
-        fn run() void {
+        fn run() callconv(.c) void {
             _ = calls.fetchAdd(1, .acq_rel);
             if (!runtime_state.shared().shutdown_requested.load(.acquire)) {
                 saw_shutdown_false.store(true, .release);

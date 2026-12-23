@@ -26,6 +26,7 @@ const plan_host = @import("../tensor/plan/plan_host.zig");
 const fixed_ring = plan_host.fixed_ring;
 const tp_mod = @import("../tp_types.zig");
 const unit_call = @import("../unit_call.zig");
+const err_name = @import("../err_name.zig");
 const step5_config = @import("step5_config.zig");
 const step5_bill = @import("step5_bill.zig");
 
@@ -725,7 +726,7 @@ pub const Layer = struct {
 };
 
 /// Calibration tap points for `step5_layer_major.zig` (STQ/AWQ/Hessian capture).
-pub const TapKind = enum {
+pub const TapKind = enum(u8) {
     attn_in,
     o_in,
     ffn_in,
@@ -735,9 +736,45 @@ pub const TapKind = enum {
 
 pub const Tap = struct {
     ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, picks: []const u32, weights: Arr) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts: []const u32) anyerror!void,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) callconv(.c) err_name.CResult,
+    routes: *const fn (ctx: *anyopaque, layer: usize, picks_ptr: [*]const u32, picks_len: usize, weights: Arr) callconv(.c) err_name.CResult,
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts_ptr: [*]const u32, experts_len: usize) callconv(.c) err_name.CResult,
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
+
+    pub fn init(
+        ctx: *anyopaque,
+        comptime input_fn: anytype,
+        comptime routes_fn: anytype,
+        comptime expert_act_fn: anytype,
+    ) Tap {
+        const Wrap = struct {
+            fn input(c: *anyopaque, layer: usize, kind: TapKind, x: Arr) callconv(.c) err_name.CResult {
+                return err_name.CResult.from(input_fn(c, layer, kind, x));
+            }
+            fn routes(c: *anyopaque, layer: usize, picks_ptr: [*]const u32, picks_len: usize, weights: Arr) callconv(.c) err_name.CResult {
+                return err_name.CResult.from(routes_fn(c, layer, picks_ptr[0..picks_len], weights));
+            }
+            fn expertAct(c: *anyopaque, layer: usize, act: Arr, experts_ptr: [*]const u32, experts_len: usize) callconv(.c) err_name.CResult {
+                return err_name.CResult.from(expert_act_fn(c, layer, act, experts_ptr[0..experts_len]));
+            }
+        };
+        return .{ .ctx = ctx, .input = Wrap.input, .routes = Wrap.routes, .expert_act = Wrap.expertAct };
+    }
+
+    pub inline fn callInput(self: *const Tap, layer: usize, kind: TapKind, x: Arr) !void {
+        return self.input(self.ctx, layer, kind, x).unwrap();
+    }
+
+    pub inline fn callRoutes(self: *const Tap, layer: usize, picks: []const u32, weights: Arr) !void {
+        return self.routes(self.ctx, layer, picks.ptr, picks.len, weights).unwrap();
+    }
+
+    pub inline fn callExpertAct(self: *const Tap, layer: usize, act: Arr, experts: []const u32) !void {
+        return self.expert_act(self.ctx, layer, act, experts.ptr, experts.len).unwrap();
+    }
 };
 
 pub const At = struct {
@@ -745,7 +782,7 @@ pub const At = struct {
     layer: usize,
 
     pub fn input(at: ?At, kind: TapKind, x: Arr) !void {
-        if (at) |a| try a.tap.input(a.tap.ctx, a.layer, kind, x);
+        if (at) |a| try a.tap.callInput(a.layer, kind, x);
     }
 };
 
@@ -839,45 +876,59 @@ pub const Tower = struct {
         return @as(usize, h2) * w2;
     }
 
+    /// Transfers ownership of `out` and any captured `stages` handles into `o`.
+    /// Registers the stage cleanup BEFORE `o.own(out)` and advances each handle's
+    /// consumption cursor BEFORE passing it to `o.own` (which frees on `GraphTooLarge`).
+    pub fn adoptEncodeOutput(o: *Ops, out: Arr, blk_len: usize, stages: ?*VisionStages) !Arr {
+        if (stages) |st| {
+            const blk_count = @min(blk_len, st.blocks.len);
+            var ln_pre = st.ln_pre;
+            var blk_next: usize = 0;
+            var vision_out = st.vision_out;
+            var down1_out = st.down1_out;
+            var down2_out = st.down2_out;
+            errdefer {
+                if (ln_pre) |a| if (a.ctx != null) api.free(a);
+                for (st.blocks[blk_next..blk_count]) |a| if (a.ctx != null) api.free(a);
+                if (vision_out) |a| if (a.ctx != null) api.free(a);
+                if (down1_out) |a| if (a.ctx != null) api.free(a);
+                if (down2_out) |a| if (a.ctx != null) api.free(a);
+                st.ln_pre = null;
+                for (st.blocks) |*slot| slot.* = .{ .ctx = null };
+                st.vision_out = null;
+                st.down1_out = null;
+                st.down2_out = null;
+            }
+            const owned = try o.own(out);
+            if (ln_pre) |a| {
+                ln_pre = null;
+                _ = try o.own(a);
+            }
+            while (blk_next < blk_count) {
+                const a = st.blocks[blk_next];
+                blk_next += 1;
+                _ = try o.own(a);
+            }
+            if (vision_out) |a| {
+                vision_out = null;
+                _ = try o.own(a);
+            }
+            if (down1_out) |a| {
+                down1_out = null;
+                _ = try o.own(a);
+            }
+            if (down2_out) |a| {
+                down2_out = null;
+                _ = try o.own(a);
+            }
+            return owned;
+        }
+        return o.own(out);
+    }
+
     pub fn encodeImages(self: *const Tower, o: *Ops, pixel_values: Arr, stages: ?*VisionStages) !Arr {
         const out = try callCore("visionTowerEncodeImages", .{ self, o.s, pixel_values, stages });
-        const owned = try o.own(out);
-        if (stages) |st| {
-            const blk_count = @min(self.blocks.len, st.blocks.len);
-            var owned_ln = false;
-            var owned_blks: usize = 0;
-            var owned_vis = false;
-            var owned_d1 = false;
-            var owned_d2 = false;
-            errdefer {
-                if (!owned_ln) if (st.ln_pre) |a| api.free(a);
-                for (st.blocks[owned_blks..blk_count]) |a| api.free(a);
-                if (!owned_vis) if (st.vision_out) |a| api.free(a);
-                if (!owned_d1) if (st.down1_out) |a| api.free(a);
-                if (!owned_d2) if (st.down2_out) |a| api.free(a);
-            }
-            if (st.ln_pre) |a| {
-                _ = try o.own(a);
-                owned_ln = true;
-            }
-            for (st.blocks[0..blk_count]) |a| {
-                _ = try o.own(a);
-                owned_blks += 1;
-            }
-            if (st.vision_out) |a| {
-                _ = try o.own(a);
-                owned_vis = true;
-            }
-            if (st.down1_out) |a| {
-                _ = try o.own(a);
-                owned_d1 = true;
-            }
-            if (st.down2_out) |a| {
-                _ = try o.own(a);
-                owned_d2 = true;
-            }
-        }
-        return owned;
+        return adoptEncodeOutput(o, out, self.blocks.len, stages);
     }
 
     pub fn encodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {

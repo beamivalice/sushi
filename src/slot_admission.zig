@@ -1074,7 +1074,9 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
             else
                 @import("module_root").model_load_billing_backend.static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
         } else if (numbers_fn) |f| {
-            bills[i] = f(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp);
+            var bill: MemoryBill = undefined;
+            f(cfg, s.full_prompt.len, s.max_tokens, &s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp, &bill);
+            bills[i] = bill;
         }
         if (bills[i] != null) {
             live[i] = liveCompanyForDomain(sch, cfg.static_ledger);
@@ -1340,7 +1342,7 @@ test "a staggered admission waits for the growth an earlier request was admitted
     a.admission.growth_commit = 0;
     var b = a;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};
@@ -1423,7 +1425,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
     var c = a;
     c.request_id = 42;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};
@@ -1677,7 +1679,7 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
         if (i == 1) prompt[0] = 2;
     }
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -1979,7 +1981,7 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     var cand_other = kvCapSlot(&model_other, &prompt, 0, 0);
 
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2247,7 +2249,7 @@ test "admitsWithinMemoryPerBill and memoryAdmitCount partition live_company, out
     };
 
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2318,7 +2320,7 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
         }
     };
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2432,7 +2434,7 @@ test "R5B-01: memoryAdmitCount and admitWithinCaps do not let a blocked model st
         }
     };
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2555,7 +2557,7 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
     Probe.ceiling = baseline_active + victim_delta;
 
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2639,7 +2641,7 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
         }
     };
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);

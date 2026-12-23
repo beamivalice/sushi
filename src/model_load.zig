@@ -121,19 +121,19 @@ pub fn packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []
 // ── Startup / load signaling & CPU state ──
 
 pub fn signalStarted(sch: *Scheduler) void {
-    sch.startup.mu.lockUncancelable(sch.io);
-    defer sch.startup.mu.unlock(sch.io);
+    sch.startup.mu.lockUncancelable(sch.localIo());
+    defer sch.startup.mu.unlock(sch.localIo());
     sch.startup.started.store(true, .release);
-    sch.startup.cond.broadcast(sch.io);
+    sch.startup.cond.broadcast(sch.localIo());
 }
 
 /// The startup load passed every refusal that runs before its weights: `Scheduler.init` returns and the server
 /// listens while the rest of the load runs.
 pub fn signalPrechecked(sch: *Scheduler) void {
-    sch.startup.mu.lockUncancelable(sch.io);
-    defer sch.startup.mu.unlock(sch.io);
+    sch.startup.mu.lockUncancelable(sch.localIo());
+    defer sch.startup.mu.unlock(sch.localIo());
     sch.startup.prechecked = true;
-    sch.startup.cond.broadcast(sch.io);
+    sch.startup.cond.broadcast(sch.localIo());
 }
 
 /// `SUSHI_TEST_LOAD_DELAY_MS=<ms>` holds the startup load after its refusals, so a test can observe the server
@@ -392,8 +392,8 @@ const SchedulerDonorProtect = struct {
         var set: @import("module_root").scheduler_backend.slot_admission.EntryIdSet = .{};
         defer set.deinit(allocator);
         {
-            self.sch.queue_mu.lockUncancelable(self.sch.io);
-            defer self.sch.queue_mu.unlock(self.sch.io);
+            self.sch.queue_mu.lockUncancelable(self.sch.localIo());
+            defer self.sch.queue_mu.unlock(self.sch.localIo());
             set.addLiveExcluding(allocator, self.sch, @intFromPtr(donor), null) catch {};
         }
         out.appendSlice(allocator, set.items()) catch {};
@@ -444,7 +444,7 @@ fn failExpertCacheRefusal(
     } else {
         const asked = if (params.config.expert_ssd_budget_bytes > 0) params.config.expert_ssd_budget_bytes else active_budget.bytes;
         if (asked > 0) {
-            const plan_at = streaming.BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on, .geom = streaming_geom };
+            const plan_at = streaming.BudgetPlanner{ .io = sch.localIo(), .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on, .geom = streaming_geom };
             const lp = streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings };
             const is_weight_budget = !active_budget.weight_from_legacy_ssd and active_budget.origin != .ram_default and (active_budget.tenths > 0 or active_budget.weight_cap_tenths > 0);
             if (is_weight_budget) {
@@ -510,7 +510,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         return r.err;
     }
     @import("arch/flags.zig").configureKv(params.config, params.kv_quant);
-    settings.stampLoopAvailability(sch.io, params.config, params.model_dir);
+    settings.stampLoopAvailability(sch.localIo(), params.config, params.model_dir);
     settings.logIgnoredSettings(params.config);
     var refusal_buf: [640]u8 = undefined;
     var refusal_len: usize = 0;
@@ -526,7 +526,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         return err;
     };
     var cat_scope: settings.LoadCatalogScope = .{};
-    cat_scope.enter(sch.io, sch.allocator, params.model_dir, params.config, params.catalog);
+    cat_scope.enter(sch.localIo(), sch.allocator, params.model_dir, params.config, params.catalog);
     defer cat_scope.deinit();
     const load_catalog = cat_scope.active;
     var streaming_geom: ?streaming_budget_mod.StreamingGeometry = null;
@@ -546,7 +546,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const ships_opt = blk: {
             const catalog = load_clock.beginCatalog();
             defer catalog.end();
-            break :blk arch_load.shipsHead(sch.io, sch.allocator, params.config, params.model_dir);
+            break :blk arch_load.shipsHead(sch.localIo(), sch.allocator, params.config, params.model_dir);
         };
         if (ships_opt) |ships| {
             const mtp = settings.mtpChoiceFor(params.mtp, params.config);
@@ -565,19 +565,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             const mtp = settings.mtpChoiceFor(params.mtp, params.config);
             if (!params.config.stream_mtp_head and mtp.on) {
                 const head_supported = if (load_catalog) |c|
-                    streaming.streamedHeadSupportedFromCatalog(sch.io, sch.allocator, c, params.config)
+                    streaming.streamedHeadSupportedFromCatalog(sch.localIo(), sch.allocator, c, params.config)
                 else
-                    streaming.streamedHeadSupportedAt(sch.io, sch.allocator, params.config, params.model_dir);
+                    streaming.streamedHeadSupportedAt(sch.localIo(), sch.allocator, params.config, params.model_dir);
                 if (settings.mtpStreamingVerdict(mtp, head_supported) == .keep)
                     params.config.stream_mtp_head = true;
             }
-            var pf_reader = streaming.PreflightReader{ .io = sch.io, .config = params.config, .cedable_bytes = sch.registry.cedableLedgerBytes(params.entry.id) };
+            var pf_reader = streaming.PreflightReader{ .io = sch.localIo(), .config = params.config, .cedable_bytes = sch.registry.cedableLedgerBytes(params.entry.id) };
             _ = pf_reader.read();
             const plan_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
             settings.replanKvOffloadForStreamedBudget(params.config, streaming_budget.bytes, plan_ceiling);
         }
         refusal_len = 0;
-        const rs = streaming.resolveStreamingBudgetPlan(sch.io, sch.allocator, .{
+        const rs = streaming.resolveStreamingBudgetPlan(sch.localIo(), sch.allocator, .{
             .profile = .serve,
             .model_dir = params.model_dir,
             .config = params.config,
@@ -624,14 +624,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     } else if (blk: {
         const catalog = load_clock.beginCatalog();
         defer catalog.end();
-        break :blk try arch_load.residentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on and !head_missing);
+        break :blk try arch_load.residentLoadBytes(sch.localIo(), sch.allocator, params.model_dir, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on and !head_missing);
     }) |bytes| {
         streaming_resident_bytes = bytes;
     } else if (model_weights.usesSushiQuantMemoryBill(params.config)) {
         streaming_resident_bytes = if (load_catalog) |c|
             try streaming.sushiResidentLoadBytesFromCatalog(c, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on)
         else
-            try streaming.sushiResidentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
+            try streaming.sushiResidentLoadBytes(sch.localIo(), sch.allocator, params.model_dir, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
     }
     if (params.config.has_vision) {
         var line_buf: [256]u8 = undefined;
@@ -641,8 +641,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     params.config.keeps_tower = load_vision and params.config.has_vision;
 
     if (!scheduler_state.skipMemPreflight()) {
-        const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
-        var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
+        const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.localIo(), params.model_dir);
+        var reader = streaming.PreflightReader{ .io = sch.localIo(), .config = params.config };
         var avail_bytes = reader.read();
         const cedable_pre = sch.registry.cedableLedgerBytes(params.entry.id);
         const replan_avail: ?u64 = if (cedable_pre > 0)
@@ -732,15 +732,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 } };
             } else if (serving) |b| {
                 const maximum: u32 = if (avail < bills_ledger.loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
-                sch.registry.mutex.lockUncancelable(sch.io);
+                sch.registry.mutex.lockUncancelable(sch.localIo());
                 const context = model_registry_mod.MemoryContextRefusal{ .requested = b.requested_context, .maximum = maximum, .needed = needed, .available = avail, .kv_bits = b.kv_bits, .chunk = b.chunk, .smaller_pack = params.config.smaller_pack };
                 params.entry.memory_context_refusal = context;
                 if (@TypeOf(params) == *LoadRequest) params.memory_context_refusal = context;
-                sch.registry.mutex.unlock(sch.io);
+                sch.registry.mutex.unlock(sch.localIo());
                 refusal.knob = .{ .ctx_size = .{ .requested = b.requested_context, .fits = maximum, .from_flag = sch.ctx_size_flag > 0 } };
             } else if (params.config.expert_streaming and (params.config.expert_ssd_budget_bytes > 0 or active_budget.bytes > 0)) {
                 const budget = if (params.config.expert_ssd_budget_bytes > 0) params.config.expert_ssd_budget_bytes else active_budget.bytes;
-                const plan_at = streaming.BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = weights_bytes -| planned_resident, .mtp_on = mtp_on, .geom = if (streaming_geom) |*g| g else null };
+                const plan_at = streaming.BudgetPlanner{ .io = sch.localIo(), .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = weights_bytes -| planned_resident, .mtp_on = mtp_on, .geom = if (streaming_geom) |*g| g else null };
                 const lp = streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings };
                 const is_weight_budget = !active_budget.weight_from_legacy_ssd and active_budget.origin != .ram_default and (active_budget.tenths > 0 or active_budget.weight_cap_tenths > 0);
                 if (is_weight_budget) {
@@ -752,9 +752,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             }
             if (!params.config.expert_streaming and params.config.supportsExpertStreaming()) {
                 const pack_res = if (load_catalog) |c|
-                    streaming.inspectStreamingPackFromCatalog(sch.io, sch.allocator, c, params.config, 0)
+                    streaming.inspectStreamingPackFromCatalog(sch.localIo(), sch.allocator, c, params.config, 0)
                 else
-                    streaming.inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, 0);
+                    streaming.inspectStreamingPack(sch.localIo(), sch.allocator, params.config, params.model_dir, 0);
                 if (pack_res) |pack| {
                     refusal.stream_fits_tenths = streaming_budget_mod.memoryBudgetThatFits(bills_refusal.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, ref_readings);
                 } else |_| {}
@@ -769,8 +769,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
         };
     } else if (params.config.kv_offload_active) {
-        const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
-        var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
+        const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.localIo(), params.model_dir);
+        var reader = streaming.PreflightReader{ .io = sch.localIo(), .config = params.config };
         settings.replanKvOffloadForHeadroom(params.config, weights_bytes, reader.read());
     }
 
@@ -778,7 +778,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (params.config.kv_offload_active) {
         var dir_override_buf: [std.fs.max_path_bytes]u8 = undefined;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(sch.io, &dir_override_buf), &dir_buf);
+        const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(sch.localIo(), &dir_override_buf), &dir_buf);
         const kvp_fd = @import("kv_offload_client.zig").store.openKvpDirFd(offload_dir, true) catch |err|
             return disk_placement.kvOffloadInitError(offload_dir, err);
         _ = std.c.close(kvp_fd);
@@ -812,18 +812,18 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const hold_ms = startupLoadDelayMs();
         if (hold_ms > 0) {
             log.info("[load] SUSHI_TEST_LOAD_DELAY_MS: holding the startup load {d} ms\n", .{hold_ms});
-            std.Io.sleep(sch.io, .fromMilliseconds(@intCast(hold_ms)), .awake) catch {};
+            std.Io.sleep(sch.localIo(), .fromMilliseconds(@intCast(hold_ms)), .awake) catch {};
         }
     }
 
     txn.armCoolerAbort();
     const skip_warm = comptime @import("build_options").test_seams;
-    txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) cooler_lifecycle.beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
+    txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) cooler_lifecycle.beginPipelinesAsync(sch.localIo(), sch.allocator, params.config) else null;
 
     if (txn.pipelines) |*pipelines| {
         if (load_catalog) |cat| pipelines.bindPlanPack(cat);
     }
-    try txn.loadTrunk(sch.io, params.model_dir, load_catalog, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
+    try txn.loadTrunk(sch.localIo(), params.model_dir, load_catalog, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
     const weights_ptr = txn.weights_ptr.?;
     const xfm_ptr = txn.xfm_ptr.?;
 
@@ -856,7 +856,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (!mtp_enabled) null else arch_drafter.Drafter.blockKindOf(xfm_ptr),
         )});
     }
-    arch_serve.loadLines(params.config, .{ .io = sch.io, .allocator = sch.allocator, .model_dir = params.model_dir, .mtp_source = mtp.sourceName() });
+    arch_serve.loadLines(params.config, .{ .io = sch.localIo(), .allocator = sch.allocator, .model_dir = params.model_dir, .mtp_source = mtp.sourceName() });
     arch_load.logLoad(params.config, kv_quant_config, mtp.on, params);
     var rows_buf: [320]u8 = undefined;
     if (arch_sched.coolerRowsLine(&rows_buf, params.config)) |line| log.info("{s}\n", .{line});
@@ -877,15 +877,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     try warmup_mod.decodeFwdUbench(sch.allocator, xfm_ptr);
 
     txn.vision_ptr = try weights_mod.loadVisionEncoder(sch.allocator, params.config, xfm_ptr, weights_ptr, load_vision);
-    weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
+    weights_mod.restoreRoundCostTable(sch.allocator, sch.localIo(), params.config, params.model_dir, xfm_ptr);
     sch.drafter_block_size = 0;
 
     const mtp_cost_surface: spec_kind.MtpCostSurface = .generic;
-    txn.aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
+    txn.aux_head = arch_load.loadHead(sch.localIo(), sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
     arch_load.prepare(params.config, xfm_ptr);
     if (mtp_enabled) _ = try arch_state.buildDraftRerank(xfm_ptr);
 
-    try weights_mod.warmExpertStreamCache(sch.io, xfm_ptr);
+    try weights_mod.warmExpertStreamCache(sch.localIo(), xfm_ptr);
 
     if (static_bill.onLedger(params.config, params.warmup_eager)) {
         mlx.engine.close();
@@ -932,7 +932,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 mp.resolveMtpDepthCapForSurface(params.mtp_depth, mtp_cost_surface),
             );
         }) else null;
-        try warmup_mod.warmLoadWith(sch.io, sch.allocator, params.config, xfm_ptr, verify_cap, txn.aux_head, kv_quant_config, if (txn.pipelines) |*p| p else null);
+        try warmup_mod.warmLoadWith(sch.localIo(), sch.allocator, params.config, xfm_ptr, verify_cap, txn.aux_head, kv_quant_config, if (txn.pipelines) |*p| p else null);
     }
     weights_mod.settleLoadLatch(had_error_at_start);
     try bills.refuseLoadChunkBelowMin(params.config);
@@ -960,7 +960,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         .mtp_depth = params.mtp_depth,
         .mtp_cost_surface = mtp_cost_surface,
     });
-    prefix_attach.attachPrefixCache(sch.allocator, sch.io, entry, .{
+    prefix_attach.attachPrefixCache(sch.allocator, sch.localIo(), entry, .{
         .mem_resolver = params.prefix_cache_mem_resolver,
         .disk_resolver = params.prefix_cache_disk_resolver,
         .ssm_checkpoint_stride = params.ssm_checkpoint_stride,
@@ -984,7 +984,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         bills_policy.residentWeightBytes(
             streaming_resident_bytes,
             entry.bytes_on_disk,
-            if (streaming_resident_bytes == null and entry.bytes_on_disk == 0) streaming.modelDiskBytes(sch.io, params.model_dir) else 0,
+            if (streaming_resident_bytes == null and entry.bytes_on_disk == 0) streaming.modelDiskBytes(sch.localIo(), params.model_dir) else 0,
             params.config.num_hidden_layers,
             params.config.hidden_size,
         );
@@ -992,9 +992,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         bytes_resident = @max(bytes_resident, l.seenBytes());
     }
 
-    sch.registry.mutex.lockUncancelable(sch.io);
+    sch.registry.mutex.lockUncancelable(sch.localIo());
     sch.registry.markReadyLocked(entry, bytes_resident);
-    sch.registry.mutex.unlock(sch.io);
+    sch.registry.mutex.unlock(sch.localIo());
 
     sch.current_model = entry;
     if (comptime split.call_scheduler_extern) {
@@ -1110,16 +1110,16 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         }
         dropViewsOf(sch, victim);
         evicted_bytes +|= victim_bytes;
-        sch.registry.mutex.lockUncancelable(sch.io);
+        sch.registry.mutex.lockUncancelable(sch.localIo());
         sch.registry.accountEvictedLocked(victim_bytes);
         sch.registry.finalizeEvictionLocked(victim);
-        sch.registry.mutex.unlock(sch.io);
+        sch.registry.mutex.unlock(sch.localIo());
     }
     flushEviction(evicted_cooler);
-    if (evicted_bytes > 0) waitForUnwire(sch.io, wired_before, evicted_bytes);
-    sch.registry.mutex.lockUncancelable(sch.io);
+    if (evicted_bytes > 0) waitForUnwire(sch.localIo(), wired_before, evicted_bytes);
+    sch.registry.mutex.lockUncancelable(sch.localIo());
     const idle = sch.registry.countLoadedLocked() == 0;
-    sch.registry.mutex.unlock(sch.io);
+    sch.registry.mutex.unlock(sch.localIo());
     if (idle) gpu_mem.refreshIdleGpuFloor();
 
     const had_error = mlx.errorPending();
@@ -1150,11 +1150,11 @@ fn failLoadRequest(sch: *Scheduler, req: *LoadRequest, err: anyerror, had_error:
 }
 
 fn finishLoadRequest(sch: *Scheduler, req: *LoadRequest, outcome: model_registry_mod.LoadAttempt.Outcome) void {
-    req.done_mu.lockUncancelable(sch.io);
-    defer req.done_mu.unlock(sch.io);
+    req.done_mu.lockUncancelable(sch.localIo());
+    defer req.done_mu.unlock(sch.localIo());
     req.outcome = outcome;
     req.done = true;
-    req.done_cond.broadcast(sch.io);
+    req.done_cond.broadcast(sch.localIo());
 }
 
 pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
@@ -1170,22 +1170,22 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     retire(entry, "unload");
     job.end();
     flushEviction(was_cooler);
-    waitForUnwire(sch.io, wired_before, bytes);
+    waitForUnwire(sch.localIo(), wired_before, bytes);
     dropViewsOf(sch, entry);
-    sch.registry.mutex.lockUncancelable(sch.io);
+    sch.registry.mutex.lockUncancelable(sch.localIo());
     sch.registry.accountEvictedLocked(bytes);
     sch.registry.finalizeEvictionLocked(entry);
     const left = sch.registry.countLoadedLocked();
-    sch.registry.mutex.unlock(sch.io);
-    control_plane.publishDiskStats(sch.io, sch.registry, sch.services.storage, &sch.tiers_declined);
+    sch.registry.mutex.unlock(sch.localIo());
+    control_plane.publishDiskStats(sch.localIo(), sch.registry, sch.services.storage, &sch.tiers_declined);
 
     if (left > 0) weights_mod.retryWiredPin();
     if (!(was_cooler and left == 0)) weights_mod.logWiredPolicy();
 
-    req.done_mu.lockUncancelable(sch.io);
+    req.done_mu.lockUncancelable(sch.localIo());
     req.done = true;
-    req.done_cond.broadcast(sch.io);
-    req.done_mu.unlock(sch.io);
+    req.done_cond.broadcast(sch.localIo());
+    req.done_mu.unlock(sch.localIo());
 }
 
 /// The kernel unwires a freed Metal buffer asynchronously (~0.5 s for 50 GB); wait until most of what

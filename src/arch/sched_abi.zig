@@ -78,7 +78,25 @@ pub const LoadServingBill = struct {
 };
 
 /// Callback computing a model's serving memory requirement at a given budget.
-pub const LoadServingBillFn = *const fn (config: *const model.ModelConfig, budget: u64) ?LoadServingBill;
+pub const LoadServingBillFn = *const fn (config: *const model.ModelConfig, budget: u64, out: *LoadServingBill) callconv(.c) bool;
+
+pub fn wrapLoadServingBill(comptime f: fn (*const model.ModelConfig, u64) ?LoadServingBill) LoadServingBillFn {
+    return struct {
+        fn call(config: *const model.ModelConfig, budget: u64, out: *LoadServingBill) callconv(.c) bool {
+            if (f(config, budget)) |b| {
+                out.* = b;
+                return true;
+            }
+            return false;
+        }
+    }.call;
+}
+
+pub inline fn callLoadServingBill(f: LoadServingBillFn, config: *const model.ModelConfig, budget: u64) ?LoadServingBill {
+    var out: LoadServingBill = undefined;
+    if (!f(config, budget, &out)) return null;
+    return out;
+}
 
 /// What a loaded model's cold-load bill needs from the loader.
 pub const ColdLoad = struct {
@@ -134,10 +152,30 @@ pub const RequestChunkFn = *const fn (
     config: *const model.ModelConfig,
     prompt_len: usize,
     max_tokens: u32,
-    kv_cfg: kv_quant_config.KVQuantConfig,
+    kv_cfg: *const kv_quant_config.KVQuantConfig,
     unchunked_prefill: bool,
     warm_matched: u64,
     warm_capacity: u64,
     warm_will_donate: bool,
     enable_mtp: bool,
-) u32;
+) callconv(.c) u32;
+
+pub fn wrapRequestChunk(
+    comptime f: fn (*const model.ModelConfig, usize, u32, kv_quant_config.KVQuantConfig, bool, u64, u64, bool, bool) u32,
+) RequestChunkFn {
+    return struct {
+        fn call(
+            config: *const model.ModelConfig,
+            prompt_len: usize,
+            max_tokens: u32,
+            kv_cfg: *const kv_quant_config.KVQuantConfig,
+            unchunked_prefill: bool,
+            warm_matched: u64,
+            warm_capacity: u64,
+            warm_will_donate: bool,
+            enable_mtp: bool,
+        ) callconv(.c) u32 {
+            return f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, warm_matched, warm_capacity, warm_will_donate, enable_mtp);
+        }
+    }.call;
+}

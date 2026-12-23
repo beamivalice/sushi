@@ -1082,3 +1082,56 @@ test "step5 vision: fillAbsPosembGrid SIMD matches scalar bit-for-bit across emp
         }
     }
 }
+
+test "Tower.adoptEncodeOutput handles GraphTooLarge on out and mid-stages without double-free or dangling handles" {
+    const testing = std.testing;
+    const s = api.nonGpuStream();
+
+    // Case 1: Ops full before `out` — `o.own(out)` frees `out`, errdefer frees & clears all stage handles.
+    {
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        o.count = o.values.len;
+        // Fill values with inert empty handles so `o.deinit()` is safe.
+        for (&o.values) |*v| v.* = api.empty();
+        var blks = [_]Arr{ try api.newFloat(1.0), try api.newFloat(2.0) };
+        var stages: types.VisionStages = .{
+            .ln_pre = try api.newFloat(3.0),
+            .blocks = &blks,
+            .vision_out = try api.newFloat(4.0),
+            .down1_out = try api.newFloat(5.0),
+            .down2_out = try api.newFloat(6.0),
+        };
+        const out = try api.newFloat(7.0);
+        try expectError(error.GraphTooLarge, types.Tower.adoptEncodeOutput(&o, out, blks.len, &stages));
+        try testing.expect(stages.ln_pre == null);
+        try testing.expect(stages.blocks[0].ctx == null);
+        try testing.expect(stages.blocks[1].ctx == null);
+        try testing.expect(stages.vision_out == null);
+        try testing.expect(stages.down1_out == null);
+        try testing.expect(stages.down2_out == null);
+    }
+
+    // Case 2: Room for `out`, `ln_pre`, and `blocks[0]` — fails on `blocks[1]` inside `o.own`.
+    {
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        o.count = o.values.len - 3;
+        for (o.values[0..o.count]) |*v| v.* = api.empty();
+        var blks = [_]Arr{ try api.newFloat(1.0), try api.newFloat(2.0), try api.newFloat(3.0) };
+        var stages: types.VisionStages = .{
+            .ln_pre = try api.newFloat(4.0),
+            .blocks = &blks,
+            .vision_out = try api.newFloat(5.0),
+            .down1_out = try api.newFloat(6.0),
+            .down2_out = try api.newFloat(7.0),
+        };
+        const out = try api.newFloat(8.0);
+        try expectError(error.GraphTooLarge, types.Tower.adoptEncodeOutput(&o, out, blks.len, &stages));
+        try testing.expect(stages.ln_pre == null);
+        for (stages.blocks) |b| try testing.expect(b.ctx == null);
+        try testing.expect(stages.vision_out == null);
+        try testing.expect(stages.down1_out == null);
+        try testing.expect(stages.down2_out == null);
+    }
+}

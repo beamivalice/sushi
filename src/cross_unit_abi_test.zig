@@ -796,3 +796,145 @@ test "kv_cache_io and expert_io_tp: verifySigs parity and comptime layout verifi
         try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
     }
 }
+
+test "cross-unit callback structs and export params use callconv(.c) and zero raw errors" {
+    const services = @import("scheduler/services.zig");
+    const media_state = @import("media_state.zig");
+    const mcp_types = @import("mcp_types.zig");
+    const kv_call = @import("kv_cache_io_call.zig");
+    const exp_call = @import("expert_io_tp_call.zig");
+    const reg_mod = @import("model_registry.zig");
+
+    const Check = struct {
+        fn isCabiFnPtr(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            return c.@"fn".attrs.@"callconv".eql(.c);
+        }
+
+        fn returnsRawError(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return false;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return false;
+            const rt = c.@"fn".return_type orelse return false;
+            return @typeInfo(rt) == .error_union;
+        }
+
+        fn checkStruct(comptime S: type) usize {
+            var bad: usize = 0;
+            const st = @typeInfo(S).@"struct";
+            inline for (st.field_types) |ftype| {
+                if (!isCabiFnPtr(ftype)) bad += 1;
+                if (returnsRawError(ftype)) bad += 1;
+            }
+            return bad;
+        }
+    };
+
+    var violations: usize = 0;
+    violations += Check.checkStruct(services.AdmissionHooks);
+    violations += Check.checkStruct(media_state.VisionHooks);
+    violations += Check.checkStruct(services.StorageHooks);
+    violations += Check.checkStruct(services.ThinkingHooks);
+    violations += Check.checkStruct(services.ActivityHooks);
+    violations += Check.checkStruct(services.SpecHooks);
+    violations += Check.checkStruct(mcp_types.ServerHooks);
+
+    // model_registry gate callbacks cross host -> model_load_billing.
+    inline for (.{ "load_gate", "active_download_gate", "active_download_any" }) |fname| {
+        const FT = @FieldType(reg_mod.ModelRegistry, fname);
+        if (!Check.isCabiFnPtr(FT)) violations += 1;
+        if (Check.returnsRawError(FT)) violations += 1;
+    }
+
+    // Raw callback parameters on kv_cache_io_call and expert_io_tp_call.
+    inline for (.{
+        @typeInfo(kv_call.Sigs.hc_evictLruToAdmitProtecting).@"fn".param_types[3].?,
+        @typeInfo(kv_call.Sigs.kdc_writeSegments).@"fn".param_types[5].?,
+        @typeInfo(kv_call.Sigs.kdc_joinSegments).@"fn".param_types[5].?,
+        @typeInfo(exp_call.Sigs.tp_form).@"fn".param_types[8].?,
+    }) |PT| {
+        if (!Check.isCabiFnPtr(PT)) violations += 1;
+        if (Check.returnsRawError(PT)) violations += 1;
+    }
+
+    // Check tp_types on_lost hook.
+    const tp_cells = @import("expert_io_tp_cells.zig");
+    if (!Check.isCabiFnPtr(tp_cells.OnLostFn)) violations += 1;
+
+    try std.testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "mcp ServerHooks.wrap copies static slices, handles overlap, and rejects overflow" {
+    const mcp_types = @import("mcp_types.zig");
+    const fast_model = @import("fast_model.zig");
+
+    const Hooks = struct {
+        fn fastStatic(_: ?*anyopaque, _: []const u8, _: []u8) ?[]const u8 {
+            return "fast-static";
+        }
+        fn fastOverlap(_: ?*anyopaque, _: []const u8, out: []u8) ?[]const u8 {
+            @memcpy(out[2..7], "hello");
+            return out[2..7];
+        }
+        fn statusMixed(_: ?*anyopaque, _: []u8, _: []u8) fast_model.FastModelResolution {
+            return .{ .configured = "cfg-ok", .active = "active-too-long", .mode = .explicit_loaded };
+        }
+        fn loadedStatic(_: ?*anyopaque, req: ?[]const u8, _: []u8) mcp_types.LoadedModelQuery {
+            if (req != null) return .{ .ok = .{ .id = "model-id-too-long", .max_context_tokens = 128 } };
+            return .{ .ok = .{ .id = "m-ok", .max_context_tokens = 64 } };
+        }
+    };
+
+    var out: [16]u8 = @splat(0);
+    var out_len: usize = 99;
+    const wf = mcp_types.ServerHooks.wrapResolveFastModel(Hooks.fastStatic);
+    try std.testing.expect(wf(null, "p", 1, &out, out.len, &out_len));
+    try std.testing.expectEqualStrings("fast-static", out[0..out_len]);
+
+    // Overflow on resolve_fast_model returns false and zeros out_len.
+    try std.testing.expect(!wf(null, "p", 1, &out, 4, &out_len));
+    try std.testing.expectEqual(@as(usize, 0), out_len);
+
+    // Overlap sub-slice starting past dst_ptr is copied forward safely.
+    const wfo = mcp_types.ServerHooks.wrapResolveFastModel(Hooks.fastOverlap);
+    try std.testing.expect(wfo(null, "p", 1, &out, out.len, &out_len));
+    try std.testing.expectEqualStrings("hello", out[0..out_len]);
+
+    // Status copies fitting slice and clears overflowing slice.
+    var cfg_buf: [8]u8 = @splat(0);
+    var act_buf: [8]u8 = @splat(0);
+    var status_abi: mcp_types.FastModelStatusAbi = .{};
+    const ws = mcp_types.ServerHooks.wrapFastModelStatus(Hooks.statusMixed);
+    ws(null, &cfg_buf, cfg_buf.len, &act_buf, act_buf.len, &status_abi);
+    try std.testing.expect(status_abi.has_configured);
+    try std.testing.expectEqualStrings("cfg-ok", cfg_buf[0..status_abi.configured_len]);
+    try std.testing.expect(!status_abi.has_active);
+    try std.testing.expectEqual(@as(usize, 0), status_abi.active_len);
+
+    // Loaded model copies fitting static slice and returns tag=2 on overflow.
+    var id_buf: [8]u8 = @splat(0);
+    var loaded_abi: mcp_types.LoadedModelQueryAbi = .{};
+    const wl = mcp_types.ServerHooks.wrapResolveLoadedModel(Hooks.loadedStatic);
+    wl(null, null, 0, &id_buf, id_buf.len, &loaded_abi);
+    try std.testing.expectEqual(@as(u8, 0), loaded_abi.tag);
+    try std.testing.expectEqualStrings("m-ok", id_buf[0..loaded_abi.id_len]);
+    try std.testing.expect(loaded_abi.has_max_context_tokens);
+    try std.testing.expectEqual(@as(u64, 64), loaded_abi.max_context_tokens);
+
+    const req = "x";
+    wl(null, req.ptr, req.len, &id_buf, id_buf.len, &loaded_abi);
+    try std.testing.expectEqual(@as(u8, 2), loaded_abi.tag);
+    try std.testing.expectEqual(@as(usize, 0), loaded_abi.id_len);
+}

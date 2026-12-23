@@ -27,21 +27,24 @@ pub const RestoreDumpMeta = struct {
     mtp_base: ?usize = null,
 };
 
-pub var dump_restore_override: ?[]const u8 = null;
-var dump_seq: std.atomic.Value(u64) = .init(0);
-var dump_dir_cached: ?[]const u8 = null;
-var dump_dir_read: bool = false;
+const kv_cells = @import("kv_cache_io_cells.zig");
+pub const SharedState = kv_cells.RestoreDumpSharedState;
+pub const state_cell = kv_cells.restore_dump_state_cell;
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn dumpRestoreDir() ?[]const u8 {
-    if (dump_restore_override) |d| {
+    const st_cell = shared();
+    if (st_cell.dump_restore_override) |d| {
         if (d.len == 0 or d[0] == '0') return null;
         return d;
     }
-    if (!dump_dir_read) {
-        dump_dir_cached = dumpRestoreDirFromEnv(std.c.getenv("SUSHI_DUMP_RESTORE"));
-        dump_dir_read = true;
+    if (!st_cell.dump_dir_read) {
+        st_cell.dump_dir_cached = dumpRestoreDirFromEnv(std.c.getenv("SUSHI_DUMP_RESTORE"));
+        st_cell.dump_dir_read = true;
     }
-    return dump_dir_cached;
+    return st_cell.dump_dir_cached;
 }
 
 pub fn dumpRestoreDirFromEnv(raw: ?[*:0]const u8) ?[]const u8 {
@@ -57,7 +60,7 @@ pub fn dumpRestoreIfEnabled(
     meta: RestoreDumpMeta,
 ) ?u64 {
     const dir = dumpRestoreDir() orelse return null;
-    const n = dump_seq.fetchAdd(1, .monotonic) + 1;
+    const n = shared().dump_seq.fetchAdd(1, .monotonic) + 1;
     // A failed save raises inside mlx and our handler latches it; a diagnostic
     // must never turn into the request's TensorFailure, so drop what it set.
     const had_error = mlx.errorPending();
@@ -306,6 +309,16 @@ test "dumpRestoreDirFromEnv: absent or 0 is off" {
     const on = dumpRestoreDirFromEnv("/tmp/restore-dump");
     try std.testing.expect(on != null);
     try std.testing.expectEqualStrings("/tmp/restore-dump", on.?);
+}
+
+test "restore_dump state lives in single kv_cache_io shared cell" {
+    try std.testing.expectEqual(kv_cells.restore_dump_state_cell.get(), shared());
+    const prev = shared().dump_restore_override;
+    defer shared().dump_restore_override = prev;
+    shared().dump_restore_override = "/tmp/cell-override-check";
+    try std.testing.expectEqualStrings("/tmp/cell-override-check", dumpRestoreDir().?);
+    shared().dump_restore_override = "0";
+    try std.testing.expect(dumpRestoreDir() == null);
 }
 
 test "tape digest: a layer's hash is stable, per layer, and moves with the rows and the stored length" {

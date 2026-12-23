@@ -105,7 +105,7 @@ pub fn requestShutdown() void {
     if (server_state.shared().global_registry) |r| r.beginShutdown();
 }
 
-fn onTpLost() void {
+fn onTpLost() callconv(.c) void {
     const tp = @import("tp_types.zig");
     // Planned teardown (`tp.cancelLink` / `tp.markShutdown`) and adaptive TP mode (which recovers
     // back to TP1 and quarantines via `adaptive.Runtime`) must not terminate the server.
@@ -124,15 +124,15 @@ fn activeDownloadGate(io: std.Io, folder: *const FolderId) bool {
     return cli_ops_call.downloadsHasActiveJobFor(local_io, folder) or host_http_call.loopDownloadHasActiveJobFor(local_io, folder);
 }
 
-fn activeDownloadAny() bool {
+fn activeDownloadAny() callconv(.c) bool {
     return cli_ops_call.downloadsHasAnyActiveJob() or host_http_call.loopDownloadHasAnyActiveJob();
 }
 
 /// Installs the load and active-download gates and says why the launch folder cannot load, or null: a `--model`
 /// folder the gate refuses ends the boot, as a failed startup load does.
 fn launchRefusal(params: model_load.LoadParams, buf: []u8) ?[]const u8 {
-    params.registry.load_gate = cli_ops_call.downloadsLoadGate;
-    params.registry.active_download_gate = activeDownloadGate;
+    params.registry.load_gate = ModelRegistry.wrapLoadGate(cli_ops_call.downloadsLoadGate);
+    params.registry.active_download_gate = ModelRegistry.wrapActiveDownloadGate(activeDownloadGate);
     params.registry.active_download_any = activeDownloadAny;
     if (params.no_initial_load) return null;
     return params.registry.loadBlocked(buf, params.entry);
@@ -158,30 +158,30 @@ fn loopCloseBoundForModel(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *
 pub fn serverServices() services_mod.Services {
     return .{
         .admission = .{
-            .fits = &bills.prefillFitsNow,
-            .numbers = &bills.prefillBillNumbersNow,
-            .request_chunk = &bills.requestPrefillChunkNow,
-            .adapt = &bills.adaptivePrefillWidthNow,
-            .adaptive_enabled = &bills_ledger.adaptivePrefillChunkEnabled,
-            .widen_ok = &bills.adaptivePrefillWidenStillFits,
-            .refused_log = &bills.logPrefillRefusal,
+            .fits = services_mod.AdmissionHooks.wrapFits(bills.prefillFitsNow),
+            .numbers = services_mod.AdmissionHooks.wrapNumbers(bills.prefillBillNumbersNow),
+            .request_chunk = services_mod.wrapRequestChunk(bills.requestPrefillChunkNow),
+            .adapt = services_mod.AdmissionHooks.wrapAdapt(bills.adaptivePrefillWidthNow),
+            .adaptive_enabled = services_mod.AdmissionHooks.wrapAdaptiveEnabled(bills_ledger.adaptivePrefillChunkEnabled),
+            .widen_ok = services_mod.AdmissionHooks.wrapWidenOk(bills.adaptivePrefillWidenStillFits),
+            .refused_log = services_mod.AdmissionHooks.wrapRefusedLog(bills.logPrefillRefusal),
         },
         .vision = .{
-            .encode_available = &bills.visionEncodeAvailable,
-            .image_decode = &request_media.decodeEncodedImage,
-            .encode_bill = &request_media.visionEncodeBillBytes,
-            .fit_fault = &request_media.towerFitFault,
+            .encode_available = services_mod.VisionHooks.wrapEncodeAvailable(bills.visionEncodeAvailable),
+            .image_decode = services_mod.VisionHooks.wrapImageDecode(request_media.decodeEncodedImage),
+            .encode_bill = services_mod.VisionHooks.wrapEncodeBill(request_media.visionEncodeBillBytes),
+            .fit_fault = services_mod.VisionHooks.wrapFitFault(request_media.towerFitFault),
         },
         .storage = .{
-            .load_serving_bill = &bills.loadServingBill,
-            .disk_ask = &bills_policy.diskAskFor,
-            .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
+            .load_serving_bill = services_mod.wrapLoadServingBill(bills.loadServingBill),
+            .disk_ask = services_mod.StorageHooks.wrapDiskAsk(bills_policy.diskAskFor),
+            .effective_ssm_stride = services_mod.StorageHooks.wrapEffectiveSsmStride(bills_policy.effectiveSsmCheckpointStride),
         },
         .thinking = .{
-            .loop_close_bound = &loopCloseBoundForModel,
+            .loop_close_bound = services_mod.ThinkingHooks.wrapLoopCloseBound(loopCloseBoundForModel),
         },
         .activity = .{
-            .note_activity = &noteGaugeActivity,
+            .note_activity = services_mod.ActivityHooks.wrapNoteActivity(noteGaugeActivity),
         },
         .shutdown_flag = &runtime_state.shared().shutdown_requested,
     };
@@ -293,10 +293,10 @@ pub fn serve(
     if (server_state.globalMcpServer(mcp_types.HttpMcpServerOpaque)) |ms| {
         mcp_call.httpSetServerHooks(ms, .{
             .ctx = scheduler.registry,
-            .resolve_fast_model = mcpResolveFastModelHook,
-            .fast_model_status = mcpFastModelStatusHook,
-            .resolve_loaded_model = mcpResolveLoadedModelHook,
-            .board_defaults = mcpBoardDefaultsHook,
+            .resolve_fast_model = mcp_types.ServerHooks.wrapResolveFastModel(mcpResolveFastModelHook),
+            .fast_model_status = mcp_types.ServerHooks.wrapFastModelStatus(mcpFastModelStatusHook),
+            .resolve_loaded_model = mcp_types.ServerHooks.wrapResolveLoadedModel(mcpResolveLoadedModelHook),
+            .board_defaults = mcp_types.ServerHooks.wrapBoardDefaults(mcpBoardDefaultsHook),
         });
     }
     defer if (server_state.globalMcpServer(mcp_types.HttpMcpServerOpaque)) |ms| mcp_call.httpClearServerHooks(ms);

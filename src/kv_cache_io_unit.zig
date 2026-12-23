@@ -3,7 +3,7 @@
 //!
 //! Compiles in parallel with `shared_cells.o`, `cooler.o`, `trellis.o`, `engram.o`, `media.o`,
 //! `expert_io_tp.o`, per-arch `.o` units, `engine` / `server_api_{infer,admin}.o`, `host*.o`, and `bento*.o`.
-//! Owns all 21 KV/prefix/SSD/offload implementation files plus the 7 `.kv_cache_io` shared cells.
+//! Owns all 21 KV/prefix/SSD/offload implementation files plus the 8 `.kv_cache_io` shared cells.
 pub const sushi_unit = .kv_cache_io;
 
 pub const tensor = @import("tensor.zig");

@@ -632,7 +632,7 @@ pub const DiskTierClient = struct {
         list.deinit(self.allocator);
     }
 
-    pub fn writeSegments(self: *DiskTierClient, dir_abs: []const u8, letter: u8, list: *std.ArrayList(kv_call.NamedTensor), rows: u32, growthOf: *const fn ([]const u8, u32) ?kv_disk_types.Growth, ratio: u32, prev: kv_disk_types.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) anyerror!kv_disk_types.SegResult {
+    pub fn writeSegments(self: *DiskTierClient, dir_abs: []const u8, letter: u8, list: *std.ArrayList(kv_call.NamedTensor), rows: u32, growthOf: kv_disk_types.GrowthAbiFn, ratio: u32, prev: kv_disk_types.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) anyerror!kv_disk_types.SegResult {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_writeSegments", .{ @as(*anyopaque, @ptrCast(self)), dir_abs, letter, list, rows, growthOf, ratio, prev, kind, s });
         const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
         return impl.writeSegments(dir_abs, letter, @ptrCast(list), rows, growthOf, ratio, prev, kind, s);
@@ -656,7 +656,7 @@ pub const DiskTierClient = struct {
         return impl.saveNamed(path, @ptrCast(list), meta, kind, s);
     }
 
-    pub fn joinSegments(self: *DiskTierClient, tail: *const safetensors.Loaded, id: u64, letter: u8, n: usize, growthOf: *const fn ([]const u8, u32) ?kv_disk_types.Growth, ratio: u32, cpu: mlx.mlx_stream) ?safetensors.Loaded {
+    pub fn joinSegments(self: *DiskTierClient, tail: *const safetensors.Loaded, id: u64, letter: u8, n: usize, growthOf: kv_disk_types.GrowthAbiFn, ratio: u32, cpu: mlx.mlx_stream) ?safetensors.Loaded {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_joinSegments", .{ @as(*anyopaque, @ptrCast(self)), tail, id, letter, n, growthOf, ratio, cpu });
         const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
         return impl.joinSegments(tail, id, letter, n, growthOf, ratio, cpu);

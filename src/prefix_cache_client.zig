@@ -544,7 +544,7 @@ pub const HotPrefixCacheClient = struct {
         impl.flushDeferredEvicts(caller_stream);
     }
 
-    pub fn evictLruToAdmitProtecting(self: *HotPrefixCacheClient, seq_tokens: u64, ctx: ?*anyopaque, fits: *const fn (?*anyopaque) bool, protect_ids: []const u64) EvictionReport {
+    pub fn evictLruToAdmitProtecting(self: *HotPrefixCacheClient, seq_tokens: u64, ctx: ?*anyopaque, fits: *const fn (?*anyopaque) callconv(.c) bool, protect_ids: []const u64) EvictionReport {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictLruToAdmitProtecting", .{ @as(*anyopaque, @ptrCast(self)), seq_tokens, ctx, fits, protect_ids });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.evictLruToAdmitProtecting(seq_tokens, ctx, fits, protect_ids);

@@ -9,6 +9,7 @@ const chat_mod = @import("text_chat.zig").chat;
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
 const mt = @import("media_types.zig");
+const media_state = @import("media_state.zig");
 const vq = @import("vision_queue.zig");
 const scheduler_state = @import("scheduler/state.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -325,7 +326,7 @@ test "a queued vision encode is refused when its bill no longer fits, and an ear
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
     defer vq.vision_block_test_hook = null;
 
     // Headroom shrank after the connection thread's check: the tower never runs.
@@ -433,8 +434,8 @@ test "a restored prefix lets the encode skip its images, and the rest match a fu
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
-    sch.services.vision.encode_bill = Probe.bill;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.encode_bill = media_state.VisionHooks.wrapEncodeBill(Probe.bill);
     defer vq.vision_block_test_hook = null;
 
     const images = [_]chat_mod.ImageData{
@@ -561,8 +562,8 @@ test "undecoded images are decoded a window at a time, freed after their tower c
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
-    sch.services.vision.image_decode = Probe.decode;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decode);
     defer vq.vision_block_test_hook = null;
 
     const n = 20;
@@ -636,9 +637,9 @@ test "an encode refused for headroom after the restore names the bill of what it
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
-    sch.services.vision.encode_bill = Probe.bill;
-    sch.services.vision.fit_fault = Probe.fault;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.encode_bill = media_state.VisionHooks.wrapEncodeBill(Probe.bill);
+    sch.services.vision.fit_fault = media_state.VisionHooks.wrapFitFault(Probe.fault);
     defer vq.vision_block_test_hook = null;
     const images = [_]chat_mod.ImageData{ .{ .pixels = "\x01", .width = 4, .height = 1 }, .{ .pixels = "\x02", .width = 2, .height = 1 } };
     const blocks = [_]MediaBlock{ .{ .kind = .image, .rows = 4 }, .{ .kind = .image, .rows = 2 } };
@@ -885,7 +886,7 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
     defer vq.vision_block_test_hook = null;
 
     var cancel = std.atomic.Value(bool).init(true);

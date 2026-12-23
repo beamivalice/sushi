@@ -157,8 +157,6 @@ pub const SpaceProbeFn = prefix_policy.SpaceProbeFn;
 /// Test hook, armed through `DiskTier.armTestSpace`.
 pub var test_space: ?VolumeSpace = null;
 
-pub var test_qsa_overlay_mismatch = false;
-
 const kv_cells = @import("kv_cache_io_cells.zig");
 pub const SharedState = kv_cells.DiskPlacementSharedState;
 pub const state_cell = kv_cells.disk_placement_state_cell;

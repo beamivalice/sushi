@@ -200,7 +200,7 @@ const Work = struct {
         w.event.set(w.runtime.scheduler.io);
     }
 
-    fn listening(ctx: *anyopaque) void {
+    fn listening(ctx: *anyopaque) callconv(.c) void {
         of(ctx).signal(null);
     }
 

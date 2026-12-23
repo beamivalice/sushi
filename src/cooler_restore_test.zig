@@ -264,7 +264,7 @@ test "cooler contract: a served Qwen takeover turn refused at each pool site it 
             defer c.deinit();
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (!q.plain_turn3) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (!q.plain_turn3) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             if (recording) rec.paused = false;
             if (at) |pt| {
                 // As the inference loop runs a failing request: failPrefill or failTick, then the cleanup drain.

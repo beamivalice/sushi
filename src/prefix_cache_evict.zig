@@ -1299,7 +1299,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self: *HotPrefixCache,
             seq_tokens: u64,
             ctx: ?*anyopaque,
-            fits: *const fn (?*anyopaque) bool,
+            fits: *const fn (?*anyopaque) callconv(.c) bool,
             protect_restored: bool,
         ) EvictionReport {
             const protect: []const u64 = if (protect_restored and self.last_restored_entry_id != 0) &.{self.last_restored_entry_id} else &.{};
@@ -1312,7 +1312,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self: *HotPrefixCache,
             seq_tokens: u64,
             ctx: ?*anyopaque,
-            fits: *const fn (?*anyopaque) bool,
+            fits: *const fn (?*anyopaque) callconv(.c) bool,
             protect_ids: []const u64,
         ) EvictionReport {
             var report = EvictionReport{};

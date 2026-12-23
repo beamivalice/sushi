@@ -70,22 +70,6 @@ extern fn sushi_host_loop_close_bound(
     out: *decode_constraints.ThinkBound,
 ) callconv(.c) bool;
 
-fn hostNoteActivityBridge() void {
-    sushi_host_note_activity();
-}
-
-fn hostLoopCloseBoundBridge(
-    allocator: std.mem.Allocator,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    enable_thinking: bool,
-) ?decode_constraints.ThinkBound {
-    var out: decode_constraints.ThinkBound = undefined;
-    if (!sushi_host_loop_close_bound(&allocator, lm, tok, prompt_ids.ptr, prompt_ids.len, enable_thinking, &out)) return null;
-    return out;
-}
-
 /// Fills billing/model-load server default resolvers and service hooks inside `model_load_billing.o`
 /// when `params.use_server_defaults` is true so `host.o` and `scheduler.o` never take addresses of
 /// billing/model-load functions directly.
@@ -97,30 +81,30 @@ pub fn applyServerDefaults(params_in: LoadParams) LoadParams {
     if (params.expert_cache_fit_resolver == null) params.expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad;
     params.services = params.services.withDefaults(.{
         .admission = .{
-            .fits = &bills.prefillFitsNow,
-            .numbers = &bills.prefillBillNumbersNow,
-            .request_chunk = &bills.requestPrefillChunkNow,
-            .adapt = &bills.adaptivePrefillWidthNow,
-            .adaptive_enabled = &bills_ledger.adaptivePrefillChunkEnabled,
-            .widen_ok = &bills.adaptivePrefillWidenStillFits,
-            .refused_log = &bills.logPrefillRefusal,
+            .fits = state.services_mod.AdmissionHooks.wrapFits(bills.prefillFitsNow),
+            .numbers = state.services_mod.AdmissionHooks.wrapNumbers(bills.prefillBillNumbersNow),
+            .request_chunk = state.services_mod.wrapRequestChunk(bills.requestPrefillChunkNow),
+            .adapt = state.services_mod.AdmissionHooks.wrapAdapt(bills.adaptivePrefillWidthNow),
+            .adaptive_enabled = state.services_mod.AdmissionHooks.wrapAdaptiveEnabled(bills_ledger.adaptivePrefillChunkEnabled),
+            .widen_ok = state.services_mod.AdmissionHooks.wrapWidenOk(bills.adaptivePrefillWidenStillFits),
+            .refused_log = state.services_mod.AdmissionHooks.wrapRefusedLog(bills.logPrefillRefusal),
         },
         .vision = .{
-            .encode_available = &bills.visionEncodeAvailable,
-            .image_decode = &request_media.decodeEncodedImage,
-            .encode_bill = &request_media.visionEncodeBillBytes,
-            .fit_fault = &request_media.towerFitFault,
+            .encode_available = state.services_mod.VisionHooks.wrapEncodeAvailable(bills.visionEncodeAvailable),
+            .image_decode = state.services_mod.VisionHooks.wrapImageDecode(request_media.decodeEncodedImage),
+            .encode_bill = state.services_mod.VisionHooks.wrapEncodeBill(request_media.visionEncodeBillBytes),
+            .fit_fault = state.services_mod.VisionHooks.wrapFitFault(request_media.towerFitFault),
         },
         .storage = .{
-            .load_serving_bill = &bills.loadServingBill,
-            .disk_ask = &bills_policy.diskAskFor,
-            .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
+            .load_serving_bill = state.services_mod.wrapLoadServingBill(bills.loadServingBill),
+            .disk_ask = state.services_mod.StorageHooks.wrapDiskAsk(bills_policy.diskAskFor),
+            .effective_ssm_stride = state.services_mod.StorageHooks.wrapEffectiveSsmStride(bills_policy.effectiveSsmCheckpointStride),
         },
         .thinking = .{
-            .loop_close_bound = &hostLoopCloseBoundBridge,
+            .loop_close_bound = sushi_host_loop_close_bound,
         },
         .activity = .{
-            .note_activity = &hostNoteActivityBridge,
+            .note_activity = sushi_host_note_activity,
         },
         .shutdown_flag = &runtime_state.shared().shutdown_requested,
     });
