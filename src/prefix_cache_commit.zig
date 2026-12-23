@@ -399,11 +399,9 @@ fn findReplaceTarget(
     for (entries, 0..) |*e, i| {
         if (e.vision_key != eff_vision_key) continue;
         if (!std.meta.eql(e.quant_config, quant_config)) continue;
-        // Never hijack another slot's checked-out entry when slot identity is known; prefer our own checkout.
+        // Never hijack another slot's (or any, when commit_slot is unknown) checked-out entry; prefer our own checkout.
         if (e.checkout) |c| {
-            if (commit_slot) |sid| {
-                if (c.slot != sid) continue;
-            }
+            if (commit_slot == null or c.slot != commit_slot.?) continue;
         }
         if (e.tokens.len <= tokens.len) {
             if (e.tokens.len > 0 and e.tokens[e.tokens.len - 1] != tokens[e.tokens.len - 1]) continue;
@@ -2762,9 +2760,7 @@ test "S4 findReplaceTarget: O(1) tail reject + SIMD commonPrefixLen matches scal
                 if (e.vision_key != eff_vision_key) continue;
                 if (!std.meta.eql(e.quant_config, quant_config)) continue;
                 if (e.checkout) |c| {
-                    if (commit_slot) |sid| {
-                        if (c.slot != sid) continue;
-                    }
+                    if (commit_slot == null or c.slot != commit_slot.?) continue;
                 }
                 if (e.tokens.len <= tokens.len) {
                     var shared: usize = 0;
