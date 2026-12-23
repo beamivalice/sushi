@@ -1282,6 +1282,7 @@ pub inline fn isBetterOrEqFinite(cand: f64, best: f64) bool {
 }
 
 pub fn argminFinite(ys: []const f64) usize {
+    if (ys.len == 0) return 0;
     var best: usize = 0;
     for (1..ys.len) |i| {
         if (isBetterFinite(ys[i], ys[best])) best = i;
@@ -3917,6 +3918,7 @@ test "quantize: P2 gScaleParabolicFit ignores NaN at index 0 and picks finite mi
     try std.testing.expectApproxEqAbs(fine[2], got, g_scale_fine_step);
     try std.testing.expectEqual(@as(usize, 2), argminFinite(&ys));
     try std.testing.expectEqual(@as(usize, 1), argminFinite(&.{ std.math.inf(f64), 0.4, std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(usize, 0), argminFinite(&.{}));
     try std.testing.expectEqual(@as(usize, 0), argminFinite(&.{ std.math.nan(f64), std.math.nan(f64) }));
     try std.testing.expect(isBetterFinite(0.1, std.math.nan(f64)));
     try std.testing.expect(!isBetterFinite(std.math.nan(f64), 0.1));
