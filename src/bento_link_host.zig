@@ -30,9 +30,11 @@ const kv_quant_config = @import("kv_quant_config.zig");
 const kld_abi = @import("kld_abi.zig");
 const trunk = @import("trunk.zig");
 
-/// Unreachable C-ABI stubs for `trunk_kld.o`'s `cmd_kld` -> `model_load_billing.o` hooks.
-/// `bento` links `trunk_kld.o` for shared `Trunk`/`model_weights`/`checkpoint_catalog` ops
-/// and never invokes `sushi kld` (`cmd_kld`), so these are dead-stripped or refuse cleanly.
+/// Unreachable C-ABI stubs for `trunk_kld.o`'s `cmd_kld` / `kld_loadModel` -> `model_load_billing.o`
+/// hooks (reachable only via `dsv41.o`'s `ArchVTable.offline`, which `bento` never invokes).
+/// `bento_qwen4.o` runs `kld.loadModel` locally via `bento_unit_host_qwen4.zig`'s `kld_mlb_backend`
+/// (`!split.is_bento`), while still sharing `Trunk.*`, `model_weights.*`, `CheckpointCatalog`, and
+/// `imatrix` from `trunk_kld.o`.
 const kld_mlb_stubs = struct {
     pub fn kld_parseBudgetFlag(_: mlb_kld_call.KldBudgetFlagKind, _: []const u8) anyerror!mlb_kld_call.KldBudgetParseResult {
         return error.EngineUnsupported;
