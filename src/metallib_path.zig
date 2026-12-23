@@ -26,8 +26,9 @@ pub fn resolve(buf: []u8, exe_path: []const u8, override: ?[]const u8) Error![:0
     if (override) |p| if (p.len > 0) return std.fmt.bufPrintSentinel(buf, "{s}", .{p}, 0) catch error.MetallibNotFound;
     const dir = std.fs.path.dirname(exe_path) orelse return error.MetallibNotFound;
     inline for (candidates) |rel| {
-        const path = std.fmt.bufPrintSentinel(buf, "{s}/" ++ rel, .{dir}, 0) catch return error.MetallibNotFound;
-        if (std.c.access(path.ptr, std.c.F_OK) == 0) return path;
+        if (std.fmt.bufPrintSentinel(buf, "{s}/" ++ rel, .{dir}, 0)) |path| {
+            if (std.c.access(path.ptr, std.c.F_OK) == 0) return path;
+        } else |_| {}
     }
     return error.MetallibNotFound;
 }
@@ -83,6 +84,14 @@ test "metallib path: every shipped layout resolves to sushi.metallib, an overrid
         const exe = try std.fmt.bufPrint(&exe_buf, "{s}/{s}", .{ root, l.exe });
         try testing.expect(std.mem.endsWith(u8, try resolve(&buf, exe, null), l.ends));
     }
+
+    // A tight buffer that fits the shorter flat candidate (`sushi.metallib`) must still resolve
+    // instead of aborting early when longer earlier candidates (`lib/sushi.metallib`, `../lib/sushi.metallib`) overflow.
+    const flat_exe = try std.fmt.bufPrint(&exe_buf, "{s}/flat/sushi", .{root});
+    const exact_flat_len = root.len + "/flat/sushi.metallib".len + 1;
+    var tight_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved_flat = try resolve(tight_buf[0..exact_flat_len], flat_exe, null);
+    try testing.expect(std.mem.endsWith(u8, resolved_flat, "/flat/sushi.metallib"));
 }
 
 test "metallib path: the image holding the code is the running test binary, by its real path" {

@@ -56,9 +56,10 @@ pub fn resolve(
     return false;
 }
 
-/// Visits every precompiled custom kernel function name across shared, Trellis, and all built archs.
-/// Driven by the exact same tables `gen-metallib` emits from — completeness by construction.
-pub fn visitAll(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
+/// Visits every precompiled *shipping* custom kernel function name across shared, Trellis, and
+/// all built archs (excluding `test_specs` even when compiled with `include_test_kernels = true`,
+/// matching shipping `zig-out/lib/sushi.metallib`).
+pub fn visitShipping(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
     try custom.visitSpecs(shared.specs, ctx, onName);
     try trellis.visitFunctions(ctx, onName);
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
@@ -66,6 +67,12 @@ pub fn visitAll(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) any
             try custom.visitSpecs(registry.Metallib(t).specs, ctx, onName);
         }
     }
+}
+
+/// Visits every precompiled custom kernel function name across shared, Trellis, and all built archs.
+/// Driven by the exact same tables `gen-metallib` emits from — completeness by construction.
+pub fn visitAll(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
+    try visitShipping(ctx, onName);
     if (comptime include_test_kernels) {
         try custom.visitSpecs(shared.test_specs, ctx, onName);
         inline for (comptime std.meta.tags(registry.Tag)) |t| {
@@ -79,6 +86,14 @@ pub fn visitAll(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) any
     }
 }
 
+fn assertNoNaxTestSpecs(comptime specs: []const custom.KernelSpec) void {
+    comptime {
+        for (specs) |ks| {
+            if (ks.nax) @compileError("metallib_catalog: test_specs entry '" ++ ks.name ++ "' has .nax = true, which test_kernels (SIMD-only) would silently omit");
+        }
+    }
+}
+
 /// Emits one custom `.metal` unit (`shared_{simd,nax}`, `test_kernels`, `trellis_*`, `arch_<name>_{simd,nax}`, `nax_small`),
 /// optionally sharded via `_p<idx>of<count>` for parallel Metal compilation.
 pub fn emitCustomUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []const u8) !bool {
@@ -86,11 +101,13 @@ pub fn emitCustomUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: 
     if (std.mem.eql(u8, sh.base, "test_kernels")) {
         var lists: std.ArrayList([]const custom.KernelSpec) = .empty;
         defer lists.deinit(a);
+        comptime assertNoNaxTestSpecs(shared.test_specs);
         try lists.append(a, shared.test_specs);
         inline for (comptime std.meta.tags(registry.Tag)) |t| {
             if (comptime registry.hasMetallib(t)) {
                 const M = registry.Metallib(t);
                 if (comptime @hasDecl(M, "test_specs")) {
+                    comptime assertNoNaxTestSpecs(M.test_specs);
                     try lists.append(a, M.test_specs);
                 }
             }
