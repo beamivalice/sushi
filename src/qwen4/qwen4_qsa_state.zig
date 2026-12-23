@@ -2505,6 +2505,11 @@ pub fn scatterDense(s: mlx.mlx_stream, caches: []const *KVCache, layer: u32, k: 
 /// Append this forward's raw indexer keys `[B, S, hd]` to the layer's QSA ring and
 /// republish `entry.aux_state` as the tight view. `offset` is the authority the accelerator is checked against.
 pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, offset: c_int) !void {
+    // Rollback drops the appended tail, but retains shifts and bank swaps.
+    const prev = core.setGateMaintenance(true);
+    defer if (prev) |on| {
+        _ = core.setGateMaintenance(on);
+    };
     const acc = qsaAccel(entry);
     const s = self.s;
     const add = mlx.getShape(k_raw)[1];
@@ -2618,6 +2623,11 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
 /// Extend the pooled block-key bank by `new3` and republish `entry.qsa_pooled` as the tight
 /// view, byte-identical to the old `concatenate`. A `nb_cached` mismatch re-seeds.
 pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array, nb_cached: c_int) !void {
+    // Rollback drops the appended tail, but retains shifts and bank swaps.
+    const prev = core.setGateMaintenance(true);
+    defer if (prev) |on| {
+        _ = core.setGateMaintenance(on);
+    };
     const acc = qsaAccel(entry);
     const s = self.s;
     if (!(acc.pooled_buf.array.ctx != null and acc.pooled_blocks == nb_cached)) {
@@ -4148,8 +4158,17 @@ test "qsa raw-key ring: on the engine a decode row appended to a full ring is on
         defer _ = mlx.mlx_array_free(own);
         try mlx.check(mlx.mlx_contiguous(&own, row, false, s));
         try mlx.check(mlx.mlx_array_eval(own));
+        const reject = at == rows - 1;
+        var grids: [12]u32 = @splat(0);
+        const args = if (reject) try mlx.newData(&grids, &.{12}, .uint32) else api.none;
+        defer api.free(args);
+        if (reject) try api.beginNoKick();
+        defer if (reject) api.endNoKick();
+        if (reject) try t.expect(try api.beginDispatchGate(args, 0, &grids, 4));
         const d0 = mlx.engine.stats().dispatches;
         try qsaAppendKeys(&xfm, &entry, own, at);
+        // Even a rejected step must shift retained keys with the CPU ring cursor.
+        if (reject) try t.expectEqual(@as(u32, 0), api.endDispatchGate().slots);
         // From the second shift on: the first also settles the last in-place append's deferred write.
         if (at > QSA_RING_ROWS) try t.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
     }

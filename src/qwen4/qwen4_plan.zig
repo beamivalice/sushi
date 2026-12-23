@@ -718,6 +718,17 @@ fn execDryProbeBody(
             }
         },
         .glue_ops => {
+            if (xfm.mtp_chain_buffers) |b| {
+                const api = @import("../tensor/api.zig");
+                const confs = try api.zeros(&.{mtp_mod.MAX_DEPTH}, .float32);
+                defer api.free(confs);
+                // Dry writes poison their destination for real use. Keep the live banks read-only.
+                const cond = try api.zeros(&.{@intCast(api.size(b.full))}, .uint32);
+                defer api.free(cond);
+                const count = try api.zeros(&.{1}, .uint32);
+                defer api.free(count);
+                try @import("../mtp_gate.zig").encodeChainGate(confs, b.full, cond, count, mtp_mod.MAX_DEPTH - 1, mtp_mod.MAX_DEPTH, @intCast(api.size(b.full)), 0);
+            }
             const vocab: c_int = @intCast(cfg.vocab_size);
             const m_drafts: usize = @min(probe.rows, mtp_mod.MAX_DEPTH);
             var v_logits = mlx.mlx_array_new();

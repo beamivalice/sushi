@@ -432,6 +432,7 @@ pub const Trunk = struct {
     s: mlx.mlx_stream = .{ .ctx = null },
     /// On Sushi Cooler, the engine's budget this model last installed; a turn to it installs it again.
     cooler_budget: mlx.engine.BudgetSlot = .{},
+    mtp_chain_buffers: ?@import("mtp_gate.zig").ChainBuffers = null,
     allocator: std.mem.Allocator,
 
     emb: EmbedWeights = .{},
@@ -1038,6 +1039,8 @@ pub const Trunk = struct {
     pub fn deinitTrunkImpl(self: *Trunk) void {
         // A model that goes, by whatever path, leaves no turn or cap in force on its budget slot.
         mlx.engine.forgetSlot(&self.cooler_budget);
+        if (self.mtp_chain_buffers) |b| b.deinit();
+        self.mtp_chain_buffers = null;
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
         self.releaseCells();
         self.releaseJoinedVerifyLogits();

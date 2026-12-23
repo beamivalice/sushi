@@ -353,6 +353,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         xfm.arch_state.clear();
         xfm.deinitTrunk();
     }
+    if (qwen4_state.ofConst(&xfm).mtp != null and mlx.streamIsGpu(s) and !@import("../tensor/core.zig").planActive()) {
+        xfm.mtp_chain_buffers = try @import("../mtp_gate.zig").ChainBuffers.init();
+    }
     if (xfm.config.loop.spec.isRequested()) {
         const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
         const model_dir = if (xfm.config.expert_source_dir) |d|
@@ -520,6 +523,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
+    d.addInt("mtp fc q8", @intFromBool(@import("qwen4_common.zig").fcQ8Enabled()));
     for ([_]struct { []const u8, u64 }{
         .{ "layers", config.num_hidden_layers },                                             .{ "hidden", config.hidden_size },
         .{ "heads", config.num_attention_heads },                                            .{ "vocab", config.vocab_size },

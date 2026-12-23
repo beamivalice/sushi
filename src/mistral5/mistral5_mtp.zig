@@ -88,6 +88,7 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 }
 
 const shortlist = @import("mistral5_shortlist.zig");
+const mtp_gate = @import("../mtp_gate.zig");
 const Pick = shortlist.Pick;
 const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
@@ -125,7 +126,7 @@ fn shouldStop(cum_p: *f32, conf: f32, i: usize) bool {
     const p = 1 / (1 + @exp(-conf));
     const thr = earlyStopThresholds();
     cum_p.* *= p;
-    return cum_p.* < thr.cum_p or (i >= 1 and p < thr.step_p);
+    return std.math.isNan(conf) or cum_p.* < thr.cum_p or (i >= 1 and p < thr.step_p);
 }
 
 fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize, vocab: usize, early_stop: bool) !Draft {
@@ -508,11 +509,135 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
     }
 }
 
+var indirect_env_cached: ?bool = null;
+var fallback_warned: bool = false;
+
+fn indirectEnabled() bool {
+    return mtp_gate.envEnabled(&indirect_env_cached, "SUSHI_MISTRAL5_MTP_INDIRECT");
+}
+
+/// Encodes all `cap` draft steps into a single Cooler command buffer using GPU indirect-dispatch
+/// early-exit gating (`sushi_mtp_indirect_gate_step`). Reduces up to 7 CPU-GPU syncs/round to 1.
+/// Caller must reserve uncommitted KV rows via `draftCapacity(m, req, limit)` first.
+/// Returns `null` when unavailable (dry recording or gate incompatibility fallback).
+fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
+    if (api.core_mod.dryOn() or req.offload_rt != null or cap < 2 or cap > depth) return null;
+    if (pending >= m.config.vocab_size) return error.InvalidMistral5Input;
+    const n_gated: usize = cap - 1;
+    const words_per_step: usize = @as(usize, mtp_gate.max_gate_slots) * 3;
+    const total_words: usize = n_gated * words_per_step;
+
+    const full_cpu = try m.allocator.alloc(u32, total_words);
+    defer m.allocator.free(full_cpu);
+    @memset(full_cpu, 0);
+
+    const cond_buf = try api.newData(full_cpu.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(cond_buf);
+    const full_buf = try api.newData(full_cpu.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(full_buf);
+
+    const state_init = [mtp_gate.step_state_words]u32{ 1, 0, @bitCast(@as(f32, 1.0)), 0 };
+    const state_buf = try api.newData(&state_init, &.{mtp_gate.step_state_words}, .uint32);
+    defer api.free(state_buf);
+    var tok_zero: [depth]u32 = @splat(0);
+    var conf_zero: [depth]f32 = @splat(0);
+    const tokens_out = try api.newData(&tok_zero, &.{@intCast(cap)}, .uint32);
+    defer api.free(tokens_out);
+    const confs_out = try api.newData(&conf_zero, &.{@intCast(cap)}, .float32);
+    defer api.free(confs_out);
+
+    const thr = earlyStopThresholds();
+    const pos0 = req.cache.pos - 1;
+    var hidden = try api.retain(req.hidden);
+    defer api.free(hidden);
+    var prev_tok = try api.newData(&pending, &.{1}, .uint32);
+    defer api.free(prev_tok);
+
+    try api.beginNoKick();
+    defer api.endNoKick();
+
+    var bad_total: u32 = 0;
+    for (0..cap) |i| {
+        var gate_open = false;
+        defer if (gate_open) {
+            _ = api.endDispatchGate();
+        };
+        if (i > 0) {
+            const gidx = i - 1;
+            const full_dst = full_cpu[gidx * words_per_step ..][0..words_per_step];
+            gate_open = try api.beginDispatchGate(cond_buf, gidx * words_per_step * @sizeOf(u32), full_dst, mtp_gate.max_gate_slots);
+            if (!gate_open) return null;
+        }
+
+        const emb = try m.embedIndices(prev_tok);
+        defer api.free(emb);
+        const h = try predict(m, req, pos0 + i, emb, hidden, false);
+        api.free(hidden);
+        hidden = h;
+        const dp = try shortlist.pickDraftDevice(m, h);
+        api.free(prev_tok);
+        prev_tok = dp.id;
+        defer api.free(dp.conf);
+
+        if (gate_open) {
+            const res = api.endDispatchGate();
+            gate_open = false;
+            bad_total +|= res.bad;
+        }
+
+        const has_next = (i + 1) < cap;
+        const next_words: u32 = if (has_next) @intCast(words_per_step) else 0;
+        try mtp_gate.encodeStepGate(
+            dp.id,
+            dp.conf,
+            full_buf,
+            cond_buf,
+            state_buf,
+            tokens_out,
+            confs_out,
+            @intCast(i),
+            @intCast(cap),
+            @intCast(m.config.vocab_size),
+            next_words,
+            thr.cum_p,
+            thr.step_p,
+        );
+    }
+
+    // Populate shared-memory `full_buf` right before the single pass submission so every
+    // `gate_k` sees the exact recorded indirect grids for step `k + 1`.
+    try api.writeSharedWords(full_buf, 0, full_cpu);
+
+    if (bad_total > 0 and !fallback_warned) {
+        fallback_warned = true;
+        @import("../log.zig").warn("[mistral5-mtp] indirect gate encountered {d} non-indirectable dispatch(es); using direct dispatch for this round\n", .{bad_total});
+    }
+
+    // Single CPU-GPU sync for the entire draft chain.
+    try api.evalAll(&.{ state_buf, tokens_out, confs_out });
+    const state_host = try api.hostResult(u32, state_buf, null);
+    const k: usize = state_host[1];
+    if (k == 0 or k > cap) return error.TensorShape;
+    const tok_host = try api.hostResult(u32, tokens_out, @intCast(m.config.vocab_size));
+    for (tok_host[0..k]) |id| if (id >= m.config.vocab_size) return error.InvalidMistral5Input;
+    const conf_host = try api.hostResult(f32, confs_out, null);
+
+    var tokens = try m.allocator.alloc(u32, k + 1);
+    errdefer m.allocator.free(tokens);
+    tokens[0] = pending;
+    @memcpy(tokens[1 .. k + 1], tok_host[0..k]);
+    const conf = try m.allocator.dupe(f32, conf_host[0..k]);
+    return .{ .allocator = m.allocator, .ids = tokens, .conf = conf, .logits = &.{} };
+}
+
 fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
     const cap = try draftCapacity(m, req, limit);
+    if (sample == null and cap >= 2 and earlyStopEnabled() and indirectEnabled()) {
+        if (try runIndirect(m, req, pending, cap)) |d| return d;
+    }
     var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
     defer api.free(session.hidden);
-    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled());
+    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled() and !api.core_mod.dryOn());
 }
 
 test "mistral5 draft feeds each chosen token and the previous hidden back through one layer" {
@@ -792,8 +917,17 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
     defer for (&got) |*g| g.deinit();
     for (reqs, ids, limits, got, lengths, &copies) |r, id, limit, g, n, *copy| {
         try std.testing.expectEqual(n, r.cache.pos);
-        var ref = try draft(&m, copy, id, limit);
+        const ref_cap = try draftCapacity(&m, copy, limit);
+        var direct: Session = .{ .m = &m, .req = copy, .pos = n - 1, .hidden = try api.retain(copy.hidden), .sample = null };
+        defer api.free(direct.hidden);
+        var ref = try chain(a, &direct, id, ref_cap, 0, true);
         defer ref.deinit();
+        const gated_cap = try draftCapacity(&m, r, limit);
+        var gated = (try runIndirect(&m, r, id, gated_cap)) orelse return error.TestUnexpectedNull;
+        defer gated.deinit();
+        try std.testing.expectEqualSlices(u32, ref.ids, gated.ids);
+        try std.testing.expectEqualSlices(f32, ref.conf, gated.conf);
+        try std.testing.expectEqual(n, r.cache.pos);
         try std.testing.expectEqualSlices(u32, ref.ids, g.ids);
         try std.testing.expectEqual(limit, g.conf.len);
         try std.testing.expectEqual(ref.conf.len, g.conf.len);
@@ -803,6 +937,11 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
     if (earlyStopEnabled()) {
         m.weights.mtp.?.norm = try api.zeros(&.{128}, .bfloat16);
         defer api.free(m.weights.mtp.?.norm);
+        const stop_cap = try draftCapacity(&m, reqs[2], 4);
+        var gated = (try runIndirect(&m, reqs[2], ids[2], stop_cap)) orelse return error.TestUnexpectedNull;
+        defer gated.deinit();
+        try std.testing.expectEqual(@as(usize, 1), gated.conf.len);
+        try std.testing.expectEqual(lengths[2], reqs[2].cache.pos);
         var stopped: [3]Draft = undefined;
         try draftBatch(&m, reqs[0..3], ids[0..3], &.{ 3, 0, 4 }, &stopped);
         defer for (&stopped) |*g| g.deinit();

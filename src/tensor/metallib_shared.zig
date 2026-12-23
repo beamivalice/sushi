@@ -1712,6 +1712,35 @@ const static_specs = [_]KernelSpec{
         },
         .outputs = &.{.{ .name = "token_ids", .ty = fix(.uint32) }},
     },
+    .{
+        .name = "sushi_mtp_indirect_gate_step",
+        .source = if (custom.is_codegen) mtp.INDIRECT_GATE_STEP_SRC else "",
+        .inputs = &.{
+            .{ .name = "tok_in", .ty = fix(.uint32) },
+            .{ .name = "conf_in", .ty = fix(.float32) },
+            .{ .name = "full", .ty = fix(.uint32) },
+            .{ .name = "params", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "state", .ty = fix(.uint32) },
+            .{ .name = "tokens_out", .ty = fix(.uint32) },
+            .{ .name = "confs_out", .ty = fix(.float32) },
+            .{ .name = "cond", .ty = fix(.uint32) },
+        },
+    },
+    .{
+        .name = "sushi_mtp_indirect_gate_chain",
+        .source = if (custom.is_codegen) mtp.INDIRECT_GATE_CHAIN_SRC else "",
+        .inputs = &.{
+            .{ .name = "confs", .ty = fix(.float32) },
+            .{ .name = "full", .ty = fix(.uint32) },
+            .{ .name = "params", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "count_out", .ty = fix(.uint32) },
+            .{ .name = "cond", .ty = fix(.uint32) },
+        },
+    },
 
     // ── src/mtp_dense_rows.zig (2 kernels) ──
     .{

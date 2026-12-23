@@ -22,6 +22,15 @@ fn candidateCount(v: c_int) c_int {
 }
 
 pub const Pick = struct { id: u32, conf: f32 };
+pub const DevicePick = struct {
+    id: A,
+    conf: A,
+
+    pub fn deinit(self: DevicePick) void {
+        api.free(self.id);
+        api.free(self.conf);
+    }
+};
 
 const Model = @import("mistral5_model.zig").Model;
 const fast8 = @import("../fast8_dense.zig");
@@ -63,8 +72,7 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
     return pair;
 }
 
-// Confidence is normalized over candidates only. Target verification still uses every row.
-fn pick(scores: A, ids: ?A, vocab: u32) !Pick {
+fn pickLaunch(scores: A, ids: ?A) !DevicePick {
     var cfg: api.KernelConfig = .{ .grid = .{ 256, 1, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{1}, .uint32);
     try cfg.addOutput(&.{1}, .float32);
@@ -72,10 +80,18 @@ fn pick(scores: A, ids: ?A, vocab: u32) !Pick {
     const dummy = if (ids == null) try api.newData(&@as(u32, 0), &.{1}, .uint32) else api.none;
     defer api.free(dummy);
     const result = try api.launch2(try mlp.kernel(specs[3]), &.{ scores, ids orelse dummy }, &cfg);
-    defer api.free(result[0]);
-    defer api.free(result[1]);
-    try api.evalAll(&result);
-    return .{ .id = (try api.hostResult(u32, result[0], vocab))[0], .conf = (try api.hostResult(f32, result[1], null))[0] };
+    return .{ .id = result[0], .conf = result[1] };
+}
+
+// Confidence is normalized over candidates only. Target verification still uses every row.
+fn pick(scores: A, ids: ?A, vocab: u32) !Pick {
+    return readPick(try pickLaunch(scores, ids), vocab);
+}
+
+fn readPick(dp: DevicePick, vocab: u32) !Pick {
+    defer dp.deinit();
+    try api.evalAll(&.{ dp.id, dp.conf });
+    return .{ .id = (try api.hostResult(u32, dp.id, vocab))[0], .conf = (try api.hostResult(f32, dp.conf, null))[0] };
 }
 
 pub fn coarseGeometry(v: u32, d: u32) bool {
@@ -117,6 +133,41 @@ fn rerankDraft(m: *Model, x: A, ids: A, groups: c_int, n: c_int) !A {
     try cfg.addOutput(shape, .float32);
     const kernel = if (n == 1) try mlp.kernel(specs[2]) else try mlp.kernel(specs[5]);
     return api.launch1(kernel, &.{ x, o.weight, o.scales, ids }, &cfg);
+}
+
+/// Device-only single-row draft pick returning `[1] uint32` token id and `[1] float32` confidence
+/// without calling `evalAll`, allowing multi-step single-CB indirect-dispatch chaining.
+pub fn pickDraftDevice(m: *Model, h: A) !DevicePick {
+    const o = m.weights.output;
+    const v: c_int = @intCast(m.config.vocab_size);
+    const d: c_int = @intCast(m.config.dim);
+    const n = try mlp.rows(h, d);
+    if (n != 1) return error.TensorShape;
+    if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+        if (try coarse(m, d, v)) |pair| {
+            const g1 = o.mode == .fast6_g1;
+            const promoted = if (g1) try api.astype(h, .float32) else api.none;
+            defer api.free(promoted);
+            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
+            defer api.free(x);
+            const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
+            defer api.free(rounded);
+            const query = if (g1) rounded else x;
+            const groups = candidateCount(v);
+            var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{groups}, .uint32);
+            const ids = try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
+            defer api.free(ids);
+            const scores = try rerankDraft(m, if (o.mode == .bf16) h else x, ids, groups, 1);
+            defer api.free(scores);
+            return pickLaunch(scores, ids);
+        }
+    }
+    const logits = try m.lmHead(h);
+    defer api.free(logits);
+    const flat = try api.reshape(logits, &.{v});
+    defer api.free(flat);
+    return pickLaunch(flat, null);
 }
 
 pub fn pickDraft(m: *Model, h: A) !Pick {
@@ -221,6 +272,10 @@ pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
     const d: c_int = @intCast(m.config.dim);
     const n = try mlp.rows(h, d);
     if (n != out.len or n > max_slots) return error.TensorShape;
+    if (n == 1) {
+        out[0] = try readPick(try pickDraftDevice(m, h), m.config.vocab_size);
+        return;
+    }
     if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
             // Share one rotation. FAST6-G1 retains F32 for exact reranking; BF16 reranks the plain rows.
@@ -233,29 +288,15 @@ pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
             defer api.free(rounded);
             const query = if (g1) rounded else x;
             const groups = candidateCount(v);
-            const ids = if (n == 1) blk: {
-                var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
-                try cfg.addOutput(&.{groups}, .uint32);
-                break :blk try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
-            } else try coarseBatch(query, pair, groups, n);
+            const ids = try coarseBatch(query, pair, groups, n);
             defer api.free(ids);
             const scores = try rerankDraft(m, if (o.mode == .bf16) h else x, ids, groups, n);
             defer api.free(scores);
-            if (n == 1) {
-                out[0] = try pick(scores, ids, m.config.vocab_size);
-                return;
-            }
             return pickRows(scores, ids, m.config.vocab_size, out);
         }
     }
     const logits = try m.lmHead(h);
     defer api.free(logits);
-    if (n == 1) {
-        const flat = try api.reshape(logits, &.{v});
-        defer api.free(flat);
-        out[0] = try pick(flat, null, m.config.vocab_size);
-        return;
-    }
     return pickRows(logits, null, m.config.vocab_size, out);
 }
 
