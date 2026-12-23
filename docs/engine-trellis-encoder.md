@@ -86,15 +86,25 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 `svh`:
 - Block-RMS input scales, optional output scales (e.g. Fisher), SplitMix64 sign vectors (`signs(seed, name, len)`,
   deterministic by tensor name including expert index), and the 128-point Hadamard transform produce the inner matrix.
-- The Hessian is rotated into the Hadamard basis in f64, damped by `0.025 * mean(diag)`, and factored via a 16-row
-  block LDL (blocked Cholesky in Zig; trailing update tiled 2×4 preserving exact lane order). Host f64 loops join
-  products with `@mulAdd`. `--factor-precision 32` runs the block-LDL on direct Metal in f32 (`gpu_factor.zig`: 3 fixed
-  `MTLMathModeSafe` pipelines `ldl_full`, `ldl_panel`, `ldl_syrk` with retry + f64 fallback).
+- The Hessian is rotated into the Hadamard basis in f64, symmetrized and damped by `0.025 * mean(diag)` in f64, and
+  factored via a 16-row block LDL in f64 (`cblas_dtrsm` on macOS, portable `invertLowerBlock` fallback) with a
+  `cond_sqrt = max(diag(L)) / min(diag(L)) <= 1e7` retry guard that doubles `sigma_reg` on ill-conditioning before
+  narrowing strictly block-lower `L` to f32 (`SUSHI_BENTO_GSCALE_V2=0` restores legacy f32 damping and unguarded
+  retries). Each 16×16 diagonal Cholesky block `B_b` (`n * 16` f32) is retained for post-LDLQ `svh` refit. Host f64
+  loops join products with `@mulAdd`. `--factor-precision 32` runs the block-LDL on direct Metal in f32
+  (`gpu_factor.zig`: 3 fixed `MTLMathModeSafe` pipelines `ldl_full`, `ldl_panel`, `ldl_syrk` exporting `B_b` with
+  `cond_sqrt <= 1e7` host check, retry, and f64 fallback).
 - Reverse LDLQ feeds each 16-row group's quantization error back through the factor (`prepareBatch` on CPU threads,
   `finishBatch` on GPU, `Search.submit`/`collect` overlapping CPU prep with GPU search; blocked 128-row feedback
   matches row-at-a-time `@mulAdd` bit-for-bit).
-- One global scale per tensor is found by batched golden-section search (initial pair + 7 refinements, folded into
-  `suh`: `inner *= g`, `suh /= g`).
+- One global scale per tensor is found by 2-stage batched coarse-to-fine grid search (`[0.1..1.9]`, 10-point `::3`
+  subsample + 5-point fine `step = 0.075` + clamped parabolic vertex fit) over wrapped diagonal tiles plus extreme-RMS
+  outlier tiles (`max(8, diag_len * 3 / 16)` per side, capped at `min(128, total_tiles / 2)`), folded into `suh`
+  (`inner *= g`, `suh /= g`; `SUSHI_BENTO_GSCALE_V2=0` restores legacy 128-tile golden section over `[0.5, 1.5]`).
+- Post-LDLQ exact FP16 H-weighted `svh` refit (`SUSHI_BENTO_SVH_REFIT=0` disables) refines each column `svh[j]` in exact
+  FP16 (`clamp [0.25, 4.0] * s0`, preserving sign and zero columns) accepting only when H-MSE decreases
+  (`delta_e <= 0`): `refitSvhWithH` on CPU `quantizeTensor`, `refitSvhIdentity` on `H = I`, and zero-extra-Hessian
+  `refitSvhFromLd` via `B^T (I + L)^T` in `metal_search.Batch` (reusing `Ldlq.prod` to capture reconstructed tiles).
 
 ## Sources, affine/dense quantization, and writers
 

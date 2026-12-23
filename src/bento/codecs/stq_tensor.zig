@@ -818,9 +818,12 @@ pub fn quantizeMatrixIdentity(
         }
     };
 
+    const do_refit = quantize.svhRefitEnabled();
+    const recon_tiles: ?[]f32 = if (do_refit) try allocator.alloc(f32, n_tiles * encode.tile_len) else null;
+    defer if (recon_tiles) |rt| allocator.free(rt);
     const packed_out = try allocator.alloc(u16, n_tiles * rate.n);
     errdefer allocator.free(packed_out);
-    try metal_search.encodeTiles(allocator, rate, dec, tiles, packed_out, null, pin_pass);
+    try metal_search.encodeTiles(allocator, rate, dec, tiles, packed_out, recon_tiles, pin_pass);
 
     const suh = try allocator.alloc(u16, pad_in);
     errdefer allocator.free(suh);
@@ -829,6 +832,21 @@ pub fn quantizeMatrixIdentity(
     const svh = try allocator.alloc(u16, pad_out);
     errdefer allocator.free(svh);
     format.f32SliceToF16Bits(reg.svh, svh);
+
+    if (recon_tiles) |rt| {
+        const rec = try allocator.alloc(f32, pad_in * pad_out);
+        defer allocator.free(rec);
+        for (0..it) |tk| for (0..ot) |tn| {
+            const src = rt[(tk * ot + tn) * encode.tile_len ..][0..encode.tile_len];
+            for (0..16) |r| {
+                @memcpy(rec[(tk * 16 + r) * pad_out + tn * 16 ..][0..16], src[r * 16 ..][0..16]);
+            }
+        };
+        const q_base = try allocator.alloc(f32, pad_in * pad_out);
+        defer allocator.free(q_base);
+        try quantize.reconstructQBaseInto(q_base, rec, suh, pad_in, pad_out);
+        _ = try quantize.refitSvhIdentity(w_pad, q_base, pad_in, pad_out, svh);
+    }
 
     return .{ .packed_out = packed_out, .suh = suh, .svh = svh, .g = g };
 }
