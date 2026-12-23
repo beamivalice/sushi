@@ -23,8 +23,10 @@ const f32b: u64 = 4;
 pub const i32b: u64 = 4;
 /// Rows a window of the routed chain's sorted GEMM covers.
 const gemm_win: u64 = @intCast(sushi_trellis.kernels.GEMM_WINDOW_ROWS);
-/// The pools the fused routed chain binds; a route over more takes the combined chain.
+/// Maximum separate planes the multi-plane fused routed chain binds; Cooler's single-plane path also serves `p > direct_planes`.
 pub const direct_planes: u64 = sushi_trellis.rate_groups.DIRECT_PLANES;
+/// Maximum weight elements for decoded dense FP16 trunk GEMM (`2 * trunk_decoded_max_weights` for 1-byte INT8).
+pub const trunk_decoded_max_weights: u64 = 1 << 27;
 
 /// Sums tensors at their pool size class.
 pub const Tally = struct {
@@ -112,6 +114,14 @@ fn layerPeak(c: anytype, li: usize, rows: u64, p0: u64, pools: u64, ablated: boo
     const L = if (split != null and li >= split.? and rows > c.window) c.window else rows;
     var base: Tally = .{};
     passHeld(&base, c, li, rows, p0);
+    const engram_wkv_peak: u64 = if (c.engram.layerAt(li) != null and c.trunk_dec != null) blk: {
+        const engram_in: u64 = @as(u64, c.engram.cols()) * c.engram.head_dim;
+        const engram_out: u64 = (@as(u64, c.hc_mult) + 1) * c.dim;
+        const wkv_i8 = trunkProjInt8Active(c, engram_in, engram_out);
+        const wkv_dec = decodedTrunkWeight(c, L, engram_in, engram_out, 1);
+        const kv_out = pool_class.poolBytes(@intCast(L * engram_out * act));
+        break :blk base.bytes + stqProjPeak(prepPeakBytes(wkv_i8, L, engram_in), wkv_dec, kv_out, wkv_i8 and wkv_dec > 0);
+    } else 0;
     if (c.engram.layerAt(li) != null) engramWrite(&base, c, L, ablated);
     hcPre(&base, c, L, false);
     var attn_proj: Tally = .{};
@@ -135,7 +145,7 @@ fn layerPeak(c: anytype, li: usize, rows: u64, p0: u64, pools: u64, ablated: boo
     // Row-dependent bias dies with the router scope, before the expert chain.
     var bias: Tally = .{};
     if (L > 1 and c.non_bos_mask.layerSlice(li).len != 0) bias.t(1, L * c.experts * f32b);
-    return base.bytes + @max(attn, ffn.bytes + @max(bias.bytes, routed(c, L, pools), last.bytes));
+    return @max(engram_wkv_peak, base.bytes + @max(attn, ffn.bytes + @max(bias.bytes, routed(c, L, pools), last.bytes)));
 }
 
 /// The split layer's compressor over every row of a CED chunk, before the decoder keeps its last rows.
@@ -478,12 +488,12 @@ pub fn stqProjPeak(prep: u64, dec: u64, out_bytes: u64, fused_i8: bool) u64 {
 }
 
 /// Transient decoded bank allocated once for `Stq.apply` / `Stq.applyGrouped` / `linearGroupedRows`:
-/// 1-byte `int8` via `decodeDenseI8` when dense INT8 fast is active (`L >= DENSE_I8_FAST_MIN_ROWS`, up to `2 * (1 << 26)` weights),
-/// or 2-byte `f16` via `trunk_gemm.decodeDense` on the FP16 path (`L >= DECODED_MIN_ROWS`, up to `1 << 26` weights).
+/// 1-byte `int8` via `decodeDenseI8` when dense INT8 fast is active (`L >= DENSE_I8_FAST_MIN_ROWS`, up to `2 * trunk_decoded_max_weights`),
+/// or 2-byte `f16` via `trunk_gemm.decodeDense` on the FP16 path (`L >= DECODED_MIN_ROWS`, up to `trunk_decoded_max_weights`).
 pub fn decodedTrunkWeight(c: anytype, L: u64, in_dim: u64, out_dim: u64, groups: u64) u64 {
     const weights = groups * in_dim * out_dim;
-    if (trunkProjInt8Active(c, in_dim, out_dim)) return decodedI8Weight(c, L, weights, 1 << 26);
-    return decodedWeight(c, L, weights, 1 << 26);
+    if (trunkProjInt8Active(c, in_dim, out_dim)) return decodedI8Weight(c, L, weights, trunk_decoded_max_weights);
+    return decodedWeight(c, L, weights, trunk_decoded_max_weights);
 }
 
 /// Transient decoded bank allocated once for `rate_groups.sharedGemm`:
@@ -624,15 +634,19 @@ fn spanBytes(c: anytype, li: usize, L: u64, p0: u64, a: u64, grouped: bool) u64 
 /// The FFN stage's own scope at its routed chain's fullest.
 pub fn routed(c: anytype, L: u64, pools: u64) u64 {
     if (c.expert_dec == null) return fp4Routed(c, L);
-    const fused = fusedChain(c, L, @min(pools, direct_planes));
+    const fused = fusedChainWith(c, L, @min(pools, direct_planes), pools);
     return if (pools > direct_planes) @max(fused, combinedChain(c, L, pools)) else fused;
 }
 
-/// `rate_groups.moePrefillSharedFusedFrom` with `p` pools: the sort and windows stay live across the call, while each
+/// `rate_groups.moePrefillSharedFusedFrom` with `p` planes (and `win_pools` window pools): the sort and windows stay live across the call, while each
 /// stage frees its inputs as soon as the next begins (`sprep_g`/`sprep_u`, `prep_g`/`prep_u`, `planes`/`sg`/`su`,
 /// `smid`, `mid`). On a streamed load (`c.spill_pools`), `gateUpStaged` holds both `prep` buffers until all `2 * p`
 /// gate/up planes are queued; on a resident load, `gateUp` frees `prep_g` before the `up` planes allocate.
 pub fn fusedChain(c: anytype, L: u64, p: u64) u64 {
+    return fusedChainWith(c, L, p, p);
+}
+
+fn fusedChainWith(c: anytype, L: u64, p: u64, win_pools: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
@@ -643,7 +657,7 @@ pub fn fusedChain(c: anytype, L: u64, p: u64) u64 {
     base.t(1, n * i32b);
     base.t(2, n * 4);
     base.t(1, L * 4);
-    windows(&base, c, n, p);
+    windows(&base, c, n, win_pools);
 
     // 1. `prep` + `sharedGemm`: `sprep_g` freed right after `sg`, `sprep_u` right after `su`.
     var prep_sg: Tally = .{};
@@ -710,16 +724,17 @@ pub fn fusedChain(c: anytype, L: u64, p: u64) u64 {
     );
 }
 
-/// `rate_groups.moePrefillFrom` with `p` pools (more than the fused chain binds), after the shared expert's op chain
-/// (whose scope stays live): each stage frees its inputs as soon as the next begins (`prep0`/`prep1`, `gu_gate`/`gu_up`,
-/// `mid`, `d`), and on Cooler `groupedGemm` writes each group in-place into one plane (`gemmPlaneOn`).
+/// `rate_groups.moePrefillFrom` with `p` pools (fallback when the fused chain declines, e.g. staged fills or
+/// `early != null` past `direct_planes`), after the shared expert's op chain (whose scope stays live): each stage frees
+/// its inputs as soon as the next begins (`prep0`/`prep1`, `gu_gate`/`gu_up`, `mid`, `d`), and on Cooler `groupedGemm`
+/// writes each group in-place into one plane (`gemmPlaneOn`).
 pub fn combinedChain(c: anytype, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
     const use_i8 = expertInt8Active(c) and @rem(D, 128) == 0 and @rem(I, 128) == 0;
-    // When `shared_fold` declines at `p > direct_planes`, `applyScored` + `stqRouted*` already hold `local` (`n * i32b`)
-    // and `flat` (`n * 4`) in `sc` when `shared.value` runs `sharedExpert`.
+    // When `shared_fold` declines (e.g. staged or multi-plane past `direct_planes`), `applyScored` + `stqRouted*`
+    // already hold `local` (`n * i32b`) and `flat` (`n * 4`) in `sc` when `shared.value` runs `sharedExpert`.
     var shared: Tally = .{};
     shared.t(1, n * i32b);
     shared.t(1, n * 4);

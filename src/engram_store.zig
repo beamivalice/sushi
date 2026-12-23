@@ -8,7 +8,7 @@
 //! - Shared exact-count `ReadPool` / `PoolCore` (`part_cv.signal` + `wake_budget`, zero busy-spin, lazy worker
 //!   spawn, quarantine recovery, batched `InFlightDiag`, and uniform `SUSHI_ENGRAM_THREADS` concurrency cap),
 //!   plus `BatchPool` for sorted/deduped narrow & wide small-row gathers.
-//! - Host planning (1M rows/table by default, opt-in resident scales) and RAM-tiered
+//! - Host planning (1M rows/table + disk scales below 256 GiB, 4M + resident scales at/above 256 GiB) and RAM-tiered
 //!   single-table `RowCache` sizing (`CacheTier`, `effectiveRamBytes`, `tieredCacheCapRows`, `singleTableRowCacheBytes`).
 //!
 //! Strictly MLX-free and architecture-agnostic so host billing, table loaders, and every model family
@@ -186,11 +186,15 @@ pub const ScaleBuf = struct {
     }
 };
 
-/// Auto keeps 1M rows per table with inline scales. Larger caches are opt-in.
+/// Auto keeps 1M rows per table with inline scales below `expanded_min_mem_bytes` (256 GiB),
+/// and 4M rows per table with RAM-resident packed e8m0 scales on >= 256 GiB hosts.
 pub const cache_rows = store_types.cache_rows;
 pub const expanded_cache_rows = store_types.expanded_cache_rows;
 pub const large_cache_rows = store_types.large_cache_rows;
 pub const max_cache_rows = store_types.max_cache_rows;
+pub const expanded_min_mem_bytes = store_types.expanded_min_mem_bytes;
+pub const autoDefaultsForMem = store_types.autoDefaultsForMem;
+pub const hostPlanForTotalMem = store_types.hostPlanForTotalMem;
 /// Reserve the model footprint when checking headroom for whole-table mapping.
 pub const assumed_model_bill_bytes = store_types.assumed_model_bill_bytes;
 /// Per-field pins shared by admission and loading. Null selects Auto.
@@ -4673,25 +4677,49 @@ test "engram_store wide mixed lookup preserves serial ages, repeated hits and or
     }
 }
 
-test "engram_store Auto uses 1M rows and disk scales at any headroom" {
+test "engram_store Auto tiers by 256 GiB host RAM (1M+disk below, 4M+RAM at/above) and honors overrides" {
     const t = std.testing;
     var label: [96]u8 = undefined;
     try t.expectEqualStrings("off (0 MB)", cacheLabel(&label, 0, 0));
     const e = Geometry{ .n = 2, .rows = .{ 384_006_168, 384_016_682, 0, 0 }, .head_dim = 256 };
     const gib: u64 = 1 << 30;
-    const headroom = headroomBytesForBudget(256 * gib, 0);
-    const billed = hostPlanWith(e, headroom, .{});
-    try t.expectEqual(@as(u64, 1 << 20), billed.cache_rows_per_table);
-    try t.expect(!billed.resident_scales);
-    try t.expectEqual(@as(u64, 0), billed.scale_bytes);
-    try t.expectEqual(2 * RowCache.bytesFor(1 << 20, 256, 8), billed.totalBytes());
-    const only_scales = hostPlanWith(e, headroom, .{ .cache_rows = 0, .resident_scales = true });
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
+
+    // Below 256 GiB (exact boundary 256 GiB - 1): 1M rows + disk scales across any headroom.
+    status.shared().total_mem_override = 256 * gib - 1;
+    const headroom_low = headroomBytesForBudget(128 * gib, 0);
+    const billed_low = hostPlanWith(e, headroom_low, .{});
+    try t.expectEqual(cache_rows, billed_low.cache_rows_per_table);
+    try t.expect(!billed_low.resident_scales);
+    try t.expectEqual(@as(u64, 0), billed_low.scale_bytes);
+    try t.expectEqual(2 * RowCache.bytesFor(cache_rows, 256, 8), billed_low.totalBytes());
+    const only_scales = hostPlanWith(e, headroom_low, .{ .cache_rows = 0, .resident_scales = true });
     try t.expectEqual(@as(u64, 1_539_795_806 + 2 * @sizeOf(ScaleBuf)), only_scales.totalBytes());
     try t.expectEqual(@as(u64, 0), only_scales.row_cache_bytes);
     for ([_]u64{ 0, 11, 12, 23, 24, 40, 312 }) |free| {
-        try t.expectEqualDeep(billed, hostPlanWith(e, free * gib, .{}));
-        try t.expectEqualDeep(billed, hostPlanForLoadWith(e, headroom, free * gib, .{}));
+        try t.expectEqualDeep(billed_low, hostPlanWith(e, free * gib, .{}));
+        try t.expectEqualDeep(billed_low, hostPlanForLoadWith(e, headroom_low, free * gib, .{}));
     }
+
+    // At/above 256 GiB: 4M rows + resident e8m0 scales across any headroom, while explicit overrides win.
+    status.shared().total_mem_override = 256 * gib;
+    const headroom_high = headroomBytesForBudget(256 * gib, 0);
+    const billed_high = hostPlanWith(e, headroom_high, .{});
+    try t.expectEqual(expanded_cache_rows, billed_high.cache_rows_per_table);
+    try t.expect(billed_high.resident_scales);
+    try t.expectEqual(scaleBytes(e), billed_high.scale_bytes);
+    try t.expectEqual(2 * RowCache.bytesFor(expanded_cache_rows, 256, 0) + scaleBytes(e), billed_high.totalBytes());
+    for ([_]u64{ 0, 11, 12, 23, 24, 40, 312 }) |free| {
+        try t.expectEqualDeep(billed_high, hostPlanWith(e, free * gib, .{}));
+        try t.expectEqualDeep(billed_high, hostPlanForLoadWith(e, headroom_high, free * gib, .{}));
+    }
+    const off_scales = hostPlanWith(e, headroom_high, .{ .resident_scales = false });
+    try t.expectEqual(expanded_cache_rows, off_scales.cache_rows_per_table);
+    try t.expect(!off_scales.resident_scales);
+    try t.expectEqual(2 * RowCache.bytesFor(expanded_cache_rows, 256, 8), off_scales.totalBytes());
+    const pinned_1m = hostPlanWith(e, headroom_high, .{ .cache_rows = cache_rows, .resident_scales = false });
+    try t.expectEqualDeep(billed_low, pinned_1m);
 }
 
 test "engram_store packed scales are lossless across byte codes, rare rows and budget fallback" {

@@ -317,7 +317,7 @@ pub const USAGE =
     \\                        Pass only one of --weight-budget-gb or --ssd-budget-gb.
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
-    \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
+    \\                        DeepSeek auto uses 4M rows and RAM scales (~3.76 GB) on >=256 GiB, 1M and disk (~0.57 GB) below.
     \\  --ssd-prefetch <n|auto>  streamed-expert prefetch read cap: percent (0..100, default 0) or `auto` (starts at 65, adapts 10..100); 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)

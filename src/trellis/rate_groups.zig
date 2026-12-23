@@ -1641,7 +1641,8 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     // `[experts, inter_stride]` scale arrays; `midLoraStageFor` lacks resident scale indexing.
     if (valid_lora != null and (rb.inter_lo != null or rb.inter_stride != 0)) return null;
     const want_i8 = dp.wantsRoutedI8(rows, kernels.int8MoeForcePtr().*);
-    if ((want_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
+    const single_plane_ok = kernels.prefillFastOn() and mlx.engine.isEnabled() and mlx.engine.isStream(s);
+    if ((want_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and (single_plane_ok or rb.count <= DIRECT_PLANES) and sharedServed(se, rb)) {
         const use_i8 = want_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
         if (use_i8 or dp.routed_nax_prefill) {
             if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, !use_i8, .float32)) |y| {
@@ -2751,6 +2752,7 @@ const GroupPlanes = struct {
 
     /// The planes padded to `DIRECT_PLANES` by repeating the last, whose cases a consumer never reaches.
     fn bound(self: *const GroupPlanes) [DIRECT_PLANES]mlx.mlx_array {
+        std.debug.assert(self.made >= 1 and self.made <= DIRECT_PLANES);
         var out: [DIRECT_PLANES]mlx.mlx_array = undefined;
         for (&out, 0..) |*o, i| o.* = self.arr[@min(i, self.made - 1)];
         return out;
@@ -3397,7 +3399,8 @@ pub fn moePrefillSharedFusedStagedTo(s: mlx.mlx_stream, x: mlx.mlx_array, slots:
 fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, force_bf16: bool, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
     if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < -128 or limit > 128) return null;
     const rb = try src.bank();
-    if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
+    const single_plane_ok = src == .filled and src.filled.early == null and kernels.prefillFastOn() and mlx.engine.isEnabled() and mlx.engine.isStream(s);
+    if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or (!single_plane_ok and rb.count > DIRECT_PLANES)) return null;
     try se.dec.requireTable();
     const routed_dec = kernels.activeDecode();
     const rows = mlx.getShape(x)[0];

@@ -376,7 +376,7 @@ fn wideAttention(sc: *Scope, m: *const model.Model, li: usize, h: A, segs: []con
         try sg.st.layers[li].win.write(keys, sg.p0, sc.s);
     }
     const oa = ly.wo_a.stq.?;
-    const side = try exl3.linear.linearGroupedRows(sc.s, heads, oa.p, oa.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 });
+    const side = try exl3.linear.linearGroupedRows(sc.s, heads, oa.p, oa.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = @import("dsv41_config.zig").trunk_decoded_max_weights });
     const mid = if (side) |sd| try sc.keep(sd) else try sc.reshape(try sc.transpose(try oa.applyGrouped(sc, heads), &.{ 1, 0, 2 }), &.{ ci(total), -1 });
     return ly.wo_b.apply(sc, mid);
 }

@@ -666,7 +666,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     }
 }
 
-test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {
+test "dsv41 arch: residentExtra tiers Auto Engram at 256 GiB and stays stable across --memory-budget-gb" {
     const status = @import("../status.zig");
     const engram_store = @import("../engram_store_types.zig");
     const gib: u64 = 1 << 30;
@@ -676,25 +676,31 @@ test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memor
     const saved_total = status.shared().total_mem_override;
     defer status.shared().total_mem_override = saved_total;
 
-    // 128 GiB Mac: 0 headroom -> 1M RowCache + disk scales (~545 MiB).
-    status.shared().total_mem_override = 128 * gib;
-    const plan_128 = engram_store.hostPlanWith(own.engram, 0, .{});
-    try std.testing.expectEqual(engram_store.cache_rows, plan_128.cache_rows_per_table);
-    try std.testing.expect(!plan_128.resident_scales);
-    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    // Below 256 GiB (128 GiB and exact boundary 256 GiB - 1): 1M RowCache + disk scales (~545 MiB).
+    for ([_]u64{ 128 * gib, 256 * gib - 1 }) |ram| {
+        status.shared().total_mem_override = ram;
+        const plan_low = engram_store.hostPlanWith(own.engram, 0, .{});
+        try std.testing.expectEqual(engram_store.cache_rows, plan_low.cache_rows_per_table);
+        try std.testing.expect(!plan_low.resident_scales);
+        try std.testing.expectEqual(plan_low.totalBytes(), residentExtra(&cfg));
+    }
 
+    // At/above 256 GiB: 4M RowCache + resident e8m0 scales (~3.76 GB), stable across --memory-budget-gb.
     status.shared().total_mem_override = 256 * gib;
+    const plan_high = engram_store.hostPlanWith(own.engram, 0, .{});
+    try std.testing.expectEqual(engram_store.expanded_cache_rows, plan_high.cache_rows_per_table);
+    try std.testing.expect(plan_high.resident_scales);
     for ([_]u32{ 0, 2400, 1140 }) |budget| {
         cfg.expert_memory_budget_tenths = budget;
-        try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+        try std.testing.expectEqual(plan_high.totalBytes(), residentExtra(&cfg));
     }
     try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
     status.shared().total_mem_override = 512 * gib;
     cfg.expert_memory_budget_tenths = 0;
-    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    try std.testing.expectEqual(plan_high.totalBytes(), residentExtra(&cfg));
     cfg.overrides.memory_budget_tenths = 1920;
     try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
-    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    try std.testing.expectEqual(plan_high.totalBytes(), residentExtra(&cfg));
 }
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {

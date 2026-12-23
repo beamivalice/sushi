@@ -383,6 +383,9 @@ pub const HostPlan = engram_store.HostPlan;
 
 pub const cache_rows = engram_store.cache_rows;
 pub const expanded_cache_rows = engram_store.expanded_cache_rows;
+pub const expanded_min_mem_bytes = engram_store.expanded_min_mem_bytes;
+pub const autoDefaultsForMem = engram_store.autoDefaultsForMem;
+pub const hostPlanForTotalMem = engram_store.hostPlanForTotalMem;
 pub const large_cache_rows = engram_store.large_cache_rows;
 pub const max_cache_rows = engram_store.max_cache_rows;
 pub const assumed_model_bill_bytes = engram_store.assumed_model_bill_bytes;
@@ -4052,7 +4055,7 @@ test "engram: ReadPool exact-count wakeup avoids 63-thread broadcast herd across
     }
 }
 
-test "engram: explicit row caps and resident scales are independent of host RAM" {
+test "engram: Auto defaults tier at 256 GiB while explicit row caps and resident scales override cleanly" {
     const GiB: u64 = 1 << 30;
     const dsv41_geo: Geometry = .{
         .n = 2,
@@ -4066,9 +4069,16 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
         .pad_id = 2,
         .compressed_vocab = 99_092,
     };
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
+
     const base_rc_bytes = 2 * RowCache.bytesFor(cache_rows, 256, 8);
     const full_scale_bytes: u64 = 1_539_795_806 + 2 * @sizeOf(ScaleBuf);
+    const expanded_rc_bytes = 2 * RowCache.bytesFor(expanded_cache_rows, 256, 0) + full_scale_bytes;
     try testing.expectEqual(full_scale_bytes, scaleBytes(dsv41_geo));
+
+    // Below 256 GiB: Auto scales stay off unless explicitly enabled.
+    status.shared().total_mem_override = 128 * GiB;
     for ([_]u64{ 0, cache_rows, expanded_cache_rows, large_cache_rows, max_cache_rows }) |cap| {
         const disk = hostPlanWith(dsv41_geo, 56 * GiB, .{ .cache_rows = cap });
         try testing.expect(!disk.resident_scales);
@@ -4080,6 +4090,18 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     const only_scales = hostPlanWith(dsv41_geo, 56 * GiB, .{ .resident_scales = true });
     try testing.expectEqual(cache_rows, only_scales.cache_rows_per_table);
     try testing.expectEqual(full_scale_bytes, only_scales.scale_bytes);
+
+    // At >= 256 GiB: Auto defaults to 4M + resident scales, while explicit overrides disable scales or change rows.
+    status.shared().total_mem_override = 256 * GiB;
+    for ([_]u64{ 0, cache_rows, expanded_cache_rows, large_cache_rows, max_cache_rows }) |cap| {
+        const auto_ram = hostPlanWith(dsv41_geo, 56 * GiB, .{ .cache_rows = cap });
+        try testing.expect(auto_ram.resident_scales);
+        try testing.expectEqual(2 * RowCache.bytesFor(cap, 256, 0) + full_scale_bytes, auto_ram.totalBytes());
+        const disk_off = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 64 * GiB, .{ .cache_rows = cap, .resident_scales = false });
+        try testing.expect(!disk_off.resident_scales);
+        try testing.expectEqual(2 * RowCache.bytesFor(cap, 256, 8), disk_off.totalBytes());
+    }
+
     try testing.expectEqual(@as(?bool, true), parseEnvBool("1"));
     try testing.expectEqual(@as(?bool, false), parseEnvBool("0"));
     try testing.expectEqual(@as(?u64, 8 << 20), parseEnvRows("8M"));
@@ -4090,7 +4112,7 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     try testing.expectEqual(@as(u64, 24 * GiB), headroomBytesForBudget(256 * GiB, 224 * GiB));
     try testing.expectEqual(@as(u64, 56 * GiB), headroomBytesForBudget(256 * GiB, 0));
 
-    // Tiny table (rows <= cache_rows): never allocates redundant resident scales automatically.
+    // Tiny table (rows <= cache_rows): never allocates redundant resident scales automatically even on >= 256 GiB.
     const tiny_geo: Geometry = .{
         .n = 2,
         .layers = .{ 1, 2, 0, 0 },
@@ -4107,11 +4129,13 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     try testing.expect(!p_tiny.resident_scales);
     try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
 
-    const saved_total = status.shared().total_mem_override;
-    defer status.shared().total_mem_override = saved_total;
-    for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
-        status.shared().total_mem_override = ram * GiB;
+    for ([_]u64{ 64 * GiB, 96 * GiB, 128 * GiB, 192 * GiB, 256 * GiB - 1 }) |ram| {
+        status.shared().total_mem_override = ram;
         try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
+    }
+    for ([_]u64{ 256 * GiB, 384 * GiB, 512 * GiB }) |ram| {
+        status.shared().total_mem_override = ram;
+        try testing.expectEqual(expanded_rc_bytes, cacheBytes(dsv41_geo));
     }
 }
 
