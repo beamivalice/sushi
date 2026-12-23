@@ -1,6 +1,6 @@
 //! Direct local HTTP/WebUI API backend used inside `server_api.o`, monolithic (`-Dunits=false`),
-//! and server/core test builds. Never attached to `host.o` under `-Dunits=true` so edits to
-//! HTTP/WebUI handlers never invalidate `host.o`'s Zig build cache.
+//! and server/core test builds. Never attached to `host_http.o` under `-Dunits=true` so edits to
+//! HTTP/WebUI handlers never invalidate `host_http.o`'s Zig build cache.
 pub const settings_api = @import("settings_api.zig");
 pub const responses_api = @import("responses_api.zig");
 pub const models_api = @import("models_api.zig");

@@ -3,12 +3,12 @@
 //! Deliberately imports ONLY lightweight shared modules — NEVER `settings_api.zig`,
 //! `responses_api.zig`, `models_api.zig`, `chat_completions.zig`, `anthropic.zig`,
 //! `gemini_api.zig`, `webui.zig`, or `webui_generated` — so editing HTTP/WebUI handlers
-//! never invalidates `host.o`'s Zig build cache.
+//! never invalidates `host_http.o`'s Zig build cache.
 //!
 //! Under `-Dunits=true`, entry trampolines resolve through `sushi_link_server_api_entry`
 //! (exported by `src/exe.zig` forwarding to `server_api.o`, and stubbed to return `null`
 //! by `src/engine_dylib_root.zig` so `libsushi_engine.dylib` links neither `server_api.o`
-//! nor `webui_assets` while still sharing the exact same `host.o`).
+//! nor `webui_assets` while still sharing the exact same `host_http.o`).
 //! Every signature in `Sigs` is comptime-checked against `server_api_exports.fns` via
 //! `unit_call.verifySigs`.
 const std = @import("std");

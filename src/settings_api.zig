@@ -34,6 +34,7 @@ const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const arch_config = @import("arch/config.zig");
+const arch_chat = @import("arch/chat.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load/settings.zig");
 const split = @import("unit_split.zig");
@@ -424,15 +425,28 @@ fn writeGpuLimit(jw: *JsonWriter, view: ServerView) !void {
     try jw.endObject();
 }
 
+/// True iff `f`'s architecture chat vtable is registered at runtime (guards `-Dunits=true -Darchs=<subset>`
+/// where `server_api.o` compiles with all archs in `effort_mod.families` while the link root registers a subset).
+fn familyRegistered(f: effort_mod.Family) bool {
+    return switch (f) {
+        inline else => |tag| arch_chat.tableSpec(@tagName(tag)) != null,
+    };
+}
+
 /// The effort tables as the page edits them: per family the built-in row, the stored fields and the served row, the
 /// default word and the `--think` that pins it. Read from the served tables, so a save shows at once.
 fn writeEffort(jw: *JsonWriter, view: ServerView) !void {
+    return writeEffortWith(jw, view, familyRegistered);
+}
+
+fn writeEffortWith(jw: *JsonWriter, view: ServerView, is_registered: *const fn (effort_mod.Family) bool) !void {
     try jw.beginObjectField("effort");
     try jw.fieldStr("applies", "applies at once");
     try jw.beginArrayField("families");
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     for (effort_mod.families) |f| {
+        if (!is_registered(f)) continue;
         const edits = effort_mod.publishedEdits(f);
         const b = effort_mod.builtin(f);
         const t = effort_mod.merge(f, edits);
@@ -1025,7 +1039,19 @@ fn effortSections(
     next: *[effort_mod.family_count]effort_mod.Edits,
     sections: *std.ArrayList(model_settings.SectionEdits),
 ) !?[]const u8 {
+    return effortSectionsWith(arena, file, plans, next, sections, familyRegistered);
+}
+
+fn effortSectionsWith(
+    arena: std.mem.Allocator,
+    file: *const model_settings.Settings,
+    plans: [effort_mod.family_count]EffortPlan,
+    next: *[effort_mod.family_count]effort_mod.Edits,
+    sections: *std.ArrayList(model_settings.SectionEdits),
+    is_registered: *const fn (effort_mod.Family) bool,
+) !?[]const u8 {
     for (effort_mod.families) |f| {
+        if (!is_registered(f)) continue;
         const p = plans[@backingInt(f)];
         const n = &next[@backingInt(f)];
         n.* = model_settings.effortEdits(file, f, false);
@@ -1045,6 +1071,7 @@ fn effortSections(
         n.* = effort_mod.normalize(f, n.*);
     }
     for (effort_mod.families) |f| {
+        if (!is_registered(f)) continue;
         if (!plans[@backingInt(f)].named) continue;
         const n = next[@backingInt(f)];
         const edits = try arena.alloc(Edit, effort_mod.table_words.len + 1);
@@ -1668,6 +1695,7 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         }
     }
     for (effort_mod.families) |f| {
+        if (!familyRegistered(f)) continue;
         if (!plan.effort[@backingInt(f)].named) continue;
         effort_mod.publish(f, next[@backingInt(f)]);
         log.info("[effort] {s}: table saved, serving from the next request\n", .{@tagName(f)});
@@ -3858,6 +3886,44 @@ test "settings api: GET carries each family's table, built-in and served value p
     const plain = try renderJson(&file, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 0 });
     defer plain.deinit();
     try testing.expect(!effortFamily(plain.value, "qwen4_exp").get("default").?.object.get("locked").?.bool);
+}
+
+test "settings api: subset-arch effort filter skips unregistered families in writeEffortWith and effortSectionsWith" {
+    if (!effort_mod.all_built) return;
+    const onlyStep5 = struct {
+        fn check(f: effort_mod.Family) bool {
+            return f == .step5_vl;
+        }
+    }.check;
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var jw: JsonWriter = .{ .w = &out.writer };
+    try jw.beginObject();
+    try writeEffortWith(&jw, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 0 }, onlyStep5);
+    try jw.endObject();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const fams = parsed.value.object.get("effort").?.object.get("families").?.array.items;
+    try testing.expectEqual(@as(usize, 1), fams.len);
+    try testing.expectEqualStrings("step5_vl", fams[0].object.get("family").?.string);
+
+    var file = try model_settings.parse(testing.allocator, "{}");
+    defer file.deinit();
+    var plans: [effort_mod.family_count]EffortPlan = @splat(.{});
+    plans[@backingInt(effort_mod.Family.step5_vl)].named = true;
+    plans[@backingInt(effort_mod.Family.step5_vl)].default = .low;
+    // Mark a non-registered family named too; subset filter must skip it cleanly without touching its spec.
+    plans[@backingInt(effort_mod.Family.deepseek_v41)].named = true;
+    var next: [effort_mod.family_count]effort_mod.Edits = @splat(.{});
+    var sections: std.ArrayList(model_settings.SectionEdits) = .empty;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const refusal = try effortSectionsWith(arena.allocator(), &file, plans, &next, &sections, onlyStep5);
+    try testing.expectEqual(@as(?[]const u8, null), refusal);
+    try testing.expectEqual(@as(usize, 1), sections.items.len);
+    try testing.expectEqualStrings("effort:step5_vl", sections.items[0].section);
 }
 
 test "settings api: an effort save lands on the table it names whichever families are built" {
