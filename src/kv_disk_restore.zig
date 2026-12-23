@@ -178,9 +178,16 @@ fn kvSlotPtrs(en: *trunk.KVCacheEntry, quant: kv_quant.KVQuantConfig) [6]*mlx_pa
         .{ &en.keys, &en.values, &en.keys_scales, &en.keys_biases, &en.values_scales, &en.values_biases };
 }
 
+const KvLayerCheck = struct {
+    k_dim: ?c_int = null,
+    v_dim: ?c_int = null,
+    k_sc_dt: ?mlx.mlx_dtype = null,
+    v_sc_dt: ?mlx.mlx_dtype = null,
+};
+
 /// Validates a restored KV tensor's dtype and last-axis width against `quant`.
-/// `k_dim`/`v_dim` record the unpacked head dimension seen on `k`/`v` so scale/bias widths match.
-fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, dtype: mlx.mlx_dtype, width: c_int, k_dim: *?c_int, v_dim: *?c_int) bool {
+/// Tracks unpacked head dimensions and affine scale dtypes per layer so scales/biases match.
+fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, dtype: mlx.mlx_dtype, width: c_int, chk: *KvLayerCheck) bool {
     if (width <= 0) return false;
     switch (quant.scheme) {
         .off => return dtype == .bfloat16 or dtype == .float16 or dtype == .float32,
@@ -190,11 +197,11 @@ fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, dtype: mlx.m
                 if (dtype != .uint32 or width > @divTrunc(std.math.maxInt(c_int), 32)) return false;
                 const d = kv_quant.unpackedDim(width, 8);
                 if (!quant.validWidth(d) or kv_quant.packedWords(d, 8) != width) return false;
-                if (ki == 0) k_dim.* = d else v_dim.* = d;
+                if (ki == 0) chk.k_dim = d else chk.v_dim = d;
                 return true;
             }
             if (dtype != .float16) return false;
-            const d = (if (ki == 2) k_dim.* else v_dim.*) orelse return false;
+            const d = (if (ki == 2) chk.k_dim else chk.v_dim) orelse return false;
             return @rem(d, @as(c_int, @intCast(quant.group_size))) == 0 and
                 width == @divExact(d, @as(c_int, @intCast(quant.group_size)));
         },
@@ -204,11 +211,20 @@ fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, dtype: mlx.m
                 if (dtype != .uint32 or width > @divTrunc(std.math.maxInt(c_int), 32)) return false;
                 const d = kv_quant.unpackedDim(width, quant.bits);
                 if (!quant.validWidth(d) or kv_quant.packedWords(d, quant.bits) != width) return false;
-                if (ki == 0) k_dim.* = d else v_dim.* = d;
+                if (ki == 0) chk.k_dim = d else chk.v_dim = d;
                 return true;
             }
-            if (dtype != .bfloat16) return false;
-            const d = (if (ki < 4) k_dim.* else v_dim.*) orelse return false;
+            if (dtype != .bfloat16 and dtype != .float16 and dtype != .float32) return false;
+            if (ki == 2) {
+                chk.k_sc_dt = dtype;
+            } else if (ki == 3) {
+                if (chk.k_sc_dt == null or chk.k_sc_dt.? != dtype) return false;
+            } else if (ki == 4) {
+                chk.v_sc_dt = dtype;
+            } else if (ki == 5) {
+                if (chk.v_sc_dt == null or chk.v_sc_dt.? != dtype) return false;
+            }
+            const d = (if (ki < 4) chk.k_dim else chk.v_dim) orelse return false;
             return @rem(d, @as(c_int, @intCast(quant.group_size))) == 0 and
                 width == @divExact(d, @as(c_int, @intCast(quant.group_size)));
         },
@@ -397,8 +413,7 @@ pub fn loadRingFileFromFs(
     var key_buf: [32]u8 = undefined;
     for (entries, 0..) |*en, li| {
         const slots = kvSlotPtrs(en, quant);
-        var k_dim: ?c_int = null;
-        var v_dim: ?c_int = null;
+        var chk: KvLayerCheck = .{};
         for (kinds, 0..) |kind, ki| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
             const arr = loaded.take(key) orelse {
@@ -407,7 +422,7 @@ pub fn loadRingFileFromFs(
             };
             const shape = mlx.getShape(arr);
             if (shape.len != 4 or shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0 or shape[2] > pos or
-                !validateKvTensorLayout(quant, ki, mlx.mlx_array_dtype(arr), shape[3], &k_dim, &v_dim))
+                !validateKvTensorLayout(quant, ki, mlx.mlx_array_dtype(arr), shape[3], &chk))
             {
                 _ = mlx.mlx_array_free(arr);
                 return error.DiskCacheCorruptRing;
@@ -476,8 +491,7 @@ fn applyKvChunkToBuffers(
     var key_buf: [32]u8 = undefined;
     for (0..n_layers) |li| {
         const rows_held: c_int = if (chunk_i == 0) @intCast(try restoredRowsFromChunk(loaded, li, kinds, limit, s)) else 0;
-        var k_dim: ?c_int = null;
-        var v_dim: ?c_int = null;
+        var chk: KvLayerCheck = .{};
         for (kinds, 0..) |kind, ki| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
             var arr = loaded.take(key) orelse {
@@ -497,7 +511,7 @@ fn applyKvChunkToBuffers(
             // Slice down to the committed range; never trust the file.
             const shape = mlx.getShape(arr);
             if (shape.len != 4 or shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0 or shape[3] <= 0) return error.DiskCacheCorruptChunk;
-            if (!validateKvTensorLayout(quant, ki, mlx.mlx_array_dtype(arr), shape[3], &k_dim, &v_dim)) return error.DiskCacheCorruptChunk;
+            if (!validateKvTensorLayout(quant, ki, mlx.mlx_array_dtype(arr), shape[3], &chk)) return error.DiskCacheCorruptChunk;
             const have: u64 = @intCast(shape[2]);
             if (have < need) return error.DiskCacheCorruptChunk;
             if (have > need) {
@@ -1120,8 +1134,7 @@ fn tryParallelRestoreKv(
 
         // Validate layer presence, 4D shapes, dtypes, bounds, and block layouts across all chunks.
         for (0..n_layers) |li| {
-            var k_dim: ?c_int = null;
-            var v_dim: ?c_int = null;
+            var chk: KvLayerCheck = .{};
             for (kinds, 0..) |kind, ki| {
                 const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
                 const ti_opt = by_key.get(key);
@@ -1138,7 +1151,7 @@ fn tryParallelRestoreKv(
                 if (pe.shape.len != 4 or pe.shape[0] <= 0 or pe.shape[1] <= 0 or pe.shape[2] <= 0 or pe.shape[3] <= 0) {
                     return error.DiskCacheCorruptChunk;
                 }
-                if (!validateKvTensorLayout(quant, ki, pe.dtype, @intCast(pe.shape[3]), &k_dim, &v_dim)) {
+                if (!validateKvTensorLayout(quant, ki, pe.dtype, @intCast(pe.shape[3]), &chk)) {
                     return error.DiskCacheCorruptChunk;
                 }
                 if (pe.shape[0] != 1) return .fallback_sequential;
@@ -1583,6 +1596,7 @@ pub fn loadSpecSnapFromFs(
     var ok = true;
     var key_buf: [32]u8 = undefined;
     outer: for (entries, 0..) |*en, li| {
+        var chk: KvLayerCheck = .{};
         for (kinds, 0..) |kind, ki| {
             const key = std.fmt.bufPrint(&key_buf, "{s}{d}.{s}", .{ prefix, li, kind }) catch {
                 ok = false;
@@ -1594,7 +1608,9 @@ pub fn loadSpecSnapFromFs(
                 break :outer;
             };
             const sh = mlx.getShape(arr);
-            if (sh.len != 4 or sh[2] < step_i) {
+            if (sh.len != 4 or sh[0] <= 0 or sh[1] <= 0 or sh[2] < step_i or sh[3] <= 0 or
+                !validateKvTensorLayout(meta.quant, ki, mlx.mlx_array_dtype(arr), sh[3], &chk))
+            {
                 _ = mlx.mlx_array_free(arr);
                 ok = false;
                 break :outer;

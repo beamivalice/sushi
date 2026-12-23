@@ -2119,6 +2119,168 @@ test "kv_disk_restore: sym_i8 rejects wrong scale dtype and invalid packed width
     }
 }
 
+test "kv_disk_restore: affine accepts fp16/fp32 scales+biases and rejects mismatched ks/kb dtype" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const safetensors = @import("safetensors.zig");
+    const restore_mod = @import("kv_disk_restore.zig");
+    const quant = kv_quant.KVQuantConfig.affine(4);
+
+    for ([_]struct { name: []const u8, ks_dt: mlx.mlx_dtype, kb_dt: mlx.mlx_dtype, ok: bool }{
+        .{ .name = "aff-fp16", .ks_dt = .float16, .kb_dt = .float16, .ok = true },
+        .{ .name = "aff-fp32", .ks_dt = .float32, .kb_dt = .float32, .ok = true },
+        .{ .name = "aff-mismatch", .ks_dt = .float16, .kb_dt = .bfloat16, .ok = false },
+    }) |tc| {
+        for ([_]bool{ true, false }) |force_seq| {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            var buf: [512]u8 = undefined;
+            const base = try tmpRoot(&tmp, io, &buf);
+            var tier = try DiskTier.init(testing.allocator, io, base, tc.name, 0, 128);
+            defer tier.deinit();
+
+            var cache = try KVCache.initWithConfig(testing.allocator, 1, quant);
+            defer cache.deinit();
+            try fillCache(&cache, s, 1, 512, 64, 1.0, .bfloat16);
+            var tokens: [512]u32 = undefined;
+            for (&tokens, 0..) |*t, i| t.* = @intCast(i + 9);
+            _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
+            try testing.expectEqual(@as(usize, 1), tier.entryCount());
+
+            const id = tier.entries.items[0].id;
+            const k_words = try testing.allocator.alloc(u32, 128 * 8);
+            defer testing.allocator.free(k_words);
+            @memset(k_words, 0x01010101);
+            const k_arr = try mlx.newData(k_words.ptr, &[_]c_int{ 1, 1, 128, 8 }, .uint32);
+            defer _ = mlx.mlx_array_free(k_arr);
+            const sc_f32: [128]f32 = @splat(1.0);
+            const sc_u16: [128]u16 = @splat(0x3c00);
+            const ks_arr = if (tc.ks_dt == .float32)
+                try mlx.newData(&sc_f32, &[_]c_int{ 1, 1, 128, 1 }, .float32)
+            else
+                try mlx.newData(&sc_u16, &[_]c_int{ 1, 1, 128, 1 }, tc.ks_dt);
+            defer _ = mlx.mlx_array_free(ks_arr);
+            const kb_arr = if (tc.kb_dt == .float32)
+                try mlx.newData(&sc_f32, &[_]c_int{ 1, 1, 128, 1 }, .float32)
+            else
+                try mlx.newData(&sc_u16, &[_]c_int{ 1, 1, 128, 1 }, tc.kb_dt);
+            defer _ = mlx.mlx_array_free(kb_arr);
+            const st = try safetensors.serialize(
+                testing.allocator,
+                &.{
+                    .{ .key = "l0.k", .arr = k_arr },
+                    .{ .key = "l0.v", .arr = k_arr },
+                    .{ .key = "l0.ks", .arr = ks_arr },
+                    .{ .key = "l0.kb", .arr = kb_arr },
+                    .{ .key = "l0.vs", .arr = ks_arr },
+                    .{ .key = "l0.vb", .arr = kb_arr },
+                },
+                &.{},
+                s,
+            );
+            defer testing.allocator.free(st);
+            for (0..4) |ci| {
+                const c_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, id, ci });
+                defer testing.allocator.free(c_path);
+                tier.fs.deleteFile(c_path);
+                _ = try tier.fs.saveSafetensorsBytesNow(c_path, st, .kv);
+            }
+
+            const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
+            defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
+            var cache2 = try KVCache.initWithConfig(testing.allocator, 1, quant);
+            defer cache2.deinit();
+            if (tc.ok) {
+                if (force_seq) {
+                    try tier.restorePrefixInto(&cache2, 0, 512, s);
+                } else {
+                    // Parallel restore requires engine stream; sequential path covers allocation.
+                    const was_eng = mlx.engine.isEnabled();
+                    if (!was_eng) {
+                        try tier.restorePrefixInto(&cache2, 0, 512, s);
+                    } else {
+                        try tier.restorePrefixInto(&cache2, 0, 512, mlx.engine.stream());
+                    }
+                }
+                try testing.expectEqual(@as(usize, 512), cache2.step);
+            } else {
+                try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
+            }
+        }
+    }
+}
+
+test "kv_disk_restore: loadSpecSnapFromFs rejects corrupt spec.safetensors under sym_i8" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const safetensors = @import("safetensors.zig");
+    const restore_mod = @import("kv_disk_restore.zig");
+    const quant = kv_quant.KVQuantConfig.symI8();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "spec-corrupt-sym-i8", 0, 128);
+    defer tier.deinit();
+
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir);
+    try tier.fs.mkdirp(dir);
+
+    const k_words = try testing.allocator.alloc(u32, 4 * 64);
+    defer testing.allocator.free(k_words);
+    @memset(k_words, 0x01010101);
+    const k_arr = try mlx.newData(k_words.ptr, &[_]c_int{ 1, 1, 4, 64 }, .uint32);
+    defer _ = mlx.mlx_array_free(k_arr);
+    const sc_u16 = try testing.allocator.alloc(u16, 4 * 16);
+    defer testing.allocator.free(sc_u16);
+    @memset(sc_u16, 0x3c00);
+    // Corrupt scale dtype: .bfloat16 instead of .float16 for sym_i8.
+    const bad_sc = try mlx.newData(sc_u16.ptr, &[_]c_int{ 1, 1, 4, 16 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(bad_sc);
+    const st = try safetensors.serialize(
+        testing.allocator,
+        &.{
+            .{ .key = "m0.k", .arr = k_arr },
+            .{ .key = "m0.v", .arr = k_arr },
+            .{ .key = "m0.ks", .arr = bad_sc },
+            .{ .key = "m0.vs", .arr = bad_sc },
+        },
+        &.{.{ .key = "m.pos", .value = "0:4" }},
+        s,
+    );
+    defer testing.allocator.free(st);
+    const spec_path = try std.fmt.allocPrint(testing.allocator, "{s}/e1/spec.safetensors", .{tier.root});
+    defer testing.allocator.free(spec_path);
+    _ = try tier.fs.saveSafetensorsBytesNow(spec_path, st, .kv);
+
+    const entry: IndexEntry = .{
+        .id = 1,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = quant,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+        .spec_mtp = .{
+            .base = 0,
+            .step = 4,
+            .layers = 1,
+            .quant = quant,
+        },
+    };
+    const got = restore_mod.loadSpecSnapFromFs(testing.allocator, &tier.fs, tier.root, s, &entry, 1, quant, false);
+    if (got) |snap| {
+        var sp = snap;
+        sp.snap.deinit();
+        return error.TestExpectedNull;
+    }
+}
+
 test "C1: DiskTier bestMatchEntries and restorePrefixInto hit 100% across has_tools toggle" {
     const io = testing.io;
     const s = mlx.gpuStream();
