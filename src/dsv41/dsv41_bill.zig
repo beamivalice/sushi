@@ -133,7 +133,7 @@ pub const kv_offload = struct {
         _ = kv_bits;
         if (ctx_tokens == 0) return 0;
         const c = dsv41_config.ofPtr(config) orelse return 0;
-        if (c.index_topk == 0) return 0;
+        if (c.comp_i8 or c.index_topk == 0) return 0;
         const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return 0;
         const rps: u64 = layout.rows_per_slab;
         if (rps == 0) return 0;
