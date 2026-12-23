@@ -611,11 +611,11 @@ pub const interleave_chunk: u32 = 2048;
 pub const warm_width: u32 = 2048;
 /// Static-bill chunk bounds for DeepSeek-V4.1 (`arch_config.Facts`).
 pub const widest_chunk: u32 = 16384;
-/// Default wide rung for unpinned static-bill loads (`dsv41_bill.ledgerWideChunkMax`).
+/// Default wide rung for unpinned high-memory static-bill loads (`dsv41_bill.ledgerWideChunkMax`).
 pub const default_wide_chunk: u32 = 8192;
-/// Minimum host RAM (`hw.memsize`) for `ledgerWideChunkMax` to default to `widest_chunk` (16,384 rows).
-pub const wide_chunk_16k_min_mem_bytes: u64 = 192 * (@as(u64, 1) << 30);
 pub const default_chunk: u32 = 2048;
+/// Maximum weight elements for decoded dense FP16 trunk GEMM (`2 * trunk_decoded_max_weights` for 1-byte INT8).
+pub const trunk_decoded_max_weights: u64 = @import("dsv41_wide_bytes.zig").trunk_decoded_max_weights;
 
 /// Default interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`cedSplit() != null`).
 /// Lifting interior checkpoints from 8,192 to 32,768 lets interior 8,192-row chunks run encoder-only

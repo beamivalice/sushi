@@ -454,6 +454,35 @@ async function main() {
     assert.equal(h.requests.filter(r => r.method === 'POST' && r.url === '/v1/settings').at(-1).body.set.engram_cache_rows, null);
   }
 
+  // DeepSeek >= 256 GiB Auto defaults (`auto_on: true`, `4M` rows + resident scales).
+  {
+    const id = 'deepseek_v41_256g';
+    const keys = ['engram_cache_rows', 'engram_resident_scales'];
+    const limits = {
+      engram_cache_rows: {
+        choices: ['off', '4M'],
+        auto_scales: { off: true, '4M': true },
+        bytes: { auto: 2218786816, off: 0, '4M': 2218786816 },
+        disk_bytes: { auto: 2285895680, off: 0, '4M': 2285895680 },
+      },
+      engram_resident_scales: { auto_on: true, on_bytes: 1539796014 },
+    };
+    const settings = allSettings();
+    const model = { id, state: 'unloaded', bytes_on_disk: GiB, context_length: 8192, meta: { architecture: 'deepseek_v41' } };
+    const h = bootModelsHarness({ models: [model], settingsModels: [{ ...model, path: '/models/' + id, keys, limits, settings }] });
+    h.win.sushiAdmin.show('models');
+    await flushMicrotasks();
+    const buttons = key => [...h.document.querySelectorAll('.set[data-key="' + key + '"] .seg button')].filter(b => !b.hidden);
+    const list = () => buttons('engram_cache_rows');
+    const scales = () => buttons('engram_resident_scales');
+    const click = b => b.dispatchEvent({ type: 'click', bubbles: true });
+    assert.deepEqual(list().map(b => b.textContent), ['Auto (2.2 GB)', 'Off (0 GB)', '4M (2.2 GB)']);
+    assert.deepEqual(scales().map(b => b.textContent), ['Auto (1.5 GB)', 'On (1.5 GB)', 'Off (0 GB)']);
+    // Explicit Off switches row estimates from resident-scale bytes (2.2 GB) to disk-scale bytes (2.3 GB).
+    click(scales()[2]);
+    assert.deepEqual(list().map(b => b.textContent), ['Auto (2.3 GB)', 'Off (0 GB)', '4M (2.3 GB)']);
+  }
+
   // 3. Full Headless DOM Contract: Hero Meters, 6 Domains, Customized Filter, Smart Savebar, Deprecated Migration
   {
     const dsModel = {

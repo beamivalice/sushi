@@ -1115,6 +1115,32 @@ test "memory-bill: static-bill model with serve_defaults.context below window de
     defer r_c2_low.deinit(a);
     try testing.expect(r_c2_low.fits);
     try testing.expectEqual(@as(u32, 4096), r_c2_low.admitted_chunk_rows);
+
+    // 7. Simulated >= 256 GiB host keeps 8k default prefill chunk and bills Auto Engram 4M + resident scales
+    //    (+delta over < 256 GiB 1M + disk scales), while explicit --engram-cache-rows 1M --engram-resident-scales off
+    //    returns to the 1M + disk resident bill.
+    const m_256 = MachineProfile.fromSynthetic("applegpu_g17s", 256 * GiB, 224 * GiB, 224 * GiB);
+    var r_256 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_256);
+    defer r_256.deinit(a);
+    try testing.expect(r_256.fits);
+    try testing.expectEqual(@as(u32, 8192), r_256.admitted_chunk_rows);
+    const engram_store = @import("engram_store_types.zig");
+    const eng_geo: engram_store.Geometry = .{ .n = 2, .rows = .{ 384_006_168, 384_016_682, 0, 0 }, .head_dim = 256 };
+    const low_engram = engram_store.hostPlanForTotalMem(eng_geo, 128 * GiB, .{}).totalBytes();
+    const high_engram = engram_store.hostPlanForTotalMem(eng_geo, 256 * GiB, .{}).totalBytes();
+    try testing.expectEqual(low_engram, r_def.weights_extra_bytes);
+    try testing.expectEqual(high_engram, r_256.weights_extra_bytes);
+    try testing.expectEqual(r_def.weights_resident_total_bytes + (high_engram - low_engram), r_256.weights_resident_total_bytes);
+
+    var r_256_off = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .vision_flag = false,
+        .table_cache = .{ .rows = .@"1M", .scales = .off },
+    }, m_256);
+    defer r_256_off.deinit(a);
+    try testing.expect(r_256_off.fits);
+    try testing.expectEqual(low_engram, r_256_off.weights_extra_bytes);
+    try testing.expectEqual(r_def.weights_resident_total_bytes, r_256_off.weights_resident_total_bytes);
 }
 
 test "memory-bill: streamed DSv4.1 STQ with --prefill-chunk-min 8192 and conc=2 does not overcredit tail-aliasing when unaliased 8192 fits autoChunkReqNeed" {

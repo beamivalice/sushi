@@ -352,7 +352,7 @@ const shared =
     \\                        --weight-budget-gb.
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
-    \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
+    \\                        DeepSeek auto uses 4M rows and RAM scales (~3.76 GB) on >=256 GiB, 1M and disk (~0.57 GB) below.
     \\  --ssd-prefetch <n|auto>  Streamed-expert prefetch read cap (default: 0, off).
     \\                        `auto` starts at 65 and adapts the cap to the
     \\                        prefetch's observed hit/waste/late rate (range 10..100).

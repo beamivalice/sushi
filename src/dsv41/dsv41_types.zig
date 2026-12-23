@@ -204,7 +204,7 @@ pub const Stq = struct {
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
         const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = sc.rows }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 27 }));
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         if (sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
@@ -221,7 +221,7 @@ pub const Stq = struct {
         var rmode = sc.rows;
         rmode.out_f32 = true;
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         if (sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
@@ -232,14 +232,14 @@ pub const Stq = struct {
 
     pub fn applyGrouped(self: Stq, sc: *Scope, x: A) !A {
         const dt = mlx.mlx_array_dtype(x);
-        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         return if (mlx.mlx_array_dtype(y) == dt) y else sc.astype(y, dt);
     }
 
     pub fn applyGroupedF32Out(self: Stq, sc: *Scope, x: A) !A {
         var rmode = sc.rows;
         rmode.out_f32 = true;
-        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         return if (mlx.mlx_array_dtype(y) == .float32) y else sc.astype(y, .float32);
     }
 };

@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const flag_value = @import("flag_value.zig");
+const status = @import("status.zig");
 const split = @import("unit_split.zig");
 const store_call = @import("engram_store_call.zig");
 
@@ -22,11 +23,14 @@ pub const max_ngram = 8;
 pub const max_heads = 16;
 pub const MAX_COLS = (max_ngram - 1) * max_heads;
 
-/// Auto keeps 1M rows per table with inline scales. Larger caches are opt-in.
+/// Auto keeps 1M rows per table with inline scales below `expanded_min_mem_bytes` (256 GiB),
+/// and 4M rows per table with RAM-resident packed e8m0 scales on >= 256 GiB hosts.
 pub const cache_rows: u64 = 1 << 20;
 pub const expanded_cache_rows: u64 = 4 << 20;
 pub const large_cache_rows: u64 = 8 << 20;
 pub const max_cache_rows: u64 = 16 << 20;
+/// Minimum host RAM (`hw.memsize`) for Auto to default to `expanded_cache_rows` (4M) and resident e8m0 scales.
+pub const expanded_min_mem_bytes: u64 = 256 * (@as(u64, 1) << 30);
 /// Reserve the model footprint when checking headroom for whole-table mapping.
 pub const assumed_model_bill_bytes: u64 = 200 << 30;
 /// Minimum headroom above the table itself before leaving the OS page cache enabled.
@@ -321,10 +325,32 @@ fn computeRowCacheBytes(e: Geometry, cap_rows: u64, resident_scales: bool) u64 {
     return row_cache_bytes;
 }
 
-pub fn hostPlanWith(e: Geometry, _: u64, env: EnvOverrides) HostPlan {
+fn maxTableRows(e: Geometry) u64 {
+    var max_r: u64 = 0;
+    for (e.rows[0..e.n]) |rows| max_r = @max(max_r, rows);
+    return max_r;
+}
+
+pub const AutoDefaults = struct {
+    cache_rows: u64,
+    resident_scales: bool,
+};
+
+/// Default Engram row-cache cap and scale residency for a host with `total_mem` bytes of RAM.
+pub fn autoDefaultsForMem(total_mem: u64) AutoDefaults {
+    if (total_mem >= expanded_min_mem_bytes) {
+        return .{ .cache_rows = expanded_cache_rows, .resident_scales = true };
+    }
+    return .{ .cache_rows = cache_rows, .resident_scales = false };
+}
+
+pub fn hostPlanForTotalMem(e: Geometry, total_mem: u64, env: EnvOverrides) HostPlan {
     if (e.n == 0) return .{};
-    const chosen_cache_rows = env.cache_rows orelse cache_rows;
-    const s_bytes = if (env.resident_scales orelse false) scaleBytes(e) else 0;
+    const auto = autoDefaultsForMem(total_mem);
+    const chosen_cache_rows = env.cache_rows orelse auto.cache_rows;
+    // Tiny tables whose rows all fit inside the cache skip automatic resident scales (still honoring explicit `on`).
+    const auto_scales = auto.resident_scales and maxTableRows(e) > chosen_cache_rows;
+    const s_bytes = if (env.resident_scales orelse auto_scales) scaleBytes(e) else 0;
     const resident_scales = s_bytes != 0;
     return .{
         .cache_rows_per_table = chosen_cache_rows,
@@ -332,6 +358,10 @@ pub fn hostPlanWith(e: Geometry, _: u64, env: EnvOverrides) HostPlan {
         .row_cache_bytes = computeRowCacheBytes(e, chosen_cache_rows, resident_scales),
         .scale_bytes = s_bytes,
     };
+}
+
+pub fn hostPlanWith(e: Geometry, _: u64, env: EnvOverrides) HostPlan {
+    return hostPlanForTotalMem(e, status.getTotalMemBytes(), env);
 }
 
 pub fn hostPlanForHeadroom(e: Geometry, free_above_bill: u64) HostPlan {

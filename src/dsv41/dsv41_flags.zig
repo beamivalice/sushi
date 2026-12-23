@@ -17,9 +17,12 @@ const log = @import("../log.zig");
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
     const c = dsv41_config.ofPtr(config) orelse return .{};
     const store = @import("../engram_store_types.zig");
+    const status = @import("../status.zig");
     const headroom = dsv41_bill.engramHeadroomBytes(config);
     const plan = store.hostPlanWith(c.engram, headroom, .{});
-    return .{ .rows = c.engram.rows, .width = c.engram.head_dim, .sdim = c.engram.head_dim / 32, .scale_bytes = store.scaleBytes(c.engram), .auto_rows = plan.cache_rows_per_table, .can_keep_scales = plan.resident_scales };
+    const scale_bytes = store.scaleBytes(c.engram);
+    const auto_scales = scale_bytes != 0 and store.autoDefaultsForMem(status.getTotalMemBytes()).resident_scales;
+    return .{ .rows = c.engram.rows, .width = c.engram.head_dim, .sdim = c.engram.head_dim / 32, .scale_bytes = scale_bytes, .auto_rows = plan.cache_rows_per_table, .can_keep_scales = auto_scales };
 }
 
 pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {

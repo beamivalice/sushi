@@ -329,3 +329,55 @@ test "dsv41 wide bytes: joinedProjectionSpanBound covers unbalanced splits and s
     narrow.dim = 256;
     try std.testing.expect(joinedProjectionSpanBound(&narrow, 2, 17, 16) >= joinedProjectionBytes(&narrow, 16) + joinedProjectionBytes(&narrow, 1));
 }
+
+test "dsv41 wide bytes prices engram.wkv decodeDenseI8 across L=32..256 and trunk_decoded_max_weights boundaries" {
+    const was_i8 = sushi_trellis.kernels.int8_prefill_force;
+    defer sushi_trellis.kernels.int8_prefill_force = was_i8;
+    const was_fast = sushi_trellis.kernels.dense_i8_fast_force;
+    defer sushi_trellis.kernels.dense_i8_fast_force = was_fast;
+    const nax = sushi_trellis.device.forceMatrix(true);
+    defer nax.end();
+
+    const c = try cfg_mod.releaseStqForTest();
+    const engram_in: u64 = @as(u64, c.engram.cols()) * c.engram.head_dim; // 6144
+    const engram_out: u64 = (@as(u64, c.hc_mult) + 1) * c.dim; // 25600
+    const wkv_weights: u64 = engram_in * engram_out; // 157,286,400 in (1<<26, 2*(1<<27)]
+    const min_i8: u64 = @intCast(sushi_trellis.kernels.DENSE_I8_FAST_MIN_ROWS);
+    const min_f16: u64 = @intCast(sushi_trellis.trunk_gemm.DECODED_MIN_ROWS);
+    const cap: u64 = cfg_mod.trunk_decoded_max_weights;
+    try std.testing.expectEqual(@as(u64, 1 << 27), cap);
+    try std.testing.expect(wkv_weights > (1 << 26) and wkv_weights <= 2 * cap);
+
+    sushi_trellis.kernels.int8_prefill_force = true;
+    sushi_trellis.kernels.dense_i8_fast_force = true;
+
+    // 1. Below DENSE_I8_FAST_MIN_ROWS (L = 31), decodeDenseI8 does not run.
+    try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, min_i8 - 1, engram_in, engram_out, 1));
+
+    // 2. Across L = 32, 33, 64, 128, 256, `engram.wkv` allocates a 152 MiB decoded int8 bank and `bytes` covers it.
+    const wkv_dec_bytes = pool_class.poolBytes(@intCast(wkv_weights));
+    for ([_]u64{ 32, 33, 64, 128, 256 }) |L| {
+        try std.testing.expectEqual(wkv_dec_bytes, decodedTrunkWeight(&c, L, engram_in, engram_out, 1));
+        const kv_out = pool_class.poolBytes(@intCast(L * engram_out * act));
+        const wkv_peak = stqProjPeak(prepPeakBytes(true, L, engram_in), wkv_dec_bytes, kv_out, true);
+        // Layer 1 has Engram; disabling engram drops the peak below `wkv_peak` at small widths L = 32..256.
+        var no_eng = c;
+        no_eng.engram.n = 0;
+        const with_eng = bytes(&c, L, L);
+        const without_eng = bytes(&no_eng, L, L);
+        try std.testing.expect(with_eng > wkv_peak);
+        try std.testing.expect(with_eng > without_eng);
+    }
+
+    // 3. Exact INT8 decoded-weight boundary `(1 << 26, 2 * (1 << 27)]`:
+    // `8192 * 8192 = 1 << 26` and `16384 * 16384 = 2 * (1 << 27)` are billed; `16384 * (16384 + 128)` drops to 0.
+    try std.testing.expectEqual(pool_class.poolBytes(1 << 26), decodedTrunkWeight(&c, min_i8, 8192, 8192, 1));
+    try std.testing.expectEqual(pool_class.poolBytes(2 * cap), decodedTrunkWeight(&c, min_i8, 16384, 16384, 1));
+    try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, min_i8, 16384, 16384 + 128, 1));
+
+    // 4. FP16 decoded-weight boundary `(1 << 26, 1 << 27]` when INT8 prefill is off:
+    // `8192 * 16384 = 1 << 27` is billed at DECODED_MIN_ROWS; `engram.wkv` (157.3M > 1<<27) is not.
+    sushi_trellis.kernels.int8_prefill_force = false;
+    try std.testing.expectEqual(pool_class.poolBytes(cap * 2), decodedTrunkWeight(&c, min_f16, 8192, 16384, 1));
+    try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, min_f16, engram_in, engram_out, 1));
+}

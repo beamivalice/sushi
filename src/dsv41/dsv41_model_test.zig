@@ -1475,8 +1475,9 @@ test "dsv41 Engram: each table keeps a row cache of exactly the bytes the load b
     }
     try testing.expect(held > 0);
     const store = @import("../engram_store_types.zig");
+    const status = @import("../status.zig");
     const plan = store.hostPlanWith(m.cfg.engram, 0, .{});
-    try testing.expectEqual(store.cache_rows, plan.cache_rows_per_table);
+    try testing.expectEqual(store.autoDefaultsForMem(status.getTotalMemBytes()).cache_rows, plan.cache_rows_per_table);
     try testing.expectEqual(@as(u64, 0), plan.scale_bytes);
     try testing.expectEqual(plan.totalBytes(), held);
 }

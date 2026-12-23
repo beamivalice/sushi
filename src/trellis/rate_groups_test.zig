@@ -5976,3 +5976,131 @@ test "exl3 EnvU32 parses and caches atomically with release/acquire" {
     var c_canon: rg.EnvU32 = .{};
     try t.expectEqual(@as(?u32, 4), c_canon.get(canon));
 }
+
+test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode arms match unfused reference and honor guards" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    const prev_fast = kernels.prefill_fast_override;
+    const prev_i8_pf = kernels.int8_prefill_force;
+    const prev_i8_moe = kernels.int8_moe_force;
+    const prev_df = kernels.dense_i8_fast_force;
+    defer {
+        mlx.engine.enabled = prev_eng;
+        kernels.prefill_fast_override = prev_fast;
+        kernels.int8_prefill_force = prev_i8_pf;
+        kernels.int8_moe_force = prev_i8_moe;
+        kernels.dense_i8_fast_force = prev_df;
+        side_cache.dropAll(1);
+        kernels.setDecodeParams(.mul1);
+    }
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    // 8 distinct rate groups (> DIRECT_PLANES = 6) exercising single-plane fused prefill & decode paths.
+    const rates = [_][3]u32{
+        .{ 24, 24, 24 }, .{ 26, 26, 26 }, .{ 32, 26, 24 }, .{ 32, 32, 32 },
+        .{ 32, 32, 40 }, .{ 40, 32, 32 }, .{ 40, 40, 32 }, .{ 40, 40, 40 },
+    };
+    const experts = [_]u32{ 2, 2, 2, 2, 2, 2, 2, 2 };
+    const limit: c_int = 10;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try sharedLayer(alloc, s, 256, 256, &rates, &experts, 6, 0x81416);
+    defer f.deinit();
+    try t.expectEqual(@as(usize, 8), f.rb.count);
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+
+    // 1. Prefill (`rows >= 32`): INT8 and BF16 single-plane paths match `moePrefillClampedSharedSeparate` bit-exact.
+    try f.redraw(alloc, 36, 400, null, 0x81417);
+    const xb36 = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb36);
+    kernels.dense_i8_fast_force = false;
+    for ([_]bool{ true, false }) |use_i8| {
+        kernels.prefill_fast_override = true;
+        kernels.int8_prefill_force = use_i8;
+        kernels.int8_moe_force = use_i8;
+        kernels.setDecodeParams(dec);
+        const want = try rg.moePrefillClampedSharedSeparate(s, xb36, &f.rb, f.slots, f.scores, f.topk(), limit, se);
+        defer _ = mlx.mlx_array_free(want);
+        kernels.setDecodeParams(dec);
+        const got = (try rg.moePrefillClampedSharedFused(s, xb36, &f.rb, f.slots, f.scores, f.topk(), limit, se)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got);
+        var cw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        const pair = try bytesPair(s, want, got, &cw, &cg);
+        try t.expectEqualSlices(u8, pair[0], pair[1]);
+    }
+
+    // 2. Guards when `rb.count = 8 > DIRECT_PLANES`:
+    // (a) `prefill_fast_override = false` -> returns `null`
+    kernels.prefill_fast_override = false;
+    kernels.setDecodeParams(dec);
+    try t.expectEqual(@as(?mlx.mlx_array, null), try rg.moePrefillClampedSharedFused(s, xb36, &f.rb, f.slots, f.scores, f.topk(), limit, se));
+
+    // (b) `early != null` -> returns `null`
+    kernels.prefill_fast_override = true;
+    var early: rg.EarlyPlanes = .{};
+    defer early.deinit();
+    kernels.setDecodeParams(dec);
+    try t.expectEqual(@as(?mlx.mlx_array, null), try rg.moePrefillSharedFusedEarlyTo(s, xb36, &f.rb, f.slots, f.scores, f.topk(), limit, se, &early, .float32));
+
+    // (c) Non-engine stream (`mlx.gpuStream()`) with engine tensor `xb36` -> returns `null` (must check `isStream(s)`, not `isOurs(x)`).
+    if (!mlx.engine.isStream(mlx.gpuStream())) {
+        kernels.setDecodeParams(dec);
+        try t.expectEqual(@as(?mlx.mlx_array, null), try rg.moePrefillClampedSharedFused(mlx.gpuStream(), xb36, &f.rb, f.slots, f.scores, f.topk(), limit, se));
+    }
+
+    // 3. `moeDecodeClampedSharedFusedWith` slow mid/reduce arms (`rows = 8` and `rows = 16`) with `rb.count = 8`.
+    // Use `isWidePreparedGeometry` (`5120x512`) + `tileMajorCopy` with 8 experts (1 per group) so `dp.eligible` and
+    // `routed_nax_i8`/`routed_nax_prefill` engage without `prepared_force`, genuinely taking the single-plane redirect.
+    const experts_dec = [_]u32{ 1, 1, 1, 1, 1, 1, 1, 1 };
+    var f_dec = try sharedLayer(alloc, s, 5120, 512, &rates, &experts_dec, 6, 0x81420);
+    defer f_dec.deinit();
+    var tm_dec = try rg.tileMajorCopy(s, &f_dec.rb);
+    defer tm_dec.deinit();
+    try t.expectEqual(@as(usize, 8), tm_dec.count);
+    var se_dec = try sharedOf(&f_dec);
+    defer freeBank(&se_dec.bank);
+    const prev_prep = rg.prepared_force;
+    defer rg.prepared_force = prev_prep;
+    rg.prepared_force = null;
+
+    const dec_cases = [_]struct { rows: usize, use_i8: bool }{
+        .{ .rows = 8, .use_i8 = true },
+        .{ .rows = 16, .use_i8 = true },
+        .{ .rows = 16, .use_i8 = false },
+    };
+    for (dec_cases) |dc| {
+        try f_dec.redraw(alloc, dc.rows, 400, null, 0x81430 + dc.rows + @intFromBool(dc.use_i8));
+        const xb = try rg.cast(s, f_dec.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        kernels.prefill_fast_override = true;
+        kernels.int8_prefill_force = dc.use_i8;
+        kernels.int8_moe_force = dc.use_i8;
+        kernels.setDecodeParams(dec);
+        const want = try rg.moePrefillClampedSharedSeparate(s, xb, &tm_dec, f_dec.slots, f_dec.scores, f_dec.topk(), limit, se_dec);
+        defer _ = mlx.mlx_array_free(want);
+        const calls0 = rg.routed_nax_calls;
+        kernels.setDecodeParams(dec);
+        const got = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &tm_dec, f_dec.slots, f_dec.scores, f_dec.topk(), .float32, se_dec, limit, .{})) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got);
+        if (kernels.gemmNaxOn()) try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
+        var cw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        const want_f = try toF32(s, want, &cw);
+        const got_f = try toF32(s, got, &cg);
+        for (got_f) |v| try t.expect(std.math.isFinite(v));
+        const tol: f32 = if (dc.use_i8) 0.08 else 1e-3;
+        try t.expect(relRms(got_f, want_f) < tol);
+    }
+}

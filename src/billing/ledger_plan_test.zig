@@ -201,9 +201,9 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
         status_mod.shared().total_mem_override = 256 * (@as(u64, 1) << 30);
         const pick_256 = prefillChunkBounds(&bbuf, &ds_cfg);
         try testing.expect(pick_256.bounds.raised_by_min);
-        try testing.expectEqual(@as(u32, 16384), pick_256.bounds.max);
+        try testing.expectEqual(@as(u32, 8192), pick_256.bounds.max);
         try testing.expectEqual(@as(u64, pick_256.bounds.max), chunkBeforeLoad(&ds_cfg));
-        try testing.expectEqual(@as(u32, 16384), checkpointStrideBase(&ds_cfg));
+        try testing.expectEqual(@as(u32, 8192), checkpointStrideBase(&ds_cfg));
 
         ds_cfg.overrides.prefill_chunk_max = 4096;
         const pinned = prefillChunkBounds(&bbuf, &ds_cfg);

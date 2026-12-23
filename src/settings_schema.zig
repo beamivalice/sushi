@@ -875,7 +875,7 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .missing_detail = "expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M",
         .bad_detail = "expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M",
         .help_synopsis = "--engram-cache-rows <rows>",
-        .help_desc = "Engram rows per table (auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M, 16M). Auto uses 1M on DeepSeek",
+        .help_desc = "Engram rows per table (auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M, 16M). Auto uses 4M on >=256 GiB DeepSeek (1M below)",
         .apply = setEngramRows,
     },
     .{
@@ -884,7 +884,7 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .missing_detail = "expected auto, on or off",
         .bad_detail = "expected auto, on or off",
         .help_synopsis = "--engram-resident-scales <mode>",
-        .help_desc = "Keep Engram e8m0 scales in RAM (auto reads from SSD, on, off)",
+        .help_desc = "Keep Engram e8m0 scales in RAM (auto: RAM on >=256 GiB, SSD below; on, off)",
         .apply = setEngramScales,
     },
     .{
