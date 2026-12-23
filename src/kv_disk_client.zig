@@ -113,6 +113,15 @@ pub const WriterOpaqueClient = opaque {
         const impl: *@import("module_root").kv_cache_io_backend.kv_disk_writer.Writer = @ptrCast(@alignCast(self));
         impl.drain();
     }
+    pub fn permitBytesPtr(self: *WriterOpaqueClient) *u64 {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        if (comptime split.call_kv_cache_io_extern) {
+            const f = @extern(*const fn (*anyopaque) callconv(.c) *u64, .{ .name = "sushi_kv_cache_io_test_kdw_permit_bytes_ptr" });
+            return f(@ptrCast(self));
+        }
+        const impl: *@import("module_root").kv_cache_io_backend.kv_disk_writer.Writer = @ptrCast(@alignCast(self));
+        return &impl.permit_bytes;
+    }
 };
 pub const WriterOpaque = if (split.call_kv_cache_io_extern) WriterOpaqueClient else @import("module_root").kv_cache_io_backend.kv_disk_writer.Writer;
 
@@ -148,6 +157,46 @@ pub const FsClient = struct {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdf_hardLink", .{ @as(*anyopaque, @ptrCast(self)), old_path, new_path });
         const impl: *localFs().Fs = @ptrCast(@alignCast(self));
         return impl.hardLink(old_path, new_path);
+    }
+
+    pub fn mkdirExclusive(self: *const FsClient, dir: []const u8) anyerror!void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdf_mkdirExclusive", .{ @as(*const anyopaque, @ptrCast(self)), dir });
+        const impl: *const localFs().Fs = @ptrCast(@alignCast(self));
+        return impl.mkdirExclusive(dir);
+    }
+
+    pub fn writeAt(self: *const FsClient, path: []const u8, truncate: bool, off: u64, bytes: []const u8, len: u64) anyerror!void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdf_writeAt", .{ @as(*const anyopaque, @ptrCast(self)), path, truncate, off, bytes, len });
+        const impl: *const localFs().Fs = @ptrCast(@alignCast(self));
+        return impl.writeAt(path, truncate, off, bytes, len);
+    }
+
+    pub fn writeInPlace(self: *const FsClient, path: []const u8, bytes: []const u8, kind: write_stats.Kind) anyerror!void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdf_writeInPlace", .{ @as(*const anyopaque, @ptrCast(self)), path, bytes, kind });
+        const impl: *const localFs().Fs = @ptrCast(@alignCast(self));
+        return impl.writeInPlace(path, bytes, kind);
+    }
+
+    pub fn testClearVerified(self: *const FsClient) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        if (comptime split.call_kv_cache_io_extern) {
+            const f = @extern(*const fn (*const anyopaque) callconv(.c) void, .{ .name = "sushi_kv_cache_io_test_kdf_clear_verified" });
+            f(@ptrCast(self));
+            return;
+        }
+        const impl: *const localFs().Fs = @ptrCast(@alignCast(self));
+        localFs().testClearVerified(impl);
+    }
+
+    pub fn testFlipLastTensorByte(self: *const FsClient, path: []const u8) !void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        if (comptime split.call_kv_cache_io_extern) {
+            const f = @extern(*const fn (*const anyopaque, [*]const u8, usize) callconv(.c) bool, .{ .name = "sushi_kv_cache_io_test_kdf_flip_last_tensor_byte" });
+            if (!f(@ptrCast(self), path.ptr, path.len)) return error.FileNotFound;
+            return;
+        }
+        const impl: *const localFs().Fs = @ptrCast(@alignCast(self));
+        return localFs().testFlipLastTensorByte(impl, path);
     }
 };
 pub const Fs = if (split.call_kv_cache_io_extern) FsClient else @import("module_root").kv_cache_io_backend.kv_disk_fs.Fs;
@@ -354,6 +403,37 @@ pub const DiskTierClient = struct {
         impl.startBackgroundSiblingSweep();
     }
 
+    pub fn writeErrors(self: *DiskTierClient) u64 {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_writeErrors", .{@as(*anyopaque, @ptrCast(self))});
+        const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
+        return impl.writeErrors();
+    }
+
+    pub fn claimEntryId(self: *DiskTierClient) anyerror!u64 {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_claimEntryId", .{@as(*anyopaque, @ptrCast(self))});
+        const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
+        return impl.claimEntryId();
+    }
+
+    pub fn settleHeld(self: *DiskTierClient, s: mlx.mlx_stream) void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_settleHeld", .{ @as(*anyopaque, @ptrCast(self)), s });
+        const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
+        impl.settleHeld(s);
+    }
+
+    pub fn writeMeta(self: *DiskTierClient, e: IndexEntry) anyerror!void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_writeMeta", .{ @as(*anyopaque, @ptrCast(self)), e });
+        const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
+        return impl.writeMeta(e);
+    }
+
+    pub fn joinSiblingSweep(self: *DiskTierClient) void {
+        if (self.sibling_sweep_thread) |t| {
+            t.join();
+            self.sibling_sweep_thread = null;
+        }
+    }
+
     pub fn sweepSiblings(self: *DiskTierClient) void {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_sweepSiblings", .{@as(*anyopaque, @ptrCast(self))});
         const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
@@ -370,10 +450,35 @@ pub const DiskTierClient = struct {
         return self.entries.items.len;
     }
 
+    pub fn entryPoisoned(self: *const DiskTierClient, id: u64) bool {
+        for (self.entries.items) |e| if (e.id == id) return e.poisoned;
+        return false;
+    }
+
+    pub fn isKvpPinned(self: *DiskTierClient, id: u64) bool {
+        return self.kvp_pins.count(id) > 0;
+    }
+
+    pub fn bump(self: *DiskTierClient) u64 {
+        self.counter += 1;
+        return self.counter;
+    }
+
+    pub fn heldIndex(self: *const DiskTierClient, id: u64, pos: u32) ?usize {
+        for (self.held.items, 0..) |h, i| if (h.id == id and h.pos == pos) return i;
+        return null;
+    }
+
     pub fn diskBytes(self: *const DiskTierClient) u64 {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_diskBytes", .{@as(*const anyopaque, @ptrCast(self))});
         const impl: *const localCache().DiskTier = @ptrCast(@alignCast(self));
         return impl.diskBytes();
+    }
+
+    pub fn budgetBytes(self: *const DiskTierClient) u64 {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_budgetBytes", .{@as(*const anyopaque, @ptrCast(self))});
+        const impl: *const localCache().DiskTier = @ptrCast(@alignCast(self));
+        return impl.budgetBytes();
     }
 
     pub fn invalidateAll(self: *DiskTierClient) void {
@@ -563,8 +668,18 @@ pub const DiskTierClient = struct {
         return impl.chunkLanded(abs_path, want_size);
     }
 
+    pub fn restoreIntoHybrid(self: *DiskTierClient, cache: *kv_cache.KVCache, ssm_entries: []ssm_cache.SSMCacheEntry, idx: usize, cp_pos: u32, s: mlx.mlx_stream) anyerror!u32 {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("kdc_restoreIntoHybrid", .{ @as(*anyopaque, @ptrCast(self)), cache, ssm_entries, idx, cp_pos, s });
+        const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
+        return impl.restoreIntoHybrid(cache, ssm_entries, idx, cp_pos, s);
+    }
+
     pub fn armTestSpace(self: *DiskTierClient, free_bytes: u64, total_bytes: u64) void {
-        if (comptime split.call_kv_cache_io_extern) unreachable;
+        if (comptime split.call_kv_cache_io_extern) {
+            const f = @extern(*const fn (*anyopaque, u64, u64) callconv(.c) void, .{ .name = "sushi_kv_cache_io_test_kdc_arm_test_space" });
+            f(@ptrCast(self), free_bytes, total_bytes);
+            return;
+        }
         const impl: *localCache().DiskTier = @ptrCast(@alignCast(self));
         impl.armTestSpace(free_bytes, total_bytes);
     }

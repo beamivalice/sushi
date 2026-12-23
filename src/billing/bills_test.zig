@@ -1519,13 +1519,13 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
 
     // Public commitTrimBytes path under --mtp-head-kv-quant + kv8 prices the trunk's attn banks
     // at `mtp_hold.end` (larger than trunk-only only by MTP's speculative rows past end).
-    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+    const saved_head = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
     const saved_kv = launch_state.shared().configured_kv_quant;
     defer {
-        trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+        trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_head;
         launch_state.shared().configured_kv_quant = saved_kv;
     }
-    trunk.Trunk.mtp_head_kv_quant_override = true;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
     const mtp_hold = bills_policy.requestHold(&cfg, 4000, 96, cfg.prefillStartWidth(), bills_ledger.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
     const mtp_one_bank = bills_policy.pooledCacheBytes(&cfg, (mtp_hold.end / ratio) *| cfg.qsaPooledRowBytes());

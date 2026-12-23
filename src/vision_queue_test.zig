@@ -11,7 +11,7 @@ const log = @import("log.zig");
 const mt = @import("media_types.zig");
 const vq = @import("vision_queue.zig");
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
+const scheduler_mod = @import("scheduler.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const testing = std.testing;
@@ -59,8 +59,8 @@ test "a cleanup allocation failure never frees MLX on the connection thread" {
     Probe.inference_id = std.Thread.getCurrentId();
     Probe.frees = 0;
     Probe.off_thread_frees = 0;
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     const allocator = failing.allocator();
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
@@ -105,8 +105,8 @@ test "an image request keeps its drafter: verify carries the M-RoPE positions, t
     const Probe = struct {
         fn free(_: mlx.mlx_array) void {}
     };
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -155,8 +155,8 @@ test "a submit that fails once its slot is built hands the slot to the inference
         }
     };
     Probe.inference_id = std.Thread.getCurrentId();
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -263,8 +263,8 @@ test "a submit that fails before its slot exists hands the vision array to the i
         }
     };
     Probe.inference_id = std.Thread.getCurrentId();
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
 
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
@@ -510,7 +510,7 @@ test "an encoder on the engine's stream joins its tower's spans there, with no M
     var refusal: ?MediaRefusal = null;
     const joined = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal);
     defer _ = mlx.mlx_array_free(joined.embeddings.?);
-    try testing.expect(mlx.engine.isOurs(joined.embeddings.?) and !mlx.engine.active);
+    try testing.expect(mlx.engine.isOurs(joined.embeddings.?) and !mlx.engine.isActive());
     try testing.expectEqualSlices(c_int, &.{ 1, 2, 4 }, mlx.getShape(joined.embeddings.?));
 }
 
@@ -811,11 +811,11 @@ test "a media encode runs one image or frame group a step, and a cancel between 
     model.vision_encoder = &encoder;
     vq.vision_block_test_hook = StepProbe.tower;
     vq.video_group_test_hook = StepProbe.group;
-    mt.slot_vision_free_test_hook = StepProbe.free;
+    mt.setSlotVisionFreeTestHook(StepProbe.free);
     defer {
         vq.vision_block_test_hook = null;
         vq.video_group_test_hook = null;
-        mt.slot_vision_free_test_hook = null;
+        mt.setSlotVisionFreeTestHook(null);
     }
     // Three frame groups of a 1x2 grid, one f32 a patch: each group's first pixel is 10, 20, 30.
     const frames = [_]f32{ 10, 11, 20, 21, 30, 31 };
@@ -912,8 +912,8 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
         }
     };
     FreeProbe.count = &media_freed;
-    mt.slot_vision_free_test_hook = FreeProbe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(FreeProbe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     run.media = .{ .ctx = @ptrFromInt(1) };
 
     try testing.expectEqual(EncodeRun.Step.done, run.step());

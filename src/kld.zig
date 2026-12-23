@@ -460,8 +460,15 @@ pub fn resolveKldBudget(config: *model_mod.ModelConfig, opts: Options) !kldMlbBa
     );
 }
 
+pub fn loadModelRaw(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerror!*anyopaque {
+    return @ptrCast(try loadModel(io, allocator, opts));
+}
+
 pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerror!*Loaded {
-    if (comptime split.call_trunk_kld_extern and !split.is_bento) return trunk_kld_abi.callHashed("kld_loadModel", @TypeOf(loadModel), .{ io, allocator, opts });
+    if (comptime split.call_trunk_kld_extern and !split.is_bento) {
+        const raw = try trunk_kld_abi.callHashed("kld_loadModel", @TypeOf(loadModelRaw), .{ io, allocator, opts });
+        return @ptrCast(@alignCast(raw));
+    }
     const self = try allocator.create(Loaded);
     errdefer allocator.destroy(self);
     model_mod.shared().qwen_gdn_f32 = opts.qwen_gdn_f32;

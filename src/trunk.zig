@@ -314,7 +314,9 @@ pub const TrunkCells = struct {
 
 pub var mtp_verify_shared_rows_calls: u64 = 0;
 pub var mtp_verify_shared_gate_rows_calls: u64 = 0;
-pub var head_rows_for_test: u64 = 0;
+pub inline fn headRowsForTestPtr() *u64 {
+    return &@import("test_seam_cells.zig").state().trunk_head_rows;
+}
 pub const yarnSpec = trunk_kernels.yarnSpec;
 pub const computeYarnFreqs = trunk_kernels.computeYarnFreqs;
 pub const gdnKernelSource = trunk_kernels.gdnKernelSource;
@@ -1088,7 +1090,9 @@ pub const Trunk = struct {
     /// `--mtp-head-kv-quant` opts the qwen4 MTP head's KV into `--kv-quant`; the default
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
     /// fused-kernel floor). Set once at parse; the override is a test seam.
-    pub var mtp_head_kv_quant_override: if (@import("build_options").test_seams) ?bool else void = if (@import("build_options").test_seams) null else {};
+    pub inline fn mtpHeadKvQuantOverridePtr() *?bool {
+        return &@import("test_seam_cells.zig").state().trunk_mtp_head_kv_quant_override;
+    }
     pub inline fn mtpHeadKvQuantFlag() *bool {
         return &shared().mtp_head_kv_quant_flag;
     }

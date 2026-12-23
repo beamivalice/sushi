@@ -4028,18 +4028,18 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));
 
     // Stochastic draft toggle invalidates the envelope key iff DSpark is loaded.
-    const saved_stoch = cfg_mod.stochastic_draft_for_test;
-    defer cfg_mod.stochastic_draft_for_test = saved_stoch;
-    cfg_mod.stochastic_draft_for_test = true;
+    const saved_stoch = cfg_mod.stochasticDraftForTestPtr().*;
+    defer cfg_mod.stochasticDraftForTestPtr().* = saved_stoch;
+    cfg_mod.stochasticDraftForTestPtr().* = true;
     const k_no_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-    cfg_mod.stochastic_draft_for_test = false;
+    cfg_mod.stochasticDraftForTestPtr().* = false;
     const k_no_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_no_ds_on, &k_no_ds_off);
 
     m.dspark = @as(dsv41_weights.DsparkW, undefined);
-    cfg_mod.stochastic_draft_for_test = true;
+    cfg_mod.stochasticDraftForTestPtr().* = true;
     const k_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-    cfg_mod.stochastic_draft_for_test = false;
+    cfg_mod.stochasticDraftForTestPtr().* = false;
     const k_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_ds_on, &k_ds_off));
 

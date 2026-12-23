@@ -41,7 +41,9 @@ fn armGeometry(arm: Arm) struct { o: c_int, sg: c_int, split: bool } {
     };
 }
 
-pub var rows_arm_calls: if (@import("build_options").test_seams) [4]u64 else void = if (@import("build_options").test_seams) @splat(0) else {};
+pub inline fn rowsArmCallsPtr() *[4]u64 {
+    return &@import("test_seam_cells.zig").state().mtp_qmv_rows_arm_calls;
+}
 var stream_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -255,7 +257,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         const fast = @mod(k, 256) == 0;
         warmTileSiblingCoolerPsos(gs, fast, if (fast) 2 else 4);
     }
-    if (comptime @import("build_options").test_seams) rows_arm_calls[@intFromEnum(cfg.arm)] +%= 1;
+    if (comptime @import("build_options").test_seams) rowsArmCallsPtr().*[@intFromEnum(cfg.arm)] +%= 1;
     const k_size = try side_cache.int(cfg.key.side, cfg.k);
     const n_size = try side_cache.int(cfg.key.side, cfg.key.n);
     const tile_inputs = [_]mlx.mlx_array{ x, w, sc, bi, k_size, n_size };
@@ -508,7 +510,7 @@ fn testSharedRows(gs: c_int) !void {
             for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rng.float(f32) - 0.5) * 0.4)) >> 16);
             const x = try mlx.newData(xh.ptr, &[_]c_int{ @intCast(rows), k }, .bfloat16);
             defer _ = mlx.mlx_array_free(x);
-            const tile_before = rows_arm_calls[0];
+            const tile_before = rowsArmCallsPtr().*[0];
             const together = (try matmul(s, x, w, sc, bi)) orelse {
                 std.debug.print("qmv8 declined gs={d} N={d} K={d} M={d}\n", .{ gs, n, k, rows });
                 return error.KernelDeclined;
@@ -516,7 +518,7 @@ fn testSharedRows(gs: c_int) !void {
             defer _ = mlx.mlx_array_free(together);
             // The trunk geometries leave the two-tile arm from five rows on (at seven, where the GPU has matrix units).
             const leaves = rows <= 6 or device.current().has(.matrix_g17);
-            if (rows >= 5 and rows <= 7 and leaves and @mod(k, 256) == 0 and @mod(n, 16) == 0) try std.testing.expectEqual(tile_before, rows_arm_calls[0]);
+            if (rows >= 5 and rows <= 7 and leaves and @mod(k, 256) == 0 and @mod(n, 16) == 0) try std.testing.expectEqual(tile_before, rowsArmCallsPtr().*[0]);
             var refs = try a.alloc(mlx.mlx_array, rows);
             defer a.free(refs);
             var yrs = try a.alloc(mlx.mlx_array, rows);
@@ -661,10 +663,10 @@ test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-r
         @memset(xbh, 0x3c00);
         const xb = try mlx.newData(xbh.ptr, &.{ 1, @intCast(rows), k }, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
-        const before = dense_rows.calls[0];
+        const before = dense_rows.callsPtr().*[0];
         const y = (try denseMatmul(s, xb, w)) orelse return error.DenseMatmulDeclined;
         defer _ = mlx.mlx_array_free(y);
-        try std.testing.expect(dense_rows.calls[0] > before);
+        try std.testing.expect(dense_rows.callsPtr().*[0] > before);
         try std.testing.expectEqual(@as(c_int, @intCast(rows)), mlx.getShape(y)[1]);
     }
     const x65h = try a.alloc(u16, 65 * @as(usize, @intCast(k)));

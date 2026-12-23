@@ -48,7 +48,7 @@ test "mistral5 plainGreedyBatchEligible gates fast6_g1 only with strict greedy a
     m.config = cfg;
     m.weights = weights;
 
-    const RealSlot = @import("../scheduler.zig").Slot;
+    const RealSlot = @import("../scheduler/state.zig").Slot;
     var slots: [9]RealSlot = undefined;
     var views: [9]Slot = undefined;
     var ptrs: [9]*Slot = undefined;
@@ -175,8 +175,8 @@ test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
     defer mc.deinit(std.testing.allocator);
     mc.pack = .{ .expert_format = .pair1 };
     mc.moe.expert_hidden_dim = 4096;
-    const RealSlot = @import("../scheduler.zig").Slot;
-    const Scheduler = @import("../scheduler.zig").Scheduler;
+    const RealSlot = @import("../scheduler/state.zig").Slot;
+    const Scheduler = @import("../scheduler/state.zig").Scheduler;
     var loaded: @import("../model_registry.zig").LoadedModel = undefined;
     loaded.config = &xfm.config;
     loaded.handle = @import("../arch/handle.zig").handleOf(&xfm);
@@ -302,7 +302,7 @@ test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVe
     try api.requireGpu();
     const t = std.testing;
     const a = t.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const mtp_plan = @import("../mtp_plan.zig");
     const prefix = @import("mistral5_prefix.zig");
     const tokenizer_mod = @import("../text_chat.zig").tokenizer;
@@ -350,7 +350,7 @@ test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVe
     defer if (lm.prefix_cache) |*hc| hc.deinit();
 
     const prompt_ids = [_]u32{ 'H', 'i', '!', inst_close_id };
-    const RealSlot = @import("../scheduler.zig").Slot;
+    const RealSlot = @import("../scheduler/state.zig").Slot;
     const slot = try a.create(RealSlot);
     slot.* = RealSlot.initForTest(t.io, a, &lm);
     defer slot.deinit();

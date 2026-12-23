@@ -93,14 +93,9 @@ pub const GaugeState = @import("state.zig").GaugeState;
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
 const SubmitParams = scheduler_mod.SubmitParams;
-const AdminCmd = scheduler_mod.AdminCmd;
 
 /// What one inference pass takes under `queue_mu` for teardown and admin commands.
-pub const TeardownTake = struct {
-    cleanup_n: usize,
-    abandoned: ?*Slot,
-    admin: ?AdminCmd,
-};
+pub const TeardownTake = scheduler_mod.state_mod.TeardownTake;
 
 /// Submit a new request. Builds a Slot, queues it, returns the handle.
 /// Blocks if the queue is full (i.e. `in_flight >= queue_cap`). When

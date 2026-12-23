@@ -598,8 +598,27 @@ pub const HotPrefixCacheClient = struct {
         impl.flushDirtyEntries(caller_stream, why);
     }
 
+    pub fn evictAtNoSpill(self: *HotPrefixCacheClient, lru_idx: usize, reason: []const u8) void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictAtNoSpill", .{ @as(*anyopaque, @ptrCast(self)), lru_idx, reason });
+        const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
+        impl.evictAtNoSpill(lru_idx, reason);
+    }
+
+    pub const snapshotBytes = prefix_cache_types.snapshotBytes;
+
+    pub fn lostReason(e: *const Entry, shared_tokens: usize, restored: usize) []const u8 {
+        if (shared_tokens <= restored) return "";
+        const noted = e.end_note.len > 0 and !std.mem.eql(u8, e.end_note, "taken");
+        return if (shared_tokens >= e.tokens.len and noted) e.end_note else "no-point";
+    }
+
+    pub fn beginCheckout(e: *Entry, slot_id: usize, kind: Checkout.Kind) void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_beginCheckout", .{ e, slot_id, kind });
+        local().HotPrefixCache.beginCheckout(e, slot_id, kind);
+    }
+
     pub fn sheddableCheckpointBytes(e: *const Entry) u64 {
-        if (comptime split.call_kv_cache_io_extern) unreachable;
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_sheddableCheckpointBytes", .{e});
         const evict = @import("module_root").kv_cache_io_backend.prefix_cache_evict;
         const Ops = evict.Ops(local().HotPrefixCache, struct {
             fn f() bool {

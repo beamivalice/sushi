@@ -649,9 +649,29 @@ pub fn trellisEnvSlice(comptime suffix: []const u8) ?[]const u8 {
 }
 
 /// Optional test overrides for `SUSHI_TRELLIS_SMAT_MIN_ROWS` and `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`
-/// (legacy `SUSHI_EXL3_*`).
-pub var smat_min_rows_override: if (@import("build_options").test_seams) ?c_int else void = if (@import("build_options").test_seams) null else {};
-pub var shared_smat_min_rows_override: if (@import("build_options").test_seams) ?c_int else void = if (@import("build_options").test_seams) null else {};
+/// (legacy `SUSHI_EXL3_*`). Under `-Dunits=true` (`test_seams=true`), backed by `shared_cells_test.o`.
+var local_smat_min_rows_override: if (@import("build_options").test_seams and !@import("build_options").units) ?c_int else void = if (@import("build_options").test_seams and !@import("build_options").units) null else {};
+var local_shared_smat_min_rows_override: if (@import("build_options").test_seams and !@import("build_options").units) ?c_int else void = if (@import("build_options").test_seams and !@import("build_options").units) null else {};
+
+pub inline fn smatMinRowsOverridePtr() *?c_int {
+    const bo = @import("build_options");
+    comptime std.debug.assert(bo.test_seams);
+    if (comptime bo.units) {
+        const f = @extern(*const fn () callconv(.c) *?c_int, .{ .name = "sushi_test_seam_trellis_smat_min_rows_ptr" });
+        return f();
+    }
+    return &local_smat_min_rows_override;
+}
+
+pub inline fn sharedSmatMinRowsOverridePtr() *?c_int {
+    const bo = @import("build_options");
+    comptime std.debug.assert(bo.test_seams);
+    if (comptime bo.units) {
+        const f = @extern(*const fn () callconv(.c) *?c_int, .{ .name = "sushi_test_seam_trellis_shared_smat_min_rows_ptr" });
+        return f();
+    }
+    return &local_shared_smat_min_rows_override;
+}
 var smat_min_rows_cached = std.atomic.Value(i32).init(-1);
 var shared_smat_min_rows_cached = std.atomic.Value(i32).init(-1);
 
@@ -675,14 +695,14 @@ fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, defaul
 /// Minimum row count where non-NAX dense `project_rows` switches from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn smatMinRows() c_int {
-    if (comptime @import("build_options").test_seams) if (smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    if (comptime @import("build_options").test_seams) if (smatMinRowsOverridePtr().*) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
     return envMinRows(&smat_min_rows_cached, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
 }
 
 /// Minimum row count where non-NAX ungated shared experts switch from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn sharedSmatMinRows() c_int {
-    if (comptime @import("build_options").test_seams) if (shared_smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    if (comptime @import("build_options").test_seams) if (sharedSmatMinRowsOverridePtr().*) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
     return envMinRows(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
 }
 
@@ -2228,21 +2248,21 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
 
 test "exl3 policy: smatMinRows and sharedSmatMinRows defaults, overrides, clamping, and arm selection" {
     const t = std.testing;
-    const prev_smat = smat_min_rows_override;
-    const prev_shared = shared_smat_min_rows_override;
+    const prev_smat = smatMinRowsOverridePtr().*;
+    const prev_shared = sharedSmatMinRowsOverridePtr().*;
     defer {
-        smat_min_rows_override = prev_smat;
-        shared_smat_min_rows_override = prev_shared;
+        smatMinRowsOverridePtr().* = prev_smat;
+        sharedSmatMinRowsOverridePtr().* = prev_shared;
     }
 
-    smat_min_rows_override = null;
-    shared_smat_min_rows_override = null;
+    smatMinRowsOverridePtr().* = null;
+    sharedSmatMinRowsOverridePtr().* = null;
     try t.expectEqual(PROJECT_ROWS_MAX + 1, smatMinRows());
     try t.expectEqual(PROJECT_ROWS_MAX + 1, sharedSmatMinRows());
 
     // Valid override values lower the non-NAX scalar -> ROWS_SMAT threshold.
-    smat_min_rows_override = 5;
-    shared_smat_min_rows_override = 4;
+    smatMinRowsOverridePtr().* = 5;
+    sharedSmatMinRowsOverridePtr().* = 4;
     try t.expectEqual(@as(c_int, 5), smatMinRows());
     try t.expectEqual(@as(c_int, 4), sharedSmatMinRows());
 
@@ -2258,8 +2278,8 @@ test "exl3 policy: smatMinRows and sharedSmatMinRows defaults, overrides, clampi
     try t.expect(!sharedSmatActive(g_shared, ROWS_SMAT_MAX + 1, true, .{}));
 
     // Out-of-range overrides clamp safely back to default `PROJECT_ROWS_MAX + 1`.
-    smat_min_rows_override = 0;
-    shared_smat_min_rows_override = ROWS_SMAT_MAX + 2;
+    smatMinRowsOverridePtr().* = 0;
+    sharedSmatMinRowsOverridePtr().* = ROWS_SMAT_MAX + 2;
     try t.expectEqual(PROJECT_ROWS_MAX + 1, smatMinRows());
     try t.expectEqual(PROJECT_ROWS_MAX + 1, sharedSmatMinRows());
 }

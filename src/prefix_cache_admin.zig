@@ -670,8 +670,8 @@ test "a stale clear never deletes the root a tier opens while the clear holds it
     };
     Gate.gate_held.reset();
     Gate.opener_ready.reset();
-    prefix_cache_ops.delete_gate_hook_for_test = Gate.hook;
-    defer prefix_cache_ops.delete_gate_hook_for_test = null;
+    prefix_cache_ops.setDeleteGateHookForTest(Gate.hook);
+    defer prefix_cache_ops.setDeleteGateHookForTest(null);
 
     const Opener = struct {
         root: []const u8,

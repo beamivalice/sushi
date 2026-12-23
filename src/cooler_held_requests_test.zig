@@ -1216,7 +1216,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                 if (arm == 2 and !stepped) break;
                 passes = 0;
                 sv.releaseParked();
-                if (arm == 2) @import("kv_disk_fs.zig").testClearVerified(&hc.disk.?.fs);
+                if (arm == 2) hc.disk.?.fs.testClearVerified();
                 const beside = try sch.submit(.{ .model = sv.entry, .prompt_ids = &other, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 200 });
                 slots[2 * arm] = beside;
                 try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
@@ -1256,7 +1256,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                         rot_id = key.id;
                         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
                         const rpath = try std.fmt.bufPrint(&pbuf, "{s}/e{d}/s{d:0>7}.safetensors", .{ d.root, key.id, key.pos });
-                        try @import("kv_disk_fs.zig").testFlipLastTensorByte(&d.fs, rpath);
+                        try d.fs.testFlipLastTensorByte(rpath);
                         rotted = true;
                     }
                     const asks = @import("tensor/core.zig").stats().asks;

@@ -3170,7 +3170,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     mlx.engine.enable();
     defer @import("tensor_helpers_test.zig").restoreEngine(was_enabled);
 
-    try testing.expect(!mlx.engine.active);
+    try testing.expect(!mlx.engine.isActive());
     side_cache.attn_dummy_bools_cell.get().drop(1);
 
     var driver: plan_api.Driver = .{ .gpa = testing.allocator };
@@ -3187,7 +3187,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     };
     try testing.expect(f_ref.owned);
     try testing.expect(mlx.engine.isOurs(f_ref.arr));
-    try testing.expect(!mlx.engine.active);
+    try testing.expect(!mlx.engine.isActive());
     try testing.expect(side_cache.attn_f32_scalars_cell.get().get(1, @bitCast(f_val)) == null);
 
     const i_val: i32 = 987654;
@@ -3197,7 +3197,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     };
     try testing.expect(i_ref.owned);
     try testing.expect(mlx.engine.isOurs(i_ref.arr));
-    try testing.expect(!mlx.engine.active);
+    try testing.expect(!mlx.engine.isActive());
     try testing.expect(side_cache.attn_i32_scalars_cell.get().get(1, i_val) == null);
 
     const b_ref = try getAttnDummyBool4(s);
@@ -3206,7 +3206,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     };
     try testing.expect(b_ref.owned);
     try testing.expect(mlx.engine.isOurs(b_ref.arr));
-    try testing.expect(!mlx.engine.active);
+    try testing.expect(!mlx.engine.isActive());
     try testing.expect(side_cache.attn_dummy_bools_cell.get().get(1, {}) == null);
 }
 

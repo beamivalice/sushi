@@ -9,7 +9,9 @@ const server = @import("server.zig");
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");
 const downloads = @import("downloads.zig");
-const model_load = @import("model_load.zig");
+const model_load = @import("model_load/params.zig");
+const split = @import("unit_split.zig");
+const test_seam_cells = @import("test_seam_cells.zig");
 const registry = @import("arch/registry.zig");
 const responses_api = @import("responses_api.zig");
 const http_conn = @import("http_conn.zig");
@@ -340,16 +342,17 @@ const SharedServer = struct {
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
+            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
+            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
             .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
+            .use_server_defaults = split.call_model_load_billing_extern,
         };
 
-        unwire_was = model_load.unwire_wait_max_ms;
-        model_load.unwire_wait_max_ms = 0;
-        errdefer model_load.unwire_wait_max_ms = unwire_was;
+        unwire_was = test_seam_cells.state().model_load_unwire_wait_max_ms;
+        test_seam_cells.state().model_load_unwire_wait_max_ms = 0;
+        errdefer test_seam_cells.state().model_load_unwire_wait_max_ms = unwire_was;
 
         prev_gpu_warm_secs = scheduler_mod.control_plane.shared().gpu_warm_secs;
         scheduler_mod.control_plane.shared().gpu_warm_secs = 0;
@@ -458,7 +461,7 @@ const SharedServer = struct {
         instr.shared().process = .{};
         model_load.freeCpuState(shared_alloc, &stub);
         reg.deinit();
-        model_load.unwire_wait_max_ms = unwire_was;
+        test_seam_cells.state().model_load_unwire_wait_max_ms = unwire_was;
         scheduler_mod.control_plane.shared().gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
@@ -666,11 +669,12 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
+            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
+            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
             .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
+            .use_server_defaults = split.call_model_load_billing_extern,
         };
         gpa = client_a;
         server_gpa = a;
@@ -678,9 +682,9 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         loads_first = !needs.cold;
         scenario_limit_ms = if (needs.cold or needs.loads or needs.tiny2) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
         failed = null;
-        const unwire_was = model_load.unwire_wait_max_ms;
-        model_load.unwire_wait_max_ms = 0;
-        defer model_load.unwire_wait_max_ms = unwire_was;
+        const unwire_was = test_seam_cells.state().model_load_unwire_wait_max_ms;
+        test_seam_cells.state().model_load_unwire_wait_max_ms = 0;
+        defer test_seam_cells.state().model_load_unwire_wait_max_ms = unwire_was;
         // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
         const prev_max = runtime_state.shared().max_concurrent;
         const prev_flag = runtime_state.shared().max_concurrent_flag;
@@ -3652,9 +3656,9 @@ test "server: a request whose connection thread reads it after the shutdown was 
 }
 
 test "server: a client that stops reading its stream gives up its model, so an unload behind it and every request behind that go on" {
-    const was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 50;
-    defer http_conn.send_limit_ms = was;
+    const was = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 50;
+    defer http_conn.sendLimitMsPtr().* = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const got = try behindAStalledReader(120_000);
@@ -3666,12 +3670,12 @@ test "server: a client that stops reading its stream gives up its model, so an u
 }
 
 test "server: an unload whose model stays held past its drain bound is refused by name, and the request behind it is served" {
-    const was = scheduler_mod.Scheduler.unload_drain_ms;
-    scheduler_mod.Scheduler.unload_drain_ms = 50;
-    defer scheduler_mod.Scheduler.unload_drain_ms = was;
-    const send_was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 120;
-    defer http_conn.send_limit_ms = send_was;
+    const was = scheduler_mod.Scheduler.unloadDrainMsPtr().*;
+    scheduler_mod.Scheduler.unloadDrainMsPtr().* = 50;
+    defer scheduler_mod.Scheduler.unloadDrainMsPtr().* = was;
+    const send_was = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 120;
+    defer http_conn.sendLimitMsPtr().* = send_was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const got = try behindAStalledReader(120_000);
@@ -3683,9 +3687,9 @@ test "server: an unload whose model stays held past its drain bound is refused b
 }
 
 test "server: a shutdown during an unload's drain ends the unload and the requests waiting behind it with the shutdown error" {
-    const was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 500;
-    defer http_conn.send_limit_ms = was;
+    const was = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 500;
+    defer http_conn.sendLimitMsPtr().* = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         var asked: [3]Asked = undefined;
         fn allDone() bool {
@@ -4030,9 +4034,9 @@ test "server: a shutdown closes a WebSocket idle between turns with 1001 and an 
 }
 
 test "server: a WebSocket idle between turns does not hold its model against an unload" {
-    const was = scheduler_mod.Scheduler.unload_drain_ms;
-    scheduler_mod.Scheduler.unload_drain_ms = 200;
-    defer scheduler_mod.Scheduler.unload_drain_ms = was;
+    const was = scheduler_mod.Scheduler.unloadDrainMsPtr().*;
+    scheduler_mod.Scheduler.unloadDrainMsPtr().* = 200;
+    defer scheduler_mod.Scheduler.unloadDrainMsPtr().* = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const ws = try wsConnect();
@@ -4330,11 +4334,11 @@ test "server: the loaded model stays on the GPU before its first request" {
 test "server: test_skip_warm skips cooler_warm.warmServed on cold loads" {
     const cooler_warm = @import("cooler_warm.zig");
     try testing.expectEqual(false, (server_state.ServerConfig{}).test_skip_warm);
-    const before = cooler_warm.runs_for_test;
+    const before = cooler_warm.runsForTestPtr().*;
     try eachArch(1, .{ .one_arch = true }, struct {
         fn body() anyerror!void {}
     }.body);
-    try testing.expectEqual(before, cooler_warm.runs_for_test);
+    try testing.expectEqual(before, cooler_warm.runsForTestPtr().*);
 }
 
 test "server: stopServing waits for an embedded client's post-shutdown requests before draining" {
@@ -6290,7 +6294,7 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
     const a = t.allocator;
     const GiB: u64 = 1 << 30;
     const tokenizer_mod = @import("text_chat.zig").tokenizer;
-    const prefix_cache = @import("prefix_cache.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
 
     var tok = tokenizer_mod.Tokenizer.initEmpty(a);
     defer tokenizer_mod.deinitTestTokenizer(&tok);
@@ -6357,7 +6361,6 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
 test "models row: meta.pack_update appears only for a pack with a newer published revision" {
     const t = std.testing;
     const models_api = @import("models_api.zig");
-    const pack_update = @import("pack_update.zig");
     const chat_mod = @import("text_chat.zig").chat;
     var cfg = model_mod.ModelConfig{ .model_type = "example_arch", .quant_bits = 8 };
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
@@ -6386,7 +6389,8 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     defer t.allocator.free(bare);
     try t.expect(std.mem.indexOf(u8, bare, "pack_update") == null);
 
-    pack_update.record(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
+    const host_http_call = @import("host_http_call.zig");
+    host_http_call.packUpdateRecord(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
     const row = try models_api.renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(row);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, row, .{});
@@ -6396,7 +6400,7 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     try t.expectEqualStrings("2.0", up.get("latest").?.string);
     try t.expectEqualStrings("sushi pull example-pack", up.get("command").?.string);
 
-    pack_update.record(t.io, entry.path, .current);
+    host_http_call.packUpdateRecord(t.io, entry.path, .current);
     const after = try models_api.renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(after);
     try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
@@ -6404,19 +6408,19 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
 
 test "settings api: a toggle reaches the loops at once, and a pinning flag keeps the key off" {
     const settings_api = @import("settings_api.zig");
-    const pack_update = @import("pack_update.zig");
+    const host_http_call = @import("host_http_call.zig");
     const model_settings = @import("model_settings.zig");
-    defer update_mod.setAutoCheck(true);
-    defer pack_update.setAuto(true);
+    defer host_http_call.updateSetAutoCheck(true);
+    defer host_http_call.packUpdateSetAuto(true);
     var locks: model_settings.LaunchLocks = .{};
     try testing.expectEqualStrings("applies at once", settings_api.applyUpdateCheck(&locks, "update_check", .{ .bool = false }));
-    try testing.expect(!update_mod.autoCheckOn());
-    try testing.expect(pack_update.autoOn());
+    try testing.expect(!host_http_call.updateAutoCheckOn());
+    try testing.expect(host_http_call.packUpdateAutoOn());
     _ = settings_api.applyUpdateCheck(&locks, "update_check", null);
-    try testing.expect(update_mod.autoCheckOn());
-    _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = false });
-    try testing.expect(!pack_update.autoOn());
+    try testing.expect(host_http_call.updateAutoCheckOn());
+    try testing.expectEqualStrings("applies at once", settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = false }));
+    try testing.expect(!host_http_call.packUpdateAutoOn());
     locks.pack_update_check.pin("--no-update-check", .{});
     _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = true });
-    try testing.expect(!pack_update.autoOn());
+    try testing.expect(!host_http_call.packUpdateAutoOn());
 }

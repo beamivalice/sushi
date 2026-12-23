@@ -890,6 +890,30 @@ pub const EngineClient = struct {
         call_mod.call("es_deinit", .{@as(*anyopaque, @ptrCast(self))});
     }
 
+    pub fn hostRoutes(self: *const EngineClient) u64 {
+        var n: u64 = 0;
+        for (self.layers) |*layer| n += layer.stats.host_routes;
+        return n;
+    }
+
+    pub fn layerHits(self: *const EngineClient, layer: u16) u64 {
+        return if (layer < self.layers.len) self.layers[layer].stats.hits else 0;
+    }
+
+    pub fn layerUnionMembers(self: *const EngineClient, layer: u16) u64 {
+        return if (layer < self.layers.len) self.layers[layer].stats.union_members else 0;
+    }
+
+    pub fn unionBytes(self: *const EngineClient) u64 {
+        return call_mod.call("es_unionBytes", .{@as(*const anyopaque, @ptrCast(self))});
+    }
+
+    pub fn setIoPoolJobHookForTest(self: *EngineClient, hook: ?*const anyopaque) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque, ?*const anyopaque) callconv(.c) void, .{ .name = "sushi_expert_io_tp_test_set_io_pool_job_hook" });
+        f(@ptrCast(self), hook);
+    }
+
     pub fn acquireAliasLease(self: *EngineClient) !void {
         return call_mod.call("es_acquireAliasLease", .{@as(*anyopaque, @ptrCast(self))});
     }

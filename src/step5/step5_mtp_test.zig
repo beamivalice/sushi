@@ -97,7 +97,7 @@ fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     const was_own = mlx.engine.ownWeights();
-    if (mlx.engine.active) mlx.engine.setOwnWeights(true);
+    if (mlx.engine.isActive()) mlx.engine.setOwnWeights(true);
     defer mlx.engine.setOwnWeights(was_own);
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
@@ -836,7 +836,7 @@ test "step5 drafter: widthExact and copyArm stay enabled under --expert-cache-bi
 
     const es = api.stream();
     const dec: exl3.format.Decode = .mul1;
-    var fake_eng: @import("../expert_stream.zig").Engine = undefined;
+    var fake_eng: @import("../expert_stream_types.zig").Engine = undefined;
     fake_eng.cache_bias = 0.35;
 
     var m = step5_model.Model{

@@ -103,10 +103,10 @@ pub const setReadDiag = types.setReadDiag;
 pub const weightsShared = types.weightsShared;
 pub const kernelsShared = types.kernelsShared;
 pub const dry_skip_greedy_choose_tls = types.dry_skip_greedy_choose_tls;
-pub const force_tp_microbatch_for_test = &types.force_tp_microbatch_for_test;
-pub const tp_microbatch_min_rows_for_test = &types.tp_microbatch_min_rows_for_test;
-pub const tp_sp_sim_for_test = &types.tp_sp_sim_for_test;
-pub const markov_head_gathers_for_test = &types.markov_head_gathers_for_test;
+pub const forceTpMicrobatchForTestPtr = types.forceTpMicrobatchForTestPtr;
+pub const tpMicrobatchMinRowsForTestPtr = types.tpMicrobatchMinRowsForTestPtr;
+pub const tpSpSimForTestPtr = types.tpSpSimForTestPtr;
+pub const markovHeadGathersForTestPtr = types.markovHeadGathersForTestPtr;
 
 /// Pure-CPU billing/policy queries also available in `host_tier == true` (`test-host-bills`, `test-host-core`).
 pub const HostPolicySigs = struct {

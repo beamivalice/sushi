@@ -359,7 +359,7 @@ test "cooler contract: a served Qwen turn that leaves the last turn's text betwe
 
 test "cooler contract: a served Qwen turn whose partial share fits once an idle entry is evicted is served as a share, and the entry it restores from stays whole (#109)" {
     try qwenTinyServed(struct {
-        var cache: ?*const @import("prefix_cache.zig").HotPrefixCache = null;
+        var cache: ?*const @import("prefix_cache_client.zig").HotPrefixCache = null;
 
         /// Admission that refuses a warm share while the cache holds another entry than the one shared.
         fn fitsAlone(_: *const @import("model.zig").ModelConfig, _: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, _: u64, will_donate: bool, _: bool, _: @import("scheduler.zig").CheckpointPlan) bool {
@@ -528,7 +528,7 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
 
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const prefix_cache = @import("prefix_cache.zig");
+            const prefix_cache = @import("prefix_cache_client.zig");
             const ld = try heldLoad(Q, dir);
             defer prefix_cache.shared().ssd_first_override = null;
             var shared_ref: [shapes.len]std.ArrayList(u32) = @splat(.empty);
@@ -910,9 +910,9 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             for (disk.held.items) |h| try testing.expect(h.bytes.len <= bills_policy.heldPointBytes(config));
             // Another conversation's chunk writes need the whole permit: the held points stay where they are.
             disk.held_cap_for_test = 4 * one;
-            const permit = disk.writer.?.permit_bytes;
-            defer disk.writer.?.permit_bytes = permit;
-            disk.writer.?.permit_bytes = one + (1 << 20);
+            const permit = disk.writer.?.permitBytesPtr().*;
+            defer disk.writer.?.permitBytesPtr().* = permit;
+            disk.writer.?.permitBytesPtr().* = one + (1 << 20);
             const before = ssmWritten();
             var r1 = try sv.request(p1.items, 4, &f);
             r1.deinit(a);
@@ -1176,12 +1176,12 @@ const SsdRestore = struct {
         const a = testing.allocator;
         const prefill_driver = @import("scheduler/prefill_driver.zig");
         if (self.record_restore_only) {
-            mlx.engine.fault.sites.paused = true;
-            prefill_driver.record_restore_only_for_test = true;
+            mlx.engine.fault.setPaused(true);
+            prefill_driver.recordRestoreOnlyForTestPtr().* = true;
         }
         defer if (self.record_restore_only) {
-            prefill_driver.record_restore_only_for_test = false;
-            mlx.engine.fault.sites.paused = false;
+            prefill_driver.recordRestoreOnlyForTestPtr().* = false;
+            mlx.engine.fault.setPaused(false);
         };
         var sv: Served = undefined;
         try sv.init(self.ld, self.dir);
@@ -1206,7 +1206,7 @@ fn ssmWritten() u64 {
 }
 
 /// Every restore point the SSD tier's index names restores from where it lives: its held bytes or its file.
-fn expectListedPointsLive(disk: *@import("kv_disk_cache.zig").DiskTier) !void {
+fn expectListedPointsLive(disk: *@import("kv_disk_client.zig").DiskTier) !void {
     disk.drainWriter();
     for (disk.entries.items) |e| for (e.ssm_positions) |p| {
         if (disk.heldIndex(e.id, p) != null) continue;

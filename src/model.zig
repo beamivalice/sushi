@@ -1262,23 +1262,11 @@ pub const ModelConfig = struct {
     }
 
     /// Test-only override for TP collective-shaping env vars hashed by `tpConfigDigest`.
-    pub const TpDigestEnvForTest = struct {
-        mb: ?[]const u8 = null,
-        sp: ?[]const u8 = null,
-        prof: ?[]const u8 = null,
-        vprof: ?[]const u8 = null,
-        ced: ?[]const u8 = null,
-        logits_dtype: ?[]const u8 = null,
-        composed: ?[]const u8 = null,
-        tp_sum: ?[]const u8 = null,
-        ordered_rs: ?[]const u8 = null,
-        force_ring: ?[]const u8 = null,
-        wired_limit_mb: ?u64 = null,
-        wired_margin_gib: ?u64 = null,
-        loop_ring_window: ?[]const u8 = null,
-    };
+    pub const TpDigestEnvForTest = @import("test_seam_cells.zig").TpDigestEnvForTest;
 
-    pub var tp_digest_env_for_test: ?TpDigestEnvForTest = null;
+    pub inline fn tpDigestEnvForTestPtr() *?TpDigestEnvForTest {
+        return &@import("test_seam_cells.zig").state().tp_digest_env;
+    }
 
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
     /// in the TP startup handshake so mismatched checkpoints or flags fail loudly at connect time.
@@ -1287,7 +1275,7 @@ pub const ModelConfig = struct {
         h.update("sushi-tp-cfg-v1:");
         h.update(self.model_type);
         h.update(&.{0});
-        const ov = if (comptime @import("build_options").test_seams) tp_digest_env_for_test else null;
+        const ov = if (comptime @import("build_options").test_seams) tpDigestEnvForTestPtr().* else null;
         const tp_sum_raw = if (ov) |o| o.tp_sum else if (std.c.getenv("SUSHI_TP_SUM")) |p| std.mem.sliceTo(p, 0) else null;
         const tp_sum_off: u64 = if (tp_sum_raw) |s| @intFromBool(std.ascii.eqlIgnoreCase(s, "off")) else 0;
         const ordered_rs_raw = if (ov) |o| o.ordered_rs else if (std.c.getenv("JACCL_ORDERED_RS")) |p| std.mem.sliceTo(p, 0) else null;

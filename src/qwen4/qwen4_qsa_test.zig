@@ -720,8 +720,8 @@ test "gatherQsa256 NAX: online softmax rescale across 32-key tiles vs f32 gather
     defer qwen4_qsa_gather.qsa_nax_override = null;
     if (!qsaNaxEnabled()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    qwen4_qsa_gather.qsa_gather_override = true;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0xc0ff);
     const rnd = prng.random();
     const qL: c_int = 40;
@@ -761,8 +761,8 @@ test "gatherQsa256 NAX: a GQA-8 tile pairs two adjacent queries (odd counts, 8k 
     try testing.expect(qsaNaxTgBytes(true) > qsaNaxTgBytes(false));
 
     const s = mlx.gpuStream();
-    qwen4_qsa_gather.qsa_gather_override = true;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0x8a8a);
     const rnd = prng.random();
     const kb: c_int = 512;
@@ -873,8 +873,8 @@ test "qsaScoreFusedDispatch NAX: partial slabs and odd row counts bit-equal to c
 test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows)" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    qwen4_qsa_gather.qsa_gather_override = true;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     qwen4_qsa_gather.qsa_nax_override = false;
     defer qwen4_qsa_gather.qsa_nax_override = null;
     var prng = std.Random.DefaultPrng.init(0x9a7e);
@@ -916,9 +916,9 @@ test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the 
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(ours32, ref32, s));
 
     // Kill switch declines; so does a non-int32 selection.
-    qwen4_qsa_gather.qsa_gather_override = false;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = false;
     try std.testing.expect((try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) == null);
-    qwen4_qsa_gather.qsa_gather_override = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
     try std.testing.expect((try gatherQsa256(s, q, k, v, scale, ours32, 4)) == null);
 }
 
@@ -926,10 +926,10 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    defer qwen4_qsa_gather.qsa_decode_gather_override = null;
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    defer qwen4_qsa_gather.qsa_batched_gather_override = null;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = null;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0xb07a);
     const rnd = prng.random();
     const ratio: c_int = 4;
@@ -992,10 +992,10 @@ test "qsa batched gather mixed group: a mask-only slot matches its solo masked S
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    defer qwen4_qsa_gather.qsa_decode_gather_override = null;
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    defer qwen4_qsa_gather.qsa_batched_gather_override = null;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = null;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0x51a0);
     const rnd = prng.random();
     const ratio: c_int = 4;
@@ -1064,9 +1064,9 @@ test "qsaBatchedAttn: the kill switch refuses the gather arm" {
     const dummy = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dummy);
 
-    const prev_g = qwen4_qsa_gather.qsa_batched_gather_override;
-    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_g;
-    qwen4_qsa_gather.qsa_batched_gather_override = false;
+    const prev_g = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    defer qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_g;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = false;
     try std.testing.expect((try qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 4, 1.0)) == null);
 }
 
@@ -1074,12 +1074,12 @@ test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
-    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
-    defer qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    const prev_d = qwen4_qsa_gather.qsaDecodeGatherOverridePtr().*;
+    defer qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = prev_d;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    defer qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
     var prng = std.Random.DefaultPrng.init(0x3b0e);
     const rnd = prng.random();
     const ratio: c_int = 4;
@@ -1139,36 +1139,36 @@ test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the
 }
 
 test "qsaBatchedGatherOn matches the arm's switches" {
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    const prev_g = qwen4_qsa_gather.qsa_gather_override;
-    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
-    const prev_v = qwen4_qsa_attn.qsa_verify_gather_override;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    const prev_g = qwen4_qsa_gather.qsaGatherOverridePtr().*;
+    const prev_d = qwen4_qsa_gather.qsaDecodeGatherOverridePtr().*;
+    const prev_v = qwen4_qsa_attn.qsaVerifyGatherOverridePtr().*;
     defer {
-        qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-        qwen4_qsa_gather.qsa_gather_override = prev_g;
-        qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
-        qwen4_qsa_attn.qsa_verify_gather_override = prev_v;
+        qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = prev_g;
+        qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = prev_d;
+        qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = prev_v;
     }
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    qwen4_qsa_attn.qsa_verify_gather_override = true;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = true;
     try std.testing.expect(qsaBatchedGatherOn(1));
     try std.testing.expect(qsaBatchedGatherOn(4));
-    qwen4_qsa_gather.qsa_batched_gather_override = false;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = false;
     try std.testing.expect(!qsaBatchedGatherOn(1));
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = false;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = false;
     try std.testing.expect(!qsaBatchedGatherOn(1));
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_gather.qsa_decode_gather_override = false;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = false;
     try std.testing.expect(!qsaBatchedGatherOn(1));
     try std.testing.expect(qsaBatchedGatherOn(4));
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    qwen4_qsa_attn.qsa_verify_gather_override = false;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = false;
     try std.testing.expect(qsaBatchedGatherOn(1));
     try std.testing.expect(!qsaBatchedGatherOn(4));
-    qwen4_qsa_attn.qsa_verify_gather_override = true;
+    qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = true;
     const prev_st = qwen4_common.shared().qwen4_standin_override;
     defer qwen4_common.shared().qwen4_standin_override = prev_st;
     qwen4_common.shared().qwen4_standin_override = .{ .attn_qsa = true };
@@ -1186,8 +1186,8 @@ test "qsa packed gather: prefill widths read the packed cache as precisely as th
     const ratio: c_int = 4;
     var prng = std.Random.DefaultPrng.init(0x9A7E_D0A1);
     const rnd = prng.random();
-    qwen4_qsa_gather.qsa_gather_override = true;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     defer qwen4_qsa_gather.qsa_nax_override = null;
 
     const cases = [_]struct { s: c_int, kv: c_int, kb: c_int, bits: u8 }{
@@ -1344,9 +1344,9 @@ test "qsa packed gather: serves while each packed row is staged at most 4 times 
 test "qsaBatchedAttn: allocation failure after views does not deinit uninitialized DenseKVView entries" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    defer qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
 
     // Simulate reused non-zero heap memory for `views` (alloc 1) and OOM on `blks` (alloc 2).
     const PoisonFailAlloc = struct {
@@ -2006,8 +2006,8 @@ test "splithunt3: qwen4 QSA gather & NAX kernels must guard zero sum_score (1.0f
     for ([_]bool{ true, false }) |want_nax| {
         qwen4_qsa_gather.qsa_nax_override = want_nax;
         defer qwen4_qsa_gather.qsa_nax_override = null;
-        qwen4_qsa_gather.qsa_gather_override = true;
-        defer qwen4_qsa_gather.qsa_gather_override = null;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+        defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
         qwen4_qsa_gather.qsa_gather_min_kv_override = 1;
         defer qwen4_qsa_gather.qsa_gather_min_kv_override = null;
 

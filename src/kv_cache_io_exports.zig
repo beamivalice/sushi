@@ -246,6 +246,14 @@ pub const fns = struct {
         const self: *kv_offload_pool.Pool = @ptrCast(@alignCast(raw));
         return self.stateOf(id);
     }
+    pub fn kvo_poolIsResident(raw: *anyopaque, key: kv_offload_types.PageKey) bool {
+        const self: *kv_offload_pool.Pool = @ptrCast(@alignCast(raw));
+        return self.isResident(key);
+    }
+    pub fn kvo_poolVerify(raw: *anyopaque) anyerror!void {
+        const self: *kv_offload_pool.Pool = @ptrCast(@alignCast(raw));
+        return self.verify();
+    }
 
     pub fn kvo_storeOpenKvpDirFd(root: []const u8, create: bool) kv_offload_types.StoreError!c_int {
         return kv_offload_store.openKvpDirFd(root, create);
@@ -476,6 +484,18 @@ pub const fns = struct {
         const self: *kv_disk_fs.Fs = @ptrCast(@alignCast(raw));
         return self.hardLink(old_path, new_path);
     }
+    pub fn kdf_mkdirExclusive(raw: *const anyopaque, dir: []const u8) anyerror!void {
+        const self: *const kv_disk_fs.Fs = @ptrCast(@alignCast(raw));
+        return self.mkdirExclusive(dir);
+    }
+    pub fn kdf_writeAt(raw: *const anyopaque, path: []const u8, truncate: bool, off: u64, bytes: []const u8, len: u64) anyerror!void {
+        const self: *const kv_disk_fs.Fs = @ptrCast(@alignCast(raw));
+        return self.writeAt(path, truncate, off, bytes, len);
+    }
+    pub fn kdf_writeInPlace(raw: *const anyopaque, path: []const u8, bytes: []const u8, kind: @import("disk_write_stats.zig").Kind) anyerror!void {
+        const self: *const kv_disk_fs.Fs = @ptrCast(@alignCast(raw));
+        return self.writeInPlace(path, bytes, kind);
+    }
 
     pub fn kdr_pointJobStep(raw: *anyopaque, max_bytes: u64) anyerror!bool {
         const self: *kv_disk_cache.DiskTier.PointJob = @ptrCast(@alignCast(raw));
@@ -518,6 +538,22 @@ pub const fns = struct {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         self.drainWriter();
     }
+    pub fn kdc_writeErrors(raw: *anyopaque) u64 {
+        const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        return self.writeErrors();
+    }
+    pub fn kdc_claimEntryId(raw: *anyopaque) anyerror!u64 {
+        const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        return self.claimEntryId();
+    }
+    pub fn kdc_settleHeld(raw: *anyopaque, s: mlx.mlx_stream) void {
+        const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        self.settleHeld(s);
+    }
+    pub fn kdc_writeMeta(raw: *anyopaque, e: kv_disk_types.IndexEntry) anyerror!void {
+        const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        return self.writeMeta(e);
+    }
     pub fn kdc_stagedHostBytes(raw: *anyopaque) u64 {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         return self.stagedHostBytes();
@@ -537,6 +573,10 @@ pub const fns = struct {
     pub fn kdc_diskBytes(raw: *const anyopaque) u64 {
         const self: *const kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         return self.diskBytes();
+    }
+    pub fn kdc_budgetBytes(raw: *const anyopaque) u64 {
+        const self: *const kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        return self.budgetBytes();
     }
     pub fn kdc_invalidateAll(raw: *anyopaque) void {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
@@ -637,6 +677,10 @@ pub const fns = struct {
     pub fn kdc_chunkLanded(raw: *anyopaque, abs_path: []const u8, want_size: u64) bool {
         const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
         return self.chunkLanded(abs_path, want_size);
+    }
+    pub fn kdc_restoreIntoHybrid(raw: *anyopaque, cache: *kv_cache.KVCache, ssm_entries: []ssm_cache.SSMCacheEntry, idx: usize, cp_pos: u32, s: mlx.mlx_stream) anyerror!u32 {
+        const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        return self.restoreIntoHybrid(cache, ssm_entries, idx, cp_pos, s);
     }
 
     // ── HotPrefixCache ──
@@ -777,6 +821,16 @@ pub const fns = struct {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         return self.evictOldestForTokensDeferringSpill(tokens, protect);
     }
+    pub fn hc_evictAtNoSpill(raw: *anyopaque, lru_idx: usize, reason: []const u8) void {
+        const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
+        self.evictAtNoSpill(lru_idx, reason);
+    }
+    pub fn hc_beginCheckout(e: *prefix_cache_types.Entry, slot_id: usize, kind: prefix_cache_types.Checkout.Kind) void {
+        prefix_cache.HotPrefixCache.beginCheckout(e, slot_id, kind);
+    }
+    pub fn hc_sheddableCheckpointBytes(e: *const prefix_cache_types.Entry) u64 {
+        return prefix_cache.HotPrefixCache.sheddableCheckpointBytes(e);
+    }
     pub fn hc_flushDeferredEvicts(raw: *anyopaque, caller_stream: mlx.mlx_stream) void {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         self.flushDeferredEvicts(caller_stream);
@@ -807,9 +861,35 @@ pub const fns = struct {
     }
 };
 
+const test_fns = struct {
+    pub fn kdf_testClearVerified(raw: *const anyopaque) callconv(.c) void {
+        const self: *const kv_disk_fs.Fs = @ptrCast(@alignCast(raw));
+        kv_disk_fs.testClearVerified(self);
+    }
+    pub fn kdf_testFlipLastTensorByte(raw: *const anyopaque, path_ptr: [*]const u8, path_len: usize) callconv(.c) bool {
+        const self: *const kv_disk_fs.Fs = @ptrCast(@alignCast(raw));
+        kv_disk_fs.testFlipLastTensorByte(self, path_ptr[0..path_len]) catch return false;
+        return true;
+    }
+    pub fn kdw_permitBytesPtr(raw: *anyopaque) callconv(.c) *u64 {
+        const self: *kv_disk_writer.Writer = @ptrCast(@alignCast(raw));
+        return &self.permit_bytes;
+    }
+    pub fn kdc_armTestSpace(raw: *anyopaque, free_bytes: u64, total_bytes: u64) callconv(.c) void {
+        const self: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+        self.armTestSpace(free_bytes, total_bytes);
+    }
+};
+
 pub fn exportAll() void {
     comptime {
         unit_call.verifySigs(kv_call.Sigs, fns);
         unit_call.exportAll("sushi_kv_cache_io_", fns);
+        if (@import("build_options").test_seams) {
+            @export(&test_fns.kdf_testClearVerified, .{ .name = "sushi_kv_cache_io_test_kdf_clear_verified", .visibility = .hidden });
+            @export(&test_fns.kdf_testFlipLastTensorByte, .{ .name = "sushi_kv_cache_io_test_kdf_flip_last_tensor_byte", .visibility = .hidden });
+            @export(&test_fns.kdw_permitBytesPtr, .{ .name = "sushi_kv_cache_io_test_kdw_permit_bytes_ptr", .visibility = .hidden });
+            @export(&test_fns.kdc_armTestSpace, .{ .name = "sushi_kv_cache_io_test_kdc_arm_test_space", .visibility = .hidden });
+        }
     }
 }

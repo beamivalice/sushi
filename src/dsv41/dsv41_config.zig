@@ -684,12 +684,14 @@ pub fn drafterOn(config: anytype) bool {
 
 var stochastic_draft_env: ?bool = null;
 /// Test hook: overrides `stochasticDraftEnabled()` when non-null.
-pub var stochastic_draft_for_test: ?bool = null;
+pub inline fn stochasticDraftForTestPtr() *?bool {
+    return &@import("../test_seam_cells.zig").state().stochastic_draft_override;
+}
 
 /// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
 pub fn stochasticDraftEnabled() bool {
     if (comptime @import("build_options").test_seams) {
-        if (stochastic_draft_for_test) |v| return v;
+        if (stochasticDraftForTestPtr().*) |v| return v;
     }
     if (stochastic_draft_env) |v| return v;
     const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {

@@ -604,8 +604,8 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the sam
     // Only the arch that gathers bills the sheet; the same config unclaimed bills the dense mask.
     var gathering = q4;
     gathering.model_type = "qwen4_exp";
-    qwen4_qsa_gather.qsa_gather_override = true;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
     var matrix = @import("sushi_trellis").device.forceMatrix(false);
     defer {
@@ -1183,8 +1183,8 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
     qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
-    qwen4_qsa_gather.qsa_gather_override = false;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = false;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
 }
 
@@ -1789,9 +1789,9 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     const saved_force = launch_state.shared().server_config.default_force_mtp;
     defer launch_state.shared().server_config.default_force_mtp = saved_force;
     launch_state.shared().server_config.default_force_mtp = false;
-    const saved_ov = trunk.Trunk.mtp_head_kv_quant_override;
-    defer trunk.Trunk.mtp_head_kv_quant_override = saved_ov;
-    trunk.Trunk.mtp_head_kv_quant_override = false;
+    const saved_ov = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_ov;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
     const saved_boot = launch_state.shared().configured_kv_quant;
     defer launch_state.shared().configured_kv_quant = saved_boot;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
@@ -1803,9 +1803,9 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     const max_tokens: u64 = 8192;
     const kv_bits: u64 = 8;
     try t.expectEqual(@as(u64, 2048), mtpHeadKvBytesPerToken(&cfg));
-    trunk.Trunk.mtp_head_kv_quant_override = true;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
     try t.expectEqual(@as(u64, 1088), mtpHeadKvBytesPerToken(&cfg));
-    trunk.Trunk.mtp_head_kv_quant_override = false;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
     const off = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, .{});
     try t.expectEqual(@as(u64, 0), off.mtp_head_kv_bytes);
     const on = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, .{ .mtp_on = true });
@@ -1831,9 +1831,9 @@ test "prefillRequestTerms: MTP head KV bills the boot scheme, not a request kv_q
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
     const t = std.testing;
-    const saved_ov = trunk.Trunk.mtp_head_kv_quant_override;
-    defer trunk.Trunk.mtp_head_kv_quant_override = saved_ov;
-    trunk.Trunk.mtp_head_kv_quant_override = true;
+    const saved_ov = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_ov;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
     const saved_boot = launch_state.shared().configured_kv_quant;
     defer launch_state.shared().configured_kv_quant = saved_boot;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
@@ -2022,15 +2022,15 @@ test "an arch without QSA bills its requests and transients free of the QSA kern
     if (!archBuilt("qwen4") or !archBuilt("dsv41")) return error.SkipZigTest;
     const t = std.testing;
     var dsv: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120, .num_attention_heads = 64, .pinned_context = 262_144, .pinned_prefill_chunk = 2048 };
-    const saved_gather = qwen4_qsa_gather.qsa_gather_override;
+    const saved_gather = qwen4_qsa_gather.qsaGatherOverridePtr().*;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
     defer {
-        qwen4_qsa_gather.qsa_gather_override = saved_gather;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = saved_gather;
         qwen4_qsa_select.qsa_score_fused_override = saved_fused;
     }
     var first: ?[2]u64 = null;
     for ([_]bool{ true, false }) |gather| for ([_]bool{ true, false }) |fused| {
-        qwen4_qsa_gather.qsa_gather_override = gather;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = gather;
         qwen4_qsa_select.qsa_score_fused_override = fused;
         const got = [2]u64{ prefillTransientReserve(&dsv, 8, 4096), prefillNeededAtChunk(&dsv, 70_000, 4096, 8, 4096, .{}) };
         if (first) |want| try t.expectEqualSlices(u64, &want, &got) else first = got;
@@ -4363,8 +4363,8 @@ test "qwen4 billing regression: MTP head follows explicit KV bits in both ledger
     const saved_boot = launch_state.shared().configured_kv_quant;
     defer launch_state.shared().configured_kv_quant = saved_boot;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
-    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
-    defer trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+    const saved_head = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_head;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
     cfg.overrides.mtp = true;
@@ -4376,9 +4376,9 @@ test "qwen4 billing regression: MTP head follows explicit KV bits in both ledger
 
     inline for (.{ qb.ledgerTermsWithCore, qb.ledgerTermsOffloaded }, .{ step + verify, staging }) |terms, rows| {
         for ([_]u64{ 4, 16 }) |bits| {
-            trunk.Trunk.mtp_head_kv_quant_override = false;
+            trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
             const baseline = terms(&cfg, bits, 4096, null, null).?.fixed;
-            trunk.Trunk.mtp_head_kv_quant_override = true;
+            trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
             const actual = terms(&cfg, bits, 4096, null, null).?.fixed;
             const saved = rows * (dense - bills_policy.kvBytesPerTokenAtBits(dense, bits));
             const extra_pages: u64 = if (bits < 16) 4 else 0;

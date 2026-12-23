@@ -71,6 +71,7 @@ pub const test_harness_mod = if (build_options.test_seams) @import("scheduler/te
 pub const token_sink = state_mod.token_sink;
 const vision_queue = @import("media_types.zig");
 const split = @import("unit_split.zig");
+const scheduler_call = @import("scheduler_call.zig");
 const mlb_call = @import("model_load_billing_call.zig");
 const billing_ledger = @import("billing/ledger.zig");
 const sched = @import("arch/sched.zig");
@@ -956,9 +957,13 @@ pub fn batchVerdictImpl(self: *const Scheduler, slot: *const Slot) sched_policy.
     _ = self;
     return decode_tick_ops.batchVerdict(slot);
 }
-pub const initForTest = if (build_options.test_seams) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
+pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
+    if (comptime !build_options.test_seams) @compileError("Scheduler.initForTest is test-only");
+    if (comptime split.call_scheduler_extern) return scheduler_call.testInitForTest(io, allocator);
+    return test_harness_ops.initForTest(io, allocator);
+}
 
-pub const testSlotModel = if (build_options.test_seams) test_harness_mod.testSlotModel else @compileError("testSlotModel is test-only");
+pub const testSlotModel = if (build_options.test_seams) slot_mod.testSlotModel else @compileError("testSlotModel is test-only");
 
 const ThreadCtx = inference_loop_ops.ThreadCtx;
 
@@ -972,12 +977,22 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler) void {
 }
 
 pub fn publishHotCacheResidency(sch: *Scheduler) void {
+    if (comptime split.call_scheduler_extern) return scheduler_call.schedulerPublishHotCacheResidency(sch);
     control_plane.publishHotCacheResidency(sch.residencyTarget());
 }
 
-pub const takeTeardownLocked = queue_ops.takeTeardownLocked;
-pub const destroyAbandoned = queue_ops.destroyAbandoned;
-pub const takeOrphanedVisionLocked = queue_ops.takeOrphanedVisionLocked;
+pub fn takeTeardownLocked(sch: *Scheduler, batch: []*Slot) state_mod.TeardownTake {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testTakeTeardownLocked(sch, batch);
+    return queue_ops.takeTeardownLocked(sch, batch);
+}
+pub fn destroyAbandoned(head: ?*Slot) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testDestroyAbandoned(head);
+    return queue_ops.destroyAbandoned(head);
+}
+pub fn takeOrphanedVisionLocked(sch: *Scheduler, out: *[vision_queue.orphan_vision_cap]mlx.mlx_array) usize {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testTakeOrphanedVisionLocked(sch, out);
+    return queue_ops.takeOrphanedVisionLocked(sch, out);
+}
 pub const hasWorkPendingLocked = queue_ops.hasWorkPendingLocked;
 
 pub fn rearmCheckDue(sch: *const Scheduler) bool {
@@ -1015,77 +1030,109 @@ pub fn gpuWarmTick(sch: *Scheduler) void {
 }
 
 const TO_PREFILL_MAX = queue_ops_mod.TO_PREFILL_MAX;
-pub const respellPrompt = queue_ops.respellPrompt;
+pub fn respellPrompt(slot: *Slot) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testRespellPrompt(slot);
+    return queue_ops.respellPrompt(slot);
+}
 const admitPendingLocked = queue_ops.admitPendingLocked;
-pub const admitPending = queue_ops.admitPending;
+pub fn admitPending(sch: *Scheduler) usize {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testAdmitPending(sch);
+    return queue_ops.admitPending(sch);
+}
 
 const inferenceLoop = inference_loop_ops.inferenceLoop;
-pub const endPrefilling = inference_loop_ops.endPrefilling;
-pub const LoopState = inference_loop_ops.LoopState;
-pub const loopUnit = inference_loop_ops.loopUnit;
+pub fn endPrefilling(sch: *Scheduler) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testEndPrefilling(sch);
+    return inference_loop_ops.endPrefilling(sch);
+}
+pub const LoopState = state_mod.LoopState;
+pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testLoopUnit(sch, loop);
+    return inference_loop_ops.loopUnit(sch, loop);
+}
 const pickPrefillSlot = inference_loop_ops.pickPrefillSlot;
 const decodeTick = inference_loop_ops.decodeTick;
 const decodeTickWith = inference_loop_ops.decodeTickWith;
 const decodeTickWithHosted = inference_loop_ops.decodeTickWithHosted;
 
 pub fn failPrefill(slot: *Slot, err: anyerror) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testFailPrefill(slot, err);
     const sv = slotPrefillView(slot);
     prefill_driver.failPrefill(&sv, err, &prefix_hooks);
 }
 
 pub const tickUnit = decode_tick_ops.tickUnit;
-pub const failTick = decode_tick_ops.failTick;
+pub fn failTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testFailTick(active, err, tag);
+    return decode_tick_ops.failTick(active, err, tag);
+}
 
 pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testPostPrefillTerminal(sch, slot);
     return postPrefillTerminalWith(sch, slot, commitSlotIfApplicable);
 }
 
 pub fn postPrefillTerminalWith(sch: *Scheduler, slot: *Slot, commit: *const fn (*Scheduler, *Slot) void) bool {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testPostPrefillTerminalWith(sch, slot, commit);
     const sv = slotPrefixView(slot);
     return slot_exit.postPrefillTerminalWith(sch.prefixHost(), &sv, wrapCommitHook(commit));
 }
 
 pub fn cullDecoding(sch: *Scheduler) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testCullDecoding(sch);
     cullDecodingWith(sch, commitSlotIfApplicable);
 }
 
 pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) void) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testCullDecodingWith(sch, commit);
     slot_exit.cullDecodingWith(sch.cullTarget(), wrapCommitHook(commit));
 }
 
-pub const drainSlots = queue_ops.drainSlots;
+pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testDrainSlots(sch, slots);
+    return queue_ops.drainSlots(sch, slots);
+}
 pub const flushDeferredPoolReturn = queue_ops.flushDeferredPoolReturn;
 const evictFailedSsmGroupSlots = queue_ops.evictFailedSsmGroupSlots;
 const evictFailedSsmGroupSlotsWith = queue_ops.evictFailedSsmGroupSlotsWith;
 
 pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testCleanupSlot(sch, s);
     const sv = slotPrefixView(s);
     slot_exit.cleanupSlot(sch.prefixHost(), &sv);
 }
 
 pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: *const fn (*Scheduler, *Slot) void) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testCommitCancelledAtCleanup(sch, s, commit);
     const sv = slotPrefixView(s);
     slot_exit.commitCancelledAtCleanup(sch.prefixHost(), &sv, wrapCommitHook(commit));
 }
 
 pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testReleaseRequestState(slot, why);
     const sv = slotPrefixView(slot);
     slot_exit.releaseRequestState(&sv, why, &prefix_hooks);
 }
 
 pub fn releaseNativeStateWith(slot: *Slot, reason: []const u8) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testReleaseNativeStateWith(slot, reason);
     const sv = slotPrefixView(slot);
     slot_exit.finalizeSlotWithoutCommitOnce(&sv, reason, &prefix_hooks);
 }
 
 pub fn releaseNativeState(slot: *Slot) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testReleaseNativeState(slot);
     releaseNativeStateWith(slot, "slot release");
 }
 
 const publishLiveKvResidency = queue_ops.publishLiveKvResidency;
-pub const slotStateBytes = queue_ops.slotStateBytes;
+pub fn slotStateBytes(s: *const Slot) u64 {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testSlotStateBytes(s);
+    return queue_ops.slotStateBytes(s);
+}
 
 pub fn flushLiveState(entry: *model_registry_mod.LoadedModel, why: []const u8) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testFlushLiveState(entry, why);
     control_plane.flushLiveState(entry, why, sched.flushResident, PrefixBridge.syncParked);
 }
 
@@ -1103,6 +1150,7 @@ pub fn runPrefixClear(sch: *Scheduler, req: *prefix_cache_admin.ClearRequest) vo
 }
 
 pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testCommitSlotIfApplicable(sch, slot);
     const sv = slotPrefixView(slot);
     prefix_ops.commitSlotIfApplicable(sch.prefixHost(), &sv);
 }
@@ -1149,8 +1197,14 @@ const FillWaitCtx = inference_loop_ops.FillWaitCtx;
 pub const runHostedNarrowTick = inference_loop_ops.runHostedNarrowTick;
 pub const runHostedSideTick = inference_loop_ops.runHostedSideTick;
 const runHostedNarrowTickWith = inference_loop_ops.runHostedNarrowTickWith;
-pub const prefillUnit = inference_loop_ops.prefillUnit;
-pub const runPrefill = inference_loop_ops.runPrefill;
+pub fn prefillUnit(sch: *Scheduler, slot: *Slot) anyerror!PrefillStep {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testPrefillUnit(sch, slot);
+    return inference_loop_ops.prefillUnit(sch, slot);
+}
+pub fn runPrefill(sch: *Scheduler, slot: *Slot) anyerror!void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testRunPrefill(sch, slot);
+    return inference_loop_ops.runPrefill(sch, slot);
+}
 
 pub fn ranOther(sch: *Scheduler) void {
     sch.work_epoch +%= 1;
@@ -1159,7 +1213,10 @@ pub fn ranOther(sch: *Scheduler) void {
 pub const publishLiveTokens = queue_ops.publishLiveTokens;
 const recordDrained = queue_ops.recordDrained;
 
-pub const runDecodeTick = decode_tick_ops.runDecodeTick;
+pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) anyerror!void {
+    if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testRunDecodeTick(sch, active);
+    return decode_tick_ops.runDecodeTick(sch, active);
+}
 pub const decodeTickRows = decode_tick_ops.decodeTickRows;
 pub const runSideTick = decode_tick_ops.runSideTick;
 
@@ -1190,7 +1247,13 @@ const runBatchedDecodeTickInner = decode_tick_ops.runBatchedDecodeTickInner;
 pub const queue_test_prompt = if (build_options.test_seams) &test_harness_mod.queue_test_prompt else @compileError("queue_test_prompt is test-only");
 pub const expectError = if (build_options.test_seams) test_harness_mod.expectError else @compileError("expectError is test-only");
 pub const expectOutcomes = if (build_options.test_seams) test_harness_mod.expectOutcomes else @compileError("expectOutcomes is test-only");
-pub const submitTestScheduler = if (build_options.test_seams) test_harness_ops.submitTestScheduler else @compileError("submitTestScheduler is test-only");
+pub fn submitTestScheduler(allocator: std.mem.Allocator, queue_cap: u32) Scheduler {
+    if (comptime !build_options.test_seams) @compileError("submitTestScheduler is test-only");
+    var sch = initForTest(std.testing.io, allocator);
+    sch.kv_quant = .dense;
+    sch.queue_cap = queue_cap;
+    return sch;
+}
 
 const self_mod = @This();
 

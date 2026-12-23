@@ -626,6 +626,7 @@ fn keepShared() callconv(.c) void {
 const test_fns = if (@import("build_options").test_seams) struct {
     pub const core_ptrs = core.testPtrs;
     pub const bind_fault_sites = core.fault.bindRemoteSites;
+    pub const set_fault_paused = core.fault.setPausedImpl;
     pub const kernel_ptrs = @import("tensor/kernel.zig").testPtrs;
     pub const matmul_ptrs = matmul.testPtrs;
     pub const reg_reset = pipeline_registry.resetForTest;

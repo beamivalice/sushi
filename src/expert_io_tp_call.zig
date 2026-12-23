@@ -218,6 +218,7 @@ pub const Sigs = struct {
     pub const es_swapGroupedMisses = fn (*anyopaque, u16, []u16, []const f32, f32, usize) anyerror!u32;
     pub const es_tryConfirmSpecHit = fn (*anyopaque, u16, []const u16, []const i32) bool;
     pub const es_unaliasToOwnedPools = fn (*anyopaque) anyerror!void;
+    pub const es_unionBytes = fn (*const anyopaque) u64;
     pub const es_unionPending = fn (*const anyopaque) u64;
     pub const es_visitCount = fn (*const anyopaque) usize;
     pub const es_visitLayer = fn (*const anyopaque, usize) ?u16;

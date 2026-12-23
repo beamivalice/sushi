@@ -16,7 +16,7 @@ const prefill_job = @import("prefill_job.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const chat_mod = @import("text_chat.zig").chat;
-const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const metrics_mod = @import("metrics.zig");
 const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -2538,9 +2538,9 @@ test "an unload ended before the inference thread takes it leaves its model read
     var sch = submitTestScheduler(testing.allocator, 1);
     defer sch.admin.deinit(testing.allocator);
     sch.registry = reg;
-    const drain_was = Scheduler.unload_drain_ms;
-    Scheduler.unload_drain_ms = 1000;
-    defer Scheduler.unload_drain_ms = drain_was;
+    const drain_was = Scheduler.unloadDrainMsPtr().*;
+    Scheduler.unloadDrainMsPtr().* = 1000;
+    defer Scheduler.unloadDrainMsPtr().* = drain_was;
 
     // Refused at the queue: the shutdown was asked and the registry not yet told, or the queue could not grow.
     reg.mutex.lockUncancelable(reg.io);
@@ -2844,6 +2844,7 @@ const FailNextLoad = struct {
         const req = s.admin.items.orderedRemove(0).load_model;
         s.queue_mu.unlock(s.io);
         req.done_mu.lockUncancelable(s.io);
+        req.failed_name.set(@import("err_name.zig").format(self.err));
         req.outcome = .{ .failed = self.err };
         req.done = true;
         req.done_cond.broadcast(s.io);
@@ -2902,8 +2903,8 @@ test "a setting saved after a cold load read its settings and before it claims t
         defer infer.end();
         var save = Save{ .registry = reg, .target = target, .server_wide = row.server_wide };
         Save.current = &save;
-        Preload.on_started_for_test = Save.afterSettings;
-        defer Preload.on_started_for_test = null;
+        Preload.setOnStartedForTest(Save.afterSettings);
+        defer Preload.setOnStartedForTest(null);
         var report: LoadReport = .{};
         try expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
         try testing.expect(save.before_claim);
@@ -3065,8 +3066,8 @@ test "a files-read failure is not stored on a model another request loaded and u
     defer sch.admin.deinit(testing.allocator);
     var churn = Churn{ .registry = reg, .target = target };
     Churn.current = &churn;
-    Preload.on_started_for_test = Churn.duringRead;
-    defer Preload.on_started_for_test = null;
+    Preload.setOnStartedForTest(Churn.duringRead);
+    defer Preload.setOnStartedForTest(null);
     try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
     try testing.expect(churn.began);
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
@@ -3589,7 +3590,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
 
         fn commit(_: *Scheduler, _: *Slot) void {
             calls += 1;
-            active = mlx.engine.active;
+            active = mlx.engine.isActive();
         }
     };
 
@@ -3597,7 +3598,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     defer @import("test_support.zig").restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // Build Cooler-side slot caches under the held Cooler scope.
     const slot_term = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
@@ -3631,23 +3632,23 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     try testing.expect(postPrefillTerminalWith(&sch, slot_term, Hook.commit));
     try testing.expectEqual(@as(usize, 1), Hook.calls);
     try testing.expect(Hook.active);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // 2. cullDecodingWith: commit callback and releaseNativeState stay in Cooler's turn.
     Hook.reset();
     cullDecodingWith(&sch, Hook.commit);
     try testing.expectEqual(@as(usize, 1), Hook.calls);
     try testing.expect(Hook.active);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // 3. failPrefill: releaseNativeState frees Cooler shared views inside Cooler's turn.
     failPrefill(slot_fail, error.OutOfMemory);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // 4. QSA-gap retry: cache.truncate / resetTables / resetForRetry stay in Cooler's turn.
     const sv_retry = sched_hooks.slotPrefillView(slot_retry);
     sp_retry.retryQsaHistoryGap(&sv_retry, &sched_hooks.prefill_hooks);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 }
 
 test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_cps.fork on the slot" {
@@ -4490,8 +4491,8 @@ test "complete queues FIFO without allocating under FailingAllocator and never r
     Probe.inference_id = std.Thread.getCurrentId();
     Probe.frees = 0;
     Probe.off_thread_frees = 0;
-    vision_queue.slot_vision_free_test_hook = Probe.free;
-    defer vision_queue.slot_vision_free_test_hook = null;
+    vision_queue.setSlotVisionFreeTestHook(Probe.free);
+    defer vision_queue.setSlotVisionFreeTestHook(null);
 
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
@@ -5218,7 +5219,7 @@ const SlotExitStubSlot = struct {
     cache_key: u64 = 0,
     media_start: ?usize = null,
     has_tools: bool = false,
-    restored_disk: ?@import("kv_disk_cache.zig").RestoredRows = null,
+    restored_disk: ?@import("kv_disk_client.zig").RestoredRows = null,
     restored_entry: u64 = 0,
     restored_whole: bool = false,
     was_pad_only: bool = true,
@@ -5781,7 +5782,7 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
     var ring_cps: prefix_cache_mod.SlotRingCps = .{};
     defer ring_cps.deinit();
     var prefill_progress: slot_mod.PrefillProgress = .{};
-    var restored_disk: ?@import("kv_disk_cache.zig").RestoredRows = null;
+    var restored_disk: ?@import("kv_disk_client.zig").RestoredRows = null;
     var restored_entry: u64 = lr.entry_id;
     var restored_whole: bool = lr.whole_entry;
     var cached_tokens: u32 = @intCast(lr.matched);
@@ -6263,9 +6264,9 @@ test "a failed decode tick drains its refusal and leaves the model unloadable on
     sch.release(entry);
     try testing.expectEqual(@as(u32, 0), entry.refcount.load(.acquire));
 
-    const drain_was = Scheduler.unload_drain_ms;
-    Scheduler.unload_drain_ms = 0;
-    defer Scheduler.unload_drain_ms = drain_was;
+    const drain_was = Scheduler.unloadDrainMsPtr().*;
+    Scheduler.unloadDrainMsPtr().* = 0;
+    defer Scheduler.unloadDrainMsPtr().* = drain_was;
     var finish = FinishNextUnload{ .sch = &sch };
     const th = try std.Thread.spawn(.{}, FinishNextUnload.run, .{&finish});
     sch.unloadModel("m") catch |e| {

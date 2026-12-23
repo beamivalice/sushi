@@ -583,7 +583,7 @@ test "serving group admits its bound model by id or default alias and rejects a 
 
 test "transfer staging lease reduces admission room until release and a refusal leaves the bill intact" {
     const t = std.testing;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const policy = @import("billing/policy.zig");
     const Check = struct {
         fn fit(_: *anyopaque, bytes: u64) !void {
             if (bytes > 4096) return error.NoHeadroom;
@@ -609,7 +609,7 @@ test "transfer staging lease reduces admission room until release and a refusal 
 
 test "evicted default model parks and keeps serving SSD exports across sidecar load until original reloads" {
     const t = std.testing;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const policy = @import("billing/policy.zig");
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -716,9 +716,9 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
 test "CE-1: transfer headroom respects default static ledger unseen bytes and prevents double-lending" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const policy = @import("billing/policy.zig");
     const ledger = @import("billing/ledger.zig");
-    const machine = @import("module_root").model_load_billing_backend.billing_machine;
+    const machine = @import("billing/machine.zig");
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
@@ -800,9 +800,12 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
 test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_bytes" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
-    const static_bill = @import("module_root").model_load_billing_backend.static_bill;
-    const machine = @import("module_root").model_load_billing_backend.billing_machine;
+    const policy = @import("billing/policy.zig");
+    const static_bill = if (@hasDecl(@import("module_root"), "adaptive_static_bill_test"))
+        @import("module_root").adaptive_static_bill_test
+    else
+        @import("module_root").model_load_billing_backend.static_bill;
+    const machine = @import("billing/machine.zig");
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
@@ -844,7 +847,7 @@ test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_byt
 // Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_relinquish_underflow_counterexample`, `repaired_transfer_ledger_safety`).
 test "CE-1: relinquish clamps at zero instead of wrapping transfer_bytes on double-relinquish" {
     const t = std.testing;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const policy = @import("billing/policy.zig");
     const prev_transfer = policy.transferBytes().swap(0, .acq_rel);
     defer policy.transferBytes().store(prev_transfer, .release);
 
@@ -914,7 +917,7 @@ test "CE-4: ledger.decide matches reserveMany at budget = maxInt(u64) without sa
 test "residency: pickLruVictimPos handles maxInt sentinel entry and planLoad loads_alone requires unseen == 0 and projected_count == 1" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const residency = @import("module_root").model_load_billing_backend.billing_residency;
+    const residency = @import("billing/residency.zig");
 
     // Bug 1: single eligible unpinned .ready entry at (maxInt(i64), maxInt(usize)) must be picked, not skipped.
     const sentinel_only = [_]residency.Entry{.{
@@ -976,7 +979,7 @@ test "residency: pickLruVictimPos handles maxInt sentinel entry and planLoad loa
 // Proof anchor: `proof/bill-qwen4/Qwen4Bill.lean` (`kvBytesPerTokenAtBits_u64_overflow_counterexample`, `kvBytesPerTokenAtBits_exact_g64`).
 test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 overflow" {
     const t = std.testing;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const policy = @import("billing/policy.zig");
     const big: u64 = 1 << 60;
     try t.expectEqual(@as(u64, 17) << 55, policy.kvBytesPerTokenAtBits(big, 8));
     try t.expectEqual(@as(u64, 13) << 55, policy.kvBytesPerTokenAtBits(big, 6));
@@ -999,10 +1002,13 @@ test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 o
 test "splithunt2: #1094 RawMemoryReadings and FitReadings must deduct active transfer_bytes to match static_bill" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const policy = @import("billing/policy.zig");
     const ledger = @import("billing/ledger.zig");
-    const machine = @import("module_root").model_load_billing_backend.billing_machine;
-    const static_bill = @import("module_root").model_load_billing_backend.static_bill;
+    const machine = @import("billing/machine.zig");
+    const static_bill = if (@hasDecl(@import("module_root"), "adaptive_static_bill_test"))
+        @import("module_root").adaptive_static_bill_test
+    else
+        @import("module_root").model_load_billing_backend.static_bill;
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 

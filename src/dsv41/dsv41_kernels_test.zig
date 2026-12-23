@@ -2133,7 +2133,7 @@ test "a scope on the engine's stream makes its scalars and host arrays there, ou
     const made = [_]A{ try sc.f(1.5), try sc.i(3), try sc.ints(&.{ 1, 2, 3 }, &.{ 1, 3 }), try sc.floats(&.{ 0.5, 0.25 }, &.{2}) };
     for (made) |x| try t.expect(mlx.engine.isOurs(x));
     try t.expectEqual(@as(f32, 0.25), (try sc_mod.hostF32(made[3]))[1]);
-    try t.expect(!mlx.engine.active);
+    try t.expect(!mlx.engine.isActive());
 }
 
 test "dsv41 hc kernels: a halved or narrowed hc_tg is settled where the narrow stage and the wide pair give one row the same bits, whatever D" {

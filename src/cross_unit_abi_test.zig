@@ -526,16 +526,23 @@ test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (554 entries)
 test "err_name: centralized Known binary-search lookup round-trips every Known error and handles edge cases" {
     @setEvalBranchQuota(50_000);
     err_name.clearLast();
-    const all_known = comptime @typeInfo(err_name.Known).error_set.error_names.?;
-    var seen_indices: [all_known.len]bool = @splat(false);
-    inline for (all_known) |ename| {
-        const expected = @field(err_name.Known, ename);
-        const idx = err_name.lookupKnownIndex(ename);
-        try std.testing.expect(idx < all_known.len);
+    const Entry = struct { name: []const u8, err: err_name.Known };
+    const entries = comptime blk: {
+        const names = @typeInfo(err_name.Known).error_set.error_names.?;
+        var arr: [names.len]Entry = undefined;
+        for (names, 0..) |ename, i| {
+            arr[i] = .{ .name = ename, .err = @field(err_name.Known, ename) };
+        }
+        break :blk arr;
+    };
+    var seen_indices: [entries.len]bool = @splat(false);
+    for (entries) |entry| {
+        const idx = err_name.lookupKnownIndex(entry.name);
+        try std.testing.expect(idx < entries.len);
         try std.testing.expect(!seen_indices[idx]);
         seen_indices[idx] = true;
-        try std.testing.expectEqual(expected, err_name.toError(ename));
-        try std.testing.expectEqual(@as(?err_name.Known, expected), err_name.tryToErrorSet(err_name.Known, ename));
+        try std.testing.expectEqual(@as(anyerror, entry.err), err_name.toError(entry.name));
+        try std.testing.expectEqual(@as(?err_name.Known, entry.err), err_name.tryToErrorSet(err_name.Known, entry.name));
     }
     for (seen_indices) |s| try std.testing.expect(s);
     try std.testing.expectEqualStrings("", err_name.last());

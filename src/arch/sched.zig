@@ -74,6 +74,7 @@ fn setFusedSampleRaw(raw: *anyopaque, token: ?i32) void {
 }
 
 fn publishSpecBlockRaw(sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *Generator, tokens: []const u32) void {
+    if (comptime split.call_scheduler_extern) unreachable;
     const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
     const slot: *Slot = @ptrCast(@alignCast(slot_raw));
     @import("module_root").scheduler_backend.scheduler.publishSpeculativeBlock(sch, slot, gen, tokens);

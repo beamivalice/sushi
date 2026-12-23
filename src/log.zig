@@ -80,10 +80,10 @@ fn unlockSink(st: *LogState) void {
     _ = std.c.pthread_mutex_unlock(&st.sink_mutex);
 }
 
-var clock_ms_for_test: ?u64 = null;
+const test_seam_cells = @import("test_seam_cells.zig");
 
 fn monotonicMs() u64 {
-    if (build_options.test_seams) if (clock_ms_for_test) |t| return t;
+    if (comptime build_options.test_seams) if (test_seam_cells.state().log_clock_ms) |t| return t;
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ms_per_s + @as(u64, @intCast(t.nsec)) / std.time.ns_per_ms;
@@ -1035,19 +1035,19 @@ test "file sink: each line starts with the time since the sink's clock started, 
     defer state_cell.get().stderr_enabled = original_stderr;
     const original_origin = state_cell.get().clock_origin_ms;
     defer {
-        clock_ms_for_test = null;
+        test_seam_cells.state().log_clock_ms = null;
         state_cell.get().clock_origin_ms = original_origin;
     }
     state_cell.get().clock_origin_ms = null;
 
-    clock_ms_for_test = 5_000;
+    test_seam_cells.state().log_clock_ms = 5_000;
     try openFile(path, 0);
     info("[load] first\n", .{});
-    clock_ms_for_test = 6_083;
+    test_seam_cells.state().log_clock_ms = 6_083;
     info("[stop] one\n  detail of one\n", .{});
-    clock_ms_for_test = 65_007;
+    test_seam_cells.state().log_clock_ms = 65_007;
     info("POST /v1/chat", .{});
-    clock_ms_for_test = 65_009;
+    test_seam_cells.state().log_clock_ms = 65_009;
     info(" completions\n", .{});
     warnYellow("careful");
     closeFile();
@@ -1081,16 +1081,16 @@ test "file sink: rotation starts the fresh file with a timestamp and empty write
     defer state_cell.get().stderr_enabled = original_stderr;
     const original_origin = state_cell.get().clock_origin_ms;
     defer {
-        clock_ms_for_test = null;
+        test_seam_cells.state().log_clock_ms = null;
         state_cell.get().clock_origin_ms = original_origin;
     }
     state_cell.get().clock_origin_ms = null;
 
-    clock_ms_for_test = 1_000;
+    test_seam_cells.state().log_clock_ms = 1_000;
     try openFile(path, 16);
     info("partial", .{});
     writeToSink("");
-    clock_ms_for_test = 2_250;
+    test_seam_cells.state().log_clock_ms = 2_250;
     // Exceeds the 16-byte cap, forcing rotation after a non-newline-terminated write.
     info("after-rotate-line\n", .{});
     closeFile();
@@ -1369,11 +1369,11 @@ test "erased formatter: exotic specifiers fall back to emitErased and match std.
     defer state_cell.get().stderr_enabled = original_stderr;
     const original_origin = state_cell.get().clock_origin_ms;
     defer {
-        clock_ms_for_test = null;
+        test_seam_cells.state().log_clock_ms = null;
         state_cell.get().clock_origin_ms = original_origin;
     }
     state_cell.get().clock_origin_ms = null;
-    clock_ms_for_test = 1_000;
+    test_seam_cells.state().log_clock_ms = 1_000;
 
     try openFile(path, 0);
     info("f={f} pair={any} wide={d} nums={any}\n", .{ custom, pair, wide, nums[0..] });

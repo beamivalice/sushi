@@ -2574,7 +2574,7 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     const rp_mod = @import("text_chat.zig").reasoning_protocol;
     const tm_mod = @import("text_chat.zig").token_mask;
     const jg_mod = @import("text_chat.zig").json_grammar;
-    var dummy_gram_storage: u8 = 0;
+    var dummy_gram_storage: u64 = 0;
     var dummy_tb = try tm_mod.TokenBytes.init(testing.allocator, &.{}, null);
     defer dummy_tb.deinit();
     var dummy_mask_buf: [16]bool = @splat(true);

@@ -83,7 +83,7 @@ pub const hashed_fns = struct {
     pub const weights_loadSafetensorsFile = model_weights.loadSafetensorsFileImpl;
     pub const kld_fixture_loadPrompts = kld_fixture.loadPromptsImpl;
     pub const kld_fixture_writeBaseline = kld_fixture.writeBaselineImpl;
-    pub const kld_loadModel = kld.loadModel;
+    pub const kld_loadModel = kld.loadModelRaw;
     pub const imatrix_Collector_flush = imatrix.Collector.flushImpl;
 };
 

@@ -411,8 +411,8 @@ test "dsv41 plan: held logits view with rotated logits_turn stays in-place witho
 }
 
 test "dsv41 plan: aliasEngineForServing gates tail aliasing to streamed loads unless force_alias_for_test is set" {
-    const expert_plan = @import("../expert_plan.zig");
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     const was_force = dsv41_plan.forceAliasForTestPtr().*;
     defer dsv41_plan.forceAliasForTestPtr().* = was_force;
     dsv41_plan.forceAliasForTestPtr().* = false;
@@ -596,8 +596,8 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
     defer cooler_pipelines.shared().root_hook = null;
     defer cooler_pipelines.forget();
     defer reg.resetForTest();
-    cooler_pipelines.plan_envelope_for_test = true;
-    defer cooler_pipelines.plan_envelope_for_test = false;
+    cooler_pipelines.planEnvelopeForTestPtr().* = true;
+    defer cooler_pipelines.planEnvelopeForTestPtr().* = false;
 
     const m = pack.mdl;
     const scope = dsv41_arch.coolerPipelineScope(&pack.loaded.config);

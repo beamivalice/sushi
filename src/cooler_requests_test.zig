@@ -801,7 +801,7 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     // Hold job 0 briefly so DSv4.1 prefill/decode fill waits give Qwen4 a chance to run hosted narrow ticks
     // whenever DSv4.1 is at a suspend-safe boundary (`core.canSuspendExecution()`).
     const Hold = struct {
-        var eng: ?*@import("expert_stream.zig").Engine = null;
+        var eng: ?*@import("expert_stream_types.zig").Engine = null;
         var target_ticks: std.atomic.Value(u64) = .init(0);
         fn jobHook(_: *expert_io.FillPool, idx: usize) void {
             if (idx != 0) return;
@@ -817,9 +817,9 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     };
     Hold.eng = ds_eng;
     Hold.target_ticks.store(0, .release);
-    ds_eng.io_pool.?.job_hook = Hold.jobHook;
+    ds_eng.setIoPoolJobHookForTest(@ptrCast(&Hold.jobHook));
     defer {
-        ds_eng.io_pool.?.job_hook = null;
+        ds_eng.setIoPoolJobHookForTest(null);
         Hold.eng = null;
     }
 

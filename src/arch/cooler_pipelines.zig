@@ -858,14 +858,14 @@ pub const LoadPipelines = struct {
     /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
     /// not set, and outside `build_options.test_seams` unless explicitly opted in).
     pub fn planEnvelopeReadAllowed(self: *const LoadPipelines) bool {
-        if (comptime build_options.test_seams) if (!plan_envelope_for_test) return false;
+        if (comptime build_options.test_seams) if (!planEnvelopeForTestPtr().*) return false;
         if (verifyPlanEnabled()) return false;
         const act = self.active orelse return false;
         return act.root != null and act.trusted_warm;
     }
 
     fn planEnvelopeWriteAllowed(self: *const LoadPipelines) bool {
-        if (comptime build_options.test_seams) if (!plan_envelope_for_test) return false;
+        if (comptime build_options.test_seams) if (!planEnvelopeForTestPtr().*) return false;
         const act = self.active orelse return false;
         return act.root != null;
     }
@@ -1027,16 +1027,22 @@ fn reopenRoot(io: std.Io) ?OpenedRoot {
     return .{ .dir = dir, .owned = shared().root_hook == null };
 }
 
+const test_seam_cells = @import("../test_seam_cells.zig");
+
 /// TEST-ONLY: in `build_options.test_seams` builds, cached plan envelopes stay disabled by default so dry-probe and
 /// fault-injection tests never silently skip probes. Tests exercising envelope caching opt in explicitly.
-pub var plan_envelope_for_test: bool = false;
+pub inline fn planEnvelopeForTestPtr() *bool {
+    return &test_seam_cells.state().cooler_plan_envelope;
+}
 
 /// TEST-ONLY: forces the `SUSHI_VERIFY_PLAN=1` bypass guard on in unit tests without mutating process env.
-pub var verify_plan_for_test: bool = false;
+pub inline fn verifyPlanForTestPtr() *bool {
+    return &test_seam_cells.state().cooler_verify_plan;
+}
 
 /// True when `SUSHI_VERIFY_PLAN=1` is set (forces full dry probes, never reading cached envelopes).
 pub fn verifyPlanEnabled() bool {
-    if (comptime build_options.test_seams) if (verify_plan_for_test) return true;
+    if (comptime build_options.test_seams) if (verifyPlanForTestPtr().*) return true;
     return io_util.diagEnvOn("SUSHI_VERIFY_PLAN");
 }
 
@@ -1063,7 +1069,7 @@ pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manif
     const act = st.active orelse return null;
     if (!act.missing_manifest) return loadPlanEnvelope(a, arch, ek);
     if (act.plan_identity == null) return null;
-    if (verifyPlanEnabled() or (build_options.test_seams and !plan_envelope_for_test)) return null;
+    if (verifyPlanEnabled() or ((comptime build_options.test_seams) and !planEnvelopeForTestPtr().*)) return null;
     // planBuild atomically publishes the envelope before warm forwards publish the
     // manifest. A retry can recover it by full host digest without trusting any PSOs.
     if (st.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
@@ -1612,14 +1618,14 @@ test "pipelines: plan survives interrupted warm with no matching manifest" {
         .plan_identity = current,
         .missing_manifest = true,
     };
-    plan_envelope_for_test = true;
-    defer plan_envelope_for_test = false;
+    planEnvelopeForTestPtr().* = true;
+    defer planEnvelopeForTestPtr().* = false;
     try t.expect(loadHostPlan(t.allocator, "test_arch", @as([32]u8, @splat(2))) == null);
     try t.expect(loadHostPlan(t.allocator, "wrong_arch", digest) == null);
-    verify_plan_for_test = true;
-    defer verify_plan_for_test = false;
+    verifyPlanForTestPtr().* = true;
+    defer verifyPlanForTestPtr().* = false;
     try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
-    verify_plan_for_test = false;
+    verifyPlanForTestPtr().* = false;
     var hit = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
     defer hit.deinit(t.allocator);
     try t.expectEqual(8192, hit.narrow.scratch);
@@ -1643,8 +1649,8 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
     defer manifest.clearRootForTest();
     defer forget();
     defer registry.resetForTest();
-    defer plan_envelope_for_test = false;
-    defer verify_plan_for_test = false;
+    defer planEnvelopeForTestPtr().* = false;
+    defer verifyPlanForTestPtr().* = false;
 
     const scope: [16]u8 = @splat('f');
     const r1: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
@@ -1661,7 +1667,7 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
 
     // 1. Cold load: read is disallowed even with opt-in, while write stores the envelope beside manifest.bin.
     registry.resetForTest();
-    plan_envelope_for_test = true;
+    planEnvelopeForTestPtr().* = true;
     var key: manifest.Key = undefined;
     {
         var p = beginScope(t.allocator, t.io, scope);
@@ -1684,11 +1690,11 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
         try t.expectEqual(Case.same, p.case);
         try t.expect(p.settle());
 
-        plan_envelope_for_test = false;
+        planEnvelopeForTestPtr().* = false;
         try t.expect(!planEnvelopeReadAllowed());
         try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
 
-        plan_envelope_for_test = true;
+        planEnvelopeForTestPtr().* = true;
         try t.expect(planEnvelopeReadAllowed());
         var loaded = loadPlanEnvelope(t.allocator, "test_arch", env_key) orelse return error.ExpectedEnvelopeHit;
         defer loaded.deinit(t.allocator);
@@ -1698,10 +1704,10 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
         try t.expectEqual(wide[0], loaded.wide[0]);
 
         // SUSHI_VERIFY_PLAN bypass forces a miss.
-        verify_plan_for_test = true;
+        verifyPlanForTestPtr().* = true;
         try t.expect(!planEnvelopeReadAllowed());
         try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
-        verify_plan_for_test = false;
+        verifyPlanForTestPtr().* = false;
 
         // Corrupt sidecar on disk cleanly returns null (silent fallback).
         var root_dir = try std.Io.Dir.cwd().openDir(t.io, manifest.configuredRoot().?, .{});

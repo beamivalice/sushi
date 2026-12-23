@@ -23,10 +23,12 @@ pub const gemv_direct_max_rows: c_int = 8;
 /// The serving projection's matrix-unit tile covers these widths; 0 disables it.
 pub const tile_min_rows: c_int = 9;
 pub const default_tile_max_rows: c_int = 128;
-pub var tile_max_rows: if (@import("build_options").test_seams) c_int else void = if (@import("build_options").test_seams) default_tile_max_rows else {};
+pub inline fn tileMaxRowsPtr() *c_int {
+    return &@import("test_seam_cells.zig").state().fp8_tile_max_rows;
+}
 
 inline fn tileMaxRows() c_int {
-    return if (comptime @import("build_options").test_seams) tile_max_rows else default_tile_max_rows;
+    return if (comptime @import("build_options").test_seams) tileMaxRowsPtr().* else default_tile_max_rows;
 }
 pub const SharedState = kernel_cells.Fp8BlockState;
 pub const state_cell = kernel_cells.fp8_block_state_cell;
@@ -920,9 +922,9 @@ test "fp8 block serving tile stays within bf16 rounding plus an f32 sum over the
     const armed = shared().tile_nax;
     defer shared().tile_nax = armed;
     shared().tile_nax = true;
-    const armed_max = tile_max_rows;
-    defer tile_max_rows = armed_max;
-    tile_max_rows = 1 << 20;
+    const armed_max = tileMaxRowsPtr().*;
+    defer tileMaxRowsPtr().* = armed_max;
+    tileMaxRowsPtr().* = 1 << 20;
     const alloc = testing.allocator;
     const split_ms = [_][]const usize{
         &.{ 17, 40, 128, 300 },
@@ -1054,7 +1056,7 @@ test "fp8 block serving builds at every width when the scales array is small eno
             out_check_bar[n_outs] = true;
             n_outs += 1;
 
-            if (m > @as(usize, @intCast(tile_max_rows))) {
+            if (m > @as(usize, @intCast(tileMaxRowsPtr().*))) {
                 fp8_int8_nax.shared().block_override = true;
                 var out_int8: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
                 try projectServing(s, xb, tw.w, tw.sc, tw.split, &out_int8);
@@ -1136,11 +1138,11 @@ test "fp8 block serving widths outside the tile, and every width under the refer
     const cases = [_]struct { m: usize, reference: bool, int8_override: ?bool = null }{
         .{ .m = @intCast(tile_min_rows - 1), .reference = false },
         .{ .m = 257, .reference = false },
-        .{ .m = @intCast(tile_max_rows + 1), .reference = false, .int8_override = false },
+        .{ .m = @intCast(tileMaxRowsPtr().* + 1), .reference = false, .int8_override = false },
         .{ .m = @intCast(tile_min_rows), .reference = true },
         .{ .m = 64, .reference = true },
-        .{ .m = @intCast(tile_max_rows), .reference = true },
-        .{ .m = @intCast(tile_max_rows + 1), .reference = true },
+        .{ .m = @intCast(tileMaxRowsPtr().*), .reference = true },
+        .{ .m = @intCast(tileMaxRowsPtr().* + 1), .reference = true },
     };
     for (cases) |c| {
         shared().reference_route = c.reference;

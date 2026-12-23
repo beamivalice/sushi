@@ -81,13 +81,12 @@ pub fn wireLimitsNow() WireLimits {
 /// TEST-ONLY hooks to simulate `mlock`/`munlock` outcomes (e.g. `EAGAIN` / `ENOMEM`) deterministically.
 pub const LockFn = *const fn (ptr: [*]const u8, len: usize) i32;
 pub const UnlockFn = *const fn (ptr: [*]const u8, len: usize) void;
-var lock_hook_for_test: ?LockFn = null;
-var unlock_hook_for_test: ?UnlockFn = null;
+const test_seam_cells = @import("test_seam_cells.zig");
 
 pub fn setHooksForTest(lock_fn: ?LockFn, unlock_fn: ?UnlockFn) void {
     if (comptime !build_options.test_seams) @compileError("setHooksForTest is test-only");
-    lock_hook_for_test = lock_fn;
-    unlock_hook_for_test = unlock_fn;
+    test_seam_cells.state().wired_lock_hook = if (lock_fn) |f| @ptrCast(f) else null;
+    test_seam_cells.state().wired_unlock_hook = if (unlock_fn) |f| @ptrCast(f) else null;
 }
 
 pub fn parseMode(text: []const u8) ?Mode {
@@ -144,12 +143,15 @@ pub fn snapshot() Snapshot {
 }
 
 fn hasActiveBackend() bool {
-    return can_mlock or (build_options.test_seams and lock_hook_for_test != null);
+    return can_mlock or (comptime build_options.test_seams) and test_seam_cells.state().wired_lock_hook != null;
 }
 
 fn doLock(ptr: [*]const u8, len: usize) i32 {
     if (comptime build_options.test_seams) {
-        if (lock_hook_for_test) |f| return f(ptr, len);
+        if (test_seam_cells.state().wired_lock_hook) |raw| {
+            const f: LockFn = @ptrCast(@alignCast(raw));
+            return f(ptr, len);
+        }
     }
     if (comptime !can_mlock) return @intCast(@intFromEnum(std.c.E.NOSYS));
     if (mlock(ptr, len) == 0) return 0;
@@ -158,7 +160,8 @@ fn doLock(ptr: [*]const u8, len: usize) i32 {
 
 fn doUnlock(ptr: [*]const u8, len: usize) void {
     if (comptime build_options.test_seams) {
-        if (unlock_hook_for_test) |f| {
+        if (test_seam_cells.state().wired_unlock_hook) |raw| {
+            const f: UnlockFn = @ptrCast(@alignCast(raw));
             f(ptr, len);
             return;
         }

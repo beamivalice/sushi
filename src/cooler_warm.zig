@@ -51,12 +51,20 @@ fn besideChunk(c: *const @import("model.zig").ModelConfig, chunk: u32) u32 {
     return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), true, chunk);
 }
 
+const test_seam_cells = @import("test_seam_cells.zig");
+
 /// The interleave-width chunk the last served warm ran, in a test process.
-pub var beside_rows_for_test: u32 = 0;
+pub inline fn besideRowsForTestPtr() *u32 {
+    return &test_seam_cells.state().cooler_warm_beside_rows;
+}
 /// Served warms that ran their requests, in a test process.
-pub var runs_for_test: u32 = 0;
+pub inline fn runsForTestPtr() *u32 {
+    return &test_seam_cells.state().cooler_warm_runs;
+}
 /// Arch warms (DeepSeek's `warmAllAt`) that ran, in a test process.
-pub var arch_warm_runs_for_test: u32 = 0;
+pub inline fn archWarmRunsForTestPtr() *u32 {
+    return &test_seam_cells.state().cooler_warm_arch_runs;
+}
 /// The manifest's name for a served warm that ran whole.
 const marker_function = "served warm";
 
@@ -124,12 +132,16 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
 }
 
 /// Test seam: the bill the warm's widest request is held to, in place of its own.
-pub var bill_for_test: ?u64 = null;
+pub inline fn billForTestPtr() *?u64 {
+    return &test_seam_cells.state().cooler_warm_bill;
+}
 
 /// What the warm's widest request asked of the pool at its peak, what the pool held then (its free buffers too) and its
 /// bill, as the last served warm measured them.
-pub const Longest = struct { asked: u64, held: u64, bill: u64 };
-pub var longest_for_test: ?Longest = null;
+pub const Longest = test_seam_cells.LongestReading;
+pub inline fn longestForTestPtr() *?Longest {
+    return &test_seam_cells.state().cooler_warm_longest;
+}
 
 fn mbUp(bytes: u64) u64 {
     return (bytes +| ((1 << 20) - 1)) >> 20;
@@ -285,9 +297,9 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         log.info("[warm] served requests skipped: the manifest holds a complete served warm of {d}-row chunks to {d} tokens with {s}, and made every pipeline it makes\n", .{ chunk, longest, drafts });
         return;
     };
-    if (@import("build_options").test_seams) {
-        beside_rows_for_test = 0;
-        runs_for_test += 1;
+    if (comptime @import("build_options").test_seams) {
+        besideRowsForTestPtr().* = 0;
+        runsForTestPtr().* += 1;
     }
     const ids = try a.alloc(u32, @max(wide[wide.len - 1], longest));
     defer a.free(ids);
@@ -314,11 +326,11 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         // A chunk beside a decoding request runs the width the load fixes for it: one chunk of exactly those rows.
         if (beside != 0 and beside < chunk) {
             try request(io, a, xfm, ids[0 .. beside + 1], .{ .drafter = spec.drafter, .drafter_on = spec.drafter_on, .chunk = beside }, .{ .temperature = 0 }, 2, 0);
-            if (@import("build_options").test_seams) beside_rows_for_test = beside;
+            if (comptime @import("build_options").test_seams) besideRowsForTestPtr().* = beside;
             stages.record("beside");
         }
-    } else if (@import("build_options").test_seams and beside != 0 and beside < chunk) {
-        beside_rows_for_test = beside;
+    } else if (comptime @import("build_options").test_seams) {
+        if (beside != 0 and beside < chunk) besideRowsForTestPtr().* = beside;
     }
     // Split where a served prompt is, at its prefix-cache restore point: its tail and the drafter's history take the
     // pieces' shapes.
@@ -340,7 +352,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
             billing_call.billingWarmRequestBill(c, bits, chunk, spec.drafter != null or spec.drafter_on)
         else
             @import("module_root").model_load_billing_backend.billing_warm.warmRequestBill(c, bits, chunk, spec.drafter != null or spec.drafter_on);
-        const bill = if (@import("build_options").test_seams) bill_for_test orelse billed else billed;
+        const bill = if (comptime @import("build_options").test_seams) billForTestPtr().* orelse billed else billed;
         mlx.engine.close();
         const in_use0 = mlx.engine.poolTotal() - mlx.engine.poolFree();
         const held0 = mlx.engine.poolTotal();
@@ -356,7 +368,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         const held = mlx.engine.poolHeldPeak(.process) -| held0;
         const refused = mlx.engine.poolRefusals() != refusals0;
         log.debug("[warm] a {d}-token request at {d}-row chunks: {d} MB in use at its peak, {d} MB held, bill {d} MB\n", .{ longest, chunk, asked >> 20, held >> 20, bill >> 20 });
-        if (@import("build_options").test_seams) longest_for_test = .{ .asked = asked, .held = held, .bill = bill };
+        if (comptime @import("build_options").test_seams) longestForTestPtr().* = .{ .asked = asked, .held = held, .bill = bill };
         if (refused or asked > bill) {
             log.err("[warm] a {d}-token request at {d}-row chunks {s}: {d} MB in use at its peak ({d} MB held) against its {d} MB bill; the bill misses a term of this pack\n", .{ longest, chunk, if (refused) "was refused by the pool" else "asked more than its bill", asked >> 20, held >> 20, bill >> 20 });
             return error.WarmOverBill;
