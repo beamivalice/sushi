@@ -105,7 +105,7 @@ pub fn hasIdenticalLayout(comptime A: type, comptime B: type) bool {
     const ai = @typeInfo(A).@"struct";
     const bi = @typeInfo(B).@"struct";
     if (ai.layout != bi.layout or ai.is_tuple != bi.is_tuple) return false;
-    if (ai.layout == .@"packed" and @bitSizeOf(A) != @bitSizeOf(B)) return false;
+    if (ai.layout == .@"packed" and (@bitSizeOf(A) != @bitSizeOf(B) or ai.backing_integer != bi.backing_integer)) return false;
     if (ai.field_names.len != bi.field_names.len) return false;
     inline for (ai.field_names, ai.field_types, ai.field_attrs, bi.field_names, bi.field_types, bi.field_attrs) |a_name, a_type, a_attr, b_name, b_type, b_attr| {
         if (!std.mem.eql(u8, a_name, b_name)) return false;
@@ -1116,8 +1116,9 @@ pub fn stqEmbedLaunchBlocks(n: usize) usize {
     return std.math.ceilPowerOfTwoAssert(usize, @max(n, 1));
 }
 
-test "isCompatibleType and hasIdenticalLayout catch pointer/array sentinels, struct layout, tuple, and field alignment mismatches" {
-    const t = std.testing;
+/// Comptime self-check verifying `isCompatibleType` and `hasIdenticalLayout` reject
+/// pointer/array sentinel, struct layout, tuple, packed bit/backing-integer, and field alignment skew.
+pub fn verifyCompatibilityPredicates() void {
     const AutoA = struct { a: u32, b: u32 };
     const AutoB = struct { a: u32, b: u32 };
     const ExternA = extern struct { a: u32, b: u32 };
@@ -1126,27 +1127,31 @@ test "isCompatibleType and hasIdenticalLayout catch pointer/array sentinels, str
     const PackedA = packed struct { a: u3, b: u5 };
     const PackedB = packed struct { a: u3, b: u5 };
     const PackedDiff = packed struct { a: u4, b: u4 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
     const Align4 = struct { a: u32 align(4), b: u32 };
     const Align8 = struct { a: u32 align(8), b: u32 };
 
     // Valid compatible mirrors pass.
-    try t.expect(isCompatibleType(AutoA, AutoB));
-    try t.expect(hasIdenticalLayout(AutoA, AutoB));
-    try t.expect(isCompatibleType(PackedA, PackedB));
-    try t.expect(isCompatibleType([*:0]const u8, [*:0]const u8));
-    try t.expect(isCompatibleType([4:0]u8, [4:0]u8));
+    std.debug.assert(isCompatibleType(AutoA, AutoB));
+    std.debug.assert(hasIdenticalLayout(AutoA, AutoB));
+    std.debug.assert(isCompatibleType(PackedA, PackedB));
+    std.debug.assert(isCompatibleType([*:0]const u8, [*:0]const u8));
+    std.debug.assert(isCompatibleType([4:0]u8, [4:0]u8));
 
     // Sentinel mismatches on pointers, slices, and arrays must be rejected.
-    try t.expect(!isCompatibleType([*:0]const u8, [*]const u8));
-    try t.expect(!isCompatibleType([:0]const u8, []const u8));
-    try t.expect(!isCompatibleType([:0]const u8, [:1]const u8));
-    try t.expect(!isCompatibleType([4:0]u8, [4:1]u8));
-    try t.expect(!isCompatibleType(*const [*:0]const u8, *const [*]const u8));
+    std.debug.assert(!isCompatibleType([*:0]const u8, [*]const u8));
+    std.debug.assert(!isCompatibleType([:0]const u8, []const u8));
+    std.debug.assert(!isCompatibleType([:0]const u8, [:1]const u8));
+    std.debug.assert(!isCompatibleType([4:0]u8, [4:1]u8));
+    std.debug.assert(!isCompatibleType(*const [*:0]const u8, *const [*]const u8));
 
-    // Struct layout, tuple flag, packed bit layout, and field alignment mismatches must be rejected.
-    try t.expect(!isCompatibleType(AutoA, ExternA));
-    try t.expect(!hasIdenticalLayout(AutoA, ExternA));
-    try t.expect(!isCompatibleType(TupleA, NamedTuple));
-    try t.expect(!isCompatibleType(PackedA, PackedDiff));
-    try t.expect(!isCompatibleType(Align4, Align8));
+    // Struct layout, tuple flag, packed bit/backing-integer layout, and field alignment mismatches must be rejected.
+    std.debug.assert(!isCompatibleType(AutoA, ExternA));
+    std.debug.assert(!hasIdenticalLayout(AutoA, ExternA));
+    std.debug.assert(!isCompatibleType(TupleA, NamedTuple));
+    std.debug.assert(!isCompatibleType(PackedA, PackedDiff));
+    std.debug.assert(!isCompatibleType(PackedU16, PackedI16));
+    std.debug.assert(!hasIdenticalLayout(PackedU16, PackedI16));
+    std.debug.assert(!isCompatibleType(Align4, Align8));
 }

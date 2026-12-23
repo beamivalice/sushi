@@ -31,6 +31,8 @@ const Stream = mlx.mlx_stream;
 const Dt = mlx.mlx_dtype;
 
 comptime {
+    types.verifyCompatibilityPredicates();
+
     types.assertIdenticalLayout(types.Ragged, rate_groups.Ragged);
     types.assertIdenticalLayout(types.EarlyPlanes, rate_groups.EarlyPlanes);
     types.assertIdenticalLayout(types.FillStages, rate_groups.FillStages);

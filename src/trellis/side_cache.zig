@@ -273,3 +273,21 @@ test "side_cache.intWith refuses dry/arena miss before allocating scalar, while 
     try testing.expectEqual(warm.ctx, hit.ctx);
     try testing.expectEqual(@as(usize, 1), Counter.calls);
 }
+
+test "isCompatibleType and hasIdenticalLayout catch sentinels, struct layout, tuple, packed backing, and alignment mismatches" {
+    const types = @import("types.zig");
+    comptime types.verifyCompatibilityPredicates();
+
+    const AutoA = struct { a: u32, b: u32 };
+    const ExternA = extern struct { a: u32, b: u32 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
+    const Align4 = struct { a: u32 align(4), b: u32 };
+    const Align8 = struct { a: u32 align(8), b: u32 };
+
+    try testing.expect(!types.isCompatibleType([*:0]const u8, [*]const u8));
+    try testing.expect(!types.isCompatibleType([4:0]u8, [4:1]u8));
+    try testing.expect(!types.isCompatibleType(AutoA, ExternA));
+    try testing.expect(!types.hasIdenticalLayout(PackedU16, PackedI16));
+    try testing.expect(!types.isCompatibleType(Align4, Align8));
+}
