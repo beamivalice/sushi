@@ -3094,6 +3094,12 @@ fn waitProbe(pending: metal.Committed, tail: ?*Overlap, trace_on: bool, trace_st
     return span;
 }
 
+fn acceptScaleVertices(out: []f32, best: []const f64, vertices: []const f32, measured: []const f64) void {
+    for (out, best, vertices, measured) |*g, mse, vertex, score| {
+        if (std.math.isFinite(score) and score <= mse) g.* = vertex;
+    }
+}
+
 fn scaleBatch(
     allocator: std.mem.Allocator,
     pool: ?*Pool,
@@ -3132,7 +3138,9 @@ fn scaleBatch(
     const ctx = try metal_ctx.default();
     var ring: RingSlot = .{};
     defer ring.deinit(ctx);
-    const tile_group = pairTileGroup(rate, dec);
+    // Fast scale can select a wider group than the traceback kernel. Reserve
+    // its padding before borrowing the input slice across all probe rounds.
+    const tile_group = @max(pairTileGroup(rate, dec), device_threads / 32);
     const max_probe_tiles = if (use_v2) blk: {
         const s1 = ((quantize.g_scale_coarse_count * count * n_sub + tile_group - 1) / tile_group) * tile_group;
         const s2 = ((quantize.g_scale_fine_count * count * n_sample + tile_group - 1) / tile_group) * tile_group;
@@ -3141,7 +3149,7 @@ fn scaleBatch(
     const max_probes = if (use_v2) quantize.g_scale_coarse_count * count else 2 * count;
     _ = try ring.in_tiles.ensure(ctx, max_probe_tiles * tile_len * @sizeOf(f32));
     const scaled_all = ring.in_tiles.slice(f32, max_probe_tiles * tile_len);
-    const scaled = scaled_all[0 .. if (use_v2) @max(quantize.g_scale_coarse_count * count * per_sub, quantize.g_scale_fine_count * count * per) else 2 * count * per];
+    const scaled = scaled_all[0..if (use_v2) @max(quantize.g_scale_coarse_count * count * per_sub, quantize.g_scale_fine_count * count * per) else 2 * count * per];
     const scores = try allocator.alloc(f64, max_probes);
     defer allocator.free(scores);
 
@@ -3432,10 +3440,20 @@ fn scaleBatch(
         const s2_probes = quantize.g_scale_fine_count * count;
         const s2_len = s2_probes * per;
         try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0..s2_probes], scaled[0..s2_len], scores[0..s2_probes], &inv_perm, n_sample, &ring, overlap);
+        var verify = false;
         for (0..count) |b| {
             var ys: [quantize.g_scale_fine_count]f64 = undefined;
             for (0..quantize.g_scale_fine_count) |fi| ys[fi] = scores[fi * count + b];
-            out[b] = quantize.gScaleParabolicFit(fines[b], ys);
+            const best = std.mem.findMin(f64, &ys);
+            out[b] = fines[b][best];
+            scores[b] = ys[best];
+            probes[b] = quantize.gScaleParabolicFit(fines[b], ys);
+            verify = verify or probes[b] != out[b];
+        }
+        if (verify) {
+            const measured = scores[count .. 2 * count];
+            try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0..count], scaled[0 .. count * per], measured, &inv_perm, n_sample, &ring, overlap);
+            acceptScaleVertices(out, scores[0..count], probes[0..count], measured);
         }
         return;
     }
@@ -4041,16 +4059,7 @@ const Prep = struct {
         const blas_scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
         defer blas_scope.exit();
         const db_opt: ?[]f32 = if (do_refit) self.diag_b[b] else null;
-        if (quantize.gScaleV2Enabled()) {
-            quantize.ldlFactorIntoF64WithDiagOn(self.rot_pool, self.allocator, self.l[b], db_opt, rotated, self.in, quantize.max_cholesky_cond_sqrt) catch |e| return self.fail(b, e);
-        } else {
-            quantize.ldlFactorIntoOn(self.rot_pool, self.l[b], rotated, self.in) catch |e| return self.fail(b, e);
-            if (db_opt) |db| {
-                // Legacy path already overwrote chol64; mark empty so refit cleanly skips or uses diag_b only when present.
-                self.allocator.free(db);
-                self.diag_b[b] = &.{};
-            }
-        }
+        quantize.factorRotated(self.rot_pool, self.allocator, self.l[b], db_opt, rotated, self.in) catch |e| return self.fail(b, e);
     }
 
     fn fail(self: *Prep, b: usize, e: Error) void {
@@ -4201,7 +4210,7 @@ pub fn startBatch(
     previous: ?*Batch,
 ) Error!*Batch {
     const count = prepared.reg.len;
-    if (results.len != count or prepared.l.len != count or prepared.damped.len != count or prepared.factor_owner.len != count) return error.ShapeMismatch;
+    if (results.len != count or prepared.l.len != count or prepared.diag_b.len != count or prepared.damped.len != count or prepared.factor_owner.len != count) return error.ShapeMismatch;
     try validateSearch(rate, dec);
     if (count == 0) return error.EmptyTensor;
     const in = prepared.in;
@@ -4299,11 +4308,8 @@ pub fn startBatch(
     runParallel(pool, count, &scale_inner, ScaleInner.run);
     lap.mark(.scale);
 
-    const gs_owned = try allocator.dupe(f32, gs);
-    errdefer allocator.free(gs_owned);
     batch.prepared = prepared;
     batch.results = results;
-    batch.gs_owned = gs_owned;
     batch.save_rec = quantize.svhRefitEnabled();
     var done: usize = 0;
     errdefer for (results[0..done]) |r| {
@@ -4458,6 +4464,7 @@ const LdlqUnpack = struct {
     fn run(self: *const @This(), lo: usize, hi: usize) void {
         const n = self.rate.n;
         const row_base = self.step.bi;
+        // loadProduct consumed these rows. Deferred updates target earlier chunks only.
         const prod_row_base = self.step.i + row_base;
         for (lo..hi) |ti| {
             const gti = self.start_tile + ti;
@@ -4654,7 +4661,6 @@ pub const Batch = struct {
     cursor: usize = 0,
     prepared: ?*Prepared = null,
     results: []quantize.Quantized = &.{},
-    gs_owned: []f32 = &.{},
     save_rec: bool = false,
     refitted: bool = false,
     submit: *const fn (*Batch, *Lane) Error!void = submitMetal,
@@ -4684,7 +4690,6 @@ pub const Batch = struct {
         for (self.lanes[0..self.n_lanes]) |*ln| if (ln.search) |*sr| sr.deinit();
         for (&self.rings) |*r| r.deinit(self.ctx);
         for (self.states) |*st_| st_.deinit();
-        if (self.gs_owned.len > 0) self.allocator.free(self.gs_owned);
         self.allocator.free(self.states);
         self.allocator.free(self.steps);
         self.allocator.destroy(self);
@@ -4767,7 +4772,7 @@ pub const Batch = struct {
     fn refitAll(self: *Batch) Error!void {
         if (!self.save_rec) return;
         const prep = self.prepared orelse return;
-        if (self.results.len != self.states.len or self.gs_owned.len != self.states.len) return;
+        if (self.results.len != self.states.len) return;
         if (self.pool) |p| p.wait();
         const need_db = prep.in * 16;
         for (self.states, 0..) |st_, b| {
@@ -4783,7 +4788,7 @@ pub const Batch = struct {
                 prep.reg[b].suh,
                 self.results[b].suh,
                 prep.reg[b].svh,
-                self.gs_owned[b],
+                self.results[b].g,
                 prep.in,
                 prep.out,
                 self.results[b].svh,
@@ -5451,10 +5456,16 @@ fn cpuQuantizeTensorParallel(
     for (hdiag, 0..) |*d, i| d.* = h[i * in + i];
     var reg = try quantize.regularize(allocator, w, in, out, sign_in, sign_out, mode, hdiag);
     defer reg.deinit(allocator);
-    const rotated = try quantize.rotatedHessian(allocator, h, reg.suh);
-    defer allocator.free(rotated);
-    const l = try quantize.ldlFactor(allocator, rotated, in);
+    const l = try allocator.alloc(f32, h.len);
     defer allocator.free(l);
+    const db = if (quantize.svhRefitEnabled()) try allocator.alloc(f32, in * 16) else null;
+    defer if (db) |blocks| allocator.free(blocks);
+    {
+        const rotated = try allocator.alloc(f64, h.len);
+        defer allocator.free(rotated);
+        try quantize.rotatedHessianInto(rotated, h, reg.suh);
+        try quantize.factorRotated(null, allocator, l, db, rotated, in);
+    }
 
     const n_workers = @max(@as(usize, 1), @min(std.Thread.getCpuCount() catch 4, 16));
     const encoders = try allocator.alloc(encode.Encoder, n_workers);
@@ -5705,11 +5716,8 @@ fn cpuQuantizeTensorParallel(
     const svh = try allocator.alloc(u16, out);
     errdefer allocator.free(svh);
     for (svh, reg.svh) |*o, v| o.* = format.f32ToF16Bits(v);
-    if (quantize.svhRefitEnabled()) {
-        const q_base = try allocator.alloc(f32, in * out);
-        defer allocator.free(q_base);
-        try quantize.reconstructQBaseInto(q_base, rec, suh, in, out);
-        _ = try quantize.refitSvhWithH(allocator, w, q_base, h, in, out, svh);
+    if (db) |blocks| {
+        _ = try quantize.refitSvhFromLd(allocator, reg.inner, rec, l, blocks, reg.suh, suh, reg.svh, g, in, out, svh);
     }
     return .{ .packed_out = packed_out, .suh = suh, .svh = svh, .g = g };
 }
@@ -7912,6 +7920,7 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
         .ks = enc.ks,
         .pair_ks = undefined,
         .n_lanes = 2,
+        .save_rec = true,
         .submit = Host.submit,
     } };
     const batch = &host.batch;
@@ -7936,7 +7945,9 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
     @import("../core/pool.zig").setCpuCap(1);
     defer @import("../core/pool.zig").setCpuCap(null);
     var wants: [2][rows * cols / tile_len * rate.n]u16 = undefined;
+    var reconstructed: [2][rows * cols]f32 = undefined;
     const LdlqRef = struct {
+        rec: *[rows * cols]f32,
         inner: *const [rows * cols]f32,
         l: *const [rows * rows]f32,
         want: *[rows * cols / tile_len * rate.n]u16,
@@ -7954,16 +7965,16 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
                 return;
             };
             defer e.deinit();
-            quantize.ldlq(wa, &e, self.inner, self.l, rows, cols, self.want, null) catch |err| {
+            quantize.ldlq(wa, &e, self.inner, self.l, rows, cols, self.want, self.rec) catch |err| {
                 self.err = err;
                 return;
             };
         }
     };
-    var ref1 = LdlqRef{ .inner = &raw[1], .l = &l, .want = &wants[1], .dec = dec };
+    var ref1 = LdlqRef{ .inner = &raw[1], .l = &l, .want = &wants[1], .rec = &reconstructed[1], .dec = dec };
     var th1 = std.Thread.spawn(.{}, LdlqRef.run, .{&ref1}) catch null;
     defer if (th1) |th| th.join();
-    try quantize.ldlq(a, &enc, &raw[0], &l, rows, cols, &wants[0], null);
+    try quantize.ldlq(a, &enc, &raw[0], &l, rows, cols, &wants[0], &reconstructed[0]);
     if (th1) |th| {
         th.join();
         th1 = null;
@@ -7971,6 +7982,7 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
         ref1.run();
     }
     if (ref1.err) |e| return e;
+    for (&reconstructed, &states) |*want, *state| try t.expectEqualSlices(f32, want, state.prod);
     for (wants, packed_out) |want, got| try t.expectEqualSlices(u16, &want, got);
 }
 
@@ -8852,4 +8864,52 @@ test "shard: quantizeNamed written and loaded matches its reconstruction and sta
     // unit-scale weights (RMS ~0.28). LDLQ does not multiply that by more than about 2, so
     // a public relative RMS of 0.75 is the failure line, not a tuned fit.
     if (!(rel < 0.75)) return error.QuantizedErrorTooLarge;
+}
+
+test "metal_search_cpu: P1P2 unique scale tiles across tiny and rectangular grids" {
+    const a = std.testing.allocator;
+    var inner: [128 * 256]f32 = @splat(0);
+    for ([_][2]usize{ .{ 16, 16 }, .{ 16, 32 }, .{ 32, 32 }, .{ 64, 16 }, .{ 128, 256 } }) |shape| {
+        const rows, const cols = shape;
+        const data = inner[0 .. rows * cols];
+        const coords = try quantize.sampleScaleTileCoords(a, data, rows, cols, true);
+        defer a.free(coords);
+        var seen: [128]bool = @splat(false);
+        for (coords) |c| {
+            try std.testing.expect(c.tk < rows / 16 and c.tn < cols / 16);
+            const i = c.tk * (cols / 16) + c.tn;
+            try std.testing.expect(!seen[i]);
+            seen[i] = true;
+        }
+        data[0] = 100;
+        const spike = try quantize.sampleScaleTileCoords(a, data, rows, cols, true);
+        defer a.free(spike);
+        try std.testing.expectEqual(coords.len, spike.len);
+        data[0] = 0;
+    }
+}
+
+test "metal_search_cpu: P1P2 legacy factor retains refit blocks" {
+    const old = quantize.g_scale_v2_override;
+    const refit = quantize.svh_refit_override;
+    defer quantize.g_scale_v2_override = old;
+    defer quantize.svh_refit_override = refit;
+    quantize.g_scale_v2_override = false;
+    quantize.svh_refit_override = true;
+    const n = 128;
+    const ones: [n]f32 = @splat(1);
+    const w: [n * n]f32 = @splat(1);
+    var h: [n * n]f32 = @splat(0);
+    for (0..n) |i| h[i * n + i] = 1;
+    const job = TensorJob{ .w = &w, .h = &h, .sign_in = &ones, .sign_out = &ones };
+    var prep = try prepareBatch(std.testing.allocator, null, &.{job}, n, n, .never, .f64);
+    defer prep.deinit();
+    try std.testing.expectEqual(n * 16, prep.diag_b[0].len);
+    try std.testing.expect(std.math.isFinite(quantize.blockDiagCondSqrt(prep.diag_b[0], n)));
+}
+
+test "metal_search_cpu: P1P2 verify fitted vertices per tensor against discrete scores" {
+    var out = [_]f32{ 0.9, 0.7, 1.1 };
+    acceptScaleVertices(&out, &.{ 1, 2, 3 }, &.{ 0.91, 0.71, 1.11 }, &.{ 1.1, 1.9, std.math.nan(f64) });
+    try std.testing.expectEqualSlices(f32, &.{ 0.9, 0.71, 1.1 }, &out);
 }

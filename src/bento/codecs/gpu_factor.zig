@@ -425,7 +425,15 @@ fn parallelCopyToUnified(dst_all: []f32, damped: []const []const f32, means: []c
                 const idx = self.batch[slot];
                 const dst = self.dst_all[slot * self.nn ..][0..self.nn];
                 @memcpy(dst, self.damped[idx]);
-                if (self.attempt > 0) {
+                if (quantize.gScaleV2Enabled()) {
+                    const shift = quantize.retryShift(self.means[idx], self.attempt);
+                    for (0..self.n) |i| {
+                        dst[i * self.n + i] = @floatCast(@as(f64, dst[i * self.n + i]) + shift);
+                        for (0..i) |j| {
+                            dst[i * self.n + j] = @floatCast(0.5 * (@as(f64, dst[i * self.n + j]) + dst[j * self.n + i]));
+                        }
+                    }
+                } else if (self.attempt > 0) {
                     const bump = quantize.retryBump(self.means[idx]);
                     for (0..self.n) |i| for (0..self.attempt) |_| {
                         dst[i * self.n + i] += bump;
@@ -528,7 +536,8 @@ pub fn factorBatchWithDiag(
     if (n == 0 or n % block != 0) return error.GeometryUnsupported;
     if (damped.len != means.len or damped.len != ls.len) return error.ShapeMismatch;
     if (diag_bs) |dbs| if (dbs.len != damped.len) return error.ShapeMismatch;
-    for (damped) |h| if (h.len != n * n) return error.ShapeMismatch;
+    const nn = std.math.mul(usize, n, n) catch return error.ShapeMismatch;
+    for (damped) |h| if (h.len != nn) return error.ShapeMismatch;
     for (ls) |*l| l.* = &.{};
     if (diag_bs) |dbs| {
         for (dbs) |*db| db.* = &.{};
@@ -931,7 +940,7 @@ test "gpu_factor: a failed float32 pivot is retried with the CPU path's bump and
     defer bank.deinit();
     var stats = Stats{};
     try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
-    try t.expectEqual(@as(usize, 2), stats.retries);
+    try t.expectEqual(@as(usize, if (quantize.gScaleV2Enabled()) 3 else 2), stats.retries);
     try t.expectEqual(@as(usize, 0), stats.fallbacks);
     for (bank.raw, bank.ls) |raw, got| {
         const want = try quantize.ldlFactor(t.allocator, raw, n);
@@ -951,7 +960,8 @@ test "gpu_factor: past the GPU retries a matrix falls back to the float64 factor
     try factorBatch(t.allocator, bank.view(), bank.means, n, .{ .gpu_retries = 1 }, &stats, bank.ls);
     try t.expectEqual(@as(usize, 1), stats.retries);
     try t.expectEqual(@as(usize, 1), stats.fallbacks);
-    const want = try quantize.ldlFactor(t.allocator, bank.raw[1], n);
+    // The fallback receives the already rounded FP32 damped matrix.
+    const want = try quantize.ldlFactorDamped(t.allocator, bank.damped[1], n, bank.means[1]);
     defer t.allocator.free(want);
     try t.expectEqualSlices(f32, want, bank.ls[1]);
 }
@@ -1032,4 +1042,15 @@ test "gpu_factor: a Flash-Next sized bank stays within the float32 bound of the 
         try t.expect(c.frob_rel < bound_frob_large);
         try t.expect(c.max_abs < bound_max_large * c.max_ref);
     }
+}
+
+test "metal_search_cpu: P1P2 GPU retry input follows doubled damping without accumulating prior attempts" {
+    const saved = quantize.g_scale_v2_override;
+    defer quantize.g_scale_v2_override = saved;
+    quantize.g_scale_v2_override = true;
+    const damped = [_]f32{ 1.025, 0.1, 0.1, 1.025 };
+    var dst: [4]f32 = undefined;
+    parallelCopyToUnified(&dst, &.{&damped}, &.{1.025}, &.{0}, 2, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.1), dst[0], 1e-6);
+    try std.testing.expectEqual(damped[2], dst[2]);
 }

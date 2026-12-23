@@ -101,12 +101,12 @@ fn envDefaultOn(name: [*:0]const u8) bool {
 }
 
 pub fn svhRefitEnabled() bool {
-    if (svh_refit_override) |v| return v;
+    if (builtin.is_test) if (svh_refit_override) |v| return v;
     return envDefaultOn("SUSHI_BENTO_SVH_REFIT");
 }
 
 pub fn gScaleV2Enabled() bool {
-    if (g_scale_v2_override) |v| return v;
+    if (builtin.is_test) if (g_scale_v2_override) |v| return v;
     return envDefaultOn("SUSHI_BENTO_GSCALE_V2");
 }
 
@@ -867,7 +867,7 @@ pub fn blockDiagCondSqrt(diag_b: []const f32, n: usize) f64 {
 }
 
 /// Repairs dead (`== 0`) diagonals with the mean of live (`> 0`) diagonals (or `1.0` if all dead),
-/// symmetrizes the lower triangle from `(H + H^T) / 2`, and applies `sigma_reg * base_mean` in FP64.
+/// symmetrizes the lower triangle from `(H + H^T) / 2`, and returns the mean for FP64 damping.
 /// Returns `base_mean` (pre-damping mean) or `0` on empty / non-finite / non-positive mean.
 fn dampDiagonalF64(h: []f64, n: usize) f64 {
     if (n == 0) return 0;
@@ -1036,6 +1036,14 @@ pub fn ldlFactorOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h_inner:
     return ldlFactorDampedOn(pool, allocator, h, n, damped_mean);
 }
 
+/// Extra shift relative to the original, already damped FP32 input.
+pub fn retryShift(damped_mean: f64, retries: usize) f64 {
+    const sigma: f64 = sigma_reg;
+    var next = sigma;
+    for (0..retries) |_| next *= 2;
+    return (next - sigma) * (damped_mean / (1 + sigma));
+}
+
 /// `ldlFactor` from a Hessian that `dampDiagonal` already treated; `h` takes the retry bumps.
 pub fn ldlFactorDamped(allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
     return ldlFactorDampedOn(null, allocator, h, n, damped_mean);
@@ -1055,25 +1063,21 @@ pub fn ldlFactorDampedWithDiagOn(pool: ?*pool_mod.Pool, allocator: std.mem.Alloc
     const l = try allocator.alloc(f32, h.len);
     errdefer allocator.free(l);
     if (gScaleV2Enabled()) {
-        // Recover base mean cleanly from damped_mean = base_mean * (1 + sigma_reg), and check cond_sqrt <= max_cholesky_cond_sqrt.
         if (!(std.math.isFinite(damped_mean) and damped_mean > 0)) return error.HessianNotPositiveDefinite;
-        const base_mean = damped_mean / (1.0 + @as(f64, sigma_reg));
-        var sigma: f64 = @floatCast(sigma_reg);
         var retries: usize = 0;
-        while (true) {
+        while (true) : (retries += 1) {
             widenF32ToF64(chol64, h);
-            for (1..n) |i| for (0..i) |j| {
-                const sym = 0.5 * (chol64[i * n + j] + chol64[j * n + i]);
-                if (!std.math.isFinite(sym)) return error.HessianNotPositiveDefinite;
-                chol64[i * n + j] = sym;
-            };
+            const shift = retryShift(damped_mean, retries);
+            for (0..n) |i| {
+                chol64[i * n + i] += shift;
+                for (0..i) |j| {
+                    const sym = 0.5 * (chol64[i * n + j] + chol64[j * n + i]);
+                    if (!std.math.isFinite(sym)) return error.HessianNotPositiveDefinite;
+                    chol64[i * n + j] = sym;
+                }
+            }
             if (choleskyLowerOn(pool, chol64, n) == 0 and choleskyDiagCondSqrt(chol64, n) <= max_cholesky_cond_sqrt) break;
-            retries += 1;
-            if (retries > max_cholesky_retries) return error.HessianNotPositiveDefinite;
-            const next_sigma = @max(@as(f64, 0.025), 2.0 * sigma);
-            const bump: f32 = @floatCast(base_mean * (next_sigma - sigma));
-            for (0..n) |i| h[i * n + i] += bump;
-            sigma = next_sigma;
+            if (retries == max_cholesky_retries) return error.HessianNotPositiveDefinite;
         }
         try solveAndNarrowBlockLdlF64(pool, chol64, l, diag_b, n);
         return l;
@@ -1089,16 +1093,26 @@ pub fn ldlFactorInto(l: []f32, rotated: []f64, n: usize) !void {
 }
 
 pub fn ldlFactorIntoOn(pool: ?*pool_mod.Pool, l: []f32, rotated: []f64, n: usize) !void {
+    return factorLegacy(pool, l, null, rotated, n);
+}
+
+/// Keep the same rotated precision and refit metric for serial and batched LDLQ.
+pub fn factorRotated(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, l: []f32, db: ?[]f32, rotated: []f64, n: usize) !void {
+    if (gScaleV2Enabled()) return ldlFactorIntoF64WithDiagOn(pool, allocator, l, db, rotated, n, max_cholesky_cond_sqrt);
+    return factorLegacy(pool, l, db, rotated, n);
+}
+
+fn factorLegacy(pool: ?*pool_mod.Pool, l: []f32, db: ?[]f32, rotated: []f64, n: usize) !void {
     if (n == 0) return error.EmptyTensor;
     if (n % ldl_block != 0) return error.GeometryUnsupported;
     if (l.len != try squareLen(n) or rotated.len != l.len) return error.ShapeMismatch;
     narrowF64ToF32(l, rotated);
-    try factorDampedInto(pool, l, null, rotated, l, n, dampDiagonal(l, n));
+    try factorDampedInto(pool, l, db, rotated, l, n, dampDiagonal(l, n));
 }
 
 /// Full-FP64 damped Cholesky with `cond_sqrt <= max_cond_sqrt` retry guard (doubling `sigma_reg`)
 /// and full-FP64 block triangular solve before narrowing `L` to f32.
-/// Preserves `rotated`'s lower triangle across retries using `retry_buf` (caller-owned or allocated on demand).
+/// Restore the symmetrized matrix before each retry.
 pub fn ldlFactorIntoF64WithDiagOn(
     pool: ?*pool_mod.Pool,
     allocator: std.mem.Allocator,
@@ -1295,6 +1309,9 @@ pub const TileCoord = struct { tk: usize, tn: usize };
 /// tiles (`max(8, diag_len * width / 16)`, capped at `min(128, total_tiles / 2)` per side) with
 /// deterministic flat-index tie-breaking.
 pub fn sampleScaleTileCoords(allocator: std.mem.Allocator, inner: []const f32, rows: usize, cols: usize, include_extreme: bool) ![]TileCoord {
+    if (rows == 0 or cols == 0) return error.EmptyTensor;
+    if (rows % 16 != 0 or cols % 16 != 0) return error.GeometryUnsupported;
+    if (inner.len != (std.math.mul(usize, rows, cols) catch return error.ShapeMismatch)) return error.ShapeMismatch;
     const tk = rows / 16;
     const tn = cols / 16;
     const total_tiles = tk * tn;
@@ -1303,21 +1320,29 @@ pub fn sampleScaleTileCoords(allocator: std.mem.Allocator, inner: []const f32, r
     const stride = @max(1, pair_count / g_scale_tiles);
     const n_diag = @min(g_scale_tiles, (pair_count + stride - 1) / stride);
 
-    const num_x: usize = if (include_extreme)
-        @min(@min(g_scale_max_extreme_per_side, @max(8, (diag_len * g_scale_width) / 16)), total_tiles / 2)
-    else
-        0;
-
-    const coords = try allocator.alloc(TileCoord, n_diag + 2 * num_x);
-    errdefer allocator.free(coords);
-    var p: usize = 0;
-    for (0..n_diag) |idx| {
+    // A batch needs equal sample lengths even when all tile energies tie.
+    var diag: [g_scale_tiles]TileCoord = undefined;
+    var used: usize = 0;
+    diagonal: for (0..n_diag) |idx| {
+        const p = idx * stride;
         const i = p / g_scale_width;
-        const wv = p % g_scale_width;
-        coords[idx] = .{ .tk = i % tk, .tn = (i + wv) % tn };
-        p += stride;
+        const coord = TileCoord{ .tk = i % tk, .tn = (i + p % g_scale_width) % tn };
+        if (include_extreme) for (diag[0..used]) |prev| {
+            if (prev.tk == coord.tk and prev.tn == coord.tn) continue :diagonal;
+        };
+        diag[used] = coord;
+        used += 1;
     }
-    if (num_x == 0) return coords;
+    if (!include_extreme or used == total_tiles) return allocator.dupe(TileCoord, diag[0..used]);
+    const per_side: usize = @min(g_scale_max_extreme_per_side, @max(8, pair_count / 16));
+    const extra = @min(total_tiles - used, 2 * per_side);
+    const num_x = (extra + 1) / 2;
+    const coords = try allocator.alloc(TileCoord, used + extra);
+    errdefer allocator.free(coords);
+    @memcpy(coords[0..used], diag[0..used]);
+    var selected = try std.DynamicBitSetUnmanaged.initEmpty(allocator, total_tiles);
+    defer selected.deinit(allocator);
+    for (diag[0..used]) |c| selected.set(c.tk * tn + c.tn);
 
     // Linear row-major energy accumulation per tile row (only `tn` f64s live per block row).
     const TileScore = struct { ms: f64, idx: usize };
@@ -1346,8 +1371,9 @@ pub fn sampleScaleTileCoords(allocator: std.mem.Allocator, inner: []const f32, r
             }
         }
         for (0..tn) |tc| {
-            const ms = row_ms[tc] / @as(f64, @floatFromInt(encode.tile_len));
+            const ms = if (std.math.isNan(row_ms[tc])) std.math.inf(f64) else row_ms[tc];
             const flat = tr * tn + tc;
+            if (selected.isSet(flat)) continue;
             // Maintain sorted top-num_x (descending ms, tie-break lower flat index)
             if (hi_len < num_x or ms > hi[hi_len - 1].ms or (ms == hi[hi_len - 1].ms and flat < hi[hi_len - 1].idx)) {
                 var pos: usize = if (hi_len < num_x) hi_len else num_x - 1;
@@ -1357,11 +1383,11 @@ pub fn sampleScaleTileCoords(allocator: std.mem.Allocator, inner: []const f32, r
                 }
                 hi[pos] = .{ .ms = ms, .idx = flat };
             }
-            // Maintain sorted bottom-num_x (ascending ms, tie-break lower flat index)
-            if (lo_len < num_x or ms < lo[lo_len - 1].ms or (ms == lo[lo_len - 1].ms and flat < lo[lo_len - 1].idx)) {
+            // Maintain sorted bottom-num_x (reverse order so equal scores cannot overlap the top set)
+            if (lo_len < num_x or ms < lo[lo_len - 1].ms or (ms == lo[lo_len - 1].ms and flat > lo[lo_len - 1].idx)) {
                 var pos: usize = if (lo_len < num_x) lo_len else num_x - 1;
                 if (lo_len < num_x) lo_len += 1;
-                while (pos > 0 and (ms < lo[pos - 1].ms or (ms == lo[pos - 1].ms and flat < lo[pos - 1].idx))) : (pos -= 1) {
+                while (pos > 0 and (ms < lo[pos - 1].ms or (ms == lo[pos - 1].ms and flat > lo[pos - 1].idx))) : (pos -= 1) {
                     lo[pos] = lo[pos - 1];
                 }
                 lo[pos] = .{ .ms = ms, .idx = flat };
@@ -1369,8 +1395,8 @@ pub fn sampleScaleTileCoords(allocator: std.mem.Allocator, inner: []const f32, r
         }
     }
     for (0..num_x) |i| {
-        coords[n_diag + i] = .{ .tk = hi[i].idx / tn, .tn = hi[i].idx % tn };
-        coords[n_diag + num_x + i] = .{ .tk = lo[i].idx / tn, .tn = lo[i].idx % tn };
+        coords[used + i] = .{ .tk = hi[i].idx / tn, .tn = hi[i].idx % tn };
+        if (i < extra - num_x) coords[used + num_x + i] = .{ .tk = lo[i].idx / tn, .tn = lo[i].idx % tn };
     }
     return coords;
 }
@@ -1750,12 +1776,10 @@ pub fn refitSvhColumn(c_num: f64, d_den: f64, sv_init_f32: f32) struct { bits: u
     const raw = c_num / d_den;
     const ratio = std.math.clamp(raw / s0_eval, svh_refit_clamp_lo, svh_refit_clamp_hi);
     const s_opt: f64 = ratio * s0_eval;
-    const s_cand_f32: f32 = @floatCast(std.math.clamp(s_opt, -65504.0, 65504.0));
-    const s_cand_bits = format.f32ToF16Bits(s_cand_f32);
-    const s_cand: f64 = @floatCast(format.f16BitsToF32(s_cand_bits));
-    if (!std.math.isFinite(s_cand)) {
-        return .{ .bits = s0_bits, .changed = false, .delta_e = 0.0 };
-    }
+    // Round directly to half. A subnormal lower bound can round down, even to zero.
+    var s_cand_bits: u16 = @bitCast(@as(f16, @floatCast(std.math.clamp(s_opt, -65504.0, 65504.0))));
+    if (@abs(format.f16BitsToF32(s_cand_bits)) < svh_refit_clamp_lo * @abs(s0_eval)) s_cand_bits += 1;
+    const s_cand: f64 = format.f16BitsToF32(s_cand_bits);
     const delta_e = (s_cand - s0_eval) * (d_den * (s_cand + s0_eval) - 2.0 * c_num);
     if (std.math.isFinite(delta_e) and delta_e <= 0.0) {
         return .{ .bits = s_cand_bits, .changed = s_cand != s0_eval, .delta_e = delta_e };
@@ -1901,8 +1925,7 @@ pub fn refitSvhWithH(
 /// Applies `X <- B^T (I + L)^T X` in place (`X` is `[in, out]` f32 row-major, `L` strictly block-lower
 /// `in x in`, `diag_b` stacked `16 x 16` lower-triangular Cholesky diagonal blocks `in * 16`).
 fn applyBlockLdlTranspose(l: []const f32, diag_b: []const f32, x: []f32, in: usize, out: usize) void {
-    // Wait: L is strictly block-lower, so (I + L)^T is unit block-upper.
-    // cblas_strmm with CblasLower, CblasTrans, CblasUnit computes X <- (I + tril(L, -1))^T @ X in place!
+    // BLAS names the stored triangle before transposition. The diagonal blocks of L are zero.
     if (comptime builtin.os.tag == .macos) {
         cblas_strmm(
             cblas_row_major,
@@ -2053,16 +2076,21 @@ pub fn quantizeTensor(allocator: std.mem.Allocator, w: []const f32, h: []const f
     for (hdiag, 0..) |*d, i| d.* = h[i * in + i];
     var reg = try regularize(allocator, w, in, out, sign_in, sign_out, mode, hdiag);
     defer reg.deinit(allocator);
-    const rotated = try rotatedHessian(allocator, h, reg.suh);
-    defer allocator.free(rotated);
-    const l = try ldlFactor(allocator, rotated, in);
+    const l = try allocator.alloc(f32, h.len);
     defer allocator.free(l);
+    const db = if (svhRefitEnabled()) try allocator.alloc(f32, in * 16) else null;
+    defer if (db) |blocks| allocator.free(blocks);
+    {
+        const rotated = try allocator.alloc(f64, h.len);
+        defer allocator.free(rotated);
+        try rotatedHessianInto(rotated, h, reg.suh);
+        try factorRotated(null, allocator, l, db, rotated, in);
+    }
     const g = try globalScale(allocator, &enc, dec.codebook, reg.inner, in, out);
     scaleInto(reg.inner, reg.inner, g);
     const packed_out = try allocator.alloc(u16, in / 16 * (out / 16) * rate.n);
     errdefer allocator.free(packed_out);
-    const do_refit = svhRefitEnabled();
-    const recon: ?[]f32 = if (do_refit) try allocator.alloc(f32, in * out) else null;
+    const recon: ?[]f32 = if (db != null) try allocator.alloc(f32, in * out) else null;
     defer if (recon) |rc| allocator.free(rc);
     try ldlq(allocator, &enc, reg.inner, l, in, out, packed_out, recon);
     const suh = try allocator.alloc(u16, in);
@@ -2071,11 +2099,8 @@ pub fn quantizeTensor(allocator: std.mem.Allocator, w: []const f32, h: []const f
     const svh = try allocator.alloc(u16, out);
     errdefer allocator.free(svh);
     for (svh, reg.svh) |*o, v| o.* = format.f32ToF16Bits(v);
-    if (recon) |rc| {
-        const q_base = try allocator.alloc(f32, in * out);
-        defer allocator.free(q_base);
-        try reconstructQBaseInto(q_base, rc, suh, in, out);
-        _ = try refitSvhWithH(allocator, w, q_base, h, in, out, svh);
+    if (db) |blocks| {
+        _ = try refitSvhFromLd(allocator, reg.inner, recon.?, l, blocks, reg.suh, suh, reg.svh, g, in, out, svh);
     }
     return .{ .packed_out = packed_out, .suh = suh, .svh = svh, .g = g };
 }
@@ -3269,12 +3294,18 @@ test "quantize: dampDiagonal and ldlFactorDamped handle empty, nonfinite, and no
     try t.expectEqual(@as(f64, 0.0), dampDiagonal(&h_bal, 16));
     try expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h_bal, 16, 0.0));
 
-    // Retry exhaustion witness diag(-1, 3, 1, ..., 1): fails cleanly after max_cholesky_retries.
+    // The fixed-bump legacy schedule exhausts its retries on this diagonal.
+    const prev = g_scale_v2_override;
+    defer g_scale_v2_override = prev;
+    g_scale_v2_override = false;
     var h_exh: [16 * 16]f32 = @splat(0);
     h_exh[0] = -1.0;
     h_exh[1 * 16 + 1] = 3.0;
     for (2..16) |i| h_exh[i * 16 + i] = 1.0;
     try expectError(error.HessianNotPositiveDefinite, ldlFactor(t.allocator, &h_exh, 16));
+    g_scale_v2_override = true;
+    const repaired = try ldlFactor(t.allocator, &h_exh, 16);
+    defer t.allocator.free(repaired);
 }
 
 // Proof-anchored regression for `proof/bento-ldlq/BlockLdlqAlgebra.lean` (`aligned16`, `partial_tile_hazard`, `full_feedback`).
@@ -3633,6 +3664,15 @@ test "quantize: P1 refitSvhFromLd matches H_damped refit and lowers H_damped MSE
     const q_base = try a.alloc(f32, in * out);
     defer a.free(q_base);
     try reconstructQBaseInto(q_base, rec, suh_f16, in, out);
+    // A shift in the rotated basis adds shift / suh[i]^2 in the public basis.
+    var trace: f64 = 0;
+    for (reg.suh, 0..) |v, i| trace += @as(f64, v) * v * h[i * in + i];
+    const shift = trace * sigma_reg / in;
+    for (reg.suh, 0..) |v, i| h[i * in + i] += @floatCast(shift / (@as(f64, v) * v));
+    const oracle = try a.dupe(u16, svh_before);
+    defer a.free(oracle);
+    _ = try refitSvhWithH(a, w, q_base, h, in, out, oracle);
+    try t.expectEqualSlices(u16, oracle, svh_ld);
     const loss_before = evalHMseF64(w, q_base, svh_before, h, in, out);
     const loss_after = evalHMseF64(w, q_base, svh_ld, h, in, out);
     try t.expect(loss_after < loss_before);
@@ -3760,4 +3800,23 @@ test "quantize: P2 FP64 Cholesky cond_sqrt <= 1e7 guard retries on cond=1e16 mat
     h[0] = 1e16;
     for (1..n) |i| h[i * n + i] = 1.0;
     try expectError(error.HessianNotPositiveDefinite, ldlFactorIntoF64WithDiagOn(null, a, l, diag_b, h, n, 1.0001));
+}
+
+test "quantize: P1 signed subnormal svh cannot round outside the ratio clamp" {
+    const s = format.f16BitsToF32(0x8001);
+    const fit = refitSvhColumn(0, 1, s);
+    try std.testing.expectEqual(@as(u16, 0x8001), fit.bits);
+}
+
+test "quantize: P2 retry restores the symmetric matrix and doubles damping after a successful ill-conditioned factor" {
+    const n = 32;
+    var h: [n * n]f64 = @splat(0);
+    for (0..n) |i| h[i * n + i] = 1;
+    h[16] = 0.8;
+    h[16 * n] = 1.2;
+    var l: [n * n]f32 = undefined;
+    var db: [n * 16]f32 = undefined;
+    try ldlFactorIntoF64WithDiagOn(null, std.testing.allocator, &l, &db, &h, n, 3.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 1.05), l[16 * n], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(1.05)), db[0], 1e-6);
 }
