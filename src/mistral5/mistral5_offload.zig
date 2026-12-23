@@ -3,7 +3,7 @@
 //! `DeferredSealQueue`).
 //!
 //! Strictly MLX-free (`cooler-no-mlx-import` compliant):
-//! - Supports both FP8 (`528 B/tok`, 31 rows/slab) and BF16 (`1024 B/tok`, 16 rows/slab) DSA
+//! - Supports both sym_i8_gs16 (`576 B/tok`, 28 rows/slab) and BF16 (`1024 B/tok`, 16 rows/slab) DSA
 //!   layers simultaneously in one 16 KiB slab pool and `.kvp` store (trunk + optional MTP).
 //! - Two seamless read paths at runtime: zero-event Direct-LUT while pages fit in RAM, and
 //!   Split-CB SSD (`dense_lut` / `packed_phys` / `prefill_phys`) with `projectQkv` overlap.

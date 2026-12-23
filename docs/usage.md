@@ -132,7 +132,7 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
 
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
-Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
+Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, `sym_i8_gs16` DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
 
 ```bash
 # Nano-95B STQ-2bpw — 26.99 GiB on disk (32 GB streamed; resident on 48 GB or 36 GB --no-vision)

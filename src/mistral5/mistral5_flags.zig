@@ -1,4 +1,4 @@
-//! Launch settings for the packed FP8 DSA cache and the shared MTP head.
+//! Launch settings for the packed sym_i8_gs16 DSA cache and the shared MTP head.
 const std = @import("std");
 const KVQuantConfig = @import("../kv_quant_config.zig").KVQuantConfig;
 const ModelConfig = @import("../model.zig").ModelConfig;
@@ -13,9 +13,9 @@ pub const options = if (shared_option) [_]flags.Option{} else [_]flags.Option{
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --mtp-min-depth", .text = if (shared_option)
-        "                        On Mistral 5, MTP head KV uses FP8 by default.\n"
+        "                        On Mistral 5, MTP head KV uses sym_i8_gs16 by default.\n"
     else
-        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in FP8 (default).\n" },
+        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in sym_i8_gs16 (default).\n" },
 };
 
 fn setMtpHeadKvQuant(_: []const u8) bool {
@@ -34,7 +34,7 @@ pub fn storesKv(kv: KVQuantConfig) bool {
 
 pub fn kvQuantRequestRefusal(kv: KVQuantConfig) ?[]const u8 {
     if (storesKv(kv)) return null;
-    return "Mistral 5 requires kv_quant 8 for its FP8 DSA cache.";
+    return "Mistral 5 requires kv_quant 8 for its sym_i8_gs16 DSA cache.";
 }
 
 pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {

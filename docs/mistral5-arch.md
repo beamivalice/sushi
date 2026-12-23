@@ -2,7 +2,7 @@
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md), [engine-arch-seam](engine-arch-seam.md), [engine-prefix-cache](engine-prefix-cache.md), [engine-expert-streaming](engine-expert-streaming.md).
 
-> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `87` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (FP8 DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
+> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `87` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (`sym_i8_gs16` DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
 
 ---
 
@@ -52,9 +52,10 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 
 ### 1.3 NoPE MQA + DSA Sparse Attention (`mistral5_attn.zig`, `mistral5_index.zig`)
 - Pure NoPE MQA (`n_kv_heads = 1`, `head_dim = 256`, scale `1/16 = 0.0625`).
-- Contiguous byte caches: trunk DSA stores FP8 E4M3 K+V with per-128-element F32 scales (`528 B/tok` = `2 × (256 + 2×4)`) plus a `132 B/tok` FP8 E4M3 indexer key (`128 + 4`). Total trunk KV+index: **`660 B/tok`** per DSA layer (`5,280 B/tok` Nano, `7,920 B/tok` Flash).
+- Contiguous byte caches: quantized DSA stores `sym_i8_gs16` K+V with per-16-element FP16 scales (`576 B/tok` = `2 × (256 + 16×2)`) plus a `132 B/tok` FP8 E4M3 indexer key (`128 + 4`). Total trunk KV+index: **`708 B/tok`** per DSA layer (`5,664 B/tok` Nano, `8,496 B/tok` Flash).
+- The writer zeroes nonfinite channels and clamps finite values to ±65,468.5 so even a code of 127 unpacks to a finite half. It rounds codes to nearest even using the stored half scale. A zero scale produces zero codes.
 - Dense attention for `visible <= 2048`; sparse top-2048 selection (`dsa.topk = 2048`) via causal FP8 indexer beyond 2048 tokens. Long decode merges FP32 split numerators before single BF16 output rounding.
-- **Wave 1/2 kernel paths:** `sushi_m5_sparse_mqa` runs `BK = 8` (`6,848 B` TG <= 8 KiB); `sushi_m5_sparse_mqa_mma` loads V directly from L1 via the 4 shuffled K row IDs (cutting barriers `9 -> 5`, shuffles `14 -> 12`, and `0` `vs` TG traffic). Resident waves (`1..8` slots; `len == 1` delegates to `attentionInto`) dispatch batched DSA wave kernels (`attentionWave` / `selectWave`: `sushi_m5_kv_write_batch`, `sushi_m5_quant_batch`, `sushi_m5_score_batch`, `sushi_m5_sparse_mqa_batch`, `sushi_m5_sparse_mqa_split_batch`), and `dispatchCausal` splits batches straddling `p0 = 255` (`t < 16`, `n_heads % 16 == 0`) so each side matches single-token precision.
+- **Wave 1/2 kernel paths:** `sushi_m5_sparse_mqa` runs `BK = 8` (`6,848 B` TG <= 8 KiB) with direct `gs=16` lane-to-group unpack; `sushi_m5_sparse_mqa_mma` runs 8-SG `16×32×32` register-unpack `half × half` NAX (1-pass `half` PV, `v_shift = 128`, direct `bfloat` Q prologue cast, `half2` V-scale load, zero scale shuffles, `8 KiB` TG) and loads V directly from L1 via the 4 shuffled K row IDs. Resident waves (`1..8` slots; `len == 1` delegates to `attentionInto`) dispatch batched DSA wave kernels (`attentionWave` / `selectWave`: `sushi_m5_kv_write_batch`, `sushi_m5_quant_batch`, `sushi_m5_score_batch`, `sushi_m5_sparse_mqa_batch`, `sushi_m5_sparse_mqa_split_batch`), and `dispatchCausal` splits batches straddling `p0 = 255` (`t < 16`, `n_heads % 16 == 0`) so each side matches single-token precision.
 
 ### 1.4 Dense FFN & Shortcut Latent MoE (`mistral5_mlp.zig`, `mistral5_moe.zig`, `mistral5_mxfp4_nax.zig`, `mistral5_pair1_moe.zig`)
 - **Activation:** `squared_relu` with tanh clamp (`scale = 16.0`): `y = max(0, bf16(16 * tanh(bf16(x) / 16)))`, output `bf16(y * y)`.
@@ -89,7 +90,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 
 - **Single shared layer reused recurrently (single-cmdbuf):** checkpoint trains `n_layers = 1` to `checkpoint_depth = 3` (MoE + NoPE DSA, `shortcut_moe = true` on Nano / `false` on Flash). Sushi reuses the layer up to `depth = 7` (`max_rows = 8`, single command buffer per draft step with no intermediate `asyncEval` split), halting early with device-aware thresholds: `cum_p < 0.20` (`early_stop_cum_p`) or step `i >= 1` `p < 0.28` (`early_stop_step_p`) on NAX (`matrix_g17`), and `0.30` / `0.38` (`non_nax_early_stop_*`) off-NAX.
 - **Stays resident beside streamed experts:** `streamed_mtp_head` supports `.mxfp4_w12`, `.mxfp4_w12_ragged`, and `.pair1_w12`; skipped completely when `--no-mtp` (`skips_mtp_weights_when_off = true`).
-- **MTP KV precision:** `applyRuntimeFlags(true)` enables FP8 KV (`660 B/tok`) on the MTP head by default (`--mtp-head-kv-quant` is a no-op alias on Mistral 5); BF16 MTP KV is `1,156 B/tok`.
+- **MTP KV precision:** `applyRuntimeFlags(true)` enables `sym_i8_gs16` KV (`708 B/tok`) on the MTP head by default (`--mtp-head-kv-quant` is a no-op alias on Mistral 5); BF16 MTP KV is `1,156 B/tok`.
 - **Greedy & sampled shortlist drafting:** both greedy and unseeded sampled requests (`stochasticDraftEnabled = false`) draft from the persistent coarse-2 sign-bit + row-mean shortlist (`mistral5_shortlist.zig`, `draftTableBytes`, 64-bit `size_t` row/scale offsets so `coarseGeometry` admits `v * d >= 2^32`) and check sampled drafts via position-keyed draws instead of evaluating full FP32 `lm_head` + host copy per token. `coarse2_topk_batch` streams 1 vocab row/iter with TG-resident `peaks`/`winners`/`bias` (`WIDTH in {24, 44, 64}`) to stay below Apple10's 96/128-GPR cliffs.
 - **Width exactness & copy arm (`exactVerifyRows`, `stageBlock`, `copyArm`):** `FAST6-G1`, `FAST8`, and raw MXFP4 (`pack == null`) keep bit-exact dot order across `1..8` rows (`exactVerifyRows = 8`). On M5 (`matrix_g17`), `PAIR1` caps at `decodeTokensG17(expert_hidden_dim)` (`4` on Flash `7168`, `8` on Nano `<= 4096`), and ragged MXFP4/hybrid packs additionally cap at `exactLosslessRowsG17(naxMinRows(), top_k) = min(8, nax_min_rows -| 1, 512 / max(top_k, 1))` (with default `nax_min_rows = 25` and `top_k = 10`, still `8`; lower when `SUSHI_M5_NAX_MIN_ROWS` or `top_k` triggers sorted INT8 NAX). `stageBlock` = `exactVerifyRows -| 1`, and `copyArm` / `drafterFixedRows` share the same limit.
 - **Device-aware cost priors (`soloCostPriors`, resident loads only, `streamed = false`):**
@@ -118,19 +119,19 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 
 - **Per-Token & Fixed State (`mistral5_bill.zig`, `mistral5_state.zig`):**
   - **Billing mode:** runs off-ledger on Cooler's pool via `billing_traits` (`request_bill`, `prefill_chunk_cap`, `session_bytes`, `slot_ring`, `transient_reserve`); `mistral5_bill.ledgerTerms` exists internally, but `src/mistral5/arch.zig` does not wire `billing_traits.ledger_terms` or a D97 `ArenaHost` planner yet.
-  - **Nano:** `5,280 B/tok` trunk (`8 × 660 B`) + `660 B/tok` FP8 MTP (`1,156 B/tok` BF16); fixed GDP state `31,653,888 B` (`30.19 MiB`).
-  - **Flash:** `7,920 B/tok` trunk (`12 × 660 B`) + `660 B/tok` FP8 MTP (`1,156 B/tok` BF16); fixed GDP state `65,945,600 B` (`62.89 MiB`).
+  - **Nano:** `5,664 B/tok` trunk (`8 × 708 B`) + `708 B/tok` `sym_i8_gs16` MTP (`1,156 B/tok` BF16); fixed GDP state `31,653,888 B` (`30.19 MiB`).
+  - **Flash:** `8,496 B/tok` trunk (`12 × 708 B`) + `708 B/tok` `sym_i8_gs16` MTP (`1,156 B/tok` BF16); fixed GDP state `65,945,600 B` (`62.89 MiB`).
   - Prefill chunk cap (`prefillChunkCap`): allows up to `free / 2` for chunk scratch while reserving `ctx_kv_bytes + 512 MiB` safety floor; `prefillScratchBytesFor` keeps the non-NAX tail peak for shorter tails, and `requestBill` bounds `fwd` by `seq -| warm.matched_tokens`.
 - **Prefix Cache (`mistral5_prefix.zig`, `mistral5_sched.zig`, `arch.zig`):**
   - Detached restore points on `checkpoint_stride = 4096`; a prefill holds `checkpointMax = 1` (+ replacement), a RAM entry up to `entry_checkpoint_cap = 8` (the newest with the rows, the older ones [lean](engine-prefix-cache.md#lean-points): fixed GDP state and handover alone), SSD keeps `disk_checkpoint_cap` (`default_disk_checkpoint_cap`).
   - [Decode-end restore point](engine-prefix-cache.md#decode-end-points): `armDecodeEndPoint` / `takeDecodeEndPoint` captures a detached GDP/DSA/MTP restore point at exact committed decode end on natural EOS (including accepted drafted `</s>`) across solo/grouped drafter rounds and joined plain decode when `mistral5_chat.replyEdgesSurvive` passes, avoiding `lost N: no-point` re-prefill of previous assistant output on append-only turns while keeping the prompt-end point lean in RAM.
   - Cache layout namespaces (`cacheLayoutNamespace`):
-    - RAM/SSD KV: `"mistral5-gdp-dsa-v2"`, `"mistral5-gdp-dsa-mtp-v2"`, `"mistral5-gdp-dsa-mtp-fp8-v2"`.
-    - With `--kv-offload on`: appends `"-kvoff1"` (e.g. `"mistral5-gdp-dsa-mtp-fp8-v2-kvoff1"`).
+    - RAM/SSD KV: `"mistral5-gdp-dsa-v3"`, `"mistral5-gdp-dsa-mtp-v3"`, `"mistral5-gdp-dsa-mtp-i8gs16-v3"` (`v3` isolates `sym_i8_gs16` 576 B/tok caches from legacy `v2` FP8 528 B/tok entries).
+    - With `--kv-offload on`: appends `"-kvoff1"` (e.g. `"mistral5-gdp-dsa-mtp-i8gs16-v3-kvoff1"`).
   - MTP DSA cache trails trunk position by `1` token (`pos - 1`), plus the `1 × dim` BF16 handover `hidden`.
 - **SSD KV-Offload (`mistral5_offload.zig`, `mistral5_slab_layout.zig`, `bill.kv_offload`):**
   - Policy: `.host_predictive_exact`. Keeps GDP state, FP8 DSA index keys (`132 B/tok/layer`), and the `u32` page index (`pageIndexBytesPerToken`) resident in RAM; offloads only DSA KV (trunk + optional MTP) to a unified `16 KiB` (`16,384 B`) `MTLStorageModeShared` slab pool.
-  - One `16 KiB` slab packs **`31` FP8 rows** (`16,368 B`, 99.9% density) or **`16` BF16 rows** (`16,384 B`, 100% density); GPU addressing uses bit-packed `phys_row = (slab_id << 5) | sub_row`.
+  - One `16 KiB` slab packs **`28` `sym_i8_gs16` rows** (`16,128 B`, 98.4% density) or **`16` BF16 rows** (`16,384 B`, 100% density); GPU addressing uses bit-packed `phys_row = (slab_id << 5) | sub_row`.
   - Two runtime read paths: zero-event **Direct-LUT** while pages fit in the RAM slab pool, transitioning seamlessly to **Split-CB SSD** (`MTLSharedEvent`, `W_INFLIGHT = 32`, `ssd_io_governor` coordination with expert streaming) when pool headroom tightens.
   - Prefix cache persistence under offload writes DSA KV to `<tier.root>/kvp/e<id>.kvp` sidecars instead of copying KV rows back into RAM (retaining offloaded KV under RAM-only prefix cache too), with per-cache sidecar/restore bindings guarded by `slot_req_gen`. `kvp_required` and `spillBytesPerRequestFor` check `pageGeometryFor(&c, mtp_on).offloaded_layers > 0`, covering MTP-only attention configs; `setRowSpan` bills `indexBytesPerToken(c, false)` when `kvp_required`.
   - Pipeline cache scope (`coolerPipelineScope` in `arch.zig`) hashes geometry, codecs, resolved `expert_cache_slots`, float specialization constants (`norm_eps`, `max_forget`, `dsa.norm_eps`, `routed_scale`, `mtp.dsa.norm_eps`), `SUSHI_M5_GREEDY_HEAD`, `SUSHI_M5_NAX_MIN_ROWS`, and `SUSHI_M5_P1_{UP_NSG,DOWN_NSG,SPLITK}`.

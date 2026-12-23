@@ -85,7 +85,7 @@ pub fn pageIndexBytesPerToken(c: *const Config, mtp_on: bool) u64 {
     return std.math.divCeil(u64, off_l *| @sizeOf(u32), rps) catch unreachable;
 }
 
-/// Strictly MLX-free host-tier `PageGeometry` for Mistral 5 (16 KiB slabs holding 31 FP8 rows
+/// Strictly MLX-free host-tier `PageGeometry` for Mistral 5 (16 KiB slabs holding 28 sym_i8_gs16 rows
 /// or 16 BF16 rows, `max_unique_pages_per_window = dsa.topk` = 2048).
 pub fn pageGeometryFor(c: *const Config, mtp_on: bool) kv_offload_types.PageGeometry {
     const off_l = offloadedLayerCount(c, mtp_on);
@@ -118,7 +118,7 @@ pub fn offloadAdmittedConcurrency(c: *const Config, mtp_on: bool, pool_bytes: u6
 }
 
 /// Exact worst-case `.kvp` spill bytes for one Mistral 5 slot at `ctx_tokens` (handles heterogeneous
-/// FP8 trunk + BF16 MTP packing densities accurately).
+/// INT8 trunk + BF16 MTP packing densities accurately).
 pub fn spillBytesPerRequestFor(c: *const Config, mtp_on: bool, ctx_tokens: u64) u64 {
     if (ctx_tokens == 0 or pageGeometryFor(c, mtp_on).offloaded_layers == 0) return 0;
     const trunk_layout = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache);
@@ -148,16 +148,21 @@ pub const kv_offload = struct {
     }
 };
 
-/// FP8 rows carry one f32 scale per 128 elements, independently for K, V and the index key.
+/// FP8 indexer rows carry one f32 scale per 128 elements.
 fn rowBytes(width: u64) u64 {
     return width +| ((width +| 127) / 128) *| 4;
 }
 
-/// K+V payload per token for one sparse MQA layer: FP8 (528 B) or BF16 (1024 B) at head_dim=256.
+/// Quantized DSA KV rows use sym_i8_gs16: 1 int8 per element + 1 f16 scale per 16 elements.
+fn kvQuantRowBytes(width: u64) u64 {
+    return width +| ((width +| 15) / 16) *| 2;
+}
+
+/// K+V payload per token for one sparse MQA layer: sym_i8_gs16 (576 B) or BF16 (1024 B) at head_dim=256.
 pub fn kvEntryBytes(c: *const Config, fp8_kv: bool) u64 {
     const n_kv: u64 = c.n_kv_heads;
     return if (fp8_kv)
-        2 *| n_kv *| rowBytes(c.head_dim)
+        2 *| n_kv *| kvQuantRowBytes(c.head_dim)
     else
         2 *| n_kv *| @as(u64, c.head_dim) *| 2;
 }
@@ -419,25 +424,25 @@ const fixtures = @import("mistral5_fixtures.zig");
 test "mistral5 Nano GDP history and DSA token cost" {
     var c = try Config.parseParamsJson(std.testing.allocator, fixtures.config);
     defer c.deinit(std.testing.allocator);
-    try std.testing.expectEqual(5280, kvBytesPerToken(&c));
+    try std.testing.expectEqual(5664, kvBytesPerToken(&c));
     try std.testing.expectEqual(31653888, gdpStateBytes(&c));
-    try std.testing.expectEqual(31653888 + 5280 * 1048576, stateBytes(&c, 8, 1048576));
+    try std.testing.expectEqual(31653888 + 5664 * 1048576, stateBytes(&c, 8, 1048576));
     try std.testing.expectEqual(std.math.maxInt(u64), stateBytes(&c, 8, std.math.maxInt(u64)));
 }
 
 test "mistral5 Flash-422B GDP history, DSA token cost, and MTP BF16 KV billing" {
     var c = try Config.parseParamsJson(std.testing.allocator, fixtures.flash_config);
     defer c.deinit(std.testing.allocator);
-    try std.testing.expectEqual(660, kvRowBytes(&c, 8));
-    try std.testing.expectEqual(12 * 660, kvBytesPerToken(&c));
+    try std.testing.expectEqual(708, kvRowBytes(&c, 8));
+    try std.testing.expectEqual(12 * 708, kvBytesPerToken(&c));
     try std.testing.expectEqual(40 * (40 * 64 * 128 + 3 * (40 * 128 + 3 * (40 * 128 + 40 * 64))) * 4, gdpStateBytes(&c));
     try std.testing.expectEqual(65945600, gdpStateBytes(&c));
     try std.testing.expectEqual(1024 + 132, drafterBytesPerToken(&c));
     const base = ledgerTermsFor(&c, 8, 1, 0);
     const spec = ledgerTermsForWithMtp(&c, 8, 32, 4096, true);
-    try std.testing.expectEqual(7920, base.per_token);
-    try std.testing.expectEqual(7920 + 1156, spec.per_token);
-    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 9076, spec.at(7));
+    try std.testing.expectEqual(8496, base.per_token);
+    try std.testing.expectEqual(8496 + 1156, spec.per_token);
+    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 9652, spec.at(7));
 }
 
 test "mistral5 one shared draft layer and fixed GDP history" {
@@ -445,7 +450,7 @@ test "mistral5 one shared draft layer and fixed GDP history" {
     defer c.deinit(std.testing.allocator);
     try std.testing.expectEqual(1156, drafterBytesPerToken(&c));
     c.mtp.?.dsa.fp8_kv_cache = true;
-    try std.testing.expectEqual(660, drafterBytesPerToken(&c));
+    try std.testing.expectEqual(708, drafterBytesPerToken(&c));
     c.mtp = null;
     try std.testing.expectEqual(0, drafterBytesPerToken(&c));
     c.gdp.conv_kernel_size = 1;
@@ -464,9 +469,9 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     defer c.deinit(std.testing.allocator);
     const base = ledgerTermsFor(&c, 8, 1, 0);
     const spec = ledgerTermsForWithMtp(&c, 8, 32, 4096, true);
-    try std.testing.expectEqual(5280, base.per_token);
-    try std.testing.expectEqual(6436, spec.per_token);
-    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6436, spec.at(7));
+    try std.testing.expectEqual(5664, base.per_token);
+    try std.testing.expectEqual(6820, spec.per_token);
+    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6820, spec.at(7));
     const hidden = @as(u64, c.dim) * @sizeOf(f32);
     const rollback = gdpVerifyBytes(&c, max_verify_rows) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
     try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback + (2 * 32768 + (3 + 7) * 16384), spec.fixed);

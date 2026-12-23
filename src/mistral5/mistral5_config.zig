@@ -717,8 +717,8 @@ test "mistral5 MTP KV quantization follows the pack unless enabled" {
     try testing.expectEqual(1156, bill.drafterBytesPerToken(&c));
     c.applyRuntimeFlags(true);
     try testing.expect(c.mtp.?.dsa.fp8_kv_cache);
-    try testing.expectEqual(528, Spec.fromConfig(&c).kvWidth(c.num_dsa_blocks));
-    try testing.expectEqual(660, bill.drafterBytesPerToken(&c));
+    try testing.expectEqual(576, Spec.fromConfig(&c).kvWidth(c.num_dsa_blocks));
+    try testing.expectEqual(708, bill.drafterBytesPerToken(&c));
     c.applyRuntimeFlags(false);
     try testing.expect(c.mtp.?.dsa.fp8_kv_cache);
     c.mtp = null;

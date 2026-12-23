@@ -20,7 +20,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 - **`kv8` is the engine default** (`KVQuantConfig.engine_default`: signed symmetric INT8, group 16). Loads log `[kv-cache] <kv8|kv6|kv4|off> (<default|--kv-quant|model-settings.json>)`; `/props` reports `settings.kv_cache` and `/v1/models` reports `meta.kv_cache`.
 - **Flag & precedence**: `--kv-quant 8|6|4|16` (`16` / `off` / `0` = dense BF16; `KvCacheChoice.resolve`): per-request `kv_quant` (`parseKvQuantOverride`, supported on all generation endpoints including `/v1/completions`) > `--kv-quant` > `model-settings.json` `kv_quant` > `kv8` default. `kld capture|compare` teachers stay dense; the Qwen4 MTP head KV stays dense unless `--mtp-head-kv-quant` is passed.
 - **Per-arch KV width rules**:
-  - **Mistral 5 (`mistral5`)**: requires `kv8` (`--kv-quant 8` only) for its FP8 DSA cache; its MTP head KV defaults to FP8 (`src/mistral5/mistral5_flags.zig`).
+  - **Mistral 5 (`mistral5`)**: requires `kv8` (`--kv-quant 8` only) for its `sym_i8_gs16` DSA cache; its MTP head KV defaults to `sym_i8_gs16` (`src/mistral5/mistral5_flags.zig`).
   - **Step-5 (`step5_vl`)**: supports `kv8`/`kv6`/`kv4`/`off` on 64-aligned `head_dim`; **DeepSeek-V4.1 (`deepseek_v41`)** has no KV cache to quantize and refuses `--kv-quant`.
 
 ## The kv-quant contract

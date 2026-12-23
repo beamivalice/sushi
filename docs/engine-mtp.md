@@ -116,7 +116,7 @@ For resident solo drafts, Chonk gates each next step on the GPU and Qwen gates t
 ## Reproducibility, head KV/norms, and <a id="ple-defer"></a>deferred PLE
 
 - **Row-exactness**: STQ trunk projections match serial bit-for-bit per hardware arm (NAX vs SIMD; non-NAX STQ caps verify at 8 rows via `verifyRowsMax` to avoid sorted-GEMM divergence). Router and shared-expert gate run `mtp_dense_rows` at every width including serial. `tests/test_mtp_equivalence.sh` (`tests/test_mtp_equivalence_strict.py`) verifies strict byte equality against `--no-mtp`.
-- **Head KV & norms**: Qwen4 head KV is dense by default; `--mtp-head-kv-quant` adopts `--kv-quant` (sidecars of another scheme decline on restore). Mistral 5's MTP head KV defaults to FP8 (`--mtp-head-kv-quant` is a no-op alias). Published packs carry folded head norms.
+- **Head KV & norms**: Qwen4 head KV is dense by default; `--mtp-head-kv-quant` adopts `--kv-quant` (sidecars of another scheme decline on restore). Mistral 5's MTP head KV defaults to `sym_i8_gs16` (`--mtp-head-kv-quant` is a no-op alias). Published packs carry folded head norms.
 - **Deferred PLE leaf (`ForwardCtx.ple_defer`)**: `flushDeferredPle` fills the deferred PLE leaf before any eval in both `lazyForward` and MTP verify builds, and `pleClaimSpecCapture` claims the spec slot at build time so host token reads never serialize graph construction and captures never observe a zero PLE.
 
 ## Guards
