@@ -2046,6 +2046,79 @@ test "R3S-04: restoreKvInto rejects all-empty chunk files instead of installing 
     try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
 }
 
+test "kv_disk_restore: sym_i8 rejects wrong scale dtype and invalid packed width in sequential and parallel restore" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const safetensors = @import("safetensors.zig");
+    const restore_mod = @import("kv_disk_restore.zig");
+    const quant = kv_quant.KVQuantConfig.symI8();
+
+    // Case 1: valid packed u32 width (64 = 256/4), valid scale width (16 = 256/16), wrong scale dtype (.bfloat16 vs .float16).
+    // Case 2: invalid packed u32 width (15, not divisible by group_size/4 = 4), valid dtypes.
+    for ([_]struct { name: []const u8, k_w: c_int, sc_w: c_int, sc_dt: mlx.mlx_dtype }{
+        .{ .name = "bad-scale-dtype", .k_w = 64, .sc_w = 16, .sc_dt = .bfloat16 },
+        .{ .name = "bad-width-15", .k_w = 15, .sc_w = 4, .sc_dt = .float16 },
+    }) |tc| {
+        for ([_]bool{ true, false }) |force_seq| {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            var buf: [512]u8 = undefined;
+            const base = try tmpRoot(&tmp, io, &buf);
+            var tier = try DiskTier.init(testing.allocator, io, base, tc.name, 0, 128);
+            defer tier.deinit();
+
+            var cache = try KVCache.initWithConfig(testing.allocator, 1, quant);
+            defer cache.deinit();
+            try fillCache(&cache, s, 1, 512, 256, 1.0, .bfloat16);
+            var tokens: [512]u32 = undefined;
+            for (&tokens, 0..) |*t, i| t.* = @intCast(i + 5);
+            _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
+            try testing.expectEqual(@as(usize, 1), tier.entryCount());
+
+            // Rewrite all 4 chunks with internally-consistent corrupt tensors.
+            const id = tier.entries.items[0].id;
+            const k_bytes = try testing.allocator.alloc(u32, @intCast(128 * tc.k_w));
+            defer testing.allocator.free(k_bytes);
+            @memset(k_bytes, 0x01010101);
+            const sc_bytes = try testing.allocator.alloc(u16, @intCast(128 * tc.sc_w));
+            defer testing.allocator.free(sc_bytes);
+            @memset(sc_bytes, 0x3c00);
+            const bad_k = try mlx.newData(k_bytes.ptr, &[_]c_int{ 1, 1, 128, tc.k_w }, .uint32);
+            defer _ = mlx.mlx_array_free(bad_k);
+            const bad_v = try mlx.newData(k_bytes.ptr, &[_]c_int{ 1, 1, 128, tc.k_w }, .uint32);
+            defer _ = mlx.mlx_array_free(bad_v);
+            const bad_ks = try mlx.newData(sc_bytes.ptr, &[_]c_int{ 1, 1, 128, tc.sc_w }, tc.sc_dt);
+            defer _ = mlx.mlx_array_free(bad_ks);
+            const bad_vs = try mlx.newData(sc_bytes.ptr, &[_]c_int{ 1, 1, 128, tc.sc_w }, tc.sc_dt);
+            defer _ = mlx.mlx_array_free(bad_vs);
+            const bad_st = try safetensors.serialize(
+                testing.allocator,
+                &.{
+                    .{ .key = "l0.k", .arr = bad_k },
+                    .{ .key = "l0.v", .arr = bad_v },
+                    .{ .key = "l0.ks", .arr = bad_ks },
+                    .{ .key = "l0.vs", .arr = bad_vs },
+                },
+                &.{},
+                s,
+            );
+            defer testing.allocator.free(bad_st);
+            for (0..4) |ci| {
+                const c_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, id, ci });
+                defer testing.allocator.free(c_path);
+                tier.fs.deleteFile(c_path);
+                _ = try tier.fs.saveSafetensorsBytesNow(c_path, bad_st, .kv);
+            }
+
+            const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
+            defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
+            var cache2 = try KVCache.initWithConfig(testing.allocator, 1, quant);
+            defer cache2.deinit();
+            try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
+        }
+    }
+}
+
 test "C1: DiskTier bestMatchEntries and restorePrefixInto hit 100% across has_tools toggle" {
     const io = testing.io;
     const s = mlx.gpuStream();
