@@ -33,6 +33,7 @@ pub const BillEnv = struct {
     pub fn withKvOffload(self: BillEnv, cfg: kv_offload_types.Config) BillEnv {
         var out = self;
         out.kv_offload = cfg;
+        out.flag_use.kv_offload = cfg.mode == .on;
         return out;
     }
 
@@ -46,13 +47,14 @@ pub const BillEnv = struct {
 
     pub fn fromOptions(
         arch: Options,
-        kv_quant_given: bool,
+        kv_quant_flag: ?@import("../kv_quant_config.zig").KVQuantConfig,
         mtp_head_kv_quant: bool,
         drop_expert: bool,
         loop: loop_spec.LoopSpec,
     ) BillEnv {
         var use: arch_flags.LaunchFlagUse = .{
-            .kv_quant = kv_quant_given,
+            .kv_quant = kv_quant_flag != null,
+            .kv_quant_config = kv_quant_flag orelse .engine_default,
             .mtp_head_kv_quant = mtp_head_kv_quant,
             .drop_expert = drop_expert,
             .loop = loop,

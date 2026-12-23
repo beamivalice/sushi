@@ -29,7 +29,7 @@ pub const max_verify_drafts: u32 = @import("mistral5_types.zig").mtp_depth;
 pub const kv_quant_choices = [_][]const u8{"8"};
 
 pub fn storesKv(kv: KVQuantConfig) bool {
-    return kv.bits == 8 and ((kv.scheme == .sym_i8 and kv.group_size == 16) or (kv.scheme == .affine and kv.group_size == 64));
+    return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == 16;
 }
 
 pub fn kvQuantRequestRefusal(kv: KVQuantConfig) ?[]const u8 {
@@ -46,7 +46,7 @@ pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
 
 test "mistral5 flags admit only the engine kv8 setting" {
     try std.testing.expect(kvQuantRequestRefusal(.engine_default) == null);
-    for ([_]KVQuantConfig{ .dense, .affine(4), .affine(6), .{ .scheme = .affine, .bits = 8, .group_size = 32 } }) |kv|
+    for ([_]KVQuantConfig{ .dense, .affine(4), .affine(6), .affine(8), .{ .scheme = .affine, .bits = 8, .group_size = 32 } }) |kv|
         try std.testing.expect(kvQuantRequestRefusal(kv) != null);
 }
 

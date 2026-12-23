@@ -10,6 +10,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.PromptHttpStatus => "the server refused the prompt",
         error.LoadFailed => "the model did not load",
         error.LaunchFlagUnsupported => "a launch flag has no effect on this model: drop it",
+        error.KvOffloadSymI8Unsupported => "--kv-offload does not yet support sym_i8 KV8: pass --kv-quant 4|6|off or drop --kv-offload",
         error.ExpertStreamingRequired => "this checkpoint streams its experts from SSD: pass --memory-budget-gb <n[.d]> or set \"memory_budget_gb\" in model-settings.json",
         error.ConflictingBudgetFlags => "pass only one of --weight-budget-gb or --ssd-budget-gb",
         error.ConflictingBudgetSettings => "model-settings.json sets both weight_budget_gb and ssd_budget_gb for this model; keep weight_budget_gb and remove ssd_budget_gb",
@@ -70,4 +71,5 @@ test "cli error: every error a command returns prints a line naming the fix, non
     try t.expect(std.mem.indexOf(u8, describe(error.WeightBudgetExceedsMemoryBudget), "--weight-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.WeightBudgetExceedsMemoryBudget), "--memory-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.LaunchFlagUnsupported), "drop") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.KvOffloadSymI8Unsupported), "--kv-quant 4|6|off") != null);
 }

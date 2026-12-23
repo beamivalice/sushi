@@ -211,7 +211,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
 
 /// A launch flag with nothing to act on here; null when every flag given applies.
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
-    if (config.kv_offload_active and (use.kv_quant or config.overrides.kv_quant != null))
+    if ((config.kv_offload_active or use.kv_offload) and (use.kv_quant or config.overrides.kv_quant != null))
         return "deepseek_v41 compressed int8 KV is incompatible with SSD KV offload";
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";

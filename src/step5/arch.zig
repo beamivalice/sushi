@@ -518,11 +518,11 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
 
 fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig, head_dim: u32) !@import("../kv_quant.zig").KVQuantConfig {
     if (!flags.storesKv(kv)) {
-        @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8, kv6, or kv4 affine\n", .{ @tagName(kv.scheme), kv.bits });
+        @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8 (sym_i8 gs16 or affine gs64), kv6, or kv4\n", .{ @tagName(kv.scheme), kv.bits });
         return error.Step5KvWidthUnsupported;
     }
-    if (kv.isQuant() and head_dim % 64 != 0) {
-        @import("../log.zig").err("step5_vl: quantized KV requires head_dim divisible by 64, got {d}\n", .{head_dim});
+    if (kv.isQuant() and head_dim % kv.group_size != 0) {
+        @import("../log.zig").err("step5_vl: quantized KV requires head_dim divisible by {d}, got {d}\n", .{ kv.group_size, head_dim });
         return error.Step5KvWidthUnsupported;
     }
     return kv;
@@ -817,13 +817,16 @@ test "step5 arch: archWarmMarkerFor distinguishes engine plan.resident, expert_c
     try std.testing.expectEqualSlices(u8, &base_mark, &eng_str_mark);
 }
 
-test "step5 arch: kvWidth refuses quantized KV when head_dim is not divisible by 64 and fills_slabs_in_place is set" {
+test "step5 arch: kvWidth enforces group_size divisibility for quantized KV and fills_slabs_in_place is set" {
     const kv_mod = @import("../kv_quant.zig");
     try std.testing.expect(config_facts.fills_slabs_in_place);
     _ = try kvWidth(.dense, 96);
+    _ = try kvWidth(kv_mod.KVQuantConfig.symI8(), 192);
+    _ = try kvWidth(kv_mod.KVQuantConfig.symI8(), 96);
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(8), 192);
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(6), 192);
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(4), 192);
+    try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.symI8(), 24));
     try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(8), 96));
     try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(4), 32));
 }

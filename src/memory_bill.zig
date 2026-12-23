@@ -1408,7 +1408,7 @@ pub fn compute(
 
     var config = try model_parse.parseConfig(io, allocator, abs_dir);
     defer config.deinit(allocator);
-    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag != null, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop).withKvOffload(.{
+    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop).withKvOffload(.{
         .mode = opts.kv_offload_mode,
         .dir = opts.kv_offload_dir,
     });
@@ -1504,7 +1504,9 @@ pub fn compute(
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
     const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (budget_choice.weight_cap_bytes > 0) budget_choice.weight_cap_bytes else effective_budget;
-    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
+    if (arch_flags.archFlagRefusal(&config, bill_env.flag_use) == null) {
+        bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
+    }
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);

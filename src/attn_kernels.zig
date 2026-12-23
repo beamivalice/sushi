@@ -382,8 +382,10 @@ pub fn fusedSdpaPrefillKv(
         .v_q = view.v_triple_q,
         .v_scales = view.v_triple_scales,
         .v_biases = view.v_triple_biases,
+        .scheme = view.scheme,
         .bits = view.bits,
         .group_size = view.group_size,
+        .dense_dtype = view.dense_dtype,
     }, sinks);
 }
 
@@ -1681,11 +1683,13 @@ pub const PackedKv = struct {
     v_q: mlx.mlx_array,
     v_scales: mlx.mlx_array,
     v_biases: mlx.mlx_array,
+    scheme: kv_quant.Scheme = .affine,
     bits: u8,
     group_size: u32,
+    dense_dtype: mlx.mlx_dtype = .bfloat16,
 };
 
-/// One dispatch's keys or values: slice the packed triple along the token axis
+/// One dispatch's keys or values: slice the packed buffers along the token axis
 /// and dequantize the slice. The slice is a VIEW and mlx's quantized ops want
 /// their own rows, so it is materialized first (a few MB of packed bytes).
 fn dequantKvSlice(
@@ -1695,14 +1699,18 @@ fn dequantKvSlice(
     biases: mlx.mlx_array,
     k0: c_int,
     k1: c_int,
+    scheme: kv_quant.Scheme,
     group_size: u32,
     bits: u8,
+    dense_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
     var parts: [3]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
     defer for (&parts) |*a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
     };
-    for ([_]mlx.mlx_array{ q, scales, biases }, 0..) |src, i| {
+    const count: usize = if (scheme == .sym_i8) 2 else 3;
+    const srcs = [3]mlx.mlx_array{ q, scales, biases };
+    for (srcs[0..count], 0..) |src, i| {
         const sh = mlx.getShape(src);
         if (sh.len != 4) return error.InvalidKvSliceShape;
         var view = mlx.mlx_array_new();
@@ -1721,6 +1729,7 @@ fn dequantKvSlice(
         parts[i] = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_contiguous(&parts[i], view, false, s));
     }
+    if (scheme == .sym_i8) return kv_quant.dequantizeSymI8(s, parts[0], parts[1], group_size, dense_dtype);
     return kv_quant.dequantizeAffine(s, parts[0], parts[1], parts[2], group_size, bits);
 }
 
@@ -1877,8 +1886,8 @@ fn attnPdDispatch(
             if (v_slice.ctx != null) _ = mlx.mlx_array_free(v_slice);
         }
         if (packed_kv) |pk| {
-            k_slice = try dequantKvSlice(s, pk.k_q, pk.k_scales, pk.k_biases, k0, k1, pk.group_size, pk.bits);
-            v_slice = try dequantKvSlice(s, pk.v_q, pk.v_scales, pk.v_biases, k0, k1, pk.group_size, pk.bits);
+            k_slice = try dequantKvSlice(s, pk.k_q, pk.k_scales, pk.k_biases, k0, k1, pk.scheme, pk.group_size, pk.bits, pk.dense_dtype);
+            v_slice = try dequantKvSlice(s, pk.v_q, pk.v_scales, pk.v_biases, k0, k1, pk.scheme, pk.group_size, pk.bits, pk.dense_dtype);
         }
         const phase_val: i32 = (if (has_carry) @as(i32, 1) else 0) | (if (final) @as(i32, 2) else 0);
         const phase_ref = try getAttnI32Scalar(s, phase_val);

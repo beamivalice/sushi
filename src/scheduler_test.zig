@@ -683,7 +683,7 @@ test "a per-request kv_quant override (16, \"16\", 8, 6, 4) reaches the submitte
     for ([_]Case{
         .{ .body = .{ .integer = 16 }, .want = trunk.KVQuantConfig.dense },
         .{ .body = .{ .string = "16" }, .want = trunk.KVQuantConfig.dense },
-        .{ .body = .{ .integer = 8 }, .want = trunk.KVQuantConfig.affine(8) },
+        .{ .body = .{ .integer = 8 }, .want = trunk.KVQuantConfig.symI8() },
         .{ .body = .{ .integer = 6 }, .want = trunk.KVQuantConfig.affine(6) },
         .{ .body = .{ .string = "6" }, .want = trunk.KVQuantConfig.affine(6) },
         .{ .body = .{ .integer = 4 }, .want = trunk.KVQuantConfig.affine(4) },

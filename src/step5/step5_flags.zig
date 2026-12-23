@@ -33,6 +33,13 @@ pub fn kvQuantRequestRefusal(kv: kv_quant.KVQuantConfig) ?[]const u8 {
     return "Step-5 KV cache supports kv_quant 8 (sym_i8 group_size 16 or affine group_size 64), 6, 4 (group_size 64), or off.";
 }
 
+/// Launch-flag refusals specific to Step-5 (`--kv-offload on` with unsupported `sym_i8` KV8).
+pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+    if ((config.kv_offload_active or use.kv_offload) and use.kv_quant_config.scheme == .sym_i8)
+        return "--kv-offload does not yet support sym_i8 KV8 on step5_vl; pass --kv-quant 4|6|off or drop --kv-offload";
+    return null;
+}
+
 /// Maximum MTP draft count supported on this Step-5 config, bounded by `num_nextn_predict_layers` and the verify window.
 pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
     const c = step5_config.ofPtr(config) orelse return null;
@@ -103,4 +110,16 @@ test "step5 flags: mtpDepthCap honors num_nextn_predict_layers and caps above th
     try std.testing.expectEqualStrings("step5_vl's verify window", capped.label);
     try std.testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's verify window of 3 drafts; use 3 or lower", flags.archFlagRefusal(&cfg, .{ .mtp_max_depth = 4 }).?);
     try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .mtp_max_depth = 3 }) == null);
+}
+
+test "step5 flags: --kv-offload on refuses sym_i8 KV8 and accepts affine 4/6 and dense BF16" {
+    const kv_mod = @import("../kv_quant_config.zig");
+    var cfg: model.ModelConfig = .{ .model_type = "step5_vl" };
+    const why = flags.archFlagRefusal(&cfg, .{ .kv_offload = true, .kv_quant_config = .engine_default }) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.indexOf(u8, why, "--kv-quant 4|6|off") != null);
+    cfg.kv_offload_active = true;
+    try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .kv_quant_config = kv_mod.KVQuantConfig.symI8() }) != null);
+    for ([_]kv_mod.KVQuantConfig{ .dense, kv_mod.KVQuantConfig.affine(6), kv_mod.KVQuantConfig.affine(4) }) |ok| {
+        try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .kv_offload = true, .kv_quant_config = ok }) == null);
+    }
 }

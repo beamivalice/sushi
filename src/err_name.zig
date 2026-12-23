@@ -66,6 +66,7 @@ pub const Known = error{
     WeightBudgetExceedsMemoryBudget,
     KvOffloadSlabTooSmall,
     KvOffloadDirInvalid,
+    KvOffloadSymI8Unsupported,
     PackRevisionMixed,
     ExpertSlabImportCopied,
     TrellisGroupMissing,

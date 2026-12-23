@@ -196,4 +196,13 @@ test "dsv41 kv preflight prices only an explicit 8" {
     ds.kv_offload_active = true;
     try std.testing.expect(flags.archFlagRefusal(&ds, .{ .kv_quant = true }) != null);
     try std.testing.expect(flags.archFlagRefusal(&ds, .{}) == null);
+    ds.kv_offload_active = false;
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .kv_offload = true, .kv_quant = true }) != null);
+    // `dsv41_bill.pageGeometryFor` refuses offload geometry whenever `comp_i8` is set.
+    const dsv41_bill = @import("dsv41_bill.zig");
+    var i8_cfg = own;
+    i8_cfg.index_topk = 64;
+    try std.testing.expect(dsv41_bill.pageGeometryFor(&i8_cfg).offloaded_layers > 0);
+    i8_cfg.comp_i8 = true;
+    try std.testing.expectEqual(@as(u16, 0), dsv41_bill.pageGeometryFor(&i8_cfg).offloaded_layers);
 }
