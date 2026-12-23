@@ -956,15 +956,17 @@ pub const k = struct {
             \\      }
             \\      lm0 = metal::simd_max(lm0);
             \\      const bool k_ov0 = (lm0 > 32768.0f) && metal::isfinite(lm0);
-            \\      const float ks0 = k_ov0 ? metal::exp2(metal::floor(metal::log2(16384.0f / lm0))) : 1.0f;
-            \\      const float inv_ks0 = k_ov0 ? (1.0f / ks0) : 1.0f;
+            \\      const float e0 = k_ov0 ? metal::floor(14.0f - metal::log2(lm0)) : 0.0f;
+            \\      const float ks0 = k_ov0 ? metal::exp2(e0) : 1.0f;
+            \\      const float inv_ks0 = k_ov0 ? metal::exp2(-e0) : 1.0f;
             \\      float ks1 = 1.0f, inv_ks1 = 1.0f;
             \\      bool k_ov1 = false;
             \\      if (QS > 1) {
             \\        lm1 = metal::simd_max(lm1);
             \\        k_ov1 = (lm1 > 32768.0f) && metal::isfinite(lm1);
-            \\        ks1 = k_ov1 ? metal::exp2(metal::floor(metal::log2(16384.0f / lm1))) : 1.0f;
-            \\        inv_ks1 = k_ov1 ? (1.0f / ks1) : 1.0f;
+            \\        const float e1 = k_ov1 ? metal::floor(14.0f - metal::log2(lm1)) : 0.0f;
+            \\        ks1 = k_ov1 ? metal::exp2(e1) : 1.0f;
+            \\        inv_ks1 = k_ov1 ? metal::exp2(-e1) : 1.0f;
             \\      }
             \\      threadgroup float* sv_sp = sp + int(sg) * 512 + int(lane) * 16;
             \\      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
@@ -996,6 +998,7 @@ pub const k = struct {
             \\          qk_op.run(qa1, kb, s_ct);
             \\          #pragma clang loop unroll(full)
             \\          for (int i = 0; i < 16; ++i) s_ct[i] = sv_sp[i] + s_ct[i] * inv_ks1;
+            \\          metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\        } else {
             \\          qk_op.run(qa1, kb, s_ct);
             \\        }
@@ -1014,6 +1017,7 @@ pub const k = struct {
             \\        pv_op.run(pa, vb, of0);
             \\        #pragma clang loop unroll(full)
             \\        for (int i = 0; i < 16; ++i) of0[i] = sv_sp[i] + of0[i] * inv_ks0;
+            \\        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\      } else {
             \\        pv_op.run(pa, vb, of0);
             \\      }
@@ -1031,6 +1035,7 @@ pub const k = struct {
             \\          pv_op.run(pa, vb, of1);
             \\          #pragma clang loop unroll(full)
             \\          for (int i = 0; i < 16; ++i) of1[i] = sv_sp[i] + of1[i] * inv_ks1;
+            \\          metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\        } else {
             \\          pv_op.run(pa, vb, of1);
             \\        }
@@ -1181,6 +1186,7 @@ pub const k = struct {
             const do_epi = if (is_decode) "true" else "EPI";
             const round_call = if (use_fc) round_expr ++ "(x, OT_DT)" else "float(OT(x))";
             break :blk
+                \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
                 \\  threadgroup float* norm = sp +
             ++ std.fmt.comptimePrint("{d}", .{Fp4Scratch.normalization}) ++
                 \\;

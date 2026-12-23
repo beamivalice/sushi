@@ -6724,3 +6724,100 @@ test "dsv41 NVFP4 unpack_f16: decode ring BF16 above FP16 max stays finite and m
         try testing.expectApproxEqAbs(r, g, @max(@as(f32, 0.05), @abs(r) * 0.05));
     }
 }
+
+test "dsv41 NVFP4 unpack_f16: window-only KSAFE with D=512 asymmetric halves and RD=128 stays race-free" {
+    try mlx.requireGpu();
+    if (!kernels.attnNaxFits(16, 512)) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const H: usize = 16;
+    const D: usize = 512;
+    const RD: usize = 128;
+    const wp: usize = 4;
+    const window: usize = 4;
+    const nc: usize = 4;
+    const K: usize = 4;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .bfloat16, 0x7722, 0.5);
+    const comp_raw = try trialValues(&sc, &.{ ci(nc), ci(D) }, .bfloat16, 0x7723, 1.0);
+    const pk = try qat_mod.packFp4(&sc, try qat_mod.qat(&sc, comp_raw, .fp4_e4m3, 16), .fp4_e4m3, 16);
+    const freqs_f = try testing.allocator.alloc(f32, RD / 2);
+    defer testing.allocator.free(freqs_f);
+    for (freqs_f, 0..) |*v, i| v.* = 0.25 / @as(f32, @floatFromInt(i + 1));
+    const freqs = try sc.floats(freqs_f, &.{ci(RD / 2)});
+
+    const saved_qt = kernels.shared().attn_qtile_override;
+    defer kernels.shared().attn_qtile_override = saved_qt;
+    kernels.shared().attn_qtile_override = true;
+
+    // D=512, H=16, NSG=8 -> DS=64, QS=2.
+    // d=0 (sg=0, k_ov0 && !k_ov1) and d=32 (sg=0, !k_ov0 && k_ov1) overlap RoPE sp[0..511];
+    // d=64 (sg=1, k_ov0 && !k_ov1) and d=96 (sg=1, !k_ov0 && k_ov1) overlap norm sp[512..527].
+    for ([_]usize{ 0, 32, 64, 96 }) |outlier_d| {
+        // Prefill with topk = -1 (0 active compressed tiles).
+        {
+            const L: usize = 2;
+            const q = try trialValues(&sc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0x7721, 0.25);
+            const topk = try sc.ints(&.{ -1, -1, -1, -1, -1, -1, -1, -1 }, &.{ ci(L), ci(K) });
+            const kw_f = try testing.allocator.alloc(f32, (wp + L) * D);
+            defer testing.allocator.free(kw_f);
+            for (kw_f, 0..) |*v, idx| {
+                v.* = if (idx == D + outlier_d) 131072.0 else @as(f32, @floatFromInt(@as(i32, @intCast(idx % 7)) - 3)) * 0.1;
+            }
+            const keys_w = try sc.astype(try sc.floats(kw_f, &.{ ci(wp + L), ci(D) }), .bfloat16);
+            const epi: kernels.Epilogue = .{ .freqs = freqs, .rd = RD, .pos0 = 7, .qat = false, .og = 1 };
+            const ref = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys_w, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .float32, epi, false));
+            const got = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys_w, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .float32, epi, true));
+            for (ref, got) |r, g| {
+                try testing.expect(std.math.isFinite(r));
+                try testing.expect(std.math.isFinite(g));
+                try testing.expectApproxEqAbs(r, g, @max(@as(f32, 0.05), @abs(r) * 0.05));
+            }
+        }
+        // Decode with topk = -1 (0 active compressed tiles).
+        {
+            const L: usize = 1;
+            const q = try trialValues(&sc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0x7731, 0.25);
+            const topk = try sc.ints(&.{ -1, -1, -1, -1 }, &.{ ci(L), ci(K) });
+            const kw_f = try testing.allocator.alloc(f32, (wp + L) * D);
+            defer testing.allocator.free(kw_f);
+            for (kw_f, 0..) |*v, idx| {
+                v.* = if (idx == D + outlier_d) 131072.0 else @as(f32, @floatFromInt(@as(i32, @intCast(idx % 7)) - 3)) * 0.1;
+            }
+            const ring = try sc.astype(try sc.floats(kw_f, &.{ ci(wp + L), ci(D) }), .bfloat16);
+            const dec_args: kernels.DecodeArgs = .{
+                .q = q,
+                .ring = ring,
+                .comp = pk.codes,
+                .comp_scales = pk.scales,
+                .comp_n = nc,
+                .pack_mode = .fp4_e4m3,
+                .pack_group = 16,
+                .topk = topk,
+                .sink = sink,
+                .p0 = wp,
+                .window = window,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = RD,
+                .qat_fp8 = false,
+                .out_dt = .float32,
+                .ratio = 1,
+                .groups = 1,
+                .nax = false,
+            };
+            const dec_ref = try sc_mod.hostF32(try kernels.attnDecode(&sc, dec_args));
+            var dec_nax = dec_args;
+            dec_nax.nax = true;
+            const dec_got = try sc_mod.hostF32(try kernels.attnDecode(&sc, dec_nax));
+            for (dec_ref, dec_got) |r, g| {
+                try testing.expect(std.math.isFinite(r));
+                try testing.expect(std.math.isFinite(g));
+                try testing.expectApproxEqAbs(r, g, @max(@as(f32, 0.05), @abs(r) * 0.05));
+            }
+        }
+    }
+}
