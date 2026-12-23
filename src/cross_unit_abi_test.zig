@@ -726,6 +726,7 @@ test "scheduler, model_load_billing, and trunk_kld cross-unit ABI: verifySigs an
         unit_call.verifySigs(scheduler_call.Sigs, scheduler_exports.fns);
         unit_call.verifySigs(mlb_call.Sigs, mlb_exports.fns);
         unit_call.verifySigs(trunk_kld_call.Sigs, trunk_kld_exports.fns);
+        trunk_kld_exports.verifyHashedExports();
     }
 
     for ([_]struct { name: []const u8, err: anyerror }{

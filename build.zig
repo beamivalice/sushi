@@ -1518,6 +1518,7 @@ fn createTestUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
     opts.addOption(bool, "include_test_kernels", true);
     opts.addOption(bool, "test_seams", true);
     opts.addOption(bool, "units", true);
+    opts.addOption(bool, "unit_local_trunk_kld", true);
     const m = opts.createModule();
     m.strip = strip;
     return m;
@@ -1945,6 +1946,7 @@ fn addBento(
         if (link_bento_mistral5) bento_mod.addObject(su.bento_mistral5.?);
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.trellis);
+        bento_mod.addObject(su.trunk_kld);
         bento_mod.addObject(su.text_chat);
         bento_mod.addObject(su.kv_cache_io);
         bento_mod.addObject(su.expert_io_tp);

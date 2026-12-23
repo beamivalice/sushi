@@ -11,6 +11,8 @@ const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const io_util = @import("io_util.zig");
+const unit_split = @import("unit_split.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const load_clock = @import("load_clock.zig");
 const expectError = @import("test_expect.zig").expectError;
 const pipeline_manifest = @import("pipeline_manifest.zig");
@@ -164,6 +166,11 @@ pub const CheckpointCatalog = struct {
     }
 
     pub fn openWithOptions(allocator: Allocator, io: std.Io, dir_path: []const u8, opts: OpenOptions) !CheckpointCatalog {
+        if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("catalog_openWithOptions", @TypeOf(openWithOptionsImpl), .{ allocator, io, dir_path, opts });
+        return openWithOptionsImpl(allocator, io, dir_path, opts);
+    }
+
+    pub fn openWithOptionsImpl(allocator: Allocator, io: std.Io, dir_path: []const u8, opts: OpenOptions) anyerror!CheckpointCatalog {
         if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return error.InvalidPackModelPath;
         var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
         defer dir.close(io);

@@ -116,8 +116,14 @@ pub const call_model_load_billing_extern: bool = units_enabled and (current == .
 /// True when this compile unit (`model_load_billing.o`) exports `sushi_mlb_*` C-ABI symbols.
 pub const export_model_load_billing: bool = units_enabled and current == .model_load_billing;
 
-/// Non-arch, non-bento callers of `trunk_kld.o` (`sushi_trunk_kld_*`).
-pub const call_trunk_kld_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .scheduler or current == .model_load_billing) and !isLocal(.trunk_kld);
+/// Callers of `trunk_kld.o` (`sushi_trunk_kld_*`).
+/// Both `sushi` / `libsushi_engine.dylib` and `bento` link `trunk_kld.o`, so arch and bento
+/// units share one compiled `Trunk` / `model_weights` / `checkpoint_catalog` / `imatrix` / `kld`
+/// implementation instead of duplicating ~160–240 KB of `__text` per unit.
+/// Test binaries (`TestSharedUnits`, which do not yet include `trunk_kld_test.o`) set
+/// `unit_local_trunk_kld = true` in both test roots and `createTestUnitBuildOptions` so every
+/// `*_test.o` unit compiles `trunk_kld` calls locally until `trunk_kld_test.o` joins `TestSharedUnits`.
+pub const call_trunk_kld_extern: bool = units_enabled and current != .trunk_kld and !optBool("unit_local_trunk_kld", false);
 
 /// True when this compile unit (`trunk_kld.o`) exports `sushi_trunk_kld_*` C-ABI symbols.
 pub const export_trunk_kld: bool = units_enabled and current == .trunk_kld;
