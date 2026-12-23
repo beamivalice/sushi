@@ -739,6 +739,53 @@ pub fn stochasticDraftEnabled() bool {
     return v;
 }
 
+/// Pure parser for cumulative survival cutoff env vars (`SUSHI_DSV41_SURV_CUTOFF`,
+/// `SUSHI_DSV41_VERIFY_MASK_TAU`): finite float in `(0.0, 1.0]` enables the cutoff,
+/// while null/empty/`0`/`off`/`false`/out-of-range disables (`0.0`).
+pub fn parseCutoffTau(raw: ?[]const u8) f32 {
+    const text = raw orelse return 0.0;
+    const s = std.mem.trim(u8, text, " \t\r\n");
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return 0.0;
+    const v = std.fmt.parseFloat(f32, s) catch return 0.0;
+    if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return 0.0;
+    return v;
+}
+
+var surv_cutoff_env: ?f32 = null;
+pub inline fn survCutoffForTestPtr() *?f32 {
+    return &@import("../test_seam_cells.zig").state().surv_cutoff_override;
+}
+
+/// Opt-in cumulative survival cutoff (`SUSHI_DSV41_SURV_CUTOFF`, default off = `0.0`):
+/// truncates DSpark verify rows whose cumulative survival `prod(p_1..p_k) < tau` before verify dispatch.
+pub fn survCutoff() f32 {
+    if (comptime @import("build_options").test_seams) {
+        if (survCutoffForTestPtr().*) |v| return v;
+    }
+    if (surv_cutoff_env) |v| return v;
+    const v = parseCutoffTau(if (std.c.getenv("SUSHI_DSV41_SURV_CUTOFF")) |raw| std.mem.span(raw) else null);
+    surv_cutoff_env = v;
+    return v;
+}
+
+var verify_mask_tau_env: ?f32 = null;
+pub inline fn verifyMaskTauForTestPtr() *?f32 {
+    return &@import("../test_seam_cells.zig").state().verify_mask_tau_override;
+}
+
+/// Opt-in in-graph MoE routing mask threshold (`SUSHI_DSV41_VERIFY_MASK_TAU`, default off = `0.0`):
+/// during verify passes, low-survival tail rows copy the last kept row's MoE expert picks so expert
+/// dedup skips loading dead-tail experts, while acceptance is strictly bounded to unmasked rows.
+pub fn verifyMaskTau() f32 {
+    if (comptime @import("build_options").test_seams) {
+        if (verifyMaskTauForTestPtr().*) |v| return v;
+    }
+    if (verify_mask_tau_env) |v| return v;
+    const v = parseCutoffTau(if (std.c.getenv("SUSHI_DSV41_VERIFY_MASK_TAU")) |raw| std.mem.span(raw) else null);
+    verify_mask_tau_env = v;
+    return v;
+}
+
 pub const vision_quant_group: u32 = 128;
 
 pub fn visionQuantizesAtLoad(key: []const u8, bf16: bool, shape: []const u64) bool {
@@ -1766,4 +1813,32 @@ test "dsv41 config: layer 20 cannot borrow ratio-2 picks for ratio-1 rows" {
     _ = try parse(text, root);
     text.get("index_source_layer_ids").?.array.items[3].integer = 21;
     try expectError(error.UnsupportedDsv41Config, parse(text, root));
+}
+
+test "dsv41 config: parseCutoffTau and survCutoff/verifyMaskTau test overrides" {
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau(null));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau(""));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("0"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("off"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("FALSE"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("-0.12"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("1.01"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("nan"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("inf"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("bogus"));
+    try testing.expectApproxEqAbs(@as(f32, 0.05), parseCutoffTau("0.05"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.12), parseCutoffTau(" 0.12\n"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.20), parseCutoffTau("0.20"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), parseCutoffTau("1.0"), 1e-6);
+
+    const prev_s = survCutoffForTestPtr().*;
+    const prev_m = verifyMaskTauForTestPtr().*;
+    defer {
+        survCutoffForTestPtr().* = prev_s;
+        verifyMaskTauForTestPtr().* = prev_m;
+    }
+    survCutoffForTestPtr().* = 0.12;
+    verifyMaskTauForTestPtr().* = 0.20;
+    try testing.expectApproxEqAbs(@as(f32, 0.12), survCutoff(), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.20), verifyMaskTau(), 1e-6);
 }

@@ -1502,11 +1502,12 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null and m.plans == null) .{} else try ProjectionBudget.one(m, req, ids.len);
     defer budget.end();
     if (tp.isLost()) return error.TpLost;
+    const active_mask: usize = if (m.verify_mask_exact_rows > 0 and m.verify_mask_exact_rows < ids.len) m.verify_mask_exact_rows else 0;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, st.n + ids.len + 64);
         if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        const vflags: u32 = (@as(u32, @intFromBool(m.greedy_head)) << 0) | (@as(u32, @intFromBool(m.use_suppress)) << 1);
+        const vflags = encodeVerifyFlags(m.greedy_head, m.use_suppress, active_mask);
         try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len), .flags = vflags }, ids);
     }
     const prev_borrowable = m.borrowable_pools;
@@ -1715,6 +1716,31 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
 }
 
 const draft_batch_entry_words: usize = 7;
+/// `.verify` header flags: bit 0 = `greedy_head`, bit 1 = `use_suppress`, bits 8..15 = `verify_mask_exact_rows` (0 = off).
+const verify_flag_mask_shift: u5 = 8;
+const verify_flag_mask_bits: u32 = 0xFF;
+
+pub const VerifyWireFlags = struct {
+    greedy_head: bool = false,
+    use_suppress: bool = false,
+    verify_mask_exact_rows: usize = 0,
+};
+
+pub fn encodeVerifyFlags(greedy_head: bool, use_suppress: bool, verify_mask_exact_rows: usize) u32 {
+    const mask_byte: u32 = @intCast(@min(verify_mask_exact_rows, @as(usize, verify_flag_mask_bits)));
+    return (@as(u32, @intFromBool(greedy_head)) << 0) |
+        (@as(u32, @intFromBool(use_suppress)) << 1) |
+        (mask_byte << verify_flag_mask_shift);
+}
+
+pub fn decodeVerifyFlags(flags: u32) VerifyWireFlags {
+    return .{
+        .greedy_head = (flags & 1) != 0,
+        .use_suppress = (flags & 2) != 0,
+        .verify_mask_exact_rows = @intCast((flags >> verify_flag_mask_shift) & verify_flag_mask_bits),
+    };
+}
+
 /// `.draft` header bit (above `tp.Header.flag_*` bits 0..3): full-vocab Markov heads (allGatherVocab, no packed argmax).
 const draft_flag_full_heads: u32 = 1 << 4;
 
@@ -2016,8 +2042,12 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
                 dsv41_state.ctxOf(&ctx).request = req;
-                ctx.argmax_only = (hdr.flags & 1) != 0;
-                ctx.allow_suppress = (hdr.flags & 2) != 0;
+                const vf = decodeVerifyFlags(hdr.flags);
+                ctx.argmax_only = vf.greedy_head;
+                ctx.allow_suppress = vf.use_suppress;
+                const prev_verify_mask = m.verify_mask_exact_rows;
+                m.verify_mask_exact_rows = vf.verify_mask_exact_rows;
+                defer m.verify_mask_exact_rows = prev_verify_mask;
                 {
                     const out = try dsv41VerifyImpl(self, &ctx, payload[0..hdr.rows]);
                     defer _ = mlx.mlx_array_free(out);
@@ -3741,5 +3771,23 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         defer dd.deinit();
         try t.expect(!m.full_markov_head_cached);
         try t.expect(m.full_markov_head == null);
+    }
+}
+
+test "dsv41 TP2 verify wire flags encode and decode verify_mask_exact_rows in lockstep" {
+    const t = std.testing;
+    const masks = [_]usize{ 0, 1, 2, 3, 5, 15, dsv41_config.ring_slack };
+    for ([_]bool{ false, true }) |greedy| {
+        for ([_]bool{ false, true }) |sup| {
+            for (masks) |mask| {
+                const encoded = encodeVerifyFlags(greedy, sup, mask);
+                // Must never touch tp.Header bits 2..7.
+                try t.expectEqual(@as(u32, 0), encoded & 0xFC);
+                const decoded = decodeVerifyFlags(encoded);
+                try t.expectEqual(greedy, decoded.greedy_head);
+                try t.expectEqual(sup, decoded.use_suppress);
+                try t.expectEqual(mask, decoded.verify_mask_exact_rows);
+            }
+        }
     }
 }

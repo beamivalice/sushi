@@ -39,6 +39,21 @@ pub const Choice = struct {
 /// exact, and a verify's cost is certain where its tokens are not.
 const ROW_TIE: f32 = 0.02;
 
+/// Cumulative survival cutoff: returns the number of leading drafts (`0..p.len`) whose
+/// cumulative acceptance probability `prod_{j=0..k} clamp(p[j], 0, 1)` stays `>= tau`.
+/// Returns `p.len` when `tau <= 0` or non-finite.
+pub fn survivalDraftCount(p: []const f32, tau: f32) usize {
+    if (!std.math.isFinite(tau) or tau <= 0.0) return p.len;
+    var alive: f32 = 1.0;
+    var kept: usize = 0;
+    for (p) |pk| {
+        alive *= unitProbF32(pk);
+        if (alive < tau) break;
+        kept += 1;
+    }
+    return kept;
+}
+
 /// The row count with the best expected tokens per unit cost. `p[k]` is the probability that draft k is
 /// accepted given drafts 0..k-1 were.
 pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
@@ -312,15 +327,30 @@ pub const SoloPolicy = struct {
         };
     }
 
-    pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
-        var p: [MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
+    /// Calibrated per-draft acceptance probabilities from raw confidence logits `conf`.
+    pub fn calibratedProbs(self: *const SoloPolicy, conf: []const f32, out: []f32) usize {
+        const n = @min(conf.len, out.len);
         const split_tail = !self.isStreamedCost();
-        for (conf[0..n], p[0..n], 0..) |c, *o, k| {
+        for (conf[0..n], out[0..n], 0..) |c, *o, k| {
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
             o.* = cal.probability(sigmoidF32(c));
         }
-        const m = @min(n, self.range.max_rows - 1);
+        return n;
+    }
+
+    pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
+        return self.rowsWithCutoff(conf, 0.0);
+    }
+
+    /// Adaptive verify width with an optional cumulative survival cutoff `surv_cutoff` (`<= 0` disables):
+    /// tail drafts whose cumulative calibrated survival `prod_{j=0..k} p[j] < surv_cutoff` are truncated
+    /// before cost-model selection (still respecting `range.min_rows..range.max_rows`).
+    pub fn rowsWithCutoff(self: *const SoloPolicy, conf: []const f32, surv_cutoff: f32) u32 {
+        var p: [MAX_DRAFTS]f32 = undefined;
+        const n = self.calibratedProbs(conf, &p);
+        const max_d: usize = @min(n, self.range.max_rows - 1);
+        const min_d: usize = @min(max_d, self.range.min_rows -| 1);
+        const m: usize = @max(min_d, survivalDraftCount(p[0..max_d], surv_cutoff));
         const costs = self.cost.costs();
         var chosen = chooseRows(p[0..m], &costs).rows;
         // Once a block is already drafted, avoid dismissing it to 1 row when verifying `d1`
@@ -347,7 +377,15 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
-        self.observeGroupedRound(conf, verified, accepted);
+        self.observeRoundBounded(conf, verified, verified, accepted, draft_ms, verify_ms);
+    }
+
+    /// Records a verify round whose GPU forward ran `verified` rows while only `exact_rows` (`<= verified`)
+    /// were unmasked and eligible for acceptance: calibration observes `exact_rows` so masked tail drafts
+    /// are never recorded as false rejections, while the latency model observes the true `verified` width.
+    pub fn observeRoundBounded(self: *SoloPolicy, conf: []const f32, verified: u32, exact_rows: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
+        const eff_exact: u32 = if (exact_rows >= 1 and exact_rows <= verified) exact_rows else verified;
+        self.observeGroupedRound(conf, eff_exact, accepted);
         if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured) {
             // Before the first serial probe (or an un-clamped serial plain sample), update draft_ms
             // only so neither multi-row rounds nor dismissed 1-row blocks fit step_ms or leak plain_measured.
@@ -1559,4 +1597,52 @@ test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owe
     try t.expectEqual(.rounds, g.mode);
     try t.expect(!g.trial and !g.strike);
     try t.expectEqual(g.cfg.retrial_tokens, g.retrial);
+}
+
+test "planner: survivalDraftCount and SoloPolicy.rowsWithCutoff truncate dead tail drafts losslessly" {
+    const t = std.testing;
+
+    // 1. survivalDraftCount exact cumulative product & edge cases.
+    const probs = [_]f32{ 0.80, 0.50, 0.40, 0.20, 0.10 };
+    // Cumulative survivals: 0.80, 0.40, 0.16, 0.032, 0.0032
+    try t.expectEqual(@as(usize, 5), survivalDraftCount(&probs, 0.0));
+    try t.expectEqual(@as(usize, 5), survivalDraftCount(&probs, -0.1));
+    try t.expectEqual(@as(usize, 5), survivalDraftCount(&probs, std.math.nan(f32)));
+    try t.expectEqual(@as(usize, 3), survivalDraftCount(&probs, 0.12));
+    try t.expectEqual(@as(usize, 3), survivalDraftCount(&probs, 0.16));
+    try t.expectEqual(@as(usize, 2), survivalDraftCount(&probs, 0.20));
+    try t.expectEqual(@as(usize, 1), survivalDraftCount(&probs, 0.50));
+    try t.expectEqual(@as(usize, 0), survivalDraftCount(&probs, 0.90));
+
+    // 2. SoloPolicy.rowsWithCutoff on TP2 resident priors (plain=16, step=1.2, draft=2.0).
+    var p = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0, .streamed = false });
+    // Raw logits -> sigmoid ≈ [0.80, 0.50, 0.40, 0.20, 0.10]
+    const conf = [_]f32{ 1.3863, 0.0, -0.4055, -1.3863, -2.1972 };
+    // Disabled cutoff matches rows() identically.
+    try t.expectEqual(p.rows(&conf), p.rowsWithCutoff(&conf, 0.0));
+    // Cutoff 0.20 trims to <= 3 rows (2 surviving drafts: 0.80, 0.40).
+    try t.expectEqual(@as(u32, 3), p.rowsWithCutoff(&conf, 0.20));
+    // Cutoff 0.50 trims to 2 rows (1 surviving draft: 0.80).
+    try t.expectEqual(@as(u32, 2), p.rowsWithCutoff(&conf, 0.50));
+    // Cutoff 0.90 cuts even d1 (bypassing r2 > r1 rescue) down to 1 plain row.
+    try t.expectEqual(@as(u32, 1), p.rowsWithCutoff(&conf, 0.90));
+
+    // 3. Respects range.min_rows floor.
+    p.range.min_rows = 3;
+    try t.expectEqual(@as(u32, 3), p.rowsWithCutoff(&conf, 0.90));
+}
+
+test "planner: observeRoundBounded never records masked tail drafts as false rejections" {
+    const t = std.testing;
+    var p = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0, .streamed = false });
+    const conf = [_]f32{ 2.0, 2.0, -1.0, -1.0, -1.0 };
+    const bin_tail = Calibration.bin(sigmoidF32(conf[2]));
+    const hit_before = p.calib_tail.hit[bin_tail];
+    const seen_before = p.calib_tail.seen[bin_tail];
+
+    // Forward ran 6 rows, masked to exact_rows=3 (only d0, d1 judged), and both d0 & d1 accepted (accepted=2).
+    // d2 (index 2, conf=-1.0) was masked and MUST NOT be observed as rejected in calib_tail.
+    p.observeRoundBounded(&conf, 6, 3, 2, 2.0, 22.0);
+    try t.expectEqual(hit_before, p.calib_tail.hit[bin_tail]);
+    try t.expectEqual(seen_before, p.calib_tail.seen[bin_tail]);
 }

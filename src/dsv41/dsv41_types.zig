@@ -617,15 +617,15 @@ pub const Profile = struct {
         try mlx.check(mlx.mlx_eval(vec));
         const now = std.Io.Timestamp.now(self.io, .boot);
         const into = if (self.decoder) &self.dec else &self.ns;
-        into[@intFromEnum(stage)] += @intCast(self.last.durationTo(now).nanoseconds);
+        into[@backingInt(stage)] += @intCast(self.last.durationTo(now).nanoseconds);
         self.last = now;
     }
 
     pub fn hostShare(self: *Profile, host_ns: u64) void {
         const into = if (self.decoder) &self.dec else &self.ns;
-        const moved = @min(host_ns, into[@intFromEnum(Stage.routed)]);
-        into[@intFromEnum(Stage.routed)] -= moved;
-        into[@intFromEnum(Stage.fill)] += moved;
+        const moved = @min(host_ns, into[@backingInt(Stage.routed)]);
+        into[@backingInt(Stage.routed)] -= moved;
+        into[@backingInt(Stage.fill)] += moved;
     }
 
     pub fn report(self: *Profile, rows: usize, p0: usize) void {
@@ -635,7 +635,7 @@ pub const Profile = struct {
             var total: u64 = 0;
             for (arr, 0..) |v, i| {
                 total += v;
-                w.print(" {s}={d:.1}", .{ @tagName(@as(Stage, @enumFromInt(i))), @as(f64, @floatFromInt(v)) / 1e6 }) catch {};
+                w.print(" {s}={d:.1}", .{ @tagName(@as(Stage, @fromBackingInt(@intCast(i)))), @as(f64, @floatFromInt(v)) / 1e6 }) catch {};
             }
             if (total > 0) log.info("[dsv41-prof{s}] pos={d} rows={d} total_ms={d:.1}{s}\n", .{ tag, p0, rows, @as(f64, @floatFromInt(total)) / 1e6, w.buffered() });
             arr.* = @splat(0);
@@ -750,7 +750,7 @@ pub fn setReadDiag(on: bool) void {
 }
 
 pub fn readsAt(site: ReadSite) u64 {
-    return weightsShared().read_total[@intFromEnum(site)];
+    return weightsShared().read_total[@backingInt(site)];
 }
 
 pub fn readStart() u64 {
@@ -761,10 +761,10 @@ pub fn readStart() u64 {
 
 pub fn readDone(site: ReadSite, t0: u64) void {
     const st = weightsShared();
-    st.read_total[@intFromEnum(site)] += 1;
+    st.read_total[@backingInt(site)] += 1;
     if (!st.read_diag) return;
-    st.read_n[@intFromEnum(site)] += 1;
-    st.read_ns[@intFromEnum(site)] += readStart() -| t0;
+    st.read_n[@backingInt(site)] += 1;
+    st.read_ns[@backingInt(site)] += readStart() -| t0;
 }
 
 pub fn reportReads(L: usize) void {
@@ -1443,6 +1443,9 @@ pub const MoeCtx = struct {
     profile: ?*Profile,
     loop_meta: ?loop_mod.Meta = null,
     loop_depth: usize = 1,
+    /// When `1 <= verify_mask_exact_rows < rows`, MoE routing copies row `verify_mask_exact_rows - 1`'s
+    /// expert picks onto tail rows `verify_mask_exact_rows..rows-1` (0 = disabled).
+    verify_mask_exact_rows: usize = 0,
 
     pub fn scope(self: MoeCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -2118,6 +2121,8 @@ pub const Model = struct {
     greedy_head: bool = false,
     use_suppress: bool = false,
     want_logprobs: bool = false,
+    /// Active verify-pass MoE routing mask boundary (`1 <= exact < rows`; 0 = disabled).
+    verify_mask_exact_rows: usize = 0,
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
     full_markov_head: ?A = null,
@@ -2308,6 +2313,7 @@ pub const Model = struct {
             .profile = self.profile,
             .loop_meta = if (self.loop) |lp| lp.meta else null,
             .loop_depth = if (self.loop) |lp| lp.depth else 1,
+            .verify_mask_exact_rows = self.verify_mask_exact_rows,
         };
     }
 
