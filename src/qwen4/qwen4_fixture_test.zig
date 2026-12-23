@@ -645,12 +645,12 @@ fn qwen4LayerIdentityCase(xfm: *Trunk, layers: u32, capture_layers: bool, captur
         defer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
     }
-    qwen4_common.qwen4_trace = &st;
-    defer qwen4_common.qwen4_trace = null;
+    qwen4_common.shared().qwen4_trace = &st;
+    defer qwen4_common.shared().qwen4_trace = null;
     const sr = try serial.forward(xfm, &.{history[prefix + @as(usize, @intCast(row_index))]});
     defer _ = mlx.mlx_array_free(sr);
     try mlx.check(mlx.mlx_array_eval(sr));
-    qwen4_common.qwen4_trace = &vt;
+    qwen4_common.shared().qwen4_trace = &vt;
     verify.ctx.capture_ssm_seq = true;
     verify.ctx.lazy_ids = capture_hidden;
     var hidden = mlx.mlx_array_new();
@@ -1119,8 +1119,8 @@ test "qwen4 fixture vision: tower parity, pre-tile splice + M-RoPE prefill/decod
         qwen4_state.ctxOf(&ctx).mrope_delta = ri.delta;
         var trace: qwen4_common.Qwen4Trace = .{};
         defer trace.deinit();
-        qwen4_common.qwen4_trace = &trace;
-        defer qwen4_common.qwen4_trace = null;
+        qwen4_common.shared().qwen4_trace = &trace;
+        defer qwen4_common.shared().qwen4_trace = null;
         const logits = try xfm.forwardWith(&ctx, ids);
         defer _ = mlx.mlx_array_free(logits);
         // The reference's own cos/sin table [T, rope_dims] vs our chunk build.
@@ -1559,7 +1559,7 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
         }
     }
 
-    const joined0 = qwen4_common.trellis_rows_joined;
+    const joined0 = qwen4_common.shared().trellis_rows_joined;
     const shared0 = trunk.mtp_verify_shared_rows_calls;
     // Slots 0 and 1 run together, 2 joins, 0 leaves as 3 joins, 2 is cancelled, 0 comes back.
     const active = [_][]const usize{
@@ -1614,7 +1614,7 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
     if (old_path) return;
     // A trellis trunk's projections and shared expert ran once over the joined rows, not once a row.
     if (config.trunk_quant != null) {
-        try testing.expect(qwen4_common.trellis_rows_joined > joined0);
+        try testing.expect(qwen4_common.shared().trellis_rows_joined > joined0);
         try testing.expect(trunk.mtp_verify_shared_rows_calls > shared0);
     }
 
@@ -2631,7 +2631,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const reduce_before = trunk.mtp_verify_expert_reduce_calls;
     const expert_before = trunk.mtp_verify_expert_pairs_calls;
     const rows_before = trunk.mtp_verify_expert_rows_calls;
-    const attn_before = qwen4_common.mtp_verify_attn_rows_calls;
+    const attn_before = qwen4_common.shared().mtp_verify_attn_rows_calls;
     const lmhead_before = qwen4_common.mtp_verify_lmhead_rows_calls;
     const gdn_before = qwen4_common.mtp_verify_gdn_rows_calls;
     const shared_gate_before = trunk.mtp_verify_shared_gate_rows_calls;
@@ -2707,7 +2707,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
         try testing.expect(trunk.mtp_verify_expert_rows_calls > rows_before);
         try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn_before);
         try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > shared_gate_before);
-        try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn_before);
+        try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn_before);
         try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lmhead_before);
     }
     try testing.expect(qwen4_common.mtp_verify_moe_group_last_ops > 0);
@@ -3298,7 +3298,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
 
             // 1. Joined decode at 17, 23, 31 (64-expert joined-MoE cliff), and 32 concurrent slots on sealed Cooler plans.
             for ([_]usize{ 17, 23, 31, 32 }) |n| {
-                const trellis0 = qwen4_common.trellis_rows_joined;
+                const trellis0 = qwen4_common.shared().trellis_rows_joined;
                 var hidden_out: ?[]mlx.mlx_array = null;
                 const lgs = try qwen4_forward.forwardQwen4DecodeRows(ld.xfm, toks[0..n], ctxs[0..n], &hidden_out);
                 defer {
@@ -3319,7 +3319,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
                     try mlx.check(mlx.mlx_eval(ev));
                 }
                 try testing.expectEqual(n, lgs.len);
-                if (expect_trellis) try testing.expect(qwen4_common.trellis_rows_joined > trellis0);
+                if (expect_trellis) try testing.expect(qwen4_common.shared().trellis_rows_joined > trellis0);
             }
 
             // 2. Joined verify at >16 total rows (`verify_slots * verify_seq`).
@@ -3331,9 +3331,9 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
                 const out_all = try a.alloc(mlx.mlx_array, verify_slots);
                 defer a.free(out_all);
                 const grp0 = qwen4_common.mtp_verify_moe_group_graphs;
-                const trellis_v0 = qwen4_common.trellis_rows_joined;
+                const trellis_v0 = qwen4_common.shared().trellis_rows_joined;
                 const lm0 = qwen4_common.mtp_verify_lmhead_rows_calls;
-                const attn0 = qwen4_common.mtp_verify_attn_rows_calls;
+                const attn0 = qwen4_common.shared().mtp_verify_attn_rows_calls;
                 const gdn0 = qwen4_common.mtp_verify_gdn_rows_calls;
                 try ld.xfm.forwardRowAxisVerify(tok_rows, ctxs[0..verify_slots], out_lgs, out_last, out_all, null, null);
                 defer {
@@ -3359,13 +3359,13 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
                 }
                 try testing.expectEqual(grp0 + 1, qwen4_common.mtp_verify_moe_group_graphs);
                 if (expect_trellis) {
-                    try testing.expect(qwen4_common.trellis_rows_joined > trellis_v0);
-                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn0);
+                    try testing.expect(qwen4_common.shared().trellis_rows_joined > trellis_v0);
+                    try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn0);
                     try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm0);
                     if (ld.config.hidden_size == 2560) try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn0);
                 } else if (qwen4_test_support.joinedRowsTrunk(ld.xfm)) {
                     try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm0);
-                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn0);
+                    try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn0);
                     try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn0);
                 }
             }

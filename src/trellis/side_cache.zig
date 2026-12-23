@@ -128,6 +128,12 @@ pub const hc_sigmoid_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void
 /// SwiGLU sigmoid LUT cache for `src/affine_int8_nax.zig` (process-wide cell owned by `trellis.o`).
 pub const swiglu_sig_tables_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(mlx.mlx_dtype, 2), "affine_int8_nax_swiglu_sig_tables", .{});
 
+/// Attention kernel scalar & dummy-input caches for `src/attn_kernels.zig` (process-wide cells owned by `trellis.o`).
+pub const attn_f32_scalars_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(u32, 8), "trellis_side_cache_attn_f32", .{});
+pub const attn_i32_scalars_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(i32, 16), "trellis_side_cache_attn_i32", .{});
+pub const attn_dummy_bools_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_attn_dummy_bools", .{});
+pub const attn_dummy_blocks_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_attn_dummy_blocks", .{});
+
 fn intWith(
     cache: *SideCache(c_int, 256),
     side: u1,

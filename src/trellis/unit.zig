@@ -10,6 +10,10 @@ const trellis_cells = .{
     @import("side_cache.zig").ints_cell,
     @import("side_cache.zig").hc_sigmoid_cell,
     @import("side_cache.zig").swiglu_sig_tables_cell,
+    @import("side_cache.zig").attn_f32_scalars_cell,
+    @import("side_cache.zig").attn_i32_scalars_cell,
+    @import("side_cache.zig").attn_dummy_bools_cell,
+    @import("side_cache.zig").attn_dummy_blocks_cell,
 };
 
 fn keepShared() callconv(.c) void {

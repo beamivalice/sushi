@@ -1206,16 +1206,7 @@ pub fn kvRowRingBatchInPlace(
 }
 
 /// Geometry and dtype specification for prewarming every `dsv41_mla_joined` Metal PSO before `core.seal()`.
-pub const WarmSpec = struct {
-    heads: usize,
-    head_dim: usize,
-    rope_dim: usize,
-    o_groups: usize,
-    act: mlx.mlx_dtype,
-    sink_dt: mlx.mlx_dtype,
-    qat_on: bool,
-    attn_nax: bool,
-};
+pub const WarmSpec = @import("dsv41_types.zig").WarmSpec;
 
 /// Precompiles every joined MLA span, multi-query KV-share, compressed-KV dedup/unpack, and batched-ring
 /// Metal pipeline for `spec` before `core.seal()`:

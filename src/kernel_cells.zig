@@ -135,6 +135,7 @@ pub const trunk_state_cell = shared_cell.SharedOwned(.shared_cells, TrunkState, 
 pub const VerifyMoeState = struct {
     prefill_dq_gemm_override: ?bool = null,
     group_rows: usize = 1,
+    mtp_verify_kernel_calls: [3]u64 = @splat(0),
 };
 pub const verify_moe_state_cell = shared_cell.SharedOwned(.shared_cells, VerifyMoeState, "verify_moe_state", .{});
 

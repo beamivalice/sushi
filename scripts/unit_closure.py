@@ -501,13 +501,24 @@ def _is_webp_impl(path):
     return path.startswith("src/webp/")
 
 
+QWEN4_ATTN_FILES = {
+    "src/qwen4/attn_unit.zig",
+    "src/qwen4/attn_exports.zig",
+    "src/qwen4/attn_host_policy_exports.zig",
+    "src/qwen4/qwen4_attn.zig",
+    "src/qwen4/qwen4_attn_kernels.zig",
+    "src/qwen4/qwen4_qsa.zig",
+    "src/qwen4/qwen4_qsa_attn.zig",
+    "src/qwen4/qwen4_qsa_gather.zig",
+    "src/qwen4/qwen4_qsa_select.zig",
+    "src/qwen4_attn_unit.zig",
+}
+
 QWEN4_FORWARD_FILES = {
     "src/qwen4/forward_unit.zig",
     "src/qwen4/forward_exports.zig",
     "src/qwen4/forward_host_policy_exports.zig",
     "src/qwen4/qwen4_forward.zig",
-    "src/qwen4/qwen4_attn.zig",
-    "src/qwen4/qwen4_attn_kernels.zig",
     "src/qwen4/qwen4_moe.zig",
     "src/qwen4/qwen4_mtp.zig",
     "src/qwen4/qwen4_mtp_batch.zig",
@@ -515,10 +526,6 @@ QWEN4_FORWARD_FILES = {
     "src/qwen4/qwen4_hc_pick.zig",
     "src/qwen4/qwen4_gdn.zig",
     "src/qwen4/gdn_decode.zig",
-    "src/qwen4/qwen4_qsa.zig",
-    "src/qwen4/qwen4_qsa_attn.zig",
-    "src/qwen4/qwen4_qsa_gather.zig",
-    "src/qwen4/qwen4_qsa_select.zig",
     "src/qwen4_forward_unit.zig",
 }
 
@@ -544,6 +551,17 @@ QWEN4_UPPER_FILES = {
     "src/qwen4_unit.zig",
 }
 
+DSV41_KLD_AUX_FILES = {
+    "src/dsv41/kld_aux_unit.zig",
+    "src/dsv41/kld_aux_exports.zig",
+    "src/dsv41/kld_capture.zig",
+    "src/dsv41/dsv41_plan.zig",
+    "src/dsv41/dsv41_encode_plan.zig",
+    "src/dsv41/dsv41_macro.zig",
+    "src/dsv41/dsv41_snapshot.zig",
+    "src/dsv41_kld_aux_unit.zig",
+}
+
 DSV41_FORWARD_FILES = {
     "src/dsv41/forward_unit.zig",
     "src/dsv41/forward_exports.zig",
@@ -557,12 +575,9 @@ DSV41_FORWARD_FILES = {
     "src/dsv41/dsv41_model.zig",
     "src/dsv41/dsv41_forward.zig",
     "src/dsv41/dsv41_mode.zig",
-    "src/dsv41/dsv41_snapshot.zig",
     "src/dsv41/dsv41_projection.zig",
     "src/dsv41/dsv41_stream.zig",
-    "src/dsv41/dsv41_macro.zig",
     "src/dsv41/dsv41_packed_prefill.zig",
-    "src/dsv41/dsv41_warm.zig",
     "src/dsv41/dsv41_model_test.zig",
     "src/dsv41_forward_unit.zig",
 }
@@ -577,12 +592,10 @@ DSV41_UPPER_FILES = {
     "src/dsv41/dsv41_contract.zig",
     "src/dsv41/dsv41_drafter.zig",
     "src/dsv41/dsv41_dspark.zig",
-    "src/dsv41/dsv41_encode_plan.zig",
     "src/dsv41/dsv41_flags.zig",
     "src/dsv41/dsv41_load.zig",
     "src/dsv41/dsv41_media.zig",
     "src/dsv41/dsv41_pipelines.zig",
-    "src/dsv41/dsv41_plan.zig",
     "src/dsv41/dsv41_prefix.zig",
     "src/dsv41/dsv41_sample_plan.zig",
     "src/dsv41/dsv41_sched.zig",
@@ -590,8 +603,7 @@ DSV41_UPPER_FILES = {
     "src/dsv41/dsv41_state.zig",
     "src/dsv41/dsv41_thought_point.zig",
     "src/dsv41/dsv41_transfer.zig",
-    "src/dsv41/dsv41_vision.zig",
-    "src/dsv41/kld_capture.zig",
+    "src/dsv41/dsv41_warm.zig",
     "src/dsv41_unit.zig",
 }
 
@@ -1227,27 +1239,39 @@ UNITS = {
     },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
-        "allow": _make_arch_allow("qwen4", QWEN4_FORWARD_FILES),
+        "allow": _make_arch_allow("qwen4", QWEN4_FORWARD_FILES | QWEN4_ATTN_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch model/serving unit (Wave C1a)",
+        "target_note": "isolated arch model/serving unit (Wave C1a/C3c)",
     },
     "qwen4_forward": {
         "root": "src/qwen4/forward_unit.zig",
-        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES),
+        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES | QWEN4_ATTN_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch forward compute unit (Wave C1a)",
+        "target_note": "isolated arch trunk/GDN/HC/MTP/MoE compute unit (Wave C3c)",
+    },
+    "qwen4_attn": {
+        "root": "src/qwen4/attn_unit.zig",
+        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES | QWEN4_FORWARD_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch attention + QSA compute unit (Wave C3c)",
     },
     "dsv41": {
         "root": "src/dsv41/unit.zig",
-        "allow": _make_arch_allow("dsv41", DSV41_FORWARD_FILES),
+        "allow": _make_arch_allow("dsv41", DSV41_FORWARD_FILES | DSV41_KLD_AUX_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch model/serving unit (Wave C1a)",
+        "target_note": "isolated arch model/serving unit (Wave C1a/C3c)",
     },
     "dsv41_forward": {
         "root": "src/dsv41/forward_unit.zig",
-        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES),
+        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES | DSV41_KLD_AUX_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch forward compute unit (Wave C1a)",
+        "target_note": "isolated arch forward compute unit (Wave C1a/C3c)",
+    },
+    "dsv41_kld_aux": {
+        "root": "src/dsv41/kld_aux_unit.zig",
+        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES | DSV41_FORWARD_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch KLD capture + plan + macro/snapshot unit (Wave C3c)",
     },
     "step5": {
         "root": "src/step5/unit.zig",
@@ -1384,8 +1408,10 @@ UNIT_ORDER = (
     "expert_io_tp",
     "qwen4",
     "qwen4_forward",
+    "qwen4_attn",
     "dsv41",
     "dsv41_forward",
+    "dsv41_kld_aux",
     "step5",
     "step5_forward",
     "mistral5",

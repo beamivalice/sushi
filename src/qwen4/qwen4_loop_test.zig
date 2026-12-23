@@ -2257,9 +2257,9 @@ test "qwen4_moe: fused loraUpPairSwigluStacked / loraUpPairSwiglu matches unfuse
     tr.config.shared_expert_intermediate_size = @intCast(SH);
 
     const Case = enum { stacked_with_router_off, zero_slice_coda, gate_only, up_only, non_adjacent };
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
 
     // Test direct `applySharedGateUpSwiglu` parity against unfused `applyStackedMidUpInto(sg) + applyStackedMidUpInto(su) + swiglu(sg, su)`
     // across decode (`L=1`), verify (`L=8`), and joined 24-row (`L=24`) shapes.
@@ -2565,7 +2565,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                     try testing.expectEqual(want_eligible, qwen4_forward.qwen4VerifyRowsEligible(ld.xfm, tok_rows[0..n_slots], ctxs[0..n_slots]));
 
                     const gdn_before = qwen4_common.mtp_verify_gdn_rows_calls;
-                    const attn_before = qwen4_common.mtp_verify_attn_rows_calls;
+                    const attn_before = qwen4_common.shared().mtp_verify_attn_rows_calls;
                     const lm_before = qwen4_common.mtp_verify_lmhead_rows_calls;
 
                     var out_logits: [4]mlx.mlx_array = @splat(.{ .ctx = null });
@@ -2595,11 +2595,11 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                     errdefer std.debug.print("[loop verify] widths={any} joined GDN/attention/head={d}/{d}/{d}\n", .{
                         sc.widths,
                         qwen4_common.mtp_verify_gdn_rows_calls -% gdn_before,
-                        qwen4_common.mtp_verify_attn_rows_calls -% attn_before,
+                        qwen4_common.shared().mtp_verify_attn_rows_calls -% attn_before,
                         qwen4_common.mtp_verify_lmhead_rows_calls -% lm_before,
                     });
                     try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn_before);
-                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn_before);
+                    try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn_before);
                     try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm_before);
 
                     // For `total <= 16` (BF16 joined arm): MUST match solo BIT-FOR-BIT across mixed `seq=1+7` and mixed thinking masks!

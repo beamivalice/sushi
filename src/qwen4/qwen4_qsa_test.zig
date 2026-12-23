@@ -1169,13 +1169,13 @@ test "qsaBatchedGatherOn matches the arm's switches" {
     try std.testing.expect(qsaBatchedGatherOn(1));
     try std.testing.expect(!qsaBatchedGatherOn(4));
     qwen4_qsa_attn.qsa_verify_gather_override = true;
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{ .attn_qsa = true };
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{ .attn_qsa = true };
     try std.testing.expect(!qsaBatchedGatherOn(1));
-    qwen4_common.qwen4_standin_override = .{ .attn_sdpa = true };
+    qwen4_common.shared().qwen4_standin_override = .{ .attn_sdpa = true };
     try std.testing.expect(!qsaBatchedGatherOn(1));
-    qwen4_common.qwen4_standin_override = .{};
+    qwen4_common.shared().qwen4_standin_override = .{};
     try std.testing.expect(qsaBatchedGatherOn(1));
 }
 

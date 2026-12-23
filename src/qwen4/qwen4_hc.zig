@@ -574,7 +574,7 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
             row.pending = null;
         }
     }
-    @import("../verify_moe.zig").mtp_verify_kernel_calls[1] +%= 1;
+    @import("../verify_moe.zig").shared().mtp_verify_kernel_calls[1] +%= 1;
     const Once = struct {
         var logged = false;
     };
@@ -825,7 +825,7 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
     // Scope each wide `[B, S, hc*H]` stage tightly so dead 80 MB intermediates release before the next stage allocates.
     const gv = blk_gv: {
         const value = blk_val: {
-            if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
+            if (qwen4_common.shared().qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
 
             const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
             var key_raw: mlx.mlx_array = undefined;
@@ -973,7 +973,7 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_add(&out, gv, conv_act, self.s));
-    if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_out, out);
+    if (qwen4_common.shared().qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_out, out);
     return out;
 }
 

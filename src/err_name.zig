@@ -1817,8 +1817,10 @@ pub const Known = error{
     Step5ModelMissing,
     Step5SlabLayoutUnsupported,
     Step5TowerUnbilled,
+    SumsMismatch,
     SumsMissing,
     SumsUnexpected,
+    TestInterrupted,
     UnknownStep5Tensor,
     // Catch-all for unmapped cross-unit errors (original name preserved in `last()`).
     EngineFailed,

@@ -1004,7 +1004,7 @@ pub fn windowRow(sc: *Scope, ctx: AttnCtx, ly: *const Layer, proj: A, rope: A, p
 /// What a block lends its attention to fold the hyper-connection work around it: the stage's mixes `z`, which a launch
 /// splits beside its own work (`out` is set where one did), and the stream `x`, which the output projection's finish
 /// then expands when `allow_expand` is true (`expanded` is set, and the attention returns `[L, hc, dim]` in place of `[L, dim]`).
-pub const RideSplit = struct { z: A, out: *?qat_mod.Split, x: A, expanded: *bool, allow_expand: bool = true };
+pub const RideSplit = types.RideSplit;
 
 /// The expand an output projection's finish is asked for; `done` where one served it.
 const ExpandReq = struct { e: exl3.project_rows.Expand, done: bool = false };
