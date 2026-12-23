@@ -134,7 +134,7 @@ pub const MediaEncode = struct {
             return .{ .embeddings = null, .skipped_rows = self.skip.rows };
         }
         const cfg = req.model.config.?;
-        if (req.error_name) |name| {
+        if (req.errorName()) |name| {
             if (std.mem.eql(u8, name, encode_cancelled_error)) return error.Cancelled;
             if (std.mem.eql(u8, name, image_undecodable_error)) {
                 refusal.* = MediaRefusal.init(false, "image {d} could not be decoded: the payload is not a readable JPEG, PNG, GIF, BMP or WebP image", .{self.skip.images + req.failed_image + 1});
@@ -178,6 +178,7 @@ pub const MediaEncode = struct {
         self.req.result = null;
         if (self.req.error_name) |name| allocator.free(name);
         self.req.error_name = null;
+        self.req.error_fallback_len = 0;
         allocator.free(self.pix);
         allocator.free(self.vids);
         allocator.free(self.order);
@@ -284,6 +285,10 @@ pub const VisionEncodeRequest = struct {
     available_bytes: u64 = 0,
     /// Output: error name on failure. Owned by `allocator`; caller frees.
     error_name: ?[]const u8 = null,
+    /// Inline fallback buffer used if `allocator.dupe` fails under OOM so critical error names
+    /// (`OutOfMemory`, `Cancelled`, `TransientCapExceeded`) are never dropped.
+    error_buf: [64]u8 = undefined,
+    error_fallback_len: usize = 0,
     /// Output: which image (an index into `images`) `image_undecodable_error` names.
     failed_image: usize = 0,
     /// Output: number of images fulfilled from the per-model host-RAM vision embedding cache.
@@ -296,6 +301,12 @@ pub const VisionEncodeRequest = struct {
     allocator: std.mem.Allocator,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,
+
+    pub fn errorName(self: *const VisionEncodeRequest) ?[]const u8 {
+        if (self.error_name) |name| return name;
+        if (self.error_fallback_len > 0) return self.error_buf[0..self.error_fallback_len];
+        return null;
+    }
 };
 
 fn estimatedDecodedPatchBytes(src: VisionImagePixels, config: ?*const model_mod.ModelConfig) u64 {
@@ -788,7 +799,15 @@ fn finishVisionRequest(ctx: EncodeContext, req: *VisionEncodeRequest, err_name: 
     req.done_mu.lockUncancelable(ctx.io);
     defer req.done_mu.unlock(ctx.io);
     if (req.error_name) |old| req.allocator.free(old);
-    req.error_name = req.allocator.dupe(u8, err_name) catch null;
+    req.error_name = null;
+    req.error_fallback_len = 0;
+    if (req.allocator.dupe(u8, err_name)) |owned| {
+        req.error_name = owned;
+    } else |_| {
+        const n = @min(err_name.len, req.error_buf.len);
+        @memcpy(req.error_buf[0..n], err_name[0..n]);
+        req.error_fallback_len = n;
+    }
     req.done = true;
     req.done_cond.broadcast(ctx.io);
 }
@@ -1035,4 +1054,38 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     try testing.expectEqual(EncodeRun.Step.done, enc3.step());
     try @import("test_expect.zig").expectError(error.Cancelled, enc3.finish(&refusal));
     try testing.expect(!mlx.errorPending());
+}
+
+test "vision_queue: finishVisionRequest preserves OutOfMemory and Cancelled even when req.allocator fails" {
+    comptime mt.verifyCompatibilityPredicates();
+    const Failing = std.testing.FailingAllocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var fa = Failing.init(testing.allocator, .{ .fail_index = 0 });
+    const fail_alloc = fa.allocator();
+
+    var cfg: ModelConfig = .{ .model_type = "qwen3_vl", .qv_heads = 16, .qv_patch = 16, .qv_merge = 2, .qv_temporal_patch = 2 };
+    const imgs = [_]chat_mod.ImageData{.{ .pixels = "x", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 }};
+    const blocks = [_]MediaBlock{.{ .kind = .image, .rows = 1 }};
+    const media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
+
+    // Simulate a failed encode whose request allocator is exhausted when recording "OutOfMemory".
+    var enc: MediaEncode = .{
+        .ctx = .{ .allocator = fail_alloc, .io = io },
+        .d = &media,
+        .skip = .{},
+        .images = &imgs,
+        .videos = &.{},
+        .rows = 1,
+        .req = .{ .model = .{ .config = &cfg }, .images = &.{}, .allocator = fail_alloc },
+    };
+    enc.run = EncodeRun.begin(enc.ctx, &enc.req);
+    enc.run.?.state = .over;
+    defer enc.end();
+
+    finishVisionRequest(enc.ctx, &enc.req, "OutOfMemory");
+    var refusal: ?MediaRefusal = null;
+    try @import("test_expect.zig").expectError(error.OutOfMemory, enc.finish(&refusal));
+
+    finishVisionRequest(enc.ctx, &enc.req, encode_cancelled_error);
+    try @import("test_expect.zig").expectError(error.Cancelled, enc.finish(&refusal));
 }
