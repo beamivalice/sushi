@@ -152,6 +152,7 @@ const allowed_dsv_forward = [_][]const u8{
 };
 
 const allowed_dsv_snapshot = [_][]const u8{
+    "src/dsv41/dsv41_forward_call.zig",
     "src/dsv41/dsv41_loop.zig",
     "src/dsv41/dsv41_model.zig",
     "src/dsv41/dsv41_moe.zig",

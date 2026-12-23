@@ -124,7 +124,6 @@ const decoupled_low_leaves = [_][]const u8{
 const allowed_attn_qwen4 = [_][]const u8{
     "src/qwen4/qwen4_common.zig",
     "src/qwen4/qwen4_attn_kernels.zig",
-    "src/qwen4/qwen4_gdn.zig",
     "src/qwen4/qwen4_qsa.zig",
     "src/qwen4/qwen4_qsa_attn.zig",
     "src/qwen4/qwen4_qsa_gather.zig",
@@ -138,6 +137,7 @@ const allowed_moe_qwen4 = [_][]const u8{
 const allowed_mtp_qwen4 = [_][]const u8{
     "src/qwen4/qwen4_common.zig",
     "src/qwen4/qwen4_attn.zig",
+    "src/qwen4/qwen4_attn_call.zig",
     "src/qwen4/qwen4_moe.zig",
     "src/qwen4/qwen4_hc.zig",
     "src/qwen4/qwen4_qsa_state.zig",

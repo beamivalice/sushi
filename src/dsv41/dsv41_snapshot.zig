@@ -7,8 +7,8 @@ const mlx = @import("../tensor.zig");
 const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
-const moe_mod = @import("dsv41_moe.zig");
-const dsv41_model = @import("dsv41_model.zig");
+const moe_mod = @import("dsv41_forward_call.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 const core = @import("../tensor/core.zig");
 

@@ -4,7 +4,7 @@ const dsv41_model = @import("dsv41_forward_call.zig");
 const dsv41_weights = @import("dsv41_types.zig");
 const dsv41_forward = @import("dsv41_forward_call.zig");
 const dsv41_snapshot = @import("dsv41_forward_call.zig");
-const dsv41_warm = @import("dsv41_forward_call.zig");
+const dsv41_warm = @import("dsv41_warm.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_stream = @import("dsv41_forward_call.zig");
@@ -525,40 +525,7 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     const plans = plan_list.items;
     const plan_api = @import("../tensor/plan/plan_api.zig");
     if (plan_api.dryWarmEligibleNow(true, m.plans != null, tp.on())) {
-        const p = m.plans.?;
-        try p.releaseAliasLease();
-        {
-            const dry = plan_api.DryMakesGuard.begin();
-            defer dry.end();
-            var session = try dsv41_plan.DrySession.init(m, m.gpa, p.reach);
-            defer session.deinit();
-            const WideKey = struct { rows: usize, n: usize, ced_skip: bool };
-            var seen: std.AutoHashMapUnmanaged(WideKey, void) = .empty;
-            defer seen.deinit(m.gpa);
-            for (plans) |plan| {
-                const chunks = if (plan[1] == 0) plan[0..1] else plan[0..2];
-                if (!planFits(chunks, eff_width)) continue;
-                var pos: usize = 0;
-                for (chunks, 0..) |w, i| {
-                    const ahead_min = if (i + 1 < chunks.len) chunks[i + 1] else 0;
-                    const ced_skip = m.ced_split != null and tailUnread(m.cfg.window, w, ahead_min, false);
-                    const n_at = @min(pos, p.reach -| w);
-                    const key: WideKey = .{ .rows = w, .n = n_at, .ced_skip = ced_skip };
-                    const gop = try seen.getOrPut(m.gpa, key);
-                    if (!gop.found_existing) {
-                        try session.runProbe(.{
-                            .phase = .wide,
-                            .rows = w,
-                            .n = n_at,
-                            .want = .last,
-                            .ced_skip = ced_skip,
-                            .route_spec = m.route_spec,
-                        }, .spread);
-                    }
-                    pos += w;
-                }
-            }
-        }
+        try dsv41_plan.dryWarmWidePlans(m, m.plans.?, plans, eff_width);
         try self.resetCache();
         return;
     }
@@ -1214,7 +1181,7 @@ pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head
     defer dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(1);
     defer mlx.engine.phase(0);
-    try @import("dsv41_plan.zig").runJoined(m, segs, eff_lazy, out_views);
+    try dsv41_plan.runJoined(m, segs, eff_lazy, out_views);
 }
 
 fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool) !mlx.mlx_array {
@@ -1290,7 +1257,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
     if (dsv41_forward.needsFullMarkovHead(m, false)) try dsv41_forward.ensureFullMarkovHead(m);
-    if (planned) return @import("dsv41_plan.zig").runDraftBatch(m, reqs, t1s, widths, out_drafts);
+    if (planned) return dsv41_plan.runDraftBatch(m, reqs, t1s, widths, out_drafts);
     try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
 }
 
@@ -1418,7 +1385,7 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
     defer dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(4);
     defer mlx.engine.phase(0);
-    if (planned) return @import("dsv41_plan.zig").runFinishVerifyJoined(m, reqs, accepteds);
+    if (planned) return dsv41_plan.runFinishVerifyJoined(m, reqs, accepteds);
     try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
 }
 
@@ -1464,7 +1431,7 @@ fn dsv41DraftMeasuredHeads(
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
     if (dsv41_forward.needsFullMarkovHead(m, heads_wanted == .full)) try dsv41_forward.ensureFullMarkovHead(m);
-    if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, heads_wanted, limit, meter);
+    if (m.plans != null) return dsv41_plan.runDraft(m, t1, heads_wanted, limit, meter);
     return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
 }
 
@@ -1502,7 +1469,7 @@ pub fn dsv41DraftMeasuredSampled(
     defer mlx.engine.phase(0);
     if (dsv41_forward.needsFullMarkovHead(m, true)) try dsv41_forward.ensureFullMarkovHead(m);
     const dsamp: dsv41_forward.DraftSample = .{ .sampling = sampling, .draw_root = draw_root, .draw_base = draw_base };
-    if (m.plans != null) return @import("dsv41_plan.zig").runDraftSampled(m, t1, limit, dsamp, meter);
+    if (m.plans != null) return dsv41_plan.runDraftSampled(m, t1, limit, dsamp, meter);
     return dsv41_forward.draftMeasuredSampled(m, t1, limit, dsamp, meter);
 }
 
@@ -1553,7 +1520,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     _ = dsv41_model.ownBegin(m);
     mlx.engine.phase(3);
     defer mlx.engine.phase(0);
-    const verified = if (m.plans != null) @import("dsv41_plan.zig").runVerify(m, ids) else dsv41_forward.verify(m, ids);
+    const verified = if (m.plans != null) dsv41_plan.runVerify(m, ids) else dsv41_forward.verify(m, ids);
     dsv41_model.ownEnd(m, self.s);
     const all = try verified;
     defer _ = mlx.mlx_array_free(all);
@@ -1599,14 +1566,14 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
         mlx.engine.phase(4);
         defer mlx.engine.phase(0);
         if (m.plans != null)
-            try @import("dsv41_plan.zig").runFinishVerify(m, accepted)
+            try dsv41_plan.runFinishVerify(m, accepted)
         else
             try dsv41_forward.finishVerify(m, accepted);
     }
     ctx.cache.step = (try dsv41_model.ensureState(m)).n;
 }
 
-const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 const dsv41_macro = @import("dsv41_forward_call.zig");
 
 fn reqIdOf(req: ?*dsv41_model.Request) u64 {

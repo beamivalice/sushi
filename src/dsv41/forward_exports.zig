@@ -12,27 +12,28 @@ const model_handle = @import("../model_handle.zig");
 const expert_stream = @import("../expert_stream_types.zig");
 const round_meter = @import("../round_meter.zig");
 const ablation = @import("../ablation.zig");
+const exl3 = @import("sushi_trellis");
 const shared_cell = @import("../shared_cell.zig");
 const unit_call = @import("../unit_call.zig");
 
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
+const qat_mod = @import("dsv41_qat.zig");
 const loop_mod = @import("dsv41_loop.zig");
 const types = @import("dsv41_types.zig");
 const fwd_call = @import("dsv41_forward_call.zig");
 const policy_exports = @import("forward_host_policy_exports.zig");
 
 const dsv41_kernels = @import("dsv41_kernels.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
 const dsv41_mla = @import("dsv41_mla.zig");
+const dsv41_mla_joined = @import("dsv41_mla_joined.zig");
 const dsv41_moe = @import("dsv41_moe.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
-const dsv41_snapshot = @import("dsv41_snapshot.zig");
 const dsv41_mode = @import("dsv41_mode.zig");
-const dsv41_macro = @import("dsv41_macro.zig");
 const dsv41_packed_prefill = @import("dsv41_packed_prefill.zig");
-const dsv41_warm = @import("dsv41_warm.zig");
 const dsv41_projection = @import("dsv41_projection.zig");
 const dsv41_stream = @import("dsv41_stream.zig");
 
@@ -41,7 +42,7 @@ const S = sc_mod.S;
 const Scope = sc_mod.Scope;
 const Config = cfg_mod.Config;
 const State = store_mod.State;
-const Slot = store_mod.Slot;
+const LState = store_mod.LState;
 
 const Model = types.Model;
 const Request = types.Request;
@@ -57,13 +58,26 @@ const Draft = types.Draft;
 const Heads = types.Heads;
 const DraftSample = types.DraftSample;
 const LocalWidth = types.LocalWidth;
-const WarmScope = types.WarmScope;
 const MoeCtx = types.MoeCtx;
 const PipeCtx = types.PipeCtx;
 const EngramShard = types.EngramShard;
 const HcExpandMode = types.HcExpandMode;
 const StreamOpaque = types.StreamOpaque;
 const StqStreamOpaque = types.StqStreamOpaque;
+const StartStreams = types.StartStreams;
+const Routes = types.Routes;
+const RouteSplit = types.RouteSplit;
+const MarkovRowOut = types.MarkovRowOut;
+const HcMix = types.HcMix;
+const HcPre = types.HcPre;
+const HcPrev = types.HcPrev;
+const RideSplit = types.RideSplit;
+const WarmSpec = types.WarmSpec;
+const AttnCtx = types.AttnCtx;
+const BosBias = types.BosBias;
+const Hc = types.Hc;
+const Shared = types.Shared;
+const SharedOp = types.SharedOp;
 
 pub const dsv41_forward_cells = .{
     types.state_ids_cell,
@@ -197,6 +211,24 @@ pub const fns = struct {
     pub fn imageRows(m: *const Model, ids: []const u32) usize {
         return dsv41_model.imageRows(m, ids);
     }
+    pub fn splicesRows(m: *const Model, ids: []const u32, vision: ?VisionRows) bool {
+        return dsv41_model.splicesRows(m, ids, vision);
+    }
+    pub fn spliceImage(sc: *Scope, m: *const Model, ids: []const u32, id_arr: A, vr: VisionRows, emb: *A) anyerror!A {
+        return dsv41_model.spliceImage(sc, m, ids, id_arr, vr, emb);
+    }
+    pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?ablation.Active) anyerror!StartStreams {
+        return dsv41_model.startStreams(sc, m, emb, L, active);
+    }
+    pub fn convergedRows(cur: A, prev: A, threshold: f32, s: S) anyerror!bool {
+        return dsv41_model.convergedRows(cur, prev, threshold, s);
+    }
+    pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) anyerror!void {
+        return dsv41_model.runLayers(m, p, from, to);
+    }
+    pub fn reportChunk(m: *Model, L: usize) void {
+        dsv41_model.reportChunk(m, L);
+    }
     pub fn attachLoopWithFolded(m: *Model, ex: *const loop_mod.Loaded, depth: usize, loop_dir: ?[]const u8, pack_dir: ?[]const u8, spec: loop_mod.LoopSpec) anyerror!void {
         return dsv41_model.attachLoopWithFolded(m, ex, depth, loop_dir, pack_dir, spec);
     }
@@ -244,6 +276,9 @@ pub const fns = struct {
     pub fn joinedUndoWidth(cap: usize, window: usize, rows: usize) usize {
         return dsv41_forward.joinedUndoWidth(cap, window, rows);
     }
+    pub fn draftHeads(m: *Model, t1: u32, heads_wanted: Heads) anyerror!Draft {
+        return dsv41_forward.draftHeads(m, t1, heads_wanted);
+    }
     pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*round_meter.RoundMeter) anyerror!Draft {
         return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     }
@@ -287,53 +322,6 @@ pub const fns = struct {
         return dsv41_forward.extendState(m, ids, span, vision, ahead);
     }
 
-    // ── dsv41_snapshot ──
-    pub fn slotCount(m: *const Model) usize {
-        return dsv41_snapshot.slotCount(m);
-    }
-    pub fn captureState(m: *Model, out: []Slot) anyerror!void {
-        return dsv41_snapshot.captureState(m, out);
-    }
-    pub fn captureStateOmittingOffloadComp(m: *Model, out: []Slot) anyerror!void {
-        return dsv41_snapshot.captureStateOmittingOffloadComp(m, out);
-    }
-    pub fn captureStateShared(m: *Model, out: []Slot) anyerror!void {
-        return dsv41_snapshot.captureStateShared(m, out);
-    }
-    pub fn freeSlot(sl: *Slot) void {
-        dsv41_snapshot.freeSlot(sl);
-    }
-    pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool, n: usize, ids: []const u32) anyerror!void {
-        return dsv41_snapshot.restoreStateWithDspark(m, slots, saved_has_ds, n, ids);
-    }
-    pub fn restoreBegin(m: *Model, pos: usize) anyerror!void {
-        return dsv41_snapshot.restoreBegin(m, pos);
-    }
-    pub fn restoreDest(m: *Model, snap_li: usize, field: u1, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) anyerror![]u8 {
-        return dsv41_snapshot.restoreDest(m, snap_li, field, row, dtype, shape);
-    }
-    pub fn restoreEnd(m: *Model, pos: usize, ids: []const u32, counts: []const [2]usize) anyerror!void {
-        return dsv41_snapshot.restoreEnd(m, pos, ids, counts);
-    }
-    pub fn packRestoredState(gpa: std.mem.Allocator, m: *Model, st: *const State) anyerror![]u8 {
-        return dsv41_snapshot.packRestoredState(gpa, m, st);
-    }
-    pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: bool) anyerror![]u8 {
-        return dsv41_snapshot.packState(gpa, m, st, scrub);
-    }
-    pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32, src: []const u8) anyerror!void {
-        return dsv41_snapshot.unpackRestoredState(m, pos, goal, hist, src);
-    }
-    pub fn storesExceed(m: *const Model, reach: usize) bool {
-        return dsv41_snapshot.storesExceed(m, reach);
-    }
-    pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) anyerror!void {
-        return dsv41_snapshot.rollbackState(m, slots, n, ids);
-    }
-    pub fn captureLiveShared(m: *Model, fixed: []const Slot, n: usize, out: []Slot) anyerror!void {
-        return dsv41_snapshot.captureLiveShared(m, fixed, n, out);
-    }
-
     // ── dsv41_mode ──
     pub fn dsparkSharded(m: *const Model) bool {
         return dsv41_mode.dsparkSharded(m);
@@ -348,17 +336,6 @@ pub const fns = struct {
         return dsv41_mode.prewarmAdaptivePsos(m);
     }
 
-    // ── dsv41_macro ──
-    pub fn macroChunkMaxFor(xfm: *const trunk_mod.Trunk, ctx: *const trunk_mod.ForwardCtx, base_step: usize) usize {
-        return dsv41_macro.chunkMaxFor(xfm, ctx, base_step);
-    }
-    pub fn macroCanRun(m: *const Model, n: usize, vision: ?VisionRows, engine: ?*expert_stream.Engine) bool {
-        return dsv41_macro.canRun(m, n, vision, engine);
-    }
-    pub fn macroRunWithAhead(m: *Model, ids: []const u32, vision: ?VisionRows, want_opt: ?Want, engine: *expert_stream.Engine, ahead: []const u32) anyerror!A {
-        return dsv41_macro.runWithAhead(m, ids, vision, want_opt, engine, ahead);
-    }
-
     // ── dsv41_packed_prefill ──
     pub fn packedMaxTokens(xfm: *const trunk_mod.Trunk) usize {
         return dsv41_packed_prefill.packedMaxTokens(xfm);
@@ -370,20 +347,6 @@ pub const fns = struct {
         return dsv41_packed_prefill.forwardPrefillRows(xfm, token_rows, ctxs, rows);
     }
 
-    // ── dsv41_warm ──
-    pub fn warmKernelsFor(m: *Model, scope: WarmScope) anyerror!void {
-        return dsv41_warm.warmKernelsFor(m, scope);
-    }
-    pub fn warmLentRoutes(m: *Model) anyerror!void {
-        return dsv41_warm.warmLentRoutes(m);
-    }
-    pub fn warmOwnGreedyHead(m: *Model) anyerror!void {
-        return dsv41_warm.warmOwnGreedyHead(m);
-    }
-    pub fn warmBudget(m: *const Model, rows: usize) anyerror!void {
-        return dsv41_warm.warmBudget(m, rows);
-    }
-
     // ── dsv41_projection ──
     pub fn dropSide(side: u1) void {
         dsv41_projection.dropSide(side);
@@ -391,8 +354,25 @@ pub const fns = struct {
     pub fn warmDirection(s: mlx.mlx_stream, active: ablation.Active) anyerror!void {
         return dsv41_projection.warmDirection(s, active);
     }
+    pub fn projectionHasSpans() bool {
+        return dsv41_projection.shared().spans.len != 0;
+    }
 
-    // ── dsv41_kernels queries ──
+    // ── dsv41_weights ──
+    pub fn hcMixSplitZ(sc: *Scope, z: A, c: *const Config) anyerror!qat_mod.Split {
+        return dsv41_weights.hcMixSplitZ(sc, z, c);
+    }
+    pub fn appendStateArrays(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) anyerror!void {
+        return dsv41_weights.appendStateArrays(gpa, ev, ls);
+    }
+    pub fn hcExpand(sc: *Scope, fused: bool, x: A, y: A, post: A, comb: A) anyerror!A {
+        return dsv41_weights.hcExpand(sc, fused, x, y, post, comb);
+    }
+    pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc, norm_w: A) anyerror!HcPre {
+        return dsv41_weights.hcPre(sc, c, fused, hc_mix_nax, x, ex, cpre, hc, norm_w);
+    }
+
+    // ── dsv41_kernels queries & helpers ──
     pub fn attnFusedFits(h: usize, d: usize) bool {
         return dsv41_kernels.attnFusedFits(h, d);
     }
@@ -417,8 +397,29 @@ pub const fns = struct {
     pub fn hcExpandProbed() bool {
         return dsv41_kernels.hcExpandProbed();
     }
+    pub fn hcEps(sc: *Scope, rms_eps: f32, hc_eps: f32) anyerror!A {
+        return dsv41_kernels.hcEps(sc, rms_eps, hc_eps);
+    }
+    pub fn globalPickU32Rows(sc: *Scope, gathered: A, rows: usize) anyerror!A {
+        return dsv41_kernels.globalPickU32Rows(sc, gathered, rows);
+    }
+    pub fn localMaxIdxMasked(sc: *Scope, logits: A, vocab_lo: u32, mask: ?A) anyerror!A {
+        return dsv41_kernels.localMaxIdxMasked(sc, logits, vocab_lo, mask);
+    }
+    pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) anyerror!MarkovRowOut {
+        return dsv41_kernels.markovRow(sc, logits, head, embed, prev, hout, cw, k);
+    }
+    pub fn markovRowMasked(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: A) anyerror!MarkovRowOut {
+        return dsv41_kernels.markovRowMasked(sc, logits, head, embed, prev, hout, cw, k, mask);
+    }
+    pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32, z: A, hc: usize, iters: usize, eps: A) anyerror!RouteSplit {
+        return dsv41_kernels.routeSplit(sc, logits, bias, k, norm, scale, z, hc, iters, eps);
+    }
+    pub fn topkIndicesSplit(sc: *Scope, x: A, k: usize, splits: usize) anyerror!A {
+        return dsv41_kernels.topkIndicesSplit(sc, x, k, splits);
+    }
 
-    // ── dsv41_mla queries ──
+    // ── dsv41_mla & dsv41_mla_joined ──
     pub fn indexStreams() usize {
         return dsv41_mla.indexStreams();
     }
@@ -434,6 +435,18 @@ pub const fns = struct {
     pub fn dsparkNaxFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused: bool) bool {
         return dsv41_mla.dsparkNaxFits(c, act, attn_nax, fused);
     }
+    pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usize, sh: *Shared, span: usize, ride: ?RideSplit) anyerror!A {
+        return dsv41_mla.attention(sc, ctx, st, li, h, p0, sh, span, ride);
+    }
+    pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize, kv_in: A, sh: *Shared, pre_proj: ?[2]A) anyerror!void {
+        return dsv41_mla.compress(sc, ctx, st, li, x, p0, kv_in, sh, pre_proj);
+    }
+    pub fn warmDedupPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, head_dim: usize, act: mlx.mlx_dtype) anyerror!void {
+        return dsv41_mla_joined.warmDedupPipelines(gpa, s, head_dim, act);
+    }
+    pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSpec) anyerror!void {
+        return dsv41_mla_joined.warmSpanPipelines(gpa, s, spec);
+    }
 
     // ── dsv41_moe ──
     pub fn pipeDrain(pc: PipeCtx) anyerror!void {
@@ -444,6 +457,15 @@ pub const fns = struct {
     }
     pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A) anyerror!A {
         return dsv41_moe.engramApply(sc, ctx, e, x, rows);
+    }
+    pub fn engramWrite(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A, img: A) anyerror!A {
+        return dsv41_moe.engramWrite(sc, ctx, e, x, rows, img);
+    }
+    pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mix: ?*HcMix, queued: bool) anyerror!Routes {
+        return dsv41_moe.router(sc, ctx, li, h, img, bos, mix, queued);
+    }
+    pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) anyerror!A {
+        return dsv41_moe.stqRoutedEarly(sc, dec, limit, rb, x, slots, wts, sh_op, early, keep);
     }
 
     // ── dsv41_stream ──

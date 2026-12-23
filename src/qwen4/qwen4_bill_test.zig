@@ -99,10 +99,10 @@ pub fn qsaScoreFusedOffGuard() struct {
 /// The incidents these bills reproduce ran an engine that rebuilt the whole kv8 cache per layer.
 pub fn qsaWholeRebuildGuard() struct {
     pub fn deinit(_: @This()) void {
-        qwen4_qsa_state.qsa_attn_kernel_override = null;
+        qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
     }
 } {
-    qwen4_qsa_state.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     return .{};
 }
 
@@ -1180,9 +1180,9 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     // A short prompt never rebuilds more than it stores.
     try t.expectEqual(@as(u64, 1000) * layer_bytes, kvDequantScratchBytes(&cfg, 1000, 16));
     // Either kill switch brings the whole-cache rebuild (the generic term) back.
-    qwen4_qsa_state.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
-    qwen4_qsa_state.qsa_attn_kernel_override = null;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
     qwen4_qsa_gather.qsa_gather_override = false;
     defer qwen4_qsa_gather.qsa_gather_override = null;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));

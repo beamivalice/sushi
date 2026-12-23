@@ -1456,7 +1456,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
             defer _ = mlx.mlx_array_free(k_arr);
             try mlx.check(mlx.mlx_floor_divide(&lhs_idx, order, k_arr, self.s));
         } else {
-            verify_moe.mtp_verify_kernel_calls[2] +%= 1;
+            verify_moe.shared().mtp_verify_kernel_calls[2] +%= 1;
             const Once = struct {
                 var logged = false;
             };

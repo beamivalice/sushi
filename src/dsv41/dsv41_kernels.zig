@@ -431,13 +431,7 @@ pub fn gateLogits(sc: *Scope, x: A, w: A) !A {
 }
 
 /// `logits` (f32 `[L, E]`, the router's pre-score output) rides along for a streamed layer's lossy pick.
-pub const Routes = struct {
-    idx: A,
-    wts: A,
-    logits: A = .{ .ctx = null },
-    /// The slots of a resident layer's bank for `idx` (int32 `[L, k]`), when the router made them.
-    local: A = .{ .ctx = null },
-};
+pub const Routes = types.Routes;
 
 /// The `k` experts of each row of `logits` `[L, E]` (E <= 1024, k <= `ROUTE_MAX_K`): picked by sqrt-softplus score
 /// plus `bias` (`[1, E]` or `[L, E]`, f32), best first, an equal score to the lower expert; weighted by the unbiased
@@ -458,7 +452,7 @@ pub fn route(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32) !
 /// A simdgroup hands its `k` best to the pick, so `k` is at most its lanes.
 pub const ROUTE_MAX_K: usize = 32;
 
-pub const RouteSplit = struct { routes: Routes, split: HcSplit, scores: A = .{ .ctx = null } };
+pub const RouteSplit = types.RouteSplit;
 
 /// `route` and `hcSplitZ(z)` in one launch.
 pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32, z: A, hc: usize, iters: usize, eps: A) !RouteSplit {
@@ -3290,7 +3284,7 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     return .{ .row = r.row, .pick = pick[0], .conf = r.conf };
 }
 
-const MarkovRowOut = struct { row: A, conf: A };
+pub const MarkovRowOut = types.MarkovRowOut;
 
 fn markovRowImpl(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: ?A) !MarkovRowOut {
     const tg: usize = 256;

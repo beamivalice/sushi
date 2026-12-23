@@ -851,7 +851,7 @@ fn gatherQsa256Impl(
         return out;
     }
     const engaged_bit: u5 = qsaEngagedBit(.prefill_gather, qs[2]) + @as(u5, if (use_nax) 16 else 0);
-    if (qwen4_qsa_state.qsa_engaged_bits.take(engaged_bit)) {
+    if (qwen4_qsa_state.shared().qsa_engaged_bits.take(engaged_bit)) {
         const tgmem: usize = if (use_nax)
             qsaNaxTgBytes(paired)
         else if (use_tiled)
@@ -2215,7 +2215,7 @@ test "gatherQsa256: stock then NAX each fire one engaged line" {
     defer qsa_gather_override = null;
     const saved_nax = qsa_nax_override;
     defer qsa_nax_override = saved_nax;
-    qwen4_qsa_state.qsa_engaged_bits.reset();
+    qwen4_qsa_state.shared().qsa_engaged_bits.reset();
     qsa_gather_engaged_stock = 0;
     qsa_gather_engaged_nax = 0;
     var prng = std.Random.DefaultPrng.init(0xd0);
