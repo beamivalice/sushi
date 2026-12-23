@@ -13,7 +13,7 @@
 | **Shipping total (`sushi.metallib`)** | **46** | — | **2,085 functions**, stitched via `xcrun metallib --split-module-without-linking` |
 | Test/ubench-only (`with_tests`) | +1 | `-fmetal-math-mode=safe` | `test_kernels` (`shared.test_specs` + arch `test_specs`), excluded from `zig-out/lib/sushi.metallib` |
 
-- `gen-metallib` also writes `zig-out/lib/sushi.metallib.manifest.json` (16 stock units, compiler flags, 1,506 generated kernel entries) for `insight air` and build tooling.
+- `gen-metallib` also writes `zig-out/lib/sushi.metallib.manifest.json` (17 stock units including `fence.metal`, compiler flags, 1,491 shipping generated kernel entries) for `insight air` and build tooling.
 - `build/metallib.zig:addLiteMetallib` compiles only the custom units needed by `litegpu-test` (`all`, `shared`, `dsv41`, `qwen4`), skipping all 16 heavy stock units.
 - Only `gen-metallib` builds with `build_options.metallib_codegen = true`; `sushi`, `sushi-ubench`, and test binaries set it `false` so build-time Metal codegen closures are not analyzed or linked.
 

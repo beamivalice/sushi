@@ -39,6 +39,7 @@ if ! taskpolicy -a "$ZIG" build bento -Doptimize=ReleaseFast --summary all >"$TM
 fi
 check "zig build bento produces zig-out/bin/bento" test -x zig-out/bin/bento
 check "zig build bento does not compile sushi" bash -c '! grep -q "compile exe sushi" "'"$TMP/bento-build.out"'"'
+check "zig build bento does not compile serving-only units" bash -c '! grep -qE "compile obj (host_http|host_net_tls|host_cli_ops|mcp|server_api|server_api_infer|server_api_admin|engine|scheduler|model_load_billing|media)\b" "'"$TMP/bento-build.out"'"'
 check "zig build bento -Darchs=step5 refuses incompatible subset naming -Darchs" bash -c '
   if "'"$ZIG"'" build bento -Darchs=step5 >"'"$TMP/bento-bad-archs.out"'" 2>&1; then
     exit 1
@@ -52,6 +53,8 @@ nm -u zig-out/bin/bento >"$TMP/bento.nm"
 check "bento links zero libmlxc/libmlx/libjaccl" bash -c '! grep -qiE "libmlx|libjaccl" "'"$TMP/bento.otool"'"'
 check "bento links zero libc++" bash -c '! grep -qiE "libc\+\+" "'"$TMP/bento.otool"'"'
 check "bento links zero libwebp/homebrew" bash -c '! grep -qiE "libwebp|/opt/homebrew/" "'"$TMP/bento.otool"'"'
+check "bento links zero non-system dylibs" bash -c 'test -z "$(tail -n +2 "'"$TMP/bento.otool"'" | awk "{print \$1}" | grep -v -E "^(/System/|/usr/lib/)")"'
+check "bento does not link libIOReport" bash -c '! grep -q "IOReport" "'"$TMP/bento.otool"'"'
 check "bento links Accelerate + Metal + Foundation" bash -c 'grep -q "Accelerate.framework" "'"$TMP/bento.otool"'" && grep -q "Metal.framework" "'"$TMP/bento.otool"'" && grep -q "Foundation.framework" "'"$TMP/bento.otool"'"'
 check "bento has zero undefined mlx* symbols" bash -c '! grep -qi "mlx" "'"$TMP/bento.nm"'"'
 

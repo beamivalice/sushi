@@ -61,22 +61,70 @@ else
   ok "libIOReport is not linked (bound at run time)"
 fi
 
+if echo "$LINKED" | grep -q "Accelerate.framework"; then
+  fail "Accelerate.framework is linked into $BIN (serving binary must shed Accelerate alongside bento)"
+else
+  ok "zero Accelerate.framework linkage in $BIN"
+fi
+
 if echo "$LINKED" | grep -qiE "libmlx|libmlxc|libc\+\+"; then
   fail "disallowed MLX or libc++ dylib linked into $BIN:"$'\n'"$(echo "$LINKED" | grep -iE 'libmlx|libmlxc|libc\+\+')"
 else
   ok "zero libmlx, libmlxc, and libc++ linkage in $BIN"
 fi
 
-for extra_bin in zig-out/bin/bento zig-out/bin/sushibar; do
-  if [ -x "$extra_bin" ]; then
-    EXTRA_LINKED=$(otool -L "$extra_bin" | tail -n +2)
-    if echo "$EXTRA_LINKED" | grep -qiE "libmlx|libmlxc|libc\+\+"; then
-      fail "disallowed MLX or libc++ dylib linked into $extra_bin"
+check_extra_artifact() {
+  local art="$1"
+  local kind="$2"
+  local allow_accelerate="$3"
+  local art_linked
+  art_linked=$(otool -L "$art" | tail -n +2)
+  local art_stray
+  if [ "$kind" = "dylib" ]; then
+    art_stray=$(echo "$art_linked" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/)')
+  else
+    art_stray=$(echo "$art_linked" | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/)')
+  fi
+  if [ -n "$art_stray" ]; then
+    fail "unexpected non-system dylib(s) in $art: $(echo "$art_stray" | tr '\n' ' ')"
+  else
+    ok "no non-system dylib linked in $art"
+  fi
+  if echo "$art_linked" | grep -qiE 'libwebp|libsharpyuv|/opt/homebrew/'; then
+    fail "libwebp, libsharpyuv, or /opt/homebrew/ path linked in $art"
+  else
+    ok "zero libwebp, libsharpyuv, or /opt/homebrew/ linkage in $art"
+  fi
+  if echo "$art_linked" | grep -q "IOReport"; then
+    fail "libIOReport is linked in $art"
+  else
+    ok "libIOReport is not linked in $art"
+  fi
+  if [ "$allow_accelerate" = "no" ]; then
+    if echo "$art_linked" | grep -q "Accelerate.framework"; then
+      fail "Accelerate.framework is linked in $art"
     else
-      ok "zero libmlx, libmlxc, and libc++ linkage in $extra_bin"
+      ok "zero Accelerate.framework linkage in $art"
     fi
   fi
+  if echo "$art_linked" | grep -qiE "libmlx|libmlxc|libc\+\+"; then
+    fail "disallowed MLX or libc++ dylib linked into $art"
+  else
+    ok "zero libmlx, libmlxc, and libc++ linkage in $art"
+  fi
+}
+
+for extra_bin in zig-out/bin/bento zig-out/bin/sushibar; do
+  if [ -x "$extra_bin" ]; then
+    allow_acc="yes"
+    [ "$extra_bin" = "zig-out/bin/sushibar" ] && allow_acc="no"
+    check_extra_artifact "$extra_bin" bin "$allow_acc"
+  fi
 done
+
+if [ -f zig-out/lib/libsushi_engine.dylib ]; then
+  check_extra_artifact zig-out/lib/libsushi_engine.dylib dylib no
+fi
 
 echo "== unknown flags rejected by name =="
 check_flag() {
