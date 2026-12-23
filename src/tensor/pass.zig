@@ -1842,10 +1842,6 @@ pub const Scheduler = struct {
 
     fn drainRetired(self: *Scheduler, env: ExecEnv) void {
         if (env.retired.items.len == 0) return;
-        var kept: usize = 0;
-        var batch: [64]storage.MappedStorage.PendingUnmap = undefined;
-        var batch_len: usize = 0;
-        var released_any = false;
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
             release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
@@ -1857,34 +1853,37 @@ pub const Scheduler = struct {
             }
         };
         const remover: WriterRemover = .{ .writers = &self.writers, .release_tail_borrow_fn = env.release_tail_borrow_fn };
-        const rdma_done = RdmaState.doneCached(env.rdma_cfg);
-        for (env.retired.items) |store| {
-            const pending = store.rdma.get().last();
-            if (store.seq > self.done or (pending > 0 and pending > rdma_done)) {
-                env.retired.items[kept] = store;
-                kept += 1;
-                continue;
-            }
-            const detached = storage.MappedStorage.detachAlias(env.mapped_counters, env.stats, store, remover);
-            if (detached.released_buffer) released_any = true;
-            if (detached.unmap) |u| {
-                if (batch_len == batch.len) {
-                    if (released_any) {
-                        metal.commitResident();
-                        released_any = false;
-                    }
-                    for (batch[0..batch_len]) |p| p.release(p.payload);
-                    batch_len = 0;
+        while (env.retired.items.len > 0) {
+            var kept: usize = 0;
+            var batch: [64]storage.MappedStorage.PendingUnmap = undefined;
+            var batch_len: usize = 0;
+            var released_any = false;
+            var detached_any = false;
+            const rdma_done = RdmaState.doneCached(env.rdma_cfg);
+            for (env.retired.items) |store| {
+                const pending = store.rdma.get().last();
+                if (batch_len == batch.len or store.seq > self.done or (pending > 0 and pending > rdma_done)) {
+                    env.retired.items[kept] = store;
+                    kept += 1;
+                    continue;
                 }
-                batch[batch_len] = u;
-                batch_len += 1;
+                const detached = storage.MappedStorage.detachAlias(env.mapped_counters, env.stats, store, remover);
+                detached_any = true;
+                if (detached.released_buffer) released_any = true;
+                if (detached.unmap) |u| {
+                    batch[batch_len] = u;
+                    batch_len += 1;
+                }
             }
+            // Compact BEFORE committing residency removals or calling host unmap callbacks so
+            // re-entrant appends or nested `drainRetired` calls see a consistent queue.
+            env.retired.shrinkRetainingCapacity(kept);
+            // Commit residency removals BEFORE invoking host unmap callbacks so `IOGPUMetalResidencySet`
+            // drops every `NoCopy` `MTLBuffer` strong reference before its pages are unmapped.
+            if (released_any) metal.commitResident();
+            if (!detached_any) break;
+            for (batch[0..batch_len]) |p| p.release(p.payload);
         }
-        env.retired.shrinkRetainingCapacity(kept);
-        // Commit residency removals BEFORE invoking host unmap callbacks so `IOGPUMetalResidencySet`
-        // drops every `NoCopy` `MTLBuffer` strong reference before its pages are unmapped.
-        if (released_any) metal.commitResident();
-        for (batch[0..batch_len]) |p| p.release(p.payload);
     }
 
     pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
@@ -3320,4 +3319,100 @@ test "pass Scheduler: repeat charges physical dispatches to pass limits and tele
     sched.setRepeat(1);
     sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
     try std.testing.expectEqual(65, stats.dispatches);
+}
+
+test "pass Scheduler: drainRetired preserves live stores appended by re-entrant MappedRelease during >64 batch flush" {
+    const t = std.testing;
+    const Hook = struct {
+        var retired_ptr: *std.ArrayList(*Store) = undefined;
+        var live_store: *Store = undefined;
+        var injected: bool = false;
+        var unmap_calls: usize = 0;
+
+        fn onUnmap(payload: ?*anyopaque) callconv(.c) void {
+            unmap_calls += 1;
+            if (payload != null and !injected) {
+                injected = true;
+                // Re-entrant release drops another mapped store still bound by a newer GPU pass (`seq > done`).
+                retired_ptr.appendAssumeCapacity(live_store);
+            }
+        }
+    };
+    Hook.injected = false;
+    Hook.unmap_calls = 0;
+
+    var counters: storage.MappedCounters = .{};
+    var stats: Stats = .{};
+    var sched: Scheduler = .{ .done = 5, .seq = 10 };
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    try retired.ensureTotalCapacity(gpa, 128);
+    var dummy_byte: u8 = 0;
+    const live_st = try gpa.create(Store);
+    live_st.* = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = @ptrCast(&dummy_byte),
+        .len = 4096,
+        .seq = 9,
+        .origin = .{ .mapped = .{ .payload = null, .release = &Hook.onUnmap } },
+    };
+    defer {
+        var found_live = false;
+        for (retired.items) |st| {
+            if (st == live_st) found_live = true;
+            gpa.destroy(st);
+        }
+        if (!found_live) gpa.destroy(live_st);
+        retired.deinit(gpa);
+        sched.writers.deinit(gpa);
+    }
+
+    Hook.retired_ptr = &retired;
+    Hook.live_store = live_st;
+
+    const prev_hook = metal.setCommitResidentHookForTest(null);
+    defer _ = metal.setCommitResidentHookForTest(prev_hook);
+
+    var fake_dev: metal.Device = .{ .raw = null, .queue = null };
+    const env: ExecEnv = .{
+        .dev = &fake_dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &counters,
+    };
+
+    stats.mapped_bytes = 66 * 4096;
+    for (0..65) |i| {
+        const st = try gpa.create(Store);
+        st.* = .{
+            .buffer = .{ .raw = null },
+            .at = 0,
+            .ptr = @ptrCast(&dummy_byte),
+            .len = 4096,
+            .seq = 3,
+            .origin = .{ .mapped = .{
+                .payload = if (i == 0) @ptrCast(&dummy_byte) else null,
+                .release = &Hook.onUnmap,
+            } },
+        };
+        retired.appendAssumeCapacity(st);
+    }
+
+    sched.drainRetired(env);
+
+    try t.expect(Hook.injected);
+    try t.expectEqual(@as(usize, 65), Hook.unmap_calls);
+    try t.expectEqual(@as(usize, 1), retired.items.len);
+    try t.expectEqual(live_st, retired.items[0]);
 }
