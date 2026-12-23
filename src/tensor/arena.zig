@@ -688,7 +688,8 @@ pub const Manager = struct {
             if (na == self.suspended_arena) return refusal.refusing("re-entering the suspended arena", error.TensorUnsupported);
         }
         const ar: *Arena = if (target) |na| na else &(self.arena orelse return refusal.refusing("an execution with no arena made", error.TensorUnsupported));
-        self.region.split.reset(if (kind == .wide) band_limit else 0);
+        const active_guard: u64 = if (comptime build_options.test_seams) ar.layout.guard else 0;
+        self.region.split.resetWithGuard(if (kind == .wide) band_limit else 0, active_guard);
         self.region.host_asked = 0;
         self.region.begin = sched.markNow();
         self.region.host_replicas_used = 0;

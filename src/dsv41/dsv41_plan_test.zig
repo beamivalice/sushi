@@ -1185,7 +1185,7 @@ test "dsv41 plan: bounded affine region sweep matches exhaustive full sweep and 
 
     // 3. O(1) periodic scalability (`cand_source = -1`, `ced_split = null` so every layer runs wide `rows > 16`,
     // matching real DeepSeek-V4.1 where `window = 128 > 16` and NAX `ids_only` keeps candidate state constant-size):
-    // dry probe count stays identical across 4k->16k (tile 64) and 320k->1M->2M (production tile 32768) while proving
+    // dry probe count stays identical across 4k->16k (tile 64) and 600k->1M->2M (production tile 65536) while proving
     // 100% of aligned starts.
     const saved_cand = m.cfg.cand_source;
     const saved_ced = m.ced_split;
@@ -1219,9 +1219,9 @@ test "dsv41 plan: bounded affine region sweep matches exhaustive full sweep and 
         try testing.expectEqual(s4k.need.scratch, s16k.need.scratch);
 
         m.index_stream_tile = saved_tile;
-        var pl_p320k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 320_000 };
-        defer pl_p320k.deinit();
-        const sp320k = try dsv41_plan.sweepRegionWithStats(m, &pl_p320k, 512);
+        var pl_p600k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 600_000 };
+        defer pl_p600k.deinit();
+        const sp600k = try dsv41_plan.sweepRegionWithStats(m, &pl_p600k, 512);
 
         var pl_p1m: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 1_048_576 };
         defer pl_p1m.deinit();
@@ -1231,13 +1231,13 @@ test "dsv41 plan: bounded affine region sweep matches exhaustive full sweep and 
         defer pl_p2m.deinit();
         const sp2m = try dsv41_plan.sweepRegionWithStats(m, &pl_p2m, 512);
 
-        try testing.expectEqual(@as(usize, (320_000 - 512) / 512 + 1), sp320k.starts);
+        try testing.expectEqual(@as(usize, (600_000 - 512) / 512 + 1), sp600k.starts);
         try testing.expectEqual(@as(usize, (1_048_576 - 512) / 512 + 1), sp1m.starts);
         try testing.expectEqual(@as(usize, (2_097_152 - 512) / 512 + 1), sp2m.starts);
-        try testing.expectEqual(sp320k.dry_probes, sp1m.dry_probes);
+        try testing.expectEqual(sp600k.dry_probes, sp1m.dry_probes);
         try testing.expectEqual(sp1m.dry_probes, sp2m.dry_probes);
         try testing.expect(sp2m.dry_probes < 80);
-        try testing.expectEqual(sp320k.need.scratch, sp2m.need.scratch);
+        try testing.expectEqual(sp600k.need.scratch, sp2m.need.scratch);
     }
 
     // 4. Real-scale 320k -> 1M full tiny fixture (including CED split + non-periodic growing bool candidate mask):

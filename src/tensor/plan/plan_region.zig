@@ -480,18 +480,20 @@ pub const Fit = struct {
     }
 };
 
-/// Wide band split: span temporaries that grow with the chunk's position peak at 32 MiB (256-row span x 32768-key
-/// score tile x f32) and long-lived prefill blocks start at 96 MiB, so 64 MiB parts the two with margin on each side.
+/// Wide band split: span temporaries that grow with the chunk's position peak at 64 MiB (256-row span x 65536-key
+/// score tile x f32) and long-lived prefill blocks start at 96 MiB, so 64 MiB parts the two cleanly (`inBand` checks
+/// the unguarded aligned size so test canary guards never alter band routing).
 pub const wide_band_limit: u64 = 64 << 20;
 
-/// Scratch placement in two first-fit halves: asks of at most `limit` bytes go to `band`, which the arena lays down
-/// from its top, and larger ones to `low` from offset 0, so small asks never move a large block. `limit = 0` is
-/// plain first fit. The halves never share a byte within an execution (each `Fit` carries only its own tenants'
+/// Scratch placement in two first-fit halves: asks of at most `limit` unguarded bytes go to `band`, which the arena
+/// lays down from its top, and larger ones to `low` from offset 0, so small asks never move a large block. `limit = 0`
+/// is plain first fit. The halves never share a byte within an execution (each `Fit` carries only its own tenants'
 /// barrier marks), so the region needs the sum of their peaks.
 pub const Split = struct {
     low: Fit = .{},
     band: Fit = .{},
     limit: u64 = 0,
+    guard: u64 = 0,
 
     pub fn deinit(s: *Split, gpa: std.mem.Allocator) void {
         s.low.deinit(gpa);
@@ -499,9 +501,14 @@ pub const Split = struct {
     }
 
     pub fn reset(s: *Split, limit: u64) void {
+        s.resetWithGuard(limit, 0);
+    }
+
+    pub fn resetWithGuard(s: *Split, limit: u64, guard: u64) void {
         s.low.reset();
         s.band.reset();
         s.limit = limit;
+        s.guard = guard;
     }
 
     pub fn high(s: *const Split) u64 {
@@ -509,7 +516,7 @@ pub const Split = struct {
     }
 
     pub fn inBand(s: *const Split, len: u64) bool {
-        return s.limit > 0 and len <= s.limit;
+        return s.limit > 0 and (len -| s.guard) <= s.limit;
     }
 
     /// Places `len` bytes in its half; a band `at` counts down from the top to the block's far end.
@@ -536,7 +543,7 @@ pub fn needWithGuard(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, gu
 /// Region demand for `t` placed by `Split` with `band_limit`, as a wide execution begun with that limit places it.
 pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard: u64, band_limit: u64) Error!Need {
     if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("plan_region_needSplit", @TypeOf(needSplit), .{ gpa, t, alignment, guard, band_limit });
-    var w: Walk = .{ .gpa = gpa, .t = t, .alignment = alignment, .guard = guard, .split = .{ .limit = band_limit } };
+    var w: Walk = .{ .gpa = gpa, .t = t, .alignment = alignment, .guard = guard, .split = .{ .limit = band_limit, .guard = guard } };
     defer w.deinit();
     try w.run();
     return .{
@@ -679,7 +686,7 @@ fn scriptedWideChunk(p0: u64) !ScriptedChunk {
     const a = testing.allocator;
     const mib: u64 = 1 << 20;
     const rows: u64 = 8192;
-    const dense_end: u64 = 32768;
+    const dense_end: u64 = 65536;
     const temp: u64 = if (p0 + rows <= dense_end) @max(p0 * 512, default_alignment) else mib;
     const sizes = [_]u64{ 166 * mib, 96 * mib, temp, 160 * mib };
     const order = "abAcdCDB";
@@ -710,7 +717,7 @@ fn scriptedWideChunk(p0: u64) !ScriptedChunk {
 
 test "region: a wide split keeps a long-lived block's offset at every chunk start and its peak under the recorded starts" {
     const p0_hi: u64 = 319488;
-    const last_dense: u64 = 32768 - 8192;
+    const last_dense: u64 = 65536 - 8192;
     var bound: u64 = 0;
     for ([_]u64{ 0, last_dense, p0_hi }) |p0| bound = @max(bound, (try scriptedWideChunk(p0)).high);
     const at0 = (try scriptedWideChunk(0)).big_at;
@@ -744,6 +751,29 @@ test "region: Split.inBand routes zero-length asks to low when limit is 0" {
     try testing.expect(s.inBand(0));
     try testing.expect(s.inBand(4096));
     try testing.expect(!s.inBand(4097));
+
+    // Guard parity at exact `wide_band_limit` (64 MiB): canary `test_guard` never spills a 64 MiB ask into `low`.
+    s.resetWithGuard(wide_band_limit, 0);
+    try testing.expect(s.inBand(wide_band_limit));
+    try testing.expect(!s.inBand(wide_band_limit + default_alignment));
+    s.resetWithGuard(wide_band_limit, test_guard);
+    try testing.expect(s.inBand(wide_band_limit + test_guard));
+    try testing.expect(!s.inBand(wide_band_limit + default_alignment + test_guard));
+
+    var r = trace_mod.Recorder.begin(a);
+    defer r.deinit();
+    const big_ref = try r.ask(96 << 20, false, false);
+    const tile_ref = try r.ask(wide_band_limit, false, false);
+    r.free(tile_ref);
+    r.free(big_ref);
+    var tr = try r.end();
+    defer tr.deinit();
+    const prod = try needSplit(a, &tr, default_alignment, 0, wide_band_limit);
+    const guarded = try needSplit(a, &tr, default_alignment, test_guard, wide_band_limit);
+    try testing.expectEqual(@as(u64, 96 << 20), prod.low);
+    try testing.expectEqual(wide_band_limit, prod.band);
+    try testing.expectEqual(@as(u64, (96 << 20) + test_guard), guarded.low);
+    try testing.expectEqual(wide_band_limit + test_guard, guarded.band);
 }
 
 test "region: gap marks and headroom helpers respect tiny fixtures and caps" {

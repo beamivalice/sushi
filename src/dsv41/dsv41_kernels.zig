@@ -2591,9 +2591,15 @@ pub fn indexScores(sc: *Scope, q: A, keys: A, w: A, wscale: f32, p0: usize, rati
     return sc.keep(try sel.indexScores(sc.s, q, keys, w, wscale, @intCast(p0), ratio));
 }
 
+/// Uncounted `.float32` check for narrow indexer kernels (keeps `dsv41_query_count_test` decode counts unchanged).
+fn isF32(a: A) bool {
+    return a.ctx != null and mlx.engine.isOurs(a) and mlx.engine.dtypeOf(a) == .float32;
+}
+
 /// `indexScores` over packed keys (`codes`, `scales`: `packFp4`'s form of `mode` and `group`), the bits of the unpacked
 /// keys' scores.
 pub fn indexScoresPacked(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, mode: qat_mod.Qat, group: usize) !A {
+    if (!isF32(q)) return error.TensorShape;
     const L = dim(q, 0);
     const ih = dim(q, 1);
     const ihd = dim(codes, 1) * 2;
@@ -2611,6 +2617,7 @@ pub fn indexScoresPacked(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f3
 /// `indexScoresPacked` over the keys of `blocks` (`[L, KB]` int32 block ids of `bs` keys, ascending, < 0 = none) only:
 /// `[L, KB * bs]`, column c the key `blocks[l, c / bs] * bs + c % bs`, each the bits the whole scan gives that key.
 pub fn indexScoresGather(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, mode: qat_mod.Qat, group: usize, blocks: A, bs: usize) !A {
+    if (!isF32(q)) return error.TensorShape;
     const L = dim(q, 0);
     const ih = dim(q, 1);
     const ihd = dim(codes, 1) * 2;
@@ -2888,6 +2895,7 @@ fn naxTiling(rows: usize) NaxTiling {
 const nax_steps = 8;
 
 fn naxScores(sc: *Scope, def: *Def, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, blocks: ?A, bs: usize) !A {
+    if (!isF32(q)) return error.TensorShape;
     const L = dim(q, 0);
     const nc = if (blocks) |b| dim(b, 1) * bs else dim(codes, 0);
     var prep: [3]A = undefined;
