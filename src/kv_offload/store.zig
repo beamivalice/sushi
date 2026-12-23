@@ -437,7 +437,12 @@ pub const GcStats = struct {
     removed_orphan_entries: u32 = 0,
 };
 
-pub const LiveRef = struct { req_slot: u8, req_gen: u32 };
+pub const LiveRef = struct {
+    req_slot: u8,
+    req_gen: u32,
+    pid: ?u32 = null,
+    instance_id: ?u64 = null,
+};
 
 pub const Store = struct {
     gpa: std.mem.Allocator,
@@ -922,7 +927,21 @@ pub fn sweepDeadLiveDir(gpa: std.mem.Allocator, dir_fd: c_int, current_pid: u32,
 /// Removes what no live request or known entry owns in the kvp directory `dir_fd`: `*.tmp` leftovers, live files
 /// whose request is not in `live`, and sealed halves (`.kvp` without `.kvi` or the reverse). With `keep_entries`
 /// non-null, sealed entries outside it go too (the disk tier's index is the owner list). Only startup can sweep live files.
+/// PID-scoped live files belonging to `currentPid()` or any alive PID are preserved so concurrent sibling models and
+/// other live processes are never disrupted.
 pub fn gcDir(gpa: std.mem.Allocator, dir_fd: c_int, live: []const LiveRef, keep_entries: ?[]const u64, sweep_live: bool) Error!GcStats {
+    return gcDirWithPid(gpa, dir_fd, live, keep_entries, sweep_live, currentPid(), isPidAlive);
+}
+
+pub fn gcDirWithPid(
+    gpa: std.mem.Allocator,
+    dir_fd: c_int,
+    live: []const LiveRef,
+    keep_entries: ?[]const u64,
+    sweep_live: bool,
+    current_pid: u32,
+    pid_alive_fn: *const fn (u32) bool,
+) Error!GcStats {
     var names: std.ArrayList([]u8) = .empty;
     defer {
         for (names.items) |n| gpa.free(n);
@@ -941,10 +960,16 @@ pub fn gcDir(gpa: std.mem.Allocator, dir_fd: c_int, live: []const LiveRef, keep_
         if (std.mem.endsWith(u8, n, ".tmp")) {
             try queueName(gpa, &names, n);
             stats.removed_tmp += 1;
-        } else if (parseLiveName(n) != null) {
+        } else if (parseLiveName(n)) |parsed| {
             if (sweep_live and !liveOwns(live, n)) {
-                try queueName(gpa, &names, n);
-                stats.removed_live += 1;
+                const dead_or_legacy = if (parsed.pid) |pid|
+                    pid != current_pid and !pid_alive_fn(pid)
+                else
+                    true;
+                if (dead_or_legacy) {
+                    try queueName(gpa, &names, n);
+                    stats.removed_live += 1;
+                }
             }
         } else if (entryIdOf(n, ".kvp")) |id| {
             try kvp_ids.append(gpa, id);
@@ -984,7 +1009,10 @@ fn queueName(gpa: std.mem.Allocator, names: *std.ArrayList([]u8), name: []const 
 
 fn liveOwns(live: []const LiveRef, name: []const u8) bool {
     const parsed = parseLiveName(name) orelse return false;
-    for (live) |l| if (l.req_slot == parsed.req_slot and l.req_gen == parsed.req_gen) return true;
+    for (live) |l| {
+        if (l.req_slot == parsed.req_slot and l.req_gen == parsed.req_gen and
+            l.pid == parsed.pid and l.instance_id == parsed.instance_id) return true;
+    }
     return false;
 }
 
@@ -2240,10 +2268,10 @@ test "store: namespaced live deltas isolate concurrent stores, survive stale fil
     try testing.expect(!pathExists(root, n2));
     try testing.expect(pathExists(root, "e7.kvp") and pathExists(root, "e7.kvi"));
 
-    // Legacy stranded file is untouched by namespaced abandon/seal, and swept by gcDir(sweep_live=true).
+    // Legacy stranded file is swept by gcDir(sweep_live=true); current-PID scoped name is preserved.
     try testing.expect(pathExists(root, "live_r0_g1.kvp"));
     const gc_stats = try gcDir(testing.allocator, st1.dir_fd, &.{}, &.{7}, true);
-    try testing.expectEqual(@as(u32, 2), gc_stats.removed_live); // legacy + squatting symlink
+    try testing.expectEqual(@as(u32, 1), gc_stats.removed_live);
     try testing.expect(!pathExists(root, "live_r0_g1.kvp"));
     try testing.expect(pathExists(root, "e7.kvp"));
 }
@@ -2304,4 +2332,74 @@ test "store: parseLiveName and sweepDeadLiveDir sweep only dead-PID scoped files
     try testing.expect(pathExists(root, "live_r0_g1_p200_i2.kvp"));
     try testing.expect(!pathExists(root, "live_r0_g1_p300_i3.kvp"));
     try testing.expect(!pathExists(root, "live_r1_g4_p301_i9.kvp"));
+}
+
+test "store: gcDir sweep_live preserves active PID-scoped live deltas of current and alive PIDs" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+
+    var st1 = try Store.open(testing.allocator, root, .{
+        .page_bytes = page_bytes,
+        .layers = 2,
+        .max_pages = 32,
+        .gov = &gov,
+        .verify_reads = true,
+        .live_instance_id = nextLiveInstanceId(),
+    });
+    defer st1.close();
+    var st2 = try Store.open(testing.allocator, root, .{
+        .page_bytes = page_bytes,
+        .layers = 2,
+        .max_pages = 32,
+        .gov = &gov,
+        .verify_reads = true,
+        .live_instance_id = nextLiveInstanceId(),
+    });
+    defer st2.close();
+
+    const d1 = try st1.createDelta(0, 1, null, 0);
+    var d1_active = true;
+    defer if (d1_active) d1.abandon();
+    const d1_name = try testing.allocator.dupe(u8, d1.liveName());
+    defer testing.allocator.free(d1_name);
+
+    var page: [page_bytes]u8 = undefined;
+    fillPage(&page, 0, 0);
+    var crc: [1]u32 = undefined;
+    const wr = try d1.appendPages(&.{&page}, &crc, true);
+    d1.commit(0, 0, wr.first_file_idx, crc[0]);
+
+    var nb: NameBuf = undefined;
+    const alive_other = "live_r1_g2_p1_i999.kvp";
+    const dead_other = "live_r2_g3_p4294967295_i77.kvp";
+    for ([_][]const u8{ alive_other, dead_other }) |n| {
+        const fd = try st2.openNoFollow(try nameZ(&nb, "{s}", .{n}), .{ .ACCMODE = .WRONLY, .CREAT = true });
+        _ = c.close(fd);
+    }
+
+    _ = try gcDir(testing.allocator, st2.dir_fd, &.{}, &.{}, true);
+
+    try testing.expect(!pathExists(root, dead_other));
+    try testing.expect(pathExists(root, alive_other));
+    try testing.expect(pathExists(root, d1_name));
+
+    _ = try d1.seal(42);
+    d1.destroy();
+    d1_active = false;
+    try testing.expect(pathExists(root, "e42.kvp") and pathExists(root, "e42.kvi"));
+}
+
+test "store: liveOwns matches pid and instance_id when specified" {
+    const legacy: []const LiveRef = &.{.{ .req_slot = 1, .req_gen = 2 }};
+    try testing.expect(liveOwns(legacy, "live_r1_g2.kvp"));
+    try testing.expect(!liveOwns(legacy, "live_r1_g2_p100_i7.kvp"));
+
+    const scoped: []const LiveRef = &.{.{ .req_slot = 1, .req_gen = 2, .pid = 100, .instance_id = 7 }};
+    try testing.expect(liveOwns(scoped, "live_r1_g2_p100_i7.kvp"));
+    try testing.expect(!liveOwns(scoped, "live_r1_g2_p100_i8.kvp"));
+    try testing.expect(!liveOwns(scoped, "live_r1_g2_p200_i7.kvp"));
+    try testing.expect(!liveOwns(scoped, "live_r1_g2.kvp"));
 }
