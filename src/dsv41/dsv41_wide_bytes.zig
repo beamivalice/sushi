@@ -10,7 +10,7 @@ pub const gate_tile_rows: u64 = 2048;
 pub const attn_span: u64 = 256;
 pub const default_hoist_fp4_max_nc: u64 = 131072;
 pub const prefill_pipe_depth: usize = 2;
-pub const index_stream_tile: u64 = 32768;
+pub const index_stream_tile: u64 = 65536;
 
 /// The arms `c` bills: a config no parse or load gave them is a bug, never this GPU's guess.
 fn armsOf(c: anytype) @TypeOf(c.wide_arms.?) {

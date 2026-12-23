@@ -617,7 +617,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             // masked whole scan's while the blocks hold more reachable keys than a query keeps. Wide prefill also emits
             // ids when `nb` exceeds 1.5x the candidate window so later layers score only candidate blocks via wide gather.
             const cand_span: u64 = @as(u64, c.cand_blocks) * @as(u64, bs);
-            const emit_ids = (packed_scan or (wide_nax and @as(u64, nb) > (3 * cand_span) / 2)) and
+            const emit_ids = (packed_scan or (wide_nax and @as(u64, nb) > cand_span)) and
                 ctx.trace == null and
                 @as(u64, c.cand_blocks -| 1) * @as(u64, bs) >= @as(u64, c.index_topk);
             const picks = if (emit_ids)
@@ -1305,15 +1305,37 @@ fn fullSpanHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, q
     var rows_local: [64]usize = undefined;
     const rows = try scratch(usize, sc.a, &rows_local, n_spans);
     defer if (rows.len > rows_local.len) sc.a.free(rows);
-    for (0..n_spans) |si| {
-        var ssc = sc.child();
-        defer ssc.deinit();
-        const a = si * span;
-        const b = @min(L, a + span);
-        rows[si] = b - a;
-        const picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, true, null, sp_picked);
-        // Raw picks are `sh.topk[si]` itself, which outlives the span's scope.
-        topks[si] = if (picks.any()) picks.topk else none;
+    {
+        var pre_sc = sc.child();
+        defer pre_sc.deinit();
+        const skip_comp = sh.loop_window > 0 and sh.loop_window <= c.window;
+        const hoist_pre: ?PreIdx = if (ly.idx != null and !skip_comp and !sp_picked and n_spans > 1 and ly.ratio > 0 and (p0 + L) / ly.ratio > 0 and ctx.trace == null) blk: {
+            const iw = &ly.idx.?;
+            const owner = c.latest(li, Config.isOwner);
+            const idx_rows = &st.layers[owner].idx_k.?;
+            const tail_rows = L % span;
+            const use_bf16 = if (tail_rows == 0 or tail_rows > NARROW_ROWS) blk_bf: {
+                if (idx_rows.pack) |pk|
+                    break :blk_bf kernels.indexWideOn() and ctx.fusedOn(&pre_sc) and ctx.index_nax and ctx.qat_on and
+                        kernels.indexNaxFits(pk.mode, pk.group, c.index_heads, c.index_head_dim);
+                break :blk_bf false;
+            } else false;
+            const pos_all = try sh.pos(&pre_sc, p0, L, 1);
+            const q_all = try ropeQ(&pre_sc, ctx, try pre_sc.reshape(try iw.wq_b.apply(&pre_sc, qr), &.{ ci(L), ci(c.index_heads), ci(c.index_head_dim) }), ctx.rope_yarn.freqs, pos_all, false, .fp4_ue8m0, if (use_bf16) .bfloat16 else .float32);
+            const wts_all = try indexWeights(&pre_sc, ctx.fusedOn(&pre_sc), &iw.weights_proj, h);
+            break :blk .{ .q = q_all, .wts = wts_all };
+        } else null;
+        for (0..n_spans) |si| {
+            var ssc = pre_sc.child();
+            defer ssc.deinit();
+            const a = si * span;
+            const b = @min(L, a + span);
+            rows[si] = b - a;
+            const pre_span: ?PreIdx = if (hoist_pre) |hp| .{ .q = try ssc.slice(hp.q, 0, a, b), .wts = try ssc.slice(hp.wts, 0, a, b) } else null;
+            const picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, true, pre_span, sp_picked);
+            // Raw picks are `sh.topk[si]` itself, which outlives the span's scope.
+            topks[si] = if (picks.any()) picks.topk else none;
+        }
     }
     var fsc = sc.child();
     defer fsc.deinit();
@@ -2902,7 +2924,7 @@ fn tryHoistFp4Comp(
     st: *const State,
     li: usize,
     ly: *const Layer,
-    sh: *const Shared,
+    sh: *Shared,
     p0: usize,
     L: usize,
     n_spans: usize,
@@ -2915,16 +2937,26 @@ fn tryHoistFp4Comp(
     if (st.offload_rt != null) return none;
     if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) return none;
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return none;
-    const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse return none);
+    const src = c.latest(li, Config.isKvSource);
+    const comp_ref = &(st.layers[src].comp orelse return none);
     const pk = comp_ref.pack orelse return none;
     if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) return none;
     const nc_total = (p0 + L) / ly.ratio;
     if (nc_total == 0 or comp_ref.buf.array.ctx == null or comp_ref.sbuf.array.ctx == null) return none;
     const nc_cap = @min(dim(comp_ref.buf.array, 0), dim(comp_ref.sbuf.array, 0));
     if (nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) return none;
+    if (!plan_api.planned() and sh.hoist_comp.ctx != null and sh.hoist_src == src and sh.hoist_nc == nc_total) {
+        return sh.hoist_comp;
+    }
     const codes_live = try hoist_sc.slice(comp_ref.buf.array, 0, 0, nc_total);
     const scales_live = try hoist_sc.slice(comp_ref.sbuf.array, 0, 0, nc_total);
-    return try kernels.dequantCompFp4(hoist_sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
+    const made = try kernels.dequantCompFp4(hoist_sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
+    if (plan_api.planned()) return made;
+    sh.clearHoistComp();
+    sh.hoist_comp = hoist_sc.out(made);
+    sh.hoist_src = src;
+    sh.hoist_nc = nc_total;
+    return sh.hoist_comp;
 }
 
 test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and comp_ref.buf is unallocated" {
