@@ -84,17 +84,17 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
                 // An arch reads the orders its facts name; the index must name the order the config does.
                 const facts = arch_config.facts(&config) orelse arch_config.Facts{};
                 if (spec.tile_order == .pair_major and !facts.reads_pair_major) return error.TrellisTileOrderUnsupported;
-                if (try expert_quant.tileOrderOfDir(allocator, io, model_dir) != spec.tile_order) return error.TrellisTileOrderMismatch;
+                if (try expert_quant.tileOrderOfDir(allocator, local_io, model_dir) != spec.tile_order) return error.TrellisTileOrderMismatch;
                 if (spec.tile_order == .pack and !facts.reads_pack_order) {
                     if (!@import("build_options").test_seams) log.err("[load] {s} stores its routed experts in the pack order, which {s} does not read: run `sushi repack {s}`\n", .{ model_dir, config.model_type, model_dir });
                     return error.TrellisTileOrderUnsupported;
                 }
-                config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, io, model_dir);
+                config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, local_io, model_dir);
                 var k_buf: [8]u8 = undefined;
                 log.info("[expert-trellis] engaged K={s} codebook={s} window={s}\n", .{ spec.rate.kText(&k_buf), @tagName(spec.codebook), spec.window.text() });
             }
             arch_config.adoptLayout(&config);
-        } else if (expert_quant.hasGroupedTrellisIndex(allocator, io, model_dir)) {
+        } else if (expert_quant.hasGroupedTrellisIndex(allocator, local_io, model_dir)) {
             return error.ExpertLayoutUnsupported;
         }
     }
@@ -103,10 +103,10 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // any failure (missing file, bad JSON) leaves the fields null.
     const gen_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{model_dir});
     defer allocator.free(gen_path);
-    if (std.Io.Dir.openFileAbsolute(io, gen_path, .{})) |gen_file| {
-        defer gen_file.close(io);
+    if (std.Io.Dir.openFileAbsolute(local_io, gen_path, .{})) |gen_file| {
+        defer gen_file.close(local_io);
         var gen_buf: [4096]u8 = undefined;
-        var gen_reader = gen_file.reader(io, &gen_buf);
+        var gen_reader = gen_file.reader(local_io, &gen_buf);
         if (gen_reader.interface.allocRemaining(allocator, .limited(1024 * 1024))) |gen_content| {
             defer allocator.free(gen_content);
             const gd = try parseGenerationDefaultsFromJson(gen_content);
@@ -134,10 +134,10 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         for (processor_files) |name| {
             const processor_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, name });
             defer allocator.free(processor_path);
-            if (std.Io.Dir.openFileAbsolute(io, processor_path, .{})) |processor_file| {
-                defer processor_file.close(io);
+            if (std.Io.Dir.openFileAbsolute(local_io, processor_path, .{})) |processor_file| {
+                defer processor_file.close(local_io);
                 var processor_buf: [4096]u8 = undefined;
-                var processor_reader = processor_file.reader(io, &processor_buf);
+                var processor_reader = processor_file.reader(local_io, &processor_buf);
                 if (processor_reader.interface.allocRemaining(allocator, .limited(1024 * 1024))) |processor_content| {
                     defer allocator.free(processor_content);
                     const parsed_defaults = parseVisionProcessorDefaultsFromJson(processor_content);

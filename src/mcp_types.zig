@@ -102,12 +102,28 @@ pub const ServerHooks = struct {
     resolve_loaded_model: ?ResolveLoadedModelFn = null,
     board_defaults: ?BoardDefaultsFn = null,
 
+    fn copyToOut(dst_ptr: [*]u8, dst_cap: usize, s: []const u8) ?usize {
+        if (s.len > dst_cap) return null;
+        if (s.len > 0 and s.ptr != dst_ptr) {
+            const dst_addr = @intFromPtr(dst_ptr);
+            const src_addr = @intFromPtr(s.ptr);
+            if (src_addr < dst_addr) {
+                std.mem.copyBackwards(u8, dst_ptr[0..s.len], s);
+            } else {
+                std.mem.copyForwards(u8, dst_ptr[0..s.len], s);
+            }
+        }
+        return s.len;
+    }
+
     pub fn wrapResolveFastModel(comptime f: fn (?*anyopaque, []const u8, []u8) ?[]const u8) ResolveFastModelFn {
         return struct {
             fn call(ctx: ?*anyopaque, primary_ptr: [*]const u8, primary_len: usize, out_ptr: [*]u8, out_cap: usize, out_len: *usize) callconv(.c) bool {
                 if (f(ctx, primary_ptr[0..primary_len], out_ptr[0..out_cap])) |s| {
-                    out_len.* = s.len;
-                    return true;
+                    if (copyToOut(out_ptr, out_cap, s)) |n| {
+                        out_len.* = n;
+                        return true;
+                    }
                 }
                 out_len.* = 0;
                 return false;
@@ -119,11 +135,13 @@ pub const ServerHooks = struct {
         return struct {
             fn call(ctx: ?*anyopaque, cfg_ptr: [*]u8, cfg_cap: usize, active_ptr: [*]u8, active_cap: usize, out: *FastModelStatusAbi) callconv(.c) void {
                 const res = f(ctx, cfg_ptr[0..cfg_cap], active_ptr[0..active_cap]);
+                const cfg_len = if (res.configured) |c| copyToOut(cfg_ptr, cfg_cap, c) else null;
+                const act_len = if (res.active) |a| copyToOut(active_ptr, active_cap, a) else null;
                 out.* = .{
-                    .has_configured = res.configured != null,
-                    .configured_len = if (res.configured) |c| c.len else 0,
-                    .has_active = res.active != null,
-                    .active_len = if (res.active) |a| a.len else 0,
+                    .has_configured = cfg_len != null,
+                    .configured_len = cfg_len orelse 0,
+                    .has_active = act_len != null,
+                    .active_len = act_len orelse 0,
                     .mode = @intFromEnum(res.mode),
                 };
             }
@@ -135,11 +153,15 @@ pub const ServerHooks = struct {
             fn call(ctx: ?*anyopaque, req_ptr: ?[*]const u8, req_len: usize, out_id_ptr: [*]u8, out_id_cap: usize, out: *LoadedModelQueryAbi) callconv(.c) void {
                 const req: ?[]const u8 = if (req_ptr) |p| p[0..req_len] else null;
                 switch (f(ctx, req, out_id_ptr[0..out_id_cap])) {
-                    .ok => |ok| out.* = .{
-                        .tag = 0,
-                        .id_len = ok.id.len,
-                        .has_max_context_tokens = ok.max_context_tokens != null,
-                        .max_context_tokens = ok.max_context_tokens orelse 0,
+                    .ok => |ok| if (copyToOut(out_id_ptr, out_id_cap, ok.id)) |n| {
+                        out.* = .{
+                            .tag = 0,
+                            .id_len = n,
+                            .has_max_context_tokens = ok.max_context_tokens != null,
+                            .max_context_tokens = ok.max_context_tokens orelse 0,
+                        };
+                    } else {
+                        out.* = .{ .tag = 2 };
                     },
                     .no_model_loaded => out.* = .{ .tag = 1 },
                     .model_not_loaded => out.* = .{ .tag = 2 },

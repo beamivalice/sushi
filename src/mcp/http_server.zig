@@ -192,6 +192,7 @@ pub const HttpMcpServer = struct {
         const f = self.server_hooks.resolve_fast_model orelse return null;
         var out_len: usize = 0;
         if (!f(self.server_hooks.ctx, primary_model.ptr, primary_model.len, out_buf.ptr, out_buf.len, &out_len)) return null;
+        if (out_len > out_buf.len) return null;
         return out_buf[0..out_len];
     }
 
@@ -202,8 +203,8 @@ pub const HttpMcpServer = struct {
             var abi: mcp_types.FastModelStatusAbi = .{};
             f(self.server_hooks.ctx, cfg_buf.ptr, cfg_buf.len, active_buf.ptr, active_buf.len, &abi);
             return .{
-                .configured = if (abi.has_configured) cfg_buf[0..abi.configured_len] else null,
-                .active = if (abi.has_active) active_buf[0..abi.active_len] else null,
+                .configured = if (abi.has_configured and abi.configured_len <= cfg_buf.len) cfg_buf[0..abi.configured_len] else null,
+                .active = if (abi.has_active and abi.active_len <= active_buf.len) active_buf[0..abi.active_len] else null,
                 .mode = std.enums.fromInt(fast_model.FastModelMode, abi.mode) orelse .default_primary,
             };
         }
@@ -535,10 +536,10 @@ pub const HttpMcpServer = struct {
                 const req_len: usize = if (requested) |r| r.len else 0;
                 f(self.server_hooks.ctx, req_ptr, req_len, out_id_buf.ptr, out_id_buf.len, &abi);
                 return switch (abi.tag) {
-                    0 => .{ .ok = .{
+                    0 => if (abi.id_len <= out_id_buf.len) .{ .ok = .{
                         .id = out_id_buf[0..abi.id_len],
                         .max_context_tokens = if (abi.has_max_context_tokens) abi.max_context_tokens else null,
-                    } },
+                    } } else .model_not_loaded,
                     2 => .model_not_loaded,
                     else => .no_model_loaded,
                 };

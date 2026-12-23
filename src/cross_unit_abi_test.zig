@@ -875,3 +875,66 @@ test "cross-unit callback structs and export params use callconv(.c) and zero ra
 
     try std.testing.expectEqual(@as(usize, 0), violations);
 }
+
+test "mcp ServerHooks.wrap copies static slices, handles overlap, and rejects overflow" {
+    const mcp_types = @import("mcp_types.zig");
+    const fast_model = @import("fast_model.zig");
+
+    const Hooks = struct {
+        fn fastStatic(_: ?*anyopaque, _: []const u8, _: []u8) ?[]const u8 {
+            return "fast-static";
+        }
+        fn fastOverlap(_: ?*anyopaque, _: []const u8, out: []u8) ?[]const u8 {
+            @memcpy(out[2..7], "hello");
+            return out[2..7];
+        }
+        fn statusMixed(_: ?*anyopaque, _: []u8, _: []u8) fast_model.FastModelResolution {
+            return .{ .configured = "cfg-ok", .active = "active-too-long", .mode = .explicit_loaded };
+        }
+        fn loadedStatic(_: ?*anyopaque, req: ?[]const u8, _: []u8) mcp_types.LoadedModelQuery {
+            if (req != null) return .{ .ok = .{ .id = "model-id-too-long", .max_context_tokens = 128 } };
+            return .{ .ok = .{ .id = "m-ok", .max_context_tokens = 64 } };
+        }
+    };
+
+    var out: [16]u8 = @splat(0);
+    var out_len: usize = 99;
+    const wf = mcp_types.ServerHooks.wrapResolveFastModel(Hooks.fastStatic);
+    try std.testing.expect(wf(null, "p", 1, &out, out.len, &out_len));
+    try std.testing.expectEqualStrings("fast-static", out[0..out_len]);
+
+    // Overflow on resolve_fast_model returns false and zeros out_len.
+    try std.testing.expect(!wf(null, "p", 1, &out, 4, &out_len));
+    try std.testing.expectEqual(@as(usize, 0), out_len);
+
+    // Overlap sub-slice starting past dst_ptr is copied forward safely.
+    const wfo = mcp_types.ServerHooks.wrapResolveFastModel(Hooks.fastOverlap);
+    try std.testing.expect(wfo(null, "p", 1, &out, out.len, &out_len));
+    try std.testing.expectEqualStrings("hello", out[0..out_len]);
+
+    // Status copies fitting slice and clears overflowing slice.
+    var cfg_buf: [8]u8 = @splat(0);
+    var act_buf: [8]u8 = @splat(0);
+    var status_abi: mcp_types.FastModelStatusAbi = .{};
+    const ws = mcp_types.ServerHooks.wrapFastModelStatus(Hooks.statusMixed);
+    ws(null, &cfg_buf, cfg_buf.len, &act_buf, act_buf.len, &status_abi);
+    try std.testing.expect(status_abi.has_configured);
+    try std.testing.expectEqualStrings("cfg-ok", cfg_buf[0..status_abi.configured_len]);
+    try std.testing.expect(!status_abi.has_active);
+    try std.testing.expectEqual(@as(usize, 0), status_abi.active_len);
+
+    // Loaded model copies fitting static slice and returns tag=2 on overflow.
+    var id_buf: [8]u8 = @splat(0);
+    var loaded_abi: mcp_types.LoadedModelQueryAbi = .{};
+    const wl = mcp_types.ServerHooks.wrapResolveLoadedModel(Hooks.loadedStatic);
+    wl(null, null, 0, &id_buf, id_buf.len, &loaded_abi);
+    try std.testing.expectEqual(@as(u8, 0), loaded_abi.tag);
+    try std.testing.expectEqualStrings("m-ok", id_buf[0..loaded_abi.id_len]);
+    try std.testing.expect(loaded_abi.has_max_context_tokens);
+    try std.testing.expectEqual(@as(u64, 64), loaded_abi.max_context_tokens);
+
+    const req = "x";
+    wl(null, req.ptr, req.len, &id_buf, id_buf.len, &loaded_abi);
+    try std.testing.expectEqual(@as(u8, 2), loaded_abi.tag);
+    try std.testing.expectEqual(@as(usize, 0), loaded_abi.id_len);
+}
