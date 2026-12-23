@@ -1237,8 +1237,9 @@ pub const Scheduler = struct {
             dry_rec.clear();
             return;
         }
-        stats.dispatches += self.repeat_n;
-        self.pass_dispatches += self.repeat_n;
+        const rep = self.effectiveRepeat();
+        stats.dispatches += rep;
+        self.pass_dispatches += rep;
         if (kernel_prof_on) {
             if (self.pass_kernels.n == 0) {
                 const trace = std.debug.captureCurrentStackTrace(.{}, &self.pass_kernels.site);
@@ -1321,7 +1322,7 @@ pub const Scheduler = struct {
         const first = lev + 1;
         // Two replay sublevels fit per dependency level. Keep every store
         // live through the last copy, including reused arena regions.
-        lev = first + self.repeat_n / 2;
+        lev = first + self.effectiveRepeat() / 2;
         self.pass_level_hi = @max(self.pass_level_hi, lev);
         for (in_stores) |store| {
             if (sets.outSet(store, out_stores)) continue;
@@ -1333,6 +1334,10 @@ pub const Scheduler = struct {
             levSetWrite(store, self.seq, lev, sets.inSet(store, in_stores));
         }
         return first;
+    }
+
+    inline fn effectiveRepeat(self: *const Scheduler) u32 {
+        return if (self.rec.gate == null) self.repeat_n else 1;
     }
 
     pub fn setRepeat(self: *Scheduler, n: u32) void {
@@ -3415,4 +3420,30 @@ test "pass Scheduler: drainRetired preserves live stores appended by re-entrant 
     try t.expectEqual(@as(usize, 65), Hook.unmap_calls);
     try t.expectEqual(@as(usize, 1), retired.items.len);
     try t.expectEqual(live_st, retired.items[0]);
+}
+
+test "pass Scheduler: active dispatch gate suppresses repeat dispatch accounting and level reservation" {
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var dry: metal.Recorder = .{};
+    var gate_store = makeTestStore(0, .held);
+    var src = makeTestStore(1, .held);
+    var dst = makeTestStore(2, .held);
+    var full: [3]u32 = @splat(0);
+    var gate: metal.Recorder.DispatchGate = .{
+        .args = gate_store.buffer,
+        .base_offset = 0,
+        .full = &full,
+        .max_slots = 1,
+        .store = &gate_store,
+    };
+    sched.rec.gate = &gate;
+    sched.setRepeat(4);
+    sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
+    try std.testing.expectEqual(@as(u64, 1), stats.dispatches);
+    try std.testing.expectEqual(@as(u32, 1), sched.pass_dispatches);
+    try std.testing.expectEqual(@as(u32, 1), sched.pass_level_hi);
+    try std.testing.expectEqual(@as(u32, 1), sched.dispatchLevelOf(&.{&src}, &.{&dst}));
+    try std.testing.expectEqual(@as(u32, 1), sched.pass_level_hi);
 }

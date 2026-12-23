@@ -900,23 +900,53 @@ fn dampDiagonalF64(h: []f64, n: usize) f64 {
     return base_mean;
 }
 
+/// Copies stacked `16 x 16` lower-triangular Cholesky diagonal blocks from FP64 `chol64` into
+/// `f32` `diag_b`. Applies a single global scale (`v / max_abs`) when block magnitudes risk `f32`
+/// overflow/underflow so `diag_b` stays finite while preserving `blockDiagCondSqrt` and the
+/// global scale invariance of `refitSvhFromLd`.
+fn narrowDiagBlocksF64(chol64: []const f64, db: []f32, n: usize) !void {
+    if (db.len != n * ldl_block) return error.ShapeMismatch;
+    const blocks = n / ldl_block;
+    var max_abs: f64 = 0.0;
+    for (0..blocks) |bi| {
+        const c0 = bi * ldl_block;
+        for (0..ldl_block) |r| {
+            for (0..r + 1) |c| {
+                const v = chol64[(c0 + r) * n + (c0 + c)];
+                if (!std.math.isFinite(v)) return error.HessianNotPositiveDefinite;
+                const av = @abs(v);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+    }
+    if (!(max_abs > 0.0 and std.math.isFinite(max_abs))) return error.HessianNotPositiveDefinite;
+    const rescale = max_abs > 1e12 or max_abs < 1e-12;
+    for (0..blocks) |bi| {
+        const c0 = bi * ldl_block;
+        const dst = db[bi * ldl_block * ldl_block ..][0 .. ldl_block * ldl_block];
+        for (0..ldl_block) |r| {
+            for (0..ldl_block) |c| {
+                if (c > r) {
+                    dst[r * ldl_block + c] = 0.0;
+                    continue;
+                }
+                const raw = chol64[(c0 + r) * n + (c0 + c)];
+                const scaled = if (rescale) raw / max_abs else raw;
+                const vf: f32 = @floatCast(scaled);
+                if (!std.math.isFinite(vf)) return error.HessianNotPositiveDefinite;
+                if (c == r and !(vf > 0.0)) return error.HessianNotPositiveDefinite;
+                dst[r * ldl_block + c] = vf;
+            }
+        }
+    }
+}
+
 /// Solves each strictly lower block column `L[r1:, r0:r1] * B_b = C[r1:, r0:r1]` completely in FP64,
 /// optionally copies each `16 x 16` lower-triangular Cholesky block `B_b` to `diag_b` (`n * 16` f32),
 /// then narrows strictly block-lower `L` to f32 and zeros diagonal & upper blocks.
 fn solveAndNarrowBlockLdlF64(pool: ?*pool_mod.Pool, chol64: []f64, l: []f32, diag_b: ?[]f32, n: usize) !void {
     const blocks = n / ldl_block;
-    if (diag_b) |db| {
-        if (db.len != n * ldl_block) return error.ShapeMismatch;
-        for (0..blocks) |bi| {
-            const c0 = bi * ldl_block;
-            const dst = db[bi * ldl_block * ldl_block ..][0 .. ldl_block * ldl_block];
-            for (0..ldl_block) |r| {
-                for (0..ldl_block) |c| {
-                    dst[r * ldl_block + c] = if (c <= r) @floatCast(chol64[(c0 + r) * n + (c0 + c)]) else 0.0;
-                }
-            }
-        }
-    }
+    if (diag_b) |db| try narrowDiagBlocksF64(chol64, db, n);
     if (comptime builtin.os.tag == .macos) {
         if (n <= std.math.maxInt(c_int)) {
             for (0..blocks) |bi| {
@@ -1163,19 +1193,7 @@ fn factorDampedInto(pool: ?*pool_mod.Pool, l: []f32, diag_b: ?[]f32, chol64: []f
         const bump = retryBump(damped_mean);
         for (0..n) |i| h[i * n + i] += bump;
     }
-    if (diag_b) |db| {
-        if (db.len != n * ldl_block) return error.ShapeMismatch;
-        const blocks = n / ldl_block;
-        for (0..blocks) |bi| {
-            const c0 = bi * ldl_block;
-            const dst = db[bi * ldl_block * ldl_block ..][0 .. ldl_block * ldl_block];
-            for (0..ldl_block) |r| {
-                for (0..ldl_block) |c| {
-                    dst[r * ldl_block + c] = if (c <= r) @floatCast(chol64[(c0 + r) * n + (c0 + c)]) else 0.0;
-                }
-            }
-        }
-    }
+    if (diag_b) |db| try narrowDiagBlocksF64(chol64, db, n);
     for (0..n) |i| {
         const row_dst = l[i * n ..][0..n];
         const row_src = chol64[i * n ..][0..n];
@@ -1255,14 +1273,28 @@ pub fn gScaleFineGrid(center: f32) [g_scale_fine_count]f32 {
     return arr;
 }
 
+pub inline fn isBetterFinite(cand: f64, best: f64) bool {
+    return std.math.isFinite(cand) and (!std.math.isFinite(best) or cand < best);
+}
+
+pub inline fn isBetterOrEqFinite(cand: f64, best: f64) bool {
+    return std.math.isFinite(cand) and (!std.math.isFinite(best) or cand <= best);
+}
+
+pub fn argminFinite(ys: []const f64) usize {
+    if (ys.len == 0) return 0;
+    var best: usize = 0;
+    for (1..ys.len) |i| {
+        if (isBetterFinite(ys[i], ys[best])) best = i;
+    }
+    return best;
+}
+
 /// 3-point parabolic vertex refinement over a 5-point fine grid.
 /// Clamps the fitted vertex inside the local bracket `[xs[best-1], xs[best+1]]` and `[g_scale_min_scale, +inf)`,
 /// requiring strict convexity (`denom > 0`) and verifying the quadratic model improves on `ys[best]`.
 pub fn gScaleParabolicFit(xs: [g_scale_fine_count]f32, ys: [g_scale_fine_count]f64) f32 {
-    var best: usize = 0;
-    for (1..g_scale_fine_count) |i| {
-        if (ys[i] < ys[best]) best = i;
-    }
+    const best = argminFinite(&ys);
     if (best > 0 and best + 1 < g_scale_fine_count) {
         const x0: f64 = @floatCast(xs[best - 1]);
         const x1: f64 = @floatCast(xs[best]);
@@ -1531,7 +1563,7 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
         var best_c_mse: f64 = std.math.inf(f64);
         for (g_scale_coarse_grid, 0..) |g, i| {
             const mse = try score_ctx.at(g, 3);
-            if (mse < best_c_mse) {
+            if (isBetterFinite(mse, best_c_mse)) {
                 best_c_mse = mse;
                 best_c = i;
             }
@@ -1541,12 +1573,12 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
         var best_f: usize = 0;
         for (fine, 0..) |g, i| {
             mse2[i] = try score_ctx.at(g, 1);
-            if (mse2[i] < mse2[best_f]) best_f = i;
+            if (isBetterFinite(mse2[i], mse2[best_f])) best_f = i;
         }
         const cand = gScaleParabolicFit(fine, mse2);
         if (cand != fine[best_f]) {
             const cand_mse = try score_ctx.at(cand, 1);
-            if (cand_mse <= mse2[best_f]) return cand;
+            if (isBetterOrEqFinite(cand_mse, mse2[best_f])) return cand;
         }
         return fine[best_f];
     }
@@ -3819,4 +3851,75 @@ test "quantize: P2 retry restores the symmetric matrix and doubles damping after
     try ldlFactorIntoF64WithDiagOn(null, std.testing.allocator, &l, &db, &h, n, 3.5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 1.05), l[16 * n], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, @sqrt(1.05)), db[0], 1e-6);
+}
+
+test "quantize: P2 diag_b stays finite and valid on well-conditioned extreme-scale FP64 Hessian" {
+    const t = std.testing;
+    const a = t.allocator;
+    const n: usize = 128;
+    const h = try a.alloc(f64, n * n);
+    defer a.free(h);
+    const l = try a.alloc(f32, n * n);
+    defer a.free(l);
+    const diag_b = try a.alloc(f32, n * ldl_block);
+    defer a.free(diag_b);
+
+    const ref_l = try a.alloc(f32, n * n);
+    defer a.free(ref_l);
+    const ref_db = try a.alloc(f32, n * ldl_block);
+    defer a.free(ref_db);
+    @memset(h, 0.0);
+    for (0..n) |i| h[i * n + i] = 1.0;
+    try ldlFactorIntoF64WithDiagOn(null, a, ref_l, ref_db, h, n, max_cholesky_cond_sqrt);
+
+    const out_cols: usize = 128;
+    const inner_g = try a.alloc(f32, n * out_cols);
+    defer a.free(inner_g);
+    const rec = try a.alloc(f32, n * out_cols);
+    defer a.free(rec);
+    const suh = try a.alloc(f32, n);
+    defer a.free(suh);
+    const suh_f16 = try a.alloc(u16, n);
+    defer a.free(suh_f16);
+    const svh = try a.alloc(f32, out_cols);
+    defer a.free(svh);
+    for (0..n * out_cols) |i| {
+        const base = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.1;
+        inner_g[i] = base;
+        rec[i] = base * 0.75;
+    }
+    @memset(suh, 1.0);
+    for (suh_f16) |*o| o.* = format.f32ToF16Bits(1.0);
+    @memset(svh, 1.0);
+    const svh_ref = try a.alloc(u16, out_cols);
+    defer a.free(svh_ref);
+    for (svh_ref) |*o| o.* = format.f32ToF16Bits(1.0);
+    _ = try refitSvhFromLd(a, inner_g, rec, ref_l, ref_db, suh, suh_f16, svh, 1.0, n, out_cols, svh_ref);
+
+    for ([_]f64{ 1e80, 1e-100 }) |scale| {
+        @memset(h, 0.0);
+        for (0..n) |i| h[i * n + i] = scale;
+        try ldlFactorIntoF64WithDiagOn(null, a, l, diag_b, h, n, max_cholesky_cond_sqrt);
+        for (diag_b) |v| try t.expect(std.math.isFinite(v));
+        try t.expect(blockDiagCondSqrt(diag_b, n) <= max_cholesky_cond_sqrt);
+        const svh_got = try a.alloc(u16, out_cols);
+        defer a.free(svh_got);
+        for (svh_got) |*o| o.* = format.f32ToF16Bits(1.0);
+        _ = try refitSvhFromLd(a, inner_g, rec, l, diag_b, suh, suh_f16, svh, 1.0, n, out_cols, svh_got);
+        try t.expectEqualSlices(u16, svh_ref, svh_got);
+    }
+}
+
+test "quantize: P2 gScaleParabolicFit ignores NaN at index 0 and picks finite minimum" {
+    const fine = gScaleFineGrid(0.9);
+    const ys = [g_scale_fine_count]f64{ std.math.nan(f64), 0.5, 0.1, 0.4, 0.8 };
+    const got = gScaleParabolicFit(fine, ys);
+    try std.testing.expect(got != fine[0]);
+    try std.testing.expectApproxEqAbs(fine[2], got, g_scale_fine_step);
+    try std.testing.expectEqual(@as(usize, 2), argminFinite(&ys));
+    try std.testing.expectEqual(@as(usize, 1), argminFinite(&.{ std.math.inf(f64), 0.4, std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(usize, 0), argminFinite(&.{}));
+    try std.testing.expectEqual(@as(usize, 0), argminFinite(&.{ std.math.nan(f64), std.math.nan(f64) }));
+    try std.testing.expect(isBetterFinite(0.1, std.math.nan(f64)));
+    try std.testing.expect(!isBetterFinite(std.math.nan(f64), 0.1));
 }
