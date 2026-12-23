@@ -1,8 +1,9 @@
 #pragma clang fp contract(off)
-const uint gid = thread_position_in_grid.x;
-if (gid >= uint(x_shape[0]) * uint(x_shape[1]) / uint(G)) return;
-const uint base = gid * uint(G);
-auto finite_x = [&](uint i) {
+const size_t gid = size_t(thread_position_in_grid.x);
+const size_t ng = size_t(x_shape[0]) * size_t(x_shape[1]) / size_t(G);
+if (gid >= ng) return;
+const size_t base = gid * size_t(G);
+auto finite_x = [&](size_t i) {
   const float v = sushi_fc_ld(x, i, X_DT);
   return (as_type<uint>(v) & 0x7fffffffu) < 0x7f800000u ? v : 0.0f;
 };

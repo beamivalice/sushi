@@ -6821,3 +6821,83 @@ test "dsv41 NVFP4 unpack_f16: window-only KSAFE with D=512 asymmetric halves and
         }
     }
 }
+
+test "dsv41 sym_i8 NAX kt32: |Q| > 65504 rescales per head without clipping (Phase 1 + Phase 2)" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable() or !kernels.attnQtileOn()) return error.SkipZigTest;
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const L: usize = 1;
+    const H: usize = 16;
+    const D: usize = 256;
+    const K: usize = 2;
+    const nc: usize = 2;
+    const scale: f32 = 1.0 / 6144.0;
+    const q_big: f32 = 70144.0; // exact BF16, > fp16 max 65504
+    const q_ref: f32 = 64000.0; // exact BF16, < fp16 max 65504
+    var q_h: [L * H * D]f32 = @splat(0);
+    for (0..H) |h| {
+        q_h[h * D + 0] = if (h % 2 == 0) q_big else -q_big;
+        q_h[h * D + 1] = q_ref;
+    }
+    var comp_h: [nc * D]f32 = @splat(0);
+    comp_h[0 * D + 0] = 1.0;
+    comp_h[0 * D + 2] = 1.0;
+    comp_h[1 * D + 1] = 1.0;
+    comp_h[1 * D + 3] = 1.0;
+    const sink_h: [H]f32 = @splat(-100.0);
+    const tk_h = [_]i32{ 0, 1 };
+    const q = try sc.astype(try sc.floats(&q_h, &.{ ci(L), ci(H), ci(D) }), .bfloat16);
+    const comp_bf = try sc.astype(try sc.floats(&comp_h, &.{ ci(nc), ci(D) }), .bfloat16);
+    const sink = try sc.astype(try sc.floats(&sink_h, &.{ 1, ci(H), 1 }), .bfloat16);
+    const pk = try qat_mod.packSymI8(&sc, comp_bf, 16);
+    const topk = try sc.ints(&tk_h, &.{ ci(L), ci(K) });
+    const unp = try qat_mod.unpackPicksSymI8(&sc, pk.codes, pk.scales, topk, 16, .bfloat16);
+    for ([_]usize{ 0, 2 }) |wp| {
+        var keys_h: [3 * D]f32 = @splat(0);
+        if (wp > 0) {
+            keys_h[0 * D + 0] = 1.0;
+            keys_h[0 * D + 4] = 1.0;
+            keys_h[1 * D + 1] = 1.0;
+            keys_h[1 * D + 5] = 1.0;
+        }
+        const keys = try sc.astype(try sc.floats(&keys_h, &.{ ci(wp + L), ci(D) }), .bfloat16);
+        const window: usize = wp;
+        const wk = wp + L;
+        const mask_buf = try testing.allocator.alloc(i32, L * wk);
+        defer testing.allocator.free(mask_buf);
+        for (0..L) |l| {
+            const c1 = wp + l;
+            const c0 = if (c1 + 1 >= window) c1 + 1 - window else 0;
+            for (0..wk) |j| mask_buf[l * wk + j] = @intFromBool(j >= c0 and j <= c1);
+        }
+        const band = try sc.astype(try sc.ints(mask_buf, &.{ ci(L), ci(wk) }), .bool_);
+        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&sc, try sc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
+        const got = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .sym_i8, 16, topk, scale, .float32, null, true));
+        var max_abs: f32 = 0;
+        for (got, ref) |g, r| max_abs = @max(max_abs, @abs(g - r));
+        try expectLe("sym_i8 NAX kt32 large-|Q| max_abs", max_abs, 5e-3);
+    }
+}
+
+test "dsv41 sym_i8 pack/unpack kernels use 64-bit element count and offset arithmetic" {
+    for ([_][]const u8{ qat_mod.PACK_SYM_I8_SOURCE, qat_mod.UNPACK_SYM_I8_SOURCE, qat_mod.UNPACK_PICKS_SYM_I8_SOURCE }) |src| {
+        try testing.expect(std.mem.indexOf(u8, src, "ulong") != null or std.mem.indexOf(u8, src, "size_t") != null);
+    }
+    try mlx.requireGpu();
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var x: [4 * 32]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.25;
+    const xf = try sc.floats(&x, &.{ 4, 32 });
+    const pk = try qat_mod.packSymI8(&sc, xf, 16);
+    const full = try sc_mod.hostF32(try qat_mod.unpackSymI8(&sc, pk, 16, .float32));
+    const tk_h = [_]i32{ 3, -1, 1, 0 };
+    const topk = try sc.ints(&tk_h, &.{ 2, 2 });
+    const picked = try qat_mod.unpackPicksSymI8(&sc, pk.codes, pk.scales, topk, 16, .float32);
+    const picked_h = try sc_mod.hostF32(picked.rows);
+    try testing.expectEqualSlices(f32, full[3 * 32 .. 4 * 32], picked_h[0..32]);
+    for (picked_h[32..64]) |v| try testing.expectEqual(@as(f32, 0), v);
+    try testing.expectEqualSlices(f32, full[1 * 32 .. 2 * 32], picked_h[64..96]);
+    try testing.expectEqualSlices(f32, full[0..32], picked_h[96..128]);
+}
