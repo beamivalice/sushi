@@ -236,3 +236,38 @@ test "MTP indirect dispatch orders the argument read and suppresses an independe
         try t.expectEqual(@as(u32, if (tau < 0) 3 else 99), (try api.data(u32, sentinel))[0]);
     }
 }
+
+test "MTP indirect dispatch gate suppresses rejected writer when rep_stage repeats a dispatch" {
+    try api.requireGpu();
+    const rep_stage = @import("rep_stage.zig");
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const t = std.testing;
+    const conf = try api.newData(&@as(f32, -1), &.{1}, .float32);
+    defer api.free(conf);
+    const zero = [_]u32{ 0, 0, 0 };
+    const args = try api.newData(&zero, &.{3}, .uint32);
+    defer api.free(args);
+    const full = try api.newData(&zero, &.{3}, .uint32);
+    defer api.free(full);
+    const count = try api.newData(&zero, &.{1}, .uint32);
+    defer api.free(count);
+    const sink = try api.newData(&zero, &.{3}, .uint32);
+    defer api.free(sink);
+    const sentinel = try api.newData(&@as(u32, 99), &.{1}, .uint32);
+    defer api.free(sentinel);
+    var grid: [3]u32 = @splat(0);
+    try api.beginNoKick();
+    defer api.endNoKick();
+    try encodeChainGate(conf, full, args, count, 1, 2, 3, 0);
+    try t.expect(try api.beginDispatchGate(args, 0, &grid, 1));
+    {
+        const rep = rep_stage.enterCount(4);
+        defer rep.end();
+        try encodeChainGate(conf, full, sink, sentinel, 1, 3, 0, -1);
+    }
+    const result = api.endDispatchGate();
+    try api.writeSharedWords(full, 0, &grid);
+    try t.expectEqual(@as(u32, 0), result.bad);
+    try t.expectEqual(@as(u32, 99), (try api.data(u32, sentinel))[0]);
+}

@@ -247,3 +247,15 @@ test "rep_stage: dry planning and nested error unwind" {
     defer dry.end();
     try std.testing.expectEqual(1, route.setRepStage(1));
 }
+
+test "rep_stage: suppressed during plan.Mode.real capture" {
+    const plan = @import("tensor/plan/plan_api.zig");
+    const saved = plan.current().*;
+    defer plan.current().* = saved;
+    const prev = route.setRepStage(1);
+    defer _ = route.setRepStage(prev);
+    plan.current().* = .{ .mode = .real };
+    const real = enterCount(16);
+    defer real.end();
+    try std.testing.expectEqual(@as(u32, 1), route.setRepStage(1));
+}

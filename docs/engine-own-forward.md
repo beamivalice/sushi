@@ -6,7 +6,7 @@ Sushi Cooler runs decode, prefill, vision, and sampling directly on our own Meta
 
 ## Stage timing
 
-`SUSHI_REP_STAGE` and `SUSHI_REP_N` repeat selected dispatches inside their existing pass. The scheduler orders copies with device barriers and holds input, output and arena dependencies through the last copy. There is no added host wait. The timing delta includes ordering costs and covers only the wired kernel paths. Avoid combining with `SUSHI_ENGINE_KERNEL_DOUBLE`.
+`SUSHI_REP_STAGE` and `SUSHI_REP_N` repeat selected dispatches inside their existing pass. The scheduler orders copies with device barriers and holds input, output and arena dependencies through the last copy. There is no added host wait. The timing delta includes ordering costs and covers only the wired kernel paths. Avoid combining with `SUSHI_ENGINE_KERNEL_DOUBLE`. Repeats are suppressed during `.real`/`.dry` plan recording and while an indirect dispatch gate is open.
 
 The GDP probe reuses the result buffer with state stores disabled by a Metal function constant. Only the last dispatch commits the recurrence. Dry discovery includes both pipelines with the same buffers and no repeated GPU work.
 

@@ -208,7 +208,7 @@ var rep_stage_n: u32 = 1;
 
 pub fn setRepStage(n: u32) u32 {
     const prev = rep_stage_n;
-    const clamped = if (dryOn()) 1 else std.math.clamp(n, 1, max_repeat_n);
+    const clamped = if (recordingOn()) 1 else std.math.clamp(n, 1, max_repeat_n);
     rep_stage_n = clamped;
     if (state) |*s| s.sched.setRepeat(clamped);
     return prev;
@@ -1952,7 +1952,7 @@ pub fn pass() Error!metal.Pass {
         .recording_on = rec,
         .doubling_on = dbl,
     };
-    s.sched.setRepeat(if (dry) 1 else rep_stage_n);
+    s.sched.setRepeat(if (rec) 1 else rep_stage_n);
     if (dry) return .{ .cmd = null, .encoder = null, .rec = &dry_rec };
     return s.sched.openPass(execEnv(s), prof);
 }
@@ -2024,7 +2024,7 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
             p.dispatch(grid, group);
         }
     }
-    if (flags.rep_on) {
+    if (flags.rep_on and s.sched.rec.gate == null) {
         @branchHint(.unlikely);
         var r: u32 = 1;
         while (r < s.sched.repeat_n) : (r += 1) {
@@ -2158,7 +2158,7 @@ pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
             p.dispatchGroups(grid, group);
         }
     }
-    if (flags.rep_on) {
+    if (flags.rep_on and s.sched.rec.gate == null) {
         @branchHint(.unlikely);
         var r: u32 = 1;
         while (r < s.sched.repeat_n) : (r += 1) {
