@@ -1211,7 +1211,7 @@ pub fn placeRequestMediaTarget(allocator: std.mem.Allocator, target: mt.MediaTar
         return .{ .refused = MediaFault.init(false, "the rendered prompt holds {d} image and {d} video placeholders for {d} images and {d} videos (media in a system message, or placeholder text in the content)", .{ found.images, found.videos, flat.images.len, flat.videos.len }) };
     }
     if (pastPlanRefusal(config, flat.images)) |fault| return .{ .refused = fault };
-    const placed = placeMedia(allocator, ids, config, flat.images, flat.videos, flat.order, target.tokenizer.?) catch |err| switch (err) {
+    const placed = placeMedia(allocator, ids, config, flat.images, flat.videos, flat.order, target.tokenizer) catch |err| switch (err) {
         error.MediaLayoutUnsupported => return .{ .refused = MediaFault.init(false, "this model's vision tower cannot place images inside a conversation", .{}) },
         else => return err,
     };
@@ -1240,6 +1240,7 @@ pub fn prepareRequestMediaTarget(
     ids: *[]u32,
     ctx_limit: usize,
 ) !MediaOutcome {
+    defer media_decode_ns = 0;
     var flat = try flattenMedia(allocator, messages);
     defer flat.deinit(allocator);
     if (flat.images.len == 0 and flat.videos.len == 0 and !flat.has_audio) return .{ .ready = .{} };
@@ -1904,7 +1905,11 @@ pub const RequestMedia = struct {
             return;
         }
         if (data) |d| if (parseAudioContent(self.allocator, d)) |aud| {
-            self.audio(slot).append(self.allocator, aud) catch self.allocator.free(aud.samples);
+            self.audio(slot).append(self.allocator, aud) catch {
+                self.allocator.free(aud.samples);
+                self.fault = MediaFault.init(false, "{s}[{d}]: input_audio could not be decoded: audio buffer allocation failed", .{ pos.list, pos.index });
+                return;
+            };
             return;
         };
         self.fault = MediaFault.init(false, "{s}[{d}]: input_audio could not be decoded: data must be base64 float32 PCM", .{ pos.list, pos.index });
@@ -5499,4 +5504,71 @@ test "T2-3: every video frame is base64-decoded once and normalizes like the ima
         .unreadable => {},
         else => return error.ExpectedRejection,
     }
+}
+
+test "request_media: placeRequestMediaTarget accepts null tokenizer, addAudio records OOM fault, and prepareRequestMedia clears decode_ns on refusal" {
+    const a = std.testing.allocator;
+    const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .merge = 2, .tps = 2 };
+    if (!arch_media.servesMode(vp.mode)) return error.SkipZigTest;
+
+    // 1. placeRequestMediaTarget must not crash when target.tokenizer is null for standard patch-grid models.
+    var cfg = model_mod.ModelConfig{
+        .model_type = "qwen3_vl",
+        .image_token_id = 151655,
+        .qv_heads = 16,
+        .qv_patch = 16,
+        .qv_merge = 2,
+        .qv_temporal_patch = 2,
+    };
+    const img = chat_mod.ImageData{ .pixels = "rgba", .width = 32, .height = 32, .grid_h = 2, .grid_w = 2 };
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = "", .images = &.{img} }};
+    var flat = try flattenMedia(a, &msgs);
+    defer flat.deinit(a);
+    const ids = [_]u32{ 1, 151655, 2 };
+    const out = try placeRequestMediaTarget(a, .{ .config = &cfg, .tokenizer = null, .has_vision_encoder = true }, &msgs, flat, &ids);
+    switch (out) {
+        .placed => |*p| {
+            var mp = p.*;
+            defer mp.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), mp.rows);
+        },
+        .refused => return error.ExpectedPlaced,
+    }
+
+    // 2. prepareRequestMediaTarget preserves pre-accumulated parse-time media_decode_ns on .ready
+    //    and clears thread-local media_decode_ns on .refused so it never leaks to the next request.
+    media_decode_ns = 98_765;
+    var ok_ids = try a.dupe(u32, &ids);
+    defer a.free(ok_ids);
+    const ok_out = try prepareRequestMediaTarget(a, .{ .config = &cfg, .tokenizer = null, .has_vision_encoder = true }, &msgs, &ok_ids, 1024);
+    switch (ok_out) {
+        .ready => |*r| {
+            var prep = r.*;
+            defer prep.deinit(a);
+            try std.testing.expectEqual(@as(u64, 98_765), prep.deferred.?.decode_ns);
+        },
+        .refused => return error.ExpectedReady,
+    }
+    try std.testing.expectEqual(@as(u64, 0), media_decode_ns);
+
+    media_decode_ns = 123_456;
+    const bad_img = chat_mod.ImageData{ .pixels = "not-a-valid-image", .width = 32, .height = 32, .grid_h = 2, .grid_w = 2, .undecoded = true };
+    const bad_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "", .images = &.{bad_img} }};
+    var bad_ids = try a.dupe(u32, &ids);
+    defer a.free(bad_ids);
+    const refused = try prepareRequestMediaTarget(a, .{ .config = &cfg, .tokenizer = null, .has_vision_encoder = true }, &bad_msgs, &bad_ids, 1024);
+    try std.testing.expect(refused == .refused);
+    try std.testing.expectEqual(@as(u64, 0), media_decode_ns);
+
+    // 3. RequestMedia.addAudio records a fault if list append OOMs instead of silently dropping audio.
+    var rm = RequestMedia.init(a);
+    defer rm.deinit();
+    rm.accepts_audio = true;
+    const slot = try rm.openAudio();
+    var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    // Allocation 0: parseAudioContent decodes 4-byte PCM sample; Allocation 1: audio(slot).append fails with OOM.
+    rm.allocator = fa.allocator();
+    defer rm.allocator = a;
+    rm.addAudio(slot, "AAAAAA==", .{ .list = "messages", .index = 0 });
+    try std.testing.expect(rm.fault != null);
 }

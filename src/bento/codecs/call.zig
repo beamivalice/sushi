@@ -12,6 +12,7 @@ const host = @import("tensor_host");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
+const sink_mod = @import("../core/sink.zig");
 const stages_mod = @import("../core/stages.zig");
 const types = @import("types.zig");
 const sigs = @import("sigs.zig");
@@ -322,7 +323,9 @@ pub const stq_tensor = struct {
     }
 
     pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?ReportFn, report_ctx: ?*anyopaque) anyerror!Summary {
-        return call("stq_tensor_run", .{ allocator, io, opts, report, report_ctx });
+        var adapter = sink_mod.Adapter{};
+        const sink: ?sink_mod.Sink = if (report) |r| .{ .ctx = report_ctx, .write = r } else null;
+        return call("stq_tensor_run", .{ allocator, io, opts, adapter.bind(sink) });
     }
 };
 

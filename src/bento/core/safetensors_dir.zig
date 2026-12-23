@@ -16,6 +16,8 @@ pub fn fromBf(x: u16) f32 {
 
 pub fn bf(x: f32) u16 {
     const bits: u32 = @bitCast(x);
+    // Preserve NaNs (quiet sNaNs and prevent qNaN carry wraparound into +-0.0).
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((bits >> 16) | 0x0040);
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
@@ -121,7 +123,39 @@ pub const Source = struct {
     pub fn read(src: *const Source, a: Alloc, key: Bytes) !Bytes {
         const entry = src.entries.get(key) orelse return error.MissingWeight;
         const data = try a.alloc(u8, try entry.desc.size());
+        errdefer a.free(data);
         try readAt(entry.file, src.io, entry.pos, data);
         return data;
     }
 };
+
+test "safetensors_dir: bf preserves NaNs without wraparound to +-0.0 and Source.read frees buffer on short read" {
+    const t = std.testing;
+    const expectError = @import("test_expect.zig").expectError;
+
+    // 1. qNaN with all-1 lower bits (0x7FFF_FFFF / 0xFFFF_FFFF) must remain NaN, never wrap into +-0.0.
+    const pos_nan: f32 = @bitCast(@as(u32, 0x7FFF_FFFF));
+    const neg_nan: f32 = @bitCast(@as(u32, 0xFFFF_FFFF));
+    const snan: f32 = @bitCast(@as(u32, 0x7F80_0001));
+    for ([_]f32{ pos_nan, neg_nan, snan }) |v| {
+        const bits = bf(v);
+        try t.expectEqual(@as(u16, 0x7F80), bits & 0x7F80);
+        try t.expect((bits & 0x007F) != 0);
+    }
+
+    // 2. Source.read must not leak its allocated buffer when readAt fails with TruncatedTensor.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "short.bin", .data = "abcd" });
+    const f = try tmp.dir.openFile(t.io, "short.bin", .{});
+    defer f.close(t.io);
+    var src = Source{ .io = t.io };
+    defer src.entries.deinit(t.allocator);
+    const shape = [_]usize{8};
+    try src.entries.put(t.allocator, "w", .{
+        .file = f,
+        .pos = 0,
+        .desc = .{ .dtype = "U8", .shape = &shape, .data_offsets = .{ 0, 8 } },
+    });
+    try expectError(error.TruncatedTensor, src.read(t.allocator, "w"));
+}

@@ -90,9 +90,9 @@ const Entry = struct {
         return self.shape[0..self.rank];
     }
 
-    fn elems(self: *const Entry) u64 {
+    fn elems(self: *const Entry) ?u64 {
         var n: u64 = 1;
-        for (self.dims()) |d| n *= d;
+        for (self.dims()) |d| n = std.math.mul(u64, n, d) catch return null;
         return n;
     }
 
@@ -207,7 +207,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
         while (it.next()) |s| s.close();
         shards.deinit();
     }
-    for (owners.keys()) |name| try shards.put(name, try Shard.open(a, io, src, src_root, name));
+    for (owners.keys()) |name| {
+        var sh = try Shard.open(a, io, src, src_root, name);
+        errdefer sh.close();
+        try shards.put(name, sh);
+    }
 
     var summary = Summary{ .group = group };
     var removed: u64 = 0;
@@ -277,8 +281,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
             summary.stored += 1;
             continue;
         };
-        if (!std.mem.eql(u8, en.dtype, "BF16") or en.elems() != matrix[0] * matrix[1] or en.shape[0] != matrix[0]) {
-            std.log.err("{s}: {s} {d} values, the tower's matrix is BF16 [{d}, {d}]", .{ name, en.dtype, en.elems(), matrix[0], matrix[1] });
+        const expected_elems = std.math.mul(u64, matrix[0], matrix[1]) catch return error.VisionMatrixShape;
+        const expected_bytes = std.math.mul(u64, expected_elems, 2) catch return error.VisionMatrixShape;
+        const got_elems = en.elems() orelse return error.VisionMatrixShape;
+        if (!std.mem.eql(u8, en.dtype, "BF16") or en.rank != 2 or got_elems != expected_elems or en.shape[0] != matrix[0] or bytes.len != expected_bytes) {
+            std.log.err("{s}: {s} {d} values (rank {d}, {d} bytes), the tower's matrix is BF16 [{d}, {d}]", .{ name, en.dtype, got_elems, en.rank, bytes.len, matrix[0], matrix[1] });
             return error.VisionMatrixShape;
         }
         const out_rows: usize = @intCast(matrix[0]);
@@ -581,4 +588,17 @@ test "step5 vision affine8: vision-only shard produces no orphan empty shard and
         sum_bytes += g.value_ptr.file.tensors.get(e.key_ptr.*).?.bytes.len;
     }
     try testing.expectEqual(@as(i64, @intCast(sum_bytes)), out_idx.value.object.get("metadata").?.object.get("total_size").?.integer);
+}
+
+test "vision_affine: Entry.elems detects u64 overflow without panicking" {
+    const t = std.testing;
+    var overflow_entry = Entry{ .name = "w", .dtype = "BF16", .rank = 2, .start = 0, .end = 0 };
+    overflow_entry.shape[0] = std.math.maxInt(usize);
+    overflow_entry.shape[1] = 2;
+    try t.expect(overflow_entry.elems() == null);
+
+    var ok_entry = Entry{ .name = "w", .dtype = "BF16", .rank = 2, .start = 0, .end = 16 };
+    ok_entry.shape[0] = 2;
+    ok_entry.shape[1] = 4;
+    try t.expectEqual(@as(?u64, 8), ok_entry.elems());
 }

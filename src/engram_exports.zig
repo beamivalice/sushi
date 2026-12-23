@@ -18,11 +18,51 @@ const engram = @import("engram.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 comptime {
+    st.verifyCompatibilityPredicates();
+
     st.assertIdenticalLayout(st.ScaleBuf, engram_store.ScaleBuf);
     st.assertIdenticalLayout(st.RowCache, engram_store.RowCache);
     st.assertIdenticalLayout(st.BatchPool, engram_store.BatchPool);
     st.assertIdenticalLayout(et.Hash, engram.Hash);
     st.assertIdenticalLayout(et.Table, engram.Table);
+
+    // Mirrored constant parity across facade and implementation.
+    std.debug.assert(st.WIDE_READ_ROWS == engram_store.WIDE_READ_ROWS);
+    std.debug.assert(st.PAR_OPS_PER_THREAD == engram_store.PAR_OPS_PER_THREAD);
+    std.debug.assert(st.PAR_THREADS_MAX == engram_store.PAR_THREADS_MAX);
+    std.debug.assert(st.DEFAULT_PAR_THREADS == engram_store.DEFAULT_PAR_THREADS);
+    std.debug.assert(st.HOST_PARTS_MAX == engram_store.HOST_PARTS_MAX);
+    std.debug.assert(st.HOST_PART_ROWS == engram_store.HOST_PART_ROWS);
+    std.debug.assert(st.MAP_PAR_MIN == engram_store.MAP_PAR_MIN);
+    std.debug.assert(st.MAP_PAR_THREADS == engram_store.MAP_PAR_THREADS);
+    std.debug.assert(st.PF_WORKERS_MAX == engram_store.PF_WORKERS_MAX);
+    std.debug.assert(st.default_heartbeat_ns == engram_store.default_heartbeat_ns);
+    std.debug.assert(st.default_timeout_ns == engram_store.default_timeout_ns);
+    std.debug.assert(st.WARM_HEADROOM_BYTES == engram_store.WARM_HEADROOM_BYTES);
+    std.debug.assert(st.RowCache.WAYS == engram_store.RowCache.WAYS);
+    std.debug.assert(st.RowCache.EMPTY == engram_store.RowCache.EMPTY);
+    std.debug.assert(st.RowCache.AGE_TICK_MASK == engram_store.RowCache.AGE_TICK_MASK);
+    std.debug.assert(st.RowCache.AGE_FREQ_SHIFT == engram_store.RowCache.AGE_FREQ_SHIFT);
+    std.debug.assert(st.RowCache.PREFETCH_MIN_KEYS == engram_store.RowCache.PREFETCH_MIN_KEYS);
+    std.debug.assert(st.RowCache.PREFETCH_DIST == engram_store.RowCache.PREFETCH_DIST);
+    std.debug.assert(st.RowCache.DOORKEEPER_MIN_BITS == engram_store.RowCache.DOORKEEPER_MIN_BITS);
+    std.debug.assert(st.RowCache.DOORKEEPER_MAX_BITS == engram_store.RowCache.DOORKEEPER_MAX_BITS);
+    std.debug.assert(st.BatchPool.MAX_ROWS == engram_store.BatchPool.MAX_ROWS);
+    std.debug.assert(st.BatchPool.ROW_BUF == engram_store.BatchPool.ROW_BUF);
+    std.debug.assert(st.BatchPool.WIDE_INSERT_BATCH == engram_store.BatchPool.WIDE_INSERT_BATCH);
+    std.debug.assert(et.Hash.DEAD == engram.Hash.DEAD);
+
+    // Bidirectional parity: every exported fn must be declared in its Sigs table.
+    for (std.meta.declarations(store_fns)) |decl_name| {
+        if (!@hasDecl(store_call.Sigs, decl_name)) {
+            @compileError("engram_exports: store_fns." ++ decl_name ++ " missing from engram_store_call.Sigs");
+        }
+    }
+    for (std.meta.declarations(engram_fns)) |decl_name| {
+        if (!@hasDecl(engram_call.Sigs, decl_name)) {
+            @compileError("engram_exports: engram_fns." ++ decl_name ++ " missing from engram_call.Sigs");
+        }
+    }
 }
 
 pub const store_fns = struct {
@@ -140,9 +180,11 @@ pub const store_fns = struct {
         const impl: *engram_store.PoolCore = @ptrCast(@alignCast(self));
         return impl.cancelOrWaitPrefetch(node, timeout_ns);
     }
-    pub fn poolCore_runTasks(self: *st.PoolCore, ctx: *anyopaque, run_part: st.TaskFn, is_stopped: ?st.StopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) bool {
+    pub fn poolCore_runTasks(self: *st.PoolCore, ctx: *anyopaque, run_part: st.CabiTaskFn, is_stopped: ?st.CabiStopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) bool {
         const impl: *engram_store.PoolCore = @ptrCast(@alignCast(self));
-        return impl.runTasks(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+        var bridge = st.TaskBridge{ .ctx = ctx, .run_part = run_part, .is_stopped = is_stopped };
+        const stop_cb: ?st.StopFn = if (is_stopped != null) st.TaskBridge.isStoppedLocal else null;
+        return impl.runTasks(@ptrCast(&bridge), st.TaskBridge.runPartLocal, stop_cb, parts, caller_participates, condvar_waits);
     }
 
     pub fn readPool_create(gpa: std.mem.Allocator) anyerror!*st.ReadPool {
@@ -161,13 +203,17 @@ pub const store_fns = struct {
         const impl: *engram_store.ReadPool = @ptrCast(@alignCast(self));
         return impl.submitPrefetch(node);
     }
-    pub fn readPool_runTasksIfActive(self: *st.ReadPool, ctx: *anyopaque, run_part: st.TaskFn, is_stopped: ?st.StopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) ?bool {
+    pub fn readPool_runTasksIfActive(self: *st.ReadPool, ctx: *anyopaque, run_part: st.CabiTaskFn, is_stopped: ?st.CabiStopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) ?bool {
         const impl: *engram_store.ReadPool = @ptrCast(@alignCast(self));
-        return impl.runTasksIfActive(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+        var bridge = st.TaskBridge{ .ctx = ctx, .run_part = run_part, .is_stopped = is_stopped };
+        const stop_cb: ?st.StopFn = if (is_stopped != null) st.TaskBridge.isStoppedLocal else null;
+        return impl.runTasksIfActive(@ptrCast(&bridge), st.TaskBridge.runPartLocal, stop_cb, parts, caller_participates, condvar_waits);
     }
-    pub fn readPool_runTasks(self: *st.ReadPool, ctx: *anyopaque, run_part: st.TaskFn, is_stopped: ?st.StopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) bool {
+    pub fn readPool_runTasks(self: *st.ReadPool, ctx: *anyopaque, run_part: st.CabiTaskFn, is_stopped: ?st.CabiStopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) bool {
         const impl: *engram_store.ReadPool = @ptrCast(@alignCast(self));
-        return impl.runTasks(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+        var bridge = st.TaskBridge{ .ctx = ctx, .run_part = run_part, .is_stopped = is_stopped };
+        const stop_cb: ?st.StopFn = if (is_stopped != null) st.TaskBridge.isStoppedLocal else null;
+        return impl.runTasks(@ptrCast(&bridge), st.TaskBridge.runPartLocal, stop_cb, parts, caller_participates, condvar_waits);
     }
 
     pub fn batchPool_create(gpa: std.mem.Allocator) anyerror!*st.BatchPool {
@@ -177,15 +223,18 @@ pub const store_fns = struct {
         const impl: *engram_store.BatchPool = @ptrCast(@alignCast(self));
         impl.destroy();
     }
-    pub fn batchPool_runNarrow(self: *st.BatchPool, ctx: *const anyopaque, read_site: st.BatchPool.ReadSiteFn, regions: usize, cache: ?*st.RowCache, rows: []const i64) bool {
+    pub fn batchPool_runNarrow(self: *st.BatchPool, ctx: *const anyopaque, read_site: st.BatchPool.CabiReadSiteFn, regions: usize, cache: ?*st.RowCache, rows: []const i64) bool {
         const impl: *engram_store.BatchPool = @ptrCast(@alignCast(self));
         const rc: ?*engram_store.RowCache = if (cache) |c| @ptrCast(@alignCast(c)) else null;
-        return impl.runNarrow(ctx, read_site, regions, rc, rows);
+        const bridge = st.BatchPool.ReadSiteBridge{ .ctx = ctx, .read_site = read_site };
+        return impl.runNarrow(@ptrCast(&bridge), st.BatchPool.ReadSiteBridge.callLocal, regions, rc, rows);
     }
-    pub fn batchPool_runWide(self: *st.BatchPool, allocator: std.mem.Allocator, ctx: *const anyopaque, read_site: st.BatchPool.ReadSiteFn, cache: ?*st.RowCache, row_bytes: usize, rows: []const i64, emit_ctx: *anyopaque, emit_row: st.BatchPool.EmitRowFn) anyerror!bool {
+    pub fn batchPool_runWide(self: *st.BatchPool, allocator: std.mem.Allocator, ctx: *const anyopaque, read_site: st.BatchPool.CabiReadSiteFn, cache: ?*st.RowCache, row_bytes: usize, rows: []const i64, emit_ctx: *anyopaque, emit_row: st.BatchPool.CabiEmitRowFn) anyerror!bool {
         const impl: *engram_store.BatchPool = @ptrCast(@alignCast(self));
         const rc: ?*engram_store.RowCache = if (cache) |c| @ptrCast(@alignCast(c)) else null;
-        return impl.runWide(allocator, ctx, read_site, rc, row_bytes, rows, emit_ctx, emit_row);
+        const read_bridge = st.BatchPool.ReadSiteBridge{ .ctx = ctx, .read_site = read_site };
+        var emit_bridge = st.BatchPool.EmitRowBridge{ .ctx = emit_ctx, .emit_row = emit_row };
+        return impl.runWide(allocator, @ptrCast(&read_bridge), st.BatchPool.ReadSiteBridge.callLocal, rc, row_bytes, rows, @ptrCast(&emit_bridge), st.BatchPool.EmitRowBridge.callLocal);
     }
 
     pub fn envOverrides() st.EnvOverrides {

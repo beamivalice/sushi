@@ -541,7 +541,7 @@ pub const Hash = struct {
     /// not add up to its declared table rows.
     pub fn init(e: Geometry, pad: u32) !Hash {
         var h: Hash = .{ .n_layers = e.n, .max_ngram = e.max_ngram, .heads = e.heads, .pad = pad };
-        if (e.n > max_modules or e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads) return error.EngramGeometry;
+        if (e.n > max_modules or e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or e.compressed_vocab == 0 or e.vocab_size == 0) return error.EngramGeometry;
         const bound = (@as(u64, std.math.maxInt(i64)) / e.compressed_vocab) / 2;
         if (bound <= 1 << 32) return error.EngramGeometry;
         var p = e.vocab_size - 1;
@@ -5570,4 +5570,19 @@ test "engram: startLayerMajor drains all spans of table 0 before table 1 and mat
         try testing.expectEqualSlices(u8, ref1.w, got[1][k].w);
         try testing.expectEqualSlices(u8, ref1.s, got[1][k].s);
     }
+}
+
+test "engram: engram_types.Table.rowBytes/tableBytes match engram.Table and Hash.init rejects zero vocab" {
+    const impl: Table = .{ .fd = -1, .rows = 1024, .head_dim = 128, .w_off = 0, .s_off = 0, .sdim = 4, .w_row = 128 };
+    const facade: engram_types.Table = .{ .fd = -1, .rows = 1024, .head_dim = 128, .w_off = 0, .s_off = 0, .sdim = 4, .w_row = 128 };
+    try testing.expectEqual(impl.rowBytes(), facade.rowBytes());
+    try testing.expectEqual(impl.tableBytes(), facade.tableBytes());
+
+    var zero_comp = Geometry{ .n = 1, .max_ngram = 3, .heads = 2, .vocab_size = 1000, .compressed_vocab = 0 };
+    zero_comp.rows[0] = 10;
+    try expectError(error.EngramGeometry, Hash.init(zero_comp, 0));
+
+    var zero_vocab = Geometry{ .n = 1, .max_ngram = 3, .heads = 2, .vocab_size = 0, .compressed_vocab = 1000 };
+    zero_vocab.rows[0] = 10;
+    try expectError(error.EngramGeometry, Hash.init(zero_vocab, 0));
 }
