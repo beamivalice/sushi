@@ -382,6 +382,7 @@ pub fn Rounds(comptime A: type) type {
             st.plain += 1;
             st.rows_hist[1] += 1;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled(self)) self.verify_rows_hist.record(1, verify_ns);
             observePipelinedPlainTiming(self, verify_ns);
             if (drafterDiag() != .off) log.info("  [drafter-round] ctx={d} rows=1 accepted=0 draft_ms=0.0 verify_ms={d:.1} gate={s} conf={{}}\n", .{
                 ctx_before,
@@ -426,6 +427,11 @@ pub fn Rounds(comptime A: type) type {
                 plainAfter(self, fixed_rows, 1);
             const keep_after_next = !plainAfter(self, fixed_rows, 2) or self.step + 2 >= self.max_tokens or (think_room != null and think_room.? <= 2);
             return drafterPlainPipelineRun(self, allocator, &timer, ctx_before, !can_continue, keep_after_next);
+        }
+
+        fn verifyRowsEnabled(self: *Generator) bool {
+            const stage_env: ?[:0]const u8 = if (comptime @hasDecl(A, "meter_env")) A.meter_env else null;
+            return self.verify_rows_hist.stageEnvEnabled(stage_env);
         }
 
         pub fn meterConfig() RoundMeter.Config {
@@ -677,6 +683,7 @@ pub fn Rounds(comptime A: type) type {
             st.copy_accepted += if (copy_round) accepted else 0;
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled(self)) self.verify_rows_hist.record(rows, verify_ns);
             const epoch_moved = self.epoch_moved;
             self.epoch_moved = false;
             if (diag == .off or diag == .log) {
@@ -785,6 +792,7 @@ pub fn Rounds(comptime A: type) type {
             }
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled(self)) self.verify_rows_hist.record(rows, verify_ns);
             const epoch_moved = self.epoch_moved;
             self.epoch_moved = false;
             if (diag == .off or diag == .log) {
@@ -1284,6 +1292,7 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
@@ -1685,6 +1694,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
     gen.drafter_masks = .empty;
     defer gen.drafter_masks.deinit(testing.allocator);
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
     gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
     gen.drafter_policy.draft_rung = 2; // rung 2 -> draftLimit() == 8 (block_len == 9)
@@ -1804,6 +1814,7 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 2 }, 5);
     gen.drafter_copy_backoff = .{};
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
@@ -2020,6 +2031,7 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
             gen.drafter_pending = false;
             gen.drafter_round_ends_at = null;
             gen.drafter_stats = .{};
+            gen.verify_rows_hist = .{};
             gen.drafter_policy = drafter_rows.Policy.init(.{}, 3);
             gen.drafter_policy.cost = .{ .plain_ms = 5.0, .step_ms = 40.0, .draft_ms = 5.0, .prior = 40.0 };
             gen.drafter_copy_backoff = .{};
@@ -2150,6 +2162,7 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     gen.drafter_pending = false;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{ .stage_enabled = true };
     gen.drafter_copy_backoff = .{};
     gen.drafter_policy = .{};
     gen.epoch_moved = false;
@@ -2246,6 +2259,11 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
         .{ .is_copy = false, .group_slots = 4 },
     );
     defer testing.allocator.free(plain_stage_res.tokens);
+    const grouped = gen.verify_rows_hist.bucketStats(4).?;
+    try testing.expectEqual(2, grouped.count);
+    try testing.expectEqual(35.0, grouped.mean_ms);
+    try testing.expectEqual(56.0, gen.verify_rows_hist.bucketStats(6).?.mean_ms);
+    try testing.expect(gen.verify_rows_hist.bucketStats(8) == null);
     try testing.expect(gen.drafter_copy_backoff.stage_ms_per_token != stage_ms_before_ext);
 }
 
@@ -2427,6 +2445,7 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 3 }, 3);
     gen.drafter_copy_backoff = .{};
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
@@ -3035,6 +3054,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
             gen.drafter_round_ends_at = null;
             gen.drafter_masks = .empty;
             gen.drafter_stats = .{};
+            gen.verify_rows_hist = .{};
             gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
             gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
             gen.spec_disabled_runtime = false;
@@ -3417,6 +3437,7 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_timing = null;
@@ -3597,6 +3618,7 @@ test "splithunt repro: drafter_round roundRows bypasses serial 3-pad stop" {
     gen.stop_token = null;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
@@ -3678,6 +3700,7 @@ test "splithunt repro: drafter_round commitVerdict misses consecutive_pad reset"
     gen.stop_token = null;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
@@ -3761,6 +3784,7 @@ test "drafter_round: roundRows carried-pad cut, EOS cut, and commitGroupedVerdic
     gen.stop_token = null;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;

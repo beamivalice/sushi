@@ -746,6 +746,15 @@ pub fn forwardWithCaptureAll(
 }
 
 pub const VerifyLaps = struct {
+    pub const Row = struct {
+        build_ns: u64 = 0,
+        overhead_ns: u64 = 0,
+
+        pub fn total(self: Row) u64 {
+            return self.build_ns + self.overhead_ns;
+        }
+    };
+
     build_ns: u64 = 0,
     ple_ns: u64 = 0,
     ple_sync_ns: u64 = 0,
@@ -850,7 +859,7 @@ pub fn forwardRowAxisVerify(
     out_logits: []mlx.mlx_array,
     out_last: []mlx.mlx_array,
     out_all: []mlx.mlx_array,
-    row_ns: ?[]u64,
+    row_ns: ?[]VerifyLaps.Row,
     rollback_out: ?[]VerifyRollback,
 ) !void {
     std.debug.assert(token_rows.len == ctxs.len);
@@ -861,7 +870,7 @@ pub fn forwardRowAxisVerify(
     }
     verify_moe.shared().group_rows = token_rows.len;
     defer verify_moe.shared().group_rows = 1;
-    if (row_ns) |ns| @memset(ns[0..token_rows.len], 0);
+    if (row_ns) |ns| @memset(ns[0..token_rows.len], .{});
     self.spec.verify_laps = .{};
     self.releaseJoinedVerifyLogits();
     var rollback: [MAX_BATCH_ROWS]VerifyRollback = undefined;
@@ -875,7 +884,7 @@ pub fn forwardRowAxisVerify(
             var snapshot_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
             rollback[i] = try VerifyRollback.capture(self, ctx);
             n_rollback += 1;
-            if (row_ns) |ns| ns[i] = snapshot_lap.read();
+            if (row_ns) |ns| ns[i].overhead_ns = snapshot_lap.read();
         }
     }
     var lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -917,7 +926,7 @@ pub fn forwardRowAxisVerify(
         const group_ns = lap.read();
         self.spec.verify_laps.build_ns += group_ns;
         if (row_ns) |ns| {
-            for (ns[0..token_rows.len]) |*value| value.* += group_ns;
+            for (ns[0..token_rows.len]) |*value| value.build_ns = group_ns;
         }
         lap.reset();
     } else {
@@ -945,7 +954,7 @@ pub fn forwardRowAxisVerify(
             const row_build_ns = lap.read();
             self.spec.verify_laps.build_ns += row_build_ns;
             lap.reset();
-            if (row_ns) |ns| ns[i] += row_build_ns;
+            if (row_ns) |ns| ns[i].build_ns = row_build_ns;
         }
     }
     // Fills the deferred PLE leaves and advances every row's n-gram history: after EVERY
@@ -953,7 +962,7 @@ pub fn forwardRowAxisVerify(
     try arch_state_mod.flushDeferredGroup(self, ctxs[0..token_rows.len]);
     const ple_ns = lap.read();
     self.spec.verify_laps.ple_ns = ple_ns;
-    if (row_ns) |ns| ns[0] += ple_ns;
+    if (row_ns) |ns| ns[0].overhead_ns += ple_ns;
     if (rollback_out) |out| {
         @memcpy(out[0..n_rollback], rollback[0..n_rollback]);
         n_rollback = 0;

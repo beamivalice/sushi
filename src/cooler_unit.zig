@@ -485,6 +485,7 @@ pub const fns = struct {
     pub const route_setFreeCap = route.setFreeCap;
     pub const route_setOwnWeights = route.setOwnWeights;
     pub const route_setPassPhase = route.setPassPhase;
+    pub const route_setRepStage = route.setRepStage;
     pub const route_settleNow = route.settleNow;
     pub const route_sole = route.sole;
     pub const route_soleWithView = route.soleWithView;

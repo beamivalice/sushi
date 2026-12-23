@@ -21,6 +21,7 @@ const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
+const rep_stage = @import("../rep_stage.zig");
 const types = @import("dsv41_types.zig");
 const projection = @import("dsv41_projection.zig");
 const catalog = @import("../metallib_resolve_abi.zig");
@@ -624,6 +625,8 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
 fn prefillWithShared(sc: *Scope, sl: SharedLayer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes) !?A {
     const se = w_mod.sharedBank(sl.ly) orelse return null;
     const out_dt: mlx.mlx_dtype = if (sl.act == .bfloat16) .bfloat16 else .float32;
+    const rep = rep_stage.enter(.routed);
+    defer rep.end();
     const y = try exl3.rate_groups.moePrefillSharedFusedEarlyTo(sc.s, x, rb, flat, scores, k, limit, se, early, out_dt) orelse return null;
     return try sc.keep(y);
 }

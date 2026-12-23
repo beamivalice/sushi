@@ -411,6 +411,8 @@ pub const Generator = struct {
     mtp_batch_head: bool = false,
     /// Per-phase wall-time trace (SUSHI_MTP_TRACE=1; else untouched).
     mtp_trace: spec_types.MtpTrace = .{},
+    /// Per-verify-width (`rows=1..8`) latency buckets (stage-times envs or timeline trace only).
+    verify_rows_hist: spec_types.VerifyRowsHist = .{},
     /// Trace-only: stopwatch running across the scheduler gap (round return
     /// → next round entry); bills the `.gap` phase. Null when not tracing.
     mtp_gap_watch: ?io_util.Stopwatch = null,
@@ -591,6 +593,10 @@ pub const Generator = struct {
                 .{ @tagName(mode), st.group_plain_cap, st.group_plain_gain, st.group_plain_inelig, st.group_plain_gate, st.group_refused_drafts, st.group_refused_exp_tok, req },
             );
             if (self.sampling.constraint != null) log.info("  [spec-stats] mode={s} grammar mask_ms={d:.2} per round, serial_ticks={d} req={d}\n", .{ @tagName(mode), m.mask_ms, st.serial, req });
+            if (self.verify_rows_hist.hasAny()) {
+                var vrbuf: [384]u8 = undefined;
+                log.info("  [spec-stats] mode={s} {s} req={d}\n", .{ @tagName(mode), self.verify_rows_hist.formatLine(&vrbuf), req });
+            }
             return;
         }
         const table_bucket = self.xfm.spec.round_cost.bucketOf(self.mtpKvLen());
@@ -652,6 +658,10 @@ pub const Generator = struct {
                 self.xfm.spec.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
                 req,
             });
+            if (self.verify_rows_hist.hasAny()) {
+                var vrbuf: [384]u8 = undefined;
+                log.info("  [spec-stats] mode={s} {s} req={d}\n", .{ @tagName(mode), self.verify_rows_hist.formatLine(&vrbuf), req });
+            }
             return;
         }
     }

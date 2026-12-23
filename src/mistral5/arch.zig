@@ -284,6 +284,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "quant idx q", @intFromBool(c.quantize_indexer_q_projection) },
         .{ "wide streams", c.wide_res.num_streams },
         .{ "wide max forget", @as(u32, @bitCast(c.wide_res.max_forget)) },
+        .{ "gdp probe", @intFromBool(@import("../rep_stage.zig").repeatCount(.gdp) > 1) },
         .{ "gdp qk heads", c.gdp.n_qk_heads },
         .{ "gdp v heads", c.gdp.n_v_heads },
         .{ "gdp qk dim", c.gdp.qk_head_dim },
@@ -625,6 +626,14 @@ test "mistral5 coolerPipelineScope distinguishes geometry, codecs, MTP, streamin
     const s_base = coolerPipelineScope(&base);
     try std.testing.expectEqualSlices(u8, &s_base, &coolerPipelineScope(&base));
 
+    {
+        const rep = @import("../rep_stage.zig");
+        const prev = rep.setStateForTest(rep.stageBit(.gdp), 3);
+        defer rep.restoreStateForTest(prev);
+        const enabled_scope = coolerPipelineScope(&base);
+        _ = rep.setStateForTest(0, 1);
+        try std.testing.expect(!std.mem.eql(u8, &enabled_scope, &coolerPipelineScope(&base)));
+    }
     var no_mtp = base;
     no_mtp.stream_mtp_head = false;
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&no_mtp)));

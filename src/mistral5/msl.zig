@@ -1820,7 +1820,7 @@ pub const gdp = struct {
 
     // One SIMD group per state row. Prefill keeps the row
     // in registers across the entire chunk, with no scratch for expanded GDN steps.
-    pub const step_source = step_init ++ "\nfor (int t=0; t<z_shape[0]; ++t) {\n" ++ step_row;
+    pub const step_source = step_init ++ "\nfor (int t=0; t<z_shape[0]; ++t) {\n" ++ step_body ++ "\nif (COMMIT_STATE) " ++ step_store;
     const step_init =
         \\const uint lane = thread_index_in_simdgroup;
         \\const uint i = thread_position_in_grid.x / 32;
@@ -1840,7 +1840,7 @@ pub const gdp = struct {
         \\const size_t v_base = qk_dim + size_t(head * 192u) + (i & 63u);
         \\const uint head_b = head * 3u;
     ;
-    const step_row =
+    const step_body =
         \\  const size_t base = size_t(t)*ch;
         \\  float x = float(decay[(PACKED ? size_t(t)*772u+768u : size_t(t))*h_cnt+head]) + dt_bias;
         \\  float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
@@ -1859,6 +1859,9 @@ pub const gdp = struct {
         \\  float y = simd_sum(dot(s,q));
         \\  if (!lane) result[size_t(t)*out_dim+i]=y;
         \\}
+    ;
+    const step_row = step_body ++ "\n" ++ step_store;
+    const step_store =
         \\state4[i*32+lane]=s;
     ;
 
@@ -2039,11 +2042,14 @@ pub const gdp = struct {
         },
     };
 
-    pub const specs = serial_specs ++ [_]custom.KernelSpec{
-        batchSpec(serial_specs[0], "const size_t t0 = 0;\n" ++ conv_init, conv_row ++ "\n" ++ conv_store),
-        batchSpec(serial_specs[1], step_init, step_row),
+    pub const specs = blk: {
+        var serial = serial_specs;
+        serial[1].params = serial_specs[1].params ++ &[_]custom.ParamSpec{.{ .name = "COMMIT_STATE", .kind = .fc_bool }};
+        break :blk serial ++ [_]custom.KernelSpec{
+            batchSpec(serial_specs[0], "const size_t t0 = 0;\n" ++ conv_init, conv_row ++ "\n" ++ conv_store),
+            batchSpec(serial_specs[1], step_init, step_row),
+        };
     };
-
 };
 
 pub const gdp_prefill = struct {
@@ -2130,11 +2136,12 @@ pub const gdp_prefill = struct {
             \\  }
             \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
             \\}
-            \\state4[size_t(i0) * 32u + lane] = s0;
-            \\state4[size_t(i0 + 1u) * 32u + lane] = s1;
+            \\if (COMMIT_STATE) {
+            \\  state4[size_t(i0) * 32u + lane] = s0;
+            \\  state4[size_t(i0 + 1u) * 32u + lane] = s1;
+            \\}
         ,
     }};
-
 };
 
 pub const gdp_trace = struct {
@@ -2170,7 +2177,7 @@ pub const gdp_trace = struct {
             .name = "sushi_mistral5_gdp_step_trace",
             .inputs = gdp.specs[1].inputs,
             .outputs = gdp.specs[1].outputs ++ &[_]custom.OutputSlot{output("post", .float32)},
-            .params = gdp.specs[1].params,
+            .params = gdp.serial_specs[1].params,
             .source = stepTraceSource(false),
         },
         convTraceBatch(),
@@ -2496,11 +2503,10 @@ pub const gdp_trace = struct {
             .name = "sushi_mistral5_gdp_step_trace_batch",
             .inputs = inputs,
             .outputs = outputs,
-            .params = gdp.specs[1].params[0..1] ++ gdp.specs[1].params[2..],
+            .params = gdp.serial_specs[1].params[0..1] ++ gdp.serial_specs[1].params[2..],
             .source = stepTraceSource(true),
         };
     }
-
 };
 
 pub const idx = struct {

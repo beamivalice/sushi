@@ -266,6 +266,106 @@ pub const MtpTrace = struct {
     }
 };
 
+/// Per-verify-width (`rows = 1..8`) latency bucket accumulator (`verify ms by rows: ...`).
+/// Populated only when stage logging (`SUSHI_SPEC_STAGE_TIMES`, `SUSHI_MTP_STAGE_TIMES`,
+/// `SUSHI_DSV41_DSPARK_STAGE_TIMES`, `SUSHI_MISTRAL5_MTP_STAGE_TIMES`) or `SUSHI_TIMELINE_TRACE`
+/// is enabled. Keeps exact `count`/`sum_ns`/`min_ns`/`max_ns` plus a fixed ring buffer for p50.
+pub const VerifyRowsHist = struct {
+    pub const MAX_ROWS: usize = 8;
+    pub const MAX_SAMPLES: usize = 32;
+
+    pub const Bucket = struct {
+        count: u64 = 0,
+        sum_ns: u64 = 0,
+        min_ns: u64 = 0,
+        max_ns: u64 = 0,
+        samples_ns: [MAX_SAMPLES]u64 = undefined,
+        sample_head: u8 = 0,
+        sample_len: u8 = 0,
+    };
+
+    pub const Stats = struct {
+        rows: usize,
+        count: u64,
+        mean_ms: f64,
+        p50_ms: f64,
+        min_ms: f64,
+        max_ms: f64,
+    };
+
+    populated: u8 = 0,
+    buckets: [MAX_ROWS]Bucket = undefined,
+    stage_enabled: ?bool = null,
+
+    fn bit(rows: usize) u8 {
+        return @as(u8, 1) << @intCast(rows - 1);
+    }
+
+    pub fn record(self: *VerifyRowsHist, rows: usize, dur_ns: u64) void {
+        if (rows == 0 or rows > MAX_ROWS) return;
+        const b = &self.buckets[rows - 1];
+        if (self.populated & bit(rows) == 0) {
+            self.populated |= bit(rows);
+            b.* = .{ .min_ns = dur_ns };
+        }
+        b.min_ns = @min(b.min_ns, dur_ns);
+        if (dur_ns > b.max_ns) b.max_ns = dur_ns;
+        b.count +|= 1;
+        b.sum_ns +|= dur_ns;
+        b.samples_ns[b.sample_head] = dur_ns;
+        b.sample_head = @intCast((@as(usize, b.sample_head) + 1) % MAX_SAMPLES);
+        if (b.sample_len < MAX_SAMPLES) b.sample_len += 1;
+    }
+
+    pub fn bucketStats(self: *const VerifyRowsHist, rows: usize) ?Stats {
+        if (rows == 0 or rows > MAX_ROWS) return null;
+        if (self.populated & bit(rows) == 0) return null;
+        const b = &self.buckets[rows - 1];
+        var sorted: [MAX_SAMPLES]u64 = undefined;
+        const n: usize = b.sample_len;
+        @memcpy(sorted[0..n], b.samples_ns[0..n]);
+        std.mem.sort(u64, sorted[0..n], {}, std.sort.asc(u64));
+        const lo: f64 = @floatFromInt(sorted[(n - 1) / 2]);
+        const hi: f64 = @floatFromInt(sorted[n / 2]);
+        return .{
+            .rows = rows,
+            .count = b.count,
+            .mean_ms = (@as(f64, @floatFromInt(b.sum_ns)) / @as(f64, @floatFromInt(b.count))) / 1e6,
+            .p50_ms = (lo + hi) / 2e6,
+            .min_ms = @as(f64, @floatFromInt(b.min_ns)) / 1e6,
+            .max_ms = @as(f64, @floatFromInt(b.max_ns)) / 1e6,
+        };
+    }
+
+    pub fn hasAny(self: *const VerifyRowsHist) bool {
+        return self.populated != 0;
+    }
+
+    /// Formats `verify ms by rows: 1=12.34(10,p50=12.10) 4=15.67(40,p50=15.40)`.
+    pub fn formatLine(self: *const VerifyRowsHist, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeAll("verify ms by rows:") catch return w.buffered();
+        for (1..MAX_ROWS + 1) |r| {
+            const st = self.bucketStats(r) orelse continue;
+            w.print(" {d}={d:.2}({d},p50={d:.2})", .{ r, st.mean_ms, st.count, st.p50_ms }) catch break;
+        }
+        return w.buffered();
+    }
+
+    pub fn reset(self: *VerifyRowsHist) void {
+        self.* = .{};
+    }
+
+    pub fn stageEnvEnabled(self: *VerifyRowsHist, stage_env: ?[:0]const u8) bool {
+        if (self.stage_enabled) |on| return on;
+        const io_util = @import("io_util.zig");
+        const on = @import("timeline_trace.zig").enabled() or io_util.diagEnvOn("SUSHI_SPEC_STAGE_TIMES") or
+            (if (stage_env) |env| io_util.diagEnvOn(env) else false);
+        self.stage_enabled = on;
+        return on;
+    }
+};
+
 /// Measured ms-per-emitted-token of the two round SHAPES the EV plan can
 /// take: a two-chunk plan (extension considered, sync paid whether or not
 /// it fires) against a single-chunk plan at m_lo. Throughput is tokens
@@ -524,4 +624,67 @@ test "MtpTrace per-index acceptance: index i counts only rounds that drafted it"
     try testing.expectEqualStrings("0.67/0.50/0.50", t.accIdxStr(&buf));
     t.reset();
     try testing.expectEqualStrings("", t.accIdxStr(&buf));
+}
+
+test "VerifyRowsHist: buckets rows 1..8, computes mean/p50/min/max, ignores OOB, and formats summary" {
+    var h: VerifyRowsHist = .{};
+    try testing.expect(!h.hasAny());
+    h.record(0, 1_000_000);
+    h.record(VerifyRowsHist.MAX_ROWS + 1, 1_000_000);
+    try testing.expect(!h.hasAny());
+
+    // Rows=1: 10, 20, 30 ms => mean=20, p50=20, min=10, max=30
+    h.record(1, 30_000_000);
+    h.record(1, 10_000_000);
+    h.record(1, 20_000_000);
+    // Rows=4: 12, 16 ms => mean=14, p50=14, min=12, max=16
+    h.record(4, 12_000_000);
+    h.record(4, 16_000_000);
+    try testing.expect(h.hasAny());
+
+    const s1 = h.bucketStats(1).?;
+    try testing.expectEqual(@as(u64, 3), s1.count);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), s1.mean_ms, 1e-4);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), s1.p50_ms, 1e-4);
+    try testing.expectApproxEqAbs(@as(f64, 10.0), s1.min_ms, 1e-4);
+    try testing.expectApproxEqAbs(@as(f64, 30.0), s1.max_ms, 1e-4);
+
+    const s4 = h.bucketStats(4).?;
+    try testing.expectEqual(@as(u64, 2), s4.count);
+    try testing.expectApproxEqAbs(@as(f64, 14.0), s4.mean_ms, 1e-4);
+    try testing.expectApproxEqAbs(@as(f64, 14.0), s4.p50_ms, 1e-4);
+    try testing.expect(h.bucketStats(2) == null);
+    try testing.expect(h.bucketStats(0) == null);
+    try testing.expect(h.bucketStats(9) == null);
+
+    var buf: [256]u8 = undefined;
+    const line = h.formatLine(&buf);
+    try testing.expectEqualStrings("verify ms by rows: 1=20.00(3,p50=20.00) 4=14.00(2,p50=14.00)", line);
+
+    // Ring buffer wraps cleanly while keeping exact total count/sum/min/max.
+    for (0..VerifyRowsHist.MAX_SAMPLES + 5) |_| {
+        h.record(8, 5_000_000);
+    }
+    const s8 = h.bucketStats(8).?;
+    try testing.expectEqual(@as(u64, VerifyRowsHist.MAX_SAMPLES + 5), s8.count);
+    try testing.expectApproxEqAbs(@as(f64, 5.0), s8.mean_ms, 1e-4);
+    try testing.expectApproxEqAbs(@as(f64, 5.0), s8.p50_ms, 1e-4);
+
+    h.reset();
+    try testing.expect(!h.hasAny());
+}
+
+test "VerifyRowsHist: retains the newest 32 precise samples across wraps" {
+    var h: VerifyRowsHist = .{};
+    for (1..9) |rows| {
+        for (0..67) |i| h.record(rows, 100_000_000 * rows + i);
+        const stats = h.bucketStats(rows).?;
+        const base: f64 = @floatFromInt(100 * rows);
+        try testing.expectApproxEqAbs(base + 0.0000505, stats.p50_ms, 1e-10);
+        try testing.expectApproxEqAbs(base + 0.000033, stats.mean_ms, 1e-10);
+    }
+    h.reset();
+    h.record(1, 17);
+    try testing.expectEqual(1, h.bucketStats(1).?.count);
+    try testing.expect(h.bucketStats(8) == null);
 }

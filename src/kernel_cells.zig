@@ -139,6 +139,12 @@ pub const VerifyMoeState = struct {
 };
 pub const verify_moe_state_cell = shared_cell.SharedOwned(.shared_cells, VerifyMoeState, "verify_moe_state", .{});
 
+// ── rep_stage.zig ──
+pub const RepStageState = struct {
+    cached_state: std.atomic.Value(u32) = .init(0),
+};
+pub const rep_stage_state_cell = shared_cell.SharedOwned(.shared_cells, RepStageState, "rep_stage_state", .{});
+
 // ── router_pf_nax.zig ──
 pub const RouterPfNaxState = struct {
     env_cached: std.atomic.Value(i8) = .init(-1),
@@ -163,5 +169,6 @@ pub const cells = .{
     imatrix_state_cell,
     trunk_state_cell,
     verify_moe_state_cell,
+    rep_stage_state_cell,
     router_pf_nax_state_cell,
 };

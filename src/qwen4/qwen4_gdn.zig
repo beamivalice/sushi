@@ -3,6 +3,7 @@ const arch_msl = @import("msl.zig");
 const QsaCfgCache = trunk_mod.QsaCfgCache;
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const rep_stage = @import("../rep_stage.zig");
 const model = @import("../model.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -3909,7 +3910,11 @@ fn runGdnRecurrence(
         const gdn_kernel = try getGdnKernelSeq(vector_gate);
         var outputs_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outputs_vec);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+        {
+            const rep = rep_stage.enter(.gdn);
+            defer rep.end();
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+        }
         if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
         try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
 
@@ -3959,7 +3964,12 @@ fn runGdnRecurrence(
             if (direct_ssm) |ds| {
                 try mlx.check(mlx.engine.freshArray(&y_bthd, &y_shape, .bfloat16));
                 const dsts = [_]mlx.mlx_array{ y_bthd, ds.owner };
-                if (mlx.kernelApplyInPlace(gdn_kernel, inputs_vec, config, self.s, &dsts)) |rc| {
+                const in_place_rc = blk: {
+                    const rep_gdn = rep_stage.enter(.gdn);
+                    defer rep_gdn.end();
+                    break :blk mlx.kernelApplyInPlace(gdn_kernel, inputs_vec, config, self.s, &dsts);
+                };
+                if (in_place_rc) |rc| {
                     try mlx.check(rc);
                     var next_ssm = try gdn_decode.viewFixed(ds.owner, &state_shape_out, self.s);
                     defer if (next_ssm.ctx != null) {
@@ -3973,7 +3983,11 @@ fn runGdnRecurrence(
                 }
             }
             if (!used_in_place) {
-                try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+                {
+                    const rep = rep_stage.enter(.gdn);
+                    defer rep.end();
+                    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+                }
                 if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
                 try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
 

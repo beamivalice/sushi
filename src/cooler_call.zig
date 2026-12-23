@@ -472,6 +472,7 @@ pub const symbol_names = struct {
     pub const route_setFreeCap = {};
     pub const route_setOwnWeights = {};
     pub const route_setPassPhase = {};
+    pub const route_setRepStage = {};
     pub const route_settleNow = {};
     pub const route_sole = {};
     pub const route_soleWithView = {};

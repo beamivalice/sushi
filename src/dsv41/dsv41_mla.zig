@@ -21,6 +21,7 @@ const tp = @import("../tp_types.zig");
 const w_mod = @import("dsv41_weights.zig");
 const types = @import("dsv41_types.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
+const rep_stage = @import("../rep_stage.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -580,12 +581,16 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
         const keys = try sc.slice(rows.buf.array, 0, 0, nb);
         const key_scales = try sc.slice(rows.sbuf.array, 0, 0, nb);
         const gather_nc = dim(cand.*, 1) * bs;
-        const scores = if (wide_nax)
-            try kernels.indexScoresWideGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, cand.*, bs)
-        else if (indexNaxOn(ctx, pk, q, @min(nb, gather_nc), true))
-            try kernels.indexScoresGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs)
-        else
-            try kernels.indexScoresGather(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs);
+        const scores = blk: {
+            const rep = rep_stage.enter(.indexer);
+            defer rep.end();
+            break :blk if (wide_nax)
+                try kernels.indexScoresWideGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, cand.*, bs)
+            else if (indexNaxOn(ctx, pk, q, @min(nb, gather_nc), true))
+                try kernels.indexScoresGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs)
+            else
+                try kernels.indexScoresGather(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs);
+        };
         idx = try kernels.candidateKeys(sc, try w_mod.topkRows(sc, ctx.fused, scores, kk), cand.*, bs);
     } else if (streamsIndex(sc, ctx, Ls, nb)) {
         _ = shared().index_streams.fetchAdd(1, .monotonic);
@@ -604,14 +609,21 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             const pk = rows.pack.?;
             const keys = try sc.slice(rows.buf.array, 0, 0, nb);
             const key_scales = try sc.slice(rows.sbuf.array, 0, 0, nb);
+            const rep = rep_stage.enter(.indexer);
+            defer rep.end();
             break :blk if (indexNaxOn(ctx, pk, q, nb, false))
                 try kernels.indexScoresPackedNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group)
             else
                 try kernels.indexScoresPacked(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group);
-        } else if (wide_nax)
-            try kernels.indexScoresWideNax(sc, q, try sc.slice(rows.buf.array, 0, 0, nb), try sc.slice(rows.sbuf.array, 0, 0, nb), wts, wscale, p0, r, 0)
-        else
-            try indexScores(sc, ctx.fused, q, try rows.rows(sc, nb), wts, wscale, p0, r);
+        } else if (wide_nax) blk: {
+            const rep = rep_stage.enter(.indexer);
+            defer rep.end();
+            break :blk try kernels.indexScoresWideNax(sc, q, try sc.slice(rows.buf.array, 0, 0, nb), try sc.slice(rows.sbuf.array, 0, 0, nb), wts, wscale, p0, r, 0);
+        } else blk: {
+            const rep = rep_stage.enter(.indexer);
+            defer rep.end();
+            break :blk try indexScores(sc, ctx.fused, q, try rows.rows(sc, nb), wts, wscale, p0, r);
+        };
         if (is_source) {
             // A decode block's later layers score only the picked blocks' keys, so they get the ids; the picks are the
             // masked whole scan's while the blocks hold more reachable keys than a query keeps. Wide prefill also emits
@@ -1145,9 +1157,11 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                     } else null;
                     const sub_head = if (one_pass)
                         try fusedHeads(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks, scale, ctx.act, sub_epi, ctx.attn_nax and kernels.attnNaxFits(H, hd))
-                    else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + sK <= kernels.attn_softmax_max_cols)
-                        try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act)
-                    else blk: {
+                    else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + sK <= kernels.attn_softmax_max_cols) blk: {
+                        const rep = rep_stage.enter(.attn_sparse);
+                        defer rep.end();
+                        break :blk try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
+                    } else blk: {
                         // Only this fallback reads the band: the fused and wide arms build it in the kernel.
                         const band = try windowBand(&sub_sc, wk, sLs, p0 + sa - lo, window);
                         break :blk try attnCore(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, band, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
@@ -1187,9 +1201,11 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
             } else null;
             const head = if (one_pass)
                 try fusedHeads(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks, scale, ctx.act, epilogue, ctx.attn_nax and kernels.attnNaxFits(H, hd))
-            else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols)
-                try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act)
-            else blk: {
+            else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols) blk: {
+                const rep = rep_stage.enter(.attn_sparse);
+                defer rep.end();
+                break :blk try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act);
+            } else blk: {
                 // Only this fallback reads the band: the fused and wide arms build it in the kernel.
                 const band = try windowBand(&ssc, wk, Ls, p0 + a - lo, window);
                 break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
@@ -1852,6 +1868,8 @@ pub fn attentionRows(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const At
 
 /// `kernels.attnFused` over a span's `picks`: a packed store is decoded inside the kernel when `q` is the store's dtype.
 pub fn fusedHeads(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize, picks: Picks, scale: f32, out_dt: mlx.mlx_dtype, epi: ?kernels.Epilogue, nax: bool) !A {
+    const rep = rep_stage.enter(.attn_sparse);
+    defer rep.end();
     const rows = picks.store orelse return kernels.attnFused(sc, sink, q, keys_w, wp, window, picks.comp_rows, picks.topk, scale, out_dt, epi, nax);
     if (rows.buf.array.ctx == null or rows.sbuf.array.ctx == null)
         return kernels.attnFused(sc, sink, q, keys_w, wp, window, none, none, scale, out_dt, epi, nax);

@@ -817,7 +817,8 @@ pub const PassFlags = packed struct(u8) {
     kernel_prof_on: bool = false,
     recording_on: bool = false,
     doubling_on: bool = false,
-    _pad: u4 = 0,
+    rep_on: bool = false,
+    _pad: u3 = 0,
 };
 
 pub const Scheduler = struct {
@@ -831,6 +832,8 @@ pub const Scheduler = struct {
     pass: ?metal.Pass = null,
     /// Pass-scoped flags latched once per `core.pass()` so hot `bind`/`dispatch` calls avoid re-reading globals.
     pass_flags: PassFlags = .{},
+    repeat_n: u32 = 1,
+
     /// True only when an RDMA transport is configured (or RDMA fences were recorded), skipping per-bind RDMA checks on single-node.
     rdma_active: bool = false,
     /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`.
@@ -1103,7 +1106,7 @@ pub const Scheduler = struct {
                     self.pass = null;
                     try self.commitPass(open, env);
                     env.stats.freed_kicks += 1;
-                } else if (self.pass_dispatches >= (if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches)) {
+                } else if (self.pass_dispatches + self.repeat_n > (if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches)) {
                     self.pass = null;
                     try self.commitPass(open, env);
                     env.stats.bound_kicks += 1;
@@ -1234,8 +1237,8 @@ pub const Scheduler = struct {
             dry_rec.clear();
             return;
         }
-        stats.dispatches += 1;
-        self.pass_dispatches += 1;
+        stats.dispatches += self.repeat_n;
+        self.pass_dispatches += self.repeat_n;
         if (kernel_prof_on) {
             if (self.pass_kernels.n == 0) {
                 const trace = std.debug.captureCurrentStackTrace(.{}, &self.pass_kernels.site);
@@ -1315,7 +1318,10 @@ pub const Scheduler = struct {
             const after = if (sets.inSet(store, in_stores)) l.write else l.whole;
             lev = @max(lev, @max(after, l.read));
         }
-        lev += 1;
+        const first = lev + 1;
+        // Two replay sublevels fit per dependency level. Keep every store
+        // live through the last copy, including reused arena regions.
+        lev = first + self.repeat_n / 2;
         self.pass_level_hi = @max(self.pass_level_hi, lev);
         for (in_stores) |store| {
             if (sets.outSet(store, out_stores)) continue;
@@ -1326,7 +1332,12 @@ pub const Scheduler = struct {
             if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
             levSetWrite(store, self.seq, lev, sets.inSet(store, in_stores));
         }
-        return lev;
+        return first;
+    }
+
+    pub fn setRepeat(self: *Scheduler, n: u32) void {
+        self.pass_flags.rep_on = n > 1;
+        self.repeat_n = n;
     }
 
     /// A doubled dispatch runs after its first run and before the next level.
@@ -3284,4 +3295,29 @@ test "waitUpto timeout safety: computeDoneAdvance never advances done past uncom
     const cleared = Scheduler.computeDoneAdvance(still_wedged.done, null, 6, 5, false, null);
     try t.expectEqual(@as(u64, 5), cleared.done);
     try t.expectEqual(@as(?u64, null), cleared.timeout_cap);
+}
+
+test "pass Scheduler: repeat protects inputs and outputs through last replay" {
+    var sched: Scheduler = .{};
+    var src = makeTestStore(0, .held);
+    var dst = makeTestStore(1, .held);
+    sched.setRepeat(64);
+    sched.rec.next_level = 2 * sched.dispatchLevelOf(&.{&src}, &.{&dst});
+    for (1..64) |_| sched.doubledLevel();
+    sched.setRepeat(1);
+    const next = 2 * sched.dispatchLevelOf(&.{ &dst, &src }, &.{&src});
+    try std.testing.expect(next > sched.rec.next_level);
+}
+
+test "pass Scheduler: repeat charges physical dispatches to pass limits and telemetry" {
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var dry: metal.Recorder = .{};
+    sched.setRepeat(64);
+    sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
+    try std.testing.expectEqual(64, sched.pass_dispatches);
+    sched.setRepeat(1);
+    sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
+    try std.testing.expectEqual(65, stats.dispatches);
 }

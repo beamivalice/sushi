@@ -5,6 +5,7 @@ const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
+const rep_stage = @import("../rep_stage.zig");
 const router_pf_nax = @import("../router_pf_nax.zig");
 
 pub const max_experts: c_int = 512;
@@ -66,6 +67,8 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     try cfg.addTemplate("TOPK", .{ .int = topk });
     try cfg.addTemplate("ROUTED_SCALE", .{ .int = @bitCast(opts.routed_scale) });
     try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
+    const rep = rep_stage.enter(.router);
+    defer rep.end();
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
@@ -306,6 +309,8 @@ pub fn gateLogits(shortcut: A, gate: A) !A {
     const dims = api.getShape(gate);
     if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts or dims[1] <= 0 or @rem(dims[1], 4) != 0 or api.dtype(gate) != .bfloat16) return error.TensorShape;
     const t = try mlp.rows(shortcut, dims[1]);
+    const rep = rep_stage.enter(.router);
+    defer rep.end();
     if (t >= gate_mma_min_rows and gateNaxOn() and gateLogitsNaxFits(shortcut, gate)) {
         return gateLogitsNax(shortcut, gate);
     }

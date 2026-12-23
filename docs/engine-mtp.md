@@ -4,6 +4,10 @@ How Sushi runs speculative decoding across two strictly separated Cooler paradig
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [engine-prefix-cache](engine-prefix-cache.md#spec-state).
 
+## Verify timings
+
+With stage timing or timeline tracing enabled, each request reports mean milliseconds, count and the median of the latest 32 samples for each observed width from 1 through 8. The block drafter records its round verify timer. MTP records forward build time. A grouped sample belongs to each participating request at its own width, so shared work appears in multiple requests. Do not sum these samples to estimate GPU time. The MTP trace cadence prints a cumulative request summary.
+
 ## Code map
 
 | File | Role |

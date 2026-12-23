@@ -12,6 +12,7 @@ const std = @import("std");
 const mlx = @import("../tensor.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const rep_stage = @import("../rep_stage.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -614,7 +615,11 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
         return mlx.mlx_array_new();
     }
 
-    const scores = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
+    const scores = blk: {
+        const rep = rep_stage.enter(.qsa_index);
+        defer rep.end();
+        break :blk try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
+    };
     defer _ = mlx.mlx_array_free(scores);
 
     if (diagEnvOnCached(&qwen4_common.shared().qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
@@ -814,7 +819,11 @@ pub fn qsaSelectBlocks(self: *Trunk, q_rope: mlx.mlx_array, k32t: mlx.mlx_array,
         defer _ = mlx.mlx_array_free(q_chunk);
         try mlx.check(mlx.mlx_slice(&q_chunk, q_rope, &[_]c_int{ 0, 0, r0, 0 }, 4, &[_]c_int{ 1, n_idx, r1, idx_hd }, 4, &strides4, 4, self.s));
         qwen4_qsa_select.qsa_index_score_graphs += 1;
-        const scores = try qsaScoreSheet(self.s, q_chunk, pooled, k32t, fused);
+        const scores = blk: {
+            const rep = rep_stage.enter(.qsa_index);
+            defer rep.end();
+            break :blk try qsaScoreSheet(self.s, q_chunk, pooled, k32t, fused);
+        };
         defer _ = mlx.mlx_array_free(scores);
         const sorted = try qsaChunkSelect(self, scores, canonical, offset + r0, rows, nb, ratio, kb, block_topk, qsaAllBlocksVisible(offset + r0, nb, ratio));
         errdefer _ = mlx.mlx_array_free(sorted);
