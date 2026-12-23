@@ -5,9 +5,10 @@
 #   2. `zig-out/bin/bento --version` and `--help` exit 0 cleanly.
 #   3. `nm -gU zig-out/lib/libsushi_engine.dylib` exports ONLY `_sushi_engine_v1`
 #      (zero leaked internal `_sushi_*` symbols).
-#   4. `nm -m zig-out/units/{host_cli_ops,mcp,server_api}.o` (and every other unit besides
-#      `host_http.o`) contains 0 `crypto.tls` / `http.Client` symbols, while `host_http.o`
-#      carries >0 (positive sanity check so stripped symbols cannot cause a vacuous pass).
+#   4. `nm -m zig-out/units/*.o` verifies the sole TLS owner (`host_net_tls.o` when split,
+#      else `host_http.o`) carries >0 `crypto.tls` / `http.Client` symbols (non-vacuous
+#      positive sanity check) while every other unit (incl. `host_cli_ops`, `mcp`,
+#      `server_api*`, and `host_http` once `host_net_tls` exists) carries 0.
 #   5. `nm -g zig-out/units/*.o` verifies every `_sushi_shared_*` symbol has an exact
 #      single-owner `T` definition, every `U` reference resolves, and every hashed cell
 #      has 0 layout-hash mismatches across units.
@@ -119,19 +120,27 @@ count_tls_hits() {
     printf '%s\n' "$nm_out" | grep -ciE 'crypto\.tls|http\.Client' || true
 }
 
-HOST_HTTP_OBJ="zig-out/units/host_http.o"
-if [ ! -f "$HOST_HTTP_OBJ" ]; then
-    fail "$HOST_HTTP_OBJ missing"
+if [ -f "zig-out/units/host_net_tls.o" ]; then
+    TLS_OWNER="host_net_tls.o"
+    ISO_UNITS="host_http host_cli_ops mcp server_api_infer server_api_admin"
 else
-    HTTP_TLS_HITS=$(count_tls_hits "$HOST_HTTP_OBJ")
-    if [ "$HTTP_TLS_HITS" -gt 0 ]; then
-        ok "host_http.o carries TLS/http.Client symbols ($HTTP_TLS_HITS hits; non-vacuous check)"
+    TLS_OWNER="host_http.o"
+    ISO_UNITS="host_cli_ops mcp server_api"
+fi
+
+TLS_OWNER_OBJ="zig-out/units/${TLS_OWNER}"
+if [ ! -f "$TLS_OWNER_OBJ" ]; then
+    fail "$TLS_OWNER_OBJ missing"
+else
+    OWNER_TLS_HITS=$(count_tls_hits "$TLS_OWNER_OBJ")
+    if [ "$OWNER_TLS_HITS" -gt 0 ]; then
+        ok "${TLS_OWNER} carries TLS/http.Client symbols ($OWNER_TLS_HITS hits; non-vacuous check)"
     else
-        fail "host_http.o has $HTTP_TLS_HITS TLS/http.Client symbols (unexpectedly stripped, unreadable, or missing TLS)"
+        fail "${TLS_OWNER} has $OWNER_TLS_HITS TLS/http.Client symbols (unexpectedly stripped, unreadable, or missing TLS)"
     fi
 fi
 
-for iso_unit in host_cli_ops mcp server_api; do
+for iso_unit in $ISO_UNITS; do
     obj="zig-out/units/${iso_unit}.o"
     if [ ! -f "$obj" ]; then
         fail "$obj missing"
@@ -151,7 +160,7 @@ for obj in zig-out/units/*.o; do
     [ -f "$obj" ] || continue
     UNIT_COUNT=$((UNIT_COUNT + 1))
     base=$(basename "$obj")
-    [ "$base" = "host_http.o" ] && continue
+    [ "$base" = "$TLS_OWNER" ] && continue
     hits=$(count_tls_hits "$obj")
     if [ "$hits" -ne 0 ]; then
         TLS_LEAKERS="${TLS_LEAKERS} ${base}(${hits})"
@@ -160,9 +169,9 @@ done
 if [ "$UNIT_COUNT" -lt 10 ]; then
     fail "expected >=10 unit objects in zig-out/units/, found $UNIT_COUNT"
 elif [ -z "$TLS_LEAKERS" ]; then
-    ok "all $((UNIT_COUNT - 1)) non-host_http units have 0 crypto.tls / http.Client symbols"
+    ok "all $((UNIT_COUNT - 1)) non-${TLS_OWNER} units have 0 crypto.tls / http.Client symbols"
 else
-    fail "TLS/http.Client leaked outside host_http.o:${TLS_LEAKERS}"
+    fail "TLS/http.Client leaked outside ${TLS_OWNER}:${TLS_LEAKERS}"
 fi
 
 echo "== [4/6] Cross-unit _sushi_shared_* single-owner & layout-hash invariant =="

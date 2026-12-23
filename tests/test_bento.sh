@@ -39,7 +39,7 @@ if ! taskpolicy -a "$ZIG" build bento -Doptimize=ReleaseFast --summary all >"$TM
 fi
 check "zig build bento produces zig-out/bin/bento" test -x zig-out/bin/bento
 check "zig build bento does not compile sushi" bash -c '! grep -q "compile exe sushi" "'"$TMP/bento-build.out"'"'
-check "zig build bento does not compile serving-only units" bash -c '! grep -qE "compile obj (host_http|host_cli_ops|mcp|server_api|engine|scheduler|model_load_billing|trunk_kld|media)\b" "'"$TMP/bento-build.out"'"'
+check "zig build bento does not compile serving-only units" bash -c '! grep -qE "compile obj (host_http|host_net_tls|host_cli_ops|mcp|server_api|server_api_infer|server_api_admin|engine|scheduler|model_load_billing|media)\b" "'"$TMP/bento-build.out"'"'
 check "zig build bento -Darchs=step5 refuses incompatible subset naming -Darchs" bash -c '
   if "'"$ZIG"'" build bento -Darchs=step5 >"'"$TMP/bento-bad-archs.out"'" 2>&1; then
     exit 1
