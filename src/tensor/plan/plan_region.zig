@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const trace_mod = @import("plan_trace.zig");
+const unit_split = @import("../../unit_split.zig");
+const cooler_call = @import("../../cooler_call.zig");
 const Trace = trace_mod.Trace;
 
 pub const Error = error{OutOfMemory};
@@ -533,6 +535,7 @@ pub fn needWithGuard(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, gu
 
 /// Region demand for `t` placed by `Split` with `band_limit`, as a wide execution begun with that limit places it.
 pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard: u64, band_limit: u64) Error!Need {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("plan_region_needSplit", @TypeOf(needSplit), .{ gpa, t, alignment, guard, band_limit });
     var w: Walk = .{ .gpa = gpa, .t = t, .alignment = alignment, .guard = guard, .split = .{ .limit = band_limit } };
     defer w.deinit();
     try w.run();

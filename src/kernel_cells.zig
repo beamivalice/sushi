@@ -5,6 +5,7 @@
 //! `COMMON_LEAVES`), preserving `shared_cells.o` at `MaxSCC = 1` with zero `tensor.zig`,
 //! `metal.zig`, `model.zig`, or architecture imports.
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const shared_cell = @import("shared_cell.zig");
 const device = @import("sushi_device");
 const tensor_types = @import("tensor/types.zig");
@@ -118,8 +119,12 @@ pub const imatrix_state_cell = shared_cell.SharedOwned(.shared_cells, ImatrixSta
 // ── trunk.zig ──
 pub const LinearTap = struct {
     ctx: *anyopaque,
-    record: *const fn (ctx: *anyopaque, w: tensor_types.Array, x: tensor_types.Array) void,
+    record: *const fn (ctx: *anyopaque, w: tensor_types.Array, x: tensor_types.Array) callconv(.c) void,
 };
+
+comptime {
+    err_name.assertNoRawErrors(LinearTap);
+}
 pub const TrunkState = struct {
     linear_tap: ?LinearTap = null,
     mtp_head_kv_quant_flag: bool = false,
