@@ -46,6 +46,7 @@ test {
     _ = @import("kv_cache_test.zig");
     _ = @import("kv_quant.zig");
     _ = @import("mtp.zig");
+    _ = @import("mtp_gate.zig");
     _ = @import("mtp_plan.zig");
     _ = @import("mtp_policy.zig");
     _ = @import("mtp_round.zig");

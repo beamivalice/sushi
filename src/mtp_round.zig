@@ -11,6 +11,9 @@ const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 const mlx = @import("tensor.zig");
+const api = @import("tensor/api.zig");
+const plan_api = @import("tensor/plan/plan_api.zig");
+const mtp_gate = @import("mtp_gate.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
@@ -76,6 +79,115 @@ pub fn draftConfidenceGraph(logits: mlx.mlx_array, draft_id: mlx.mlx_array, s: m
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_subtract(&out, t_flat, l_flat, s));
     return out;
+}
+
+var indirect_chain_env: ?bool = null;
+var indirect_chain_ok: bool = true;
+
+/// Encodes Qwen4 (`qwen4_exp` + `qwen4_moe`) chunk-B drafting immediately after chunk A behind
+/// `sushi_mtp_indirect_gate_chain` so there is zero mid-draft CPU round-trip between chunk A and chunk B.
+/// Returns `null` to fall back to `readChainConfidence` when unavailable or disabled (`SUSHI_MTP_INDIRECT=0`).
+fn extendChunkIndirect(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    chain: *MtpPreDraft,
+    m_lo: u32,
+    m_max: u32,
+    tau_ln: f32,
+    s: mlx.mlx_stream,
+) !?struct { extended: bool, sync_ns: u64 } {
+    if (!indirect_chain_ok or !mtp_gate.envEnabled(&indirect_chain_env, "SUSHI_MTP_INDIRECT")) return null;
+    if (!mlx.engine.active or !mlx.streamIsGpu(s) or plan_api.planned()) return null;
+    if (chain.lookup or m_lo == 0 or m_max <= m_lo or chain.conf_arrs == null or chain.n_conf < m_lo) return null;
+    var mc = self.mtp_cache orelse return null;
+
+    const conf_arrs = chain.conf_arrs.?[0..m_lo];
+    const glue = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue.abort();
+    var conf_vec = mlx.mlx_array_new();
+    defer if (conf_vec.ctx != null) {
+        _ = mlx.mlx_array_free(conf_vec);
+    };
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (conf_arrs) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
+        var cat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+        try mlx.check(mlx.mlx_astype(&conf_vec, cat, .float32, s));
+    }
+    try glue.keep(&conf_vec);
+    try glue.end();
+
+    const gate_slots: u32 = mtp_gate.max_gate_slots * (m_max - m_lo);
+    const total_words: usize = @as(usize, gate_slots) * 3;
+    const full_cpu = try allocator.alloc(u32, total_words);
+    defer allocator.free(full_cpu);
+    @memset(full_cpu, 0);
+    const zero_words = try allocator.alloc(u32, total_words);
+    defer allocator.free(zero_words);
+    @memset(zero_words, 0);
+
+    const cond_buf = try api.newData(zero_words.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(cond_buf);
+    const full_buf = try api.newData(zero_words.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(full_buf);
+    const count_out = try api.newData(&m_lo, &.{1}, .uint32);
+    defer api.free(count_out);
+
+    const draw_snap = self.sampling.draw;
+    try api.beginNoKick();
+    defer api.endNoKick();
+
+    try mtp_gate.encodeChainGate(conf_vec, full_buf, cond_buf, count_out, m_lo, m_max, @intCast(total_words), tau_ln);
+
+    const gate_open = try api.beginDispatchGate(cond_buf, 0, full_cpu, gate_slots);
+    if (!gate_open) return null;
+    var closed = false;
+    defer if (!closed) {
+        _ = api.endDispatchGate();
+    };
+    try mtpChainBuild(self, chain, m_lo, m_max);
+    const gate_res = api.endDispatchGate();
+    closed = true;
+
+    try mtp_gate.writeSharedWords(full_buf, 0, full_cpu);
+
+    if (gate_res.bad > 0) {
+        indirect_chain_ok = false;
+        log.warn("[mtp] indirect chain gate encountered {d} non-indirectable dispatch(es); disabling for session\n", .{gate_res.bad});
+    }
+
+    var sync_watch = io_util.Stopwatch.init(self.timer.io);
+    try api.evalAll(&.{count_out});
+    const sync_ns = sync_watch.read();
+    const got = (try api.hostResult(u32, count_out, null))[0];
+    const extended = got >= m_max;
+
+    if (extended) {
+        chain.m = m_max;
+        self.mtp_ext.rounds += 1;
+        self.mtp_ext.dry_streak = 0;
+    } else {
+        chain.m = m_lo;
+        self.mtp_ext.dry_streak +|= 1;
+        self.sampling.draw = draw_snap;
+        try mc.truncate(chain.off0 + m_lo, s);
+        for (chain.draft_arrs[m_lo..chain.n_drafted]) |*slot| {
+            if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
+            slot.* = .{ .ctx = null };
+        }
+        chain.n_drafted = @min(chain.n_drafted, m_lo);
+        if (chain.q_probs) |slots| {
+            for (slots[m_lo..chain.n_qp]) |*slot| {
+                if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
+                slot.* = .{ .ctx = null };
+            }
+            chain.n_qp = @min(chain.n_qp, m_lo);
+        }
+    }
+    return .{ .extended = extended, .sync_ns = sync_ns };
 }
 
 /// The chunk-A boundary sync: ONE bounded GPU round-trip that realizes the
@@ -1340,29 +1452,37 @@ pub fn mtpRoundAfterChain(
     }
 
     // ── chunk-A boundary: extension decision (two-chunk EV plans) ──
-    // The one bounded sync of the round; near-free when the chain was
-    // pre-drafted (ids + confidences already materialized).
+    // Prefer single-CB GPU indirect-dispatch gating (zero mid-draft CPU round-trip
+    // between chunk A and chunk B); fall back cleanly to `readChainConfidence`.
     if (m_max > m_lo) {
-        var sync_watch = io_util.Stopwatch.init(self.timer.io);
-        const chain_ln = try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
-        const sync_ns = sync_watch.read();
-        // Live sync-cost EMA: measured only on considered rounds, so it
-        // holds the true per-sync cost (not the suppressed-round average).
-        self.mtp_ev_sync_ms = mtpEmaMs(self.mtp_ev_sync_ms, sync_ns);
-        if (tracing) {
-            self.mtp_trace.add(.sync, sync_ns);
-            ph.reset();
-        }
-        if (chain_ln >= plan.tau_ln) {
-            chain.m = m_max;
-            self.mtp_ext.rounds += 1;
-            self.mtp_ext.dry_streak = 0;
-            try mtpChainBuild(self, &chain, m_lo, m_max);
-            try mtpChainDispatch(&chain, m_lo, m_max);
+        if (try extendChunkIndirect(self, allocator, &chain, m_lo, m_max, plan.tau_ln, s)) |res| {
+            self.mtp_ev_sync_ms = mtpEmaMs(self.mtp_ev_sync_ms, res.sync_ns);
+            if (tracing) {
+                self.mtp_trace.add(.sync, res.sync_ns);
+                ph.reset();
+            }
         } else {
-            // Considered but the gate didn't clear — feeds the
-            // dry-spell policy (mtpExtDryAllows).
-            self.mtp_ext.dry_streak +|= 1;
+            var sync_watch = io_util.Stopwatch.init(self.timer.io);
+            const chain_ln = try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
+            const sync_ns = sync_watch.read();
+            // Live sync-cost EMA: measured only on considered rounds, so it
+            // holds the true per-sync cost (not the suppressed-round average).
+            self.mtp_ev_sync_ms = mtpEmaMs(self.mtp_ev_sync_ms, sync_ns);
+            if (tracing) {
+                self.mtp_trace.add(.sync, sync_ns);
+                ph.reset();
+            }
+            if (chain_ln >= plan.tau_ln) {
+                chain.m = m_max;
+                self.mtp_ext.rounds += 1;
+                self.mtp_ext.dry_streak = 0;
+                try mtpChainBuild(self, &chain, m_lo, m_max);
+                try mtpChainDispatch(&chain, m_lo, m_max);
+            } else {
+                // Considered but the gate didn't clear — feeds the
+                // dry-spell policy (mtpExtDryAllows).
+                self.mtp_ext.dry_streak +|= 1;
+            }
         }
         if (tracing) {
             self.mtp_trace.add(.ext, ph.read());

@@ -124,6 +124,13 @@ pub fn recoverTickState() ?[]const u8 {
         into_next = null;
         into_taken = null;
     }
+    if (state) |*s| {
+        if (s.sched.rec.gate != null or s.sched.no_kick_depth != 0) {
+            if (label == null) label = "leaked dispatch gate";
+            s.sched.rec.gate = null;
+            s.sched.no_kick_depth = 0;
+        }
+    }
     if (ext_event_abort) |hook| {
         if (hook.reset_fn) |reset| {
             if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
@@ -1961,6 +1968,90 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
             p.dispatch(grid, group);
         }
     }
+}
+
+pub const DispatchGateResult = struct { slots: u32, bad: u32 };
+var active_gate: metal.Recorder.DispatchGate = undefined;
+
+/// Begins a scoped GPU indirect-dispatch gate on the open pass scheduler. Every subsequent
+/// `dispatch`/`dispatchGroups` reads its `[3]u32` threadgroup count from `args` at
+/// `base_offset + slot * 12` and records the original threadgroup grid into `full`.
+/// Returns `false` in dry recording mode so dry probes keep recording worst-case work.
+pub fn beginDispatchGate(args: *const Tensor, base_offset: usize, full: []u32, max_slots: u32) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginDispatchGate", @TypeOf(beginDispatchGate), .{ args, base_offset, full, max_slots });
+    const s = try st();
+    if (dryOn()) return false;
+    if (s.sched.rec.gate != null) return refusing("nested dispatch gate", error.TensorUnsupported);
+    const total_bytes = std.math.mul(usize, max_slots, 12) catch return error.TensorShape;
+    const end_off = std.math.add(usize, base_offset, total_bytes) catch return error.TensorShape;
+    if (base_offset % 4 != 0 or end_off > args.nbytes() or full.len < @as(usize, max_slots) * 3) return error.TensorShape;
+    active_gate = .{
+        .args = args.store.buffer,
+        .base_offset = args.store.at + args.offset + base_offset,
+        .full = full,
+        .slot = 0,
+        .max_slots = max_slots,
+        .bad = 0,
+        .store = @ptrCast(args.store),
+    };
+    s.sched.rec.gate = &active_gate;
+    return true;
+}
+
+/// Closes the active indirect-dispatch gate and returns the consumed slot count and fallback error count.
+pub fn endDispatchGate() DispatchGateResult {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_endDispatchGate", @TypeOf(endDispatchGate), .{});
+    const s = &(state orelse return .{ .slots = 0, .bad = 0 });
+    const g = s.sched.rec.gate orelse return .{ .slots = 0, .bad = 0 };
+    s.sched.rec.gate = null;
+    return .{ .slots = g.slot, .bad = g.bad };
+}
+
+/// Suppresses automatic pass kicks until the matching `endNoKick()` call so multi-step
+/// gated GPU sequences stay inside one command buffer.
+pub fn beginNoKick() Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginNoKick", @TypeOf(beginNoKick), .{});
+    const s = try st();
+    if (dryOn()) return;
+    s.sched.no_kick_depth +|= 1;
+}
+
+pub fn endNoKick() void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_endNoKick", @TypeOf(endNoKick), .{});
+    const s = &(state orelse return);
+    s.sched.no_kick_depth -|= 1;
+}
+
+/// Copies CPU-recorded indirect dispatch grid words directly into a shared-memory tensor
+/// before the open pass is submitted. Caller must hold `beginNoKick()` so the pass is unsubmitted.
+pub fn writeSharedWords(dst: *Tensor, word_offset: usize, src: []const u32) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_writeSharedWords", @TypeOf(writeSharedWords), .{ dst, word_offset, src });
+    if (src.len == 0) return;
+    if (dryOn()) return;
+    const bytes = dst.store.buffer.bytes();
+    const byte_off = dst.store.at + dst.offset + word_offset * @sizeOf(u32);
+    const byte_len = src.len * @sizeOf(u32);
+    if (byte_off + byte_len > bytes.len) return error.TensorShape;
+    @memcpy(bytes[byte_off..][0..byte_len], std.mem.sliceAsBytes(src));
+}
+
+/// `dispatchGroups` whose `[3]u32` threadgroup grid is supplied by the GPU from `args` at `offset`.
+pub fn dispatchGroupsIndirect(p: metal.Pass, args: *const Tensor, offset: usize, group: metal.Size) void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_dispatchGroupsIndirect", @TypeOf(dispatchGroupsIndirect), .{ p, args, offset, group });
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    if (flags.dry_on) {
+        dry_rec.clear();
+        return;
+    }
+    args.store.seq = s.sched.seq;
+    if (args.store.bind_seq != s.sched.seq) {
+        args.store.bind_seq = s.sched.seq;
+        s.sched.pass_binds.append(gpa, args.store) catch @panic("engine: out of memory tracking a pass");
+    }
+    _ = s.sched.next_in.add(gpa, args.store) catch @panic("engine: out of memory tracking a pass");
+    beforeDispatch();
+    p.dispatchGroupsIndirect(args.store.buffer, args.store.at + args.offset + offset, group);
 }
 
 /// `dispatch` with `grid` in threadgroups.

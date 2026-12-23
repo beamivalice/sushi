@@ -1104,7 +1104,7 @@ pub const Model = struct {
         return self.embedIndices(idx);
     }
 
-    fn embedIndices(self: *Model, idx: Arr) !Arr {
+    pub fn embedIndices(self: *Model, idx: Arr) !Arr {
         const e = self.weights.tok_embeddings;
         if (e.mode == .fast6_g1) return @import("../fast6_dense.zig").gatherDequantRows(self.s, idx, e.weight, e.scales);
         if (e.mode == .fast8) return @import("../fast8_dense.zig").gatherDequantRows(self.s, e.weight, e.scales, idx);

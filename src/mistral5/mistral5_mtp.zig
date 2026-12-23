@@ -82,6 +82,7 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 }
 
 const shortlist = @import("mistral5_shortlist.zig");
+const mtp_gate = @import("../mtp_gate.zig");
 const Pick = shortlist.Pick;
 const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
@@ -511,8 +512,146 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
     }
 }
 
+var indirect_env_cache: ?bool = null;
+var indirect_gate_ok: bool = true;
+
+fn indirectEnabled() bool {
+    return indirect_gate_ok and mtp_gate.envEnabled(&indirect_env_cache, "SUSHI_MISTRAL5_MTP_INDIRECT");
+}
+
+/// Encodes all `cap` draft steps into a single Cooler command buffer using GPU indirect-dispatch
+/// early-exit gating (`sushi_mtp_indirect_gate_step`). Reduces up to 7 CPU-GPU syncs/round to 1.
+/// Returns `null` when unavailable (dry recording or gate incompatibility fallback).
+fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
+    if (api.core_mod.dryOn() or cap < 2 or cap > depth) return null;
+    try shortlist.ensureCoarseReady(m);
+    const n_gated: usize = cap - 1;
+    const words_per_step: usize = @as(usize, mtp_gate.max_gate_slots) * 3;
+    const total_words: usize = n_gated * words_per_step;
+
+    const full_cpu = try m.allocator.alloc(u32, total_words);
+    defer m.allocator.free(full_cpu);
+    @memset(full_cpu, 0);
+
+    const zero_words = try m.allocator.alloc(u32, total_words);
+    defer m.allocator.free(zero_words);
+    @memset(zero_words, 0);
+
+    const cond_buf = try api.newData(zero_words.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(cond_buf);
+    const full_buf = try api.newData(zero_words.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(full_buf);
+    const dummy_word = try api.newData(&@as(u32, 0), &.{1}, .uint32);
+    defer api.free(dummy_word);
+
+    const state_init = [mtp_gate.step_state_words]u32{ 1, 0, @bitCast(@as(f32, 1.0)), 0 };
+    const state_buf = try api.newData(&state_init, &.{mtp_gate.step_state_words}, .uint32);
+    defer api.free(state_buf);
+    var tok_zero: [depth]u32 = @splat(0);
+    var conf_zero: [depth]f32 = @splat(0);
+    const tokens_out = try api.newData(&tok_zero, &.{@intCast(cap)}, .uint32);
+    defer api.free(tokens_out);
+    const confs_out = try api.newData(&conf_zero, &.{@intCast(cap)}, .float32);
+    defer api.free(confs_out);
+
+    const thr = earlyStopThresholds();
+    const pos0 = req.cache.pos - 1;
+    var hidden = try api.retain(req.hidden);
+    defer api.free(hidden);
+    var prev_tok = try api.newData(&pending, &.{1}, .uint32);
+    defer api.free(prev_tok);
+
+    try api.beginNoKick();
+    defer api.endNoKick();
+
+    var bad_total: u32 = 0;
+    for (0..cap) |i| {
+        var gate_open = false;
+        defer if (gate_open) {
+            _ = api.endDispatchGate();
+        };
+        if (i > 0) {
+            const gidx = i - 1;
+            const full_dst = full_cpu[gidx * words_per_step ..][0..words_per_step];
+            gate_open = try api.beginDispatchGate(cond_buf, gidx * words_per_step * @sizeOf(u32), full_dst, mtp_gate.max_gate_slots);
+            if (!gate_open) return null;
+        }
+
+        const emb = try m.embedIndices(prev_tok);
+        defer api.free(emb);
+        const h = try predict(m, req, pos0 + i, emb, hidden, false);
+        api.free(hidden);
+        hidden = h;
+        const dp = try shortlist.pickDraftDevice(m, h);
+        api.free(prev_tok);
+        prev_tok = dp.id;
+        defer api.free(dp.conf);
+
+        if (gate_open) {
+            const res = api.endDispatchGate();
+            gate_open = false;
+            bad_total +|= res.bad;
+        }
+
+        const has_next = (i + 1) < cap;
+        const next_words: u32 = if (has_next) @intCast(words_per_step) else 0;
+        const full_slice = if (has_next)
+            try api.slice(full_buf, &.{@intCast(i * words_per_step)}, &.{@intCast((i + 1) * words_per_step)}, &.{1})
+        else
+            try api.retain(dummy_word);
+        defer api.free(full_slice);
+        const cond_slice = if (has_next)
+            try api.slice(cond_buf, &.{@intCast(i * words_per_step)}, &.{@intCast((i + 1) * words_per_step)}, &.{1})
+        else
+            try api.retain(dummy_word);
+        defer api.free(cond_slice);
+
+        try mtp_gate.encodeStepGate(
+            dp.id,
+            dp.conf,
+            full_slice,
+            cond_slice,
+            state_buf,
+            tokens_out,
+            confs_out,
+            @intCast(i),
+            @intCast(cap),
+            @intCast(m.config.vocab_size),
+            next_words,
+            thr.cum_p,
+            thr.step_p,
+        );
+    }
+
+    // Populate shared-memory `full_buf` right before the single pass submission so every
+    // `gate_k` sees the exact recorded indirect grids for step `k + 1`.
+    try mtp_gate.writeSharedWords(full_buf, 0, full_cpu);
+
+    if (bad_total > 0) {
+        indirect_gate_ok = false;
+        @import("../log.zig").warn("[mistral5-mtp] indirect gate encountered {d} non-indirectable dispatch(es); disabling for session\n", .{bad_total});
+    }
+
+    // Single CPU-GPU sync for the entire draft chain.
+    try api.evalAll(&.{ state_buf, tokens_out, confs_out });
+    const state_host = try api.hostResult(u32, state_buf, null);
+    const k: usize = @min(@as(usize, @max(state_host[1], 1)), cap);
+    const tok_host = try api.hostResult(u32, tokens_out, @intCast(m.config.vocab_size));
+    const conf_host = try api.hostResult(f32, confs_out, null);
+
+    var tokens = try m.allocator.alloc(u32, k + 1);
+    errdefer m.allocator.free(tokens);
+    tokens[0] = pending;
+    @memcpy(tokens[1 .. k + 1], tok_host[0..k]);
+    const conf = try m.allocator.dupe(f32, conf_host[0..k]);
+    return .{ .allocator = m.allocator, .ids = tokens, .conf = conf, .logits = &.{} };
+}
+
 fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
     const cap = try draftCapacity(m, req, limit);
+    if (sample == null and cap >= 2 and earlyStopEnabled() and indirectEnabled()) {
+        if (try runIndirect(m, req, pending, cap)) |d| return d;
+    }
     var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
     defer api.free(session.hidden);
     return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled());

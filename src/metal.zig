@@ -197,6 +197,8 @@ const ReplaySels = struct {
     set_bytes: NonNullSEL,
     dispatch_groups: NonNullSEL,
     dispatch_threads: NonNullSEL,
+    dispatch_groups_indirect: NonNullSEL,
+    dispatch_groups_indirect_m3: NonNullSEL,
     m4_barrier_encoder: NonNullSEL,
     gpu_address: NonNullSEL,
     m4_set_address: NonNullSEL,
@@ -211,6 +213,8 @@ const ReplaySels = struct {
             .set_bytes = sel_registerName("setBytes:length:atIndex:") orelse return error.MetalUnavailable,
             .dispatch_groups = sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
             .dispatch_threads = sel_registerName("dispatchThreads:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
+            .dispatch_groups_indirect = sel_registerName("dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
+            .dispatch_groups_indirect_m3 = sel_registerName("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
             .m4_barrier_encoder = sel_registerName("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:") orelse return error.MetalUnavailable,
             .gpu_address = sel_registerName("gpuAddress") orelse return error.MetalUnavailable,
             .m4_set_address = sel_registerName("setAddress:atIndex:") orelse return error.MetalUnavailable,
@@ -2917,9 +2921,32 @@ pub const max_buffer_slots: usize = 31;
 /// encodes them level by level with one barrier between levels.
 pub const Recorder = struct {
     pub const slots = max_buffer_slots;
+    pub const no_indirect: u32 = std.math.maxInt(u32);
+    pub const Indirect = struct { set: u8 = no_set, raw: id = null, gpu_addr: u64 = 0, offset: usize = 0 };
+    pub const DispatchGate = struct {
+        args: Buffer,
+        base_offset: usize,
+        full: []u32,
+        slot: u32 = 0,
+        max_slots: u32,
+        bad: u32 = 0,
+        /// Optional Cooler `*storage.Store` backing `args`, read by `core.beforeDispatch`
+        /// so the pass scheduler orders every gated dispatch after the gate writer.
+        store: ?*anyopaque = null,
+    };
     const Bind = struct { index: u8, set: u8 = no_set, raw: id, gpu_addr: u64 = 0, offset: usize };
     const Bytes = struct { index: u8, at: u32, len: u32 };
-    const Cmd = struct { pipe: id, pso_id: u32 = 0, binds: [2]u32, bytes: [2]u32, grid: Size, group: Size, groups: bool, level: u32 };
+    const Cmd = struct {
+        pipe: id,
+        pso_id: u32 = 0,
+        binds: [2]u32,
+        bytes: [2]u32,
+        grid: Size,
+        group: Size,
+        groups: bool,
+        level: u32,
+        indirect: u32 = no_indirect,
+    };
 
     pipe: id = null,
     pipe_pso_id: u32 = 0,
@@ -2929,9 +2956,12 @@ pub const Recorder = struct {
     bytes_set: u32 = 0,
     /// The level `dispatch` gives the next dispatch, set by the engine before it.
     next_level: u32 = 0,
+    /// Active scoped indirect-dispatch gate (persists across `clear`/`replay` until caller ends it).
+    gate: ?*DispatchGate = null,
     cmds: std.ArrayList(Cmd) = .empty,
     binds: std.ArrayList(Bind) = .empty,
     byte_recs: std.ArrayList(Bytes) = .empty,
+    indirects: std.ArrayList(Indirect) = .empty,
     arena: std.ArrayList(u8) = .empty,
     order: std.ArrayList(u32) = .empty,
     counts: std.ArrayList(u32) = .empty,
@@ -2988,15 +3018,84 @@ pub const Recorder = struct {
         return .{ start, @intCast(dst.items.len) };
     }
 
-    fn record(r: *Recorder, grid: Size, group: Size, groups: bool) void {
+    /// Converts `(grid, group, groups)` into `[3]u32` threadgroup counts when exact.
+    /// Returns `null` when a thread dispatch is not evenly divisible by `group` or overflows `u32`.
+    pub fn exactThreadgroups(grid: Size, group: Size, groups: bool) ?[3]u32 {
+        if (groups) {
+            if (grid.x > std.math.maxInt(u32) or grid.y > std.math.maxInt(u32) or grid.z > std.math.maxInt(u32)) return null;
+            return .{ @intCast(grid.x), @intCast(grid.y), @intCast(grid.z) };
+        }
+        if (group.x == 0 or group.y == 0 or group.z == 0) return null;
+        if (grid.x % group.x != 0 or grid.y % group.y != 0 or grid.z % group.z != 0) return null;
+        const gx = grid.x / group.x;
+        const gy = grid.y / group.y;
+        const gz = grid.z / group.z;
+        if (gx > std.math.maxInt(u32) or gy > std.math.maxInt(u32) or gz > std.math.maxInt(u32)) return null;
+        return .{ @intCast(gx), @intCast(gy), @intCast(gz) };
+    }
+
+    fn appendCmd(r: *Recorder, grid: Size, group: Size, groups: bool, indirect: u32) void {
         const a = std.heap.c_allocator;
         const binds = snapshot(Bind, &r.binds, &r.buf, r.buf_set);
         const bytes = snapshot(Bytes, &r.byte_recs, &r.bytes_at, r.bytes_set);
-        r.cmds.append(a, .{ .pipe = r.pipe, .pso_id = r.pipe_pso_id, .binds = binds, .bytes = bytes, .grid = grid, .group = group, .groups = groups, .level = r.next_level }) catch
-            @panic("engine: out of memory recording a pass");
+        r.cmds.append(a, .{
+            .pipe = r.pipe,
+            .pso_id = r.pipe_pso_id,
+            .binds = binds,
+            .bytes = bytes,
+            .grid = grid,
+            .group = group,
+            .groups = groups,
+            .level = r.next_level,
+            .indirect = indirect,
+        }) catch @panic("engine: out of memory recording a pass");
+    }
+
+    fn record(r: *Recorder, grid: Size, group: Size, groups: bool) void {
+        if (r.gate) |g| {
+            const tg = exactThreadgroups(grid, group, groups) orelse {
+                g.bad += 1;
+                r.appendCmd(grid, group, groups, no_indirect);
+                return;
+            };
+            const needed = (@as(usize, g.slot) + 1) * 3;
+            const off = g.base_offset + @as(usize, g.slot) * 12;
+            if (g.slot >= g.max_slots or needed > g.full.len or off % 4 != 0) {
+                g.bad += 1;
+                r.appendCmd(grid, group, groups, no_indirect);
+                return;
+            }
+            g.full[g.slot * 3] = tg[0];
+            g.full[g.slot * 3 + 1] = tg[1];
+            g.full[g.slot * 3 + 2] = tg[2];
+            g.slot += 1;
+            const ind_idx: u32 = @intCast(r.indirects.items.len);
+            r.indirects.append(std.heap.c_allocator, .{
+                .set = g.args.set,
+                .raw = g.args.raw,
+                .gpu_addr = g.args.gpu_addr,
+                .offset = off,
+            }) catch @panic("engine: out of memory recording indirect dispatch");
+            r.appendCmd(.{ .x = 0, .y = 0, .z = 0 }, group, true, ind_idx);
+            return;
+        }
+        r.appendCmd(grid, group, groups, no_indirect);
+    }
+
+    pub fn recordIndirect(r: *Recorder, args: Buffer, offset: usize, group: Size) void {
+        if (r.gate) |g| g.bad += 1;
+        const ind_idx: u32 = @intCast(r.indirects.items.len);
+        r.indirects.append(std.heap.c_allocator, .{
+            .set = args.set,
+            .raw = args.raw,
+            .gpu_addr = args.gpu_addr,
+            .offset = offset,
+        }) catch @panic("engine: out of memory recording indirect dispatch");
+        r.appendCmd(.{ .x = 0, .y = 0, .z = 0 }, group, true, ind_idx);
     }
 
     /// Drops what is held: the pass's encoder starts with nothing bound.
+    /// Does not clear `r.gate`, which spans `clear`/`replay` until the caller closes the gate.
     pub fn clear(r: *Recorder) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_clear", @TypeOf(clear), .{r});
         r.pipe = null;
@@ -3006,6 +3105,7 @@ pub const Recorder = struct {
         r.cmds.clearRetainingCapacity();
         r.binds.clearRetainingCapacity();
         r.byte_recs.clearRetainingCapacity();
+        r.indirects.clearRetainingCapacity();
         r.arena.clearRetainingCapacity();
     }
 
@@ -3065,7 +3165,10 @@ pub const Recorder = struct {
                 cur_raw[idx] = null;
                 sendSel(void, p.encoder, sels.set_bytes, .{ @as(*const anyopaque, r.arena.items[y.at..].ptr), @as(usize, y.len), idx });
             }
-            if (c.groups)
+            if (c.indirect != no_indirect) {
+                const ind = r.indirects.items[c.indirect];
+                sendSel(void, p.encoder, sels.dispatch_groups_indirect_m3, .{ ind.raw, ind.offset, c.group });
+            } else if (c.groups)
                 sendSel(void, p.encoder, sels.dispatch_groups, .{ c.grid, c.group })
             else
                 sendSel(void, p.encoder, sels.dispatch_threads, .{ c.grid, c.group });
@@ -3124,11 +3227,29 @@ pub const Recorder = struct {
                 slot.cur_addr[idx] = addr;
             }
             const ts_idx0 = slot.beginDispatchTimestamp(enc);
-            if (c.groups)
-                sendSel(void, enc, sels.dispatch_groups, .{ c.grid, c.group })
-            else
-                sendSel(void, enc, sels.dispatch_threads, .{ c.grid, c.group });
-            slot.endDispatchTimestamp(enc, ts_idx0, c.pso_id, c.level, c.grid, c.group, c.groups);
+            if (c.indirect != no_indirect) {
+                const ind = r.indirects.items[c.indirect];
+                if (ind.set == no_set and ind.raw != null) {
+                    @branchHint(.unlikely);
+                    slot.trackExternal(ind.raw);
+                }
+                const base_addr: u64 = if (ind.gpu_addr != 0)
+                    ind.gpu_addr
+                else if (ind.raw) |raw|
+                    sendSel(u64, raw, sels.gpu_address, .{})
+                else
+                    0;
+                const addr = std.math.add(u64, base_addr, ind.offset) catch @panic("metal: indirect address overflow");
+                if (addr % 4 != 0) @panic("metal: misaligned indirect address");
+                sendSel(void, enc, sels.dispatch_groups_indirect, .{ addr, c.group });
+                slot.endDispatchTimestamp(enc, ts_idx0, c.pso_id, c.level, .{ .x = 0 }, c.group, true);
+            } else {
+                if (c.groups)
+                    sendSel(void, enc, sels.dispatch_groups, .{ c.grid, c.group })
+                else
+                    sendSel(void, enc, sels.dispatch_threads, .{ c.grid, c.group });
+                slot.endDispatchTimestamp(enc, ts_idx0, c.pso_id, c.level, c.grid, c.group, c.groups);
+            }
         }
         r.clear();
         return barriers;
@@ -3375,11 +3496,15 @@ pub const Pass = struct {
         if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, true);
     }
 
-    /// Direct encoder only. The GPU supplies three consecutive u32 threadgroup counts.
+    /// The GPU supplies three consecutive u32 threadgroup counts from `args` at `offset`.
+    /// Works on both direct encoders and concurrent `Recorder` passes (Metal 3 & Metal 4).
     pub fn dispatchGroupsIndirect(p: Pass, args: Buffer, offset: usize, group: Size) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatchGroupsIndirect", @TypeOf(dispatchGroupsIndirect), .{p, args, offset, group});
-        if (p.rec != null) @panic("metal: indirect dispatch cannot be recorded");
-        if (offset % 4 != 0 or args.length() -| offset < 12) @panic("metal: invalid indirect dispatch range");
+        if (offset % 4 != 0 or (args.raw != null and args.length() -| offset < 12)) @panic("metal: invalid indirect dispatch range");
+        if (p.rec) |r| {
+            r.recordIndirect(args, offset, group);
+            return;
+        }
         const address = std.math.add(u64, args.gpuAddress(), offset) catch @panic("metal: indirect address overflow");
         if (address % 4 != 0) @panic("metal: misaligned indirect address");
         if (p.m4) |slot| {
@@ -5072,4 +5197,67 @@ test "residency wired cap: pool never wires, mapped/arena spill cleanly to unwir
     const sat_overflow = sat.add(.mapped, page, cap_wired + page, 0, false);
     try t.expect(!sat.sets_arr[sat_overflow.set_idx].wired);
     try t.expectEqual(@as(u8, 0), sat_overflow.set_idx);
+}
+
+test "Recorder dispatch gate records exact threadgroups, flags non-divisible/overflow, and survives clear" {
+    const t = std.testing;
+    const a = std.heap.c_allocator;
+    var rec: Recorder = .{};
+    defer {
+        rec.cmds.deinit(a);
+        rec.binds.deinit(a);
+        rec.byte_recs.deinit(a);
+        rec.indirects.deinit(a);
+        rec.arena.deinit(a);
+        rec.order.deinit(a);
+        rec.counts.deinit(a);
+    }
+
+    // exactThreadgroups checks
+    try t.expectEqual([3]u32{ 4, 2, 1 }, Recorder.exactThreadgroups(.{ .x = 4, .y = 2, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 }, true).?);
+    try t.expectEqual([3]u32{ 3, 2, 1 }, Recorder.exactThreadgroups(.{ .x = 96, .y = 8, .z = 1 }, .{ .x = 32, .y = 4, .z = 1 }, false).?);
+    try t.expect(Recorder.exactThreadgroups(.{ .x = 97, .y = 1, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 }, false) == null);
+    try t.expect(Recorder.exactThreadgroups(.{ .x = 32, .y = 1, .z = 1 }, .{ .x = 0, .y = 1, .z = 1 }, false) == null);
+
+    var full: [6]u32 = @splat(0);
+    var gate: Recorder.DispatchGate = .{
+        .args = .{ .raw = null, .set = no_set, .gpu_addr = 0x1000 },
+        .base_offset = 16,
+        .full = &full,
+        .max_slots = 2,
+    };
+    rec.gate = &gate;
+
+    // 1. Divisible dispatchThreads -> indirect slot 0
+    rec.record(.{ .x = 128, .y = 2, .z = 1 }, .{ .x = 64, .y = 1, .z = 1 }, false);
+    try t.expectEqual(@as(u32, 1), gate.slot);
+    try t.expectEqual(@as(u32, 0), gate.bad);
+    try t.expectEqualSlices(u32, &.{ 2, 2, 1 }, full[0..3]);
+    try t.expectEqual(@as(u32, 0), rec.cmds.items[0].indirect);
+    try t.expectEqual(@as(usize, 16), rec.indirects.items[0].offset);
+
+    // 2. Non-divisible dispatchThreads -> bad += 1, direct fallback
+    rec.record(.{ .x = 33, .y = 1, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 }, false);
+    try t.expectEqual(@as(u32, 1), gate.slot);
+    try t.expectEqual(@as(u32, 1), gate.bad);
+    try t.expectEqual(Recorder.no_indirect, rec.cmds.items[1].indirect);
+
+    // 3. dispatchGroups -> indirect slot 1
+    rec.record(.{ .x = 5, .y = 1, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 }, true);
+    try t.expectEqual(@as(u32, 2), gate.slot);
+    try t.expectEqual(@as(u32, 1), gate.bad);
+    try t.expectEqualSlices(u32, &.{ 5, 1, 1 }, full[3..6]);
+    try t.expectEqual(@as(usize, 28), rec.indirects.items[1].offset);
+
+    // 4. Overflow -> bad += 1, direct fallback
+    rec.record(.{ .x = 1, .y = 1, .z = 1 }, .{ .x = 1, .y = 1, .z = 1 }, true);
+    try t.expectEqual(@as(u32, 2), gate.slot);
+    try t.expectEqual(@as(u32, 2), gate.bad);
+    try t.expectEqual(Recorder.no_indirect, rec.cmds.items[3].indirect);
+
+    // 5. clear() drops held commands/indirects but preserves active gate
+    rec.clear();
+    try t.expectEqual(@as(usize, 0), rec.cmds.items.len);
+    try t.expectEqual(@as(usize, 0), rec.indirects.items.len);
+    try t.expect(rec.gate != null);
 }

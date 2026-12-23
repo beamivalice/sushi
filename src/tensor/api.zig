@@ -301,6 +301,30 @@ pub fn asyncEval(items: []const Arr) Error!void {
     try core.submit();
 }
 
+pub const DispatchGateResult = core.DispatchGateResult;
+
+pub fn beginDispatchGate(args: Arr, base_offset: usize, full: []u32, max_slots: u32) Error!bool {
+    const t = try core.ready(args);
+    return core.beginDispatchGate(t, base_offset, full, max_slots);
+}
+
+pub fn endDispatchGate() DispatchGateResult {
+    return core.endDispatchGate();
+}
+
+pub fn beginNoKick() Error!void {
+    return core.beginNoKick();
+}
+
+pub fn endNoKick() void {
+    core.endNoKick();
+}
+
+pub fn writeSharedWords(dst: Arr, word_offset: usize, src: []const u32) Error!void {
+    const t = try core.ready(dst);
+    return core.writeSharedWords(t, word_offset, src);
+}
+
 /// Host readback as typed slice over `a`'s contiguous buffer (syncs first if needed).
 pub fn data(comptime T: type, a: Arr) Error![]const T {
     if (a.ctx == null) return error.TensorNull;

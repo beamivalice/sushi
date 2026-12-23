@@ -898,6 +898,8 @@ pub const Scheduler = struct {
     ext_event_seq: u64 = 0,
     /// Metal 3 Two-Encoder Same-CB intra-pass fence separating Encoder 1 from Encoder 2.
     pass_mid_fence: ?metal.Fence = null,
+    /// When non-zero, `openPass` suppresses auto-kicks so multi-step gated dispatches stay in one CB.
+    no_kick_depth: u32 = 0,
 
     pub fn setExternalEventAbort(self: *Scheduler, cfg: ?ExternalEventAbort) void {
         self.ext_abort = cfg;
@@ -1085,7 +1087,7 @@ pub const Scheduler = struct {
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
         self.rdma_active = env.rdma_cfg != null;
         if (self.pass) |open| {
-            if (self.next_in.count() == 0 and self.next_out.count() == 0) {
+            if (self.next_in.count() == 0 and self.next_out.count() == 0 and self.no_kick_depth == 0 and self.rec.gate == null) {
                 if (kernel_prof_on and self.pass_dispatches > 0) {
                     self.pass = null;
                     try self.commitPass(open, env);
@@ -1242,6 +1244,17 @@ pub const Scheduler = struct {
             self.pass_kernels.add(profiler.pipelineName(metal.bound_pipeline));
         }
         if (recording_on) self.noteDispatch(recording_gen);
+        if (self.rec.gate) |g| {
+            if (g.store) |raw_store| {
+                const gate_store: *Store = @ptrCast(@alignCast(raw_store));
+                gate_store.seq = self.seq;
+                if (gate_store.bind_seq != self.seq) {
+                    gate_store.bind_seq = self.seq;
+                    self.pass_binds.append(gpa, gate_store) catch @panic("engine: out of memory tracking a pass");
+                }
+                _ = self.next_in.add(gpa, gate_store) catch @panic("engine: out of memory tracking a pass");
+            }
+        }
         self.rec.next_level = 2 * self.dispatchLevel();
         self.next_in.clearRetainingCapacity();
         self.next_out.clearRetainingCapacity();
@@ -1350,6 +1363,8 @@ pub const Scheduler = struct {
         // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
         // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
         self.resetDiscardedPassBinds();
+        self.rec.gate = null;
+        self.no_kick_depth = 0;
         self.pass_kernels = .{};
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
