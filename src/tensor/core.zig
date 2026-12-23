@@ -352,6 +352,12 @@ pub fn isKvOffloadActive() bool {
 
 /// Test/leak-cleanup path (`route`): force-clears refs + hook regardless of refcount.
 pub fn resetKvOffloadForTest() void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(build_options.test_seams);
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(resetKvOffloadForTest);
+        return uc.callTyped("sushi_cooler_test_core_reset_kv_offload_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     OffloadRegistration.head = null;
     kv_offload_refs.store(0, .release);
     kv_offload_active = false;
@@ -1459,6 +1465,11 @@ pub fn isSuspended() bool {
 /// TEST-ONLY: resets leaked suspension state so a failing test does not poison subsequent tests.
 pub fn resetSuspendedForTest() void {
     if (comptime !build_options.test_seams) return;
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(resetSuspendedForTest);
+        return uc.callTyped("sushi_cooler_test_core_reset_suspended_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     if (!arena_mgr.isSuspended()) return;
     arena_mgr.resetSuspendedForTest();
     plan.current().* = .{};

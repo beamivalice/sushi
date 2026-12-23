@@ -1544,7 +1544,7 @@ test "pipelines: failed store write does not publish writtenKey, and empty same 
 
     // 1. Cold load whose `write` fails (`registry.lost > 0`) must NOT remember `last` / publish `writtenKey()`.
     registry.resetForTest();
-    registry.lost = 1;
+    registry.setLostForTest(1);
     {
         var p = begin(t.allocator, t.io, tmp.dir, "", key, 0);
         defer p.deinit();
@@ -1962,7 +1962,7 @@ test "pipelines: failed, off-root, or write-error second load never contaminates
     }
     try t.expectEqual(key_a, lp.writtenKey().?);
     try manifest.setWrittenForTest(t.io, tmp.dir, key_a, @intCast(sentinel_sec));
-    registry.lost = 1;
+    registry.setLostForTest(1);
     {
         var plan_fail = lp.begin(t.allocator, t.io, tmp.dir, "", key_b, 0);
         defer plan_fail.deinit();

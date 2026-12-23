@@ -158,14 +158,14 @@ test "GPU memory readings count a mapping the engine wraps as active, and a pass
     Region.span = .{ @intFromPtr(mapped), len };
     try core.sync();
     if (core.stats().mapped_bytes != 0) return error.SkipZigTest;
-    const idle = metal.touches;
+    const idle = metal.touchesCount();
     core.touch();
-    try testing.expectEqual(idle, metal.touches);
+    try testing.expectEqual(idle, metal.touchesCount());
     const before = gpu_mem.activeBytes();
     const t = try core.wrapMapped(@ptrCast(mapped), .uint8, &.{@intCast(len)}, &Region.span, Region.release);
     try testing.expectEqual(before + len, gpu_mem.activeBytes());
     core.touch();
-    try testing.expectEqual(idle + 1, metal.touches);
+    try testing.expectEqual(idle + 1, metal.touchesCount());
     core.release(t);
     try core.sync();
     try testing.expectEqual(before, gpu_mem.activeBytes());

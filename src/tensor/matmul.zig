@@ -117,8 +117,23 @@ pub fn gpu() Error!Gpu {
 /// In a test: override for `tf32_known`.
 pub var mlx_tf32_for_test: ?bool = null;
 
+pub const TestPtrs = struct {
+    tf32_known: *?bool,
+    mlx_tf32_for_test: *?bool,
+};
+
+pub fn testPtrs() TestPtrs {
+    comptime std.debug.assert(build_options.test_seams);
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(testPtrs);
+        return uc.callTyped("sushi_cooler_test_matmul_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
+    return .{ .tf32_known = &tf32_known, .mlx_tf32_for_test = &mlx_tf32_for_test };
+}
+
 pub fn cacheTf32ForTest(v: ?bool) void {
-    tf32_known = v;
+    testPtrs().tf32_known.* = v;
 }
 
 /// Reads TF32 again from `SUSHI_ENABLE_TF32` (legacy `MLX_ENABLE_TF32`).

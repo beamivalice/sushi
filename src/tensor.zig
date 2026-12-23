@@ -1624,7 +1624,7 @@ pub fn check(ret: c_int) !void {
     if (ret != 0) return error.TensorError;
     if (comptime build_options.test_seams) {
         if (latchFaultHit()) {
-            latchMlxError(test_state_cell.get().latch_msg, null);
+            latchError(std.mem.span(test_state_cell.get().latch_msg));
             return error.TensorError;
         }
     }
@@ -1643,6 +1643,12 @@ var device_known: std.atomic.Value(bool) = .init(false);
 
 /// A test's process as one that has not asked the device yet.
 pub fn forgetDeviceForTest() void {
+    if (comptime unit_split.call_cooler_extern) {
+        comptime std.debug.assert(build_options.test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(forgetDeviceForTest);
+        return uc.callTyped("sushi_cooler_test_tensor_forget_device_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     no_gpu_backend_cache = null;
     device_known.store(false, .release);
 }
@@ -1967,10 +1973,16 @@ pub fn latchError(msg: [:0]const u8) void {
 }
 
 pub fn latchErrorForTest(msg: [:0]const u8) void {
-    latchMlxError(msg.ptr, null);
+    latchError(msg);
 }
 
 pub fn resetFaultChunkForTest() void {
+    if (comptime unit_split.call_cooler_extern) {
+        comptime std.debug.assert(build_options.test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(resetFaultChunkForTest);
+        return uc.callTyped("sushi_cooler_test_tensor_reset_fault_chunk_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     fault_chunk.reset();
     fault_step.reset();
     var buf: [512]u8 = undefined;

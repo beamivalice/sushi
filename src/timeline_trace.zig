@@ -1431,8 +1431,21 @@ fn cpuSamplerLoop(target: mach_port_t, us: u64, bottom: usize, top: usize) void 
     }
 }
 
+/// C-ABI-safe test wrapper returning `true` on success, `false` on open error.
+pub fn openPathRawForTest(path_z: [*:0]const u8) bool {
+    openPathForTest(path_z) catch return false;
+    return true;
+}
+
 /// Test-only helper to direct timeline output to an explicit file path and reset cleanly.
 pub fn openPathForTest(path_z: [*:0]const u8) !void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(openPathRawForTest);
+        if (!uc.callTyped("sushi_cooler_test_tl_open_path_" ++ uc.abiSigHex(Fn), Fn, .{path_z})) return error.OpenFailed;
+        return;
+    }
     stopWriterAndFlush();
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
@@ -1458,6 +1471,12 @@ pub fn openPathForTest(path_z: [*:0]const u8) !void {
 }
 
 pub fn closeForTest() void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(closeForTest);
+        return uc.callTyped("sushi_cooler_test_tl_close_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     stopWriterAndFlush();
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
@@ -1471,6 +1490,12 @@ pub fn closeForTest() void {
 }
 
 pub fn setDispatchForTest(granularity: ?u8) void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(setDispatchForTest);
+        return uc.callTyped("sushi_cooler_test_tl_set_dispatch_" ++ uc.abiSigHex(Fn), Fn, .{granularity});
+    }
     const val: u8 = if (granularity) |g| (if (g == 0) 2 else 3) else 1;
     dispatch_state.store(val, .release);
 }

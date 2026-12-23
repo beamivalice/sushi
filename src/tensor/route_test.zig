@@ -2103,11 +2103,11 @@ test "matmul: SUSHI_ENABLE_TF32 reads canonical with MLX_ENABLE_TF32 fallback, c
     } else {
         _ = env.unsetenv("MLX_ENABLE_TF32");
     };
-    const saved_known = matmul.tf32_known;
-    const saved_test = matmul.mlx_tf32_for_test;
+    const saved_known = matmul.testPtrs().tf32_known.*;
+    const saved_test = matmul.testPtrs().mlx_tf32_for_test.*;
     defer {
         matmul.cacheTf32ForTest(saved_known);
-        matmul.mlx_tf32_for_test = saved_test;
+        matmul.testPtrs().mlx_tf32_for_test.* = saved_test;
     }
 
     // Both unset -> default on.
@@ -2147,7 +2147,7 @@ test "matmul: SUSHI_ENABLE_TF32 reads canonical with MLX_ENABLE_TF32 fallback, c
     // When both unset, sets SUSHI_ENABLE_TF32=0 and clears tf32 state.
     _ = env.unsetenv("SUSHI_ENABLE_TF32");
     _ = env.unsetenv("MLX_ENABLE_TF32");
-    matmul.mlx_tf32_for_test = null;
+    matmul.testPtrs().mlx_tf32_for_test.* = null;
     matmul.cacheTf32ForTest(true);
     try matmul.enforceExactF32ForKld();
     try t.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));

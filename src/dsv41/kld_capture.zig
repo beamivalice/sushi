@@ -1885,7 +1885,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     };
     defer {
         matmul.cacheTf32ForTest(null);
-        matmul.mlx_tf32_for_test = null;
+        matmul.testPtrs().mlx_tf32_for_test.* = null;
     }
 
     var config = model.ModelConfig{ .model_type = "deepseek_v41" };
@@ -1902,7 +1902,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
     matmul.cacheTf32ForTest(true);
-    matmul.mlx_tf32_for_test = false;
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
     try offline.beforeLoad(&config, .{ .command = .capture });
     try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
     try testing.expect(!(try matmul.gpu()).tf32);
@@ -1941,7 +1941,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
         _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
-        matmul.mlx_tf32_for_test = true;
+        matmul.testPtrs().mlx_tf32_for_test.* = true;
         try expectError(error.Dsv41KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
     }
 }

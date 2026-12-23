@@ -5684,7 +5684,7 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
 
         try t.expectEqual(false, watch.fired.load(.acquire));
         try t.expectEqual(@as(?u16, null), end.code);
-        try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+        try t.expectEqualStrings("SendTimedOut", conn.write_state.errorName() orelse "");
         if (scenario == .mid_stream_timeout) try t.expectEqual(true, driver.observed_cancel.load(.acquire));
 
         var wire_buf = std.ArrayList(u8).empty;

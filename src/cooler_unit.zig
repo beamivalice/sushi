@@ -559,11 +559,25 @@ fn keepShared() callconv(.c) void {
     if (comptime @import("build_options").test_seams) tensor.test_state_cell.keep();
 }
 
-const test_fns = struct {
+const test_fns = if (@import("build_options").test_seams) struct {
     pub const core_ptrs = core.testPtrs;
     pub const bind_fault_sites = core.fault.bindRemoteSites;
     pub const kernel_ptrs = @import("tensor/kernel.zig").testPtrs;
-};
+    pub const matmul_ptrs = matmul.testPtrs;
+    pub const reg_reset = pipeline_registry.resetForTest;
+    pub const reg_set_lost = pipeline_registry.setLostForTest;
+    pub const tl_open_path = timeline.openPathRawForTest;
+    pub const tl_close = timeline.closeForTest;
+    pub const tl_set_dispatch = timeline.setDispatchForTest;
+    pub const tensor_reset_fault_chunk = tensor.resetFaultChunkForTest;
+    pub const tensor_forget_device = tensor.forgetDeviceForTest;
+    pub const metal_queues_install = metal.TestQueues.installRaw;
+    pub const metal_queues_restore = metal.TestQueues.restoreRaw;
+    pub const metal_queues_unhealthy = metal.TestQueues.unhealthy;
+    pub const metal_queues_stall = metal.TestQueues.stall;
+    pub const core_reset_kv_offload = core.resetKvOffloadForTest;
+    pub const core_reset_suspended = core.resetSuspendedForTest;
+} else struct {};
 
 pub fn exportAll() void {
     comptime {
