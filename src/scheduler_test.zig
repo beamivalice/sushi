@@ -1862,13 +1862,47 @@ test "prefillPhases initializes MediaEncode before begin() when entering encode"
     const sp = try SlotPrefill.of(&host, &sv);
 
     // Without `sp.media = .{}`, entering `.encode` calls `MediaEncode.begin()` on an undefined
-    // handle and crashes inside `sushi_media_mediaEncode_end`.
+    // handle: `SIGSEGV` reproduces in `ReleaseFast` inside `sushi_media_mediaEncode_end`, while
+    // the `prefill_driver` sentinel test catches the regression deterministically in `Debug`.
     sp.phase = .encode;
     try expectError(error.MediaRefused, sp.phases(&host, &sv));
     const refusal = slot.media_refusal orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, refusal.text(), "VisionEncoderNotLoaded") != null);
     sp.reset(&sv, host.hooks);
     try testing.expect(sp.media == null);
+}
+
+test "MediaEncode.begin releases live handle when called twice on initialized wrapper" {
+    const allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    const ctx: vision_queue.EncodeContext = .{
+        .allocator = allocator,
+        .io = testing.io,
+    };
+    const target: vision_queue.EncodeTarget = .{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = null,
+    };
+    const images = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 1, .height = 1 }};
+    const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 1 }};
+    const dm: vision_queue.DeferredMedia = .{
+        .allocator = allocator,
+        .images = &images,
+        .videos = &.{},
+        .blocks = &blocks,
+    };
+
+    var media: vision_queue.MediaEncode = .{};
+    defer media.end();
+    try media.begin(ctx, target, &dm, 0, .{});
+    try testing.expect(media.handle != null);
+    // Calling begin() a second time on the live wrapper must end the first handle without leaking
+    // its heap struct or pix/vids/order slices under testing.allocator.
+    try media.begin(ctx, target, &dm, 0, .{});
+    try testing.expect(media.handle != null);
+    media.end();
+    try testing.expect(media.handle == null);
 }
 
 test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode share on mid-prefill cancel" {
