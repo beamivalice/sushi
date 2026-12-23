@@ -9,6 +9,7 @@
 //! `dsv41_warm`).
 const std = @import("std");
 const build_options = @import("build_options");
+const err_name = @import("../err_name.zig");
 const shared_cell = @import("../shared_cell.zig");
 const unit_call = @import("../unit_call.zig");
 const mlx = @import("../tensor.zig");
@@ -281,9 +282,25 @@ pub const TapId = enum(u8) {
 
 pub const TapSink = struct {
     ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapId, x: A) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapId, x: A) err_name.Result(void),
+    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void),
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void),
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
+
+    pub inline fn callInput(self: TapSink, layer: usize, kind: TapId, x: A) err_name.Known!void {
+        return self.input(self.ctx, layer, kind, x).unwrap();
+    }
+
+    pub inline fn callRoutes(self: TapSink, layer: usize, idx: A, wts: A) err_name.Known!void {
+        return self.routes(self.ctx, layer, idx, wts).unwrap();
+    }
+
+    pub inline fn callExpertAct(self: TapSink, layer: usize, act: A, ids: A) err_name.Known!void {
+        return self.expert_act(self.ctx, layer, act, ids).unwrap();
+    }
 };
 
 pub const ActTap = struct { tap: TapSink, li: usize, ids: A };
@@ -342,8 +359,8 @@ pub const Experts = union(enum) {
         prefetch_visit: ?*const fn (ctx: *anyopaque, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void = null,
         can_prefetch: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
         spec: ?Spec = null,
-        all_resident: ?*const fn (ctx: *anyopaque) bool = null,
-        layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
+        all_resident: ?*const fn (ctx: *anyopaque) callconv(.c) bool = null,
+        layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) callconv(.c) bool = null,
         penalty: ?*const fn (ctx: *anyopaque, layer: usize) anyerror!?A = null,
         penalty_host: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) anyerror!bool = null,
         has_penalty: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
@@ -1367,7 +1384,7 @@ pub const AttnCtx = struct {
     }
 
     pub fn tapInput(self: AttnCtx, layer: usize, kind: TapId, x: A) !void {
-        if (self.tap) |t| try t.input(t.ctx, layer, kind, x);
+        if (self.tap) |t| try t.callInput(layer, kind, x);
     }
 
     pub fn activePassFixed(self: AttnCtx) ?*store_mod.PassFixed {
@@ -1427,7 +1444,7 @@ pub const MoeCtx = struct {
     }
 
     pub fn tapInput(self: MoeCtx, layer: usize, kind: TapId, x: A) !void {
-        if (self.tap) |t| try t.input(t.ctx, layer, kind, x);
+        if (self.tap) |t| try t.callInput(layer, kind, x);
     }
 
     pub fn sharedLayer(self: MoeCtx, li: usize, expand: ?Expand) SharedLayer {
@@ -1737,9 +1754,45 @@ pub const TapKind = enum {
 
 pub const Tap = struct {
     ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: A) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: A) err_name.Result(void),
+    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void),
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void),
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
+
+    pub fn init(
+        ctx: *anyopaque,
+        comptime input_fn: anytype,
+        comptime routes_fn: anytype,
+        comptime expert_act_fn: anytype,
+    ) Tap {
+        const Wrap = struct {
+            fn input(c: *anyopaque, layer: usize, kind: TapKind, x: A) err_name.Result(void) {
+                return err_name.Result(void).from(input_fn(c, layer, kind, x));
+            }
+            fn routes(c: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void) {
+                return err_name.Result(void).from(routes_fn(c, layer, idx, wts));
+            }
+            fn expertAct(c: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void) {
+                return err_name.Result(void).from(expert_act_fn(c, layer, act, ids));
+            }
+        };
+        return .{ .ctx = ctx, .input = Wrap.input, .routes = Wrap.routes, .expert_act = Wrap.expertAct };
+    }
+
+    pub inline fn callInput(self: Tap, layer: usize, kind: TapKind, x: A) err_name.Known!void {
+        return self.input(self.ctx, layer, kind, x).unwrap();
+    }
+
+    pub inline fn callRoutes(self: Tap, layer: usize, idx: A, wts: A) err_name.Known!void {
+        return self.routes(self.ctx, layer, idx, wts).unwrap();
+    }
+
+    pub inline fn callExpertAct(self: Tap, layer: usize, act: A, ids: A) err_name.Known!void {
+        return self.expert_act(self.ctx, layer, act, ids).unwrap();
+    }
 };
 
 fn tapKindFromId(id: TapId) TapKind {
@@ -1757,17 +1810,17 @@ fn tapKindFromId(id: TapId) TapKind {
     };
 }
 
-fn tapInputBridge(raw: *anyopaque, layer: usize, id: TapId, x: A) anyerror!void {
+fn tapInputBridge(raw: *anyopaque, layer: usize, id: TapId, x: A) err_name.Result(void) {
     const t: *const Tap = @ptrCast(@alignCast(raw));
     return t.input(t.ctx, layer, tapKindFromId(id), x);
 }
 
-fn tapRoutesBridge(raw: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
+fn tapRoutesBridge(raw: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void) {
     const t: *const Tap = @ptrCast(@alignCast(raw));
     return t.routes(t.ctx, layer, idx, wts);
 }
 
-fn tapExpertActBridge(raw: *anyopaque, layer: usize, act: A, ids: A) anyerror!void {
+fn tapExpertActBridge(raw: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void) {
     const t: *const Tap = @ptrCast(@alignCast(raw));
     return t.expert_act(t.ctx, layer, act, ids);
 }

@@ -224,7 +224,7 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn allResident(ctx: *anyopaque) bool {
+        fn allResident(ctx: *anyopaque) callconv(.c) bool {
             return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
         }
         fn hasPenalty(ctx: *anyopaque, _: usize) bool {

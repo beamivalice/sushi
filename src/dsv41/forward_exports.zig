@@ -224,6 +224,12 @@ pub const fns = struct {
     pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []const usize) anyerror!void {
         return dsv41_model.dsparkCalibrate(m, ids, main_rows, anchors);
     }
+    pub fn fixSpec(m: *Model) anyerror!void {
+        switch (m.experts) {
+            .hook => |hk| if (hk.fix_spec) |fix| try fix(hk.ctx),
+            .resident => {},
+        }
+    }
     pub fn prefetchEngram(m: *Model, p: *Pass) anyerror!void {
         return dsv41_model.prefetchEngram(m, p);
     }
@@ -448,6 +454,7 @@ pub const fns = struct {
     }
     pub fn streamDestroy(allocator: std.mem.Allocator, op: *StreamOpaque) void {
         const st: *dsv41_stream.Stream = @ptrCast(@alignCast(op));
+        st.deinit();
         allocator.destroy(st);
     }
     pub fn streamHook(op: *StreamOpaque) Experts.Hook {

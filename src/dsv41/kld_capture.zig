@@ -408,7 +408,7 @@ const Capture = struct {
     }
 
     fn tap(self: *Capture) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn resetSums(self: *Capture) void {
@@ -1053,7 +1053,7 @@ const Recorder = struct {
     }
 
     fn tap(self: *Recorder) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn input(ctx: *anyopaque, layer: usize, kind: dsv.TapKind, x: A) anyerror!void {

@@ -2213,18 +2213,18 @@ test "dsv41 plan: dry-measured unaliased wideAhead and wideState skip tail lease
     // Non-standard modes fail closed to `.lease` before probing or caching.
     try testing.expect(dsv41_plan.wideLeaseFor(m, plans, &small0, .all, false) == .lease);
     try testing.expect(dsv41_plan.wideLeaseFor(m, plans, &small0, .last, true) == .lease);
-    const noop_tap: dsv41_model.Tap = .{
-        .ctx = @ptrCast(m),
-        .input = struct {
+    const noop_tap: dsv41_model.Tap = dsv41_model.Tap.init(
+        @ptrCast(m),
+        struct {
             fn f(_: *anyopaque, _: usize, _: dsv41_model.TapKind, _: mlx.mlx_array) anyerror!void {}
         }.f,
-        .routes = struct {
+        struct {
             fn f(_: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {}
         }.f,
-        .expert_act = struct {
+        struct {
             fn f(_: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {}
         }.f,
-    };
+    );
     m.tap = noop_tap;
     try testing.expect(dsv41_plan.wideLeaseFor(m, plans, &small0, .last, false) == .lease);
     m.tap = null;

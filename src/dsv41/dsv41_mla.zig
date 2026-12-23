@@ -77,7 +77,7 @@ pub fn indexStreamTileMin(cfg: *const Config, act: mlx.mlx_dtype) usize {
 pub const AttnCtx = types.AttnCtx;
 
 fn tapInput(ctx: AttnCtx, layer: usize, kind: TapId, x: A) !void {
-    if (ctx.tap) |t| try t.input(t.ctx, layer, kind, x);
+    if (ctx.tap) |t| try t.callInput(layer, kind, x);
 }
 
 fn qatIf(sc: *Scope, ctx: AttnCtx, x: A, mode: qat_mod.Qat, group: usize) !A {

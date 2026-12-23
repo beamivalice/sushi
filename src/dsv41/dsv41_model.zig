@@ -82,7 +82,7 @@ pub fn fusedOn(sc: *const Scope, m: *const Model) bool {
 }
 
 fn tapInput(m: *const Model, layer: usize, kind: TapKind, x: A) !void {
-    if (m.tap) |t| try t.input(t.ctx, layer, kind, x);
+    if (m.tap) |t| try t.callInput(layer, kind, x);
 }
 
 pub const Loop = types.Loop;
@@ -3459,7 +3459,7 @@ fn finishPassHead(m: *Model, p: *Pass, want: Want, queued: A) !A {
     if (m.tap) |t| {
         var tsc = m.scope();
         defer tsc.deinit();
-        try t.input(t.ctx, c.layers, .head_in, try tsc.rms(try w_mod.hcCollapse(&tsc, p.x, p.cpre), m.norm, c.eps));
+        try t.callInput(c.layers, .head_in, try tsc.rms(try w_mod.hcCollapse(&tsc, p.x, p.cpre), m.norm, c.eps));
     }
     if (res.ctx == null) res = try headLogits(m, p, want);
     if (w_mod.shared().width_probe) |t| try t.put("logits", .{}, res);

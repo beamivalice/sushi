@@ -154,6 +154,7 @@ pub const Sigs = struct {
     pub const extendVision = fn (*Model, []const u32, Want, usize, ?VisionRows) anyerror!A;
     pub const extendAhead = fn (*Model, []const u32, Want, usize, ?VisionRows, []const u32) anyerror!A;
     pub const dsparkCalibrate = fn (*Model, []const u32, A, []const usize) anyerror!void;
+    pub const fixSpec = fn (*Model) anyerror!void;
     pub const prefetchEngram = fn (*Model, *Pass) anyerror!void;
     pub const warmDraftEngram = fn (*Model, *const State, u32) void;
 
@@ -396,6 +397,9 @@ pub fn extendVision(m: *Model, ids: []const u32, want: Want, span: usize, vision
 }
 pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision: ?VisionRows, ahead: []const u32) anyerror!A {
     return call("extendAhead", .{ m, ids, want, span, vision, ahead });
+}
+pub fn fixSpec(m: *Model) anyerror!void {
+    return call("fixSpec", .{m});
 }
 pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []const usize) anyerror!void {
     return call("dsparkCalibrate", .{ m, ids, main_rows, anchors });

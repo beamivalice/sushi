@@ -27,12 +27,8 @@ pub const cooler_contract = @import("mistral5_contract.zig");
 pub const model_types = @import("../arch/meta.zig").archs.mistral5.model_types;
 pub const config_types = model_types;
 pub const discovery_types = model_types;
-pub const sampling_defaults = .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.005 };
-pub fn samplingDefaults(config: anytype) void {
-    if (config.gen_temperature == null) config.gen_temperature = sampling_defaults.temperature;
-    if (config.gen_top_p == null) config.gen_top_p = sampling_defaults.top_p;
-    if (@hasField(@TypeOf(config.*), "gen_min_p") and config.gen_min_p == null) config.gen_min_p = sampling_defaults.min_p;
-}
+pub const sampling_defaults = mistral5_config.sampling_defaults;
+pub const samplingDefaults = mistral5_config.samplingDefaults;
 pub const packs = struct {
     pub const product = "Mistral 5";
     pub const aliases = [_]ac.Alias{

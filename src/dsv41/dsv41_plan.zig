@@ -223,10 +223,7 @@ pub fn ensureSpecFixed(m: *Model) !void {
         try exl3.kernels.prepareGemmNax(dec, .tile_major, s);
         try exl3.rate_groups.prepareSharedCaches(s);
     }
-    switch (m.experts) {
-        .hook => |hk| if (hk.fix_spec) |fix| try fix(hk.ctx),
-        .resident => {},
-    }
+    try dsv41_model.fixSpec(m);
 }
 
 fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, segs: []const dsv41_forward.Seg, m: *Model) !void {

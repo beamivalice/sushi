@@ -1231,7 +1231,7 @@ const StageTap = struct {
     const kinds = std.enums.values(dsv.TapKind).len;
 
     fn tap(self: *StageTap) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn deinit(self: *StageTap) void {

@@ -16,6 +16,7 @@
 //!   - `hydrateBoundaryTail` hydrates into a temporary buffer BEFORE `allocTail` (zero `@memcpy` alias).
 //!   - `plan.Mode.dry` (`api.core_mod.dryOn()`) is a strict no-op (zero signals, zero SSD I/O).
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const api = @import("../tensor/api.zig");
 const arch_kv = @import("../arch/kv_offload.zig");
 const kv_offload = @import("../kv_offload/mod.zig");
@@ -1104,12 +1105,12 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn truncateCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) anyerror!void {
+    pub fn truncateCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) err_name.Result(void) {
         const self: *Runtime = @ptrCast(@alignCast(raw));
-        try self.truncateLayer(req_slot, layer_ord, keep_pos, api.stream());
+        return err_name.Result(void).from(self.truncateLayer(req_slot, layer_ord, keep_pos, api.stream()));
     }
 
-    pub fn releaseCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8) void {
+    pub fn releaseCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8) callconv(.c) void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.releaseLayer(req_slot, layer_ord);
     }
@@ -2780,60 +2781,3 @@ pub const Runtime = struct {
         return .{ .hits = out_hits, .misses = out_misses };
     }
 };
-
-// ── Per-Trunk Runtime Registry ──────────────────────────────────────────────────────────────────
-
-const TrunkSlot = struct {
-    key: usize = 0,
-    rt: ?*Runtime = null,
-};
-
-var trunk_reg_mu: std.Io.Mutex = .init;
-var trunk_reg: [16]TrunkSlot = @splat(.{});
-
-pub fn registerForTrunk(trunk_ptr: *const anyopaque, rt: *Runtime) !void {
-    const key = @intFromPtr(trunk_ptr);
-    const io_ = arch_kv.runtimeIo();
-    trunk_reg_mu.lockUncancelable(io_);
-    defer trunk_reg_mu.unlock(io_);
-    for (&trunk_reg) |*slot| {
-        if (slot.key == key) {
-            slot.rt = rt;
-            return;
-        }
-    }
-    for (&trunk_reg) |*slot| {
-        if (slot.rt == null) {
-            slot.key = key;
-            slot.rt = rt;
-            return;
-        }
-    }
-    return error.OutOfMemory;
-}
-
-pub fn runtimeForTrunk(trunk_ptr: *const anyopaque) ?*Runtime {
-    const key = @intFromPtr(trunk_ptr);
-    const io_ = arch_kv.runtimeIo();
-    trunk_reg_mu.lockUncancelable(io_);
-    defer trunk_reg_mu.unlock(io_);
-    for (&trunk_reg) |*slot| {
-        if (slot.key == key and slot.rt != null) return slot.rt;
-    }
-    return null;
-}
-
-pub fn unregisterForTrunk(trunk_ptr: *const anyopaque) ?*Runtime {
-    const key = @intFromPtr(trunk_ptr);
-    const io_ = arch_kv.runtimeIo();
-    trunk_reg_mu.lockUncancelable(io_);
-    defer trunk_reg_mu.unlock(io_);
-    for (&trunk_reg) |*slot| {
-        if (slot.key == key and slot.rt != null) {
-            const rt = slot.rt;
-            slot.* = .{};
-            return rt;
-        }
-    }
-    return null;
-}

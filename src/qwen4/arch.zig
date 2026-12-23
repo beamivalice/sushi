@@ -493,7 +493,6 @@ pub fn deinit(xfm: Model) void {
         qs.kv_offload = null;
         break :blk r;
     } else null;
-    _ = offload.unregisterForTrunk(xfm);
     if (xfm.arch_state.getMut(qwen4_state.State)) |qs| qs.deinit(xfm.allocator);
     xfm.arch_state.clear();
     xfm.deinitTrunk();
