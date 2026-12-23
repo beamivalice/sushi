@@ -298,6 +298,7 @@ pub fn addLiteMetallib(
     const shared_units = [_][]const u8{
         "ops_all",
         "shared_simd",
+        "shared_nax",
         "trellis_simd",
         "trellis_fz_simd_p0of2",
         "trellis_fz_simd_p1of2",
@@ -314,6 +315,9 @@ pub fn addLiteMetallib(
     }
     if (lite_arch == .qwen4) {
         units.append(b.allocator, "shared_simd") catch @panic("OOM");
+        units.append(b.allocator, "shared_nax") catch @panic("OOM");
+    } else if (lite_arch == .dsv41) {
+        units.append(b.allocator, "shared_nax") catch @panic("OOM");
     }
     const arch_list: []const []const u8 = switch (lite_arch) {
         .all => &.{ "dsv41", "qwen4" },
