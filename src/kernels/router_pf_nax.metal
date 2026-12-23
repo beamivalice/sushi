@@ -19,7 +19,7 @@ constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
     32, 32, BK, false, true, false,
     mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-if (l0 <= L - BM && e0 <= E - BN && (D & (BK - 1)) == 0 && x_aligned16 && w_aligned16) {
+if (l0 <= L - BM && e0 <= E - BN && (E & 3) == 0 && (D & (BK - 1)) == 0 && x_aligned16 && w_aligned16) {
   auto dev_x = (device T*)(x + size_t(l0 + sg_m * 32) * D);
   auto dev_w = (device T*)(w + size_t(e0 + sg_n * 32) * D);
   using DT = metal::tensor<device T, metal::extents<int, BK, 32>, metal::tensor_inline>;
@@ -58,9 +58,9 @@ if (e0 <= E - BN && (D & (BK - 1)) == 0 && w_aligned16) {
     #pragma clang loop unroll(full)
     for (int rr = 0; rr < 4; ++rr) {
       const int r = int(tid >> 3) + rr * 16;
-      const auto px = x + size_t(l0 + r) * D + k + col;
+      const size_t xo = size_t(l0 + r) * D + k + col;
       *(threadgroup uint4*)(ta + r * BK + col) =
-          (l0 + r < L) ? (x_aligned16 ? rpf_ld_u4_aligned(px) : rpf_ld_u4_scalar(px)) : uint4(0u);
+          (l0 + r < L) ? (x_aligned16 ? rpf_ld_u4_aligned(x + xo) : rpf_ld_u4_scalar(x + xo)) : uint4(0u);
     }
     auto sb = metal::tensor(dev_w + k, metal::extents<int, BK, 32>{}, metal::array<int, 2>{1, D});
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -89,12 +89,12 @@ for (uint k = 0; k < uint(D); k += KT) {
   for (int rr = 0; rr < 2; ++rr) {
     const int r = row_l + rr * 32;
     const int gr = l0 + r, ge = e0 + r;
-    const auto px = x + size_t(gr) * D + gc;
-    const auto pw = w + size_t(ge) * D + gc;
+    const size_t xo = size_t(gr) * D + gc;
+    const size_t wo = size_t(ge) * D + gc;
     *(threadgroup uint4*)(ta + r * KT + col_v) =
-        (gr < L && gc < uint(D)) ? (x_aligned16 ? rpf_ld_u4_aligned(px) : rpf_ld_u4_scalar(px)) : uint4(0u);
+        (gr < L && gc < uint(D)) ? (x_aligned16 ? rpf_ld_u4_aligned(x + xo) : rpf_ld_u4_scalar(x + xo)) : uint4(0u);
     *(threadgroup uint4*)(tb + r * KT + col_v) =
-        (ge < E && gc < uint(D)) ? (w_aligned16 ? rpf_ld_u4_aligned(pw) : rpf_ld_u4_scalar(pw)) : uint4(0u);
+        (ge < E && gc < uint(D)) ? (w_aligned16 ? rpf_ld_u4_aligned(w + wo) : rpf_ld_u4_scalar(w + wo)) : uint4(0u);
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   edge.run(sa, sb, acc);

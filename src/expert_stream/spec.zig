@@ -426,7 +426,8 @@ pub fn SpecFor(comptime Engine: type) type {
                 self.drop_masks = try self.allocator.alloc(mlx.mlx_array, d.rows.len);
                 @memset(self.drop_masks, .{ .ctx = null });
             }
-            if (self.drop_masks[row].ctx == null) {
+            const cached = self.drop_masks[row];
+            if (cached.ctx == null or mlx.mlx_array_dtype(cached) != dtype) {
                 const experts = self.geometry.experts;
                 var mask: [expert_usage.max_experts]f32 = undefined;
                 for (mask[0..experts], 0..) |*v, e| v.* = if (d.isDropped(layer, e)) -std.math.inf(f32) else 0;
@@ -436,6 +437,7 @@ pub fn SpecFor(comptime Engine: type) type {
                 errdefer _ = mlx.mlx_array_free(typed);
                 try mlx.check(mlx.mlx_astype(&typed, f, dtype, self.s));
                 try mlx.check(mlx.mlx_array_eval(typed));
+                if (cached.ctx != null) _ = mlx.mlx_array_free(cached);
                 self.drop_masks[row] = typed;
             }
             return self.drop_masks[row];

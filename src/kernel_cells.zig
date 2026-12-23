@@ -140,6 +140,8 @@ pub const verify_moe_state_cell = shared_cell.SharedOwned(.shared_cells, VerifyM
 
 // ── router_pf_nax.zig ──
 pub const RouterPfNaxState = struct {
+    env_cached: std.atomic.Value(i8) = .init(-1),
+    kernel: ?*anyopaque = null,
     override: ?bool = null,
     calls: usize = 0,
     announced: bool = false,

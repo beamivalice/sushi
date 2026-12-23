@@ -4308,3 +4308,24 @@ test "expert stream MXFP4 header spans and fills preserve native bytes" {
         at += len;
     }
 }
+
+test "expert stream drop mask follows wide prefill and decode logits dtype" {
+    try mlx.requireGpu();
+    const drop = @import("expert_drop.zig");
+    var bits = [_][drop.words]u64{@splat(0)};
+    bits[0][0] = 2;
+    const set = drop.DropSet{ .allocator = std.testing.allocator, .n = 1, .first_layer = 0, .rows = &bits, .source = &.{} };
+    var engine: Engine = undefined;
+    engine.geometry = .{ .layers = 1, .experts = 2, .hidden = 2, .intermediate = 1, .drop = &set };
+    engine.allocator = std.testing.allocator;
+    engine.s = mlx.gpuStream();
+    engine.drop_masks = &.{};
+    defer {
+        for (engine.drop_masks) |m| _ = mlx.mlx_array_free(m);
+        engine.allocator.free(engine.drop_masks);
+    }
+    for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float32 }) |dt| {
+        const mask = (try engine.dropMask(0, dt)).?;
+        try std.testing.expectEqual(dt, mlx.mlx_array_dtype(mask));
+    }
+}

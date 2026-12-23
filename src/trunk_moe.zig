@@ -193,6 +193,11 @@ fn cachePenalizedRouting(self: *const Trunk, router_logits: mlx.mlx_array, penal
     return moeRoutingChainOn(router_logits, select, @intCast(self.config.num_experts_per_tok), self.s);
 }
 
+/// TOUT also rounds each softmax probability and running sum. Cast only normalized weights for the experts.
+pub fn routingScoreDtype(force_f32: bool, logits: mlx.mlx_dtype) mlx.mlx_dtype {
+    return if (force_f32) .float32 else logits;
+}
+
 /// Apply the compiled MoE routing closure if available, else fall back.
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate, out_dtype: mlx.mlx_dtype) !MoeRouting {
@@ -1257,7 +1262,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
             self,
             router_logits,
             gate_fold,
-            if (arch_config.fact(cfg, "moe_scores_f32")) .float32 else mlx.mlx_array_dtype(expert_x),
+            routingScoreDtype(arch_config.fact(cfg, "moe_scores_f32"), mlx.mlx_array_dtype(router_logits)),
         );
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);

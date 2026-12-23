@@ -20,9 +20,6 @@ pub const MIN_ROWS: usize = 65;
 pub const HEADER: [:0]const u8 = @embedFile("kernels/router_pf_nax_header.metal");
 pub const SOURCE: [:0]const u8 = @embedFile("kernels/router_pf_nax.metal");
 
-var router_pf_nax_env_cached: std.atomic.Value(i8) = .init(-1);
-var router_pf_nax_kernel: ?api.Kernel = null;
-
 pub fn shared() *kernel_cells.RouterPfNaxState {
     return kernel_cells.router_pf_nax_state_cell.get();
 }
@@ -55,11 +52,11 @@ pub fn enabled() bool {
     if (comptime build_options.test_seams) {
         if (shared().override) |v| return v;
     }
-    const cached = router_pf_nax_env_cached.load(.acquire);
+    const cached = shared().env_cached.load(.acquire);
     if (cached >= 0) return cached != 0;
     const raw: ?[]const u8 = if (std.c.getenv("SUSHI_ROUTER_PF_NAX")) |p| std.mem.sliceTo(p, 0) else null;
     const on = parseEnv(raw);
-    router_pf_nax_env_cached.store(@intFromBool(on), .release);
+    shared().env_cached.store(@intFromBool(on), .release);
     return on;
 }
 
@@ -94,7 +91,7 @@ pub fn metallibReady(dt: api.Dtype) bool {
 }
 
 fn getKernel() !api.Kernel {
-    if (router_pf_nax_kernel) |k| return k;
+    if (shared().kernel) |k| return @ptrCast(@alignCast(k));
     const k = try api.createKernel(
         "sushi_router_pf_nax",
         &.{ "x", "w" },
@@ -104,16 +101,18 @@ fn getKernel() !api.Kernel {
         true,
         false,
     );
-    router_pf_nax_kernel = k;
+    shared().kernel = k;
     return k;
 }
 
 /// Validates tile bounds and signed-int safety (`l0`, `e0`, `grid_x`, `grid_y`, `D % 8 == 0`).
 pub fn layoutOk(rows: usize, k: c_int, e: c_int, min_rows: usize) bool {
     const limit = std.math.maxInt(c_int);
+    // The device tensor views use signed int offsets within each 32-row tile.
+    const max_stride = @divTrunc(limit - 63, 31);
     return rows >= min_rows and rows > 0 and rows <= limit - 63 and
-        k >= 8 and k <= limit - 31 and @rem(k, 8) == 0 and
-        e > 0 and @as(i64, @divTrunc(@as(i64, e) + 63, 64)) * 128 <= limit;
+        k >= 8 and k <= max_stride and @rem(k, 8) == 0 and
+        e > 0 and e <= max_stride;
 }
 
 pub fn gridConfig(e: c_int, rows: c_int) api.KernelConfig {
@@ -273,6 +272,7 @@ test "router_pf_nax: FP32 parity across transposed [D,E] and row-major [E,D] sha
         .{ .k = 2560, .e = 512, .t = 2048, .dt = .bfloat16 },
         .{ .k = 2560, .e = 512, .t = 4096, .dt = .bfloat16 },
         .{ .k = 2048, .e = 256, .t = 129, .dt = .float16 },
+        .{ .k = 64, .e = 65, .t = 65, .dt = .bfloat16 },
         .{ .k = 136, .e = 70, .t = 77, .dt = .bfloat16 },
         .{ .k = 8, .e = 1, .t = 1, .dt = .bfloat16 },
     };

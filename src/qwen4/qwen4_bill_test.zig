@@ -4588,4 +4588,16 @@ test "router_pf_nax rejects bad K alignment and signed tile overflow" {
     try t.expect(!rpf.layoutOk(std.math.maxInt(c_int), 2048, 256, rpf.MIN_ROWS));
     try t.expect(!rpf.layoutOk(65, std.math.maxInt(c_int) - 7, 256, rpf.MIN_ROWS));
     try t.expect(!rpf.layoutOk(65, 2048, std.math.maxInt(c_int), rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 1 << 27, 64, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 64, 1 << 27, rpf.MIN_ROWS));
+}
+
+test "router_pf_nax keeps softmax normalization in logits precision before the expert cast" {
+    const score = @import("../trunk_moe.zig").routingScoreDtype;
+    const dt = @import("../tensor.zig").mlx_dtype;
+    for ([_]dt{ .bfloat16, .float16 }) |activation| {
+        try std.testing.expectEqual(dt.float32, score(false, .float32));
+        try std.testing.expectEqual(activation, score(false, activation));
+        try std.testing.expectEqual(dt.float32, score(true, activation));
+    }
 }
