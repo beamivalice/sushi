@@ -262,7 +262,7 @@ pub const SlidingState = struct {
 
     /// Pre-allocates ring buffers via `mlx_pages.ringBuffer` so forwards allocate zero state.
     pub fn reserve(self: *SlidingState, s: api.Stream) !void {
-        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+        if (self.kv_cfg.isQuant() and self.head_dim % self.kv_cfg.group_size != 0) return error.Step5KvWidthUnsupported;
         if (api.isStream(s) and api.engine.arenaActive()) {
             api.engine.setRefusal("step5_store.SlidingState.reserve: ring allocation refused during an active arena execution");
             return error.FixedBlocksHeld;
@@ -273,6 +273,13 @@ pub const SlidingState = struct {
         if (!self.kv_cfg.isQuant()) {
             if (self.k_bf16 == null) self.k_bf16 = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(cols) }, .bfloat16, s)).array;
             if (self.v_bf16 == null) self.v_bf16 = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(cols) }, .bfloat16, s)).array;
+        } else if (self.kv_cfg.scheme == .sym_i8) {
+            const words = packedWordsPerRow(self.hkv, self.head_dim, 8);
+            const groups = (self.hkv * self.head_dim) / self.kv_cfg.group_size;
+            if (self.k_q == null) self.k_q = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(words) }, .uint32, s)).array;
+            if (self.k_s == null) self.k_s = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(groups) }, .float16, s)).array;
+            if (self.v_q == null) self.v_q = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(words) }, .uint32, s)).array;
+            if (self.v_s == null) self.v_s = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(groups) }, .float16, s)).array;
         } else {
             const words = packedWordsPerRow(self.hkv, self.head_dim, self.kv_cfg.bits);
             const groups = groupsPerRow(self.hkv, self.head_dim);
@@ -299,10 +306,10 @@ pub const SlidingState = struct {
         return if (self.pos > self.window) (self.pos % self.window) else 0;
     }
 
-    /// Zero-copy view of the raw quantized ring buffers for in-kernel quantized attention.
+    /// Zero-copy view of the raw quantized ring buffers for in-kernel quantized attention (affine only).
     pub fn rawQuantKv(self: *const SlidingState) ?QuantKv {
         const live = self.liveLen();
-        if (!self.kv_cfg.isQuant() or live == 0) return null;
+        if (self.kv_cfg.scheme != .affine or live == 0) return null;
         return .{
             .k_q = self.k_q orelse return null,
             .k_s = self.k_s orelse return null,
@@ -373,6 +380,15 @@ pub const DsaState = struct {
                 .{ .cols = cols, .dtype = .bfloat16 },
                 .{ .cols = cols, .dtype = .bfloat16 },
             }, rows_grow_div);
+        } else if (kv_cfg.scheme == .sym_i8) {
+            const words = packedWordsPerRow(hkv, head_dim, 8);
+            const groups = (hkv * head_dim) / kv_cfg.group_size;
+            const parts = [_]row_store.Part{
+                .{ .cols = words, .dtype = .uint32 },
+                .{ .cols = groups, .dtype = .float16 },
+            };
+            st.k_qstore = row_store.Store.init(&parts, rows_grow_div);
+            st.v_qstore = row_store.Store.init(&parts, rows_grow_div);
         } else {
             const words = packedWordsPerRow(hkv, head_dim, kv_cfg.bits);
             const groups = groupsPerRow(hkv, head_dim);
@@ -446,7 +462,7 @@ pub const DsaState = struct {
 
     /// Pre-allocates growable KV + summary stores and fixed pending tail buffers for `reach` tokens.
     pub fn reserveFor(self: *DsaState, reach: usize, s: api.Stream) !void {
-        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+        if (self.kv_cfg.isQuant() and self.head_dim % self.kv_cfg.group_size != 0) return error.Step5KvWidthUnsupported;
         const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         if (reach > 0) {
@@ -513,9 +529,9 @@ pub const DsaState = struct {
         }
     }
 
-    /// Zero-copy view of the raw quantized K/V backing buffers (`used = pos <= cap`) for in-kernel attention.
+    /// Zero-copy view of the raw quantized K/V backing buffers (`used = pos <= cap`) for in-kernel attention (affine only).
     pub fn rawQuantKv(self: *const DsaState) ?QuantKv {
-        if (!self.kv_cfg.isQuant() or self.pos == 0) return null;
+        if (self.kv_cfg.scheme != .affine or self.pos == 0) return null;
         const ks = &(self.k_qstore orelse return null);
         const vs = &(self.v_qstore orelse return null);
         if (ks.cap < self.pos or vs.cap < self.pos) return null;
@@ -1432,6 +1448,9 @@ pub const Request = struct {
                 .sliding => |*sl| {
                     if (!sl.kv_cfg.isQuant()) {
                         if (sl.k_bf16 == null or sl.v_bf16 == null) return true;
+                    } else if (sl.kv_cfg.scheme == .sym_i8) {
+                        if (sl.k_q == null or sl.k_s == null or
+                            sl.v_q == null or sl.v_s == null) return true;
                     } else {
                         if (sl.k_q == null or sl.k_s == null or sl.k_b == null or
                             sl.v_q == null or sl.v_s == null or sl.v_b == null) return true;

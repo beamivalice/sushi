@@ -12,7 +12,8 @@ const setting_source = @import("setting_source.zig");
 /// KV-cache storage scheme.
 ///   * `off`      — dense bf16.
 ///   * `affine`   — group-wise affine quant via `mlx_quantize`/`mlx_dequantize`.
-pub const Scheme = enum { off, affine };
+///   * `sym_i8`   — symmetric signed int8 group-wise quant (gs=16, fp16 scales, zero bias).
+pub const Scheme = enum { off, affine, sym_i8 };
 
 /// Configuration for the cache's storage backend. Stored on `KVCache.config`
 /// and switched on at every read/write boundary.
@@ -25,9 +26,11 @@ pub const KVQuantConfig = struct {
     /// 4-, 6- and 8-bit weights; we match that.
     group_size: u32,
 
+    pub const sym_i8_group_size: u32 = 16;
+
     pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
     /// What a load stores at when neither `--kv-quant` nor `model-settings.json` names a scheme.
-    pub const engine_default: KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+    pub const engine_default: KVQuantConfig = symI8();
 
     /// Affine widths the cache stores and every packed reader serves.
     pub fn supportedBits(bits: u8) bool {
@@ -39,26 +42,54 @@ pub const KVQuantConfig = struct {
         return .{ .scheme = .affine, .bits = bits, .group_size = 64 };
     }
 
+    pub fn symI8() KVQuantConfig {
+        return .{ .scheme = .sym_i8, .bits = 8, .group_size = sym_i8_group_size };
+    }
+
     pub fn isQuant(self: KVQuantConfig) bool {
         return self.scheme != .off;
     }
 
+    pub fn validWidth(self: KVQuantConfig, dim: c_int) bool {
+        if (dim <= 0) return false;
+        switch (self.scheme) {
+            .off => return true,
+            .sym_i8 => if (!std.meta.eql(self, symI8())) return false,
+            .affine => if (!supportedBits(self.bits) or
+                (self.group_size != 32 and self.group_size != 64 and self.group_size != 128)) return false,
+        }
+        return @as(u32, @intCast(dim)) % self.group_size == 0;
+    }
+
+    pub fn hasBiases(self: KVQuantConfig) bool {
+        return self.scheme == .affine;
+    }
+
+    /// Number of cache tensors per layer: dense=2 (K,V), sym_i8=4 (Kq,Ks,Vq,Vs), affine=6 (+Kb,Vb).
+    pub fn bufferCount(self: KVQuantConfig) usize {
+        return switch (self.scheme) {
+            .off => 2,
+            .sym_i8 => 4,
+            .affine => 6,
+        };
+    }
+
     /// The wire vocabulary shared by the per-request `kv_quant` body field and
-    /// `model-settings.json`: "off"/0/16 (BF16), "4", "6", "8". Null = unrecognized.
+    /// `model-settings.json`: "off"/0/16 (BF16), "4", "6", "8" (sym_i8 gs=16). Null = unrecognized.
     pub fn fromJsonValue(v: std.json.Value) ?KVQuantConfig {
         switch (v) {
             .string => |s| {
                 if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "16")) return dense;
                 if (std.mem.eql(u8, s, "4")) return affine(4);
                 if (std.mem.eql(u8, s, "6")) return affine(6);
-                if (std.mem.eql(u8, s, "8")) return affine(8);
+                if (std.mem.eql(u8, s, "8")) return symI8();
                 return null;
             },
             .integer => |i| {
                 if (i == 0 or i == 16) return dense;
                 if (i == 4) return affine(4);
                 if (i == 6) return affine(6);
-                if (i == 8) return affine(8);
+                if (i == 8) return symI8();
                 return null;
             },
             .number_string => |s| {
@@ -66,7 +97,7 @@ pub const KVQuantConfig = struct {
                 if (i == 0 or i == 16) return dense;
                 if (i == 4) return affine(4);
                 if (i == 6) return affine(6);
-                if (i == 8) return affine(8);
+                if (i == 8) return symI8();
                 return null;
             },
             else => return null,
@@ -77,6 +108,7 @@ pub const KVQuantConfig = struct {
     pub fn wireName(self: KVQuantConfig) []const u8 {
         return switch (self.scheme) {
             .off => "off",
+            .sym_i8 => "8",
             .affine => switch (self.bits) {
                 4 => "4",
                 6 => "6",
@@ -117,6 +149,7 @@ pub const KvCacheChoice = struct {
     pub fn label(self: KvCacheChoice) []const u8 {
         return switch (self.config.scheme) {
             .off => "off",
+            .sym_i8 => "kv8",
             .affine => switch (self.config.bits) {
                 4 => "kv4",
                 6 => "kv6",
@@ -162,4 +195,20 @@ pub fn affineGeomFromShapes(w_cols: u64, s_cols: u64, in_dim: u64) ?QuantGeom {
     const bits = affineBitsFromPacked(w_cols, in_dim) orelse return null;
     const gs = affineGroupFromScales(s_cols, in_dim) orelse return null;
     return .{ .bits = bits, .group_size = gs };
+}
+
+test "kv_quant: reservation accepts wire geometry and rejects stale or ragged groups" {
+    const C = KVQuantConfig;
+    for ([_]u8{ 4, 6, 8 }) |bits| {
+        const cfg = C.fromJsonValue(.{ .integer = bits }).?;
+        try std.testing.expect(cfg.validWidth(192) and cfg.validWidth(256));
+        try std.testing.expect(!cfg.validWidth(191));
+        try std.testing.expectEqual(if (bits == 8) C.engine_default else C.affine(bits), cfg);
+    }
+    var stale = C.engine_default;
+    stale.group_size = 32;
+    try std.testing.expect(!stale.validWidth(256));
+    stale = C.affine(4);
+    stale.group_size = 16;
+    try std.testing.expect(!stale.validWidth(256));
 }

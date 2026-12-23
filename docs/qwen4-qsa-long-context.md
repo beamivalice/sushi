@@ -17,10 +17,14 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
   arbitrary chunk remainders compile zero late pipelines.
 - **Decode & verify (`rows 1..15`)**: fused split-K `qsaSparseAttn` on both dense and packed caches
   (`qsaAlignedSparseAttn`). When declined, decode falls back to `qsaDecodeGatherAttn` and rows `2..15` to union gather
-  `qsaVerifyGatherAttn`.
+  `qsaVerifyGatherAttn`. Symmetric KV8 split-K reads signed bytes and one FP16 scale per 16 values
+  in both solo and slot batches. A verify block crossing the budget slices only the codes and scales.
 - **Packed caches (`kv8`/`kv6`/`kv4`) never take the dense-mask arm and never rebuild whole per layer**
   (`qsaSparseAttnServes`): split-K serves up to `QSA_ATTN_PACKED_MAX_S = 40` rows; past 40 rows, `gatherQsa256Packed`
-  gathers packed rows in place while each cache row is staged at most `QSA_PACKED_GATHER_MAX_REUSE = 4` times
+  reads symmetric KV8 directly at any reuse for unpaired `gqa in 9..16` when QSA NAX is enabled and available
+  (`sushi_qsa_sym_i8_nax`, e.g. GQA 12); at `gqa <= 8` (`<= 64k`) it keeps paired BF16 `sushi_qsa_nax_precise`.
+  Otherwise it gathers packed rows in place past 64k or
+  while each cache row is staged at most `QSA_PACKED_GATHER_MAX_REUSE = 4` times
   (`qsaPackedGatherServes`), otherwise gathers over one dense rebuild (on non-NAX at `S = 4096`, `kv = 4k..32k`, one
   rebuild + dense tiled gather beats per-tile TG dequant by 22–55 ms/chunk because each cached row is staged ~137×,
   while `sushi_attn_qsa256_tiled_packed` engages automatically on low-reuse tails and past 64k). `kvDequantScratchBytes`

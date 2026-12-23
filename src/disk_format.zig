@@ -366,6 +366,12 @@ fn manifestQuant(obj: std.json.ObjectMap) ?kv_quant.KVQuantConfig {
     const scheme = std.meta.stringToEnum(kv_quant.Scheme, scheme_v.string) orelse return null;
     // A dense entry may still name a width: a latent-row layout keys its kv8 and kv6 rows so.
     if (scheme == .off) return .{ .scheme = .off, .bits = jsonInt(u8, obj, "bits") orelse 0, .group_size = jsonInt(u32, obj, "group_size") orelse 0 };
+    if (scheme == .sym_i8) {
+        const bits = jsonInt(u8, obj, "bits") orelse return null;
+        const gs = jsonInt(u32, obj, "group_size") orelse return null;
+        if (bits != 8 or gs != kv_quant.KVQuantConfig.sym_i8_group_size) return null;
+        return kv_quant.KVQuantConfig.symI8();
+    }
     if (scheme != .affine) return null;
     const bits = jsonInt(u8, obj, "bits") orelse return null;
     if (!kv_quant.KVQuantConfig.supportedBits(bits)) return null;
@@ -711,6 +717,12 @@ fn quantFromParts(scheme_raw: ?[]const u8, bits_opt: ?u8, gs_opt: ?u32) ?kv_quan
     const s = scheme_raw orelse return null;
     const scheme = std.meta.stringToEnum(kv_quant.Scheme, s) orelse return null;
     if (scheme == .off) return .{ .scheme = .off, .bits = bits_opt orelse 0, .group_size = gs_opt orelse 0 };
+    if (scheme == .sym_i8) {
+        const bits = bits_opt orelse return null;
+        const gs = gs_opt orelse return null;
+        if (bits != 8 or gs != kv_quant.KVQuantConfig.sym_i8_group_size) return null;
+        return kv_quant.KVQuantConfig.symI8();
+    }
     if (scheme != .affine) return null;
     const bits = bits_opt orelse return null;
     if (!kv_quant.KVQuantConfig.supportedBits(bits)) return null;
@@ -2280,4 +2292,34 @@ test "parseManifestSlice scanSkipFromToken edge cases, DOM parity, OOM safety, a
         }
     }
     try std.testing.expect(fail_idx > 0 and fail_idx < 128);
+}
+
+test "disk_format: sym_i8 round-trips cleanly, rejects wrong geometry, and misses affine8" {
+    const a = std.testing.allocator;
+    const ok_raw =
+        "{\"v\":4,\"kv_len\":16,\"tokens\":16,\"has_tools\":false,\"scheme\":\"sym_i8\",\"bits\":8,\"group_size\":16,\"chunk_tokens\":16,\"inherited_chunks\":0,\"bytes\":1024,\"chunk_bytes\":[1024],\"ssm\":[]}";
+    try expectManifestParity(ok_raw);
+    var m = parseManifestSlice(a, ok_raw) orelse return error.TestUnexpectedResult;
+    defer m.deinit();
+    try std.testing.expectEqual(kv_quant.KVQuantConfig.symI8(), m.quant);
+    try std.testing.expect(!std.meta.eql(m.quant, kv_quant.KVQuantConfig.affine(8)));
+
+    const bad_gs32 =
+        "{\"v\":4,\"kv_len\":16,\"tokens\":16,\"has_tools\":false,\"scheme\":\"sym_i8\",\"bits\":8,\"group_size\":32,\"chunk_tokens\":16,\"inherited_chunks\":0,\"bytes\":1024,\"chunk_bytes\":[1024],\"ssm\":[]}";
+    try std.testing.expect(parseManifestSlice(a, bad_gs32) == null);
+
+    const bad_gs64 =
+        "{\"v\":4,\"kv_len\":16,\"tokens\":16,\"has_tools\":false,\"scheme\":\"sym_i8\",\"bits\":8,\"group_size\":64,\"chunk_tokens\":16,\"inherited_chunks\":0,\"bytes\":1024,\"chunk_bytes\":[1024],\"ssm\":[]}";
+    try std.testing.expect(parseManifestSlice(a, bad_gs64) == null);
+
+    const bad_bits =
+        "{\"v\":4,\"kv_len\":16,\"tokens\":16,\"has_tools\":false,\"scheme\":\"sym_i8\",\"bits\":4,\"group_size\":16,\"chunk_tokens\":16,\"inherited_chunks\":0,\"bytes\":1024,\"chunk_bytes\":[1024],\"ssm\":[]}";
+    try std.testing.expect(parseManifestSlice(a, bad_bits) == null);
+
+    const aff_raw =
+        "{\"v\":4,\"kv_len\":16,\"tokens\":16,\"has_tools\":false,\"scheme\":\"affine\",\"bits\":8,\"group_size\":64,\"chunk_tokens\":16,\"inherited_chunks\":0,\"bytes\":1024,\"chunk_bytes\":[1024],\"ssm\":[]}";
+    var ma = parseManifestSlice(a, aff_raw) orelse return error.TestUnexpectedResult;
+    defer ma.deinit();
+    try std.testing.expectEqual(kv_quant.KVQuantConfig.affine(8), ma.quant);
+    try std.testing.expect(!std.meta.eql(ma.quant, m.quant));
 }

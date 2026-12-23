@@ -356,6 +356,7 @@ pub const USAGE =
 pub fn kvCacheFormat(cfg: trunk.KVQuantConfig) []const u8 {
     return switch (cfg.scheme) {
         .off => "bf16",
+        .sym_i8 => "sym_i8",
         .affine => switch (cfg.bits) {
             4 => "affine4",
             6 => "affine6",

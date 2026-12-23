@@ -249,6 +249,7 @@ pub const Runtime = struct {
         if (opts.max_slots == 0 or opts.max_slots > max_slots_cap) return error.InvalidSlot;
         if (opts.geometry.offloaded_layers == 0 or opts.geometry.offloaded_layers > max_sparse_layers) return error.InvalidSlot;
 
+        if (opts.kv_cfg.scheme == .sym_i8) return error.Step5OffloadSymI8Unsupported;
         const kv_bits: u8 = if (opts.kv_cfg.isQuant()) opts.kv_cfg.bits else 16;
         const layout = try SlabLayout.init(opts.cfg.num_attention_groups, opts.cfg.head_dim, kv_bits);
         if (layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;

@@ -1027,7 +1027,7 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        262144, 4026630144, 7962001408, 6174113792, 1, 0,
+        262144, 4227956736, 8176119808, 6375440384, 1, 0,
         262144, 623771044,  623771044,  2771254692, 1, 0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {

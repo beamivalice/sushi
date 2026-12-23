@@ -97,6 +97,7 @@ test {
     _ = @import("expert_stats.zig");
     _ = @import("metrics_history.zig");
     _ = @import("request_log.zig");
+    _ = @import("kv_quant_config.zig");
     _ = @import("disk_format.zig");
     _ = @import("opencode_persist.zig");
     _ = @import("boot_gate.zig");

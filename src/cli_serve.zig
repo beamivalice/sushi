@@ -522,6 +522,7 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     }
     if (launch.kv_quant_flag) |kv| switch (kv.scheme) {
         .off => log.info("[args] kv-quant: off\n", .{}),
+        .sym_i8 => log.info("[args] kv-quant: sym_i8 (group={d})\n", .{kv.group_size}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv.bits, kv.group_size }),
     } else {
         log.info("[args] kv-quant: model default (resolved at load)\n", .{});

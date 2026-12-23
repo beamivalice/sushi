@@ -684,6 +684,7 @@ pub const QsaAttnCfgKey = struct {
     bits: u8,
     gs: u32,
     quant: bool,
+    sym_i8: bool = false,
     /// False = no block list: every row attends its whole causal range.
     sparse: bool,
     nsg: c_int,
@@ -693,11 +694,19 @@ pub const QsaAttnCfgKey = struct {
     bk: c_int,
     ratio: c_int,
     dtype: mlx.mlx_dtype,
+
+    pub fn quantMode(self: QsaAttnCfgKey) c_int {
+        return if (!self.quant) 0 else if (self.sym_i8) 2 else 1;
+    }
+
+    pub fn scaleDtype(self: QsaAttnCfgKey) mlx.mlx_dtype {
+        return if (self.quant and self.sym_i8) .float16 else self.dtype;
+    }
 };
 pub var qsa_attn_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
 
 /// What a split pass's pipeline is specialized on, less `NSGT`: Metal grants each variant its own most threads a group.
-const QsaPipe = struct { cooler: bool, slots: bool = false, nsg: c_int, bk: c_int, ratio: c_int, bits: u8, gs: u32, quant: bool, sparse: bool, dk: c_int, dv: c_int, dtype: mlx.mlx_dtype };
+const QsaPipe = struct { cooler: bool, slots: bool = false, nsg: c_int, bk: c_int, ratio: c_int, bits: u8, gs: u32, quant: bool, sym_i8: bool = false, sparse: bool, dk: c_int, dv: c_int, dtype: mlx.mlx_dtype };
 /// A variant's settled width: asked `asked` simdgroups a group, `nsgt` ran.
 const QsaGrant = struct { pipe: QsaPipe, asked: c_int, nsgt: c_int };
 var qsa_grants: [64]?QsaGrant = @splat(null);
@@ -718,7 +727,7 @@ pub fn grantedNsgt(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
 
 fn grantedNsgtImpl(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, slots: bool) !c_int {
     if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
-    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .slots = slots, .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = key.sparse, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .slots = slots, .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sym_i8 = key.sym_i8, .sparse = key.sparse, .dk = dk, .dv = key.dv, .dtype = key.dtype };
     var slot: *?QsaGrant = &qsa_grants[0];
     for (&qsa_grants) |*g| {
         const v = g.* orelse {
@@ -788,14 +797,15 @@ fn probeSplitKSlotsImpl(comptime quant: bool, s: mlx.mlx_stream, key: QsaAttnCfg
     try makeZero(&owned[0], &.{ 2, hq, 1, dk }, key.dtype, s);
     try makeZero(&owned[1], &.{1}, .float32, s);
     try makeZero(&owned[2], &.{ 2, 1, 1 }, .int32, s);
+    const aux_dt = key.scaleDtype();
     if (quant) {
         try makeZero(&owned[3], &.{ 1, 1, kv, kcols }, .uint32, s);
-        try makeZero(&owned[5], &.{ 1, 1, kv, k_aux }, key.dtype, s);
+        try makeZero(&owned[5], &.{ 1, 1, kv, k_aux }, aux_dt, s);
         try makeZero(&owned[6], &.{ 1, 1, kv, vcols }, .uint32, s);
-        try makeZero(&owned[8], &.{ 1, 1, kv, v_aux }, key.dtype, s);
+        try makeZero(&owned[8], &.{ 1, 1, kv, v_aux }, aux_dt, s);
     }
-    try makeZero(&owned[4], &.{ 1, 1, kv, k_aux }, key.dtype, s);
-    try makeZero(&owned[7], &.{ 1, 1, kv, v_aux }, key.dtype, s);
+    try makeZero(&owned[4], &.{ 1, 1, kv, k_aux }, aux_dt, s);
+    try makeZero(&owned[7], &.{ 1, 1, kv, v_aux }, aux_dt, s);
 
     const limit = if (quant) QSA_ATTN_SLOTS_MAX else QSA_BF16_SLOTS_MAX;
     var meta: [5 + 2 * limit]i32 = @splat(0);
@@ -831,7 +841,7 @@ fn probeSplitKSlotsImpl(comptime quant: bool, s: mlx.mlx_stream, key: QsaAttnCfg
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", slotsSparseArg(s, key.sparse)));
@@ -881,10 +891,11 @@ fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !b
     try makeZero(&owned[3], &.{ 1, 1, kv, kcols }, if (key.quant) .uint32 else key.dtype, s);
     try makeZero(&owned[6], &.{ 1, 1, kv, vcols }, if (key.quant) .uint32 else key.dtype, s);
     if (key.quant) {
-        try makeZero(&owned[4], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
-        try makeZero(&owned[5], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
-        try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
-        try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
+        const aux_dt = key.scaleDtype();
+        try makeZero(&owned[4], &.{ 1, 1, kv, @divTrunc(dk, gs) }, aux_dt, s);
+        try makeZero(&owned[5], &.{ 1, 1, kv, @divTrunc(dk, gs) }, aux_dt, s);
+        try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, aux_dt, s);
+        try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, aux_dt, s);
     }
     const inputs_arr = [9]mlx.mlx_array{
         owned[0], owned[1],                              owned[2],
@@ -907,7 +918,7 @@ fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !b
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
@@ -1129,7 +1140,7 @@ fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
@@ -1251,7 +1262,7 @@ fn splitKAttnBatchedDispatchImpl(
             } else if (j % 3 != 0) {
                 const dim = if (j < 3) qs[3] else key.dv;
                 if (sh[0] != 1 or sh[1] != key.h_kv or sh[2] != kq_shape[2] or sh[3] != @divExact(dim, @as(c_int, @intCast(key.gs)))) return null;
-                if (mlx.mlx_array_dtype(a) != key.dtype) return null;
+                if (mlx.mlx_array_dtype(a) != key.scaleDtype()) return null;
             } else if (mlx.mlx_array_dtype(a) != .uint32) return null;
             // A lazy view reports contiguous strides until evaluated; only an available
             // array's real strides can be judged (the solo arm's discipline). When available,
@@ -1331,7 +1342,7 @@ fn splitKAttnBatchedDispatchImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", slots_key.sparse_arg));
@@ -1455,7 +1466,7 @@ fn probeSplitKSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
 
@@ -1478,7 +1489,7 @@ fn probeSplitKSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int
 
 pub fn grantedNsgtSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
     if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
-    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = true, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sym_i8 = key.sym_i8, .sparse = true, .dk = dk, .dv = key.dv, .dtype = key.dtype };
     var slot: *?QsaGrant = &qsa_slab_grants[0];
     for (&qsa_slab_grants) |*g| {
         const v = g.* orelse {
@@ -1608,7 +1619,7 @@ fn splitKAttnSlabDispatchImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", k.ratio));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(k.bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(k.gs)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(k.quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", k.quantMode()));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", k.dv));
 

@@ -26,11 +26,11 @@ pub const live_point_cap: usize = 3;
 /// Live restore points retained in RAM by a parked conversation (`step5_prefix.record_point_cap`):
 /// 2 full turns (`prompt_end` + `reply_end`) for instant zero-copy edit/regenerate/rewind while
 /// older grid points already live on SSD. Sized below `prefix_controller.default_live_point_cap`
-/// (`8`, suited to 5–10 MiB points) because each Step-5 point holds 69 SWA-512 rings (`56.8 MiB` at
+/// (`8`, suited to 5–10 MiB points) because each Step-5 point holds 69 SWA-512 rings (`58.9 MiB` at
 /// `kv8`, `104.2 MiB` at BF16).
 pub const record_point_cap: usize = 4;
 /// Fixed point slots kept beside a request's state (`live_point_cap + record_point_cap = 7`, down
-/// from `12` — saving `284 MiB` at `kv8` / `521 MiB` at BF16 per seat).
+/// from `12` — saving `295 MiB` at `kv8` / `521 MiB` at BF16 per seat).
 pub const point_slots: usize = live_point_cap + record_point_cap;
 /// Affine KV group size: `head_dim = 192` is an exact multiple (`3` groups/head); comptime-verified against `step5_kv.group_size`.
 pub const kv_group_size: u64 = 64;
@@ -52,11 +52,12 @@ fn dsaSummaryLayerCount(c: *const step5_config.Config) u64 {
     return c.fullLayerCount();
 }
 
-/// One layer's K+V row bytes at `kv_bits` (`>= 16`: BF16; `4`/`6`/`8`: affine group-64 codes + BF16 scale & bias).
+/// One layer's K+V row bytes at `kv_bits` (`>= 16`: BF16; `8`: symmetric group-16, `4`/`6`: affine group-64 codes + BF16 scale & bias).
 pub fn kvRowBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     const heads: u64 = c.num_attention_groups;
     const hdim: u64 = c.head_dim;
     if (kv_bits >= 16) return 2 *| heads *| hdim *| bf16b;
+    if (kv_bits == 8) return 2 *| heads *| (hdim +| (hdim / 16) *| bf16b);
     const codes = (heads *| hdim *| kv_bits) / 8;
     const groups = hdim / kv_group_size;
     const scales_biases = heads *| groups *| 2 *| bf16b;
@@ -64,7 +65,7 @@ pub fn kvRowBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
 }
 
 /// The part of a token's state a KV width narrows, as BF16: every full-attention layer's K+V row (`23 * 3,072 = 70,656`
-/// B/tok on release; `bills.kvBytesPerTokenAtBits` maps it to affine `kv8`/`kv6`/`kv4` exactly).
+/// B/tok on release; `bills.kvBytesPerTokenAtBits` maps it to `kv8`/`kv6`/`kv4` exactly).
 pub fn kvBytesPerToken(c: *const step5_config.Config) u64 {
     return @as(u64, c.fullLayerCount()) *| kvRowBytes(c, 16);
 }
@@ -79,13 +80,13 @@ pub fn summaryBytesPerToken(c: *const step5_config.Config) u64 {
 }
 
 /// Raw per-token state bytes at `kv_bits`: full-layer K+V + amortized E4M3fn block-8 summary
-/// (`71,392` BF16 / `38,272` kv8 / `29,440` kv6 / `20,608` kv4 on release).
+/// (`71,392` BF16 / `40,480` kv8 / `29,440` kv6 / `20,608` kv4 on release).
 pub fn stateBytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
     return @as(u64, c.fullLayerCount()) *| kvRowBytes(c, kv_bits) +| summaryBytesPerToken(c);
 }
 
 /// Single pool-class slack (`+ceil(raw / pool_class.steps)`) D97 per-token figure (`docs/step5-arch.md` §3.4:
-/// `75,854` BF16 / `40,664` kv8 / `31,280` kv6 / `21,896` kv4 on release).
+/// `75,854` BF16 / `43,010` kv8 / `31,280` kv6 / `21,896` kv4 on release).
 pub fn d97BytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
     const raw = stateBytesPerToken(c, kv_bits);
     return raw +| (std.math.divCeil(u64, raw, pool_class.steps) catch unreachable);
@@ -132,11 +133,14 @@ fn kvArrays(s: *Sum, c: *const step5_config.Config, kv_bits: u64, layers: u64, h
     } else {
         const groups = hdim / kv_group_size;
         s.add(2 *| layers, (held *| heads *| hdim *| kv_bits) / 8);
-        s.add(4 *| layers, held *| heads *| groups *| bf16b);
+        if (kv_bits == 8)
+            s.add(2 *| layers, held *| heads *| (hdim / 16) *| bf16b)
+        else
+            s.add(4 *| layers, held *| heads *| groups *| bf16b);
     }
 }
 
-/// Pool-classed bytes of all sliding-window rings (`103.50 MiB` BF16 / `56.06 MiB` kv8 / `43.12 MiB` kv6 / `30.19 MiB` kv4).
+/// Pool-classed bytes of all sliding-window rings (`103.50 MiB` BF16 / `58.22 MiB` kv8 / `43.12 MiB` kv6 / `30.19 MiB` kv4).
 pub fn swaRingBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     var s: Sum = .{};
     kvArrays(&s, c, kv_bits, c.slidingLayerCount(), c.sliding_window);
@@ -204,7 +208,7 @@ pub fn heldRate(rate: u64) u64 {
 }
 
 fn kvBufsPerLayer(kv_bits: u64) u64 {
-    return if (kv_bits >= 16) 2 else 6;
+    return if (kv_bits >= 16) 2 else if (kv_bits == 8) 4 else 6;
 }
 
 /// MLX-free joined-rows cap matching `step5_plan.joinedRows` (`32` on NAX, `16` on SIMD).
@@ -244,18 +248,9 @@ pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
 pub fn drafterStateBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     const n_mtp: u64 = @min(@as(u64, c.num_nextn_predict_layers), max_mtp_layers);
     if (n_mtp == 0 or c.sliding_window == 0) return 0;
-    const heads: u64 = c.num_attention_groups;
-    const hdim: u64 = c.head_dim;
-    const window: u64 = c.sliding_window;
-    var per_layer_ring: u64 = 0;
-    if (kv_bits >= 16) {
-        per_layer_ring = 2 *| poolBytesU64(window *| heads *| hdim *| bf16b);
-    } else {
-        const groups = hdim / kv_group_size;
-        const codes_b = poolBytesU64((window *| heads *| hdim *| kv_bits) / 8);
-        const sb_b = poolBytesU64(window *| heads *| groups *| bf16b);
-        per_layer_ring = 2 *| codes_b +| 4 *| sb_b;
-    }
+    var ring: Sum = .{};
+    kvArrays(&ring, c, kv_bits, 1, c.sliding_window);
+    const per_layer_ring = ring.total;
     const tail_b = poolBytesU64(@as(u64, c.hidden_size) *| f32b);
     // Active ring + mark ring + tail_h + mark_tail_h per MTP layer.
     return n_mtp *| (2 *| per_layer_ring +| 2 *| tail_b);
@@ -313,7 +308,7 @@ pub fn ledgerTermsForWithMtp(c: *const step5_config.Config, kv_bits: u64, joined
 /// SSD bytes one cached token adds to an entry at `kv_bits`: growing full-layer K+V + E4M3fn summary rows once
 /// (`stateBytesPerToken`), plus its amortized share of the fixed sliding rings and DSA pending buffers written
 /// on each `row_span = 8192` restore-point grid (`ceil(stateFixedBytes / row_span)`).
-/// Release geometry: `84,663` BF16 / `45,333` kv8 / `34,845` kv6 / `24,357` kv4 B/tok.
+/// Release geometry: `84,663` BF16 / `47,955` kv8 / `34,845` kv6 / `24,357` kv4 B/tok.
 pub fn diskBytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
     const span: u64 = prefix_controller.default_row_span;
     return stateBytesPerToken(c, kv_bits) +| (stateFixedBytes(c, kv_bits) +| span - 1) / span;
@@ -607,14 +602,15 @@ test "step5 bill: release per-token rates, D97 figures, SWA rings, and pending b
     defer a.free(json);
     const c = try step5_config.parseSlice(a, json);
 
+    try testing.expectEqual(@as(u64, 4 * 432), kvRowBytes(&c, 8));
     try testing.expectEqual(@as(u64, 70_656), kvBytesPerToken(&c));
     try testing.expectEqual(@as(u64, 736), summaryBytesPerToken(&c));
 
     // Exact §3.4 table: raw per-token rates and single-slack D97 billed rates.
     try testing.expectEqual(@as(u64, 71_392), stateBytesPerToken(&c, 16));
     try testing.expectEqual(@as(u64, 75_854), d97BytesPerToken(&c, 16));
-    try testing.expectEqual(@as(u64, 38_272), stateBytesPerToken(&c, 8));
-    try testing.expectEqual(@as(u64, 40_664), d97BytesPerToken(&c, 8));
+    try testing.expectEqual(@as(u64, 40_480), stateBytesPerToken(&c, 8));
+    try testing.expectEqual(@as(u64, 43_010), d97BytesPerToken(&c, 8));
     try testing.expectEqual(@as(u64, 29_440), stateBytesPerToken(&c, 6));
     try testing.expectEqual(@as(u64, 31_280), d97BytesPerToken(&c, 6));
     try testing.expectEqual(@as(u64, 20_608), stateBytesPerToken(&c, 4));
@@ -622,7 +618,7 @@ test "step5 bill: release per-token rates, D97 figures, SWA rings, and pending b
 
     // Exact §3.4 pool-classed fixed SWA-512 rings (`69` sliding layers) and `23` pending `[8,1,256]` BF16 buffers.
     try testing.expectEqual(@as(u64, 108_527_616), swaRingBytes(&c, 16)); // 103.50 MiB exact
-    try testing.expectEqual(@as(u64, 58_785_792), swaRingBytes(&c, 8)); // 56.0625 MiB (56.06 MiB)
+    try testing.expectEqual(@as(u64, 61_046_784), swaRingBytes(&c, 8)); // 58.21875 MiB
     try testing.expectEqual(@as(u64, 45_219_840), swaRingBytes(&c, 6)); // 43.125 MiB (43.12 MiB)
     try testing.expectEqual(@as(u64, 31_653_888), swaRingBytes(&c, 4)); // 30.1875 MiB (30.19 MiB)
     try testing.expectEqual(@as(u64, 736 * 1024), pendingBytes(&c)); // 736 KiB exact (23 * 2 * 16 KiB)
@@ -634,10 +630,10 @@ test "step5 bill: release per-token rates, D97 figures, SWA rings, and pending b
         try testing.expectEqual(@as(u64, point_slots) * pointBytes(&c, bits), pointsBytes(&c, bits));
     }
 
-    // `kvBytesPerToken` agrees with `dense * (2*bits + 1) / 32` (`bills.kvBytesPerTokenAtBits`).
+    // The per-layer storage and shared admission rates must agree.
     const dense = kvBytesPerToken(&c);
     for ([_]u64{ 8, 6, 4 }) |bits| {
-        try testing.expectEqual(dense * (2 * bits + 1) / 32, @as(u64, c.fullLayerCount()) * kvRowBytes(&c, bits));
+        try testing.expectEqual(bills_policy.kvBytesPerTokenAtBits(dense, bits), @as(u64, c.fullLayerCount()) * kvRowBytes(&c, bits));
     }
 
     // Tightened 7-slot per-seat point cap (`3` live + `4` record) and exact release `diskBytesPerToken` hook.
@@ -645,14 +641,14 @@ test "step5 bill: release per-token rates, D97 figures, SWA rings, and pending b
     try testing.expectEqual(@as(usize, 4), record_point_cap);
     try testing.expectEqual(@as(usize, 7), point_slots);
     try testing.expectEqual(@as(u64, 764_968_960), pointsBytes(&c, 16));
-    try testing.expectEqual(@as(u64, 416_776_192), pointsBytes(&c, 8));
+    try testing.expectEqual(@as(u64, 432_603_136), pointsBytes(&c, 8));
     try testing.expectEqual(@as(u64, 321_814_528), pointsBytes(&c, 6));
     try testing.expectEqual(@as(u64, 226_852_864), pointsBytes(&c, 4));
 
     const mc = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(c);
     for ([_]struct { bits: u64, want: u64 }{
         .{ .bits = 16, .want = 84_663 },
-        .{ .bits = 8, .want = 45_333 },
+        .{ .bits = 8, .want = 47_955 },
         .{ .bits = 6, .want = 34_845 },
         .{ .bits = 4, .want = 24_357 },
     }) |tc| {

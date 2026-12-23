@@ -575,7 +575,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     const k32 = try qsaScoreOperand(self, entry, batch, nb, idx_hd, fused);
 
     // A packed cache gathers at every width (split-K, packed, or from its rebuild), never the mask arm.
-    const quantized = ctx.cache.config.scheme == .affine;
+    const quantized = ctx.cache.config.isQuant();
     const row_sparse = qsaAttnKernelEnabled() and
         (qsaSparseAttnServes(quantized, seq_len) or (quantized and seq_len >= FUSED256_MIN_Q_LEN));
     const gqa_ok = cfg.num_key_value_heads > 0 and

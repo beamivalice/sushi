@@ -2928,9 +2928,11 @@ fn expectExtraKvExact(
     try expectSlicePrefixEq(we.values.array, ge.values.array, pos_ci, s);
     if (kv_cfg.scheme != .off) {
         try expectSlicePrefixEq(we.keys_scales.array, ge.keys_scales.array, pos_ci, s);
-        try expectSlicePrefixEq(we.keys_biases.array, ge.keys_biases.array, pos_ci, s);
         try expectSlicePrefixEq(we.values_scales.array, ge.values_scales.array, pos_ci, s);
-        try expectSlicePrefixEq(we.values_biases.array, ge.values_biases.array, pos_ci, s);
+        if (kv_cfg.hasBiases()) {
+            try expectSlicePrefixEq(we.keys_biases.array, ge.keys_biases.array, pos_ci, s);
+            try expectSlicePrefixEq(we.values_biases.array, ge.values_biases.array, pos_ci, s);
+        }
     }
 }
 
@@ -2979,6 +2981,7 @@ test "DiskTier: loop extra-pass QSA KV is stored once in segmented qsa files (O(
     const ssm_cache = @import("../ssm_cache.zig");
 
     for ([_]kv_quant.KVQuantConfig{
+        .engine_default,
         .{ .scheme = .off, .bits = 8, .group_size = 64 },
         .{ .scheme = .affine, .bits = 8, .group_size = 64 },
     }) |kv_cfg| {

@@ -24,6 +24,11 @@ pub fn groupsPerRow(hkv: usize, head_dim: usize) usize {
     return (hkv * head_dim) / group_size;
 }
 
+/// Scale groups per row for `cfg` (`head_dim = 192`: `3 * hkv` for affine gs=64, `12 * hkv` for sym_i8 gs=16).
+pub fn groupsPerRowFor(hkv: usize, head_dim: usize, cfg: kv_quant.KVQuantConfig) usize {
+    return (hkv * head_dim) / cfg.group_size;
+}
+
 // ── 1. BF16 Sliding Ring Write (`sushi_step5_ring_write`) ────────────────────────────────────────
 
 /// Writes `k [T, HKV * D]` and `v [T, HKV * D]` BF16 directly into `[W, HKV * D]` ring buffers at `(start + t) % W`.
@@ -164,6 +169,14 @@ pub fn dequantizeRows(s: api.Stream, q: Arr, scales: Arr, biases: Arr, cfg: kv_q
     return kv_quant.dequantizeAffine(s, q, scales, biases, cfg.group_size, cfg.bits);
 }
 
+pub fn quantizeSymI8Rows(s: api.Stream, x: Arr, cfg: kv_quant.KVQuantConfig) !kv_quant.QuantizedSymI8 {
+    return kv_quant.quantizeSymI8(s, x, cfg.group_size);
+}
+
+pub fn dequantizeSymI8Rows(s: api.Stream, q: Arr, scales: Arr, cfg: kv_quant.KVQuantConfig) !Arr {
+    return kv_quant.dequantizeSymI8(s, q, scales, cfg.group_size, .bfloat16);
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -200,4 +213,50 @@ test "step5 kv: dequantQ8 matches stock kv_quant.dequantizeAffine byte-for-byte 
     const wb = (try api.data(u16, want))[0 .. t * cols];
     const gb = (try api.data(u16, got))[0 .. t * cols];
     try testing.expectEqualSlices(u16, wb, gb);
+}
+
+test "step5 kv: sym_i8 gs=16 round-trips cleanly at head_dim=192 with fp16 scales" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const t: usize = 6;
+    const hkv: usize = 4;
+    const hd: usize = 192;
+    const cols: usize = hkv * hd;
+    var prng = std.Random.DefaultPrng.init(8032);
+    const host = try testing.allocator.alloc(f32, t * cols);
+    defer testing.allocator.free(host);
+    for (host) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 2.0);
+    const xf = try api.newData(host.ptr, &.{ @intCast(t), @intCast(cols) }, .float32);
+    defer api.free(xf);
+    const xb = try api.astype(xf, .bfloat16);
+    defer api.free(xb);
+
+    const cfg = kv_quant.KVQuantConfig.symI8();
+    var qkv = try quantizeSymI8Rows(s, xb, cfg);
+    defer qkv.deinit();
+    try testing.expectEqual(@as(usize, 12 * hkv), groupsPerRowFor(hkv, hd, cfg));
+    try testing.expectEqual(api.Dtype.float16, api.dtype(qkv.scales));
+    const got = try dequantizeSymI8Rows(s, qkv.q, qkv.scales, cfg);
+    defer api.free(got);
+    try api.eval(got);
+    const gf = try api.astype(got, .float32);
+    defer api.free(gf);
+    const rf = try api.astype(xb, .float32);
+    defer api.free(rf);
+    try api.eval(gf);
+    try api.eval(rf);
+    const gp = (try api.data(f32, gf))[0 .. t * cols];
+    const rp = (try api.data(f32, rf))[0 .. t * cols];
+    var max_err: f32 = 0;
+    for (rp, gp) |r, g| {
+        try testing.expect(std.math.isFinite(g));
+        max_err = @max(max_err, @abs(r - g));
+    }
+    try testing.expect(max_err < 0.08);
 }

@@ -378,7 +378,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     defer affine_int8.shared().override = saved_nax;
 
     const needed = bills_ledger.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
-    try t.expectEqual(@as(u64, 14_926), needed / mb);
+    try t.expectEqual(@as(u64, 15_538), needed / mb);
     try t.expect(needed > bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, null) -| footprint);
     const lifted = bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, declared_floor);
     try t.expectEqual(@as(u64, 31_254), (lifted -| footprint) / mb);
@@ -388,7 +388,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
         affine_int8.shared().override = true;
         const nax_needed = bills_ledger.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
         try t.expectEqual(needed + bills_policy.affineInt8ScratchBytes(&cfg, 512), nax_needed);
-        try t.expectEqual(@as(u64, 14_930), nax_needed / mb);
+        try t.expectEqual(@as(u64, 15_542), nax_needed / mb);
         try t.expect(nax_needed <= lifted -| footprint);
     }
 

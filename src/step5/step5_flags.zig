@@ -16,10 +16,12 @@ pub const think_help = "Step-5 low|medium|high|xhigh|max;\n";
 /// Maximum MTP drafts supported in one Step-5 verify round (3 MTP layers -> 4 verify rows).
 pub const max_verify_drafts: u32 = 3;
 
-/// Whether Step-5's KV cache stores `kv`: BF16 (`off`) or affine group-64 (`kv8`, `kv6`, `kv4` — `head_dim = 192` is
-/// an exact multiple of 64).
+/// Whether Step-5's KV cache stores `kv`: BF16 (`off`), `sym_i8` (`gs=16`), or affine group-64 (`kv8`, `kv6`, `kv4` —
+/// `head_dim = 192` is an exact multiple of both 16 and 64).
 pub fn storesKv(kv: kv_quant.KVQuantConfig) bool {
-    return kv.scheme == .off or (kv.scheme == .affine and kv.group_size == 64 and kv_quant.KVQuantConfig.supportedBits(kv.bits));
+    return kv.scheme == .off or
+        (kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == 16) or
+        (kv.scheme == .affine and kv.group_size == 64 and kv_quant.KVQuantConfig.supportedBits(kv.bits));
 }
 
 /// The `kv_quant` spellings the settings page may keep for Step-5: every spelling `storesKv` takes.
@@ -28,7 +30,7 @@ pub const kv_quant_choices = [_][]const u8{ "off", "0", "16", "4", "6", "8" };
 /// A saved width the cache cannot store is ignored with this line; a launch flag naming one is refused with it.
 pub fn kvQuantRequestRefusal(kv: kv_quant.KVQuantConfig) ?[]const u8 {
     if (storesKv(kv)) return null;
-    return "Step-5 KV cache supports kv_quant 8, 6, 4 (group_size 64) or off.";
+    return "Step-5 KV cache supports kv_quant 8 (sym_i8 group_size 16 or affine group_size 64), 6, 4 (group_size 64), or off.";
 }
 
 /// Maximum MTP draft count supported on this Step-5 config, bounded by `num_nextn_predict_layers` and the verify window.
@@ -63,12 +65,15 @@ test "step5 flags: kv_quant_choices are exactly the spellings the cache stores" 
 
 test "step5 flags: non-64 affine group sizes and unsupported bit widths are refused" {
     try std.testing.expect(storesKv(kv_quant.KVQuantConfig.dense));
+    try std.testing.expect(storesKv(kv_quant.KVQuantConfig.symI8()));
     try std.testing.expect(storesKv(kv_quant.KVQuantConfig.affine(8)));
     try std.testing.expect(storesKv(kv_quant.KVQuantConfig.affine(6)));
     try std.testing.expect(storesKv(kv_quant.KVQuantConfig.affine(4)));
     for ([_]kv_quant.KVQuantConfig{
         .{ .scheme = .affine, .bits = 8, .group_size = 32 },
         .{ .scheme = .affine, .bits = 8, .group_size = 128 },
+        .{ .scheme = .sym_i8, .bits = 8, .group_size = 32 },
+        .{ .scheme = .sym_i8, .bits = 8, .group_size = 64 },
         .{ .scheme = .affine, .bits = 2, .group_size = 64 },
         .{ .scheme = .affine, .bits = 5, .group_size = 64 },
     }) |bad| {

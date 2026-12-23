@@ -279,23 +279,25 @@ test "safeContextForBudget floors when memory is exhausted and caps at max_pos" 
 test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     const t = std.testing;
     // Dense: 16 caching layers x 4 kv heads x 256 head_dim x (K+V) x 2 B.
+    const cfg = model_mod.ModelConfig{ .num_key_value_heads = 1, .head_dim = 256 };
+    try t.expectEqual([4]u64{ 256, 256, 32, 32 }, policy.layerBufferRowBytes(&cfg, 0, 8));
     const dense: u64 = 16 * 4 * 256 * 2 * 2; // 65536
 
     // Dense/off bills fp16 verbatim — no change for anyone not using --kv-quant.
     try t.expectEqual(dense, kvBytesPerTokenAtBits(dense, 16));
     try t.expectEqual(dense, kvBytesPerTokenAtBits(dense, 32));
 
-    // Quantized widths carry the group scale/bias overhead (+0.5 bit/elem), the
-    // SAME expression prefillMemoryNeeded bills — the sizer and the admission
-    // guard must not disagree about what one token costs.
+    // Quantized widths match what the cache stores: affine kv4/kv6 at group 64
+    // (+0.5 bit/elem scale/bias) and sym_i8 kv8 at group 16 (+1.0 bit/elem fp16 scale).
     try t.expectEqual(dense * 9 / 32, kvBytesPerTokenAtBits(dense, 4)); // 18432
     try t.expectEqual(dense * 13 / 32, kvBytesPerTokenAtBits(dense, 6));
-    try t.expectEqual(dense * 17 / 32, kvBytesPerTokenAtBits(dense, 8));
-    // The bill is what the cache stores: `bits` per element plus a bf16 scale and bias per group of 64.
-    for ([_]u64{ 4, 6, 8 }) |bits| {
+    try t.expectEqual(dense * 9 / 16, kvBytesPerTokenAtBits(dense, 8)); // 36864
+    // Exact byte checks against stored codes + scale/bias tensors.
+    for ([_]u64{ 4, 6 }) |bits| {
         const elems = dense / 2;
         try t.expectEqual(elems * bits / 8 + elems / 64 * 4, kvBytesPerTokenAtBits(dense, bits));
     }
+    try t.expectEqual((dense / 2) + (dense / 2) / 16 * 2, kvBytesPerTokenAtBits(dense, 8));
     // 4-bit is what makes the 16 GB tier reachable: under a third of dense.
     try t.expect(kvBytesPerTokenAtBits(dense, 4) * 3 < dense);
 }

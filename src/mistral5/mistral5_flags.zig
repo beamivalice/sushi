@@ -29,7 +29,7 @@ pub const max_verify_drafts: u32 = @import("mistral5_types.zig").mtp_depth;
 pub const kv_quant_choices = [_][]const u8{"8"};
 
 pub fn storesKv(kv: KVQuantConfig) bool {
-    return kv.scheme == .affine and kv.bits == 8 and kv.group_size == 64;
+    return kv.bits == 8 and ((kv.scheme == .sym_i8 and kv.group_size == 16) or (kv.scheme == .affine and kv.group_size == 64));
 }
 
 pub fn kvQuantRequestRefusal(kv: KVQuantConfig) ?[]const u8 {

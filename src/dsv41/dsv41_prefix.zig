@@ -598,9 +598,12 @@ pub fn markRows(cache: *transformer.KVCache, s: mlx.mlx_stream) !void {
     if (n == 0 or cache.entries.len == 0) return;
     const e = &cache.entries[0];
     transformer.resetKVEntry(e);
-    // A slot's cache takes the engine's KV scheme whatever the pack says, and a quantized entry owns six buffers.
-    const slots = [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
-    for (slots[0..if (cache.config.scheme == .off) 2 else 6]) |slot| {
+    // A slot's cache takes the engine's KV scheme whatever the pack says.
+    const slots = if (cache.config.scheme == .sym_i8)
+        [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases }
+    else
+        [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
+    for (slots[0..cache.config.bufferCount()]) |slot| {
         slot.deinit();
         const zeros = blk: {
             var made = mlx.mlx_array_new();

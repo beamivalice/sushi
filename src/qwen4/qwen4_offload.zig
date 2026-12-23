@@ -498,12 +498,14 @@ pub const Runtime = struct {
         if (opts.max_slots == 0 or opts.max_slots > max_slots_cap) return error.InvalidSlot;
         if (opts.offloaded_layers == 0 or opts.offloaded_layers > max_offload_layers) return error.InvalidSlot;
 
+        if (opts.trunk_kv.scheme == .sym_i8) return error.Qwen4OffloadSymI8Unsupported;
         const trunk_bits: u8 = if (opts.trunk_kv.isQuant()) opts.trunk_kv.bits else 16;
         const trunk_layout = try SlabLayout.init(opts.hkv, opts.head_dim, trunk_bits, opts.ratio);
         if (trunk_layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;
 
         var layer_layouts: [max_offload_layers]SlabLayout = @splat(trunk_layout);
         if (opts.mtp_kv) |mkv| {
+            if (mkv.scheme == .sym_i8) return error.Qwen4OffloadSymI8Unsupported;
             const mtp_bits: u8 = if (mkv.isQuant()) mkv.bits else 16;
             const mtp_layout = try SlabLayout.init(opts.hkv, opts.head_dim, mtp_bits, opts.ratio);
             if (mtp_layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;

@@ -87,28 +87,28 @@ Derived from `stepfun-ai/Step-5-Preview-BF16` (**2,449** tensors, `1,208,684,168
 - **BF16 checkpoint (`bf16_split`):** loads directly as lossless KLD teacher, calibration source, and tiny oracle format.
 
 ### 3.2 Ledger Rates & Fixed Per-Request Terms (`src/step5/step5_bill.zig`)
-`head_dim = 192` is an exact multiple of `64` (`3` affine groups/head for `kv8`/`kv6`/`kv4`). `heldRate` adds both row-store growth slack (`rows_grow_div = 16`) and pool-class slack (`pool_class.steps = 16`):
+`head_dim = 192` has 12 symmetric groups per head for `kv8` and 3 affine groups for `kv6`/`kv4`. `heldRate` adds both row-store growth slack (`rows_grow_div = 16`) and pool-class slack (`pool_class.steps = 16`):
 
 | KV Mode | Raw (`stateBytesPerToken`) | Single-Slack (`d97BytesPerToken`) | Ledger `per_token` (`heldRate`) | Ledger MiB / 1k tok | SSD (`diskBytesPerToken`) |
 |---|---:|---:|---:|---:|---:|
 | **BF16 (`off`/`16`)** | `71,392 B/tok` | `75,854 B/tok` | **`80,595 B/tok`** | `78.71 MiB` | `84,663 B/tok` (`82.7 KiB`) |
-| **`kv8` (default)** | `38,272 B/tok` | `40,664 B/tok` | **`43,206 B/tok`** | `42.19 MiB` | `45,333 B/tok` (`44.3 KiB`) |
+| **`kv8` (default)** | `40,480 B/tok` | `43,010 B/tok` | **`45,699 B/tok`** | `44.63 MiB` | `47,955 B/tok` (`46.8 KiB`) |
 | **`kv6`** | `29,440 B/tok` | `31,280 B/tok` | **`33,235 B/tok`** | `32.46 MiB` | `34,845 B/tok` (`34.0 KiB`) |
 | **`kv4`** | `20,608 B/tok` | `21,896 B/tok` | **`23,265 B/tok`** | `22.72 MiB` | `24,357 B/tok` (`23.8 KiB`) |
 
 | Fixed Term (Pool-Classed) | BF16 | `kv8` | `kv6` | `kv4` | Notes |
 |---|---:|---:|---:|---:|---|
-| `swaRingBytes` (`69` SWA-512 rings) | `103.50 MiB` | `56.06 MiB` | `43.12 MiB` | `30.19 MiB` | Fixed per-slot sliding history |
+| `swaRingBytes` (`69` SWA-512 rings) | `103.50 MiB` | `58.22 MiB` | `43.12 MiB` | `30.19 MiB` | Fixed per-slot sliding history |
 | `pendingBytes` (`23` `[8,1,256]` BF16 pairs) | `736 KiB` | `736 KiB` | `736 KiB` | `736 KiB` | Uncompressed DSA tail |
-| `pointBytes` (`1` fixed restore point) | `104.22 MiB` | `56.78 MiB` | `43.84 MiB` | `30.91 MiB` | `swaRingBytes + pendingBytes` |
-| `pointsBytes` (`point_slots = 7` slots/req) | `729.53 MiB` | `397.47 MiB` | `306.91 MiB` | `216.34 MiB` | `3` live + `4` record slots |
+| `pointBytes` (`1` fixed restore point) | `104.22 MiB` | `58.94 MiB` | `43.84 MiB` | `30.91 MiB` | `swaRingBytes + pendingBytes` |
+| `pointsBytes` (`point_slots = 7` slots/req) | `729.53 MiB` | `412.56 MiB` | `306.91 MiB` | `216.34 MiB` | `3` live + `4` record slots |
 
 - `fixed` also adds 64-row store floors, double-buffered FP32 logits, and (with MTP-3) `drafterStateBytes`, `drafterHandoverBytes`, and `4 * per_token` verify slack.
 - `fills_slabs_in_place = true` (`billedFillPeakBytes = 0`). Prefill chunk is fixed once at load (`default_chunk = 4096`, `widest_chunk = 8192`, `--prefill-chunk-min` default `512`).
 
 ### 3.3 SSD KV-Offload (`step5_offload.zig`, `step5_slab_layout.zig`, `step5_bill.kv_offload`)
 - Policy: `.host_predictive_exact`. Offloads the `23` sparse DSA layers' K+V to a contiguous `MTLStorageModeShared` slab pool while keeping SWA-512 rings, FP8 CSA summaries (`736 B/tok`), pending tails, and a `u32` page index (`12 B/tok`) in RAM.
-- **Slab geometry (`SlabLayout`):** one slab = one 8-token DSA region (`page_tokens = 8`), K+V interleaved: **`8 KiB`** (`kv4`), **`16 KiB`** (`kv6`/`kv8`), or **`32 KiB`** (`BF16`). Max unique slabs per attention window = `G * topk + 1 = 2,049`.
+- **Slab geometry (`SlabLayout`):** one slab = one 8-token DSA region (`page_tokens = 8`), K+V interleaved: **`8 KiB`** (`kv4`), **`16 KiB`** (`kv6`), or **`32 KiB`** (`BF16`). Max unique slabs per attention window = `G * topk + 1 = 2,049`.
 - **Runtime sync:** persistent CPU `SharedEventListener` (`ev_gpu_step` / `ev_cpu_ready`, `W_INFLIGHT = 32` indirection ring, `ExternalEventAbort` watchdog guard) deduplicates logical region IDs, fetches misses via `kv_offload.Manager`, and triggers host-predictive prefetch unless `ssd_io_governor` reports active `expert_io`. Keeps `>= 2` unsealed tail frames (16 tokens) pinned so unaccepted MTP-3 drafts never spill. `reconfigSeats` enforces the slab pool's statically admitted concurrency (`offloadAdmittedConcurrency`).
 
 ---
@@ -137,5 +137,5 @@ Guarded by `tests/test_arch_drop.sh` (`step5` in `DROPPABLE`) and AST lints (`me
 ## 6. Known Gaps & Next Steps
 
 - **No published STQ pack yet:** `packs.aliases` is empty; full-scale STQ quantization, full-checkpoint KLD, and measured tok/s ladders remain pending.
-- **High-concurrency restore-point footprint:** every seat eagerly reserves `point_slots = 7` fixed restore-point slots (`397 MiB` at `kv8`, `730 MiB` at BF16), billed honestly in `RequestTerms.points`; lazy per-slot allocation is a future optimization.
+- **High-concurrency restore-point footprint:** every seat eagerly reserves `point_slots = 7` fixed restore-point slots (`413 MiB` at `kv8`, `730 MiB` at BF16), billed honestly in `RequestTerms.points`; lazy per-slot allocation is a future optimization.
 - **Full Cooler contract sweeps:** live HTTP matrix and full `cooler_*_test.zig` sweep against a full-scale pack remain next steps.

@@ -743,7 +743,7 @@ test "step5 sched: initRequest uses configuredKvQuantFor (kv8 default) rather th
 
     const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
 
-    // Default (no override): kv8 affine (.engine_default).
+    // Default (no override): kv8 symmetric (.engine_default).
     const mc_default = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(c);
     var r_def = (try step5_sched.initRequest(testing.allocator, &mc_default)).?;
     defer r_def.deinit();
@@ -776,7 +776,7 @@ test "step5 prefix: release pointsBytes fits ram_tier_max_bytes tightly across k
 
     // Exact release 7-slot point footprints (69 SWA-512 rings + 23 sparse pending buffers).
     try testing.expectEqual(@as(u64, 764_968_960), bf16_pts);
-    try testing.expectEqual(@as(u64, 416_776_192), kv8_pts);
+    try testing.expectEqual(@as(u64, 432_603_136), kv8_pts);
     try testing.expectEqual(@as(u64, 321_814_528), kv6_pts);
     try testing.expectEqual(@as(u64, 226_852_864), kv4_pts);
 

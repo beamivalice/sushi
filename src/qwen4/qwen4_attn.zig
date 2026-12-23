@@ -60,7 +60,7 @@ const noteQsaArmForSlots = qwen4_qsa_attn.noteQsaArmForSlots;
 const qsaAlignedSparseAttnWith = qwen4_qsa_attn.qsaAlignedSparseAttnWith;
 const qsaDecodeGatherAttn = qwen4_qsa_attn.qsaDecodeGatherAttn;
 const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
-const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
+const qsaPackedGatherServesView = qwen4_qsa_attn.qsaPackedGatherServesView;
 const qsaSparseAttnServes = qwen4_qsa_attn.qsaSparseAttnServes;
 const qsaVerifyGatherAttn = qwen4_qsa_attn.qsaVerifyGatherAttn;
 
@@ -1089,7 +1089,9 @@ fn gatedFullAttnImpl(
 
     if (Qwen4AttnProf.isActive()) {
         if (kv_view.has_quant_triple) {
-            for ([_]mlx.mlx_array{ kv_view.k_triple_q, kv_view.k_triple_scales, kv_view.k_triple_biases, kv_view.v_triple_q, kv_view.v_triple_scales, kv_view.v_triple_biases }) |a| Qwen4AttnProf.sync(a);
+            for ([_]mlx.mlx_array{ kv_view.k_triple_q, kv_view.k_triple_scales, kv_view.k_triple_biases, kv_view.v_triple_q, kv_view.v_triple_scales, kv_view.v_triple_biases }) |a| {
+                if (a.ctx != null) Qwen4AttnProf.sync(a);
+            }
         } else {
             Qwen4AttnProf.sync(kv_view.k);
             Qwen4AttnProf.sync(kv_view.v);
@@ -1131,7 +1133,9 @@ fn gatedFullAttnImpl(
                 try mlx.check(mlx.mlx_array_eval(q_rope));
                 clk = ProfClock.init();
             }
-            if (kv_view.has_quant_triple and qsaPackedGatherServes(seq_len, kv_len, mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks)[2], ratio))
+            const h_kv = kv_view.kShape()[1];
+            const gqa: c_int = if (h_kv > 0) @divTrunc(mlx.getShape(q_rope)[1], h_kv) else 0;
+            if (kv_view.has_quant_triple and qsaPackedGatherServesView(&kv_view, gqa, seq_len, kv_len, mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks)[2], ratio))
                 gathered = try gatherQsa256Packed(self.s, q_rope, &kv_view, attn_scale, qwen4_state.ctxOf(ctx).qsa_blocks, ratio);
             if (gathered == null) {
                 try kv_view.dense(self.s);
@@ -1349,7 +1353,7 @@ pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa
     if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.shared().qwen4_trace != null) return false;
     if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled()) return false;
     if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
-    const quant = ctx.cache.config.scheme == .affine;
+    const quant = ctx.cache.config.isQuant();
     const offload_sparse = qwen4_state.ofConst(self).kv_offload != null and sparseSlot(self, ctx, fa);
     if (offload_sparse) {
         if (seq_len < 1 or seq_len > 16 or !qsaSparseAttnServes(quant, seq_len)) return false;
@@ -1590,7 +1594,7 @@ pub fn qwen4AttnProjectedBatch(
     }
 
     var blocks: [ATTN_PROJECTED_BATCH_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
-    const quant = ctxs[0].cache.config.scheme == .affine;
+    const quant = ctxs[0].cache.config.isQuant();
     var can_batch = true;
     for (ctxs, 0..) |ctx, i| {
         const blk = qwen4_state.ctxOf(ctx).qsa_blocks;
@@ -2195,8 +2199,9 @@ fn qwen4OffloadDispatchSlabAttn(
             .h_kv = h_kv,
             .dv = 256,
             .bits = if (layout.isQuant()) layout.bits else 8,
-            .gs = 64,
+            .gs = if (layout.sym_i8) @as(u32, 16) else 64,
             .quant = layout.isQuant(),
+            .sym_i8 = layout.sym_i8,
             .sparse = true,
             .nsg = nsg,
             .nsgt = nsgt,
@@ -2263,8 +2268,9 @@ fn qwen4OffloadDispatchSlabAttnBatched(
         .h_kv = h_kv,
         .dv = 256,
         .bits = if (layout.isQuant()) layout.bits else 8,
-        .gs = 64,
+        .gs = if (layout.sym_i8) @as(u32, 16) else 64,
         .quant = layout.isQuant(),
+        .sym_i8 = layout.sym_i8,
         .sparse = true,
         .nsg = nsg,
         .nsgt = nsgt,

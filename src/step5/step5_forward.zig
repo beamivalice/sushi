@@ -834,7 +834,7 @@ pub fn forwardAttn(
                     const kv = try step5_store.slidingReadBf16(sl, o, true);
                     attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                 }
-            } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.isQuant() and
+            } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.scheme == .affine and
                 step5_attn.quantParamsSupported(o.s, q, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
             {
                 const prev_pos = sl.pos;
@@ -1324,7 +1324,7 @@ pub fn forwardAttnJoinedGroups(
                         }
                         const kv = try step5_store.slidingReadBf16(sl, &ro, true);
                         break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
-                    } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
+                    } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.scheme == .affine and
                         step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
                     {
                         const prev_pos = sl.pos;
@@ -1468,6 +1468,18 @@ pub fn roundTripQuantKv(o: *Ops, k: Arr, v: Arr, sl: *const step5_store.SlidingS
     defer qo.deinit();
     const kf = try qo.reshape(try qo.contiguous(k), &.{ t_rows, cols });
     const vf = try qo.reshape(try qo.contiguous(v), &.{ t_rows, cols });
+    if (sl.kv_cfg.scheme == .sym_i8) {
+        var kq = try step5_kv.quantizeSymI8Rows(o.s, kf, sl.kv_cfg);
+        defer kq.deinit();
+        var vq = try step5_kv.quantizeSymI8Rows(o.s, vf, sl.kv_cfg);
+        defer vq.deinit();
+        const kd = try qo.own(try step5_kv.dequantizeSymI8Rows(o.s, kq.q, kq.scales, sl.kv_cfg));
+        const vd = try qo.own(try step5_kv.dequantizeSymI8Rows(o.s, vq.q, vq.scales, sl.kv_cfg));
+        return .{
+            .k = try o.own(try qo.result(try qo.reshape(kd, &shape3))),
+            .v = try o.own(try qo.result(try qo.reshape(vd, &shape3))),
+        };
+    }
     var kq = try step5_kv.quantizeRows(o.s, kf, sl.kv_cfg);
     defer kq.deinit();
     var vq = try step5_kv.quantizeRows(o.s, vf, sl.kv_cfg);
