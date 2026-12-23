@@ -3095,9 +3095,22 @@ fn waitProbe(pending: metal.Committed, tail: ?*Overlap, trace_on: bool, trace_st
     return span;
 }
 
+fn selectCoarseScaleIndex(scores: []const f64, count: usize, b: usize) usize {
+    var best_c: usize = 0;
+    var best_mse = scores[b];
+    for (1..quantize.g_scale_coarse_count) |gi| {
+        const mse = scores[gi * count + b];
+        if (quantize.isBetterFinite(mse, best_mse)) {
+            best_mse = mse;
+            best_c = gi;
+        }
+    }
+    return best_c;
+}
+
 fn acceptScaleVertices(out: []f32, best: []const f64, vertices: []const f32, measured: []const f64) void {
     for (out, best, vertices, measured) |*g, mse, vertex, score| {
-        if (std.math.isFinite(score) and score <= mse) g.* = vertex;
+        if (quantize.isBetterOrEqFinite(score, mse)) g.* = vertex;
     }
 }
 
@@ -3426,15 +3439,7 @@ fn scaleBatch(
         const fines = try allocator.alloc([quantize.g_scale_fine_count]f32, count);
         defer allocator.free(fines);
         for (0..count) |b| {
-            var best_c: usize = 0;
-            var best_mse = scores[b];
-            for (1..quantize.g_scale_coarse_count) |gi| {
-                const mse = scores[gi * count + b];
-                if (mse < best_mse) {
-                    best_mse = mse;
-                    best_c = gi;
-                }
-            }
+            const best_c = selectCoarseScaleIndex(scores, count, b);
             fines[b] = quantize.gScaleFineGrid(quantize.g_scale_coarse_grid[best_c]);
             for (0..quantize.g_scale_fine_count) |fi| {
                 probes[fi * count + b] = fines[b][fi];
@@ -3448,7 +3453,7 @@ fn scaleBatch(
         for (0..count) |b| {
             var ys: [quantize.g_scale_fine_count]f64 = undefined;
             for (0..quantize.g_scale_fine_count) |fi| ys[fi] = scores[fi * count + b];
-            const best = std.mem.findMin(f64, &ys);
+            const best = quantize.argminFinite(&ys);
             out[b] = fines[b][best];
             scores[b] = ys[best];
             probes[b] = quantize.gScaleParabolicFit(fines[b], ys);
@@ -5569,7 +5574,7 @@ fn cpuQuantizeTensorParallel(
         var best_c_mse: f64 = std.math.inf(f64);
         for (quantize.g_scale_coarse_grid, 0..) |gv, i| {
             const mse = try scorer.eval(pool, gv, 3);
-            if (mse < best_c_mse) {
+            if (quantize.isBetterFinite(mse, best_c_mse)) {
                 best_c_mse = mse;
                 best_c = i;
             }
@@ -5579,12 +5584,12 @@ fn cpuQuantizeTensorParallel(
         var best_f: usize = 0;
         for (fine, 0..) |gv, i| {
             mse2[i] = try scorer.eval(pool, gv, 1);
-            if (mse2[i] < mse2[best_f]) best_f = i;
+            if (quantize.isBetterFinite(mse2[i], mse2[best_f])) best_f = i;
         }
         const cand = quantize.gScaleParabolicFit(fine, mse2);
         if (cand != fine[best_f]) {
             const cand_mse = try scorer.eval(pool, cand, 1);
-            if (cand_mse <= mse2[best_f]) break :blk cand;
+            if (quantize.isBetterOrEqFinite(cand_mse, mse2[best_f])) break :blk cand;
         }
         break :blk fine[best_f];
     } else blk: {
@@ -8929,4 +8934,24 @@ test "metal_search_cpu: P1P2 maxProbeTiles covers non-power-of-two tile groups w
             try std.testing.expect(total_rows <= reserved);
         }
     }
+}
+
+test "metal_search_cpu: P2 acceptScaleVertices replaces NaN discrete best with finite verified vertex" {
+    var out = [_]f32{0.75};
+    acceptScaleVertices(&out, &.{std.math.nan(f64)}, &.{0.90}, &.{0.12});
+    try std.testing.expectEqual(@as(f32, 0.90), out[0]);
+}
+
+test "metal_search_cpu: P2 scale selection ignores NaN at index 0 in stage 1 and stage 2" {
+    const count: usize = 2;
+    var coarse: [quantize.g_scale_coarse_count * count]f64 = @splat(1.0);
+    coarse[0] = std.math.nan(f64);
+    coarse[3 * count + 0] = 0.2;
+    coarse[1] = 0.9;
+    coarse[5 * count + 1] = 0.1;
+    try std.testing.expectEqual(@as(usize, 3), selectCoarseScaleIndex(&coarse, count, 0));
+    try std.testing.expectEqual(@as(usize, 5), selectCoarseScaleIndex(&coarse, count, 1));
+
+    const fine = [quantize.g_scale_fine_count]f64{ std.math.nan(f64), 0.7, 0.15, 0.4, 0.8 };
+    try std.testing.expectEqual(@as(usize, 2), quantize.argminFinite(&fine));
 }
