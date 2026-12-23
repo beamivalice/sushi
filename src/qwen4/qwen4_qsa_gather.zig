@@ -824,13 +824,15 @@ fn gatherQsa256SymI8(
         if (ks[axis] > 1 and (kst[axis] % 2 != 0 or vst[axis] % 2 != 0)) return null;
     }
 
-    var use_nax = qsaNaxSymI8Enabled() and verifyQmmNaxAvailable() and gqa >= 1 and gqa <= 16 and
+    try qsaNaxArm(s);
+    var use_nax = qsaNaxSymI8Enabled() and verifyQmmNaxAvailable() and qsaNaxOsOk() and gqa >= 1 and gqa <= 16 and
         qsaBase8Aligned(q) and qst[1] % 4 == 0 and qst[2] % 4 == 0 and (qs[0] <= 1 or qst[0] % 4 == 0) and
         qsaBase4Aligned(ksc) and qsaBase4Aligned(vsc) and
         ksc_st[2] % 2 == 0 and vsc_st[2] % 2 == 0 and ksc_st[1] % 2 == 0 and vsc_st[1] % 2 == 0 and
         (qs[0] <= 1 or vsc_st[0] % 2 == 0);
     const kernel = if (use_nax)
         getQsaGatherSymI8Kernel(true) catch blk: {
+            qsa_nax_sym_i8_trial.set(arm_trial.sideOf(s), false);
             use_nax = false;
             break :blk getQsaGatherSymI8Kernel(false) catch return null;
         }
@@ -2472,6 +2474,67 @@ test "gatherQsa256 NAX: sym_i8 gs=16 probe runs independently and latches on mis
     try qsaNaxArm(mlx.gpuStream());
     try std.testing.expect(!qsaNaxSymI8ProbeFailed());
     try std.testing.expect(qsaNaxSymI8Enabled());
+}
+
+test "gatherQsa256SymI8 arms and probes after reset, latching off on mismatch with clean fallback" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!qsaNaxOsOk()) return error.SkipZigTest;
+    const saved_nax = qsa_nax_override;
+    const saved_fail = qsa_nax_probe_fail_override;
+    const saved_flip_sym = qsa_nax_probe_flip_sym_i8;
+    const saved_gather = qsaGatherOverridePtr().*;
+    defer {
+        qsa_nax_override = saved_nax;
+        qsa_nax_probe_fail_override = saved_fail;
+        qsa_nax_probe_flip_sym_i8 = saved_flip_sym;
+        qsaGatherOverridePtr().* = saved_gather;
+        qsaNaxProbeReset();
+    }
+    const s = mlx.gpuStream();
+    qsa_nax_override = true;
+    qsa_nax_probe_fail_override = false;
+    qsa_nax_probe_flip_sym_i8 = true;
+    qsaGatherOverridePtr().* = true;
+    qsaNaxProbeReset();
+
+    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, 16, 16, 256 }, 0x123456) orelse return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(q);
+    const k = qsaProbeLcgBf16(s, &[_]c_int{ 1, 2, 16, 256 }, 0x234567) orelse return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(k);
+    const v = qsaProbeLcgBf16(s, &[_]c_int{ 1, 2, 16, 256 }, 0x345678) orelse return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(v);
+    var qk = try kv_quant.quantizeSymI8(s, k, 16);
+    defer qk.deinit();
+    var qv = try kv_quant.quantizeSymI8(s, v, 16);
+    defer qv.deinit();
+    var blk: [16 * 4]i32 = undefined;
+    for (0..16) |r| {
+        const complete = (r + 1) / 4;
+        for (0..4) |b| blk[r * 4 + b] = if (b < complete) @intCast(b) else std.math.maxInt(i32);
+    }
+    const blocks = try mlx.newData(&blk, &[_]c_int{ 1, 16, 4 }, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+    const view = DenseKVView{
+        .k = .{},
+        .v = .{},
+        .owned = false,
+        .has_quant_triple = true,
+        .scheme = .sym_i8,
+        .bits = 8,
+        .group_size = 16,
+        .k_triple_q = qk.q,
+        .k_triple_scales = qk.scales,
+        .v_triple_q = qv.q,
+        .v_triple_scales = qv.scales,
+    };
+    const out = (try gatherQsa256SymI8(s, q, view, 1.0 / 16.0, blocks, 4)) orelse return error.TestUnexpectedNull;
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    try std.testing.expect(qsaNaxSymI8ProbeFailed());
+    try std.testing.expect(!qsaNaxSymI8Enabled());
+    try std.testing.expect(!qsa_gather_used_nax);
+    try std.testing.expect(qsaProbeAllFinite(s, out));
 }
 
 test "gatherQsa256 NAX: probe passes on this machine" {
