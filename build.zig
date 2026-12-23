@@ -560,7 +560,7 @@ pub fn build(b: *std.Build) void {
         const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
             b,
             "src/bento",
-            &.{ "root", "cli", "core/fisher", "core/source", "codecs/affine", "codecs/metal_ops", "codecs/metal_search", "codecs/pair_kernel", "pipeline/convert", "pipeline/hessians", "arch/dsv41", "arch/mistral5_stq_pack", "arch/mistral5_stq_probe", "arch/qwen4", "tune/tune_dp", "tune/tune_dsv41", "tune/tune_export", "tune/tune_m5_ops", "tune/tune_metal_common", "tune/tune_mistral5", "tune/tune_nax", "tune/tune_ops", "tune/tune_optim", "tune/tune_plan", "tune/tune_trainer", "tune/tune_types" },
+            &.{ "root", "cli", "core/fisher", "core/source", "codecs/affine", "codecs/gpu_factor", "codecs/metal_ops", "codecs/metal_search", "codecs/pair_kernel", "pipeline/convert", "pipeline/hessians", "arch/dsv41", "arch/mistral5_stq_pack", "arch/mistral5_stq_probe", "arch/qwen4", "tune/tune_dp", "tune/tune_dsv41", "tune/tune_export", "tune/tune_m5_ops", "tune/tune_metal_common", "tune/tune_mistral5", "tune/tune_nax", "tune/tune_ops", "tune/tune_optim", "tune/tune_plan", "tune/tune_trainer", "tune/tune_types" },
             b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
             u,
         ) else true;
@@ -941,7 +941,7 @@ pub fn build(b: *std.Build) void {
         if (run_encoder) {
             const encoder_tests = b.addTest(.{
                 .test_runner = testRunnerFor(b, test_shared_units != null),
-                .max_rss = (if (test_shared_units != null) @as(u64, 3) else @as(u64, 12)) * tp.gib,
+                .max_rss = (if (test_shared_units != null) @as(u64, 5) else @as(u64, 12)) * tp.gib,
                 .name = "test-encoder",
                 .root_module = enc_mod,
             });
