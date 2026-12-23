@@ -1229,8 +1229,17 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
     // `--drop-expert`: the router never picks an expert the stream left unloaded.
     if (router_logits.ctx != null) if (stream_ctx) |sc| if (self.expert_stream) |engine| {
         if (try engine.dropMask(sc.layer, mlx.mlx_array_dtype(router_logits))) |mask| {
+            const ldt = mlx.mlx_array_dtype(router_logits);
+            var cast_mask: mlx.mlx_array = .{ .ctx = null };
+            defer if (cast_mask.ctx != null) {
+                _ = mlx.mlx_array_free(cast_mask);
+            };
+            const add_mask = if (mlx.mlx_array_dtype(mask) == ldt) mask else blk: {
+                try mlx.check(mlx.mlx_astype(&cast_mask, mask, ldt, self.s));
+                break :blk cast_mask;
+            };
             var masked = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_add(&masked, router_logits, mask, self.s));
+            try mlx.check(mlx.mlx_add(&masked, router_logits, add_mask, self.s));
             _ = mlx.mlx_array_free(router_logits);
             router_logits = masked;
         }

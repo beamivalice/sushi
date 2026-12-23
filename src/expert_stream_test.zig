@@ -4321,11 +4321,25 @@ test "expert stream drop mask follows wide prefill and decode logits dtype" {
     engine.s = mlx.gpuStream();
     engine.drop_masks = &.{};
     defer {
-        for (engine.drop_masks) |m| _ = mlx.mlx_array_free(m);
+        for (engine.drop_masks) |m| if (m.ctx != null) {
+            _ = mlx.mlx_array_free(m);
+        };
         engine.allocator.free(engine.drop_masks);
     }
-    for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float32 }) |dt| {
-        const mask = (try engine.dropMask(0, dt)).?;
-        try std.testing.expectEqual(dt, mlx.mlx_array_dtype(mask));
-    }
+    const f32_first = (try engine.dropMask(0, .float32)).?;
+    const bf16_first = (try engine.dropMask(0, .bfloat16)).?;
+    const f32_second = (try engine.dropMask(0, .float32)).?;
+    const bf16_second = (try engine.dropMask(0, .bfloat16)).?;
+    try std.testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(f32_first));
+    try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(bf16_first));
+    try std.testing.expectEqual(f32_first.ctx, f32_second.ctx);
+    try std.testing.expectEqual(bf16_first.ctx, bf16_second.ctx);
+
+    // Under an active D97 plan, cached slots hit and an uncached dtype reuses a cached mask without PlanEscape.
+    const plan_api = @import("tensor/plan/plan_api.zig");
+    const saved = plan_api.current().*;
+    defer plan_api.current().* = saved;
+    plan_api.current().* = .{ .mode = .wide };
+    try std.testing.expectEqual(f32_first.ctx, (try engine.dropMask(0, .float32)).?.ctx);
+    try std.testing.expect((try engine.dropMask(0, .float16)) != null);
 }
