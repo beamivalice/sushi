@@ -300,6 +300,13 @@ test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     try t.expectEqual((dense / 2) + (dense / 2) / 16 * 2, kvBytesPerTokenAtBits(dense, 8));
     // 4-bit is what makes the 16 GB tier reachable: under a third of dense.
     try t.expect(kvBytesPerTokenAtBits(dense, 4) * 3 < dense);
+
+    // Config-aware billing distinguishes sym_i8 gs=16 (9/16) from affine(8) gs=64 (17/32).
+    try t.expectEqual(dense, policy.kvBytesPerTokenForConfig(dense, .dense));
+    try t.expectEqual(dense * 9 / 16, policy.kvBytesPerTokenForConfig(dense, .symI8()));
+    try t.expectEqual(dense * 17 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(8)));
+    try t.expectEqual(dense * 13 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(6)));
+    try t.expectEqual(dense * 9 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(4)));
 }
 
 test "prefix cache defaults: no RAM retention, an unnamed SSD tier on" {
