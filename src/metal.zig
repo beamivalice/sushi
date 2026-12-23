@@ -2930,6 +2930,7 @@ pub const Recorder = struct {
         slot: u32 = 0,
         max_slots: u32,
         bad: u32 = 0,
+        maintenance: bool = false,
         /// Optional Cooler `*storage.Store` backing `args`, read by `core.beforeDispatch`
         /// so the pass scheduler orders every gated dispatch after the gate writer.
         store: ?*anyopaque = null,
@@ -2946,6 +2947,7 @@ pub const Recorder = struct {
         groups: bool,
         level: u32,
         indirect: u32 = no_indirect,
+        gated: bool = false,
     };
 
     pipe: id = null,
@@ -2958,6 +2960,8 @@ pub const Recorder = struct {
     next_level: u32 = 0,
     /// Active scoped indirect-dispatch gate (persists across `clear`/`replay` until caller ends it).
     gate: ?*DispatchGate = null,
+    grids: enum { idle, pending, direct } = .idle,
+
     cmds: std.ArrayList(Cmd) = .empty,
     binds: std.ArrayList(Bind) = .empty,
     byte_recs: std.ArrayList(Bytes) = .empty,
@@ -3021,11 +3025,11 @@ pub const Recorder = struct {
     /// Converts `(grid, group, groups)` into `[3]u32` threadgroup counts when exact.
     /// Returns `null` when a thread dispatch is not evenly divisible by `group` or overflows `u32`.
     pub fn exactThreadgroups(grid: Size, group: Size, groups: bool) ?[3]u32 {
+        if (group.x == 0 or group.y == 0 or group.z == 0) return null;
         if (groups) {
             if (grid.x > std.math.maxInt(u32) or grid.y > std.math.maxInt(u32) or grid.z > std.math.maxInt(u32)) return null;
             return .{ @intCast(grid.x), @intCast(grid.y), @intCast(grid.z) };
         }
-        if (group.x == 0 or group.y == 0 or group.z == 0) return null;
         if (grid.x % group.x != 0 or grid.y % group.y != 0 or grid.z % group.z != 0) return null;
         const gx = grid.x / group.x;
         const gy = grid.y / group.y;
@@ -3051,8 +3055,18 @@ pub const Recorder = struct {
         }) catch @panic("engine: out of memory recording a pass");
     }
 
+    /// If a host wait forces replay before grid publication, execute the whole
+    /// speculative tail directly. Never mix skipped producers and live consumers.
+    pub fn cancelPendingGrids(r: *Recorder) void {
+        for (r.cmds.items) |*cmd| {
+            if (cmd.gated) cmd.indirect = no_indirect;
+        }
+        r.grids = .direct;
+    }
+
     fn record(r: *Recorder, grid: Size, group: Size, groups: bool) void {
         if (r.gate) |g| {
+            if (g.maintenance or r.grids == .direct) return r.appendCmd(grid, group, groups, no_indirect);
             const tg = exactThreadgroups(grid, group, groups) orelse {
                 g.bad += 1;
                 r.appendCmd(grid, group, groups, no_indirect);
@@ -3076,7 +3090,8 @@ pub const Recorder = struct {
                 .gpu_addr = g.args.gpu_addr,
                 .offset = off,
             }) catch @panic("engine: out of memory recording indirect dispatch");
-            r.appendCmd(.{ .x = 0, .y = 0, .z = 0 }, group, true, ind_idx);
+            r.appendCmd(grid, group, groups, ind_idx);
+            r.cmds.items[r.cmds.items.len - 1].gated = true;
             return;
         }
         r.appendCmd(grid, group, groups, no_indirect);
@@ -3114,6 +3129,7 @@ pub const Recorder = struct {
     pub fn replay(r: *Recorder, p: Pass) u64 {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_replay", @TypeOf(replay), .{r, p});
         const a = std.heap.c_allocator;
+        if (r.grids == .pending) r.cancelPendingGrids();
         // A counting sort by level: stable, so a level keeps the order its dispatches were made in.
         var top: u32 = 0;
         for (r.cmds.items) |*c| top = @max(top, c.level);
@@ -3499,8 +3515,8 @@ pub const Pass = struct {
     /// The GPU supplies three consecutive u32 threadgroup counts from `args` at `offset`.
     /// Works on both direct encoders and concurrent `Recorder` passes (Metal 3 & Metal 4).
     pub fn dispatchGroupsIndirect(p: Pass, args: Buffer, offset: usize, group: Size) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatchGroupsIndirect", @TypeOf(dispatchGroupsIndirect), .{p, args, offset, group});
-        if (offset % 4 != 0 or (args.raw != null and args.length() -| offset < 12)) @panic("metal: invalid indirect dispatch range");
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatchGroupsIndirect", @TypeOf(dispatchGroupsIndirect), .{ p, args, offset, group });
+        if (args.raw == null or offset % 4 != 0 or args.length() -| offset < 12 or group.x == 0 or group.y == 0 or group.z == 0) @panic("metal: invalid indirect dispatch range");
         if (p.rec) |r| {
             r.recordIndirect(args, offset, group);
             return;
@@ -5219,6 +5235,8 @@ test "Recorder dispatch gate records exact threadgroups, flags non-divisible/ove
     try t.expect(Recorder.exactThreadgroups(.{ .x = 97, .y = 1, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 }, false) == null);
     try t.expect(Recorder.exactThreadgroups(.{ .x = 32, .y = 1, .z = 1 }, .{ .x = 0, .y = 1, .z = 1 }, false) == null);
 
+    try t.expect(Recorder.exactThreadgroups(.{ .x = 1 }, .{ .x = 0 }, true) == null);
+    try t.expect(Recorder.exactThreadgroups(.{ .x = 1 << 32 }, .{ .x = 32 }, true) == null);
     var full: [6]u32 = @splat(0);
     var gate: Recorder.DispatchGate = .{
         .args = .{ .raw = null, .set = no_set, .gpu_addr = 0x1000 },
@@ -5255,6 +5273,16 @@ test "Recorder dispatch gate records exact threadgroups, flags non-divisible/ove
     try t.expectEqual(@as(u32, 2), gate.bad);
     try t.expectEqual(Recorder.no_indirect, rec.cmds.items[3].indirect);
 
+    gate.maintenance = true;
+    rec.record(.{ .x = 1 }, .{ .x = 1 }, true);
+    try t.expectEqual(Recorder.no_indirect, rec.cmds.items[4].indirect);
+    try t.expectEqual(@as(u32, 2), gate.bad);
+    try t.expectEqual(@as(u32, 2), gate.slot);
+
+    // An incomplete sequence must never replay a direct consumer of a skipped producer.
+    rec.cancelPendingGrids();
+    for (rec.cmds.items) |cmd| try t.expectEqual(Recorder.no_indirect, cmd.indirect);
+    try t.expectEqual(@as(usize, 128), rec.cmds.items[0].grid.x);
     // 5. clear() drops held commands/indirects but preserves active gate
     rec.clear();
     try t.expectEqual(@as(usize, 0), rec.cmds.items.len);

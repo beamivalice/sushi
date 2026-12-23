@@ -2,6 +2,12 @@
 //! verify/row counters, MLX closure helpers, M-RoPE/YaRN helpers, and host-safe MTP KV quant policy.
 //! Imports only shared `src/` modules — never any sibling `src/qwen4/*.zig`.
 
+var fc_q8: ?bool = null;
+
+pub fn fcQ8Enabled() bool {
+    return @import("../mtp_gate.zig").envEnabled(&fc_q8, "SUSHI_QWEN4_MTP_FC_Q8");
+}
+
 const std = @import("std");
 const mlx = @import("../tensor.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");

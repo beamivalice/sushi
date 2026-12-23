@@ -774,6 +774,7 @@ fn warmMoeAndGdpPipelines(
 
     // 6. Batched shortlist draft kernels (coarse2_topk_batch CAP=4/8, fast8_rerank_batch, draft_pick_batch).
     if (c.mtp != null) {
+        try @import("../mtp_gate.zig").warmStep();
         try @import("mistral5_shortlist.zig").warmBatchPipelines(s, bound.output.mode, c.vocab_size, c.dim);
     }
 }

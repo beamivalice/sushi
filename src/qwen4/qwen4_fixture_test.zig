@@ -3693,6 +3693,44 @@ test "qwen4 cooler: batched MTP head (s_max=1 fused mixer + unpadded per-slot SD
                 try mlx.check(mlx.mlx_array_eval(cap_stream));
             }
 
+            // Use the same sealed load and captured hidden for both boundary decisions.
+            {
+                const round = @import("../mtp_round.zig");
+                const gen_mod = @import("../generate.zig");
+                const api = @import("../tensor/api.zig");
+                const first = try api.slice(cap_stream, &.{ 0, 0, 0 }, &.{ 1, 1, mlx.getShape(cap_stream)[2] }, &.{ 1, 1, 1 });
+                defer api.free(first);
+                var reference: i32 = undefined;
+                for (0..3) |trial| {
+                    var g = gen_mod.Generator.initForTest(xfm, cap_slot.ctx, &.{}, testing.io);
+                    g.sampling = .{ .temperature = 0 };
+                    g.last_hidden = first;
+                    g.has_last_hidden = true;
+                    g.mtp = gen_mod.MtpHeadRef.ofName("qwen4", xfm);
+                    g.mtp_cache = try g.mtp.?.makeCache(a);
+                    defer g.mtp_cache.?.deinit();
+                    try g.mtp_cache.?.reserve(.{ .reserve = 4, .end = 4 }, s);
+                    const tau: f32 = if (trial == 1) 1 else -std.math.inf(f32);
+                    var chain = try round.mtpChainInit(&g, a, .{ .m_lo = 1, .m_hi = 2, .tau_ln = tau }, ids[0]);
+                    defer chain.deinit(a);
+                    try round.mtpChainBuild(&g, &chain, 0, 1);
+                    const draw = g.sampling.draw;
+                    if (trial == 0) {
+                        try round.mtpChainBuild(&g, &chain, 1, 2);
+                        reference = (try api.data(i32, chain.draft_arrs[1]))[0];
+                    } else {
+                        const res = (try round.extendChunkIndirect(&g, a, &chain, 1, 2, tau, s)) orelse return error.TestUnexpectedNull;
+                        try testing.expectEqual(trial == 2, res.extended);
+                        try testing.expectEqual(trial, chain.n_drafted);
+                        try testing.expectEqual(trial, g.mtp_cache.?.step());
+                        if (trial == 1) {
+                            try testing.expectEqual(draw, g.sampling.draw);
+                            try testing.expect(chain.draft_arrs[1].ctx == null);
+                        } else try testing.expectEqual(reference, (try api.data(i32, chain.draft_arrs[1]))[0]);
+                    }
+                }
+            }
+
             var solo: [N]qwen4_mtp.Qwen4MtpState = undefined;
             var bat: [N]qwen4_mtp.Qwen4MtpState = undefined;
             var solo_h: [N]mlx.mlx_array = @splat(.{ .ctx = null });

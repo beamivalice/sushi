@@ -94,6 +94,7 @@ pub const symbol_names = struct {
     pub const core_dispatch = {};
     pub const core_dispatchGroups = {};
     pub const core_dispatchGroupsIndirect = {};
+    pub const core_setGateMaintenance = {};
     pub const core_endDispatchGate = {};
     pub const core_endNoKick = {};
     pub const core_writeSharedWords = {};

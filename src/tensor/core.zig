@@ -127,6 +127,8 @@ pub fn recoverTickState() ?[]const u8 {
     if (state) |*s| {
         if (s.sched.rec.gate != null or s.sched.no_kick_depth != 0) {
             if (label == null) label = "leaked dispatch gate";
+            if (s.sched.rec.grids == .pending) s.sched.rec.cancelPendingGrids();
+            s.sched.rec.grids = .idle;
             s.sched.rec.gate = null;
             s.sched.no_kick_depth = 0;
         }
@@ -1982,9 +1984,10 @@ pub fn beginDispatchGate(args: *const Tensor, base_offset: usize, full: []u32, m
     const s = try st();
     if (dryOn()) return false;
     if (s.sched.rec.gate != null) return refusing("nested dispatch gate", error.TensorUnsupported);
+    if (s.sched.no_kick_depth == 0) return refusing("dispatch gate outside no-kick scope", error.TensorUnsupported);
     const total_bytes = std.math.mul(usize, max_slots, 12) catch return error.TensorShape;
     const end_off = std.math.add(usize, base_offset, total_bytes) catch return error.TensorShape;
-    if (base_offset % 4 != 0 or end_off > args.nbytes() or full.len < @as(usize, max_slots) * 3) return error.TensorShape;
+    if (args.dtype != .uint32 or !args.rowContiguous() or (args.store.at + args.offset) % 4 != 0 or base_offset % 4 != 0 or end_off > args.nbytes() or full.len < @as(usize, max_slots) * 3) return error.TensorShape;
     active_gate = .{
         .args = args.store.buffer,
         .base_offset = args.store.at + args.offset + base_offset,
@@ -1998,12 +2001,24 @@ pub fn beginDispatchGate(args: *const Tensor, base_offset: usize, full: []u32, m
     return true;
 }
 
+/// Cache moves that preserve committed rows must follow host metadata even on rejection.
+/// Returns the previous setting, or null outside a gate.
+pub fn setGateMaintenance(on: bool) ?bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_setGateMaintenance", @TypeOf(setGateMaintenance), .{on});
+    const s = &(state orelse return null);
+    const g = s.sched.rec.gate orelse return null;
+    const prev = g.maintenance;
+    g.maintenance = on;
+    return prev;
+}
+
 /// Closes the active indirect-dispatch gate and returns the consumed slot count and fallback error count.
 pub fn endDispatchGate() DispatchGateResult {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_endDispatchGate", @TypeOf(endDispatchGate), .{});
     const s = &(state orelse return .{ .slots = 0, .bad = 0 });
     const g = s.sched.rec.gate orelse return .{ .slots = 0, .bad = 0 };
     s.sched.rec.gate = null;
+    if (g.bad != 0) s.sched.rec.cancelPendingGrids();
     return .{ .slots = g.slot, .bad = g.bad };
 }
 
@@ -2013,26 +2028,33 @@ pub fn beginNoKick() Error!void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginNoKick", @TypeOf(beginNoKick), .{});
     const s = try st();
     if (dryOn()) return;
-    s.sched.no_kick_depth +|= 1;
+    if (s.sched.no_kick_depth != 0 or s.sched.rec.gate != null) return refusing("nested no-kick scope", error.TensorUnsupported);
+    s.sched.no_kick_depth = 1;
+    s.sched.rec.grids = .pending;
 }
 
 pub fn endNoKick() void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_endNoKick", @TypeOf(endNoKick), .{});
     const s = &(state orelse return);
-    s.sched.no_kick_depth -|= 1;
+    if (s.sched.rec.grids == .pending) s.sched.rec.cancelPendingGrids();
+    s.sched.rec.grids = .idle;
+    s.sched.rec.gate = null;
+    s.sched.no_kick_depth = 0;
 }
 
 /// Copies CPU-recorded indirect dispatch grid words directly into a shared-memory tensor
 /// before the open pass is submitted. Caller must hold `beginNoKick()` so the pass is unsubmitted.
 pub fn writeSharedWords(dst: *Tensor, word_offset: usize, src: []const u32) Error!void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_writeSharedWords", @TypeOf(writeSharedWords), .{ dst, word_offset, src });
-    if (src.len == 0) return;
     if (dryOn()) return;
-    const bytes = dst.store.buffer.bytes();
-    const byte_off = dst.store.at + dst.offset + word_offset * @sizeOf(u32);
-    const byte_len = src.len * @sizeOf(u32);
-    if (byte_off + byte_len > bytes.len) return error.TensorShape;
-    @memcpy(bytes[byte_off..][0..byte_len], std.mem.sliceAsBytes(src));
+    const s = try st();
+    if (s.sched.no_kick_depth == 0 or s.sched.rec.gate != null) return refusing("grid publication outside closed gate", error.TensorUnsupported);
+    if (s.sched.rec.grids == .direct) return;
+    if (s.sched.rec.grids != .pending or dst.dtype != .uint32 or !dst.rowContiguous() or
+        word_offset > dst.size() or src.len > dst.size() - word_offset) return error.TensorShape;
+    const bytes = dst.store.ptr + dst.offset + word_offset * @sizeOf(u32);
+    @memcpy(bytes[0 .. src.len * @sizeOf(u32)], std.mem.sliceAsBytes(src));
+    s.sched.rec.grids = .idle;
 }
 
 /// `dispatchGroups` whose `[3]u32` threadgroup grid is supplied by the GPU from `args` at `offset`.
@@ -2044,6 +2066,7 @@ pub fn dispatchGroupsIndirect(p: metal.Pass, args: *const Tensor, offset: usize,
         dry_rec.clear();
         return;
     }
+    if (!args.rowContiguous() or args.nbytes() -| offset < 12) @panic("invalid indirect tensor range");
     args.store.seq = s.sched.seq;
     if (args.store.bind_seq != s.sched.seq) {
         args.store.bind_seq = s.sched.seq;

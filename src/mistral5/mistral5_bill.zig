@@ -230,12 +230,16 @@ pub fn ledgerTermsFor(c: *const Config, kv_bits: u64, joined: u64, copy_cap: u64
 pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u64, mtp_on: bool) Terms {
     const active = mtp_on and c.mtp != null;
     const rows: u64 = if (active) max_verify_rows else 1;
+    const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
+    // Two grid banks, state, ids, confidences and one parameter buffer per step in the open pass.
+    const steps = max_verify_rows - 1;
+    const gate = if (active) 2 * poolBytes((steps - 1) * @import("../mtp_gate.zig").max_gate_slots * 12) + (3 + steps) * poolBytes(24) else 0;
     const rate = stateBytesPerToken(c, kv_bits) +| if (active) drafterBytesPerToken(c) else 0;
     const hidden = @as(u64, c.dim) *| @sizeOf(f32);
     const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
     return .{
         .per_token = rate,
-        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback,
+        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback +| gate,
         .copy_cap = copy_cap,
     };
 }
@@ -466,7 +470,7 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6436, spec.at(7));
     const hidden = @as(u64, c.dim) * @sizeOf(f32);
     const rollback = gdpVerifyBytes(&c, max_verify_rows) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
-    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback, spec.fixed);
+    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback + (2 * 32768 + (3 + 7) * 16384), spec.fixed);
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
 }

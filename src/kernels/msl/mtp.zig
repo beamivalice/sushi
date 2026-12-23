@@ -178,18 +178,18 @@ pub const INDIRECT_GATE_STEP_SRC =
     \\if (tid == 0) {
     \\    uint was_alive = state[0];
     \\    uint next_go = 0u;
-    \\    if (was_alive != 0u) {
+    \\    if (was_alive != 0u && k < max_steps) {
     \\        uint tok = tok_in[0];
     \\        float c = conf_in[0];
     \\        tokens_out[k] = tok;
     \\        confs_out[k] = c;
     \\        state[1] = k + 1u;
     \\        if (k + 1u < max_steps) {
-    \\            float p = 1.0f / (1.0f + exp(-c));
+    \\            float p = precise::divide(1.0f, 1.0f + precise::exp(-c));
     \\            float cp = as_type<float>(state[2]) * p;
     \\            state[2] = as_type<uint>(cp);
     \\            bool bad_tok = (vocab_size != 0u && tok >= vocab_size);
-    \\            bool stop = bad_tok || isnan(c) || cp < cum_p_thr || (k >= 1u && p < step_p_thr);
+    \\            bool stop = bad_tok || (as_type<uint>(c) & 0x7fffffffu) > 0x7f800000u || cp < cum_p_thr || (k >= 1u && p < step_p_thr);
     \\            next_go = stop ? 0u : 1u;
     \\        }
     \\        state[0] = next_go;
@@ -197,10 +197,9 @@ pub const INDIRECT_GATE_STEP_SRC =
     \\    go_tg = next_go;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (go_tg != 0u) {
-    \\    for (uint i = tid; i < n_words; i += 256u) {
-    \\        cond[i] = full[i];
-    \\    }
+    \\for (uint i = tid; i < n_words; i += 256u) {
+    \\    const uint at = k * n_words + i;
+    \\    cond[at] = go_tg != 0u ? full[at] : 0u;
     \\}
 ;
 
@@ -219,7 +218,7 @@ pub const INDIRECT_GATE_CHAIN_SRC =
     \\    float sum = 0.0f;
     \\    for (uint j = 0; j < m_lo; ++j) {
     \\        float c = confs[j];
-    \\        if (isnan(c)) {
+    \\        if ((as_type<uint>(c) & 0x7fffffffu) > 0x7f800000u) {
     \\            sum = -INFINITY;
     \\            break;
     \\        }
@@ -230,9 +229,8 @@ pub const INDIRECT_GATE_CHAIN_SRC =
     \\    go_tg = go;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (go_tg != 0u) {
-    \\    for (uint i = tid; i < n_words; i += 256u) {
-    \\        cond[i] = full[i];
-    \\    }
+    \\for (uint i = tid; i < n_words; i += 256u) {
+    \\    const uint at = i;
+    \\    cond[at] = go_tg != 0u ? full[at] : 0u;
     \\}
 ;

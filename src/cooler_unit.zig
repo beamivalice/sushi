@@ -102,6 +102,7 @@ pub const fns = struct {
     pub const core_dispatch = core.dispatch;
     pub const core_dispatchGroups = core.dispatchGroups;
     pub const core_dispatchGroupsIndirect = core.dispatchGroupsIndirect;
+    pub const core_setGateMaintenance = core.setGateMaintenance;
     pub const core_endDispatchGate = core.endDispatchGate;
     pub const core_endNoKick = core.endNoKick;
     pub const core_writeSharedWords = core.writeSharedWords;

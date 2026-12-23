@@ -1364,6 +1364,7 @@ pub const Scheduler = struct {
         // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
         self.resetDiscardedPassBinds();
         self.rec.gate = null;
+        self.rec.grids = .idle;
         self.no_kick_depth = 0;
         self.pass_kernels = .{};
         self.pass_dispatches = 0;
@@ -2558,6 +2559,15 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     try t.expectEqual(@as(usize, 0), sched.next_out.count());
     try t.expectEqual(@as(u64, 2), stats.dispatches);
 
+    // An indirect read alone orders this dispatch above the gate writer.
+    var gate: metal.Recorder.DispatchGate = .{ .args = stores[19].buffer, .base_offset = 0, .full = &.{}, .max_slots = 0, .store = &stores[19] };
+    sched.rec.gate = &gate;
+    sched.no_kick_depth = 1;
+    sched.rec.grids = .pending;
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+    sched.rec.gate = null;
+
     // Dispatch 3: back on inline fast path after spill + clear.
     sched.bind(p, &tensors[18], 0, false, false, null);
     sched.bindOut(p, &tensors[0], 1, false, false, null);
@@ -2567,6 +2577,9 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
     // RAW on stores[18] (lev 2) and WAR on stores[0] (read at lev 2) => lev 3 => next_level = 6.
     try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+    sched.rec.gate = &gate;
+    sched.discardOpenPass(p, null);
+    try t.expect(sched.rec.gate == null and sched.rec.grids == .idle and sched.no_kick_depth == 0);
 }
 
 test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardOpenPass rollback, and disjoint-to-whole upgrade" {
