@@ -174,23 +174,37 @@ pub const core_fns = struct {
     pub fn visionTowerEncodeImages(self: *const types.Tower, s: api.Stream, pixel_values: Arr, stages: ?*types.VisionStages) anyerror!Arr {
         var o: Ops = .{ .s = s };
         defer o.deinit();
+        errdefer if (stages) |st| {
+            st.ln_pre = null;
+            for (st.blocks) |*slot| slot.* = .{ .ctx = null };
+            st.vision_out = null;
+            st.down1_out = null;
+            st.down2_out = null;
+        };
         const rows = try step5_vision.towerEncodeImagesImpl(self, &o, pixel_values, stages);
         const out = try o.result(rows);
         errdefer api.free(out);
         if (stages) |st| {
+            const blk_count = @min(self.blocks.len, st.blocks.len);
             var ln_pre: ?Arr = null;
-            errdefer if (ln_pre) |a| api.free(a);
             var n_blk: usize = 0;
-            errdefer for (st.blocks[0..n_blk]) |a| api.free(a);
             var vision_out: ?Arr = null;
-            errdefer if (vision_out) |a| api.free(a);
             var down1_out: ?Arr = null;
-            errdefer if (down1_out) |a| api.free(a);
             var down2_out: ?Arr = null;
-            errdefer if (down2_out) |a| api.free(a);
+            errdefer {
+                if (ln_pre) |a| api.free(a);
+                for (st.blocks[0..n_blk]) |a| api.free(a);
+                if (vision_out) |a| api.free(a);
+                if (down1_out) |a| api.free(a);
+                if (down2_out) |a| api.free(a);
+                st.ln_pre = null;
+                for (st.blocks) |*slot| slot.* = .{ .ctx = null };
+                st.vision_out = null;
+                st.down1_out = null;
+                st.down2_out = null;
+            }
 
             if (st.ln_pre) |a| ln_pre = try o.result(a);
-            const blk_count = @min(self.blocks.len, st.blocks.len);
             for (0..blk_count) |i| {
                 st.blocks[i] = try o.result(st.blocks[i]);
                 n_blk = i + 1;

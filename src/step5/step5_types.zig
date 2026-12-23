@@ -839,45 +839,59 @@ pub const Tower = struct {
         return @as(usize, h2) * w2;
     }
 
+    /// Transfers ownership of `out` and any captured `stages` handles into `o`.
+    /// Registers the stage cleanup BEFORE `o.own(out)` and advances each handle's
+    /// consumption cursor BEFORE passing it to `o.own` (which frees on `GraphTooLarge`).
+    pub fn adoptEncodeOutput(o: *Ops, out: Arr, blk_len: usize, stages: ?*VisionStages) !Arr {
+        if (stages) |st| {
+            const blk_count = @min(blk_len, st.blocks.len);
+            var ln_pre = st.ln_pre;
+            var blk_next: usize = 0;
+            var vision_out = st.vision_out;
+            var down1_out = st.down1_out;
+            var down2_out = st.down2_out;
+            errdefer {
+                if (ln_pre) |a| if (a.ctx != null) api.free(a);
+                for (st.blocks[blk_next..blk_count]) |a| if (a.ctx != null) api.free(a);
+                if (vision_out) |a| if (a.ctx != null) api.free(a);
+                if (down1_out) |a| if (a.ctx != null) api.free(a);
+                if (down2_out) |a| if (a.ctx != null) api.free(a);
+                st.ln_pre = null;
+                for (st.blocks) |*slot| slot.* = .{ .ctx = null };
+                st.vision_out = null;
+                st.down1_out = null;
+                st.down2_out = null;
+            }
+            const owned = try o.own(out);
+            if (ln_pre) |a| {
+                ln_pre = null;
+                _ = try o.own(a);
+            }
+            while (blk_next < blk_count) {
+                const a = st.blocks[blk_next];
+                blk_next += 1;
+                _ = try o.own(a);
+            }
+            if (vision_out) |a| {
+                vision_out = null;
+                _ = try o.own(a);
+            }
+            if (down1_out) |a| {
+                down1_out = null;
+                _ = try o.own(a);
+            }
+            if (down2_out) |a| {
+                down2_out = null;
+                _ = try o.own(a);
+            }
+            return owned;
+        }
+        return o.own(out);
+    }
+
     pub fn encodeImages(self: *const Tower, o: *Ops, pixel_values: Arr, stages: ?*VisionStages) !Arr {
         const out = try callCore("visionTowerEncodeImages", .{ self, o.s, pixel_values, stages });
-        const owned = try o.own(out);
-        if (stages) |st| {
-            const blk_count = @min(self.blocks.len, st.blocks.len);
-            var owned_ln = false;
-            var owned_blks: usize = 0;
-            var owned_vis = false;
-            var owned_d1 = false;
-            var owned_d2 = false;
-            errdefer {
-                if (!owned_ln) if (st.ln_pre) |a| api.free(a);
-                for (st.blocks[owned_blks..blk_count]) |a| api.free(a);
-                if (!owned_vis) if (st.vision_out) |a| api.free(a);
-                if (!owned_d1) if (st.down1_out) |a| api.free(a);
-                if (!owned_d2) if (st.down2_out) |a| api.free(a);
-            }
-            if (st.ln_pre) |a| {
-                _ = try o.own(a);
-                owned_ln = true;
-            }
-            for (st.blocks[0..blk_count]) |a| {
-                _ = try o.own(a);
-                owned_blks += 1;
-            }
-            if (st.vision_out) |a| {
-                _ = try o.own(a);
-                owned_vis = true;
-            }
-            if (st.down1_out) |a| {
-                _ = try o.own(a);
-                owned_d1 = true;
-            }
-            if (st.down2_out) |a| {
-                _ = try o.own(a);
-                owned_d2 = true;
-            }
-        }
-        return owned;
+        return adoptEncodeOutput(o, out, self.blocks.len, stages);
     }
 
     pub fn encodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {
