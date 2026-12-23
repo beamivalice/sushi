@@ -521,7 +521,7 @@ test "a published pack knows whether a smaller pack of its model exists" {
 
 test "inferModelType honors runtime arch registration and omits unregistered arches" {
     vtable.ensureRegistered();
-    const tbl = vtable.table_cell.get();
+    const tbl: *vtable.Table = @ptrCast(@alignCast(vtable.table_cell.get().load(.acquire).?));
     inline for (meta.infer_rules) |rule| {
         if (comptime meta.has(rule.arch)) {
             var json_buf = std.ArrayList(u8).empty;

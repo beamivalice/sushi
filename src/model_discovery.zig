@@ -3053,7 +3053,7 @@ test "parseStubMeta does not infer omitted model_type when owning arch is not ru
     const vtable = @import("arch/vtable.zig");
     const arch_meta = @import("arch/meta.zig");
     vtable.ensureRegistered();
-    const tbl = vtable.table_cell.get();
+    const tbl: *vtable.Table = @ptrCast(@alignCast(vtable.table_cell.get().load(.acquire).?));
     inline for (arch_meta.infer_rules) |rule| {
         if (comptime arch_meta.has(rule.arch)) {
             var json_buf = std.ArrayList(u8).empty;
