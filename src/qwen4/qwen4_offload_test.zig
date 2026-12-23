@@ -2965,3 +2965,47 @@ test "qwen4 offload: failed commit releases the only request slot for reuse" {
     try testing.expectEqual(0x1002, rt.slot_keys[0]);
     _ = try rt.endRequest(0, null);
 }
+
+test "qwen4_offload Runtime.create rejects non-64 affine group_size and out-of-bounds mtp_layer_ord" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const layout = try SlabLayout.init(2, 256, 4, SlabLayout.default_ratio);
+    const geom: @import("../kv_offload/types.zig").PageGeometry = .{
+        .page_bytes = layout.page_bytes,
+        .page_tokens = @intCast(layout.page_tokens),
+        .offloaded_layers = 2,
+        .pinned_tail_slabs_per_layer = 2,
+        .max_unique_pages_per_window = 1,
+        .max_pinned_windows = 1,
+    };
+    const bad_affine: kv_quant.KVQuantConfig = .{ .scheme = .affine, .bits = 4, .group_size = 16 };
+    for ([_]qwen4_offload.RuntimeOptions{
+        .{ .offloaded_layers = 2, .geometry = geom, .n_slabs = 16, .max_slots = 1, .max_pages = 16, .dir = dir, .trunk_kv = bad_affine },
+        .{ .offloaded_layers = 2, .geometry = geom, .n_slabs = 16, .max_slots = 1, .max_pages = 16, .dir = dir, .trunk_kv = kv_quant.KVQuantConfig.affine(4), .mtp_kv = bad_affine },
+    }) |opts| {
+        if (qwen4_offload.Runtime.create(testing.allocator, opts)) |rt| {
+            rt.destroy();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidGeometry, err);
+        }
+    }
+    if (qwen4_offload.Runtime.create(testing.allocator, .{
+        .offloaded_layers = 2,
+        .geometry = geom,
+        .n_slabs = 16,
+        .max_slots = 1,
+        .max_pages = 16,
+        .dir = dir,
+        .trunk_kv = kv_quant.KVQuantConfig.affine(4),
+        .mtp_kv = kv_quant.KVQuantConfig.affine(4),
+        .mtp_layer_ord = 2,
+    })) |rt| {
+        rt.destroy();
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.InvalidSlot, err);
+    }
+}

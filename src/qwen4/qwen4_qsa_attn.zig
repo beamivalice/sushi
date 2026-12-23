@@ -430,7 +430,7 @@ fn splitAttnWith(
     const bits: u8 = if (quant) kv_view.bits else 8;
     const gs: u32 = if (quant) kv_view.group_size else 64;
     if (!KVQuantConfig.supportedBits(bits)) return null;
-    if (sym_i8 and bits != 8) return null;
+    if (sym_i8 and (bits != 8 or gs != 16)) return null;
     if (gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
     const arrays = if (sym_i8)
         [_]mlx.mlx_array{ kv_view.k_triple_q, kv_view.k_triple_scales, kv_view.k_triple_scales, kv_view.v_triple_q, kv_view.v_triple_scales, kv_view.v_triple_scales }
@@ -1587,7 +1587,7 @@ fn splitSlotsImpl(
     const bits: u8 = if (quant) views[0].bits else 8;
     const gs: u32 = if (quant) views[0].group_size else 64;
     const sym_i8 = quant and views[0].scheme == .sym_i8;
-    if (sym_i8 and bits != 8) return null;
+    if (sym_i8 and (bits != 8 or gs != 16)) return null;
     const first_k = if (quant) views[0].k_triple_q else views[0].k;
     if (first_k.ctx == null) return null;
     if (!KVQuantConfig.supportedBits(bits) or gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
@@ -4829,4 +4829,36 @@ test "sym_i8 packed prefill respects the QSA NAX gate, gqa > 8 paired boundary, 
     try std.testing.expectEqual(trunk_mod.verifyQmmNaxAvailable() and qwen4_qsa_gather.qsaNaxEnabled(), qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4));
     // Beyond sym_i8 NAX gqa cap (> 16), keep <= 64k on dense rebuild.
     try std.testing.expect(!qsaPackedGatherServesView(&view, 24, 4096, 65536, 512, 4));
+}
+
+test "splitAttnWith declines sym_i8 with group_size != 16" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var q_h: [1 * 8 * 1 * 256]u16 = @splat(0);
+    const q = try mlx.newData(&q_h, &[_]c_int{ 1, 8, 1, 256 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(q);
+    var kq_h: [1 * 2 * 4 * 64]u32 = @splat(0);
+    const kq = try mlx.newData(&kq_h, &[_]c_int{ 1, 2, 4, 64 }, .uint32);
+    defer _ = mlx.mlx_array_free(kq);
+    var ks_h: [1 * 2 * 4 * 8]u16 = @splat(0x3c00);
+    const ks = try mlx.newData(&ks_h, &[_]c_int{ 1, 2, 4, 8 }, .float16);
+    defer _ = mlx.mlx_array_free(ks);
+    const view = DenseKVView{
+        .k = .{},
+        .v = .{},
+        .owned = false,
+        .has_quant_triple = true,
+        .scheme = .sym_i8,
+        .bits = 8,
+        .group_size = 32,
+        .k_triple_q = kq,
+        .k_triple_scales = ks,
+        .v_triple_q = kq,
+        .v_triple_scales = ks,
+    };
+    const out = try splitAttnWith(s, q, &view, .{}, 0, 1.0 / 16.0, false);
+    defer if (out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try std.testing.expect(out == null);
 }
