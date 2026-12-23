@@ -1059,9 +1059,6 @@ pub const Shared = struct {
     visit: usize = 0,
     loop_window: u32 = 0,
     topk_windowed: []bool = &.{},
-    hoist_comp: A = none,
-    hoist_src: usize = std.math.maxInt(usize),
-    hoist_nc: usize = 0,
 
     pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
         try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
@@ -1136,18 +1133,8 @@ pub const Shared = struct {
         self.uclen[si] = 0;
     }
 
-    pub fn clearHoistComp(self: *Shared) void {
-        if (self.hoist_comp.ctx != null) {
-            _ = mlx.mlx_array_free(self.hoist_comp);
-            self.hoist_comp = none;
-        }
-        self.hoist_src = std.math.maxInt(usize);
-        self.hoist_nc = 0;
-    }
-
     pub fn clearUnpackedAll(self: *Shared) void {
         for (0..self.urows.len) |si| self.clearUnpacked(si);
-        self.clearHoistComp();
     }
 
     pub fn setUnpacked(self: *Shared, si: usize, src: usize, clen: usize, rows: A, ids: A) void {
@@ -1186,7 +1173,6 @@ pub const Shared = struct {
     }
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
-        self.clearHoistComp();
         freeHandle(&self.bos.mask);
         if (self.spec) |*u| u.deinit();
         for (self.index_arrays[0..self.index_len]) |a| _ = mlx.mlx_array_free(a);

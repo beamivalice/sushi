@@ -67,7 +67,7 @@ First load of a pack on a build compiles precompiled `sushi.metallib` functions 
 
 ### Indexer & top-k
 
-- **Wide spans (`> 16` rows):** `indexStream` tiles keys in `32,768`-key chunks (`index_stream_tile`), running matrix-tiled scoring (`sushi_index_tile` / `sushi_index_tile_nax`) and merging running top-k + candidate block maxima without materializing `[rows, keys]` scores.
+- **Wide spans (`> 16` rows):** `indexStream` tiles keys in `65,536`-key chunks (`index_stream_tile`), running matrix-tiled scoring (`sushi_index_tile` / `sushi_index_tile_nax`) and merging running top-k + candidate block maxima without materializing `[rows, keys]` scores.
 - **Decode & verify (`<= 16` rows per slot):** scores packed FP4 index keys directly (`indexScoresPacked`, or `indexScoresPackedNax` / `indexScoresGatherNax` on NAX hardware when QAT is active). Later index sources (layers 24–36) gather only layer 20's picked candidate blocks (`indexScoresGather` -> `candidateKeys`). NAX integer-exact dot products stay bit-identical to the scalar loop within 9 binades and fall back per-key to the scalar loop outside bounds.
 - **Top-k** (`src/sparse_select.zig`): 11+11+10 radix select with threadgroup width probed down by powers of two (`32..1024`). For decode blocks over `>= 131,072` scores (1 row) or `>= 262,144` (>1 row) with `k <= 512`, `topkIndicesSplit` splits across 8 chunks and merges in ascending index order (bit-identical tie-breaking to lower index).
 
