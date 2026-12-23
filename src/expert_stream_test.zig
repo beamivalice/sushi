@@ -4211,3 +4211,100 @@ test "expert stream: finishForward rescales adaptive profile in place, warming g
     try t.expectApproxEqAbs(@as(f32, 0.35), eng.layerBias(0), 1e-6);
     try t.expectApproxEqAbs(@as(f32, 1.05), eng.layerBias(1), 1e-6);
 }
+
+test "real qwen expert store spans and source bytes are exact" {
+    const t = std.testing;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try @import("test_models.zig").packPath(&path_buf, "Qwen/Qwen3.8-Flash-Next");
+    var dir = std.Io.Dir.openDirAbsolute(t.io, path, .{}) catch return error.SkipZigTest;
+    dir.close(t.io);
+    var store = try ExpertStore.open(t.allocator, path, .{ .layers = 48, .experts = 512, .hidden = 2560, .intermediate = 640 });
+    defer store.deinit();
+    const gate_first = store.span(2, 0, .gate_up);
+    const gate_last = store.span(2, 511, .gate_up);
+    const down_first = store.span(2, 0, .down);
+    const down_last = store.span(2, 511, .down);
+    try t.expectEqual(@as(u64, 6_553_600), gate_first.len);
+    try t.expectEqual(@as(u64, 3_276_800), down_first.len);
+    try t.expectEqual(@as(u64, 511 * 6_553_600), gate_last.offset - gate_first.offset);
+    try t.expectEqual(@as(u64, 511 * 3_276_800), down_last.offset - down_first.offset);
+    const combined = try t.allocator.alloc(u8, 9_830_400);
+    defer t.allocator.free(combined);
+    const direct = try t.allocator.alloc(u8, 9_830_400);
+    defer t.allocator.free(direct);
+    try store.readExpert(2, 17, combined);
+    const gate = store.span(2, 17, .gate_up);
+    const down = store.span(2, 17, .down);
+    try io_mod.readExact(store.fdAt(gate.file), direct[0..@intCast(gate.len)], gate.offset);
+    try io_mod.readExact(store.fdAt(down.file), direct[@intCast(gate.len)..], down.offset);
+    try t.expectEqualSlices(u8, direct, combined);
+}
+
+test "expert stream MXFP4 header spans and fills preserve native bytes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try fixtures.writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
+    defer t.allocator.free(raw);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(t.io, &path_buf);
+    const geometry = Geometry{
+        .layers = 2,
+        .experts = 2,
+        .hidden = 32,
+        .intermediate = 32,
+        .first_moe_layer = 1,
+    };
+    var store = try ExpertStore.openLayout(t.allocator, path_buf[0..path_len], geometry, .mxfp4_split);
+    defer store.deinit();
+
+    try t.expectEqual(quant.Layout.mxfp4_split, store.layout());
+    try t.expect(!store.hasExpertLayer(0));
+    try t.expect(store.hasExpertLayer(1));
+    try t.expectEqual(@as(usize, quant.component_count), store.componentCount());
+    for (0..quant.component_count) |ci| {
+        const c: quant.Component = @fromBackingInt(@intCast(ci));
+        try t.expectEqual(@as(u64, 0), store.spanAt(0, 0, ci).len);
+        if (quant.partOf(c) == .biases) {
+            try t.expect(!store.componentPresent(ci));
+            try t.expectEqual(@as(u64, 0), store.slabSpec(ci).slot_bytes);
+            try t.expectEqual(@as(u8, 0), store.slabSpec(ci).elem_bytes);
+        } else if (quant.partOf(c) == .scales) {
+            try t.expectEqual(mlx.mlx_dtype.uint8, store.slabSpec(ci).dtype);
+            try t.expectEqual(@as(u8, 1), store.slabSpec(ci).elem_bytes);
+        }
+    }
+
+    var destination = try t.allocator.alloc(u8, @intCast(store.perExpertBytes()));
+    defer t.allocator.free(destination);
+    var fills: std.ArrayList(io_mod.FillSpan) = .empty;
+    defer fills.deinit(t.allocator);
+    var at: usize = 0;
+    for (0..quant.component_count) |ci| {
+        if (!store.componentPresent(ci)) continue;
+        const source = store.spanAt(1, 1, ci);
+        const len: usize = @intCast(source.len);
+        try fills.append(t.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = destination[at..][0..len].ptr });
+        at += len;
+    }
+    try t.expectEqual(destination.len, at);
+
+    const fds = try t.allocator.alloc(std.c.fd_t, store.fileCount());
+    defer t.allocator.free(fds);
+    for (fds, 0..) |*fd, i| fd.* = store.fdAt(i);
+    var fill_plan = try io_mod.FillPlan.init(t.allocator, fills.items, 64 * 1024 * 1024, 1, false);
+    defer fill_plan.deinit();
+    const pool = try io_mod.FillPool.create(t.allocator, .{ .workers = 1 });
+    defer pool.destroy();
+    try pool.run(fds, &fill_plan);
+
+    at = 0;
+    for (0..quant.component_count) |ci| {
+        if (!store.componentPresent(ci)) continue;
+        const source = store.spanAt(1, 1, ci);
+        const len: usize = @intCast(source.len);
+        try t.expectEqualSlices(u8, raw[@intCast(source.offset)..][0..len], destination[at..][0..len]);
+        at += len;
+    }
+}

@@ -6,8 +6,8 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
-const pc = @import("../prefix_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const model = @import("../model.zig");
 const step5_model = @import("step5_model.zig");
@@ -43,8 +43,8 @@ const Spec = struct {
         .live_points = OffloadPoints,
         .prefix_arch = prefix_arch,
         .pool_class = pool_class,
-        .restore_dump = @import("../restore_dump.zig"),
-        .prefix_vfs_tensors = @import("../prefix_vfs_tensors.zig"),
+        .restore_dump = @import("../restore_dump_client.zig"),
+        .prefix_vfs_tensors = @import("../safetensors.zig"),
         .model = model,
         .kv_quant = kv_quant,
     };
@@ -239,7 +239,7 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const step5_config.Config) 
 
 // ── Two-FD SSD KV-Offload `.kvp` Sidecar Commit & Restore ───────────────────────────────────────
 
-const Store = @import("../kv_offload/store.zig").Store;
+const Store = @import("../kv_offload_client.zig").store.Store;
 
 fn snapshotRequest(m: State, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize) void {
     const rt = step5_offload.runtimeForModel(m) orelse return;
@@ -262,7 +262,7 @@ fn snapshotSlot(rt: *step5_offload.Runtime, tier: *kv_disk_cache.DiskTier, slot:
         .layers = g.offloaded_layers,
         .max_pages = pages,
         .gov = rt.gov,
-        .live_instance_id = @import("../kv_offload/store.zig").nextLiveInstanceId(),
+        .live_instance_id = @import("../kv_offload_client.zig").store.nextLiveInstanceId(),
     });
     defer store.close();
     // Reserve a filename outside the live slot range even if both directories coincide.

@@ -5,24 +5,32 @@
 
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const trunk_mod = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const disk_format = @import("disk_format.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
-const prefix_arch = @import("arch/prefix_aux.zig");
+const prefix_arch = @import("arch/prefix_vtable.zig");
 const prefix_policy = @import("prefix_policy.zig");
-const server_state = @import("runtime_state.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-const KVCache = trunk_mod.KVCache;
-const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
-const SSMCacheEntry = trunk_mod.SSMCacheEntry;
-const SSMCheckpoint = trunk_mod.SSMCheckpoint;
-const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
+const trunk_mod = struct {
+    pub const KVCacheEntry = kv_cache.KVCacheEntry;
+    pub const SSMCacheEntrySnapshot = ssm_cache.SSMCacheEntrySnapshot;
+    pub const ThinPolicy = ssm_cache.ThinPolicy;
+    pub const shareSsmCheckpoint = ssm_cache.shareSsmCheckpoint;
+    pub const ssmCheckpointDropIndex = ssm_cache.ssmCheckpointDropIndex;
+};
+const KVCache = kv_cache.KVCache;
+const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+const SSMCacheEntry = ssm_cache.SSMCacheEntry;
+const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+const ssmCheckpointBytes = ssm_cache.ssmCheckpointBytes;
 const checkpointHasQsaPooled = prefix_arch.aux.checkpointHasQsaPooled;
 const checkpointListHasQsaPooled = prefix_arch.aux.checkpointListHasQsaPooled;
 const sliceQsaHistoryOntoCheckpoint = prefix_arch.aux.sliceQsaHistoryOntoCheckpoint;
@@ -1080,11 +1088,12 @@ pub fn mergeCheckpointListsCapAlloc(
 /// matching `settings_resolve.chunk_rung_top` so multi-turn tail accumulation stays within the
 /// triangular budget `divCeil(M + 5, 2) * reach` even when `--ssm-checkpoint-stride` is finer than
 /// the MoE walk stride (`8192`).
-pub const unlimited_cp_stride_floor: usize = 8192;
+pub const unlimited_cp_stride_floor: usize = prefix_policy.unlimited_cp_stride_floor;
 
 fn unlimitedCheckpointBucketStride(ssm_checkpoint_max: u32) usize {
-    if (ssm_checkpoint_max != 0 or server_state.shared().ssm_checkpoint_max != 0) return 0;
-    const base = server_state.shared().ssm_checkpoint_stride;
+    const rt = runtime_cells.runtime_state_cell.get();
+    if (ssm_checkpoint_max != 0 or rt.ssm_checkpoint_max != 0) return 0;
+    const base = rt.ssm_checkpoint_stride;
     if (base == 0) return 0;
     return @max(@as(usize, base), unlimited_cp_stride_floor);
 }

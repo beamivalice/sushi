@@ -13,7 +13,7 @@ const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_model = @import("dsv41_forward_call.zig");
 const dsv41_weights = @import("dsv41_types.zig");
@@ -25,7 +25,7 @@ const ablation = @import("../ablation.zig");
 const mla = @import("dsv41_forward_call.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const sampler_draw = @import("../sampler_draw.zig");
@@ -3682,7 +3682,7 @@ pub fn envelopeKeyFor(
         .vocab_hi = m.vocab_hi,
         .prefill = tp_prefill,
     } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
-    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").shared().pick_tolerance == 0) else false;
+    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan_types.zig").shared().pick_tolerance == 0) else false;
     const tight_residency = if (engine) |e| dsv41_moe.isTightResidency(e.plan.slots_per_layer, e.geometry.experts) else false;
     return envelopeKey(.{
         .manifest_key = manifest_key,
@@ -3889,7 +3889,7 @@ test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
     const t = std.testing;
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const saved_tol = expert_plan.shared().pick_tolerance;
     defer expert_plan.shared().pick_tolerance = saved_tol;
     expert_plan.shared().pick_tolerance = 0;

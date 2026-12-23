@@ -1,7 +1,7 @@
 //! Consolidated text and vision checkpoint. Only the inference thread publishes Cooler handles.
 const std = @import("std");
 const st = @import("../safetensors.zig");
-const expert_io = @import("../expert_io.zig");
+const expert_io = @import("../expert_io_types.zig");
 const api = @import("../tensor/api.zig");
 const mw = @import("../model_weights.zig");
 const schema = @import("mistral5_weights.zig");

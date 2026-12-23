@@ -7,6 +7,7 @@ const KVCache = trunk.KVCache;
 const kv_quant = @import("kv_quant.zig");
 const mlx = @import("tensor.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
+const kv_disk_fixtures = @import("kv_disk_cache_fixtures_test.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const disk_placement = @import("disk_placement.zig");
 const io_util = @import("io_util.zig");
@@ -31,7 +32,7 @@ fn evictionDuringStoreRound(selected: usize, evicted: usize, ssm_only: bool) !vo
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-evict", 0, 128);
     tier.ssd_first = true;
@@ -46,7 +47,7 @@ fn evictionDuringStoreRound(selected: usize, evicted: usize, ssm_only: bool) !vo
     for (0..3) |k| {
         var c = try KVCache.init(testing.allocator, 2);
         defer c.deinit();
-        try kv_disk_cache.fillCache(&c, s, 2, 600, 8, seeds[k], .float32);
+        try kv_disk_fixtures.fillCache(&c, s, 2, 600, 8, seeds[k], .float32);
         _ = try tier.appendCommit(c.entries, c.step, c.config, toks[k][0..600], false, null, s);
         tier.drainWriter();
     }
@@ -56,10 +57,10 @@ fn evictionDuringStoreRound(selected: usize, evicted: usize, ssm_only: bool) !vo
     // Commit entry `selected`, extended to 640 tokens or with a spec sidecar, while the probe evicts `evicted`.
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, seeds[selected], .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, seeds[selected], .float32);
     var mtp = try KVCache.init(testing.allocator, 1);
     defer mtp.deinit();
-    try kv_disk_cache.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
+    try kv_disk_fixtures.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     const snap: kv_disk_cache.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
     kv_disk_cache.test_evict_tier = &tier;
     kv_disk_cache.test_evict_id = tier.entries.items[evicted].id;
@@ -80,8 +81,8 @@ fn evictionDuringStoreRound(selected: usize, evicted: usize, ssm_only: bool) !vo
         var restored = try KVCache.init(testing.allocator, 2);
         defer restored.deinit();
         _ = try tier2.restoreInto(&restored, m.idx, s);
-        try testing.expectEqual(seeds[k], try kv_disk_cache.cacheValueAt(&restored, 0, 0, 0, s));
-        try testing.expectEqual(seeds[k] + 8.0 * @as(f64, @floatFromInt(want - 1)), try kv_disk_cache.cacheValueAt(&restored, 0, want - 1, 0, s));
+        try testing.expectEqual(seeds[k], try kv_disk_fixtures.cacheValueAt(&restored, 0, 0, 0, s));
+        try testing.expectEqual(seeds[k] + 8.0 * @as(f64, @floatFromInt(want - 1)), try kv_disk_fixtures.cacheValueAt(&restored, 0, want - 1, 0, s));
         // The sidecar belongs to the committed entry alone.
         const sidecar = tier2.entries.items[m.idx].spec_bytes > 0;
         try testing.expectEqual(ssm_only and k == selected, sidecar);
@@ -95,13 +96,13 @@ test "DiskTier: the root-wide sweep never deletes a root a live tier owns" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     var held = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-held", 0, 128);
     defer held.deinit();
     var cache = try KVCache.init(testing.allocator, 1);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     _ = try held.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
@@ -124,7 +125,7 @@ test "DiskTier: SSD-first stages the flush off-thread and indexes LAST" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-ssd-writer", 0, 128);
     tier.ssd_first = true;
@@ -137,7 +138,7 @@ test "DiskTier: SSD-first stages the flush off-thread and indexes LAST" {
 
     var cache = try KVCache.init(testing.allocator, 3);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 3, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 3, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 
@@ -174,8 +175,8 @@ test "DiskTier: SSD-first stages the flush off-thread and indexes LAST" {
     for ([_]u32{ 0, 1, 2 }) |li| {
         for ([_]u32{ 0, 127, 128, 511, 639 }) |pos| {
             try testing.expectEqual(
-                try kv_disk_cache.cacheValueAt(&cache, li, pos, 3, s),
-                try kv_disk_cache.cacheValueAt(&cache2, li, pos, 3, s),
+                try kv_disk_fixtures.cacheValueAt(&cache, li, pos, 3, s),
+                try kv_disk_fixtures.cacheValueAt(&cache2, li, pos, 3, s),
             );
         }
     }
@@ -188,7 +189,7 @@ test "DiskTier: a budget the load line announced is a budget the store honours (
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const free: u64 = 10 * 1024 * 1024 * 1024;
     const total: u64 = 1024 * 1024 * 1024 * 1024;
     const plan = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free, 0).?;
@@ -200,7 +201,7 @@ test "DiskTier: a budget the load line announced is a budget the store honours (
     tier.armTestSpace(free, total);
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
@@ -217,7 +218,7 @@ test "DiskTier: a restart on a nearly full volume keeps what the tier already ho
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1024 * 1024 * 1024 * 1024;
 
     {
@@ -228,7 +229,7 @@ test "DiskTier: a restart on a nearly full volume keeps what the tier already ho
         for ([_]struct { off: u32, seed: f32 }{ .{ .off = 7, .seed = 0.0 }, .{ .off = 90_000, .seed = 1000.0 } }) |rec| {
             var cache = try KVCache.init(testing.allocator, 2);
             defer cache.deinit();
-            try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, rec.seed, .float32);
+            try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, rec.seed, .float32);
             var tokens: [640]u32 = undefined;
             for (&tokens, 0..) |*t, i| t.* = @intCast(i + rec.off);
             _ = try first.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
@@ -289,10 +290,10 @@ test "DiskTier: a content-addressed tier deletes legacy plain-file records under
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     try writePlainRecords(io, base, "fp-up");
     // Foreign names beside the records: none is a plain record.
     try tmp.dir.createDirPath(io, "fp-up/notes");
@@ -331,7 +332,7 @@ test "DiskTier: after an attach that removed plain-file records, the refreshed b
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     try writePlainRecords(io, base, "fp-up");
 
     // A volume tight enough that free space bounds the budget: the attach counts the old records as the tier's room.
@@ -363,11 +364,11 @@ test "DiskTier: on one volume the content-addressed layer deduplicates identical
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1024 * 1024 * 1024 * 1024;
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var logical_files: u64 = 0;
     {
         var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-vol-cas", 0, 128);
@@ -406,7 +407,7 @@ test "DiskTier: the free-space probe runs only before a store, never for a copy 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-probe", 0, 128);
     defer tier.deinit();
@@ -416,7 +417,7 @@ test "DiskTier: the free-space probe runs only before a store, never for a copy 
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 
@@ -435,7 +436,7 @@ test "DiskTier: the free-space probe runs only before a store, never for a copy 
     // Pending spec work within TTL reuses the cached probe without re-probing APFS.
     var mtp = try KVCache.init(testing.allocator, 1);
     defer mtp.deinit();
-    try kv_disk_cache.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
+    try kv_disk_fixtures.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     const snap: kv_disk_cache.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
     p = disk_placement.test_space_probes;
     _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null,  snap, s);
@@ -497,14 +498,14 @@ test "DiskTier: the root-wide sweep drops strays and never touches the live tier
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     {
         var sib = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-sibling", 0, 128);
         defer sib.deinit();
         var cache = try KVCache.init(testing.allocator, 1);
         defer cache.deinit();
-        try kv_disk_cache.fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+        try kv_disk_fixtures.fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
         var tokens: [600]u32 = undefined;
         for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
         _ = try sib.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
@@ -564,7 +565,7 @@ fn threeLayerRecords(io: std.Io, base: []const u8, fp: []const u8, first_bytes: 
     for (0..3) |k| {
         var cache = try KVCache.init(testing.allocator, 1);
         defer cache.deinit();
-        try kv_disk_cache.fillCache(&cache, s, 1, 600, 32, @floatFromInt(1_000_000 * k), .float32);
+        try kv_disk_fixtures.fillCache(&cache, s, 1, 600, 32, @floatFromInt(1_000_000 * k), .float32);
         var tokens: [600]u32 = undefined;
         for (&tokens, 0..) |*t, i| t.* = @intCast(100_000 * k + i);
         _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
@@ -578,7 +579,7 @@ test "DiskTier: tierBytes counts a content-addressed root by what its packs hold
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     var first: u64 = 0;
     const root = try threeLayerRecords(io, base, "fp-holes", &first);
     defer testing.allocator.free(root);
@@ -602,7 +603,7 @@ test "DiskTier: the root-wide sweep gives the volume the pages of a content-addr
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     var first: u64 = 0;
     const root = try threeLayerRecords(io, base, "fp-swept", &first);
     defer testing.allocator.free(root);
@@ -622,12 +623,12 @@ test "DiskTier: a lowered SSD budget on a restart cuts a sole over-budget entry,
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1 << 40;
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 
@@ -676,12 +677,12 @@ test "DiskTier: control — with two entries the same lowered budget evicts the 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1 << 40;
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
 
     var held: u64 = 0;
     {
@@ -716,12 +717,12 @@ test "DiskTier: a live cap lowered under a sole entry (admin set_cap path) leave
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1 << 40;
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 
@@ -748,7 +749,7 @@ test "DiskTier: a failed chunk write leaves the tier's byte count with the entry
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-phantom", 0, 128);
     defer tier.deinit();
@@ -759,7 +760,7 @@ test "DiskTier: a failed chunk write leaves the tier's byte count with the entry
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
     var a_tokens: [600]u32 = undefined;
     for (&a_tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var b_tokens: [600]u32 = undefined;
@@ -796,7 +797,7 @@ test "DiskTier: control — a chunk deleted from a healthy entry is credited fro
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
 
     var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-credit", 0, 128);
     defer tier.deinit();
@@ -805,7 +806,7 @@ test "DiskTier: control — a chunk deleted from a healthy entry is credited fro
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
     var a_tokens: [600]u32 = undefined;
     for (&a_tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var b_tokens: [600]u32 = undefined;
@@ -835,12 +836,12 @@ test "DiskTier: a lowered budget on a restart cuts a sole entry to the chunks th
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1 << 40;
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 
@@ -881,12 +882,12 @@ test "DiskTier: a lowered cap drops a sole poisoned entry instead of cutting it"
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try kv_disk_fixtures.tmpRoot(&tmp, io, &buf);
     const total: u64 = 1 << 40;
 
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
     var tokens: [640]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 

@@ -9,7 +9,7 @@ const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
 const chat_mod = @import("../text_chat.zig").chat;
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const disk_placement = @import("../disk_placement.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
@@ -17,7 +17,7 @@ const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const sched_policy = @import("../sched_policy.zig");
 const services_mod = @import("services.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
@@ -1388,9 +1388,9 @@ test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident model
 
 test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails or skips on idle flush" {
     const cpu = mlx.gpuStream();
-    const saved_wt = prefix_cache_mod.disk_write_through_override;
-    defer prefix_cache_mod.disk_write_through_override = saved_wt;
-    prefix_cache_mod.disk_write_through_override = false;
+    const saved_wt = prefix_cache_mod.shared().disk_write_through_override;
+    defer prefix_cache_mod.shared().disk_write_through_override = saved_wt;
+    prefix_cache_mod.shared().disk_write_through_override = false;
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1412,7 +1412,7 @@ test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails 
         entry.config = null;
     }
     const hc = &entry.prefix_cache.?;
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    const kv_disk_cache = @import("../kv_disk_client.zig");
     hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "fp-cp-unflushed", 0, 128);
     hc.lazy_disk_persist = true;
 
@@ -1420,7 +1420,7 @@ test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails 
     for (&toks, 0..) |*t, i| t.* = @intCast(7500 + i);
     var kv = try trunk.KVCache.init(testing.allocator, 2);
     defer kv.deinit();
-    try prefix_cache_mod.testFillCache(&kv, cpu, 2, toks.len);
+    try @import("../prefix_cache_helpers_test.zig").testFillCache(&kv, cpu, 2, toks.len);
     _ = try hc.commit(&kv, &toks, false);
     try testing.expect(hc.hasDirtyEntries());
 

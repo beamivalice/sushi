@@ -4642,7 +4642,7 @@ pub fn hcExpandMode() types.HcExpandMode {
 
 pub fn hcExpandProbed() bool {
     const st = shared();
-    return st.hc_expand_tf32 or (st.hc_expand_fp32 and (@import("../tp.zig").on() or hcExpandFp32NarrowOn()));
+    return st.hc_expand_tf32 or (st.hc_expand_fp32 and (@import("../tp_types.zig").on() or hcExpandFp32NarrowOn()));
 }
 
 pub fn hcExpandIsFp32() bool {
@@ -4658,7 +4658,7 @@ fn hcExpandFp32NarrowOn() bool {
 
 pub fn hcExpandServes(x: A) bool {
     const st = shared();
-    const fp32_ok = st.hc_expand_fp32 and (@import("../tp.zig").on() or hcExpandFp32NarrowOn() or (hcFastOn() and dim(x, 0) > NARROW_ROWS));
+    const fp32_ok = st.hc_expand_fp32 and (@import("../tp_types.zig").on() or hcExpandFp32NarrowOn() or (hcFastOn() and dim(x, 0) > NARROW_ROWS));
     return (st.hc_expand_tf32 or fp32_ok) and dim(x, 1) == 4;
 }
 

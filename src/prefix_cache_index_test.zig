@@ -2319,8 +2319,8 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
     const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     const PendingJob = struct {

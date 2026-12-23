@@ -3,7 +3,7 @@
 //! bytes, and when the caller knows it the bill the phase was admitted under. A phase begun inside another is the outer
 //! one's.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
@@ -34,13 +34,7 @@ pub const Phase = enum {
     }
 };
 
-const State = struct {
-    enabled_cache: ?bool = null,
-    depth: u32 = 0,
-    in_use_at_begin: usize = 0,
-    held_at_begin: usize = 0,
-};
-pub const state_cell = shared_cell.Shared(State, "transient_peak_state", .{});
+pub const state_cell = runtime_cells.transient_peak_state_cell;
 
 pub fn enabled() bool {
     return io_util.diagEnvOnCached(&state_cell.get().enabled_cache, "SUSHI_TRANSIENT_PEAK");

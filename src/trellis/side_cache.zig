@@ -125,6 +125,9 @@ pub const ints_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(c_int, 256
 /// BF16 sigmoid LUT cache for `src/hc_prefill.zig` (process-wide cell owned by `trellis.o`).
 pub const hc_sigmoid_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_hc_sigmoid", .{});
 
+/// SwiGLU sigmoid LUT cache for `src/affine_int8_nax.zig` (process-wide cell owned by `trellis.o`).
+pub const swiglu_sig_tables_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(mlx.mlx_dtype, 2), "affine_int8_nax_swiglu_sig_tables", .{});
+
 fn intWith(
     cache: *SideCache(c_int, 256),
     side: u1,

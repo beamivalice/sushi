@@ -146,7 +146,7 @@ test "mistral5 prefix sidecar binding isolates concurrent slots and ignores fail
         slot.request.?.as(.mistral5, model.Request).?.last_kvp_restored_entry = i + 1;
         native.restoreEnd(&v, &xfm);
     }
-    var tier: @import("../kv_disk_cache.zig").DiskTier = undefined;
+    var tier: @import("../kv_disk_client.zig").DiskTier = undefined;
     for (&slots, 0..) |*slot, i| {
         try std.testing.expect(try prefix.restoreKvOffloadSidecar(&xfm, &slot.cache, null, null, &tier, i + 1, 0, 0, .{}));
     }

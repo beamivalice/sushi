@@ -1,5 +1,5 @@
 const mlx_util = @import("tensor_util.zig");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const ssm_cache = @import("ssm_cache.zig");
 const std = @import("std");
 const mlx = @import("tensor.zig");
@@ -702,7 +702,7 @@ pub const KVCache = struct {
     pub const RESERVE_MIN_TOKENS: u64 = 32768;
 
     /// How many times a KV capacity buffer actually grew (the moments a second copy of the whole cache exists).
-    pub const kv_cap_buf_grows_cell = shared_cell.Shared(usize, "kv_cache_cap_buf_grows", 0);
+    pub const kv_cap_buf_grows_cell = runtime_cells.kv_cache_cap_buf_grows_cell;
     pub inline fn kvCapBufGrows() *usize {
         return kv_cap_buf_grows_cell.get();
     }

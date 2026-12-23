@@ -3,8 +3,8 @@ const split = @import("unit_split.zig");
 const trunk_kld_call = @import("trunk_kld_call.zig");
 const trunk_types = @import("trunk_types.zig");
 pub const TrunkOpaque = trunk_types.TrunkOpaque;
-const shared_cell = @import("shared_cell.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const kernel_cells = @import("kernel_cells.zig");
+const expert_stream_mod = @import("expert_stream_types.zig");
 const imatrix_capture = @import("imatrix.zig");
 const fp8_block = @import("fp8_block.zig");
 const trunk_stq = @import("trunk_stq.zig");
@@ -238,11 +238,8 @@ pub var mtp_verify_indexed_input_calls: u64 = 0;
 pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
-pub const SharedState = struct {
-    linear_tap: ?LinearTap = null,
-    mtp_head_kv_quant_flag: bool = false,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "trunk_state", .{});
+pub const SharedState = kernel_cells.TrunkState;
+pub const state_cell = kernel_cells.trunk_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

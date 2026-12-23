@@ -157,25 +157,7 @@ pub fn headPositionDrift(pos_base: i64, seq_offset: usize, next_pos_offset: i64)
 /// Hard draft-depth ceiling shared across launch flags, `--help`, and `mtp.MAX_DEPTH` (MLX-free for host tests).
 pub const default_max_depth: u32 = 8;
 
-pub const Bounds = struct {
-    min: u32 = 1,
-    /// 0 = no flag: the planner's own cap (cost profile, per-silicon row) applies.
-    max: u32 = 0,
-
-    /// The one depth every round drafts when both flags name it.
-    pub fn pinned(self: Bounds) ?u32 {
-        return if (self.max != 0 and self.min == self.max) self.min else null;
-    }
-
-    pub fn explicit(self: Bounds) bool {
-        return self.min != 1 or self.max != 0;
-    }
-
-    /// Whether the EV controller still picks the depth: a pinned depth leaves it nothing to choose.
-    pub fn adaptive(self: Bounds, enabled: bool) bool {
-        return enabled and self.pinned() == null;
-    }
-};
+pub const Bounds = @import("../runtime_cells.zig").MtpDepthBounds;
 
 pub fn parseDepth(text: []const u8, max_depth: u32) error{NotADepth}!u32 {
     const n = flag_value.parseDigits(u32, text) orelse return error.NotADepth;

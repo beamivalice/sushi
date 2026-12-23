@@ -109,7 +109,7 @@ pub fn requestShutdown() void {
 }
 
 fn onTpLost() void {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     // Planned teardown (`tp.cancelLink` / `tp.markShutdown`) and adaptive TP mode (which recovers
     // back to TP1 and quarantines via `adaptive.Runtime`) must not terminate the server.
     if (tp.leaving() or tp.isShuttingDown() or runtime_state.shared().adaptive_tp) return;
@@ -272,8 +272,8 @@ pub fn serve(
         allocator.destroy(adaptive_rt);
     };
     tp_lost_shutdown.store(false, .release);
-    const prev_tp_hook = @import("tp.zig").swapOnLostHook(&onTpLost);
-    defer @import("tp.zig").setOnLostHook(prev_tp_hook);
+    const prev_tp_hook = @import("tp_types.zig").swapOnLostHook(&onTpLost);
+    defer @import("tp_types.zig").setOnLostHook(prev_tp_hook);
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
@@ -502,7 +502,7 @@ pub fn serve(
     } else acceptLoop(allocator, io, null);
     stopped = true;
     drained = stopServing(io, &accept_thread, &listener, &client_thread);
-    @import("tp.zig").setOnLostHook(prev_tp_hook);
+    @import("tp_types.zig").setOnLostHook(prev_tp_hook);
     if (!drained) return error.ConnectionsOutliveShutdown;
     if (tp_lost_shutdown.load(.acquire)) {
         log.err("\nShutting down due to tensor-parallel link loss...\n", .{});
@@ -753,7 +753,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
             }
         }
     }
-    if (@import("tp.zig").isFollower()) @import("tp.zig").cancelLink();
+    if (@import("tp_types.zig").isFollower()) @import("tp_types.zig").cancelLink();
     if (server_state.shared().global_scheduler) |sch| sch.beginShutdown();
     // The embedded client may still send after the shutdown: it ends before the drain counts the connections.
     if (listener.*) |*l| {
@@ -1161,7 +1161,7 @@ pub fn handleConnection(
             return;
         },
         .health => {
-            const tp = @import("tp.zig");
+            const tp = @import("tp_types.zig");
             const health = boot_gate.process.healthWithFaults(
                 @import("metal.zig").healthFault() != null,
                 tp.isLost() and !tp.leaving(),
@@ -3276,7 +3276,7 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
 
 test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after reset" {
     const t = std.testing;
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     const prev_hook = tp.swapOnLostHook(null);
     defer tp.setOnLostHook(prev_hook);
     defer tp.deinit();
@@ -3339,7 +3339,7 @@ test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after 
 
 test "leader onTpLost wakes acceptLoop cleanly, latches tp_lost_shutdown, and guards leaving/SIGTERM" {
     const t = std.testing;
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     const shut = &runtime_state.shared().shutdown_requested;
     const prev_shutdown = shut.swap(false, .acq_rel);
     const prev_tp_lost = tp_lost_shutdown.swap(false, .acq_rel);

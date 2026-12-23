@@ -2054,7 +2054,7 @@ test "bench wire: a loop stop is read from the choice's finish_details" {
 }
 
 test "bench log: the restore line the scheduler writes and the last spec mode parse back" {
-    const prefix_cache = @import("prefix_cache.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
     var buf: [192]u8 = undefined;
     const line = try prefix_cache.restoreLogLine(&buf, "[prefix]", 8161, 16384, "SSD", 42);
     const seg = try std.fmt.allocPrint(testing.allocator, "noise\n{s}\n  [spec-stats] mode=mtp attempts=1\n  [spec-stats] mode=dspark attempts=2 x\n", .{line});

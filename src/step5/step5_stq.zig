@@ -624,8 +624,8 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const step5_load = @import("step5_load.zig");
     const step5_model = @import("step5_model.zig");
     const model_parse = @import("../model_parse.zig");
-    const expert_plan = @import("../expert_plan.zig");
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     const test_support = @import("../test_support.zig");
 
     @import("../test_rest.zig").releaseHeld();

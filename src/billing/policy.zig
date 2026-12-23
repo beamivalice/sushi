@@ -2,7 +2,7 @@
 //! policy (MLX-free, host tier). Rank 3 leaf in the bills DAG: imports only `machine.zig`
 //! and `refusal.zig` (never `ledger_plan.zig`, `budget.zig`, or `root.zig`).
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_traits = @import("../arch/traits.zig");
 const arch_vtable = @import("../arch/vtable.zig");
@@ -14,9 +14,9 @@ const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
 const prefix_policy = @import("../prefix_policy.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
-const expert_plan = @import("../expert_plan.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
+const expert_plan = @import("../expert_plan_types.zig");
 const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const gpu_mem = @import("../gpu_mem.zig");
@@ -139,12 +139,23 @@ pub fn resolvedPrefixCacheMemFor(config: *const model_mod.ModelConfig) u64 {
     return ask.bytes;
 }
 
+/// SSD-first predicate for a `ModelConfig`: arch capability / KV-offload / no-RAM + runtime override + disk tier.
+pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_enabled: bool) bool {
+    return prefix_cache_mod.ssdFirstActive(config.ssdFirstCapable(), config.kv_offload_active, has_disk, ram_enabled);
+}
+
+/// Whether `HotPrefixCache` may be armed for `config` given `enable_ssm_checkpoints`.
+pub fn shouldUseHotPrefix(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool) bool {
+    const cp_req = if (billingOf(config).checkpoints_required) |f| f(config) else false;
+    return prefix_cache_mod.HotPrefixCache.shouldUse(cp_req, config.full_attention_interval > 0, enable_ssm_checkpoints);
+}
+
 /// Resolved idle RAM allowance (`HotPrefixCache.ssd_idle_mem`) for a static-ledger load: under
 /// SSD-first, the requested `--prefix-cache-mem` stands as the idle allowance handed to
 /// `spillIdleEntries` and the startup `Allocating` line; off SSD-first (disk off/declined or a
 /// RAM-first arch) it is 0.
 pub fn staticLedgerSsdIdleMem(config: *const model_mod.ModelConfig, requested: u64) u64 {
-    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config) or requested > 0)) return 0;
+    if (!ssdFirstActive(config, diskTierOn(config), ramTierOn(config) or requested > 0)) return 0;
     return requested;
 }
 
@@ -163,7 +174,7 @@ pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
 /// points through, or the launch keeps no SSD-first tier.
 pub fn heldPointsBudget(config: *const model_mod.ModelConfig) u64 {
     if (!billingOf(config).holds_off_grid_points or launchCheckpointStride(config) == 0) return 0;
-    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
+    if (!ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
     return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
 }
 
@@ -427,7 +438,7 @@ pub const CTX_SIZING_CACHE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// is off or the model's hot cache never loads.
 pub fn legacyPrefixCacheAsk(config: *const model_mod.ModelConfig) u64 {
     if (!ramTierOn(config)) return 0;
-    if (!prefix_cache_mod.HotPrefixCache.shouldUse(config, launchCheckpointStride(config) > 0)) return 0;
+    if (!shouldUseHotPrefix(config, launchCheckpointStride(config) > 0)) return 0;
     return ramAskBytesFor(config); // legacy_ask_read
 }
 
@@ -883,7 +894,7 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
-pub const pricing_ablation_tls = shared_cell.SharedThreadLocal(bool, "billing_policy_pricing_ablation", false);
+pub const pricing_ablation_tls = runtime_cells.billing_policy_pricing_ablation_tls;
 
 pub fn isPricingAblation() bool {
     return pricing_ablation_tls.get().*;

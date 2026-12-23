@@ -3,9 +3,9 @@ const msl = @import("kernels/msl/moe_gqmv.zig");
 const trunk_kernels = @import("trunk_kernels.zig");
 const arch_kernels = @import("arch/config.zig");
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
-const expert_plan = @import("expert_plan.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const kernel_cells = @import("kernel_cells.zig");
+const expert_plan = @import("expert_plan_types.zig");
+const expert_stream_mod = @import("expert_stream_types.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const mlx = @import("tensor.zig");
 const test_support = @import("tensor_helpers_test.zig");
@@ -728,10 +728,8 @@ pub var sushi_qmv_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const MsvQmvRowsCfgKey = struct { nrows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, rpt: c_int, dtype: mlx.mlx_dtype };
 pub var sushi_qmv_rows_cfgs = QsaCfgCache(MsvQmvRowsCfgKey, 1){};
 var sushi_qmv_rows_logged = false;
-pub const SharedState = struct {
-    mtp_head_row_dispatches: usize = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "moe_gqmv_state", .{});
+pub const SharedState = kernel_cells.MoeGqmvState;
+pub const state_cell = kernel_cells.moe_gqmv_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

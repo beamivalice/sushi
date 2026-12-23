@@ -2383,8 +2383,8 @@ test "DiskTier: enforceBudget spares both restoring and newest entries while evi
     @memcpy(point_img[0..head.len], head);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     var dummy: u8 = 0;
@@ -2580,8 +2580,8 @@ test "DiskTier: thinOffGridPoints spares restoring entry in both multi-entry and
     tier.total_bytes += e2_bytes;
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     var dummy: u8 = 0;

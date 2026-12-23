@@ -9,7 +9,7 @@
 //! `matmul2d(16, 64, 32)` (`BM=64` 4 SGs or `BM=128` 8 SGs) and folding `x_scale * w_scale` in fp32.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const msl = @import("kernels/msl/fp8_int8.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
@@ -23,30 +23,8 @@ const testing = std.testing;
 /// Optimal routing bounds tuned via A/B/B/A microbenchmark (`shared.fp8_int8_prefill`):
 /// - `fp8_block`: `tile` owns 9..128; `>= 129` beats BF16-dequant middleman through M=4096+ (up to 99 TFLOP/s).
 /// - `mxfp8`: beats `mlx_quantized_matmul` for `M >= 64` through M=4096+ (K>=1024); batched `B>1` wins from M>=512.
-pub const SharedState = struct {
-    block_min_m: usize = 129,
-    block_max_m: usize = std.math.maxInt(usize),
-    mxfp8_min_m: usize = 64,
-    mxfp8_max_m: usize = std.math.maxInt(usize),
-    mxfp8_wide_n_threshold: usize = 8192,
-    mxfp8_wide_n_max_m: usize = std.math.maxInt(usize),
-    mxfp8_batched_min_m: usize = 512,
-    mxfp8_min_k: usize = 1024,
-    block_gather_min_avg_rows: usize = 8,
-    mxfp8_gather_min_avg_rows: usize = 1,
-    mxfp8_gather_max_avg_rows: usize = 0,
-    gather_min_total_rows: usize = 64,
-    block_override: ?bool = null,
-    mxfp8_override: ?bool = null,
-    block_engaged: u64 = 0,
-    block_gather_engaged: u64 = 0,
-    mxfp8_engaged: u64 = 0,
-    mxfp8_gather_engaged: u64 = 0,
-    quant_calls: u64 = 0,
-    fused_swiglu_quant_calls: u64 = 0,
-    fused_rmsnorm_quant_calls: u64 = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "fp8_int8_nax_state", .{});
+pub const SharedState = kernel_cells.Fp8Int8NaxState;
+pub const state_cell = kernel_cells.fp8_int8_nax_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

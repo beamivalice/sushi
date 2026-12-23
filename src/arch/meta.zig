@@ -7,11 +7,13 @@
 const std = @import("std");
 const opts = @import("build_options");
 
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, mxfp4_w12 };
+
 pub const archs = struct {
-    pub const dsv41 = struct { pub const name = "dsv41"; pub const default_arch = false; pub const has_drafter = true; pub const effort_sections = [_][]const u8{"deepseek_v41"}; pub const guest = true; pub const seam_terms = [_][]const u8{}; pub const model_types = [_][]const u8{"deepseek_v41"}; pub const config_types = [_][]const u8{"deepseek_v41"}; pub const media_mode = "dsv41"; pub const pretok_style: ?[]const u8 = "deepseek"; pub const product = "DeepSeek-V4.1-Flash"; pub const published = true; pub const pack_short_names = [_][]const u8{"deepseek-v4.1-flash"}; pub const streamed_mtp_phrase: ?[]const u8 = "DeepSeek-V4.1-Flash"; pub const gate_rank: u8 = 1; pub const has_metallib = true; }; // arch:dsv41
-    pub const qwen4 = struct { pub const name = "qwen4"; pub const default_arch = true; pub const has_drafter = true; pub const effort_sections = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; pub const guest = true; pub const seam_terms = [_][]const u8{ "qsa", "gdn", "ple", "compiled_hc" }; pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text" }; pub const media_mode = "qwen"; pub const pretok_style: ?[]const u8 = null; pub const product = "Qwen3.8-Flash-Next"; pub const published = true; pub const pack_short_names = [_][]const u8{ "qwen3.8-flash-next", "qwen4-35b-a3b" }; pub const streamed_mtp_phrase: ?[]const u8 = "a Sushi EXL3 Qwen3.8-Flash-Next pack"; pub const gate_rank: u8 = 0; pub const has_metallib = true; }; // arch:qwen4
-    pub const step5 = struct { pub const name = "step5"; pub const default_arch = false; pub const has_drafter = true; pub const effort_sections = [_][]const u8{"step5_vl"}; pub const guest = false; pub const seam_terms = [_][]const u8{}; pub const model_types = [_][]const u8{"step5_vl"}; pub const config_types = [_][]const u8{ "step5_vl", "step5" }; pub const media_mode = "step5"; pub const pretok_style: ?[]const u8 = "deepseek"; pub const product = "Step-5"; pub const published = false; pub const pack_short_names = [_][]const u8{}; pub const streamed_mtp_phrase: ?[]const u8 = "a Step-5 pack that ships MTP"; pub const gate_rank: u8 = 2; pub const has_metallib = true; }; // arch:step5
-    pub const mistral5 = struct { pub const name = "mistral5"; pub const default_arch = false; pub const has_drafter = true; pub const effort_sections = [_][]const u8{"mistral5"}; pub const guest = true; pub const seam_terms = [_][]const u8{}; pub const model_types = [_][]const u8{ "mistral5", "mistral_large5" }; pub const config_types = [_][]const u8{ "mistral5", "mistral_large5" }; pub const media_mode = "mistral5"; pub const pretok_style: ?[]const u8 = null; pub const product = "Mistral 5"; pub const published = false; pub const pack_short_names = [_][]const u8{}; pub const streamed_mtp_phrase: ?[]const u8 = "a Mistral 5 pack that ships MTP"; pub const gate_rank: u8 = 3; pub const has_metallib = true; }; // arch:mistral5
+    pub const dsv41 = struct { pub const name = "dsv41"; pub const default_arch = false; pub const has_drafter = true; pub const effort_sections = [_][]const u8{"deepseek_v41"}; pub const guest = true; pub const seam_terms = [_][]const u8{}; pub const model_types = [_][]const u8{"deepseek_v41"}; pub const config_types = [_][]const u8{"deepseek_v41"}; pub const media_mode = "dsv41"; pub const pretok_style: ?[]const u8 = "deepseek"; pub const product = "DeepSeek-V4.1-Flash"; pub const published = true; pub const pack_short_names = [_][]const u8{"deepseek-v4.1-flash"}; pub const streamed_mtp_phrase: ?[]const u8 = "DeepSeek-V4.1-Flash"; pub const expert_source: ExpertSource = .mxfp4_w123; pub const streams_rate_groups = true; pub const gate_rank: u8 = 1; pub const has_metallib = true; }; // arch:dsv41
+    pub const qwen4 = struct { pub const name = "qwen4"; pub const default_arch = true; pub const has_drafter = true; pub const effort_sections = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; pub const guest = true; pub const seam_terms = [_][]const u8{ "qsa", "gdn", "ple", "compiled_hc" }; pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text" }; pub const media_mode = "qwen"; pub const pretok_style: ?[]const u8 = null; pub const product = "Qwen3.8-Flash-Next"; pub const published = true; pub const pack_short_names = [_][]const u8{ "qwen3.8-flash-next", "qwen4-35b-a3b" }; pub const streamed_mtp_phrase: ?[]const u8 = "a Sushi EXL3 Qwen3.8-Flash-Next pack"; pub const expert_source: ExpertSource = .language_model_banks; pub const streams_rate_groups = true; pub const gate_rank: u8 = 0; pub const has_metallib = true; }; // arch:qwen4
+    pub const step5 = struct { pub const name = "step5"; pub const default_arch = false; pub const has_drafter = true; pub const effort_sections = [_][]const u8{"step5_vl"}; pub const guest = false; pub const seam_terms = [_][]const u8{}; pub const model_types = [_][]const u8{"step5_vl"}; pub const config_types = [_][]const u8{ "step5_vl", "step5" }; pub const media_mode = "step5"; pub const pretok_style: ?[]const u8 = "deepseek"; pub const product = "Step-5"; pub const published = false; pub const pack_short_names = [_][]const u8{}; pub const streamed_mtp_phrase: ?[]const u8 = "a Step-5 pack that ships MTP"; pub const expert_source: ExpertSource = .split_bf16_banks; pub const streams_rate_groups = true; pub const gate_rank: u8 = 2; pub const has_metallib = true; }; // arch:step5
+    pub const mistral5 = struct { pub const name = "mistral5"; pub const default_arch = false; pub const has_drafter = true; pub const effort_sections = [_][]const u8{"mistral5"}; pub const guest = true; pub const seam_terms = [_][]const u8{}; pub const model_types = [_][]const u8{ "mistral5", "mistral_large5" }; pub const config_types = [_][]const u8{ "mistral5", "mistral_large5" }; pub const media_mode = "mistral5"; pub const pretok_style: ?[]const u8 = null; pub const product = "Mistral 5"; pub const published = false; pub const pack_short_names = [_][]const u8{}; pub const streamed_mtp_phrase: ?[]const u8 = "a Mistral 5 pack that ships MTP"; pub const expert_source: ExpertSource = .mxfp4_w12; pub const streams_rate_groups = false; pub const gate_rank: u8 = 3; pub const has_metallib = true; }; // arch:mistral5
 };
 
 const all_names = blk: {
@@ -310,4 +312,20 @@ pub const mtp_unsupported = blk: {
 /// Whether `t` declares published packs.
 pub fn isPublished(comptime t: Tag) bool {
     return @field(archs, @tagName(t)).published;
+}
+
+/// Expert-streaming source convention declared by `model_type` (`.none` when not a served streaming arch).
+pub fn expertSourceOfModelType(model_type: []const u8) ExpertSource {
+    const tag = ofModelType(model_type) orelse return .none;
+    return switch (tag) {
+        inline else => |t| @field(archs, @tagName(t)).expert_source,
+    };
+}
+
+/// Whether `model_type` (among built archs) streams EXL3 rate groups.
+pub fn streamsRateGroupsOfModelType(model_type: []const u8) bool {
+    const tag = ofModelType(model_type) orelse return false;
+    return switch (tag) {
+        inline else => |t| @field(archs, @tagName(t)).streams_rate_groups,
+    };
 }

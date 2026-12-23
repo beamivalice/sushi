@@ -16,7 +16,6 @@ fn expectError(expected: anyerror, actual: anytype) !void {
     }
 }
 const err_name = @import("err_name.zig");
-const shared_cell = @import("shared_cell.zig");
 
 /// Inline type-erased storage carried on `SSMCacheEntry` so architecture-owned
 /// state (GDN replay records, QSA history accelerators) lives without heap
@@ -1020,7 +1019,7 @@ pub const SsmMergeKind = packed struct {
     ple: bool = false,
 };
 
-pub const member_gen_cell = shared_cell.Shared(std.atomic.Value(u64), "ssm_cache_member_gen", .init(1));
+pub const member_gen_cell = prefix_policy.ssm_cache_member_gen_cell;
 
 pub fn nextSsmMemberGen() u64 {
     return member_gen_cell.get().fetchAdd(1, .monotonic);

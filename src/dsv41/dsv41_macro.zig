@@ -7,12 +7,12 @@ const mlx_pages = @import("../tensor_pages.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const log = @import("../log.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const trunk = @import("../trunk.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_policy = @import("../billing/policy.zig");
 const transient_peak = @import("../transient_peak.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const exl3 = @import("sushi_trellis");
 const GemmScope = exl3.linear.GemmScope;
 

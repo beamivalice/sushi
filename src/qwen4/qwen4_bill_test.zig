@@ -3463,7 +3463,6 @@ test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SS
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const qb = @import("qwen4_bill.zig");
-    const prefix_cache_mod = @import("../prefix_cache.zig");
 
     var cfg = coolerFlashNext();
     cfg.prefix_cache.stamped = true;
@@ -3473,7 +3472,7 @@ test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SS
     };
     try t.expect(bills_policy.diskTierOn(&cfg));
     try t.expect(bills_policy.ramTierOn(&cfg));
-    try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, true));
 
     const terms = qb.ledgerTerms(&cfg, 8, 4096).?;
     try t.expectEqual(launch_state.shared().disk_writer_permit_bytes, terms.copy_cap);

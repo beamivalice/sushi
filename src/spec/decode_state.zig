@@ -1,7 +1,7 @@
 //! Unified decode-state sub-structs, tagged `SpecState` runtime view, and decode/spec telemetry
 //! extracted from `src/generate.zig` so `Slot` and `Generator` share one clean state machine.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const drafter = @import("../arch/drafter.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const io_util = @import("../io_util.zig");
@@ -150,7 +150,7 @@ pub fn tickUbenchN(raw: ?[*:0]const u8) u32 {
     return std.fmt.parseInt(u32, std.mem.sliceTo(v, 0), 10) catch 0;
 }
 
-pub const tick_ubench_left_cell = shared_cell.Shared(?u32, "spec_decode_tick_ubench_left", null);
+pub const tick_ubench_left_cell = runtime_cells.spec_decode_tick_ubench_left_cell;
 
 pub fn tickUbenchArmed() bool {
     const slot = tick_ubench_left_cell.get();

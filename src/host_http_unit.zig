@@ -12,7 +12,6 @@ const std = @import("std");
 const main_mod = @import("main.zig");
 const engine_dylib_mod = @import("engine_dylib.zig");
 const shared_cell = @import("shared_cell.zig");
-const shared_all = @import("shared_all.zig");
 const server_state = @import("server_state.zig");
 const request_arm = @import("request_arm.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -34,6 +33,8 @@ pub const text_chat_backend = struct {};
 pub const server_api_backend = struct {};
 pub const media_backend = struct {};
 pub const engram_backend = struct {};
+pub const kv_cache_io_backend = struct {};
+pub const expert_io_tp_backend = struct {};
 pub const engine_backend = struct {};
 pub const scheduler_backend = struct {};
 pub const model_load_billing_backend = struct {};
@@ -52,7 +53,6 @@ comptime {
         _ = &Cell.keep;
     }
     _ = engine_dylib_mod.table;
-    _ = shared_all;
 }
 
 fn hostNoteActivity() callconv(.c) void {

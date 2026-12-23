@@ -21,7 +21,7 @@ const dsv41_snapshot = @import("dsv41_snapshot.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 
 const A = sc_mod.A;
 const ci = sc_mod.ci;

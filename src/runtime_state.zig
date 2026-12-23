@@ -6,15 +6,12 @@
 //! compilation closure or `engine_digest`.
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const setting_source = @import("setting_source.zig");
 const model_settings = @import("model_settings.zig");
-const kv_quant_config = @import("kv_quant_config.zig");
-const prefix_policy = @import("prefix_policy.zig");
-const loop_spec = @import("loop_spec.zig");
+const sched_policy = @import("sched_policy.zig");
 const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
-const sched_policy = @import("sched_policy.zig");
 
 pub const default_host: []const u8 = "127.0.0.1";
 
@@ -35,81 +32,18 @@ const no_wired_margin_file = std.math.maxInt(u32);
 /// Server-level configuration. Single source of truth for all process-wide
 /// defaults that handlers and runtime policy might consult. Populated once by `serve()` from
 /// its CLI args; read-only afterwards.
-pub const ServerConfig = struct {
-    /// Starts an embedded client only after this process owns its listening socket.
-    on_ready: ?*const fn (u16) anyerror!std.Thread = null,
-    /// Starts a client that submits to the scheduler directly, once the model is loaded and the context is
-    /// pinned. The server binds no socket; the client ends the run with `requestShutdown`.
-    embedded_client: ?*const fn () anyerror!std.Thread = null,
-    /// Serving inside a host process (the engine dylib): its SIGINT and SIGTERM stay the host's.
-    hosted: bool = false,
-    /// A test build's cold loads skip the served warm sweep (`cooler_warm.warmServed`); a release build ignores it.
-    test_skip_warm: bool = false,
-    /// Maximum context size (0 = unlimited). `--ctx-size N`.
-    max_context_size: u32 = 0,
-    /// Request timeout in seconds (0 = no timeout). `--timeout N`.
-    request_timeout_sec: u32 = 300,
-    /// Defaults for sampling fields the request OMITS, set by `--temp` / `--top-p` / `--top-k` in serve mode.
-    default_temperature: ?f32 = null,
-    default_top_p: ?f32 = null,
-    default_top_k: ?u32 = null,
-    /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode).
-    default_max_tokens: u32 = 0,
-    /// `--mtp`: force the native MTP head ON for MoE targets too.
-    default_force_mtp: bool = false,
-};
+pub const ServerConfig = runtime_cells.ServerConfig;
 
 /// Optional live-scheduler launch-option reader registered by `server.zig` so `billing/policy.zig`
 /// observes active scheduler `mtp`/`kv_quant` without importing `server_state.zig` or `scheduler.zig`.
-pub const LiveSchedulerLaunch = struct {
-    mtp: ?bool = null,
-    kv_quant: ?kv_quant_config.KVQuantConfig = null,
-    io: std.Io = undefined,
-};
+pub const LiveSchedulerLaunch = runtime_cells.LiveSchedulerLaunch;
 
-pub const SharedState = struct {
-    shutdown_requested: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
-    shutdown_wake_state: std.atomic.Value(u8) = .init(0),
-    shutdown_wake_read: std.atomic.Value(std.posix.fd_t) = .init(-1),
-    shutdown_wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1),
-    adaptive_tp: bool = false,
-    server_config: ServerConfig = .{},
-    configured_mtp: ?bool = null,
-    configured_kv_quant: ?kv_quant_config.KVQuantConfig = null,
-    live_scheduler_launch_fn: ?*const fn (*LiveSchedulerLaunch) callconv(.c) bool = null,
-    pack_watch_fn: ?*const fn ([*]const u8, usize) callconv(.c) void = null,
-    other_ready_arena_fn: ?*const fn (*const anyopaque) callconv(.c) bool = null,
-    off_ledger_resident_bytes_fn: ?*const fn () callconv(.c) u64 = null,
-    loop_flag: loop_spec.LoopSpec = .{},
-    prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null,
-    prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null,
-    server_disk_cache_gb: std.atomic.Value(u32) = .init(no_server_cache_file),
-    server_ram_cache_tenths: std.atomic.Value(u32) = .init(no_server_cache_file),
-    disk_writer_permit_bytes: u64 = DEFAULT_DISK_WRITER_PERMIT_BYTES,
-    ssm_checkpoint_stride: u32 = SSM_CHECKPOINT_STRIDE_DEFAULT,
-    ssm_checkpoint_max: u32 = 16,
-    max_concurrent: u32 = 1,
-    max_concurrent_flag: ?u32 = null,
-    max_concurrent_file: std.atomic.Value(u32) = .init(no_max_concurrent_file),
-    ban_script_flag: ?script_ban.Script = null,
-    ban_script_file: std.atomic.Value(u8) = .init(no_ban_script_file),
-    kv_offload_flag: ?kv_offload_types.Mode = null,
-    kv_offload_dir_flag: ?[]const u8 = null,
-    kv_offload_file: std.atomic.Value(u8) = .init(no_kv_offload_file),
-    kv_offload_dir_mu: std.Io.Mutex = .init,
-    kv_offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined,
-    kv_offload_dir_len: usize = 0,
-    wired_margin_flag_bytes: ?u64 = null,
-    wired_margin_file_gib: std.atomic.Value(u32) = .init(no_wired_margin_file),
-    skip_mem_preflight: std.atomic.Value(bool) = .init(false),
-    prefill_decode_share: f32 = sched_policy.PREFILL_DECODE_SHARE_DEFAULT,
-    prefill_decode_share_explicit: bool = false,
-    thinking_watchdog_chars: std.atomic.Value(usize) = .init(default_thinking_watchdog_chars),
-    /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
-    model_load_generation: std.atomic.Value(u64) = .init(0),
-};
+pub const SharedState = runtime_cells.RuntimeState;
 
-pub const state_cell = shared_cell.Shared(SharedState, "runtime_state", .{});
+pub const state_cell = runtime_cells.runtime_state_cell;
+comptime {
+    std.debug.assert(runtime_cells.prefill_decode_share_default == sched_policy.PREFILL_DECODE_SHARE_DEFAULT);
+}
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -235,8 +169,17 @@ pub fn banScriptFile() ?script_ban.Script {
     return std.enums.fromInt(script_ban.Script, raw);
 }
 
+pub fn setBanScriptFlag(s: ?script_ban.Script) void {
+    shared().ban_script_flag_raw = if (s) |v| @backingInt(v) else null;
+}
+
+pub fn banScriptFlag() ?script_ban.Script {
+    const raw = shared().ban_script_flag_raw orelse return null;
+    return std.enums.fromInt(script_ban.Script, raw);
+}
+
 pub fn activeBanScript() setting_source.Setting(script_ban.Script) {
-    return model_settings.banScript(shared().ban_script_flag, banScriptFile());
+    return model_settings.banScript(banScriptFlag(), banScriptFile());
 }
 
 pub fn setKvOffloadFile(m: ?kv_offload_types.Mode) void {

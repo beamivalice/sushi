@@ -180,7 +180,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
                     .max_slots = max_slots,
                     .max_pages = max_pages,
                     .dir = dir,
-                }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
+                }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
                 step5_offload.registerForModel(st.model.?, rt) catch |err| {
                     rt.destroy();
                     return err;
@@ -264,7 +264,7 @@ pub fn deinit(xfm: Model) void {
 
 fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
     var override_buf: [std.fs.max_path_bytes]u8 = undefined;
-    return @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+    return @import("../disk_placement_client.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
 }
 
 /// Attaches every sparse layer of `req` to `rt` under `req_slot`, starting the slot if inactive.
@@ -370,7 +370,7 @@ pub fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @
 pub fn archWarmMarkerFor(
     scope: [16]u8,
     config: *const Config,
-    engine: ?*const @import("../expert_stream.zig").Engine,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
     joined: usize,
     kv: @import("../kv_quant.zig").KVQuantConfig,
     rates: []const u64,
@@ -813,7 +813,7 @@ test "step5 arch: archWarmMarkerFor distinguishes engine plan.resident, expert_c
     try std.testing.expect(!std.mem.eql(u8, &base_mark, &archWarmMarkerFor(scope, &ssd_cfg, null, 4, kv, &.{ 80, 96 })));
 
     // Engine's resolved `plan.resident` overrides `config.expert_resident` when present.
-    var eng: @import("../expert_stream.zig").Engine = undefined;
+    var eng: @import("../expert_stream_types.zig").Engine = undefined;
     eng.plan = .{
         .expert_bytes = 0,
         .slots_per_layer = 352,

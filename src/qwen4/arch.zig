@@ -484,7 +484,7 @@ fn settleExpertStream(allocator: std.mem.Allocator, xfm: *Trunk) !void {
 
 fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
     var override_buf: [std.fs.max_path_bytes]u8 = undefined;
-    return @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+    return @import("../disk_placement_client.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
 }
 
 pub fn deinit(xfm: Model) void {
@@ -1320,7 +1320,7 @@ fn writeGroupedTrellisTestFixture(dir: std.Io.Dir) !void {
 test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads before setVisitSchedule, and reconfig/kld stay in sync" {
     const t = std.testing;
     const a = t.allocator;
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
 
     var tmp = t.tmpDir(.{});

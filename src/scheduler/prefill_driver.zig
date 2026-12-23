@@ -14,20 +14,20 @@ const cache_stats = @import("../cache_stats.zig");
 const err_name = @import("../err_name.zig");
 const generate_mod = @import("../generate.zig");
 const io_util = @import("../io_util.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
 const model_handle = @import("../model_handle.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const mtp_plan = @import("../mtp_plan.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const prefix_ops = @import("prefix_ops.zig");
 const slot_exit = @import("slot_exit.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const prefill_job = @import("../prefill_job.zig");
 const prefill_plan = @import("../prefill_plan.zig");
-const restore_dump = @import("../restore_dump.zig");
+const restore_dump = @import("../restore_dump_client.zig");
 const restore_tape_emit = @import("../restore_tape_emit.zig");
 const sampler = @import("../sampler.zig");
 const sched_policy = @import("../sched_policy.zig");
@@ -587,7 +587,12 @@ pub fn restoreLookup(
         slot.vision_key,
         slot.media_start,
         slot.media_chain,
-        if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &lk.mtp_base, .head = mtp_head } else null) else null,
+        if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{
+            .cache = k,
+            .base_pos = &lk.mtp_base,
+            .head_arch = if (mtp_head) |h| h.arch else null,
+            .head_ptr = if (mtp_head) |h| h.toOpaque() else null,
+        } else null) else null,
         @intFromPtr(slot.raw),
         slot.skipPrefixCache(),
         live_shared.items,

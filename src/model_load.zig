@@ -39,12 +39,12 @@ const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
 const gpu_mem = @import("gpu_mem.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const arch_state = @import("arch/handle.zig");
-const tp = @import("tp.zig");
+const tp = @import("tp_types.zig");
 const bills = @import("billing/root.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
@@ -771,7 +771,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         var dir_override_buf: [std.fs.max_path_bytes]u8 = undefined;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(sch.io, &dir_override_buf), &dir_buf);
-        const kvp_fd = @import("kv_offload/store.zig").openKvpDirFd(offload_dir, true) catch |err|
+        const kvp_fd = @import("kv_offload_client.zig").store.openKvpDirFd(offload_dir, true) catch |err|
             return disk_placement.kvOffloadInitError(offload_dir, err);
         _ = std.c.close(kvp_fd);
         const free_bytes: ?u64 = if (disk_placement.volumeSpaceNear(offload_dir)) |v| v.free else null;

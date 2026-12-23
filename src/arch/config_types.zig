@@ -22,7 +22,7 @@ pub const ArchSpec = struct {
 };
 
 /// How a pack stores the routed experts the streamed loader reads.
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, mxfp4_w12 };
+pub const ExpertSource = meta.ExpertSource;
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {

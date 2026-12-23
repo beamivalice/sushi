@@ -1,102 +1,26 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const shared_cell = @import("shared_cell.zig");
 const testing = std.testing;
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const setting_source = @import("setting_source.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-/// One piece of a writer-armed commit: the bytes it stages before its manifest commits. The
-/// commit runs pieces until the entry is whole, so a crash keeps every finished piece.
-pub const FLUSH_PIECE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Guard against a commit that never completes: 64 pieces is 128 GiB, past any tier.
-pub const MAX_FLUSH_PIECES: usize = 64;
-
-/// Free space the tier never uses, for resolution, every store and the report alike. Sizes are binary
-/// (1 GB = 1 GiB), as the flag parser reads them.
-pub const DISK_FREE_RESERVE: u64 = 4 * 1024 * 1024 * 1024;
-
-/// What the volume leaves the tier: free space less the reserve.
-pub fn freeDiskRoom(free_bytes: u64) u64 {
-    return free_bytes -| DISK_FREE_RESERVE;
-}
-
-/// Bytes this tier may occupy given the operator cap (0 = none) and the volume's free space; null when
-/// nothing is left ("do not store"), never 0.
-pub fn diskBudgetFromFreeSpace(operator_cap: u64, free_bytes: u64) ?u64 {
-    const avail = freeDiskRoom(free_bytes);
-    const budget = if (operator_cap == 0) avail else @min(operator_cap, avail);
-    if (budget == 0) return null;
-    return budget;
-}
-
-/// The unnamed SSD budget's ceiling, the slack added to the per-token formula, and the free space it leaves.
-pub const DEFAULT_DISK_CAP: u64 = 20 * 1024 * 1024 * 1024;
-
-pub const DEFAULT_DISK_SLACK: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Which term set the SSD budget.
-pub const DiskBound = enum {
-    formula,
-    cap,
-    free_disk,
-    flag,
-
-    pub fn label(self: DiskBound) []const u8 {
-        return switch (self) {
-            .formula => "the formula",
-            .cap => "20 GB cap",
-            .free_disk => "free disk - 4 GB",
-            .flag => "the flag",
-        };
-    }
-};
-
-/// `bytes` is the budget now; `cap` is the operator's ceiling (the flag, or the formula / 20 GB cap), never
-/// derived from free space, which the tier re-reads before every store.
-pub const DefaultDiskBudget = struct { bytes: u64, bound: DiskBound, cap: u64 };
-
-/// An operator's `--prefix-cache-disk` is the budget as given; unnamed it is
-/// `min(entries x context x bytes_per_token + 2 GB, 20 GB, free + held - 4 GB)`, where `held` is what the tier
-/// already occupies on the volume. Null when that is not positive.
-pub fn resolveDiskBudget(explicit: bool, ask: u64, entries: u32, context: u64, bytes_per_token: u64, free_bytes: u64, held_bytes: u64) ?DefaultDiskBudget {
-    if (explicit) return if (ask == 0) null else .{ .bytes = ask, .bound = .flag, .cap = ask };
-    const formula = @as(u64, entries) *| context *| bytes_per_token +| DEFAULT_DISK_SLACK;
-    const room = freeDiskRoom(free_bytes +| held_bytes);
-    if (room == 0) return null;
-    const cap = @min(formula, DEFAULT_DISK_CAP);
-    var out: DefaultDiskBudget = .{ .bytes = cap, .bound = if (DEFAULT_DISK_CAP < formula) .cap else .formula, .cap = cap };
-    if (room < cap) out = .{ .bytes = room, .bound = .free_disk, .cap = cap };
-    return out;
-}
-
-fn toGb(bytes: u64) f64 {
-    return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
-}
-
-/// The startup line for the SSD tier: the sizing terms and the bound that set the number.
-/// `ask_source` names where an explicit number came from: the launch flag or the settings file.
-pub fn allocatingDiskLine(buf: []u8, plan: DefaultDiskBudget, entries: u32, context: u64, bytes_per_token: u64, dir: []const u8, ask_source: []const u8) []const u8 {
-    const text = if (plan.bound == .flag)
-        std.fmt.bufPrint(buf, "Allocating {d:.1} GB SSD for the prefix cache ({s}) at {s}", .{ toGb(plan.bytes), ask_source, dir })
-    else
-        std.fmt.bufPrint(buf, "Allocating {d:.1} GB SSD for the prefix cache ({d} entries x {d} tokens x {d:.1} KB + 2 GB; bound: {s}) at {s}", .{ toGb(plan.bytes), entries, context, @as(f64, @floatFromInt(bytes_per_token)) / 1024.0, plan.bound.label(), dir });
-    return text catch buf[0..0];
-}
-
-/// The per-turn usage line, also what the web page shows.
-pub fn diskUsageLine(buf: []u8, used: u64, budget: u64, entries: u64) []const u8 {
-    return std.fmt.bufPrint(buf, "[disk-cache] usage {d:.2} / {d:.1} GB, {d} entries", .{ toGb(used), toGb(budget), entries }) catch buf[0..0];
-}
-
-/// The startup line when no SSD budget remains; `off_by` names the source of an explicit 0, which is a request, not a shortage.
-pub fn diskOffLine(buf: []u8, free_bytes: u64, dir: []const u8, off_by: ?[]const u8) []const u8 {
-    if (off_by) |source| return std.fmt.bufPrint(buf, "SSD prefix cache OFF: set to 0 by {s}", .{source}) catch buf[0..0];
-    return std.fmt.bufPrint(buf, "SSD prefix cache OFF: {d:.1} GB free at {s} leaves nothing after the 4 GB reserve", .{ toGb(free_bytes), dir }) catch buf[0..0];
-}
+pub const FLUSH_PIECE_BYTES = prefix_policy.FLUSH_PIECE_BYTES;
+pub const MAX_FLUSH_PIECES = prefix_policy.MAX_FLUSH_PIECES;
+pub const DISK_FREE_RESERVE = prefix_policy.DISK_FREE_RESERVE;
+pub const freeDiskRoom = prefix_policy.freeDiskRoom;
+pub const diskBudgetFromFreeSpace = prefix_policy.diskBudgetFromFreeSpace;
+pub const DEFAULT_DISK_CAP = prefix_policy.DEFAULT_DISK_CAP;
+pub const DEFAULT_DISK_SLACK = prefix_policy.DEFAULT_DISK_SLACK;
+pub const DiskBound = prefix_policy.DiskBound;
+pub const DefaultDiskBudget = prefix_policy.DefaultDiskBudget;
+pub const resolveDiskBudget = prefix_policy.resolveDiskBudget;
+pub const allocatingDiskLine = prefix_policy.allocatingDiskLine;
+pub const diskUsageLine = prefix_policy.diskUsageLine;
+pub const diskOffLine = prefix_policy.diskOffLine;
 
 /// `volumeSpace` of the nearest existing ancestor: the cache directory is created on first store.
 pub fn volumeSpaceNear(path: []const u8) ?VolumeSpace {
@@ -150,18 +74,8 @@ extern "c" fn statfs(path: [*:0]const u8, buf: *DarwinStatfs) c_int;
 
 extern fn sushi_volume_free_for_use(path: [*:0]const u8) u64;
 
-pub const VolumeSpace = struct { free: u64, total: u64 };
-
-pub const CacheVolume = struct {
-    path: []u8,
-    name: ?[]u8 = null,
-    space: ?VolumeSpace = null,
-
-    pub fn deinit(self: CacheVolume, allocator: std.mem.Allocator) void {
-        allocator.free(self.path);
-        if (self.name) |name| allocator.free(name);
-    }
-};
+pub const VolumeSpace = prefix_policy.VolumeSpace;
+pub const CacheVolume = prefix_policy.CacheVolume;
 
 /// The volume of the cache root, probed on the HTTP connection thread.
 pub fn cacheVolume(allocator: std.mem.Allocator) !CacheVolume {
@@ -238,17 +152,16 @@ fn freeForUse(granted: u64, total: u64, statfs_free: u64) u64 {
 
 /// How a `DiskTier` asks what the volume has left. Injectable: with the live probe hard-wired
 /// every SSD-first test asserted a property of the tester's free disk space.
-pub const SpaceProbeFn = *const fn (path: []const u8) ?VolumeSpace;
+pub const SpaceProbeFn = prefix_policy.SpaceProbeFn;
 
 /// Test hook, armed through `DiskTier.armTestSpace`.
 pub var test_space: ?VolumeSpace = null;
 
 pub var test_qsa_overlay_mismatch = false;
 
-pub const SharedState = struct {
-    test_ssm_write_qsa_aux: bool = false,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "disk_placement_state", .{});
+const kv_cells = @import("kv_cache_io_cells.zig");
+pub const SharedState = kv_cells.DiskPlacementSharedState;
+pub const state_cell = kv_cells.disk_placement_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -267,22 +180,8 @@ pub fn testSpaceProbe(path: []const u8) ?VolumeSpace {
 /// (unless it is empty or contains only genuine legacy sushi cache metadata/namespaces).
 pub const CACHE_ROOT_SENTINEL = ".sushi-kv-cache-root";
 
-/// True when `name` is an entry directory created by sushi: `e<digits>` (e.g. `e1`, `e42`).
-pub fn isEntryDirName(name: []const u8) bool {
-    if (name.len < 2 or name[0] != 'e') return false;
-    for (name[1..]) |c| if (!std.ascii.isDigit(c)) return false;
-    return true;
-}
-
-/// True when `name` is a private tier root created by `ownPrivateRoot`: `p<pid>-<seq>`.
-pub fn isPrivateRootName(name: []const u8) bool {
-    if (name.len < 4 or name[0] != 'p') return false;
-    const dash = std.mem.indexOfScalar(u8, name[1..], '-') orelse return false;
-    if (dash == 0 or dash + 2 >= name.len) return false;
-    for (name[1 .. 1 + dash]) |c| if (!std.ascii.isDigit(c)) return false;
-    for (name[2 + dash ..]) |c| if (!std.ascii.isDigit(c)) return false;
-    return true;
-}
+pub const isEntryDirName = prefix_policy.isEntryDirName;
+pub const isPrivateRootName = prefix_policy.isPrivateRootName;
 
 /// True when `dir_name` inside `base` looks like an existing sushi prefix-cache namespace
 /// (holds `.lock`, `index.json`, a `v/` CAS layer, or an `e<digits>` entry with `meta.json`/`tokens.bin`).
@@ -687,7 +586,7 @@ pub fn tierBytes(io: std.Io, base_dir: []const u8, fingerprint: []const u8) u64 
 }
 
 /// Inodes already counted: chunk sharing hard-links one file into several entries.
-pub const InodeSet = std.AutoHashMap(std.Io.File.INode, void);
+pub const InodeSet = prefix_policy.InodeSet;
 
 /// Bytes of the regular files directly inside `dir_abs` whose inode `seen` has not counted yet.
 pub fn dirBytes(io: std.Io, dir_abs: []const u8, seen: *InodeSet) u64 {
@@ -965,26 +864,10 @@ fn cacheBaseDir(allocator: std.mem.Allocator, home: ?[]const u8, override: ?[]co
     return std.fmt.allocPrint(allocator, "{s}/.sushi/kv-cache", .{home orelse return error.NoHome});
 }
 
-pub const ns_name_len = 16;
-
-/// A namespace directory is `<16 lowercase hex>`, the model fingerprint (`modelFingerprint`).
-pub fn isNamespaceName(name: []const u8) bool {
-    if (name.len != ns_name_len) return false;
-    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
-    return true;
-}
-
-pub fn namespaceId(name: []const u8) ?u64 {
-    if (!isNamespaceName(name)) return null;
-    return std.fmt.parseInt(u64, name, 16) catch null;
-}
-
-/// The namespace a tier root lives in: `<base>/<fp>` or, for a private root, `<base>/<fp>/p<pid>-<n>`.
-/// 0 when the root is not under a namespace directory.
-pub fn namespaceOfRoot(root: []const u8, private_root: bool) u64 {
-    const dir = if (private_root) std.fs.path.dirname(root) orelse return 0 else root;
-    return namespaceId(std.fs.path.basename(dir)) orelse 0;
-}
+pub const ns_name_len = prefix_policy.ns_name_len;
+pub const isNamespaceName = prefix_policy.isNamespaceName;
+pub const namespaceId = prefix_policy.namespaceId;
+pub const namespaceOfRoot = prefix_policy.namespaceOfRoot;
 
 fn testTmpRoot(tmp: *std.testing.TmpDir, io: std.Io, buf: []u8) ![]const u8 {
     const n = try tmp.dir.realPath(io, buf);

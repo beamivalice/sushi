@@ -13,6 +13,7 @@ const unit_call = @import("unit_call.zig");
 const cooler_call = @import("cooler_call.zig");
 
 const tensor = @import("tensor.zig");
+const cooler_cells = @import("cooler_cells.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const plan_api = @import("tensor/plan/plan_api.zig");
 const timeline = @import("timeline_trace.zig");
@@ -544,7 +545,7 @@ pub fn verifyExports() void {
     }
 }
 
-const cooler_cells = .{
+const cooler_cells_list = .{
     tensor.op_count_cell,
     tensor.expected_refusal_tls,
     tensor.side_cache_enrolled_cell,
@@ -552,10 +553,10 @@ const cooler_cells = .{
     plan_api.shared_tail_cell,
     pipeline_manifest.state_cell,
     pipeline_manifest.active_pack_catalog_tls,
-};
+} ++ cooler_cells.cells;
 
 fn keepShared() callconv(.c) void {
-    shared_cell.keepAll(cooler_cells);
+    shared_cell.keepAll(cooler_cells_list);
     if (comptime @import("build_options").test_seams) tensor.test_state_cell.keep();
 }
 
@@ -582,8 +583,8 @@ const test_fns = if (@import("build_options").test_seams) struct {
 pub fn exportAll() void {
     comptime {
         verifyExports();
-        shared_cell.validateRegistry(cooler_cells);
-        for (cooler_cells) |Cell| {
+        shared_cell.validateRegistry(cooler_cells_list);
+        for (cooler_cells_list) |Cell| {
             _ = &Cell.keep;
         }
         if (unit_split.export_cooler) {

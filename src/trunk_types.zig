@@ -14,7 +14,7 @@ const expert_geometry = @import("expert_geometry.zig");
 const imatrix_types = @import("imatrix_types.zig");
 
 /// Type-erased handle to `trunk.Trunk` across vtable and unit boundaries.
-pub const TrunkOpaque = opaque {};
+pub const TrunkOpaque = handles.TrunkOpaque;
 
 pub const ShapeKey = struct {
     dims: [8]c_int = @splat(0),
@@ -64,18 +64,7 @@ pub const QSA_MAX_COMPRESS_RATIO = prefix_aux.QSA_MAX_COMPRESS_RATIO;
 pub const QSA_RING_ROWS = prefix_aux.QSA_RING_ROWS;
 
 /// Where a hybrid restore puts its recurrent state: the slot's SSM entries, or the state an arch owns.
-pub const Recurrent = union(enum) {
-    none,
-    ssm: []SSMCacheEntry,
-    arch: handles.PrefixState,
-
-    pub fn hybrid(self: Recurrent) bool {
-        return self != .none;
-    }
-    pub fn ssmEntries(self: Recurrent) ?[]SSMCacheEntry {
-        return if (self == .ssm) self.ssm else null;
-    }
-};
+pub const Recurrent = @import("arch/prefix_vtable.zig").Recurrent;
 
 /// Layer-output capture request: intermediate layer OUTPUTS, `hidden_states[i+1]`
 /// semantics (the residual stream AFTER layer `ids[k]` completes, before the

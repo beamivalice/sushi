@@ -78,7 +78,7 @@ pub const Stats = struct {
 pub const SharedState = struct {
     process: Stats = .{},
 };
-pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "disk_write_stats_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.kv_cache_io, SharedState, "disk_write_stats_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

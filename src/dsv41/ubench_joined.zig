@@ -262,7 +262,7 @@ fn sampleForward(s: *Sample, _: usize) !f64 {
     var ids: [max_total_rows]u32 = undefined;
     const total_rows = s.totalRows();
     const start = mlx.engine.stats();
-    var clock = @import("../expert_stream/metrics.zig").Clock.init();
+    var clock = @import("../expert_stream_types.zig").Clock.init();
     var elapsed: u64 = 0;
     for (0..s.steps) |step| {
         for (ids[0..total_rows]) |*id| id.* = s.prng.random().uintLessThan(u32, s.vocab);

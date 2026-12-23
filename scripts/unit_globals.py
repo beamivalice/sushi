@@ -33,6 +33,8 @@ DEFAULT_OWNERS = (
     "text_chat",
     "engram",
     "media",
+    "kv_cache_io",
+    "expert_io_tp",
     "cooler",
     "trellis",
     "qwen4",

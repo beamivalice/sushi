@@ -8,7 +8,7 @@ const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("tensor.zig");
-const expert_io = @import("expert_io.zig");
+const expert_io = @import("expert_io_types.zig");
 const safetensors = @import("safetensors.zig");
 const status = @import("status.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -56,14 +56,14 @@ fn shardAbortVote(self: ShardExchange, gpa: std.mem.Allocator, err: anyerror) an
 }
 
 pub fn tpShardExchange() ?ShardExchange {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     if (!@hasDecl(tp, "allGatherBytes")) return null;
     if (!tp.on() or !tp.configured()) return null;
     return .{ .rank = tp.shared().rank, .size = tp.shared().size, .all_gather = gatherTpBytes };
 }
 
 fn gatherTpBytes(_: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     try tp.waitWorkerIdle();
     var gathered = try tp.allGatherBytes(gpa, local, max_peer_bytes);
     if (gathered.size != tp.shared().size) {

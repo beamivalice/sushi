@@ -3,8 +3,8 @@
 //! compile unit can run `ClearRequest` without pulling the host HTTP stack.
 const std = @import("std");
 const log = @import("log.zig");
-const disk_placement = @import("disk_placement.zig");
-const prefix_store = @import("prefix/store.zig");
+const disk_placement = @import("disk_placement_client.zig");
+const prefix_store = @import("prefix_store_client.zig");
 const prefix_cache_ops_types = @import("prefix_cache_ops_types.zig");
 const split = @import("unit_split.zig");
 const scheduler_call = @import("scheduler_call.zig");

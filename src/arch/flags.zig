@@ -12,7 +12,7 @@
 //!   `settings_kv_quant_ignored`: the arch's lines and refusals where it differs from the shared rule;
 //! - `serve` (`install`, `uninstall`) and `warm` (`bytes`, `total`): the MLX-side hooks `arch/serve.zig` reaches.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const model = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -130,11 +130,8 @@ pub fn bootLines(config: *const model.ModelConfig, use: LaunchFlagUse, out: *[ma
 
 pub const MtpDepthCap = config_types.MtpDepthCap;
 
-pub const RefusalBufs = struct {
-    mtp_depth: [192]u8 = undefined,
-    loop: [192]u8 = undefined,
-};
-pub const refusal_bufs_tls = shared_cell.SharedThreadLocal(RefusalBufs, "arch_flags_refusal_bufs", .{});
+pub const RefusalBufs = runtime_cells.ArchFlagsRefusalBufs;
+pub const refusal_bufs_tls = runtime_cells.arch_flags_refusal_bufs_tls;
 
 fn mtpDepthRefusal(vt: *const vtable.ArchVTable, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
     const f = vt.flags.mtp_depth_cap orelse return null;

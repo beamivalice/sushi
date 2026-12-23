@@ -9,8 +9,8 @@ const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
 const model_handle = @import("../model_handle.zig");
 const generate = @import("../generate.zig");
-const pc = @import("../prefix_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const sampler = @import("../sampler_types.zig");
 

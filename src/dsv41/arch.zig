@@ -12,7 +12,7 @@ const bills_ledger = @import("../billing/ledger_plan.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
@@ -304,7 +304,7 @@ pub fn archWarmMarker(
     scope: [16]u8,
     config: *const Config,
     m: *const @import("dsv41_types.zig").Model,
-    engine: ?*const @import("../expert_stream.zig").Engine,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
     stq: ?*const @import("dsv41_types.zig").StqStreamOpaque,
     width: usize,
 ) [16]u8 {
@@ -1011,7 +1011,7 @@ test "dsv41 arch: reconfigLoopParams rolls back schedule install and clear durin
 fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     const t = std.testing;
     const dsv41_model = @import("dsv41_forward_call.zig");
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
     xfm.cache = try @import("../kv_cache.zig").KVCache.init(t.allocator, 0);
     defer xfm.cache.deinit();

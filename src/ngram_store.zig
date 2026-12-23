@@ -1,7 +1,7 @@
 //! BF16 safetensors n-gram embedding table store (`Bf16NgramStore`).
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("expert_io.zig");
+const io_mod = @import("expert_io_types.zig");
 const engram_store = @import("engram_store_types.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;

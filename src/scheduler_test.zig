@@ -242,7 +242,7 @@ test "a cancelled prefill with no Generator commits its forwarded prefix, pad-on
         slot.cache_key = 0;
         slot.cache = try KVCache.init(testing.allocator, 2);
         defer slot.cache.deinit();
-        try prefix_cache_mod.testFillCache(&slot.cache, s, 2, 600);
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&slot.cache, s, 2, 600);
         commitSlotIfApplicable(&sch, &slot);
         try testing.expectEqual(before + @intFromBool(c.committed), model.prefix_cache.?.entries.items.len);
         if (c.committed) try testing.expectEqual(c.forwarded, model.prefix_cache.?.entries.items[before].tokens.len);
@@ -3420,8 +3420,8 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
-    prefix_cache_mod.restore_move_override = true;
-    defer prefix_cache_mod.restore_move_override = null;
+    prefix_cache_mod.shared().restore_move_override = true;
+    defer prefix_cache_mod.shared().restore_move_override = null;
 
     var xfm = testTrunk("");
     xfm.config.num_hidden_layers = 1;
@@ -3440,7 +3440,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     {
         var seed = try KVCache.init(allocator, 1);
         defer seed.deinit();
-        try prefix_cache_mod.testFillCache(&seed, s, 1, toks.len);
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&seed, s, 1, toks.len);
         for (seed.entries) |*e| {
             if (e.keys.array.ctx != null) _ = mlx.mlx_array_eval(e.keys.array);
             if (e.values.array.ctx != null) _ = mlx.mlx_array_eval(e.values.array);
@@ -3540,7 +3540,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     _ = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null);
     slot_a.restored_entry = id_e;
     try testing.expect(slot_a.cache.hasSharedView());
-    try prefix_cache_mod.testFillCache(&slot_a.cache, s, 1, 1);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&slot_a.cache, s, 1, 1);
     try testing.expect(!slot_a.cache.hasSharedView());
     sp_b.reset(&sv_b, &sched_hooks.prefill_hooks);
     try testing.expectEqual(PrefillStep.done, try sp_b.restore(&host_b, &sv_b));
@@ -3618,7 +3618,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     }
 
     for ([_]*Slot{ slot_term, slot_cull, slot_fail, slot_retry }) |sl| {
-        try prefix_cache_mod.testFillCache(&sl.cache, s, 1, 4);
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&sl.cache, s, 1, 4);
         sl.cache.entries[0].shared_view = true;
     }
     const sp_retry = try slotPrefillOf(&sch, slot_retry);
@@ -3676,7 +3676,7 @@ test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_
         sch.deinitCleanupQueueForTest();
     }
 
-    try prefix_cache_mod.testFillCache(&slot.cache, s, 1, 8);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&slot.cache, s, 1, 8);
     const host = sched_hooks.prefillHost(&sch);
     const sv = sched_hooks.slotPrefillView(slot);
     const sp = try SlotPrefill.of(&host, &sv);
@@ -5687,7 +5687,7 @@ test "slot_exit: postPrefillTerminalWith, deferred_finish_error cleanup, and can
         .was_pad_only = true,
     };
     defer pslot.cache.deinit();
-    try prefix_cache_mod.testFillCache(&pslot.cache, s, 2, 512);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&pslot.cache, s, 2, 512);
     const pv = pslot.view();
     slot_exit.finalizeSlotOnce(sch.host(), &pv, .{ .commit = true, .release = true, .release_reason = "cancelled" }, null);
     try testing.expect(pslot.prefix_committed);

@@ -527,7 +527,7 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     }
 
     log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
-    runtime_state.shared().disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
+    runtime_state.shared().disk_writer_permit_bytes = @import("prefix_policy.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 }
 
 /// Heap-allocated primary model CPU state (`ModelConfig`, `Tokenizer`, `ChatConfig`).

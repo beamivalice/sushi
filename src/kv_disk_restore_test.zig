@@ -1257,8 +1257,8 @@ test "DiskTier: concurrent commit thinning, ssm_budget, and held-point pruning s
     const base = try tmpRoot(&tmp, io, &buf);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     var dummy: u8 = 0;
@@ -1475,8 +1475,8 @@ test "DiskTier: PointRead rejects a grown segment whose row count does not match
     _ = try tier.fs.saveSafetensorsBytesNow(g1_path, img, .ssm);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     var dummy: u8 = 0;
@@ -1521,8 +1521,8 @@ test "DiskTier: dropSuperseded and concurrent commit spare restoring off-grid po
     try testing.expectEqualSlices(u32, &.{ 512, 600, 700 }, tier.entries.items[0].ssm_positions);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     var dummy: u8 = 0;
@@ -1602,8 +1602,8 @@ test "DiskTier: endPoint on points_hold_state skips stub chunk reads, resets cac
     try testing.expectEqual(@as(usize, 8), tier.entries.items[0].chunk_bytes.len);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     var dummy: u8 = 0;
@@ -1809,7 +1809,7 @@ test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint r
     defer arena_state.deinit();
     const ScratchSink = struct {
         arena: std.mem.Allocator,
-        fn dest(ctx: *anyopaque, _: usize, _: u1, _: usize, t: vt.Named) anyerror!?[]u8 {
+        fn dest(ctx: *anyopaque, _: usize, _: u1, _: usize, t: vt.Named) @import("err_name.zig").Result(?[]u8) {
             const s_ptr: *@This() = @ptrCast(@alignCast(ctx));
             var n: usize = switch (t.dtype) {
                 .bool_, .uint8, .int8 => 1,
@@ -1818,7 +1818,7 @@ test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint r
                 .uint64, .int64, .float64, .complex64 => 8,
             };
             for (t.shape) |d| n *= @intCast(d);
-            return try s_ptr.arena.alloc(u8, n);
+            return if (s_ptr.arena.alloc(u8, n)) |dst| .of(dst) else |e| .fail(e);
         }
     };
     var scratch: ScratchSink = .{ .arena = arena_state.allocator() };

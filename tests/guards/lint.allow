@@ -225,7 +225,7 @@ arch-test-scope src/expert_plan.zig:exl3_expert_bytes_at_the_MiMo_K2_5_geometry_
 arch-test-scope src/expert_store.zig:DeepSeek_expert_keys_round_trip_and_the_layout_claims_only_the_trunk_s_experts shared code tested at dsv41 geometry
 arch-test-scope src/expert_store.zig:layout_resolution_is_qwen4_exp_only__the_same_index_declares_nothing_for_another_arch shared code tested at qwen4 geometry
 arch-test-scope src/expert_store.zig:qwen4_is_an_expert_streaming_architecture_and_unknown_names_are_not shared code tested at qwen4 geometry
-arch-test-scope src/expert_stream/store.zig:real_qwen_expert_store_spans_and_source_bytes_are_exact shared code tested at qwen4 geometry
+arch-test-scope src/expert_stream_test.zig:real_qwen_expert_store_spans_and_source_bytes_are_exact shared code tested at qwen4 geometry
 arch-test-scope src/expert_stream_test.zig:expert_stream_original_MiMo_source_warms_exact_MXFP4_bytes shared code tested at mimo2 geometry
 arch-test-scope src/fp8_block.zig:fp8_block_direct_GEMV_keeps_each_row_s_one_row_arithmetic_up_to_8_rows_at_MiMo_s_trunk_shapes shared code tested at mimo2 geometry
 arch-test-scope src/kld.zig:kld____qwen_gdn_16_stores_the_GDN_state_in_bf16__32_is_the_default_width shared code tested at qwen4 geometry

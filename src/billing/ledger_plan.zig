@@ -2,14 +2,14 @@
 //! (MLX-free, host tier). Rank 4 leaf in the bills DAG: imports only `ledger.zig`, `machine.zig`,
 //! and `policy.zig` (never `budget.zig`, `static_bill.zig`, or `root.zig`).
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const metrics = @import("../status.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const ledger_mod = @import("ledger.zig");
@@ -810,12 +810,8 @@ pub fn ledgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64,
     return t.at(bills_policy.warmReach(config, chunk));
 }
 
-pub const SharedState = struct {
-    per_request_chunk_override: ?bool = null,
-    adaptive_chunk_override: ?bool = null,
-    context_bills_priced: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "billing_ledger_plan_state", .{});
+pub const SharedState = runtime_cells.BillingLedgerPlanState;
+pub const state_cell = runtime_cells.billing_ledger_plan_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

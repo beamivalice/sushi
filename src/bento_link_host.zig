@@ -1,9 +1,10 @@
 //! Thin host module for `bento` under `-Dunits=true`.
 //!
-//! Owns `shared_all` cells (since `bento_main.zig` has no `sushi_unit`), re-exports the minimal
-//! Cooler/arch/manifest surface `bento_main.zig` needs, and wires `arch/units_link` for
-//! `qwen4` + `dsv41` so `bento` links the exact same `{cooler, exl3, qwen4, dsv41, bento}.o`
-//! units compiled for `sushi` with zero second compilation.
+//! Re-exports the minimal Cooler/arch/manifest surface `bento_main.zig` needs (all shared cells
+//! live in `shared_cells.o`, `cooler.o`, `trellis.o`, `kv_cache_io.o`, and `expert_io_tp.o`),
+//! and wires `arch/units_link` for `qwen4` + `dsv41` so `bento` links the exact same
+//! `{shared_cells, cooler, trellis, kv_cache_io, expert_io_tp, qwen4, dsv41, bento}.o` units
+//! compiled for `sushi` with zero second compilation.
 const build_options = @import("build_options");
 pub const tensor = @import("tensor.zig");
 pub const io_util = @import("io_util.zig");
@@ -17,7 +18,6 @@ pub const arch_config = @import("arch/config.zig");
 pub const cli_error = @import("cli_error.zig");
 pub const engine_digest_abi = @import("engine_digest_abi.zig");
 pub const version_abi = @import("version_abi.zig");
-pub const shared_all = @import("shared_all.zig");
 pub const bento_cli = @import("bento_abi.zig").cli;
 
 const UnitEntry = unit_call.Entry;

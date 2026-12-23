@@ -4,7 +4,7 @@
 //! Every case is one `[pipelines]` line.
 const std = @import("std");
 const build_options = @import("build_options");
-const shared_cell = @import("../shared_cell.zig");
+const cooler_cells = @import("../cooler_cells.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
@@ -72,7 +72,7 @@ pub fn addCommonWarmScope(
     scope: [16]u8,
     joined: usize,
     kv: ?kv_quant.KVQuantConfig,
-    engine: ?*const @import("../expert_stream.zig").Engine,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
     config: *const ModelConfig,
 ) void {
     d.add(scope_label, &scope);
@@ -209,9 +209,17 @@ pub const SharedState = struct {
     root_hook: ?std.Io.Dir = null,
     state: LoadPipelines = .{},
 };
-pub const state_cell = shared_cell.Shared(SharedState, "arch_cooler_pipelines_state", .{});
-pub inline fn shared() *SharedState {
-    return state_cell.get();
+pub const state_cell = cooler_cells.arch_cooler_pipelines_state_ptr_cell;
+pub fn shared() *SharedState {
+    const slot = state_cell.get();
+    if (slot.load(.acquire)) |p| return @ptrCast(@alignCast(p));
+    const st = std.heap.c_allocator.create(SharedState) catch @panic("OOM");
+    st.* = .{};
+    if (slot.cmpxchgStrong(null, @ptrCast(st), .acq_rel, .acquire)) |existing| {
+        std.heap.c_allocator.destroy(st);
+        return @ptrCast(@alignCast(existing.?));
+    }
+    return st;
 }
 
 /// The root directory the process was given (`manifest.setRootFromHome`), made if it is missing. `reason` names why
@@ -1161,7 +1169,7 @@ pub const EnvelopeStreaming = struct {
     /// (`!plan.resident and layerResident(li)`). Always 0 on full-resident or all-streamed loads so their keys stay unchanged.
     resident_layer_hash: u64 = 0,
 
-    pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream.zig").Engine) EnvelopeStreaming {
+    pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream_types.zig").Engine) EnvelopeStreaming {
         var res_hash: u64 = 0;
         if (engine) |e| if (!e.plan.resident) {
             var h: u64 = 0xcbf29ce484222325;
@@ -1181,7 +1189,7 @@ pub const EnvelopeStreaming = struct {
             .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
             .drop_n = if (engine) |e| e.geometry.drop_n else 0,
             .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
-            .pick_tolerance_on = @import("../expert_plan.zig").shared().pick_tolerance > 0,
+            .pick_tolerance_on = @import("../expert_plan_types.zig").shared().pick_tolerance > 0,
             .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
             .resident_layer_hash = res_hash,
         };

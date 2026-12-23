@@ -6,13 +6,13 @@
 //! (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_trellis`). Never
 //! imports `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const cells = @import("../expert_io_tp_cells.zig");
 const fill_marks = @import("../fill_marks.zig");
 const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const io_mod = @import("../expert_io.zig");
-const quant = @import("../expert_quant.zig");
+const quant = @import("../expert_store.zig");
 const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
@@ -33,30 +33,9 @@ const FillTxn = txn_mod.FillTxn;
 const PrefillTask = prefetch_mod.PrefillTask;
 const Ragged = sushi_trellis.Ragged;
 
-/// Cooperative fill-wait yield hook armed by the scheduler around a streamed model's prefill or decode forward.
-/// When an SSD fill is in flight and another resident model has ready narrow decoding slots, the inference thread
-/// suspends the active execution context and runs hosted narrow decode ticks of that other model until the fill
-/// completes or no ready hosted slots remain. Zero overhead when unarmed or when `has_ready` returns false.
-pub const FillWaitHook = struct {
-    ctx: *anyopaque,
-    host_model: usize,
-    has_ready: *const fn (*anyopaque, usize) bool,
-    /// Runs one hosted narrow decode tick of another model and returns its wall-clock duration in nanoseconds,
-    /// or null if no eligible hosted slot ran.
-    yield_tick: *const fn (*anyopaque, usize) ?u64,
-    /// Reports wall-clock nanoseconds by which hosted ticks extended a fill wait past the background SSD read.
-    note_overshoot: ?*const fn (*anyopaque, u64) void = null,
-};
-
-pub const FillWaitGuard = struct {
-    prev: ?FillWaitHook,
-
-    pub fn end(self: FillWaitGuard) void {
-        active_fill_wait_hook_tls.get().* = self.prev;
-    }
-};
-
-pub const active_fill_wait_hook_tls = shared_cell.SharedThreadLocal(?FillWaitHook, "expert_stream_fill_wait_hook", null);
+pub const FillWaitHook = cells.FillWaitHook;
+pub const FillWaitGuard = cells.FillWaitGuard;
+pub const active_fill_wait_hook_tls = cells.expert_stream_fill_wait_hook_tls;
 
 pub fn armFillWaitHook(hook: FillWaitHook) FillWaitGuard {
     const slot = active_fill_wait_hook_tls.get();
