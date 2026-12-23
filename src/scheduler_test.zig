@@ -1822,6 +1822,89 @@ test "prefillPhases aborts immediately on cancel in encode, plan, and retried re
     try expectError(error.Cancelled, sp.phases(&host, &sv));
 }
 
+test "prefillPhases initializes MediaEncode before begin() when entering encode" {
+    const allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    model.vision_encoder = null;
+    var sch = submitTestScheduler(allocator, 2);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(allocator);
+
+    const dm = try allocator.create(vision_queue.DeferredMedia);
+    dm.* = .{
+        .allocator = allocator,
+        .images = try allocator.dupe(chat_mod.ImageData, &.{.{ .pixels = "\x01", .width = 1, .height = 1 }}),
+        .videos = try allocator.alloc(chat_mod.VideoData, 0),
+        .blocks = try allocator.dupe(vision_queue.MediaBlock, &.{.{ .kind = .image, .rows = 1 }}),
+    };
+    const slot = try sch.submit(.{
+        .model = &model,
+        .prompt_ids = &.{ 1, 2 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+        .deferred_media = dm,
+    });
+    defer {
+        closePrefill(slot);
+        sch.complete(slot);
+        sch.deinitCleanupQueueForTest();
+    }
+    _ = sch.pending.orderedRemove(0);
+    const host = sched_hooks.prefillHost(&sch);
+    const sv = sched_hooks.slotPrefillView(slot);
+    const sp = try SlotPrefill.of(&host, &sv);
+
+    // Without `sp.media = .{}`, entering `.encode` calls `MediaEncode.begin()` on an undefined
+    // handle: `SIGSEGV` reproduces in `ReleaseFast` inside `sushi_media_mediaEncode_end`, while
+    // the `prefill_driver` sentinel test catches the regression deterministically in `Debug`.
+    sp.phase = .encode;
+    try expectError(error.MediaRefused, sp.phases(&host, &sv));
+    const refusal = slot.media_refusal orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, refusal.text(), "VisionEncoderNotLoaded") != null);
+    sp.reset(&sv, host.hooks);
+    try testing.expect(sp.media == null);
+}
+
+test "MediaEncode.begin releases live handle when called twice on initialized wrapper" {
+    const allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    const ctx: vision_queue.EncodeContext = .{
+        .allocator = allocator,
+        .io = testing.io,
+    };
+    const target: vision_queue.EncodeTarget = .{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = null,
+    };
+    const images = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 1, .height = 1 }};
+    const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 1 }};
+    const dm: vision_queue.DeferredMedia = .{
+        .allocator = allocator,
+        .images = &images,
+        .videos = &.{},
+        .blocks = &blocks,
+    };
+
+    var media: vision_queue.MediaEncode = .{};
+    defer media.end();
+    try media.begin(ctx, target, &dm, 0, .{});
+    try testing.expect(media.handle != null);
+    // Calling begin() a second time on the live wrapper must end the first handle without leaking
+    // its heap struct or pix/vids/order slices under testing.allocator.
+    try media.begin(ctx, target, &dm, 0, .{});
+    try testing.expect(media.handle != null);
+    media.end();
+    try testing.expect(media.handle == null);
+}
+
 test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode share on mid-prefill cancel" {
     const allocator = testing.allocator;
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
