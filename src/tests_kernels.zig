@@ -52,6 +52,7 @@ test {
     _ = @import("tensor_util.zig");
     _ = @import("moe_gqmv.zig");
     _ = @import("moe_router.zig");
+    _ = @import("router_pf_nax.zig");
     _ = @import("moe_stream_compute.zig");
     _ = @import("mtp_dense_rows.zig");
     _ = @import("mtp_qmv.zig");

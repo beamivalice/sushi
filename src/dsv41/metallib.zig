@@ -2606,18 +2606,6 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
-        .name = "dsv41_gate_logits_nax",
-        .nax = true,
-        .header = if (custom.is_codegen) metal_def.NAX_HEADER ++ "\n" ++ k.VEC_LOAD_HEADER else "",
-        .source = if (custom.is_codegen) k.GATE_LOGITS_NAX_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = fix(.bfloat16) },
-            .{ .name = "w", .ty = fix(.bfloat16) },
-        },
-        .outputs = &.{.{ .name = "logits", .ty = fix(.float32) }},
-        .params = &.{},
-    },
-    .{
         .name = "dsv41_hc_fn_split",
         .source = if (custom.is_codegen) k.HC_FN_SPLIT_SOURCE else "",
         .inputs = &.{

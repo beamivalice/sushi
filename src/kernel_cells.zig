@@ -139,6 +139,17 @@ pub const VerifyMoeState = struct {
 };
 pub const verify_moe_state_cell = shared_cell.SharedOwned(.shared_cells, VerifyMoeState, "verify_moe_state", .{});
 
+// ── router_pf_nax.zig ──
+pub const RouterPfNaxState = struct {
+    env_cached: std.atomic.Value(i8) = .init(-1),
+    kernel: ?*anyopaque = null,
+    override: ?bool = null,
+    calls: usize = 0,
+    announced: bool = false,
+    ready_cache: [2]u8 = .{ 0, 0 },
+};
+pub const router_pf_nax_state_cell = shared_cell.SharedOwned(.shared_cells, RouterPfNaxState, "router_pf_nax_state", .{});
+
 pub const cells = .{
     forward_diag_state_cell,
     moe_gqmv_state_cell,
@@ -152,4 +163,5 @@ pub const cells = .{
     imatrix_state_cell,
     trunk_state_cell,
     verify_moe_state_cell,
+    router_pf_nax_state_cell,
 };

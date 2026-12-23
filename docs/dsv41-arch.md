@@ -100,7 +100,7 @@ DeepSeek-V4.1 is a causal encoder-decoder by architecture definition:
 ### Prefill width & row independence
 
 - **Cooler static chunking:** `bills.fixStaticPrefillChunk` fixes one chunk size at load (`default_chunk = 2,048`, auto-eligible up to `ledgerWideChunkMax = 8,192` when budget permits, hard ceiling `widest_chunk = 16,384`; `--prefill-chunk-max` / `--prefill-chunk-min` override).
-- **Fixed router tile (`gate_tile_rows = 2,048`):** dense router projections launch with the 2,048-row tile/k-split (`matmulRowsAs`) so routing logits do not shift with chunk width.
+- **Fixed router tile (`gate_tile_rows = 2,048`):** wide BF16 router projections (`rows > NARROW_ROWS`) dispatch shared `sushi_router_pf_nax` on `matrix_g17` (`SUSHI_ROUTER_PF_NAX=0` disables), keeping bit-exact width invariance across `L`; non-NAX fallback (`gateLogitsWide`) launches with the 2,048-row tile/k-split (`matmulRowsAs`).
 - **Attention span (`attn_span = 256`):** attention scores only each row's picked keys (`prefillScoreHeadDim = 0`), so dense score-sheet narrowing never applies.
 
 <a id="prefill-pipeline"></a>

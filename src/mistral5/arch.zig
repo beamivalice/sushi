@@ -354,6 +354,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("block", tag);
     }
     if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| d.add("SUSHI_M5_GREEDY_HEAD", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_GATE_NAX")) |v| d.add("SUSHI_M5_GATE_NAX", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_NAX_MIN_ROWS")) |v| d.add("SUSHI_M5_NAX_MIN_ROWS", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_UP_NSG")) |v| d.add("SUSHI_M5_P1_UP_NSG", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_DOWN_NSG")) |v| d.add("SUSHI_M5_P1_DOWN_NSG", std.mem.span(v));

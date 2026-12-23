@@ -4308,3 +4308,38 @@ test "expert stream MXFP4 header spans and fills preserve native bytes" {
         at += len;
     }
 }
+
+test "expert stream drop mask follows wide prefill and decode logits dtype" {
+    try mlx.requireGpu();
+    const drop = @import("expert_drop.zig");
+    var bits = [_][drop.words]u64{@splat(0)};
+    bits[0][0] = 2;
+    const set = drop.DropSet{ .allocator = std.testing.allocator, .n = 1, .first_layer = 0, .rows = &bits, .source = &.{} };
+    var engine: Engine = undefined;
+    engine.geometry = .{ .layers = 1, .experts = 2, .hidden = 2, .intermediate = 1, .drop = &set };
+    engine.allocator = std.testing.allocator;
+    engine.s = mlx.gpuStream();
+    engine.drop_masks = &.{};
+    defer {
+        for (engine.drop_masks) |m| if (m.ctx != null) {
+            _ = mlx.mlx_array_free(m);
+        };
+        engine.allocator.free(engine.drop_masks);
+    }
+    const f32_first = (try engine.dropMask(0, .float32)).?;
+    const bf16_first = (try engine.dropMask(0, .bfloat16)).?;
+    const f32_second = (try engine.dropMask(0, .float32)).?;
+    const bf16_second = (try engine.dropMask(0, .bfloat16)).?;
+    try std.testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(f32_first));
+    try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(bf16_first));
+    try std.testing.expectEqual(f32_first.ctx, f32_second.ctx);
+    try std.testing.expectEqual(bf16_first.ctx, bf16_second.ctx);
+
+    // Under an active D97 plan, cached slots hit and an uncached dtype reuses a cached mask without PlanEscape.
+    const plan_api = @import("tensor/plan/plan_api.zig");
+    const saved = plan_api.current().*;
+    defer plan_api.current().* = saved;
+    plan_api.current().* = .{ .mode = .wide };
+    try std.testing.expectEqual(f32_first.ctx, (try engine.dropMask(0, .float32)).?.ctx);
+    try std.testing.expect((try engine.dropMask(0, .float16)) != null);
+}

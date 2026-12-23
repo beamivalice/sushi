@@ -357,6 +357,15 @@ fn warmMoeAndGdpPipelines(
         const gl = try moe_mod.gateLogits(sc, gw);
         defer api.free(gl);
         try api.evalAll(&.{gl});
+        if (has_g17 and moe_mod.gateNaxOn()) {
+            const sc_nax = try api.zeros(&.{ 64, 64 }, .bfloat16);
+            defer api.free(sc_nax);
+            const gw_nax = try api.zeros(&.{ 64, 64 }, .bfloat16);
+            defer api.free(gw_nax);
+            const gl_nax = try moe_mod.gateLogitsNax(sc_nax, gw_nax);
+            defer api.free(gl_nax);
+            try api.evalAll(&.{gl_nax});
+        }
 
         if (resident_exp_count > 0 and c.moe.top_k > 0 and c.moe.top_k <= moe_mod.max_top_k and
             c.moe.routed_scale > 0 and std.math.isFinite(c.moe.routed_scale))

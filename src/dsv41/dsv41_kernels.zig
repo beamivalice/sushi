@@ -11,6 +11,7 @@ const sc_mod = @import("dsv41_scope.zig");
 const types = @import("dsv41_types.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const nax_gate = @import("../nax_gate.zig");
+const router_pf_nax = @import("../router_pf_nax.zig");
 const device = @import("sushi_device");
 const metal_def = @import("../metal_def.zig");
 pub const hck = @import("../hc_kernels.zig");
@@ -377,37 +378,24 @@ var gate_def = Def{ .name = "dsv41_gate", .ins = &.{ "x", "w" }, .outs = &.{"log
 
 /// Wide NAX router logits `[L, E]` f32 from `x` `[L, D]` bf16 and `w` `[E, D]` bf16:
 /// 4 simdgroups (`128` threads) tile `BM=64 x BN=64` outputs (`32x32` per SG) over `BK=64` K-steps via
-/// `matmul2d(32, 32, 64, false, true, false, multiply_accumulate)` (exact bf16*bf16 products accumulated in FP32).
-/// Full tiles stream directly from device tensors (zero TG staging, zero K-loop barriers); a short last row tile
-/// stages only zero-padded X in TG (8 KiB) and streams W, keeping the identical BK=64 K-reduction so every row is
-/// width-invariant bit-for-bit. Expert or K tails (`E % 64`, `D % 64`, independent of `L`) take a KT=32 staged walk.
-pub const GATE_LOGITS_NAX_SOURCE = arch_msl.k.GATE_LOGITS_NAX_SOURCE;
-
-var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = metal_def.NAX_HEADER ++ "\n" ++ VEC_LOAD_HEADER };
-
-/// Test seam for the NAX wide router logits kernel (`null` = ON).
+/// Wide Metal 4 NAX router logits via the shared `sushi_router_pf_nax` kernel (`src/router_pf_nax.zig`).
+/// Test seam for the NAX wide router logits kernel (`null` = follow `router_pf_nax.enabled()`).
 pub const SharedState = types.KernelsSharedState;
 pub const state_cell = types.kernels_state_cell;
 pub const shared = types.kernelsShared;
 
 pub fn gateNaxOn() bool {
-    return shared().gate_nax_override orelse true;
+    return shared().gate_nax_override orelse router_pf_nax.enabled();
 }
 
 /// Whether `gateLogitsNax` serves `x` `[L, D]` and `w` `[E, D]` on NAX hardware with exact bf16*bf16->f32 precision.
 pub fn gateLogitsNaxFits(x: A, w: A) bool {
-    return nax_gate.verifyQmmNaxAvailable() and
-        mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(w) == .bfloat16 and
-        dim(x, 0) > 0 and dim(x, 1) > 0 and dim(w, 0) > 0 and dim(x, 1) % 8 == 0;
+    return mlx.mlx_array_dtype(x) == .bfloat16 and router_pf_nax.fitsRowMajor(x, w, 1);
 }
 
 /// Wide NAX router logits `[L, E]` f32 from `x` `[L, D]` bf16 and `w` `[E, D]` bf16.
 pub fn gateLogitsNax(sc: *Scope, x: A, w: A) !A {
-    const L = dim(x, 0);
-    const E = dim(w, 0);
-    var o: [1]A = undefined;
-    try launch(sc, &gate_logits_nax_def, &.{ x, w }, &.{.{ .shape = &.{ ci(L), ci(E) }, .dt = .float32 }}, .{ ((E + 63) / 64) * 128, (L + 63) / 64, 1 }, .{ 128, 1, 1 }, &.{}, &.{}, &o);
-    return o[0];
+    return sc.keep(try router_pf_nax.matmulRowMajorDirect(sc.s, x, w));
 }
 var route_def = Def{ .name = "dsv41_route", .ins = &.{ "logits", "bias", "scal" }, .outs = &.{ "idx", "wts" }, .source = ROUTE_SOURCE };
 var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bias", "scal", "z", "eps" }, .outs = &.{ "idx", "wts", "pre", "post", "comb" }, .source = ROUTE_SPLIT_SOURCE };
