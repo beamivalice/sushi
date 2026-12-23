@@ -388,7 +388,7 @@ test "HotPrefixCache: restore dump writes named tensors and is a no-op when unse
     var live = pcBuildQsaHybrid(s, 8, 100.0);
     defer pcFreeQsaHybrid(&live);
 
-    restore_dump.dump_restore_override = null;
+    restore_dump.shared().dump_restore_override = null;
     try testing.expectEqual(@as(?u64, null), restore_dump.dumpRestoreIfEnabled(&cache, &live, s, .{
         .kind = "restore",
         .pos = 8,
@@ -400,8 +400,8 @@ test "HotPrefixCache: restore dump writes named tensors and is a no-op when unse
     var buf: [512]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &buf);
     const dir = buf[0..root_len];
-    restore_dump.dump_restore_override = dir;
-    defer restore_dump.dump_restore_override = null;
+    restore_dump.shared().dump_restore_override = dir;
+    defer restore_dump.shared().dump_restore_override = null;
     const n = restore_dump.dumpRestoreIfEnabled(&cache, &live, s, .{
         .kind = "restore",
         .pos = 8,

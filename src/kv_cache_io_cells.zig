@@ -45,6 +45,14 @@ pub const DiskPlacementSharedState = struct {
 };
 pub const disk_placement_state_cell = shared_cell.SharedOwned(.kv_cache_io, DiskPlacementSharedState, "disk_placement_state", .{});
 
+pub const RestoreDumpSharedState = struct {
+    dump_restore_override: ?[]const u8 = null,
+    dump_seq: std.atomic.Value(u64) = .init(0),
+    dump_dir_cached: ?[]const u8 = null,
+    dump_dir_read: bool = false,
+};
+pub const restore_dump_state_cell = shared_cell.SharedOwned(.kv_cache_io, RestoreDumpSharedState, "restore_dump_state", .{});
+
 pub const cells = .{
     kv_disk_fs_delete_failures_cell,
     kv_disk_index_cut_write_failures_cell,
@@ -52,5 +60,6 @@ pub const cells = .{
     kv_disk_restore_state_cell,
     prefix_cache_state_cell,
     disk_placement_state_cell,
+    restore_dump_state_cell,
     disk_write_stats.state_cell,
 };
