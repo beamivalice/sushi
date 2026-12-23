@@ -2921,6 +2921,7 @@ pub const EnvelopeKeyInput = struct {
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
     qsa_nax_enabled: bool = true,
+    qsa_nax_sym_i8_enabled: bool = true,
     int8_nax_flags: u8 = 0,
     qsa_score_sheet_budget: u64 = 0,
     qsa_score_fused_configured: bool = true,
@@ -3059,6 +3060,7 @@ pub fn envelopeKeyForOffload(
         .qsa_gather_flags = @as(u8, @intFromBool(qwen4_forward.qsaBatchedGatherOn(1))) |
             (@as(u8, @intFromBool(qwen4_forward.qsaBatchedGatherOn(2))) << 1),
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
+        .qsa_nax_sym_i8_enabled = qwen4_qsa_gather.qsaNaxSymI8Enabled(),
         .int8_nax_flags = int8NaxFlags(),
         .qsa_score_sheet_budget = qwen4_forward.qsaScoreSheetBudget(),
         .qsa_score_fused_configured = qwen4_forward.qsaScoreFusedConfigured(),
@@ -3174,6 +3176,10 @@ test "qwen4 plan: envelopeKey normalizes joined, ids_cap, and logits_rows" {
     zero.ids_cap = 0;
     zero.logits_rows = 0;
     try t.expectEqualSlices(u8, &envelopeKey(neg), &envelopeKey(zero));
+
+    var sym_off = base;
+    sym_off.qsa_nax_sym_i8_enabled = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(sym_off)));
 }
 
 test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {

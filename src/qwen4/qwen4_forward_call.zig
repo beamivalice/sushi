@@ -124,6 +124,7 @@ pub const qsaGatherEnabled = attn_call.qsaGatherEnabled;
 pub const qsaBatchedGatherOn = attn_call.qsaBatchedGatherOn;
 pub const qsaBatchedGatherFloor = attn_call.qsaBatchedGatherFloor;
 pub const qsaNaxEnabled = attn_call.qsaNaxEnabled;
+pub const qsaNaxSymI8Enabled = attn_call.qsaNaxSymI8Enabled;
 pub const qsaScoreFusedActiveFor = attn_call.qsaScoreFusedActiveFor;
 pub const qsaScoreFusedConfigured = attn_call.qsaScoreFusedConfigured;
 pub const qsaScoreSheetBudget = attn_call.qsaScoreSheetBudget;

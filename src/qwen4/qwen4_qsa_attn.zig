@@ -1407,7 +1407,7 @@ pub fn qsaPackedGatherServesView(view: *const DenseKVView, gqa: c_int, seq_len: 
     if (!view.has_quant_triple or seq_len <= 0 or kv < seq_len or kb <= 0 or ratio <= 0) return false;
     if (qsaPackedGatherServes(seq_len, kv, kb, ratio)) return true;
     return gqa > 8 and gqa <= 16 and view.scheme == .sym_i8 and view.bits == 8 and view.group_size == 16 and
-        trunk_mod.verifyQmmNaxAvailable() and qwen4_qsa_gather.qsaNaxEnabled();
+        trunk_mod.verifyQmmNaxAvailable() and trunk_mod.qsaNaxOsOk() and qwen4_qsa_gather.qsaNaxSymI8Enabled();
 }
 
 /// One batched call serves every slot in the group with the SAME arm (the
@@ -4825,8 +4825,28 @@ test "sym_i8 packed prefill respects the QSA NAX gate, gqa > 8 paired boundary, 
     // GQA 8 keeps paired BF16 NAX (`sushi_qsa_nax_precise`) at <= 64k and takes direct sym_i8 NAX past 64k.
     try std.testing.expect(!qsaPackedGatherServesView(&view, 8, 4096, 65536, 512, 4));
     try std.testing.expect(qsaPackedGatherServesView(&view, 8, 4096, 65537, 512, 4));
-    // GQA 12 (unpaired BF16) takes direct sym_i8 NAX at <= 64k when NAX is available.
-    try std.testing.expectEqual(trunk_mod.verifyQmmNaxAvailable() and qwen4_qsa_gather.qsaNaxEnabled(), qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4));
+    // GQA 12 (unpaired BF16) takes direct sym_i8 NAX at <= 64k when sym_i8 NAX is available.
+    try std.testing.expectEqual(
+        trunk_mod.verifyQmmNaxAvailable() and trunk_mod.qsaNaxOsOk() and qwen4_qsa_gather.qsaNaxSymI8Enabled(),
+        qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4),
+    );
+    // Flipping sym_i8 NAX probe off disables sym_i8 packed gather without disabling affine/BF16 qsaNaxEnabled().
+    if (trunk_mod.verifyQmmNaxAvailable() and trunk_mod.qsaNaxOsOk()) {
+        const saved_fail = qwen4_qsa_gather.qsa_nax_probe_fail_override;
+        const saved_flip = qwen4_qsa_gather.qsa_nax_probe_flip_sym_i8;
+        defer {
+            qwen4_qsa_gather.qsa_nax_probe_fail_override = saved_fail;
+            qwen4_qsa_gather.qsa_nax_probe_flip_sym_i8 = saved_flip;
+            qwen4_qsa_gather.qsaNaxProbeReset();
+        }
+        qwen4_qsa_gather.qsa_nax_probe_fail_override = false;
+        qwen4_qsa_gather.qsa_nax_probe_flip_sym_i8 = true;
+        qwen4_qsa_gather.qsaNaxProbeReset();
+        try qwen4_qsa_gather.qsaNaxArm(mlx.gpuStream());
+        try std.testing.expect(qwen4_qsa_gather.qsaNaxEnabled());
+        try std.testing.expect(!qwen4_qsa_gather.qsaNaxSymI8Enabled());
+        try std.testing.expect(!qsaPackedGatherServesView(&view, 12, 4096, 65536, 512, 4));
+    }
     // Beyond sym_i8 NAX gqa cap (> 16), keep <= 64k on dense rebuild.
     try std.testing.expect(!qsaPackedGatherServesView(&view, 24, 4096, 65536, 512, 4));
 }

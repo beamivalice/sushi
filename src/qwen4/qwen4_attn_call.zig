@@ -36,6 +36,7 @@ pub const HostPolicySigs = struct {
     pub const qsaBatchedGatherOn = fn (c_int) bool;
     pub const qsaBatchedGatherFloor = fn (c_int, bool) c_int;
     pub const qsaNaxEnabled = fn () bool;
+    pub const qsaNaxSymI8Enabled = fn () bool;
     pub const qsaScoreFusedActiveFor = fn (c_int, c_int, c_int) bool;
     pub const qsaScoreFusedConfigured = fn () bool;
     pub const qsaScoreSheetBudget = fn () u64;
@@ -94,6 +95,9 @@ pub fn qsaBatchedGatherFloor(seq_len: c_int, quantized: bool) c_int {
 }
 pub fn qsaNaxEnabled() bool {
     return callPolicy("qsaNaxEnabled", .{});
+}
+pub fn qsaNaxSymI8Enabled() bool {
+    return callPolicy("qsaNaxSymI8Enabled", .{});
 }
 pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
     return callPolicy("qsaScoreFusedActiveFor", .{ batch, n_idx, idx_hd });
