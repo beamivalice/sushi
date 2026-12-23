@@ -2368,7 +2368,10 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const picks = try sc.astype(topk, .int32);
     // When prefill queries reuse the compressed KV cache >= 4x (`L > 16` excludes decode), unpack `codes`/`scales`
     // once in a coalesced sweep (`dsv41_dequant_comp_fp4`, `D` in `{256, 512}`) and run the BF16 kernel.
-    const hoist_ok = if (nax) (attnQtileOn() and attnNaxFits(H, d)) else (attnFusedFits(H, d) and (d == 256 or d == 512));
+    // On NAX GPUs, `MODE == 2` (`fp4_e4m3` NVFP4) runs the zero-hoist inline `unpack_f16` 1-pass `half x half`
+    // kernel directly (1.23x faster than hoisted BF16 KT=32, zero 128 MiB hoist buffer). Keep BF16 hoisting for
+    // non-NAX M1-M4 Macs and `fp4_ue8m0` (`MODE == 1`, whose E8M0 scale exceeds FP16 range).
+    const hoist_ok = if (nax) (mode != .fp4_e4m3 and attnQtileOn() and attnNaxFits(H, d)) else (attnFusedFits(H, d) and (d == 256 or d == 512));
     if (hoist_ok and dt == .bfloat16 and dequantCompFp4GroupFits(d, group) and L > 16 and K > 0 and nc > 0 and nc <= hoistFp4MaxNc() and L * K >= 4 * nc) {
         const comp_bf = try dequantCompFp4(sc, codes, scales, d, group, mode, dt);
         const hoist_def: *Def = if (nax) &attn_nax_kt32_def else &attn_fused_def;

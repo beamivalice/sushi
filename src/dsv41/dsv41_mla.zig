@@ -2948,6 +2948,8 @@ fn tryHoistFp4Comp(
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return none;
     const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse return none);
     const pk = comp_ref.pack orelse return none;
+    // On NAX GPUs, `fp4_e4m3` NVFP4 uses the zero-hoist inline `unpack_f16` kernel (1.23x faster than hoisted BF16 KT=32).
+    if (pk.mode == .fp4_e4m3) return none;
     if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) return none;
     const nc_total = (p0 + L) / ly.ratio;
     if (nc_total == 0 or comp_ref.buf.array.ctx == null or comp_ref.sbuf.array.ctx == null) return none;

@@ -75,7 +75,7 @@ Replaces BF16 weight materialization + GEMM (`fp8_block`) and stock `mlx_quantiz
 ### DeepSeek-V4.1 Wide-Span Attention & Off-NAX Trellis
 
 - **`dsv41_attn_fused` / `_fp4` / `dsv41_attn_nax` (`src/dsv41/dsv41_kernels.zig`):** 1 TG per `(query row, 16 heads)`, 8 SGs × 64 channels = 512, online f32 `exp2` softmax with sink, optional fused `Epilogue` (`attnEpilogueFits`: head width multiple of 256 — activation round, inverse tail RoPE, FP8/ue8m0 round-trip, `[og, L, H*D/og]` layout).
-  - `_fp4` decodes picked FP4 rows directly into register fragments; when `L > 16` rows reuse picks `>= 4x`, `attnFusedPacked` dequantizes live rows once (`dsv41_dequant_comp_fp4`) and runs the bf16 kernel.
+  - `_fp4` decodes picked FP4 rows directly into register fragments; outside the NAX NVFP4 path, when `L > 16` rows reuse picks `>= 4x`, `attnFusedPacked` dequantizes live rows once (`dsv41_dequant_comp_fp4`) and runs the bf16 kernel.
   - `dsv41_attn_nax` (gated by `attnNaxFits` + `arm_trial.run` `attnNaxTrial`) puts keys as scores' left operand so key fragments load once and reuse in `P * V`, splitting `P` into hi+lo bf16 parts (~16 bits; single bf16 is `2^-9`).
 - **M1–M4 Trellis specialization (`src/trellis/sources/kernels_source_{f16,fused}.zig`, `src/trellis/sources/policy.zig`):** `SMAT_RUN(MB_R)` hoisted-base GEMM, halved `acc[...][4]` + `half4` loads + 32-bit pointer offsets in decode funnels, and `SIMD_SCALAR_TUNED` (`tgrp = 4, kph = 2`, 128 cols/TG) for dense trunk scalar SIMD (`!nax and !smat`) lift M1 Max PSO `maxThreads` and decode throughput without touching M5 NAX paths.
   - **Apple M1 (`G13`) caveat:** `metal::simdgroup_barrier` does not fence `simdgroup_load` from TG memory on G13 — use `threadgroup_barrier(mem_flags::mem_threadgroup)`.

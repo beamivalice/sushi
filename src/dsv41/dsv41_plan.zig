@@ -1713,8 +1713,9 @@ pub fn effectiveHoistMaxNc(m: *const Model, query_rows: usize) usize {
     if (m.kv_offload != null or !m.qat_on or !m.pack_kv or !m.fused or m.act != .bfloat16) return 0;
     if (c.index_topk == 0 or !dsv41_kernels.dequantCompFp4GroupFits(c.head_dim, 16)) return 0;
     const nax = m.attn_nax and dsv41_kernels.attnNaxFits(c.heads, c.head_dim);
+    // On NAX GPUs, `fp4_e4m3` NVFP4 uses the zero-hoist inline `unpack_f16` kernel; keep BF16 hoist eligibility for non-NAX M1-M4 Macs.
     const hoist_ok = if (nax)
-        dsv41_kernels.attnQtileOn()
+        false
     else
         dsv41_kernels.attnFusedFits(c.heads, c.head_dim) and (c.head_dim == 256 or c.head_dim == 512);
     if (!hoist_ok) return 0;
