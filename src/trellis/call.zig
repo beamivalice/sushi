@@ -142,8 +142,9 @@ pub const kernels = struct {
     pub fn residentGemmVariant(comptime i8_act: bool, comptime pm: bool) struct { slots: *const anyopaque, name: [:0]const u8 } {
         comptime std.debug.assert(@import("build_options").test_seams);
         const name = "sushi_trellis_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
-        const sym = "sushi_trellis_test_resident_gemm_slots_" ++ (if (i8_act) "1" else "0") ++ (if (pm) "1" else "0");
-        return .{ .slots = @ptrCast(@extern(*const fn () callconv(.c) void, .{ .name = sym })), .name = name };
+        if (@inComptime()) return .{ .slots = @ptrCast(name.ptr), .name = name };
+        const Fn = fn (bool, bool) *const anyopaque;
+        return .{ .slots = host.unit_call.callTyped("sushi_trellis_test_residentGemmSlots_" ++ host.unit_call.abiSigHex(Fn), Fn, .{ i8_act, pm }), .name = name };
     }
 
     pub fn activeDecode() format.Decode {
@@ -435,8 +436,9 @@ pub const project_rows = struct {
     pub fn columnVariant(comptime nax: bool) struct { slots: *const anyopaque, name: [:0]const u8 } {
         comptime std.debug.assert(@import("build_options").test_seams);
         const name = "sushi_trellis_rows" ++ (if (nax) "_nax" else "") ++ "_columns";
-        const sym = if (nax) "sushi_trellis_test_column_slots_1" else "sushi_trellis_test_column_slots_0";
-        return .{ .slots = @ptrCast(@extern(*const fn () callconv(.c) void, .{ .name = sym })), .name = name };
+        if (@inComptime()) return .{ .slots = @ptrCast(name.ptr), .name = name };
+        const Fn = fn (bool) *const anyopaque;
+        return .{ .slots = host.unit_call.callTyped("sushi_trellis_test_columnSlots_" ++ host.unit_call.abiSigHex(Fn), Fn, .{nax}), .name = name };
     }
 
     pub fn projectRows(s: Stream, x: Arr, trellis: Arr, suh: Arr, svh: Arr, mode: Mode) anyerror!Arr {

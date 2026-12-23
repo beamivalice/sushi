@@ -866,10 +866,14 @@ pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) bool {
 
 /// Cross-unit test-only hooks/overrides owned by `engram_test.o` under `build_options.test_seams`.
 pub const TestState = struct {
-    on_fcntl_nocache: ?*const fn (fd: c_int, enable: bool) void = null,
+    on_fcntl_nocache: ?*const fn (fd: c_int, enable: bool) callconv(.c) void = null,
     par_threads_override: ?usize = null,
     cache_rows_override: ?u64 = null,
 };
+
+comptime {
+    @import("err_name.zig").assertNoRawErrors(TestState);
+}
 
 pub const test_state_cell = shared_cell.SharedOwned(.engram, TestState, "engram_store_test_state", .{});
 

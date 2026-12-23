@@ -389,10 +389,9 @@ pub const TestPtrs = struct {
 pub fn testPtrs() TestPtrs {
     comptime std.debug.assert(build_options.test_seams);
     if (comptime @import("../unit_split.zig").call_cooler_extern) {
-        const getter = @extern(*const fn (*TestPtrs) callconv(.c) void, .{ .name = "sushi_cooler_test_kernel_ptrs" });
-        var out: TestPtrs = undefined;
-        getter(&out);
-        return out;
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(testPtrs);
+        return uc.callTyped("sushi_cooler_test_kernel_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
     }
     return .{ .grant_cap = &grant_cap, .grant_cap_name = &grant_cap_name };
 }

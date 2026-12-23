@@ -762,8 +762,9 @@ pub const fault = struct {
         if (comptime build_options.test_seams and split.call_cooler_extern) {
             if (!caller_bound) {
                 caller_bound = true;
-                const bind_fn = @extern(*const fn (*mlx.FaultSites) callconv(.c) void, .{ .name = "sushi_cooler_test_bind_fault_sites" });
-                bind_fn(&sites);
+                const uc = @import("../unit_call.zig");
+                const Fn = @TypeOf(bindRemoteSites);
+                uc.callTyped("sushi_cooler_test_bind_fault_sites_" ++ uc.abiSigHex(Fn), Fn, .{&sites});
             }
         }
     }
@@ -2207,7 +2208,6 @@ pub const TestPtrs = struct {
     refused_wide: *?WideRefusal,
     dry_makes: *bool,
     kernel_prof_hook: *?bool,
-    fault_sites: *mlx.FaultSites,
     poison_byte: *?u8,
     arena_check_byte: *?u8,
     arena_check_hits: *u64,
@@ -2219,10 +2219,9 @@ pub const TestPtrs = struct {
 pub fn testPtrs() TestPtrs {
     comptime std.debug.assert(build_options.test_seams);
     if (comptime split.call_cooler_extern) {
-        const getter = @extern(*const fn (*TestPtrs) callconv(.c) void, .{ .name = "sushi_cooler_test_core_ptrs" });
-        var out: TestPtrs = undefined;
-        getter(&out);
-        return out;
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(testPtrs);
+        return uc.callTyped("sushi_cooler_test_core_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
     }
     return .{
         .sealed = &sealed,
@@ -2232,7 +2231,6 @@ pub fn testPtrs() TestPtrs {
         .refused_wide = &refused_wide,
         .dry_makes = &dry_makes,
         .kernel_prof_hook = &kernel_prof_hook,
-        .fault_sites = &fault.sites,
         .poison_byte = &poison.byte,
         .arena_check_byte = &arena_check.byte,
         .arena_check_hits = &arena_check.hits,

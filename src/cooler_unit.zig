@@ -559,17 +559,11 @@ fn keepShared() callconv(.c) void {
     if (comptime @import("build_options").test_seams) tensor.test_state_cell.keep();
 }
 
-fn exportCoreTestPtrs(out: *core.TestPtrs) callconv(.c) void {
-    out.* = core.testPtrs();
-}
-
-fn exportBindFaultSites(p: *tensor.FaultSites) callconv(.c) void {
-    core.fault.bindRemoteSites(p);
-}
-
-fn exportKernelTestPtrs(out: *@import("tensor/kernel.zig").TestPtrs) callconv(.c) void {
-    out.* = @import("tensor/kernel.zig").testPtrs();
-}
+const test_fns = struct {
+    pub const core_ptrs = core.testPtrs;
+    pub const bind_fault_sites = core.fault.bindRemoteSites;
+    pub const kernel_ptrs = @import("tensor/kernel.zig").testPtrs;
+};
 
 pub fn exportAll() void {
     comptime {
@@ -584,9 +578,7 @@ pub fn exportAll() void {
             @export(&keepShared, .{ .name = "sushi_cooler_keep_shared", .visibility = .hidden });
             if (@import("build_options").test_seams) {
                 _ = &tensor.test_state_cell.keep;
-                @export(&exportCoreTestPtrs, .{ .name = "sushi_cooler_test_core_ptrs", .visibility = .hidden });
-                @export(&exportBindFaultSites, .{ .name = "sushi_cooler_test_bind_fault_sites", .visibility = .hidden });
-                @export(&exportKernelTestPtrs, .{ .name = "sushi_cooler_test_kernel_ptrs", .visibility = .hidden });
+                unit_call.exportAllHashed("sushi_cooler_test_", test_fns);
             }
         }
     }

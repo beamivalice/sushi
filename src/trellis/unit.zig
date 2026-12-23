@@ -15,28 +15,20 @@ fn keepShared() callconv(.c) void {
     shared_cell.keepAll(trellis_cells);
 }
 
-fn exportTestSlotMarkers() void {
-    comptime {
+const test_fns = struct {
+    pub fn columnSlots(nax: bool) *const anyopaque {
         const dispatch = @import("project_rows_dispatch.zig");
-        const kernels = @import("expert_trellis_kernels.zig");
-        for ([_]bool{ false, true }) |nax| {
-            const H = struct {
-                fn marker() callconv(.c) void {
-                    @import("std").mem.doNotOptimizeAway(dispatch.columnVariant(nax).slots);
-                }
-            };
-            @export(&H.marker, .{ .name = if (nax) "sushi_trellis_test_column_slots_1" else "sushi_trellis_test_column_slots_0", .visibility = .hidden });
-        }
-        for ([_]bool{ false, true }) |i8_act| for ([_]bool{ false, true }) |pm| {
-            const H = struct {
-                fn marker() callconv(.c) void {
-                    @import("std").mem.doNotOptimizeAway(kernels.residentGemmVariant(i8_act, pm).slots);
-                }
-            };
-            @export(&H.marker, .{ .name = "sushi_trellis_test_resident_gemm_slots_" ++ (if (i8_act) "1" else "0") ++ (if (pm) "1" else "0"), .visibility = .hidden });
-        };
+        return if (nax) @ptrCast(dispatch.columnVariant(true).slots) else @ptrCast(dispatch.columnVariant(false).slots);
     }
-}
+
+    pub fn residentGemmSlots(i8_act: bool, pm: bool) *const anyopaque {
+        const kernels = @import("expert_trellis_kernels.zig");
+        return if (i8_act)
+            (if (pm) @ptrCast(kernels.residentGemmVariant(true, true).slots) else @ptrCast(kernels.residentGemmVariant(true, false).slots))
+        else
+            (if (pm) @ptrCast(kernels.residentGemmVariant(false, true).slots) else @ptrCast(kernels.residentGemmVariant(false, false).slots));
+    }
+};
 
 comptime {
     shared_cell.validateRegistry(trellis_cells);
@@ -45,7 +37,7 @@ comptime {
     }
     if (@import("build_options").test_seams) {
         _ = &@import("types.zig").test_flags_cell.keep;
-        exportTestSlotMarkers();
+        @import("tensor_host").unit_call.exportAllHashed("sushi_trellis_test_", test_fns);
     }
     @export(&keepShared, .{ .name = "sushi_trellis_keep_shared", .visibility = .hidden });
     @import("exports.zig").exportAll();
