@@ -16,7 +16,6 @@ const fp8_int8 = @import("../fp8_int8_nax.zig");
 const nax_gate = @import("../nax_gate.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
-const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
@@ -31,19 +30,15 @@ const FUSED256_MIN_Q_LEN = trunk_mod.FUSED256_MIN_Q_LEN;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const FullAttnWeights = trunk_mod.FullAttnWeights;
 const KVCache = trunk_mod.KVCache;
-const LinearAttnWeights = trunk_mod.LinearAttnWeights;
 const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const ProfClock = trunk_mod.ProfClock;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
-const VerifyProjectionKind = trunk_mod.VerifyProjectionKind;
 const bf16Scalar = trunk_mod.bf16Scalar;
 const constTableAs = trunk_mod.constTableAs;
-const decodeRowsProjection = trunk_mod.decodeRowsProjection;
 const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const fusedSdpaPrefill = trunk_mod.fusedSdpaPrefill;
 const log = trunk_mod.log;
 const standinRef = trunk_mod.standinRef;
-const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
 
 const Qwen4AttnProf = qwen4_common.Qwen4AttnProf;
 const Qwen4Trace = qwen4_common.Qwen4Trace;
@@ -69,27 +64,7 @@ const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
 const qsaSparseAttnServes = qwen4_qsa_attn.qsaSparseAttnServes;
 const qsaVerifyGatherAttn = qwen4_qsa_attn.qsaVerifyGatherAttn;
 
-pub const AttnVerifyInputs = struct {
-    q: mlx.mlx_array = .{},
-    k: mlx.mlx_array = .{},
-    v: mlx.mlx_array = .{},
-
-    pub fn deinit(self: *AttnVerifyInputs) void {
-        inline for (.{ "q", "k", "v" }) |name| {
-            if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
-        }
-    }
-
-    pub fn slice(self: *const AttnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !AttnVerifyInputs {
-        var result: AttnVerifyInputs = .{};
-        errdefer result.deinit();
-        inline for (.{ "q", "k", "v" }) |name| {
-            const value = @field(self, name);
-            try mlx.check(mlx.mlx_slice(&@field(result, name), value, &.{ 0, start, 0 }, 3, &.{ 1, start + width, mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-        }
-        return result;
-    }
-};
+pub const AttnVerifyInputs = qwen4_common.AttnVerifyInputs;
 
 /// Per-row `[B * rd]` f32 `[cos|sin] * mscale` table matching `trunk_kernels.ropeAngleRows`
 /// for single-token batched decode/MTP (`batch_rope_offsets` of length `batch`).
@@ -194,7 +169,7 @@ pub fn qwen4AttnPreQuant(
         .fp8 => |f| f.xq,
     };
     const prof = Qwen4AttnProf.begin(xq_arr, seq_len);
-    defer Qwen4AttnProf.active = false;
+    defer Qwen4AttnProf.setActive(false);
     errdefer Qwen4AttnProf.reset();
 
     const x_shape = [_]c_int{ batch, seq_len, @intCast(self.config.hidden_size) };
@@ -257,7 +232,7 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
         }
     }
     const prof = Qwen4AttnProf.begin(x, seq_len);
-    defer Qwen4AttnProf.active = false;
+    defer Qwen4AttnProf.setActive(false);
     errdefer Qwen4AttnProf.reset();
     const out = try gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, prof);
     if (prof) Qwen4AttnProf.lap(out, .tail);
@@ -499,7 +474,7 @@ fn gatedFullAttnImpl(
     if ((!offload_layer_active or direct_lut_deferred_qsa) and want_qsa and !share_idx_qk) {
         qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
         if (attn_prof) Qwen4AttnProf.lap(if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) qwen4_state.ctxOf(ctx).qsa_blocks else qwen4_state.ctxOf(ctx).qsa_mask, .indexer);
-        if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
+        if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| {
             if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
                 Qwen4Trace.set(&tr.qsa_mask, qwen4_state.ctxOf(ctx).qsa_mask);
             } else if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) {
@@ -610,7 +585,7 @@ fn gatedFullAttnImpl(
         _ = mlx.mlx_array_free(idx_qk_proj.?);
         idx_qk_proj = null;
         if (attn_prof) Qwen4AttnProf.lap(if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) qwen4_state.ctxOf(ctx).qsa_blocks else qwen4_state.ctxOf(ctx).qsa_mask, .indexer);
-        if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
+        if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| {
             if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
                 Qwen4Trace.set(&tr.qsa_mask, qwen4_state.ctxOf(ctx).qsa_mask);
             } else if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) {
@@ -664,7 +639,7 @@ fn gatedFullAttnImpl(
         try mlx.check(mlx.mlx_reshape(&queries.?, q_proj.?, &q_shape, 4, self.s));
     }
 
-    if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
+    if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| {
         Qwen4Trace.set(&tr.q3_raw, q_proj.?);
         Qwen4Trace.set(&tr.k3_raw, k_proj.?);
         Qwen4Trace.set(&tr.v3_raw, v_proj.?);
@@ -1069,8 +1044,8 @@ fn gatedFullAttnImpl(
             k_rope = null;
             _ = mlx.mlx_array_free(v_t.?);
             v_t = null;
-            if (Qwen4AttnProf.active) Qwen4AttnProf.lap(attn_out_off, .qsa);
-            if (layer == 3) if (qwen4_common.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out_off);
+            if (Qwen4AttnProf.isActive()) Qwen4AttnProf.lap(attn_out_off, .qsa);
+            if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out_off);
             return gatedAttnTailWithGatePack(self, &attn_out_off, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
         } else {
             if (offload_prep_single) |*prep| {
@@ -1091,7 +1066,7 @@ fn gatedFullAttnImpl(
     var kv_view = try cache.updatePacked(layer, k_rope.?, v_t.?, self.s, 0);
     defer kv_view.deinit();
     const kv_len = kv_view.kShape()[2];
-    if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
+    if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| {
         try kv_view.dense(self.s);
         Qwen4Trace.set(&tr.q3_rope, q_rope);
         Qwen4Trace.set(&tr.k3_rope, k_rope.?);
@@ -1112,7 +1087,7 @@ fn gatedFullAttnImpl(
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
 
-    if (Qwen4AttnProf.active) {
+    if (Qwen4AttnProf.isActive()) {
         if (kv_view.has_quant_triple) {
             for ([_]mlx.mlx_array{ kv_view.k_triple_q, kv_view.k_triple_scales, kv_view.k_triple_biases, kv_view.v_triple_q, kv_view.v_triple_scales, kv_view.v_triple_biases }) |a| Qwen4AttnProf.sync(a);
         } else {
@@ -1150,7 +1125,7 @@ fn gatedFullAttnImpl(
         // The prefill kernel has no q_len floor of its own; a verify-width
         // selection must never fall into it (it walks the WHOLE cache).
         if (gathered == null and seq_len >= FUSED256_MIN_Q_LEN and qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and !qwen4Standin().attn_sdpa) {
-            const prof = diagEnvOnCached(&qwen4_common.qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
+            const prof = diagEnvOnCached(&qwen4_common.shared().qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
             var clk: ProfClock = undefined;
             if (prof) {
                 try mlx.check(mlx.mlx_array_eval(q_rope));
@@ -1218,9 +1193,9 @@ fn gatedFullAttnImpl(
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
     }
 
-    if (Qwen4AttnProf.active) Qwen4AttnProf.lap(attn_out, .qsa);
+    if (Qwen4AttnProf.isActive()) Qwen4AttnProf.lap(attn_out, .qsa);
 
-    if (layer == 3) if (qwen4_common.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out);
+    if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out);
     return gatedAttnTailWithGatePack(self, &attn_out, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
 }
 
@@ -1353,7 +1328,7 @@ fn applyAttnOutProj(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) 
     return y;
 }
 
-pub const VerifyRowsKind = enum { attention, gdn };
+pub const VerifyRowsKind = qwen4_common.VerifyRowsKind;
 
 // Host grouping is independent of the four KV sets bound per Metal dispatch.
 pub const ATTN_PROJECTED_BATCH_MAX = 16;
@@ -1371,7 +1346,7 @@ pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa
     if (!mlx.streamIsGpu(self.s) or qwen4_state.ofConst(self).model == null) return false;
     const cfg = &self.config;
     if (cfg.head_dim != 256) return false;
-    if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
+    if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.shared().qwen4_trace != null) return false;
     if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled()) return false;
     if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
     const quant = ctx.cache.config.scheme == .affine;
@@ -1864,68 +1839,33 @@ pub fn qwen4AttnProjectedSubBatched(
     }
 }
 
-/// Loop passes feed these projections back into the router. Keep the dynamic
-/// joined pipeline but use the exact row chunks for unstacked banks too.
 pub fn projectJoinedTrellis(self: *Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
-    if (qwen4_state.ofConst(self).loop) |lp| {
-        if (lp.isActive()) return self.qmatmul(x, lin);
-    }
-    return self.qmatmulJoinedTrellis(x, lin);
+    const loop_active = if (qwen4_state.ofConst(self).loop) |lp| lp.isActive() else false;
+    return qwen4_common.projectJoinedTrellisWith(self, x, lin, loop_active);
 }
 
-/// Keep the stacked inputs to repeated loop passes on the solo BF16 path
-/// without disabling the width-independent pipelines for joined rows.
 pub fn projectJoinedStack(self: *Trunk, comptime kind: VerifyRowsKind, joined: mlx.mlx_array, w: anytype, projections: anytype) !bool {
-    const stack = (if (kind == .attention) w.qkv_stack else w.qkvz_stack) orelse return true;
-    const names = if (kind == .attention) .{ "q", "k", "v" } else .{ "qkv", "z" };
-    const dec = self.config.trunk_quant orelse return error.TrunkQuantMissing;
-    const shape = mlx.getShape(joined);
-    const loop = qwen4_state.ofConst(self).loop;
-    var outs: [names.len]mlx.mlx_array = undefined;
-    if (shape[1] > sushi_trellis.project_rows.ROWS_NAX_BF16_MAX and loop != null and loop.?.isActive()) {
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, joined, &.{ shape[1], shape[2] }, 2, self.s));
-        try sushi_trellis.linear.linearSharedWith(self.s, flat, stack, dec, &outs, .{
-            .rows = .{ .exact = true, .wide = true, .i8_row32 = false },
-        });
-        defer for (outs) |out| {
-            _ = mlx.mlx_array_free(out);
-        };
-        inline for (names, outs) |name, out| {
-            try mlx.check(mlx.mlx_reshape(&@field(projections.*, name), out, &.{ 1, shape[1], mlx.getShape(out)[1] }, 3, self.s));
-        }
-    } else {
-        if (!try trunk_stq.sharedProject(self.s, joined, stack, dec, &outs, self.wideRows())) return false;
-        inline for (names, outs) |name, out| @field(projections.*, name) = out;
-    }
-    return true;
+    const loop_active = if (qwen4_state.ofConst(self).loop) |lp| lp.isActive() else false;
+    return qwen4_common.projectJoinedStackWith(self, kind, joined, w, projections, loop_active);
 }
+
+pub const projectRows = qwen4_common.projectRows;
 
 /// `decode`: every input is one slot's single-token tick (`forwardQwen4DecodeRows`), not a verify block.
-pub fn verifyRowsJoined(
+pub fn verifyAttnRowsJoined(
     self: *Trunk,
-    comptime kind: VerifyRowsKind,
     comptime decode: bool,
     inputs: []const mlx.mlx_array,
     entries: []const *SSMCacheEntry,
     ctxs: []const *ForwardCtx,
     generations: []const u64,
     layer: usize,
-    w: switch (kind) {
-        .attention => *const FullAttnWeights,
-        .gdn => *const LinearAttnWeights,
-    },
+    w: *const FullAttnWeights,
 ) !?[]mlx.mlx_array {
     const max_rows = qwen4_common.joinedMaxRows(self.s);
     if (inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows))) return null;
-    // The joined affine kernel and the trellis rows launch both give a row its one-row bytes: one look at the group's
-    // kinds, not a query per projection.
     var trellis = false;
-    inline for (switch (kind) {
-        .attention => .{ "q", "k", "v" },
-        .gdn => .{ "qkv", "z", "a", "b" },
-    }) |name| switch (@field(w, name)) {
+    inline for (.{ "q", "k", "v" }) |name| switch (@field(w, name)) {
         .affine => {},
         .trellis => trellis = true,
         else => return null,
@@ -1939,9 +1879,7 @@ pub fn verifyRowsJoined(
         total += shape[1];
     }
     if (total > max_rows) return null;
-    // Past the rows launch the trellis GEMM serves, in other bytes than a row's own tick.
     if (trellis and sushi_trellis.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
-    // Joined trellis groups run every row total through one pipeline so n=3..15 compiles nothing late.
     const joined_was = sushi_trellis.trunk.joinedRows(trellis);
     defer _ = sushi_trellis.trunk.joinedRows(joined_was);
     const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
@@ -1949,99 +1887,40 @@ pub fn verifyRowsJoined(
     var joined = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(joined);
     try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-    var projections: switch (kind) {
-        .attention => AttnVerifyInputs,
-        .gdn => Trunk.GdnVerifyInputs,
-    } = .{};
+    var projections: AttnVerifyInputs = .{};
     defer projections.deinit();
-    // A trellis part runs the call the row's solo tick runs (a stacked bank where it has one), over every row at once.
-    // A stacked bank the rows outgrow would run its parts alone, in other bytes: the rows then run alone too.
-    if (trellis and !try projectJoinedStack(self, kind, joined, w, &projections)) return null;
-    if (kind == .gdn) {
-        if (w.ab != .absent) {
-            const ab_opt: ?mlx.mlx_array = if (w.ab == .trellis)
-                try projectJoinedTrellis(self, joined, &w.ab)
-            else
-                try projectRows(self.s, decode, .gdn, joined, &w.ab, widths[0..inputs.len]);
-            if (ab_opt) |ab| {
-                projections.a = ab;
-                projections.b = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_array_set(&projections.b, ab));
-            }
-        }
-    }
-    inline for (switch (kind) {
-        .attention => .{ "q", "k", "v" },
-        .gdn => .{ "qkv", "z", "a", "b" },
-    }) |name| {
+    if (trellis and !try projectJoinedStack(self, .attention, joined, w, &projections)) return null;
+    inline for (.{ "q", "k", "v" }) |name| {
         if (@field(projections, name).ctx == null) @field(projections, name) = if (@field(w, name) == .trellis)
             try projectJoinedTrellis(self, joined, &@field(w, name))
         else
-            try projectRows(self.s, decode, switch (kind) {
-                .attention => .attention,
-                .gdn => .gdn,
-            }, joined, &@field(w, name), widths[0..inputs.len]) orelse return null;
+            try projectRows(self.s, decode, .attention, joined, &@field(w, name), widths[0..inputs.len]) orelse return null;
     }
-    // Apply stacked input LoRAs across all joined rows in ONE `loraDown` dispatch.
     if (qwen4_state.ofConst(self).active_lora) |lora| {
-        switch (kind) {
-            .attention => if (lora.hasAttnIn()) {
-                const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.attn_in_a_t);
-                defer _ = mlx.mlx_array_free(mid);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.q, mid, lora.attn_q);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.k, mid, lora.attn_k);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.v, mid, lora.attn_v);
-            },
-            .gdn => if (lora.hasGdnIn()) {
-                const hv: c_int = @intCast(self.config.linear_num_value_heads);
-                if (w.ab != .absent and mlx.getShape(projections.a)[2] == 2 * hv and (lora.gdn_a.present() or lora.gdn_b.present())) {
-                    const ash = mlx.getShape(projections.a);
-                    var a_only = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(a_only);
-                    try mlx.check(mlx.mlx_slice(&a_only, projections.a, &.{ 0, 0, 0 }, 3, &.{ ash[0], ash[1], hv }, 3, &.{ 1, 1, 1 }, 3, self.s));
-                    var b_only = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(b_only);
-                    try mlx.check(mlx.mlx_slice(&b_only, projections.a, &.{ 0, 0, hv }, 3, &.{ ash[0], ash[1], 2 * hv }, 3, &.{ 1, 1, 1 }, 3, self.s));
-                    _ = mlx.mlx_array_free(projections.a);
-                    _ = mlx.mlx_array_free(projections.b);
-                    projections.a = a_only;
-                    projections.b = b_only;
-                }
-                const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.gdn_in_a_t);
-                defer _ = mlx.mlx_array_free(mid);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.qkv, mid, lora.gdn_qkv);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.z, mid, lora.gdn_z);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.a, mid, lora.gdn_a);
-                try qwen4_common.applyStackedMidUpInto(self.s, &projections.b, mid, lora.gdn_b);
-            },
+        if (lora.hasAttnIn()) {
+            const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.attn_in_a_t);
+            defer _ = mlx.mlx_array_free(mid);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.q, mid, lora.attn_q);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.k, mid, lora.attn_k);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.v, mid, lora.attn_v);
         }
     }
     var flat: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     defer for (flat[0..inputs.len]) |value| {
         if (value.ctx != null) _ = mlx.mlx_array_free(value);
     };
-    if (kind == .attention) {
-        try qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, !decode, flat[0..inputs.len]);
-    } else {
-        try qwen4_gdn.gatedDeltaNetProjectedSubBatched(self, inputs, w, entries, generations, widths[0..inputs.len], layer, &projections, !decode, flat[0..inputs.len]);
-    }
-    const out: *const Linear = switch (kind) {
-        .attention => &w.o,
-        .gdn => &w.out,
-    };
+    try qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, !decode, flat[0..inputs.len]);
+    const out: *const Linear = &w.o;
     const flat_vec = mlx.mlx_vector_array_new_data(&flat, inputs.len);
     defer _ = mlx.mlx_vector_array_free(flat_vec);
     var joined_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(joined_flat);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_flat, flat_vec, 1, self.s));
-    var projected = if (out.* == .trellis) try projectJoinedTrellis(self, joined_flat, out) else try projectRows(self.s, decode, kind, joined_flat, out, widths[0..inputs.len]);
+    var projected = if (out.* == .trellis) try projectJoinedTrellis(self, joined_flat, out) else try projectRows(self.s, decode, .attention, joined_flat, out, widths[0..inputs.len]);
     defer if (projected) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const out_lora: ?qwen4_common.LoraGpuPair = if (qwen4_state.ofConst(self).active_lora) |l| switch (kind) {
-        .attention => if (l.attn_o.present()) l.attn_o else null,
-        .gdn => if (l.gdn_out.present()) l.gdn_out else null,
-    } else null;
+    const out_lora: ?qwen4_common.LoraGpuPair = if (qwen4_state.ofConst(self).active_lora) |l| if (l.attn_o.present()) l.attn_o else null else null;
     if (projected != null) if (out_lora) |pair| {
         try qwen4_common.applyStandaloneLoraInto(self.s, &projected.?, joined_flat, pair);
     };
@@ -2066,73 +1945,28 @@ pub fn verifyRowsJoined(
         built += 1;
         offset += widths[i];
     }
-    if (trellis) qwen4_common.trellis_rows_joined +%= 1;
-    if (!decode) switch (kind) {
-        .attention => {
-            qwen4_common.mtp_verify_attn_rows_calls +%= 1;
-            if (projected != null) qwen4_common.mtp_verify_attn_output_calls +%= 1;
-        },
-        .gdn => {
-            qwen4_common.mtp_verify_gdn_rows_calls +%= 1;
-            if (projected != null) qwen4_common.mtp_verify_gdn_output_calls +%= 1;
-        },
-    };
+    if (trellis) qwen4_common.shared().trellis_rows_joined +%= 1;
+    if (!decode) {
+        qwen4_common.shared().mtp_verify_attn_rows_calls +%= 1;
+        if (projected != null) qwen4_common.shared().mtp_verify_attn_output_calls +%= 1;
+    }
     const Once = struct {
-        const tag = kind;
         const mode = decode;
         var logged = false;
     };
     if (!Once.logged) {
         Once.logged = true;
-        log.info("[batched] " ++ switch (kind) {
-            .attention => "attention",
-            .gdn => "GDN",
-        } ++ (if (decode) " decode-row projections engaged (slots={d})\n" else " verify projections engaged (slots={d})\n"), .{inputs.len});
+        log.info("[batched] attention" ++ (if (decode) " decode-row projections engaged (slots={d})\n" else " verify projections engaged (slots={d})\n"), .{inputs.len});
     }
     return result;
 }
 
 pub fn attnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) !?[]mlx.mlx_array {
-    return verifyRowsJoined(self, .attention, true, inputs, entries, ctxs, generations, layer, fa);
+    return verifyAttnRowsJoined(self, true, inputs, entries, ctxs, generations, layer, fa);
 }
 
 pub fn attnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) !?[]mlx.mlx_array {
-    return verifyRowsJoined(self, .attention, false, inputs, entries, ctxs, generations, layer, fa);
-}
-
-pub fn projectRows(s: mlx.mlx_stream, comptime decode: bool, comptime kind: VerifyRowsKind, x: mlx.mlx_array, lin: *const Linear, widths: []const c_int) !?mlx.mlx_array {
-    const pk: VerifyProjectionKind = switch (kind) {
-        .attention => .attention,
-        .gdn => .gdn,
-    };
-    const a = switch (lin.*) {
-        .affine => |a| a,
-        else => return null,
-    };
-    return if (decode) decodeRowsProjection(s, x, a.w, a.s, a.b, widths) else verifyJoinedProjection(s, x, a.w, a.s, a.b, widths, pk);
-}
-
-pub fn gdnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights) !?[]mlx.mlx_array {
-    return verifyRowsJoined(self, .gdn, true, inputs, entries, &.{}, generations, layer, la);
-}
-
-pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights) !?[]mlx.mlx_array {
-    return verifyRowsJoined(self, .gdn, false, inputs, entries, &.{}, generations, layer, la);
-}
-
-// ── GatedDeltaNet (linear attention layers) ──
-
-pub fn gatedDeltaNet(
-    self: *Trunk,
-    x: mlx.mlx_array,
-    la: *const LinearAttnWeights,
-    ssm: *SSMCacheEntry,
-    layer_idx: usize,
-    batch: c_int,
-    seq_len: c_int,
-    is_prefill: bool,
-) !mlx.mlx_array {
-    return qwen4_gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+    return verifyAttnRowsJoined(self, false, inputs, entries, ctxs, generations, layer, fa);
 }
 
 // ── SSD KV-Offload Single-Slot & Batched Helpers ─────────────────────────────────────────────────

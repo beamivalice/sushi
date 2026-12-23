@@ -3,7 +3,6 @@
 //! shared Metal arena `[host ring x 2 | scratch | optional tail alias]`, running both narrow and wide forwards
 //! through `core.beginNarrow` / `core.beginWide`.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../tensor.zig");
 const mlx_pages = @import("../tensor_pages.zig");
 const core = @import("../tensor/core.zig");
@@ -24,7 +23,6 @@ const dsv41_projection = @import("dsv41_forward_call.zig");
 const ablation = @import("../ablation.zig");
 const mla = @import("dsv41_forward_call.zig");
 const store_mod = @import("dsv41_store.zig");
-const dsv41_bill = @import("dsv41_bill.zig");
 const expert_stream = @import("../expert_stream_types.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -88,7 +86,7 @@ pub fn moeI8Bm32WarmEdges(max_rows: usize, experts: u32, topk: c_int, class: exl
 }
 
 pub fn joinedRows(config: *const model.ModelConfig) usize {
-    return dsv41_bill.coolerRows(config).rows;
+    return dsv41_weights.upper.coolerRows(config);
 }
 
 pub const SampleState = store_mod.SampleState;
@@ -1715,8 +1713,9 @@ pub fn effectiveHoistMaxNc(m: *const Model, query_rows: usize) usize {
     if (m.kv_offload != null or !m.qat_on or !m.pack_kv or !m.fused or m.act != .bfloat16) return 0;
     if (c.index_topk == 0 or !dsv41_kernels.dequantCompFp4GroupFits(c.head_dim, 16)) return 0;
     const nax = m.attn_nax and dsv41_kernels.attnNaxFits(c.heads, c.head_dim);
+    // On NAX GPUs, `fp4_e4m3` NVFP4 uses the zero-hoist inline `unpack_f16` kernel; keep BF16 hoist eligibility for non-NAX M1-M4 Macs.
     const hoist_ok = if (nax)
-        dsv41_kernels.attnQtileOn()
+        false
     else
         dsv41_kernels.attnFusedFits(c.heads, c.head_dim) and (c.head_dim == 256 or c.head_dim == 512);
     if (!hoist_ok) return 0;
@@ -2072,11 +2071,10 @@ pub const BorrowMode = arena_host.BorrowMode;
 
 /// Test hook: allow `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route late-compile contracts without artificially forcing SSD streaming.
-/// Stored in `state_cell` (`SharedOwned(.dsv41, ...)`) so cross-domain tests (`test-cooler`) share it with `dsv41_test.o`.
+/// Stored in `state_cell` (`SharedOwned(.dsv41_kld_aux, ...)`) so cross-domain tests (`test-cooler`) share it with `dsv41_kld_aux_test.o`.
 pub inline fn forceAliasForTestPtr() *bool {
     return &shared().force_alias_for_test;
 }
-
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
 pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
     return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, shared().force_alias_for_test);
@@ -2504,12 +2502,8 @@ pub fn runDraftSampled(
 
 /// Tests: grouped DSpark ticks a planned load ran in the wide region, off its narrow plans, and the ticks whose
 /// verify blocks it finished on them (`dsv41_sched.groupForward`).
-pub const SharedState = struct {
-    group_wide_ticks_for_test: usize = 0,
-    group_plan_ticks_for_test: usize = 0,
-    force_alias_for_test: bool = false,
-};
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_plan_state", .{});
+pub const SharedState = dsv41_weights.PlanSharedState;
+pub const state_cell = dsv41_weights.plan_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -2526,6 +2520,46 @@ pub fn groupVerifyMax(m: *const Model) usize {
 
 pub fn probeVerifyRows(m: *const Model, rows: usize) u32 {
     return @intCast(@min(groupVerifyMax(m), rows));
+}
+
+pub fn dryWarmWidePlans(m: *Model, p: *Plans, plans: []const [2]usize, eff_width: usize) !void {
+    const verify_rows = cfg_mod.verify_rows;
+    try p.releaseAliasLease();
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
+    var session = try DrySession.init(m, m.gpa, p.reach);
+    defer session.deinit();
+    const WideKey = struct { rows: usize, n: usize, ced_skip: bool };
+    var seen: std.AutoHashMapUnmanaged(WideKey, void) = .empty;
+    defer seen.deinit(m.gpa);
+    for (plans) |plan_pair| {
+        const chunks = if (plan_pair[1] == 0) plan_pair[0..1] else plan_pair[0..2];
+        var fits = true;
+        for (chunks) |w| if (w > eff_width or w <= verify_rows) {
+            fits = false;
+            break;
+        };
+        if (!fits) continue;
+        var pos: usize = 0;
+        for (chunks, 0..) |w, i| {
+            const ahead_min = if (i + 1 < chunks.len) chunks[i + 1] else 0;
+            const ced_skip = m.ced_split != null and m.cfg.window > 0 and w > m.cfg.window and ahead_min > m.cfg.window;
+            const n_at = @min(pos, p.reach -| w);
+            const key: WideKey = .{ .rows = w, .n = n_at, .ced_skip = ced_skip };
+            const gop = try seen.getOrPut(m.gpa, key);
+            if (!gop.found_existing) {
+                try session.runProbe(.{
+                    .phase = .wide,
+                    .rows = w,
+                    .n = n_at,
+                    .want = .last,
+                    .ced_skip = ced_skip,
+                    .route_spec = m.route_spec,
+                }, .spread);
+            }
+            pos += w;
+        }
+    }
 }
 
 /// Whether the load's grouped DSpark ticks run on its narrow plans: it joins rows inside what the plans measured,
@@ -3481,7 +3515,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     try narrow.finish();
 }
 
-pub const envelope_arch = "dsv41-halves-v4";
+pub const envelope_arch = dsv41_weights.envelope_arch;
 
 pub const VisionEncodeKey = struct {
     quantized: bool = false,
@@ -3736,7 +3770,7 @@ pub fn envelopeKeyFor(
         .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, cache_bias_on, tight_residency),
         .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, true),
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
-        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
+        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("../kv_offload/types.zig").Policy.host_predictive_exact), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,

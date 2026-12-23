@@ -6,6 +6,7 @@ const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
 const rep_stage = @import("../rep_stage.zig");
+const router_pf_nax = @import("../router_pf_nax.zig");
 
 pub const max_experts: c_int = 512;
 pub const max_top_k: u32 = 16;
@@ -285,15 +286,37 @@ fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
+pub fn gateNaxOn() bool {
+    if (!router_pf_nax.enabled()) return false;
+    const v = std.c.getenv("SUSHI_M5_GATE_NAX") orelse return true;
+    const s = std.mem.span(v);
+    return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off");
+}
+
+pub fn gateLogitsNaxFits(shortcut: A, gate: A) bool {
+    const g_dims = api.getShape(gate);
+    if (g_dims.len != 2 or g_dims[0] <= 0 or g_dims[0] > max_experts) return false;
+    return api.dtype(shortcut) == .bfloat16 and router_pf_nax.fitsRowMajor(shortcut, gate, 1);
+}
+
+pub fn gateLogitsNax(shortcut: A, gate: A) !A {
+    const dims = api.getShape(gate);
+    if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts) return error.TensorShape;
+    return router_pf_nax.matmulRowMajorDirect(api.stream(), shortcut, gate);
+}
+
 pub fn gateLogits(shortcut: A, gate: A) !A {
     const dims = api.getShape(gate);
     if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts or dims[1] <= 0 or @rem(dims[1], 4) != 0 or api.dtype(gate) != .bfloat16) return error.TensorShape;
     const t = try mlp.rows(shortcut, dims[1]);
+    const rep = rep_stage.enter(.router);
+    defer rep.end();
+    if (t >= gate_mma_min_rows and gateNaxOn() and gateLogitsNaxFits(shortcut, gate)) {
+        return gateLogitsNax(shortcut, gate);
+    }
     var cfg = gateConfig(dims[0], t);
     try cfg.addOutput(&.{ t, dims[0] }, .float32);
     const kernel = if (t < gate_mma_min_rows) try mlp.kernel(specs[3]) else try mlp.kernel(specs[4]);
-    const rep = rep_stage.enter(.router);
-    defer rep.end();
     return api.launch1(kernel, &.{ shortcut, gate }, &cfg);
 }
 
@@ -972,4 +995,224 @@ test "mistral5 fused gate_logits_router matches unfused bit-for-bit across M=1,4
             );
         }
     }
+}
+
+test "mistral5 gateLogitsNaxFits enforces NAX hardware, shape, and fallback rules" {
+    const dev = @import("sushi_device");
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const x_ok = try api.zeros(&.{ 64, 128 }, .bfloat16);
+    defer api.free(x_ok);
+    const w_ok = try api.zeros(&.{ 128, 128 }, .bfloat16);
+    defer api.free(w_ok);
+    const x_k4 = try api.zeros(&.{ 64, 124 }, .bfloat16);
+    defer api.free(x_k4);
+    const w_k4 = try api.zeros(&.{ 128, 124 }, .bfloat16);
+    defer api.free(w_k4);
+    const x_f32 = try api.zeros(&.{ 64, 128 }, .float32);
+    defer api.free(x_f32);
+    const w_over = try api.zeros(&.{ 513, 128 }, .bfloat16);
+    defer api.free(w_over);
+
+    {
+        const no_nax = dev.forceMatrix(false);
+        defer no_nax.end();
+        try std.testing.expect(!gateLogitsNaxFits(x_ok, w_ok));
+        try @import("../test_expect.zig").expectError(error.TensorUnsupported, gateLogitsNax(x_ok, w_ok));
+    }
+    {
+        const nax = dev.forceMatrix(true);
+        defer nax.end();
+        try std.testing.expect(gateLogitsNaxFits(x_ok, w_ok));
+        try std.testing.expect(!gateLogitsNaxFits(x_k4, w_k4));
+        try std.testing.expect(!gateLogitsNaxFits(x_f32, w_ok));
+        try std.testing.expect(!gateLogitsNaxFits(x_ok, w_over));
+    }
+}
+
+test "mistral5 gateLogitsNax matches FP32 reference across E=128/512, T=1..2048, K-tails, unaligned views, and >FP16 values" {
+    try api.requireGpu();
+    if (!@import("sushi_device").current().has(.matrix_g17)) return error.SkipZigTest;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const a = std.testing.allocator;
+    const t_cases = [_]usize{ 256, 128, 1, 16, 63, 64, 65, 2048 };
+    const shapes = [_]struct { e: usize, k: usize, check_large: bool }{
+        .{ .e = 128, .k = 256, .check_large = true },
+        .{ .e = 512, .k = 256, .check_large = true },
+        .{ .e = 130, .k = 136, .check_large = false },
+    };
+
+    var rng = std.Random.DefaultPrng.init(0x4a_c404c);
+    const r = rng.random();
+    const bf16ToF32 = struct {
+        fn f(bits: u16) f32 {
+            return @bitCast(@as(u32, bits) << 16);
+        }
+    }.f;
+
+    for (shapes) |sh| {
+        const max_t: usize = if (sh.check_large) 2048 else 128;
+        const w_buf = try a.alloc(u16, sh.e * sh.k);
+        defer a.free(w_buf);
+        const x_buf = try a.alloc(u16, max_t * sh.k);
+        defer a.free(x_buf);
+        for (w_buf) |*v| {
+            const f: f32 = @as(f32, @floatFromInt(r.int(i8))) / 1024.0;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (x_buf) |*v| {
+            const f: f32 = @as(f32, @floatFromInt(r.int(i8))) / 1024.0;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const w = try api.newData(w_buf.ptr, &.{ @intCast(sh.e), @intCast(sh.k) }, .bfloat16);
+        defer api.free(w);
+
+        const ref_rows = @min(max_t, 256);
+        const prefix = try a.alloc(f32, ref_rows * sh.e);
+        defer a.free(prefix);
+
+        for (t_cases) |t| {
+            if (t > max_t) continue;
+            const x = try api.newData(x_buf[0 .. t * sh.k].ptr, &.{ @intCast(t), @intCast(sh.k) }, .bfloat16);
+            defer api.free(x);
+            const y = try gateLogitsNax(x, w);
+            defer api.free(y);
+            const got = try api.data(f32, y);
+            try std.testing.expectEqual(t * sh.e, got.len);
+
+            if (t == ref_rows) {
+                @memcpy(prefix, got);
+            } else {
+                const n = @min(prefix.len, got.len);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(prefix[0..n]), std.mem.sliceAsBytes(got[0..n]));
+            }
+            const boundaries = [_]usize{ 1023, 2047 };
+            const checks = if (t == ref_rows) ref_rows else if (t == 2048) boundaries.len else 0;
+            for (0..checks) |i| {
+                const row = if (t == ref_rows) i else boundaries[i];
+                for (0..sh.e) |e| {
+                    var sum: f32 = 0;
+                    for (x_buf[row * sh.k ..][0..sh.k], w_buf[e * sh.k ..][0..sh.k]) |xb, wb| {
+                        sum += bf16ToF32(xb) * bf16ToF32(wb);
+                    }
+                    try std.testing.expect(std.math.isFinite(got[row * sh.e + e]));
+                    try std.testing.expect(@abs(sum - got[row * sh.e + e]) < 1e-4);
+                }
+            }
+            if (gateNaxOn() and t >= @as(usize, @intCast(gate_mma_min_rows))) {
+                const dispatched = try gateLogits(x, w);
+                defer api.free(dispatched);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(try api.data(f32, dispatched)));
+            }
+        }
+    }
+
+    // Values above FP16 max (65504) must NOT clamp or overflow under BF16xBF16->FP32 NAX.
+    {
+        const k = 64;
+        const e = 64;
+        const t = 64;
+        var x_hi: [t * k]u16 = @splat(0);
+        var w_hi: [e * k]u16 = @splat(0);
+        const big_bits: u16 = @truncate(@as(u32, @bitCast(@as(f32, 131072.0))) >> 16);
+        for (0..t) |row| x_hi[row * k] = big_bits;
+        for (0..e) |exp| w_hi[exp * k] = 0x3f80;
+        const x = try api.newData(&x_hi, &.{ t, k }, .bfloat16);
+        defer api.free(x);
+        const w = try api.newData(&w_hi, &.{ e, k }, .bfloat16);
+        defer api.free(w);
+        const y = try gateLogitsNax(x, w);
+        defer api.free(y);
+        for (try api.data(f32, y)) |v| try std.testing.expectEqual(@as(f32, 131072.0), v);
+    }
+
+    // Unaligned slice views (off = 1 bf16) must take scalar TG-staged fallback cleanly with zero UB.
+    {
+        const k = 64;
+        const e = 64;
+        const t = 65;
+        const w_flat_buf = try a.alloc(u16, e * k + 2);
+        defer a.free(w_flat_buf);
+        const x_flat_buf = try a.alloc(u16, t * k + 2);
+        defer a.free(x_flat_buf);
+        @memset(w_flat_buf, 0);
+        @memset(x_flat_buf, 0);
+        for (0..e) |row| w_flat_buf[1 + row * k] = 0x3f80;
+        for (0..t) |row| {
+            const rv: f32 = @floatFromInt(row + 1);
+            x_flat_buf[1 + row * k] = @truncate(@as(u32, @bitCast(rv)) >> 16);
+        }
+        const wf = try api.newData(w_flat_buf.ptr, &.{@intCast(w_flat_buf.len)}, .bfloat16);
+        defer api.free(wf);
+        const xf = try api.newData(x_flat_buf.ptr, &.{@intCast(x_flat_buf.len)}, .bfloat16);
+        defer api.free(xf);
+        const wv = try api.slice(wf, &.{1}, &.{1 + e * k}, &.{1});
+        defer api.free(wv);
+        const xv = try api.slice(xf, &.{1}, &.{1 + t * k}, &.{1});
+        defer api.free(xv);
+        const w = try api.reshape(wv, &.{ e, k });
+        defer api.free(w);
+        const x = try api.reshape(xv, &.{ t, k });
+        defer api.free(x);
+        const y = try gateLogitsNax(x, w);
+        defer api.free(y);
+        const got = try api.data(f32, y);
+        for (0..t) |row| {
+            const want: f32 = @floatFromInt(row + 1);
+            for (0..e) |exp| try std.testing.expectEqual(want, got[row * e + exp]);
+        }
+    }
+}
+
+test "mistral5 wide gate handles independent BF16 offsets and strided rows on fallback and native hardware" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    var data: [65 * 64 + 1]u16 = @splat(0x3f80);
+    data[0] = 0x4000;
+    const flat = try api.newData(&data, &.{data.len}, .bfloat16);
+    defer api.free(flat);
+    for ([_]c_int{ 60, 64 }) |k| {
+        for ([_]c_int{ 0, 1 }) |off| {
+            const xv = try api.slice(flat, &.{off}, &.{off + 65 * k}, &.{1});
+            defer api.free(xv);
+            const x = try api.reshape(xv, &.{ 65, k });
+            defer api.free(x);
+            const wv = try api.slice(flat, &.{1 - off}, &.{1 - off + 65 * k}, &.{1});
+            defer api.free(wv);
+            const w = try api.reshape(wv, &.{ 65, k });
+            defer api.free(w);
+            const no_nax = @import("sushi_device").forceMatrix(false);
+            defer no_nax.end();
+            const y = try gateLogits(x, w);
+            defer api.free(y);
+            for (try api.data(f32, y), 0..) |v, i| {
+                const extra = if (off == 0) i < 65 else i % 65 == 0;
+                try std.testing.expectEqual(@as(f32, @floatFromInt(k + @as(c_int, @intFromBool(extra)))), v);
+            }
+        }
+    }
+    var padded: [65 * 66]u16 = @splat(0x3f80);
+    for (0..65) |i| padded[i * 66 + 65] = 0x7fc0;
+    const base = try api.newData(&padded, &.{ 65, 66 }, .bfloat16);
+    defer api.free(base);
+    const view = try api.slice(base, &.{ 0, 1 }, &.{ 65, 65 }, &.{ 1, 1 });
+    defer api.free(view);
+    const y = try gateLogits(view, view);
+    defer api.free(y);
+    for (try api.data(f32, y)) |v| try std.testing.expectEqual(@as(f32, 64), v);
 }

@@ -1,0 +1,103 @@
+//! Qwen4 full-attention & QSA C-ABI exports (`sushi_qwen4_attn_*` + `sushi_qwen4_attn_policy_*`).
+//!
+//! Compiled exclusively inside `qwen4_attn.o` (`src/qwen4/attn_unit.zig`) under `-Dunits=true`,
+//! and via `src/arch/registry.zig` under `-Dunits=false` and GPU tests.
+const mlx = @import("../tensor.zig");
+const trunk_mod = @import("../trunk.zig");
+const model_mod = @import("../model.zig");
+const linear_mod = @import("../linear.zig");
+const kv_quant = @import("../kv_quant.zig");
+const shared_cell = @import("../shared_cell.zig");
+const unit_call = @import("../unit_call.zig");
+const attn_call = @import("qwen4_attn_call.zig");
+const policy_exports = @import("attn_host_policy_exports.zig");
+const qwen4_attn = @import("qwen4_attn.zig");
+const qwen4_qsa = @import("qwen4_qsa.zig");
+const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
+const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+
+const Trunk = trunk_mod.Trunk;
+const ForwardCtx = trunk_mod.ForwardCtx;
+const FullAttnWeights = trunk_mod.FullAttnWeights;
+const SSMCacheEntry = trunk_mod.SSMCacheEntry;
+const ModelConfig = model_mod.ModelConfig;
+const KVQuantConfig = kv_quant.KVQuantConfig;
+const PreQuantPlan = linear_mod.PreQuantPlan;
+const PreQuantActivation = linear_mod.PreQuantActivation;
+
+pub const qwen4_attn_cells = .{
+    qwen4_qsa_state.state_cell,
+};
+
+pub const fns = struct {
+    // qwen4_attn
+    pub fn attnInputPreQuantPlan(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+        shared_cell.keepAll(qwen4_attn_cells);
+        return qwen4_attn.attnInputPreQuantPlan(self, fa, batch, seq_len, dt);
+    }
+    pub fn qwen4AttnPreQuant(self: *Trunk, ctx: *ForwardCtx, qa: *?PreQuantActivation, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) anyerror!mlx.mlx_array {
+        return qwen4_attn.qwen4AttnPreQuant(self, ctx, qa, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill);
+    }
+    pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) anyerror!mlx.mlx_array {
+        shared_cell.keepAll(qwen4_attn_cells);
+        return qwen4_attn.qwen4AttnWith(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill);
+    }
+    pub fn qwen4AttnProjectedSubBatched(self: *Trunk, ctxs: []const *ForwardCtx, inputs: []const mlx.mlx_array, fa: *const FullAttnWeights, entries: []const *SSMCacheEntry, generations: []const u64, widths: []const c_int, layer: u32, projections: *const attn_call.AttnVerifyInputs, is_prefill_override: ?bool, out_flat: []mlx.mlx_array) anyerror!void {
+        return qwen4_attn.qwen4AttnProjectedSubBatched(self, ctxs, inputs, fa, entries, generations, widths, layer, projections, is_prefill_override, out_flat);
+    }
+    pub fn attnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) anyerror!?[]mlx.mlx_array {
+        return qwen4_attn.attnDecodeRows(self, inputs, entries, ctxs, generations, layer, fa);
+    }
+    pub fn attnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) anyerror!?[]mlx.mlx_array {
+        return qwen4_attn.attnVerifyRows(self, inputs, entries, ctxs, generations, layer, fa);
+    }
+    pub fn needsOffloadAt(cfg: *const ModelConfig, entry: *const SSMCacheEntry, layer: u32, pos0: usize, seq_len: usize) bool {
+        return qwen4_attn.needsOffloadAt(cfg, entry, layer, pos0, seq_len);
+    }
+
+    // qwen4_qsa*
+    pub fn qsaPooledRowContiguous(pooled: mlx.mlx_array) bool {
+        return qwen4_qsa_select.qsaPooledRowContiguous(pooled);
+    }
+    pub fn fusedIdxQNormRopeApplies(s: mlx.mlx_stream, qk: mlx.mlx_array, q_norm_w: mlx.mlx_array, eps_arr: mlx.mlx_array, nh: c_int, seq: c_int, hd: c_int, rd: c_int) bool {
+        return qwen4_qsa_select.fusedIdxQNormRopeApplies(s, qk, q_norm_w, eps_arr, nh, seq, hd, rd);
+    }
+    pub fn fusedIdxQNormRope(s: mlx.mlx_stream, qk: mlx.mlx_array, q_norm_w: mlx.mlx_array, angles: mlx.mlx_array, eps_arr: mlx.mlx_array, nh: c_int, seq: c_int, hd: c_int, rd: c_int) anyerror!?mlx.mlx_array {
+        return qwen4_qsa_select.fusedIdxQNormRope(s, qk, q_norm_w, angles, eps_arr, nh, seq, hd, rd);
+    }
+    pub fn qsaScoreFusedEligibleFrom(q: mlx.mlx_array, pooled: mlx.mlx_array) bool {
+        return qwen4_qsa_select.qsaScoreFusedEligibleFrom(q, pooled);
+    }
+    pub fn qsaSelectBlocks(self: *Trunk, q_rope: mlx.mlx_array, k32t: mlx.mlx_array, pooled: mlx.mlx_array, offset: c_int, seq_len: c_int, nb: c_int, block_topk: c_int, fused: bool) anyerror!mlx.mlx_array {
+        return qwen4_qsa.qsaSelectBlocks(self, q_rope, k32t, pooled, offset, seq_len, nb, block_topk, fused);
+    }
+    pub fn warmPackedGather(xfm: *Trunk) anyerror!void {
+        return qwen4_qsa.warmPackedGather(xfm);
+    }
+    pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const ModelConfig, kv: KVQuantConfig) anyerror!void {
+        return qwen4_qsa_attn.settleQsaAttnWidth(s, cfg, kv);
+    }
+    pub fn settleQsaAttnSlabWidth(s: mlx.mlx_stream, cfg: *const ModelConfig, kv: KVQuantConfig) anyerror!void {
+        return qwen4_qsa_attn.settleQsaAttnSlabWidth(s, cfg, kv);
+    }
+    pub fn qsaNaxArm(s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_gather.qsaNaxArm(s);
+    }
+    pub fn qsaScoreFusedArm(s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_select.qsaScoreFusedArm(s);
+    }
+    pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
+        return qwen4_qsa_select.makeSelectAhead(s, kb);
+    }
+};
+
+pub fn exportAll() void {
+    comptime {
+        shared_cell.validateRegistry(qwen4_attn_cells);
+        policy_exports.exportAll();
+        unit_call.verifySigs(attn_call.Sigs, fns);
+        unit_call.exportAll("sushi_qwen4_attn_", fns);
+    }
+}

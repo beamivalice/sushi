@@ -19,10 +19,7 @@ fn open(io: std.Io, allocator: Allocator, model_dir: []const u8) !store.Source {
 }
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
-pub fn isStreamingActive(config: *const ModelConfig) bool {
-    if (Config.ofPtr(config)) |c| if (c.hybridProbe()) return false;
-    return config.expert_streaming and !config.expert_resident;
-}
+pub const isStreamingActive = @import("mistral5_types.zig").isStreamingActive;
 
 fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
     var c = Config.of(config) orelse return error.Mistral5ConfigMissing;

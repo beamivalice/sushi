@@ -25,26 +25,19 @@ const step5_store = @import("step5_store.zig");
 const step5_offload = @import("step5_offload.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_expert_mv = @import("step5_expert_mv.zig");
+const types = @import("step5_types.zig");
 const Arr = api.Arr;
 
 /// Test seam: toggle custom Metal kernels vs pure stock-op reference path on GPU streams.
 pub var kernels_on: bool = true;
 
-/// Maximum concurrent request slots joined in one tick (decoupled from the 32-row grouped verify ceiling).
-pub const max_joined_slots: usize = 16;
+pub const max_joined_slots = types.max_joined_slots;
+pub const joinedRowsMax = types.joinedRowsMax;
+pub const verify_rows_max = types.verify_rows_max;
+pub const groupRows = types.groupRows;
 
-/// Maximum concurrent decode rows joined in one tick (32 with NAX matrix units, 8 on SIMD).
-pub fn joinedRowsMax() c_int {
-    return exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
-}
-
-/// Widest solo speculative verify window (pending `t1` + up to 3 MTP drafts).
-pub const verify_rows_max: c_int = 4;
-
-/// Fair per-slot verify width budget for `slots` concurrent requests under `cap` joined rows and `drafts` MTP layers.
-pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
-    if (drafts == 0 or slots < 2 or cap < slots) return 1;
-    return @min(@min(drafts + 1, @as(usize, @intCast(verify_rows_max))), cap / slots);
+inline fn asOffload(rt: *types.OffloadRuntimeOpaque) *step5_offload.Runtime {
+    return @ptrCast(@alignCast(rt));
 }
 
 fn useGpuKernels(o: *const Ops) bool {
@@ -57,111 +50,17 @@ fn ci(v: usize) c_int {
 
 // ── Weights & Tap Structs ────────────────────────────────────────────────────────────────────────
 
-/// A trunk linear projection (`[out, in]` BF16 weight or STQ trellis bank).
-pub const Lin = step5_stq.Lin;
-
-pub const DenseMlp = struct {
-    gate: Lin,
-    up: Lin,
-    down: Lin,
-};
-
-pub const Moe = struct {
-    gate: Arr,
-    router_bias: ?Arr = null,
-    gate_proj: Arr,
-    up_proj: Arr,
-    down_proj: Arr,
-    share: DenseMlp,
-};
-
-pub const Indexer = struct {
-    q: Lin,
-    q_norm: Arr,
-    k: Lin,
-    k_norm_w: Arr,
-    k_norm_b: Arr,
-    z: Lin,
-    /// `sparse_indexer_w.weight` `[num_heads, hidden]` F32 (rounded to BF16 before linear per `kernel.py:1995`).
-    w: Arr,
-    /// Optional pre-cast BF16 copy of `w` (`[num_heads, hidden]` BF16) populated at load to avoid per-token casts.
-    w_bf16: ?Arr = null,
-};
-
-pub const Attn = struct {
-    /// Optional packed `[q_size + 2 * kv_size, hidden]` BF16 weight (assembled at load for dense BF16 layers).
-    qkv: ?Arr = null,
-    /// Optional packed `[2 * kv_size, hidden]` BF16 weight (assembled at load when `q` is STQ and `k`/`v` are BF16).
-    kv_packed: ?Arr = null,
-    q: Lin,
-    k: Lin,
-    v: Lin,
-    o: Lin,
-    g: ?Lin = null,
-    q_norm: Arr,
-    k_norm: Arr,
-    indexer: ?Indexer = null,
-};
-
-pub const Ffn = union(enum) {
-    dense: DenseMlp,
-    moe: Moe,
-};
-
-pub const Layer = struct {
-    idx: usize,
-    input_norm: Arr,
-    post_norm: Arr,
-    attn: Attn,
-    /// Precomputed `inv_freq` `[rotary_span / 2]` FP32 for attention Q/K RoPE.
-    attn_inv_freq: Arr,
-    /// Precomputed `inv_freq` `[rope_dim / 2]` FP32 for sparse indexer Q/K RoPE (when sparse).
-    idx_inv_freq: ?Arr = null,
-    ffn: Ffn,
-};
-
-/// Calibration tap points for `step5_layer_major.zig` (STQ/AWQ/Hessian capture).
-pub const TapKind = enum {
-    attn_in,
-    o_in,
-    ffn_in,
-    shared_act,
-    head_in,
-};
-
-pub const Tap = struct {
-    ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, picks: []const u32, weights: Arr) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts: []const u32) anyerror!void,
-};
-
-pub const At = struct {
-    tap: *const Tap,
-    layer: usize,
-
-    pub fn input(at: ?At, kind: TapKind, x: Arr) !void {
-        if (at) |a| try a.tap.input(a.tap.ctx, a.layer, kind, x);
-    }
-};
-
-/// Optional per-layer debug captures for oracle verification (arrays owned by caller's `Ops` arena).
-pub const LayerDebug = struct {
-    /// Attention output before residual add `[T, hidden]` F32.
-    attn_out: ?Arr = null,
-    /// Feed-forward output before residual add `[T, hidden]` F32 (`mlp` or `moe + share_expert`).
-    mlp_out: ?Arr = null,
-    /// Post-layer FP32 residual `[T, hidden]` F32.
-    layer_out: ?Arr = null,
-    /// MoE router picks `[T, top_k]` U32.
-    router_ids: ?Arr = null,
-    /// MoE router weights `[T, top_k]` F32.
-    router_weights: ?Arr = null,
-    /// DSA completed FP8 E4M3fn summaries `[R_comp, 1, D_p]` U8.
-    summary_fp8: ?Arr = null,
-    /// DSA selected logical region IDs `[G, T, topk + 1]` I32 (`-1` padded, current region appended).
-    topk_regions: ?Arr = null,
-};
+pub const Lin = types.Lin;
+pub const DenseMlp = types.DenseMlp;
+pub const Moe = types.Moe;
+pub const Indexer = types.Indexer;
+pub const Attn = types.Attn;
+pub const Ffn = types.Ffn;
+pub const Layer = types.Layer;
+pub const TapKind = types.TapKind;
+pub const Tap = types.Tap;
+pub const At = types.At;
+pub const LayerDebug = types.LayerDebug;
 
 // ── Primitive Helpers ────────────────────────────────────────────────────────────────────────────
 
@@ -681,7 +580,7 @@ fn forwardSparseOffloadAttn(
     dbg: ?*LayerDebug,
 ) !Arr {
     const off = &dsa.offload.?;
-    const rt = off.rt;
+    const rt = asOffload(off.rt);
     const attn = layer.attn;
     const idx = attn.indexer orelse return error.Step5MissingIndexer;
     const sc = cfg.sparse_config;
@@ -701,7 +600,7 @@ fn forwardSparseOffloadAttn(
 
     if (can_overlap) {
         // 1. Pre-allocate pinned tail slab(s) for `[pos .. pos + t)` BEFORE signaling CPU resolver.
-        const prep = try dsa.prepareTailSlabs(t, o.s);
+        const prep = try step5_store.dsaPrepareTailSlabs(dsa, t, o.s);
 
         // 2. Reordered ExactIndexer BEFORE QKV+RoPE (zero dependency on `k_new`; `appendIndex` precedes `scoreRegions`).
         const iq_raw = try linearBf16(o, normed, idx.q);
@@ -710,7 +609,7 @@ fn forwardSparseOffloadAttn(
         const pv = [_]c_int{ci(pos)};
         const iq = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, &pv, false, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
         const ik = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, &pv, false, 1, ci(dp), ci(idx_half), eps, 0.0, true));
-        try dsa.appendIndex(ik, iz, o.s, true);
+        try step5_store.dsaAppendIndex(dsa, ik, iz, o.s, true);
 
         const n_comp = dsa.completeRegions();
         const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
@@ -719,7 +618,7 @@ fn forwardSparseOffloadAttn(
         const weights = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
 
         const scores = if (n_comp > 0) blk: {
-            const sf = try dsa.readSummariesFp8(o);
+            const sf = try step5_store.dsaReadSummariesFp8(dsa, o);
             break :blk try o.own(try step5_index.scoreRegions(
                 o.s,
                 try o.contiguous(iq),
@@ -761,7 +660,7 @@ fn forwardSparseOffloadAttn(
 
         // 4. Encoder 1 (overlapping CPU resolution): QKV + QK-Norm + RoPE + `appendKvSlab` into pinned tail slab(s).
         const qkv = try computeQkvRope(o, gpa, cfg, layer, normed, pos, true);
-        try dsa.appendKvOffloadPrepared(qkv.k, qkv.v, o.s, prep, win.seq);
+        try step5_store.dsaAppendKvOffloadPrepared(dsa, qkv.k, qkv.v, o.s, prep, win.seq);
 
         // 5. Dual-path wait (`ev_cpu_ready >= win.seq`): Metal 4 Split-CB / Metal 3 Two-Encoder Same-CB.
         try rt.waitReady(&win);
@@ -772,7 +671,7 @@ fn forwardSparseOffloadAttn(
 
     // Wide prefill / debug path: QKV + chunked offload append -> Indexer -> spanned resolve + slab attention.
     const qkv = try computeQkvRope(o, gpa, cfg, layer, normed, pos, use_gpu);
-    try dsa.appendKvOffloadChunked(qkv.k, qkv.v, o.s);
+    try step5_store.dsaAppendKvOffloadChunked(dsa, qkv.k, qkv.v, o.s);
 
     const iq_raw = try linearBf16(o, normed, idx.q);
     const ik_raw = try linearBf16(o, normed, idx.k);
@@ -787,11 +686,11 @@ fn forwardSparseOffloadAttn(
         iq = try idxNormRopeRef(o, gpa, iq_raw, idx.q_norm, null, idx_inv, pos, h_idx, dp, idx_half, eps, 1.0, false);
         ik = try idxNormRopeRef(o, gpa, ik_raw, idx.k_norm_w, idx.k_norm_b, idx_inv, pos, 1, dp, idx_half, eps, 0.0, true);
     }
-    try dsa.appendIndex(ik, iz, o.s, use_gpu);
+    try step5_store.dsaAppendIndex(dsa, ik, iz, o.s, use_gpu);
 
     const n_comp = dsa.completeRegions();
     if (dbg) |db| if (n_comp > 0) {
-        const sf = try dsa.readSummariesFp8(o);
+        const sf = try step5_store.dsaReadSummariesFp8(dsa, o);
         db.summary_fp8 = try o.reshape(sf, &.{ ci(n_comp), 1, ci(dp) });
     };
     const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
@@ -800,7 +699,7 @@ fn forwardSparseOffloadAttn(
     const weights = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
 
     const span_max = rt.cappedPrefillSpan(dsaScoreSpan(g, n_comp));
-    const sf_opt: ?Arr = if (n_comp > 0) try o.contiguous(try dsa.readSummariesFp8(o)) else null;
+    const sf_opt: ?Arr = if (n_comp > 0) try o.contiguous(try step5_store.dsaReadSummariesFp8(dsa, o)) else null;
     const n_spans = (t + span_max - 1) / span_max;
     const parts = try gpa.alloc(Arr, n_spans);
     defer gpa.free(parts);
@@ -915,7 +814,7 @@ pub fn forwardAttn(
         .sliding => |*sl| {
             const window = cfg.sliding_window;
             if (t == 1) {
-                try sl.append(k, v, o.s);
+                try step5_store.slidingAppend(sl, k, v, o.s);
                 if (use_gpu) {
                     if (sl.rawQuantKv()) |qkv_q| {
                         if (step5_attn.appliesQuant(o.s, q, qkv_q)) {
@@ -924,22 +823,22 @@ pub fn forwardAttn(
                             const ring_len: c_int = if (wrapped) ci(window) else 0;
                             attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, 0, -1, start_slot, ring_len, scale));
                         } else {
-                            const kv = try sl.readBf16(o, true);
+                            const kv = try step5_store.slidingReadBf16(sl, o, true);
                             attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                         }
                     } else {
-                        const kv = try sl.readBf16(o, true);
+                        const kv = try step5_store.slidingReadBf16(sl, o, true);
                         attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                     }
                 } else {
-                    const kv = try sl.readBf16(o, true);
+                    const kv = try step5_store.slidingReadBf16(sl, o, true);
                     attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                 }
             } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.isQuant() and
                 step5_attn.quantParamsSupported(o.s, q, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
             {
                 const prev_pos = sl.pos;
-                try sl.append(k, v, o.s);
+                try step5_store.slidingAppend(sl, k, v, o.s);
                 const qkv_q = sl.rawQuantKv().?;
                 attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
             } else {
@@ -950,7 +849,7 @@ pub fn forwardAttn(
                 if (sl.pos > 0) {
                     var po: Ops = .{ .s = o.s };
                     defer po.deinit();
-                    const prior = try sl.readBf16(&po, true);
+                    const prior = try step5_store.slidingReadBf16(sl, &po, true);
                     const live = sl.liveLen();
                     const keep = @min(live, window - 1);
                     const drop = live - keep;
@@ -961,14 +860,14 @@ pub fn forwardAttn(
                     p0 = keep;
                 }
                 attn_out_3d = try runSlidingAttn(o, gpa, q, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
-                try sl.append(k, v, o.s);
+                try step5_store.slidingAppend(sl, k, v, o.s);
             }
         },
         .dsa => |*dsa| {
-            try dsa.appendKv(k, v, o.s);
+            try step5_store.dsaAppendKv(dsa, k, v, o.s);
             const dsa_qkv = if (use_gpu) dsa.rawQuantKv() else null;
             const use_quant_attn = if (dsa_qkv) |qkv_q| step5_attn.appliesQuant(o.s, q, qkv_q) else false;
-            const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try dsa.readAllKvBf16(o) else undefined;
+            const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try step5_store.dsaReadAllKvBf16(dsa, o) else undefined;
 
             if (cfg.isSparseLayer(layer.idx)) {
                 const idx = attn.indexer orelse return error.Step5MissingIndexer;
@@ -998,11 +897,11 @@ pub fn forwardAttn(
                 }
 
                 // Append index_k & index_z -> compresses every completed 8-token region into FP8 E4M3fn.
-                try dsa.appendIndex(ik, iz, o.s, use_gpu);
+                try step5_store.dsaAppendIndex(dsa, ik, iz, o.s, use_gpu);
 
                 const n_comp = dsa.completeRegions();
                 if (dbg) |db| if (n_comp > 0) {
-                    const sf = try dsa.readSummariesFp8(o);
+                    const sf = try step5_store.dsaReadSummariesFp8(dsa, o);
                     db.summary_fp8 = try o.reshape(sf, &.{ ci(n_comp), 1, ci(dp) });
                 };
 
@@ -1016,7 +915,7 @@ pub fn forwardAttn(
                 // Span wide prefills (`t > dsa_score_span`) so `[G * span, n_comp]` score scratch stays <= 64 MiB.
                 const dsa_score_span = dsaScoreSpan(g, n_comp);
                 if (use_gpu and dbg == null and t > dsa_score_span) {
-                    const sf_opt: ?Arr = if (n_comp > 0) try o.contiguous(try dsa.readSummariesFp8(o)) else null;
+                    const sf_opt: ?Arr = if (n_comp > 0) try o.contiguous(try step5_store.dsaReadSummariesFp8(dsa, o)) else null;
                     const n_spans = (t + dsa_score_span - 1) / dsa_score_span;
                     const parts = try gpa.alloc(Arr, n_spans);
                     defer gpa.free(parts);
@@ -1083,7 +982,7 @@ pub fn forwardAttn(
                     if (use_gpu) {
                         const pv = [_]c_int{ci(pos)};
                         const scores = if (n_comp > 0) blk: {
-                            const sf = try dsa.readSummariesFp8(o);
+                            const sf = try step5_store.dsaReadSummariesFp8(dsa, o);
                             break :blk try o.own(try step5_index.scoreRegions(
                                 o.s,
                                 try o.contiguous(iq),
@@ -1111,7 +1010,7 @@ pub fn forwardAttn(
                         packed_regions = try o.own(sel.packed_regions);
                         counts = try o.own(sel.counts);
                     } else {
-                        const sel = try dsaSelectRef(o, gpa, iq, if (n_comp > 0) try dsa.readSummariesFp8(o) else null, weights, pos, t, g, hpg_idx, dp, rsize, n_comp, topk);
+                        const sel = try dsaSelectRef(o, gpa, iq, if (n_comp > 0) try step5_store.dsaReadSummariesFp8(dsa, o) else null, weights, pos, t, g, hpg_idx, dp, rsize, n_comp, topk);
                         packed_regions = sel.packed_regions;
                         counts = sel.counts;
                     }
@@ -1216,8 +1115,8 @@ pub fn forwardAttnJoinedGroups(
             }
             if (st.dsa.offload) |off| {
                 if (offload_rt == null) {
-                    offload_rt = off.rt;
-                } else if (offload_rt.? != off.rt) {
+                    offload_rt = asOffload(off.rt);
+                } else if (offload_rt.? != asOffload(off.rt)) {
                     joined_offload = false;
                     break;
                 }
@@ -1271,18 +1170,18 @@ pub fn forwardAttnJoinedGroups(
             const pos_i: c_int = positions[r0];
 
             // Pre-allocate pinned tail slabs BEFORE `encodeExternalSignal(ev_gpu_step)`.
-            preps[i] = try dsa.prepareTailSlabs(t_i, o.s);
+            preps[i] = try step5_store.dsaPrepareTailSlabs(dsa, t_i, o.s);
 
             const iq_i = try o.slice(iq_all, 0, ci(r0), ci(r1));
             const ik_i = try o.slice(ik_all, 0, ci(r0), ci(r1));
             const iz_i = try o.slice(iz_all, 0, ci(r0), ci(r1));
             const iw_i = try o.slice(iw_all, 0, ci(r0), ci(r1));
-            try dsa.appendIndex(ik_i, iz_i, o.s, true);
+            try step5_store.dsaAppendIndex(dsa, ik_i, iz_i, o.s, true);
 
             const n_comp = dsa.completeRegions();
             const pv = [_]c_int{pos_i};
             const scores = if (n_comp > 0) sc_blk: {
-                const sf = try dsa.readSummariesFp8(o);
+                const sf = try step5_store.dsaReadSummariesFp8(dsa, o);
                 break :sc_blk try o.own(try step5_index.scoreRegions(
                     o.s,
                     try o.contiguous(iq_i),
@@ -1334,7 +1233,7 @@ pub fn forwardAttnJoinedGroups(
             const r1: usize = r0 + t_i;
             const ki = try o.slice(qkv.k, 0, ci(r0), ci(r1));
             const vi = try o.slice(qkv.v, 0, ci(r0), ci(r1));
-            try dsa.appendKvOffloadPrepared(ki, vi, o.s, preps[i], win.seq);
+            try step5_store.dsaAppendKvOffloadPrepared(dsa, ki, vi, o.s, preps[i], win.seq);
             r0 = r1;
         }
 
@@ -1412,7 +1311,7 @@ pub fn forwardAttnJoinedGroups(
             const out_i: Arr = switch (st.*) {
                 .sliding => |*sl| blk: {
                     if (t_i == 1) {
-                        try sl.append(ki, vi, ro.s);
+                        try step5_store.slidingAppend(sl, ki, vi, ro.s);
                         if (use_gpu) {
                             if (sl.rawQuantKv()) |qkv_q| {
                                 if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
@@ -1423,13 +1322,13 @@ pub fn forwardAttnJoinedGroups(
                                 }
                             }
                         }
-                        const kv = try sl.readBf16(&ro, true);
+                        const kv = try step5_store.slidingReadBf16(sl, &ro, true);
                         break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
                     } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
                         step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
                     {
                         const prev_pos = sl.pos;
-                        try sl.append(ki, vi, ro.s);
+                        try step5_store.slidingAppend(sl, ki, vi, ro.s);
                         const qkv_q = sl.rawQuantKv().?;
                         break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
                     } else {
@@ -1440,7 +1339,7 @@ pub fn forwardAttnJoinedGroups(
                         if (sl.pos > 0) {
                             var po: Ops = .{ .s = ro.s };
                             defer po.deinit();
-                            const prior = try sl.readBf16(&po, true);
+                            const prior = try step5_store.slidingReadBf16(sl, &po, true);
                             const live = sl.liveLen();
                             const keep = @min(live, window - 1);
                             const drop = live - keep;
@@ -1451,7 +1350,7 @@ pub fn forwardAttnJoinedGroups(
                             p0 = keep;
                         }
                         const attn_r = try runSlidingAttn(&ro, gpa, qi, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
-                        try sl.append(ki, vi, ro.s);
+                        try step5_store.slidingAppend(sl, ki, vi, ro.s);
                         break :blk attn_r;
                     }
                 },
@@ -1460,10 +1359,10 @@ pub fn forwardAttnJoinedGroups(
                         const ni = try ro.slice(normed, 0, ci(r0), ci(r1));
                         break :blk try forwardSparseOffloadAttn(&ro, gpa, cfg, layer, ni, dsa, @intCast(pos_i), t_i, scale, use_gpu, null);
                     }
-                    try dsa.appendKv(ki, vi, ro.s);
+                    try step5_store.dsaAppendKv(dsa, ki, vi, ro.s);
                     const dsa_qkv = if (use_gpu) dsa.rawQuantKv() else null;
                     const use_quant_attn = if (dsa_qkv) |qkv_q| step5_attn.appliesQuant(ro.s, qi, qkv_q) else false;
-                    const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try dsa.readAllKvBf16(&ro) else undefined;
+                    const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try step5_store.dsaReadAllKvBf16(dsa, &ro) else undefined;
                     if (cfg.isSparseLayer(layer.idx)) {
                         const sc = cfg.sparse_config;
                         const dp: usize = sc.proxy_dim;
@@ -1474,14 +1373,14 @@ pub fn forwardAttnJoinedGroups(
                         const ik_i = try ro.slice(ik_all.?, 0, ci(r0), ci(r1));
                         const iz_i = try ro.slice(iz_all.?, 0, ci(r0), ci(r1));
                         const iw_i = try ro.slice(iw_all.?, 0, ci(r0), ci(r1));
-                        try dsa.appendIndex(ik_i, iz_i, ro.s, use_gpu);
+                        try step5_store.dsaAppendIndex(dsa, ik_i, iz_i, ro.s, use_gpu);
                         const n_comp = dsa.completeRegions();
                         var packed_regions: Arr = undefined;
                         var counts: Arr = undefined;
                         if (use_gpu) {
                             const pv = [_]c_int{pos_i};
                             const scores = if (n_comp > 0) sc_blk: {
-                                const sf = try dsa.readSummariesFp8(&ro);
+                                const sf = try step5_store.dsaReadSummariesFp8(dsa, &ro);
                                 break :sc_blk try ro.own(try step5_index.scoreRegions(
                                     ro.s,
                                     try ro.contiguous(iq_i),
@@ -1509,7 +1408,7 @@ pub fn forwardAttnJoinedGroups(
                             packed_regions = try ro.own(sel.packed_regions);
                             counts = try ro.own(sel.counts);
                         } else {
-                            const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try dsa.readSummariesFp8(&ro) else null, iw_i, @intCast(pos_i), t_i, g, hpg_idx, dp, rsize, n_comp, topk);
+                            const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try step5_store.dsaReadSummariesFp8(dsa, &ro) else null, iw_i, @intCast(pos_i), t_i, g, hpg_idx, dp, rsize, n_comp, topk);
                             packed_regions = sel.packed_regions;
                             counts = sel.counts;
                         }

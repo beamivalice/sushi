@@ -1098,7 +1098,7 @@ test "bill pin: prefillMemoryNeeded" {
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
     try fixtures.pinConfigs("prefillTransientReserve", &.{
         912883712, 1505280000, 3790831616, 4369645568, 911835136, 1371062272, 3782443008, 4235427840,
-        588627968, 589283328,  2782396416, 2783182848, 588627968, 589283328,  2782396416, 2783182848,
+        588627968, 593936384,  2782396416, 2783182848, 588627968, 593936384,  2782396416, 2783182848,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| for ([_]u64{ 512, 4096 }) |chunk| {
@@ -1580,7 +1580,7 @@ test "bill pin: prefillChunkCost and the adaptive width" {
         3315781632, 6180147200, 512, 512, 0, 1, 512, 512,
         0,          1,          512, 1024, 0, 0, 2048, 2048,
         0,          0,          512, 1024, 0, 0, 2048, 4096,
-        0,          0,          1,   1,    680443904, 2877964288, 512, 512,
+        0,          0,          1,   1,    685096960, 2877964288, 512, 512,
         0,          0,          1024, 1024, 0, 1, 512, 1024,
         0,          0,          2048, 4096, 0, 0, 512, 1024,
         0,          0,          2048, 4096, 0, 0, 1,   1,

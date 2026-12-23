@@ -15,11 +15,14 @@ const model_handle = @import("../model_handle.zig");
 const expert_stream = @import("../expert_stream_types.zig");
 const round_meter = @import("../round_meter.zig");
 const ablation = @import("../ablation.zig");
+const exl3 = @import("sushi_trellis");
 const unit_call = @import("../unit_call.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
+const qat_mod = @import("dsv41_qat.zig");
 const types = @import("dsv41_types.zig");
+const kld_aux_call = @import("dsv41_kld_aux_call.zig");
 pub const loop_mod = types.loop_mod;
 pub const lora_mod = types.lora_mod;
 
@@ -28,7 +31,7 @@ const S = sc_mod.S;
 const Scope = sc_mod.Scope;
 const Config = cfg_mod.Config;
 const State = store_mod.State;
-const Slot = store_mod.Slot;
+const LState = store_mod.LState;
 
 // Re-export leaf types & constants so upper files can drop direct imports of forward impl files cleanly.
 pub const SPAN = types.SPAN;
@@ -75,6 +78,20 @@ pub const EngramShard = types.EngramShard;
 pub const HcExpandMode = types.HcExpandMode;
 pub const StreamOpaque = types.StreamOpaque;
 pub const StqStreamOpaque = types.StqStreamOpaque;
+pub const StartStreams = types.StartStreams;
+pub const HcSplit = types.HcSplit;
+pub const topk_splits = types.topk_splits;
+pub const Routes = types.Routes;
+pub const RouteSplit = types.RouteSplit;
+pub const MarkovRowOut = types.MarkovRowOut;
+pub const HcMix = types.HcMix;
+pub const HcPre = types.HcPre;
+pub const HcPrev = types.HcPrev;
+pub const RideSplit = types.RideSplit;
+pub const WarmSpec = types.WarmSpec;
+pub const AttnCtx = types.AttnCtx;
+pub const BosBias = types.BosBias;
+pub const Hc = types.Hc;
 
 pub const key = types.key;
 pub const stateStream = types.stateStream;
@@ -145,6 +162,12 @@ pub const Sigs = struct {
     pub const setDsparkExact = fn (*Model, bool) void;
     pub const beginPass = fn (*Model, *State, []const u32, usize, usize) anyerror!Pass;
     pub const imageRows = fn (*const Model, []const u32) usize;
+    pub const splicesRows = fn (*const Model, []const u32, ?VisionRows) bool;
+    pub const spliceImage = fn (*Scope, *const Model, []const u32, A, VisionRows, *A) anyerror!A;
+    pub const startStreams = fn (*Scope, *const Model, A, usize, ?ablation.Active) anyerror!StartStreams;
+    pub const convergedRows = fn (A, A, f32, S) anyerror!bool;
+    pub const runLayers = fn (*Model, *Pass, usize, usize) anyerror!void;
+    pub const reportChunk = fn (*Model, usize) void;
     pub const attachLoopWithFolded = fn (*Model, *const loop_mod.Loaded, usize, ?[]const u8, ?[]const u8, loop_mod.LoopSpec) anyerror!void;
     pub const setLoopParams = fn (*Model, usize, f32, loop_mod.CdRef, f32) anyerror!void;
     pub const microbatchSplit = fn (*const Model, usize, usize, usize) ?usize;
@@ -161,6 +184,7 @@ pub const Sigs = struct {
     // dsv41_forward
     pub const extendRows = fn (*Model, []const Seg) anyerror!A;
     pub const joinedUndoWidth = fn (usize, usize, usize) usize;
+    pub const draftHeads = fn (*Model, u32, Heads) anyerror!Draft;
     pub const draftMeasured = fn (*Model, u32, Heads, ?u32, ?*round_meter.RoundMeter) anyerror!Draft;
     pub const draftMeasuredSampled = fn (*Model, u32, ?u32, DraftSample, ?*round_meter.RoundMeter) anyerror!Draft;
     pub const needsFullMarkovHead = fn (*const Model, bool) bool;
@@ -176,50 +200,29 @@ pub const Sigs = struct {
     pub const cedFork = fn (*const Model, *const Pass, Want) anyerror!?Pass;
     pub const extendState = fn (*Model, []const u32, usize, ?VisionRows, []const u32) anyerror!void;
 
-    // dsv41_snapshot
-    pub const slotCount = fn (*const Model) usize;
-    pub const captureState = fn (*Model, []Slot) anyerror!void;
-    pub const captureStateOmittingOffloadComp = fn (*Model, []Slot) anyerror!void;
-    pub const captureStateShared = fn (*Model, []Slot) anyerror!void;
-    pub const freeSlot = fn (*Slot) void;
-    pub const restoreStateWithDspark = fn (*Model, []const Slot, bool, usize, []const u32) anyerror!void;
-    pub const restoreBegin = fn (*Model, usize) anyerror!void;
-    pub const restoreDest = fn (*Model, usize, u1, usize, mlx.mlx_dtype, []const c_int) anyerror![]u8;
-    pub const restoreEnd = fn (*Model, usize, []const u32, []const [2]usize) anyerror!void;
-    pub const packRestoredState = fn (std.mem.Allocator, *Model, *const State) anyerror![]u8;
-    pub const packState = fn (std.mem.Allocator, *Model, *const State, bool) anyerror![]u8;
-    pub const unpackRestoredState = fn (*Model, usize, usize, []const u32, []const u8) anyerror!void;
-    pub const storesExceed = fn (*const Model, usize) bool;
-    pub const rollbackState = fn (*Model, []const Slot, usize, []const u32) anyerror!void;
-    pub const captureLiveShared = fn (*Model, []const Slot, usize, []Slot) anyerror!void;
-
     // dsv41_mode
     pub const dsparkSharded = fn (*const Model) bool;
     pub const rebindTpMode = fn (*Model, u32, u32) anyerror!void;
     pub const pushLocalFullWidth = fn (*Model) anyerror!LocalWidth;
     pub const prewarmAdaptivePsos = fn (*Model) anyerror!void;
 
-    // dsv41_macro
-    pub const macroChunkMaxFor = fn (*const trunk_mod.Trunk, *const trunk_mod.ForwardCtx, usize) usize;
-    pub const macroCanRun = fn (*const Model, usize, ?VisionRows, ?*expert_stream.Engine) bool;
-    pub const macroRunWithAhead = fn (*Model, []const u32, ?VisionRows, ?Want, *expert_stream.Engine, []const u32) anyerror!A;
-
     // dsv41_packed_prefill
     pub const packedMaxTokens = fn (*const trunk_mod.Trunk) usize;
     pub const packedSupported = fn (*const trunk_mod.Trunk) bool;
     pub const packedForwardPrefillRows = fn (*trunk_mod.Trunk, []const A, []const *trunk_mod.ForwardCtx, []const *model_handle.PrefilledRow) anyerror!void;
 
-    // dsv41_warm
-    pub const warmKernelsFor = fn (*Model, WarmScope) anyerror!void;
-    pub const warmLentRoutes = fn (*Model) anyerror!void;
-    pub const warmOwnGreedyHead = fn (*Model) anyerror!void;
-    pub const warmBudget = fn (*const Model, usize) anyerror!void;
-
     // dsv41_projection
     pub const dropSide = fn (u1) void;
     pub const warmDirection = fn (mlx.mlx_stream, ablation.Active) anyerror!void;
+    pub const projectionHasSpans = fn () bool;
 
-    // dsv41_kernels queries
+    // dsv41_weights
+    pub const hcMixSplitZ = fn (*Scope, A, *const Config) anyerror!qat_mod.Split;
+    pub const appendStateArrays = fn (std.mem.Allocator, *std.ArrayList(A), *const LState) anyerror!void;
+    pub const hcExpand = fn (*Scope, bool, A, A, A, A) anyerror!A;
+    pub const hcPre = fn (*Scope, *const Config, bool, bool, A, ?HcPrev, A, *const Hc, A) anyerror!HcPre;
+
+    // dsv41_kernels queries & helpers
     pub const attnFusedFits = fn (usize, usize) bool;
     pub const attnNaxFits = fn (usize, usize) bool;
     pub const attnQtileOn = fn () bool;
@@ -228,18 +231,32 @@ pub const Sigs = struct {
     pub const indexWideOn = fn () bool;
     pub const hcExpandMode = fn () HcExpandMode;
     pub const hcExpandProbed = fn () bool;
+    pub const hcEps = fn (*Scope, f32, f32) anyerror!A;
+    pub const globalPickU32Rows = fn (*Scope, A, usize) anyerror!A;
+    pub const localMaxIdxMasked = fn (*Scope, A, u32, ?A) anyerror!A;
+    pub const markovRow = fn (*Scope, A, A, A, A, A, A, usize) anyerror!MarkovRowOut;
+    pub const markovRowMasked = fn (*Scope, A, A, A, A, A, A, usize, A) anyerror!MarkovRowOut;
+    pub const routeSplit = fn (*Scope, A, A, usize, bool, f32, A, usize, usize, A) anyerror!RouteSplit;
+    pub const topkIndicesSplit = fn (*Scope, A, usize, usize) anyerror!A;
 
-    // dsv41_mla queries
+    // dsv41_mla & dsv41_mla_joined
     pub const indexStreams = fn () usize;
     pub const indexStreamTileMin = fn (*const Config, mlx.mlx_dtype) usize;
     pub const spIndexAutoMode = fn () bool;
     pub const attnFullSpanOn = fn () bool;
     pub const dsparkNaxFits = fn (*const Config, mlx.mlx_dtype, bool, bool) bool;
+    pub const attention = fn (*Scope, AttnCtx, *State, usize, A, usize, *Shared, usize, ?RideSplit) anyerror!A;
+    pub const compress = fn (*Scope, AttnCtx, *State, usize, A, usize, A, *Shared, ?[2]A) anyerror!void;
+    pub const warmDedupPipelines = fn (std.mem.Allocator, mlx.mlx_stream, usize, mlx.mlx_dtype) anyerror!void;
+    pub const warmSpanPipelines = fn (std.mem.Allocator, mlx.mlx_stream, WarmSpec) anyerror!void;
 
     // dsv41_moe
     pub const pipeDrain = fn (PipeCtx) anyerror!void;
     pub const engramPackLocal = fn (*Scope, MoeCtx, *const EngramLayer, A, A, EngramShard) anyerror!A;
     pub const engramApply = fn (*Scope, MoeCtx, *const EngramLayer, A, A) anyerror!A;
+    pub const engramWrite = fn (*Scope, MoeCtx, *const EngramLayer, A, A, A) anyerror!A;
+    pub const router = fn (*Scope, MoeCtx, usize, A, A, BosBias, ?*HcMix, bool) anyerror!Routes;
+    pub const stqRoutedEarly = fn (*Scope, exl3.format.Decode, c_int, *const exl3.Ragged, A, A, A, SharedOp, ?*exl3.rate_groups.EarlyPlanes, ?*exl3.rate_groups.Kept) anyerror!A;
 
     // dsv41_stream
     pub const streamCreate = fn (std.mem.Allocator, *expert_stream.Engine, *const Config, mlx.mlx_dtype) anyerror!*StreamOpaque;
@@ -368,6 +385,24 @@ pub fn beginPass(m: *Model, st: *State, ids: []const u32, p0: usize, span: usize
 pub fn imageRows(m: *const Model, ids: []const u32) usize {
     return call("imageRows", .{ m, ids });
 }
+pub fn splicesRows(m: *const Model, ids: []const u32, vision: ?VisionRows) bool {
+    return call("splicesRows", .{ m, ids, vision });
+}
+pub fn spliceImage(sc: *Scope, m: *const Model, ids: []const u32, id_arr: A, vr: VisionRows, emb: *A) anyerror!A {
+    return call("spliceImage", .{ sc, m, ids, id_arr, vr, emb });
+}
+pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?ablation.Active) anyerror!StartStreams {
+    return call("startStreams", .{ sc, m, emb, L, active });
+}
+pub fn convergedRows(cur: A, prev: A, threshold: f32, s: S) anyerror!bool {
+    return call("convergedRows", .{ cur, prev, threshold, s });
+}
+pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) anyerror!void {
+    return call("runLayers", .{ m, p, from, to });
+}
+pub fn reportChunk(m: *Model, L: usize) void {
+    return call("reportChunk", .{ m, L });
+}
 pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) anyerror!void {
     return attachLoopWithFolded(m, ex, depth, null, null, .{});
 }
@@ -418,6 +453,9 @@ pub fn extendRows(m: *Model, segs: []const Seg) anyerror!A {
 pub fn joinedUndoWidth(cap: usize, window: usize, rows: usize) usize {
     return call("joinedUndoWidth", .{ cap, window, rows });
 }
+pub fn draftHeads(m: *Model, t1: u32, heads_wanted: Heads) anyerror!Draft {
+    return call("draftHeads", .{ m, t1, heads_wanted });
+}
 pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*round_meter.RoundMeter) anyerror!Draft {
     return call("draftMeasured", .{ m, t1, heads_wanted, limit, meter });
 }
@@ -461,52 +499,22 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     return call("extendState", .{ m, ids, span, vision, ahead });
 }
 
-// ── dsv41_snapshot ──
-pub fn slotCount(m: *const Model) usize {
-    return call("slotCount", .{m});
-}
-pub fn captureState(m: *Model, out: []Slot) anyerror!void {
-    return call("captureState", .{ m, out });
-}
-pub fn captureStateOmittingOffloadComp(m: *Model, out: []Slot) anyerror!void {
-    return call("captureStateOmittingOffloadComp", .{ m, out });
-}
-pub fn captureStateShared(m: *Model, out: []Slot) anyerror!void {
-    return call("captureStateShared", .{ m, out });
-}
-pub fn freeSlot(sl: *Slot) void {
-    return call("freeSlot", .{sl});
-}
-pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool, n: usize, ids: []const u32) anyerror!void {
-    return call("restoreStateWithDspark", .{ m, slots, saved_has_ds, n, ids });
-}
-pub fn restoreBegin(m: *Model, pos: usize) anyerror!void {
-    return call("restoreBegin", .{ m, pos });
-}
-pub fn restoreDest(m: *Model, snap_li: usize, field: u1, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) anyerror![]u8 {
-    return call("restoreDest", .{ m, snap_li, field, row, dtype, shape });
-}
-pub fn restoreEnd(m: *Model, pos: usize, ids: []const u32, counts: []const [2]usize) anyerror!void {
-    return call("restoreEnd", .{ m, pos, ids, counts });
-}
-pub fn packRestoredState(gpa: std.mem.Allocator, m: *Model, st: *const State) anyerror![]u8 {
-    return call("packRestoredState", .{ gpa, m, st });
-}
-pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: bool) anyerror![]u8 {
-    return call("packState", .{ gpa, m, st, scrub });
-}
-pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32, src: []const u8) anyerror!void {
-    return call("unpackRestoredState", .{ m, pos, goal, hist, src });
-}
-pub fn storesExceed(m: *const Model, reach: usize) bool {
-    return call("storesExceed", .{ m, reach });
-}
-pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) anyerror!void {
-    return call("rollbackState", .{ m, slots, n, ids });
-}
-pub fn captureLiveShared(m: *Model, fixed: []const Slot, n: usize, out: []Slot) anyerror!void {
-    return call("captureLiveShared", .{ m, fixed, n, out });
-}
+// ── dsv41_snapshot (delegated to dsv41_kld_aux.o) ──
+pub const slotCount = kld_aux_call.slotCount;
+pub const captureState = kld_aux_call.captureState;
+pub const captureStateOmittingOffloadComp = kld_aux_call.captureStateOmittingOffloadComp;
+pub const captureStateShared = kld_aux_call.captureStateShared;
+pub const freeSlot = kld_aux_call.freeSlot;
+pub const restoreStateWithDspark = kld_aux_call.restoreStateWithDspark;
+pub const restoreBegin = kld_aux_call.restoreBegin;
+pub const restoreDest = kld_aux_call.restoreDest;
+pub const restoreEnd = kld_aux_call.restoreEnd;
+pub const packRestoredState = kld_aux_call.packRestoredState;
+pub const packState = kld_aux_call.packState;
+pub const unpackRestoredState = kld_aux_call.unpackRestoredState;
+pub const storesExceed = kld_aux_call.storesExceed;
+pub const rollbackState = kld_aux_call.rollbackState;
+pub const captureLiveShared = kld_aux_call.captureLiveShared;
 
 // ── dsv41_mode ──
 pub fn dsparkSharded(m: *const Model) bool {
@@ -522,16 +530,10 @@ pub fn prewarmAdaptivePsos(m: *Model) anyerror!void {
     return call("prewarmAdaptivePsos", .{m});
 }
 
-// ── dsv41_macro ──
-pub fn chunkMaxFor(xfm: *const trunk_mod.Trunk, ctx: *const trunk_mod.ForwardCtx, base_step: usize) usize {
-    return call("macroChunkMaxFor", .{ xfm, ctx, base_step });
-}
-pub fn canRun(m: *const Model, n: usize, vision: ?VisionRows, engine: ?*expert_stream.Engine) bool {
-    return call("macroCanRun", .{ m, n, vision, engine });
-}
-pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?VisionRows, want_opt: ?Want, engine: *expert_stream.Engine, ahead: []const u32) anyerror!A {
-    return call("macroRunWithAhead", .{ m, ids, vision, want_opt, engine, ahead });
-}
+// ── dsv41_macro (delegated to dsv41_kld_aux.o) ──
+pub const chunkMaxFor = kld_aux_call.chunkMaxFor;
+pub const canRun = kld_aux_call.canRun;
+pub const runWithAhead = kld_aux_call.runWithAhead;
 
 // ── dsv41_packed_prefill ──
 pub fn packedMaxTokens(xfm: *const trunk_mod.Trunk) usize {
@@ -544,20 +546,6 @@ pub fn forwardPrefillRows(xfm: *trunk_mod.Trunk, token_rows: []const A, ctxs: []
     return call("packedForwardPrefillRows", .{ xfm, token_rows, ctxs, rows });
 }
 
-// ── dsv41_warm ──
-pub fn warmKernelsFor(m: *Model, scope: WarmScope) anyerror!void {
-    return call("warmKernelsFor", .{ m, scope });
-}
-pub fn warmLentRoutes(m: *Model) anyerror!void {
-    return call("warmLentRoutes", .{m});
-}
-pub fn warmOwnGreedyHead(m: *Model) anyerror!void {
-    return call("warmOwnGreedyHead", .{m});
-}
-pub fn warmBudget(m: *const Model, rows: usize) anyerror!void {
-    return call("warmBudget", .{ m, rows });
-}
-
 // ── dsv41_projection ──
 pub fn dropSide(side: u1) void {
     return call("dropSide", .{side});
@@ -565,8 +553,22 @@ pub fn dropSide(side: u1) void {
 pub fn warmDirection(s: mlx.mlx_stream, active: ablation.Active) anyerror!void {
     return call("warmDirection", .{ s, active });
 }
+pub fn projectionHasSpans() bool {
+    return call("projectionHasSpans", .{});
+}
 
-// ── dsv41_kernels queries ──
+// ── dsv41_weights ──
+pub fn appendStateArrays(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) anyerror!void {
+    return call("appendStateArrays", .{ gpa, ev, ls });
+}
+pub fn hcExpand(sc: *Scope, fused: bool, x: A, y: A, post: A, comb: A) anyerror!A {
+    return call("hcExpand", .{ sc, fused, x, y, post, comb });
+}
+pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc, norm_w: A) anyerror!HcPre {
+    return call("hcPre", .{ sc, c, fused, hc_mix_nax, x, ex, cpre, hc, norm_w });
+}
+
+// ── dsv41_kernels queries & helpers ──
 pub fn attnSmatOn() bool {
     return callPolicy("attnSmatOn", .{});
 }
@@ -603,8 +605,29 @@ pub fn attnSmatOverridePtr() *?bool {
 pub fn indexSmatOverridePtr() *?bool {
     return callPolicy("indexSmatOverridePtr", .{});
 }
+pub fn hcEps(sc: *Scope, rms_eps: f32, hc_eps: f32) anyerror!A {
+    return call("hcEps", .{ sc, rms_eps, hc_eps });
+}
+pub fn globalPickU32Rows(sc: *Scope, gathered: A, rows: usize) anyerror!A {
+    return call("globalPickU32Rows", .{ sc, gathered, rows });
+}
+pub fn localMaxIdxMasked(sc: *Scope, logits: A, vocab_lo: u32, mask: ?A) anyerror!A {
+    return call("localMaxIdxMasked", .{ sc, logits, vocab_lo, mask });
+}
+pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) anyerror!MarkovRowOut {
+    return call("markovRow", .{ sc, logits, head, embed, prev, hout, cw, k });
+}
+pub fn markovRowMasked(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: A) anyerror!MarkovRowOut {
+    return call("markovRowMasked", .{ sc, logits, head, embed, prev, hout, cw, k, mask });
+}
+pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32, z: A, hc: usize, iters: usize, eps: A) anyerror!RouteSplit {
+    return call("routeSplit", .{ sc, logits, bias, k, norm, scale, z, hc, iters, eps });
+}
+pub fn topkIndicesSplit(sc: *Scope, x: A, k: usize, splits: usize) anyerror!A {
+    return call("topkIndicesSplit", .{ sc, x, k, splits });
+}
 
-// ── dsv41_mla queries ──
+// ── dsv41_mla & dsv41_mla_joined ──
 pub fn indexStreams() usize {
     return call("indexStreams", .{});
 }
@@ -619,6 +642,18 @@ pub fn attnFullSpanOn() bool {
 }
 pub fn dsparkNaxFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused: bool) bool {
     return call("dsparkNaxFits", .{ c, act, attn_nax, fused });
+}
+pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usize, sh: *Shared, span: usize, ride: ?RideSplit) anyerror!A {
+    return call("attention", .{ sc, ctx, st, li, h, p0, sh, span, ride });
+}
+pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize, kv_in: A, sh: *Shared, pre_proj: ?[2]A) anyerror!void {
+    return call("compress", .{ sc, ctx, st, li, x, p0, kv_in, sh, pre_proj });
+}
+pub fn warmDedupPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, head_dim: usize, act: mlx.mlx_dtype) anyerror!void {
+    return call("warmDedupPipelines", .{ gpa, s, head_dim, act });
+}
+pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSpec) anyerror!void {
+    return call("warmSpanPipelines", .{ gpa, s, spec });
 }
 
 // ── dsv41_moe ──
@@ -645,6 +680,15 @@ pub fn engramPackLocal(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, row
 }
 pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A) anyerror!A {
     return call("engramApply", .{ sc, ctx, e, x, rows });
+}
+pub fn engramWrite(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A, img: A) anyerror!A {
+    return call("engramWrite", .{ sc, ctx, e, x, rows, img });
+}
+pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mix: ?*HcMix, queued: bool) anyerror!Routes {
+    return call("router", .{ sc, ctx, li, h, img, bos, mix, queued });
+}
+pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) anyerror!A {
+    return call("stqRoutedEarly", .{ sc, dec, limit, rb, x, slots, wts, sh_op, early, keep });
 }
 
 // ── dsv41_stream ──

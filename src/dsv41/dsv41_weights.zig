@@ -751,28 +751,15 @@ pub fn hcMixes(sc: *Scope, c: *const Config, x: A, hc: *const Hc) !qat_mod.Split
     return qat_mod.hcSplit(sc, mixes, hc.scale, hc.base, c.hc_iters, c.hc_eps);
 }
 
-/// A stage's coefficients: the split, or the mixes `z` of a narrow stage, which splits them in the next stage's kernel
-/// and in `split` only for a reader of the arrays.
-pub const HcMix = struct {
-    sp: ?qat_mod.Split = null,
-    z: A = none,
+pub const HcMix = types.HcMix;
 
-    pub fn splitOnce(self: *HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
-        self.sp = try self.split(sc, c);
-        return self.sp.?;
-    }
+pub fn hcMixSplitZ(sc: *Scope, z: A, c: *const Config) !qat_mod.Split {
+    const s = try kernels.hcSplitZ(sc, z, c.hc_mult, c.hc_iters, try kernels.hcEps(sc, c.eps, c.hc_eps));
+    return .{ .pre = s.pre, .post = s.post, .comb = s.comb };
+}
 
-    pub fn split(self: HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
-        if (self.sp) |s| return s;
-        const s = try kernels.hcSplitZ(sc, self.z, c.hc_mult, c.hc_iters, try kernels.hcEps(sc, c.eps, c.hc_eps));
-        return .{ .pre = s.pre, .post = s.post, .comb = s.comb };
-    }
-};
-
-pub const HcPre = struct { mix: HcMix, h: A, x1: A };
-
-/// The stream `hcExpand(x, y, prev.post, prev.comb)`, collapsed by `prev.pre`.
-pub const HcPrev = struct { y: A, prev: HcMix };
+pub const HcPre = types.HcPre;
+pub const HcPrev = types.HcPrev;
 
 /// The coefficients of the stream `x` (of `hcExpand(x, ex.y, previous post, previous comb)` with `ex`, returned as
 /// `x1`) and its collapse by the previous pre (`cpre` without `ex`), rms-normed by `norm_w`: one stage kernel at a few

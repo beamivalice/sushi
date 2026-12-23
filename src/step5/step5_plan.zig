@@ -18,13 +18,11 @@ const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
 const exl3 = @import("sushi_trellis");
 const GemmScope = exl3.linear.GemmScope;
 const step5_config = @import("step5_config.zig");
-const step5_model = @import("step5_model.zig");
-const step5_mtp = @import("step5_mtp.zig");
-const step5_vision = @import("step5_vision.zig");
-const fwd = @import("step5_forward.zig");
-const Model = step5_model.Model;
+const types = @import("step5_types.zig");
+const fwd_call = @import("step5_forward_call.zig");
+const Model = types.Model;
 const Readout = Model.Readout;
-const Drafter = step5_mtp.Drafter;
+const Drafter = types.Drafter;
 
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 // At 64 rows, 16 slots admit 3 uniform, 3 × 15 mixed and 4 two-tier templates.
@@ -34,15 +32,13 @@ pub const max_group_templates: usize = 64;
 // bill/storage constant is locked to its storage/prefix/sched definition here.
 comptime {
     const step5_bill = @import("step5_bill.zig");
-    const step5_store = @import("step5_store.zig");
-    const step5_kv = @import("step5_kv.zig");
     const step5_prefix = @import("step5_prefix.zig");
-    std.debug.assert(step5_bill.rows_grow_div == step5_store.rows_grow_div);
-    std.debug.assert(step5_bill.max_verify_rows == @as(u64, @intCast(fwd.verify_rows_max)));
-    std.debug.assert(step5_bill.max_mtp_layers == step5_mtp.max_layers);
-    std.debug.assert(step5_bill.kv_group_size == step5_kv.group_size);
-    std.debug.assert(step5_bill.live_point_cap == step5_model.live_point_cap);
-    std.debug.assert(step5_bill.point_slots == step5_model.live_point_cap + step5_prefix.record_point_cap);
+    std.debug.assert(step5_bill.rows_grow_div == types.rows_grow_div);
+    std.debug.assert(step5_bill.max_verify_rows == @as(u64, @intCast(types.verify_rows_max)));
+    std.debug.assert(step5_bill.max_mtp_layers == types.mtp_max_layers);
+    std.debug.assert(step5_bill.kv_group_size == types.kv_group_size);
+    std.debug.assert(step5_bill.live_point_cap == types.live_point_cap);
+    std.debug.assert(step5_bill.point_slots == types.live_point_cap + step5_prefix.record_point_cap);
 }
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
@@ -55,76 +51,12 @@ pub fn joinedRows(config: *const @import("../model.zig").ModelConfig) usize {
     return @import("step5_sched.zig").coolerRows(config).rows;
 }
 
-pub const Phase = enum {
-    forward,
-    draft,
-    sync_mtp,
-    wide,
-    joined,
-};
-
-/// One shape a dry probe executes: `rows` rows after a state `n` rows deep.
-pub const Probe = struct {
-    rows: usize,
-    readout: Readout,
-    kv: KVQuantConfig,
-    n: usize = 0,
-    phase: Phase = .forward,
-    keep_hidden: bool = false,
-    image_rows: u32 = 0,
-    joined: u8 = 0,
-    drafter: ?*const Drafter = null,
-    groups: []const u16 = &.{},
-    ns: []const usize = &.{},
-    lm_head_nax: bool = false,
-    mtp_pos: usize = 0,
-    mtp_pos_mixed: bool = false,
-    mtp_cold_slots: u8 = 0,
-    mtp_half_slots: u8 = 0,
-};
-
-pub const Key = Probe;
-pub const Encode = struct { tower: *const step5_vision.Tower, max_patches: u64 };
-pub const ArenaHost = plan_host.arena_host.ArenaHost;
-
-pub const Plans = struct {
-    gpa: std.mem.Allocator,
-    alignment: u64 = plan.region.default_alignment,
-    guard: u64 = plan.region.test_guard,
-    reach: usize,
-    joined: usize = 0,
-    kv: KVQuantConfig,
-    drafter: ?*const Drafter = null,
-    sample: @import("step5_sample_plan.zig").State = .{},
-    narrow: plan.region.Need = .{},
-    encode: plan.region.Need = .{},
-    region: plan.region.Need = .{},
-    region_rows: usize = 0,
-    wide_cache: plan.probe.WideCache = .empty,
-    host: ArenaHost = .{},
-    envelope_key: ?[32]u8 = null,
-    envelope_dirty: bool = false,
-
-    pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
-        return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
-    }
-
-    pub fn billedArenaBytesWith(p: *const Plans, wide_need: plan.region.Need) u64 {
-        return p.host.billedArenaBytes(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
-    }
-
-    pub fn deinit(p: *Plans) void {
-        p.host.deinit();
-        p.sample.deinit();
-        p.wide_cache.deinit(p.gpa);
-    }
-
-    pub fn destroy(p: *Plans, gpa: std.mem.Allocator) void {
-        p.deinit();
-        gpa.destroy(p);
-    }
-};
-
+pub const Phase = types.Phase;
+pub const Probe = types.Probe;
+pub const Key = types.Key;
+pub const Encode = types.Encode;
+pub const ArenaHost = types.ArenaHost;
+pub const Plans = types.Plans;
 pub const Set = Plans;
 pub const Passes = plan.probe.Passes;
 pub const Ids = plan.probe.Ids;
@@ -200,7 +132,7 @@ fn recordDraft(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fi
 
 fn recordSyncMtp(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
     const d = probe.drafter orelse return error.Step5MtpMissing;
-    if (probe.rows == 0 or probe.rows > @as(usize, @intCast(fwd.verify_rows_max))) return error.Step5RowsWidth;
+    if (probe.rows == 0 or probe.rows > @as(usize, @intCast(types.verify_rows_max))) return error.Step5RowsWidth;
     const own = m.lendOwn();
     defer own.end();
     const keep_was = m.keep_hidden;
@@ -251,7 +183,7 @@ fn recordSyncMtp(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
 fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
     const d = probe.drafter orelse return error.Step5MtpMissing;
     const n = probe.groups.len;
-    if (n < 2 or n > step5_mtp.max_batch_slots) return error.Step5RowsWidth;
+    if (n < 2 or n > types.mtp_max_batch_slots) return error.Step5RowsWidth;
     const own = m.lendOwn();
     defer own.end();
     const keep_was = m.keep_hidden;
@@ -262,7 +194,7 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
     }
     m.keep_hidden = true;
     m.mtp_layers = d.num_layers;
-    const reqs = try gpa.alloc(step5_model.Request, n);
+    const reqs = try gpa.alloc(types.Request, n);
     defer gpa.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
@@ -279,7 +211,7 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
         const half: usize = probe.mtp_half_slots;
         for (0..n) |i| {
             const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
-            reqs[i] = step5_model.Request.initServed(gpa, m.config, probe.kv);
+            reqs[i] = types.Request.initServed(gpa, m.config, probe.kv);
             made = i + 1;
             const lent = m.lend(&reqs[i]);
             defer lent.end();
@@ -297,15 +229,15 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
         defer core.endRecording() catch {};
         const scope = try GemmScope.begin();
         defer scope.end();
-        var mtp_ptrs: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
-        var h_targets: [step5_mtp.max_batch_slots]api.Arr = undefined;
+        var mtp_ptrs: [types.mtp_max_batch_slots]*types.MtpRequestState = undefined;
+        var h_targets: [types.mtp_max_batch_slots]api.Arr = undefined;
         for (0..n) |i| {
             mtp_ptrs[i] = &reqs[i].mtp_state;
             h_targets[i] = reqs[i].last_hidden.?;
         }
-        var t1s: [step5_mtp.max_batch_slots]u32 = undefined;
+        var t1s: [types.mtp_max_batch_slots]u32 = undefined;
         spreadIds(&m.config, t1s[0..n], ids_kind);
-        var out: [step5_mtp.max_batch_slots]step5_mtp.Draft = undefined;
+        var out: [types.mtp_max_batch_slots]types.Draft = undefined;
         try d.draftBatch(m, mtp_ptrs[0..n], t1s[0..n], h_targets[0..n], probe.rows, out[0..n]);
         for (out[0..n]) |*dr| dr.deinit();
     }
@@ -373,8 +305,8 @@ pub fn record(
     };
     errdefer p.destroy(gpa);
 
-    const min_logits: usize = if (drafts) @intCast(fwd.verify_rows_max) else 1;
-    m.logits_rows = @intCast(@max(min_logits, @min(p.joined, fwd.max_joined_slots)));
+    const min_logits: usize = if (drafts) @intCast(types.verify_rows_max) else 1;
+    m.logits_rows = @intCast(@max(min_logits, @min(p.joined, types.max_joined_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
 
@@ -411,7 +343,7 @@ pub fn record(
     }
 
     // 2. MTP-3 verify blocks, rollback replay, solo draft, committed sync, and batched draft.
-    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
+    const verify_max: usize = @min(@as(usize, @intCast(types.verify_rows_max)), reach);
     if (drafter) |d| {
         const mtp_d = d.num_layers;
         if (verify_max >= 2) {
@@ -454,7 +386,7 @@ pub fn record(
             for (valid_slots, 0..) |slots, si| {
                 const n_use = groupDraftWidth(mtp_d, p.joined, slots);
                 if (n_use == 0 or slots * (n_use + 1) > 64) continue;
-                var widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use));
+                var widths: [types.mtp_max_batch_slots]u16 = @splat(@intCast(n_use));
                 try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = mtp_wrap_pos });
                 probes += 1;
                 try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = mtp_wrap_pos, .mtp_pos_mixed = true });
@@ -467,7 +399,7 @@ pub fn record(
                 // (`total <= PROJECT_ROWS_MAX`) when `n_use` runs NAX, so pre-draft clamping stays within `p.narrow`.
                 var clamped_buf: [2]usize = undefined;
                 for (draftBatchClampedWidths(slots, n_use, &clamped_buf)) |cw| {
-                    var cw_widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(cw));
+                    var cw_widths: [types.mtp_max_batch_slots]u16 = @splat(@intCast(cw));
                     try measureProbe(m, p, .{ .rows = cw, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = cw_widths[0..slots], .mtp_pos = mtp_wrap_pos });
                     probes += 1;
                 }
@@ -479,7 +411,7 @@ pub fn record(
     if (p.joined > 1) {
         const j_depths = [_]usize{ deep_close_clamped, deep };
         var plain_buf: [plan_host.cliffs.plain_joined_buf_len]usize = undefined;
-        for (plainJoinedProbeWidths(p.joined, fwd.max_joined_slots, &plain_buf)) |jw| {
+        for (plainJoinedProbeWidths(p.joined, types.max_joined_slots, &plain_buf)) |jw| {
             for (j_depths, 0..) |jd, ji| {
                 if (ji > 0 and jd == j_depths[0]) continue;
                 try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(jw) });
@@ -603,17 +535,17 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
 }
 
 const ExecSpec = struct {
-    pub const Model = step5_model.Model;
-    pub const Request = step5_model.Request;
+    pub const Model = types.Model;
+    pub const Request = types.Request;
     pub const Plans = @import("step5_plan.zig").Plans;
-    pub const Readout = step5_model.Model.Readout;
-    pub const Seg = step5_model.Model.Seg;
-    pub const Group = step5_model.Model.Group;
-    pub const Drafter = step5_mtp.Drafter;
-    pub const Draft = step5_mtp.Draft;
+    pub const Readout = types.Model.Readout;
+    pub const Seg = types.Model.Seg;
+    pub const Group = types.Model.Group;
+    pub const Drafter = types.Drafter;
+    pub const Draft = types.Draft;
     pub const log_tag = "[step5-plan]";
-    pub const verify_rows_max = fwd.verify_rows_max;
-    pub const max_joined_slots: usize = fwd.max_joined_slots;
+    pub const verify_rows_max = types.verify_rows_max;
+    pub const max_joined_slots: usize = types.max_joined_slots;
     pub const cap_joined_by_slots: bool = false;
     pub const reserve_joined_requests: bool = true;
     pub const ModelMissingErr = error.Step5ModelMissing;
@@ -624,44 +556,44 @@ const ExecSpec = struct {
     pub const vision_image_dtype: api.Dtype = .bfloat16;
     pub const spreadIds = @import("step5_plan.zig").spreadIds;
 
-    pub fn canSpliceVision(m: *const step5_model.Model) bool {
+    pub fn canSpliceVision(m: *const types.Model) bool {
         return m.config.vision_config != null;
     }
 
-    pub fn hiddenDim(m: *const step5_model.Model) u32 {
+    pub fn hiddenDim(m: *const types.Model) u32 {
         return m.config.hidden_size;
     }
 
-    pub fn imageTokenId(m: *const step5_model.Model) u32 {
+    pub fn imageTokenId(m: *const types.Model) u32 {
         return m.config.image_token_id;
     }
 
-    pub fn initDryRequest(gpa: std.mem.Allocator, m: *const step5_model.Model, kv: KVQuantConfig) !step5_model.Request {
-        return step5_model.Request.initServed(gpa, m.config, kv);
+    pub fn initDryRequest(gpa: std.mem.Allocator, m: *const types.Model, kv: KVQuantConfig) !types.Request {
+        return types.Request.initServed(gpa, m.config, kv);
     }
 
-    pub fn extendRows(m: *step5_model.Model, segs: []const step5_model.Model.Seg) !api.Arr {
+    pub fn extendRows(m: *types.Model, segs: []const types.Model.Seg) !api.Arr {
         return m.extendRows(segs);
     }
 
-    pub fn extendGroups(m: *step5_model.Model, groups: []const step5_model.Model.Group) !api.Arr {
+    pub fn extendGroups(m: *types.Model, groups: []const types.Model.Group) !api.Arr {
         return m.extendGroups(groups);
     }
 
-    pub fn writeGroupBlock(m: *step5_model.Model, req: *step5_model.Request, joined: api.Arr, start: c_int, end: c_int, w_i: usize, s: api.Stream) !api.Arr {
+    pub fn writeGroupBlock(m: *types.Model, req: *types.Request, joined: api.Arr, start: c_int, end: c_int, w_i: usize, s: api.Stream) !api.Arr {
         const cap_rows = @max(m.requestLogitsRows(), @as(c_int, @intCast(w_i)));
-        return step5_model.writeGroupBlock(req, joined, start, end, cap_rows, s);
+        return types.writeGroupBlock(req, joined, start, end, cap_rows, s);
     }
 
-    pub fn layerCount(m: *const step5_model.Model) usize {
+    pub fn layerCount(m: *const types.Model) usize {
         return m.config.num_hidden_layers;
     }
 
-    pub fn isMoeLayer(m: *const step5_model.Model, l: usize) bool {
+    pub fn isMoeLayer(m: *const types.Model, l: usize) bool {
         return m.config.isMoeLayer(l);
     }
 
-    pub fn residentRateBank(m: *const step5_model.Model, l: usize) @TypeOf(m.stq_experts[l]) {
+    pub fn residentRateBank(m: *const types.Model, l: usize) @TypeOf(m.stq_experts[l]) {
         return m.stq_experts[l];
     }
 };
@@ -701,7 +633,7 @@ pub fn coveringProbes(
     errdefer list.deinit(gpa);
 
     const narrow_cap: usize = @min(@import("../sampler_draw.zig").max_rows * 2 + 1, reach);
-    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
+    const verify_max: usize = @min(@as(usize, @intCast(types.verify_rows_max)), reach);
     const decode_max: usize = @min(@as(usize, exl3.kernels.DECODE_ROWS_MAX), reach);
     const rsize: usize = if (c.sparse_config.enabled) c.sparse_config.region_block_size else 8;
     const thr: usize = if (c.sparse_config.enabled) @as(usize, c.sparse_config.topk) * rsize else 0;
@@ -865,7 +797,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             }, p.reach, .zeros, .spread);
             passes_ran += dp.traces.len;
             dp.deinit();
-            for (1..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |sr| {
+            for (1..@as(usize, @intCast(types.verify_rows_max)) + 1) |sr| {
                 var sp = try recordPasses(m, gpa, .{
                     .rows = sr,
                     .readout = .none,
@@ -887,7 +819,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             for (valid_slots) |slots| {
                 const n_use = groupDraftWidth(d.num_layers, p.joined, slots);
                 if (n_use == 0 or slots * (n_use + 1) > 64) continue;
-                var widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use));
+                var widths: [types.mtp_max_batch_slots]u16 = @splat(@intCast(n_use));
                 const batch_variants = [_]struct { pos: usize, mixed: bool }{
                     .{ .pos = mtp_wrap_pos, .mixed = false },
                     .{ .pos = mtp_wrap_pos, .mixed = true },
@@ -912,13 +844,13 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             }
             // Dry-warm every `17..=24` (`k=2`, `ns=8`) and `17..=20` (`k=1`, `ns=10`) row total in `draftBatch`
             // so `eh_proj` / `shared_head` row-32 INT8 PSOs compile dry before seal.
-            if (p.joined > fwd.max_joined_slots and d.num_layers >= 2) {
-                const max_sl: usize = @min(p.joined / 2, step5_mtp.max_batch_slots);
-                const ns3: usize = @min(max_sl, p.joined / @as(usize, @intCast(fwd.verify_rows_max)));
+            if (p.joined > types.max_joined_slots and d.num_layers >= 2) {
+                const max_sl: usize = @min(p.joined / 2, types.mtp_max_batch_slots);
+                const ns3: usize = @min(max_sl, p.joined / @as(usize, @intCast(types.verify_rows_max)));
                 const n_use3 = if (ns3 >= 2) groupDraftWidth(d.num_layers, p.joined, ns3) else 0;
-                if (n_use3 >= 3 and ns3 * 3 > fwd.max_joined_slots) {
-                    var widths3: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use3));
-                    for (fwd.max_joined_slots + 1..ns3 * 3 + 1) |total_rows| {
+                if (n_use3 >= 3 and ns3 * 3 > types.max_joined_slots) {
+                    var widths3: [types.mtp_max_batch_slots]u16 = @splat(@intCast(n_use3));
+                    for (types.max_joined_slots + 1..ns3 * 3 + 1) |total_rows| {
                         const deficit = ns3 * 3 - total_rows;
                         var bp = try recordPasses(m, gpa, .{
                             .rows = n_use3,
@@ -939,9 +871,9 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 }
                 const ns2: usize = @min(max_sl, p.joined / 3);
                 const n_use2 = if (ns2 >= 2) groupDraftWidth(d.num_layers, p.joined, ns2) else 0;
-                if (n_use2 >= 2 and ns2 * 2 > fwd.max_joined_slots) {
-                    var widths2: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use2));
-                    for (fwd.max_joined_slots + 1..ns2 * 2 + 1) |total_rows| {
+                if (n_use2 >= 2 and ns2 * 2 > types.max_joined_slots) {
+                    var widths2: [types.mtp_max_batch_slots]u16 = @splat(@intCast(n_use2));
+                    for (types.max_joined_slots + 1..ns2 * 2 + 1) |total_rows| {
                         var bp = try recordPasses(m, gpa, .{
                             .rows = n_use2,
                             .readout = .all,
@@ -963,7 +895,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     }
     if (p.joined > 1) {
         const j_depth = @min(1, p.reach -| 1);
-        const max_plain: usize = @min(p.joined, fwd.max_joined_slots);
+        const max_plain: usize = @min(p.joined, types.max_joined_slots);
         for (2..max_plain + 1) |jw| {
             for ([_]bool{ false, true }) |nax| {
                 if (nax and (jw <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
@@ -999,12 +931,12 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             }
         }
         if (p.drafter != null and p.joined >= 4) {
-            const v_max: usize = @intCast(fwd.verify_rows_max);
-            const max_sl: usize = @min(p.joined / 2, step5_mtp.max_batch_slots);
-            var g_buf: [fwd.max_joined_slots]u16 = undefined;
+            const v_max: usize = @intCast(types.verify_rows_max);
+            const max_sl: usize = @min(p.joined / 2, types.mtp_max_batch_slots);
+            var g_buf: [types.max_joined_slots]u16 = undefined;
             // Cover exact-NAX `4x4=16` boundary plus every `17..=p.joined` grouped verify width (`8x4=32`, `16x2=32`, etc.).
-            if (p.joined >= fwd.max_joined_slots) {
-                const ns4: usize = @min(max_sl, fwd.max_joined_slots / v_max);
+            if (p.joined >= types.max_joined_slots) {
+                const ns4: usize = @min(max_sl, types.max_joined_slots / v_max);
                 if (ns4 >= 2) {
                     @memset(g_buf[0..ns4], @intCast(v_max));
                     for ([_]bool{ false, true }) |nax| {
@@ -1024,8 +956,8 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                     }
                 }
             }
-            if (p.joined > fwd.max_joined_slots) {
-                for (fwd.max_joined_slots + 1..p.joined + 1) |total_rows| {
+            if (p.joined > types.max_joined_slots) {
+                for (types.max_joined_slots + 1..p.joined + 1) |total_rows| {
                     const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
                     if (k > max_sl) continue;
                     var rem = total_rows;
@@ -1082,7 +1014,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
 
 pub const run = Exec.run;
 
-pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) !step5_mtp.Draft {
+pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) !types.Draft {
     const n_draft: usize = @min(max_drafts orelse d.num_layers, d.num_layers);
     if (n_draft == 0) return error.Step5MtpNoLayers;
     const r = m.req();
@@ -1113,10 +1045,10 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
 fn runDraftBatchSerial(
     m: *Model,
     d: *const Drafter,
-    reqs: []const *step5_model.Request,
+    reqs: []const *types.Request,
     t1s: []const u32,
     n_use: usize,
-    out_drafts: []step5_mtp.Draft,
+    out_drafts: []types.Draft,
 ) !void {
     return Exec.runDraftBatchSerial(m, d, reqs, t1s, n_use, runDraftLimit, out_drafts);
 }
@@ -1124,13 +1056,13 @@ fn runDraftBatchSerial(
 pub fn runDraftBatch(
     m: *Model,
     d: *const Drafter,
-    reqs: []const *step5_model.Request,
+    reqs: []const *types.Request,
     t1s: []const u32,
     max_drafts: usize,
-    out_drafts: []step5_mtp.Draft,
+    out_drafts: []types.Draft,
 ) !void {
     const n = reqs.len;
-    if (n == 0 or n > step5_mtp.max_batch_slots or t1s.len != n or out_drafts.len != n) return error.Step5RowsWidth;
+    if (n == 0 or n > types.mtp_max_batch_slots or t1s.len != n or out_drafts.len != n) return error.Step5RowsWidth;
     const n_use = @min(max_drafts, d.num_layers);
     if (n_use == 0) return error.Step5MtpNoLayers;
     if (n == 1 or n * (n_use + 1) > 64) {
@@ -1146,8 +1078,8 @@ pub fn runDraftBatch(
             return runDraftBatchSerial(m, d, reqs, t1s, n_use, out_drafts);
         }
     }
-    var mtp_states: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
-    var h_targets: [step5_mtp.max_batch_slots]api.Arr = undefined;
+    var mtp_states: [types.mtp_max_batch_slots]*types.MtpRequestState = undefined;
+    var h_targets: [types.mtp_max_batch_slots]api.Arr = undefined;
     for (reqs, 0..) |r, i| {
         mtp_states[i] = try m.ensureMtpState(r, d.num_layers);
         h_targets[i] = r.last_hidden orelse (if (mtp_states[i].has_tail[0]) mtp_states[i].tail_h[0] else null) orelse return error.Step5MtpNoHandover;
@@ -1179,7 +1111,7 @@ pub fn runDraftBatch(
 pub fn runSyncCommitted(
     m: *Model,
     d: *const Drafter,
-    mtp_st: *step5_mtp.MtpRequestState,
+    mtp_st: *types.MtpRequestState,
     ids: []const u32,
     h_target: api.Arr,
 ) !void {
@@ -1187,7 +1119,7 @@ pub fn runSyncCommitted(
     const p = m.plans orelse return mtp_st.syncCommitted(d, m, ids, h_target);
     const kind = plan_host.dispatch.execKindFor(.{
         .rows = ids.len,
-        .max_narrow = @intCast(fwd.verify_rows_max),
+        .max_narrow = @intCast(types.verify_rows_max),
         .kv_matches = std.meta.eql(mtp_st.kv_cfg, p.kv),
     });
     const at = mtp_st.committed_pos;
@@ -1210,9 +1142,9 @@ pub const endJoined = Exec.endJoined;
 
 pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
     if (drafts == 0 or slots < 2 or slots > joined_rows_max or slots >= joined) return 0;
-    const uniform_max = fwd.groupRows(drafts, joined, slots);
+    const uniform_max = types.groupRows(drafts, joined, slots);
     if (uniform_max < 2) return 0;
-    const block_max = @min(drafts + 1, @as(usize, @intCast(fwd.verify_rows_max)));
+    const block_max = @min(drafts + 1, @as(usize, @intCast(types.verify_rows_max)));
     const max_w = @min(block_max, (joined - slots) + 1);
     if (max_w < 2) return 0;
     var list: group_policy.TemplateList = .{ .dst = out, .slots = slots, .lim = joined, .cap_w = max_w };
@@ -1253,14 +1185,14 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
 }
 
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
-    if (drafts == 0 or slots < 2 or slots > step5_mtp.max_batch_slots or slots >= joined) return 0;
+    if (drafts == 0 or slots < 2 or slots > types.mtp_max_batch_slots or slots >= joined) return 0;
     var templates: [max_group_templates][joined_rows_max]u16 = undefined;
     const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
-    return group_policy.groupDraftWidthFrom(templates[0..n_tpl], fwd.groupRows(drafts, joined, slots), slots);
+    return group_policy.groupDraftWidthFrom(templates[0..n_tpl], types.groupRows(drafts, joined, slots), slots);
 }
 
 pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
-    return group_policy.joinedGroupProbeSlots(joined, step5_mtp.max_batch_slots, out);
+    return group_policy.joinedGroupProbeSlots(joined, types.mtp_max_batch_slots, out);
 }
 
 pub const beginJoinedGroups = Exec.beginJoinedGroups;
@@ -1305,7 +1237,7 @@ pub const EnvelopeKeyInput = struct {
     expert_rates_hash: [16]u8 = @splat('0'),
 };
 
-fn linStqWidth(lin: fwd.Lin) u64 {
+fn linStqWidth(lin: types.Lin) u64 {
     const b = lin.stq orelse return 0;
     const sh = api.getShape(b.w);
     return if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
@@ -1396,8 +1328,8 @@ pub fn envelopeKeyForOffload(
         .trunk_dec_code = cooler_pipelines.stqDecodeCode(m.quant.trunk),
         .expert_stq = m.quant.expert != null,
         .expert_dec_code = cooler_pipelines.stqDecodeCode(m.quant.expert),
-        .kernels_on = fwd.kernels_on,
-        .attn_force_nax = @import("step5_attn.zig").force_nax,
+        .kernels_on = fwd_call.fwdKernelsOnPtr().*,
+        .attn_force_nax = fwd_call.attnForceNaxPtr().*,
         .image_id = m.config.image_token_id,
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .trunk_rates_hash = trunkRatesHash(m),
@@ -1431,8 +1363,8 @@ pub fn restoreFromEnvelope(
     errdefer p.destroy(gpa);
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
 
-    const min_logits: usize = if (drafter != null) @intCast(fwd.verify_rows_max) else 1;
-    m.logits_rows = @intCast(@max(min_logits, @min(p.joined, fwd.max_joined_slots)));
+    const min_logits: usize = if (drafter != null) @intCast(types.verify_rows_max) else 1;
+    m.logits_rows = @intCast(@max(min_logits, @min(p.joined, types.max_joined_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
     try @import("step5_sample_plan.zig").initCached(m, p, masks);
@@ -1465,7 +1397,7 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
     var probe_slots_buf: [joined_rows_max]usize = undefined;
     for (4..joined_rows_max + 1) |joined| {
         const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
-        const max_sl: usize = @min(joined / 2, step5_mtp.max_batch_slots);
+        const max_sl: usize = @min(joined / 2, types.mtp_max_batch_slots);
         try t.expectEqual(max_sl - 1, valid.len);
         for (valid) |sl| {
             var templates: [max_group_templates][joined_rows_max]u16 = undefined;
@@ -1626,7 +1558,7 @@ test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines w
         .s = es,
         .embed = embed_w,
         .final_norm = norm_w,
-        .lm_head = fwd.Lin.dense(head_w),
+        .lm_head = types.Lin.dense(head_w),
     };
     m.own.initServedInPlace(a, cfg, .dense);
     defer m.own.deinit();
@@ -1640,19 +1572,19 @@ test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines w
         .input_norm = norm_w,
         .post_norm = norm_w,
         .attn = .{
-            .q = fwd.Lin.dense(q_w),
-            .k = fwd.Lin.dense(k_w),
-            .v = fwd.Lin.dense(v_w),
-            .o = fwd.Lin.dense(o_w),
-            .g = fwd.Lin.dense(g_w),
+            .q = types.Lin.dense(q_w),
+            .k = types.Lin.dense(k_w),
+            .v = types.Lin.dense(v_w),
+            .o = types.Lin.dense(o_w),
+            .g = types.Lin.dense(g_w),
             .q_norm = qk_norm,
             .k_norm = qk_norm,
         },
         .attn_inv_freq = inv_freq,
         .ffn = .{ .dense = .{
-            .gate = fwd.Lin.dense(mlp_g),
-            .up = fwd.Lin.dense(mlp_u),
-            .down = fwd.Lin.dense(mlp_d),
+            .gate = types.Lin.dense(mlp_g),
+            .up = types.Lin.dense(mlp_u),
+            .down = types.Lin.dense(mlp_d),
         } },
     };
 

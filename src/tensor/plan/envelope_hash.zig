@@ -57,6 +57,17 @@ pub fn envelopeHash(arch: []const u8, value: anytype) [32]u8 {
     return out;
 }
 
+noinline fn updateSha256(h: *Sha256, bytes: []const u8) void {
+    h.update(bytes);
+}
+
+noinline fn feedLenPrefixedSha256(h: *Sha256, bytes: []const u8) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+    h.update(&len_buf);
+    h.update(bytes);
+}
+
 fn feedBytes(digest: anytype, bytes: []const u8) void {
     const Ptr = @TypeOf(digest);
     const P = @typeInfo(Ptr);
@@ -64,16 +75,33 @@ fn feedBytes(digest: anytype, bytes: []const u8) void {
         @compileError("envelope_hash expects a single-item pointer to a hasher or Digest, got " ++ @typeName(Ptr));
     }
     const H = P.pointer.child;
-    if (comptime @hasDecl(H, "update")) {
+    if (comptime H == Sha256) {
+        updateSha256(digest, bytes);
+    } else if (comptime @hasDecl(H, "update")) {
         digest.update(bytes);
     } else if (comptime @hasField(H, "h")) {
-        digest.h.update(bytes);
+        if (comptime @TypeOf(digest.h) == Sha256) {
+            updateSha256(&digest.h, bytes);
+        } else {
+            digest.h.update(bytes);
+        }
     } else {
         @compileError("envelope_hash: unsupported digest type " ++ @typeName(H));
     }
 }
 
 fn feedLenPrefixed(digest: anytype, bytes: []const u8) void {
+    const H = @typeInfo(@TypeOf(digest)).pointer.child;
+    if (comptime H == Sha256) {
+        feedLenPrefixedSha256(digest, bytes);
+        return;
+    }
+    if (comptime @hasField(H, "h") and !@hasDecl(H, "update")) {
+        if (comptime @TypeOf(digest.h) == Sha256) {
+            feedLenPrefixedSha256(&digest.h, bytes);
+            return;
+        }
+    }
     var len_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_buf, bytes.len, .little);
     feedBytes(digest, &len_buf);

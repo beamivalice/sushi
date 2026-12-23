@@ -167,6 +167,26 @@ pub fn ofConfigType(model_type: []const u8) ?Tag {
     return if (vtable.getOpt(tag) != null) tag else null;
 }
 
+/// Infers `model_type` for a `config.json`/`params.json` object that omits `"model_type"`,
+/// checking only architectures that are both compiled and runtime-registered in `vtable`.
+pub fn inferModelType(root: std.json.ObjectMap) ?[]const u8 {
+    inline for (meta.infer_rules) |rule| {
+        if (comptime meta.has(rule.arch)) {
+            if (vtable.getOpt(@field(Tag, rule.arch)) != null) {
+                var matched = true;
+                for (rule.keys) |k| {
+                    if (root.get(k) == null) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched) return rule.model_type;
+            }
+        }
+    }
+    return null;
+}
+
 pub fn readsYarn(model_type: []const u8) bool {
     const tag = ofConfigType(model_type) orelse return false;
     return factsOf(tag).reads_yarn;
@@ -497,4 +517,46 @@ test "a published pack knows whether a smaller pack of its model exists" {
         try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
     }
     try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
+}
+
+test "inferModelType honors runtime arch registration and omits unregistered arches" {
+    vtable.ensureRegistered();
+    const tbl: *vtable.Table = @ptrCast(@alignCast(vtable.table_cell.get().load(.acquire).?));
+    inline for (meta.infer_rules) |rule| {
+        if (comptime meta.has(rule.arch)) {
+            var json_buf = std.ArrayList(u8).empty;
+            defer json_buf.deinit(std.testing.allocator);
+            try json_buf.append(std.testing.allocator, '{');
+            for (rule.keys, 0..) |k, i| {
+                if (i > 0) try json_buf.append(std.testing.allocator, ',');
+                try json_buf.print(std.testing.allocator, "\"{s}\":{{}}", .{k});
+            }
+            try json_buf.append(std.testing.allocator, '}');
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_buf.items, .{});
+            defer parsed.deinit();
+
+            // Registered: infers rule.model_type.
+            try std.testing.expectEqualStrings(rule.model_type, inferModelType(parsed.value.object).?);
+
+            // Unregistered at runtime (simulating `-Dunits=true -Darchs=<subset>`): returns null.
+            const saved_entries = tbl.entries;
+            const saved_ordered = tbl.ordered;
+            const saved_count = tbl.count;
+            defer {
+                tbl.entries = saved_entries;
+                tbl.ordered = saved_ordered;
+                tbl.count = saved_count;
+            }
+            tbl.entries[@intFromEnum(@field(Tag, rule.arch))] = null;
+            var n: usize = 0;
+            for (tbl.entries) |opt| {
+                if (opt) |vt| {
+                    tbl.ordered[n] = vt;
+                    n += 1;
+                }
+            }
+            tbl.count = n;
+            try std.testing.expectEqual(@as(?[]const u8, null), inferModelType(parsed.value.object));
+        }
+    }
 }

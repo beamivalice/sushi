@@ -4425,3 +4425,36 @@ test "dry mode: bindOut/bindOutDisjoint/dispatch stamp write markers and dry_sto
     core.releaseDryStorePool();
     try t.expectEqual(@as(usize, 0), core.dryStorePoolLen());
 }
+
+test "indirect dispatch gate accepts narrow and wide, rejects short views and recovers a leaked scope" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const words: [6]u32 = @splat(0);
+    const args = try core.fromHost(std.mem.sliceAsBytes(&words), .uint32, &.{6});
+    defer core.release(args);
+    const view = try @import("ops.zig").slice(args, &.{1}, &.{4}, &.{1});
+    defer core.release(view);
+    var full: [3]u32 = @splat(0);
+    try core.arenaFor(.{ .g = 1 << 20, .h = 1 << 20 });
+    defer core.arenaRelease() catch {};
+    for ([_]bool{ true, false }) |wide| {
+        if (wide) try core.beginWide() else try core.beginNarrow();
+        errdefer if (wide) core.abortWide() else core.abortNarrow();
+        try core.beginNoKick();
+        defer core.endNoKick();
+        try expectError(error.TensorShape, core.beginDispatchGate(view, 4, &full, 1));
+        try expectError(error.TensorShape, core.beginDispatchGate(args, 2, &full, 1));
+        try t.expect(try core.beginDispatchGate(view, 0, &full, 1));
+        try expectError(error.TensorUnsupported, core.beginDispatchGate(view, 0, &full, 1));
+        _ = core.takeRefusal();
+        _ = core.endDispatchGate();
+        try expectError(error.TensorShape, core.writeSharedWords(view, 1, &full));
+        if (wide) try core.endWide() else try core.endNarrow();
+    }
+    try core.beginNoKick();
+    try t.expect(try core.beginDispatchGate(args, 0, &full, 1));
+    try t.expectEqualStrings("leaked dispatch gate", core.recoverTickState().?);
+    try t.expect(core.recoverTickState() == null);
+    try core.beginNoKick();
+    core.endNoKick();
+}

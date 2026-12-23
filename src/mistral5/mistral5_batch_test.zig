@@ -8,6 +8,13 @@ const idx_mod = @import("mistral5_index.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const needsScores = @import("mistral5_mtp.zig").needsScores;
 
+comptime {
+    if (@import("build_options").host_tier) {
+        @import("forward_exports.zig").exportForwardOnly();
+        @import("arch.zig").exportUpperHooks();
+    }
+}
+
 test "mistral5 draft score boundary includes the step and every slot" {
     var a: model.Request = .{};
     var b: model.Request = .{};
@@ -25,7 +32,7 @@ test "mistral5 packed prefill caps each joined span at the chunk and group limit
     const mistral5_state = @import("mistral5_state.zig");
     var m: model.Model = undefined;
     m.stream = null;
-    mistral5_state.of(&xfm).model = &m;
+    mistral5_state.of(&xfm).model = @ptrCast(&m);
     try std.testing.expectEqual(64, native.packedMaxTokens(&xfm));
     xfm.config.static_prefill_chunk = 12;
     try std.testing.expectEqual(12, native.packedMaxTokens(&xfm));
@@ -94,7 +101,7 @@ test "mistral5 packed prefill honors streamed expert capacity and cache-dependen
     var stream: @import("mistral5_stream.zig").StreamEngine = undefined;
     stream.cache_bias = 0;
     m.stream = &stream;
-    mistral5_state.of(&xfm).model = &m;
+    mistral5_state.of(&xfm).model = @ptrCast(&m);
     try std.testing.expect(native.packedMaxTokens(&xfm) >= 2);
     try std.testing.expectEqual(native.coolerRows(&xfm.config).rows, native.packedMaxTokens(&xfm));
     stream.cache_bias = 0.1;
@@ -120,7 +127,7 @@ test "mistral5 prefix sidecar binding isolates concurrent slots and ignores fail
     var xfm: Trunk = undefined;
     xfm.arch = .mistral5;
     xfm.arch_state = .{};
-    mistral5_state.of(&xfm).model = &m;
+    mistral5_state.of(&xfm).model = @ptrCast(&m);
     xfm.config = .{ .model_type = "mistral5", .kv_offload_active = true };
     var loaded: @import("../model_registry.zig").LoadedModel = undefined;
     loaded.config = &xfm.config;
@@ -235,14 +242,14 @@ test "mistral5 RAM-only prefix cache under kv_offload_active retains offloaded K
     m.s = .{};
     m.kv_offload = &rt;
     m.sidecar_slots = @splat(.{});
-    m.own = .{ .spec = .{ .gdp_count = 0, .dsa_count = 1 }, .offload_rt = &rt, .offload_slot = 0 };
+    m.own = .{ .spec = .{ .gdp_count = 0, .dsa_count = 1 }, .offload_rt = @ptrCast(&rt), .offload_slot = 0 };
     m.own.cache = .{ .spec = m.own.spec, .pos = 1, .capacity = 1, .offload_kv = true };
     m.own.cache.dsa[0].index = try api.zeros(&.{ 1, 132 }, .uint8);
     defer api.free(m.own.cache.dsa[0].index);
     var xfm: Trunk = undefined;
     xfm.config = cfg;
     xfm.arch_state = .{};
-    mistral5_state.of(&xfm).model = &m;
+    mistral5_state.of(&xfm).model = @ptrCast(&m);
     var cache = try @import("../trunk.zig").KVCache.init(a, 0);
     defer cache.deinit();
     var ctx: @import("../trunk.zig").ForwardCtx = undefined;

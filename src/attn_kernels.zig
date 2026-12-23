@@ -998,55 +998,53 @@ pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_a
 
 const ScalarRef = struct { arr: mlx.mlx_array, owned: bool };
 
-var attn_f32_scalars: side_cache.SideCache(u32, 8) = .{};
-var attn_i32_scalars: side_cache.SideCache(i32, 16) = .{};
-var attn_dummy_bools: side_cache.SideCache(void, 1) = .{};
-
-// Solo reads rank-three block shape/stride metadata even with no block loads.
-var dummy_blocks: side_cache.SideCache(void, 1) = .{};
-
+// Process-wide SideCache cells owned by `trellis.o` (shared across `qwen4_attn.o`, `qwen4_forward.o`, etc.).
 fn getDummyBlocks(s: mlx.mlx_stream) !ScalarRef {
+    const cache = side_cache.attn_dummy_blocks_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (dummy_blocks.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const arr = try mlx.newData(&[_]i32{0}, &.{ 1, 1, 1 }, .int32);
     if (mlx.engine.planActive()) return .{ .arr = arr, .owned = true };
-    return .{ .arr = try dummy_blocks.put(side, {}, arr), .owned = false };
+    return .{ .arr = try cache.put(side, {}, arr), .owned = false };
 }
 
 fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
+    const cache = side_cache.attn_f32_scalars_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(v);
-    if (attn_f32_scalars.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]f32{v};
     const scope = mlx.engine.enter(s);
     defer scope.end();
     if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
-    return .{ .arr = try attn_f32_scalars.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
+    return .{ .arr = try cache.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
 }
 
 fn getAttnI32Scalar(s: mlx.mlx_stream, v: i32) !ScalarRef {
+    const cache = side_cache.attn_i32_scalars_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (attn_i32_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]i32{v};
     const scope = mlx.engine.enter(s);
     defer scope.end();
     if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
-    return .{ .arr = try attn_i32_scalars.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
+    return .{ .arr = try cache.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
 }
 
 fn getAttnDummyBool4(s: mlx.mlx_stream) !ScalarRef {
+    const cache = side_cache.attn_dummy_bools_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (attn_dummy_bools.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const data = [_]bool{false};
     const shape = [_]c_int{ 1, 1, 1, 1 };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
-    return .{ .arr = try attn_dummy_bools.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
+    return .{ .arr = try cache.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
 }
 
 const AttnPdCfgKey = struct {
@@ -3173,7 +3171,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     defer @import("tensor_helpers_test.zig").restoreEngine(was_enabled);
 
     try testing.expect(!mlx.engine.active);
-    attn_dummy_bools.drop(1);
+    side_cache.attn_dummy_bools_cell.get().drop(1);
 
     var driver: plan_api.Driver = .{ .gpa = testing.allocator };
     defer driver.deinit();
@@ -3190,7 +3188,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     try testing.expect(f_ref.owned);
     try testing.expect(mlx.engine.isOurs(f_ref.arr));
     try testing.expect(!mlx.engine.active);
-    try testing.expect(attn_f32_scalars.get(1, @bitCast(f_val)) == null);
+    try testing.expect(side_cache.attn_f32_scalars_cell.get().get(1, @bitCast(f_val)) == null);
 
     const i_val: i32 = 987654;
     const i_ref = try getAttnI32Scalar(s, i_val);
@@ -3200,7 +3198,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     try testing.expect(i_ref.owned);
     try testing.expect(mlx.engine.isOurs(i_ref.arr));
     try testing.expect(!mlx.engine.active);
-    try testing.expect(attn_i32_scalars.get(1, i_val) == null);
+    try testing.expect(side_cache.attn_i32_scalars_cell.get().get(1, i_val) == null);
 
     const b_ref = try getAttnDummyBool4(s);
     defer if (b_ref.owned) {
@@ -3209,7 +3207,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     try testing.expect(b_ref.owned);
     try testing.expect(mlx.engine.isOurs(b_ref.arr));
     try testing.expect(!mlx.engine.active);
-    try testing.expect(attn_dummy_bools.get(1, {}) == null);
+    try testing.expect(side_cache.attn_dummy_bools_cell.get().get(1, {}) == null);
 }
 
 test "dense quantized split-K slots match solo bits and dequantized causal SDPA" {

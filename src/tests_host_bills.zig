@@ -78,6 +78,7 @@ test {
     _ = @import("engram_store.zig");
     _ = @import("pipeline_manifest.zig");
     _ = @import("expert_usage.zig");
+    _ = @import("mtp_gate_test.zig");
     _ = @import("mtp_acceptance.zig");
     _ = @import("mtp_depth_bounds.zig");
     _ = @import("mtp_group_cost.zig");

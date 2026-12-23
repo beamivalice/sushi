@@ -82,6 +82,9 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_LMHEAD_FULL` | `src/mistral5/mistral5_shortlist.zig` | `1` reads the full `lm_head` instead of the greedy top-k shortlist | once |
 | `SUSHI_DECODE_ASYNC_LADDER` | `src/trunk.zig`, `src/qwen4/qwen4_state.zig` | Unset: batched Qwen4 decode ladders every 4th layer, other paths serial; `0`/`off` off, `auto` every 8th, `<n>` every `n`-th | load |
 | `SUSHI_MTP_ADAPTIVE_SERIAL` | `src/mtp_policy.zig` | Default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once |
+| `SUSHI_MISTRAL5_MTP_INDIRECT` | `src/mistral5/mistral5_mtp.zig` | Set to `0` for host confidence checks between solo draft steps | once |
+| `SUSHI_MTP_INDIRECT` | `src/mtp_round.zig` | Set to `0` for the host decision between Qwen draft chunks | once |
+| `SUSHI_QWEN4_MTP_FC_Q8` | `src/qwen4/qwen4_common.zig` | Set to `0` to retain dense embedding and hidden draft projections | load |
 | `SUSHI_MTP_DRAFT_HEAD_BITS` | `src/mtp.zig` | Coarse rerank readout width (default `3`; `0`/`off` disables); verification is unchanged | load |
 | `SUSHI_ROUND_COST_PERSIST` | `src/round_cost.zig` | `1` persists the measured MTP round-cost table across boots (default off) | once |
 | `SUSHI_LOOP_LIVE` | `src/dsv41/dsv41_loop.zig`, `src/qwen4/qwen4_loop.zig` | `1` bypasses folded loop weights (`folded_trunk.safetensors`, and `folded_dspark.safetensors` on DSv4.1) to run live LoRA | load |
@@ -185,6 +188,8 @@ Off by default (except capture head-row flags and correctness kill switches note
 | `SUSHI_MTP_HEAD_PERSIST` | `src/qwen4/qwen4_drafter.zig` | Default on: Qwen4 MTP head history rides the prefix cache; `0` disables | once |
 | `SUSHI_PREFILL_INTERLEAVE` | `src/scheduler/prefill_driver.zig` | Default on: decode streams tick between prefill units; `0` runs each prefill to completion before ticking | once |
 | `SUSHI_QSA_NAX` | `src/qwen4/qwen4_qsa_gather.zig` | `0` forces stock QSA gather instead of NAX (`tests/qwen4/test_qsa_nax_prefill.py` exercises default NAX) | once |
+| `SUSHI_ROUTER_PF_NAX` | `src/router_pf_nax.zig`, `src/arch/cooler_pipelines.zig` | Default on (`matrix_g17`): shared Metal 4 NAX prefill router (`sushi_router_pf_nax`, FP32 logits across Qwen4, Mistral 5, DSv4.1); `0`/`false`/`off` falls back | once |
+| `SUSHI_M5_GATE_NAX` | `src/mistral5/mistral5_moe.zig`, `src/mistral5/arch.zig` | Default on (`matrix_g17`, `T >= 64`): Mistral 5 wide router uses `sushi_router_pf_nax`; `0`/`false`/`off` falls back to `sushi_m5_gate_logits_mma` | per call |
 | `SUSHI_VISION_CHUNKED` | `src/prefill_plan.zig` | `0` restores whole-prompt vision prefill and bill (`tests/test_vision_chunked_prefill.sh` tests both arms) | once |
 
 ### Encoder (`bento`) diagnostics & tuning

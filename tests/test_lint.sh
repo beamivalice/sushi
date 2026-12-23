@@ -707,9 +707,17 @@ printf '%s\n' 'fn draw(o: *A, l: A, k: A, s: S) void {' '    _ = tensor.random_c
 expect_red "an unprefixed random_categorical draw outside the sampler" "src/p.zig:2:16 \[random-draw-seam\] draw: a categorical draw outside src/sampler.zig"
 
 tree
+printf '%s\n' \
+  'const draw_fn = tensor.random_categorical;' \
+  'fn aliased(o: *A, l: A, k: A, s: S) void { _ = draw_fn(o, l, -1, k, s); }' \
+  'fn direct(o: *A, l: A, k: A, s: S) void { _ = random_categorical(o, l, -1, k, s); }' > "$TMP/t/src/p.zig"
+expect_red "random_categorical taken as a value outside any fn" "src/p.zig:1:24 \[random-draw-seam\] -: a categorical draw outside src/sampler.zig"
+expect_red "direct unqualified random_categorical call outside the sampler" "src/p.zig:3:47 \[random-draw-seam\] direct: a categorical draw outside src/sampler.zig"
+
+tree
 printf '%s\n' 'fn draw(o: *A, l: A, k: A, s: S) void {' '    _ = mlx.mlx_random_categorical(o, l, -1, k, s);' '}' > "$TMP/t/src/sampler.zig"
-printf '%s\n' 'test "t" {' '    _ = mlx.mlx_random_categorical(o, l, -1, k, s);' '}' > "$TMP/t/src/p.zig"
-expect_green "the sampler itself, and a test"
+printf '%s\n' 'fn helper(o: *A, l: A, k: A, s: S) void { _ = tensor.random_categorical(o, l, -1, k, s); }' 'test "t" {' '    _ = mlx.mlx_random_categorical(o, l, -1, k, s);' '    helper(undefined, undefined, undefined, undefined);' '}' > "$TMP/t/src/p.zig"
+expect_green "the sampler itself, a test, and a test-only helper"
 
 # rule host-maker-unchecked
 tree
@@ -1686,7 +1694,7 @@ printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'pub fn ok() void { _
 printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'const qsl = @import("qwen4_qsa_select.zig");' 'const qg = @import("qwen4_qsa_gather.zig");' 'const qc = @import("qwen4_common.zig");' 'const qk = @import("qwen4_attn_kernels.zig");' 'pub fn ok() void { _ = qs; _ = qsl; _ = qg; _ = qc; _ = qk; }' > "$TMP/t/src/qwen4/qwen4_qsa_attn.zig"
 printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'const qsl = @import("qwen4_qsa_select.zig");' 'const qg = @import("qwen4_qsa_gather.zig");' 'const qa = @import("qwen4_qsa_attn.zig");' 'const qc = @import("qwen4_common.zig");' 'pub fn ok() void { _ = qs; _ = qsl; _ = qg; _ = qa; _ = qc; }' > "$TMP/t/src/qwen4/qwen4_qsa.zig"
 printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'pub fn ok() void { _ = qc; }' > "$TMP/t/src/qwen4/qwen4_plan_exec.zig"
-printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qk = @import("qwen4_attn_kernels.zig");' 'const qg = @import("qwen4_gdn.zig");' 'pub fn ok() void { _ = qc; _ = qk; _ = qg; }' > "$TMP/t/src/qwen4/qwen4_attn.zig"
+printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qk = @import("qwen4_attn_kernels.zig");' 'const qq = @import("qwen4_qsa.zig");' 'pub fn ok() void { _ = qc; _ = qk; _ = qq; }' > "$TMP/t/src/qwen4/qwen4_attn.zig"
 printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qh = @import("qwen4_hc.zig");' 'pub fn ok() void { _ = qc; _ = qh; }' > "$TMP/t/src/qwen4/qwen4_moe.zig"
 printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qa = @import("qwen4_attn.zig");' 'const qm = @import("qwen4_moe.zig");' 'const qp = @import("qwen4_plan_exec.zig");' 'pub fn ok() void { _ = qc; _ = qa; _ = qm; _ = qp; }' > "$TMP/t/src/qwen4/qwen4_mtp.zig"
 printf '%s\n' 'const qp = @import("qwen4_plan_exec.zig");' 'pub fn ok() void { _ = qp; }' > "$TMP/t/src/qwen4/qwen4_forward.zig"
@@ -2469,6 +2477,15 @@ expect_red "text/json_text (.text_only) cannot import external ../reply_tags.zig
 
 tree
 mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const tr = @import("sushi_trellis"); pub fn f() void { _ = tr; }' > "$TMP/t/src/text/utf8_seq.zig"
+printf '%s\n' 'const dv = @import("sushi_device"); pub fn f() void { _ = dv; }' > "$TMP/t/src/text/tokenizer.zig"
+printf '%s\n' 'const bo = @import("build_options"); pub fn f() void { _ = bo; }' > "$TMP/t/src/text/json_schema.zig"
+expect_red "std-only leaf utf8_seq cannot import named module sushi_trellis" 'src/text/utf8_seq.zig:1:12 \[text-layer-import\] -: forbidden named module @import("sushi_trellis")'
+expect_red "host_tokenizer cannot import named module sushi_device" 'src/text/tokenizer.zig:1:12 \[text-layer-import\] -: forbidden named module @import("sushi_device")'
+expect_red "text_only leaf json_schema cannot import build_options" 'src/text/json_schema.zig:1:12 \[text-layer-import\] -: forbidden named module @import("build_options")'
+
+tree
+mkdir -p "$TMP/t/src/text"
 printf '%s\n' 'const std = @import("std"); pub fn ok() void { _ = std; }' > "$TMP/t/src/text/utf8_seq.zig"
 printf '%s\n' 'const std = @import("std"); pub fn ok() void { _ = std; }' > "$TMP/t/src/text/tag_lead.zig"
 printf '%s\n' 'const std = @import("std"); pub fn ok() void { _ = std; }' > "$TMP/t/src/text/regex.zig"
@@ -2637,6 +2654,16 @@ printf '%s\n' \
   'pub const evil = @import("dsv41/dsv41_serving.zig");' > "$TMP/t/src/metal_def.zig"
 echo 'shared-arch-seam src/metal_def.zig:legacy_hdr legacy NAX helper' > "$TMP/t/allow"
 expect_red "declaration-scoped allowlist does not blind sibling top-level @import" 'src/metal_def.zig:2:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("dsv41/dsv41_serving.zig")'
+
+tree
+printf '%s\n' 'pub const evil = @import("qwen4/arch.zig");' > "$TMP/t/src/text_chat_unit.zig"
+printf '%s\n' 'pub const evil = @import("dsv41/arch.zig");' > "$TMP/t/src/engine_unit.zig"
+printf '%s\n' 'pub const evil = @import("step5/arch.zig");' > "$TMP/t/src/server_api_unit.zig"
+printf '%s\n' 'pub fn g() []const u8 { return "mistral_large5"; }' > "$TMP/t/src/scheduler.zig"
+expect_red "shared unit root text_chat_unit.zig is not exempt from shared-arch-seam" 'src/text_chat_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("qwen4/arch.zig")'
+expect_red "shared unit root engine_unit.zig is not exempt from shared-arch-seam" 'src/engine_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("dsv41/arch.zig")'
+expect_red "shared unit root server_api_unit.zig is not exempt from shared-arch-seam" 'src/server_api_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("step5/arch.zig")'
+expect_red "shared file string literal naming mistral_large5" "src/scheduler.zig:1:32 \[shared-arch-seam\] g: forbidden architecture name 'mistral_large5' in string literal"
 
 tree
 mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/bento"

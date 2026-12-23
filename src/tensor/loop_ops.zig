@@ -19,6 +19,10 @@ const msl = @import("../kernels/msl/loop_ops.zig");
 const mlx = @import("../tensor.zig");
 const metal_def = @import("../metal_def.zig");
 const core = @import("core.zig");
+const split = @import("../unit_split.zig");
+const cooler_call = @import("../cooler_call.zig");
+
+pub const Error = core.Error || error{ MetalKernelCompileFailed, HostArrayRefused };
 
 pub const A = mlx.mlx_array;
 pub const S = mlx.mlx_stream;
@@ -460,7 +464,8 @@ fn asStream3(s: S, x: A, info: Shape3) !A {
 
 /// Pre-transposes a LoRA / entry / cross `A` weight from `[K, r]` -> contiguous `[r, K]` (2D)
 /// or `[G, K, r]` -> contiguous `[G, r, K]` (3D) once at load time so hot paths never transpose.
-pub fn prepareLoraAT(s: S, a: A) !A {
+pub fn prepareLoraAT(s: S, a: A) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_prepareLoraAT", @TypeOf(prepareLoraAT), .{ s, a });
     const sh = mlx.getShape(a);
     if (sh.len == 2) {
         const t = try opTranspose(s, a, &.{ 1, 0 });
@@ -582,7 +587,8 @@ fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize
 /// - 2D `x: [L, K]`, `a_t: [r, K]` -> `[L, r]`
 /// - Stream `x: [L, hc, K]`, `a_t: [r, K]` -> `[L, hc, r]`
 /// - Grouped 3D `x: [G, L, K]`, `a_t: [G, r, K]` -> `[G, L, r]`
-pub fn loraDown(s: S, x: A, a_t: A) !A {
+pub fn loraDown(s: S, x: A, a_t: A) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraDown", @TypeOf(loraDown), .{ s, x, a_t });
     const xsh = mlx.getShape(x);
     const ash = mlx.getShape(a_t);
     if (xsh.len == 2 and ash.len == 2) {
@@ -602,7 +608,8 @@ pub fn loraDown(s: S, x: A, a_t: A) !A {
 
 /// Fused stream-layout down-projection for `[L, hc, K]` with shared `[r, K]` OR per-stream `[hc, r, K]`
 /// `a_t` -> `[L, hc, r]` (`.float32`), using native stream strides with zero transposes.
-pub fn loraDownStream(s: S, x: A, a_t: A) !A {
+pub fn loraDownStream(s: S, x: A, a_t: A) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraDownStream", @TypeOf(loraDownStream), .{ s, x, a_t });
     const xsh = mlx.getShape(x);
     const ash = mlx.getShape(a_t);
     if (xsh.len != 3 or xsh[0] <= 0 or xsh[1] <= 0 or xsh[2] <= 0) return error.TensorShape;
@@ -617,7 +624,8 @@ pub fn loraDownStream(s: S, x: A, a_t: A) !A {
     return error.TensorShape;
 }
 
-fn loraUpAddImpl(s: S, base: A, mid: A, b: A, scale: f32, round: Round, out_dtype: ?mlx.mlx_dtype, in_place: bool) !A {
+pub fn loraUpAddImpl(s: S, base: A, mid: A, b: A, scale: f32, round: Round, out_dtype: ?mlx.mlx_dtype, in_place: bool) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraUpAddImpl", @TypeOf(loraUpAddImpl), .{ s, base, mid, b, scale, round, out_dtype, in_place });
     const dt = mlx.mlx_array_dtype(base);
     const wdt = mlx.mlx_array_dtype(b);
     const out_dt = out_dtype orelse dt;
@@ -697,7 +705,8 @@ pub fn loraUpAddInto(s: S, base: A, mid: A, b: A, scale: f32, round: Round, out_
     return loraUpAddImpl(s, base, mid, b, scale, round, out_dtype, true);
 }
 
-fn loraAddImpl(s: S, base: A, x: A, pair: LoraPair, in_place: bool) !A {
+pub fn loraAddImpl(s: S, base: A, x: A, pair: LoraPair, in_place: bool) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraAddImpl", @TypeOf(loraAddImpl), .{ s, base, x, pair, in_place });
     const out_dt = pair.out_dtype orelse mlx.mlx_array_dtype(base);
     if (!isFloatDtype(out_dt) or !isFloatDtype(mlx.mlx_array_dtype(base)) or !isFloatDtype(mlx.mlx_array_dtype(x))) {
         return core.refusing("loraAdd requires float16/bfloat16/float32 activation operands", error.TensorDtype);
@@ -741,7 +750,8 @@ pub fn loraAddInto(s: S, base: A, x: A, pair: LoraPair) !A {
 
 /// Fused grouped LoRA up-add (`[G, L, N]` base + `[G, L, R]` mid @ `[G, R, N]` b) emitting
 /// row-major `[L, G * N]` directly in 1 dispatch (eliminating `[G, L, N] -> [L, G, N] -> [L, G*N]` copy).
-pub fn loraUpAddRowMajor(s: S, base: A, mid: A, b: A, scale: f32, round: Round, out_dtype: ?mlx.mlx_dtype) !A {
+pub fn loraUpAddRowMajor(s: S, base: A, mid: A, b: A, scale: f32, round: Round, out_dtype: ?mlx.mlx_dtype) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraUpAddRowMajor", @TypeOf(loraUpAddRowMajor), .{ s, base, mid, b, scale, round, out_dtype });
     const dt = mlx.mlx_array_dtype(base);
     const wdt = mlx.mlx_array_dtype(b);
     const out_dt = out_dtype orelse dt;
@@ -787,7 +797,8 @@ pub fn loraUpAddRowMajor(s: S, base: A, mid: A, b: A, scale: f32, round: Round, 
 }
 
 /// Fused 2-dispatch grouped LoRA (`loraDown` + `loraUpAddRowMajor`) emitting `[L, G * N]` directly.
-pub fn loraAddRowMajor(s: S, base: A, x: A, pair: LoraPair) !A {
+pub fn loraAddRowMajor(s: S, base: A, x: A, pair: LoraPair) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraAddRowMajor", @TypeOf(loraAddRowMajor), .{ s, base, x, pair });
     const out_dt = pair.out_dtype orelse mlx.mlx_array_dtype(base);
     if (!isFloatDtype(out_dt) or !isFloatDtype(mlx.mlx_array_dtype(base)) or !isFloatDtype(mlx.mlx_array_dtype(x))) {
         return core.refusing("loraAddRowMajor requires float16/bfloat16/float32 activation operands", error.TensorDtype);
@@ -917,7 +928,8 @@ pub fn loraUpPairSwiglu(
     round_u: Round,
     swiglu_limit: f32,
     out_dtype: mlx.mlx_dtype,
-) !A {
+) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraUpPairSwiglu", @TypeOf(loraUpPairSwiglu), .{ s, base_g, base_u, mid_g, mid_u, b_g, b_u, scale_g, scale_u, round_g, round_u, swiglu_limit, out_dtype });
     const mgsh = mlx.getShape(mid_g);
     const mush = mlx.getShape(mid_u);
     const bgsh = mlx.getShape(b_g);
@@ -961,7 +973,8 @@ pub fn loraUpPairSwigluStacked(
     round_u: Round,
     swiglu_limit: f32,
     out_dtype: mlx.mlx_dtype,
-) !A {
+) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraUpPairSwigluStacked", @TypeOf(loraUpPairSwigluStacked), .{ s, base_g, base_u, mid, r0, b_g, b_u, scale_g, scale_u, round_g, round_u, swiglu_limit, out_dtype });
     const msh = mlx.getShape(mid);
     const bgsh = mlx.getShape(b_g);
     const bush = mlx.getShape(b_u);
@@ -1002,7 +1015,8 @@ pub fn loraUpAddRmsNorm(
     norm_w: A,
     eps: f32,
     out_dtype: mlx.mlx_dtype,
-) !A {
+) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraUpAddRmsNorm", @TypeOf(loraUpAddRmsNorm), .{ s, base, mid, b, scale, round, norm_w, eps, out_dtype });
     const dt = mlx.mlx_array_dtype(base);
     const wdt = mlx.mlx_array_dtype(b);
     const nw_dt = mlx.mlx_array_dtype(norm_w);
@@ -1136,7 +1150,8 @@ fn loraUpAddExpandDispatch(s: S, base: A, mid: A, b: A, scale: f32, round: Round
 
 /// Fused 2-dispatch LoRA (`loraDown` + `loraUpAddExpandDispatch`) with HC stream expand (`[L, HC, N]`).
 /// When `pair.zero` or `pair.scale == 0.0`, skips `loraDown` and expands `base` directly in 1 dispatch.
-pub fn loraAddExpand(s: S, base: A, x_in: A, pair: LoraPair, expand: HcExpand) !A {
+pub fn loraAddExpand(s: S, base: A, x_in: A, pair: LoraPair, expand: HcExpand) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraAddExpand", @TypeOf(loraAddExpand), .{ s, base, x_in, pair, expand });
     const dt = mlx.mlx_array_dtype(base);
     const in_dt = mlx.mlx_array_dtype(x_in);
     const xdt = mlx.mlx_array_dtype(expand.x);
@@ -1170,7 +1185,7 @@ pub fn loraAddExpand(s: S, base: A, x_in: A, pair: LoraPair, expand: HcExpand) !
     return loraUpAddExpandDispatch(s, base, mid, pair.b, pair.scale, pair.round, expand, l, n, hc);
 }
 
-fn loraUpAddRopeImpl(
+pub fn loraUpAddRopeImpl(
     s: S,
     base: A,
     mid: A,
@@ -1183,7 +1198,8 @@ fn loraUpAddRopeImpl(
     rope_dim: usize,
     out_dtype: ?mlx.mlx_dtype,
     in_place: bool,
-) !A {
+) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loraUpAddRopeImpl", @TypeOf(loraUpAddRopeImpl), .{ s, base, mid, b, scale, round, freqs, pos, head_dim, rope_dim, out_dtype, in_place });
     const dt = mlx.mlx_array_dtype(base);
     const wdt = mlx.mlx_array_dtype(b);
     const out_dt = out_dtype orelse dt;
@@ -1289,7 +1305,8 @@ pub fn entryNormConcat(
     s_hat_mode: SHatMode,
     eps: f32,
     fallback_f32: ?A,
-) !EntryNormResult {
+) Error!EntryNormResult {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_entryNormConcat", @TypeOf(entryNormConcat), .{ s, anchor, prev, norm_s_w, norm_a_w, out_dtype, s_hat_mode, eps, fallback_f32 });
     const dt = mlx.mlx_array_dtype(anchor);
     if (!isFloatDtype(dt) or mlx.mlx_array_dtype(prev) != dt or !isFloatDtype(out_dtype)) return core.refusing("entryNormConcat requires matching float16/bfloat16/float32 operands", error.TensorDtype);
     if (!sameShape(anchor, prev)) return error.TensorShape;
@@ -1429,7 +1446,8 @@ fn validateEntryUpMix(anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !En
 
 /// Fused workspace entry up-projection + mix (`mid @ b` + `T(af + g_s * (s_hat - af) + gm * delta)`)
 /// using precomputed `stats: [L, hc, 3]`: zero `delta` DRAM buffer and zero RMS recomputation.
-pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !A {
+pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_entryUpMix", @TypeOf(entryUpMix), .{ s, anchor, prev, stats, mid, e });
     const sp = try validateEntryUpMix(anchor, prev, stats, mid, e);
     const sh = sp.sh;
     const dt = sp.dt;
@@ -1497,7 +1515,8 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
 /// pre-allocated sole Cooler buffer `out` (`size(out) >= L * hc * D`, `dtype(out) == dtype(anchor)`) via
 /// `metal_def.launchInPlace` using the exact same precompiled PSOs (zero intermediate allocation, zero GPU copy).
 /// Returns `false` without mutating `out` when `s` is not the Cooler stream or `out` is not sole/row-contiguous.
-pub fn entryUpMixInto(s: S, out: A, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !bool {
+pub fn entryUpMixInto(s: S, out: A, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_entryUpMixInto", @TypeOf(entryUpMixInto), .{ s, out, anchor, prev, stats, mid, e });
     const sp = try validateEntryUpMix(anchor, prev, stats, mid, e);
     const sh = sp.sh;
     const dt = sp.dt;
@@ -1602,7 +1621,8 @@ pub fn entryUpMixInto(s: S, out: A, anchor: A, prev: A, stats: A, mid: A, e: Ent
 
 /// Fused 3-dispatch workspace entry: `entryNormConcat` -> `loraDownStream` -> `entryUpMix`.
 /// Zero `delta` DRAM buffer, zero RMS recomputation, zero transposes, zero per-call weight casts.
-pub fn entryApply(s: S, anchor: A, prev: A, e: EntryBuffers) !A {
+pub fn entryApply(s: S, anchor: A, prev: A, e: EntryBuffers) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_entryApply", @TypeOf(entryApply), .{ s, anchor, prev, e });
     const act_dt = mlx.mlx_array_dtype(anchor);
     const wdt = mlx.mlx_array_dtype(e.a_t);
     if (!isFloatDtype(act_dt) or mlx.mlx_array_dtype(prev) != act_dt) return core.refusing("entryApply requires matching float16/bfloat16/float32 streams", error.TensorDtype);
@@ -1641,7 +1661,8 @@ pub fn entryApply(s: S, anchor: A, prev: A, e: EntryBuffers) !A {
 /// Direct-destination variant of `entryApply`: writes the final `[L, hc, D]` (or `[L, D]`) stream directly
 /// into pre-allocated sole Cooler buffer `out` via `entryUpMixInto` (zero intermediate output allocation,
 /// zero trailing GPU copy). Returns `false` before launching any dispatch if `out` is not eligible.
-pub fn entryApplyInto(s: S, out: A, anchor: A, prev: A, e: EntryBuffers) !bool {
+pub fn entryApplyInto(s: S, out: A, anchor: A, prev: A, e: EntryBuffers) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_entryApplyInto", @TypeOf(entryApplyInto), .{ s, out, anchor, prev, e });
     const act_dt = mlx.mlx_array_dtype(anchor);
     const wdt = mlx.mlx_array_dtype(e.a_t);
     if (!isFloatDtype(act_dt) or mlx.mlx_array_dtype(prev) != act_dt or out.ctx == null or mlx.mlx_array_dtype(out) != act_dt)
@@ -1683,7 +1704,8 @@ pub fn entryApplyInto(s: S, out: A, anchor: A, prev: A, e: EntryBuffers) !bool {
 // ── Public fused cross-pass mixer ops ──
 
 /// Single-pass vectorized zero-centered RMSNorm: `cast<out_dtype>((f32(x) / rms(f32(x))) * (1 + w))`.
-pub fn rmsNormOnePlus(s: S, x: A, norm_w: ?A, out_dtype: mlx.mlx_dtype, eps: f32, fallback_f32: ?A) !A {
+pub fn rmsNormOnePlus(s: S, x: A, norm_w: ?A, out_dtype: mlx.mlx_dtype, eps: f32, fallback_f32: ?A) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_rmsNormOnePlus", @TypeOf(rmsNormOnePlus), .{ s, x, norm_w, out_dtype, eps, fallback_f32 });
     const dt = mlx.mlx_array_dtype(x);
     if (!isFloatDtype(dt) or !isFloatDtype(out_dtype)) return core.refusing("rmsNormOnePlus requires float16/bfloat16/float32 operands", error.TensorDtype);
     const sh = try parseStreamShape(x);
@@ -1730,7 +1752,8 @@ pub fn rmsNormOnePlus(s: S, x: A, norm_w: ?A, out_dtype: mlx.mlx_dtype, eps: f32
     return opReshape(s, outs[0], &.{ ci(sh.l), ci(sh.d) });
 }
 
-fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_place: bool, opts: CrossUpOpts) !A {
+pub fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_place: bool, opts: CrossUpOpts) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_crossUpMixImpl", @TypeOf(crossUpMixImpl), .{ s, h_cur, mid, b, one_plus_dk, gamma, in_place, opts });
     const dt = mlx.mlx_array_dtype(h_cur);
     const wdt = mlx.mlx_array_dtype(b);
     if (!isFloatDtype(dt) or !isFloatDtype(wdt)) return core.refusing("crossUpMix requires float16/bfloat16/float32 operands", error.TensorDtype);
@@ -1826,7 +1849,8 @@ pub fn crossUpMixIntoWith(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A
     return crossUpMixImpl(s, h_cur, mid, b, one_plus_dk, gamma, true, opts);
 }
 
-fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) !A {
+pub fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_crossMixImpl", @TypeOf(crossMixImpl), .{ s, h_cur, m_src, p, in_place });
     const dt = mlx.mlx_array_dtype(h_cur);
     const wdt = mlx.mlx_array_dtype(p.a_t);
     if (!isFloatDtype(dt) or mlx.mlx_array_dtype(m_src) != dt) return core.refusing("crossMix requires matching float16/bfloat16/float32 streams", error.TensorDtype);
@@ -1872,7 +1896,8 @@ pub fn loopCdHiddenInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thinking
 
 /// LoopCD-Hidden with configurable RMS scope (`.per_stream` over `dim` or `.global` over `hc * dim`).
 /// Short-circuits on host with 0 GPU dispatches when `omega == 0` or `thinking_mask == 0`.
-pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u32, rms_mode: CdRmsMode, eps: f32) !A {
+pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u32, rms_mode: CdRmsMode, eps: f32) Error!A {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loopCdHiddenMode", @TypeOf(loopCdHiddenMode), .{ s, final_h, ref_h, omega, thinking_mask, rms_mode, eps });
     const dt = mlx.mlx_array_dtype(final_h);
     if (!isFloatDtype(dt) or mlx.mlx_array_dtype(ref_h) != dt) return core.refusing("loopCdHidden requires matching float16/bfloat16/float32 streams", error.TensorDtype);
     if (!sameShape(final_h, ref_h)) return error.TensorShape;
@@ -1930,7 +1955,8 @@ pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u
 /// pre-allocated sole Cooler buffer `out` via `metal_def.launchInPlace` using the exact same precompiled
 /// `OP=5` PSO (zero intermediate allocation, zero trailing GPU copy). When `omega == 0` or `thinking_mask == 0`,
 /// short-circuits with 0 dispatches if `out` aliases `final_h`, or copies `final_h` into `out` via `OP=5`.
-pub fn loopCdHiddenModeInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thinking_mask: u32, rms_mode: CdRmsMode, eps: f32) !bool {
+pub fn loopCdHiddenModeInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thinking_mask: u32, rms_mode: CdRmsMode, eps: f32) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_loopCdHiddenModeInto", @TypeOf(loopCdHiddenModeInto), .{ s, out, final_h, ref_h, omega, thinking_mask, rms_mode, eps });
     const dt = mlx.mlx_array_dtype(final_h);
     if (!isFloatDtype(dt) or mlx.mlx_array_dtype(ref_h) != dt or out.ctx == null or mlx.mlx_array_dtype(out) != dt)
         return core.refusing("loopCdHiddenInto requires matching float16/bfloat16/float32 streams", error.TensorDtype);
@@ -2022,7 +2048,8 @@ pub fn loopCdHiddenModeInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thin
 /// Pre-warms every decode (`L <= 32`), wide prefill (`L > 32`, `TILE_M = 4` + native matmul),
 /// in-place, 2D, stream, and grouped-3D loop PSO for activation `dtype` and both `f32` and
 /// native-`dtype` weights so `0` late pipelines ever fire after `core.seal()`.
-pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
+pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("loop_warmLoopPipelines", @TypeOf(warmLoopPipelines), .{ s, dtype });
     if (!isFloatDtype(dtype)) return core.refusing("warmLoopPipelines requires float16/bfloat16/float32 dtype", error.TensorDtype);
     const l_one: usize = 1;
     const l_dec: usize = 2;

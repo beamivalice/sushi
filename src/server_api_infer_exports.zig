@@ -1,22 +1,24 @@
-//! HTTP/WebUI API C-ABI exports (`sushi_server_api_*`) compiled exclusively inside
-//! `server_api.o` (`src/server_api_unit.zig`).
+//! HTTP inference-API C-ABI exports (`sushi_server_api_infer_*`) compiled exclusively inside
+//! `server_api_infer.o` (`src/server_api_infer_unit.zig`).
 //!
-//! Every exported signature is comptime-checked against `server_api_call.Sigs`, and
-//! `sushi_server_api_entry` dispatches by `server_api_call.sigIndex` so `src/exe.zig`
-//! links `server_api.o` through a single symbol while `src/engine_dylib_root.zig` omits it.
+//! Every exported signature is comptime-checked against `server_api_infer_call.Sigs`, and
+//! `sushi_server_api_infer_entry` dispatches by `server_api_infer_call.sigIndex` so `src/exe.zig`
+//! links `server_api_infer.o` through a single symbol while `src/engine_dylib_root.zig` omits it.
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 const unit_call = @import("unit_call.zig");
 const gemini = @import("gemini.zig");
+const generate_mod = @import("generate.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const sat = @import("server_api_types.zig");
-const server_api_call = @import("server_api_call.zig");
-const settings_api = @import("settings_api.zig");
+const call = @import("server_api_infer_call.zig");
 const responses_api = @import("responses_api.zig");
-const models_api = @import("models_api.zig");
 const chat_completions = @import("chat_completions.zig");
+const completions = @import("completions.zig");
 const anthropic = @import("anthropic.zig");
 const gemini_api = @import("gemini_api.zig");
-const webui = @import("webui.zig");
+const generation_stream = @import("generation_stream.zig");
 
 const Conn = sat.Conn;
 const LoadedModel = sat.LoadedModel;
@@ -27,52 +29,12 @@ comptime {
 }
 
 pub const fns = struct {
-    pub fn webui_indexHtml() []const u8 {
-        return webui.index_html;
-    }
-
     pub fn responses_initGlobalStore(io: std.Io, allocator: std.mem.Allocator) void {
         responses_api.initGlobalResponseStore(io_util.local(io), allocator);
     }
 
     pub fn responses_deinitGlobalStore() void {
         responses_api.deinitGlobalResponseStore();
-    }
-
-    pub fn models_handleModels(allocator: std.mem.Allocator, stream: *Conn) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return models_api.handleModels(allocator, stream);
-    }
-
-    pub fn models_handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_path: []const u8) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return models_api.handleModelsLoadPreview(allocator, stream, raw_path);
-    }
-
-    pub fn models_handleModelGet(allocator: std.mem.Allocator, stream: *Conn, id: []const u8) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return models_api.handleModelGet(allocator, stream, id);
-    }
-
-    pub fn models_handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return models_api.handleModelsRescan(allocator, stream);
-    }
-
-    pub fn models_handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return models_api.handlePropsNoModel(allocator, stream);
-    }
-
-    pub fn models_handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return models_api.handleProps(allocator, stream, lm);
     }
 
     pub fn responses_handleGet(allocator: std.mem.Allocator, stream: *Conn, id: []const u8) anyerror!void {
@@ -105,22 +67,25 @@ pub const fns = struct {
         return responses_api.handleResponses(allocator, stream, body, lm, .{});
     }
 
-    pub fn settings_handleGet(allocator: std.mem.Allocator, stream: *Conn) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return settings_api.handleGet(allocator, stream);
-    }
-
-    pub fn settings_handlePost(allocator: std.mem.Allocator, stream: *Conn, body: []const u8) anyerror!void {
-        const guard = stream.rebindLocalIo();
-        defer guard.restore();
-        return settings_api.handlePost(allocator, stream, body);
-    }
-
     pub fn chat_handleCompletions(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) anyerror!void {
         const guard = stream.rebindLocalIo();
         defer guard.restore();
         return chat_completions.handleChatCompletions(allocator, stream, body, lm);
+    }
+
+    pub fn completions_handleCompletions(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) anyerror!void {
+        const guard = stream.rebindLocalIo();
+        defer guard.restore();
+        return completions.handleCompletions(allocator, stream, body, lm);
+    }
+
+    pub fn completions_completeIds(
+        allocator: std.mem.Allocator,
+        lm: *LoadedModel,
+        ids: []const u32,
+        max_tokens: u32,
+    ) anyerror!generate_mod.GenerationResult {
+        return completions.completeIds(allocator, lm, ids, max_tokens);
     }
 
     pub fn anthropic_handleMessages(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) anyerror!void {
@@ -147,17 +112,37 @@ pub const fns = struct {
         defer guard.restore();
         return gemini_api.handleGemini(allocator, stream, raw_path, body, lm, action);
     }
+
+    pub fn generation_sendLoadFailedResponse(allocator: std.mem.Allocator, stream: *Conn, report: *const scheduler_mod.LoadReport) anyerror!void {
+        const guard = stream.rebindLocalIo();
+        defer guard.restore();
+        return generation_stream.sendLoadFailedResponse(allocator, stream, report);
+    }
+
+    pub fn generation_sendNamedLoadRefusal(
+        allocator: std.mem.Allocator,
+        stream: *Conn,
+        scheduler: *scheduler_mod.Scheduler,
+        id: []const u8,
+        ename: []const u8,
+        report: *const scheduler_mod.LoadReport,
+    ) anyerror!bool {
+        const guard = stream.rebindLocalIo();
+        defer guard.restore();
+        const err = err_name.toError(ename);
+        return generation_stream.sendNamedLoadRefusal(allocator, stream, scheduler, id, err, report);
+    }
 };
 
 fn entryByIndex(idx: u32) callconv(.c) ?unit_call.Entry {
-    inline for (comptime std.meta.declarations(server_api_call.Sigs), 0..) |decl_name, i| {
-        if (idx == i) return @extern(unit_call.Entry, .{ .name = "sushi_server_api_" ++ decl_name });
+    inline for (comptime std.meta.declarations(call.Sigs), 0..) |decl_name, i| {
+        if (idx == i) return @extern(unit_call.Entry, .{ .name = "sushi_server_api_infer_" ++ decl_name });
     }
     return null;
 }
 
 pub fn exportAll() void {
-    unit_call.verifySigs(server_api_call.Sigs, fns);
-    unit_call.exportAll("sushi_server_api_", fns);
-    @export(&entryByIndex, .{ .name = "sushi_server_api_entry", .visibility = .hidden });
+    unit_call.verifySigs(call.Sigs, fns);
+    unit_call.exportAll("sushi_server_api_infer_", fns);
+    @export(&entryByIndex, .{ .name = "sushi_server_api_infer_entry", .visibility = .hidden });
 }

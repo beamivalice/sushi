@@ -3756,6 +3756,9 @@ pub const moe = struct {
         \\inline half4 m5g_clamp_bf4(bfloat4 v){
         \\    return half4(clamp(float4(v),float4(-65504.0f),float4(65504.0f)));
         \\}
+        \\inline half4 m5g_load4(const device bfloat16_t* p,bool aligned8){
+        \\    return m5g_clamp_bf4(aligned8 ? *reinterpret_cast<const device bfloat4*>(p) : bfloat4(p[0],p[1],p[2],p[3]));
+        \\}
         \\inline void m5g_store8(threadgroup half* dst,uint4 v){
         \\    *reinterpret_cast<threadgroup half4*>(dst)=m5g_clamp_bf4(as_type<bfloat4>(v.xy));
         \\    *reinterpret_cast<threadgroup half4*>(dst+4)=m5g_clamp_bf4(as_type<bfloat4>(v.zw));
@@ -3988,7 +3991,9 @@ pub const moe = struct {
         \\for(uint i=0;i<2;i++)
         \\    #pragma unroll
         \\    for(uint j=0;j<4;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-        \\const bool vec8=!(K&7);
+        \\const size_t bases=reinterpret_cast<size_t>(shortcut)|reinterpret_cast<size_t>(gate);
+        \\const bool vec8=!(K&7) && !(bases&15u);
+        \\const bool vec4=!(bases&7u);
         \\for(uint k=0;k<K;k+=32) {
         \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    if(vec8) {
@@ -4006,9 +4011,9 @@ pub const moe = struct {
         \\        for(uint s=0;s<8;s+=4) {
         \\            uint kc=k+col+s;
         \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+s])=kc<K ?
-        \\                m5g_clamp_bf4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(arow)*K+kc)):half4(0);
+        \\                m5g_load4(shortcut+size_t(arow)*K+kc,vec4):half4(0);
         \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+s])=kc<K ?
-        \\                m5g_clamp_bf4(*reinterpret_cast<const device bfloat4*>(gate+size_t(brow)*K+kc)):half4(0);
+        \\                m5g_load4(gate+size_t(brow)*K+kc,vec4):half4(0);
         \\        }
         \\    }
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);

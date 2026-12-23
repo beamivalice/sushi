@@ -115,6 +115,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_cache_rdma_verbs.sh` | herm | The verbs shim against a fake provider (`tests/cache_rdma/`): frames, credits, queue depth, partial chunks, QP reuse, cancel, loss, cleanup. |
 | `tests/test_serving_deps.sh` | host | Runtime link dependencies and refusals of the served binary (no stray system library). |
 | `tests/test_bento.sh` | host | `zig build bento` builds the converter without `sushi`; it links no MLX, libc++, libwebp or Homebrew path. |
+| `tests/test_units_runtime_smoke.sh` | host | `-Dunits=true` artifact smoke: `sushi`/`bento` CLI, `libsushi_engine.dylib` sole `_sushi_engine_v1` export, TLS isolation to `host_http.o`, `_sushi_shared_*` single-owner/hash parity, zero `text_chat.o` test-fixture leakage. |
 
 ### CLI, process lifecycle, models and downloads (no weights)
 

@@ -295,7 +295,7 @@ test "step5 offload: bit-exact parity across BF16/kv8/kv6/kv4 for prefill + deco
         defer ram_st.deinit();
         var off_st = makeDsaState(&cfg, tc.kv);
         defer off_st.deinit();
-        off_st.dsa.attachOffload(rt, 0, 0);
+        step5_store.dsaAttachOffload(&off_st.dsa, rt, 0, 0);
 
         // 1. Multi-token prefill (T=100 -> spanned offload path + chunked appendKvSlab with partial tail).
         {
@@ -411,7 +411,7 @@ test "step5 offload: forwardAttnJoinedGroups bit-exact parity across BF16/kv8/kv
             try rt.beginRequest(@intCast(i), 1, null);
             ram_states[i] = makeDsaState(&cfg, tc.kv);
             off_states[i] = makeDsaState(&cfg, tc.kv);
-            off_states[i].dsa.attachOffload(rt, @intCast(i), 0);
+            step5_store.dsaAttachOffload(&off_states[i].dsa, rt, @intCast(i), 0);
         }
         defer {
             for (0..3) |i| {
@@ -532,7 +532,7 @@ test "step5 offload: MTP-3 rollback writes 0 SSD bytes for rejected drafts and m
         for (&ram_st) |*st| st.deinit();
         for (&off_st) |*st| st.deinit();
     }
-    for (0..2) |l| off_st[l].dsa.attachOffload(rt, 0, @intCast(l));
+    for (0..2) |l| step5_store.dsaAttachOffload(&off_st[l].dsa, rt, 0, @intCast(l));
 
     // Prefill 44 tokens across both sparse layers (pages 0..4 completed, page 5 has 4 tokens).
     for (0..2) |l| {
@@ -567,10 +567,10 @@ test "step5 offload: MTP-3 rollback writes 0 SSD bytes for rejected drafts and m
         try expectBitExactBf16(got, want);
     }
     for (0..2) |l| {
-        try ram_st[l].dsa.truncateForRollback(44);
-        try ram_st[l].dsa.setPendingFromBlock(snap_k[l], snap_z[l], 4, s);
-        try off_st[l].dsa.truncateForRollback(44);
-        try off_st[l].dsa.setPendingFromBlock(snap_k[l], snap_z[l], 4, s);
+        try step5_store.dsaTruncateForRollback(&ram_st[l].dsa, 44);
+        try step5_store.dsaSetPendingFromBlock(&ram_st[l].dsa, snap_k[l], snap_z[l], 4, s);
+        try step5_store.dsaTruncateForRollback(&off_st[l].dsa, 44);
+        try step5_store.dsaSetPendingFromBlock(&off_st[l].dsa, snap_k[l], snap_z[l], 4, s);
     }
 
     // Zero SSD bytes written for rejected speculative drafts!
@@ -611,10 +611,10 @@ test "step5 offload: MTP-3 rollback writes 0 SSD bytes for rejected drafts and m
     };
 
     for (0..2) |l| {
-        try ram_st[l].dsa.truncateForRollback(19);
-        try ram_st[l].dsa.setPendingFromBlock(snap19_k[l], snap19_z[l], 3, s);
-        try off_st[l].dsa.truncateForRollback(19);
-        try off_st[l].dsa.setPendingFromBlock(snap19_k[l], snap19_z[l], 3, s);
+        try step5_store.dsaTruncateForRollback(&ram_st[l].dsa, 19);
+        try step5_store.dsaSetPendingFromBlock(&ram_st[l].dsa, snap19_k[l], snap19_z[l], 3, s);
+        try step5_store.dsaTruncateForRollback(&off_st[l].dsa, 19);
+        try step5_store.dsaSetPendingFromBlock(&off_st[l].dsa, snap19_k[l], snap19_z[l], 3, s);
     }
 
     // Decode 4 tokens starting at pos=19 (writes rows 3..6 of hydrated page 2 across both layers!).
@@ -684,7 +684,7 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     try rt.beginRequest(0, 1, null);
     var states_a = [_]step5_store.LayerState{makeDsaState(&cfg, kv_cfg)};
     defer states_a[0].deinit();
-    states_a[0].dsa.attachOffload(rt, 0, 0);
+    step5_store.dsaAttachOffload(&states_a[0].dsa, rt, 0, 0);
     {
         var o: Ops = .{ .s = s };
         defer o.deinit();
@@ -751,10 +751,10 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     {
         var o: Ops = .{ .s = s };
         defer o.deinit();
-        const sum_fp8 = try ram_ref.dsa.readSummariesFp8(&o);
+        const sum_fp8 = try step5_store.dsaReadSummariesFp8(&ram_ref.dsa, &o);
         try states_b[0].dsa.summary.reserveRows(ram_ref.dsa.completeRegions(), s);
         try states_b[0].dsa.summary.appendN(&.{sum_fp8}, ram_ref.dsa.completeRegions(), s);
-        try states_b[0].dsa.setPendingFromBlock(ram_ref.dsa.pending_k_buf, ram_ref.dsa.pending_z_buf, prefix_t % 8, s);
+        try step5_store.dsaSetPendingFromBlock(&states_b[0].dsa, ram_ref.dsa.pending_k_buf, ram_ref.dsa.pending_z_buf, prefix_t % 8, s);
     }
 
     // 4. Decode 12 new tokens starting at pos=29 (fills rows 5..7 of hydrated page 3 + appends delta pages 4..5
@@ -925,7 +925,7 @@ test "step5 offload: plan.Mode.dry is a strict no-op with zero signals and zero 
 
     var st = makeDsaState(&cfg, kv_cfg);
     defer st.deinit();
-    st.dsa.attachOffload(rt, 0, 0);
+    step5_store.dsaAttachOffload(&st.dsa, rt, 0, 0);
     try st.reserveFor(64, s);
 
     // Resolve may outlive the plan arena. Neither input store may gain a reference.
@@ -983,7 +983,7 @@ test "Step-5 unload detaches offload from a request that outlives its seat" {
     {
         defer m.deinit();
         try m.setSeats(1);
-        m.seats[0].req.state[0].dsa.attachOffload(rt, 0, 0);
+        step5_store.dsaAttachOffload(&m.seats[0].req.state[0].dsa, rt, 0, 0);
         m.takeSeat(r, 0);
         try testing.expect(rt.layer_attached[0][0]);
     }

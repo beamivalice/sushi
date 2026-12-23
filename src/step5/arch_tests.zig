@@ -13,6 +13,7 @@ pub const tests = .{
     @import("step5_attn.zig"),
     @import("step5_expert_mv.zig"),
     @import("step5_stq.zig"),
+    @import("step5_model.zig"),
     @import("step5_state.zig"),
     @import("step5_load.zig"),
     @import("step5_vision.zig"),

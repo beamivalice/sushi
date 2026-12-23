@@ -16,16 +16,17 @@ const expert_stream = @import("../expert_stream_types.zig");
 const exl3 = @import("sushi_trellis");
 const GemmScope = exl3.linear.GemmScope;
 
-const dsv41_model = @import("dsv41_model.zig");
+const cfg_mod = @import("dsv41_config.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
 const types = @import("dsv41_types.zig");
-const w_mod = @import("dsv41_weights.zig");
+const w_mod = @import("dsv41_forward_call.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
-const mla = @import("dsv41_mla.zig");
-const moe_mod = @import("dsv41_moe.zig");
+const mla = @import("dsv41_forward_call.zig");
+const moe_mod = @import("dsv41_forward_call.zig");
 const store_mod = @import("dsv41_store.zig");
 const engram = @import("dsv41_engram.zig");
-const projection = @import("dsv41_projection.zig");
+const projection = @import("dsv41_forward_call.zig");
 
 const Model = dsv41_model.Model;
 const Want = w_mod.Want;
@@ -227,10 +228,10 @@ pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
     if (m.dspark != null) return false;
-    if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or m.profile != null) return false;
+    if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or types.weightsShared().width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or eng.warm_cache_only) return false;
-    if (m.cfg.expert_dec == null or projection.shared().spans.len != 0) return false;
+    if (m.cfg.expert_dec == null or projection.projectionHasSpans()) return false;
     if (m.cfg.index_topk > 0 and !m.cfg.isIndexSource(split)) return false;
     if (m.cfg.cand_source >= 0 and @as(usize, @intCast(m.cfg.cand_source)) < split) return false;
     if (m.cfg.engram.n > 0 and (m.hash == null or m.engrams.len < m.cfg.engram.n)) return false;
@@ -308,8 +309,8 @@ const MacroSub = struct {
     }
 
     fn clearSharedHandles(self: *MacroSub) void {
-        for (self.sh.topk) |*slot| w_mod.freeHandle(slot);
-        for (self.sh.cand) |*slot| w_mod.freeHandle(slot);
+        for (self.sh.topk) |*slot| types.freeHandle(slot);
+        for (self.sh.cand) |*slot| types.freeHandle(slot);
         self.sh.clearUnpackedAll();
     }
 
@@ -358,7 +359,7 @@ fn startAheadMacroEngram(m: *Model, st: *const store_mod.State, ahead: []const u
     const rows = try gpa.alloc(u32, comp.len * hs.n_layers * hs.cols());
     defer gpa.free(rows);
     hs.rows(st.hist.items, comp, rows);
-    var tables: [dsv41_model.cfg_mod_max_engram]*const engram.Table = undefined;
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
     for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
     m.dropAhead();
     m.engram_ahead = try engram.Prefetch.startLayerMajor(
@@ -443,7 +444,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                 }
             }
             if (engram_pf == null) {
-                var tables: [dsv41_model.cfg_mod_max_engram]*const engram.Table = undefined;
+                var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
                 for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
                 engram_pf = try engram.Prefetch.startLayerMajor(
                     m.engram_pool,
@@ -691,7 +692,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                 var parked_topk = try gpa.alloc(A, if (is_idx_src and c.index_topk > 0) sb.sh.topk.len else 0);
                 @memset(parked_topk, none);
                 defer {
-                    for (parked_topk) |*v| w_mod.freeHandle(v);
+                    for (parked_topk) |*v| types.freeHandle(v);
                     if (parked_topk.len > 0) gpa.free(parked_topk);
                 }
                 if (is_idx_src and c.index_topk > 0) {

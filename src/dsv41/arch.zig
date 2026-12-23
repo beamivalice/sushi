@@ -5,7 +5,7 @@ const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
@@ -244,7 +244,13 @@ pub fn residentExtra(config: *const Config) u64 {
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
 
-pub const kld = @import("kld_capture.zig");
+pub const kld = struct {
+    pub const refuse = dsv41_plan.kldRefuse;
+    pub const beforeLoad = dsv41_plan.kldBeforeLoad;
+    pub const setLoopArm = dsv41_plan.kldSetLoopArm;
+    pub const accepts = dsv41_plan.kldAccepts;
+    pub const tryRun = dsv41_plan.kldTryRun;
+};
 
 /// The arch's microbenches, which `sushi-ubench` lists; nothing else reads them.
 
@@ -1131,16 +1137,16 @@ test "a TP follower adopts media and provisions existing and fresh request block
     m.cfg = .{ .vocab = 128, .dim = 2, .image_token_id = 3 };
     m.gpa = t.allocator;
     m.adaptive_tp = true;
-    var mounted: @import("dsv41_plan.zig").Plans = .{ .gpa = t.allocator, .reach = 20 };
+    var mounted: dsv41_plan.Plans = .{ .gpa = t.allocator, .reach = 20 };
     m.plans = &mounted;
     defer mounted.deinit();
     var layers: [1]dsv41_weights.Layer = undefined;
     layers[0].gate_bias_vl = .{ .ctx = null };
     m.layers = &layers;
-    try t.expectEqual(@as(usize, 0), @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20));
+    try t.expectEqual(@as(usize, 0), dsv41_plan.followerMediaCapacity(&m, &mounted, 20));
     layers[0].gate_bias_vl = try mlx.newData(&[_]f32{0}, &.{1}, .float32);
     defer _ = mlx.mlx_array_free(layers[0].gate_bias_vl);
-    const capacity = @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20);
+    const capacity = dsv41_plan.followerMediaCapacity(&m, &mounted, 20);
     try t.expectEqual(@as(usize, 20 * 2 * 8), capacity);
     try mounted.wide_cache.put(t.allocator, 20, .{});
     var shell: Trunk = undefined;
@@ -1333,23 +1339,11 @@ pub fn exportUpperHooks() void {
         const unit_call = @import("../unit_call.zig");
         const borrow = @import("dsv41_borrow.zig");
         const UpperHooks = struct {
-            pub fn ensureSpecFixed(m: *types.Model) anyerror!void {
-                return dsv41_plan.ensureSpecFixed(m);
-            }
-            pub fn makeGroupPipelines(m: *types.Model, gpa: std.mem.Allocator) anyerror!bool {
-                return dsv41_plan.makeGroupPipelines(m, gpa);
-            }
-            pub fn enterWarm(rows: u64, seq: u64, c: *const config_file.Config) void {
-                borrow.enterWarm(rows, seq, c);
-            }
-            pub fn enterWarmRows(seqs: []const u64, c: *const config_file.Config) void {
-                borrow.enterWarmRows(seqs, c);
-            }
-            pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const config_file.Config) void {
-                borrow.enterWarmGroupRows(rows, seqs, c);
-            }
             pub fn modelOf(t: *const Trunk) ?*types.Model {
                 return dsv41_state.modelOf(t);
+            }
+            pub fn expertsOf(t: *const Trunk) ?*types.StreamOpaque {
+                return dsv41_state.expertsOf(t);
             }
             pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*types.Request {
                 return dsv41_state.requestOf(ctx);
@@ -1359,6 +1353,24 @@ pub fn exportUpperHooks() void {
             }
             pub fn forwardDsv41With(xfm: *Trunk, ctx: *trunk.ForwardCtx, tokens: mlx.mlx_array, m: *types.Model) anyerror!mlx.mlx_array {
                 return serving.forwardDsv41With(xfm, ctx, tokens, m);
+            }
+            pub fn visionBilled() bool {
+                return borrow.visionBilled();
+            }
+            pub fn enterVision(bytes: u64, cfg: *const Config) void {
+                borrow.enterVision(bytes, cfg);
+            }
+            pub fn leaveVision(cfg: *const Config) void {
+                borrow.leaveVision(cfg);
+            }
+            pub fn poolRamCapPtr() *u64 {
+                return &borrow.pool_ram_cap;
+            }
+            pub fn coolerRows(cfg: *const Config) usize {
+                return bill.coolerRows(cfg).rows;
+            }
+            pub fn engramHostBytes(cfg: *const Config) u64 {
+                return bill.engramHostPlanForConfig(cfg).totalBytes();
             }
         };
         unit_call.verifySigs(types.UpperHookSigs, UpperHooks);

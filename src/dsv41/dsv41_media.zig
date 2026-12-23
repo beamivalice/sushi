@@ -18,7 +18,8 @@ pub const scratchBytes = dsv41_vision.encodeScratchBytes;
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
     const c = dsv41_config.ofPtr(config) orelse return null;
     if (c.vision == null) return null;
-    return @import("dsv41_encode_plan.zig").mediaBytes(c.dim, rows) +| input_bytes;
+    const raw = std.mem.alignForward(u64, @max(@as(u64, rows) * c.dim * 2, 1), std.heap.page_size_min);
+    return raw +| input_bytes;
 }
 
 pub fn claims(config: *const model.ModelConfig) bool {

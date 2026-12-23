@@ -703,7 +703,7 @@ pub fn qsaDecodeGatherAttn(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out, q_rope, gk, gv, attn_scale, "array", add4, .{ .ctx = null }, false, s));
-    if (qwen4_qsa_state.qsa_engaged_bits.take(qsaEngagedBit(.decode_gather, qs[2]))) {
+    if (qwen4_qsa_state.shared().qsa_engaged_bits.take(qsaEngagedBit(.decode_gather, qs[2]))) {
         log.info("[qsa-decode-gather] engaged (S={d} kv={d} rows={d})\n", .{ qs[2], kv, gathered_len });
     }
     return out;
@@ -1204,7 +1204,7 @@ pub fn qsaVerifyGatherAttn(
     } else {
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out, q_rope, gk, gv, attn_scale, "array", add4, .{ .ctx = null }, false, s));
     }
-    if (qwen4_qsa_state.qsa_engaged_bits.take(qsaEngagedBit(.verify_gather, seq_len))) {
+    if (qwen4_qsa_state.shared().qsa_engaged_bits.take(qsaEngagedBit(.verify_gather, seq_len))) {
         log.info("[qsa-verify-gather] engaged (S={d} kv={d} rows={d})\n", .{ seq_len, kv, geom.rows });
     }
     return out;
@@ -3732,8 +3732,8 @@ test "qsa sparse attn: the width gate, the kill switch and the quant preconditio
         const ok = (try qsaSparseAttn(s, q6, &dv, bl6, ratio, 1.0)) orelse return error.SparseAttnDeclined;
         _ = mlx.mlx_array_free(ok);
         {
-            qwen4_qsa_state.qsa_attn_kernel_override = false;
-            defer qwen4_qsa_state.qsa_attn_kernel_override = null;
+            qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
+            defer qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
             try std.testing.expect((try qsaSparseAttn(s, q6, &dv, bl6, ratio, 1.0)) == null);
         }
         var dense_view = DenseKVView{ .k = kd, .v = vd, .owned = false };
@@ -4041,16 +4041,16 @@ test "QSA verify rows are bit-identical to decode at both KV tile sizes" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const a = testing.allocator;
-    const old_kernel = qwen4_qsa_state.qsa_attn_kernel_override;
+    const old_kernel = qwen4_qsa_state.shared().qsa_attn_kernel_override;
     const old_decode = qwen4_qsa_gather.qsa_decode_gather_override;
     const old_verify = qsa_verify_gather_override;
     const old_bk = qsa_attn_bk_override;
     const old_split = qsa_attn_nsplit_override;
-    qwen4_qsa_state.qsa_attn_kernel_override = true;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = true;
     qwen4_qsa_gather.qsa_decode_gather_override = true;
     qsa_verify_gather_override = true;
     qsa_attn_nsplit_override = 16;
-    defer qwen4_qsa_state.qsa_attn_kernel_override = old_kernel;
+    defer qwen4_qsa_state.shared().qsa_attn_kernel_override = old_kernel;
     defer qwen4_qsa_gather.qsa_decode_gather_override = old_decode;
     defer qsa_verify_gather_override = old_verify;
     defer qsa_attn_bk_override = old_bk;

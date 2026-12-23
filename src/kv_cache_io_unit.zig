@@ -2,7 +2,7 @@
 //! under `-Dunits=true`.
 //!
 //! Compiles in parallel with `shared_cells.o`, `cooler.o`, `trellis.o`, `engram.o`, `media.o`,
-//! `expert_io_tp.o`, per-arch `.o` units, `engine.o`, `server_api.o`, `host.o`, and `bento*.o`.
+//! `expert_io_tp.o`, per-arch `.o` units, `engine` / `server_api_{infer,admin}.o`, `host*.o`, and `bento*.o`.
 //! Owns all 21 KV/prefix/SSD/offload implementation files plus the 7 `.kv_cache_io` shared cells.
 pub const sushi_unit = .kv_cache_io;
 
@@ -19,7 +19,8 @@ pub const scheduler_backend = struct {};
 pub const model_load_billing_backend = struct {};
 pub const trunk_kld_backend = struct {};
 pub const media_backend = struct {};
-pub const server_api_backend = struct {};
+pub const server_api_infer_backend = struct {};
+pub const server_api_admin_backend = struct {};
 pub const expert_io_tp_backend = struct {};
 pub const host_backend = struct {};
 pub const cli_ops_backend = struct {};

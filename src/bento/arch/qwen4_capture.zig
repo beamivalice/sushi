@@ -55,7 +55,7 @@ const CoolerGramsTap = struct {
         host.trunk.shared().linear_tap = null;
     }
 
-    fn record(ctx: *anyopaque, w: cooler_ops.Arr, x: cooler_ops.Arr) void {
+    fn record(ctx: *anyopaque, w: cooler_ops.Arr, x: cooler_ops.Arr) callconv(.c) void {
         const self: *CoolerGramsTap = @ptrCast(@alignCast(ctx));
         const g = self.grams.groupFor(w.ctx) orelse return;
         if (!self.grams.want.contains(g) or self.grams.seen.contains(g)) return;

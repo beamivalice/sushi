@@ -1123,7 +1123,7 @@ fn expectModelsUnbound(xfm: anytype) !void {
             const StateT = M.State;
             if (comptime @typeInfo(StateT) == .@"struct" and @hasField(StateT, "model")) {
                 if (xfm.arch_state.get(StateT)) |st| {
-                    if (st.model) |m| if (comptime @hasField(@TypeOf(m.*), "bound")) {
+                    if (st.model) |m| if (comptime @typeInfo(@typeInfo(@TypeOf(m)).pointer.child) == .@"struct" and @hasField(@TypeOf(m.*), "bound")) {
                         try testing.expect(m.bound == null);
                     };
                 }

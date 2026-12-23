@@ -1459,7 +1459,7 @@ pub const specs: []const KernelSpec = &.{
         .name = "dsv41_attn_dec_nax_packed",
         .nax = true,
         .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER ++ "\n" ++ k.ATTN_NAX_FP4_PACK_HEADER else "",
-        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_dec_nax_packed.metal") else "",
+        .source = if (custom.is_codegen) k.ATTN_DEC_NAX_PACKED_U16_SOURCE ++ @embedFile("../kernels/dsv41/dsv41_attn_dec_nax_packed.metal") else "",
         .inputs = &attn_dec_nax_packed_ins,
         .outputs = &.{.{ .name = "out", .ty = par("OT") }},
         .params = &.{
@@ -1482,7 +1482,7 @@ pub const specs: []const KernelSpec = &.{
         .name = "dsv41_attn_dec_nax_packed_ride",
         .nax = true,
         .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER ++ "\n" ++ k.ATTN_NAX_FP4_PACK_HEADER else "",
-        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_dec_nax_packed_ride.metal") else "",
+        .source = if (custom.is_codegen) k.ATTN_DEC_NAX_RIDE_PRE ++ k.ATTN_DEC_NAX_PACKED_U16_SOURCE ++ @embedFile("../kernels/dsv41/dsv41_attn_dec_nax_packed.metal") else "",
         .inputs = &(attn_dec_nax_packed_ins ++ ride_extra_ins),
         .outputs = &([_]OutputSlot{.{ .name = "out", .ty = par("OT") }} ++ ride_extra_outs),
         .params = &.{
@@ -2606,18 +2606,6 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
-        .name = "dsv41_gate_logits_nax",
-        .nax = true,
-        .header = if (custom.is_codegen) metal_def.NAX_HEADER ++ "\n" ++ k.VEC_LOAD_HEADER else "",
-        .source = if (custom.is_codegen) k.GATE_LOGITS_NAX_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = fix(.bfloat16) },
-            .{ .name = "w", .ty = fix(.bfloat16) },
-        },
-        .outputs = &.{.{ .name = "logits", .ty = fix(.float32) }},
-        .params = &.{},
-    },
-    .{
         .name = "dsv41_hc_fn_split",
         .source = if (custom.is_codegen) k.HC_FN_SPLIT_SOURCE else "",
         .inputs = &.{
@@ -3018,7 +3006,7 @@ pub const specs: []const KernelSpec = &.{
         .name = "dsv41_attn_dec_nax_packed_span",
         .nax = true,
         .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER ++ "\n" ++ k.ATTN_NAX_FP4_PACK_HEADER else "",
-        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_dec_nax_packed_span.metal") else "",
+        .source = if (custom.is_codegen) k.ATTN_DEC_NAX_PACKED_SPAN_U16_SOURCE ++ @embedFile("../kernels/dsv41/dsv41_attn_dec_nax_packed_span.metal") else "",
         .inputs = &attn_dec_nax_packed_ins,
         .outputs = &.{.{ .name = "out", .ty = par("OT") }},
         .params = &.{

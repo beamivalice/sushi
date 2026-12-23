@@ -39,7 +39,8 @@ const arch_packs = @import("arch/config.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
-const update_mod = @import("update.zig");
+const host_http_call = @import("host_http_call.zig");
+const server_api_admin_call = @import("server_api_admin_call.zig");
 const mcp_types = @import("mcp_types.zig");
 const mcp_call = @import("mcp_call.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -234,7 +235,7 @@ fn applyServerSettings(
     server_state.applyBoardSettings(io, srv.board);
     const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
     const serving = launch.serve_mode and launch.prompt == null and !in_process;
-    if (serving) update_mod.startDailyCheck(io, launch.no_update_check, srv.update_check);
+    if (serving) host_http_call.updateStartDailyCheck(io, launch.no_update_check, srv.update_check);
     cli_ops_call.cliConfigurePackUpdates(io, serving and !launch.no_update_check, model_settings_mod.autoCheck(launch.no_update_check, srv.pack_update_check).value);
     return hf_cache_on;
 }
@@ -265,7 +266,7 @@ fn discoverServeModels(
     }
     const roots = roots_buf[0..roots_n];
     if (hf_cache_on) {
-        env.hf_root_storage = model_discovery.hfHubCacheRoot(allocator) catch null;
+        env.hf_root_storage = server_api_admin_call.discoveryHfHubCacheRoot(allocator) catch null;
     }
     const hf_extra_root: ?[]const u8 = if (env.hf_root_storage) |hf| blk: {
         const hf_trim = std.mem.trimEnd(u8, hf, "/");
@@ -274,7 +275,7 @@ fn discoverServeModels(
         }
         break :blk hf;
     } else null;
-    env.discovery_storage = model_discovery.discoverModelsWithHf(io, allocator, roots, hf_extra_root) catch |err| blk: {
+    env.discovery_storage = server_api_admin_call.discoveryDiscoverModelsWithHf(io, allocator, roots, hf_extra_root) catch |err| blk: {
         log.warn("--model-dir scan failed: {s}\n", .{@errorName(err)});
         break :blk null;
     };
@@ -952,9 +953,8 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
     const prev_max_concurrent = server_state.maxConcurrentFile();
     const prev_ban_script = server_state.banScriptFile();
     const prev_kv_offload = server_state.kvOffloadFile();
-    const prev_update_auto = update_mod.autoCheckOn();
-    const pack_update = @import("pack_update.zig");
-    const prev_pack_auto = pack_update.autoOn();
+    const prev_update_auto = host_http_call.updateAutoCheckOn();
+    const prev_pack_auto = host_http_call.packUpdateAutoOn();
     defer {
         scheduler_mod.setSkipMemPreflight(prev_skip_preflight);
         server_state.setMaxRequestMb(null);
@@ -964,8 +964,8 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
         server_state.setKvOffloadFile(prev_kv_offload);
         server_state.setKvOffloadDirFile(std.testing.io, null);
         server_state.setContinueAfterThought(prev_continue_thought);
-        update_mod.setAutoCheck(prev_update_auto);
-        pack_update.setAuto(prev_pack_auto);
+        host_http_call.updateSetAutoCheck(prev_update_auto);
+        host_http_call.packUpdateSetAuto(prev_pack_auto);
     }
 
     var launch_args: cli_flags.LaunchArgs = .{};

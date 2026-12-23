@@ -901,6 +901,8 @@ pub const Scheduler = struct {
     ext_event_seq: u64 = 0,
     /// Metal 3 Two-Encoder Same-CB intra-pass fence separating Encoder 1 from Encoder 2.
     pass_mid_fence: ?metal.Fence = null,
+    /// When non-zero, `openPass` suppresses auto-kicks so multi-step gated dispatches stay in one CB.
+    no_kick_depth: u32 = 0,
 
     pub fn setExternalEventAbort(self: *Scheduler, cfg: ?ExternalEventAbort) void {
         self.ext_abort = cfg;
@@ -1088,7 +1090,7 @@ pub const Scheduler = struct {
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
         self.rdma_active = env.rdma_cfg != null;
         if (self.pass) |open| {
-            if (self.next_in.count() == 0 and self.next_out.count() == 0) {
+            if (self.next_in.count() == 0 and self.next_out.count() == 0 and self.no_kick_depth == 0 and self.rec.gate == null) {
                 if (kernel_prof_on and self.pass_dispatches > 0) {
                     self.pass = null;
                     try self.commitPass(open, env);
@@ -1245,6 +1247,17 @@ pub const Scheduler = struct {
             self.pass_kernels.add(profiler.pipelineName(metal.bound_pipeline));
         }
         if (recording_on) self.noteDispatch(recording_gen);
+        if (self.rec.gate) |g| {
+            if (g.store) |raw_store| {
+                const gate_store: *Store = @ptrCast(@alignCast(raw_store));
+                gate_store.seq = self.seq;
+                if (gate_store.bind_seq != self.seq) {
+                    gate_store.bind_seq = self.seq;
+                    self.pass_binds.append(gpa, gate_store) catch @panic("engine: out of memory tracking a pass");
+                }
+                _ = self.next_in.add(gpa, gate_store) catch @panic("engine: out of memory tracking a pass");
+            }
+        }
         self.rec.next_level = 2 * self.dispatchLevel();
         self.next_in.clearRetainingCapacity();
         self.next_out.clearRetainingCapacity();
@@ -1361,6 +1374,9 @@ pub const Scheduler = struct {
         // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
         // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
         self.resetDiscardedPassBinds();
+        self.rec.gate = null;
+        self.rec.grids = .idle;
+        self.no_kick_depth = 0;
         self.pass_kernels = .{};
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
@@ -2554,6 +2570,15 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     try t.expectEqual(@as(usize, 0), sched.next_out.count());
     try t.expectEqual(@as(u64, 2), stats.dispatches);
 
+    // An indirect read alone orders this dispatch above the gate writer.
+    var gate: metal.Recorder.DispatchGate = .{ .args = stores[19].buffer, .base_offset = 0, .full = &.{}, .max_slots = 0, .store = &stores[19] };
+    sched.rec.gate = &gate;
+    sched.no_kick_depth = 1;
+    sched.rec.grids = .pending;
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+    sched.rec.gate = null;
+
     // Dispatch 3: back on inline fast path after spill + clear.
     sched.bind(p, &tensors[18], 0, false, false, null);
     sched.bindOut(p, &tensors[0], 1, false, false, null);
@@ -2563,6 +2588,9 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
     // RAW on stores[18] (lev 2) and WAR on stores[0] (read at lev 2) => lev 3 => next_level = 6.
     try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+    sched.rec.gate = &gate;
+    sched.discardOpenPass(p, null);
+    try t.expect(sched.rec.gate == null and sched.rec.grids == .idle and sched.no_kick_depth == 0);
 }
 
 test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardOpenPass rollback, and disjoint-to-whole upgrade" {

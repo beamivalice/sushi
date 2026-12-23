@@ -2747,3 +2747,27 @@ test "bracket call token: stream holds every split of the call token and release
     for (1..marked.len + 1) |end| try testing.expect(think_tags.streamShouldBufferForToolsScan(marked[0..end], &scan));
     try testing.expect(!think_tags.streamShouldBufferForTools(.call_token, "say [TOOL_CALLS]"));
 }
+
+test "text_chat seam: disabled cache puts no-op safely and ReplyStream frees box with creating allocator" {
+    const tc = @import("text_chat.zig");
+    const a = testing.allocator;
+
+    // Putting into disabled segment/prompt caches must not panic on null unwrap.
+    var tok = tc.tokenizer.Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    try tok.segmentCachePut("hello", &.{ 1, 2 });
+    try tok.promptTokCachePut(42, "hello", &.{ 1, 2 });
+    try testing.expectEqual(@as(usize, 0), tok.segmentCacheBytes());
+    try testing.expectEqual(@as(usize, 0), tok.promptTokCacheBytes());
+
+    // ReplyStream created with allocator A and deinitialized with allocator B must not mismatch-free the box.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var stream = try tc.reply_stream.ReplyStream.init(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .capture_raw_text = true,
+    });
+    _ = try stream.pushChunk(arena.allocator(), null, "hi", false);
+    stream.deinit(arena.allocator());
+}

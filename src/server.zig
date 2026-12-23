@@ -19,7 +19,9 @@ const request_parse = @import("request_parse.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
 const cli_ops_call = @import("cli_ops_call.zig");
-const server_api_call = @import("server_api_call.zig");
+const host_http_call = @import("host_http_call.zig");
+const server_api_infer_call = @import("server_api_infer_call.zig");
+const server_api_admin_call = @import("server_api_admin_call.zig");
 const server_api_types = @import("server_api_types.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/handle.zig");
@@ -37,16 +39,13 @@ const model_settings = @import("model_settings.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const metrics = @import("status.zig");
 const instr = @import("metrics.zig");
-const update_mod = @import("update.zig");
 const io_util = @import("io_util.zig");
 const err_name = @import("err_name.zig");
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
-const completions = @import("completions.zig");
 const gemini = @import("gemini.zig");
-const generation_stream = @import("generation_stream.zig");
 const http_conn = @import("http_conn.zig");
 const http_head = @import("http_head.zig");
 const http_routes = @import("http_routes.zig");
@@ -54,8 +53,6 @@ const boot_gate = @import("boot_gate.zig");
 const fd_limits = @import("fd_limits.zig");
 const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
-const prefix_cache_admin = @import("prefix_cache_admin.zig");
-const loop_download = @import("loop_download.zig");
 const metrics_history = @import("metrics_history.zig");
 const expert_stats = @import("expert_stats.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
@@ -124,11 +121,11 @@ const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy
 
 fn activeDownloadGate(io: std.Io, folder: *const FolderId) bool {
     const local_io = io_util.local(io);
-    return cli_ops_call.downloadsHasActiveJobFor(local_io, folder) or loop_download.hasActiveJobFor(local_io, folder);
+    return cli_ops_call.downloadsHasActiveJobFor(local_io, folder) or host_http_call.loopDownloadHasActiveJobFor(local_io, folder);
 }
 
 fn activeDownloadAny() bool {
-    return cli_ops_call.downloadsHasAnyActiveJob() or loop_download.hasAnyActiveJob();
+    return cli_ops_call.downloadsHasAnyActiveJob() or host_http_call.loopDownloadHasAnyActiveJob();
 }
 
 /// Installs the load and active-download gates and says why the launch folder cannot load, or null: a `--model`
@@ -235,7 +232,7 @@ pub fn serve(
 
     // `stopServing` closes the downloads; a process that serves again (the test binary does) opens them here.
     cli_ops_call.downloadsStart();
-    loop_download.start();
+    host_http_call.loopDownloadStart();
     const boots_model = !load_params.no_initial_load;
     if (boots_model) boot_gate.process.begin();
     defer if (!boot_gate.process.opened.isSet()) boot_gate.process.fail(io);
@@ -307,8 +304,8 @@ pub fn serve(
     adaptive.currentPtr().* = adaptive_rt;
     adaptive_started = true;
     scheduler.test_skip_warm = cfg.test_skip_warm;
-    server_api_call.initGlobalResponseStore(io, allocator);
-    defer if (drained) server_api_call.deinitGlobalResponseStore();
+    server_api_infer_call.initGlobalResponseStore(io, allocator);
+    defer if (drained) server_api_infer_call.deinitGlobalResponseStore();
 
     // `stopGaugeSampler` closes the gate on exit; a process that serves again (the test binary does) re-arms it here.
     resetGaugeSampler();
@@ -737,7 +734,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     if (!boot_gate.process.opened.isSet()) boot_gate.process.fail(io);
     requestShutdown();
     cli_ops_call.downloadsStop();
-    loop_download.stop();
+    host_http_call.loopDownloadStop();
     if (server_state.globalMcpServer(mcp_types.HttpMcpServerOpaque)) |ms| mcp_call.httpCancelAllWaits(ms);
     if (accept_thread.*) |t| {
         t.join();
@@ -767,14 +764,14 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     const drain_start_ms = io_util.nowMsMonotonic(io);
     conn_drain_mu.lockUncancelable(io);
     var remaining = active_conn_threads.load(.acquire);
-    var downloads_busy = cli_ops_call.downloadsRegistryBusy() or loop_download.registryBusy();
+    var downloads_busy = cli_ops_call.downloadsRegistryBusy() or host_http_call.loopDownloadRegistryBusy();
     while (remaining > 0 or downloads_busy) {
         const elapsed = io_util.nowMsMonotonic(io) - drain_start_ms;
         if (elapsed >= CONN_DRAIN_MS) break;
         const step_ms: i64 = @min(@as(i64, @intCast(CONN_DRAIN_MS)) - elapsed, 20);
         conn_drain_cond.waitTimeout(io, &conn_drain_mu, .{ .duration = .{ .raw = .fromMilliseconds(step_ms), .clock = .awake } }) catch {};
         remaining = active_conn_threads.load(.acquire);
-        downloads_busy = cli_ops_call.downloadsRegistryBusy() or loop_download.registryBusy();
+        downloads_busy = cli_ops_call.downloadsRegistryBusy() or host_http_call.loopDownloadRegistryBusy();
     }
     conn_drain_mu.unlock(io);
     if (comptime @import("build_options").test_seams) if (after_drain_loop_for_test) |f| f();
@@ -933,60 +930,9 @@ fn handleConnectionThread(args: *http_conn.ConnThreadArgs) void {
 }
 
 const transfer = @import("cache_transfer.zig");
-const rdma = @import("cache_rdma.zig");
-
-fn sendTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, res: transfer.Response) !void {
-    defer res.deinit(a);
-    var headers: [160]u8 = undefined;
-    try http_conn.sendResponseQuietWithHeaders(stream, internal.statusLine(res.status), res.content_type, res.body, try res.extraHeaders(&headers));
-}
 
 fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, path: []const u8) !void {
-    const rt = adaptive.currentPtr().* orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
-    const svc = adaptive.service(rt);
-    if (svc.key == null) return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
-    const auth_ok = if (head.parsed) |p|
-        !p.authorization_multi and svc.authorizedHeader(p.authorization)
-    else blk: {
-        var auth_fields = http_head.fields(head.head(), "Authorization");
-        const auth = auth_fields.next();
-        break :blk auth_fields.next() == null and svc.authorizedHeader(auth);
-    };
-    if (!auth_ok)
-        return sendTransfer(a, stream, try transfer.failure(a, error.Unauthorized));
-    var req = transfer.Request.fromHead(head.head(), "") catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-    const importing = std.mem.eql(u8, path, "/v1/cache/import");
-    const exporting = std.mem.eql(u8, path, "/v1/cache/export");
-    if (!importing and !exporting and !std.mem.startsWith(u8, path, rdma.prefix))
-        return sendTransfer(a, stream, try transfer.failure(a, error.NotFound));
-    const moving = importing or exporting or std.mem.eql(u8, path, rdma.prefix ++ "offer") or std.mem.eql(u8, path, rdma.prefix ++ "accept") or std.mem.eql(u8, path, rdma.prefix ++ "pull");
-    if (moving and !rt.controller.enter()) return sendTransfer(a, stream, try transfer.failure(a, error.Draining));
-    defer if (moving) rt.controller.leave();
-    if (moving and rt.distributed.load(.acquire)) return sendTransfer(a, stream, try transfer.failure(a, error.Unavailable));
-    var limit: usize = 64 * 1024;
-    var lease: transfer.Lease = .{};
-    defer lease.release();
-    if (importing) {
-        if (!std.mem.eql(u8, req.method, "POST")) return sendTransfer(a, stream, try transfer.failure(a, error.MethodNotAllowed));
-        const session = req.session_key orelse return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-        if (session.len == 0 or req.deadline_ms == 0) return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-        const frame = (if (head.parsed) |p| p.framing() else http_head.framing(head.head())) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-        limit = switch (frame) {
-            .length => |n| n,
-            .chunked => return http_conn.sendResponse(stream, "411 Length Required", "application/json", "{}"),
-        };
-        svc.admit(@max(req.import_peak orelse 0, limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
-        lease = svc.reserve(@max(head.total_read, head.header_end +| limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
-        req.reserved_bytes = lease.bytes;
-    }
-    const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end +| limit)) {
-        .request => |r| r,
-        else => return,
-    };
-    defer a.free(raw.buf);
-    req.body = raw.buf[raw.header_end..raw.end];
-    const res = if (importing) try svc.handleHttpImport(a, req) else if (exporting) try svc.handleHttpExport(a, req) else try rdma.handleRequest(&rt.manager, &svc, rt.scheduler.io, a, req);
-    try sendTransfer(a, stream, res);
+    return server_api_admin_call.handleCacheTransfer(a, stream, &head, path);
 }
 
 fn handleInternal(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, method: []const u8, path: []const u8) !void {
@@ -1171,40 +1117,13 @@ pub fn handleConnection(
             return;
         },
         .metrics => {
-            if (instr.current()) |m| {
-                server_state.shared().gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
-                var out: std.Io.Writer.Allocating = .init(allocator);
-                defer out.deinit();
-                try instr.renderPrometheus(m, &out.writer);
-                try promptTokCacheStats(registry).writePrometheus(&out.writer);
-                // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
-                try http_conn.sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
-            } else {
-                try http_conn.sendResponse(stream, "503 Service Unavailable", "text/plain", "metrics not enabled (remove --no-metrics, or POST /metrics/enable)");
-            }
+            try server_api_admin_call.handleMetricsPrometheus(allocator, stream, promptTokCacheStats(registry));
             return;
         },
         .metrics_json => {
-            if (instr.current()) |m| {
-                server_state.shared().gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
-                var out: std.Io.Writer.Allocating = .init(allocator);
-                defer out.deinit();
-                var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
-                var extra: std.Io.Writer.Allocating = .init(allocator);
-                defer extra.deinit();
-                try promptTokCacheStats(registry).writeJsonField(&extra.writer);
-                if (metrics_history.sinceParam(raw_path)) |since| {
-                    try extra.writer.writeAll(",");
-                    try metrics_history.process.writeSince(stream.io, since, &extra.writer);
-                    try extra.writer.writeAll(",");
-                    try m.finished.writeSince(stream.io, since, &extra.writer);
-                }
-                try instr.renderJsonWith(m, liveSessions(registry, &sessions), extra.written(), &out.writer);
-                // Quiet: dashboards poll this ~1 Hz — don't log the body.
-                try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", out.written());
-            } else {
-                try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "metrics_disabled", "Metrics are off: remove --no-metrics, or POST /metrics/enable", 503);
-            }
+            var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
+            const live = if (instr.current() != null) liveSessions(registry, &sessions) else sessions[0..0];
+            try server_api_admin_call.handleMetricsJson(allocator, stream, raw_path, promptTokCacheStats(registry), live);
             return;
         },
         .metrics_enable => {
@@ -1216,21 +1135,21 @@ pub fn handleConnection(
             return;
         },
         .chat_page => {
-            try http_conn.sendResponseQuietWithHeaders(stream, "200 OK", "text/html; charset=utf-8", server_api_call.webuiIndexHtml(), webui_security_headers);
+            try http_conn.sendResponseQuietWithHeaders(stream, "200 OK", "text/html; charset=utf-8", server_api_admin_call.webuiIndexHtml(), webui_security_headers);
             return;
         },
         .models => {
             log.debug("GET  /v1/models -> 200\n", .{});
-            try server_api_call.handleModels(allocator, stream);
+            try server_api_admin_call.handleModels(allocator, stream);
             return;
         },
         .models_load_preview => {
             log.debug("GET  /v1/models/load-preview -> 200\n", .{});
-            try server_api_call.handleModelsLoadPreview(allocator, stream, raw_path);
+            try server_api_admin_call.handleModelsLoadPreview(allocator, stream, raw_path);
             return;
         },
         .models_item => {
-            try server_api_call.handleModelGet(allocator, stream, path["/v1/models/".len..]);
+            try server_api_admin_call.handleModelGet(allocator, stream, path["/v1/models/".len..]);
             return;
         },
         .responses_item => {
@@ -1240,15 +1159,15 @@ pub fn handleConnection(
                     try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Only GET and DELETE /v1/responses/{id} are served: this sub-resource is not supported", 404);
                     return;
                 }
-                try server_api_call.handleResponsesGet(allocator, stream, id);
+                try server_api_infer_call.handleResponsesGet(allocator, stream, id);
             } else if (std.mem.eql(u8, method, "DELETE")) {
-                try server_api_call.handleResponsesDelete(allocator, stream, id);
+                try server_api_infer_call.handleResponsesDelete(allocator, stream, id);
             }
             return;
         },
         .responses_compact => {
             // Compaction is a pure data transformation — no model load needed.
-            try server_api_call.handleResponsesCompact(allocator, stream, request_body);
+            try server_api_infer_call.handleResponsesCompact(allocator, stream, request_body);
             return;
         },
         .load_model => {
@@ -1263,18 +1182,18 @@ pub fn handleConnection(
         },
         .settings => {
             if (is_get) {
-                try server_api_call.handleSettingsGet(allocator, stream);
+                try server_api_admin_call.handleSettingsGet(allocator, stream);
             } else if (is_post) {
-                try server_api_call.handleSettingsPost(allocator, stream, request_body);
+                try server_api_admin_call.handleSettingsPost(allocator, stream, request_body);
             }
             return;
         },
         .prefix_cache => {
-            try prefix_cache_admin.handleList(allocator, stream);
+            try server_api_admin_call.handlePrefixCacheList(allocator, stream);
             return;
         },
         .prefix_cache_clear => {
-            try prefix_cache_admin.handleClear(allocator, stream, request_body);
+            try server_api_admin_call.handlePrefixCacheClear(allocator, stream, request_body);
             return;
         },
         .downloads => {
@@ -1386,7 +1305,7 @@ pub fn handleConnection(
             return;
         },
         .models_rescan => {
-            try server_api_call.handleModelsRescan(allocator, stream);
+            try server_api_admin_call.handleModelsRescan(allocator, stream);
             return;
         },
         .models_delete => {
@@ -1394,11 +1313,11 @@ pub fn handleConnection(
             return;
         },
         .models_loop_download => {
-            try loop_download.handleDownload(allocator, stream, request_body);
+            try host_http_call.loopDownloadHandleDownload(allocator, stream, request_body);
             return;
         },
         .models_loop_check => {
-            try loop_download.handleCheck(allocator, stream, request_body);
+            try host_http_call.loopDownloadHandleCheck(allocator, stream, request_body);
             return;
         },
         .responses => {
@@ -1407,11 +1326,11 @@ pub fn handleConnection(
             if (is_get) {
                 if (parsed_head.isWsUpgrade()) {
                     const ctrl = if (adaptive.currentPtr().*) |rt| if (rt.controller.key != null) &rt.controller else null else null;
-                    const ws_models = if (comptime split.call_server_api_extern)
+                    const ws_models = if (comptime split.call_server_api_infer_extern)
                         server_api_types.cAbiTurnModels(holdTurnModel, releaseTurnModel, ctrl)
                     else
                         server_api_types.TurnModels{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = ctrl };
-                    try server_api_call.handleResponsesWebSocket(allocator, stream, headers, ws_models);
+                    try server_api_infer_call.handleResponsesWebSocket(allocator, stream, headers, ws_models);
                     return;
                 }
                 log.debug("GET  /v1/responses -> 426 (missing Upgrade: websocket)\n", .{});
@@ -1433,8 +1352,30 @@ pub fn handleConnection(
     // `POST /v1/load` must never parse/route or cold-load a checkpoint.
     const matched = route orelse {
         if (is_post and (std.mem.eql(u8, path, "/api/chat") or std.mem.eql(u8, path, "/api/generate"))) {
-            const parsed = (try @import("request_ingress.zig").parseBodyObject(allocator, stream, request_body, path, false)) orelse return;
-            parsed.deinit();
+            switch (try request_model.parseBodyObject(allocator, request_body)) {
+                .ok => |doc| {
+                    defer doc.deinit();
+                    if (doc.object.contains("ablation")) {
+                        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "ablation is served on /v1/chat/completions and /v1/completions only", 400);
+                        return;
+                    }
+                },
+                .duplicate_model => {
+                    log.warn("POST {s} -> 400 (duplicate top-level model key)\n", .{path});
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+                    return;
+                },
+                .invalid_json => {
+                    log.warn("POST {s} -> 400 (invalid JSON)\n", .{path});
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+                    return;
+                },
+                .not_object => {
+                    log.warn("POST {s} -> 400 (body is not a JSON object)\n", .{path});
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+                    return;
+                },
+            }
         }
         try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
         return;
@@ -1509,7 +1450,7 @@ pub fn handleConnection(
             break :blk e.state == .ready;
         } else |_| false;
         if (!resident) {
-            try server_api_call.handlePropsNoModel(allocator, stream);
+            try server_api_admin_call.handlePropsNoModel(allocator, stream);
             return;
         }
     }
@@ -1529,16 +1470,16 @@ pub fn handleConnection(
     switch (matched.id) {
         .props => {
             log.debug("GET  /props -> 200\n", .{});
-            try server_api_call.handleProps(allocator, stream, lm);
+            try server_api_admin_call.handleProps(allocator, stream, lm);
         },
-        .chat_completions => try server_api_call.handleChatCompletions(allocator, stream, request_body, lm),
-        .completions => try completions.handleCompletions(allocator, stream, request_body, lm),
-        .messages => try server_api_call.handleAnthropicMessages(allocator, stream, request_body, lm),
-        .messages_count_tokens => try server_api_call.handleAnthropicCountTokens(allocator, stream, request_body, lm),
-        .gemini_models => try server_api_call.handleGemini(allocator, stream, raw_path, request_body, lm, gemini_route.?.action),
+        .chat_completions => try server_api_infer_call.handleChatCompletions(allocator, stream, request_body, lm),
+        .completions => try server_api_infer_call.handleCompletions(allocator, stream, request_body, lm),
+        .messages => try server_api_infer_call.handleAnthropicMessages(allocator, stream, request_body, lm),
+        .messages_count_tokens => try server_api_infer_call.handleAnthropicCountTokens(allocator, stream, request_body, lm),
+        .gemini_models => try server_api_infer_call.handleGemini(allocator, stream, raw_path, request_body, lm, gemini_route.?.action),
         .responses => {
             std.debug.assert(is_post);
-            try server_api_call.handleResponses(allocator, stream, request_body, lm);
+            try server_api_infer_call.handleResponses(allocator, stream, request_body, lm);
         },
         .tokenize => try handleTokenize(allocator, stream, request_body, lm),
         .detokenize => try handleDetokenize(allocator, stream, request_body, lm),
@@ -1651,10 +1592,10 @@ fn sendModelRefusal(allocator: std.mem.Allocator, stream: *http_conn.Conn, sched
         // model): /props keeps answering with the live memory counters —
         // the app's tray polls it, and a 503 here read as "0 MB".
         error.NoDefaultModel => if (props)
-            try server_api_call.handlePropsNoModel(allocator, stream)
+            try server_api_admin_call.handlePropsNoModel(allocator, stream)
         else
             try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", http.no_model_message, 503),
-        error.LoadFailed => try generation_stream.sendLoadFailedResponse(allocator, stream, report),
+        error.LoadFailed => try server_api_infer_call.sendLoadFailedResponse(allocator, stream, report),
         error.Shutdown => try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
         // Other errors (CPU-side preload failures like FileNotFound on a
         // missing tokenizer.json, JSON parse errors on a malformed
@@ -1662,7 +1603,7 @@ fn sendModelRefusal(allocator: std.mem.Allocator, stream: *http_conn.Conn, sched
         // registry preserves by name answers 503 under that name; anything
         // else is a 500 with the error name, never a hung connection.
         else => {
-            if (try generation_stream.sendNamedLoadRefusal(allocator, stream, scheduler, id, err, report)) return;
+            if (try server_api_infer_call.sendNamedLoadRefusal(allocator, stream, scheduler, id, err, report)) return;
             const name = err_name.format(err);
             log.warn("  -> 500 ({s}) while resolving model\n", .{name});
             const msg = std.fmt.allocPrint(allocator, "Failed to load model: {s}", .{name}) catch
@@ -2114,7 +2055,7 @@ fn handleDeleteModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
 
     if (res.folder.len > 0) {
         cli_ops_call.downloadsForgetFinishedJobFor(stream.io, &res.folder);
-        loop_download.forgetFinishedJobFor(stream.io, &res.folder);
+        host_http_call.loopDownloadForgetFinishedJobFor(stream.io, &res.folder);
     }
 
     const body = try std.fmt.allocPrint(allocator,
@@ -2173,37 +2114,7 @@ fn handleSlotCancel(allocator: std.mem.Allocator, stream: *http_conn.Conn, reque
 }
 
 fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: []const u8, raw_path: []const u8) !void {
-    var ebuf: [std.fs.max_path_bytes]u8 = undefined;
-    var rbuf: [512]u8 = undefined;
-    var vbuf: [64]u8 = undefined;
-    const latest = update_mod.availableVersion(&vbuf);
-    const update_key = server_state.shared().g_admin_key orelse server_state.shared().g_api_key;
-    var origin_it = http_head.fields(headers, "origin");
-    const first_origin = origin_it.next();
-    const single_origin: ?[]const u8 = if (origin_it.next() != null) "" else first_origin;
-    const ask: update_mod.Ask = .{
-        .bind_host = server_state.shared().listen_host,
-        .port = server_state.shared().listen_port,
-        .peer_loopback = http_conn.peerIsLoopback(stream),
-        .origin = single_origin,
-        .key_set = update_key != null,
-        .key_ok = if (update_key) |k| http_conn.keyMatches(k, headers, raw_path) else true,
-        .busy = busyForUpdate(stream.io),
-        .install = update_mod.selfInstallRefusal(stream.io, &ebuf, &rbuf),
-        .available = latest != null,
-    };
-    if (update_mod.guard(ask)) |r| {
-        log.info("[update] POST /v1/update -> {d}: {s}\n", .{ r.code, r.message });
-        if (r.code == 401) return http_conn.sendUnauthorized(allocator, stream);
-        return http_conn.sendErrorResponse(allocator, stream, r.status, r.kind, r.message, r.code);
-    }
-    const cur = update_mod.version();
-    const body = try std.fmt.allocPrint(allocator, "{{\"status\":\"updating\",\"from\":\"{s}\",\"to\":\"{s}\"}}", .{ cur, latest.? });
-    defer allocator.free(body);
-    try http_conn.sendResponse(stream, "202 Accepted", "application/json", body);
-    log.info("[update] updating {s} -> {s} from the chat page; the server restarts\n", .{ cur, latest.? });
-    update_mod.relaunch_requested.store(true, .release);
-    server_state.requestShutdown();
+    return host_http_call.updateHandlePost(allocator, stream, headers, raw_path, busyForUpdate(stream.io));
 }
 
 fn handleTokenize(
@@ -2405,7 +2316,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     bw.prev_step_bytes = cur_step_bytes;
     bw.prev_step_ns = cur_step_ns;
 
-    metrics_history.process.push(ctx.scheduler.io, .{
+    metrics_history.process().push(ctx.scheduler.io, .{
         .t_ms = io_util.nowMs(ctx.scheduler.io),
         .gen_tokens = ctx.metrics.generation_tokens_live.load(),
         .prefill_tokens = ctx.metrics.prefill_tokens_live.load(),
@@ -2803,11 +2714,11 @@ test "sampleGauges records live eff_bw_mbps into metrics_history and drops to 0 
     _ = sampleGauges(.{ .metrics = &m, .scheduler = &sch, .bw = &bw }, false);
     try std.testing.expectEqual(@as(u64, 452_500), m.decode_eff_bw_mbps.load());
 
-    // Verify latest sample in metrics_history.process carries eff_bw_mbps = 452_500.
+    // Verify latest sample in metrics_history.process() carries eff_bw_mbps = 452_500.
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     try out.writer.writeAll("{");
-    try metrics_history.process.writeSince(std.testing.io, 0, &out.writer);
+    try metrics_history.process().writeSince(std.testing.io, 0, &out.writer);
     try out.writer.writeAll("}");
     const parsed_active = try std.json.parseFromSlice(std.json.Value, a, out.written(), .{});
     defer parsed_active.deinit();
@@ -2826,7 +2737,7 @@ test "sampleGauges records live eff_bw_mbps into metrics_history and drops to 0 
     try std.testing.expectEqual(@as(u64, 0), m.decode_eff_bw_mbps.load());
     out.clearRetainingCapacity();
     try out.writer.writeAll("{");
-    try metrics_history.process.writeSince(std.testing.io, 0, &out.writer);
+    try metrics_history.process().writeSince(std.testing.io, 0, &out.writer);
     try out.writer.writeAll("}");
     const parsed_idle = try std.json.parseFromSlice(std.json.Value, a, out.written(), .{});
     defer parsed_idle.deinit();
@@ -3179,13 +3090,13 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
         var driver = Driver{ .sch = &sch };
         const th: ?std.Thread = if (needs_driver) try std.Thread.spawn(.{}, Driver.run, .{&driver}) else null;
         const call_res = switch (surf) {
-            .chat => server_api_call.handleChatCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .completions => completions.handleCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
-            .messages => server_api_call.handleAnthropicMessages(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .messages_count_tokens => server_api_call.handleAnthropicCountTokens(a, &conn, "{\"model\":\"openai/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .responses => server_api_call.handleResponses(a, &conn, "{\"model\":\"openai/gpt-4o\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm),
-            .gemini_gen => server_api_call.handleGemini(a, &conn, "/v1beta/models/openai/gpt-4o:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
-            .gemini_count => server_api_call.handleGemini(a, &conn, "/v1beta/models/openai%2Fgpt-4o:countTokens", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", lm, .count_tokens),
+            .chat => server_api_infer_call.handleChatCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .completions => server_api_infer_call.handleCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
+            .messages => server_api_infer_call.handleAnthropicMessages(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .messages_count_tokens => server_api_infer_call.handleAnthropicCountTokens(a, &conn, "{\"model\":\"openai/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .responses => server_api_infer_call.handleResponses(a, &conn, "{\"model\":\"openai/gpt-4o\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm),
+            .gemini_gen => server_api_infer_call.handleGemini(a, &conn, "/v1beta/models/openai/gpt-4o:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
+            .gemini_count => server_api_infer_call.handleGemini(a, &conn, "/v1beta/models/openai%2Fgpt-4o:countTokens", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", lm, .count_tokens),
         };
         if (th) |thread| {
             driver.shutdown();
@@ -3241,11 +3152,11 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
         var driver = Driver{ .sch = &sch };
         const thread = try std.Thread.spawn(.{}, Driver.run, .{&driver});
         const call_res = switch (surf) {
-            .chat => server_api_call.handleChatCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .completions => completions.handleCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
-            .messages => server_api_call.handleAnthropicMessages(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .responses => server_api_call.handleResponses(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm),
-            .gemini_gen => server_api_call.handleGemini(a, &conn, "/v1beta/models/org%2Fmodel%22quoted:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
+            .chat => server_api_infer_call.handleChatCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .completions => server_api_infer_call.handleCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
+            .messages => server_api_infer_call.handleAnthropicMessages(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .responses => server_api_infer_call.handleResponses(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm),
+            .gemini_gen => server_api_infer_call.handleGemini(a, &conn, "/v1beta/models/org%2Fmodel%22quoted:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
             else => unreachable,
         };
         driver.shutdown();

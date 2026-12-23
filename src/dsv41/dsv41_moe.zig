@@ -47,24 +47,8 @@ fn catalogDtypeIdx(dt: catalog.Dtype) usize {
     };
 }
 
-var gate_nax_ready_cache: std.atomic.Value(u8) = .init(0);
 var engram_abl_ready_cache: [3][3]std.atomic.Value(u8) = @splat(@splat(.init(0)));
 var engram_pack_ready_cache: [3][3][2]std.atomic.Value(u8) = @splat(@splat(@splat(.init(0))));
-
-fn gateNaxMetallibReady() bool {
-    const cached = gate_nax_ready_cache.load(.acquire);
-    if (cached != 0) return cached == 2;
-    var r: catalog.Resolved = undefined;
-    const ok = catalog.resolve(
-        "dsv41_gate_logits_nax",
-        &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
-        &.{.float32},
-        &.{},
-        &r,
-    );
-    gate_nax_ready_cache.store(if (ok) 2 else 1, .release);
-    return ok;
-}
 
 fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
     const odt = catalogDtype(x_dt) orelse return false;
@@ -260,7 +244,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
         const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
-        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and gateNaxMetallibReady();
+        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and @import("../router_pf_nax.zig").metallibReady(.bfloat16);
         const logits = if (rows <= gate_rows and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
         else if (use_gate_nax)

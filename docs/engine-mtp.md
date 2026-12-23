@@ -24,6 +24,15 @@ With stage timing or timeline tracing enabled, each request reports mean millise
 | `src/drafter_round.zig`, `src/drafter_rows.zig`, `src/group_sched.zig` | Shared `Rounds(A)` draft/verify/finish/rollback loop, solo width/cost policy, and grouped `Runtime(Traits)` for `dsv41`, `step5`, `mistral5` |
 | `src/<arch>/*_{drafter,mtp,dspark}*.zig` | Per-arch drafters: `qwen4` (in-checkpoint MTP), `dsv41` (DSpark), `step5` (MTP-3), `mistral5` (MTP) |
 
+## Indirect draft dispatch
+
+For resident solo drafts, Chonk gates each next step on the GPU and Qwen gates the extension after chunk A. KV offload keeps the host decision because page updates also mutate host state. Dry probes cover full draft depth and warm the gate separately. The verifier still owns acceptance.
+
+- Each dispatch reads three aligned u32 threadgroup counts. The scheduler tracks the argument store as a read, so replay inserts a barrier after the gate writer. A rejected gate writes zeros even when the buffer held an earlier round's counts.
+- The CPU publishes the original grids before submission. A non-divisible grid, slot overflow or early replay switches the entire pending sequence to direct dispatch. Only speculative tail rows may be overwritten. Chonk never advances the trunk position or GDP during drafts. Qwen always moves retained QSA keys with the host ring cursor, then truncates rejected extensions and restores the draw index.
+- Qwen keeps both grid banks and the count on the loaded trunk across narrow glue and head executions. Only temporary confidence and parameter tensors live in glue. Chonk charges the per-pass grid banks, results and parameters in its MTP ledger.
+- Dense Qwen draft projections use affine Q8 in checkpoint row order. The dense fallback transposes once. Existing packed weights retain their original format. The Q8 setting participates in the pipeline cache key.
+
 ## Architecture matrix
 
 | Arch | Drafter (`Kind`) | Runner | Max verify rows | Default / streamed MTP |

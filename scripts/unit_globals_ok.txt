@@ -6,14 +6,15 @@
 # `Shared(T)` or `SharedThreadLocal(T)` from `src/shared_cell.zig` instead.
 
 # Zig standard library, compiler, runtime, and Mach-O linker temporaries
-~^(std|debug|heap|Progress|Io|c|ltmp|start|Thread|posix|fmt|os|process|crypto|hash|unicode|math|sort|mem|time|json|array_list|builtin|testing|meta|compiler_rt|Target|zig|jmptab|objc)(\.|_|$|\d)
+~^(std|debug|heap|Progress|Io|c|start|Thread|posix|fmt|os|process|crypto|hash|unicode|math|sort|mem|time|json|array_list|builtin|testing|meta|compiler_rt|Target|zig|objc)\.
+~^(ltmp\d+|jmptab_\d+|start|objc_[a-zA-Z0-9_]+)$
 ~^mh_[a-z0-9_]+$
 
 # Anonymous compiler/linker constants and string tables
-~^(__anon|__unnamed|\.str|l_|OBJC_|_OBJC_)
+~^(__anon|__unnamed|\.str|l_(__unnamed|__anon|switch|\.str)|OBJC_|_OBJC_)
 
 # `Shared(T)` cached pointer slot in consumer units (backing `.storage` lives only in the owner unit)
-~^shared_cell\.Shared(Impl)?\(.*\)\.cached$
+~(^|\.)shared_cell\.Shared(Impl)?\(.*\)\.cached$
 # `device.state_cell` inline consumer cache (same pattern as `Shared(T).cached` in standalone `sushi_device` module)
 ~^device\.state_cell\.cached$
 
@@ -56,7 +57,9 @@ verify_qmm.vqmm_msg_kernels
 dsv41.dsv41_qat.hc_split_eps
 
 # One-time log / warning latches and per-unit diagnostic counters
-~(_logged$|logged_|\.logged$|_warned$|\.warned$|_once$|once_|\.Once$)
+~(_logged$|\.logged_|\.logged$|_warned$|\.warned$|_once$|\.once_|\.Once$)
+gpu_mem.wired_floor_logged_storage
+billing.root.admission_logged_generation
 mtp_qmv.engaged
 mtp_qmv.f32_gemv_engaged
 verify_qmm.vqmm_nax_engaged

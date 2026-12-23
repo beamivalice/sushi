@@ -907,18 +907,18 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
 
             var sl_dec = step5_store.SlidingState.init(512, g, d, kv_cfg);
             defer sl_dec.deinit();
-            try sl_dec.append(k_bf, v_bf, s);
+            try step5_store.slidingAppend(&sl_dec, k_bf, v_bf, s);
             const qkv_dec = sl_dec.rawQuantKv() orelse return error.UnexpectedNull;
             try testing.expect(appliesQuant(s, q_dec, qkv_dec));
-            const deq_dec = try sl_dec.readBf16(&o, false);
+            const deq_dec = try step5_store.slidingReadBf16(&sl_dec, &o, false);
 
             // Wrapped ring causal: window=16, append 23 rows -> oldestSlot == 7; causal T=12 starting at p0=4.
             var sl_wrap = step5_store.SlidingState.init(16, g, d, kv_cfg);
             defer sl_wrap.deinit();
-            try sl_wrap.append(k_bf_23, v_bf_23, s);
+            try step5_store.slidingAppend(&sl_wrap, k_bf_23, v_bf_23, s);
             try testing.expectEqual(@as(usize, 7), sl_wrap.oldestSlot());
             const qkv_wrap = sl_wrap.rawQuantKv() orelse return error.UnexpectedNull;
-            const deq_wrap = try sl_wrap.readBf16(&o, true);
+            const deq_wrap = try step5_store.slidingReadBf16(&sl_wrap, &o, true);
 
             // Batch all (a) outputs across arms, then ONE eval + per-pair compare.
             var pairs_a: [4][2]Arr = undefined;
@@ -956,9 +956,9 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
             var dsa = step5_store.DsaState.init(g, d, 64, rsize, kv_cfg);
             defer dsa.deinit();
             try dsa.reserveFor(600, s); // Force cap > pos to test rawQuantKv stride directly.
-            try dsa.appendKv(k_dsa, v_dsa, s);
+            try step5_store.dsaAppendKv(&dsa, k_dsa, v_dsa, s);
             const qkv_dsa = dsa.rawQuantKv() orelse return error.UnexpectedNull;
-            const deq_dsa = try dsa.readAllKvBf16(&o);
+            const deq_dsa = try step5_store.dsaReadAllKvBf16(&dsa, &o);
 
             // Batch all (b) outputs across t_sp and arms, then ONE eval + per-pair compare.
             var pairs_b: [4][2]Arr = undefined;
@@ -1010,7 +1010,7 @@ test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split c
 
     var sl = step5_store.SlidingState.init(1024, g, d, kv_quant.KVQuantConfig.affine(8));
     defer sl.deinit();
-    try sl.append(k_big, v_big, s);
+    try step5_store.slidingAppend(&sl, k_big, v_big, s);
     var qkv = sl.rawQuantKv() orelse return error.UnexpectedNull;
 
     // Warm once at splits=4 (n_kv=256) for both BF16 and kv8 split paths + merge.
@@ -1158,7 +1158,7 @@ test "step5 attn slab: layout-driven pack + sparse attention over remapped slab 
         if (bits != 16) {
             dsa = step5_store.DsaState.init(g, d, 64, rsize, kv_quant.KVQuantConfig.affine(bits));
             try dsa.?.reserveFor(600, s);
-            try dsa.?.appendKv(k_dsa, v_dsa, s);
+            try step5_store.dsaAppendKv(&dsa.?, k_dsa, v_dsa, s);
             qkv = dsa.?.rawQuantKv() orelse return error.UnexpectedNull;
         }
 

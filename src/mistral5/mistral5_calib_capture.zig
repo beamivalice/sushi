@@ -324,19 +324,19 @@ fn window(m: *runtime.Model, dst: *Capture, ids: []const u32, chunk: usize) !voi
     }
 }
 
-const kld = @import("../kld.zig");
+const kld_abi = @import("../kld_abi.zig");
 const fixture = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
 const lm = @import("../kld_layer_major.zig");
 
-fn promptsFor(a: Allocator, io: Io, opts: kld.Options) ![]const fixture.Prompt {
+fn promptsFor(a: Allocator, io: Io, opts: kld_abi.Options) ![]const fixture.Prompt {
     const prompts = try readPrompts(a, io, opts);
     if (prompts.len == 0) return error.NoPromptsFound;
     for (prompts) |p| if (p.force != null) return error.InvalidCalibrationOptions;
     return prompts;
 }
 
-fn readPrompts(a: Allocator, io: Io, opts: kld.Options) ![]const fixture.Prompt {
+fn readPrompts(a: Allocator, io: Io, opts: kld_abi.Options) ![]const fixture.Prompt {
     const list = fixture.loadPrompts(a, io, opts.prompts, opts.limit) catch |err| {
         if (err != error.BadPromptJsonl) return err;
         // Raw chat corpora use text or messages alongside ordinary KLD rows.
@@ -431,72 +431,24 @@ fn writeTokens(a: Allocator, io: Io, dir: Io.Dir, inputs: []const []const u32) !
     try staged.replace(io);
 }
 
-fn sourceKey(a: Allocator, io: Io, path: []const u8, inputs_hash: [64]u8, chunk: usize) ![64]u8 {
-    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (std.mem.endsWith(u8, entry.name, ".safetensors") or std.mem.eql(u8, entry.name, "params.json") or
-            std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, @import("mistral5_store.zig").index_name))
-        {
-            const name = try a.dupe(u8, entry.name);
-            try names.append(a, name);
-        }
-    }
-    std.mem.sortUnstable([]const u8, names.items, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(&inputs_hash);
-    hash.update(std.mem.asBytes(&chunk));
-    for (names.items) |name| {
-        const stat = try dir.statFile(io, name, .{});
-        hash.update(name);
-        hash.update(std.mem.asBytes(&stat.size));
-        hash.update(std.mem.asBytes(&stat.mtime.nanoseconds));
-    }
-    return std.fmt.bytesToHex(hash.finalResult(), .lower);
-}
-
-pub fn tryRun(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !bool {
-    if (!opts.layer_major or opts.command != .capture) return false;
-    var config = @import("../model_parse.zig").parseConfig(io, a, opts.model_dir) catch return false;
-    defer config.deinit(a);
-    if (!@import("../arch/config.zig").isOf(&config, "mistral5")) return false;
-    try run(a, io, opts, out);
-    return true;
-}
-
-pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
-    if (opts.command != .capture or opts.tokens != 1 or !opts.no_template or opts.hidden_out.len != 0 or opts.imatrix_out.len != 0 or opts.imatrix_windows != 0)
-        return error.InvalidCalibrationOptions;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const temp = arena.allocator();
-    const prompts = try promptsFor(temp, io, opts);
-    var load = opts;
-    load.mtp = opts.mtp orelse false;
-    if (!opts.kv_quant_given) load.kv_quant_config = @import("../trunk.zig").KVQuantConfig.affine(8);
-    load.resident_calibration = true;
-    const loaded = try kld.loadModel(io, a, load);
-    defer loaded.deinit();
-    const m = try runtime.of(&loaded.xfm);
+pub fn runLoaded(
+    a: Allocator,
+    io: Io,
+    m: *runtime.Model,
+    dir: Io.Dir,
+    path: []const u8,
+    model_dir: []const u8,
+    key: []const u8,
+    inputs: []const []const u32,
+    chunk: usize,
+    batch: usize,
+    pause_file: []const u8,
+    head: bool,
+    out: *kld_abi.Out,
+) !void {
     const c = &m.config;
-    if (m.stream != null) return error.CaptureNeedsResidentExperts;
-    if (m.mtp_enabled != load.mtp.?) return error.MtpHeadMissing;
-    const max_pos = if (opts.ctx_size == 0) c.max_pos else @min(opts.ctx_size, c.max_pos);
-    const inputs = try encodeInputs(temp, prompts, &loaded.tok, c.vocab_size, max_pos);
-    const chunk = kld.promptChunk(&loaded.config);
-    if (chunk == 0) return error.InvalidMistral5Input;
-    const key = try sourceKey(temp, io, opts.model_dir, util.inputsSha(prompts, inputs), chunk);
-    const path = try std.fs.path.join(temp, &.{ opts.out_dir, "calib" });
-    var dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
-    defer dir.close(io);
-    const shape: Shape = .{ .num_layers = c.num_moe_blocks, .latent = c.moe.latent_dim, .dim = c.dim, .top_k = c.moe.top_k, .num_experts = c.moe.num_experts, .mtp = m.mtp_enabled, .head = !opts.no_head_rows };
-    var dst = try Capture.open(a, io, dir, shape, opts.model_dir, &key);
+    const shape: Shape = .{ .num_layers = c.num_moe_blocks, .latent = c.moe.latent_dim, .dim = c.dim, .top_k = c.moe.top_k, .num_experts = c.moe.num_experts, .mtp = m.mtp_enabled, .head = head };
+    var dst = try Capture.open(a, io, dir, shape, model_dir, key);
     defer dst.close();
     var lines: Io.Writer.Allocating = .init(a);
     defer lines.deinit();
@@ -507,11 +459,10 @@ pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
     var row_bytes: usize = 0;
     for (dst.files.items) |file| row_bytes += file.stride;
     if (remaining != 0) try lm.checkDiskSpace(path, remaining *| row_bytes, error.CalibrationDiskFull);
-    const batch = if (opts.batch_windows == 0) 16 else opts.batch_windows;
     for (inputs, 0..) |ids, i| {
         if (i == dst.windows) {
             if (total != dst.tokens) return error.CaptureMismatch;
-            try util.waitWhilePaused(a, io, opts.pause_file, i, out);
+            try util.waitWhilePaused(a, io, pause_file, i, out);
         }
         if (i >= dst.windows) try window(m, &dst, ids, chunk);
         try lines.writer.print("{{\"prompt_index\":{d},\"tokens\":{d},\"offset\":{d}}}\n", .{ i, ids.len, total });
@@ -577,13 +528,6 @@ pub fn testCaptureLayout() !void {
     try std.testing.expectEqualSlices(f64, &.{ 0.5, 0, 12.5 }, &result.value.layers.@"0");
     try std.testing.expectEqual(result.value.layers.@"0", result.value.mtp_0);
     try expectError(error.CaptureMismatch, Capture.open(a, io, tmp.dir, shape, "model", "other"));
-}
-
-pub fn testCaptureOptions() !void {
-    const opts = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--layer-major", "--tokens", "2", "--max-windows", "3", "--no-template" });
-    try std.testing.expectEqual(3, opts.limit);
-    var out: kld.Out = .{ .silent = true };
-    try expectError(error.InvalidCalibrationOptions, run(std.testing.allocator, std.testing.io, opts, &out));
 }
 
 pub fn testDisabledRows() !void {

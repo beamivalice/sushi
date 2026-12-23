@@ -5,6 +5,7 @@
 //! `COMMON_LEAVES`), preserving `shared_cells.o` at `MaxSCC = 1` with zero `tensor.zig`,
 //! `metal.zig`, `model.zig`, or architecture imports.
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const shared_cell = @import("shared_cell.zig");
 const device = @import("sushi_device");
 const tensor_types = @import("tensor/types.zig");
@@ -118,8 +119,12 @@ pub const imatrix_state_cell = shared_cell.SharedOwned(.shared_cells, ImatrixSta
 // ── trunk.zig ──
 pub const LinearTap = struct {
     ctx: *anyopaque,
-    record: *const fn (ctx: *anyopaque, w: tensor_types.Array, x: tensor_types.Array) void,
+    record: *const fn (ctx: *anyopaque, w: tensor_types.Array, x: tensor_types.Array) callconv(.c) void,
 };
+
+comptime {
+    err_name.assertNoRawErrors(LinearTap);
+}
 pub const TrunkState = struct {
     linear_tap: ?LinearTap = null,
     mtp_head_kv_quant_flag: bool = false,
@@ -130,6 +135,7 @@ pub const trunk_state_cell = shared_cell.SharedOwned(.shared_cells, TrunkState, 
 pub const VerifyMoeState = struct {
     prefill_dq_gemm_override: ?bool = null,
     group_rows: usize = 1,
+    mtp_verify_kernel_calls: [3]u64 = @splat(0),
 };
 pub const verify_moe_state_cell = shared_cell.SharedOwned(.shared_cells, VerifyMoeState, "verify_moe_state", .{});
 
@@ -138,6 +144,17 @@ pub const RepStageState = struct {
     cached_state: std.atomic.Value(u32) = .init(0),
 };
 pub const rep_stage_state_cell = shared_cell.SharedOwned(.shared_cells, RepStageState, "rep_stage_state", .{});
+
+// ── router_pf_nax.zig ──
+pub const RouterPfNaxState = struct {
+    env_cached: std.atomic.Value(i8) = .init(-1),
+    kernel: ?*anyopaque = null,
+    override: ?bool = null,
+    calls: usize = 0,
+    announced: bool = false,
+    ready_cache: [2]u8 = .{ 0, 0 },
+};
+pub const router_pf_nax_state_cell = shared_cell.SharedOwned(.shared_cells, RouterPfNaxState, "router_pf_nax_state", .{});
 
 pub const cells = .{
     forward_diag_state_cell,
@@ -153,4 +170,5 @@ pub const cells = .{
     trunk_state_cell,
     verify_moe_state_cell,
     rep_stage_state_cell,
+    router_pf_nax_state_cell,
 };
