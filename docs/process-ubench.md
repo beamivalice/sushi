@@ -104,6 +104,7 @@ benches are marked (pack).
 | `dsv41.picks_span` | one attention span over a packed compressed store: unpack and gather then fuse, vs the kernel reading packed |
 | `dsv41.picks_glue` | a decode layer's picks glue (512 FP4 rows) as 40 dependent layers: op chain vs one kernel |
 | `dsv41.topk` | decode top-k over index scores: one threadgroup a row vs the served split |
+| `dsv41.topk_splits` | wide k=2048 top-k over token-width and block-width scores: 1, 2, 4 and 8 chunks a row and the served policy |
 | `dsv41.hc_expand` | hyper-connection expand of a wide chunk (hc 4 x 5120, bf16): op chain vs fused kernel, 512 and 2048 rows |
 | `dsv41.hc_expand_decode` | hyper-connection expand of one decode row, 40 chained calls: thread a column vs thread an element |
 | `dsv41.hc_stages` | the wide chunk's hyper-connection dispatches one by one; mix kernel on ALUs vs matrix units |

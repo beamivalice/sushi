@@ -770,6 +770,84 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
     }
 }
 
+test "dsv41 topk split: wide k=2048 splits match one threadgroup on ties, -inf and signed zeros" {
+    try mlx.requireGpu();
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    try probeTopk(sc.s);
+    const k: usize = 2048;
+    var prng = std.Random.DefaultPrng.init(0x70b7);
+    const rnd = prng.random();
+    for ([_]usize{ 16384 + 37, 131072 + 123, 262144 }) |n| {
+        const h = try testing.allocator.alloc(f32, 16 * n);
+        defer testing.allocator.free(h);
+        for (0..16) |row| {
+            const r = h[row * n ..][0..n];
+            switch (row % 4) {
+                // Quantized levels with ties, -inf gaps and signed zeros across every chunk edge.
+                0 => for (r, 0..) |*v, i| {
+                    v.* = if (i % 11 == 0)
+                        -std.math.inf(f32)
+                    else if (i % 7 == 0)
+                        (if (i % 2 == 0) -0.0 else 0.0)
+                    else switch (i % 5) {
+                        0 => 0.25,
+                        1 => 0.5,
+                        2 => 1.0,
+                        3 => 2.0,
+                        else => -0.5,
+                    };
+                },
+                // Flat level with highs at both ends and a -inf prefix, so the cut falls inside one level.
+                1 => {
+                    @memset(r, 1.0);
+                    for (0..5) |j| {
+                        r[j] = 9.0 + @as(f32, @floatFromInt(j));
+                        r[n - 1 - j] = 7.0 + @as(f32, @floatFromInt(j));
+                    }
+                    r[n / 2] = 11.0;
+                    for (0..n / 5) |i| if (i % 3 == 0) {
+                        r[i] = -std.math.inf(f32);
+                    };
+                },
+                // Mostly -inf, sparse signed zeros above the tail and a 2000-value nonnegative tail whose cut includes zeros.
+                2 => {
+                    @memset(r, -std.math.inf(f32));
+                    for (n / 3..n - 2000) |i| if (i % 97 == 0) {
+                        r[i] = if (i % 2 == 0) 0.0 else -0.0;
+                    };
+                    for (n - 2000..n) |i| r[i] = @floatFromInt(i % 13);
+                },
+                // Quantized random levels with occasional -inf and signed zeros.
+                else => for (r, 0..) |*v, i| {
+                    v.* = if (i % 29 == 0)
+                        -std.math.inf(f32)
+                    else if (i % 31 == 0)
+                        (if (i % 2 == 0) -0.0 else 0.0)
+                    else
+                        @as(f32, @floatFromInt(rnd.uintLessThan(u32, 32))) * 0.125 - 2.0;
+                },
+            }
+        }
+        for ([_]usize{ 1, 2, 4, 8, 16 }) |L| {
+            const x = try sc.floats(h[0 .. L * n], &.{ ci(L), ci(n) });
+            try mlx.check(mlx.mlx_array_eval(x));
+            const want = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
+            defer testing.allocator.free(want);
+            try testing.expectEqual(L * k, want.len);
+            for ([_]usize{ 2, 4, 8 }) |splits| {
+                if (n < splits * k) continue;
+                const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, splits));
+                try testing.expectEqual(want.len, got.len);
+                try testing.expectEqualSlices(i32, want, got);
+            }
+            const via_policy = try sc_mod.hostI32(try topkIndices(&sc, x, k));
+            try testing.expectEqual(want.len, via_policy.len);
+            try testing.expectEqualSlices(i32, want, via_policy);
+        }
+    }
+}
+
 test "dsv41 dense f32x: the product is no further from the f64 truth than the widened f32 matmul" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
