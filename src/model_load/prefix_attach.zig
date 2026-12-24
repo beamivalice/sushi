@@ -755,8 +755,8 @@ test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existi
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
-        f.config.model_type = "step5_vl";
+    if (@import("../arch/meta.zig").ofModelType("deepseek_v41") != null) {
+        f.config.model_type = "deepseek_v41";
     }
     f.config.prefix_cache.plan = .{
         .disk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default },

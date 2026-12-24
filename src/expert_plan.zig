@@ -105,7 +105,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
             const b = try quant.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
             return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
         },
-        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
+        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
             var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
             defer store.deinit();
             return .{ .expert_bytes = store.expertBytes(), .shape = store.shape() };
@@ -126,7 +126,7 @@ pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geomet
             defer cat.deinit();
             return expertBillFromCatalog(allocator, &cat, geometry, layout);
         },
-        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
+        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);
             }

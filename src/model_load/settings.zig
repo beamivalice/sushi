@@ -621,12 +621,12 @@ test "the width a load warms its spec verify at is the one it resolved, a file k
 }
 
 test "a model-settings kv_quant an arch cannot store is dropped at stamping, never a refused load" {
-    try test_note.needArchs(&.{ "step5", "qwen4" });
-    var step5 = ModelConfig{ .model_type = "step5_vl" };
-    applyModelSettings(&step5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
-    try testing.expect(step5.overrides.kv_quant == null);
-    applyModelSettings(&step5, .{ .kv_quant = KVQuantConfig.affine(8) });
-    try testing.expectEqual(@as(u8, 8), step5.overrides.kv_quant.?.bits);
+    try test_note.needArchs(&.{ "mistral5", "qwen4" });
+    var m5 = ModelConfig{ .model_type = "mistral5" };
+    applyModelSettings(&m5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
+    try testing.expect(m5.overrides.kv_quant == null);
+    applyModelSettings(&m5, .{ .kv_quant = KVQuantConfig.symI8() });
+    try testing.expectEqual(@as(u8, 8), m5.overrides.kv_quant.?.bits);
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
     applyModelSettings(&qwen, .{ .kv_quant = KVQuantConfig.affine(4) });
     try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
@@ -642,11 +642,6 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         var hy_bf16 = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
         applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
-    }
-    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
-        var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .trellis_k4 };
-        applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
-        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
     }
     if (@import("../arch/meta.zig").ofModelType("glm5_next") != null) {
         var glm = ModelConfig{ .model_type = "glm5_next" };
@@ -816,7 +811,7 @@ test "launchRefusal refuses --kv-offload on with default sym_i8 on unsupported a
     defer server_state.shared().kv_offload_flag = saved_mode;
     server_state.shared().kv_offload_flag = .on;
 
-    for ([_][]const u8{ "qwen4_exp", "step5_vl" }) |mt| {
+    for ([_][]const u8{"qwen4_exp"}) |mt| {
         if (@import("../arch/vtable.zig").ofModelType(mt) == null) continue;
         const cfg = ModelConfig{ .model_type = mt, .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
         const r_def = launchRefusal(&buf, &cfg, null, 0, false) orelse return error.TestExpectedRefusal;
@@ -1040,8 +1035,8 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
 }
 
 test "clearMissingVisionTower clears keeps_tower on both load and trunk configs" {
-    var load_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
-    var trunk_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
+    var load_cfg: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .keeps_tower = true };
+    var trunk_cfg: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .keeps_tower = true };
     clearMissingVisionTower(&load_cfg, &trunk_cfg);
     try testing.expect(!load_cfg.keeps_tower);
     try testing.expect(!trunk_cfg.keeps_tower);
@@ -1082,8 +1077,8 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
-    if (@import("../arch/vtable.zig").ofModelType("step5_vl") != null) {
-        var non_loop = ModelConfig{ .model_type = "step5_vl" };
+    if (@import("../arch/vtable.zig").ofModelType("mistral5") != null) {
+        var non_loop = ModelConfig{ .model_type = "mistral5" };
         stampLoopAvailability(io, &non_loop, root);
         try testing.expect(!non_loop.loop.baked_available);
 
@@ -1312,7 +1307,7 @@ test "model_settings.publishEffortTables skips unregistered arch families withou
     const effort = @import("../effort.zig");
     const chat_vtable = @import("../arch/chat_vtable.zig");
     const arch_meta = @import("../arch/meta.zig");
-    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "step5")) return;
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "mistral5")) return;
     chat_vtable.ensureRegistered();
     const tbl = chat_vtable.table_cell.get();
     const saved_entries = tbl.entries;
@@ -1324,7 +1319,7 @@ test "model_settings.publishEffortTables skips unregistered arch families withou
         tbl.count = saved_count;
     }
 
-    // Drop qwen4 from runtime chat_vtable while leaving step5 registered.
+    // Drop qwen4 from runtime chat_vtable while leaving mistral5 registered.
     tbl.entries[@intFromEnum(@field(arch_meta.Tag, "qwen4"))] = null;
     var n: usize = 0;
     for (tbl.entries) |opt| {

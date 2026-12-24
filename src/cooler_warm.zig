@@ -1208,7 +1208,6 @@ test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes
     const arch_cooler = @import("arch/handle.zig");
     const cases = [_]struct { model_type: []const u8, dtypes: []const mlx.mlx_dtype }{
         .{ .model_type = "deepseek_v41", .dtypes = &.{.float32} },
-        .{ .model_type = "step5_vl", .dtypes = &.{.float32} },
         .{ .model_type = "qwen4_exp", .dtypes = &.{.bfloat16} },
     };
     for (cases) |c| {
@@ -1224,7 +1223,7 @@ test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes
 test "cooler warm: archWarmDryPipelines returns false on trunks without dry warm hook" {
     const t = std.testing;
     const registry = @import("arch/meta.zig");
-    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl", "mistral5" }) |model_type| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mistral5" }) |model_type| {
         if (registry.ofModelType(model_type)) |tag| {
             var xfm = @import("test_support.zig").testTrunk(model_type);
             xfm.arch = tag;
@@ -1301,7 +1300,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
         try warmGlueVerdict(&xfm, gpu, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
     }
 
-    // Engine GPU stream (e.g., dsv41 / qwen4 / step5) after settling `sampler_draw`.
+    // Engine GPU stream (e.g., dsv41 / qwen4) after settling `sampler_draw`.
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was);

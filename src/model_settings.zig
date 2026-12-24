@@ -1814,7 +1814,7 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
 test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose experts stream" {
     const t = std.testing;
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .cache_bias = true, .streams_experts = true, .has_vision = true };
-    try t.expect(applies("expert_cache_bias", .{ .arch = "step5_vl", .cache_bias = true, .streams_experts = true, .has_vision = true }));
+    try t.expect(applies("expert_cache_bias", .{ .arch = "mistral5", .cache_bias = true, .streams_experts = true, .has_vision = true }));
     try t.expect(applies("expert_cache_bias", dsv));
     var bf16_qwen = Fit{ .arch = "qwen4_moe", .cache_bias = true, .stq_experts = false, .streams_experts = true, .has_vision = true };
     try t.expect(applies("expert_cache_bias", bf16_qwen));
@@ -1828,18 +1828,18 @@ test "model_settings: expert_cache_bias shows only for a pack whose router favou
     const plain: Fit = .{ .arch = "plain_moe", .streams_experts = true, .has_vision = false };
     try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", plain).?);
 
-    // `auto` is rejected on models with `cache_bias = true, cache_bias_auto = false` (Step-5)
+    // `auto` is rejected on models with `cache_bias = true, cache_bias_auto = false`
     // and accepted on models with `cache_bias_auto = true`.
-    const step5_fit: Fit = .{ .arch = "step5_vl", .cache_bias = true, .cache_bias_auto = false, .streams_experts = true, .has_vision = true };
+    const fixed_bias_fit: Fit = .{ .arch = "fixed_bias_arch", .cache_bias = true, .cache_bias_auto = false, .streams_experts = true, .has_vision = true };
     const dsv_auto: Fit = .{ .arch = "deepseek_v41", .cache_bias = true, .cache_bias_auto = true, .streams_experts = true, .has_vision = true };
-    try t.expect(!choiceAllowed("expert_cache_bias", "auto", step5_fit));
-    try t.expect(choiceAllowed("expert_cache_bias", "medium", step5_fit));
+    try t.expect(!choiceAllowed("expert_cache_bias", "auto", fixed_bias_fit));
+    try t.expect(choiceAllowed("expert_cache_bias", "medium", fixed_bias_fit));
     try t.expect(choiceAllowed("expert_cache_bias", "auto", dsv_auto));
     var ref_buf: [192]u8 = undefined;
-    const ref_step5 = refuseEdits(step5_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
-    try t.expectEqualStrings("expert_cache_bias", ref_step5.key);
-    try t.expectEqualStrings("This model's cache bias has no adaptive controller.", ref_step5.why);
-    try t.expect(refuseEdits(step5_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &ref_buf) == null);
+    const ref_fixed = refuseEdits(fixed_bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
+    try t.expectEqualStrings("expert_cache_bias", ref_fixed.key);
+    try t.expectEqualStrings("This model's cache bias has no adaptive controller.", ref_fixed.why);
+    try t.expect(refuseEdits(fixed_bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &ref_buf) == null);
     try t.expect(refuseEdits(dsv_auto, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf) == null);
 }
 
@@ -2250,7 +2250,7 @@ test "model_settings: yarn_factor is 1 (or off/native), 2, or 4 in either spelli
     try expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
 
     const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true };
-    const other: Fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false };
+    const other: Fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = false, .reads_yarn = false };
     try t.expect(applies("yarn_factor", qwen));
     try t.expect(!applies("yarn_factor", other));
     try t.expect(limit("yarn_factor", other).disabled);

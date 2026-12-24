@@ -352,7 +352,6 @@ const TemplateProfile = struct {
         reasoning_strength,
         effort_ladder,
         no_think_word,
-        reasoning_header,
         model_settings_effort,
         default,
     };
@@ -383,8 +382,6 @@ const TemplateProfile = struct {
             .effort_ladder
         else if (asks.noThinkWord(f))
             .no_think_word
-        else if (asks.reasoningHeader(f))
-            .reasoning_header
         else if (f.reads("reasoning_effort") and f.emits("[MODEL_SETTINGS]"))
             .model_settings_effort
         else
@@ -410,7 +407,6 @@ const empty_profile: TemplateProfile = .{};
 pub const Compiled = struct {
     main: Tpl,
     source: []const u8,
-    main_text: ?[]const u8,
     late_system: ?Tpl,
     late_text: ?[]const u8,
     profile: TemplateProfile = .{},
@@ -427,13 +423,10 @@ pub const Compiled = struct {
         c.turns_arena = null;
         c.dialect = null;
         c.source = text;
-        c.main_text = if (model_type) |m| try arch_chat.videoTemplate(m, allocator, text) else null;
-        errdefer if (c.main_text) |t| allocator.free(t);
-        const effective_text = c.main_text orelse text;
-        c.main = try Tpl.init(allocator, effective_text, at_load);
+        c.main = try Tpl.init(allocator, text, at_load);
         errdefer c.main.deinit();
         c.profile = TemplateProfile.fromFacts(c.facts());
-        c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, effective_text) else null;
+        c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, text) else null;
         errdefer if (c.late_text) |t| allocator.free(t);
         c.late_system = if (c.late_text) |t| try Tpl.init(allocator, t, at_load) else null;
         return c;
@@ -447,7 +440,6 @@ pub const Compiled = struct {
     fn deinit(self: *Compiled, allocator: std.mem.Allocator) void {
         if (self.turns_arena) |*a| a.deinit();
         self.main.deinit();
-        if (self.main_text) |t| allocator.free(t);
         if (self.late_system) |*l| l.deinit();
         if (self.late_text) |t| allocator.free(t);
         allocator.destroy(self);
@@ -521,13 +513,6 @@ pub const asks = struct {
     /// GLM's effort words: it reads `effective_reasoning_effort` and opens with `[gMASK]<sop>`.
     pub fn effortWords(f: *const Facts) bool {
         return f.reads("effective_reasoning_effort") and f.emits("[gMASK]<sop>");
-    }
-    /// Direct effort-header words (Step-5): reads `reasoning_effort` and emits `"Reasoning: "` without
-    /// `thinking_mode`, `effective_reasoning_effort`, `'xhigh'` or `'no_think'`.
-    pub fn reasoningHeader(f: *const Facts) bool {
-        return f.reads("reasoning_effort") and f.emits("Reasoning: ") and
-            !f.reads("thinking_mode") and !f.reads("effective_reasoning_effort") and
-            !f.hasLiteral("xhigh") and !f.hasLiteral("no_think");
     }
     /// It reads `enable_thinking`.
     pub fn enableThinking(f: *const Facts) bool {
@@ -2292,8 +2277,8 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
         // no_think|high|max templates: the arm's word as the effort table sends it (xhigh and max send max).
         .no_think_word => .{ .word = if (enable_thinking) effort orelse "high" else "no_think" },
-        // Both templates take the effort word directly and have no thinking-off switch.
-        .reasoning_header, .model_settings_effort => .{ .word = effort orelse "high" },
+        // Takes the effort word directly and has no thinking-off switch.
+        .model_settings_effort => .{ .word = effort orelse "high" },
         .default => .{ .word = if (enable_thinking) "high" else "no_think" },
     };
     return .{

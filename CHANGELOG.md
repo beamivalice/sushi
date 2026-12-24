@@ -13,7 +13,7 @@ earlier history is mlx-serve's, in that project's changelog.
   - Pure-Zig WebP decoder (`src/webp/`) replaces external `libwebp` / `libsharpyuv`.
   - Requires macOS 26.2+ on Apple Silicon.
 - **Supported Architectures (100% Native Cooler)**:
-  - `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, `Qwen4` (STQ), and `Step-5` (including `Qwen3.8-Flash-Next`).
+  - `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, and `Qwen4` (STQ, including `Qwen3.8-Flash-Next`).
   - Removed deprecated legacy MLX-only architectures (`GLM-5` / `GLM-5.x`, `MiMo-V2`, `HY-V4`, legacy `DFlash2` drafters) and legacy MLX-only engine flags (`--qwen-mlx-engine`, `--ds41-mlx-engine`).
 - **Parallel Compile Units & Build Speedups**:
   - Split `sushi`, `bento`, and `libsushi_engine.dylib` into 20 isolated parallel `.o` compile units (`cooler`, `exl3`, `metallib_resolve`, `engram`, `media`, `server_api`, `engine`, `host`, 4 per-arch units, 7 `bento*` units, `webp`), enforced by `unit-closure` in `tests/hermetic_guards.sh`.

@@ -1448,7 +1448,7 @@ test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 clea
     defer for (out_views) |v| if (v.ctx != null) {
         _ = mlx.mlx_array_free(v);
     };
-    // Expected: clean Dsv41RowsWidth guard (matching step5_plan.beginJoined), NOT narrow WideFull.
+    // Expected: clean Dsv41RowsWidth guard, NOT narrow WideFull.
     try expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
 }
 

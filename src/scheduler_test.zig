@@ -6442,7 +6442,7 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     const DummyBuf = struct { array: DummyArr = .{} };
     const DummyStore = struct { n: usize = 0, cap: usize = 0, bufs: [2]DummyBuf = @splat(.{}) };
 
-    // 1. Step-5 shaped request (union LayerState .sliding/.dsa + mtp_state.layers + 9-slot mark/point_fixed).
+    // 1. Union-layer request (union LayerState .sliding/.dsa + mtp_state.layers + 9-slot mark/point_fixed).
     const MockSliding = struct {
         k_bf16: ?DummyArr = null,
         v_bf16: ?DummyArr = null,
@@ -6462,15 +6462,15 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         pending_k_buf: ?DummyArr = null,
         pending_z_buf: ?DummyArr = null,
     };
-    const MockStep5Layer = union(enum) { sliding: MockSliding, dsa: MockDsa };
+    const MockUnionLayer = union(enum) { sliding: MockSliding, dsa: MockDsa };
     const MockMtpState = struct {
         num_layers: usize = 0,
-        layers: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .sliding = .{} } },
+        layers: [2]MockUnionLayer = .{ .{ .sliding = .{} }, .{ .sliding = .{} } },
         tail_h: [2]?DummyArr = .{ null, null },
         mark_tail_h: [2]?DummyArr = .{ null, null },
         mark_kv: [2][6]?DummyArr = @splat(@splat(null)),
     };
-    const MockStep5Req = struct {
+    const MockUnionReq = struct {
         reach: usize = 0,
         pos: usize = 0,
         epoch: u64 = 1,
@@ -6480,7 +6480,7 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         marked: bool = false,
         seat: ?u8 = null,
         kv: trunk.KVQuantConfig = .dense,
-        state: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .dsa = .{} } },
+        state: [2]MockUnionLayer = .{ .{ .sliding = .{} }, .{ .dsa = .{} } },
         logits_fixed: [2]?DummyArr = .{ null, null },
         last_hidden: ?DummyArr = null,
         hidden_fixed: ?DummyArr = null,
@@ -6495,64 +6495,64 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     const arr_a: DummyArr = .{ .ctx = &dummy_a };
     const arr_b: DummyArr = .{ .ctx = &dummy_b };
 
-    var s5: MockStep5Req = .{};
+    var u_req: MockUnionReq = .{};
     // Unreserved (`reach == 0`) -> null.
-    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &u_req));
 
     // Steady-state decode: advancing `pos`, `version`, and `marked` within `reach` keeps stamp identical!
-    s5.reach = 1024;
-    s5.pos = 128;
-    const base_s5 = pointRequestStamp(1, &s5) orelse return error.TestUnexpectedResult;
-    s5.pos = 512;
-    s5.version += 17;
-    s5.marked = true;
-    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
-    s5.pos = 1024;
-    s5.version += 1;
-    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
+    u_req.reach = 1024;
+    u_req.pos = 128;
+    const base_u = pointRequestStamp(1, &u_req) orelse return error.TestUnexpectedResult;
+    u_req.pos = 512;
+    u_req.version += 17;
+    u_req.marked = true;
+    try testing.expectEqual(@as(?u64, base_u), pointRequestStamp(1, &u_req));
+    u_req.pos = 1024;
+    u_req.version += 1;
+    try testing.expectEqual(@as(?u64, base_u), pointRequestStamp(1, &u_req));
     // Past reach -> null (forces live recompute).
-    s5.pos = 1025;
-    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
-    s5.pos = 512;
+    u_req.pos = 1025;
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &u_req));
+    u_req.pos = 512;
 
-    // Every billed buffer in Step-5 invalidates the stamp:
-    try testing.expect(pointRequestStamp(2, &s5).? != base_s5);
-    s5.state[0].sliding.v_bf16 = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[0].sliding.v_bf16 = null;
-    s5.state[1].dsa.kv_bf16 = .{ .n = 1, .cap = 1024, .bufs = .{ .{ .array = arr_a }, .{} } };
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[1].dsa.kv_bf16 = null;
-    s5.state[1].dsa.summary_init = true;
-    s5.state[1].dsa.summary = .{ .n = 1, .cap = 128, .bufs = .{ .{ .array = arr_a }, .{} } };
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[1].dsa.summary_init = false;
-    s5.state[1].dsa.pending_z_buf = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[1].dsa.pending_z_buf = null;
+    // Every billed buffer invalidates the stamp:
+    try testing.expect(pointRequestStamp(2, &u_req).? != base_u);
+    u_req.state[0].sliding.v_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[0].sliding.v_bf16 = null;
+    u_req.state[1].dsa.kv_bf16 = .{ .n = 1, .cap = 1024, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[1].dsa.kv_bf16 = null;
+    u_req.state[1].dsa.summary_init = true;
+    u_req.state[1].dsa.summary = .{ .n = 1, .cap = 128, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[1].dsa.summary_init = false;
+    u_req.state[1].dsa.pending_z_buf = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[1].dsa.pending_z_buf = null;
     // Non-[0][0] mark_fixed and point_fixed slots (e.g. DSA slots[7]/slots[8]).
-    s5.mark_fixed[1][8] = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.mark_fixed[1][8] = null;
-    s5.point_fixed[1][1][7] = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.point_fixed[1][1][7] = null;
+    u_req.mark_fixed[1][8] = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.mark_fixed[1][8] = null;
+    u_req.point_fixed[1][1][7] = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.point_fixed[1][1][7] = null;
     // MTP layer state, mark_kv, and tail_h.
-    s5.mtp_state.num_layers = 1;
-    const mtp_base = pointRequestStamp(1, &s5).?;
-    try testing.expect(mtp_base != base_s5);
-    s5.mtp_state.layers[0].sliding.k_bf16 = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
-    s5.mtp_state.layers[0].sliding.k_bf16 = null;
-    s5.mtp_state.mark_kv[0][5] = arr_b;
-    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
-    s5.mtp_state.mark_kv[0][5] = null;
-    s5.mtp_state.num_layers = 0;
-    s5.logits_fixed[1] = arr_a;
-    const s_log_a = pointRequestStamp(1, &s5).?;
-    try testing.expect(s_log_a != base_s5);
-    s5.logits_fixed[1] = arr_b;
-    try testing.expect(pointRequestStamp(1, &s5).? != s_log_a);
+    u_req.mtp_state.num_layers = 1;
+    const mtp_base = pointRequestStamp(1, &u_req).?;
+    try testing.expect(mtp_base != base_u);
+    u_req.mtp_state.layers[0].sliding.k_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != mtp_base);
+    u_req.mtp_state.layers[0].sliding.k_bf16 = null;
+    u_req.mtp_state.mark_kv[0][5] = arr_b;
+    try testing.expect(pointRequestStamp(1, &u_req).? != mtp_base);
+    u_req.mtp_state.mark_kv[0][5] = null;
+    u_req.mtp_state.num_layers = 0;
+    u_req.logits_fixed[1] = arr_a;
+    const u_log_a = pointRequestStamp(1, &u_req).?;
+    try testing.expect(u_log_a != base_u);
+    u_req.logits_fixed[1] = arr_b;
+    try testing.expect(pointRequestStamp(1, &u_req).? != u_log_a);
 
     // 2. Pooled-indexer shaped request (struct LayerState + point_hidden + picks_fixed[l][1] + last_picks).
     const MockPicks = struct { rows: DummyArr, keep: DummyArr };

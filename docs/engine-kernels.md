@@ -1,6 +1,6 @@
 # Engine: custom Metal kernels
 
-The inventory, gating rules, parity bars, and Metal/NAX pitfalls for custom kernels across Sushi. On **Sushi Cooler** (`dsv41`, `qwen4`, `step5`, and `mistral5`), custom kernels are registered in `src/tensor/metallib_shared.zig` (MSL sources split across 22 domain leaf files in `src/kernels/msl/*.zig`), `src/tensor/metallib_trellis.zig` (backed by `metallib_trellis_{common,dense,moe,rg}.zig`), or `src/<arch>/metallib.zig`, resolved by name through `src/metallib_catalog.zig`, and precompiled at build time into `sushi.metallib` (`build/metallib.zig`).
+The inventory, gating rules, parity bars, and Metal/NAX pitfalls for custom kernels across Sushi. On **Sushi Cooler** (`dsv41`, `qwen4`, and `mistral5`), custom kernels are registered in `src/tensor/metallib_shared.zig` (MSL sources split across 22 domain leaf files in `src/kernels/msl/*.zig`), `src/tensor/metallib_trellis.zig` (backed by `metallib_trellis_{common,dense,moe,rg}.zig`), or `src/<arch>/metallib.zig`, resolved by name through `src/metallib_catalog.zig`, and precompiled at build time into `sushi.metallib` (`build/metallib.zig`).
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-own-forward](engine-own-forward.md), [engine-trellis-experts](engine-trellis-experts.md), [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [engine-kv-cache](engine-kv-cache.md), [perf-baselines](perf-baselines.md).
 

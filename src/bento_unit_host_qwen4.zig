@@ -2,7 +2,7 @@
 //!
 //! Exposes core host leaves + Qwen4 capture/loop-fold dependencies (`tokenizer`, `kld`,
 //! `imatrix`, `model_handle`, `model_parse`, `trunk`, `qwen4_loop`).
-//! Imports ZERO `dsv41/*`, ZERO `step5/*`, and ZERO `mistral5/*`.
+//! Imports ZERO `dsv41/*`, and ZERO `mistral5/*`.
 pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");

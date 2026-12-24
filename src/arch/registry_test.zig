@@ -83,14 +83,14 @@ test "every enabled arch's own tests are part of the build" {
 
 test "an empty arch list builds every arch, a named one only itself" {
     const testing = std.testing;
-    try testing.expect(registry.selected(&.{}, "step5"));
-    try testing.expect(registry.selected(&.{ "qwen4", "step5" }, "step5"));
-    try testing.expect(!registry.selected(&.{ "qwen4", "step5" }, "dsv41"));
+    try testing.expect(registry.selected(&.{}, "mistral5"));
+    try testing.expect(registry.selected(&.{ "qwen4", "mistral5" }, "mistral5"));
+    try testing.expect(!registry.selected(&.{ "qwen4", "mistral5" }, "dsv41"));
 }
 
 test "a model type resolves to the arch that claims it" {
     const testing = std.testing;
-    inline for (.{ .{ "qwen4_exp", "qwen4" }, .{ "deepseek_v41", "dsv41" }, .{ "step5_vl", "step5" } }) |c| {
+    inline for (.{ .{ "qwen4_exp", "qwen4" }, .{ "deepseek_v41", "dsv41" }, .{ "mistral5", "mistral5" } }) |c| {
         if (comptime registry.selected(opts.archs, c[1])) try testing.expectEqualStrings(c[1], @tagName(registry.ofModelType(c[0]).?));
     }
     try testing.expectEqual(@as(?Tag, null), registry.ofModelType("mistral"));
@@ -211,7 +211,7 @@ test "no field of Trunk, ForwardCtx or Slot names an arch" {
     }
 }
 
-test "arch flags: uniform MTP depth cap validation across deepseek_v41, qwen4_exp, and step5_vl" {
+test "arch flags: uniform MTP depth cap validation across deepseek_v41 and qwen4_exp" {
     const testing = std.testing;
     const model = @import("../model.zig");
     const arch_flags = @import("flags.zig");
@@ -237,15 +237,5 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, qwen4_ex
         try testing.expect(arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 8, .mtp_max_depth = 8 }) == null);
         try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);
         try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);
-    }
-    if (comptime @hasField(Tag, "step5")) {
-        var s5 = model.ModelConfig{ .model_type = "step5_vl" };
-        try testing.expect(arch_flags.archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }) == null);
-        s5.setOwnConfig(Mod(.step5).OwnConfig{ .num_nextn_predict_layers = 3 });
-        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", arch_flags.archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
-        try testing.expectEqualStrings("--mtp-min-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", arch_flags.archFlagRefusal(&s5, .{ .mtp_min_depth = 4 }).?);
-        try testing.expect(arch_flags.archFlagRefusal(&s5, .{ .mtp_min_depth = 1, .mtp_max_depth = 3 }) == null);
-        s5.setOwnConfig(Mod(.step5).OwnConfig{ .num_nextn_predict_layers = 5 });
-        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's verify window of 3 drafts; use 3 or lower", arch_flags.archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
     }
 }

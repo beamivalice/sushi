@@ -6,7 +6,7 @@ const std = @import("std");
 const fx = @import("ubench_report_fixtures_test.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-pub const Scope = enum { qwen4, dsv41, step5, mistral5, enc, shared };
+pub const Scope = enum { qwen4, dsv41, mistral5, enc, shared };
 pub const Kind = enum { kernel, pack };
 pub const Unit = enum {
     ns,

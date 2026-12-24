@@ -1,7 +1,6 @@
 //! Scheduler-coupled unit tests for `vision_queue.zig` (kept out of `vision_queue.zig`
 //! so `media.o` stays completely free of `scheduler/*`, `model_registry.zig`, and `billing/*`).
 const std = @import("std");
-const test_note = @import("test_note.zig");
 const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
@@ -205,7 +204,6 @@ test "a submit that fails once its slot is built hands the slot to the inference
 }
 
 test "a submit that fails before its slot exists hands the vision array to the inference thread" {
-    try test_note.needArchs(&.{"step5"});
     const Probe = struct {
         var inference_id: std.Thread.Id = undefined;
         var frees: usize = 0;
@@ -273,10 +271,6 @@ test "a submit that fails before its slot exists hands the vision array to the i
 
     model.config = null;
     try Probe.expectHandedOver(testing.allocator, &model, .dense, error.ModelNotReady);
-
-    var step5_cfg = ModelConfig{ .num_hidden_layers = 0, .model_type = "step5_vl" };
-    model.config = &step5_cfg;
-    try Probe.expectHandedOver(testing.allocator, &model, .{ .scheme = .affine, .bits = 2, .group_size = 64 }, error.Step5KvWidthUnsupported);
 
     // Every allocation Slot.init makes is a point where it can fail.
     model.config = &cfg;

@@ -24,7 +24,7 @@ Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen4/Qwen3.8
 * [Qwen4-35B-A3B-Sushi-STQ-3bpw](https://huggingface.co/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw) (requires 24 GB+, text and image input; generates on Sushi Cooler, KLD 0.0998, `sushi pull qwen4-35b-a3b:3bpw`)
 * [Qwen4-35B-A3B-Sushi-STQ-4bpw](https://huggingface.co/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw) (requires 32 GB+, text and image input; generates on Sushi Cooler, KLD 0.0499, `sushi pull qwen4-35b-a3b`)
 
-**Experimental (no published pack yet):** Step-5 (`step5_vl`) is registered in the runtime, encoder, and KLD harness (Cooler-only, DSA sparse attention, MTP-3, vision) and verified on tiny fixtures; a full-scale STQ pack is pending ([step5-arch](docs/step5-arch.md)). Muse-Glimmer-1.5-30B (`muse_glimmer`, BF16 & Meta QAD INT4, ViT-G/14 image+video, `--draft-model` DFlash-2 assistant) is registered on Cooler (`sushi pull glimmer-1.5`).
+**Experimental (no published pack yet):** Muse-Glimmer-1.5-30B (`muse_glimmer`, BF16 & Meta QAD INT4, ViT-G/14 image+video, `--draft-model` DFlash-2 assistant) is registered on Cooler (`sushi pull glimmer-1.5`).
 
 ## Quality
 
@@ -49,7 +49,7 @@ Update with `brew upgrade sushi`.
 `sushibar` puts the server in the menu bar: the generation speed in tok/s as its title, and a menu with a live status card, Start/Stop and Load/Unload buttons (Start brings the server up empty; Load brings back the last model), a port switcher, its pages, and Log, Update and Quit buttons (Log follows the server log live; hold ⌥ for Quit & Stop).
 
 * The server listens on `127.0.0.1:12345` (Settings has a Default port).
-* Supports speculative decoding: MTP for Qwen and Mistral 5, DSpark for DeepSeek, MTP-3 for Step-5, and DFlash-2 (`--draft-model`) for Muse-Glimmer-1.5.
+* Supports speculative decoding: MTP for Qwen and Mistral 5, DSpark for DeepSeek, and DFlash-2 (`--draft-model`) for Muse-Glimmer-1.5.
 * `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions and completions while the prefill runs.
 * 8-bit KV cache is on by default.
 
@@ -189,5 +189,4 @@ Release ladders: [v1.11.0](docs/bench/v1.11.0/summary.md), [v1.10.0](docs/bench/
 ## License
 
 MIT, for sushi and the mlx-serve code it forks ([LICENSE](LICENSE)); ported kernels and vendored code are listed in
-[NOTICE](NOTICE). The Qwen packs follow the Qwen Community License and Step-5 checkpoints/derived packs the StepFun Model
-License 1.0 (an Apache-2.0-style model license with attribution and commercial-license conditions), stated on each Hugging Face page.
+[NOTICE](NOTICE). The Qwen packs follow the Qwen Community License, stated on each Hugging Face page.

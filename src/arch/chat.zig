@@ -68,13 +68,6 @@ pub fn lateSystemTemplate(model_type: []const u8, allocator: std.mem.Allocator, 
     return f(allocator, tpl).unwrap();
 }
 
-/// The template with video content parts emitting the arch's visual placeholder.
-pub fn videoTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
-    const tag = tagOfType(model_type) orelse return null;
-    const f = chat_vtable.get(tag).video_template orelse return null;
-    return f(allocator, tpl).unwrap();
-}
-
 /// Whether `model_type`'s chat face edits its template so a late system turn renders in place.
 pub fn editsLateSystem(model_type: []const u8) bool {
     const tag = tagOfType(model_type) orelse return false;

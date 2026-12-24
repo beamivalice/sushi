@@ -906,18 +906,6 @@ test "Cooler rows: singleRequestStreamedOneRow scopes strictly to opted-in strea
         try std.testing.expect(std.mem.indexOf(u8, qline, "single-request streamed load") == null);
         try std.testing.expect(std.mem.startsWith(u8, qline, "[cooler] one forward carries "));
     }
-    if (comptime meta.has("step5")) {
-        var s5_cfg = ModelConfig{
-            .model_type = "step5_vl",
-            .expert_streaming = true,
-            .expert_resident = false,
-            .expert_cache_slots = 128,
-            .max_concurrent = 1,
-        };
-        try arch_config.populateReleaseOwn(&s5_cfg, "step5");
-        try std.testing.expect(!singleRequestStreamedOneRow(&s5_cfg));
-        try std.testing.expect(std.mem.startsWith(u8, coolerRowsLine(&buf, &s5_cfg).?, "[cooler] one forward carries 5 rows"));
-    }
     if (comptime meta.has("dsv41")) {
         var ds_cfg = ModelConfig{
             .model_type = "deepseek_v41",
@@ -961,7 +949,6 @@ test "only Flash-Next gates its long-context rules and caps its checkpoints; onl
     const rows = [_]Row{
         .{ .model_type = "qwen4_exp", .long_ctx = true, .caps = true, .thought = .with_mtp, .release = false, .always = false },
         .{ .model_type = "deepseek_v41", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
-        .{ .model_type = "step5_vl", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
     };
     for (rows) |r| {
         if (meta.ofModelType(r.model_type) == null) continue;
@@ -1141,7 +1128,6 @@ test "row-width policy: every arch row_cap_override names a positive cap and non
     const cases = [_]Case{
         .{ .model_type = "qwen4_exp", .override_rows = null },
         .{ .model_type = "deepseek_v41", .override_rows = null },
-        .{ .model_type = "step5_vl", .override_rows = null },
         .{ .model_type = "mistral", .override_rows = null },
     };
     for (cases) |c| {

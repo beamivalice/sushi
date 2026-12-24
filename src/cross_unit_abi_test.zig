@@ -146,10 +146,10 @@ test "cross-thread LoadRequest/LoadAttempt error name handoff resists stale call
 }
 
 test "ArchVTable.state.init_request cleans up allocated request on SlotRequest.create OOM" {
-    if (comptime !@hasField(arch_meta.Tag, "step5")) return;
-    const vt = arch_vtable.getOpt(.step5) orelse return;
+    if (comptime !@hasField(arch_meta.Tag, "mistral5")) return;
+    const vt = arch_vtable.getOpt(.mistral5) orelse return;
     const init_req = vt.state.init_request orelse return;
-    const fixture_json = (@import("arch/chat_vtable.zig").getOpt(.step5) orelse return).fixture_config orelse return;
+    const fixture_json = (@import("arch/chat_vtable.zig").getOpt(.mistral5) orelse return).fixture_config orelse return;
 
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, fixture_json);
     defer cfg.deinit(std.testing.allocator);

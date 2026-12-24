@@ -289,13 +289,12 @@ test "cooler contract: a prompt token id outside the model's vocabulary is refus
 test "cooler contract held loads: a held load on the ledger holds its whole budget, so the next held load of any fixture opens once it is unloaded" {
     const D = ContractOf("dsv41");
     const Q = ContractOf("qwen4");
-    const S = ContractOf("step5");
-    if (comptime !@hasDecl(D, "prompt") or !@hasDecl(Q, "prompt") or !@hasDecl(S, "prompt")) return error.SkipZigTest;
+    if (comptime !@hasDecl(D, "prompt") or !@hasDecl(Q, "prompt")) return error.SkipZigTest;
     try mlx.requireGpu();
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
-    const envs = [_][:0]const u8{ "DSV41_STQ_TINY", "STEP5_BF16_TINY", "QWEN4_STQ_TINY" };
+    const envs = [_][:0]const u8{ "DSV41_STQ_TINY", "QWEN4_STQ_TINY" };
     var dirs: [envs.len][]const u8 = undefined;
     for (envs, &dirs) |env, *dir| {
         if (!contract.fixtureChosen(contract.selection(), env)) return error.SkipZigTest;
@@ -315,8 +314,7 @@ test "cooler contract held loads: a held load on the ledger holds its whole budg
         }
     };
     try Open.serves(D, dirs[0]);
-    try Open.serves(S, dirs[1]);
-    try Open.serves(Q, dirs[2]);
+    try Open.serves(Q, dirs[1]);
 }
 
 test "cooler contract: a Cooler image request refused at any pool buffer site a text request lacks frees what it made, the embedding its rows splice into too" {

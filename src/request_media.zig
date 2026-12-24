@@ -302,14 +302,13 @@ pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.js
     return .{ .parsed = parsed, .wire = wire };
 }
 
-const Processors = struct { qwen: ?chat_mod.VisionPreproc, dsv41: ?chat_mod.VisionPreproc, step5: ?chat_mod.VisionPreproc };
+const Processors = struct { qwen: ?chat_mod.VisionPreproc, dsv41: ?chat_mod.VisionPreproc };
 
 fn processors() Processors {
     const cfgs = fx.towerConfigs();
     return .{
         .qwen = if (cfgs[0]) |*c| visionPreprocFromConfig(c) else null,
         .dsv41 = testVp("deepseek_v41"),
-        .step5 = testVp("step5_vl"),
     };
 }
 
@@ -410,7 +409,6 @@ test "the plan read from an image's header is the grid and size its full decode 
     var modes = std.ArrayList(chat_mod.VisionPreproc).empty;
     defer modes.deinit(a);
     if (testVp("deepseek_v41")) |vp| try modes.append(a, vp);
-    if (testVp("step5_vl")) |vp| try modes.append(a, vp);
     for (fx.vision_modes) |vp| if (arch_media.servesMode(vp.mode)) try modes.append(a, vp);
     const dsv_config = arch_media.testConfig("deepseek_v41");
 
@@ -516,7 +514,6 @@ test "decoding a held image later gives the patches an up-front decode gave" {
     var modes = std.ArrayList(chat_mod.VisionPreproc).empty;
     defer modes.deinit(a);
     if (testVp("deepseek_v41")) |vp| try modes.append(a, vp);
-    if (testVp("step5_vl")) |vp| try modes.append(a, vp);
     for (fx.vision_modes) |vp| if (arch_media.servesMode(vp.mode)) try modes.append(a, vp);
     for ([_][]const u8{ test_png_0, test_png_1, test_png_2 }) |url| {
         for (modes.items) |mode| {
@@ -1368,16 +1365,6 @@ test "visionPreprocFromConfig threads each tower's processor bounds" {
         try std.testing.expectEqual(@as(u32, 2), qwen.merge);
         try std.testing.expectEqual(@as(u32, 65536), qwen.min_pixels);
         try std.testing.expectEqual(@as(u32, 16777216), qwen.max_pixels);
-    }
-
-    if (arch_media.testConfig("step5_vl")) |step5_config| {
-        const step5 = visionPreprocFromConfig(&step5_config);
-        try std.testing.expect(arch_media.modeNamed("step5") == step5.mode);
-        try std.testing.expectEqual(@as(u32, 14), step5.patch);
-        try std.testing.expectEqual(@as(u32, 1), step5.tps);
-        try std.testing.expectEqual(@as(u32, 4), step5.merge);
-        try std.testing.expectEqual(@as(u32, 728 * 728), step5.min_pixels);
-        try std.testing.expectEqual(@as(u32, 728 * 728), step5.max_pixels);
     }
 }
 
@@ -2700,7 +2687,7 @@ fn decodeVideoFrameBase64(allocator: std.mem.Allocator, url: []const u8) ?[]u8 {
 
 /// Normalizes `n_frames` contiguous RGB8 frames (`w x h`, `[n_frames * h * w * 3]`) into ONE
 /// `chat_mod.VideoData` matching `vp`: direct contiguous CHW float32 for towers that decode
-/// themselves (Step-5), or `vp.tps`-grouped merge-order patches for Qwen.
+/// themselves, or `vp.tps`-grouped merge-order patches for Qwen.
 fn normalizeRgbFramesToVideo(
     allocator: std.mem.Allocator,
     rgb_all: []const u8,
@@ -2824,7 +2811,7 @@ fn decodeVideoContainerChecked(
     const factor = std.math.mul(u32, vp.patch, vp.merge) catch return .unreadable;
     if (factor == 0 or vp.tps == 0 or vp.tps > 8) return .unreadable;
 
-    // Bound extraction frame count and AVFoundation decode size up front for fixed-size towers (Step-5).
+    // Bound extraction frame count and AVFoundation decode size up front for fixed-size towers.
     var effective_max_frames: u32 = max_frames;
     var max_target_side: u32 = 0;
     if (arch_media.decodesItself(vp) and !arch_media.packsVideoGroup(vp)) {
@@ -3233,13 +3220,12 @@ test "the largest-image encode bill covers any single image the tower's processo
     }
 }
 
-test "the largest-image reserve covers the rows the runtime bills of any image DeepSeek and Step-5 admit" {
+test "the largest-image reserve covers the rows the runtime bills of any image DeepSeek admits" {
     const dsv_full = arch_media.testConfig("deepseek_v41");
     const dsv: ?model_mod.ModelConfig = if (dsv_full) |f| .{ .model_type = "deepseek_v41", .own_cfg = f.own_cfg } else null;
-    const step5 = arch_media.testConfig("step5_vl");
     // The tall and wide extremes put the most newline rows beside the fewest cells.
     const sides = [_][2]u32{ .{ 73728, 32 }, .{ 32, 73728 }, .{ 20000, 20000 }, .{ 4321, 3210 }, .{ 30000, 64 }, .{ 64, 30000 } };
-    for ([_]?model_mod.ModelConfig{ dsv, step5 }) |row| {
+    for ([_]?model_mod.ModelConfig{dsv}) |row| {
         const config = row orelse continue;
         const reserve = arch_media.largestImageEncodeBytes(&config);
         const vp = visionPreprocFromConfig(&config);
@@ -3616,24 +3602,6 @@ test "a video decodes to the temporal groups its processor has always made, and 
         defer a.free(list.items[0].pixels);
         const v = list.items[0];
         try std.testing.expectEqual(r.want.?, [4]u64{ v.grid_t, v.grid_h, v.grid_w, std.hash.Wyhash.hash(0, v.pixels) });
-    }
-    // Step-5 decodes 3 overview frames (728x728 CHW float32 each, matching single-image overview pixels).
-    if (procs.step5) |vp| {
-        var list = std.ArrayList(chat_mod.VideoData).empty;
-        defer list.deinit(a);
-        try std.testing.expect(appendVideoUrlContent(a, &list, &frames, vp));
-        defer a.free(list.items[0].pixels);
-        const v = list.items[0];
-        try std.testing.expectEqual(@as(u32, 3), v.grid_t);
-        try std.testing.expectEqual(@as(u32, 52), v.grid_h);
-        try std.testing.expectEqual(@as(u32, 52), v.grid_w);
-        const frame_bytes: usize = 3 * 728 * 728 * @sizeOf(f32);
-        try std.testing.expectEqual(3 * frame_bytes, v.pixels.len);
-        const img = parseImageUrlContent(a, test_png_0, vp) orelse return error.DecodeFailed;
-        defer a.free(img.pixels);
-        for (0..3) |fi| {
-            try std.testing.expectEqualSlices(u8, img.pixels, v.pixels[fi * frame_bytes ..][0..frame_bytes]);
-        }
     }
 }
 
@@ -4020,297 +3988,48 @@ test "H-01: DecodeGate caps concurrent multi-hundred-MiB image decodes across 8 
 // Tiny 3-frame (red/green/blue) 16x16 1.5s H.264 MP4 (1,039 bytes) synthesized with AVFoundation.
 const test_mp4_rgb_3f = "data:video/mp4;base64,AAAAHGZ0eXBtcDQyAAAAAWlzb21tcDQxbXA0MgAAAAFtZGF0AAAAAAAAAS4AAAA2BgUtR1ZK3FxMQz+U78URPNFDqAEAAAMAAQMAAAMAAQIAAD6ACwAAAwAAAwAAAwJ2DAORPwGAAAAAMyW4IAEvyRbgT/0HH0YJRZS15AFaMyNxeeESwVVuMPjtaCjUInPuiaHW9XOgAAFjAZ6OPgAAABoGBRVHVkrcXExDP5TvxRE80UOoAwAAAwABgAAAADMluBAAS//JFuBP2NWZQSI3/djACpkkLhPEZAuT+GR/2FsWYYh0VD7G4Qe8DAACDgF8ZNkAAAAaBgUVR1ZK3FxMQz+U78URPNFDqAMAAAMAAYAAAAA2JbgYAEv/yRbgT//opkyooPclUYAjHuoYAoJBrsDL80PKVXUOhuDW3Gu/ngRqBk8gBIAFrNu+AAACxW1vb3YAAABsbXZoZAAAAADnNntn5zZ7ZwAAAlgAAAOEAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAJRdHJhawAAAFx0a2hkAAAAAec2e2fnNntnAAAAAQAAAAAAAAOEAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAQAAAAEAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAADhAAAAAAAAQAAAAAByW1kaWEAAAAgbWRoZAAAAADnNntn5zZ7ZwAAAlgAAAOEVcQAAAAAADFoZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAQ29yZSBNZWRpYSBWaWRlbwAAAAFwbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABMHN0YmwAAAChc3RzZAAAAAAAAAABAAAAkWF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAEAAQAEgAAABIAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY//8AAAAnYXZjQwFkAAv/4QAMJ2QAC6xXDDeBZgpQAQAEKO48sP34+AAAAAAKZmllbAEAAAAACmNocm0AAAAAABhzdHRzAAAAAAAAAAEAAAADAAABLAAAAA9zZHRwAAAAACgoKAAAAChzdHNjAAAAAAAAAAIAAAABAAAAAgAAAAEAAAACAAAAAQAAAAEAAAAgc3RzegAAAAAAAAAAAAAAAwAAAHEAAABVAAAAWAAAABhzdGNvAAAAAAAAAAIAAAAsAAAA8g==";
 
-test "Step-5 vision serving: crops + delimiters expand into lazy tiles, detail low/high/auto and invalid detail work cleanly" {
+test "image_url.detail accepts low/high/auto and refuses invalid detail values with HTTP 400" {
     const a = std.testing.allocator;
-    var cfg = arch_media.testConfig("step5_vl") orelse return;
-    const vp = visionPreprocFromConfig(&cfg);
-    try std.testing.expect(arch_media.modeNamed("step5") == vp.mode);
-    try std.testing.expect(arch_media.hasVideo(vp));
+    const vp = testVp("qwen4_exp") orelse testVp("deepseek_v41") orelse return error.SkipZigTest;
 
-    // 1. End-to-end readOpenAiMessages -> prepareRequestMedia with one overview-only image (test_png_0: 40x30)
-    //    and one elongated multi-crop image (test_png_2: 33x57 -> 1x2 crops + overview = 331 visual rows).
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    const specials = [_]struct { []const u8, u32 }{
-        .{ "<im_start>", 128000 },
-        .{ "<im_patch>", 128001 },
-        .{ "<im_end>", 128002 },
-        .{ "<patch_start>", 128003 },
-        .{ "<patch_newline>", 128004 },
-        .{ "<patch_end>", 128005 },
-    };
-    for (specials) |sp| {
-        const key = try a.dupe(u8, sp[0]);
-        errdefer a.free(key);
-        try tok.addTestSpecial(key, sp[1]);
+    for ([_]struct { detail_json: []const u8, want: chat_mod.ImageDetail }{
+        .{ .detail_json = ",\"detail\":\"low\"", .want = .low },
+        .{ .detail_json = ",\"detail\":\"high\"", .want = .high },
+        .{ .detail_json = ",\"detail\":\"auto\"", .want = .auto },
+        .{ .detail_json = "", .want = .auto },
+    }) |c| {
+        const req_body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"{s}}}}}]}}]}}", .{ test_png_0, c.detail_json });
+        defer a.free(req_body);
+        const dp = try request_parse.parseSpelled(a, req_body);
+        defer dp.deinit();
+        var dw = WireMessages.init(a);
+        defer dw.deinit();
+        try readOpenAiMessages(&dw, dp.value.object.get("messages").?.array.items, vp);
+        try std.testing.expect(dw.media.refusal() == null);
+        try std.testing.expectEqual(c.want, dw.messages.items[0].images.?[0].detail);
     }
 
-    const body = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
-        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ test_png_0 ++ "\"}}," ++
-        "{\"type\":\"text\",\"text\":\"vs\"}," ++
-        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ test_png_2 ++ "\"}}" ++
-        "]}]}";
-    const parsed = try request_parse.parseSpelled(a, body);
-    defer parsed.deinit();
-    var wire = WireMessages.init(a);
-    defer wire.deinit();
-    try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
-    try std.testing.expect(wire.media.refusal() == null);
-
-    var entry = mt.MediaTarget{
-        .config = &cfg,
-        .tokenizer = &tok,
-        .has_vision_encoder = true,
-    };
-
-    const img_tok = cfg.image_token_id;
-    var ids = try a.dupe(u32, &.{ 10, img_tok, 20, img_tok, 30 });
-    defer a.free(ids);
-
-    var ready = switch (try prepareRequestMedia(a, &entry, wire.messages.items, &ids, 1 << 20)) {
-        .ready => |r| r,
-        .refused => return error.UnexpectedStep5Refusal,
-    };
-    defer ready.deinit(a);
-
-    // Token layout: 10 + (<im_start> + 169*<im_patch> + <im_end>) + 20
-    //   + (<patch_start> + 81*<im_patch> + <patch_end> + <patch_newline>
-    //      + <patch_start> + 81*<im_patch> + <patch_end>
-    //      + <im_start> + 169*<im_patch> + <im_end>) + 30.
-    const want_len: usize = 3 + (1 + 169 + 1) + (2 * (1 + 81 + 1) + 1 + (1 + 169 + 1));
-    try std.testing.expectEqual(want_len, ids.len);
-    try std.testing.expectEqual(@as(usize, 169 + 81 + 81 + 169), std.mem.count(u32, ids, &.{img_tok}));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u32, ids, &.{128000}));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u32, ids, &.{128002}));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u32, ids, &.{128003}));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{128004}));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u32, ids, &.{128005}));
-
-    // 4 deferred tiles (overview0, crop1_0, crop1_1, overview1) and 4 prefix-cache spans.
-    const def = ready.deferred orelse return error.MissingDeferred;
-    try std.testing.expectEqual(@as(usize, 4), def.images.len);
-    try std.testing.expectEqual(@as(usize, 4), def.blocks.len);
-    try std.testing.expectEqual(@as(usize, 4), ready.chain.len);
-    try std.testing.expectEqual(@as(usize, 3), ready.owned_tiles.len);
-
-    const want_grids = [_]u32{ 52, 36, 36, 52 };
-    const want_rows = [_]usize{ 169, 81, 81, 169 };
-    for (def.images, def.blocks, ready.chain, want_grids, want_rows) |tile, blk, span, g, r| {
-        try std.testing.expect(tile.undecoded);
-        try std.testing.expectEqual(g, tile.grid_h);
-        try std.testing.expectEqual(g, tile.grid_w);
-        try std.testing.expectEqual(r, blk.rows);
-        try std.testing.expectEqual(r, span.len);
-        const decoded = decodeEncodedImage(a, tile.pixels, &cfg) orelse return error.TileDecodeFailed;
-        defer a.free(decoded.pixels);
-        try std.testing.expectEqual(g, decoded.grid_h);
-        try std.testing.expectEqual(g, decoded.grid_w);
-        const side: usize = @as(usize, g) * 14;
-        try std.testing.expectEqual(3 * side * side * @sizeOf(f32), decoded.pixels.len);
-    }
-
-    // 2. image_url.detail: "low" skips crops on a large 2048x1024 image (1 overview tile, 169 rows),
-    //    while "high" and "auto" keep 4x2 = 8 crops + 1 overview (817 rows); invalid detail returns 400.
-    {
-        const big_url = try testPngUrl(a, 2048, 1024);
-        defer a.free(big_url);
-        for ([_]struct { detail_json: []const u8, want_tiles: usize, want_rows: usize, want_patches: usize }{
-            .{ .detail_json = ",\"detail\":\"low\"", .want_tiles = 1, .want_rows = 169, .want_patches = 0 },
-            .{ .detail_json = ",\"detail\":\"high\"", .want_tiles = 9, .want_rows = 8 * 81 + 169, .want_patches = 8 },
-            .{ .detail_json = ",\"detail\":\"auto\"", .want_tiles = 9, .want_rows = 8 * 81 + 169, .want_patches = 8 },
-            .{ .detail_json = "", .want_tiles = 9, .want_rows = 8 * 81 + 169, .want_patches = 8 },
-        }) |c| {
-            const req_body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"{s}}}}}]}}]}}", .{ big_url, c.detail_json });
-            defer a.free(req_body);
-            const dp = try request_parse.parseSpelled(a, req_body);
-            defer dp.deinit();
-            var dw = WireMessages.init(a);
-            defer dw.deinit();
-            try readOpenAiMessages(&dw, dp.value.object.get("messages").?.array.items, vp);
-            try std.testing.expect(dw.media.refusal() == null);
-            var dids = try a.dupe(u32, &.{ 10, img_tok, 20 });
-            defer a.free(dids);
-            var dready = switch (try prepareRequestMedia(a, &entry, dw.messages.items, &dids, 1 << 20)) {
-                .ready => |r| r,
-                .refused => return error.UnexpectedDetailRefusal,
-            };
-            defer dready.deinit(a);
-            try std.testing.expectEqual(c.want_tiles, dready.deferred.?.images.len);
-            try std.testing.expectEqual(c.want_rows, std.mem.count(u32, dids, &.{img_tok}));
-            try std.testing.expectEqual(c.want_patches, std.mem.count(u32, dids, &.{128003}));
-        }
-
-        // Invalid detail values (unknown string and non-string) return HTTP 400 MediaFault.
-        for ([_][]const u8{ "\"medium\"", "\"ultra\"", "123", "true" }) |bad_val| {
-            const bad_body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\",\"detail\":{s}}}}}]}}]}}", .{ test_png_0, bad_val });
-            defer a.free(bad_body);
-            const bp = try request_parse.parseSpelled(a, bad_body);
-            defer bp.deinit();
-            var bw = WireMessages.init(a);
-            defer bw.deinit();
-            try readOpenAiMessages(&bw, bp.value.object.get("messages").?.array.items, vp);
-            const fault = bw.media.refusal() orelse return error.ExpectedInvalidDetailRefusal;
-            try std.testing.expectEqual(@as(u16, 400), fault.code());
-            try std.testing.expect(!fault.server_error);
-            try std.testing.expect(std.mem.indexOf(u8, fault.text(), "image_url.detail") != null);
-        }
-    }
-
-    // 3. Corrupt multi-crop image fails cleanly naming the user's 1-based image index ("image 2").
-    var bad_imgs = [_]chat_mod.ImageData{
-        wire.messages.items[0].images.?[0],
-        .{ .pixels = "not a png", .width = 33, .height = 57, .grid_h = 52, .grid_w = 52, .undecoded = true },
-    };
-    const bad_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "vs", .images = &bad_imgs }};
-    var bad_ids = try a.dupe(u32, &.{ 10, img_tok, 20, img_tok, 30 });
-    defer a.free(bad_ids);
-    switch (try prepareRequestMedia(a, &entry, &bad_msgs, &bad_ids, 1 << 20)) {
-        .ready => |r| {
-            var tmp = r;
-            tmp.deinit(a);
-            return error.ExpectedBadImageRefusal;
-        },
-        .refused => |fault| {
-            try std.testing.expect(std.mem.indexOf(u8, fault.text(), "image 2 could not be decoded") != null);
-        },
+    for ([_][]const u8{ "\"medium\"", "\"ultra\"", "123", "true" }) |bad_val| {
+        const bad_body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\",\"detail\":{s}}}}}]}}]}}", .{ test_png_0, bad_val });
+        defer a.free(bad_body);
+        const bp = try request_parse.parseSpelled(a, bad_body);
+        defer bp.deinit();
+        var bw = WireMessages.init(a);
+        defer bw.deinit();
+        try readOpenAiMessages(&bw, bp.value.object.get("messages").?.array.items, vp);
+        const fault = bw.media.refusal() orelse return error.ExpectedInvalidDetailRefusal;
+        try std.testing.expectEqual(@as(u16, 400), fault.code());
+        try std.testing.expect(!fault.server_error);
+        try std.testing.expect(std.mem.indexOf(u8, fault.text(), "image_url.detail") != null);
     }
 }
 
-test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, and enforce SSRF/caps" {
+test "video_url: SSRF/MIME refusals, gate floor, and non-video refusal return HTTP 400" {
     const a = std.testing.allocator;
-    var cfg = arch_media.testConfig("step5_vl") orelse return;
-    const vp = visionPreprocFromConfig(&cfg);
+    const vp = testVp("qwen4_exp") orelse return error.SkipZigTest;
     try std.testing.expect(arch_media.hasVideo(vp));
 
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    for ([_]struct { []const u8, u32 }{
-        .{ "<im_start>", 128000 },
-        .{ "<im_patch>", 128001 },
-        .{ "<im_end>", 128002 },
-        .{ "<patch_start>", 128003 },
-        .{ "<patch_newline>", 128004 },
-        .{ "<patch_end>", 128005 },
-    }) |sp| {
-        const key = try a.dupe(u8, sp[0]);
-        errdefer a.free(key);
-        try tok.addTestSpecial(key, sp[1]);
-    }
-    var entry = mt.MediaTarget{
-        .config = &cfg,
-        .tokenizer = &tok,
-        .has_vision_encoder = true,
-    };
-    const img_tok = cfg.image_token_id;
-
-    // 1. Interleaved image + video_url.frames (2 frames) on Step-5: shared <im_patch> placeholder expands in prompt order.
-    {
-        const body = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
-            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ test_png_0 ++ "\"}}," ++
-            "{\"type\":\"text\",\"text\":\"then\"}," ++
-            "{\"type\":\"video_url\",\"video_url\":{\"fps\":2,\"frames\":[\"" ++ test_png_0 ++ "\",\"" ++ test_png_1 ++ "\"]}}" ++
-            "]}]}";
-        const parsed = try request_parse.parseSpelled(a, body);
-        defer parsed.deinit();
-        var wire = WireMessages.init(a);
-        defer wire.deinit();
-        try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
-        try std.testing.expect(wire.media.refusal() == null);
-        try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].images.?.len);
-        try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].videos.?.len);
-        try std.testing.expectEqual(@as(u32, 2), wire.messages.items[0].videos.?[0].grid_t);
-
-        var raw_ids = [_]u32{ 10, img_tok, 20, img_tok, 30 };
-        {
-            var flat = try flattenMedia(a, wire.messages.items);
-            defer flat.deinit(a);
-            var placed = switch (try placeRequestMedia(a, &entry, wire.messages.items, flat, &raw_ids)) {
-                .placed => |pl| pl,
-                .refused => return error.UnexpectedVideoRefusal,
-            };
-            defer placed.deinit(a);
-            try std.testing.expectEqual(@as(usize, 2), placed.items.len);
-            try std.testing.expectEqual(@as(usize, 169), placed.items[0].rows);
-            try std.testing.expectEqual(@as(usize, 169), placed.items[0].token_len);
-            try std.testing.expectEqual(@as(usize, 2 * 169), placed.items[1].rows);
-            try std.testing.expectEqual(@as(usize, 2 * (1 + 169 + 1)), placed.items[1].token_len);
-        }
-
-        var ids = try a.dupe(u32, &raw_ids);
-        defer a.free(ids);
-        var ready = switch (try prepareRequestMedia(a, &entry, wire.messages.items, &ids, 1 << 20)) {
-            .ready => |r| r,
-            .refused => return error.UnexpectedVideoRefusal,
-        };
-        defer ready.deinit(a);
-
-        // 1 image (169 rows) + 2 video frames (2 * 169 rows) = 507 <im_patch>, 3 <im_start>/<im_end>, 0 <patch_start>.
-        try std.testing.expectEqual(@as(usize, 3 + 3 * (1 + 169 + 1)), ids.len);
-        try std.testing.expectEqual(@as(usize, 3 * 169), std.mem.count(u32, ids, &.{img_tok}));
-        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u32, ids, &.{128000}));
-        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u32, ids, &.{128002}));
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, ids, &.{128003}));
-
-        const def = ready.deferred.?;
-        try std.testing.expectEqual(@as(usize, 1), def.images.len);
-        try std.testing.expectEqual(@as(usize, 1), def.videos.len);
-        try std.testing.expectEqual(@as(usize, 2), def.blocks.len);
-        try std.testing.expectEqual(chat_mod.MediaPart.Kind.image, def.blocks[0].kind);
-        try std.testing.expectEqual(@as(usize, 169), def.blocks[0].rows);
-        try std.testing.expectEqual(chat_mod.MediaPart.Kind.video, def.blocks[1].kind);
-        try std.testing.expectEqual(@as(usize, 2 * 169), def.blocks[1].rows);
-
-        // Accurate visionEncodeBill and towerFitFault before GPU encode.
-        const bill = visionEncodeBill(&cfg, def.images, def.videos, 3 * 169);
-        const frame_bytes: u64 = 3 * 728 * 728 * 4;
-        try std.testing.expectEqual(@as(u64, 52 * 52), bill.largest_group_patches);
-        try std.testing.expect(bill.bytes >= 3 * frame_bytes + 3 * 169 * 4096 * 2);
-        try std.testing.expect(towerFitFault(&cfg, def.images, def.videos, 3 * 169, bill.bytes) == null);
-        try std.testing.expect(towerFitFault(&cfg, def.images, def.videos, 3 * 169, bill.bytes - 1) != null);
-    }
-
-    // 2. Inline data:video/mp4;base64,... extracted via native macOS AVFoundation (3-frame RGB 1.5s MP4 at fps=2 -> 3 frames).
-    {
-        const body = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
-            "{\"type\":\"video_url\",\"video_url\":{\"url\":\"" ++ test_mp4_rgb_3f ++ "\",\"fps\":2}}," ++
-            "{\"type\":\"text\",\"text\":\"describe\"}" ++
-            "]}]}";
-        const parsed = try request_parse.parseSpelled(a, body);
-        defer parsed.deinit();
-        var wire = WireMessages.init(a);
-        defer wire.deinit();
-        try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
-        try std.testing.expect(wire.media.refusal() == null);
-        const vid = wire.messages.items[0].videos.?[0];
-        try std.testing.expectEqual(@as(u32, 3), vid.grid_t);
-        try std.testing.expectEqual(@as(u32, 52), vid.grid_h);
-        try std.testing.expectEqual(@as(u32, 52), vid.grid_w);
-        const frame_bytes: usize = 3 * 728 * 728 * @sizeOf(f32);
-        try std.testing.expectEqual(3 * frame_bytes, vid.pixels.len);
-        // Verify distinct RGB frames (frame 0 red-dominant, frame 1 green-dominant, frame 2 blue-dominant).
-        const plane: usize = 728 * 728;
-        const f0 = std.mem.bytesAsSlice(f32, vid.pixels[0..frame_bytes]);
-        const f1 = std.mem.bytesAsSlice(f32, vid.pixels[frame_bytes .. 2 * frame_bytes]);
-        const f2 = std.mem.bytesAsSlice(f32, vid.pixels[2 * frame_bytes .. 3 * frame_bytes]);
-        const mid: usize = 364 * 728 + 364;
-        try std.testing.expect(f0[0 * plane + mid] > f0[1 * plane + mid] and f0[0 * plane + mid] > f0[2 * plane + mid]);
-        try std.testing.expect(f1[1 * plane + mid] > f1[0 * plane + mid] and f1[1 * plane + mid] > f1[2 * plane + mid]);
-        try std.testing.expect(f2[2 * plane + mid] > f2[0 * plane + mid] and f2[2 * plane + mid] > f2[1 * plane + mid]);
-
-        var ids = try a.dupe(u32, &.{ 10, img_tok, 20 });
-        defer a.free(ids);
-        var ready = switch (try prepareRequestMedia(a, &entry, wire.messages.items, &ids, 1 << 20)) {
-            .ready => |r| r,
-            .refused => return error.UnexpectedMp4Refusal,
-        };
-        defer ready.deinit(a);
-        try std.testing.expectEqual(@as(usize, 2 + 3 * (1 + 169 + 1)), ids.len);
-        try std.testing.expectEqual(@as(usize, 3 * 169), std.mem.count(u32, ids, &.{img_tok}));
-        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u32, ids, &.{128000}));
-        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u32, ids, &.{128002}));
-    }
-
-    // 3. SSRF / no-remote-fetch, MIME allowlist, corrupt payload, and unsupported-model refusals all return HTTP 400.
+    // 1. SSRF / no-remote-fetch, MIME allowlist, and corrupt payload refusals all return HTTP 400.
     const bad_cases = [_]struct { url: []const u8, needle: []const u8 }{
         .{ .url = "http://169.254.169.254/latest/meta-data", .needle = "remote URLs are not fetched" },
         .{ .url = "https://example.invalid/clip.mp4", .needle = "remote URLs are not fetched" },
@@ -4333,12 +4052,12 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
         try std.testing.expect(std.mem.indexOf(u8, fault.text(), c.needle) != null);
     }
 
-    // 4. H-01 video container gate floor: even tiny compressed containers charge >= 256 MiB (<= 2 concurrent under 512 MiB).
+    // 2. H-01 video container gate floor: even tiny compressed containers charge >= 256 MiB (<= 2 concurrent under 512 MiB).
     try std.testing.expectEqual(MIN_VIDEO_CONTAINER_GATE_BYTES, videoContainerGateBytes(1024));
     try std.testing.expectEqual(MIN_VIDEO_CONTAINER_GATE_BYTES, videoContainerGateBytes(50 * 1024));
     try std.testing.expectEqual(MAX_CONCURRENT_DECODE_BYTES, videoContainerGateBytes(MAX_VIDEO_CONTAINER_BYTES));
 
-    // 5. Models without video (e.g. DeepSeek-V4.1) still refuse video_url.url by name.
+    // 3. Models without video (e.g. DeepSeek-V4.1) still refuse video_url.url by name.
     if (testVp("deepseek_v41")) |dsv_vp| {
         const body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"" ++ test_mp4_rgb_3f ++ "\"}}]}]}";
         const parsed = try request_parse.parseSpelled(a, body);
@@ -4353,13 +4072,13 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
 
 test "H3-01/H3-03/H3-06: video container working-set bound, extraction deadline clamp, and empty-frames url fallback" {
     const a = std.testing.allocator;
-    const vp = testVp("step5") orelse return error.SkipZigTest;
+    const vp = testVp("qwen4_exp") orelse return error.SkipZigTest;
 
     // H3-01: For every container size and frame resolution, peak transient working set (total_rgb + scratch_rgba)
-    // stays strictly <= gate_bytes <= MAX_CONCURRENT_DECODE_BYTES, while Step-5 728px, 1080p, and 4K remain usable.
+    // stays strictly <= gate_bytes <= MAX_CONCURRENT_DECODE_BYTES, while 728px, 1080p, and 4K remain usable.
     const container_lens = [_]usize{ 1024, 50 * 1024, 64 * 1024 * 1024, 96 * 1024 * 1024, MAX_VIDEO_CONTAINER_BYTES };
     const frame_areas = [_]u64{
-        728 * 728, // Step-5 downscaled
+        728 * 728, // compact downscaled
         1920 * 1080, // 1080p native (qwen4)
         3840 * 2160, // 4K native (qwen4)
         7680 * 4320, // 8K native (qwen4)
@@ -4487,7 +4206,7 @@ test "H3-01/H3-03/H3-06: video container working-set bound, extraction deadline 
         try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
         try std.testing.expect(wire.media.refusal() == null);
         try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].videos.?.len);
-        try std.testing.expectEqual(@as(u32, 3), wire.messages.items[0].videos.?[0].grid_t);
+        try std.testing.expectEqual(@as(u32, 2), wire.messages.items[0].videos.?[0].grid_t);
     }
     // Non-empty `frames` array still takes precedence over sibling `url`.
     {

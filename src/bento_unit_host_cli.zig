@@ -2,7 +2,7 @@
 //!
 //! Covers only what `bento/unit.zig`, `cli.zig`, `core/*`, `codecs/call.zig`, and
 //! `arch/*_call.zig` read at runtime under `-Dunits=true`: core host leaves + `tokenizer`.
-//! Imports ZERO `dsv41/*`, ZERO `qwen4/*`, ZERO `step5/*`, ZERO `mistral5/*`,
+//! Imports ZERO `dsv41/*`, ZERO `qwen4/*`, ZERO `mistral5/*`,
 //! ZERO `kld`, ZERO `imatrix`, ZERO `trunk`, and ZERO `model*`.
 pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");

@@ -28,7 +28,7 @@ echo ""
 
 # Arches that cannot turn thinking off use low effort and room for the thought.
 case "$SUSHI_ARCH" in
-    step5_vl | mistral5)
+    mistral5)
         EFFORT=low
         EXTRA=4096
         ;;

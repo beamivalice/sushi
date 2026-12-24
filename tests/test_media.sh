@@ -26,7 +26,7 @@ colors() { local n=0 c; for c in red blue green yellow; do n=$((n + $(hits "$1" 
 
 # Arches whose template has no thinking-off mode think at low effort and need room to answer.
 case "$SUSHI_ARCH" in
-    step5_vl | mistral5)
+    mistral5)
         CHAT_EXTRA='{"reasoning_effort":"low","max_tokens":1024}'
         MSG_EXTRA='{"output_config":{"effort":"low"},"max_tokens":1024}' ;;
     *)
@@ -128,7 +128,7 @@ echo "[1] images (and video where served) are advertised"
 read -r cap_vision mod_image mod_video <<< "$(curl -s "$BASE/v1/models" | py models)"
 check "capabilities name vision" "$cap_vision" "1"
 check "input modalities name image" "$mod_image" "1"
-# Video is served by the Qwen and Step-5 towers only (what sushi_require video asks).
+# Video is served by the Qwen tower only (what sushi_require video asks).
 if (sushi_require video > /dev/null); then want_video=1; else want_video=0; fi
 check "video modality advertised exactly where served" "$mod_video" "$want_video"
 

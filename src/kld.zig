@@ -323,7 +323,7 @@ pub const USAGE =
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5 and Step-5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), and Mistral 5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
     \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
@@ -2254,9 +2254,9 @@ test "kld loopComboRefusal: the same incompatible combinations serve's load refu
 }
 
 test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where the arch has no early exit" {
-    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl", .num_hidden_layers = 8 };
-    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&step5, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
-    try testing.expect(arch_flags.archFlagRefusal(&step5, .{ .loop = .{} }) == null);
+    const m5 = model_mod.ModelConfig{ .model_type = "mistral5", .num_hidden_layers = 8 };
+    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&m5, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
+    try testing.expect(arch_flags.archFlagRefusal(&m5, .{ .loop = .{} }) == null);
     const dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
     try testing.expect(arch_flags.archFlagRefusal(&dsv, .{ .loop = .{ .enabled = true, .loop_flag_given = true, .exit_cos = 0.99, .exit_cos_given = true } }) == null);
 }
@@ -2264,7 +2264,7 @@ test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where 
 test "kld loadModel: --loop on an arch without looped decoding is refused before any weight opens, and the global never leaks" {
     const t = std.testing;
     const reg = @import("module_root").arch_registry_test;
-    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("step5") else struct {};
+    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("mistral5") else struct {};
     if (!@hasDecl(fx, "config")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});

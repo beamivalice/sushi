@@ -560,7 +560,7 @@ fn layoutKey(config: *const model_mod.ModelConfig) u3 {
     const streamed = config.expert_streaming and !config.expert_resident;
     const pair_major = config.expert_tile_order == .pair_major;
     const bf16 = config.quant_bits == 0 and switch (config.expert_layout) {
-        .bf16_fused, .bf16_individual, .bf16_split => true,
+        .bf16_fused, .bf16_individual => true,
         .quantized_split, .trellis_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12, .fp8_individual => false,
     };
     return @as(u3, @intFromBool(streamed)) |
@@ -664,15 +664,15 @@ test "cooler contract runner: SUSHI_CONTRACT_FIXTURE names the fixtures a run ta
 test "cooler contract runner: a pair runs when the selection names either arch's fixture, and only where both fixtures are set" {
     const dsv41 = [_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM", "DSV41_TINY" };
     const qwen4 = [_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL", "QWEN4_BF16_TINY" };
-    const step5 = [_][:0]const u8{"STEP5_BF16_TINY"};
-    try testing.expect(pairChosen(null, &dsv41, &step5, true, true));
-    try testing.expect(!pairChosen(null, &dsv41, &step5, true, false));
-    try testing.expect(!pairChosen(null, &dsv41, &step5, false, true));
-    try testing.expect(pairChosen("STEP5_BF16_TINY", &dsv41, &step5, true, true));
-    try testing.expect(pairChosen("STEP5_BF16_TINY", &step5, &dsv41, true, true));
-    try testing.expect(!pairChosen("STEP5_BF16_TINY", &dsv41, &qwen4, true, true));
+    const mistral5 = [_][:0]const u8{"MISTRAL5_TINY"};
+    try testing.expect(pairChosen(null, &dsv41, &mistral5, true, true));
+    try testing.expect(!pairChosen(null, &dsv41, &mistral5, true, false));
+    try testing.expect(!pairChosen(null, &dsv41, &mistral5, false, true));
+    try testing.expect(pairChosen("MISTRAL5_TINY", &dsv41, &mistral5, true, true));
+    try testing.expect(pairChosen("MISTRAL5_TINY", &mistral5, &dsv41, true, true));
+    try testing.expect(!pairChosen("MISTRAL5_TINY", &dsv41, &qwen4, true, true));
     try testing.expect(pairChosen("DSV41_STQ_TINY_PM", &dsv41, &qwen4, true, true));
-    try testing.expect(!pairChosen("STEP5_BF16_TINY", &dsv41, &step5, true, false));
+    try testing.expect(!pairChosen("MISTRAL5_TINY", &dsv41, &mistral5, true, false));
 }
 
 test "cooler contract runner: dense BF16, pack-order EXL3, pair-major EXL3 and streamed layouts stay distinct" {
