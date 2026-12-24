@@ -836,9 +836,16 @@ pub const Drafter = struct {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
             const a = try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
-            const pr = try fwd.projectRowsJoinedFull(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, .float32);
+            const pr = try fwd.projectRowsJoined(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, .float32);
             const gate_all = try fwd.linearStored(&ol, a, ly.attn.gate);
-            const kv_b32 = if (fwd.absorbServes(ol.s, ly.attn.kv_b, ly.geometry, t)) null else try ol.cast(ly.attn.kv_b, .float32);
+            // Tail-only RoPE signals that both joined absorb kernels serve all rows.
+            const q_lat = if (pr.q_pe_rows != null) try fwd.absorbQueryRows(&ol, pr.q_raw.?, ly.attn, ly.geometry) else null;
+            const u_rows = if (q_lat != null) blk: {
+                const buf = try ol.slot();
+                try api.check(api.engine.freshArray(buf, &.{ ci(total), ly.geometry.heads, ly.geometry.latent }, .float32));
+                break :blk buf.*;
+            } else null;
+            const kv_b32 = if (q_lat != null or fwd.absorbServes(ol.s, ly.attn.kv_b, ly.geometry, t)) null else try ol.cast(ly.attn.kv_b, .float32);
             var gated_parts: [max_batch_slots]Arr = undefined;
             var first: usize = 0;
             while (first < n) : (first += PackedKeys.capacity) {
@@ -855,6 +862,15 @@ pub const Drafter = struct {
                     const keys_c = try sl.slice(keys.c, 0, keys.starts[j], keys.starts[j + 1]);
                     const keys_pe = try sl.slice(keys.pe, 0, keys.starts[j], keys.starts[j + 1]);
                     const mask = try masks.get(&sl, &o, t, keys.starts[j + 1] - keys.starts[j] - t, keys.keep[j]);
+                    if (q_lat) |ql| {
+                        const pe = try sl.slice(pr.q_pe_rows.?, 0, r0, r1);
+                        _ = try fwd.attendDrafter(&sl, .{
+                            .gate = gate_all,
+                            .q_raw = try sl.slice(ql, 0, r0, r1),
+                            .dst = .{ .block = u_rows.?, .row = r0 },
+                        }, pe, keys_c, keys_pe, ly.attn, ly.geometry, mask);
+                        continue;
+                    }
                     const q_i = try sl.slice(pr.q_full.?, 1, r0, r1);
                     const q_raw_i = if (pr.q_raw) |qr| try sl.slice(qr, 1, r0, r1) else null;
                     const gate_i = try sl.slice(gate_all, 0, r0, r1);
@@ -862,7 +878,11 @@ pub const Drafter = struct {
                     gated_parts[i] = try ol.own(try sl.result(g_i));
                 }
             }
-            const attn_out = try fwd.output(&ol, try ol.concat(gated_parts[0..n], 0), ly.attn, ly.geometry, null);
+            const gated = if (u_rows) |u|
+                try fwd.absorbValueGatedRows(&ol, u, gate_all, ly.attn, ly.geometry)
+            else
+                try ol.concat(gated_parts[0..n], 0);
+            const attn_out = try fwd.output(&ol, gated, ly.attn, ly.geometry, null);
             const x1 = try ol.binary(.add, x, attn_out);
             const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, dfly_eps), ly.mlp, null));
             const next_x = try ol.result(x2);

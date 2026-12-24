@@ -348,9 +348,16 @@ pub const WindowTable = struct {
     starts: Arr,
     nlives: Arr,
     nwin: c_int,
+    /// Packed single-expert windows. A smaller grid strides over the full segment.
+    group_grid: ?c_int = null,
     sparse_verify: bool = false,
     f16_kpar: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
+
+    /// WIN bits 16 and 17 select grid transpose and single-expert grid striding.
+    pub fn encodedWin(win: c_int, yx: bool, grouped: bool) c_int {
+        return win | (@as(c_int, @intFromBool(yx)) << 16) | (@as(c_int, @intFromBool(grouped)) << 17);
+    }
 };
 
 pub const GroupArm = struct { prepared: bool, group: ?c_int };

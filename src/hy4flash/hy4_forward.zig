@@ -1213,17 +1213,31 @@ pub fn attend(o: *Ops, x: Arr, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeomet
 /// Drafter-block attention (`hy4_dfly`): runs scores and value sum as single batched GEMMs over the block `[H, T, N]`
 /// instead of `T` serial 1-row `mmInto` calls, cutting DFly2 attention from 18+1 to 3+1 launches per layer.
 pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr) !Arr {
-    const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw);
-    const t = api.getShape(ab.q_lat)[1];
+    // With a latent destination, q_raw and q are the preabsorbed and rotated
+    // query parts in [T,H,D] order. Keep that order through the value GEMM.
+    const heads_first = in.dst == null;
+    const ab: Absorbed = if (heads_first)
+        try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw)
+    else
+        .{ .q_lat = in.q_raw.?, .q_pe = q, .w_v = null };
+    const t = api.getShape(ab.q_lat)[@intFromBool(heads_first)];
     const n = api.getShape(c)[0];
     const c32 = try o.cast(c, .float32);
     const pe32 = try o.cast(k_pe, .float32);
     const s1 = try o.binary(.mm, ab.q_lat, try o.transpose(c32, &.{ 1, 0 }));
     const s2 = try o.binary(.mm, ab.q_pe, try o.transpose(pe32, &.{ 1, 0 }));
-    const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, mask, w.sinks, true))
-        try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, mask, w.sinks, scaleOf(g), true))
-    else
-        try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, n, true);
+    const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, mask, w.sinks, heads_first))
+        try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, mask, w.sinks, scaleOf(g), heads_first))
+    else blk: {
+        const bias = if (api.dtype(mask) == .bool_) try additive(o, mask) else mask;
+        const scaled = try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32));
+        const logits = try o.binary(.add, scaled, if (heads_first) bias else try o.reshape(bias, &.{ t, 1, n }));
+        break :blk try sinkSoftmax(o, logits, w.sinks, g.heads, t, n, heads_first);
+    };
+    if (in.dst) |dst| {
+        try mmInto(p, c32, try o.slice(dst.block, 0, dst.row, dst.row + t));
+        return api.none;
+    }
     const u_lat = try o.binary(.mm, p, c32);
     return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, null, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
 }

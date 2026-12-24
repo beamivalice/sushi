@@ -2015,9 +2015,10 @@ pub const REDUCE_PLANES_INS = planeNames("inner") ++ [_][*:0]const u8{ "svh", "s
 /// The `BM=64, BN=64` pair-major INT8 NAX window GEMM; see `moe_i8_bn64.zig`. Pair-major only. `IT * 2u` and `eid * IT * OT` are the spellings `src_f16.residentGemm` rewrites for banks that are a
 /// slice of a larger one.
 pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
-    \\const bool grid_yx = (WIN >= 65536);
+    \\const bool grid_yx = (WIN & 65536) != 0;
+    \\const bool grouped = (WIN & 131072) != 0;
     \\const uint max_win = uint(WIN & 65535);
-    \\uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
+    \\uint first_win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
     \\uint sg = uint(simdgroup_index_in_threadgroup);
     \\uint lane = uint(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -2027,9 +2028,6 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\constexpr uint KB = uint(IDIM) / 128u;
     \\constexpr uint IT = uint(IDIM) / TILE;
     \\constexpr uint OT = uint(ODIM) / TILE;
-    \\const uint start = wstarts[win];
-    \\const uint n = wnlive[win];
-    \\if (n == 0u || n > max_win) return;
     \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
     \\const float sw_f32 = 1.0f / float(inv_sw_h);
     \\const short2 origin = nax_origin(lane);
@@ -2043,12 +2041,18 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc_mul, execution_simdgroup> op_mul;
     \\matmul2d<desc_acc, execution_simdgroup> op_acc;
+    \\const uint stride = grid_yx ? threadgroups_per_grid.x : threadgroups_per_grid.y;
+    \\const uint limit = grouped ? uint(wnlive_shape[0]) : stride;
+    \\for (uint win = first_win; win < limit; win += stride) {
+    \\const uint n = wnlive[win];
+    \\if (n == 0u || n > max_win) return;
+    \\const uint start = wstarts[win];
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
     \\  const uint run0 = row;
     \\  const uint eid = uint(eids[row]);
-    \\  uint run_end = row + 1u;
+    \\  uint run_end = grouped ? end : row + 1u;
     \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\  const uint nlive = run_end - row;
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
@@ -2234,8 +2238,9 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\  // The next run fills buffer 0. Only odd KB ends with readers still using it.
-    \\  if ((KB & 1u) != 0u && run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (((KB & 1u) != 0u && run_end < end) || ((KB & 1u) != 0u && win + stride < limit)) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  row = run_end;
+    \\}
     \\}
 ;
 

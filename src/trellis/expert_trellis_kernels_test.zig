@@ -8023,8 +8023,15 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
                 defer _ = mlx.mlx_array_free(y64);
                 try t.expectEqual(c64 + 1, bn64.calls);
 
-                // Evaluate all 4 schedules in ONE GPU sync.
-                const ev = mlx.mlx_vector_array_new_data(&.{ y_bn32, y16, y32, y64 }, 4);
+                // Force overflow on the pair-major two-window cases in the same GPU sync.
+                var tab4 = base_tab;
+                tab4.group_grid = 1;
+                const overflow = lay.order == .tile_major and nwin == 2;
+                const y4 = if (overflow) try bn64.gemmSorted4Sg(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab4, tiles, null, dec) else mlx.mlx_array{ .ctx = null };
+                defer if (overflow) {
+                    _ = mlx.mlx_array_free(y4);
+                };
+                const ev = mlx.mlx_vector_array_new_data(&.{ y_bn32, y16, y32, y64, y4 }, if (overflow) 5 else 4);
                 defer _ = mlx.mlx_vector_array_free(ev);
                 try mlx.check(mlx.mlx_eval(ev));
 
@@ -8037,7 +8044,8 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
                     try t.expect(@abs(gf - wf) <= @max(@as(f32, 2e-2), @abs(wf) * 2e-2));
                 }
 
-                // All 3 upgraded NAX schedules MUST match BN=32 bit-exact (byte-for-byte)!
+                // All upgraded NAX schedules must match BN=32 bit-exact.
+                if (overflow) try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y4));
                 try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y16));
                 try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y32));
                 try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y64));
@@ -8281,13 +8289,15 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
     var prng = std.Random.DefaultPrng.init(0xF16B_A91C);
     const rnd = prng.random();
 
-    const Cases = [_]struct { it: usize, ot: usize, rate_n: u32, runs: []const usize }{
+    const Cases = [_]struct { it: usize, ot: usize, rate_n: u32, runs: []const usize, grid: ?c_int = null }{
         // Even IT (16 tiles = 256), KPAR=8 (runs 1, 5, 16) + KPAR=4 (runs 17, 25, 32) across 4 windows
         .{ .it = 16, .ot = 8, .rate_n = 32, .runs = &.{ 1, 5, 16, 17, 25, 32 } },
         // Non-4-multiple rate n=38, both KPAR=8 & KPAR=4 + multi-run windows
         .{ .it = 8, .ot = 8, .rate_n = 38, .runs = &.{ 3, 16, 19, 32 } },
         // Rate n=48, KPAR=8 + KPAR=4 + multi-run window + 37-row split (32 + 5 continuation tail on KPAR=4)
         .{ .it = 16, .ot = 8, .rate_n = 48, .runs = &.{ 1, 14, 17, 37 } },
+        // One expert per window, including a continuation on the next grid pass.
+        .{ .it = 16, .ot = 8, .rate_n = 64, .runs = &.{ 1, 2, 37, 8 }, .grid = 2 },
     };
 
     {
@@ -8322,7 +8332,7 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
                 while (rem > 0) {
                     const take = @min(rem, 32);
                     // Pack adjacent small runs into the same <=32 window when possible so multi-run windows are exercised.
-                    if (rem == rlen and nwin > 0 and nlives_list[nwin - 1] + take <= 32) {
+                    if (case.grid == null and rem == rlen and nwin > 0 and nlives_list[nwin - 1] + take <= 32) {
                         nlives_list[nwin - 1] += @intCast(take);
                     } else {
                         starts_list[nwin] = @intCast(cur);
@@ -8391,7 +8401,7 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
             defer _ = mlx.mlx_array_free(t_pm);
 
             const tiles: kernels.TileView = .{ .it = @intCast(it), .ot = @intCast(ot) };
-            const tab: kernels.WindowTable = .{ .starts = st_arr, .nlives = nl_arr, .nwin = @intCast(nwin), .f16_kpar = true };
+            const tab: kernels.WindowTable = .{ .starts = st_arr, .nlives = nl_arr, .nwin = @intCast(nwin), .f16_kpar = true, .group_grid = case.grid };
             for ([_]bool{ false, true }) |yx| {
                 kernels.prefill_fast_override = yx;
                 for ([_]struct { order: kernels.TileOrder, tr: mlx.mlx_array }{

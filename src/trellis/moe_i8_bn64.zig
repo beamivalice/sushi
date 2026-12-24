@@ -180,7 +180,7 @@ pub fn gemmSorted4Sg(
     const ws = exl3.int8WeightScale(eff_dec, rate) orelse return error.BadTrellisShape;
     const out_dim = tiles.ot * 16;
     const yx = kernels.gemmGridYx(sh[1], out_dim, tab.nwin, win);
-    const eff_win: c_int = if (yx) win + 65536 else win;
+    const eff_win = kernels.WindowTable.encodedWin(win, yx, tab.group_grid != null);
     const key: Key = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = ws.inv_sw_h_bits };
     const cfg = cfgs_4sg.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -193,8 +193,9 @@ pub fn gemmSorted4Sg(
         break :blk c;
     };
     const col_tgs = @divExact(out_dim, BN);
-    const gx = std.math.mul(c_int, if (yx) tab.nwin else col_tgs, 128) catch return error.BadTrellisShape;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (yx) col_tgs else tab.nwin, 1));
+    const width = tab.group_grid orelse tab.nwin;
+    const gx = std.math.mul(c_int, if (yx) width else col_tgs, 128) catch return error.BadTrellisShape;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (yx) col_tgs else width, 1));
     const ins = [_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" };
     const k = try kernel_src.codebookKernelWith(&kernel_slots_4sg, eff_dec, tm_4sg_name, &ins, &.{"y"}, RESIDENT_4SG_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
     const inputs = [_]mlx.mlx_array{ x, xs, trellis, eids, tab.starts, tab.nlives };

@@ -943,9 +943,10 @@ pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
 /// uses native `16x32x32` MMA, dynamically selecting `KPAR=8` (`1M x 8K`) when a run chunk has `<= 16`
 /// rows and `KPAR=4` (`2M x 4K`) when `> 16` rows, avoiding INT8 quantization on low-M expert runs.
 pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
-    \\const bool grid_yx = (WIN >= 65536);
+    \\const bool grid_yx = (WIN & 65536) != 0;
+    \\const bool grouped = (WIN & 131072) != 0;
     \\const uint max_win = uint(WIN & 65535);
-    \\const uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
+    \\const uint first_win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -954,9 +955,6 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\constexpr uint PACKED_W = N / 2u;
     \\constexpr uint IT = uint(IDIM) / TILE;
     \\constexpr uint OT = uint(ODIM) / TILE;
-    \\const uint start = wstarts[win];
-    \\const uint n = wnlive[win];
-    \\if (n == 0u || n > max_win) return;
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 32u;
     \\if (output_base >= uint(ODIM)) return;
     \\const short2 origin = nax_origin(lane);
@@ -965,16 +963,22 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\threadgroup float4 scratch[512];
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
+    \\const uint stride = grid_yx ? threadgroups_per_grid.x : threadgroups_per_grid.y;
+    \\const uint limit = grouped ? uint(wnlive_shape[0]) : stride;
+    \\for (uint win = first_win; win < limit; win += stride) {
+    \\const uint n = wnlive[win];
+    \\if (n == 0u || n > max_win) return;
+    \\const uint start = wstarts[win];
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
     \\  const uint run0 = row;
     \\  const uint eid = uint(eids[row]);
-    \\  uint run_end = row + 1u;
+    \\  uint run_end = grouped ? end : row + 1u;
     \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\  const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;
-    \\  const bool is_cont = (win > 0u && run0 == start && wnlive[win - 1u] > 0u && (wstarts[win - 1u] + wnlive[win - 1u]) == start && uint(eids[run0 - 1u]) == eid);
+    \\  const bool is_cont = (win > 0u && run0 == start && (grouped || (wnlive[win - 1u] > 0u && (wstarts[win - 1u] + wnlive[win - 1u]) == start)) && uint(eids[run0 - 1u]) == eid);
     \\  const bool k8 = (max_win <= 16u) || (!is_cont && (run_end - run0) <= 16u);
     \\  // Reuse the final live activation for padding instead of fetching later experts.
     \\  const uint last_row = min(run_end, uint(x_shape[0])) - 1u;
@@ -1010,9 +1014,9 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\        right[24 + s] = w11[s];
     \\      }
     \\      const half4 a0 = *(const device half4 *)(x0 + kbase);
-    \\      const half4 a1 = *(const device half4 *)(x1 + kbase);
+    \\      const half4 a1 = chunk <= 8u ? a0 : *(const device half4 *)(x1 + kbase);
     \\      const half4 a2 = *(const device half4 *)(x0 + kbase + TILE);
-    \\      const half4 a3 = *(const device half4 *)(x1 + kbase + TILE);
+    \\      const half4 a3 = chunk <= 8u ? a2 : *(const device half4 *)(x1 + kbase + TILE);
     \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
     \\      op.run(left, right, d);
     \\    }
@@ -1035,12 +1039,13 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\    // For <=8 rows only destination quarters 0 and 2 reach nax_store.
     \\    // All seven peers fit in scratch at once. Preserve the (s, s+4) sum order.
     \\    if (k8 && chunk <= 8u) {
-    \\      if (k != 0u) {
+    \\      const bool live_lane = uint(origin.y) < chunk;
+    \\      if (k != 0u && live_lane) {
     \\        for (uint i = 0u; i < 16u; i += 8u)
     \\          scratch[k * 64u + i * 4u + lane] = float4(d[i], d[i+1u], d[i+2u], d[i+3u]);
     \\      }
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\      if (k == 0u) {
+    \\      if (k == 0u && live_lane) {
     \\        for (uint i = 0u; i < 16u; i += 8u) {
     \\          const uint off = i * 4u + lane;
     \\          float4 v = float4(d[i], d[i+1u], d[i+2u], d[i+3u]) + scratch[256u + off];
@@ -1090,6 +1095,8 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\    if (base_r < run_end || run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\  row = run_end;
+    \\}
+    \\if (win + stride < limit) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
 ;
 

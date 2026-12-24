@@ -2421,6 +2421,13 @@ var sort_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var sort_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+/// Share the slot and full-window budgets across grids. These are launch widths
+/// only: both scans keep the worst-case segment for arbitrarily skewed routing.
+pub fn windowGrid(n: c_int, per_all: c_int, experts: u32, groups: usize) c_int {
+    const g: c_int = @intCast(groups);
+    return @min(@divTrunc(n - 1, g) + 1, @divTrunc(per_all - 1, g) + 1 + @as(c_int, @intCast(experts)));
+}
+
 const GroupWindows = struct {
     starts: mlx.mlx_array,
     nlives: mlx.mlx_array,
@@ -2881,7 +2888,15 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
         break :blk .{ .starts = local_starts, .nlives = local_nlives, .len = len };
     };
     const trellis = projOf(rb.views[g], pi).trellis;
-    const tab: kernels.WindowTable = .{ .starts = seg.starts, .nlives = seg.nlives, .nwin = seg.len, .sparse_verify = w.sparse_verify, .f16_kpar = w.f16_kpar, .moe_i8_schedule = w.moe_i8_schedule };
+    const tab: kernels.WindowTable = .{
+        .starts = seg.starts,
+        .nlives = seg.nlives,
+        .nwin = seg.len,
+        .group_grid = if (rb.count == 1) seg.len else windowGrid(w.n, w.per_all, rb.experts_of[g], rb.count),
+        .sparse_verify = w.sparse_verify,
+        .f16_kpar = w.f16_kpar,
+        .moe_i8_schedule = w.moe_i8_schedule,
+    };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
     if (x == .i8 or rb.inter_lo != null or w.f16_kpar) {
         const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|

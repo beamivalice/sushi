@@ -1337,7 +1337,8 @@ pub fn residentGemmSortedFor(
     if (!use_f16_kpar and @rem(out_dim, 128) != 0) return error.BadTrellisShape;
     const sparse = want_bm16 and bn128.serves(tiles, order);
     const grid_yx = gemmGridYx(sh[1], out_dim, tab.nwin, win);
-    const eff_win: c_int = if (grid_yx) win + 65536 else win;
+    const grouped = use_f16_kpar and tab.group_grid != null;
+    const eff_win = WindowTable.encodedWin(win, grid_yx, grouped);
     const tg_threads: c_int = if (use_f16_kpar) 256 else 128;
     const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = inv_sw, .threads = tg_threads };
     const cfg = resident_gemm_cfgs.get(key) orelse blk: {
@@ -1353,8 +1354,9 @@ pub fn residentGemmSortedFor(
     };
     if (use_f16_kpar or (xs != null and !sparse)) {
         const col_tgs = @divExact(out_dim, 32);
-        const gx = std.math.mul(c_int, if (grid_yx) tab.nwin else col_tgs, tg_threads) catch return error.BadTrellisShape;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (grid_yx) col_tgs else tab.nwin, 1));
+        const width = if (grouped) tab.group_grid.? else tab.nwin;
+        const gx = std.math.mul(c_int, if (grid_yx) width else col_tgs, tg_threads) catch return error.BadTrellisShape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (grid_yx) col_tgs else width, 1));
     } else {
         const dims = try bn128.grid(out_dim, tab.nwin, grid_yx);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dims[0], dims[1], 1));
