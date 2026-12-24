@@ -1,0 +1,984 @@
+//! DFly2.1, Hy4.1-flash's speculative drafter (docs/hy4-flash-arch.md#drafter-dfly2):
+//! a causal draft block `[t_bonus, mask × (draft - 1)]` (with `dfly_sample_from_anchor = true`,
+//! `query_width = draft = 7`, `slot_offset = 0`, `verify_width = 8`) run over the target's shared
+//! `sym_i8_gs16` sparse KV rows and compressed-indexer picks at `[25, 29, 33, 37, 41]`, followed by
+//! one batched `lm_head(H_draft)` and a sequential rank-128 `logit_correction` + `confidence_head_with_lc`
+//! chain (`[1, 3200]`). Zero legacy `hidden_correction` paths; zero MLX imports.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
+const metal_def = @import("../metal_def.zig");
+const model_weights = @import("../model_weights.zig");
+const fwd = @import("hy4_forward.zig");
+const hy4_model = @import("hy4_model.zig");
+const hy4_chain = @import("hy4_chain.zig");
+const msl = @import("hy4_dfly_msl.zig");
+const Arr = api.Arr;
+const Model = hy4_model.Model;
+
+/// Maximum speculative draft slots handled by probe tally and batched buffers.
+pub const max_probe_slots: usize = 16;
+/// Number of partial-argmax threadgroups in `hy4_dfly21_lc_add_argmax` (2 KiB/row L2-resident).
+pub const argmax_parts: usize = 256;
+
+// ── Cached Metal kernel defs (resolved from precompiled `sushi.metallib` via `hy4_dfly_msl`) ──
+
+var fuse012_def: metal_def.Def = .{
+    .name = "hy4_dfly21_fuse012",
+    .ins = &.{ "e", "f", "gate", "gate1", "gate2" },
+    .outs = &.{"out"},
+    .source = "",
+    .header = "",
+};
+var lc_prep_def: metal_def.Def = .{
+    .name = "hy4_dfly21_lc_prep",
+    .ins = &.{ "h", "e", "h_norm", "e_norm" },
+    .outs = &.{"out"},
+    .source = "",
+    .header = "",
+};
+var lc_swiglu_scale_def: metal_def.Def = .{
+    .name = "hy4_dfly21_lc_swiglu_scale",
+    .ins = &.{ "a", "b", "slot_scale" },
+    .outs = &.{"out"},
+    .source = "",
+    .header = "",
+};
+var lc_add_logits_def: metal_def.Def = .{
+    .name = "hy4_dfly21_lc_add_logits",
+    .ins = &.{ "base", "out_proj", "lc_low" },
+    .outs = &.{"out"},
+    .source = "",
+    .header = "",
+};
+var lc_add_argmax_def: metal_def.Def = .{
+    .name = "hy4_dfly21_lc_add_argmax",
+    .ins = &.{ "base", "out_proj", "lc_low" },
+    .outs = &.{ "part_val", "part_idx" },
+    .source = "",
+    .header = "",
+};
+var lc_argmax_reduce_def: metal_def.Def = .{
+    .name = "hy4_dfly21_lc_argmax_reduce",
+    .ins = &.{ "part_val", "part_idx" },
+    .outs = &.{"best_id"},
+    .source = "",
+    .header = "",
+};
+var confidence_def: metal_def.Def = .{
+    .name = "hy4_dfly21_confidence",
+    .ins = &.{ "h", "lc_low", "w_conf", "b_conf" },
+    .outs = &.{"out"},
+    .source = "",
+    .header = "",
+};
+
+/// Releases cached `metal_def.Def` configs and handles (used by teardown / tests).
+pub fn deinitKernels() void {
+    fuse012_def.deinit();
+    lc_prep_def.deinit();
+    lc_swiglu_scale_def.deinit();
+    lc_add_logits_def.deinit();
+    lc_add_argmax_def.deinit();
+    lc_argmax_reduce_def.deinit();
+    confidence_def.deinit();
+}
+
+// ── Direct Metal kernel launchers (shared by `Drafter`, `hy4_dfly21_test`, and `ubench`) ──
+
+fn ci(v: usize) c_int {
+    return @intCast(v);
+}
+
+fn checkDt(dt: api.Dtype) bool {
+    return dt == .float32 or dt == .bfloat16;
+}
+
+/// Fused `mtp_fusion` injection into slots 0, 1, 2 across `[B * Q, D]`.
+/// `f` has shape `[B, D]`; `gate`, `gate1`, `gate2` have shape `[D]`.
+/// Caller owns the returned array.
+pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
+    const sh = api.getShape(e);
+    if (sh.len != 2 or q == 0) return error.Hy4DflyShape;
+    const total_rows: usize = @intCast(sh[0]);
+    const dim: usize = @intCast(sh[1]);
+    if (total_rows % q != 0 or dim == 0) return error.Hy4DflyShape;
+    var outs = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &fuse012_def,
+        &.{ e, f, gate, gate1, gate2 },
+        &.{.{ .shape = &.{ ci(total_rows), ci(dim) }, .dt = out_dt }},
+        .{ dim, total_rows, 1 },
+        .{ @min(dim, 256), 1, 1 },
+        &.{ .{ .name = "Q", .v = ci(q) }, .{ .name = "D", .v = ci(dim) } },
+        &.{
+            .{ .name = "T", .dt = api.dtype(e) },
+            .{ .name = "TF", .dt = api.dtype(f) },
+            .{ .name = "TG", .dt = api.dtype(gate) },
+            .{ .name = "OT", .dt = out_dt },
+        },
+        &outs,
+    );
+    return outs[0];
+}
+
+/// Fused `RMSNorm(h, h_norm) || RMSNorm(e, e_norm)` -> `[B, 2 * D]` (hidden FIRST, embed SECOND).
+/// Caller owns the returned array.
+pub fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps: f32, out_dt: api.Dtype) !Arr {
+    const sh = api.getShape(h);
+    if (sh.len != 2) return error.Hy4DflyShape;
+    const bs: usize = @intCast(sh[0]);
+    const dim: usize = @intCast(sh[1]);
+    const eps_bits: i32 = @bitCast(eps);
+    var outs = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &lc_prep_def,
+        &.{ h, e, h_norm, e_norm },
+        &.{.{ .shape = &.{ ci(bs), ci(dim * 2) }, .dt = out_dt }},
+        .{ 512, bs, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "D", .v = ci(dim) }, .{ .name = "EPS_BITS", .v = eps_bits } },
+        &.{
+            .{ .name = "TH", .dt = api.dtype(h) },
+            .{ .name = "TE", .dt = api.dtype(e) },
+            .{ .name = "TW", .dt = api.dtype(h_norm) },
+            .{ .name = "OT", .dt = out_dt },
+        },
+        &outs,
+    );
+    return outs[0];
+}
+
+/// Fused SwiGLU / `slot_scale[slot]` kernel:
+///   - `mode == 0`: `out = silu(a) * b`
+///   - `mode == 1`: `out = a * slot_scale[slot]`
+///   - `mode == 2`: `out = silu(a) * b * slot_scale[slot]`
+/// Caller owns the returned array.
+pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, mode: i32, out_dt: api.Dtype) !Arr {
+    const sh = api.getShape(a);
+    var n: usize = 1;
+    for (sh) |d| n *= @intCast(d);
+    if (n == 0) return error.Hy4DflyShape;
+    var outs = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &lc_swiglu_scale_def,
+        &.{ a, b, slot_scale },
+        &.{.{ .shape = sh, .dt = out_dt }},
+        .{ n, 1, 1 },
+        .{ @min(n, 256), 1, 1 },
+        &.{
+            .{ .name = "N", .v = ci(n) },
+            .{ .name = "SLOT", .v = ci(slot) },
+            .{ .name = "MODE", .v = mode },
+        },
+        &.{
+            .{ .name = "TA", .dt = api.dtype(a) },
+            .{ .name = "TB", .dt = api.dtype(b) },
+            .{ .name = "TS", .dt = api.dtype(slot_scale) },
+            .{ .name = "OT", .dt = out_dt },
+        },
+        &outs,
+    );
+    return outs[0];
+}
+
+/// Rank-R vocab correction: `out[b, v] = base[b, v] + dot(out_proj[v, 0..R], lc_low[b, 0..R])`.
+/// Caller owns the returned array.
+pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, out_dt: api.Dtype) !Arr {
+    const bsh = api.getShape(base);
+    const wsh = api.getShape(out_proj);
+    if (bsh.len != 2 or wsh.len != 2) return error.Hy4DflyShape;
+    const bs: usize = @intCast(bsh[0]);
+    const vocab: usize = @intCast(bsh[1]);
+    const rank: usize = @intCast(wsh[1]);
+    const tgs = (vocab + 7) / 8;
+    var outs = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &lc_add_logits_def,
+        &.{ base, out_proj, lc_low },
+        &.{.{ .shape = &.{ ci(bs), ci(vocab) }, .dt = out_dt }},
+        .{ tgs * 256, 1, 1 },
+        .{ 256, 1, 1 },
+        &.{
+            .{ .name = "B", .v = ci(bs) },
+            .{ .name = "V", .v = ci(vocab) },
+            .{ .name = "R", .v = ci(rank) },
+        },
+        &.{
+            .{ .name = "TL", .dt = api.dtype(base) },
+            .{ .name = "TW", .dt = api.dtype(out_proj) },
+            .{ .name = "TX", .dt = api.dtype(lc_low) },
+            .{ .name = "OT", .dt = out_dt },
+        },
+        &outs,
+    );
+    return outs[0];
+}
+
+/// Two-stage fused rank-R vocab correction + argmax (`[B]` `uint32`), avoiding writing/re-reading
+/// full `[B, V]` corrected logits during greedy drafting. Lowest-index tie breaking.
+/// Caller owns the returned array.
+pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, parts_override: ?usize) !Arr {
+    const bsh = api.getShape(base);
+    const wsh = api.getShape(out_proj);
+    if (bsh.len != 2 or wsh.len != 2) return error.Hy4DflyShape;
+    const bs: usize = @intCast(bsh[0]);
+    const vocab: usize = @intCast(bsh[1]);
+    const rank: usize = @intCast(wsh[1]);
+    const parts: usize = parts_override orelse @min(argmax_parts, (vocab + 7) / 8);
+    if (parts == 0) return error.Hy4DflyShape;
+    var stage1 = [2]Arr{ api.empty(), api.empty() };
+    try metal_def.launch(
+        s,
+        &lc_add_argmax_def,
+        &.{ base, out_proj, lc_low },
+        &.{
+            .{ .shape = &.{ ci(bs), ci(parts) }, .dt = .float32 },
+            .{ .shape = &.{ ci(bs), ci(parts) }, .dt = .uint32 },
+        },
+        .{ parts * 256, bs, 1 },
+        .{ 256, 1, 1 },
+        &.{
+            .{ .name = "V", .v = ci(vocab) },
+            .{ .name = "R", .v = ci(rank) },
+            .{ .name = "PARTS", .v = ci(parts) },
+        },
+        &.{
+            .{ .name = "TL", .dt = api.dtype(base) },
+            .{ .name = "TW", .dt = api.dtype(out_proj) },
+            .{ .name = "TX", .dt = api.dtype(lc_low) },
+        },
+        &stage1,
+    );
+    defer {
+        api.free(stage1[0]);
+        api.free(stage1[1]);
+    }
+    var stage2 = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &lc_argmax_reduce_def,
+        &.{ stage1[0], stage1[1] },
+        &.{.{ .shape = &.{ci(bs)}, .dt = .uint32 }},
+        .{ 256, bs, 1 },
+        .{ 256, 1, 1 },
+        &.{.{ .name = "PARTS", .v = ci(parts) }},
+        &.{},
+        &stage2,
+    );
+    return stage2[0];
+}
+
+/// Fused `sigmoid(dot(w_conf[0..D], h) + dot(w_conf[D..D+R], lc_low) + b_conf)` -> `[B]` `float32`.
+/// Caller owns the returned array.
+pub fn confidenceLaunch(s: api.Stream, h: Arr, lc_low: Arr, w_conf: Arr, b_conf: Arr) !Arr {
+    const hsh = api.getShape(h);
+    const xsh = api.getShape(lc_low);
+    if (hsh.len != 2 or xsh.len != 2 or hsh[0] != xsh[0]) return error.Hy4DflyShape;
+    const bs: usize = @intCast(hsh[0]);
+    const dim: usize = @intCast(hsh[1]);
+    const rank: usize = @intCast(xsh[1]);
+    var outs = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &confidence_def,
+        &.{ h, lc_low, w_conf, b_conf },
+        &.{.{ .shape = &.{ci(bs)}, .dt = .float32 }},
+        .{ 256, bs, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "D", .v = ci(dim) }, .{ .name = "R", .v = ci(rank) } },
+        &.{
+            .{ .name = "TH", .dt = api.dtype(h) },
+            .{ .name = "TX", .dt = api.dtype(lc_low) },
+            .{ .name = "TW", .dt = api.dtype(w_conf) },
+            .{ .name = "TB", .dt = api.dtype(b_conf) },
+        },
+        &outs,
+    );
+    return outs[0];
+}
+
+// ── Drafter ──
+
+const Layer = struct {
+    attn: fwd.Attn,
+    geometry: fwd.AttnGeometry,
+    input_norm: Arr,
+    post_norm: Arr,
+    mlp: fwd.Swiglu,
+    /// Target sparse layer whose cached `sym_i8_gs16` KV rows and indexer picks this layer reads.
+    target: usize,
+};
+
+pub const Drafter = struct {
+    gpa: std.mem.Allocator,
+    layers: []Layer,
+    // mtp_fusion (fuse012)
+    enorm: Arr,
+    hnorm: Arr,
+    eh_proj: fwd.Lin,
+    fusion_gate: Arr,
+    fusion_gate1: Arr,
+    fusion_gate2: Arr,
+    // logit_correction (DFly2.1 rank-128)
+    lc_embed_norm: Arr,
+    lc_hidden_norm: Arr,
+    lc_gate: fwd.Lin,
+    lc_up: fwd.Lin,
+    lc_down: fwd.Lin,
+    lc_out: fwd.Lin,
+    lc_slot_scale: Arr,
+    lc_rank: usize,
+    // confidence_head_with_lc ([1, dim + lc_rank] = [1, 3200])
+    conf_w: Arr,
+    conf_b: Arr,
+    final_norm: Arr,
+    // block geometry (Hy4.1-flash: sample_from_anchor = true -> query_width = 7, slot_offset = 0)
+    sample_from_anchor: bool,
+
+    /// Loads DFly2.1 tensors (`model.dfly_layers.*`) from `w` (BF16 or STQ trellis banks).
+    /// Marks the target model to retain its pre-norm final hidden state (`keep_hidden = true`).
+    pub fn init(gpa: std.mem.Allocator, m: *Model, w: *model_weights.Weights) !Drafter {
+        const c = m.config;
+        const d = c.dfly;
+        if (d.layers == 0 or d.n_targets != d.layers) return error.Hy4DflyConfig;
+        if (d.draft == 0 or d.draft > max_probe_slots) return error.Hy4DflyConfig;
+        defer m.freeDecodeEye();
+
+        const layers = try gpa.alloc(Layer, d.layers);
+        errdefer gpa.free(layers);
+        const p = "model.dfly_layers.";
+        for (layers, 0..) |*ly, i| {
+            const a = p ++ "{d}.self_attn.";
+            const target: usize = d.targets[i];
+            if (target >= c.layers or c.kinds[target] != .sparse) return error.Hy4DflyTargetNotSparse;
+            ly.* = .{
+                .attn = .{
+                    .q_a = try m.lin(w, a ++ "q_a_proj", .{i}),
+                    .q_a_norm = try get(w, a ++ "q_a_layernorm.weight", .{i}),
+                    .q_b = try m.lin(w, a ++ "q_b_proj", .{i}),
+                    .kv_a = try m.lin(w, a ++ "kv_a_proj_with_mqa", .{i}),
+                    .kv_a_norm = try get(w, a ++ "kv_a_layernorm.weight", .{i}),
+                    .kv_b = try m.denseOf(w, a ++ "kv_b_proj", .{i}),
+                    .gate = try m.lin(w, a ++ "linear_gate", .{i}),
+                    .o = try m.lin(w, a ++ "o_proj", .{i}),
+                    .post_norm = try get(w, a ++ "post_proj_norm.weight", .{i}),
+                    .sinks = try get(w, a ++ "learnable_sink_param", .{i}),
+                },
+                .geometry = .{
+                    .heads = @intCast(c.sparse_heads),
+                    .nope = @intCast(c.nope_dim),
+                    .rope = @intCast(c.rope_dim),
+                    .v = @intCast(c.v_dim),
+                    .latent = @intCast(c.kv_lora),
+                    .theta = @floatCast(c.sparse_rope.theta),
+                    .eps = c.eps,
+                },
+                .input_norm = try get(w, p ++ "{d}.input_layernorm.weight", .{i}),
+                .post_norm = try get(w, p ++ "{d}.post_attention_layernorm.weight", .{i}),
+                .mlp = .{
+                    .gate = try m.lin(w, p ++ "{d}.mlp.gate_proj", .{i}),
+                    .up = try m.lin(w, p ++ "{d}.mlp.up_proj", .{i}),
+                    .down = try m.lin(w, p ++ "{d}.mlp.down_proj", .{i}),
+                },
+                .target = target,
+            };
+        }
+
+        const lc = p ++ "logit_correction.";
+        const lc_out = try m.lin(w, lc ++ "out_proj", .{});
+        const lc_out_sh = api.getShape(lc_out.w);
+        const lc_rank: usize = if (d.logit_correction_rank > 0)
+            @intCast(d.logit_correction_rank)
+        else if (lc_out_sh.len == 2 and lc_out.stq == null)
+            @intCast(lc_out_sh[1])
+        else
+            return error.Hy4DflyConfig;
+
+        const slot_scale = try get(w, lc ++ "slot_scale", .{});
+        const ss_sh = api.getShape(slot_scale);
+        const ss_len: usize = if (ss_sh.len >= 1) @intCast(ss_sh[0]) else 0;
+        if (ss_len < d.draft) return error.Hy4DflyConfig;
+
+        const conf_w = try get(w, p ++ "confidence_head.proj.weight", .{});
+        const cw_sh = api.getShape(conf_w);
+        const cw_last: usize = if (cw_sh.len >= 1) @intCast(cw_sh[cw_sh.len - 1]) else 0;
+        if (cw_last != @as(usize, c.dim) + lc_rank) return error.Hy4DflyConfig;
+
+        const out: Drafter = .{
+            .gpa = gpa,
+            .layers = layers,
+            .enorm = try get(w, p ++ "mtp_fusion.enorm.weight", .{}),
+            .hnorm = try get(w, p ++ "mtp_fusion.hnorm.weight", .{}),
+            .eh_proj = try m.lin(w, p ++ "mtp_fusion.eh_proj", .{}),
+            .fusion_gate = try get(w, p ++ "mtp_fusion.gate", .{}),
+            .fusion_gate1 = try get(w, p ++ "mtp_fusion.gate1", .{}),
+            .fusion_gate2 = try get(w, p ++ "mtp_fusion.gate2", .{}),
+            .lc_embed_norm = try get(w, lc ++ "embed_norm.weight", .{}),
+            .lc_hidden_norm = try get(w, lc ++ "hidden_norm.weight", .{}),
+            .lc_gate = try m.lin(w, lc ++ "gate_proj", .{}),
+            .lc_up = try m.lin(w, lc ++ "up_proj", .{}),
+            .lc_down = try m.lin(w, lc ++ "down_proj", .{}),
+            .lc_out = lc_out,
+            .lc_slot_scale = slot_scale,
+            .lc_rank = lc_rank,
+            .conf_w = conf_w,
+            .conf_b = try get(w, p ++ "confidence_head.proj.bias", .{}),
+            .final_norm = try get(w, p ++ "final_norm.weight", .{}),
+            .sample_from_anchor = d.sample_from_anchor,
+        };
+        m.keep_hidden = true;
+        return out;
+    }
+
+    pub fn deinit(self: *Drafter) void {
+        self.gpa.free(self.layers);
+    }
+
+    /// Query width passed through the 5 draft decoder layers:
+    /// `draft` (7) when `sample_from_anchor = true`, else `draft + 1` (8).
+    pub fn queryWidth(self: *const Drafter, n_draft: usize) usize {
+        return if (self.sample_from_anchor) n_draft else n_draft + 1;
+    }
+
+    /// First draft slot index inside the decoder output:
+    /// `0` when `sample_from_anchor = true`, else `1`.
+    pub fn slotOffset(self: *const Drafter) usize {
+        return if (self.sample_from_anchor) 0 else 1;
+    }
+
+    /// A drafted block: `ids` is `[t_bonus, d_0, ..., d_{n_draft-1}]` (length `verify_width`),
+    /// `conf` is each draft's confidence in `(0, 1)` (length `n_draft`).
+    pub const Draft = struct {
+        gpa: std.mem.Allocator,
+        ids: []u32,
+        conf: []f32,
+
+        pub fn deinit(self: *Draft) void {
+            self.gpa.free(self.ids);
+            self.gpa.free(self.conf);
+        }
+    };
+
+    pub fn draft(self: *const Drafter, m: *Model, t1: u32) !Draft {
+        return self.draftLimit(m, t1, null);
+    }
+
+    /// `draft` capped to `max_drafts` slots, skipping corrected-logits materialization on GPU
+    /// via fused `hy4_dfly21_lc_add_argmax` + `hy4_dfly21_lc_argmax_reduce`.
+    pub fn draftLimit(self: *const Drafter, m: *Model, t1: u32, max_drafts: ?usize) !Draft {
+        const cap: usize = m.config.dfly.draft;
+        const n_draft: usize = @min(max_drafts orelse cap, cap);
+        if (n_draft == 0) return error.Hy4RowsWidth;
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+        const out = try self.forwardBlockFor(&o, m, t1, n_draft, false);
+        const best = try o.contiguous(try o.cast(out.best, .uint32));
+        const conf = try o.contiguous(try o.cast(out.conf, .float32));
+        try api.evalAll(&.{ best, conf });
+        const ids = try self.gpa.alloc(u32, n_draft + 1);
+        errdefer self.gpa.free(ids);
+        ids[0] = t1;
+        return hostDraft(
+            self.gpa,
+            ids,
+            (try api.hostResult(u32, best, @intCast(m.config.vocab))).ptr,
+            (try api.hostResult(f32, conf, null)).ptr,
+        );
+    }
+
+    /// One block's outputs in `o`: corrected `logits [n_draft, vocab] f32` (when `need_logits`),
+    /// `conf [n_draft] f32` in `(0, 1)`, and greedy `best [n_draft] u32`.
+    pub const Block = struct { logits: Arr, conf: Arr, best: Arr };
+
+    /// `draft`'s forward returning corrected logits for oracle/parity tests.
+    pub fn forwardBlock(self: *const Drafter, o: *Ops, m: *Model, t1: u32) !Block {
+        return self.forwardBlockFor(o, m, t1, m.config.dfly.draft, true);
+    }
+
+    fn applyFuse012(self: *const Drafter, o: *Ops, e: Arr, f: Arr, q: usize, dim: c_int) !Arr {
+        if (api.streamIsGpu(o.s) and checkDt(api.dtype(e)) and checkDt(api.dtype(f)) and checkDt(api.dtype(self.fusion_gate))) {
+            return o.own(try fuse012Launch(o.s, e, f, self.fusion_gate, self.fusion_gate1, self.fusion_gate2, q, .float32));
+        }
+        // CPU fallback (bit-exact equation for non-GPU host tests).
+        const total = api.getShape(e)[0];
+        const bs: usize = @intCast(@divExact(total, @as(c_int, @intCast(q))));
+        const gates = [_]Arr{ self.fusion_gate, self.fusion_gate1, self.fusion_gate2 };
+        var rows = try self.gpa.alloc(Arr, @intCast(total));
+        defer self.gpa.free(rows);
+        for (0..bs) |b| {
+            const fb = try o.slice(f, 0, @intCast(b), @intCast(b + 1));
+            for (0..q) |s| {
+                const ri: c_int = @intCast(b * q + s);
+                const es = try o.slice(e, 0, ri, ri + 1);
+                rows[b * q + s] = if (s < 3)
+                    try o.binary(.add, es, try o.binary(.mul, fb, try o.reshape(try o.cast(gates[s], .float32), &.{ 1, dim })))
+                else
+                    es;
+            }
+        }
+        return o.concat(rows, 0);
+    }
+
+    fn lcPrep(self: *const Drafter, o: *Ops, h: Arr, prev_e: Arr, eps: f32) !Arr {
+        if (api.streamIsGpu(o.s) and checkDt(api.dtype(h)) and checkDt(api.dtype(prev_e)) and checkDt(api.dtype(self.lc_hidden_norm))) {
+            return o.own(try lcPrepLaunch(o.s, h, prev_e, self.lc_hidden_norm, self.lc_embed_norm, eps, .float32));
+        }
+        // Exact SGLang PR #61121 order: hidden_norm FIRST, embed_norm SECOND.
+        return o.concat(&.{
+            try fwd.norm(o, h, self.lc_hidden_norm, eps),
+            try fwd.norm(o, prev_e, self.lc_embed_norm, eps),
+        }, 1);
+    }
+
+    fn lcLow(self: *const Drafter, o: *Ops, c_s: Arr, slot: usize) !Arr {
+        const g = try fwd.linear(o, c_s, self.lc_gate);
+        const u = try fwd.linear(o, c_s, self.lc_up);
+        const act = if (api.streamIsGpu(o.s) and checkDt(api.dtype(g)) and checkDt(api.dtype(u)) and checkDt(api.dtype(self.lc_slot_scale)))
+            try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, 0, .float32))
+        else
+            try o.binary(.mul, try o.silu(g), u);
+        const down = try fwd.linear(o, act, self.lc_down);
+        if (api.streamIsGpu(o.s) and checkDt(api.dtype(down)) and checkDt(api.dtype(self.lc_slot_scale))) {
+            return o.own(try lcSwigluScaleLaunch(o.s, down, down, self.lc_slot_scale, slot, 1, .float32));
+        }
+        const sc = try o.slice(try o.cast(self.lc_slot_scale, .float32), 0, @intCast(slot), @intCast(slot + 1));
+        return o.binary(.mul, down, sc);
+    }
+
+    fn lcCorrectAndPick(self: *const Drafter, o: *Ops, base_s: Arr, lc_low_s: Arr, need_logits: bool) !struct { logits: Arr, best: Arr } {
+        const can_dense_msl = api.streamIsGpu(o.s) and self.lc_out.stq == null and
+            checkDt(api.dtype(base_s)) and checkDt(api.dtype(self.lc_out.w)) and checkDt(api.dtype(lc_low_s));
+        if (can_dense_msl and !need_logits) {
+            const best = try o.own(try lcAddArgmaxLaunch(o.s, base_s, self.lc_out.w, lc_low_s, null));
+            return .{ .logits = api.empty(), .best = best };
+        }
+        const corrected = if (can_dense_msl)
+            try o.own(try lcAddLogitsLaunch(o.s, base_s, self.lc_out.w, lc_low_s, .float32))
+        else blk: {
+            const delta = try fwd.linear(o, lc_low_s, self.lc_out);
+            break :blk try o.binary(.add, base_s, delta);
+        };
+        const am = try o.own(try api.argmaxAxis(corrected, 1, false));
+        const best = try o.contiguous(try o.cast(am, .uint32));
+        return .{ .logits = if (need_logits) corrected else api.empty(), .best = best };
+    }
+
+    fn lcConf(self: *const Drafter, o: *Ops, h: Arr, lc_low_s: Arr) !Arr {
+        if (api.streamIsGpu(o.s) and checkDt(api.dtype(h)) and checkDt(api.dtype(lc_low_s)) and checkDt(api.dtype(self.conf_w)) and checkDt(api.dtype(self.conf_b))) {
+            return o.own(try confidenceLaunch(o.s, h, lc_low_s, self.conf_w, self.conf_b));
+        }
+        const z = try o.concat(&.{ h, lc_low_s }, 1);
+        const raw = try o.binary(.add, try fwd.linearF32(o, z, self.conf_w), try o.cast(self.conf_b, .float32));
+        return o.reshape(try o.unary(.sigmoid, raw), &.{api.getShape(h)[0]});
+    }
+
+    fn forwardBlockFor(self: *const Drafter, o: *Ops, m: *Model, t1: u32, n_draft: usize, need_logits: bool) !Block {
+        const c = m.config;
+        const q_len = self.queryWidth(n_draft);
+        const t: c_int = @intCast(q_len);
+        const req_ = m.reqConst();
+        const h = req_.last_hidden orelse return error.Hy4DflyNoHandover;
+        const p0: c_int = @intCast(req_.pos);
+        const ids = try self.gpa.alloc(u32, q_len);
+        defer self.gpa.free(ids);
+        ids[0] = t1;
+        @memset(ids[1..], c.dfly.mask_id);
+        const dim: c_int = @intCast(c.dim);
+
+        var x: Arr = api.empty();
+        defer if (x.ctx != null) api.free(x);
+        var prev_e: Arr = api.empty();
+        defer if (prev_e.ctx != null) api.free(prev_e);
+        {
+            var init_o: Ops = .{ .s = o.s };
+            defer init_o.deinit();
+            const e = try embedRows(&init_o, m, ids); // [Q, D]
+            const e0 = try init_o.slice(e, 0, 0, 1);
+            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, try init_o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps), self.hnorm, c.eps);
+            const f = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0, self.enorm, c.eps), hn }, 1), self.eh_proj);
+            x = try init_o.result(try self.applyFuse012(&init_o, e, f, q_len, dim));
+            prev_e = try init_o.result(e0);
+        }
+
+        // 5 draft decoder layers: single-stream pre-norm + causal GatedMLA (shared target sym_i8_gs16 KV)
+        // + post_proj_norm (wired via ly.attn.post_norm) + dense SwiGLU FFN.
+        for (self.layers) |*ly| {
+            var ol: Ops = .{ .s = o.s };
+            defer ol.deinit();
+            const a = try fwd.norm(&ol, x, ly.input_norm, c.eps);
+            const pr = try fwd.project(&ol, a, ly.attn, ly.geometry, p0);
+            const shared = try m.sharedRows(&ol, ly.target);
+            const keys_c = try ol.concat(&.{ shared.c, pr.c }, 0);
+            const keys_pe = try ol.concat(&.{ shared.k_pe, pr.k_pe }, 0);
+            const mask = try blockMask(&ol, t, api.getShape(shared.c)[0], shared.keep);
+            const attn_y = if (need_logits)
+                try fwd.attend(&ol, a, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask, null)
+            else
+                try fwd.attendDrafter(&ol, .{ .gate = try fwd.linearStored(&ol, a, ly.attn.gate), .whole = true }, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask);
+            const x1 = try ol.binary(.add, x, attn_y);
+            const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
+            const next_x = try ol.result(x2);
+            api.free(x);
+            x = next_x;
+        }
+
+        const off: c_int = @intCast(self.slotOffset());
+        const hf = try fwd.norm(o, try o.slice(x, 0, off, off + @as(c_int, @intCast(n_draft))), self.final_norm, c.eps);
+        api.free(x);
+        x = api.empty();
+
+        // Single batched target lm_head over all `n_draft` slots (1 GEMM instead of 7 sequential GEMVs).
+        const base_logits = try m.lmHead(o, hf);
+
+        const parts = try self.gpa.alloc(Arr, 3 * n_draft);
+        defer self.gpa.free(parts);
+        for (0..n_draft) |s| {
+            var os: Ops = .{ .s = o.s };
+            defer os.deinit();
+            const r: c_int = @intCast(s);
+            const hs = try os.slice(hf, 0, r, r + 1);
+            const base_s = try os.slice(base_logits, 0, r, r + 1);
+            const c_s = try self.lcPrep(&os, hs, prev_e, c.eps);
+            const lc_low_s = try self.lcLow(&os, c_s, s);
+            const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, need_logits);
+            const conf_s = try self.lcConf(&os, hs, lc_low_s);
+            if (need_logits) parts[s] = try o.own(try os.result(picked.logits));
+            parts[n_draft + s] = try o.own(try os.result(conf_s));
+            parts[2 * n_draft + s] = try o.own(try os.result(picked.best));
+            if (s + 1 < n_draft) {
+                const next_e = try os.result(try embedRowId(&os, m, picked.best));
+                api.free(prev_e);
+                prev_e = next_e;
+            } else {
+                api.free(prev_e);
+                prev_e = api.empty();
+            }
+        }
+        return .{
+            .logits = if (need_logits) try o.concat(parts[0..n_draft], 0) else api.empty(),
+            .conf = try o.reshape(try o.concat(parts[n_draft .. 2 * n_draft], 0), &.{@intCast(n_draft)}),
+            .best = try o.concat(parts[2 * n_draft ..], 0),
+        };
+    }
+
+    pub const max_batch_slots: usize = @import("hy4_config.zig").max_concurrent_slots;
+
+    /// Batched DFly2.1 draft across `reqs.len` concurrent requests in ONE joined pass through
+    /// all 5 draft layers, ONE batched `lm_head`, and `n_use` sequential rank-128 `logit_correction`
+    /// steps, with ONE GPU wait.
+    pub fn draftBatch(
+        self: *const Drafter,
+        m: *Model,
+        reqs: []const *hy4_model.Request,
+        t1s: []const u32,
+        max_drafts: usize,
+        out_drafts: []Draft,
+    ) !void {
+        const n = reqs.len;
+        if (n == 0 or n > max_batch_slots or t1s.len != n or out_drafts.len != n) return error.Hy4RowsWidth;
+        const c = m.config;
+        const n_draft: usize = c.dfly.draft;
+        const n_use: usize = @min(max_drafts, n_draft);
+        if (n_use == 0) return error.Hy4RowsWidth;
+        if (n == 1) {
+            const lent = m.lend(reqs[0]);
+            defer lent.end();
+            out_drafts[0] = try self.draftLimit(m, t1s[0], n_use);
+            return;
+        }
+        const q_len = self.queryWidth(n_use);
+        const t: c_int = @intCast(q_len);
+        const total: usize = n * q_len;
+        if (total > 64) return error.Hy4RowsWidth;
+        const dim: c_int = @intCast(c.dim);
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+
+        var flat_pos: [64]c_int = undefined;
+        for (reqs, 0..) |req_i, i| {
+            const p0: c_int = @intCast(req_i.pos);
+            for (0..q_len) |k| flat_pos[i * q_len + k] = p0 + @as(c_int, @intCast(k));
+        }
+
+        var x: Arr = api.empty();
+        defer if (x.ctx != null) api.free(x);
+        var prev_e: Arr = api.empty();
+        defer if (prev_e.ctx != null) api.free(prev_e);
+        {
+            var init_o: Ops = .{ .s = o.s };
+            defer init_o.deinit();
+            var embed_ids: [max_batch_slots + 1]u32 = undefined;
+            @memcpy(embed_ids[0..n], t1s);
+            embed_ids[n] = c.dfly.mask_id;
+            const e_in = try embedRows(&init_o, m, embed_ids[0 .. n + 1]);
+            const e0_all = try init_o.slice(e_in, 0, 0, @intCast(n));
+            const mask_row = try init_o.slice(e_in, 0, @intCast(n), @intCast(n + 1));
+            const mask_block = if (q_len > 1) try init_o.broadcast(mask_row, &.{ @intCast(q_len - 1), dim }) else api.empty();
+
+            var h_parts: [max_batch_slots]Arr = undefined;
+            for (reqs, 0..) |req_i, i| {
+                const h = req_i.last_hidden orelse return error.Hy4DflyNoHandover;
+                h_parts[i] = try init_o.reshape(h, &.{ 1, dim });
+            }
+            const h_all = try init_o.concat(h_parts[0..n], 0);
+            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, h_all, m.final_norm, c.eps), self.hnorm, c.eps);
+            const f_all = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0_all, self.enorm, c.eps), hn }, 1), self.eh_proj);
+
+            var e_parts: [2 * max_batch_slots]Arr = undefined;
+            var np: usize = 0;
+            for (0..n) |i| {
+                const ri: c_int = @intCast(i);
+                e_parts[np] = try init_o.slice(e0_all, 0, ri, ri + 1);
+                np += 1;
+                if (q_len > 1) {
+                    e_parts[np] = mask_block;
+                    np += 1;
+                }
+            }
+            const e_blocks = try init_o.concat(e_parts[0..np], 0);
+            x = try init_o.result(try self.applyFuse012(&init_o, e_blocks, f_all, q_len, dim));
+            prev_e = try init_o.result(e0_all);
+        }
+
+        for (self.layers) |*ly| {
+            var ol: Ops = .{ .s = o.s };
+            defer ol.deinit();
+            const a = try fwd.norm(&ol, x, ly.input_norm, c.eps);
+            const pr = try fwd.projectRowsJoinedFull(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, .float32);
+            const gate_all = try fwd.linearStored(&ol, a, ly.attn.gate);
+            var gated_parts: [max_batch_slots]Arr = undefined;
+            for (reqs, 0..) |req_i, i| {
+                const lent = m.lend(req_i);
+                defer lent.end();
+                var sl: Ops = .{ .s = ol.s };
+                defer sl.deinit();
+                const r0: c_int = @intCast(i * q_len);
+                const r1: c_int = r0 + t;
+                const shared = try m.sharedRows(&sl, ly.target);
+                const keys_c = try sl.concat(&.{ shared.c, try sl.slice(pr.c, 0, r0, r1) }, 0);
+                const keys_pe = try sl.concat(&.{ shared.k_pe, try sl.slice(pr.k_pe, 0, r0, r1) }, 0);
+                const mask = try blockMask(&sl, t, api.getShape(shared.c)[0], shared.keep);
+                const q_i = try sl.slice(pr.q_full.?, 1, r0, r1);
+                const q_raw_i = if (pr.q_raw) |qr| try sl.slice(qr, 1, r0, r1) else null;
+                const gate_i = try sl.slice(gate_all, 0, r0, r1);
+                const g_i = try fwd.attendDrafter(&sl, .{ .gate = gate_i, .whole = false, .q_raw = q_raw_i }, q_i, keys_c, keys_pe, ly.attn, ly.geometry, mask);
+                gated_parts[i] = try ol.own(try sl.result(g_i));
+            }
+            const attn_out = try fwd.output(&ol, try ol.concat(gated_parts[0..n], 0), ly.attn, ly.geometry, null);
+            const x1 = try ol.binary(.add, x, attn_out);
+            const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
+            const next_x = try ol.result(x2);
+            api.free(x);
+            x = next_x;
+        }
+
+        const off: c_int = @intCast(self.slotOffset());
+        const hf_all = blk: {
+            var mo: Ops = .{ .s = o.s };
+            defer mo.deinit();
+            const x3 = try mo.reshape(x, &.{ @intCast(n), t, dim });
+            const slots = try mo.slice(x3, 1, off, off + @as(c_int, @intCast(n_use)));
+            const slots_t = try mo.contiguous(try mo.transpose(slots, &.{ 1, 0, 2 }));
+            break :blk try o.own(try mo.result(try fwd.norm(&mo, try mo.reshape(slots_t, &.{ @intCast(n_use * n), dim }), self.final_norm, c.eps)));
+        };
+        api.free(x);
+        x = api.empty();
+
+        // Single batched base logits over `[n_use * n, vocab]`.
+        const base_all = try m.lmHead(&o, hf_all);
+
+        var best_steps: [max_probe_slots]Arr = undefined;
+        var conf_steps: [max_probe_slots]Arr = undefined;
+        for (0..n_use) |s| {
+            var os: Ops = .{ .s = o.s };
+            defer os.deinit();
+            const r0: c_int = @intCast(s * n);
+            const r1: c_int = @intCast((s + 1) * n);
+            const hs = try os.slice(hf_all, 0, r0, r1);
+            const base_s = try os.slice(base_all, 0, r0, r1);
+            const c_s = try self.lcPrep(&os, hs, prev_e, c.eps);
+            const lc_low_s = try self.lcLow(&os, c_s, s);
+            const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, false);
+            const conf_s = try self.lcConf(&os, hs, lc_low_s);
+            best_steps[s] = try o.own(try os.result(picked.best));
+            conf_steps[s] = try o.own(try os.result(conf_s));
+            if (s + 1 < n_use) {
+                const next_e = try os.result(try embedRowIds(&os, m, picked.best, n));
+                api.free(prev_e);
+                prev_e = next_e;
+            } else {
+                api.free(prev_e);
+                prev_e = api.empty();
+            }
+        }
+
+        const all_best = try o.contiguous(try o.concat(best_steps[0..n_use], 0));
+        const all_conf = try o.contiguous(try o.concat(conf_steps[0..n_use], 0));
+        try api.evalAll(&.{ all_best, all_conf });
+        const best_host = try api.hostResult(u32, all_best, @intCast(c.vocab));
+        const conf_host = try api.hostResult(f32, all_conf, null);
+
+        var made: usize = 0;
+        errdefer for (out_drafts[0..made]) |*d| d.deinit();
+        for (0..n) |i| {
+            const ids = try self.gpa.alloc(u32, n_use + 1);
+            errdefer self.gpa.free(ids);
+            const conf = try self.gpa.alloc(f32, n_use);
+            ids[0] = t1s[i];
+            for (0..n_use) |s| {
+                ids[1 + s] = best_host[s * n + i];
+                conf[s] = conf_host[s * n + i];
+            }
+            out_drafts[i] = .{ .gpa = self.gpa, .ids = ids, .conf = conf };
+            made = i + 1;
+        }
+    }
+};
+
+/// Copies `best_rows` into `ids[1..]` and duplicates `conf_rows`; null pointers return `error.HostRead`.
+pub fn hostDraft(gpa: std.mem.Allocator, ids: []u32, best: ?[*]const u32, conf: ?[*]const f32) !Drafter.Draft {
+    const n_draft = ids.len - 1;
+    const best_rows = (best orelse return error.HostRead)[0..n_draft];
+    const conf_rows = (conf orelse return error.HostRead)[0..n_draft];
+    const conf_out = try gpa.dupe(f32, conf_rows);
+    @memcpy(ids[1..], best_rows);
+    return .{ .gpa = gpa, .ids = ids, .conf = conf_out };
+}
+
+/// Acceptance probe tally over drafted blocks.
+pub const Tally = struct {
+    blocks: usize = 0,
+    reached: [max_probe_slots]usize = @splat(0),
+    accepted: [max_probe_slots]usize = @splat(0),
+    alone: [max_probe_slots]usize = @splat(0),
+    conf: [max_probe_slots]f64 = @splat(0),
+
+    pub fn score(self: *Tally, drafts: []const u32, conf: []const f32, want: []const u32) void {
+        self.blocks += 1;
+        var run = true;
+        for (drafts, conf, want, 0..) |id, cf, w, k| {
+            if (run) self.reached[k] += 1;
+            run = run and id == w;
+            if (run) self.accepted[k] += 1;
+            if (id == w) self.alone[k] += 1;
+            self.conf[k] += cf;
+        }
+    }
+
+    pub fn add(self: *Tally, other: *const Tally) void {
+        self.blocks += other.blocks;
+        inline for (.{ "reached", "accepted", "alone", "conf" }) |f| {
+            for (&@field(self, f), @field(other, f)) |*a, b| a.* += b;
+        }
+    }
+};
+
+/// Scores drafted blocks against greedy continuation every `every` tokens, then resets `m`.
+pub fn probe(d: *const Drafter, m: *Model, prompt: []const u32, tokens: usize, every: usize, tally: *Tally) !void {
+    const gpa = d.gpa;
+    const slots: usize = m.config.dfly.draft;
+    if (slots > max_probe_slots or every == 0) return error.Hy4DflyProbe;
+    m.reset();
+    defer m.reset();
+    const out = try gpa.alloc(u32, tokens);
+    defer gpa.free(out);
+    const at = try gpa.alloc(?Drafter.Draft, tokens);
+    defer {
+        for (at) |*b| if (b.*) |*v| v.deinit();
+        gpa.free(at);
+    }
+    @memset(at, null);
+    var next = try greedy(m, prompt);
+    var n: usize = 0;
+    while (n < tokens) {
+        if (n % every == 0) at[n] = try d.draft(m, next);
+        out[n] = next;
+        n += 1;
+        if (next == m.config.eos) break;
+        next = try greedy(m, &.{next});
+    }
+    for (at[0..n], 0..) |b, i| {
+        const blk = b orelse continue;
+        if (i + slots >= n) break;
+        tally.score(blk.ids[1..], blk.conf, out[i + 1 ..][0..slots]);
+    }
+}
+
+fn greedy(m: *Model, ids: []const u32) !u32 {
+    var o: Ops = .{ .s = m.s };
+    defer o.deinit();
+    if (m.experts) |e| e.beginForward();
+    defer if (m.experts) |e| e.finishForward(ids.len);
+    const logits = try o.own(try m.forwardReadout(ids, .last));
+    const am = try o.own(try api.argmaxAxis(logits, 1, false));
+    const best = try o.contiguous(try o.cast(am, .uint32));
+    try api.eval(best);
+    return (try api.hostResult(u32, best, @intCast(m.config.vocab)))[0];
+}
+
+fn embedRows(o: *Ops, m: *Model, ids: []const u32) !Arr {
+    const streams = try o.own(try m.embedStreams(ids));
+    return o.reshape(try o.slice(streams, 1, 0, 1), &.{ @intCast(ids.len), @intCast(m.config.dim) });
+}
+
+fn embedRowId(o: *Ops, m: *Model, id: Arr) !Arr {
+    if (m.embed_gpu) |g| return o.own(try g.rowFromId(o.s, id));
+    if (m.embed_gather) |_| {
+        try api.eval(id);
+        const host_id = (try api.hostResult(u32, id, @intCast(m.config.vocab)))[0];
+        return embedRows(o, m, &.{host_id});
+    }
+    return o.cast(try o.take(m.embed, id, 0), .float32);
+}
+
+fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
+    if (m.embed_gpu) |g| {
+        var parts: [Drafter.max_batch_slots]Arr = undefined;
+        for (0..n) |i| {
+            const ri: c_int = @intCast(i);
+            parts[i] = try o.own(try g.rowFromId(o.s, try o.slice(ids, 0, ri, ri + 1)));
+        }
+        return o.concat(parts[0..n], 0);
+    }
+    if (m.embed_gather) |_| {
+        try api.eval(ids);
+        const host_ptr = try api.hostResult(u32, ids, @intCast(m.config.vocab));
+        return embedRows(o, m, host_ptr[0..n]);
+    }
+    return o.cast(try o.take(m.embed, ids, 0), .float32);
+}
+
+/// Causal block mask `[T, p0 + T]` over the `p0` shared target sparse rows (`keep`) and the draft block.
+pub fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
+    if (api.streamIsGpu(o.s) and t > 0 and p0 >= 0 and (keep == null or api.dtype(keep.?) == .bool_)) {
+        const k_cont = if (keep) |k| try o.contiguous(k) else null;
+        return o.own(try hy4_chain.blockMask(o.s, t, p0, k_cont));
+    }
+    const target = if (keep) |k| try o.broadcast(try fwd.additive(o, k), &.{ t, p0 }) else try o.zeros(&.{ t, p0 }, .float32);
+    return o.concat(&.{ target, try fwd.causalMask(o, t, t, 0, 0) }, 1);
+}
+
+fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    return w.get(name) orelse {
+        std.log.err("hy_v4_flash: the pack has no DFly2.1 tensor {s}", .{name});
+        return error.Hy4TensorMissing;
+    };
+}
+
+test "hy4 dfly21 probe: tally counts accepted prefix, per-slot match, and confidence" {
+    var t: Tally = .{};
+    t.score(&.{ 7, 8, 1, 9, 9 }, &.{ 0.5, 0.25, 0.5, 1, 1 }, &.{ 7, 8, 3, 9, 4 });
+    t.score(&.{ 2, 8, 3, 9, 4 }, &.{ 0.5, 0.25, 0.5, 0, 0 }, &.{ 7, 8, 3, 9, 4 });
+    try std.testing.expectEqual(@as(usize, 2), t.blocks);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1, 1, 0, 0 }, t.reached[0..5]);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 0, 0, 0 }, t.accepted[0..5]);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 1, 2, 1 }, t.alone[0..5]);
+    try std.testing.expectEqualSlices(f64, &.{ 1, 0.5, 1, 1, 1 }, t.conf[0..5]);
+}

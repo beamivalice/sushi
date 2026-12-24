@@ -1,0 +1,480 @@
+//! Custom Metal MSL kernels and `metallib_custom.KernelSpec` catalog for Hy4.1-flash's DFly2.1 drafter.
+//! Pure Zig — imports ONLY `std` and `../tensor/metallib_custom.zig` so `gen-metallib` compiles it
+//! with zero runtime/MLX/Metal dependencies.
+//!
+//! Exported catalog contract (called by `src/hy4flash/metallib.zig`):
+//!   - `pub const specs: []const custom.KernelSpec`
+//!   - `pub fn registerSpecs() []const custom.KernelSpec`
+//!
+//! Every kernel keeps threadgroup SRAM <= 64 B (well below the 8,192 B budget), zero stack allocas,
+//! and erases float32/bfloat16 buffers through `fc_dtype` (`uint8_t*`) to avoid variant duplication.
+const std = @import("std");
+const custom = @import("../tensor/metallib_custom.zig");
+
+const KernelSpec = custom.KernelSpec;
+const Dtype = custom.Dtype;
+
+const f32_bf16 = [_]Dtype{ .float32, .bfloat16 };
+
+// ── Shared inline helpers (self-contained; avoids header-order dependencies in sushi.metallib) ──
+
+pub const HEADER: [:0]const u8 =
+    \\static inline float dfly21_ld(const device uint8_t* p, size_t idx, int dt) {
+    \\  if (dt == SUSHI_DT_BF16) return float(reinterpret_cast<const device bfloat16_t*>(p)[idx]);
+    \\  if (dt == SUSHI_DT_F16) return float(reinterpret_cast<const device float16_t*>(p)[idx]);
+    \\  return reinterpret_cast<const device float*>(p)[idx];
+    \\}
+    \\static inline float4 dfly21_ld4(const device uint8_t* p, size_t idx, int dt) {
+    \\  if (dt == SUSHI_DT_BF16) {
+    \\    const metal::vec<bfloat16_t, 4> v = *reinterpret_cast<const device metal::vec<bfloat16_t, 4>*>(reinterpret_cast<const device bfloat16_t*>(p) + idx);
+    \\    return float4(v);
+    \\  }
+    \\  if (dt == SUSHI_DT_F16) {
+    \\    const metal::vec<float16_t, 4> v = *reinterpret_cast<const device metal::vec<float16_t, 4>*>(reinterpret_cast<const device float16_t*>(p) + idx);
+    \\    return float4(v);
+    \\  }
+    \\  return *reinterpret_cast<const device float4*>(reinterpret_cast<const device float*>(p) + idx);
+    \\}
+    \\static inline void dfly21_st(device uint8_t* p, size_t idx, float v, int dt) {
+    \\  if (dt == SUSHI_DT_BF16) {
+    \\    reinterpret_cast<device bfloat16_t*>(p)[idx] = bfloat16_t(v);
+    \\  } else if (dt == SUSHI_DT_F16) {
+    \\    reinterpret_cast<device float16_t*>(p)[idx] = float16_t(v);
+    \\  } else {
+    \\    reinterpret_cast<device float*>(p)[idx] = v;
+    \\  }
+    \\}
+    \\static inline float dfly21_silu(float x) {
+    \\  return x / (1.0f + metal::exp(-x));
+    \\}
+    \\static inline float dfly21_sigmoid(float x) {
+    \\  return 1.0f / (1.0f + metal::exp(-x));
+    \\}
+    \\static inline float dfly21_dot_row(const device uint8_t* w_row, const device uint8_t* x_row, uint r, uint lane, int tw_dt, int tx_dt) {
+    \\  float acc = 0.0f;
+    \\  const uint r4 = r & ~3u;
+    \\  if (((reinterpret_cast<size_t>(w_row) & 7u) == 0u) && ((reinterpret_cast<size_t>(x_row) & 7u) == 0u) &&
+    \\      ((tw_dt != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(w_row) & 15u) == 0u)) &&
+    \\      ((tx_dt != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(x_row) & 15u) == 0u))) {
+    \\    for (uint c = lane * 4u; c < r4; c += 128u) {
+    \\      const float4 wv = dfly21_ld4(w_row, c, tw_dt);
+    \\      const float4 xv = dfly21_ld4(x_row, c, tx_dt);
+    \\      acc += metal::dot(wv, xv);
+    \\    }
+    \\    for (uint c = r4 + lane; c < r; c += 32u) {
+    \\      acc += dfly21_ld(w_row, c, tw_dt) * dfly21_ld(x_row, c, tx_dt);
+    \\    }
+    \\  } else {
+    \\    for (uint c = lane; c < r; c += 32u) {
+    \\      acc += dfly21_ld(w_row, c, tw_dt) * dfly21_ld(x_row, c, tx_dt);
+    \\    }
+    \\  }
+    \\  return metal::simd_sum(acc);
+    \\}
+    \\static inline bool dfly21_better(float val, uint idx, float cur_val, uint cur_idx) {
+    \\  return (val > cur_val) || (val == cur_val && idx < cur_idx);
+    \\}
+    \\
+;
+
+// ── 1. hy4_dfly21_fuse012 ──
+// Fused mtp_fusion injection into slots 0, 1, 2 (and identity copy on slots 3..Q-1) in one dispatch.
+// Supports both B=1 ([Q, D]) and batched B>1 ([B*Q, D]) where `f` has shape [B, D].
+//   H0[b, 0, d] = E[b, 0, d] + gate[d]  * f[b, d]
+//   H0[b, 1, d] = E[b, 1, d] + gate1[d] * f[b, d]
+//   H0[b, 2, d] = E[b, 2, d] + gate2[d] * f[b, d]
+//   H0[b, s, d] = E[b, s, d]                       for s >= 3
+// Grid: (D, B * Q, 1), TG: (min(D, 256), 1, 1).
+pub const FUSE012_SOURCE: [:0]const u8 =
+    \\const uint d = thread_position_in_grid.x;
+    \\const uint row = thread_position_in_grid.y;
+    \\if (d >= uint(D)) return;
+    \\const uint q = uint(Q);
+    \\const uint slot = row % q;
+    \\const uint b = row / q;
+    \\const size_t off = size_t(row) * size_t(D) + size_t(d);
+    \\float val = dfly21_ld(e, off, T_DT);
+    \\if (slot < 3u) {
+    \\  const float fv = dfly21_ld(f, size_t(b) * size_t(D) + size_t(d), TF_DT);
+    \\  const float g = (slot == 0u) ? dfly21_ld(gate, d, TG_DT)
+    \\                : (slot == 1u) ? dfly21_ld(gate1, d, TG_DT)
+    \\                               : dfly21_ld(gate2, d, TG_DT);
+    \\  val += g * fv;
+    \\}
+    \\dfly21_st(out, off, val, OT_DT);
+    \\
+;
+
+// ── 2. hy4_dfly21_lc_prep ──
+// Fused RMSNorm(H_draft[s], h_norm) || RMSNorm(embed(t_prev), e_norm) -> [B, 2*D] in one dispatch.
+// Exact SGLang PR #61121 concat order: hidden_norm FIRST [0..D), embed_norm SECOND [D..2*D).
+// Grid: (512, B, 1) -> tg_x=0 normalizes h -> out[:, 0..D), tg_x=1 normalizes e -> out[:, D..2*D).
+// TG: (256, 1, 1). TG SRAM: float sg_sum[8] (32 B).
+pub const LC_PREP_SOURCE: [:0]const u8 =
+    \\threadgroup float sg_sum[8];
+    \\const uint lid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint which = threadgroup_position_in_grid.x;
+    \\const uint b = threadgroup_position_in_grid.y;
+    \\const uint dim = uint(D);
+    \\const float eps = as_type<float>(EPS_BITS);
+    \\const device uint8_t* src = (which == 0u) ? h : e;
+    \\const device uint8_t* wt = (which == 0u) ? h_norm : e_norm;
+    \\const int src_dt = (which == 0u) ? TH_DT : TE_DT;
+    \\const size_t src_base = size_t(b) * size_t(dim);
+    \\const size_t dst_base = size_t(b) * size_t(dim) * 2u + (which == 0u ? 0u : size_t(dim));
+    \\float sum = 0.0f;
+    \\for (uint d = lid; d < dim; d += 256u) {
+    \\  const float v = dfly21_ld(src, src_base + d, src_dt);
+    \\  sum += v * v;
+    \\}
+    \\sum = metal::simd_sum(sum);
+    \\if (lane == 0u) sg_sum[sg] = sum;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const float t = (lane < 8u) ? sg_sum[lane] : 0.0f;
+    \\  const float tot = metal::simd_sum(t);
+    \\  if (lane == 0u) sg_sum[0] = metal::rsqrt(tot / float(dim) + eps);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float rrms = sg_sum[0];
+    \\for (uint d = lid; d < dim; d += 256u) {
+    \\  const float v = dfly21_ld(src, src_base + d, src_dt);
+    \\  const float w = dfly21_ld(wt, d, TW_DT);
+    \\  dfly21_st(out, dst_base + d, (v * rrms) * w, OT_DT);
+    \\}
+    \\
+;
+
+// ── 3. hy4_dfly21_lc_swiglu_scale ──
+// Fused SwiGLU activation and slot_scale multiplication for logit_correction:
+//   MODE == 0: out[i] = silu(a[i]) * b[i]                        ([B, INTER])
+//   MODE == 1: out[i] = a[i] * slot_scale[SLOT]                  ([B, RANK] after down_proj)
+//   MODE == 2: out[i] = silu(a[i]) * b[i] * slot_scale[SLOT]     ([B, INTER] fused pre-down scaling)
+// Grid: (N, 1, 1), TG: (min(N, 256), 1, 1). Zero TG SRAM.
+pub const LC_SWIGLU_SCALE_SOURCE: [:0]const u8 =
+    \\const uint i = thread_position_in_grid.x;
+    \\if (i >= uint(N)) return;
+    \\const float av = dfly21_ld(a, i, TA_DT);
+    \\float res;
+    \\if (MODE == 1) {
+    \\  const float sc = dfly21_ld(slot_scale, uint(SLOT), TS_DT);
+    \\  res = av * sc;
+    \\} else {
+    \\  const float bv = dfly21_ld(b, i, TB_DT);
+    \\  res = dfly21_silu(av) * bv;
+    \\  if (MODE == 2) {
+    \\    res *= dfly21_ld(slot_scale, uint(SLOT), TS_DT);
+    \\  }
+    \\}
+    \\dfly21_st(out, i, res, OT_DT);
+    \\
+;
+
+// ── 4. hy4_dfly21_lc_add_logits ──
+// Rank-R vocab correction: out[b, v] = base[b, v] + dot(out_proj[v, 0..R], lc_low[b, 0..R]).
+// One simdgroup (32 lanes) per vocab row v; loads out_proj[v, :] once for all B rows in batch.
+// Grid: (32 * V, 1, 1), TG: (256, 1, 1) (8 vocab rows per TG). Zero TG SRAM.
+pub const LC_ADD_LOGITS_SOURCE: [:0]const u8 =
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint v = threadgroup_position_in_grid.x * 8u + sg;
+    \\const uint vocab = uint(V);
+    \\if (v >= vocab) return;
+    \\const uint r = uint(R);
+    \\const uint bs = uint(B);
+    \\const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * size_t(TW_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\for (uint b = 0u; b < bs; ++b) {
+    \\  const device uint8_t* x_row = lc_low + size_t(b) * size_t(r) * size_t(TX_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\  const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
+    \\  if (lane == 0u) {
+    \\    const size_t loff = size_t(b) * size_t(vocab) + size_t(v);
+    \\    dfly21_st(out, loff, dfly21_ld(base, loff, TL_DT) + delta, OT_DT);
+    \\  }
+    \\}
+    \\
+;
+
+// ── 5a. hy4_dfly21_lc_add_argmax (Stage 1: fused rank-R correction + partial argmax) ──
+// Avoids materializing/re-reading full [B, V] corrected logits buffers during greedy drafting.
+// Grid: (PARTS * 256, B, 1), TG: (256, 1, 1) (8 simdgroups per TG).
+// TG SRAM: float sg_val[8] + uint sg_idx[8] = 64 B.
+pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
+    \\threadgroup float sg_val[8];
+    \\threadgroup uint sg_idx[8];
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint part = threadgroup_position_in_grid.x;
+    \\const uint b = threadgroup_position_in_grid.y;
+    \\const uint parts = uint(PARTS);
+    \\const uint vocab = uint(V);
+    \\const uint r = uint(R);
+    \\const size_t base_off = size_t(b) * size_t(vocab);
+    \\const size_t w_elem_bytes = size_t(TW_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\const device uint8_t* x_row = lc_low + size_t(b) * size_t(r) * size_t(TX_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\float best_v = -INFINITY;
+    \\uint best_i = 0xFFFFFFFFu;
+    \\const uint stride = parts * 8u;
+    \\for (uint v = part * 8u + sg; v < vocab; v += stride) {
+    \\  const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
+    \\  const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
+    \\  if (lane == 0u) {
+    \\    const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
+    \\    if (dfly21_better(val, v, best_v, best_i)) {
+    \\      best_v = val;
+    \\      best_i = v;
+    \\    }
+    \\  }
+    \\}
+    \\if (lane == 0u) {
+    \\  sg_val[sg] = best_v;
+    \\  sg_idx[sg] = best_i;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane == 0u) {
+    \\  float bv = sg_val[0];
+    \\  uint bi = sg_idx[0];
+    \\  for (uint s = 1u; s < 8u; ++s) {
+    \\    if (dfly21_better(sg_val[s], sg_idx[s], bv, bi)) {
+    \\      bv = sg_val[s];
+    \\      bi = sg_idx[s];
+    \\    }
+    \\  }
+    \\  const size_t po = size_t(b) * size_t(parts) + size_t(part);
+    \\  part_val[po] = bv;
+    \\  part_idx[po] = bi;
+    \\}
+    \\
+;
+
+// ── 5b. hy4_dfly21_lc_argmax_reduce (Stage 2: partial argmax -> final token id) ──
+// Grid: (256, B, 1), TG: (256, 1, 1). TG SRAM: 64 B.
+pub const LC_ARGMAX_REDUCE_SOURCE: [:0]const u8 =
+    \\threadgroup float sg_val[8];
+    \\threadgroup uint sg_idx[8];
+    \\const uint lid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint b = threadgroup_position_in_grid.y;
+    \\const uint parts = uint(PARTS);
+    \\const size_t base_off = size_t(b) * size_t(parts);
+    \\float bv = -INFINITY;
+    \\uint bi = 0xFFFFFFFFu;
+    \\for (uint i = lid; i < parts; i += 256u) {
+    \\  const uint idx = part_idx[base_off + i];
+    \\  if (idx != 0xFFFFFFFFu) {
+    \\    const float v = part_val[base_off + i];
+    \\    if (dfly21_better(v, idx, bv, bi)) {
+    \\      bv = v;
+    \\      bi = idx;
+    \\    }
+    \\  }
+    \\}
+    \\for (ushort off = 16u; off > 0u; off >>= 1u) {
+    \\  const float ov = metal::simd_shuffle_down(bv, off);
+    \\  const uint oi = metal::simd_shuffle_down(bi, off);
+    \\  if (oi != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || dfly21_better(ov, oi, bv, bi))) {
+    \\    bv = ov;
+    \\    bi = oi;
+    \\  }
+    \\}
+    \\if (lane == 0u) {
+    \\  sg_val[sg] = bv;
+    \\  sg_idx[sg] = bi;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane == 0u) {
+    \\  float fv = -INFINITY;
+    \\  uint fi = 0xFFFFFFFFu;
+    \\  for (uint s = 0u; s < 8u; ++s) {
+    \\    const uint si = sg_idx[s];
+    \\    if (si != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || dfly21_better(sg_val[s], si, fv, fi))) {
+    \\      fv = sg_val[s];
+    \\      fi = si;
+    \\    }
+    \\  }
+    \\  best_id[b] = (fi == 0xFFFFFFFFu) ? 0u : fi;
+    \\}
+    \\
+;
+
+// ── 6. hy4_dfly21_confidence ──
+// Fused sigmoid(dot(w_conf[0..D], H_draft[b]) + dot(w_conf[D..D+R], lc_low[b]) + b_conf) -> f32.
+// Grid: (256, B, 1), TG: (256, 1, 1). TG SRAM: float sg_sum[8] (32 B).
+pub const CONFIDENCE_SOURCE: [:0]const u8 =
+    \\threadgroup float sg_sum[8];
+    \\const uint lid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint b = threadgroup_position_in_grid.y;
+    \\const uint dim = uint(D);
+    \\const uint r = uint(R);
+    \\const size_t h_off = size_t(b) * size_t(dim);
+    \\const size_t x_off = size_t(b) * size_t(r);
+    \\float acc = 0.0f;
+    \\for (uint i = lid; i < dim; i += 256u) {
+    \\  acc += dfly21_ld(w_conf, i, TW_DT) * dfly21_ld(h, h_off + i, TH_DT);
+    \\}
+    \\for (uint i = lid; i < r; i += 256u) {
+    \\  acc += dfly21_ld(w_conf, dim + i, TW_DT) * dfly21_ld(lc_low, x_off + i, TX_DT);
+    \\}
+    \\acc = metal::simd_sum(acc);
+    \\if (lane == 0u) sg_sum[sg] = acc;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const float t = (lane < 8u) ? sg_sum[lane] : 0.0f;
+    \\  const float tot = metal::simd_sum(t);
+    \\  if (lane == 0u) {
+    \\    const float bias = dfly21_ld(b_conf, 0, TB_DT);
+    \\    out[b] = dfly21_sigmoid(tot + bias);
+    \\  }
+    \\}
+    \\
+;
+
+const specs_array = [_]KernelSpec{
+    .{
+        .name = "hy4_dfly21_fuse012",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) FUSE012_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "e", .ty = .{ .param = "T" } },
+            .{ .name = "f", .ty = .{ .param = "TF" } },
+            .{ .name = "gate", .ty = .{ .param = "TG" } },
+            .{ .name = "gate1", .ty = .{ .param = "TG" } },
+            .{ .name = "gate2", .ty = .{ .param = "TG" } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TF", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TG", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "Q", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_lc_prep",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) LC_PREP_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "h", .ty = .{ .param = "TH" } },
+            .{ .name = "e", .ty = .{ .param = "TE" } },
+            .{ .name = "h_norm", .ty = .{ .param = "TW" } },
+            .{ .name = "e_norm", .ty = .{ .param = "TW" } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "TH", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TE", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "EPS_BITS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_lc_swiglu_scale",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) LC_SWIGLU_SCALE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "a", .ty = .{ .param = "TA" } },
+            .{ .name = "b", .ty = .{ .param = "TB" } },
+            .{ .name = "slot_scale", .ty = .{ .param = "TS" } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "TA", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TB", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TS", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "N", .kind = .fc_int },
+            .{ .name = "SLOT", .kind = .fc_int },
+            .{ .name = "MODE", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_lc_add_logits",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) LC_ADD_LOGITS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = .{ .param = "TL" } },
+            .{ .name = "out_proj", .ty = .{ .param = "TW" } },
+            .{ .name = "lc_low", .ty = .{ .param = "TX" } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "TL", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TX", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "B", .kind = .fc_int },
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_lc_add_argmax",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) LC_ADD_ARGMAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = .{ .param = "TL" } },
+            .{ .name = "out_proj", .ty = .{ .param = "TW" } },
+            .{ .name = "lc_low", .ty = .{ .param = "TX" } },
+        },
+        .outputs = &.{
+            .{ .name = "part_val", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_idx", .ty = .{ .fixed = .uint32 } },
+        },
+        .params = &.{
+            .{ .name = "TL", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TX", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "PARTS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_lc_argmax_reduce",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) LC_ARGMAX_REDUCE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "part_val", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_idx", .ty = .{ .fixed = .uint32 } },
+        },
+        .outputs = &.{.{ .name = "best_id", .ty = .{ .fixed = .uint32 } }},
+        .params = &.{
+            .{ .name = "PARTS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_confidence",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) CONFIDENCE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "h", .ty = .{ .param = "TH" } },
+            .{ .name = "lc_low", .ty = .{ .param = "TX" } },
+            .{ .name = "w_conf", .ty = .{ .param = "TW" } },
+            .{ .name = "b_conf", .ty = .{ .param = "TB" } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
+        .params = &.{
+            .{ .name = "TH", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TX", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TB", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+        },
+    },
+};
+
+pub const specs: []const KernelSpec = &specs_array;
+
+/// Returns DFly2.1 kernel specs for comptime concat in `src/hy4flash/metallib.zig` (`base_specs ++ hy4_dfly_msl.registerSpecs()`).
+pub fn registerSpecs() []const KernelSpec {
+    return &specs_array;
+}
