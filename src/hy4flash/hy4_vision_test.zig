@@ -251,11 +251,162 @@ fn encodeTestFast8Basis(a: std.mem.Allocator, w_basis: []const f32, basis_rows: 
     return .{ .codes = codes, .scales = scales };
 }
 
+fn prewarmVisionLinearProjPipelines() void {
+    const manifest = @import("../pipeline_manifest.zig");
+    const metal = @import("../metal.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    const pipeline_cache = @import("../tensor/pipeline_cache.zig");
+    const resolve_abi = @import("../metallib_resolve_abi.zig");
+
+    const max_custom = 16;
+    const max_recipes = max_custom + 2;
+    var resolved: [max_custom]resolve_abi.Resolved = undefined;
+    var flags: [max_recipes][resolve_abi.max_fc_bools]metal.Flag = undefined;
+    var ints: [max_recipes][resolve_abi.max_fc_ints]metal.IntConstant = undefined;
+    var recipes: [max_recipes]manifest.Recipe = undefined;
+    var n_custom: usize = 0;
+    var n_recipes: usize = 0;
+
+    const addCustom = struct {
+        fn call(
+            name: []const u8,
+            ins: []const resolve_abi.RuntimeInput,
+            outs: []const resolve_abi.Dtype,
+            targs: []const resolve_abi.RuntimeTarg,
+            res_buf: *[max_custom]resolve_abi.Resolved,
+            flag_buf: *[max_recipes][resolve_abi.max_fc_bools]metal.Flag,
+            int_buf: *[max_recipes][resolve_abi.max_fc_ints]metal.IntConstant,
+            rec_buf: *[max_recipes]manifest.Recipe,
+            ci: *usize,
+            ri: *usize,
+        ) void {
+            if (ci.* >= max_custom or ri.* >= max_recipes) return;
+            const res = &res_buf[ci.*];
+            if (!resolve_abi.resolve(name, ins, outs, targs, res)) return;
+            const fslot = &flag_buf[ri.*];
+            for (res.flagSlice(), 0..) |f, i| fslot[i] = .{ .index = f.index, .value = f.value };
+            const islot = &int_buf[ri.*];
+            for (res.intSlice(), 0..) |c, i| islot[i] = .{ .index = c.index, .value = c.value };
+            rec_buf[ri.*] = .{
+                .kind = .stock_flags,
+                .function = res.fnName(),
+                .key = res.hashKey(),
+                .flags = fslot[0..res.n_flags],
+                .ints = islot[0..res.n_ints],
+            };
+            ci.* += 1;
+            ri.* += 1;
+        }
+    }.call;
+
+    const act_in = [_]resolve_abi.RuntimeInput{.{ .name = "x", .dtype = .float32 }};
+    const gemv_in = [_]resolve_abi.RuntimeInput{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "w", .dtype = .int8 },
+        .{ .name = "sc", .dtype = .float16 },
+    };
+    const nax_in = [_]resolve_abi.RuntimeInput{
+        .{ .name = "xq", .dtype = .int8 },
+        .{ .name = "xs", .dtype = .float32 },
+        .{ .name = "w", .dtype = .int8 },
+        .{ .name = "sc", .dtype = .float16 },
+        .{ .name = "M_size", .dtype = .int32, .scalar = true },
+    };
+    const sk_in = [_]resolve_abi.RuntimeInput{.{ .name = "partials", .dtype = .float32 }};
+    const t_f32 = [_]resolve_abi.RuntimeTarg{.{ .name = "T", .value = .{ .dtype = .float32 } }};
+
+    addCustom("sushi_fast8_rotate_a16", &act_in, &.{.float32}, &t_f32, &resolved, &flags, &ints, &recipes, &n_custom, &n_recipes);
+    addCustom("sushi_fast8_quant_a8", &act_in, &.{ .int8, .float32 }, &t_f32, &resolved, &flags, &ints, &recipes, &n_custom, &n_recipes);
+
+    for ([_]struct { nr: i32, bm_v: i32 }{
+        .{ .nr = 1, .bm_v = 1 },
+        .{ .nr = 1, .bm_v = 4 },
+        .{ .nr = 4, .bm_v = 1 },
+        .{ .nr = 2, .bm_v = 4 },
+    }) |g| {
+        const targs = [_]resolve_abi.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = .float32 } },
+            .{ .name = "OT", .value = .{ .dtype = .float32 } },
+            .{ .name = "G", .value = .{ .int = 128 } },
+            .{ .name = "NR", .value = .{ .int = g.nr } },
+            .{ .name = "BM_V", .value = .{ .int = g.bm_v } },
+            .{ .name = "GROUPED", .value = .{ .boolean = false } },
+        };
+        addCustom("sushi_fast8_gemv_w8a16", &gemv_in, &.{.float32}, &targs, &resolved, &flags, &ints, &recipes, &n_custom, &n_recipes);
+    }
+
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        for ([_]struct { bn: i32, split_k: bool }{
+            .{ .bn = 32, .split_k = false },
+            .{ .bn = 64, .split_k = false },
+            .{ .bn = 32, .split_k = true },
+        }) |v| {
+            const targs = [_]resolve_abi.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .float32 } },
+                .{ .name = "G", .value = .{ .int = 128 } },
+                .{ .name = "BN", .value = .{ .int = v.bn } },
+                .{ .name = "GROUPED", .value = .{ .boolean = false } },
+                .{ .name = "SPLIT_K", .value = .{ .boolean = v.split_k } },
+            };
+            addCustom("sushi_fast8_nax_verify", &nax_in, &.{.float32}, &targs, &resolved, &flags, &ints, &recipes, &n_custom, &n_recipes);
+        }
+        for ([_]struct { bm: i32, aligned_mn: bool, split_k: bool }{
+            .{ .bm = 32, .aligned_mn = true, .split_k = false },
+            .{ .bm = 64, .aligned_mn = true, .split_k = false },
+            .{ .bm = 32, .aligned_mn = false, .split_k = false },
+            .{ .bm = 64, .aligned_mn = false, .split_k = false },
+            .{ .bm = 32, .aligned_mn = true, .split_k = true },
+            .{ .bm = 64, .aligned_mn = true, .split_k = true },
+        }) |p| {
+            const targs = [_]resolve_abi.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .float32 } },
+                .{ .name = "G", .value = .{ .int = 128 } },
+                .{ .name = "BN", .value = .{ .int = 64 } },
+                .{ .name = "BM", .value = .{ .int = p.bm } },
+                .{ .name = "ALIGNED_MN", .value = .{ .boolean = p.aligned_mn } },
+                .{ .name = "HEAD", .value = .{ .boolean = false } },
+                .{ .name = "GROUPED", .value = .{ .boolean = false } },
+                .{ .name = "SPLIT_K", .value = .{ .boolean = p.split_k } },
+            };
+            addCustom("sushi_fast8_nax_prefill", &nax_in, &.{.float32}, &targs, &resolved, &flags, &ints, &recipes, &n_custom, &n_recipes);
+        }
+        const sk_targs = [_]resolve_abi.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = .float32 } },
+            .{ .name = "SK", .value = .{ .int = 8 } },
+        };
+        addCustom("sushi_fast8_splitk_reduce", &sk_in, &.{.float32}, &sk_targs, &resolved, &flags, &ints, &recipes, &n_custom, &n_recipes);
+
+        const sk_fn = "steel_gemm_splitk_nax_nt_bfloat16_float32_bm64_bn64_bk256_wm2_wn2";
+        for ([_]struct { align_n: bool, key: []const u8 }{
+            .{ .align_n = true, .key = sk_fn ++ "_align_M_t_align_N_t_align_K_n" },
+            .{ .align_n = false, .key = sk_fn ++ "_align_M_t_align_N_n_align_K_n" },
+        }) |s| {
+            flags[n_recipes][0] = .{ .index = 200, .value = true };
+            flags[n_recipes][1] = .{ .index = 201, .value = s.align_n };
+            recipes[n_recipes] = .{
+                .kind = .stock_flags,
+                .function = sk_fn,
+                .key = s.key,
+                .flags = flags[n_recipes][0..2],
+            };
+            n_recipes += 1;
+        }
+    }
+
+    if (n_recipes == 0) return;
+    const job = pipeline_cache.start(recipes[0..n_recipes], n_recipes) catch return;
+    _ = pipeline_cache.finish(job);
+}
+
 test "hy4 vision: linearProj FAST8 GPU parity on K=1152, N=4304, and padded K=4304->4352" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
+
+    // Build all cold FAST8 + BF16 Split-K NAX pipelines in parallel across CPU threads
+    // instead of stalling serially on Metal PSO specialization inside evalAll.
+    prewarmVisionLinearProjPipelines();
 
     const a = testing.allocator;
     var rng = std.Random.DefaultPrng.init(0x5649_5338);
@@ -325,24 +476,26 @@ test "hy4 vision: linearProj FAST8 GPU parity on K=1152, N=4304, and padded K=43
         defer api.free(sc_f16);
 
         // Cover W8A16 GEMV (M=1, 4) and NAX W8A8 (M=8, 32, 64) in one batched evalAll per shape.
+        // Evaluate the BF16 reference once at M=64 and slice rows for smaller M to avoid
+        // compiling 7 extra BF16 GEMV/Split-K PSOs and 26 redundant M=1 mmByRow dispatches.
         var o: Ops = .{ .s = api.stream() };
         defer o.deinit();
         const x_all = try o.own(try api.newData(x_pool.ptr, &.{ 64, @intCast(sh.k) }, .float32));
+        const y_ref_64 = try hy4_vision.linearProj(&o, x_all, w_ref, api.empty());
         var y_fast8s: [ms.len]api.Arr = undefined;
-        var y_bf16s: [ms.len]api.Arr = undefined;
-        var to_eval: [ms.len * 2]api.Arr = undefined;
+        var to_eval: [ms.len + 1]api.Arr = undefined;
         for (ms, 0..) |m, mi| {
             const x = if (m == 64) x_all else try o.slice(x_all, 0, 0, @intCast(m));
             y_fast8s[mi] = try hy4_vision.linearProj(&o, x, w_i8, sc_f16);
-            y_bf16s[mi] = try hy4_vision.linearProj(&o, x, w_ref, api.empty());
-            to_eval[mi * 2] = y_fast8s[mi];
-            to_eval[mi * 2 + 1] = y_bf16s[mi];
+            to_eval[mi] = y_fast8s[mi];
         }
+        to_eval[ms.len] = y_ref_64;
         try api.evalAll(&to_eval);
 
-        for (ms, 0..) |_, mi| {
+        const want_all = try api.data(f32, y_ref_64);
+        for (ms, 0..) |m, mi| {
             const got = try api.data(f32, y_fast8s[mi]);
-            const want = try api.data(f32, y_bf16s[mi]);
+            const want = want_all[0 .. m * sh.n];
             try testing.expectEqual(want.len, got.len);
 
             var dot: f64 = 0;

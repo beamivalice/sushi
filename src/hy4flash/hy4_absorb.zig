@@ -299,6 +299,28 @@ const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
 
 const rand_pool_len: usize = 16_381; // prime, coprime to all absorb/row dimensions
+var f32_pool: [rand_pool_len]f32 = undefined;
+var bf16_pool_005: [rand_pool_len]u16 = undefined;
+var bf16_pool_unit: [rand_pool_len]u16 = undefined;
+var rand_pools_ready = false;
+
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+fn ensureRandPools() void {
+    if (rand_pools_ready) return;
+    var prng = std.Random.DefaultPrng.init(0xab50_5eed_a11);
+    const rnd = prng.random();
+    for (&f32_pool, &bf16_pool_005, &bf16_pool_unit) |*fv, *b005, *bu| {
+        const x: f32 = @floatCast(rnd.floatNorm(f64));
+        fv.* = x;
+        b005.* = f32ToBf16(@floatCast(@as(f64, x) * 0.05));
+        bu.* = f32ToBf16(x);
+    }
+    rand_pools_ready = true;
+}
 
 fn tileFill(comptime T: type, out: []T, seed_len: usize) void {
     var filled = seed_len;
@@ -309,20 +331,42 @@ fn tileFill(comptime T: type, out: []T, seed_len: usize) void {
     }
 }
 
+fn fillFromPool(comptime T: type, out: []T, pool: *const [rand_pool_len]T, rnd: std.Random) void {
+    const seed_len = @min(out.len, rand_pool_len);
+    const off = rnd.uintLessThan(usize, rand_pool_len);
+    const first = @min(seed_len, rand_pool_len - off);
+    @memcpy(out[0..first], pool[off..][0..first]);
+    if (first < seed_len) @memcpy(out[first..seed_len], pool[0 .. seed_len - first]);
+    tileFill(T, out, seed_len);
+}
+
 fn randomBf16(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]u16 {
+    ensureRandPools();
     const out = try gpa.alloc(u16, n);
-    const seed_len = @min(n, rand_pool_len);
-    for (out[0..seed_len]) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.05)))) >> 16);
-    tileFill(u16, out, seed_len);
+    fillFromPool(u16, out, &bf16_pool_005, rnd);
+    return out;
+}
+
+fn randomBf16Unit(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]u16 {
+    ensureRandPools();
+    const out = try gpa.alloc(u16, n);
+    fillFromPool(u16, out, &bf16_pool_unit, rnd);
     return out;
 }
 
 fn randomF32(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]f32 {
+    ensureRandPools();
     const out = try gpa.alloc(f32, n);
-    const seed_len = @min(n, rand_pool_len);
-    for (out[0..seed_len]) |*v| v.* = @floatCast(rnd.floatNorm(f64));
-    tileFill(f32, out, seed_len);
+    fillFromPool(f32, out, &f32_pool, rnd);
     return out;
+}
+
+extern "c" fn memcmp(s1: [*]const u8, s2: [*]const u8, n: usize) c_int;
+
+fn expectSameBytesSlice(want: []const u8, got: []const u8) !void {
+    if (want.len != got.len or (want.len != 0 and memcmp(want.ptr, got.ptr, want.len) != 0)) {
+        try testing.expectEqualSlices(u8, want, got);
+    }
 }
 
 fn expectSameBytesNoEval(got: Arr, want: Arr) !void {
@@ -333,12 +377,12 @@ fn expectSameBytesNoEval(got: Arr, want: Arr) !void {
         .float32 => {
             const a = (try api.data(f32, want))[0..n];
             const b = (try api.data(f32, got))[0..n];
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+            try expectSameBytesSlice(std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
         },
         .bfloat16, .float16 => {
             const a = (try api.data(u16, want))[0..n];
             const b = (try api.data(u16, got))[0..n];
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+            try expectSameBytesSlice(std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
         },
         else => return error.UnsupportedDtype,
     }
@@ -459,8 +503,8 @@ fn blockGeomCase(s: api.Stream, g: Geometry, seed: u64) !void {
             for (0..hu) |h| {
                 const q_off = (h * tu + r) * lat;
                 const v_off = (h * tu + r) * vu;
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(q_ref_data[h * lat ..][0..lat]), std.mem.sliceAsBytes(q_got_data[q_off..][0..lat]));
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(v_ref_data[h * vu ..][0..vu]), std.mem.sliceAsBytes(v_got_data[v_off..][0..vu]));
+                try expectSameBytesSlice(std.mem.sliceAsBytes(q_ref_data[h * lat ..][0..lat]), std.mem.sliceAsBytes(q_got_data[q_off..][0..lat]));
+                try expectSameBytesSlice(std.mem.sliceAsBytes(v_ref_data[h * vu ..][0..vu]), std.mem.sliceAsBytes(v_got_data[v_off..][0..vu]));
             }
         }
     }
@@ -616,8 +660,8 @@ test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi
         for (0..@intCast(t)) |r| {
             const ql_ref_data = try api.data(f32, ql_refs[r]);
             const vg_ref_data = try api.data(f32, vg_refs[r]);
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ql_ref_data[0..ql_row]), std.mem.sliceAsBytes(ql_got_data[r * ql_row ..][0..ql_row]));
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(vg_ref_data[0..vg_row]), std.mem.sliceAsBytes(vg_got_data[r * vg_row ..][0..vg_row]));
+            try expectSameBytesSlice(std.mem.sliceAsBytes(ql_ref_data[0..ql_row]), std.mem.sliceAsBytes(ql_got_data[r * ql_row ..][0..ql_row]));
+            try expectSameBytesSlice(std.mem.sliceAsBytes(vg_ref_data[0..vg_row]), std.mem.sliceAsBytes(vg_got_data[r * vg_row ..][0..vg_row]));
         }
     }
 }
@@ -659,43 +703,45 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
         const suh_f16 = try o.cast(try o.own(try api.newData(suh_host.ptr, &.{hv}, .float32)), .float16);
 
         for (hg.ts) |t| {
+            var oi: Ops = .{ .s = es };
+            defer oi.deinit();
             const q_host = try randomF32(gpa, rnd, @intCast(g.heads * (t + 32) * qk));
             defer gpa.free(q_host);
             const u_host = try randomF32(gpa, rnd, @intCast(g.heads * t * g.latent));
             defer gpa.free(u_host);
-            const gate_host = try randomF32(gpa, rnd, @intCast(t * hv));
-            defer gpa.free(gate_host);
+            const gate_bits = try randomBf16Unit(gpa, rnd, @intCast(t * hv));
+            defer gpa.free(gate_bits);
 
-            const q_full = try o.own(try api.newData(q_host.ptr, &.{ g.heads, t + 32, qk }, .float32));
+            const q_full = try oi.own(try api.newData(q_host.ptr, &.{ g.heads, t + 32, qk }, .float32));
             // Non-zero offset strided slice along axis 1 (mirrors prefill span 2).
-            const q_slice = try o.slice(q_full, 1, 32, t + 32);
-            const u_f32 = try o.own(try api.newData(u_host.ptr, &.{ g.heads, t, g.latent }, .float32));
-            const gate_bf = try o.cast(try o.own(try api.newData(gate_host.ptr, &.{ t, hv }, .float32)), .bfloat16);
+            const q_slice = try oi.slice(q_full, 1, 32, t + 32);
+            const u_f32 = try oi.own(try api.newData(u_host.ptr, &.{ g.heads, t, g.latent }, .float32));
+            const gate_bf = try oi.own(try api.newData(gate_bits.ptr, &.{ t, hv }, .bfloat16));
 
             try testing.expect(wideSgApplies(es, kv_b, g, t));
             try testing.expect(wideSgGatedApplies(es, u_f32, kv_b, g, gate_bf, null));
 
-            const want_q = try o.binary(.mm, try o.slice(q_slice, 2, 0, g.nope), w_k);
-            const got_q = try o.own(try queryLatentWideSg(es, q_slice, kv_b, g));
+            const want_q = try oi.binary(.mm, try oi.slice(q_slice, 2, 0, g.nope), w_k);
+            const got_q = try oi.own(try queryLatentWideSg(es, q_slice, kv_b, g));
 
-            const want_v = try o.binary(.mm, u_f32, w_vt);
-            const got_v = try o.own(try valueOutWideSg(es, u_f32, kv_b, g));
+            const want_v = try oi.binary(.mm, u_f32, w_vt);
+            const got_v = try oi.own(try valueOutWideSg(es, u_f32, kv_b, g));
 
-            const want_vg = try o.own(try chain.gated(es, want_v, gate_bf));
-            const got_vg = try o.own(try valueOutWideSgGated(es, u_f32, kv_b, g, gate_bf));
+            const want_vg = try oi.own(try chain.gated(es, want_v, gate_bf));
+            const got_vg = try oi.own(try valueOutWideSgGated(es, u_f32, kv_b, g, gate_bf));
 
             // GatedInto (BF16) at non-zero row offset r0 = 17.
             const total_rows: c_int = t + 25;
             const r0: c_int = 17;
-            const dst_want = try o.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
-            const dst_got = try o.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
+            const dst_want = try oi.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
+            const dst_got = try oi.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
             try testing.expect(wideSgGatedApplies(es, u_f32, kv_b, g, gate_bf, dst_got));
             try chain.gatedInto(es, want_v, gate_bf, dst_want, r0);
             try valueOutWideSgGatedInto(es, u_f32, kv_b, g, gate_bf, dst_got, r0);
 
             // PreparedInto (F16 Hadamard-128) at non-zero row offset r0 = 17.
-            const prep_want = try o.own(try api.zeros(&.{ total_rows, hv }, .float16));
-            const prep_got = try o.own(try api.zeros(&.{ total_rows, hv }, .float16));
+            const prep_want = try oi.own(try api.zeros(&.{ total_rows, hv }, .float16));
+            const prep_got = try oi.own(try api.zeros(&.{ total_rows, hv }, .float16));
             try testing.expect(wideSgPreparedIntoApplies(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got));
             try chain.gatedPreparedInto(es, want_v, gate_bf, suh_f16, prep_want, r0);
             try valueOutWideSgPreparedInto(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got, r0);

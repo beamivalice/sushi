@@ -427,11 +427,17 @@ pub fn build(b: *std.Build) void {
     } else if (!bento_archs_ok) {
         bento_step.dependOn(&b.addFail("bento requires -Darchs to be unset or include qwen4 and dsv41 (sushi.metallib must include their kernels)").step);
     } else {
+        // Scope `bento`'s engine digest to the cooler pipeline arches it actually links (`qwen4`,
+        // `dsv41`) so edits to unlinked arches (e.g. `hy4flash`, `mistral5`) do not rebuild `bento`.
+        const bento_engine_digest_mod = engine_digest.addOptionsModuleForArches(b, &engine_tree, .{
+            .host_tier = false,
+            .include_test_kernels = false,
+        }, strip, &.{ "qwen4", "dsv41" });
         const bento_res = addBento(
             b,
             opts_cfg,
             archs,
-            ship_engine_digest_mod,
+            bento_engine_digest_mod,
             version_options_mod,
             device_mod,
             trellis_spec_mod,

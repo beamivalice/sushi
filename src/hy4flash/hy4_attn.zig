@@ -258,7 +258,16 @@ fn ensureGauss() void {
 fn bf16ToHostF32(dst: []f32, a: Arr) !void {
     try api.eval(a);
     const src = (try api.data(u16, a))[0..dst.len];
-    for (dst, src) |*d, u| d.* = @bitCast(@as(u32, u) << 16);
+    const V8u16 = @Vector(8, u16);
+    const V8u32 = @Vector(8, u32);
+    const V8f = @Vector(8, f32);
+    const shift16: V8u32 = @splat(16);
+    var i: usize = 0;
+    while (i + 8 <= dst.len) : (i += 8) {
+        const u: V8u32 = @as(V8u16, src[i..][0..8].*);
+        dst[i..][0..8].* = @as(V8f, @bitCast(u << shift16));
+    }
+    while (i < dst.len) : (i += 1) dst[i] = @bitCast(@as(u32, src[i]) << 16);
 }
 
 /// The largest |got - want| over the largest |want|.
@@ -344,7 +353,18 @@ const Host = struct {
     fn uploadBf16(o: *Ops, src: []const f32, shape: []const c_int) !Arr {
         const tmp = try testing.allocator.alloc(u16, src.len);
         defer testing.allocator.free(tmp);
-        for (tmp, src) |*d, v| d.* = f32ToBf16(v);
+        const V8f = @Vector(8, f32);
+        const V8u32 = @Vector(8, u32);
+        const V8u16 = @Vector(8, u16);
+        const rounding: V8u32 = @splat(0x7fff);
+        const shift16: V8u32 = @splat(16);
+        const one: V8u32 = @splat(1);
+        var i: usize = 0;
+        while (i + 8 <= src.len) : (i += 8) {
+            const u: V8u32 = @bitCast(@as(V8f, src[i..][0..8].*));
+            tmp[i..][0..8].* = @as(V8u16, @truncate((u +% rounding +% ((u >> shift16) & one)) >> shift16));
+        }
+        while (i < src.len) : (i += 1) tmp[i] = f32ToBf16(src[i]);
         return o.own(try api.newData(tmp.ptr, shape, .bfloat16));
     }
 
@@ -372,200 +392,210 @@ const Host = struct {
         };
     }
 
-    fn truthHeads(x: Host, scale: f64, keys: []const []u32, out: []f64, h0: usize, h1: usize, score_buf: []f64) void {
+    fn truthRow(x: Host, scale: f64, keys: []const []u32, out: []f64, hh: usize, hb_n: usize, l: usize, score_buf: []f64) void {
         const V4f = @Vector(4, f32);
         const V4d = @Vector(4, f64);
         const lu = x.latent;
         const ru = x.rope;
+        const l4 = lu / 4;
+        const r4 = ru / 4;
         const max_k = score_buf.len / 4;
         std.debug.assert(lu <= 512 and ru <= 64 and lu % 4 == 0 and ru % 4 == 0);
         @setRuntimeSafety(false);
 
-        var qf: [4][512]f64 = undefined;
-        var qpf: [4][64]f64 = undefined;
-        var kf: [512]f64 = undefined;
-        var pf: [64]f64 = undefined;
-        var o_blk: [4][512]f64 = undefined;
+        var qf: [4][512]f64 align(32) = undefined;
+        var qpf: [4][64]f64 align(32) = undefined;
+        var o_blk: [4][512]f64 align(32) = undefined;
 
-        var hh = h0;
-        while (hh < h1) {
-            const hb_n = @min(@as(usize, 4), h1 - hh);
-            for (0..x.t) |l| {
-                const ks = keys[l];
-                var m: [4]f64 = undefined;
-                for (0..hb_n) |b| {
-                    const ql_row = x.ql[((hh + b) * x.t + l) * lu ..][0..lu];
-                    const qp_row = x.qp[((hh + b) * x.t + l) * ru ..][0..ru];
-                    var d: usize = 0;
-                    while (d + 4 <= lu) : (d += 4) {
-                        const qv: V4d = @as(V4f, ql_row[d..][0..4].*);
-                        qf[b][d..][0..4].* = qv;
+        const ks = keys[l];
+        var m: [4]f64 = undefined;
+        for (0..hb_n) |b| {
+            const ql_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.ql[((hh + b) * x.t + l) * lu ..].ptr);
+            const q_dst: [*]V4d = @ptrCast(@alignCast(&qf[b]));
+            for (0..l4) |di| q_dst[di] = ql_src[di];
+            const qp_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.qp[((hh + b) * x.t + l) * ru ..].ptr);
+            const qp_dst: [*]V4d = @ptrCast(@alignCast(&qpf[b]));
+            for (0..r4) |di| qp_dst[di] = qp_src[di];
+            m[b] = x.sinks[hh + b];
+            @memset(o_blk[b][0..lu], 0);
+        }
+        if (hb_n == 4) {
+            const q0: [*]const V4d = @ptrCast(@alignCast(&qf[0]));
+            const q1: [*]const V4d = @ptrCast(@alignCast(&qf[1]));
+            const q2: [*]const V4d = @ptrCast(@alignCast(&qf[2]));
+            const q3: [*]const V4d = @ptrCast(@alignCast(&qf[3]));
+            const qp0: [*]const V4d = @ptrCast(@alignCast(&qpf[0]));
+            const qp1: [*]const V4d = @ptrCast(@alignCast(&qpf[1]));
+            const qp2: [*]const V4d = @ptrCast(@alignCast(&qpf[2]));
+            const qp3: [*]const V4d = @ptrCast(@alignCast(&qpf[3]));
+            const s0 = score_buf[0 * max_k ..][0..ks.len];
+            const s1 = score_buf[1 * max_k ..][0..ks.len];
+            const s2 = score_buf[2 * max_k ..][0..ks.len];
+            const s3 = score_buf[3 * max_k ..][0..ks.len];
+            for (ks, 0..) |j, ji| {
+                const kv_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kc[j * lu ..].ptr);
+                const kr_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kp[j * ru ..].ptr);
+                var a0: V4d = @splat(0);
+                var a1: V4d = @splat(0);
+                var a2: V4d = @splat(0);
+                var a3: V4d = @splat(0);
+                var di: usize = 0;
+                while (di + 4 <= l4) : (di += 4) {
+                    inline for (0..4) |u| {
+                        const kv: V4d = kv_src[di + u];
+                        a0 = @mulAdd(V4d, q0[di + u], kv, a0);
+                        a1 = @mulAdd(V4d, q1[di + u], kv, a1);
+                        a2 = @mulAdd(V4d, q2[di + u], kv, a2);
+                        a3 = @mulAdd(V4d, q3[di + u], kv, a3);
                     }
-                    while (d < lu) : (d += 1) qf[b][d] = ql_row[d];
-                    var rd: usize = 0;
-                    while (rd + 4 <= ru) : (rd += 4) {
-                        const qr: V4d = @as(V4f, qp_row[rd..][0..4].*);
-                        qpf[b][rd..][0..4].* = qr;
-                    }
-                    while (rd < ru) : (rd += 1) qpf[b][rd] = qp_row[rd];
-                    m[b] = x.sinks[hh + b];
-                    @memset(o_blk[b][0..lu], 0);
                 }
-                if (hb_n == 4) {
-                    const s0 = score_buf[0 * max_k ..][0..ks.len];
-                    const s1 = score_buf[1 * max_k ..][0..ks.len];
-                    const s2 = score_buf[2 * max_k ..][0..ks.len];
-                    const s3 = score_buf[3 * max_k ..][0..ks.len];
-                    for (ks, 0..) |j, ji| {
-                        const kc_row = x.kc[j * lu ..][0..lu];
-                        const kp_row = x.kp[j * ru ..][0..ru];
-                        var a0: V4d = @splat(0);
-                        var a1: V4d = @splat(0);
-                        var a2: V4d = @splat(0);
-                        var a3: V4d = @splat(0);
-                        var d: usize = 0;
-                        while (d + 4 <= lu) : (d += 4) {
-                            const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
-                            a0 += @as(V4d, qf[0][d..][0..4].*) * kv;
-                            a1 += @as(V4d, qf[1][d..][0..4].*) * kv;
-                            a2 += @as(V4d, qf[2][d..][0..4].*) * kv;
-                            a3 += @as(V4d, qf[3][d..][0..4].*) * kv;
-                        }
-                        var rd: usize = 0;
-                        while (rd + 4 <= ru) : (rd += 4) {
-                            const kr: V4d = @as(V4f, kp_row[rd..][0..4].*);
-                            a0 += @as(V4d, qpf[0][rd..][0..4].*) * kr;
-                            a1 += @as(V4d, qpf[1][rd..][0..4].*) * kr;
-                            a2 += @as(V4d, qpf[2][rd..][0..4].*) * kr;
-                            a3 += @as(V4d, qpf[3][rd..][0..4].*) * kr;
-                        }
-                        const v0 = @reduce(.Add, a0) * scale;
-                        const v1 = @reduce(.Add, a1) * scale;
-                        const v2 = @reduce(.Add, a2) * scale;
-                        const v3 = @reduce(.Add, a3) * scale;
-                        s0[ji] = v0;
-                        s1[ji] = v1;
-                        s2[ji] = v2;
-                        s3[ji] = v3;
-                        m[0] = @max(m[0], v0);
-                        m[1] = @max(m[1], v1);
-                        m[2] = @max(m[2], v2);
-                        m[3] = @max(m[3], v3);
+                while (di < l4) : (di += 1) {
+                    const kv: V4d = kv_src[di];
+                    a0 = @mulAdd(V4d, q0[di], kv, a0);
+                    a1 = @mulAdd(V4d, q1[di], kv, a1);
+                    a2 = @mulAdd(V4d, q2[di], kv, a2);
+                    a3 = @mulAdd(V4d, q3[di], kv, a3);
+                }
+                var ri: usize = 0;
+                while (ri + 4 <= r4) : (ri += 4) {
+                    inline for (0..4) |u| {
+                        const kr: V4d = kr_src[ri + u];
+                        a0 = @mulAdd(V4d, qp0[ri + u], kr, a0);
+                        a1 = @mulAdd(V4d, qp1[ri + u], kr, a1);
+                        a2 = @mulAdd(V4d, qp2[ri + u], kr, a2);
+                        a3 = @mulAdd(V4d, qp3[ri + u], kr, a3);
                     }
-                    var den: [4]f64 = .{
-                        @exp(@as(f64, x.sinks[hh + 0]) - m[0]),
-                        @exp(@as(f64, x.sinks[hh + 1]) - m[1]),
-                        @exp(@as(f64, x.sinks[hh + 2]) - m[2]),
-                        @exp(@as(f64, x.sinks[hh + 3]) - m[3]),
-                    };
-                    for (ks, 0..) |j, ji| {
-                        const d0 = s0[ji] - m[0];
-                        const d1 = s1[ji] - m[1];
-                        const d2 = s2[ji] - m[2];
-                        const d3 = s3[ji] - m[3];
-                        const ok0 = d0 >= -60.0;
-                        const ok1 = d1 >= -60.0;
-                        const ok2 = d2 >= -60.0;
-                        const ok3 = d3 >= -60.0;
-                        if (!(ok0 or ok1 or ok2 or ok3)) continue;
-                        const p0: f64 = if (ok0) @exp(d0) else 0;
-                        const p1: f64 = if (ok1) @exp(d1) else 0;
-                        const p2: f64 = if (ok2) @exp(d2) else 0;
-                        const p3: f64 = if (ok3) @exp(d3) else 0;
-                        den[0] += p0;
-                        den[1] += p1;
-                        den[2] += p2;
-                        den[3] += p3;
-                        const pv0: V4d = @splat(p0);
-                        const pv1: V4d = @splat(p1);
-                        const pv2: V4d = @splat(p2);
-                        const pv3: V4d = @splat(p3);
-                        const kc_row = x.kc[j * lu ..][0..lu];
-                        var d: usize = 0;
-                        if (ok0 and ok1 and ok2 and ok3) {
-                            while (d + 4 <= lu) : (d += 4) {
-                                const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
-                                o_blk[0][d..][0..4].* = @as(V4d, o_blk[0][d..][0..4].*) + pv0 * kv;
-                                o_blk[1][d..][0..4].* = @as(V4d, o_blk[1][d..][0..4].*) + pv1 * kv;
-                                o_blk[2][d..][0..4].* = @as(V4d, o_blk[2][d..][0..4].*) + pv2 * kv;
-                                o_blk[3][d..][0..4].* = @as(V4d, o_blk[3][d..][0..4].*) + pv3 * kv;
-                            }
-                        } else {
-                            while (d + 4 <= lu) : (d += 4) {
-                                const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
-                                if (ok0) o_blk[0][d..][0..4].* = @as(V4d, o_blk[0][d..][0..4].*) + pv0 * kv;
-                                if (ok1) o_blk[1][d..][0..4].* = @as(V4d, o_blk[1][d..][0..4].*) + pv1 * kv;
-                                if (ok2) o_blk[2][d..][0..4].* = @as(V4d, o_blk[2][d..][0..4].*) + pv2 * kv;
-                                if (ok3) o_blk[3][d..][0..4].* = @as(V4d, o_blk[3][d..][0..4].*) + pv3 * kv;
-                            }
+                }
+                while (ri < r4) : (ri += 1) {
+                    const kr: V4d = kr_src[ri];
+                    a0 = @mulAdd(V4d, qp0[ri], kr, a0);
+                    a1 = @mulAdd(V4d, qp1[ri], kr, a1);
+                    a2 = @mulAdd(V4d, qp2[ri], kr, a2);
+                    a3 = @mulAdd(V4d, qp3[ri], kr, a3);
+                }
+                const v0 = @reduce(.Add, a0) * scale;
+                const v1 = @reduce(.Add, a1) * scale;
+                const v2 = @reduce(.Add, a2) * scale;
+                const v3 = @reduce(.Add, a3) * scale;
+                s0[ji] = v0;
+                s1[ji] = v1;
+                s2[ji] = v2;
+                s3[ji] = v3;
+                m[0] = @max(m[0], v0);
+                m[1] = @max(m[1], v1);
+                m[2] = @max(m[2], v2);
+                m[3] = @max(m[3], v3);
+            }
+            var den: [4]f64 = .{
+                @exp(@as(f64, x.sinks[hh + 0]) - m[0]),
+                @exp(@as(f64, x.sinks[hh + 1]) - m[1]),
+                @exp(@as(f64, x.sinks[hh + 2]) - m[2]),
+                @exp(@as(f64, x.sinks[hh + 3]) - m[3]),
+            };
+            const o0: [*]V4d = @ptrCast(@alignCast(&o_blk[0]));
+            const o1: [*]V4d = @ptrCast(@alignCast(&o_blk[1]));
+            const o2: [*]V4d = @ptrCast(@alignCast(&o_blk[2]));
+            const o3: [*]V4d = @ptrCast(@alignCast(&o_blk[3]));
+            for (ks, 0..) |j, ji| {
+                const d0 = s0[ji] - m[0];
+                const d1 = s1[ji] - m[1];
+                const d2 = s2[ji] - m[2];
+                const d3 = s3[ji] - m[3];
+                const ok0 = d0 >= -60.0;
+                const ok1 = d1 >= -60.0;
+                const ok2 = d2 >= -60.0;
+                const ok3 = d3 >= -60.0;
+                if (!(ok0 or ok1 or ok2 or ok3)) continue;
+                const p0: f64 = if (ok0) @exp(d0) else 0;
+                const p1: f64 = if (ok1) @exp(d1) else 0;
+                const p2: f64 = if (ok2) @exp(d2) else 0;
+                const p3: f64 = if (ok3) @exp(d3) else 0;
+                den[0] += p0;
+                den[1] += p1;
+                den[2] += p2;
+                den[3] += p3;
+                const pv0: V4d = @splat(p0);
+                const pv1: V4d = @splat(p1);
+                const pv2: V4d = @splat(p2);
+                const pv3: V4d = @splat(p3);
+                const kv_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kc[j * lu ..].ptr);
+                var di: usize = 0;
+                if (ok0 and ok1 and ok2 and ok3) {
+                    while (di + 4 <= l4) : (di += 4) {
+                        inline for (0..4) |u| {
+                            const kv: V4d = kv_src[di + u];
+                            o0[di + u] = @mulAdd(V4d, pv0, kv, o0[di + u]);
+                            o1[di + u] = @mulAdd(V4d, pv1, kv, o1[di + u]);
+                            o2[di + u] = @mulAdd(V4d, pv2, kv, o2[di + u]);
+                            o3[di + u] = @mulAdd(V4d, pv3, kv, o3[di + u]);
                         }
                     }
-                    for (0..4) |b| {
-                        const o = out[((hh + b) * x.t + l) * lu ..][0..lu];
-                        const iv: V4d = @splat(1.0 / den[b]);
-                        var d: usize = 0;
-                        while (d + 4 <= lu) : (d += 4) o[d..][0..4].* = @as(V4d, o_blk[b][d..][0..4].*) * iv;
+                    while (di < l4) : (di += 1) {
+                        const kv: V4d = kv_src[di];
+                        o0[di] = @mulAdd(V4d, pv0, kv, o0[di]);
+                        o1[di] = @mulAdd(V4d, pv1, kv, o1[di]);
+                        o2[di] = @mulAdd(V4d, pv2, kv, o2[di]);
+                        o3[di] = @mulAdd(V4d, pv3, kv, o3[di]);
                     }
                 } else {
-                    for (ks, 0..) |j, ji| {
-                        const kc_row = x.kc[j * lu ..][0..lu];
-                        const kp_row = x.kp[j * ru ..][0..ru];
-                        var d: usize = 0;
-                        while (d + 4 <= lu) : (d += 4) kf[d..][0..4].* = @as(V4d, @as(V4f, kc_row[d..][0..4].*));
-                        while (d < lu) : (d += 1) kf[d] = kc_row[d];
-                        var rd: usize = 0;
-                        while (rd + 4 <= ru) : (rd += 4) pf[rd..][0..4].* = @as(V4d, @as(V4f, kp_row[rd..][0..4].*));
-                        while (rd < ru) : (rd += 1) pf[rd] = kp_row[rd];
-                        for (0..hb_n) |b| {
-                            var acc: V4d = @splat(0);
-                            d = 0;
-                            while (d + 4 <= lu) : (d += 4) acc += @as(V4d, qf[b][d..][0..4].*) * @as(V4d, kf[d..][0..4].*);
-                            var a: f64 = @reduce(.Add, acc);
-                            while (d < lu) : (d += 1) a += qf[b][d] * kf[d];
-                            var racc: V4d = @splat(0);
-                            rd = 0;
-                            while (rd + 4 <= ru) : (rd += 4) racc += @as(V4d, qpf[b][rd..][0..4].*) * @as(V4d, pf[rd..][0..4].*);
-                            a += @reduce(.Add, racc);
-                            while (rd < ru) : (rd += 1) a += qpf[b][rd] * pf[rd];
-                            const sv = a * scale;
-                            score_buf[b * max_k + ji] = sv;
-                            m[b] = @max(m[b], sv);
-                        }
-                    }
-                    var den: [4]f64 = undefined;
-                    for (0..hb_n) |b| den[b] = @exp(@as(f64, x.sinks[hh + b]) - m[b]);
-                    for (ks, 0..) |j, ji| {
-                        var any = false;
-                        var ps: [4]f64 = .{ 0, 0, 0, 0 };
-                        for (0..hb_n) |b| {
-                            const diff = score_buf[b * max_k + ji] - m[b];
-                            if (diff >= -60.0) {
-                                ps[b] = @exp(diff);
-                                den[b] += ps[b];
-                                any = true;
-                            }
-                        }
-                        if (!any) continue;
-                        const kc_row = x.kc[j * lu ..][0..lu];
-                        for (0..hb_n) |b| {
-                            if (ps[b] == 0) continue;
-                            const pv: V4d = @splat(ps[b]);
-                            var d: usize = 0;
-                            while (d + 4 <= lu) : (d += 4) o_blk[b][d..][0..4].* = @as(V4d, o_blk[b][d..][0..4].*) + pv * @as(V4d, @as(V4f, kc_row[d..][0..4].*));
-                            while (d < lu) : (d += 1) o_blk[b][d] += ps[b] * kc_row[d];
-                        }
-                    }
-                    for (0..hb_n) |b| {
-                        const o = out[((hh + b) * x.t + l) * lu ..][0..lu];
-                        const inv_den = 1.0 / den[b];
-                        const iv: V4d = @splat(inv_den);
-                        var d: usize = 0;
-                        while (d + 4 <= lu) : (d += 4) o[d..][0..4].* = @as(V4d, o_blk[b][d..][0..4].*) * iv;
-                        while (d < lu) : (d += 1) o[d] = o_blk[b][d] * inv_den;
+                    while (di < l4) : (di += 1) {
+                        const kv: V4d = kv_src[di];
+                        if (ok0) o0[di] = @mulAdd(V4d, pv0, kv, o0[di]);
+                        if (ok1) o1[di] = @mulAdd(V4d, pv1, kv, o1[di]);
+                        if (ok2) o2[di] = @mulAdd(V4d, pv2, kv, o2[di]);
+                        if (ok3) o3[di] = @mulAdd(V4d, pv3, kv, o3[di]);
                     }
                 }
             }
-            hh += hb_n;
+            for (0..4) |b| {
+                const od: [*]align(@alignOf(f64)) V4d = @ptrCast(out[((hh + b) * x.t + l) * lu ..].ptr);
+                const os: [*]const V4d = @ptrCast(@alignCast(&o_blk[b]));
+                const iv: V4d = @splat(1.0 / den[b]);
+                for (0..l4) |di| od[di] = os[di] * iv;
+            }
+        } else {
+            for (ks, 0..) |j, ji| {
+                const kv_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kc[j * lu ..].ptr);
+                const kr_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kp[j * ru ..].ptr);
+                for (0..hb_n) |b| {
+                    const q_ptr: [*]const V4d = @ptrCast(@alignCast(&qf[b]));
+                    const qp_ptr: [*]const V4d = @ptrCast(@alignCast(&qpf[b]));
+                    var acc: V4d = @splat(0);
+                    for (0..l4) |di| acc = @mulAdd(V4d, q_ptr[di], @as(V4d, kv_src[di]), acc);
+                    for (0..r4) |di| acc = @mulAdd(V4d, qp_ptr[di], @as(V4d, kr_src[di]), acc);
+                    const sv = @reduce(.Add, acc) * scale;
+                    score_buf[b * max_k + ji] = sv;
+                    m[b] = @max(m[b], sv);
+                }
+            }
+            var den: [4]f64 = undefined;
+            for (0..hb_n) |b| den[b] = @exp(@as(f64, x.sinks[hh + b]) - m[b]);
+            for (ks, 0..) |j, ji| {
+                var any = false;
+                var ps: [4]f64 = .{ 0, 0, 0, 0 };
+                for (0..hb_n) |b| {
+                    const diff = score_buf[b * max_k + ji] - m[b];
+                    if (diff >= -60.0) {
+                        ps[b] = @exp(diff);
+                        den[b] += ps[b];
+                        any = true;
+                    }
+                }
+                if (!any) continue;
+                const kv_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kc[j * lu ..].ptr);
+                for (0..hb_n) |b| {
+                    if (ps[b] == 0) continue;
+                    const pv: V4d = @splat(ps[b]);
+                    const o_ptr: [*]V4d = @ptrCast(@alignCast(&o_blk[b]));
+                    for (0..l4) |di| o_ptr[di] = @mulAdd(V4d, pv, @as(V4d, kv_src[di]), o_ptr[di]);
+                }
+            }
+            for (0..hb_n) |b| {
+                const od: [*]align(@alignOf(f64)) V4d = @ptrCast(out[((hh + b) * x.t + l) * lu ..].ptr);
+                const os: [*]const V4d = @ptrCast(@alignCast(&o_blk[b]));
+                const iv: V4d = @splat(1.0 / den[b]);
+                for (0..l4) |di| od[di] = os[di] * iv;
+            }
         }
     }
 
@@ -577,14 +607,23 @@ const Host = struct {
         var max_k: usize = 1;
         for (keys) |ks| max_k = @max(max_k, ks.len);
         const work = x.h * x.t * max_k;
+        const n_hb = (x.h + 3) / 4;
+        const total_tasks = n_hb * x.t;
         const cpu = std.Thread.getCpuCount() catch 8;
-        const max_threads: usize = @min(cpu, 16);
-        const n_threads: usize = if (work >= 32_768 and x.h >= 8) @min(x.h / 4, max_threads) else 1;
+        const max_threads: usize = @min(cpu, 32);
+        const n_threads: usize = if (work >= 32_768 and total_tasks >= 2) @min(total_tasks, max_threads) else 1;
         const stride = 4 * max_k;
         if (n_threads <= 1) {
             const score = try testing.allocator.alloc(f64, stride);
             defer testing.allocator.free(score);
-            x.truthHeads(scale, keys, out, 0, x.h, score);
+            for (0..x.t) |l| {
+                var hh: usize = 0;
+                while (hh < x.h) {
+                    const hb_n = @min(@as(usize, 4), x.h - hh);
+                    x.truthRow(scale, keys, out, hh, hb_n, l, score);
+                    hh += hb_n;
+                }
+            }
             return out;
         }
         const Ctx = struct {
@@ -592,28 +631,41 @@ const Host = struct {
             scale: f64,
             keys: []const []u32,
             out: []f64,
-            h0: usize,
-            h1: usize,
+            n_hb: usize,
+            total_tasks: usize,
+            next_task: *std.atomic.Value(usize),
             score: []f64,
             fn run(ctx: *@This()) void {
-                ctx.x.truthHeads(ctx.scale, ctx.keys, ctx.out, ctx.h0, ctx.h1, ctx.score);
+                while (true) {
+                    const task = ctx.next_task.fetchAdd(1, .monotonic);
+                    if (task >= ctx.total_tasks) break;
+                    // Order row-major so peer threads working on the same row hit the same key rows in cache.
+                    const l = task / ctx.n_hb;
+                    const hb_idx = task % ctx.n_hb;
+                    const hh = hb_idx * 4;
+                    const hb_n = @min(@as(usize, 4), ctx.x.h - hh);
+                    ctx.x.truthRow(ctx.scale, ctx.keys, ctx.out, hh, hb_n, l, ctx.score);
+                }
             }
         };
         const scores = try testing.allocator.alloc(f64, n_threads * stride);
         defer testing.allocator.free(scores);
-        var ctxs: [16]Ctx = undefined;
-        var threads: [15]std.Thread = undefined;
+        var next_task = std.atomic.Value(usize).init(0);
+        var ctxs: [32]Ctx = undefined;
+        var threads: [31]std.Thread = undefined;
         var spawned: usize = 0;
         defer for (threads[0..spawned]) |th| th.join();
-        const per = (x.h + n_threads - 1) / n_threads;
         for (0..n_threads) |ti| {
-            const h0 = ti * per;
-            const h1 = @min(x.h, h0 + per);
-            if (h0 >= h1) {
-                ctxs[ti] = .{ .x = x, .scale = scale, .keys = keys, .out = out, .h0 = h0, .h1 = h0, .score = scores[ti * stride ..][0..stride] };
-                continue;
-            }
-            ctxs[ti] = .{ .x = x, .scale = scale, .keys = keys, .out = out, .h0 = h0, .h1 = h1, .score = scores[ti * stride ..][0..stride] };
+            ctxs[ti] = .{
+                .x = x,
+                .scale = scale,
+                .keys = keys,
+                .out = out,
+                .n_hb = n_hb,
+                .total_tasks = total_tasks,
+                .next_task = &next_task,
+                .score = scores[ti * stride ..][0..stride],
+            };
             if (ti + 1 < n_threads) {
                 threads[spawned] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[ti]});
                 spawned += 1;

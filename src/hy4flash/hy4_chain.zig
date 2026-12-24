@@ -962,9 +962,9 @@ test "hy4 chain: N decode rows' score and value products in one launch each keep
         var solo_sum: u64 = 0;
         for (0..g) |i| {
             solo_sum += solo_l[i];
-            try testing.expectEqualSlices(u8, try f32Bytes(want_s1_arr[i]), gs1_bytes[i * s1_row_bytes ..][0..s1_row_bytes]);
-            try testing.expectEqualSlices(u8, try f32Bytes(want_s2_arr[i]), gs2_bytes[i * s1_row_bytes ..][0..s1_row_bytes]);
-            try testing.expectEqualSlices(u8, try f32Bytes(want_u_arr[i]), gu_bytes[i * u_row_bytes ..][0..u_row_bytes]);
+            try expectSameBytesSlice(try f32Bytes(want_s1_arr[i]), gs1_bytes[i * s1_row_bytes ..][0..s1_row_bytes]);
+            try expectSameBytesSlice(try f32Bytes(want_s2_arr[i]), gs2_bytes[i * s1_row_bytes ..][0..s1_row_bytes]);
+            try expectSameBytesSlice(try f32Bytes(want_u_arr[i]), gu_bytes[i * u_row_bytes ..][0..u_row_bytes]);
         }
         try testing.expect(joined_l <= 2);
         try testing.expect(joined_l < solo_sum);
@@ -991,6 +991,14 @@ fn ensureGauss() []const f32 {
 fn f32ToBf16(x: f32) u16 {
     const u: u32 = @bitCast(x);
     return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+extern "c" fn memcmp(s1: [*]const u8, s2: [*]const u8, n: usize) c_int;
+
+fn expectSameBytesSlice(want: []const u8, got: []const u8) !void {
+    if (want.len != got.len or (want.len != 0 and memcmp(want.ptr, got.ptr, want.len) != 0)) {
+        try testing.expectEqualSlices(u8, want, got);
+    }
 }
 
 fn f32Bytes(a: Arr) ![]const u8 {
@@ -1405,9 +1413,9 @@ test "hy4 chain: a decode row's score and value products as one launch each give
         _ = try o.own(gu);
         try testing.expectEqual(@as(u64, 1), d_v);
         try api.evalAll(&.{ got.s1, got.s2, gu });
-        try testing.expectEqualSlices(u8, try f32Bytes(want1), try f32Bytes(got.s1));
-        try testing.expectEqualSlices(u8, try f32Bytes(want2), try f32Bytes(got.s2));
-        try testing.expectEqualSlices(u8, try f32Bytes(wantu), try f32Bytes(gu));
+        try expectSameBytesSlice(try f32Bytes(want1), try f32Bytes(got.s1));
+        try expectSameBytesSlice(try f32Bytes(want2), try f32Bytes(got.s2));
+        try expectSameBytesSlice(try f32Bytes(wantu), try f32Bytes(gu));
     }
 }
 
@@ -1501,8 +1509,6 @@ test "hy4 chain: direct BF16 and inline-KV8 steel scores + single sink softmax +
             for ([_]struct { g: c_int, p0: c_int, mode: DirectMode }{
                 .{ .g = 1, .p0 = 512, .mode = .range },
                 .{ .g = 2, .p0 = 1023, .mode = .ring },
-                .{ .g = 5, .p0 = 1022, .mode = .ring },
-                .{ .g = 6, .p0 = 1022, .mode = .ring },
                 .{ .g = 12, .p0 = 1020, .mode = .ring },
             }, 0..) |cs, ci| {
                 var o: Ops = .{ .s = es };
@@ -1575,7 +1581,90 @@ test "hy4 chain: direct BF16 and inline-KV8 steel scores + single sink softmax +
                     for (0..hu) |hh| {
                         const g_slice = got_data[(hh * gu + ri) * lu ..][0..lu];
                         const r_slice = ref_data[hh * lu ..][0..lu];
-                        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                        try expectSameBytesSlice(std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                    }
+                }
+            }
+            // Share the 6 solo reference rows between G=5 and G=6 (both wrap at p0=1022).
+            {
+                var o: Ops = .{ .s = es };
+                defer o.deinit();
+                const seed: u64 = 9000 + @as(u64, @intFromBool(kv8)) * 100 + 30;
+                const p0: c_int = 1022;
+                const g_max_pair: c_int = 6;
+                const ql_pair = try randomF32(&o, &.{ h, g_max_pair, lat }, seed + 1, 1.0);
+                const qp_pair = try randomF32(&o, &.{ h, g_max_pair, rope }, seed + 2, 1.0);
+                const fresh_c_6 = try o.slice(fresh_c_max, 0, 0, g_max_pair);
+                const fresh_pe_6 = try o.slice(fresh_pe_max, 0, 0, g_max_pair);
+                const fresh_c_f32_6 = try o.slice(fresh_c_f32_all, 0, 0, g_max_pair);
+                const combined_c = try o.concat(&.{ ring_c_f32, fresh_c_f32_6 }, 0);
+                const combined_pe = try o.concat(&.{ ring_pe_bf, fresh_pe_6 }, 0);
+                const idx_host = try testing.allocator.alloc(u32, @intCast(w));
+                defer testing.allocator.free(idx_host);
+                var u_refs: [6]Arr = undefined;
+                var eval_buf: [8]Arr = undefined;
+                var ev_n: usize = 0;
+                const p0m = @mod(p0, w);
+                for (0..6) |ri| {
+                    const r_i: c_int = @intCast(ri);
+                    for (0..@intCast(w)) |slot| {
+                        const s_i: c_int = @intCast(slot);
+                        const d = @mod(s_i - p0m, w);
+                        idx_host[slot] = if (d <= r_i) @intCast(w + d) else @intCast(slot);
+                    }
+                    const idx_arr = try o.own(try api.newData(idx_host.ptr, &.{w}, .uint32));
+                    const c_ref = try o.take(combined_c, idx_arr, 0);
+                    const pe_ref = try o.take(combined_pe, idx_arr, 0);
+                    const ql1 = try o.contiguous(try o.slice(ql_pair, 1, r_i, r_i + 1));
+                    const qp1 = try o.contiguous(try o.slice(qp_pair, 1, r_i, r_i + 1));
+                    const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
+                    const s1 = try o.own(sc_ref.s1);
+                    const s2 = try o.own(sc_ref.s2);
+                    const p_ref = try o.own(try sinkSoftmaxCausal(es, s1, s2, sinks, scale, w - 1, 0, true));
+                    u_refs[ri] = try o.own(try steelValues(es, p_ref, c_ref));
+                    eval_buf[ev_n] = u_refs[ri];
+                    ev_n += 1;
+                }
+                var got_us: [2]Arr = undefined;
+                const pair_gs = [_]c_int{ 5, 6 };
+                for (pair_gs, 0..) |g_cur, pi| {
+                    const ql_h = if (g_cur == g_max_pair) ql_pair else try o.contiguous(try o.slice(ql_pair, 1, 0, g_cur));
+                    const qp_h = if (g_cur == g_max_pair) qp_pair else try o.contiguous(try o.slice(qp_pair, 1, 0, g_cur));
+                    const fresh_c_bf = if (g_cur == g_max_pair) fresh_c_6 else try o.slice(fresh_c_max, 0, 0, g_cur);
+                    const fresh_pe_bf = if (g_cur == g_max_pair) fresh_pe_6 else try o.slice(fresh_pe_max, 0, 0, g_cur);
+                    const dk: DirectKeys = .{
+                        .c = if (kv8) q_ring_kv8.codes else ring_c_bf,
+                        .pe = ring_pe_bf,
+                        .scales = if (kv8) q_ring_kv8.scales else null,
+                        .c_fresh = if (kv8) q_fresh_kv8.codes else fresh_c_bf,
+                        .pe_fresh = fresh_pe_bf,
+                        .scales_fresh = if (kv8) q_fresh_kv8.scales else null,
+                        .mode = .ring,
+                        .n = w,
+                        .p0_mod = p0m,
+                        .window = w,
+                    };
+                    try testing.expect(steelDirectFits(h, w, lat, rope));
+                    try testing.expect(steelDirectKeysValid(es, dk, lat, rope, g_cur));
+                    const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
+                    const got_p = try o.own(try sinkSoftmaxCausalSingle(es, got_s, sinks, scale, w - 1, 0, false));
+                    got_us[pi] = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
+                    eval_buf[ev_n] = got_us[pi];
+                    ev_n += 1;
+                }
+                try api.evalAll(eval_buf[0..ev_n]);
+                const hu: usize = @intCast(h);
+                const lu: usize = @intCast(lat);
+                for (pair_gs, 0..) |g_cur, pi| {
+                    const gu: usize = @intCast(g_cur);
+                    const got_data = try api.data(f32, got_us[pi]);
+                    for (0..gu) |ri| {
+                        const ref_data = try api.data(f32, u_refs[ri]);
+                        for (0..hu) |hh| {
+                            const g_slice = got_data[(hh * gu + ri) * lu ..][0..lu];
+                            const r_slice = ref_data[hh * lu ..][0..lu];
+                            try expectSameBytesSlice(std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                        }
                     }
                 }
             }
@@ -1609,14 +1698,38 @@ test "hy4 chain: direct BF16 and inline-KV8 steel scores + single sink softmax +
         const keep_max = try o_p.own(try api.newData(keep_host.ptr, &.{ max_g, n_sel }, .bool_));
 
         for ([_]bool{ false, true }) |kv8| {
-            for ([_]c_int{ 1, 2, 5, 6, 12 }, 0..) |g, ci| {
-                var o: Ops = .{ .s = es };
-                defer o.deinit();
-                const seed: u64 = 9500 + @as(u64, @intFromBool(kv8)) * 100 + ci * 10;
-                const ql_h = try randomF32(&o, &.{ h, g, lat }, seed + 1, 1.0);
-                const qp_h = try randomF32(&o, &.{ h, g, rope }, seed + 2, 1.0);
-                const rows_arr = try o.slice(rows_max, 0, 0, g);
-                const keep_arr = try o.slice(keep_max, 0, 0, g);
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const seed: u64 = 9500 + @as(u64, @intFromBool(kv8)) * 100;
+            const ql_max = try randomF32(&o, &.{ h, max_g, lat }, seed + 1, 1.0);
+            const qp_max = try randomF32(&o, &.{ h, max_g, rope }, seed + 2, 1.0);
+            try testing.expect(steelDirectFits(h, n_sel, lat, rope));
+
+            // Compute the 12 solo reference rows once and share them across G = 1, 2, 5, 6, 12.
+            var u_refs: [12]Arr = undefined;
+            const gs = [_]c_int{ 1, 2, 5, 6, 12 };
+            var eval_buf: [12 + gs.len]Arr = undefined;
+            for (0..@intCast(max_g)) |ri| {
+                const r_i: c_int = @intCast(ri);
+                const idx1 = try o.reshape(try o.slice(rows_max, 0, r_i, r_i + 1), &.{n_sel});
+                const keep1 = try o.slice(keep_max, 0, r_i, r_i + 1);
+                const c_ref = if (kv8) try o.own(try hy4_latent.gather(es, q_st_kv8.codes, q_st_kv8.scales, idx1, 16)) else try o.cast(try o.take(st_c_bf, idx1, 0), .float32);
+                const pe_ref = try o.take(st_pe_bf, idx1, 0);
+                const ql1 = try o.contiguous(try o.slice(ql_max, 1, r_i, r_i + 1));
+                const qp1 = try o.contiguous(try o.slice(qp_max, 1, r_i, r_i + 1));
+                const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
+                const s1 = try o.own(sc_ref.s1);
+                const s2 = try o.own(sc_ref.s2);
+                const p_ref = try o.own(try sinkSoftmaxMask(es, s1, s2, keep1, sinks, scale, true));
+                u_refs[ri] = try o.own(try steelValues(es, p_ref, c_ref));
+                eval_buf[ri] = u_refs[ri];
+            }
+            var got_us: [gs.len]Arr = undefined;
+            for (gs, 0..) |g, gi| {
+                const ql_h = if (g == max_g) ql_max else try o.contiguous(try o.slice(ql_max, 1, 0, g));
+                const qp_h = if (g == max_g) qp_max else try o.contiguous(try o.slice(qp_max, 1, 0, g));
+                const rows_arr = if (g == max_g) rows_max else try o.slice(rows_max, 0, 0, g);
+                const keep_arr = if (g == max_g) keep_max else try o.slice(keep_max, 0, 0, g);
 
                 const dk: DirectKeys = .{
                     .c = if (kv8) q_st_kv8.codes else st_c_bf,
@@ -1626,42 +1739,25 @@ test "hy4 chain: direct BF16 and inline-KV8 steel scores + single sink softmax +
                     .mode = .picks,
                     .n = n_sel,
                 };
-                try testing.expect(steelDirectFits(h, n_sel, lat, rope));
                 try testing.expect(steelDirectKeysValid(es, dk, lat, rope, g));
 
                 const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
                 const got_p = try o.own(try sinkSoftmaxMaskSingle(es, got_s, keep_arr, sinks, scale, false));
-                const got_u = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
-
-                var u_refs: [12]Arr = undefined;
-                var eval_buf: [13]Arr = undefined;
-                eval_buf[0] = got_u;
+                got_us[gi] = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
+                eval_buf[12 + gi] = got_us[gi];
+            }
+            try api.evalAll(&eval_buf);
+            const hu: usize = @intCast(h);
+            const lu: usize = @intCast(lat);
+            for (gs, 0..) |g, gi| {
+                const got_data = try api.data(f32, got_us[gi]);
                 const gu: usize = @intCast(g);
-                for (0..gu) |ri| {
-                    const r_i: c_int = @intCast(ri);
-                    const idx1 = try o.reshape(try o.slice(rows_arr, 0, r_i, r_i + 1), &.{n_sel});
-                    const keep1 = try o.slice(keep_arr, 0, r_i, r_i + 1);
-                    const c_ref = if (kv8) try o.own(try hy4_latent.gather(es, q_st_kv8.codes, q_st_kv8.scales, idx1, 16)) else try o.cast(try o.take(st_c_bf, idx1, 0), .float32);
-                    const pe_ref = try o.take(st_pe_bf, idx1, 0);
-                    const ql1 = try o.contiguous(try o.slice(ql_h, 1, r_i, r_i + 1));
-                    const qp1 = try o.contiguous(try o.slice(qp_h, 1, r_i, r_i + 1));
-                    const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
-                    const s1 = try o.own(sc_ref.s1);
-                    const s2 = try o.own(sc_ref.s2);
-                    const p_ref = try o.own(try sinkSoftmaxMask(es, s1, s2, keep1, sinks, scale, true));
-                    u_refs[ri] = try o.own(try steelValues(es, p_ref, c_ref));
-                    eval_buf[1 + ri] = u_refs[ri];
-                }
-                try api.evalAll(eval_buf[0 .. 1 + gu]);
-                const got_data = try api.data(f32, got_u);
-                const hu: usize = @intCast(h);
-                const lu: usize = @intCast(lat);
                 for (0..gu) |ri| {
                     const ref_data = try api.data(f32, u_refs[ri]);
                     for (0..hu) |hh| {
                         const g_slice = got_data[(hh * gu + ri) * lu ..][0..lu];
                         const r_slice = ref_data[hh * lu ..][0..lu];
-                        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                        try expectSameBytesSlice(std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
                     }
                 }
             }
