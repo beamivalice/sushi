@@ -1675,8 +1675,17 @@ test "engine: a wide forward's cap is lifted by its model's next narrow forward 
         try route.liftWide(&a, 1 << 20);
     }
     try std.testing.expectEqual(route.BudgetSlot{}, a);
+    try std.testing.expectEqual(@as(?*route.BudgetSlot, null), route.test_hooks.budgetSlotPtr().*);
     const turn = route.turnToModel(true, &a);
     defer turn.end();
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), core.poolLimit());
+
+    // Lifting a slot while it owns `budget_slot` releases `budget_slot` too so no dangling pointer stays in force.
+    try route.budgetWide(&a, 1 << 20);
+    try std.testing.expectEqual(&a, route.test_hooks.budgetSlotPtr().*.?);
+    try route.liftWide(&a, std.math.maxInt(u64));
+    try std.testing.expectEqual(route.BudgetSlot{}, a);
+    try std.testing.expectEqual(@as(?*route.BudgetSlot, null), route.test_hooks.budgetSlotPtr().*);
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), core.poolLimit());
 }
 

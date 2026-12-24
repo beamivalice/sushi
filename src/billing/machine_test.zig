@@ -57,10 +57,16 @@ const wiredLimitFloor = machine.wiredLimitFloor;
 const wiredMarginRefusal = machine.wiredMarginRefusal;
 const wiredUnplannedBytes = machine.wiredUnplannedBytes;
 
-test "Ceiling.unheld: the unplanned bytes count once, in a declared limit's floor or beside the working set" {
+test "Ceiling.unheld: holds off only GPU floor plus slack when no limit is declared, ignoring wired margin" {
     const t = std.testing;
-    const c: machine.Ceiling = .{ .total_ram = 128 << 30, .unplanned = 2 << 30, .working_set = 107 << 30 };
-    try t.expectEqual(@as(u64, 2 << 30), c.unheld());
+    const c: machine.Ceiling = .{
+        .total_ram = 128 << 30,
+        .margin = 10 << 30,
+        .gpu_floor = 1 << 30,
+        .unplanned = 10 << 30,
+        .working_set = 107 << 30,
+    };
+    try t.expectEqual((@as(u64, 1 << 30)) + machine.GPU_FLOOR_SLACK_BYTES, c.unheld());
     var declared = c;
     declared.declared = 110 << 30;
     try t.expectEqual(@as(u64, 0), declared.unheld());

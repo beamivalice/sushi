@@ -276,7 +276,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     if (!config.longCtxGated()) {
         const chunk: u64 = bills_ledger.pinPrefillChunk(config);
         const ctx_tokens: u64 = bills_ledger.getEffectiveContextLength(config);
-        const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
+        const ceiling = bills_policy.liveCeiling(config, active_mem);
         // `statePerTokenBilled` is 0 off qwen4_exp.
         const ctx_kv: u64 = (bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| bills_policy.statePerTokenBilled(config)) *|
             ctx_tokens +| bills_policy.slotRingBytes(config, kv_bits);
@@ -330,7 +330,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     config.prefix_cache.setResolvedRamBytes(plan.budget);
     if (revise.quiet) return plan.budget;
     // With no declared limit, say so when free RAM binds below the working set right now, but do not shrink the budget.
-    const runtime: u64 = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
+    const runtime: u64 = bills_policy.liveCeiling(config, active_mem);
     if (runtime < planning) {
         const free_gb = @as(f64, @floatFromInt(runtime -| active_mem)) / (1024.0 * 1024.0 * 1024.0);
         log.info("[hot-cache] budget {d} MB (the working set); free at load {d:.1} GB — admission will evict as needed\n", .{ plan.budget >> 20, free_gb });

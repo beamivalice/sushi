@@ -955,7 +955,7 @@ pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
 /// checkpoint's own maximum.
 pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     const active_mem: usize = gpu_mem.activeBytes();
-    return memoryContextAt(config, bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config));
+    return memoryContextAt(config, bills_policy.liveCeiling(config, active_mem), bills_machine.promisedActive(active_mem, config));
 }
 
 /// `computeMemoryContext` at one reading of the ceiling and active memory.
@@ -1058,7 +1058,7 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
 /// The sizer's width for this model right now, without pinning it.
 pub fn sizerPrefillChunkNow(config: *const model_mod.ModelConfig) u32 {
     const active_now: usize = gpu_mem.activeBytes();
-    const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_now));
+    const ceiling = bills_policy.liveCeiling(config, active_now);
     const active_mem: usize = bills_machine.promisedActive(active_now, config);
     const kv_bits: u64 = bills_policy.defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
@@ -1069,7 +1069,7 @@ pub fn sizerPrefillChunkNow(config: *const model_mod.ModelConfig) u32 {
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
         const active_now: usize = gpu_mem.activeBytes();
-        const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_now));
+        const ceiling = bills_policy.liveCeiling(config, active_now);
         const active_mem: usize = bills_machine.promisedActive(active_now, config);
         const kv_bits: u64 = bills_policy.defaultKvBits(config);
         const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
@@ -1168,7 +1168,7 @@ pub fn ssdFirstSessionKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64
 }
 
 pub fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
-    const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
+    const ceiling = bills_policy.liveCeiling(config, active_mem);
     if (bills_policy.billedAutoContext(config)) return bills_policy.billedAdvertisedContext(config, memoryContextAtChunk(config, kv_bits, ceiling, active_mem, chunk));
     return bills_policy.resolvedContextForLoad(
         bills_policy.manualContext(config),

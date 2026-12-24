@@ -94,7 +94,7 @@ Supporting modules:
 
 - `pinAutoContext` freezes auto-context once at load (`auto_ctx_safety_pct = 93%`, rounded down to `1024`-token boundaries, `MIN_USEFUL_AUTO_CONTEXT = 1024`; explicit `--ctx-size` outranks `model-settings.json` `ctx_size` and auto-context).
 - On per-request chunking archs (`perRequestPrefillChunkEnabled`, off whenever `static_prefill_chunk != 0`), admission picks the widest rung whose full bill fits (`requestPrefillPick`) and `adaptivePrefillWidth` steps down across chunk boundaries against `prefillHeadroomNow` (widening only after `PREFILL_WIDEN_PROBES = 2` supporting probes and `adaptivePrefillWidenStillFits`).
-- `mistral5` (Cooler-only, off-ledger) uses `mistral5_bill.prefillChunkCap` inside `resolvePrefillChunk` / `warmChunkAdmitted` for its load-time width, then the per-request rules above, all read under `policy.liveCeiling`.
+- `mistral5` (Cooler-only, off-ledger) uses `mistral5_bill.prefillChunkCap` inside `resolvePrefillChunk` / `warmChunkAdmitted` for its load-time width, then the per-request rules above (`row_caps`, `chunk_growth_bytes`, `room_after`), all read under `policy.liveCeiling` (along with load-time off-ledger sizers `computeMemoryContext`, `sizerPrefillChunkNow`, `pinPrefillChunk`, `ramFirstContextForLoad`, and `prefixCacheMemForLoad`). `Ceiling.unheld()` subtracts only `gpu_floor + 512 MiB` when no `iogpu.wired_limit_mb` is declared, ignoring `--wired-margin-gib`.
 
 ### Prefix cache & SSD writer budgets
 

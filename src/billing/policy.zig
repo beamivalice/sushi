@@ -1329,7 +1329,7 @@ pub fn transferHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u6
 pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     const own = @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
-    return headroomFrom(config, effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config) -| own, transferBytes().load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, liveCeiling(config, active_mem), bills_machine.promisedActive(active_mem, config) -| own, transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// What admission compares a request's bill against: the live headroom, plus the parked bytes the bill holds itself

@@ -175,10 +175,11 @@ pub const Ceiling = struct {
         return wiredLimitFloor(c.declared, c.total_ram, c.unplanned);
     }
 
-    /// The unplanned bytes a live check does not already hold off: all of them where no limit is declared, since the
-    /// working set is shared with the other processes' GPU memory.
+    /// The other-process GPU memory (plus slack) a live check does not already hold off where no limit is declared,
+    /// since the working set is shared with it. Excludes `--wired-margin-gib` (`c.margin`), which only applies to a
+    /// declared `iogpu.wired_limit_mb`.
     pub fn unheld(c: Ceiling) u64 {
-        return if (c.floor() == null) c.unplanned else 0;
+        return if (c.floor() == null) c.gpu_floor +| GPU_FLOOR_SLACK_BYTES else 0;
     }
 
     /// What sets the unplanned bytes, for a text that names it.

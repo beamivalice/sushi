@@ -643,6 +643,24 @@ test "an arch off the ledger prices a chunk in the room its pool cap leaves: the
         try testing.expectEqual(c.room, bills_policy.headroomNow(&cfg, 0).bound());
         try testing.expectEqual(c.room, bills.admissionAvailableNow(&cfg));
     }
+
+    // Load-time off-ledger sizers all route through `liveCeiling`, ignoring `--wired-margin-gib` when no wired limit is declared.
+    const was_margin = (Machine{ .total = 128 * GiB, .wired_mb = 0, .margin = 16 * GiB, .avail = 20 * GiB, .gpu_floor = GiB }).pin();
+    defer _ = was_margin.pin();
+    var m5_cfg: model_mod.ModelConfig = .{ .model_type = "mistral5", .num_attention_heads = 24, .head_dim = 256, .max_position_embeddings = 131_072 };
+    const want_ceil = bills_policy.liveCeiling(&m5_cfg, 100 * GiB);
+    try testing.expectEqual(105 * GiB + GiB / 2, want_ceil);
+    try testing.expectEqual(bills_ledger.memoryContextAt(&m5_cfg, want_ceil, 100 * GiB), bills_ledger.computeMemoryContext(&m5_cfg));
+    try testing.expectEqual(
+        bills_ledger.billedPrefillChunk(&m5_cfg, bills_policy.defaultKvBits(&m5_cfg), want_ceil, 100 * GiB, bills_ledger.sizerCtxKvBytes(&m5_cfg, bills_policy.defaultKvBits(&m5_cfg)), bills_policy.legacyPrefixCacheAsk(&m5_cfg), 0),
+        bills_ledger.sizerPrefillChunkNow(&m5_cfg),
+    );
+    const pinned = bills_ledger.pinPrefillChunk(&m5_cfg);
+    try testing.expectEqual(bills_ledger.sizerPrefillChunkNow(&m5_cfg), pinned);
+    try testing.expectEqual(
+        bills_ledger.advertisedContextAt(&m5_cfg, bills_policy.defaultKvBits(&m5_cfg), want_ceil, 100 * GiB, pinned),
+        bills_ledger.ramFirstContextForLoad(&m5_cfg, bills_policy.defaultKvBits(&m5_cfg), 100 * GiB, pinned),
+    );
 }
 
 test "a Qwen request commits the cache its admitted width reserves, not the default chunk's" {

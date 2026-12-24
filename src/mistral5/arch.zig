@@ -400,6 +400,8 @@ pub const billing_traits = traits.make(traits.BillingTraits, .{
     .load_warmup = bill.loadWarmup,
     .prefill_chunk_cap = bill.prefillChunkCap,
     .request_bill = bill.requestBill,
+    .chunk_growth_bytes = bill.chunkGrowthBytes,
+    .room_after = bill.roomAfter,
     .session_bytes = sessionBytes,
     .slot_ring = slotRing,
     .transient_reserve = transientReserve,
@@ -435,6 +437,7 @@ pub const host_prefix_traits: PrefixTypes = traits.make(
 pub const prefix_traits = traits.make(PrefixTypes, .{
     .restore_point_model = prefix.restorePointModel,
     .checkpoint_max = prefix.checkpointMax,
+    .row_caps = prefix.rowCaps,
     .bind_rows = prefix.bindRows,
     .entry_checkpoint_max = prefix.entryCheckpointMax,
     .lean_points = prefix.leanPoints,
@@ -814,7 +817,7 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
         }
     }
     const terms = bill.ledgerTermsForWithMtp(c, 8, 1, 0, false);
-    try t.expectEqual(terms.at(52) + bill.prefillScratchBytesFor(c, 51, false), bill.requestBill(&config, 51, 1, 8, 64, .{}).?);
+    try t.expectEqual(terms.at(52) + bill.checkpointReserve(&config, 51, 64) + bill.prefillScratchBytesFor(c, 51, false), bill.requestBill(&config, 51, 1, 8, 64, .{}).?);
 
     c.pack = null;
     c.moe.top_k = 16;
@@ -822,5 +825,5 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
     for ([_]bool{ false, true }) |multi_wave| {
         try t.expect(bill.prefillScratchBytesFor(c, 16, multi_wave) >= bill.prefillScratchBytesFor(c, 15, multi_wave));
     }
-    try t.expectEqual(bill.ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + fp32_peak, bill.requestBill(&config, 15, 1, 8, 64, .{}).?);
+    try t.expectEqual(bill.ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + bill.checkpointReserve(&config, 15, 64) + fp32_peak, bill.requestBill(&config, 15, 1, 8, 64, .{}).?);
 }
