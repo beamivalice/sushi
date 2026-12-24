@@ -164,8 +164,13 @@ pub const VisionLinear = union(enum) {
     }
 };
 
+fn isFloatDtype(dt: Dtype) bool {
+    return dt == .float16 or dt == .bfloat16 or dt == .float32;
+}
+
 fn buildAffineQ4(w_pk: Arr, w_sc: Arr, w_mn: Arr, n: usize, k: usize) !AffineWeight {
-    if (k % 32 != 0) return error.InvalidVisionWeight;
+    if (n == 0 or k == 0 or k % 32 != 0) return error.InvalidVisionWeight;
+    if (!api.isOurs(w_pk) or !api.isOurs(w_sc) or !api.isOurs(w_mn)) return error.InvalidVisionWeight;
     const k_half = k / 2;
     const kg = k / 32;
     const pk_sh = api.getShape(w_pk);
@@ -174,10 +179,10 @@ fn buildAffineQ4(w_pk: Arr, w_sc: Arr, w_mn: Arr, n: usize, k: usize) !AffineWei
     if (api.dtype(w_pk) != .uint8 or pk_sh.len != 2 or pk_sh[0] != @as(c_int, @intCast(n)) or pk_sh[1] != @as(c_int, @intCast(k_half))) {
         return error.InvalidVisionWeight;
     }
-    if (sc_sh.len != 2 or sc_sh[0] != @as(c_int, @intCast(n)) or sc_sh[1] != @as(c_int, @intCast(kg))) {
+    if (!isFloatDtype(api.dtype(w_sc)) or sc_sh.len != 2 or sc_sh[0] != @as(c_int, @intCast(n)) or sc_sh[1] != @as(c_int, @intCast(kg))) {
         return error.InvalidVisionWeight;
     }
-    if (mn_sh.len != 2 or mn_sh[0] != @as(c_int, @intCast(n)) or mn_sh[1] != @as(c_int, @intCast(kg))) {
+    if (!isFloatDtype(api.dtype(w_mn)) or mn_sh.len != 2 or mn_sh[0] != @as(c_int, @intCast(n)) or mn_sh[1] != @as(c_int, @intCast(kg))) {
         return error.InvalidVisionWeight;
     }
     // Little-endian uint8 [N, K/2] (low nibble even, high nibble odd) has identical bit layout to MLX uint32 [N, K/8].
@@ -203,14 +208,15 @@ fn buildAffineQ4(w_pk: Arr, w_sc: Arr, w_mn: Arr, n: usize, k: usize) !AffineWei
 }
 
 fn buildAffineQ8FromSymI8(al: Allocator, w_i8: Arr, w_sc: Arr, n: usize, k: usize) !AffineWeight {
-    if (k % 32 != 0) return error.InvalidVisionWeight;
+    if (n == 0 or k == 0 or k % 32 != 0) return error.InvalidVisionWeight;
+    if (!api.isOurs(w_i8) or !api.isOurs(w_sc)) return error.InvalidVisionWeight;
     const kg = k / 32;
     const w_sh = api.getShape(w_i8);
     const sc_sh = api.getShape(w_sc);
     if (api.dtype(w_i8) != .int8 or w_sh.len != 2 or w_sh[0] != @as(c_int, @intCast(n)) or w_sh[1] != @as(c_int, @intCast(k))) {
         return error.InvalidVisionWeight;
     }
-    if (sc_sh.len != 2 or sc_sh[0] != @as(c_int, @intCast(n)) or sc_sh[1] != @as(c_int, @intCast(kg))) {
+    if (!isFloatDtype(api.dtype(w_sc)) or sc_sh.len != 2 or sc_sh[0] != @as(c_int, @intCast(n)) or sc_sh[1] != @as(c_int, @intCast(kg))) {
         return error.InvalidVisionWeight;
     }
     // Convert signed int8 [-127, 127] to unsigned uint8 [1, 255] via byte ^ 0x80 (q_u8 = w_i8 + 128),
@@ -275,10 +281,14 @@ pub fn computeBilinearPosLookup(
     side: u32,
     use_ij: bool,
 ) !PosLookup {
-    const n: usize = @as(usize, grid_t) * grid_h * grid_w;
-    const indices = try a.alloc(u32, n * 4);
+    if (grid_t == 0 or grid_h == 0 or grid_w == 0 or side == 0) return error.InvalidVisionGrid;
+    if (@as(u64, side) * side > std.math.maxInt(u32)) return error.InvalidVisionGrid;
+    const frame_n = std.math.mul(usize, grid_h, grid_w) catch return error.InvalidVisionGrid;
+    const n = std.math.mul(usize, grid_t, frame_n) catch return error.InvalidVisionGrid;
+    const n4 = std.math.mul(usize, n, 4) catch return error.InvalidVisionGrid;
+    const indices = try a.alloc(u32, n4);
     errdefer a.free(indices);
-    const weights = try a.alloc(f32, n * 4);
+    const weights = try a.alloc(f32, n4);
     errdefer a.free(weights);
 
     const eff_h: u32 = if (use_ij) grid_h else grid_w;
@@ -288,7 +298,6 @@ pub fn computeBilinearPosLookup(
     const scale_h: f64 = side_f / @as(f64, @floatFromInt(eff_h));
     const scale_w: f64 = side_f / @as(f64, @floatFromInt(eff_w));
 
-    const frame_n: usize = @as(usize, eff_h) * eff_w;
     for (0..eff_h) |r| {
         const h_src: f32 = @floatCast((@as(f64, @floatFromInt(r)) + 0.5) * scale_h - 0.5);
         const h_fl_f = @floor(h_src);
@@ -348,17 +357,20 @@ pub const WindowPlan = struct {
 /// Exact port of `get_vision_window_index` (`spatial_merge_size = 1`, `window_patches = 32`)
 /// and `get_vision_cu_seqlens` (`merge_temporal = false`).
 pub fn computeWindowPlan(a: Allocator, grid_t: u32, grid_h: u32, grid_w: u32, win_patches: u32) !WindowPlan {
-    const frame_n: usize = @as(usize, grid_h) * grid_w;
-    const n: usize = @as(usize, grid_t) * frame_n;
-    const num_wh = (grid_h + win_patches - 1) / win_patches;
-    const num_ww = (grid_w + win_patches - 1) / win_patches;
-    const total_windows: usize = @as(usize, grid_t) * num_wh * num_ww;
+    if (grid_t == 0 or grid_h == 0 or grid_w == 0 or win_patches == 0) return error.InvalidVisionGrid;
+    const frame_n = std.math.mul(usize, grid_h, grid_w) catch return error.InvalidVisionGrid;
+    const n = std.math.mul(usize, grid_t, frame_n) catch return error.InvalidVisionGrid;
+    if (n > std.math.maxInt(u32)) return error.InvalidVisionGrid;
+    const num_wh: usize = @intCast((@as(u64, grid_h) + win_patches - 1) / win_patches);
+    const num_ww: usize = @intCast((@as(u64, grid_w) + win_patches - 1) / win_patches);
+    const total_windows = std.math.mul(usize, grid_t, std.math.mul(usize, num_wh, num_ww) catch return error.InvalidVisionGrid) catch return error.InvalidVisionGrid;
+    const cu_win_len = std.math.add(usize, total_windows, 1) catch return error.InvalidVisionGrid;
 
     const window_index = try a.alloc(u32, n);
     errdefer a.free(window_index);
     const inv_window_index = try a.alloc(u32, n);
     errdefer a.free(inv_window_index);
-    const cu_win = try a.alloc(u32, total_windows + 1);
+    const cu_win = try a.alloc(u32, cu_win_len);
     errdefer a.free(cu_win);
     const cu_full = try a.alloc(u32, @as(usize, grid_t) + 1);
     errdefer a.free(cu_full);
@@ -404,19 +416,23 @@ pub fn buildAttnTiles(a: Allocator, cu_seqlens: []const u32) ![]u32 {
     if (cu_seqlens.len < 2) return error.InvalidVisionGrid;
     var num_tiles: usize = 0;
     for (0..cu_seqlens.len - 1) |s| {
-        const len = cu_seqlens[s + 1] - cu_seqlens[s];
-        num_tiles += (len + ATTN_BQ - 1) / ATTN_BQ;
+        if (cu_seqlens[s + 1] < cu_seqlens[s]) return error.InvalidVisionGrid;
+        const len: u64 = cu_seqlens[s + 1] - cu_seqlens[s];
+        const seg_tiles: usize = @intCast((len + ATTN_BQ - 1) / ATTN_BQ);
+        num_tiles = std.math.add(usize, num_tiles, seg_tiles) catch return error.InvalidVisionGrid;
     }
-    const tiles = try a.alloc(u32, num_tiles * 3);
+    if (num_tiles == 0) return error.InvalidVisionGrid;
+    const tiles_len = std.math.mul(usize, num_tiles, 3) catch return error.InvalidVisionGrid;
+    const tiles = try a.alloc(u32, tiles_len);
     var ti: usize = 0;
     for (0..cu_seqlens.len - 1) |s| {
-        const seg_start = cu_seqlens[s];
-        const seg_end = cu_seqlens[s + 1];
-        var q_start = seg_start;
+        const seg_start: u64 = cu_seqlens[s];
+        const seg_end: u64 = cu_seqlens[s + 1];
+        var q_start: u64 = seg_start;
         while (q_start < seg_end) : (q_start += ATTN_BQ) {
-            tiles[ti * 3 + 0] = q_start;
-            tiles[ti * 3 + 1] = seg_start;
-            tiles[ti * 3 + 2] = seg_end;
+            tiles[ti * 3 + 0] = @intCast(q_start);
+            tiles[ti * 3 + 1] = @intCast(seg_start);
+            tiles[ti * 3 + 2] = @intCast(seg_end);
             ti += 1;
         }
     }
@@ -442,12 +458,15 @@ pub fn computeAxialRope2D(
     window_index: []const u32,
     theta: f64,
 ) !RopeTables {
+    if (grid_h == 0 or grid_w == 0 or !std.math.isFinite(theta) or !(theta > 0.0)) return error.InvalidVisionGrid;
+    const frame_n: u64 = @as(u64, grid_h) * grid_w;
     const n = window_index.len;
     const half_d: usize = HEAD_DIM / 2; // 48
     const quarter_d: usize = HEAD_DIM / 4; // 24
-    const cos_half = try a.alloc(f32, n * half_d);
+    const total_half = std.math.mul(usize, n, half_d) catch return error.InvalidVisionGrid;
+    const cos_half = try a.alloc(f32, total_half);
     errdefer a.free(cos_half);
-    const sin_half = try a.alloc(f32, n * half_d);
+    const sin_half = try a.alloc(f32, total_half);
     errdefer a.free(sin_half);
 
     var inv_freq: [quarter_d]f32 = undefined;
@@ -456,9 +475,8 @@ pub fn computeAxialRope2D(
         inv_freq[k] = @floatCast(1.0 / std.math.pow(f64, theta, exp_val));
     }
 
-    const frame_n: u32 = grid_h * grid_w;
     for (window_index, 0..) |orig_idx, tok| {
-        const within = orig_idx % frame_n;
+        const within: u64 = @as(u64, orig_idx) % frame_n;
         const h_coord: f32 = @floatFromInt((within / grid_w) + 1);
         const w_coord: f32 = @floatFromInt((within % grid_w) + 1);
         const row_off = tok * half_d;
@@ -682,11 +700,12 @@ pub fn loadWeights(io: std.Io, a: Allocator, dir: std.Io.Dir, cfg: VisionConfig)
         }
         const shard = shards.getPtr(val.string).?;
         const e = shard.header.find(key) orelse return error.MissingVisionWeights;
+        const read_off = std.math.add(u64, shard.header.data_start, e.offset) catch return error.TruncatedVisionWeight;
         try reads.append(aa, .{
             .name = key,
             .shape = e.shape,
             .file = shard.file,
-            .offset = shard.header.data_start + e.offset,
+            .offset = read_off,
             .slot = try arena.reserve(e.nbytes),
             .bytes = e.nbytes,
             .dtype = e.wire_dtype.toTensor(),
@@ -815,7 +834,7 @@ pub const Tower = struct {
 
         const d: usize = cfg.hidden_size;
         const inter: usize = cfg.intermediate_size;
-        const pos_n: c_int = @intCast(cfg.pos_emb_side * cfg.pos_emb_side);
+        const pos_n = std.math.cast(c_int, @as(u64, cfg.pos_emb_side) * cfg.pos_emb_side) orelse return error.InvalidVisionConfig;
 
         var patch_embedding = try VisionLinear.loadFromMap(a, weights, "model.vision_tower.patch_embedder.patch_embedding", d, PATCH_FEATURES);
         errdefer patch_embedding.deinit();
@@ -946,13 +965,21 @@ pub const Tower = struct {
 
     /// Core entry point: chunks temporal groups at `<= 16,384` patches with zero math change.
     pub fn encode(self: *const Tower, patches: Arr, grid_t: u32, grid_h: u32, grid_w: u32, pool_factor: u32) !Arr {
-        const patches_per_group: usize = @as(usize, grid_h) * grid_w;
-        const total_patches: usize = @as(usize, grid_t) * patches_per_group;
+        if (pool_factor == 0 or @as(u64, pool_factor) * pool_factor > MAX_VIDEO_COMPRESSION_RATIO) {
+            return error.InvalidVisionGrid;
+        }
+        const step = MERGE_SIZE * pool_factor;
+        if (grid_t == 0 or grid_h == 0 or grid_w == 0 or grid_h % step != 0 or grid_w % step != 0) {
+            return error.InvalidVisionGrid;
+        }
+        const patches_per_group = std.math.mul(usize, grid_h, grid_w) catch return error.InvalidVisionPatches;
+        const total_patches = std.math.mul(usize, grid_t, patches_per_group) catch return error.InvalidVisionPatches;
         if (total_patches == 0 or patches_per_group == 0 or patches_per_group > MAX_PATCHES_PER_CHUNK) {
             return error.InvalidVisionPatches;
         }
+        const total_patches_c = std.math.cast(c_int, total_patches) orelse return error.InvalidVisionPatches;
         const sh = api.getShape(patches);
-        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(total_patches)) or sh[1] != @as(c_int, PATCH_FEATURES)) {
+        if (sh.len != 2 or sh[0] != total_patches_c or sh[1] != @as(c_int, PATCH_FEATURES)) {
             return error.InvalidVisionPatches;
         }
         if (total_patches <= MAX_PATCHES_PER_CHUNK) {
@@ -1387,6 +1414,40 @@ test "glimmer_vision: non-identity 2D multi-window permutation, un-window round-
     // new_i=1440 => frame 1 (r=0, c=0) => (w=1, h=1)
     try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[1440 * 48 + 0], 1e-6);
     try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[1440 * 48 + 24], 1e-6);
+}
+
+test "glimmer_vision: host geometry helpers reject zero dims, non-monotonic cu_seqlens, u32 wrap, and bad theta" {
+    const a = std.testing.allocator;
+
+    // computeBilinearPosLookup rejects zero dims and side^2 overflow.
+    try expectError(error.InvalidVisionGrid, computeBilinearPosLookup(a, 0, 4, 4, 32, true));
+    try expectError(error.InvalidVisionGrid, computeBilinearPosLookup(a, 1, 0, 4, 32, true));
+    try expectError(error.InvalidVisionGrid, computeBilinearPosLookup(a, 1, 4, 0, 32, true));
+    try expectError(error.InvalidVisionGrid, computeBilinearPosLookup(a, 1, 4, 4, 0, true));
+    try expectError(error.InvalidVisionGrid, computeBilinearPosLookup(a, 1, 4, 4, 70000, true));
+
+    // computeWindowPlan rejects zero dims/win_patches and u32 overflow.
+    try expectError(error.InvalidVisionGrid, computeWindowPlan(a, 0, 4, 4, 32));
+    try expectError(error.InvalidVisionGrid, computeWindowPlan(a, 1, 0, 4, 32));
+    try expectError(error.InvalidVisionGrid, computeWindowPlan(a, 1, 4, 0, 32));
+    try expectError(error.InvalidVisionGrid, computeWindowPlan(a, 1, 4, 4, 0));
+    try expectError(error.InvalidVisionGrid, computeWindowPlan(a, 1, 100000, 100000, 32));
+
+    // buildAttnTiles rejects non-monotonic cu_seqlens, empty total tiles, and near-maxInt(u32) wrap.
+    try expectError(error.InvalidVisionGrid, buildAttnTiles(a, &.{ 10, 5 }));
+    try expectError(error.InvalidVisionGrid, buildAttnTiles(a, &.{ 0, 0 }));
+    const near_max = std.math.maxInt(u32);
+    const high_tiles = try buildAttnTiles(a, &.{ near_max - 10, near_max });
+    defer a.free(high_tiles);
+    try std.testing.expectEqualSlices(u32, &.{ near_max - 10, near_max - 10, near_max }, high_tiles);
+
+    // computeAxialRope2D rejects zero dims, huge grid_h*grid_w, and non-finite / non-positive theta.
+    const idx = [_]u32{0};
+    try expectError(error.InvalidVisionGrid, computeAxialRope2D(a, 0, 4, &idx, ROPE_THETA));
+    try expectError(error.InvalidVisionGrid, computeAxialRope2D(a, 4, 0, &idx, ROPE_THETA));
+    try expectError(error.InvalidVisionGrid, computeAxialRope2D(a, 4, 4, &idx, 0.0));
+    try expectError(error.InvalidVisionGrid, computeAxialRope2D(a, 4, 4, &idx, std.math.nan(f64)));
+    try expectError(error.InvalidVisionGrid, computeAxialRope2D(a, 4, 4, &idx, std.math.inf(f64)));
 }
 
 // ── GPU Parity Tests (Synthetic NAX vs SIMD + Q4_1/Q8_0 + Real PyTorch Golden & Meta PTQ Shard 4) ──

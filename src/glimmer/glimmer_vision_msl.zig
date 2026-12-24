@@ -374,7 +374,7 @@ pub const ATTN_SIMD_SOURCE: [:0]const u8 =
     \\const device T* Kp = k + (size_t)seg_start * HD_STRIDE + hq * BD;
     \\const device T* Vp = v + (size_t)seg_start * HD_STRIDE + hq * BD;
     \\
-    \\threadgroup T KVs[SMEM];
+    \\alignas(16) threadgroup T KVs[SMEM];
     \\threadgroup T* Ks = KVs;
     \\threadgroup T* Vs = KVs;
     \\
@@ -529,6 +529,7 @@ pub const POOL_SHUFFLE_SOURCE: [:0]const u8 =
     \\const uint grid_h = uint(dims[1]);
     \\const uint grid_w = uint(dims[2]);
     \\const uint pf = uint(dims[3]); // 1 (image) or 2 (video vcr=4)
+    \\if (pf == 0u) return;
     \\
     \\const uint ph = grid_h / pf;
     \\const uint pw = grid_w / pf;
