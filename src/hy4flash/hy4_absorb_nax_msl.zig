@@ -1,6 +1,7 @@
-//! Four 64x32 simdgroups share a BF16 activation panel. Weights stay in their
+//! Four simdgroups share a BF16 activation panel. Weights stay in their
 //! stored orientation and each simdgroup streams its own columns directly from kv_b.
 pub const tile_rows = 64;
+pub const gated_rows = 32;
 
 pub const header: [:0]const u8 =
     \\#include <metal_tensor>
@@ -25,7 +26,8 @@ const value =
     \\
 ;
 
-const setup = @import("std").fmt.comptimePrint("constexpr int M = {d}, BN = 128, BK = 32;\n", .{tile_rows}) ++
+const setup =
+    \\constexpr int BN = 128, BK = 32;
     \\using B = bfloat16_t;
     \\using B4 = metal::vec<B, 4>;
     \\const int sg = int(simdgroup_index_in_threadgroup);
@@ -45,13 +47,15 @@ const setup = @import("std").fmt.comptimePrint("constexpr int M = {d}, BN = 128,
 
 const product =
     \\alignas(16) threadgroup B panel[M * panel_width];
-    \\auto activations = metal::tensor(panel, metal::extents<int, BK, M>{});
+    \\using Panel = decltype(metal::tensor(panel, metal::extents<int, BK, M>{}));
     \\using DT = metal::tensor<device B, metal::extents<int, 32, 32>, metal::tensor_inline>;
-    \\auto acc = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(activations)>, DT, float>();
+    \\auto acc = op.get_destination_cooperative_tensor<Panel, DT, float>();
     \\#pragma clang loop unroll(full)
     \\for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
     \\const int col = (tid & 7) * 4;
     \\for (int k = 0; k < K; k += BK) {
+    \\  auto stage = panel + ((k / BK) & 1) * M * BK;
+    \\  auto activations = metal::tensor(stage, metal::extents<int, BK, M>{});
     \\  #pragma clang loop unroll(full)
     \\  for (int j = 0; j < M / 16; ++j) {
     \\    const int r = (tid >> 3) + j * 16;
@@ -62,13 +66,12 @@ const product =
     \\        a = *(const device float4*)p;
     \\      else a = float4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
     \\    }
-    \\    *(threadgroup B4*)(panel + r * BK + col) = B4(a);
+    \\    *(threadgroup B4*)(stage + r * BK + col) = B4(a);
     \\  }
     \\  auto weights = metal::tensor(w + (transpose_w ? k : k * LAT),
     \\      metal::extents<int, 32, 32>{}, metal::array<int, 2>{1, LAT});
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  op.run(activations, weights, acc);
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
     \\
 ;
@@ -99,8 +102,33 @@ const gate =
     \\
 ;
 
+// Materialize FP32 before regrouping by channel. MPP does not promise
+// consecutive accumulator indices correspond to adjacent columns.
 const gated_store =
-    \\  sushi_fc_st(out, size_t(row0[0] + row) * hv + channel, v, OT_DT);
+    \\auto scratch = reinterpret_cast<threadgroup float*>(panel);
+    \\auto tile = metal::tensor(scratch + sg * 32, metal::extents<int, 32, M>{}, metal::array<int, 2>{1, BN});
+    \\acc.store(tile);
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const size_t hv = size_t(HEADS) * VDIM;
+    \\const int col4 = (tid & 31) * 4;
+    \\const size_t channel = size_t(h) * VDIM + n0 + col4;
+    \\const bool packed = gate_strides[1] == 1 && (gate_strides[0] & 3) == 0 &&
+    \\    (reinterpret_cast<size_t>(gate) & 15u) == 0 && (reinterpret_cast<size_t>(out) & 15u) == 0;
+    \\for (int r = sg; r < M && m0 + r < R; r += 4) {
+    \\  const size_t gi = (m0 + r) * gate_strides[0] + channel * gate_strides[1];
+    \\  const size_t yi = size_t(row0[0] + m0 + r) * hv + channel;
+    \\  const float4 a = *(threadgroup float4*)(scratch + r * BN + col4);
+    \\  if (packed) {
+    \\    const float4 g = sushi_fc_ld4(gate, gi, TG_DT);
+    \\    float4 v;
+    \\    for (int j = 0; j < 4; ++j) v[j] = a[j] * hy4_sigmoid(g[j]);
+    \\    sushi_fc_st4(out, yi, v, OT_DT);
+    \\  } else {
+    \\    for (int j = 0; j < 4; ++j) {
+    \\      const float g = sushi_fc_ld(gate, gi + j * gate_strides[1], TG_DT);
+    \\      sushi_fc_st(out, yi + j, a[j] * hy4_sigmoid(g), OT_DT);
+    \\    }
+    \\  }
     \\}
 ;
 
@@ -130,9 +158,16 @@ const prepare =
     \\}
 ;
 
-const small = setup ++ "constexpr int panel_width = BK;\n" ++ product;
+// Alternating panels let each publish barrier retire the previous panel.
+// Only epilogues that reuse panel storage need a final read barrier.
+fn tiled(comptime rows: usize, comptime width: []const u8) []const u8 {
+    return @import("std").fmt.comptimePrint("constexpr int M = {d};\n", .{rows}) ++ setup ++
+        "constexpr int panel_width = " ++ width ++ ";\n" ++ product;
+}
+
+const small = tiled(tile_rows, "2 * BK");
+const retire = "threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n";
 pub const q: [:0]const u8 = query ++ small ++ plain;
 pub const v: [:0]const u8 = value ++ small ++ plain;
-pub const gated: [:0]const u8 = value ++ small ++ gate ++ gated_store;
-// The final K barrier retires all panel reads before the FWHT reuses the same storage.
-pub const prepared: [:0]const u8 = value ++ setup ++ "constexpr int panel_width = BN;\n" ++ product ++ "auto rounded = panel;\n" ++ gate ++ prepare;
+pub const gated: [:0]const u8 = value ++ tiled(gated_rows, "2 * BN") ++ retire ++ gated_store;
+pub const prepared: [:0]const u8 = value ++ tiled(tile_rows, "BN") ++ retire ++ "auto rounded = panel;\n" ++ gate ++ prepare;

@@ -853,15 +853,26 @@ pub const Drafter = struct {
                 defer chunk.deinit();
                 const count = @min(n - first, PackedKeys.capacity);
                 const keys = try PackedKeys.join(&chunk, m, ly.target, reqs[first..][0..count], pr, first, t);
-                for (0..count) |j| {
+                const group = q_lat != null and ly.geometry.latent == 512 and ly.geometry.rope == 64 and
+                    ly.geometry.heads == 32 and t <= 7 and api.streamIsGpu(ol.s) and api.engine.tf32Units();
+                var j: usize = 0;
+                while (j < count) {
+                    const run = if (group) draftRun(keys.starts[0 .. count + 1], j) else 1;
+                    defer j += run;
                     const i = first + j;
                     var sl: Ops = .{ .s = ol.s };
                     defer sl.deinit();
                     const r0: c_int = @intCast(i * q_len);
-                    const r1: c_int = r0 + t;
-                    const keys_c = try sl.slice(keys.c, 0, keys.starts[j], keys.starts[j + 1]);
-                    const keys_pe = try sl.slice(keys.pe, 0, keys.starts[j], keys.starts[j + 1]);
-                    const mask = try masks.get(&sl, &o, t, keys.starts[j + 1] - keys.starts[j] - t, keys.keep[j]);
+                    const r1 = r0 + ci(run) * t;
+                    const width = keys.starts[j + 1] - keys.starts[j];
+                    const cs = try sl.slice(keys.c, 0, keys.starts[j], keys.starts[j + run]);
+                    const pes = try sl.slice(keys.pe, 0, keys.starts[j], keys.starts[j + run]);
+                    const keys_c = if (run == 1) cs else try sl.reshape(cs, &.{ ci(run), width, ly.geometry.latent });
+                    const keys_pe = if (run == 1) pes else try sl.reshape(pes, &.{ ci(run), width, ly.geometry.rope });
+                    var blocks: [PackedKeys.capacity]Arr = undefined;
+                    for (blocks[0..run], 0..) |*block, k|
+                        block.* = try masks.get(&sl, &o, t, width - t, keys.keep[j + k]);
+                    const mask = if (run == 1) blocks[0] else try sl.concat(blocks[0..run], 0);
                     if (q_lat) |ql| {
                         const pe = try sl.slice(pr.q_pe_rows.?, 0, r0, r1);
                         _ = try fwd.attendDrafter(&sl, .{
@@ -1076,6 +1087,16 @@ fn embedPredictions(o: *Ops, g: trellis.stq_embed.Gather, ids: Arr, n: usize, di
     return o.own(out[0]);
 }
 
+// Below 256 keys the 512-wide latent score splits exactly in half on NAX
+// for up to seven 32-head queries. Keep ragged prefixes unpadded.
+fn draftRun(starts: []const c_int, first: usize) usize {
+    const width = starts[first + 1] - starts[first];
+    if (width >= 256) return 1;
+    var end = first + 1;
+    while (end + 1 < starts.len and starts[end + 1] - starts[end] == width) end += 1;
+    return end - first;
+}
+
 // Cooler joins at most 16 contiguous inputs per dispatch. Alternate each request's
 // prefix with its own causal block so attention can consume contiguous row views.
 const PackedKeys = struct {
@@ -1240,4 +1261,51 @@ test "hy4 dfly21 draft head selects NAX only above the row limit on supported de
     try std.testing.expect(!draftHeadNax(limit, true));
     try std.testing.expect(draftHeadNax(limit + 1, true));
     try std.testing.expect(!draftHeadNax(limit + 1, false));
+}
+
+test "hy4 dfly21 groups only adjacent equal short key spans including the draft" {
+    const starts = [_]c_int{ 0, 127, 254, 382, 510, 638, 894, 1150 };
+    try std.testing.expectEqual(@as(usize, 2), draftRun(&starts, 0));
+    try std.testing.expectEqual(@as(usize, 1), draftRun(&starts, 1));
+    try std.testing.expectEqual(@as(usize, 3), draftRun(&starts, 2));
+    try std.testing.expectEqual(@as(usize, 1), draftRun(&starts, 5));
+    try std.testing.expectEqual(@as(usize, 1), draftRun(&starts, 6));
+}
+
+test "hy4 dfly21 gpu: grouped NAX attention matches independent requests with different masks" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s) or !api.engine.tf32Units()) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const g: fwd.AttnGeometry = .{ .heads = 32, .nope = 192, .rope = 64, .latent = 512, .v = 256, .theta = 10000, .eps = 1e-5 };
+    var w: fwd.Attn = undefined;
+    w.sinks = try o.zeros(&.{32}, .float32);
+    var data: [4 * 32 * 512]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(73);
+    for (&data) |*x| x.* = rng.random().float(f32) - 0.5;
+    const q = try o.own(try api.newData(&data, &.{ 4, 32, 512 }, .float32));
+    const pe = try o.own(try api.newData(&data[11], &.{ 4, 32, 64 }, .float32));
+    const c = try o.own(try api.newData(&data[23], &.{ 2, 37, 512 }, .float32));
+    const kp = try o.own(try api.newData(&data[31], &.{ 2, 37, 64 }, .float32));
+    const keep = try o.zeros(&.{35}, .bool_);
+    const masks = [_]Arr{ try blockMask(&o, 2, 35, null), try blockMask(&o, 2, 35, keep) };
+    const solo = try o.zeros(&.{ 4, 32, 512 }, .float32);
+    const joined = try o.zeros(&.{ 4, 32, 512 }, .float32);
+    for (masks, 0..) |mask, i| {
+        const r = ci(i * 2);
+        const ck = try o.reshape(try o.slice(c, 0, ci(i), ci(i + 1)), &.{ 37, 512 });
+        const pk = try o.reshape(try o.slice(kp, 0, ci(i), ci(i + 1)), &.{ 37, 64 });
+        _ = try fwd.attendDrafter(&o, .{
+            .gate = api.none,
+            .q_raw = try o.slice(q, 0, r, r + 2),
+            .dst = .{ .block = solo, .row = r },
+        }, try o.slice(pe, 0, r, r + 2), ck, pk, w, g, mask);
+    }
+    _ = try fwd.attendDrafter(&o, .{
+        .gate = api.none,
+        .q_raw = q,
+        .dst = .{ .block = joined, .row = 0 },
+    }, pe, c, kp, w, g, try o.concat(&masks, 0));
+    try api.evalAll(&.{ solo, joined });
+    try std.testing.expectEqualSlices(f32, try api.hostResult(f32, solo, null), try api.hostResult(f32, joined, null));
 }

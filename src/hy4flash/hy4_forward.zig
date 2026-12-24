@@ -1210,9 +1210,37 @@ pub fn attend(o: *Ops, x: Arr, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeomet
     return attendGated(o, .{ .gate = try linearStored(o, x, w.gate), .whole = true }, q, c, k_pe, w, g, mask, at);
 }
 
+// Equal-width requests share launches, never keys. The solo NAX score
+// reduces two 256-channel partials before adding the separate RoPE score.
+fn draftGroupedScore(o: *Ops, q: Arr, keys: Arr, start: c_int) !Arr {
+    const a = try o.slice(q, 2, start, start + 256);
+    const b = try o.slice(keys, 2, start, start + 256);
+    return o.binary(.mm, a, try o.transpose(b, &.{ 0, 2, 1 }));
+}
+
+fn attendDrafterGrouped(o: *Ops, in: SpanIn, pe: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr) !Arr {
+    const groups = api.getShape(c)[0];
+    const n = api.getShape(c)[1];
+    const rows = api.getShape(pe)[0];
+    const m = @divExact(rows, groups) * g.heads;
+    const q = try o.reshape(in.q_raw.?, &.{ groups, m, g.latent });
+    const lo = try draftGroupedScore(o, q, c, 0);
+    const hi = try draftGroupedScore(o, q, c, 256);
+    const shape = [_]c_int{ rows, g.heads, n };
+    const s1 = try o.reshape(try o.binary(.add, lo, hi), &shape);
+    const qp = try o.reshape(pe, &.{ groups, m, g.rope });
+    const s2 = try o.reshape(try o.binary(.mm, qp, try o.transpose(k_pe, &.{ 0, 2, 1 })), &shape);
+    const p = try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, mask, w.sinks, scaleOf(g), false));
+    const dst = in.dst.?;
+    const out = try o.slice(dst.block, 0, dst.row, dst.row + rows);
+    try mmInto(try o.reshape(p, &.{ groups, m, n }), c, try o.reshape(out, &.{ groups, m, g.latent }));
+    return api.none;
+}
+
 /// Drafter-block attention (`hy4_dfly`): runs scores and value sum as single batched GEMMs over the block `[H, T, N]`
 /// instead of `T` serial 1-row `mmInto` calls, cutting DFly2 attention from 18+1 to 3+1 launches per layer.
 pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr) !Arr {
+    if (api.getShape(c).len == 3) return attendDrafterGrouped(o, in, q, c, k_pe, w, g, mask);
     // With a latent destination, q_raw and q are the preabsorbed and rotated
     // query parts in [T,H,D] order. Keep that order through the value GEMM.
     const heads_first = in.dst == null;

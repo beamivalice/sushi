@@ -448,6 +448,12 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// Give each SIMD group one row for short batches. Longer runs reuse suh across eight rounds.
+pub fn prepareI8GridY(rows: c_int) c_int {
+    const tile: c_int = if (rows <= 32) 4 else 32;
+    return 1 + @divFloor(rows - 1, tile);
+}
+
 /// `PREPARE_SOURCE` emitting row-major `int8_t` (`y`) + per-128-block `float` scale (`scales`) with `HAD_SCALE` deferred into `scales`,
 /// using coalesced `H_32 x H_4` (`bf4`/`half4`/`float4` loads, single-pass `as_type<float>(u << 16)`, `fscale` multiply, `char4` store).
 pub const PREPARE_I8_SOURCE: [:0]const u8 =
@@ -456,12 +462,13 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
     \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint tile = nslots <= 32u ? 4u : 32u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * tile + sg;
     \\const float sc = 0.08838834764831845f;
     \\uint prev_eid = 0xffffffffu;
     \\float4 sh = 0.0f;
-    \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
+    \\for (uint r = 0u; r < tile; r += 4u) {
+    \\  const uint slot = slot0 + r;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid != prev_eid) {
@@ -579,9 +586,9 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    for (uint sub = 0u; sub < 4u; sub++) {
     \\      const uint k_off = kb * 128u + sub * 32u;
     \\      ap[0] = *(const device uint *)(x0 + k_off);
-    \\      ap[1] = *(const device uint *)(x1 + k_off);
+    \\      ap[1] = uint(ROWS) > 8u ? *(const device uint *)(x1 + k_off) : 0u;
     \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
-    \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
+    \\      ap[3] = uint(ROWS) > 8u ? *(const device uint *)(x1 + k_off + 16u) : 0u;
     \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
     \\      wp += 2u * (size_t)OT * PACKED_W;
@@ -589,7 +596,8 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      if (sub == 0u) op_mul.run(left, right, cT);
     \\      else op_acc.run(left, right, cT);
     \\    }
-    \\    const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb];
+    \\    const float s0 = xs[xsb0 + kb];
+    \\    const float s1 = uint(ROWS) > 8u ? xs[xsb1 + kb] : 0.0f;
     \\    const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
     \\    const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
     \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
@@ -668,9 +676,9 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
     \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
     \\      ap[4] = *(const device uint *)(x2 + k_off);
-    \\      ap[5] = *(const device uint *)(x3 + k_off);
+    \\      ap[5] = uint(ROWS) > 24u ? *(const device uint *)(x3 + k_off) : 0u;
     \\      ap[6] = *(const device uint *)(x2 + k_off + 16u);
-    \\      ap[7] = *(const device uint *)(x3 + k_off + 16u);
+    \\      ap[7] = uint(ROWS) > 24u ? *(const device uint *)(x3 + k_off + 16u) : 0u;
     \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
     \\      wp += 2u * (size_t)OT * PACKED_W;
@@ -688,7 +696,7 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    const float s2 = xs[xsb2 + kb];
     \\    const float4 v2 = float4(cT[8], cT[9], cT[10], cT[11]);
     \\    acc2 = __builtin_expect(s2 < 0.0f, 0) ? acc2 + ldexp(v2 * (-s2), int4(-64)) : metal::fma(v2, float4(s2), acc2);
-    \\    const float s3 = xs[xsb3 + kb];
+    \\    const float s3 = uint(ROWS) > 24u ? xs[xsb3 + kb] : 0.0f;
     \\    const float4 v3 = float4(cT[12], cT[13], cT[14], cT[15]);
     \\    acc3 = __builtin_expect(s3 < 0.0f, 0) ? acc3 + ldexp(v3 * (-s3), int4(-64)) : metal::fma(v3, float4(s3), acc3);
     \\  }
@@ -1211,3 +1219,13 @@ pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
 
 pub const GEMM_NAX_I8_FAST_SOURCE: [:0]const u8 = denseI8FastSource(dense_i8_tile);
 pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);
+
+test "prepare i8 spreads small batches across four SIMD groups per threadgroup" {
+    for (1..33) |n| {
+        const rows: c_int = @intCast(n);
+        try std.testing.expectEqual(@divFloor(rows + 3, 4), prepareI8GridY(rows));
+    }
+    try std.testing.expectEqual(2, prepareI8GridY(33));
+    try std.testing.expectEqual(2, prepareI8GridY(64));
+    try std.testing.expectEqual(67108864, prepareI8GridY(std.math.maxInt(c_int)));
+}

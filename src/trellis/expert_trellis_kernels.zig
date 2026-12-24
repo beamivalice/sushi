@@ -2012,7 +2012,7 @@ pub fn prepareIndexedI8(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_arr
     const in_dim = xsh[xsh.len - 1];
     if (topk <= 0 or in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadTrellisShape;
     if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadTrellisShape;
-    const grid_y = try gridSlotsY(topk);
+    const grid_y = src_i8.prepareI8GridY(topk);
     var x = x_in;
     var owned = false;
     if (xsh.len == 1) {

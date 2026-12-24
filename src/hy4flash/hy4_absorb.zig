@@ -267,7 +267,8 @@ fn buildSg(k: SgKey) !kcfg.Config {
     }
     if (k.nax) {
         const cols = if (k.kind == .q) g.latent else g.v;
-        cfg.grid = .{ cols, @divTrunc(k.rows - 1, nax_msl.tile_rows) + 1, g.heads };
+        const tile: c_int = if (k.kind == .v_gated) nax_msl.gated_rows else nax_msl.tile_rows;
+        cfg.grid = .{ cols, @divTrunc(k.rows - 1, tile) + 1, g.heads };
         cfg.group = .{ 128, 1, 1 };
     }
     return cfg;
