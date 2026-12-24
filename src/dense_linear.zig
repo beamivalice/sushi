@@ -46,16 +46,10 @@ pub const Bf16Weight = struct {
     }
 };
 
-/// Optional pass-scoped projection configuration / reusable activation cache.
+/// Optional pass-scoped projection configuration.
 pub const Scratch = struct {
     act_mode: qad_int4.ActMode = .hybrid,
     out_dtype: ?Dtype = null,
-    qad_act: ?qad_int4.QuantizedAct = null,
-
-    pub fn deinit(self: *Scratch) void {
-        if (self.qad_act) |*qa| qa.deinit();
-        self.qad_act = null;
-    }
 };
 
 pub const Linear = union(enum) {
@@ -111,6 +105,10 @@ pub const Linear = union(enum) {
     }
 };
 
+fn isSupportedFloat(dt: Dtype) bool {
+    return dt == .bfloat16 or dt == .float16 or dt == .float32;
+}
+
 /// Amortizes activation quantization ONCE across sibling projections sharing `x`
 /// (e.g. 4-way QKVG or 2-way GateUp). Supports homogeneous or mixed `Linear` slices.
 pub fn projectShared(
@@ -122,12 +120,32 @@ pub fn projectShared(
 ) !void {
     if (outs.len < linears.len) return error.InvalidSharedArgs;
     if (linears.len == 0) return;
+    if (x.ctx == null) return error.InvalidInput;
+    const x_dt = api.dtype(x);
+    if (!isSupportedFloat(x_dt)) return error.UnsupportedDtype;
 
     const mode: qad_int4.ActMode = if (scratch) |sc| sc.act_mode else .hybrid;
     const out_dtype: ?Dtype = if (scratch) |sc| sc.out_dtype else null;
+    const eff_out = out_dtype orelse x_dt;
+    if (!isSupportedFloat(eff_out)) return error.UnsupportedDtype;
+
+    const sh = api.getShape(x);
+    if (sh.len < 2 or sh.len > 8) return error.InvalidDenseShape;
+    var xsh_buf: [8]c_int = @splat(0);
+    @memcpy(xsh_buf[0..sh.len], sh);
+    const k_c = xsh_buf[sh.len - 1];
+    if (k_c <= 0) return error.InvalidDenseShape;
+    const k: usize = @intCast(k_c);
+    var rows_usize: usize = 1;
+    for (xsh_buf[0 .. sh.len - 1]) |d| {
+        if (d <= 0) return error.InvalidDenseShape;
+        rows_usize = std.math.mul(usize, rows_usize, @intCast(d)) catch return error.ShapeOverflow;
+    }
+    const rows: c_int = std.math.cast(c_int, rows_usize) orelse return error.ShapeOverflow;
 
     var qad_count: usize = 0;
     for (linears) |lin| {
+        if (lin.cols() != k) return error.InvalidDenseShape;
         if (lin == .qad_int4) qad_count += 1;
     }
 
@@ -144,26 +162,19 @@ pub fn projectShared(
         a.* = api.none;
     };
 
-    // Mixed or >8 siblings: still amortize QAD INT4 activation quantization once when >= 2 QAD siblings exist.
+    // Mixed or >8 siblings: still amortize QAD INT4 activation quantization once whenever >= 2 QAD siblings use W4A8.
     var shared_qa: ?qad_int4.QuantizedAct = null;
     defer if (shared_qa) |*qa| qa.deinit();
-    var xsh_buf: [8]c_int = @splat(0);
-    var x_ndim: usize = 0;
-    if (qad_count >= 2 and mode == .w4a8) {
-        const sh = api.getShape(x);
-        if (sh.len < 2 or sh.len > 8) return error.InvalidDenseShape;
-        @memcpy(xsh_buf[0..sh.len], sh);
-        x_ndim = sh.len;
+    if (qad_count >= 2 and qad_int4.usesW4A8(mode, rows)) {
         shared_qa = try qad_int4.quantizeAct(pass, x);
     }
 
-    const eff_out = out_dtype orelse api.dtype(x);
     for (linears, 0..) |lin, i| {
         switch (lin) {
             .bf16 => |w| outs[i] = try projectBf16(x, w, out_dtype),
             .qad_int4 => |w| {
                 outs[i] = if (shared_qa) |qa|
-                    try qad_int4.matmulPreQuant(pass, qa, xsh_buf[0..x_ndim], w, eff_out)
+                    try qad_int4.matmulPreQuant(pass, qa, xsh_buf[0..sh.len], w, eff_out)
                 else
                     try qad_int4.matmul(pass, x, w, mode, out_dtype);
             },
@@ -172,8 +183,12 @@ pub fn projectShared(
 }
 
 fn projectBf16(x: Arr, w: Bf16Weight, out_dtype_opt: ?Dtype) !Arr {
+    if (w.weight.ctx == null or w.n == 0 or w.k == 0) return error.InvalidDenseWeight;
     if (x.ctx == null) return error.InvalidInput;
     const x_dt = api.dtype(x);
+    if (!isSupportedFloat(x_dt)) return error.UnsupportedDtype;
+    const want_dt = out_dtype_opt orelse x_dt;
+    if (!isSupportedFloat(want_dt)) return error.UnsupportedDtype;
     const w_dt = api.dtype(w.weight);
     const x_cast: Arr = if (x_dt == w_dt) try api.retain(x) else try api.astype(x, w_dt);
     defer api.free(x_cast);
@@ -182,28 +197,71 @@ fn projectBf16(x: Arr, w: Bf16Weight, out_dtype_opt: ?Dtype) !Arr {
     defer api.core_mod.release(a);
     const b = try api.core_mod.take(w.weight);
     defer api.core_mod.release(b);
-    if (a.ndim < 2 or @as(usize, @intCast(a.shape[a.ndim - 1])) != w.k) return error.InvalidDenseShape;
+    if (a.ndim < 2 or a.size() == 0 or @as(usize, @intCast(a.shape[a.ndim - 1])) != w.k) return error.InvalidDenseShape;
     const wt = try api.ops_mod.transpose(b, &.{ 1, 0 });
     defer api.core_mod.release(wt);
     const y = api.core_mod.handle(try mm.matmul(a, wt));
-    const want_dt = out_dtype_opt orelse x_dt;
     if (api.dtype(y) == want_dt) return y;
     defer api.free(y);
     return api.astype(y, want_dt);
 }
 
 fn embedGatherBf16(w: Bf16Weight, token_ids: Arr) !Arr {
+    if (w.weight.ctx == null or w.n == 0 or w.k == 0) return error.InvalidDenseWeight;
     if (token_ids.ctx == null) return error.InvalidInput;
     const id_dt = api.dtype(token_ids);
     if (id_dt != .uint32 and id_dt != .int32) return error.UnsupportedIdsDtype;
+    const ish = api.getShape(token_ids);
+    if (ish.len == 0 or ish.len + 1 > 8 or api.size(token_ids) == 0) return error.InvalidDenseShape;
+    var ib: [8]c_int = @splat(0);
+    @memcpy(ib[0..ish.len], ish);
+
+    // Bounds-check and mask negative / >= N IDs so `.bf16` matches `.qad_int4` zero-row semantics
+    // without ever performing OOB GPU reads in `ops.take`.
+    const valid = blk: {
+        if (id_dt == .uint32) {
+            const n_u32: u32 = std.math.cast(u32, w.n) orelse return error.ShapeOverflow;
+            const n_arr = try api.newData(&n_u32, &.{}, .uint32);
+            defer api.free(n_arr);
+            break :blk try api.binary(.less, token_ids, n_arr);
+        } else {
+            const zero_i32: i32 = 0;
+            const n_i32: i32 = std.math.cast(i32, w.n) orelse return error.ShapeOverflow;
+            const zero_arr = try api.newData(&zero_i32, &.{}, .int32);
+            defer api.free(zero_arr);
+            const n_arr = try api.newData(&n_i32, &.{}, .int32);
+            defer api.free(n_arr);
+            const ge0 = try api.binary(.greater_equal, token_ids, zero_arr);
+            defer api.free(ge0);
+            const lt_n = try api.binary(.less, token_ids, n_arr);
+            defer api.free(lt_n);
+            break :blk try api.binary(.logical_and, ge0, lt_n);
+        }
+    };
+    defer api.free(valid);
+
+    const zero_id_bits: u32 = 0;
+    const zero_id = try api.newData(&zero_id_bits, &.{}, id_dt);
+    defer api.free(zero_id);
+    const safe_ids = try api.where(valid, token_ids, zero_id);
+    defer api.free(safe_ids);
+
     const wt = try api.core_mod.take(w.weight);
     defer api.core_mod.release(wt);
-    const idt = try api.core_mod.take(token_ids);
+    const idt = try api.core_mod.take(safe_ids);
     defer api.core_mod.release(idt);
     const gathered = api.core_mod.handle(try api.ops_mod.take(wt, idt, 0));
-    if (api.dtype(gathered) == .bfloat16) return gathered;
     defer api.free(gathered);
-    return api.astype(gathered, .bfloat16);
+    const gathered_bf = if (api.dtype(gathered) == .bfloat16) try api.retain(gathered) else try api.astype(gathered, .bfloat16);
+    defer api.free(gathered_bf);
+
+    ib[ish.len] = 1;
+    const valid_exp = try api.reshape(valid, ib[0 .. ish.len + 1]);
+    defer api.free(valid_exp);
+    const zero_bf16_bits: u16 = 0;
+    const zero_bf16 = try api.newData(&zero_bf16_bits, &.{}, .bfloat16);
+    defer api.free(zero_bf16);
+    return api.where(valid_exp, gathered_bf, zero_bf16);
 }
 
 // ── Unit & GPU Parity Tests ──
@@ -341,7 +399,6 @@ test "dense_linear: bf16 + qad_int4 project, projectShared, and embedGather GPU 
 
     // 1. BF16 project vs exact BF16-rounded CPU FP64 reference.
     var sc_f32: Scratch = .{ .act_mode = .w4a16, .out_dtype = .float32 };
-    defer sc_f32.deinit();
     var y_bf: Arr = api.none;
     defer api.free(y_bf);
     try bf.lin.project(s, x_bf, &y_bf, &sc_f32);
@@ -375,7 +432,6 @@ test "dense_linear: bf16 + qad_int4 project, projectShared, and embedGather GPU 
     }
 
     var sc_a8: Scratch = .{ .act_mode = .w4a8, .out_dtype = .float32 };
-    defer sc_a8.deinit();
     var shared3 = [_]Arr{ api.none, api.none, api.none };
     defer for (shared3) |a| api.free(a);
     try projectShared(s, x_bf, &.{ bf.lin, q0.lin, q1.lin }, &shared3, &sc_a8);
@@ -406,4 +462,134 @@ test "dense_linear: bf16 + qad_int4 project, projectShared, and embedGather GPU 
     try q1.lin.embedGather(s, ids, &emb_q);
     try testing.expectEqual(Dtype.bfloat16, api.dtype(emb_q));
     try testing.expectEqualSlices(c_int, &.{ 3, @intCast(k) }, api.getShape(emb_q));
+}
+
+test "dense_linear: edge contracts (empty/mixed hybrid/>8 projectShared, 3D, negative/OOB embedGather on bf16 & qad_int4)" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+
+    // Empty projectShared is a clean no-op; short outs returns InvalidSharedArgs.
+    var no_outs = [_]Arr{};
+    try projectShared(s, api.none, &.{}, &no_outs, null);
+
+    const k: usize = 256;
+    var bf = try makeSyntheticBf16Weight(al, 192, k, 0x4101);
+    defer {
+        bf.lin.deinit();
+        al.free(bf.host);
+    }
+    var q0 = try makeSyntheticQadLinear(al, 64, k, 0x4201);
+    defer {
+        q0.lin.deinit();
+        al.free(q0.w_pk);
+        al.free(q0.w_sc);
+        al.free(q0.w_off);
+    }
+    var q1 = try makeSyntheticQadLinear(al, 320, k, 0x4202);
+    defer {
+        q1.lin.deinit();
+        al.free(q1.w_pk);
+        al.free(q1.w_sc);
+        al.free(q1.w_off);
+    }
+
+    try expectError(error.InvalidSharedArgs, projectShared(s, api.none, &.{bf.lin}, &no_outs, null));
+
+    // Mixed [bf16, qad0, qad1] in .hybrid mode at M=33 (amortizes quantizeAct once on NAX) + 9-sibling (>8) slice!
+    const m: usize = 33;
+    var prng = std.Random.DefaultPrng.init(0x4300);
+    const rnd = prng.random();
+    const x_host = try al.alloc(f32, m * k);
+    defer al.free(x_host);
+    for (x_host) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * 0.5;
+    const x_f32 = try api.newData(x_host.ptr, &.{ @intCast(m), @intCast(k) }, .float32);
+    defer api.free(x_f32);
+    const x_bf = try api.astype(x_f32, .bfloat16);
+    defer api.free(x_bf);
+
+    var sc_hyb: Scratch = .{ .act_mode = .hybrid, .out_dtype = .float32 };
+    var mixed_outs = [_]Arr{ api.none, api.none, api.none };
+    defer for (mixed_outs) |a| api.free(a);
+    try projectShared(s, x_bf, &.{ bf.lin, q0.lin, q1.lin }, &mixed_outs, &sc_hyb);
+    for ([_]struct { lin: Linear, out: Arr }{
+        .{ .lin = bf.lin, .out = mixed_outs[0] },
+        .{ .lin = q0.lin, .out = mixed_outs[1] },
+        .{ .lin = q1.lin, .out = mixed_outs[2] },
+    }) |pair| {
+        var solo: Arr = api.none;
+        defer api.free(solo);
+        try pair.lin.project(s, x_bf, &solo, &sc_hyb);
+        try testing.expectEqualSlices(f32, try api.data(f32, solo), try api.data(f32, pair.out));
+    }
+
+    // >8 siblings (9 QAD siblings) in .hybrid mode
+    const nine = [_]Linear{ q0.lin, q1.lin, q0.lin, q1.lin, q0.lin, q1.lin, q0.lin, q1.lin, q0.lin };
+    var nine_outs: [9]Arr = @splat(api.none);
+    defer for (nine_outs) |a| api.free(a);
+    try projectShared(s, x_bf, &nine, &nine_outs, &sc_hyb);
+    try testing.expectEqualSlices(f32, try api.data(f32, mixed_outs[1]), try api.data(f32, nine_outs[8]));
+    try testing.expectEqualSlices(f32, try api.data(f32, mixed_outs[2]), try api.data(f32, nine_outs[7]));
+
+    // 3D [2, 5, 256] mixed projectShared
+    const x3d_f32 = try api.newData(x_host.ptr, &.{ 2, 5, @intCast(k) }, .float32);
+    defer api.free(x3d_f32);
+    const x3d_bf = try api.astype(x3d_f32, .bfloat16);
+    defer api.free(x3d_bf);
+    var outs3d = [_]Arr{ api.none, api.none };
+    defer for (outs3d) |a| api.free(a);
+    try projectShared(s, x3d_bf, &.{ bf.lin, q0.lin }, &outs3d, &sc_hyb);
+    try testing.expectEqualSlices(c_int, &.{ 2, 5, 192 }, api.getShape(outs3d[0]));
+    try testing.expectEqualSlices(c_int, &.{ 2, 5, 64 }, api.getShape(outs3d[1]));
+
+    // Negative / OOB int32 and OOB uint32 token IDs (2D [2, 3]) yield exact zero rows on BOTH .bf16 and .qad_int4!
+    const bad_i32 = [_]i32{ std.math.minInt(i32), -1, 0, 191, 192, 9999 };
+    const ids_i32 = try api.newData(&bad_i32, &.{ 2, 3 }, .int32);
+    defer api.free(ids_i32);
+    var emb_bf: Arr = api.none;
+    defer api.free(emb_bf);
+    try bf.lin.embedGather(s, ids_i32, &emb_bf);
+    try testing.expectEqual(Dtype.bfloat16, api.dtype(emb_bf));
+    try testing.expectEqualSlices(c_int, &.{ 2, 3, @intCast(k) }, api.getShape(emb_bf));
+    const emb_bf_f32 = try api.astype(emb_bf, .float32);
+    defer api.free(emb_bf_f32);
+    const got_bf = try api.data(f32, emb_bf_f32);
+    for (bad_i32, 0..) |vid, ti| {
+        const row_slice = got_bf[ti * k ..][0..k];
+        if (vid < 0 or vid >= 192) {
+            for (row_slice) |v| try testing.expectEqual(@as(f32, 0.0), v);
+        } else {
+            try testing.expectEqualSlices(f32, bf.host[@as(usize, @intCast(vid)) * k ..][0..k], row_slice);
+        }
+    }
+
+    const bad_u32 = [_]u32{ 0, 63, 64, std.math.maxInt(u32) };
+    const ids_u32 = try api.newData(&bad_u32, &.{4}, .uint32);
+    defer api.free(ids_u32);
+    var emb_bf_u: Arr = api.none;
+    defer api.free(emb_bf_u);
+    try bf.lin.embedGather(s, ids_u32, &emb_bf_u);
+    const emb_bf_u_f32 = try api.astype(emb_bf_u, .float32);
+    defer api.free(emb_bf_u_f32);
+    const got_bf_u = try api.data(f32, emb_bf_u_f32);
+    try testing.expectEqualSlices(f32, bf.host[0..k], got_bf_u[0..k]);
+    for (got_bf_u[3 * k .. 4 * k]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+
+    var emb_q_i: Arr = api.none;
+    defer api.free(emb_q_i);
+    try q0.lin.embedGather(s, ids_i32, &emb_q_i);
+    try testing.expectEqual(Dtype.bfloat16, api.dtype(emb_q_i));
+    try testing.expectEqualSlices(c_int, &.{ 2, 3, @intCast(k) }, api.getShape(emb_q_i));
+    const emb_q_f32 = try api.astype(emb_q_i, .float32);
+    defer api.free(emb_q_f32);
+    const got_q = try api.data(f32, emb_q_f32);
+    // For q0 (n=64), indices 0,1 (neg) and 3,4,5 (>=64) must all be exact zero rows!
+    for ([_]usize{ 0, 1, 3, 4, 5 }) |ti| {
+        for (got_q[ti * k ..][0..k]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    }
+
+    // Unsupported dtype error parity between .bf16 and .qad_int4.
+    var y_err: Arr = api.none;
+    try expectError(error.UnsupportedDtype, bf.lin.project(s, ids_i32, &y_err, null));
+    try expectError(error.UnsupportedDtype, q0.lin.project(s, ids_i32, &y_err, null));
 }

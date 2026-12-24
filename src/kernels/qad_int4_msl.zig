@@ -31,12 +31,6 @@ pub const QAD_COMMON_HEADER: [:0]const u8 =
     \\  return char4(b0 & 0xFu, b0 >> 4u, b1 & 0xFu, b1 >> 4u);
     \\}
     \\
-    \\__attribute__((always_inline)) static inline half4 qad_unpack_u4x4_h4(ushort p) {
-    \\  const uchar b0 = uchar(p & 0xFFu);
-    \\  const uchar b1 = uchar(p >> 8u);
-    \\  return half4(half(b0 & 0xFu), half(b0 >> 4u), half(b1 & 0xFu), half(b1 >> 4u));
-    \\}
-    \\
     \\__attribute__((always_inline)) static inline float4 qad_unpack_u4x4_f4(ushort p) {
     \\  const uchar b0 = uchar(p & 0xFFu);
     \\  const uchar b1 = uchar(p >> 8u);
@@ -66,11 +60,11 @@ pub const QAD_NAX_HEADER: [:0]const u8 = QAD_COMMON_HEADER ++
     \\}
     \\
     \\template <typename T>
-    \\__attribute__((always_inline)) static inline vec<T, 4> qad_dequant4(ushort pk, float s, float b) {
-    \\  if constexpr (sizeof(T) == 2 && is_same_v<T, half>) {
-    \\    return fma(qad_unpack_u4x4_h4(pk), half4(half(s)), half4(half(b)));
+    \\__attribute__((always_inline)) static inline vec<T, 4> qad_dequant4(ushort pk, float s, float o) {
+    \\  const float4 v = (qad_unpack_u4x4_f4(pk) + float4(o)) * s;
+    \\  if constexpr (is_same_v<T, half>) {
+    \\    return half4(v);
     \\  } else {
-    \\    const float4 v = fma(qad_unpack_u4x4_f4(pk), float4(s), float4(b));
     \\    return vec<T, 4>(static_cast<T>(v.x), static_cast<T>(v.y), static_cast<T>(v.z), static_cast<T>(v.w));
     \\  }
     \\}
@@ -98,8 +92,8 @@ pub const QUANT_A8_PER_TOK_SOURCE: [:0]const u8 =
     \\device int8_t* xqr = xq + (size_t)row * K;
     \\device float* xsr = xsum + (size_t)row * KG;
     \\
-    \\threadgroup float sg_max[8];
-    \\float local_max = 0.0f;
+    \\threadgroup uint sg_max[8];
+    \\uint local_max_bits = 0u;
     \\for (uint g = sg; g < KG; g += 8u) {
     \\  const uint k = g * 256u + lane * 8u;
     \\  float4 f0, f1;
@@ -113,17 +107,26 @@ pub const QUANT_A8_PER_TOK_SOURCE: [:0]const u8 =
     \\    f0 = *(const device float4*)(xr + k);
     \\    f1 = *(const device float4*)(xr + k + 4u);
     \\  }
-    \\  const float4 ab = max(abs(f0), abs(f1));
-    \\  local_max = max(local_max, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    \\  const uint4 ab = max(as_type<uint4>(f0) & 0x7FFFFFFFu, as_type<uint4>(f1) & 0x7FFFFFFFu);
+    \\  local_max_bits = max(local_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
     \\}
-    \\const float sm = simd_max(local_max);
+    \\const uint sm = simd_max(local_max_bits);
     \\if (lane == 0u) sg_max[sg] = sm;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const float amax = max(
+    \\const uint amax_bits = max(
     \\    max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
     \\    max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7])));
-    \\const half scale_h = (amax > 0.0f) ? half(max(amax / 127.0f, 5.960464477539063e-8f)) : half(0.0h);
-    \\const float inv_s = (float(scale_h) > 0.0f) ? (1.0f / float(scale_h)) : 0.0f;
+    \\if (amax_bits > 0x7F800000u) {
+    \\  for (uint k = tid * 8u; k < K; k += 256u * 8u)
+    \\    *(device uint2*)(xqr + k) = uint2(0u);
+    \\  for (uint g = tid; g < KG; g += 256u)
+    \\    xsr[g] = 0.0f;
+    \\  if (tid == 0u) xs[row] = as_type<half>(ushort(0x7E00u));
+    \\  return;
+    \\}
+    \\const float amax = as_type<float>(amax_bits);
+    \\const half scale_h = half(clamp(amax / 127.0f, 0x1p-24f, 65504.0f));
+    \\const float inv_s = 1.0f / float(scale_h);
     \\if (tid == 0u) xs[row] = scale_h;
     \\
     \\for (uint g = sg; g < KG; g += 8u) {
@@ -139,8 +142,8 @@ pub const QUANT_A8_PER_TOK_SOURCE: [:0]const u8 =
     \\    f0 = *(const device float4*)(xr + k) * inv_s;
     \\    f1 = *(const device float4*)(xr + k + 4u) * inv_s;
     \\  }
-    \\  const int4 q0 = clamp(int4(rint(f0)), -127, 127);
-    \\  const int4 q1 = clamp(int4(rint(f1)), -127, 127);
+    \\  const int4 q0 = int4(clamp(rint(f0), float4(-127.0f), float4(127.0f)));
+    \\  const int4 q1 = int4(clamp(rint(f1), float4(-127.0f), float4(127.0f)));
     \\  const char4 c0 = char4(q0);
     \\  const char4 c1 = char4(q1);
     \\  *(device uint2*)(xqr + k) = uint2(as_type<uint>(c0), as_type<uint>(c1));
@@ -397,12 +400,12 @@ fn naxKparF16Source(comptime bn: u32) [:0]const u8 {
         \\
         \\#pragma clang loop unroll(disable)
         \\for (uint g = k_id; g < KG; g += P) {
-        \\  const float s0 = float(sc0p[g]), b0 = float(of0p[g]) * s0;
-        \\  const float s1 = float(sc1p[g]), b1 = float(of1p[g]) * s1;
-        \\  float s2 = 0.0f, b2 = 0.0f, s3 = 0.0f, b3 = 0.0f;
+        \\  const float s0 = float(sc0p[g]), o0 = float(of0p[g]);
+        \\  const float s1 = float(sc1p[g]), o1 = float(of1p[g]);
+        \\  float s2 = 0.0f, o2 = 0.0f, s3 = 0.0f, o3 = 0.0f;
         \\  if constexpr (BN == 32u) {
-        \\    s2 = float(sc2p[g]); b2 = float(of2p[g]) * s2;
-        \\    s3 = float(sc3p[g]); b3 = float(of3p[g]) * s3;
+        \\    s2 = float(sc2p[g]); o2 = float(of2p[g]);
+        \\    s3 = float(sc3p[g]); o3 = float(of3p[g]);
         \\  }
         \\  const uint g_k = g * 256u;
         \\  const uint g_u16 = g * 64u;
@@ -410,20 +413,20 @@ fn naxKparF16Source(comptime bn: u32) [:0]const u8 {
         \\  for (uint sub = 0u; sub < 8u; ++sub) {
         \\    const uint kbase = g_k + sub * 32u;
         \\    const uint wb = g_u16 + sub * 8u;
-        \\    const vec<T, 4> r0_lo = qad_dequant4<T>(wp0[wb], s0, b0);
-        \\    const vec<T, 4> r1_lo = qad_dequant4<T>(wp1[wb], s1, b1);
-        \\    const vec<T, 4> r0_hi = qad_dequant4<T>(wp0[wb + 4u], s0, b0);
-        \\    const vec<T, 4> r1_hi = qad_dequant4<T>(wp1[wb + 4u], s1, b1);
+        \\    const vec<T, 4> r0_lo = qad_dequant4<T>(wp0[wb], s0, o0);
+        \\    const vec<T, 4> r1_lo = qad_dequant4<T>(wp1[wb], s1, o1);
+        \\    const vec<T, 4> r0_hi = qad_dequant4<T>(wp0[wb + 4u], s0, o0);
+        \\    const vec<T, 4> r1_hi = qad_dequant4<T>(wp1[wb + 4u], s1, o1);
         \\    if constexpr (BN == 16u) {
         \\      right[0] = r0_lo[0]; right[1] = r0_lo[1]; right[2] = r0_lo[2]; right[3] = r0_lo[3];
         \\      right[4] = r1_lo[0]; right[5] = r1_lo[1]; right[6] = r1_lo[2]; right[7] = r1_lo[3];
         \\      right[8] = r0_hi[0]; right[9] = r0_hi[1]; right[10] = r0_hi[2]; right[11] = r0_hi[3];
         \\      right[12] = r1_hi[0]; right[13] = r1_hi[1]; right[14] = r1_hi[2]; right[15] = r1_hi[3];
         \\    } else {
-        \\      const vec<T, 4> r2_lo = qad_dequant4<T>(wp2[wb], s2, b2);
-        \\      const vec<T, 4> r3_lo = qad_dequant4<T>(wp3[wb], s3, b3);
-        \\      const vec<T, 4> r2_hi = qad_dequant4<T>(wp2[wb + 4u], s2, b2);
-        \\      const vec<T, 4> r3_hi = qad_dequant4<T>(wp3[wb + 4u], s3, b3);
+        \\      const vec<T, 4> r2_lo = qad_dequant4<T>(wp2[wb], s2, o2);
+        \\      const vec<T, 4> r3_lo = qad_dequant4<T>(wp3[wb], s3, o3);
+        \\      const vec<T, 4> r2_hi = qad_dequant4<T>(wp2[wb + 4u], s2, o2);
+        \\      const vec<T, 4> r3_hi = qad_dequant4<T>(wp3[wb + 4u], s3, o3);
         \\      right[0]  = r0_lo[0]; right[1]  = r0_lo[1]; right[2]  = r0_lo[2]; right[3]  = r0_lo[3];
         \\      right[4]  = r1_lo[0]; right[5]  = r1_lo[1]; right[6]  = r1_lo[2]; right[7]  = r1_lo[3];
         \\      right[8]  = r2_lo[0]; right[9]  = r2_lo[1]; right[10] = r2_lo[2]; right[11] = r2_lo[3];
@@ -806,14 +809,14 @@ pub const PREFILL_W4A16_F16_128X64_SOURCE: [:0]const u8 =
     \\
     \\for (uint g = 0u; g < KG; ++g) {
     \\  const float s = float(sc_src[g]);
-    \\  const float b = float(off_src[g]) * s;
+    \\  const float o = float(off_src[g]);
     \\  const uint g_k = g * 256u;
     \\  const uint g_u32 = g * 32u;
     \\  #pragma clang loop unroll(disable)
     \\  for (uint sub = 0u; sub < 8u; ++sub) {
     \\    const uint pk = w_src[g_u32 + sub * 4u];
-    \\    const vec<T, 4> w0 = qad_dequant4<T>(ushort(pk & 0xFFFFu), s, b);
-    \\    const vec<T, 4> w1 = qad_dequant4<T>(ushort(pk >> 16u), s, b);
+    \\    const vec<T, 4> w0 = qad_dequant4<T>(ushort(pk & 0xFFFFu), s, o);
+    \\    const vec<T, 4> w1 = qad_dequant4<T>(ushort(pk >> 16u), s, o);
     \\    *(threadgroup uint4*)(Ws + wr * BKP + wc) = uint4(as_type<uint2>(w0), as_type<uint2>(w1));
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if (rows > 0u) {
@@ -883,8 +886,7 @@ pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\
     \\for (uint g = 0u; g < KG; ++g) {
     \\  const float sf = float(sc_src[g]);
-    \\  const float bf = float(off_src[g]) * sf;
-    \\  const half4 sv = half4(half(sf)), bv = half4(half(bf));
+    \\  const float of = float(off_src[g]);
     \\  const uint g_k = g * 256u;
     \\  const uint g_u16 = g * 64u;
     \\  #pragma clang loop unroll(disable)
@@ -902,7 +904,7 @@ pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\    }
     \\    *(threadgroup half4*)(&tg.s.X[row_idx][col_idx]) = xh;
     \\    const ushort pk = w_src[g_u16 + sub * 4u];
-    \\    *(threadgroup half4*)(&tg.s.W[row_idx][col_idx]) = fma(qad_unpack_u4x4_h4(pk), sv, bv);
+    \\    *(threadgroup half4*)(&tg.s.W[row_idx][col_idx]) = half4((qad_unpack_u4x4_f4(pk) + float4(of)) * sf);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\    #pragma clang loop unroll(full)

@@ -96,6 +96,13 @@ pub const Weight = struct {
     pub fn byteSize(self: Weight) usize {
         return qad_root.byteSize(self.n, self.k);
     }
+
+    pub fn isValid(self: Weight) bool {
+        return self.weight_packed.ctx != null and
+            self.weight_scale.ctx != null and
+            self.weight_offset.ctx != null and
+            self.n > 0 and self.k > 0 and self.k % GROUP_SIZE == 0;
+    }
 };
 
 pub const QuantizedAct = struct {
@@ -182,11 +189,17 @@ fn flattenRows(x: Arr, expected_k: ?usize) !struct { x2: Arr, rows: c_int, k: c_
     const rows: c_int = std.math.cast(c_int, rows_usize) orelse return error.ShapeOverflow;
     const xc = try api.contiguous(x);
     defer api.free(xc);
-    const x2 = if (sh.len == 2) try api.retain(xc) else try api.reshape(xc, &.{ rows, k_c });
+    const x_aligned = if (api.isOurs(xc) and (api.core_mod.of(xc).offset & 15) != 0)
+        try api.copyOwned(xc)
+    else
+        try api.retain(xc);
+    defer api.free(x_aligned);
+    const x2 = if (sh.len == 2) try api.retain(x_aligned) else try api.reshape(x_aligned, &.{ rows, k_c });
     return .{ .x2 = x2, .rows = rows, .k = k_c, .xsh = xsh, .ndim = sh.len };
 }
 
 fn reshapeToLeading(y2: Arr, xsh: []const c_int, n: c_int) !Arr {
+    if (xsh.len < 2 or xsh.len > 8) return error.InvalidQadShape;
     if (xsh.len == 2) return y2;
     defer api.free(y2);
     var out_sh: [8]c_int = undefined;
@@ -200,7 +213,7 @@ fn ceilDiv(a: i64, b: i64) i64 {
 }
 
 fn padRowsForW4A8(rows: c_int) !c_int {
-    const pad_unit: i64 = if (rows >= 32) 64 else 16;
+    const pad_unit: i64 = if (rows > 32) 64 else 16;
     return std.math.cast(c_int, ceilDiv(@as(i64, rows), pad_unit) * pad_unit) orelse return error.ShapeOverflow;
 }
 
@@ -404,25 +417,41 @@ fn launchSmatW4A16(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype) !Arr {
     return api.launch1(mk, &.{ x2, w.weight_packed, w.weight_scale, w.weight_offset }, &cfg);
 }
 
-fn usesW4A8(mode: ActMode, rows: c_int, nax: bool) bool {
+fn naxPrefillAvailable() bool {
+    return nax_gate.verifyQmmNaxAvailable();
+}
+
+/// Cooperative input tensors (`get_left_input_cooperative_tensor` / `get_right_input_cooperative_tensor`)
+/// require macOS 26.3+ (`qsaNaxOsOk`), while prefill NAX (`get_destination_cooperative_tensor`) runs on 26.2+.
+fn naxCoopAvailable() bool {
+    return nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
+}
+
+fn usesW4A8With(mode: ActMode, rows: c_int, nax_prefill: bool, nax_coop: bool) bool {
     return switch (mode) {
         .w4a8 => true,
         .w4a16 => false,
-        .hybrid => nax and rows >= 32,
+        .hybrid => (nax_coop and rows >= 32) or (nax_prefill and rows > 32),
     };
 }
 
-fn dispatchW4A8Core(qa: QuantizedAct, w: Weight, out_dtype: Dtype, nax: bool) !Arr {
-    if (qa.rows == 1 or !nax) {
+/// True when `matmul` / `matmulShared` will quantize activations to W4A8 for `(mode, rows)` on this device.
+pub fn usesW4A8(mode: ActMode, rows: c_int) bool {
+    return usesW4A8With(mode, rows, naxPrefillAvailable(), naxCoopAvailable());
+}
+
+fn dispatchW4A8Core(qa: QuantizedAct, w: Weight, out_dtype: Dtype, nax_prefill: bool, nax_coop: bool) !Arr {
+    if (qa.rows == 1 or !nax_prefill) {
         return launchGemvW4A8M1Nr4(qa, w, out_dtype);
     }
     if (qa.rows <= 32) {
-        return launchNaxKparI8Bn32(qa, w, out_dtype);
+        if (nax_coop) return launchNaxKparI8Bn32(qa, w, out_dtype);
+        return launchGemvW4A8M1Nr4(qa, w, out_dtype);
     }
     return launchPrefillW4A8(qa, w, out_dtype);
 }
 
-fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax: bool) !Arr {
+fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax_prefill: bool, nax_coop: bool) !Arr {
     const dt = api.dtype(x2);
     if (rows == 1) {
         if (w.n <= 2048 and w.k >= 2048) {
@@ -430,48 +459,82 @@ fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax: boo
         }
         return launchGemvM1Nr2(x2, w, 1, out_dtype);
     }
-    if (!nax or dt == .float32) {
+    if (!nax_prefill or dt == .float32) {
         if (rows <= 4) return launchGemvM1Nr2(x2, w, rows, out_dtype);
         return launchSmatW4A16(x2, w, rows, out_dtype);
     }
     if (rows <= 32) {
-        if (rows <= 16 and w.n <= 2048) return launchNaxKparF16(x2, w, rows, 16, out_dtype);
-        return launchNaxKparF16(x2, w, rows, 32, out_dtype);
+        if (nax_coop) {
+            if (rows <= 16 and w.n <= 2048) return launchNaxKparF16(x2, w, rows, 16, out_dtype);
+            return launchNaxKparF16(x2, w, rows, 32, out_dtype);
+        }
+        if (rows <= 4) return launchGemvM1Nr2(x2, w, rows, out_dtype);
+        return launchSmatW4A16(x2, w, rows, out_dtype);
     }
     return launchPrefillW4A16(x2, w, rows, out_dtype);
 }
 
 /// Auto-dispatched QAD INT4 matrix multiply (`x @ W^T`):
 /// - `M=1`: GEMV (`m1_nr2` / `m1_splitk` / `w4a8_m1_nr4`)
-/// - `M=2..32`: NAX-KPar (`f16_bn16` / `f16_bn32` / `i8_bn32`)
+/// - `M=2..32`: NAX-KPar (`f16_bn16` / `f16_bn32` / `i8_bn32`, gated on macOS 26.3+ coop tensors)
 /// - `M>=33` (and `M>=32` on hybrid/w4a8 prefill): NAX prefill (`w4a8_64x64_16x64` / `w4a16_f16_128x64`)
 /// - M1–M4 non-NAX: `qad_smat_w4a16` (`6,144 B` TG SRAM) / `qad_gemv_*`
 pub fn matmul(_: Stream, x: Arr, w: Weight, mode: ActMode, out_dtype_opt: ?Dtype) !Arr {
+    if (!w.isValid()) return error.InvalidQadWeight;
     const flat = try flattenRows(x, w.k);
     defer api.free(flat.x2);
     const out_dtype = out_dtype_opt orelse api.dtype(flat.x2);
     if (!isSupportedFloat(out_dtype)) return error.UnsupportedDtype;
     const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
-    const nax = nax_gate.verifyQmmNaxAvailable();
+    const nax_prefill = naxPrefillAvailable();
+    const nax_coop = naxCoopAvailable();
 
-    const y2 = if (usesW4A8(mode, flat.rows, nax)) blk: {
+    const y2 = if (usesW4A8With(mode, flat.rows, nax_prefill, nax_coop)) blk: {
         var qa = try quantizeAct2D(flat.x2, flat.rows, flat.k);
         defer qa.deinit();
-        break :blk try dispatchW4A8Core(qa, w, out_dtype, nax);
-    } else try dispatchW4A16Core(flat.x2, w, flat.rows, out_dtype, nax);
+        break :blk try dispatchW4A8Core(qa, w, out_dtype, nax_prefill, nax_coop);
+    } else try dispatchW4A16Core(flat.x2, w, flat.rows, out_dtype, nax_prefill, nax_coop);
 
     return reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
+}
+
+fn validatePreQuant(qa: QuantizedAct, x_shape: []const c_int, w: Weight) !void {
+    if (!w.isValid()) return error.InvalidQadWeight;
+    if (qa.xq.ctx == null or qa.xs.ctx == null or qa.xsum.ctx == null) {
+        return error.InvalidQuantizedActivation;
+    }
+    if (qa.rows <= 0 or qa.k <= 0 or @mod(qa.k, @as(c_int, GROUP_SIZE)) != 0 or @as(usize, @intCast(qa.k)) != w.k) {
+        return error.InvalidQuantizedActivation;
+    }
+    const min_rpad = std.math.cast(c_int, ceilDiv(@as(i64, qa.rows), 16) * 16) orelse return error.ShapeOverflow;
+    if (qa.rpad < min_rpad) return error.InvalidQuantizedActivation;
+    if (api.dtype(qa.xq) != .int8 or api.dtype(qa.xs) != .float16 or api.dtype(qa.xsum) != .float32) {
+        return error.InvalidQuantizedActivation;
+    }
+    const xq_sh = api.getShape(qa.xq);
+    const xs_sh = api.getShape(qa.xs);
+    const xsum_sh = api.getShape(qa.xsum);
+    const kg: c_int = @divExact(qa.k, @as(c_int, GROUP_SIZE));
+    if (xq_sh.len != 2 or xq_sh[0] != qa.rpad or xq_sh[1] != qa.k) return error.InvalidQuantizedActivation;
+    if (xs_sh.len != 1 or xs_sh[0] != qa.rpad) return error.InvalidQuantizedActivation;
+    if (xsum_sh.len != 2 or xsum_sh[0] != qa.rpad or xsum_sh[1] != kg) return error.InvalidQuantizedActivation;
+
+    if (x_shape.len < 2 or x_shape.len > 8) return error.InvalidQadShape;
+    if (x_shape[x_shape.len - 1] != qa.k) return error.QadKDimMismatch;
+    var lead_rows: usize = 1;
+    for (x_shape[0 .. x_shape.len - 1]) |d| {
+        if (d <= 0) return error.InvalidQadShape;
+        lead_rows = std.math.mul(usize, lead_rows, @intCast(d)) catch return error.ShapeOverflow;
+    }
+    if (lead_rows != @as(usize, @intCast(qa.rows))) return error.InvalidQadShape;
 }
 
 /// Projects an already-quantized activation `qa` against `w`, reshaping output to `x_shape[..-1] ++ [N]`.
 pub fn matmulPreQuant(_: Stream, qa: QuantizedAct, x_shape: []const c_int, w: Weight, out_dtype: Dtype) !Arr {
     if (!isSupportedFloat(out_dtype)) return error.UnsupportedDtype;
-    if (qa.rows <= 0 or qa.rpad < qa.rows or @as(usize, @intCast(qa.k)) != w.k) {
-        return error.InvalidQuantizedActivation;
-    }
+    try validatePreQuant(qa, x_shape, w);
     const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
-    const nax = nax_gate.verifyQmmNaxAvailable();
-    const y2 = try dispatchW4A8Core(qa, w, out_dtype, nax);
+    const y2 = try dispatchW4A8Core(qa, w, out_dtype, naxPrefillAvailable(), naxCoopAvailable());
     return reshapeToLeading(y2, x_shape, n_c);
 }
 
@@ -486,6 +549,9 @@ pub fn matmulShared(
 ) !void {
     if (outs.len < weights.len) return error.InvalidSharedArgs;
     if (weights.len == 0) return;
+    for (weights) |w| {
+        if (!w.isValid()) return error.InvalidQadWeight;
+    }
 
     const flat = try flattenRows(x, weights[0].k);
     defer api.free(flat.x2);
@@ -494,7 +560,8 @@ pub fn matmulShared(
     }
     const out_dtype = out_dtype_opt orelse api.dtype(flat.x2);
     if (!isSupportedFloat(out_dtype)) return error.UnsupportedDtype;
-    const nax = nax_gate.verifyQmmNaxAvailable();
+    const nax_prefill = naxPrefillAvailable();
+    const nax_coop = naxCoopAvailable();
 
     @memset(outs[0..weights.len], api.none);
     errdefer for (outs[0..weights.len]) |*a| {
@@ -502,12 +569,12 @@ pub fn matmulShared(
         a.* = api.none;
     };
 
-    if (usesW4A8(mode, flat.rows, nax)) {
+    if (usesW4A8With(mode, flat.rows, nax_prefill, nax_coop)) {
         var qa = try quantizeAct2D(flat.x2, flat.rows, flat.k);
         defer qa.deinit();
         for (weights, 0..) |w, i| {
             const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
-            const y2 = try dispatchW4A8Core(qa, w, out_dtype, nax);
+            const y2 = try dispatchW4A8Core(qa, w, out_dtype, nax_prefill, nax_coop);
             outs[i] = try reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
         }
         return;
@@ -515,7 +582,7 @@ pub fn matmulShared(
 
     for (weights, 0..) |w, i| {
         const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
-        const y2 = try dispatchW4A16Core(flat.x2, w, flat.rows, out_dtype, nax);
+        const y2 = try dispatchW4A16Core(flat.x2, w, flat.rows, out_dtype, nax_prefill, nax_coop);
         outs[i] = try reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
     }
 }
@@ -524,6 +591,7 @@ pub fn matmulShared(
 /// Accepts 1D `[T]` (or arbitrary `[...]` token IDs) in `uint32` or `int32`; out-of-range IDs yield zero rows.
 /// Returns `[..., K]` in `bfloat16`.
 pub fn embedGather(_: Stream, w: Weight, token_ids: Arr) !Arr {
+    if (!w.isValid()) return error.InvalidQadWeight;
     if (token_ids.ctx == null) return error.InvalidInput;
     const id_dt = api.dtype(token_ids);
     if (id_dt != .uint32 and id_dt != .int32) return error.UnsupportedIdsDtype;
@@ -670,10 +738,10 @@ fn cpuRefQadFp64(
         if (w4a8) {
             var amax: f32 = 0.0;
             for (xr) |v| amax = @max(amax, @abs(v));
-            const sh: f16 = if (amax > 0.0) @floatCast(@max(amax / 127.0, 5.960464477539063e-8)) else 0.0;
+            const sh: f16 = @floatCast(std.math.clamp(amax / 127.0, 5.9604644775390625e-8, 65504.0));
             const sf: f32 = @floatCast(sh);
             tok_scale = @floatCast(sf);
-            const inv_s: f32 = if (sf > 0.0) 1.0 / sf else 0.0;
+            const inv_s: f32 = 1.0 / sf;
             for (xr, 0..) |v, idx| {
                 xq[idx] = @intFromFloat(std.math.clamp(cpuRint(v * inv_s), -127.0, 127.0));
             }
@@ -742,12 +810,34 @@ fn evalMetrics(al: std.mem.Allocator, got_arr: Arr, ref: []const f64) !Metrics {
     return .{ .rmse = rmse, .cossim = cossim };
 }
 
-test "qad_int4: host byteSize exact 4.125 bpw and Weight validation" {
+test "qad_int4: host byteSize exact 4.125 bpw, dispatch gates, and validation" {
     // 4.125 bpw = 33/8 bits per weight = 33/64 bytes per weight.
     // 202048 x 4096 (Glimmer vocab_size, N % 64 == 0, N % 128 != 0):
     try testing.expectEqual(@as(usize, 202048 * 2048 + 2 * 202048 * 16 * 2), byteSize(202048, 4096));
     try testing.expectEqual(@as(usize, 4096 * 4096 * 33 / 64), byteSize(4096, 4096));
     try expectError(error.InvalidQadWeight, Weight.init(api.none, api.none, api.none));
+
+    try testing.expectEqual(@as(c_int, 16), try padRowsForW4A8(1));
+    try testing.expectEqual(@as(c_int, 16), try padRowsForW4A8(16));
+    try testing.expectEqual(@as(c_int, 32), try padRowsForW4A8(17));
+    try testing.expectEqual(@as(c_int, 32), try padRowsForW4A8(32));
+    try testing.expectEqual(@as(c_int, 64), try padRowsForW4A8(33));
+    try testing.expectEqual(@as(c_int, 64), try padRowsForW4A8(64));
+    try testing.expectEqual(@as(c_int, 128), try padRowsForW4A8(65));
+    try testing.expectEqual(@as(c_int, 192), try padRowsForW4A8(129));
+
+    // Hybrid W4A8 policy across M5 26.3+ (coop), M5 26.2 (prefill-only), and M1-M4 (no NAX).
+    try testing.expect(!usesW4A8With(.hybrid, 31, true, true));
+    try testing.expect(usesW4A8With(.hybrid, 32, true, true));
+    try testing.expect(!usesW4A8With(.hybrid, 32, true, false));
+    try testing.expect(usesW4A8With(.hybrid, 33, true, false));
+    try testing.expect(!usesW4A8With(.hybrid, 128, false, false));
+    try testing.expect(usesW4A8With(.w4a8, 1, false, false));
+    try testing.expect(!usesW4A8With(.w4a16, 128, true, true));
+
+    const empty_qa: QuantizedAct = .{ .xq = api.none, .xs = api.none, .xsum = api.none, .rows = 1, .rpad = 16, .k = 256 };
+    const dummy_w: Weight = .{ .weight_packed = api.none, .weight_scale = api.none, .weight_offset = api.none, .n = 64, .k = 256 };
+    try expectError(error.InvalidQadWeight, matmulPreQuant(api.nonGpuStream(), empty_qa, &.{ 1, 256 }, dummy_w, .float16));
 }
 
 test "qad_int4: all 11 GPU kernels parity vs CPU FP64 across M=1,4,8,16,32,128 and N=256,320" {
@@ -815,13 +905,13 @@ test "qad_int4: all 11 GPU kernels parity vs CPU FP64 across M=1,4,8,16,32,128 a
 
             const y_hyb = try matmul(s, act.arr, wt.w, .hybrid, .float32);
             defer api.free(y_hyb);
-            const expect_w4a8 = usesW4A8(.hybrid, @intCast(m), nax_gate.verifyQmmNaxAvailable());
+            const expect_w4a8 = usesW4A8(.hybrid, @intCast(m));
             const mhyb = try evalMetrics(al, y_hyb, if (expect_w4a8) ref8 else ref16);
             try testing.expect(mhyb.rmse < 5.0e-4 and mhyb.cossim >= 0.999999);
         }
 
         // 3. Explicit NAX-KPar bn16/bn32 (f16 + bf16) and prefill W4A16 (including unaligned M=37 tail!).
-        if (nax_gate.verifyQmmNaxAvailable()) {
+        if (naxCoopAvailable()) {
             const act37 = try makeSyntheticAct(al, &.{ 37, @intCast(k) }, .float16, 0xD100 + n);
             defer {
                 api.free(act37.arr);
@@ -957,6 +1047,278 @@ test "qad_int4: matmulShared and embedGather raw BF16 parity vs CPU FP64" {
                 break :blk roundToDtypeF32((@as(f32, @floatFromInt(q)) + off) * sc, .bfloat16);
             };
             try testing.expectEqual(expected, got[ti * k + col]);
+        }
+    }
+}
+
+test "qad_int4: adversarial edge cases (zero/tiny/huge/NaN quant, cancellation, unaligned M/N, 26.2/SIMD, i32 negative embed, preQuant bounds)" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+    const device = @import("sushi_device");
+
+    // 1. Exact W4A16 dequant cancellation: q=7, off=-7, sc=fp16(0.01) must yield exact 0.0 (no premature FP16 off*sc rounding!).
+    {
+        const n: usize = 64;
+        const k: usize = 256;
+        const w_pk = try al.alloc(u8, n * (k / 2));
+        defer al.free(w_pk);
+        @memset(w_pk, 0x77);
+        const w_sc = try al.alloc(f16, n * (k / GROUP_SIZE));
+        defer al.free(w_sc);
+        @memset(w_sc, @as(f16, @floatCast(@as(f32, 0.01))));
+        const w_off = try al.alloc(f16, n * (k / GROUP_SIZE));
+        defer al.free(w_off);
+        @memset(w_off, @as(f16, -7.0));
+
+        const pk_a = try api.newData(w_pk.ptr, &.{ @intCast(n), @intCast(k / 2) }, .uint8);
+        const sc_a = try api.newData(w_sc.ptr, &.{ @intCast(n), @intCast(k / GROUP_SIZE) }, .float16);
+        const off_a = try api.newData(w_off.ptr, &.{ @intCast(n), @intCast(k / GROUP_SIZE) }, .float16);
+        var w = try Weight.init(pk_a, sc_a, off_a);
+        defer w.deinit();
+
+        const x_host = try al.alloc(f32, 33 * k);
+        defer al.free(x_host);
+        @memset(x_host, 1.0);
+        const x32 = try api.newData(x_host.ptr, &.{ 33, @intCast(k) }, .float32);
+        defer api.free(x32);
+        const x16 = try api.astype(x32, .float16);
+        defer api.free(x16);
+
+        const y_smat = try launchSmatW4A16(x16, w, 33, .float32);
+        defer api.free(y_smat);
+        for (try api.data(f32, y_smat)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+
+        if (naxCoopAvailable()) {
+            const x8_f32 = try api.newData(x_host.ptr, &.{ 8, @intCast(k) }, .float32);
+            defer api.free(x8_f32);
+            const x8_f16 = try api.astype(x8_f32, .float16);
+            defer api.free(x8_f16);
+            const y_bn16 = try launchNaxKparF16(x8_f16, w, 8, 16, .float32);
+            defer api.free(y_bn16);
+            for (try api.data(f32, y_bn16)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+            const y_bn32 = try launchNaxKparF16(x8_f16, w, 8, 32, .float32);
+            defer api.free(y_bn32);
+            for (try api.data(f32, y_bn32)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+        }
+        if (naxPrefillAvailable()) {
+            const y_pf = try launchPrefillW4A16(x16, w, 33, .float32);
+            defer api.free(y_pf);
+            for (try api.data(f32, y_pf)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+        }
+    }
+
+    // 2. quantizeAct adversarial rows: all-zero, tiny-amax (1e-7), ultra-tiny (1e-20), huge finite (1e8), and NaN.
+    {
+        const k: usize = 256;
+        const n: usize = 64;
+        var wt = try makeSyntheticQadWeight(al, n, k, 0x9001);
+        defer wt.deinit(al);
+
+        const m: usize = 5;
+        const x_host = try al.alloc(f32, m * k);
+        defer al.free(x_host);
+        @memset(x_host, 0.0);
+        // Row 0: exact all-zero
+        // Row 1: tiny-amax (1e-7 -> amax/127 < 2^-24 -> clamped to fp16(2^-24))
+        x_host[1 * k + 0] = 1.0e-7;
+        x_host[1 * k + 17] = -2.0e-7;
+        // Row 2: ultra-tiny (1e-20 -> quantizes to 0 with scale fp16(2^-24))
+        x_host[2 * k + 3] = 1.0e-20;
+        // Row 3: huge finite (1e8 -> amax/127 > 65504 -> clamped to fp16(65504), no 0*inf NaN!)
+        x_host[3 * k + 5] = 1.0e8;
+        x_host[3 * k + 9] = -5.0e7;
+        // Row 4: contains NaN -> propagates NaN to xs[4] and output row 4
+        x_host[4 * k + 11] = std.math.nan(f32);
+        x_host[4 * k + 12] = 0.25;
+
+        const x_arr = try api.newData(x_host.ptr, &.{ @intCast(m), @intCast(k) }, .float32);
+        defer api.free(x_arr);
+        var qa = try quantizeAct(s, x_arr);
+        defer qa.deinit();
+        try testing.expectEqual(@as(c_int, 16), qa.rpad);
+
+        const xs_f32 = try api.astype(qa.xs, .float32);
+        defer api.free(xs_f32);
+        const xs_vals = try api.data(f32, xs_f32);
+        const expected_min_scale: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 1)))); // exact 2^-24 subnormal
+        try testing.expectEqual(expected_min_scale, xs_vals[0]);
+        try testing.expectEqual(expected_min_scale, xs_vals[1]);
+        try testing.expectEqual(expected_min_scale, xs_vals[2]);
+        try testing.expectEqual(@as(f32, 65504.0), xs_vals[3]);
+        try testing.expect(std.math.isNan(xs_vals[4]));
+        // Padding rows [5..16) stay exact 0.0
+        for (xs_vals[5..16]) |pv| try testing.expectEqual(@as(f32, 0.0), pv);
+
+        const y_a8 = try matmulPreQuant(s, qa, &.{ @intCast(m), @intCast(k) }, wt.w, .float32);
+        defer api.free(y_a8);
+        const y_vals = try api.data(f32, y_a8);
+        // Row 0 & Row 2: exact 0.0
+        for (y_vals[0..n]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+        for (y_vals[2 * n .. 3 * n]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+        // Row 1: matches CPU FP64 W4A8 reference
+        const ref_row1 = try cpuRefQadFp64(al, x_host[1 * k .. 2 * k], wt, 1, true, false);
+        defer al.free(ref_row1);
+        for (y_vals[1 * n .. 2 * n], ref_row1) |got_v, ref_v| {
+            try testing.expect(@abs(@as(f64, got_v) - ref_v) < 1.0e-8);
+        }
+        // Row 3: all finite (no 0*inf NaN!)
+        for (y_vals[3 * n .. 4 * n]) |v| try testing.expect(std.math.isFinite(v));
+        // Row 4: all NaN (propagates NaN cleanly)
+        for (y_vals[4 * n .. 5 * n]) |v| try testing.expect(std.math.isNan(v));
+
+        // matmulPreQuant defensive validation (rank 0/1/9, mismatched K/rows, underpadded rpad).
+        try expectError(error.InvalidQadShape, matmulPreQuant(s, qa, &.{}, wt.w, .float32));
+        try expectError(error.InvalidQadShape, matmulPreQuant(s, qa, &.{@intCast(k)}, wt.w, .float32));
+        const rank9 = [_]c_int{ 1, 1, 1, 1, 1, 1, 1, 5, @intCast(k) };
+        try expectError(error.InvalidQadShape, matmulPreQuant(s, qa, &rank9, wt.w, .float32));
+        try expectError(error.InvalidQadShape, matmulPreQuant(s, qa, &.{ 4, @intCast(k) }, wt.w, .float32));
+        try expectError(error.QadKDimMismatch, matmulPreQuant(s, qa, &.{ 5, @intCast(k * 2) }, wt.w, .float32));
+        var bad_rpad = qa;
+        bad_rpad.rpad = 5;
+        try expectError(error.InvalidQuantizedActivation, matmulPreQuant(s, bad_rpad, &.{ 5, @intCast(k) }, wt.w, .float32));
+    }
+
+    // 3. Unaligned M={1,2,3,7,17,33,63,65,129}, N={64,192,320,5}, K=256 (KG=1 < 8), 3D [2,5,K], and misaligned slice!
+    {
+        const k: usize = 256;
+        for ([_]usize{ 64, 192, 320, 5 }) |n| {
+            var wt = try makeSyntheticQadWeight(al, n, k, 0x9100 + n);
+            defer wt.deinit(al);
+            const ms_list: []const usize = if (n == 5) &.{ 1, 7, 17, 33, 65 } else &.{ 1, 2, 3, 7, 17, 33, 63, 65, 129 };
+            for (ms_list) |m| {
+                const act = try makeSyntheticAct(al, &.{ @intCast(m), @intCast(k) }, .float16, 0x9200 + n * 31 + m);
+                defer {
+                    api.free(act.arr);
+                    al.free(act.host);
+                }
+                const ref8 = try cpuRefQadFp64(al, act.host, wt, m, true, false);
+                defer al.free(ref8);
+                const ref16 = try cpuRefQadFp64(al, act.host, wt, m, false, false);
+                defer al.free(ref16);
+
+                const y8 = try matmul(s, act.arr, wt.w, .w4a8, .float32);
+                defer api.free(y8);
+                const m8 = try evalMetrics(al, y8, ref8);
+                try testing.expect(m8.rmse < 5.0e-4 and m8.cossim >= 0.999999);
+
+                const y16 = try matmul(s, act.arr, wt.w, .w4a16, .float32);
+                defer api.free(y16);
+                const m16 = try evalMetrics(al, y16, ref16);
+                try testing.expect(m16.rmse < 5.0e-4 and m16.cossim >= 0.999999);
+            }
+        }
+
+        // 3D [2, 5, 256] + misaligned 1-row slice (offset = 2 bytes)
+        var wt = try makeSyntheticQadWeight(al, 192, k, 0x9300);
+        defer wt.deinit(al);
+        const act3d = try makeSyntheticAct(al, &.{ 2, 5, @intCast(k) }, .bfloat16, 0x9301);
+        defer {
+            api.free(act3d.arr);
+            al.free(act3d.host);
+        }
+        const y3d = try matmul(s, act3d.arr, wt.w, .w4a8, .float32);
+        defer api.free(y3d);
+        try testing.expectEqualSlices(c_int, &.{ 2, 5, 192 }, api.getShape(y3d));
+        const ref3d = try cpuRefQadFp64(al, act3d.host, wt, 10, true, false);
+        defer al.free(ref3d);
+        const m3d = try evalMetrics(al, y3d, ref3d);
+        try testing.expect(m3d.rmse < 5.0e-4 and m3d.cossim >= 0.999999);
+
+        const big = try makeSyntheticAct(al, &.{ 1, @intCast(k + 4) }, .float16, 0x9302);
+        defer {
+            api.free(big.arr);
+            al.free(big.host);
+        }
+        const sliced = try api.slice(big.arr, &.{ 0, 1 }, &.{ 1, @intCast(k + 1) }, &.{ 1, 1 });
+        defer api.free(sliced);
+        const ref_sl = try cpuRefQadFp64(al, big.host[1 .. k + 1], wt, 1, true, false);
+        defer al.free(ref_sl);
+        const y_sl = try matmul(s, sliced, wt.w, .w4a8, .float32);
+        defer api.free(y_sl);
+        const m_sl = try evalMetrics(al, y_sl, ref_sl);
+        try testing.expect(m_sl.rmse < 5.0e-4 and m_sl.cossim >= 0.999999);
+
+        // M5 macOS 26.2 (nax_prefill=true, nax_coop=false) + M1-M4 simdOnly (bf16/f16/f32 + w4a8)
+        if (naxPrefillAvailable()) {
+            const sc262 = device.withProfile(.from("applegpu_g17s", device.Os.parse("26.2"), false));
+            defer sc262.end();
+            try testing.expect(naxPrefillAvailable() and !naxCoopAvailable());
+            for ([_]usize{ 7, 32, 33 }) |m| {
+                const act = try makeSyntheticAct(al, &.{ @intCast(m), @intCast(k) }, .float16, 0x9400 + m);
+                defer {
+                    api.free(act.arr);
+                    al.free(act.host);
+                }
+                const ref8 = try cpuRefQadFp64(al, act.host, wt, m, true, false);
+                defer al.free(ref8);
+                const ref16 = try cpuRefQadFp64(al, act.host, wt, m, false, false);
+                defer al.free(ref16);
+                const y8 = try matmul(s, act.arr, wt.w, .w4a8, .float32);
+                defer api.free(y8);
+                const y16 = try matmul(s, act.arr, wt.w, .w4a16, .float32);
+                defer api.free(y16);
+                const m8 = try evalMetrics(al, y8, ref8);
+                const m16 = try evalMetrics(al, y16, ref16);
+                try testing.expect(m8.rmse < 5.0e-4 and m8.cossim >= 0.999999);
+                try testing.expect(m16.rmse < 5.0e-4 and m16.cossim >= 0.999999);
+            }
+        }
+        {
+            const sc_simd = device.withProfile(device.simdOnly());
+            defer sc_simd.end();
+            for ([_]Dtype{ .bfloat16, .float16, .float32 }) |dt| {
+                const act = try makeSyntheticAct(al, &.{ 17, @intCast(k) }, dt, 0x9500 + @as(u64, @intCast(@backingInt(dt))));
+                defer {
+                    api.free(act.arr);
+                    al.free(act.host);
+                }
+                const ref16 = try cpuRefQadFp64(al, act.host, wt, 17, false, false);
+                defer al.free(ref16);
+                const y_s = try matmul(s, act.arr, wt.w, .w4a16, .float32);
+                defer api.free(y_s);
+                const ms = try evalMetrics(al, y_s, ref16);
+                try testing.expect(ms.rmse < 5.0e-4 and ms.cossim >= 0.999999);
+            }
+            const act_a8 = try makeSyntheticAct(al, &.{ 17, @intCast(k) }, .float16, 0x9599);
+            defer {
+                api.free(act_a8.arr);
+                al.free(act_a8.host);
+            }
+            const ref8 = try cpuRefQadFp64(al, act_a8.host, wt, 17, true, false);
+            defer al.free(ref8);
+            const y_a8 = try matmul(s, act_a8.arr, wt.w, .w4a8, .float32);
+            defer api.free(y_a8);
+            const ma8 = try evalMetrics(al, y_a8, ref8);
+            try testing.expect(ma8.rmse < 5.0e-4 and ma8.cossim >= 0.999999);
+        }
+
+        // embedGather int32 negative + OOB + 2D [2, 3] shape
+        const ids_i32 = [_]i32{ std.math.minInt(i32), -1, 0, 191, 192, 9999 };
+        const ids_arr = try api.newData(&ids_i32, &.{ 2, 3 }, .int32);
+        defer api.free(ids_arr);
+        const emb = try embedGather(s, wt.w, ids_arr);
+        defer api.free(emb);
+        try testing.expectEqual(Dtype.bfloat16, api.dtype(emb));
+        try testing.expectEqualSlices(c_int, &.{ 2, 3, @intCast(k) }, api.getShape(emb));
+        const emb_f32 = try api.astype(emb, .float32);
+        defer api.free(emb_f32);
+        const got = try api.data(f32, emb_f32);
+        const k_half = k / 2;
+        const kg = k / GROUP_SIZE;
+        for (ids_i32, 0..) |vid, ti| {
+            for (0..k) |col| {
+                const expected: f32 = if (vid < 0 or vid >= @as(i32, @intCast(wt.w.n))) 0.0 else blk: {
+                    const row: usize = @intCast(vid);
+                    const byte = wt.w_pk[row * k_half + (col / 2)];
+                    const q: u8 = if ((col & 1) == 0) (byte & 0x0F) else (byte >> 4);
+                    const g = col / GROUP_SIZE;
+                    const sc: f32 = @floatCast(wt.w_sc[row * kg + g]);
+                    const off: f32 = @floatCast(wt.w_off[row * kg + g]);
+                    break :blk roundToDtypeF32((@as(f32, @floatFromInt(q)) + off) * sc, .bfloat16);
+                };
+                try testing.expectEqual(expected, got[ti * k + col]);
+            }
         }
     }
 }
