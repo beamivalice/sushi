@@ -464,6 +464,7 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\  const uint slot = slot0 + r * 4u;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
+    \\  if (eid == 0xffffffffu) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base + (size_t)lane * 4u;

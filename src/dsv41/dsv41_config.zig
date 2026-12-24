@@ -739,6 +739,127 @@ pub fn stochasticDraftEnabled() bool {
     return v;
 }
 
+/// Sentinel written to pruned MoE slot/expert indices (`idx_out`, `local_out`) so trellis decode/verify
+/// kernels return immediately without loading the pruned expert's weights or scales from DRAM.
+pub const SWIFT_PRUNED_SLOT: u32 = 0xffffffff;
+
+/// Verify-consensus singleton-tail MoE expert pruning ("Swift Routing") configuration.
+/// Default is completely off (`enabled = false`, 100% untouched).
+/// Opt-in env vars:
+/// - `SUSHI_DSV41_SWIFT_PRUNE`: `1`/`true`/`on`/`yes` (or a float strictly in `(0, 1)` to enable with that ratio); `0`/`false`/`off`/`no` disables.
+/// - `SUSHI_DSV41_SWIFT_RATIO`: optional cumulative kept-weight floor in `[0.0, 1.0)` (default `0.0` = prune all singletons at `k >= min_rank`).
+/// - `SUSHI_DSV41_SWIFT_MIN_RANK`: top ranks `0..min_rank-1` always kept (default `3`, range `1..32`).
+/// - `SUSHI_DSV41_SWIFT_MIN_ROWS`: minimum batch rows to engage (default `2`, so M=1 is untouched unless explicitly set to `1`).
+/// - `SUSHI_DSV41_SWIFT_MAX_ROWS`: maximum batch rows to engage (default `16`, so prefill is untouched).
+/// - `SUSHI_DSV41_SWIFT_MIN_LAYER`: minimum backbone layer index to prune (default `0`).
+pub const SwiftPruneConfig = struct {
+    pub const max_k: u32 = 32;
+    pub const default_max_rows: u32 = 16;
+
+    enabled: bool = false,
+    min_rank: u32 = 3,
+    ratio: f32 = 0.0,
+    min_rows: u32 = 2,
+    max_rows: u32 = default_max_rows,
+    min_layer: u32 = 0,
+
+    fn isExplicitOff(sl: []const u8) bool {
+        return std.mem.eql(u8, sl, "0") or
+            std.ascii.eqlIgnoreCase(sl, "false") or
+            std.ascii.eqlIgnoreCase(sl, "off") or
+            std.ascii.eqlIgnoreCase(sl, "no");
+    }
+
+    fn isExplicitOn(sl: []const u8) bool {
+        return std.mem.eql(u8, sl, "1") or
+            std.ascii.eqlIgnoreCase(sl, "true") or
+            std.ascii.eqlIgnoreCase(sl, "on") or
+            std.ascii.eqlIgnoreCase(sl, "yes");
+    }
+
+    fn parseRatioStrict(raw: ?[]const u8, allow_zero: bool) ?f32 {
+        const text = raw orelse return null;
+        const sl = std.mem.trim(u8, text, " \t\r\n");
+        if (sl.len == 0) return null;
+        const v = std.fmt.parseFloat(f32, sl) catch return null;
+        if (!std.math.isFinite(v) or v >= 1.0) return null;
+        if (allow_zero) {
+            if (v < 0.0) return null;
+            return if (v == 0.0) 0.0 else v;
+        }
+        if (v <= 0.0) return null;
+        return v;
+    }
+
+    fn parseU32Clamped(raw: ?[]const u8, lo: u32, hi: u32, default_val: u32) u32 {
+        const text = raw orelse return default_val;
+        const sl = std.mem.trim(u8, text, " \t\r\n");
+        if (sl.len == 0) return default_val;
+        const v = std.fmt.parseInt(u32, sl, 10) catch return default_val;
+        return std.math.clamp(v, lo, hi);
+    }
+
+    pub fn parseFromRaw(
+        prune_raw: ?[]const u8,
+        ratio_raw: ?[]const u8,
+        min_rank_raw: ?[]const u8,
+        min_rows_raw: ?[]const u8,
+        max_rows_raw: ?[]const u8,
+        min_layer_raw: ?[]const u8,
+    ) SwiftPruneConfig {
+        var cfg: SwiftPruneConfig = .{};
+        if (prune_raw) |raw_pr| {
+            const pr = std.mem.trim(u8, raw_pr, " \t\r\n");
+            if (pr.len == 0 or isExplicitOff(pr)) return .{};
+            if (isExplicitOn(pr)) {
+                cfg.enabled = true;
+            } else if (parseRatioStrict(pr, false)) |r| {
+                cfg.enabled = true;
+                cfg.ratio = r;
+            } else {
+                return .{};
+            }
+        }
+        if (parseRatioStrict(ratio_raw, true)) |r| {
+            cfg.ratio = r;
+            if (prune_raw == null and r > 0.0) cfg.enabled = true;
+        }
+        if (!cfg.enabled) return .{};
+        cfg.min_rank = parseU32Clamped(min_rank_raw, 1, max_k, 3);
+        cfg.min_rows = parseU32Clamped(min_rows_raw, 1, 64, 2);
+        cfg.max_rows = parseU32Clamped(max_rows_raw, cfg.min_rows, 64, @max(cfg.min_rows, default_max_rows));
+        cfg.min_layer = parseU32Clamped(min_layer_raw, 0, @intCast(max_layers), 0);
+        if (cfg.ratio == 0.0) cfg.ratio = 0.0;
+        return cfg;
+    }
+
+    pub fn fromEnv() SwiftPruneConfig {
+        const get = struct {
+            fn f(name: [*:0]const u8) ?[]const u8 {
+                const p_env = std.c.getenv(name) orelse return null;
+                return std.mem.span(p_env);
+            }
+        }.f;
+        return parseFromRaw(
+            get("SUSHI_DSV41_SWIFT_PRUNE"),
+            get("SUSHI_DSV41_SWIFT_RATIO"),
+            get("SUSHI_DSV41_SWIFT_MIN_RANK"),
+            get("SUSHI_DSV41_SWIFT_MIN_ROWS"),
+            get("SUSHI_DSV41_SWIFT_MAX_ROWS"),
+            get("SUSHI_DSV41_SWIFT_MIN_LAYER"),
+        );
+    }
+
+    pub fn shouldApply(self: SwiftPruneConfig, layer: usize, rows: usize, top_k: usize, n_experts: usize) bool {
+        if (!self.enabled) return false;
+        if (layer < self.min_layer) return false;
+        if (rows < self.min_rows or rows > self.max_rows) return false;
+        if (top_k <= self.min_rank or top_k > max_k) return false;
+        if (n_experts == 0 or n_experts > 1024) return false;
+        return true;
+    }
+};
+
 pub const vision_quant_group: u32 = 128;
 
 pub fn visionQuantizesAtLoad(key: []const u8, bf16: bool, shape: []const u64) bool {

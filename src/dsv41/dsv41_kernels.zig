@@ -497,9 +497,16 @@ pub fn swiftPrune(
     min_rank: usize,
     ratio: f32,
 ) !Routes {
+    if (mlx.mlx_array_ndim(idx) != 2 or mlx.mlx_array_ndim(wts) != 2) return error.RouteTooWide;
     const R = dim(idx, 0);
     const K = dim(idx, 1);
     if (R == 0 or K == 0 or K > ROUTE_MAX_K or n_experts == 0 or n_experts > 1024) return error.RouteTooWide;
+    if (dim(wts, 0) != R or dim(wts, 1) != K) return error.RouteTooWide;
+    switch (map_mode) {
+        .identity => {},
+        .local => if (mlx.mlx_array_size(map) < R * K) return error.RouteTooWide,
+        .slot_map => if (mlx.mlx_array_size(map) < n_experts) return error.RouteTooWide,
+    }
     const idx_u32 = try sc.astype(idx, .uint32);
     const wts_f32 = try sc.astype(wts, .float32);
     const map_i32 = if (map_mode == .identity) try sc.ints(&.{0}, &.{1}) else try sc.astype(map, .int32);

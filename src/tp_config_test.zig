@@ -118,6 +118,21 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const d_ced_default = ced_cfg.tpConfigDigest();
         model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "32768" };
         try t.expectEqualSlices(u8, &d_ced_default, &ced_cfg.tpConfigDigest());
+        // Asymmetric SUSHI_DSV41_SWIFT_* settings must change tpConfigDigest and fail cluster handshake.
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .swift_prune = "1" };
+        const d_swift_on = ced_cfg.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_ced_default, &d_swift_on));
+        const h0_sw = tp.rpc.Handshake.init(0, 2, d_ced_default);
+        const h1_sw = tp.rpc.Handshake.init(1, 2, d_swift_on);
+        try expectError(error.SushiTpConfigMismatch, h0_sw.verifyCluster(&(h0_sw.encode() ++ h1_sw.encode())));
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .swift_prune = "1", .swift_min_rank = "4" };
+        const d_swift_r4 = ced_cfg.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_swift_on, &d_swift_r4));
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .swift_prune = "1", .swift_ratio = "0.85" };
+        const d_swift_ratio = ced_cfg.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_swift_on, &d_swift_ratio));
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .swift_prune = "1.0" };
+        try t.expectEqualSlices(u8, &d_ced_default, &ced_cfg.tpConfigDigest());
         model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "0" };
         const d_ced_zero = ced_cfg.tpConfigDigest();
         model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "8192" };

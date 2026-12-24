@@ -124,7 +124,6 @@ pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     return dsv41_prefix.namespaceTag(drafterOn(config));
 }
 
-
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
 pub const cooler_contract = @import("dsv41_contract.zig");
 
@@ -200,6 +199,14 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
     } else 2;
     const ced_split_enc: u64 = if (d.cedSplit()) |sp| @as(u64, sp) + 1 else 0;
     const ced_stride: u64 = d.cedCheckpointStrideWith(ced_raw);
+    const swift_cfg = config_file.SwiftPruneConfig.parseFromRaw(
+        if (ov) |o| o.swift_prune else if (std.c.getenv("SUSHI_DSV41_SWIFT_PRUNE")) |p| std.mem.sliceTo(p, 0) else null,
+        if (ov) |o| o.swift_ratio else if (std.c.getenv("SUSHI_DSV41_SWIFT_RATIO")) |p| std.mem.sliceTo(p, 0) else null,
+        if (ov) |o| o.swift_min_rank else if (std.c.getenv("SUSHI_DSV41_SWIFT_MIN_RANK")) |p| std.mem.sliceTo(p, 0) else null,
+        if (ov) |o| o.swift_min_rows else if (std.c.getenv("SUSHI_DSV41_SWIFT_MIN_ROWS")) |p| std.mem.sliceTo(p, 0) else null,
+        if (ov) |o| o.swift_max_rows else if (std.c.getenv("SUSHI_DSV41_SWIFT_MAX_ROWS")) |p| std.mem.sliceTo(p, 0) else null,
+        if (ov) |o| o.swift_min_layer else if (std.c.getenv("SUSHI_DSV41_SWIFT_MIN_LAYER")) |p| std.mem.sliceTo(p, 0) else null,
+    );
     const df = [_]u64{
         d.layers,
         d.dim,
@@ -222,6 +229,12 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
         ced_stride,
         logits_dt_code,
         composed_on,
+        @intFromBool(swift_cfg.enabled),
+        swift_cfg.min_rank,
+        @as(u32, @bitCast(swift_cfg.ratio)),
+        swift_cfg.min_rows,
+        swift_cfg.max_rows,
+        swift_cfg.min_layer,
     };
     for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
 }
@@ -256,7 +269,6 @@ pub const kld = struct {
 };
 
 /// The arch's microbenches, which `sushi-ubench` lists; nothing else reads them.
-
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     _ = io;
     return serving.initDsv41(allocator, config, weights, s);

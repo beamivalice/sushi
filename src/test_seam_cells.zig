@@ -29,6 +29,12 @@ pub const TpDigestEnvForTest = struct {
     wired_limit_mb: ?u64 = null,
     wired_margin_gib: ?u64 = null,
     loop_ring_window: ?[]const u8 = null,
+    swift_prune: ?[]const u8 = null,
+    swift_ratio: ?[]const u8 = null,
+    swift_min_rank: ?[]const u8 = null,
+    swift_min_rows: ?[]const u8 = null,
+    swift_max_rows: ?[]const u8 = null,
+    swift_min_layer: ?[]const u8 = null,
 };
 
 pub const State = struct {

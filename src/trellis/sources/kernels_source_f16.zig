@@ -1268,6 +1268,7 @@ pub const PREPARE_SOURCE: [:0]const u8 =
     \\  const uint slot = slot0 + r * 4u;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
+    \\  if (eid == 0xffffffffu) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
@@ -1316,6 +1317,7 @@ pub const FINISH_SOURCE: [:0]const u8 =
     \\  const uint slot = slot0 + r * 4u;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
+    \\  if (eid == 0xffffffffu) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;

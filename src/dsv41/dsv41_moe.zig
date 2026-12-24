@@ -176,6 +176,7 @@ pub const SharedState = struct {
     prefetch_predicted: u64 = 0,
     engram_diag_last: std.Io.Timestamp = .{ .nanoseconds = 0 },
     swift_cfg: ?SwiftPruneConfig = null,
+    swift_logged: bool = false,
 };
 pub const state_cell = shared_cell.SharedOwned(.dsv41_forward, SharedState, "dsv41_moe_state", .{});
 pub inline fn shared() *SharedState {
@@ -872,117 +873,18 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
 
-/// Sentinel written to pruned MoE slot/expert indices (`idx_out`, `local_out`) so trellis decode/verify
-/// kernels return immediately without loading the pruned expert's weights or scales from DRAM.
-pub const SWIFT_PRUNED_SLOT: u32 = 0xffffffff;
-
-/// Verify-consensus singleton-tail MoE expert pruning ("Swift Routing") configuration.
-/// Default is completely off (`enabled = false`, 100% untouched).
-/// Opt-in env vars:
-/// - `SUSHI_DSV41_SWIFT_PRUNE`: `1`/`true`/`on` (or a float in `(0, 1)` to enable with that ratio); `0`/`false`/`off` disables.
-/// - `SUSHI_DSV41_SWIFT_RATIO`: optional cumulative kept-weight floor in `[0.0, 1.0]` (default `0.0` = prune all singletons at `k >= min_rank`).
-/// - `SUSHI_DSV41_SWIFT_MIN_RANK`: top ranks `0..min_rank-1` always kept (default `3`, range `1..32`).
-/// - `SUSHI_DSV41_SWIFT_MIN_ROWS`: minimum batch rows to engage (default `2`, so M=1 is untouched unless explicitly set to `1`).
-/// - `SUSHI_DSV41_SWIFT_MAX_ROWS`: maximum batch rows to engage (default `16`, so prefill is untouched).
-/// - `SUSHI_DSV41_SWIFT_MIN_LAYER`: minimum backbone layer index to prune (default `0`).
-pub const SwiftPruneConfig = struct {
-    enabled: bool = false,
-    min_rank: u32 = 3,
-    ratio: f32 = 0.0,
-    min_rows: u32 = 2,
-    max_rows: u32 = @intCast(exl3.kernels.DECODE_ROWS_MAX),
-    min_layer: u32 = 0,
-
-    fn isExplicitOff(sl: []const u8) bool {
-        return std.mem.eql(u8, sl, "0") or std.mem.eql(u8, sl, "false") or std.mem.eql(u8, sl, "off");
-    }
-
-    fn isExplicitOn(sl: []const u8) bool {
-        return std.mem.eql(u8, sl, "1") or std.mem.eql(u8, sl, "true") or std.mem.eql(u8, sl, "on");
-    }
-
-    fn parseRatio(raw: ?[]const u8) ?f32 {
-        const sl = raw orelse return null;
-        const v = std.fmt.parseFloat(f32, sl) catch return null;
-        if (!std.math.isFinite(v)) return null;
-        return std.math.clamp(v, 0.0, 1.0);
-    }
-
-    fn parseU32Clamped(raw: ?[]const u8, lo: u32, hi: u32, default_val: u32) u32 {
-        const sl = raw orelse return default_val;
-        const v = std.fmt.parseInt(u32, sl, 10) catch return default_val;
-        return std.math.clamp(v, lo, hi);
-    }
-
-    pub fn parseFromRaw(
-        prune_raw: ?[]const u8,
-        ratio_raw: ?[]const u8,
-        min_rank_raw: ?[]const u8,
-        min_rows_raw: ?[]const u8,
-        max_rows_raw: ?[]const u8,
-        min_layer_raw: ?[]const u8,
-    ) SwiftPruneConfig {
-        var cfg: SwiftPruneConfig = .{};
-        if (prune_raw) |pr| {
-            if (isExplicitOff(pr)) return cfg;
-            if (isExplicitOn(pr)) {
-                cfg.enabled = true;
-            } else if (parseRatio(pr)) |r| {
-                if (r > 0.0) {
-                    cfg.enabled = true;
-                    cfg.ratio = r;
-                } else {
-                    return cfg;
-                }
-            } else {
-                return cfg;
-            }
-        }
-        if (parseRatio(ratio_raw)) |r| {
-            cfg.ratio = r;
-            if (prune_raw == null and r > 0.0 and r < 1.0) cfg.enabled = true;
-        }
-        if (!cfg.enabled) return .{};
-        cfg.min_rank = parseU32Clamped(min_rank_raw, 1, @intCast(kernels.ROUTE_MAX_K), 3);
-        cfg.min_rows = parseU32Clamped(min_rows_raw, 1, 64, 2);
-        cfg.max_rows = parseU32Clamped(max_rows_raw, cfg.min_rows, 64, @max(cfg.min_rows, @as(u32, @intCast(exl3.kernels.DECODE_ROWS_MAX))));
-        cfg.min_layer = parseU32Clamped(min_layer_raw, 0, @intCast(cfg_mod.max_layers), 0);
-        return cfg;
-    }
-
-    pub fn fromEnv() SwiftPruneConfig {
-        const get = struct {
-            fn f(name: [*:0]const u8) ?[]const u8 {
-                const p_env = std.c.getenv(name) orelse return null;
-                return std.mem.span(p_env);
-            }
-        }.f;
-        return parseFromRaw(
-            get("SUSHI_DSV41_SWIFT_PRUNE"),
-            get("SUSHI_DSV41_SWIFT_RATIO"),
-            get("SUSHI_DSV41_SWIFT_MIN_RANK"),
-            get("SUSHI_DSV41_SWIFT_MIN_ROWS"),
-            get("SUSHI_DSV41_SWIFT_MAX_ROWS"),
-            get("SUSHI_DSV41_SWIFT_MIN_LAYER"),
-        );
-    }
-
-    pub fn shouldApply(self: SwiftPruneConfig, layer: usize, rows: usize, top_k: usize, n_experts: usize) bool {
-        if (!self.enabled) return false;
-        if (layer < self.min_layer) return false;
-        if (rows < self.min_rows or rows > self.max_rows) return false;
-        if (top_k <= self.min_rank or top_k > kernels.ROUTE_MAX_K) return false;
-        if (n_experts == 0 or n_experts > 1024) return false;
-        return true;
-    }
-};
+pub const SWIFT_PRUNED_SLOT: u32 = cfg_mod.SWIFT_PRUNED_SLOT;
+pub const SwiftPruneConfig = cfg_mod.SwiftPruneConfig;
 
 pub fn swiftPruneConfig() SwiftPruneConfig {
     const st = shared();
-    if (st.swift_cfg) |cfg| return cfg;
-    const cfg = SwiftPruneConfig.fromEnv();
-    st.swift_cfg = cfg;
-    if (cfg.enabled and plan_api.current().mode != .dry) {
+    const cfg = st.swift_cfg orelse blk: {
+        const c = SwiftPruneConfig.fromEnv();
+        st.swift_cfg = c;
+        break :blk c;
+    };
+    if (cfg.enabled and !st.swift_logged and plan_api.current().mode != .dry) {
+        st.swift_logged = true;
         log.info("[dsv41] swift-prune active: min_rank={d} ratio={d:.3} rows={d}..{d} min_layer={d}\n", .{
             cfg.min_rank,
             cfg.ratio,
@@ -1018,7 +920,7 @@ pub fn swiftPruneCpu(
         @memcpy(idx_out, idx_in);
         @memcpy(wts_out, wts_in);
         for (idx_in, local_out) |e, *lo| {
-            lo.* = if (map_opt) |mp| @bitCast(mp[e]) else e;
+            lo.* = if (map_opt) |mp| (if (e < mp.len) @bitCast(mp[e]) else SWIFT_PRUNED_SLOT) else e;
         }
         return;
     }
@@ -1053,14 +955,15 @@ pub fn swiftPruneCpu(
                 }
             }
         }
-        const renorm: f32 = if (any_pruned and w_kept > 0.0) (w_orig / w_kept) else 1.0;
+        const raw_renorm: f32 = if (any_pruned and w_kept > 0.0) (w_orig / w_kept) else 1.0;
+        const renorm: f32 = if (std.math.isFinite(raw_renorm)) raw_renorm else 1.0;
         for (0..top_k) |k| {
             const pos = base + k;
             if (keep[k]) {
                 const e = idx_in[pos];
                 idx_out[pos] = e;
                 wts_out[pos] = if (any_pruned) (wts_in[pos] * renorm) else wts_in[pos];
-                local_out[pos] = if (map_opt) |mp| @bitCast(mp[e]) else e;
+                local_out[pos] = if (map_opt) |mp| (if (e < e_cap and e < mp.len) @bitCast(mp[e]) else SWIFT_PRUNED_SLOT) else e;
             } else {
                 idx_out[pos] = SWIFT_PRUNED_SLOT;
                 wts_out[pos] = 0.0;
@@ -2346,10 +2249,17 @@ test "dsv41 swift-prune: flag off is 100% untouched and env parsing respects bou
     try t.expect(!off_default.enabled);
     try t.expect(!off_default.shouldApply(0, 6, 6, 384));
 
-    for ([_][]const u8{ "0", "false", "off", "0.0", "invalid" }) |v| {
+    for ([_][]const u8{ "0", "false", "off", "NO", " 0 ", "0.0", "-0.0", "1.0", "1.5", "2", "nan", "inf", "invalid", "" }) |v| {
         const c = SwiftPruneConfig.parseFromRaw(v, "0.90", "3", "2", "16", "0");
         try t.expect(!c.enabled);
         try t.expect(!c.shouldApply(10, 6, 6, 384));
+    }
+
+    // Explicit yes/on/true with whitespace + -0.0 canonicalization.
+    for ([_][]const u8{ "1", "true", "ON", " yes " }) |v| {
+        const c = SwiftPruneConfig.parseFromRaw(v, "-0.0", null, null, null, null);
+        try t.expect(c.enabled);
+        try t.expectEqual(@as(u32, 0), @as(u32, @bitCast(c.ratio)));
     }
 
     // Opt-in via SUSHI_DSV41_SWIFT_PRUNE=1 with default min_rank=3, rows=2..16, ratio=0.0.
