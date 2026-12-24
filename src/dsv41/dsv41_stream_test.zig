@@ -1128,7 +1128,7 @@ fn enablePrefetch(served: *StqServed, lead_rows: u8, n: u8, m: u8) !void {
     served.m.prefetch_m = m;
 }
 
-/// Every pool of a layer: recency, residency and the tick.
+/// Every pool of a layer: recency, residency, SLRU segments, and counters.
 fn poolState(layer: anytype) ![]expert_cache.GroupCache {
     const gl = layer.grouped.?;
     const out = try testing.allocator.alloc(expert_cache.GroupCache, gl.groups.count);
@@ -1138,6 +1138,8 @@ fn poolState(layer: anytype) ![]expert_cache.GroupCache {
         o.slot_to_expert = try testing.allocator.dupe(u16, c.slot_to_expert);
         o.ages = try testing.allocator.dupe(u64, c.ages);
         o.ready = try testing.allocator.dupe(bool, c.ready);
+        o.prefetch_seq = try testing.allocator.dupe(u64, c.prefetch_seq);
+        o.segments = try testing.allocator.dupe(u8, c.segments);
     }
     return out;
 }
@@ -1148,6 +1150,8 @@ fn freePoolState(pools: []expert_cache.GroupCache) void {
         testing.allocator.free(c.slot_to_expert);
         testing.allocator.free(c.ages);
         testing.allocator.free(c.ready);
+        testing.allocator.free(c.prefetch_seq);
+        testing.allocator.free(c.segments);
     }
     testing.allocator.free(pools);
 }
@@ -1159,7 +1163,11 @@ fn expectPoolsAre(want: []const expert_cache.GroupCache, layer: anytype) !void {
         try testing.expectEqualSlices(u16, w.slot_to_expert, c.slot_to_expert);
         try testing.expectEqualSlices(u64, w.ages, c.ages);
         try testing.expectEqualSlices(bool, w.ready, c.ready);
+        try testing.expectEqualSlices(u64, w.prefetch_seq, c.prefetch_seq);
+        try testing.expectEqualSlices(u8, w.segments, c.segments);
         try testing.expectEqual(w.tick, c.tick);
+        try testing.expectEqual(w.next_prefetch_seq, c.next_prefetch_seq);
+        try testing.expectEqual(w.protected_count, c.protected_count);
     }
 }
 

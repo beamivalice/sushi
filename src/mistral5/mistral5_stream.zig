@@ -1,6 +1,6 @@
 //! Cooler-native SSD expert streaming for Mistral 5 (dense or ragged MXFP4 and grouped PAIR1).
 //! Strictly MLX-free (`cooler-no-mlx-import` compliant): allocates one contiguous `api.ExternalSlab`
-//! (`MTLStorageModeShared`, wired-pinned) per MoE layer, uses `expert_stream/cache.zig`'s pure LRU
+//! (`MTLStorageModeShared`, wired-pinned) per MoE layer, uses `expert_stream/cache.zig`'s 2-segment SLRU / LRU
 //! `GroupCache`, reads misses in parallel with `F_NOCACHE` via `expert_io.IoPool`, and dispatches
 //! into the same projection kernels as the resident banks.
 const std = @import("std");
@@ -692,9 +692,18 @@ pub const StreamEngine = struct {
             allocator.free(layers);
         }
 
+        const policy_env = cache_mod.policyFromEnv();
+        if (policy_env.unknown) |bad| {
+            log.warn("[mistral5-stream] unknown SUSHI_EXPERT_CACHE_POLICY={s}, using slru\n", .{bad});
+        }
+        const cache_policy = policy_env.policy;
+        if (slots < num_experts and policy_env.explicit) {
+            log.info("[mistral5-stream] cache eviction policy: {s}\n", .{@tagName(cache_policy)});
+        }
+
         var total_cache_bytes: u64 = 0;
         for (layers, 0..) |*lc, li| {
-            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li], layouts[li]);
+            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li], layouts[li], cache_policy);
             total_cache_bytes += lc.slab.allocated_bytes;
             built_layers += 1;
         }
@@ -1764,8 +1773,9 @@ fn initLayerCache(
     latent_dim: u32,
     max_h: u32,
     strides: SlotLayout,
+    policy: cache_mod.EvictionPolicy,
 ) !LayerCache {
-    var cache = try GroupCache.init(allocator, slots, num_experts);
+    var cache = try GroupCache.initWithPolicy(allocator, slots, num_experts, policy);
     errdefer cache.deinit();
 
     if (layout == .pair1) {
@@ -2826,4 +2836,30 @@ test "StreamEngine biasAutoActive skips full layers and biasAutoKey strips trail
         StreamEngine.biasAutoKey("/nonexistent/sushi-model", 2, 4, 128),
         StreamEngine.biasAutoKey("/nonexistent/sushi-model///", 2, 4, 128),
     );
+}
+
+test "mistral5_stream: initLayerCache honors explicit LRU vs SLRU eviction policy" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const t = std.testing;
+
+    var slru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .slru);
+    defer {
+        slru_lc.deinitViews();
+        api.freeExternalSlab(slru_lc.slab);
+        slru_lc.cache.deinit();
+    }
+    try t.expectEqual(cache_mod.EvictionPolicy.slru, slru_lc.cache.policy);
+    try t.expectEqual(@as(u16, 6), slru_lc.cache.protected_cap);
+
+    var lru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .lru);
+    defer {
+        lru_lc.deinitViews();
+        api.freeExternalSlab(lru_lc.slab);
+        lru_lc.cache.deinit();
+    }
+    try t.expectEqual(cache_mod.EvictionPolicy.lru, lru_lc.cache.policy);
+    try t.expectEqual(@as(u16, 0), lru_lc.cache.protected_cap);
 }

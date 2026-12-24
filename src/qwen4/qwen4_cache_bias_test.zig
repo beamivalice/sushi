@@ -44,12 +44,7 @@ fn bytesHash(arr: mlx.mlx_array, s: mlx.mlx_stream) !u64 {
 }
 
 fn resetGroupCache(c: anytype) void {
-    @memset(c.expert_to_slot, -1);
-    @memset(c.slot_to_expert, std.math.maxInt(u16));
-    @memset(c.ages, 0);
-    @memset(c.ready, false);
-    @memset(c.swap_starved, 0);
-    c.tick = 0;
+    c.reset();
 }
 
 fn resetEngineCaches(engine: *expert_stream.Engine) void {

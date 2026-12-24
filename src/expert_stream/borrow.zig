@@ -172,19 +172,20 @@ pub fn BorrowFor(comptime Deps: type) type {
             if (layer.borrowed) return 0;
             self.drainPendingReaders();
             _ = mlx.mlx_synchronize(self.s);
-            const SavedEntry = struct { expert: u16, age: u64 };
+            const SavedEntry = struct { expert: u16, seg: u8, age: u64 };
             var ranked: std.ArrayList(SavedEntry) = .empty;
             defer ranked.deinit(self.allocator);
             for (gl.caches[0..gl.caches_made], 0..) |*cache, g| {
-                for (cache.slot_to_expert, cache.ready, cache.ages) |expert, ready, age| {
+                for (cache.slot_to_expert, cache.ready, cache.segments, cache.ages) |expert, ready, seg, age| {
                     if (ready and expert != std.math.maxInt(u16)) {
-                        try ranked.append(self.allocator, .{ .expert = @intCast(gl.groups.base[g] + expert), .age = age });
+                        try ranked.append(self.allocator, .{ .expert = @intCast(gl.groups.base[g] + expert), .seg = seg, .age = age });
                     }
                 }
             }
             // Preserve SLRU/recency order (oldest probationary first, hottest protected last) across borrow/restore.
             std.mem.sort(SavedEntry, ranked.items, {}, struct {
                 fn less(_: void, a: SavedEntry, b: SavedEntry) bool {
+                    if (a.seg != b.seg) return a.seg < b.seg;
                     return a.age < b.age;
                 }
             }.less);

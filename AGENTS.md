@@ -100,7 +100,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/bill_redesign.md](docs/bill_redesign.md) | static Cooler bill: recorded plans, D97 arena, ledger, residency |
 | [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | static bill status note (points to bill_redesign) |
 | [docs/stage3prompt.md](docs/stage3prompt.md) | static arena stage 3 status note (points to bill_redesign) |
-| [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer LRU, slab I/O, imatrix capture |
+| [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer SLRU, slab I/O, imatrix capture |
 | [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark), verify invariant |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, SSD tier, checkouts, spec state |
