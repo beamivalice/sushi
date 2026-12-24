@@ -216,28 +216,15 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\const device uint8_t* x_row = lc_low + size_t(b) * size_t(r) * size_t(TX_DT == SUSHI_DT_F32 ? 4u : 2u);
     \\float best_v = -INFINITY;
     \\uint best_i = 0xFFFFFFFFu;
-    \\if (r == 0u) {
-    \\  for (uint v = part * 256u + sg * 32u + lane; v < vocab; v += parts * 256u) {
-    \\    const float val = dfly21_ld(base, base_off + v, TL_DT) + dfly21_ld(out_proj, base_off + v, TW_DT);
+    \\const uint stride = parts * 8u;
+    \\for (uint v = part * 8u + sg; v < vocab; v += stride) {
+    \\  const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
+    \\  const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
+    \\  if (lane == 0u) {
+    \\    const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
     \\    if (dfly21_better(val, v, best_v, best_i)) {
     \\      best_v = val;
     \\      best_i = v;
-    \\    }
-    \\  }
-    \\  const float mx = metal::simd_max(best_v);
-    \\  best_i = metal::simd_min(best_v == mx ? best_i : 0xFFFFFFFFu);
-    \\  best_v = mx;
-    \\} else {
-    \\  const uint stride = parts * 8u;
-    \\  for (uint v = part * 8u + sg; v < vocab; v += stride) {
-    \\    const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
-    \\    const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
-    \\    if (lane == 0u) {
-    \\      const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
-    \\      if (dfly21_better(val, v, best_v, best_i)) {
-    \\        best_v = val;
-    \\        best_i = v;
-    \\      }
     \\    }
     \\  }
     \\}
@@ -258,6 +245,39 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\  const size_t po = size_t(b) * size_t(parts) + size_t(part);
     \\  part_val[po] = bv;
     \\  part_idx[po] = bi;
+    \\}
+    \\
+;
+
+// One 1024-thread group per row. Each SIMD group contributes one candidate.
+const ADD_ARGMAX_SOURCE: [:0]const u8 =
+    \\threadgroup float values[32];
+    \\threadgroup uint indices[32];
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint b = threadgroup_position_in_grid.y;
+    \\const size_t row = size_t(b) * uint(V);
+    \\float bv = -INFINITY;
+    \\uint bi = 0xFFFFFFFFu;
+    \\for (uint i = thread_index_in_threadgroup; i < uint(V); i += 1024u) {
+    \\  const float v = dfly21_ld(base, row + i, TL_DT) + dfly21_ld(delta, row + i, TW_DT);
+    \\  if (dfly21_better(v, i, bv, bi)) {
+    \\    bv = v;
+    \\    bi = i;
+    \\  }
+    \\}
+    \\const float mx = metal::simd_max(bv);
+    \\const uint idx = metal::simd_min(bv == mx ? bi : 0xFFFFFFFFu);
+    \\if (lane == 0u) {
+    \\  values[sg] = mx;
+    \\  indices[sg] = idx;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const float score = values[lane];
+    \\  const float top = metal::simd_max(score);
+    \\  const uint id = metal::simd_min(score == top ? indices[lane] : 0xFFFFFFFFu);
+    \\  if (lane == 0u) best_id[b] = id == 0xFFFFFFFFu ? 0u : id;
     \\}
     \\
 ;
@@ -505,6 +525,21 @@ const specs_array = [_]KernelSpec{
             .{ .name = "V", .kind = .fc_int },
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "PARTS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_add_argmax",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) ADD_ARGMAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = .{ .param = "TL" } },
+            .{ .name = "delta", .ty = .{ .param = "TW" } },
+        },
+        .outputs = &.{.{ .name = "best_id", .ty = .{ .fixed = .uint32 } }},
+        .params = &.{
+            .{ .name = "TL", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "V", .kind = .fc_int },
         },
     },
     .{

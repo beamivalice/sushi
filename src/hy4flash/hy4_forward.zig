@@ -564,8 +564,8 @@ pub fn route(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32) !Routed {
 /// decode row's picks, weights and slots are one launch past the logits (`hy4_route.pick`).
 pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) !MappedRoute {
     const rows: usize = @intCast(api.getShape(x)[0]);
-    const logits: Arr = if (rows > 8)
-        if (try router_pf_nax.matmulRowMajor(o.s, x, w.weight, 9)) |nax| try o.own(nax) else try linearF32(o, x, w.weight)
+    const logits: Arr = if (rows >= 64)
+        if (try router_pf_nax.matmulRowMajor(o.s, x, w.weight, 64)) |nax| try o.own(nax) else try linearF32(o, x, w.weight)
     else
         try linearF32(o, x, w.weight);
     if (hy4_route.applies(o.s, logits, w.bias, k)) {

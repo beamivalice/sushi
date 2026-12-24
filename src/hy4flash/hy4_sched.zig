@@ -63,6 +63,7 @@ const SchedSpec = struct {
         .plain_row_drift = 0.02,
         .require_measured_plain = true,
         .guard_sparse_verify = true,
+        .stale_plain_rounds = 16,
         .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
     };
 
@@ -136,6 +137,7 @@ const SchedSpec = struct {
 
 const Kit = cooler_kit.CoolerSched(SchedSpec);
 
+pub const group_cost_policy = Kit.GroupTraits.cost_policy;
 pub const facts = Kit.facts;
 pub const writeThrough = Kit.writeThrough;
 pub const flushResident = Kit.flushResident;

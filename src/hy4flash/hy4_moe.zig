@@ -257,16 +257,17 @@ fn moeEnd(o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, acc: Arr, at: ?fwd.At
 }
 
 fn moeStqRouted(ctx: MoeCtx, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, rb: *const trellis.Ragged, slot_map: ?Arr, at: ?fwd.At, back: ?fwd.Back) !fwd.Fin {
-    const rm = try fwd.routeMapped(o, x, m.router, g.top_k, g.scale, slot_map);
+    const share_bf = api.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_down) == .bfloat16 and
+        fwd.linearInputDtype(m.shared.gate) == .bfloat16 and fwd.linearInputDtype(m.shared.up) == .bfloat16;
+    const x_bf = if (share_bf) try o.cast(x, .bfloat16) else x;
+    const router_x = if (api.getShape(x)[0] >= 64 and api.dtype(m.router.weight) == .bfloat16) x_bf else x;
+    const rm = try fwd.routeMapped(o, router_x, m.router, g.top_k, g.scale, slot_map);
     const r = rm.routed;
     if (at) |a| {
         const host = try fwd.hostPicks(ctx.gpa, o, r.picks, @intCast(api.getShape(m.router.weight)[0]));
         defer ctx.gpa.free(host);
         try a.tap.routes(a.tap.ctx, a.layer, host, r.weights);
     }
-    const share_bf = api.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_down) == .bfloat16 and
-        fwd.linearInputDtype(m.shared.gate) == .bfloat16 and fwd.linearInputDtype(m.shared.up) == .bfloat16;
-    const x_bf = if (share_bf) try o.cast(x, .bfloat16) else x;
     const lat = try fwd.expertLatent(o, x_bf, m.lat_down, at);
     try fwd.At.input(at, .expert_in, lat);
     const picks = rm.slots orelse r.picks;

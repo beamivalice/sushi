@@ -44,13 +44,20 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (hy4_state.ofConst(xfm).model) |m| m.config.dfly.draft else drafter_rows.default_block;
 }
 
-// Anchor cold plainAt(4) near 23 ms. Extra verify rows share the resident weights.
-pub const group_resident: group_policy.CostPriors = .{ .base_ms = 19.0, .row_ms = 1.0, .draft_ms = 3.5, .outlier_cap_mult = 2.0 };
+pub const group_resident: group_policy.CostPriors = .{
+    .base_ms = 17.5,
+    .row_ms = 1.0,
+    .draft_ms = 3.2,
+    .cliff_rows = 16,
+    .outlier_cap_mult = 2.0,
+    // Probability that a given expert remains untouched by another top-16 row.
+    .moe_row_decay = 496.0 / 512.0,
+};
 
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
-    return drafter_rows.CostPriors{ .plain_ms = 13.6, .step_ms = 2.2, .draft_ms = 1.9 };
+    return drafter_rows.CostPriors{ .plain_ms = 13.3, .step_ms = 1.6, .draft_ms = 1.7 };
 }
 
 const HeadMod = struct {
@@ -145,9 +152,7 @@ test "hy4 resident solo draft starts below the short-draft cost threshold" {
 }
 
 test "hy4 grouped resident cold start admits three likely drafts at four and eight slots" {
-    var policy = group_policy.CostPolicy.default;
-    policy.resident = group_resident;
-    const cost = group_policy.GroupCost.forLoad(policy, true);
+    const cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
     const confidence = [_]f32{ 0.80, 0.80, 0.80 };
     const probs: [8][]const f32 = @splat(&confidence);
     const mins: [8]usize = @splat(1);
@@ -155,8 +160,30 @@ test "hy4 grouped resident cold start admits three likely drafts at four and eig
     const perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
     var templates: [hy4_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
     for ([_]usize{ 4, 8 }) |n| {
+        try std.testing.expectEqual(32 / n - 1, hy4_plan.groupDraftWidth(7, 32, n));
+        try std.testing.expectEqual(16 / n - 1, hy4_plan.groupDraftWidth(7, 16, n));
         const count = hy4_plan.groupWidthTemplates(7, 32, n, &templates);
         const pick = group_policy.pickPlannedTemplate(n, templates[0..count], null, perm[0..n], mins[0..n], maxs[0..n], probs[0..n], cost.plainAt(n), cost.row_ms, true) orelse return error.NoTemplate;
         for (templates[pick][0..n]) |width| try std.testing.expectEqual(@as(u16, 4), width);
     }
+}
+
+test "hy4 resident wide verify learns a cliff without repricing sixteen rows" {
+    var cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
+    cost.observePlain(8, 26);
+    const narrow = cost.expectedMs(8, 16);
+    try std.testing.expect(narrow < 34);
+    cost.observeVerify(8, 17, 55, 0, 3.2);
+    try std.testing.expect(cost.cliff_ms > 0);
+    try std.testing.expectEqual(narrow, cost.expectedMs(8, 16));
+    try std.testing.expect(cost.expectedMs(8, 17) > narrow + 1);
+}
+
+test "hy4 grouped resident recovers stale narrow prices after sixteen plain ticks" {
+    var cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
+    cost.row_ms = 3;
+    for (0..15) |_| cost.observePlainWithFillOptDrift(8, 26, null, false);
+    try std.testing.expectEqual(@as(f64, 3), cost.row_ms);
+    cost.observePlainWithFillOptDrift(8, 26, null, false);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.84), cost.row_ms, 1e-9);
 }

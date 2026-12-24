@@ -11,6 +11,7 @@ const hy4_row = if (custom.is_codegen) msl.row else struct {};
 const hy4_norm = if (custom.is_codegen) msl.norm else struct {};
 const hy4_rope = if (custom.is_codegen) msl.rope else struct {};
 const hy4_absorb = if (custom.is_codegen) msl.absorb else struct {};
+const absorb_nax = if (custom.is_codegen) @import("hy4_absorb_nax_msl.zig") else struct {};
 const hy4_engram_gate = if (custom.is_codegen) msl.engram_gate else struct {};
 const hy4_chain = if (custom.is_codegen) msl.chain else struct {};
 const hy4_front = if (custom.is_codegen) msl.front else struct {};
@@ -297,6 +298,93 @@ fn engramDeltaInputs(comptime nc: usize) []const InputSlot {
         return &final;
     }
 }
+
+// Both implementations have the same buffers and function constants.
+fn absorbNax(comptime sg: KernelSpec, comptime name: []const u8, comptime body: []const u8) KernelSpec {
+    var spec = sg;
+    spec.name = name;
+    spec.nax = true;
+    if (custom.is_codegen) {
+        spec.header = if (sg.header.len == 0) absorb_nax.header else absorb_nax.gated_header;
+        spec.source = @field(absorb_nax, body);
+    }
+    return spec;
+}
+
+const absorb_q_sg: KernelSpec = .{
+    .name = "sushi_hy4_absorb_q_sg",
+    .source = if (custom.is_codegen) hy4_absorb.q_sg_source else "",
+    .inputs = &.{
+        .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "q", .ty = .{ .fixed = .float32 } },
+    },
+    .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
+    .params = &.{
+        .{ .name = "ROWS", .kind = .fc_int },
+        .{ .name = "NOPE", .kind = .fc_int },
+        .{ .name = "LAT", .kind = .fc_int },
+    },
+};
+
+const absorb_v_sg: KernelSpec = .{
+    .name = "sushi_hy4_absorb_v_sg",
+    .source = if (custom.is_codegen) hy4_absorb.v_sg_source else "",
+    .inputs = &.{
+        .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "u", .ty = .{ .fixed = .float32 } },
+    },
+    .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
+    .params = &.{
+        .{ .name = "ROWS", .kind = .fc_int },
+        .{ .name = "NOPE", .kind = .fc_int },
+        .{ .name = "VDIM", .kind = .fc_int },
+        .{ .name = "LAT", .kind = .fc_int },
+    },
+};
+
+const absorb_gated_sg: KernelSpec = .{
+    .name = "sushi_hy4_absorb_v_sg_gated",
+    .header = if (custom.is_codegen) hy4_absorb.sigmoid_header else "",
+    .source = if (custom.is_codegen) hy4_absorb.v_sg_gated_source else "",
+    .inputs = &.{
+        .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "u", .ty = .{ .fixed = .float32 } },
+        .{ .name = "gate", .ty = .{ .param = "TG" } },
+        .{ .name = "row0", .ty = .{ .fixed = .int32 } },
+    },
+    .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
+    .params = &.{
+        .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+        .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+        .{ .name = "HEADS", .kind = .fc_int },
+        .{ .name = "ROWS", .kind = .fc_int },
+        .{ .name = "NOPE", .kind = .fc_int },
+        .{ .name = "VDIM", .kind = .fc_int },
+        .{ .name = "LAT", .kind = .fc_int },
+    },
+};
+
+const absorb_prepared_sg: KernelSpec = .{
+    .name = "sushi_hy4_absorb_v_sg_prepared_into",
+    .header = if (custom.is_codegen) hy4_absorb.sigmoid_header else "",
+    .source = if (custom.is_codegen) hy4_absorb.v_sg_prepared_into_source else "",
+    .inputs = &.{
+        .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "u", .ty = .{ .fixed = .float32 } },
+        .{ .name = "gate", .ty = .{ .param = "TG" } },
+        .{ .name = "suh", .ty = .{ .fixed = .float16 } },
+        .{ .name = "row0", .ty = .{ .fixed = .int32 } },
+    },
+    .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float16 } }},
+    .params = &.{
+        .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+        .{ .name = "HEADS", .kind = .fc_int },
+        .{ .name = "ROWS", .kind = .fc_int },
+        .{ .name = "NOPE", .kind = .fc_int },
+        .{ .name = "VDIM", .kind = .fc_int },
+        .{ .name = "LAT", .kind = .fc_int },
+    },
+};
 
 const base_specs: []const KernelSpec = &.{
     // ── hy4_attn (NAX) ──────────────────────────────────────────────────────────
@@ -603,77 +691,14 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "ROW_MAJOR", .kind = .ignored },
         },
     },
-    .{
-        .name = "sushi_hy4_absorb_q_sg",
-        .source = if (custom.is_codegen) hy4_absorb.q_sg_source else "",
-        .inputs = &.{
-            .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
-            .{ .name = "q", .ty = .{ .fixed = .float32 } },
-        },
-        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
-        .params = &.{
-            .{ .name = "ROWS", .kind = .fc_int },
-            .{ .name = "NOPE", .kind = .fc_int },
-            .{ .name = "LAT", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_hy4_absorb_v_sg",
-        .source = if (custom.is_codegen) hy4_absorb.v_sg_source else "",
-        .inputs = &.{
-            .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
-            .{ .name = "u", .ty = .{ .fixed = .float32 } },
-        },
-        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
-        .params = &.{
-            .{ .name = "ROWS", .kind = .fc_int },
-            .{ .name = "NOPE", .kind = .fc_int },
-            .{ .name = "VDIM", .kind = .fc_int },
-            .{ .name = "LAT", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_hy4_absorb_v_sg_gated",
-        .header = if (custom.is_codegen) hy4_absorb.sigmoid_header else "",
-        .source = if (custom.is_codegen) hy4_absorb.v_sg_gated_source else "",
-        .inputs = &.{
-            .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
-            .{ .name = "u", .ty = .{ .fixed = .float32 } },
-            .{ .name = "gate", .ty = .{ .param = "TG" } },
-            .{ .name = "row0", .ty = .{ .fixed = .int32 } },
-        },
-        .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
-        .params = &.{
-            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "HEADS", .kind = .fc_int },
-            .{ .name = "ROWS", .kind = .fc_int },
-            .{ .name = "NOPE", .kind = .fc_int },
-            .{ .name = "VDIM", .kind = .fc_int },
-            .{ .name = "LAT", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_hy4_absorb_v_sg_prepared_into",
-        .header = if (custom.is_codegen) hy4_absorb.sigmoid_header else "",
-        .source = if (custom.is_codegen) hy4_absorb.v_sg_prepared_into_source else "",
-        .inputs = &.{
-            .{ .name = "kvb", .ty = .{ .fixed = .bfloat16 } },
-            .{ .name = "u", .ty = .{ .fixed = .float32 } },
-            .{ .name = "gate", .ty = .{ .param = "TG" } },
-            .{ .name = "suh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "row0", .ty = .{ .fixed = .int32 } },
-        },
-        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float16 } }},
-        .params = &.{
-            .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "HEADS", .kind = .fc_int },
-            .{ .name = "ROWS", .kind = .fc_int },
-            .{ .name = "NOPE", .kind = .fc_int },
-            .{ .name = "VDIM", .kind = .fc_int },
-            .{ .name = "LAT", .kind = .fc_int },
-        },
-    },
+    absorb_q_sg,
+    absorbNax(absorb_q_sg, "sushi_hy4_absorb_q_nax", "q"),
+    absorb_v_sg,
+    absorbNax(absorb_v_sg, "sushi_hy4_absorb_v_nax", "v"),
+    absorb_gated_sg,
+    absorbNax(absorb_gated_sg, "sushi_hy4_absorb_v_nax_gated", "gated"),
+    absorb_prepared_sg,
+    absorbNax(absorb_prepared_sg, "sushi_hy4_absorb_v_nax_prepared_into", "prepared"),
 
     // ── hy4_engram_gate ─────────────────────────────────────────────────────────
     .{

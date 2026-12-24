@@ -70,6 +70,12 @@ var lc_add_argmax_def: metal_def.Def = .{
     .source = "",
     .header = "",
 };
+var add_argmax_def: metal_def.Def = .{
+    .name = "hy4_dfly21_add_argmax",
+    .ins = &.{ "base", "delta" },
+    .outs = &.{"best_id"},
+    .source = "",
+};
 var lc_argmax_reduce_def: metal_def.Def = .{
     .name = "hy4_dfly21_lc_argmax_reduce",
     .ins = &.{ "part_val", "part_idx" },
@@ -94,6 +100,7 @@ pub fn deinitKernels() void {
     lc_swiglu_scale_def.deinit();
     lc_add_logits_def.deinit();
     lc_add_argmax_def.deinit();
+    add_argmax_def.deinit();
     lc_argmax_reduce_def.deinit();
     confidence_def.deinit();
 }
@@ -249,25 +256,25 @@ pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, o
     return outs[0];
 }
 
+fn draftHeadNax(rows: usize, available: bool) bool {
+    return rows > trellis.project_rows.PROJECT_ROWS_MAX and available;
+}
+
 /// Two-stage fused rank-R vocab correction + argmax (`[B]` `uint32`), avoiding writing/re-reading
 /// full `[B, V]` corrected logits during greedy drafting. Lowest-index tie breaking.
 /// Caller owns the returned array.
-/// With no low vector, out_proj is the stored STQ product [B,V]. R=0 skips the dot.
 pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: ?Arr, parts_override: ?usize) !Arr {
+    const x = lc_low orelse return addArgmaxLaunch(s, base, out_proj);
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
     if (bsh.len != 2 or wsh.len != 2 or bsh[0] <= 0 or bsh[1] <= 0) return error.Hy4DflyShape;
-    const x = lc_low orelse out_proj;
     if (!checkDt(api.dtype(base)) or !checkDt(api.dtype(out_proj)) or !checkDt(api.dtype(x))) return error.Hy4DflyShape;
-    if (lc_low != null) {
-        const xsh = api.getShape(x);
-        if (xsh.len != 2 or wsh[1] <= 0 or wsh[0] != bsh[1] or xsh[0] != bsh[0] or xsh[1] != wsh[1]) return error.Hy4DflyShape;
-    } else if (!std.mem.eql(c_int, bsh, wsh)) return error.Hy4DflyShape;
+    const xsh = api.getShape(x);
+    if (xsh.len != 2 or wsh[1] <= 0 or wsh[0] != bsh[1] or xsh[0] != bsh[0] or xsh[1] != wsh[1]) return error.Hy4DflyShape;
     const bs: usize = @intCast(bsh[0]);
     const vocab: usize = @intCast(bsh[1]);
-    const rank: usize = if (lc_low == null) 0 else @intCast(wsh[1]);
-    const span: usize = if (lc_low == null) 256 else 8;
-    const parts: usize = parts_override orelse @min(argmax_parts, (vocab + span - 1) / span);
+    const rank: usize = @intCast(wsh[1]);
+    const parts: usize = parts_override orelse @min(argmax_parts, (vocab + 7) / 8);
     if (parts == 0) return error.Hy4DflyShape;
     var stage1 = [2]Arr{ api.empty(), api.empty() };
     try metal_def.launch(
@@ -309,6 +316,29 @@ pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: ?Arr, 
         &stage2,
     );
     return stage2[0];
+}
+
+/// One threadgroup per row adds the stored STQ projection in f32 and returns only the winning id.
+fn addArgmaxLaunch(s: api.Stream, base: Arr, delta: Arr) !Arr {
+    const sh = api.getShape(base);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or !std.mem.eql(c_int, sh, api.getShape(delta)) or
+        !checkDt(api.dtype(base)) or !checkDt(api.dtype(delta))) return error.Hy4DflyShape;
+    var out = [1]Arr{api.empty()};
+    try metal_def.launch(
+        s,
+        &add_argmax_def,
+        &.{ base, delta },
+        &.{.{ .shape = sh[0..1], .dt = .uint32 }},
+        .{ 1024, @intCast(sh[0]), 1 },
+        .{ 1024, 1, 1 },
+        &.{.{ .name = "V", .v = sh[1] }},
+        &.{
+            .{ .name = "TL", .dt = api.dtype(base) },
+            .{ .name = "TW", .dt = api.dtype(delta) },
+        },
+        &out,
+    );
+    return out[0];
 }
 
 /// Fused `sigmoid(dot(w_conf[0..D], h) + dot(w_conf[D..D+R], lc_low) + b_conf)` -> `[B]` `float32`.
@@ -603,7 +633,7 @@ pub const Drafter = struct {
             checkDt(api.dtype(base_s)) and checkDt(api.dtype(self.lc_out.w)) and checkDt(api.dtype(lc_low_s));
         if (!need_logits and api.streamIsGpu(o.s) and self.lc_out.stq != null) {
             const delta = try fwd.linearStored(o, lc_low_s, self.lc_out);
-            return .{ .logits = api.empty(), .best = try o.own(try lcAddArgmaxLaunch(o.s, base_s, delta, null, null)) };
+            return .{ .logits = api.empty(), .best = try o.own(try addArgmaxLaunch(o.s, base_s, delta)) };
         }
         if (can_dense_msl and !need_logits) {
             const best = try o.own(try lcAddArgmaxLaunch(o.s, base_s, self.lc_out.w, lc_low_s, null));
@@ -690,7 +720,12 @@ pub const Drafter = struct {
     // Position-major rows keep each correction step contiguous. Only the next embedding
     // depends on the pick, so confidence can run once over the entire block.
     fn correctBlock(self: *const Drafter, o: *Ops, m: *Model, hf_all: Arr, prev_e: *Arr, n: usize, n_use: usize, need_logits: bool) !Block {
-        const base_all = try m.lmHead(o, hf_all);
+        const base_all = blk: {
+            const nax = draftHeadNax(n * n_use, trellis.kernels.gemmNaxOn());
+            const scope = m.pushRowsLmHeadNax(nax);
+            defer scope.end();
+            break :blk try m.lmHead(o, hf_all);
+        };
 
         var logits: [max_probe_slots]Arr = undefined;
         var best_steps: [max_probe_slots]Arr = undefined;
@@ -1128,11 +1163,20 @@ test "hy4 dfly21 gpu: projected deltas pick independently across rows and break 
     if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const base = try o.own(try api.newData(&[_]f32{ 1, 2, 0, 3, 1, 2 }, &.{ 2, 3 }, .float32));
-    const delta = try o.cast(try o.own(try api.newData(&[_]f32{ 2, 0, 3, -2, 0, 1 }, &.{ 2, 3 }, .float32)), .bfloat16);
+    const vocab = 1027;
+    var scores: [2 * vocab]f32 = @splat(0);
+    var offsets: [2 * vocab]f32 = @splat(0);
+    scores[37] = 1;
+    offsets[37] = 2;
+    scores[1024] = 3;
+    scores[vocab] = 3;
+    offsets[vocab] = -2;
+    offsets[2 * vocab - 1] = 2;
+    const base = try o.own(try api.newData(&scores, &.{ 2, vocab }, .float32));
+    const delta = try o.cast(try o.own(try api.newData(&offsets, &.{ 2, vocab }, .float32)), .bfloat16);
     const best = try o.own(try lcAddArgmaxLaunch(s, base, delta, null, null));
     try api.eval(best);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, try api.hostResult(u32, best, 3));
+    try std.testing.expectEqualSlices(u32, &.{ 37, vocab - 1 }, try api.hostResult(u32, best, vocab));
 }
 
 test "hy4 dfly21 gpu: compact fusion repeats only the mask across requests" {
@@ -1169,4 +1213,11 @@ test "hy4 dfly21 gpu: device embeddings preserve scalar gather order across repe
     const scalar = try o.concat(&rows, 0);
     try api.evalAll(&.{ batch, scalar });
     try std.testing.expectEqualSlices(f32, try api.hostResult(f32, scalar, null), try api.hostResult(f32, batch, null));
+}
+
+test "hy4 dfly21 draft head selects NAX only above the row limit on supported devices" {
+    const limit: usize = trellis.project_rows.PROJECT_ROWS_MAX;
+    try std.testing.expect(!draftHeadNax(limit, true));
+    try std.testing.expect(draftHeadNax(limit + 1, true));
+    try std.testing.expect(!draftHeadNax(limit + 1, false));
 }

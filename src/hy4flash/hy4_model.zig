@@ -873,12 +873,15 @@ pub const Model = struct {
         // The selection DFly2.1 shares is this forward's last row's, or none below the threshold.
         req_.dropPicks();
         if (!self.keep_hidden) self.dropHidden();
+        // Streamed MoE submits around slot reads. Only split live resident passes, leaving dry recording intact.
+        const kick = t <= fwd.verify_rows_max and !self.streamed and api.streamIsGpu(self.s) and !api.engine.dryOn();
         for (0..self.config.layers) |l| {
             const next = try self.passLayerAhead(l, hs, ahead, rows, t, p0 + t, p0, engram_pf);
             hy4_kv.freeMixed(ahead);
             ahead = next.next;
             api.free(hs);
             hs = next.hs;
+            if (kick and residentKick(l, self.config.layers)) try api.engine.submit();
         }
         if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs);
         fixed_ring.freeOne(&self.last_moe_acc);
@@ -1751,15 +1754,13 @@ pub const Model = struct {
                 p = .{ .q = try attn_held.own(try o.result(pp.q)), .c = undefined, .k_pe = undefined, .q_resid = try attn_held.own(try o.result(pp.q_resid)), .q_raw = if (pp.q_raw) |r| try attn_held.own(try o.result(r)) else null };
             }
         }
-        // Direct BF16 / inline-KV8 attention: sliding layers for 1..16 rows once the ring is full (`n > w` for
-        // t == 1, `p0 >= w` for t >= 2); sparse layers for 2..16 rows past the selection threshold (`p0 >= thr`),
-        // keeping single-row sparse on the zero-barrier SLC-resident `hy4_latent.gather + steelScores/steelValues`
-        // path. Every dynamic guard matches `layerKey` (`full`, `ring`, `arm == .selected`, `rows`), so plans never miss.
+        // Match layerKey: sliding reads the full ring, sparse reads selected rows directly from BF16 or KV8
+        // once every query in the span has crossed the selection threshold.
         const win_w: c_int = @intCast(c.window);
         const direct_sliding = L.indexer == null and t <= self.span_rows and (if (t == 1) n > win_w else p0 >= win_w) and
             fwd.directAttnFits(self.s, L.attn, L.geometry, win_w, t, kv.scheme == .off, kv.bits, kv.group_size);
         const direct_sparse = blk_ds: {
-            if (L.indexer == null or t < 2 or t > self.span_rows) break :blk_ds false;
+            if (L.indexer == null or t > self.span_rows) break :blk_ds false;
             const ig_d = self.indexerGeometry();
             const thr_d = ig_d.group_topk * ig_d.ratio;
             break :blk_ds p0 >= thr_d and fwd.directAttnFits(self.s, L.attn, L.geometry, thr_d, t, kv.scheme == .off, kv.bits, kv.group_size);
@@ -2016,3 +2017,17 @@ pub const Model = struct {
         done = true;
     }
 };
+
+fn residentKick(layer: usize, layers: usize) bool {
+    return layer == 0 or layer == 3 or layer % 16 == 15 or layer + 1 == layers;
+}
+
+comptime {
+    for (0..42) |l| {
+        const expected = switch (l) {
+            0, 3, 15, 31, 41 => true,
+            else => false,
+        };
+        if (residentKick(l, 42) != expected) @compileError("unexpected resident submission boundary");
+    }
+}
