@@ -111,7 +111,7 @@ pub fn gateEstimateBytes(bytes_on_disk: ?u64, num_layers: u32, hidden_size: u32)
     return bills_policy.gateEstimateBytes(bytes_on_disk, num_layers, hidden_size);
 }
 
-/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages, Step-5's MTP-3?
+/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages?
 pub fn packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []const u8, model_dir: []const u8) bool {
     const probe = ModelConfig{ .model_type = model_type };
     if (arch_load.shipsHead(io, allocator, &probe, model_dir)) |ships| return ships;
@@ -1447,7 +1447,7 @@ test "Cooler eviction commits even when unhealthy and recovers a stalled queue b
 test "Cooler eviction drains retired mappings and the free pool during a JobTurn" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const cfg: ModelConfig = .{ .model_type = "step5_vl" };
+    const cfg: ModelConfig = .{ .model_type = "mistral5" };
     const enabled = mlx.engine.enabled;
     defer @import("test_support.zig").restoreEngine(enabled);
     const job = cooler_lifecycle.JobTurn.begin(null, &cfg);

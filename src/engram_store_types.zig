@@ -2,7 +2,7 @@
 //!
 //! Kept strictly free of `@import("engram_store.zig")`, `@import("engram.zig")`, `mlx.zig`, and
 //! heavy I/O / worker-pool / RowCache implementations so every caller unit (`host.o`, `engine.o`,
-//! `qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`, `bento*`) compiles without cache-watching or
+//! `qwen4.o`, `dsv41.o`, `mistral5.o`, `bento*`) compiles without cache-watching or
 //! codegenning `src/engram_store.zig`.
 //!
 //! Under `-Dunits=true` (`unit_split.call_engram_extern`), runtime methods route via C-ABI

@@ -251,8 +251,7 @@ pub const Generator = struct {
     /// Tokens proposed per round.
     drafter_block_size: u32 = 4,
 
-    /// This request drafts in drafter rounds (`nextDrafterRound`) over the model's own state (DeepSeek's DSpark,
-    /// Step-5's MTP-3).
+    /// This request drafts in drafter rounds (`nextDrafterRound`) over the model's own state (e.g. DeepSeek's DSpark).
     drafter_on: bool = false,
     /// Forces the verify width (the `SUSHI_DSV41_DSPARK_ROWS` diagnostic, and the tests).
     drafter_diag: drafter_rows.Diag = .off,

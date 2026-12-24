@@ -30,7 +30,7 @@ fn vtUsesDrafterRounds(vt: *const vtable.ArchVTable) bool {
     return hk.blockDrafter() or vt.drafter.uses_drafter_rounds;
 }
 
-/// One `drafter_round.Rounds` step (DSpark / Step-5 MTP-3), dispatched via `ArchVTable`.
+/// One `drafter_round.Rounds` step (DSpark), dispatched via `ArchVTable`.
 pub fn nextDrafterRound(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
     const f = vtable.get(gen.xfm.arch).spec_rounds.next_drafter_round orelse return error.SpecDecodeUnsupported;
     return f(gen.toOpaque(), allocator).unwrap();

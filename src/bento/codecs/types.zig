@@ -441,30 +441,6 @@ pub const stq_tensor = struct {
     pub const ReportFn = *const fn (ctx: ?*anyopaque, line: []const u8) void;
 };
 
-// ── Vision Affine types ──────────────────────────────────────────────────────────────────────────────
-
-pub const vision_affine = struct {
-    pub const vision_file = "model-vision.safetensors";
-
-    pub const Options = struct {
-        model_dir: []const u8,
-        out_dir: []const u8,
-        version: []const u8,
-    };
-
-    pub const Summary = struct {
-        quantized: usize = 0,
-        stored: usize = 0,
-        kept: usize = 0,
-        kept_bytes: u64 = 0,
-        rewritten: usize = 0,
-        cloned: usize = 0,
-        group: u32 = 0,
-        bytes_before: u64 = 0,
-        bytes_after: u64 = 0,
-    };
-};
-
 // ── Affine types ─────────────────────────────────────────────────────────────────────────────────────
 
 pub const affine = struct {

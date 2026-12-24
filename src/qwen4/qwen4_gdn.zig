@@ -4992,7 +4992,7 @@ test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     defer matrix.end();
     gdn_blocked_override = true;
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |model_type| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5", "not_a_served_arch" }) |model_type| {
         try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(model_type, 64, 128, 128, 2, 4, false, 2).route);
     }
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);

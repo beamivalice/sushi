@@ -166,7 +166,7 @@ Key policy constants and rules:
   - **Pre-SiLU (`limit > 0`, `1..128`):** `silu(min(g, L)) * clamp(u, -L, L)` (DeepSeek-V4.1, GLM-5.3, Hy4-Flash at
     `L = 10`).
   - **Post-SiLU (`limit < 0`, `|limit| in 1..128`):** `min(silu(g), L) * clamp(u, -L, L)` encoded on `S_CLAMP_LIMIT`
-    (`FC_I41`) as `256 + L` (Step-5 at `L = 7`, `signedClampLimit(.post_silu)`). Non-whole limits refuse
+    (`FC_I41`) as `256 + L` (`signedClampLimit(.post_silu)`). Non-whole limits refuse
     (`SwigluLimitNotWhole`); out-of-range limits fail (`InvalidTrellisClamp`); distinct limits per process cap at 8.
 - **Ruled out for decode GEMVs:** 4/8 tiles per TG, software prefetch, 2 simdgroups, threadgroup LUTs, 24-bit multiply
   splits, `half2` input reads, dynamic-offset bitfield extracts, `for` tail loops.
@@ -204,7 +204,7 @@ Key policy constants and rules:
   guards (`routed_nax_off`, `shared_nax_off`, `keep != null`, `expand != null`, `limit < 0`, `funnel_off`,
   `prepared`/`group` overrides) keep SIMD decode. `root.moeRagged` sets `routed_nax_off = true` through 16 rows.
 - **Streaming and tile-major pools:** SSD streaming (`Ragged.initPools`, plus prefill-only `Ragged.initSplit` on
-  overflow) serves Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5. Pair-major packs (`Ragged.tile_major`, `[OT/2][IT][2][n]`)
+  overflow) serves Flash-Next and DeepSeek-V4.1. Pair-major packs (`Ragged.tile_major`, `[OT/2][IT][2][n]`)
   stream directly into slabs (`_tm` kernels, bit-identical to pack order); `moeDecodeClamped` refuses tile-major when
   the funnel is off (`TrellisTileMajorNeedsFunnel`).
 - **Benchmarks:** `sushi-ubench run shared.exl3_rate_groups`, `shared.exl3_rate_groups_rows` (`moeGroups` is a ubench-only

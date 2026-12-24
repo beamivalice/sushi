@@ -268,7 +268,7 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
 
 # ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
-# MLX for the shipped Cooler archs (qwen4, dsv41, mistral5 — never step5), beside sushi.metallib, with
+# MLX for the shipped Cooler archs (qwen4, dsv41, mistral5), beside sushi.metallib, with
 # zero libwebp/libsharpyuv staging, its entry symbol exported, and zero MLX/libc++/webp linkage verified.
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
 check(re.search(r"zig build engine-dylib\b.*-Darchs=qwen4,dsv41,mistral5\b.*-p zig-out/engine", build_run) is not None,

@@ -47,10 +47,9 @@ pub fn planShape(allocator: std.mem.Allocator, config_json: []const u8) (error{S
         if (tc != .object) return error.SourceConfigInvalid;
         break :blk tc.object;
     } else parsed.value.object;
-    // DeepSeek-V4.1 names its routed experts `n_routed_experts`; Step-5 names them `moe_num_experts`.
+    // DeepSeek-V4.1 names its routed experts `n_routed_experts`.
     const experts = textConfigInt(text_obj, "num_experts") catch
-        textConfigInt(text_obj, "n_routed_experts") catch
-        try textConfigInt(text_obj, "moe_num_experts");
+        try textConfigInt(text_obj, "n_routed_experts");
     return .{ .experts = experts, .layers = @intCast(try textConfigInt(text_obj, "num_hidden_layers")) };
 }
 

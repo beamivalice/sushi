@@ -99,7 +99,7 @@ Settings (`#viewSettings`) groups cards under five `.sec-h` headings:
 - **Advanced** (`#secAdvanced`, `.adv` — Advanced mode only): `#banScriptCard` (`server.ban_script`), `#kvOffloadCard` (`server.kv_offload`, `server.kv_offload_dir`).
 
 **Thinking effort card (`#effortCard`)**:
-- `.seg` tab per built family (`EFFORT_FAMILY_LABEL`: **Qwen** `qwen4_exp`, **Qwen4** `qwen4_moe`, **DeepSeek** `deepseek_v41`, **GLM** `glm5_next`, **Hy4 Flash** `hy_v4_flash`, **Step-5** `step5_vl`, **Mistral 5** `mistral5`), keyboard-navigable with arrows/Home/End.
+- `.seg` tab per built family (`EFFORT_FAMILY_LABEL`: **Qwen** `qwen4_exp`, **Qwen4** `qwen4_moe`, **DeepSeek** `deepseek_v41`, **Mistral 5** `mistral5`), keyboard-navigable with arrows/Home/End.
 - Six-row `.tbl` (`off`, `low`, `medium`, `high`, `xhigh`, `max`) with Offered checkbox, Sends control (word select or 1–100 box with 50/75/100 chips on DeepSeek), Cap box (`none` clears), and Default radio. Shipped defaults render in `--text-3` labeled `"default"`. Fold rows display `"same as <target>"`.
 - Preview line beneath the table shows resolved request behavior and exact template output (`effortTemplateText`). Drafts clear only after refreshed settings land. Under `--think`, the Default column is locked to the flag's word and keeps that word offered (`tests/test_webui_effort_table.cjs`).
 

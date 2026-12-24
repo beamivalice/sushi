@@ -31,7 +31,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd -P)
 
-DROPPABLE=(dsv41 qwen4 step5 mistral5)
+DROPPABLE=(dsv41 qwen4 mistral5)
 
 REGISTRY=src/arch/registry.zig
 ZIG=${ZIG:-$ROOT/.zig-toolchain/zig}
@@ -146,7 +146,7 @@ prepare_drop() {
   git worktree add --quiet --detach "$dir/wt" HEAD || return 1
   ln -s "$ROOT/.zig-toolchain" "$dir/wt/.zig-toolchain"
   rm -rf "$dir/wt/src/$arch" "$dir/wt/src/${arch}_unit.zig" "$dir/wt/src/${arch}_"*unit.zig
-  for f in "$REGISTRY" src/arch/chat_registry.zig src/arch/meta.zig src/arch/metallib_registry.zig src/bento_unit_host_core.zig src/bento_unit_host_step5.zig src/bento_unit_host_mistral5.zig src/tests_host_bills.zig src/tests_cooler.zig src/tests_prefix_cache.zig; do
+  for f in "$REGISTRY" src/arch/chat_registry.zig src/arch/meta.zig src/arch/metallib_registry.zig src/bento_unit_host_mistral5.zig src/tests_host_bills.zig src/tests_cooler.zig src/tests_prefix_cache.zig; do
     [ -f "$dir/wt/$f" ] && sed -i.bak "/\/\/ arch:$arch\$/d" "$dir/wt/$f" && rm -f "$dir/wt/$f.bak"
   done
   # lint fails an allowlist entry whose file is gone; shared arch-test-scope entries sit outside src/<arch>/.

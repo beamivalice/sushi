@@ -32,7 +32,7 @@ SCHEMA='{"type":"json_schema","json_schema":{"name":"p","strict":true,"schema":{
 LONG="$N Write a 250-word essay about the ocean."
 # Arches whose template has no thinking-off mode use low effort and a cap that leaves room for content after the thought.
 case "$SUSHI_ARCH" in
-    step5_vl | mistral5) LP_THINK='"reasoning_effort":"low"'; LP_MAX=600 ;;
+    mistral5) LP_THINK='"reasoning_effort":"low"'; LP_MAX=600 ;;
     *) LP_THINK='"enable_thinking":false'; LP_MAX=60 ;;
 esac
 

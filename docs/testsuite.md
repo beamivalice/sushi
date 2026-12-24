@@ -1,6 +1,6 @@
 # Test suite
 
-A test earns its place by catching a failure nothing else catches, on code a served model reaches. Supported models are Flash-Next (`qwen4`), DeepSeek (`dsv41`), and Mistral 5 (`mistral5`); Step-5 (`step5`) is registered as experimental/unshipped. TDD order and change classes: [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); script matrix: [tests/AGENTS.md](../tests/AGENTS.md).
+A test earns its place by catching a failure nothing else catches, on code a served model reaches. Supported models are Flash-Next (`qwen4`), DeepSeek (`dsv41`), and Mistral 5 (`mistral5`). TDD order and change classes: [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); script matrix: [tests/AGENTS.md](../tests/AGENTS.md).
 
 ## What a test may be
 
@@ -49,8 +49,8 @@ Runs `lint`, the 6 shared host binaries, the **11 domain binaries** (`test_domai
 
 | binary | root / scope | run steps (`SUSHI_TEST_SELECT` splits) |
 |---|---|---|
-| `test-cooler`, `test-cooler-requests` | `src/tests_cooler.zig`, `src/tests_cooler_requests.zig` (both selected by `-Dtest-step=test-cooler`) | `cooler-{pool,manifest,load-fault-tensor,load-fault-pool,load,prefill-bill}`, `cooler-{held-requests,held-restore,requests-fault-spec,requests-fault-rows,requests,restore}`, plus late `alone_tests` (`cooler-late-*`, `step5-late-bf16-served`) |
-| `test-deepseek`, `test-qwen`, `test-step5`, `test-mistral5` | `src/tests_<domain>.zig`, auto-scoped to their `src/<arch>/` when `-Darchs` is unset | `deepseek` (6 steps + 5 late), `qwen` (4 steps + 5 late), `step5` (`test-step5`, `test-step5-kv-offload`), `mistral5` (1) |
+| `test-cooler`, `test-cooler-requests` | `src/tests_cooler.zig`, `src/tests_cooler_requests.zig` (both selected by `-Dtest-step=test-cooler`) | `cooler-{pool,manifest,load-fault-tensor,load-fault-pool,load,prefill-bill}`, `cooler-{held-requests,held-restore,requests-fault-spec,requests-fault-rows,requests,restore}`, plus late `alone_tests` (`cooler-late-*`) |
+| `test-deepseek`, `test-qwen`, `test-mistral5` | `src/tests_<domain>.zig`, auto-scoped to their `src/<arch>/` when `-Darchs` is unset | `deepseek` (6 steps + 5 late), `qwen` (4 steps + 5 late), `mistral5` (1) |
 | `test-kernels` | `src/tests_kernels.zig` (`src/tensor/` and shared kernels) | `test-kernels-{stock,nax,core,affine-f16,affine-bf16,route}`, `test-kv-offload-gpu`, plus 3 `kernels-late-*` steps |
 | `test-generate`, `test-load`, `test-server`, `test-prefix-cache` | `src/tests_{generate,server,prefix_cache}.zig` and `src/tests.zig` (`load`) | 1 step each: scheduler/spec/caches/trunk, `src/arch/`+loader+live bills+Cooler side, HTTP/CLI/launch, prefix cache + CAS SSD |
 | `test-trellis-{experts,trunk,format}` | `trellis_test_bins` (`src/tests_trellis_host.zig`) | `experts` (`groups`, `groups-rows`, `kernels`, `kernels-nax`), `trunk` (`linear`, `trunk`, `trunk_gemm`), `format` (`root`, `policy`, `kernel_source`, `codebook_tables`, `side_cache`, `layout`, `pack`, `stq_bank`) |
@@ -71,7 +71,7 @@ Runs `lint`, the 6 shared host binaries, the **11 domain binaries** (`test_domai
 
 ### Cooler contract, late pipelines, held loads, and GPU rehearsal
 
-- **Cooler contract (`src/cooler_contract_test.zig`):** Aspect cells (`cooler_{load,load_fault,manifest,pool,prefill_bill,requests,requests_fault,held_requests,restore,held_restore,late}_test.zig`, `step5/step5_late_test.zig`) run on every arch declaring `cooler_contract`: owned weights, greedy/speculative exactness, `coolerRows`/`greedyRows`, fault sweeps (`firstAsks`, `past_fault`), and no late compiles. Use `Load.openLight` / `loadLight` (`test_skip_warm`) unless testing warms, manifests, pipelines, or grown pool buffers (`loadServed`). Scope cells by path diversity (`eachFixture`, `eachLayout`, `eachResidency`, `eachArch`, `eachTinyFixture`, `onTheCut`); narrow one run with `SUSHI_CONTRACT_FIXTURE=<ENV1,ENV2>`.
+- **Cooler contract (`src/cooler_contract_test.zig`):** Aspect cells (`cooler_{load,load_fault,manifest,pool,prefill_bill,requests,requests_fault,held_requests,restore,held_restore,late}_test.zig`) run on every arch declaring `cooler_contract`: owned weights, greedy/speculative exactness, `coolerRows`/`greedyRows`, fault sweeps (`firstAsks`, `past_fault`), and no late compiles. Use `Load.openLight` / `loadLight` (`test_skip_warm`) unless testing warms, manifests, pipelines, or grown pool buffers (`loadServed`). Scope cells by path diversity (`eachFixture`, `eachLayout`, `eachResidency`, `eachArch`, `eachTinyFixture`, `onTheCut`); narrow one run with `SUSHI_CONTRACT_FIXTURE=<ENV1,ENV2>`.
 - **Late pipelines & bills:** Any pipeline compiled after a load's seal fails the test via `route.leftByTest` ([engine-own-forward](engine-own-forward.md#dry-makes)) unless light-loaded or explicitly exempted (`tensor.engine.allowLatePipelines(why)`). Bill tests pin probed arms (`qsaScoreFusedOffGuard` and kin).
 - **Held loads (`heldLoad`):** Request cells that do not test load/pool lifecycle live in `cooler_held_*_test.zig` and share per-step held loads checked by `sushi_after_each` and unloaded by `sushi_after_all`. Contract `prompt` builders must make no GPU op.
 - **Ledger loads:** Pool-cap cells skip static-bill loads via `requirePoolCap`; raw ops past seal take `test_support.openTurn`, warm steps take `warmBegins`, and a second load beside a ledger load is refused (`expectRefusedBesideLedger`).
@@ -82,13 +82,13 @@ Runs `lint`, the 6 shared host binaries, the **11 domain binaries** (`test_domai
 
 Tiny fixtures live under `${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/` (`source tests/lib/fixture_envs.sh`; refuses legacy `test-fixtures/` naming the `mv`):
 
-- **Exported by `tests/lib/fixture_envs.sh`:** `QWEN4_STQ_TINY`, `QWEN4_BF16_TINY` (`qwen4-bf16-tiny-hd256`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_STQ_TINY_ADAPTIVE`, `DSV41_TINY` (`dsv41-dspark-tiny`), `DSV41_EPI_TINY`, and `QWEN4_TEST_MODEL` (`qwen4-stq-cut`, `tests/qwen4/cut_qwen4_pack.py`). Conditionally exported when present on disk: `STEP5_BF16_TINY`, `STEP5_BF16_TINY_MTP`, `STEP5_BF16_TINY_STQ`, `STEP5_STQ_TINY` (`tests/dump_step5_fixtures.py`; `test-step5`, `cooler-late-step5`, and `step5-late-bf16-served` set `SUSHI_ENABLE_TF32=0`).
+- **Exported by `tests/lib/fixture_envs.sh`:** `QWEN4_STQ_TINY`, `QWEN4_BF16_TINY` (`qwen4-bf16-tiny-hd256`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_STQ_TINY_ADAPTIVE`, `DSV41_TINY` (`dsv41-dspark-tiny`), `DSV41_EPI_TINY`, and `QWEN4_TEST_MODEL` (`qwen4-stq-cut`, `tests/qwen4/cut_qwen4_pack.py`).
 - **Manual / real-pack envs:** `MISTRAL5_TINY` (`tests/dump_mistral5_tiny.py`, not set by `fixture_envs.sh`), `DSV41_INDEX_SCANS` (saved decode index scans), `SUSHI_DSV41_REAL_PACK` (width probe, ~40 GB, GPU lock; knobs in [envvar](envvar.md)).
 - **Unscripted real-weight runs:**
   - Encoder capture: `SUSHI_ENCODER_REAL_MODEL=1 SUSHI_MODELS_DIR=<root> zig build test -Doptimize=ReleaseFast -Dmodel=enc`
   - Qwen real-pack MTP verify: `QWEN4_TEST_MODEL=<pack> zig build test -Doptimize=ReleaseFast -Dfixture-cut=true -Dmodel=qwen4` with `-Dtest-filter=` `qwen4 checkpoint affine8 and dense projections`, `qwen4 verify history row and cache identity`, `qwen4 MTP verify token values`, `qwen4 deferred PLE: the captured hidden`
   - Decoded trunk GEMM (GPU lock): `QWEN4_TEST_MODEL=<pack> zig build test -Doptimize=ReleaseFast -Dfixture-cut=true -Dtest-filter="trunk gemm: real pack trunk banks"`
-- **Model scopes (`-Dmodel=`):** `qwen4`, `dsv41`, `step5`, `mistral5`, `trellis`, `enc`.
+- **Model scopes (`-Dmodel=`):** `qwen4`, `dsv41`, `mistral5`, `trellis`, `enc`.
 
 ## Folder map and scope guards
 
@@ -102,10 +102,9 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 | `src/dsv41/` | dsv41 | 52 | 173 | 313 | 204 | 262 | 952 |
 | `src/mistral5/` | mistral5 | 31 | 77 | 56 | 2 | 128 | 263 |
 | `src/qwen4/` | qwen4 | 50 | 128 | 284 | 133 | 365 | 910 |
-| `src/step5/` | step5 | 33 | 31 | 62 | 13 | 62 | 168 |
 | total | | 510 | 2312 | 1251 | 800 | 4400 | 8763 |
 
-- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `dsv41`/`deepseek`, `step5`/`step-5`/`step_5`, `mistral5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
+- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `dsv41`/`deepseek`, `mistral5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
 - **Bento 5-layer DAG (`scripts/bento_dag.py --bento-dag`):** Statically checks `src/bento/{core,codecs,pipeline,arch,tune}/` for zero cycles (SCCs `> 1`), zero upward layer edges, zero cross-arch imports, and `tune_unit.zig` closure within `core/` + `tune/`.
 - **Shell guard (`tests/shell_guards.py`, tested by `tests/test_shell_guards.py`):** Refuses early-exit pipe readers (`grep -q`/`-m N`, `head`, `sed` `q`, `awk` `exit`) under `set -o pipefail` in `tests/` and `scripts/` (and `tests/lib/`) to avoid SIGPIPE 141 failures, and refuses shebang scripts not committed as `100755` (sourced files carry `# sushi-test: tier=lib`).
 - **Arch seam:** Enforced by the type system via `tests/test_arch_drop.sh` ([engine-arch-seam](engine-arch-seam.md)).
@@ -134,7 +133,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 ## Where a test lives
 
 - Beside the code it tests, at the bottom of that file; cross-module scenarios or capture tables use `<topic>_test.zig`. Test-only helpers never live outside `test` blocks in shared production files.
-- Arch tests live in `src/{qwen4,dsv41,step5,mistral5}/` and are listed in that folder's `arch_tests.zig` (`pub const tests` or `host_tests`, never in a root file; lint `arch-test-unlisted`). Shared tests are imported from their domain root (`src/tests_<domain>.zig`, `src/tests.zig` for `load`, or `src/tests_host_{text,bills,core}.zig`; lint `test-unrooted`).
+- Arch tests live in `src/{qwen4,dsv41,mistral5}/` and are listed in that folder's `arch_tests.zig` (`pub const tests` or `host_tests`, never in a root file; lint `arch-test-unlisted`). Shared tests are imported from their domain root (`src/tests_<domain>.zig`, `src/tests.zig` for `load`, or `src/tests_host_{text,bills,core}.zig`; lint `test-unrooted`).
 - `-Dmodel=<arch>` builds one arch's step plus shared steps; `-Dtest-step=<step>` (repeatable) runs only the named step/group/alias from `zig-out/test-plan.json` (unknown names fail configure).
 - **In-process server concurrency (`src/server_test.zig`):** Embedded client over socketpairs on each arch's servable tiny (`cooler_contract.serverDir`), poisoning allocator, `test_skip_warm`, skipped `unwire_wait_max_ms`. Wait on events (`PrefillHold`, state/connection hooks), never fixed sleeps. Declare needs via `Needs.{cold,tiny2,loads,decodes}`, wired limits via `setWiredFloor`, and streamed SSD budgets via `cooler_contract.server_ssd_budget_gb`. A failure with live connection threads (`ConnectionsOutliveShutdown`) prints and exits immediately without tearing down active threads.
 - Integration scripts in `tests/` cover only HTTP/process behaviour unit tests cannot reach.
@@ -153,7 +152,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 | change | runs before commit |
 |---|---|
 | host files only (chat, parsers, grammar, tokenizer, pure planners) | `zig build test-host` |
-| one arch's product code | `zig build test -Dmodel=<qwen4\|dsv41\|step5\|mistral5>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
+| one arch's product code | `zig build test -Dmodel=<qwen4\|dsv41\|mistral5>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
 | one arch's test files only | `zig build test -Dmodel=<arch> -Dtest-step=test-<step>` (`test-deepseek` for `dsv41`), plus `-Dtest-filter=` for one test |
 | `src/trellis` or `src/bento` only | `zig build test -Dmodel=trellis` or `-Dmodel=enc` |
 | broad shared area | `-Dmodel=` or `-Dtest-filter=` (stays parallel) |

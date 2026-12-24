@@ -240,7 +240,7 @@ test "reservedPrefillTokens: the KV capacity reservation is qwen4_exp-only; ever
     try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk, 0) > seq);
 
     // Every other arch: zero, which leaves `KVCache.heldRows` the policy alone.
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5", "not_a_served_arch" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt, .max_position_embeddings = 262_144 };
         try t.expectEqual(@as(u64, 0), reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0));
     }

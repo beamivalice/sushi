@@ -29,7 +29,7 @@ mk() { mkdir -p "$TMP/$1"; printf '{"model_type":"%s"}' "$2" > "$TMP/$1/config.j
 mk a/org/alpha  qwen4_exp
 mk a/org/shared qwen4_exp
 mk b/org/beta   mistral5
-mk b/org/shared step5_vl    # same id as a/org/shared — first root must win
+mk b/org/shared mistral5    # same id as a/org/shared — first root must win
 mk c/org/gamma  deepseek_v41
 rc=0
 

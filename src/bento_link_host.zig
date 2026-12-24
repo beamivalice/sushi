@@ -56,16 +56,6 @@ const kld_mlb_stubs = struct {
     }
 };
 
-fn bentoStep5Entry(idx: u32) callconv(.c) ?UnitEntry {
-    if (comptime @hasDecl(build_options, "link_bento_step5") and build_options.link_bento_step5) {
-        return switch (idx) {
-            0 => @extern(UnitEntry, .{ .name = "sushi_bento_step5_run" }),
-            else => null,
-        };
-    }
-    return null;
-}
-
 fn bentoMistral5Entry(idx: u32) callconv(.c) ?UnitEntry {
     if (comptime @hasDecl(build_options, "link_bento_mistral5") and build_options.link_bento_mistral5) {
         return switch (idx) {
@@ -86,7 +76,6 @@ pub const arch_registry_root = struct {
         comptime {
             unit_call.verifySigs(mlb_kld_call.Sigs, kld_mlb_stubs);
             unit_call.exportAll("sushi_mlb_", kld_mlb_stubs);
-            @export(&bentoStep5Entry, .{ .name = "sushi_bento_link_step5_entry", .visibility = .hidden });
             @export(&bentoMistral5Entry, .{ .name = "sushi_bento_link_mistral5_entry", .visibility = .hidden });
         }
     }
