@@ -102,8 +102,15 @@ pub fn videoResize(vp: chat.VisionPreproc, frames: u32, first_h: u32, first_w: u
     return .{ .h = g.height, .w = g.width };
 }
 
+pub fn testConfig() model.ModelConfig {
+    var mc: model.ModelConfig = .{};
+    const c: g_cfg.Config = .{ .has_vision_config = true };
+    c.applyToModelConfig(&mc);
+    return mc;
+}
+
 pub fn videoGroupBytes(_: chat.VisionPreproc, grid_h: u32, grid_w: u32) usize {
-    return @as(usize, grid_h) * grid_w * PATCH_FEATURES * @sizeOf(u16);
+    return @as(usize, grid_h) *| @as(usize, grid_w) *| PATCH_FEATURES *| @sizeOf(u16);
 }
 
 /// Packs one temporal group (`<= 2` RGB8 frames) into `dst_bytes` (`[grid_h * grid_w, 1176]` BF16)
@@ -118,17 +125,21 @@ pub fn packVideoGroup(
     dst_w: u32,
     dst_bytes: []u8,
 ) !void {
-    if (rgb_frames.len == 0 or rgb_frames.len != src_hs.len or rgb_frames.len != src_ws.len) return error.InvalidImageBuffer;
+    if (rgb_frames.len == 0 or rgb_frames.len > PATCH_TEMPORAL or rgb_frames.len != src_hs.len or rgb_frames.len != src_ws.len) return error.InvalidImageBuffer;
     if (dst_h == 0 or dst_w == 0 or dst_h % VIDEO_FACTOR != 0 or dst_w % VIDEO_FACTOR != 0) return error.InvalidImageDimensions;
     const gh: usize = dst_h / PATCH_SIZE;
     const gw: usize = dst_w / PATCH_SIZE;
-    const need_bytes = gh * gw * PATCH_FEATURES * @sizeOf(u16);
+    _ = types.videoRowsOf(1, @intCast(gh), @intCast(gw), VIDEO_POOL_FACTOR) catch return error.InvalidImageDimensions;
+    const n_patches = std.math.mul(usize, gh, gw) catch return error.InvalidImageDimensions;
+    const need_bytes = std.math.mul(usize, n_patches, PATCH_FEATURES * @sizeOf(u16)) catch return error.InvalidImageDimensions;
     if (dst_bytes.len != need_bytes) return error.InvalidImageBuffer;
 
     const r0 = rgb_frames[0];
     const h0 = src_hs[0];
     const w0 = src_ws[0];
-    if (r0.len != @as(usize, h0) * w0 * 3) return error.InvalidImageBuffer;
+    if (h0 == 0 or w0 == 0) return error.InvalidImageDimensions;
+    const expected0 = std.math.mul(usize, std.math.mul(usize, h0, w0) catch return error.InvalidImageBuffer, 3) catch return error.InvalidImageBuffer;
+    if (r0.len != expected0) return error.InvalidImageBuffer;
     const need_rs0 = h0 != dst_h or w0 != dst_w;
     const f0 = if (need_rs0) try vision_common.resizeRgbU8(a, r0, h0, w0, dst_h, dst_w, .lanczos) else r0;
     defer if (need_rs0) a.free(f0);
@@ -141,7 +152,9 @@ pub fn packVideoGroup(
         const r1 = rgb_frames[1];
         const h1 = src_hs[1];
         const w1 = src_ws[1];
-        if (r1.len != @as(usize, h1) * w1 * 3) return error.InvalidImageBuffer;
+        if (h1 == 0 or w1 == 0) return error.InvalidImageDimensions;
+        const expected1 = std.math.mul(usize, std.math.mul(usize, h1, w1) catch return error.InvalidImageBuffer, 3) catch return error.InvalidImageBuffer;
+        if (r1.len != expected1) return error.InvalidImageBuffer;
         break :blk if (need_rs1) try vision_common.resizeRgbU8(a, r1, h1, w1, dst_h, dst_w, .lanczos) else r1;
     };
     defer if (need_rs1) a.free(f1);
@@ -219,7 +232,9 @@ pub fn smartResize(height: u32, width: u32, factor: u32, max_tokens: u32) ?struc
     for (cands) |cand| {
         const ph = cand[0];
         const pw = cand[1];
-        if (ph < 1 or pw < 1 or ph * pw > max_tokens) continue;
+        if (ph < 1 or pw < 1) continue;
+        const prod = std.math.mul(u64, ph, pw) catch continue;
+        if (prod > max_tokens) continue;
         const err = @abs(@as(f64, @floatFromInt(ph)) / @as(f64, @floatFromInt(pw)) - target_ar);
         if (!found or err < best_err) {
             found = true;
@@ -230,17 +245,24 @@ pub fn smartResize(height: u32, width: u32, factor: u32, max_tokens: u32) ?struc
     }
     if (!found) {
         // Extreme aspect ratio (e.g. 1x20000): clamp to valid (h, w) with h >= 1, w >= 1, h * w <= max_tokens.
+        const max_f: f64 = @floatFromInt(max_tokens);
+        const rh: u64 = @intFromFloat(std.math.clamp(vision_common.roundHalfEven(ideal_h), 1.0, max_f));
+        const rw: u64 = @intFromFloat(std.math.clamp(vision_common.roundHalfEven(ideal_w), 1.0, max_f));
         if (fh >= fw) {
-            best_h = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_h)))), 1, max_tokens);
-            best_w = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_w)))), 1, max_tokens / best_h);
+            best_h = std.math.clamp(rh, 1, max_tokens);
+            best_w = std.math.clamp(rw, 1, max_tokens / best_h);
         } else {
-            best_w = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_w)))), 1, max_tokens);
-            best_h = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_h)))), 1, max_tokens / best_w);
+            best_w = std.math.clamp(rw, 1, max_tokens);
+            best_h = std.math.clamp(rh, 1, max_tokens / best_w);
         }
     }
+    const best_h_u32 = std.math.cast(u32, best_h) orelse return null;
+    const best_w_u32 = std.math.cast(u32, best_w) orelse return null;
+    const out_h = std.math.mul(u32, best_h_u32, factor) catch return null;
+    const out_w = std.math.mul(u32, best_w_u32, factor) catch return null;
     return .{
-        .h = @intCast(best_h * factor),
-        .w = @intCast(best_w * factor),
+        .h = out_h,
+        .w = out_w,
     };
 }
 
@@ -302,13 +324,15 @@ pub fn patchifyImageRgbBf16(a: Allocator, rgb: []const u8, height: u32, width: u
     if (height == 0 or width == 0 or height % PATCH_SIZE != 0 or width % PATCH_SIZE != 0) {
         return error.InvalidImageDimensions;
     }
-    if (rgb.len != @as(usize, height) * width * 3) return error.InvalidImageBuffer;
+    const expected_rgb = std.math.mul(usize, std.math.mul(usize, height, width) catch return error.InvalidImageBuffer, 3) catch return error.InvalidImageBuffer;
+    if (rgb.len != expected_rgb) return error.InvalidImageBuffer;
 
     const gh: usize = height / PATCH_SIZE;
     const gw: usize = width / PATCH_SIZE;
-    const n_patches = gh * gw;
+    const n_patches = std.math.mul(usize, gh, gw) catch return error.InvalidImageDimensions;
+    const out_len = std.math.mul(usize, n_patches, PATCH_FEATURES * @sizeOf(u16)) catch return error.InvalidImageDimensions;
     const half_feat: usize = 3 * PATCH_SIZE * PATCH_SIZE; // 588
-    const out_bytes = try a.alloc(u8, n_patches * PATCH_FEATURES * @sizeOf(u16));
+    const out_bytes = try a.alloc(u8, out_len);
     errdefer a.free(out_bytes);
     const dst = std.mem.bytesAsSlice(u16, out_bytes);
 
@@ -340,7 +364,8 @@ pub fn preprocessImage(a: Allocator, rgb: []const u8, src_h: u32, src_w: u32, ma
     grid: Grid,
 } {
     const g = planImageGrid(src_w, src_h, max_tokens) orelse return error.InvalidImageDimensions;
-    if (rgb.len != @as(usize, src_h) * src_w * 3) return error.InvalidImageBuffer;
+    const expected_rgb = std.math.mul(usize, std.math.mul(usize, src_h, src_w) catch return error.InvalidImageBuffer, 3) catch return error.InvalidImageBuffer;
+    if (rgb.len != expected_rgb) return error.InvalidImageBuffer;
     const resized = if (g.height == src_h and g.width == src_w)
         rgb
     else
@@ -382,14 +407,20 @@ pub fn sampleVideoFrames(
     target_fps: f64,
 ) !SampledFrames {
     if (total_frames == 0) return error.EmptyVideo;
-    const src_fps = if (source_fps > 0.0) source_fps else DEFAULT_SOURCE_FPS;
-    const samp_fps = if (target_fps > 0.0) target_fps else DEFAULT_VIDEO_FPS;
+    const src_fps = if (std.math.isFinite(source_fps) and source_fps > 0.0) source_fps else DEFAULT_SOURCE_FPS;
+    const samp_fps = if (std.math.isFinite(target_fps) and target_fps > 0.0) target_fps else DEFAULT_VIDEO_FPS;
     const cap_frames = if (max_frames > 0) @min(max_frames, MAX_VIDEO_FRAMES) else MAX_VIDEO_FRAMES;
+    const limit = @min(cap_frames, total_frames);
 
-    const raw_n: u32 = @intFromFloat(@floor(@as(f64, @floatFromInt(total_frames)) * samp_fps / src_fps));
-    var n = @min(@max(PATCH_TEMPORAL, raw_n), @min(cap_frames, total_frames));
+    const raw_f = @floor(@as(f64, @floatFromInt(total_frames)) * samp_fps / src_fps);
+    const raw_clamped = if (std.math.isFinite(raw_f))
+        std.math.clamp(raw_f, 0.0, @as(f64, @floatFromInt(limit)))
+    else
+        @as(f64, @floatFromInt(limit));
+    const raw_n: u32 = @intFromFloat(raw_clamped);
+    var n = @min(@max(PATCH_TEMPORAL, raw_n), limit);
     n = @max(PATCH_TEMPORAL, (n / PATCH_TEMPORAL) * PATCH_TEMPORAL);
-    n = @min(n, total_frames);
+    n = @min(n, limit);
 
     // Pad odd frame count (e.g., single-frame clip) to a multiple of PATCH_TEMPORAL by repeating last frame.
     const rem = n % PATCH_TEMPORAL;
@@ -446,16 +477,16 @@ pub fn preprocessVideoFrames(
     do_sample: bool,
 ) !VideoPreprocResult {
     if (frames.len == 0) return error.EmptyVideo;
-    const expected_bytes: usize = @as(usize, src_h) * src_w * 3;
-    for (frames) |f| if (f.len != expected_bytes) return error.InvalidImageBuffer;
-
     const g = planVideoGrid(src_w, src_h, pool_factor, MAX_VIDEO_FRAME_TOKENS) orelse return error.InvalidImageDimensions;
+    const expected_bytes = std.math.mul(usize, std.math.mul(usize, src_h, src_w) catch return error.InvalidImageBuffer, 3) catch return error.InvalidImageBuffer;
+    for (frames) |f| if (f.len != expected_bytes) return error.InvalidImageBuffer;
 
     var sampled: SampledFrames = undefined;
     if (do_sample) {
-        sampled = try sampleVideoFrames(a, @intCast(frames.len), source_fps, MAX_VIDEO_FRAMES, DEFAULT_VIDEO_FPS);
+        const frame_count = std.math.cast(u32, frames.len) orelse return error.InvalidImageBuffer;
+        sampled = try sampleVideoFrames(a, frame_count, source_fps, MAX_VIDEO_FRAMES, DEFAULT_VIDEO_FPS);
     } else {
-        const src_fps = if (source_fps > 0.0) source_fps else DEFAULT_VIDEO_FPS;
+        const src_fps = if (std.math.isFinite(source_fps) and source_fps > 0.0) source_fps else DEFAULT_VIDEO_FPS;
         const n: usize = @min(frames.len, MAX_VIDEO_FRAMES);
         const rem = n % PATCH_TEMPORAL;
         const padded_n = if (rem == 0) n else n + (PATCH_TEMPORAL - rem);
@@ -533,10 +564,14 @@ pub fn preprocessVideoFrames(
 /// Expands one image into `<|image_start|>` + `N * <|patch|>` + `<|image_end|>`.
 /// Returns `N` (the number of vision feature rows).
 pub fn expandImageTokens(a: Allocator, out: *std.ArrayList(u32), grid_h: u32, grid_w: u32) !usize {
+    return expandImageTokensWithId(a, out, grid_h, grid_w, PATCH_TOKEN_ID);
+}
+
+fn expandImageTokensWithId(a: Allocator, out: *std.ArrayList(u32), grid_h: u32, grid_w: u32, patch_token_id: u32) !usize {
     const rows = try types.imageRowsOf(grid_h, grid_w);
     try out.ensureUnusedCapacity(a, rows + 2);
     out.appendAssumeCapacity(IMAGE_START_TOKEN_ID);
-    out.appendNTimesAssumeCapacity(PATCH_TOKEN_ID, rows);
+    out.appendNTimesAssumeCapacity(patch_token_id, rows);
     out.appendAssumeCapacity(IMAGE_END_TOKEN_ID);
     return rows;
 }
@@ -546,22 +581,30 @@ pub fn expandImage(
     a: Allocator,
     out: *std.ArrayList(u32),
     items: *std.ArrayList(chat.PlacedMedia),
-    _: *const model.ModelConfig,
+    config: *const model.ModelConfig,
     _: ?*const tokenizer_mod.Tokenizer,
     im: chat.ImageData,
     token: u32,
 ) !usize {
-    if (token != PATCH_TOKEN_ID) return error.MediaLayoutUnsupported;
+    const expected_tok = if (config.image_token_id > 0) config.image_token_id else PATCH_TOKEN_ID;
+    if (token != expected_tok) return error.MediaLayoutUnsupported;
     const start = out.items.len;
-    const rows = try expandImageTokens(a, out, im.grid_h, im.grid_w);
+    const rows = try expandImageTokensWithId(a, out, im.grid_h, im.grid_w, token);
     errdefer out.shrinkRetainingCapacity(start);
     try items.append(a, .{ .kind = .image, .start = start, .rows = rows, .token_len = out.items.len - start });
     return rows;
 }
 
-/// Formats one temporal group timestamp string `"Time: {ts:.1f}s"`.
+const MAX_TIMESTAMP_SEC: f64 = 1.0e15;
+
+/// Formats one temporal group timestamp string `"Time: {ts:.1f}s"`, sanitizing non-finite, negative,
+/// or extreme magnitudes so caller-supplied tiny `fps` never triggers `error.NoSpaceLeft` or `"infs"`.
 pub fn formatGroupTimestamp(buf: []u8, ts_sec: f64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "Time: {d:.1}s", .{ts_sec});
+    const clean_ts: f64 = if (!std.math.isFinite(ts_sec) or ts_sec < 0.0)
+        0.0
+    else
+        @min(ts_sec, MAX_TIMESTAMP_SEC);
+    return std.fmt.bufPrint(buf, "Time: {d:.1}s", .{clean_ts});
 }
 
 /// Expands one video into `<|vid_start|>` + per-group (`"Time: {ts:.1f}s"` + `N * <|video|>` +
@@ -577,9 +620,27 @@ pub fn expandVideoTokens(
     group_timestamps: ?[]const f64,
     fallback_fps: f64,
 ) !usize {
+    return expandVideoTokensWithId(a, out, tokenizer, grid_t, grid_h, grid_w, pool_factor, group_timestamps, fallback_fps, VIDEO_TOKEN_ID);
+}
+
+fn expandVideoTokensWithId(
+    a: Allocator,
+    out: *std.ArrayList(u32),
+    tokenizer: ?*const tokenizer_mod.Tokenizer,
+    grid_t: u32,
+    grid_h: u32,
+    grid_w: u32,
+    pool_factor: u32,
+    group_timestamps: ?[]const f64,
+    fallback_fps: f64,
+    video_token_id: u32,
+) !usize {
     const total_rows = try types.videoRowsOf(grid_t, grid_h, grid_w, pool_factor);
     const tokens_per_group = total_rows / grid_t;
-    const eff_fps = if (fallback_fps > 0.0) fallback_fps else DEFAULT_VIDEO_FPS;
+    const eff_fps = if (std.math.isFinite(fallback_fps) and fallback_fps > 0.0) fallback_fps else DEFAULT_VIDEO_FPS;
+
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
 
     try out.append(a, VID_START_TOKEN_ID);
     var ts_buf: [64]u8 = undefined;
@@ -595,7 +656,7 @@ pub fn expandVideoTokens(
             defer a.free(ts_ids);
             try out.appendSlice(a, ts_ids);
         }
-        try out.appendNTimes(a, VIDEO_TOKEN_ID, tokens_per_group);
+        try out.appendNTimes(a, video_token_id, tokens_per_group);
         try out.append(a, if (g + 1 < grid_t) VID_FRAME_SEP_TOKEN_ID else VID_END_TOKEN_ID);
     }
     return total_rows;
@@ -605,13 +666,14 @@ pub fn expandVideoTokens(
 pub fn expandVideo(
     a: Allocator,
     out: *std.ArrayList(u32),
-    _: *const model.ModelConfig,
+    config: *const model.ModelConfig,
     tokenizer: ?*const tokenizer_mod.Tokenizer,
     video: chat.VideoData,
     expected_rows: usize,
 ) !void {
+    const video_tok = if (config.video_token_id > 0) config.video_token_id else VIDEO_TOKEN_ID;
     const start = out.items.len;
-    const rows = try expandVideoTokens(
+    const rows = try expandVideoTokensWithId(
         a,
         out,
         tokenizer,
@@ -621,6 +683,7 @@ pub fn expandVideo(
         VIDEO_POOL_FACTOR,
         null,
         video.fps,
+        video_tok,
     );
     if (expected_rows != 0 and rows != expected_rows) {
         out.shrinkRetainingCapacity(start);
@@ -690,7 +753,8 @@ pub const Tower = struct {
 
         const key = emb_cache.keyDecoded(grid_h, grid_w, pixels);
         if (self.cache.get(key)) |hit| {
-            if (hit.rows == rows and hit.out_dim == self.dim and hit.dtype_raw == @backingInt(api.Dtype.bfloat16)) {
+            const need_hit_bytes = std.math.mul(usize, rows, @as(usize, self.dim) * @sizeOf(u16)) catch 0;
+            if (hit.rows == rows and hit.out_dim == self.dim and hit.dtype_raw == @backingInt(api.Dtype.bfloat16) and hit.bytes.len == need_hit_bytes) {
                 const cached = try api.newData(hit.bytes.ptr, &.{ 1, @intCast(rows), @intCast(self.dim) }, .bfloat16);
                 defer api.free(cached);
                 try buffers.writeRows(media, row0, cached, self.dim, api.stream());
@@ -893,6 +957,69 @@ test "glimmer_media: video uniform sampling, odd-frame padding, and prompt token
     const packed_u16 = std.mem.bytesAsSlice(u16, packed_grp);
     try t.expectEqual(@as(u16, 0x3F80), packed_u16[0]); // +1.0 BF16
     try t.expectEqual(@as(u16, 0x3F80), packed_u16[588]); // pt=1 +1.0 BF16
+}
+
+test "glimmer_media: edge-case hardening (tiny/non-finite fps, max_frames=1, smartResize overflow, packVideoGroup bounds, expandVideo OOM)" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. smartResize must return null instead of panicking on u32 pixel overflow.
+    try t.expect(smartResize(1, std.math.maxInt(u32), 2, std.math.maxInt(u32)) == null);
+    try t.expect(smartResize(1, 1, 28, 4096) != null);
+    const s1x1 = smartResize(1, 1, IMAGE_FACTOR, MAX_IMAGE_TOKENS).?;
+    try t.expectEqual(@as(u32, IMAGE_FACTOR), s1x1.h);
+    try t.expectEqual(@as(u32, IMAGE_FACTOR), s1x1.w);
+
+    // 2. sampleVideoFrames handles tiny/non-finite fps without @intFromFloat panic and respects max_frames=1.
+    var s_tiny = try sampleVideoFrames(a, 1000, 1e-10, MAX_VIDEO_FRAMES, DEFAULT_VIDEO_FPS);
+    defer s_tiny.deinit(a);
+    try t.expectEqual(@as(usize, MAX_VIDEO_FRAMES), s_tiny.indices.len);
+
+    var s_inf = try sampleVideoFrames(a, 240, std.math.inf(f64), MAX_VIDEO_FRAMES, std.math.inf(f64));
+    defer s_inf.deinit(a);
+    try t.expectEqual(@as(usize, 20), s_inf.indices.len);
+
+    var s_one = try sampleVideoFrames(a, 10, 24.0, 1, 2.0);
+    defer s_one.deinit(a);
+    try t.expectEqualSlices(u32, &.{ 0, 0 }, s_one.indices);
+
+    // 3. formatGroupTimestamp & expandVideoTokens handle tiny/inf/NaN fps without NoSpaceLeft or "infs"/"nans".
+    var ts_buf: [64]u8 = undefined;
+    try t.expectEqualStrings("Time: 0.0s", try formatGroupTimestamp(&ts_buf, std.math.nan(f64)));
+    try t.expectEqualStrings("Time: 0.0s", try formatGroupTimestamp(&ts_buf, std.math.inf(f64)));
+    try t.expectEqualStrings("Time: 0.0s", try formatGroupTimestamp(&ts_buf, -5.0));
+    const huge_ts = try formatGroupTimestamp(&ts_buf, 1e200);
+    try t.expect(huge_ts.len > 0 and std.mem.indexOf(u8, huge_ts, "inf") == null);
+
+    // expandVideoTokens OOM partway through appending (after VID_START fits in existing capacity)
+    // must roll back partial appends to `out` cleanly.
+    var small_buf: [16]u8 = undefined; // holds at most 4 u32 tokens
+    var fba = std.heap.FixedBufferAllocator.init(&small_buf);
+    var out_oom: std.ArrayList(u32) = .empty;
+    defer out_oom.deinit(fba.allocator());
+    try out_oom.ensureTotalCapacityPrecise(fba.allocator(), 2);
+    out_oom.appendAssumeCapacity(42);
+    try expectError(error.OutOfMemory, expandVideoTokens(fba.allocator(), &out_oom, null, 2, 16, 16, VIDEO_POOL_FACTOR, null, 1e-200));
+    try t.expectEqualSlices(u32, &.{42}, out_oom.items);
+
+    // 4. packVideoGroup rejects >2 frames, 0-dim sources, and oversized targets cleanly (no overflow/panic).
+    const vp: chat.VisionPreproc = .{
+        .mode = mode,
+        .patch = PATCH_SIZE,
+        .tps = PATCH_TEMPORAL,
+        .merge = MERGE_SIZE,
+        .max_tokens = MAX_IMAGE_TOKENS,
+        .max_video_tokens = MAX_VIDEO_FRAME_TOKENS,
+    };
+    const f_rgb = try a.alloc(u8, 56 * 56 * 3);
+    defer a.free(f_rgb);
+    @memset(f_rgb, 0);
+    const out_grp = try a.alloc(u8, videoGroupBytes(vp, 4, 4));
+    defer a.free(out_grp);
+    try expectError(error.InvalidImageBuffer, packVideoGroup(a, vp, &.{ f_rgb, f_rgb, f_rgb }, &.{ 56, 56, 56 }, &.{ 56, 56, 56 }, 56, 56, out_grp));
+    try expectError(error.InvalidImageDimensions, packVideoGroup(a, vp, &.{""}, &.{0}, &.{56}, 56, 56, out_grp));
+    try expectError(error.InvalidImageDimensions, packVideoGroup(a, vp, &.{f_rgb}, &.{56}, &.{56}, 56 * 32, 56 * 32, out_grp));
+    try expectError(error.InvalidImageBuffer, patchifyImageRgbBf16(a, "", std.math.maxInt(u32) - (std.math.maxInt(u32) % PATCH_SIZE), std.math.maxInt(u32) - (std.math.maxInt(u32) % PATCH_SIZE)));
 }
 
 test "glimmer_media: bit-exact patchify parity against PyTorch golden inputs" {
