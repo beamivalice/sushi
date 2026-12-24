@@ -461,12 +461,18 @@ pub const TOPK_MERGE_SOURCE: [:0]const u8 =
 pub const SELECTOR_EDGES_SOURCE: [:0]const u8 =
     \\const uint t = threadgroup_position_in_grid.y;
     \\const uint a = threadgroup_position_in_grid.z;
-    \\if (t == 0u && a > 0u) return;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint tid = sg * 32u + lane;
     \\const uint rank = uint(RANK);
     \\const uint k_top = uint(K);
+    \\const size_t out_row = ((size_t)t * k_top + a) * k_top;
+    \\if (t == 0u && a > 0u) {
+    \\  if (tid < k_top) {
+    \\    edges[out_row + tid] = 0.0f;
+    \\  }
+    \\  return;
+    \\}
     \\const uint cb_vocab = uint(pred_cb_shape[0]);
     \\const uint pred_tok = (t == 0u) ? anchor_id : cand_ids[(size_t)(t - 1u) * k_top + a];
     \\const bool pred_ok = (pred_tok < cb_vocab);
@@ -477,7 +483,6 @@ pub const SELECTOR_EDGES_SOURCE: [:0]const u8 =
     \\  ph[r] = pred_ok ? (float(pred_row[r]) * float(hp_row[r])) : 0.0f;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const size_t out_row = ((size_t)t * k_top + a) * k_top;
     \\for (uint b = sg; b < k_top; b += 4u) {
     \\  const uint succ_tok = cand_ids[(size_t)t * k_top + b];
     \\  float dot_val = 0.0f;

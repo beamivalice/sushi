@@ -34,7 +34,7 @@ pub fn drafterDiag() drafter_rows.Diag {
 pub fn stageBlock(xfm: *const Trunk) u32 {
     if (fwd_call.of(xfm)) |m| {
         const bs = fwd_call.modelDrafterBlockSize(m);
-        if (bs >= 2) return bs - 1;
+        if (bs >= 2) return @min(bs - 1, @as(u32, types.dflash2_max_drafts));
     } else |_| {}
     return @intCast(types.dflash2_max_drafts);
 }
