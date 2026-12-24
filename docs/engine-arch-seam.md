@@ -62,6 +62,8 @@ Dispatch is `inline else` over `registry.Tag` / `Arch` (no vtables, no function 
 <a id="adding-an-architecture"></a>
 ## Adding an Architecture
 
+Before coding kernels or dispatch policy, walk [engine-arch-perf-checklist](engine-arch-perf-checklist.md) (NAX and non-NAX).
+
 1. Create `src/<arch>/` with `arch.zig` (all 6 trait structs via `traits.make`, `Config`, `Model`, `packs`, `flags`, optional `cooler`/`cooler_contract`/`ubench`/`tools`), `<arch>_chat.zig` (host-tier face + `fixtures`), `<arch>_bill.zig`, `<arch>_sched.zig`, forward/state/media/prefix modules, and (for Cooler archs) `metallib.zig`.
 2. Add one `// arch:<arch>` line in `src/arch/registry.zig` (with `pub const metallib = ...` for Cooler archs; `registry_test.zig` checks required decls).
 3. List folder tests in `src/<arch>/arch_tests.zig` (`pub const tests = .{ ... }` for the arch's GPU domain root `src/tests_<arch>.zig`, and optional `pub const host_tests = .{ ... }` for host-only tests, one `@import("<file>.zig"),` per line). Add `// arch:<arch>` lines in `src/tests_host_bills.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig` as applicable.
