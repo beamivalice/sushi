@@ -24,6 +24,10 @@ const BatchCtx = sched.BatchCtx;
 
 pub const max_concurrent_slots: usize = types.max_batch;
 
+/// Keep solo/dual requests on DFlash-2 speculative rounds; join `>= 3` concurrent slots
+/// into `batchedForward` (`modelJoinPlain`), where a single dense weight pass beats serialized spec.
+pub const rows_company_min: usize = 3;
+
 pub const row_cap_override: sched.RowCapOverride = .{
     .rows = 64,
     .why = "Muse-Glimmer-1.5 dense resident model schedules up to 64 concurrent slots",
@@ -60,6 +64,12 @@ pub fn rowCap(config: *const Config) ?usize {
 
 pub fn padsBatch(_: *const Config) bool {
     return false;
+}
+
+pub fn tickClass(slot: *const SlotConst) sched.TickClass {
+    if (!slot.is_decoding or slot.top_logprobs != null) return .none;
+    if (slot.sampling.call_force) |cf| if (cf.pending()) return .none;
+    return group_sched.drafterTickClass(slot, modelBatches);
 }
 
 pub fn facts(_: *const Config) sched.Facts {
@@ -288,4 +298,51 @@ test "glimmer_sched: readyToBatch rejects open verify frame, pos 0, and cache mi
     req.cache.pos = 5;
     kv.step = 4;
     try testing.expect(!readyToBatch(&xfm, &ctx));
+}
+
+test "glimmer_sched: tickClass classifies active DFlash-2 slots as rows_company with rows_company_min=3" {
+    const testing = std.testing;
+    const Generator = @import("../generate.zig").Generator;
+    const KVCache = @import("../trunk.zig").KVCache;
+    try testing.expectEqual(@as(usize, 3), rows_company_min);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{};
+    var dummy_model: u8 = 0;
+    state.of(&xfm).model = @ptrCast(&dummy_model);
+
+    var gen_val: Generator = undefined;
+    gen_val.drafter_on = true;
+    gen_val.done = false;
+    var gen_opt: ?Generator = gen_val;
+    var kv: KVCache = undefined;
+    var moe_off: usize = 0;
+    var req_opt: std.meta.Child(@FieldType(SlotConst, "request")) = null;
+    var ctx: ForwardCtx = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var slot: SlotConst = .{
+        .is_decoding = true,
+        .model = .{ .trunk = &xfm },
+        .cache = &kv,
+        .moe_seq_offset = &moe_off,
+        .request = &req_opt,
+        .ctx = &ctx,
+        .legacy_gen = &gen_opt,
+        .cancelled = &cancel,
+    };
+
+    try testing.expectEqual(sched.TickClass.rows_company, tickClass(&slot));
+
+    slot.is_decoding = false;
+    try testing.expectEqual(sched.TickClass.none, tickClass(&slot));
+    slot.is_decoding = true;
+
+    slot.top_logprobs = 1;
+    try testing.expectEqual(sched.TickClass.none, tickClass(&slot));
+    slot.top_logprobs = null;
+
+    gen_opt.?.drafter_on = false;
+    try testing.expectEqual(sched.TickClass.none, tickClass(&slot));
 }

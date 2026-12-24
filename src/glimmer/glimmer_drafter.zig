@@ -42,8 +42,9 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 const topStageBlock = stageBlock;
 
 pub fn soloCostPriors(_: *const Trunk) ?drafter_rows.CostPriors {
-    // Dense 30B QAD INT4 / BF16 resident verify scales sub-linearly up to 16 rows on Apple Silicon.
-    return .{ .plain_ms = 6.5, .step_ms = 0.55, .draft_ms = 2.0 };
+    // M5 Max Muse-Glimmer-1.5-30B-INT4 resident priors: ~30 ms plain decode, flat ~0.55 ms/row verify,
+    // ~4.0 ms DFlash-2 draft pass (prevents slow EMA climb from an underpriced 6.5 ms baseline).
+    return .{ .plain_ms = 30.0, .step_ms = 0.55, .draft_ms = 4.0 };
 }
 
 pub const Hooks = struct {
@@ -80,7 +81,7 @@ pub const Hooks = struct {
         return draftMeasured(xfm, ctx, t1, null, null);
     }
 
-    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter) !Draft {
+    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, _: ?u32, meter: ?*dr.RoundMeter) !Draft {
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
         if (r.cache.pos != ctx.cache.step or r.verify_start_pos != null) return error.GlimmerCachePositionMismatch;
@@ -88,8 +89,13 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
+        // DFlash-2 is a parallel block drafter: predicting all 15 drafts costs nearly the same as 5
+        // (same weight-bound QAD INT4 + lm_head pass). Bypass SoloPolicy's autoregressive draft_ladder
+        // truncation while still honoring explicit --mtp-max-depth so SoloPolicy.rows() can pick 1..16.
         const cap: u32 = topStageBlock(xfm);
-        const block = try fwd_call.modelDraftBlock(m, r, t1, @min(cap, limit orelse cap), 0.0, null);
+        const bounds = @import("../mtp_depth_bounds.zig").shared().active;
+        const eff_limit: u32 = if (bounds.max != 0) @min(cap, bounds.max) else cap;
+        const block = try fwd_call.modelDraftBlock(m, r, t1, eff_limit, 0.0, null);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }

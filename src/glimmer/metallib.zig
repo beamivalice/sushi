@@ -9,8 +9,8 @@ const dflash2_msl = @import("glimmer_dflash2_msl.zig");
 const all_specs = msl.specs ++ vision_msl.metallib_specs_array ++ dflash2_msl.metallib_specs_array;
 pub const specs: []const custom.KernelSpec = &all_specs;
 
-test "glimmer metallib catalog resolves all 25 precompiled kernel specs (32 functions)" {
-    try std.testing.expectEqual(@as(usize, 25), specs.len);
+test "glimmer metallib catalog resolves all 28 precompiled kernel specs (37 functions)" {
+    try std.testing.expectEqual(@as(usize, 28), specs.len);
     const Checker = struct {
         alloc: std.mem.Allocator,
         seen: *std.StringHashMapUnmanaged(void),
@@ -64,8 +64,8 @@ test "glimmer metallib catalog resolves all 25 precompiled kernel specs (32 func
                             2064
                         else if (std.mem.eql(u8, p.name, "WINDOW"))
                             2048
-                        else if (std.mem.eql(u8, p.name, "M_POS"))
-                            15
+                        else if (std.mem.eql(u8, p.name, "BM"))
+                            8
                         else if (std.mem.eql(u8, p.name, "RANK"))
                             256
                         else
@@ -111,5 +111,5 @@ test "glimmer metallib catalog resolves all 25 precompiled kernel specs (32 func
         try std.testing.expect(checker.count > 0);
         total_fns += checker.count;
     }
-    try std.testing.expectEqual(@as(usize, 32), total_fns);
+    try std.testing.expectEqual(@as(usize, 37), total_fns);
 }

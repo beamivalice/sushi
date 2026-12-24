@@ -21,6 +21,44 @@ pub const ForwardOpts = types.ForwardOpts;
 pub const VisionInput = types.VisionInput;
 pub const TapSpec = types.TapSpec;
 
+/// Sets `PassPhase` only when no outer caller has already tagged the pass (`.other`),
+/// so callers like `decode_tick`, `prefill_job`, `glimmer_sched`, and `glimmer_drafter`
+/// keep their exact phase metadata while untagged paths (`c=1` decode, `generate`, `bench`)
+/// are classified accurately instead of landing under `phase=other`.
+const PhaseGuard = struct {
+    restore: bool = false,
+    prev: api.engine.PassPhase = .{},
+
+    fn begin(want: api.engine.PassPhase) PhaseGuard {
+        const prev = api.engine.setPassPhase(want);
+        if (prev.kind != .other) {
+            _ = api.engine.setPassPhase(prev);
+            return .{};
+        }
+        return .{ .restore = true, .prev = prev };
+    }
+
+    fn end(self: PhaseGuard) void {
+        if (self.restore) _ = api.engine.setPassPhase(self.prev);
+    }
+};
+
+fn groupPassPhase(groups: []const Group) api.engine.PassPhase {
+    var total_rows: usize = 0;
+    var all_single = true;
+    for (groups) |g| {
+        if (g.rows != 1) all_single = false;
+        total_rows +|= g.rows;
+    }
+    const slots: u16 = @intCast(@min(groups.len, std.math.maxInt(u16)));
+    const rows: u16 = @intCast(@min(total_rows, std.math.maxInt(u16)));
+    return .{
+        .kind = if (all_single) .decode else .prefill,
+        .active_slots = slots,
+        .total_rows = rows,
+    };
+}
+
 pub const DFlash2Box = struct {
     allocator: std.mem.Allocator,
     state: dflash2.DFlash2State,
@@ -188,16 +226,17 @@ pub const Model = struct {
 
     fn ingestGroupTaps(self: *Model, groups: []const Group, start_positions: []const usize, taps: []const Arr) !void {
         if (self.drafter == null or taps.len == 0) return;
+        if (groups.len == 1) {
+            try self.ingestTapsFor(groups[0].req, start_positions[0], taps);
+            return;
+        }
         var row_off: usize = 0;
         for (groups, 0..) |g, gi| {
             const row_end = row_off + g.rows;
             var sub_taps: [types.max_tap_layers]Arr = @splat(api.none);
             defer for (sub_taps[0..taps.len]) |a| api.free(a);
             for (taps, 0..) |full_t, ti| {
-                sub_taps[ti] = if (groups.len == 1)
-                    try api.retain(full_t)
-                else
-                    try types.rows(full_t, row_off, row_end);
+                sub_taps[ti] = try types.rows(full_t, row_off, row_end);
             }
             try self.ingestTapsFor(g.req, start_positions[gi], sub_taps[0..taps.len]);
             row_off = row_end;
@@ -209,6 +248,8 @@ pub const Model = struct {
         if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
         const scope = api.enter(self.s);
         defer scope.end();
+        const phase_guard = PhaseGuard.begin(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
+        defer phase_guard.end();
         const pos_u32: u32 = std.math.cast(u32, r.cache.pos) orelse return error.GlimmerContextExceeded;
         const st = try self.ensureDFlashState(r, pos_u32);
         if (st.abs_pos != pos_u32) st.reset(pos_u32);
@@ -264,6 +305,12 @@ pub const Model = struct {
         if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
         const start_pos = r.cache.pos;
         const df = self.drafter;
+        const v_rows: u16 = @intCast(@min(ids.len, std.math.maxInt(u16)));
+        const phase_guard = PhaseGuard.begin(if (ids.len == 1)
+            .{ .kind = .decode, .active_slots = 1, .total_rows = 1 }
+        else
+            .{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
+        defer phase_guard.end();
 
         var tap_ids_buf: [types.max_tap_layers]usize = undefined;
         const tap_len: usize = if (df) |d| d.config.target_layer_ids.len else 0;
@@ -359,6 +406,12 @@ pub const Model = struct {
         const next_pos = std.math.add(usize, req.cache.pos, t_len) catch return error.GlimmerContextExceeded;
         try req.reserve(next_pos);
 
+        const phase_guard = PhaseGuard.begin(if (t_len == 1)
+            .{ .kind = .decode, .active_slots = 1, .total_rows = 1 }
+        else
+            .{ .kind = .prefill, .active_slots = 1, .total_rows = @intCast(@min(t_len, std.math.maxInt(u16))) });
+        defer phase_guard.end();
+
         const emb = try self.embedNormed(ids, opts.vision);
         defer api.free(emb);
 
@@ -373,7 +426,7 @@ pub const Model = struct {
             .hidden => try api.retain(h),
             .logits, .raw_logits => blk: {
                 const skip_sc = opts.skip_softcap or opts.mode == .raw_logits;
-                if (opts.all_logits) {
+                if (opts.all_logits or t_len == 1) {
                     break :blk try self.lmHead(h, skip_sc);
                 }
                 const last = try types.rows(h, t_len - 1, t_len);
@@ -387,6 +440,8 @@ pub const Model = struct {
     }
 
     pub fn forwardGroupsRaw(self: *Model, groups: []const Group, emb: Arr, taps: ?TapSpec) !Arr {
+        const phase_guard = if (groups.len > 0) PhaseGuard.begin(groupPassPhase(groups)) else PhaseGuard{};
+        defer phase_guard.end();
         return fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups, emb, taps);
     }
 
@@ -396,7 +451,9 @@ pub const Model = struct {
         if (groups.len == 0 or groups.len > types.max_batch) return error.InvalidGlimmerInput;
         const scope = api.enter(self.s);
         defer scope.end();
-        const df = self.drafter orelse return self.forwardGroupsRaw(groups, emb, null);
+        const phase_guard = PhaseGuard.begin(groupPassPhase(groups));
+        defer phase_guard.end();
+        const df = self.drafter orelse return fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups, emb, null);
 
         var start_pos: [types.max_batch]usize = undefined;
         for (groups, 0..) |g, i| start_pos[i] = g.req.cache.pos;
@@ -421,6 +478,9 @@ pub const Model = struct {
         if (reqs.len == 0 or reqs.len != ids.len or reqs.len > types.max_batch) return error.InvalidGlimmerInput;
         const scope = api.enter(self.s);
         defer scope.end();
+        const slots_u16: u16 = @intCast(reqs.len);
+        const phase_guard = PhaseGuard.begin(.{ .kind = .decode, .active_slots = slots_u16, .total_rows = slots_u16 });
+        defer phase_guard.end();
 
         var groups: [types.max_batch]Group = undefined;
         var start_pos: [types.max_batch]usize = undefined;
@@ -1038,4 +1098,52 @@ test "glimmer_model: mlx-vlm lm_head, tie_word_embeddings, un-softcapped output_
         defer api.free(logits);
         try testing.expectEqualSlices(c_int, &.{ 1, 320 }, api.getShape(logits));
     }
+}
+
+test "glimmer_model: PhaseGuard tags untagged passes without overriding active caller phases" {
+    const testing = std.testing;
+    const saved_outer = api.engine.setPassPhase(.{});
+    defer _ = api.engine.setPassPhase(saved_outer);
+
+    // Untagged (.other) -> sets .decode, then restores .other on end().
+    {
+        const g = PhaseGuard.begin(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
+        defer g.end();
+        try testing.expect(g.restore);
+        const cur = api.engine.setPassPhase(.{});
+        _ = api.engine.setPassPhase(cur);
+        try testing.expectEqual(api.engine.PassPhase.Kind.decode, cur.kind);
+        try testing.expectEqual(@as(u16, 1), cur.active_slots);
+        try testing.expectEqual(@as(u16, 1), cur.total_rows);
+    }
+    const after_decode = api.engine.setPassPhase(.{});
+    _ = api.engine.setPassPhase(after_decode);
+    try testing.expectEqual(api.engine.PassPhase.Kind.other, after_decode.kind);
+
+    // Active caller phase (.mtp_verify) -> preserved untouched.
+    _ = api.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = 8, .verify_rows = 8 });
+    {
+        const g = PhaseGuard.begin(.{ .kind = .prefill, .active_slots = 1, .total_rows = 8 });
+        defer g.end();
+        try testing.expect(!g.restore);
+        const cur = api.engine.setPassPhase(.{});
+        _ = api.engine.setPassPhase(cur);
+        try testing.expectEqual(api.engine.PassPhase.Kind.mtp_verify, cur.kind);
+        try testing.expectEqual(@as(u16, 8), cur.verify_rows);
+    }
+    const after_verify = api.engine.setPassPhase(.{});
+    _ = api.engine.setPassPhase(after_verify);
+    try testing.expectEqual(api.engine.PassPhase.Kind.mtp_verify, after_verify.kind);
+
+    var r1 = Request{};
+    var r2 = Request{};
+    const dec_pp = groupPassPhase(&.{ .{ .req = &r1, .rows = 1 }, .{ .req = &r2, .rows = 1 } });
+    try testing.expectEqual(api.engine.PassPhase.Kind.decode, dec_pp.kind);
+    try testing.expectEqual(@as(u16, 2), dec_pp.active_slots);
+    try testing.expectEqual(@as(u16, 2), dec_pp.total_rows);
+
+    const pre_pp = groupPassPhase(&.{ .{ .req = &r1, .rows = 1 }, .{ .req = &r2, .rows = 4 } });
+    try testing.expectEqual(api.engine.PassPhase.Kind.prefill, pre_pp.kind);
+    try testing.expectEqual(@as(u16, 2), pre_pp.active_slots);
+    try testing.expectEqual(@as(u16, 5), pre_pp.total_rows);
 }

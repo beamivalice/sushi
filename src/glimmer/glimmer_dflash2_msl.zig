@@ -1,42 +1,121 @@
 //! Pure MSL kernel sources and `metallib_specs` for Muse-Glimmer-1.5 DFlash-2 speculative drafter.
 //! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
 //!
-//! All 7 custom kernels are precompiled into `sushi.metallib` (zero runtime MSL compilation),
+//! All 11 custom kernels are precompiled into `sushi.metallib` (zero runtime MSL compilation),
 //! stay strictly <= 4.1 KiB TG SRAM (zero Apple10 8 KiB occupancy cliff), and have zero `alloca`.
 //!
 //! Kernels:
-//! 1. `sushi_dflash2_dyn_conv`:      Dynamic grouped causal convolution (`k=2, g=16`) + optional residual add (0 B TG).
-//! 2. `sushi_dflash2_qknorm_rope`:   Fused per-head RMSNorm + half-split RoPE in `[L, H*D]` layout (0 B TG).
-//! 3. `sushi_dflash2_kv_ring_write`: Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
-//! 4. `sushi_dflash2_swa_attn`:      Bidirectional SWA-2048 attention directly over `[ring_kv, block_kv]` (2,080 B TG).
-//! 5. `sushi_dflash2_swiglu`:        Fused `silu(gate) * up` (0 B TG).
-//! 6. `sushi_dflash2_topk_part` /
-//!    `sushi_dflash2_topk_merge`:    Exact deterministic 1-pass top-K (`K <= 32`) over `[m, V]` logits (4,108 B TG).
-//! 7. `sushi_dflash2_selector_edges`:Fused bigram transition edge scores `<pred(a) * H(h_t), succ(b)>` (2,048 B TG).
+//! 1. `sushi_dflash2_dyn_conv`:       Dynamic grouped causal convolution (`k=2, g=16`) + optional residual add (0 B TG).
+//! 2. `sushi_dflash2_qknorm_rope`:    Fused per-head RMSNorm + half-split RoPE in `[L, H*D]` layout (0 B TG).
+//! 3. `sushi_dflash2_kv_ring_write`:  Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
+//! 4. `sushi_dflash2_swa_attn`:       Single-pass bidirectional SWA-2048 attention (2,080 B TG; short ctx / D % 8 != 0).
+//! 5. `sushi_dflash2_swa_attn_part` /
+//!    `sushi_dflash2_swa_attn_merge`: 2-stage Flash-Decoding SWA-2048 over `[ring_kv, block_kv]` (0 B TG, 16 B loads).
+//! 6. `sushi_dflash2_bf16_mm_nt`:     Single-pass skinny BF16 GEMM (`M <= 16, K % 8 == 0`, 0 B TG, 16 B loads).
+//! 7. `sushi_dflash2_swiglu`:         Fused `silu(gate) * up` (0 B TG).
+//! 8. `sushi_dflash2_topk_part` /
+//!    `sushi_dflash2_topk_merge`:     Exact deterministic 1-pass top-K (`K <= 32`) over `[m, V]` logits (4,108 B TG).
+//! 9. `sushi_dflash2_selector_edges`: Fused bigram transition edge scores `<pred(a) * H(h_t), succ(b)>` (2,048 B TG).
 
 const custom = @import("../tensor/metallib_custom.zig");
 
 const dflash_floats = [_]custom.Dtype{ .bfloat16, .float32 };
+const dflash_bf16 = [_]custom.Dtype{.bfloat16};
 
 // ── Shared Metal Headers ──
 
 pub const DFLASH2_COMMON_HEADER: [:0]const u8 =
+    \\static constexpr constant float DFLASH2_LOG2E = 1.4426950408889634f;
+    \\
+    \\template <typename T, size_t Bytes = sizeof(T)>
+    \\struct Dflash2Io;
+    \\
     \\template <typename T>
-    \\__attribute__((always_inline)) static inline float4 dflash2_ld4(const device T* ptr) {
-    \\  if constexpr (sizeof(T) == 2) {
+    \\struct Dflash2Io<T, 2> {
+    \\  __attribute__((always_inline)) static inline float4 ld4(const device T* ptr) {
     \\    const vec<T, 4> v = *(const device vec<T, 4>*)ptr;
     \\    return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
-    \\  } else {
+    \\  }
+    \\  __attribute__((always_inline)) static inline void ld8(
+    \\      const device T* ptr, thread float4& lo, thread float4& hi) {
+    \\    const uint4 raw = *(const device uint4*)ptr;
+    \\    const vec<T, 4> v0 = as_type<vec<T, 4>>(raw.xy);
+    \\    const vec<T, 4> v1 = as_type<vec<T, 4>>(raw.zw);
+    \\    lo = float4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
+    \\    hi = float4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
+    \\  }
+    \\  __attribute__((always_inline)) static inline void st4(device T* ptr, float4 v) {
+    \\    *(device vec<T, 4>*)ptr = vec<T, 4>(T(v.x), T(v.y), T(v.z), T(v.w));
+    \\  }
+    \\};
+    \\
+    \\template <typename T>
+    \\struct Dflash2Io<T, 4> {
+    \\  __attribute__((always_inline)) static inline float4 ld4(const device T* ptr) {
     \\    return *(const device float4*)ptr;
     \\  }
+    \\  __attribute__((always_inline)) static inline void ld8(
+    \\      const device T* ptr, thread float4& lo, thread float4& hi) {
+    \\    lo = *(const device float4*)ptr;
+    \\    hi = *(const device float4*)(ptr + 4);
+    \\  }
+    \\  __attribute__((always_inline)) static inline void st4(device T* ptr, float4 v) {
+    \\    *(device float4*)ptr = v;
+    \\  }
+    \\};
+    \\
+    \\template <typename T>
+    \\__attribute__((always_inline)) static inline float4 dflash2_ld4(const device T* ptr) {
+    \\  return Dflash2Io<T>::ld4(ptr);
+    \\}
+    \\
+    \\template <typename T>
+    \\__attribute__((always_inline)) static inline void dflash2_ld8(
+    \\    const device T* ptr, thread float4& lo, thread float4& hi) {
+    \\  Dflash2Io<T>::ld8(ptr, lo, hi);
     \\}
     \\
     \\template <typename T>
     \\__attribute__((always_inline)) static inline void dflash2_st4(device T* ptr, float4 v) {
-    \\  if constexpr (sizeof(T) == 2) {
-    \\    *(device vec<T, 4>*)ptr = vec<T, 4>(T(v.x), T(v.y), T(v.z), T(v.w));
-    \\  } else {
-    \\    *(device float4*)ptr = v;
+    \\  Dflash2Io<T>::st4(ptr, v);
+    \\}
+    \\
+    \\template <typename T, int BM_ROWS>
+    \\__attribute__((always_inline)) static inline void dflash2_bf16_mm_nt_body(
+    \\    const device T* x, const device T* w, device T* y,
+    \\    uint M, uint K, uint N, uint sg, uint lane, uint tgx) {
+    \\  const uint col = tgx * 4u + sg;
+    \\  if (col >= N) return;
+    \\
+    \\  const device T* w_ptr = w + (size_t)col * K;
+    \\
+    \\  float acc[BM_ROWS];
+    \\  #pragma unroll
+    \\  for (uint m = 0u; m < uint(BM_ROWS); ++m) {
+    \\    acc[m] = 0.0f;
+    \\  }
+    \\
+    \\  for (uint k = lane * 8u; k < K; k += 256u) {
+    \\    float4 wa, wb;
+    \\    dflash2_ld8<T>(w_ptr + k, wa, wb);
+    \\    #pragma unroll
+    \\    for (uint m = 0u; m < uint(BM_ROWS); ++m) {
+    \\      if (m < M) {
+    \\        float4 xa, xb;
+    \\        dflash2_ld8<T>(x + (size_t)m * K + k, xa, xb);
+    \\        acc[m] += dot(xa, wa) + dot(xb, wb);
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  #pragma unroll
+    \\  for (uint m = 0u; m < uint(BM_ROWS); ++m) {
+    \\    if (m < M) {
+    \\      const float s = simd_sum(acc[m]);
+    \\      if (lane == 0u) {
+    \\        y[(size_t)m * N + col] = T(s);
+    \\      }
+    \\    }
     \\  }
     \\}
 ;
@@ -260,27 +339,46 @@ pub const SWA_ATTN_SOURCE: [:0]const u8 =
     \\const size_t ring_head_base = (size_t)kv_h * uint(RING_CAP) * dim + d0;
     \\const uint ring_cap_u = uint(RING_CAP);
     \\const uint n_kv_u = uint(N_KV);
+    \\const float scale_log2 = scale * DFLASH2_LOG2E;
     \\
-    \\for (int ki = int(sg); ki < total_k; ki += 4) {
+    \\uint slot = (int(sg) < ctx_cnt) ? (uint(eff_start + int(sg)) % ring_cap_u) : 0u;
+    \\const int ring_hi = min(total_k, ctx_cnt);
+    \\int ki = int(sg);
+    \\for (; ki < ring_hi; ki += 4) {
     \\  float4 kv = float4(0.0f);
     \\  float4 vv = float4(0.0f);
     \\  if (active) {
-    \\    if (ki < ctx_cnt) {
-    \\      const uint slot = uint(eff_start + ki) % ring_cap_u;
-    \\      const size_t koff = ring_head_base + (size_t)slot * dim;
-    \\      kv = dflash2_ld4<T>(k_ring + koff);
-    \\      vv = dflash2_ld4<T>(v_ring + koff);
-    \\    } else {
-    \\      const uint j = uint(ki - ctx_cnt);
-    \\      const size_t boff = ((size_t)j * n_kv_u + kv_h) * dim + d0;
-    \\      kv = dflash2_ld4<T>(k_blk + boff);
-    \\      vv = dflash2_ld4<T>(v_blk + boff);
-    \\    }
+    \\    const size_t koff = ring_head_base + (size_t)slot * dim;
+    \\    kv = dflash2_ld4<T>(k_ring + koff);
+    \\    vv = dflash2_ld4<T>(v_ring + koff);
     \\  }
-    \\  const float score = simd_sum(dot(qv, kv)) * scale;
+    \\  const float score = simd_sum(dot(qv, kv)) * scale_log2;
     \\  const float m_new = max(m_sg, score);
-    \\  const float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - m_new);
-    \\  const float p = exp(score - m_new);
+    \\  const float alpha = (m_sg == -INFINITY) ? 0.0f : exp2(m_sg - m_new);
+    \\  const float p = (score == -INFINITY) ? 0.0f : exp2(score - m_new);
+    \\  acc_sg = fma(acc_sg, float4(alpha), vv * p);
+    \\  l_sg = fma(l_sg, alpha, p);
+    \\  m_sg = m_new;
+    \\  if (ring_cap_u > 4u) {
+    \\    slot += 4u;
+    \\    if (slot >= ring_cap_u) slot -= ring_cap_u;
+    \\  } else {
+    \\    slot = (slot + 4u) % ring_cap_u;
+    \\  }
+    \\}
+    \\for (; ki < total_k; ki += 4) {
+    \\  float4 kv = float4(0.0f);
+    \\  float4 vv = float4(0.0f);
+    \\  if (active) {
+    \\    const uint j = uint(ki - ctx_cnt);
+    \\    const size_t boff = ((size_t)j * n_kv_u + kv_h) * dim + d0;
+    \\    kv = dflash2_ld4<T>(k_blk + boff);
+    \\    vv = dflash2_ld4<T>(v_blk + boff);
+    \\  }
+    \\  const float score = simd_sum(dot(qv, kv)) * scale_log2;
+    \\  const float m_new = max(m_sg, score);
+    \\  const float alpha = (m_sg == -INFINITY) ? 0.0f : exp2(m_sg - m_new);
+    \\  const float p = (score == -INFINITY) ? 0.0f : exp2(score - m_new);
     \\  acc_sg = fma(acc_sg, float4(alpha), vv * p);
     \\  l_sg = fma(l_sg, alpha, p);
     \\  m_sg = m_new;
@@ -302,10 +400,10 @@ pub const SWA_ATTN_SOURCE: [:0]const u8 =
     \\  const float m2 = sg_m[2];
     \\  const float m3 = sg_m[3];
     \\  const float m_all = max(max(m0, m1), max(m2, m3));
-    \\  const float w0 = (m0 == -INFINITY) ? 0.0f : exp(m0 - m_all);
-    \\  const float w1 = (m1 == -INFINITY) ? 0.0f : exp(m1 - m_all);
-    \\  const float w2 = (m2 == -INFINITY) ? 0.0f : exp(m2 - m_all);
-    \\  const float w3 = (m3 == -INFINITY) ? 0.0f : exp(m3 - m_all);
+    \\  const float w0 = (m0 == -INFINITY) ? 0.0f : exp2(m0 - m_all);
+    \\  const float w1 = (m1 == -INFINITY) ? 0.0f : exp2(m1 - m_all);
+    \\  const float w2 = (m2 == -INFINITY) ? 0.0f : exp2(m2 - m_all);
+    \\  const float w3 = (m3 == -INFINITY) ? 0.0f : exp2(m3 - m_all);
     \\  const float l_all = w0 * sg_l[0] + w1 * sg_l[1] + w2 * sg_l[2] + w3 * sg_l[3];
     \\  const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
     \\  if (active) {
@@ -313,6 +411,186 @@ pub const SWA_ATTN_SOURCE: [:0]const u8 =
     \\                      sg_o[2u * 32u + lane] * w2 + sg_o[3u * 32u + lane] * w3) * inv_l;
     \\    dflash2_st4<T>(out + q_off, o);
     \\  }
+    \\}
+;
+
+// ── 4b. 2-Stage Flash-Decoding SWA-2048 Part (0 B TG SRAM, 0 barriers, GQA L1 sharing) ──
+//
+// Reads `k_ring`/`v_ring` strictly ONCE across all 4 GQA heads sharing `kv_h` (all 4 simdgroups
+// read identical KV lines from L1), processes 2 Q rows per step per SG (`32 lanes x 4 dims`),
+// eliminates inner-loop `% ring_cap`, uses `exp2`, and avoids register spills (EstRegs ~88 MED).
+//
+// Grid: (128, n_splits, N_KV), Group: (128, 1, 1).
+// Outputs:
+//   part_o: [L, N_Q, n_splits, D] (float32, normalized per split)
+//   part_m: [L, N_Q, n_splits]    (float32, log2 scale)
+//   part_l: [L, N_Q, n_splits]    (float32)
+
+pub const SWA_ATTN_PART_SOURCE: [:0]const u8 =
+    \\const uint L = uint(q_shape[0]);
+    \\const uint split_id = threadgroup_position_in_grid.y;
+    \\const uint kv_h = threadgroup_position_in_grid.z;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint dim = uint(D);
+    \\const uint d0 = lane * 4u;
+    \\const bool active = (d0 < dim);
+    \\const uint n_q_u = uint(N_Q);
+    \\const uint n_kv_u = uint(N_KV);
+    \\const uint gqa = n_q_u / n_kv_u;
+    \\const uint ring_cap_u = uint(RING_CAP);
+    \\const uint splits_u = uint(n_splits);
+    \\const float scale_log2 = scale * DFLASH2_LOG2E;
+    \\
+    \\const int global_lo = (WINDOW > 0) ? max(ctx_start, anchor_pos - WINDOW + 1) : ctx_start;
+    \\const int ctx_cnt = max(0, ctx_end - global_lo);
+    \\const int total_k = ctx_cnt + int(L);
+    \\const int chunk = (total_k + n_splits - 1) / n_splits;
+    \\const int k_lo = min(int(split_id) * chunk, total_k);
+    \\const int k_hi = min(k_lo + chunk, total_k);
+    \\const int ring_hi = min(k_hi, ctx_cnt);
+    \\const size_t ring_head_base = (size_t)kv_h * ring_cap_u * dim + d0;
+    \\
+    \\for (uint gh = sg; gh < gqa; gh += 4u) {
+    \\  const uint q_h = kv_h * gqa + gh;
+    \\  for (uint q_base = 0u; q_base < L; q_base += 2u) {
+    \\    const uint q0 = q_base;
+    \\    const uint q1 = q_base + 1u;
+    \\    const bool has_q1 = (q1 < L);
+    \\    const float4 qv0 = active ? dflash2_ld4<T>(q + ((size_t)q0 * n_q_u + q_h) * dim + d0) : float4(0.0f);
+    \\    const float4 qv1 = (active && has_q1) ? dflash2_ld4<T>(q + ((size_t)q1 * n_q_u + q_h) * dim + d0) : float4(0.0f);
+    \\    const int win_lo0 = (WINDOW > 0) ? max(ctx_start, anchor_pos + int(q0) - WINDOW + 1) : ctx_start;
+    \\    const int win_lo1 = (WINDOW > 0) ? max(ctx_start, anchor_pos + int(q1) - WINDOW + 1) : ctx_start;
+    \\
+    \\    float m0 = -INFINITY, l0 = 0.0f, m1 = -INFINITY, l1 = 0.0f;
+    \\    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    \\    uint slot = (k_lo < ring_hi) ? (uint(global_lo + k_lo) % ring_cap_u) : 0u;
+    \\    for (int ki = k_lo; ki < k_hi; ++ki) {
+    \\      float4 kv = float4(0.0f), vv = float4(0.0f);
+    \\      const bool is_blk = (ki >= ctx_cnt);
+    \\      if (active) {
+    \\        if (!is_blk) {
+    \\          const size_t koff = ring_head_base + (size_t)slot * dim;
+    \\          kv = dflash2_ld4<T>(k_ring + koff);
+    \\          vv = dflash2_ld4<T>(v_ring + koff);
+    \\        } else {
+    \\          const uint j = uint(ki - ctx_cnt);
+    \\          const size_t boff = ((size_t)j * n_kv_u + kv_h) * dim + d0;
+    \\          kv = dflash2_ld4<T>(k_blk + boff);
+    \\          vv = dflash2_ld4<T>(v_blk + boff);
+    \\        }
+    \\      }
+    \\      const int k_pos = global_lo + ki;
+    \\      const float s0 = simd_sum(dot(qv0, kv)) * scale_log2;
+    \\      if (is_blk || k_pos >= win_lo0) {
+    \\        const float m_new = max(m0, s0);
+    \\        const float a = (m0 == -INFINITY) ? 0.0f : exp2(m0 - m_new);
+    \\        const float p = (s0 == -INFINITY) ? 0.0f : exp2(s0 - m_new);
+    \\        o0 = fma(o0, float4(a), vv * p);
+    \\        l0 = fma(l0, a, p);
+    \\        m0 = m_new;
+    \\      }
+    \\      if (has_q1) {
+    \\        const float s1 = simd_sum(dot(qv1, kv)) * scale_log2;
+    \\        if (is_blk || k_pos >= win_lo1) {
+    \\          const float m_new = max(m1, s1);
+    \\          const float a = (m1 == -INFINITY) ? 0.0f : exp2(m1 - m_new);
+    \\          const float p = (s1 == -INFINITY) ? 0.0f : exp2(s1 - m_new);
+    \\          o1 = fma(o1, float4(a), vv * p);
+    \\          l1 = fma(l1, a, p);
+    \\          m1 = m_new;
+    \\        }
+    \\      }
+    \\      if (!is_blk) {
+    \\        if (++slot == ring_cap_u) slot = 0u;
+    \\      }
+    \\    }
+    \\    {
+    \\      const size_t ml_idx = ((size_t)q0 * n_q_u + q_h) * splits_u + split_id;
+    \\      if (lane == 0u) {
+    \\        part_m[ml_idx] = m0;
+    \\        part_l[ml_idx] = l0;
+    \\      }
+    \\      if (active) {
+    \\        const float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    \\        *(device float4*)(part_o + ml_idx * dim + d0) = o0 * inv;
+    \\      }
+    \\    }
+    \\    if (has_q1) {
+    \\      const size_t ml_idx = ((size_t)q1 * n_q_u + q_h) * splits_u + split_id;
+    \\      if (lane == 0u) {
+    \\        part_m[ml_idx] = m1;
+    \\        part_l[ml_idx] = l1;
+    \\      }
+    \\      if (active) {
+    \\        const float inv = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    \\        *(device float4*)(part_o + ml_idx * dim + d0) = o1 * inv;
+    \\      }
+    \\    }
+    \\  }
+    \\}
+;
+
+// ── 4c. 2-Stage Flash-Decoding SWA-2048 Merge (0 B TG SRAM, <= 32 splits) ──
+//
+// part_o: [L, N_Q, n_splits, D] (float32, normalized per split)
+// part_m: [L, N_Q, n_splits]    (float32, log2 scale)
+// part_l: [L, N_Q, n_splits]    (float32)
+// out:    [L, N_Q * D]          (T)
+// Grid: (32, L, N_Q), Group: (32, 1, 1).
+
+pub const SWA_ATTN_MERGE_SOURCE: [:0]const u8 =
+    \\const uint q_idx = threadgroup_position_in_grid.y;
+    \\const uint q_h = threadgroup_position_in_grid.z;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint dim = uint(D);
+    \\const uint d0 = lane * 4u;
+    \\const bool active = (d0 < dim);
+    \\const uint n_q_u = uint(N_Q);
+    \\const uint splits_u = uint(part_m_shape[2]);
+    \\const size_t ml_base = ((size_t)q_idx * n_q_u + q_h) * splits_u;
+    \\
+    \\const float m_lane = (lane < splits_u) ? part_m[ml_base + lane] : -INFINITY;
+    \\const float l_lane = (lane < splits_u) ? part_l[ml_base + lane] : 0.0f;
+    \\const float m_all = simd_max(m_lane);
+    \\const float w_lane = (lane < splits_u && m_lane != -INFINITY && l_lane > 0.0f)
+    \\    ? (exp2(m_lane - m_all) * l_lane)
+    \\    : 0.0f;
+    \\const float l_all = simd_sum(w_lane);
+    \\const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    \\
+    \\float4 acc = float4(0.0f);
+    \\const size_t o_base = ml_base * dim + d0;
+    \\for (uint s = 0u; s < splits_u; ++s) {
+    \\  const float w = simd_broadcast(w_lane, ushort(s));
+    \\  if (w > 0.0f && active) {
+    \\    acc = fma(*(const device float4*)(part_o + o_base + (size_t)s * dim), float4(w), acc);
+    \\  }
+    \\}
+    \\if (active) {
+    \\  const size_t out_off = ((size_t)q_idx * n_q_u + q_h) * dim + d0;
+    \\  dflash2_st4<T>(out + out_off, acc * inv_l);
+    \\}
+;
+
+// ── 4d. Single-Pass Skinny BF16 GEMM (0 B TG SRAM, 16 B loads, zero Split-K accum) ──
+//
+// x: [M, K] (bfloat16, 1 <= M <= BM, K % 8 == 0, 16B aligned)
+// w: [N, K] (bfloat16, row-major, 16B aligned)
+// y: [M, N] (bfloat16)
+// Grid: (ceil(N/4)*128, 1, 1), Group: (128, 1, 1) — 4 SGs/TG, 1 output col/SG.
+
+pub const BF16_MM_NT_SOURCE: [:0]const u8 =
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_shape[0]);
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (BM == 8) {
+    \\  dflash2_bf16_mm_nt_body<T, 8>(x, w, y, M, K, N, sg, lane, tgx);
+    \\} else {
+    \\  dflash2_bf16_mm_nt_body<T, 16>(x, w, y, M, K, N, sg, lane, tgx);
     \\}
 ;
 
@@ -460,6 +738,7 @@ pub const TOPK_MERGE_SOURCE: [:0]const u8 =
 
 pub const SELECTOR_EDGES_SOURCE: [:0]const u8 =
     \\const uint t = threadgroup_position_in_grid.y;
+    \\if (t >= uint(hp_shape[0])) return;
     \\const uint a = threadgroup_position_in_grid.z;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
@@ -547,6 +826,26 @@ fn swaAttnFcFilter(targs: []const custom.RuntimeTarg) bool {
     return nq >= 1 and nkv >= 1 and @rem(nq, nkv) == 0 and d >= 4 and d <= 128 and @rem(d, 4) == 0 and cap >= 1 and win >= 0;
 }
 
+fn swaAttnPartFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const nq = findIntTarg(targs, "N_Q") orelse return false;
+    const nkv = findIntTarg(targs, "N_KV") orelse return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const cap = findIntTarg(targs, "RING_CAP") orelse return false;
+    const win = findIntTarg(targs, "WINDOW") orelse return false;
+    return nq >= 1 and nkv >= 1 and @rem(nq, nkv) == 0 and d >= 4 and d <= 128 and @rem(d, 4) == 0 and cap >= 1 and win >= 0;
+}
+
+fn swaAttnMergeFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const nq = findIntTarg(targs, "N_Q") orelse return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    return nq >= 1 and d >= 4 and d <= 128 and @rem(d, 4) == 0;
+}
+
+fn bf16MmNtFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const bm = findIntTarg(targs, "BM") orelse return false;
+    return bm == 8 or bm == 16;
+}
+
 fn topkFcFilter(targs: []const custom.RuntimeTarg) bool {
     const k = findIntTarg(targs, "K") orelse return false;
     const nc = findIntTarg(targs, "N_CHUNKS") orelse return false;
@@ -554,13 +853,12 @@ fn topkFcFilter(targs: []const custom.RuntimeTarg) bool {
 }
 
 fn selectorEdgesFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const m = findIntTarg(targs, "M_POS") orelse return false;
     const k = findIntTarg(targs, "K") orelse return false;
     const r = findIntTarg(targs, "RANK") orelse return false;
-    return m >= 1 and k >= 1 and k <= 64 and r >= 1 and r <= 512;
+    return k >= 1 and k <= 64 and r >= 1 and r <= 512;
 }
 
-// ── Precompiled Metallib Specs (13 total compiled functions across 7 kernels) ──
+// ── Precompiled Metallib Specs (11 kernels) ──
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
     .{
@@ -650,6 +948,69 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         .fc_filter = swaAttnFcFilter,
     },
     .{
+        .name = "sushi_dflash2_swa_attn_part",
+        .header = if (custom.is_codegen) DFLASH2_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SWA_ATTN_PART_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = .{ .param = "T" } },
+            .{ .name = "k_ring", .ty = .{ .param = "T" } },
+            .{ .name = "v_ring", .ty = .{ .param = "T" } },
+            .{ .name = "k_blk", .ty = .{ .param = "T" } },
+            .{ .name = "v_blk", .ty = .{ .param = "T" } },
+            .{ .name = "ctx_start", .ty = .{ .fixed = .int32 }, .scalar = true },
+            .{ .name = "ctx_end", .ty = .{ .fixed = .int32 }, .scalar = true },
+            .{ .name = "anchor_pos", .ty = .{ .fixed = .int32 }, .scalar = true },
+            .{ .name = "n_splits", .ty = .{ .fixed = .int32 }, .scalar = true },
+            .{ .name = "scale", .ty = .{ .fixed = .float32 }, .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "part_o", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_m", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_l", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_floats },
+            .{ .name = "N_Q", .kind = .fc_int },
+            .{ .name = "N_KV", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "RING_CAP", .kind = .fc_int },
+            .{ .name = "WINDOW", .kind = .fc_int },
+        },
+        .fc_filter = swaAttnPartFcFilter,
+    },
+    .{
+        .name = "sushi_dflash2_swa_attn_merge",
+        .header = if (custom.is_codegen) DFLASH2_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SWA_ATTN_MERGE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "part_o", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_m", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_l", .ty = .{ .fixed = .float32 } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .param = "T" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_floats },
+            .{ .name = "N_Q", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+        },
+        .fc_filter = swaAttnMergeFcFilter,
+    },
+    .{
+        .name = "sushi_dflash2_bf16_mm_nt",
+        .header = if (custom.is_codegen) DFLASH2_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) BF16_MM_NT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w", .ty = .{ .param = "T" } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "T" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_bf16 },
+            .{ .name = "BM", .kind = .fc_int },
+        },
+        .fc_filter = bf16MmNtFcFilter,
+    },
+    .{
         .name = "sushi_dflash2_swiglu",
         .source = if (custom.is_codegen) SWIGLU_SOURCE else "",
         .inputs = &.{
@@ -710,7 +1071,6 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         .outputs = &.{.{ .name = "edges", .ty = .{ .fixed = .float32 } }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_floats },
-            .{ .name = "M_POS", .kind = .fc_int },
             .{ .name = "K", .kind = .fc_int },
             .{ .name = "RANK", .kind = .fc_int },
         },

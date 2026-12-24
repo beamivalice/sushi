@@ -63,7 +63,7 @@ pub fn rmsnorm(x: Arr, w: ?Arr, eps: f32, mode: NormMode) !Arr {
         .group = .{ 256, 1, 1 },
     };
     try cfg.addOutput(sh, .bfloat16);
-    try cfg.addTemplate("MODE", .{ .int = @intFromEnum(mode) });
+    try cfg.addTemplate("MODE", .{ .int = @backingInt(mode) });
     const mk = try getKernel(&k_rmsnorm, "sushi_glimmer_rmsnorm", &.{ "x", "w", "eps_buf" }, &.{"out"}, "x_shape");
     return api.launch1(mk, &.{ x, w_in, eps_arr }, &cfg);
 }
@@ -193,12 +193,47 @@ pub fn globalWrite(k: Arr, v: Arr, positions: Arr, cache: Arr, kv_mode: GlobalKv
 }
 
 fn chooseSplits(q_len: c_int, max_k_len: i64, use_nax: bool) c_int {
-    if (q_len > 4) return 1;
-    const threshold: i64 = if (use_nax) 512 else 256;
-    if (max_k_len < threshold) return 1;
+    if (use_nax) {
+        if (q_len > 32 or max_k_len < 512) return 1;
+        if (q_len <= 8) {
+            if (max_k_len >= 4096) return 16;
+            if (max_k_len >= 1024) return 8;
+            return 4;
+        }
+        if (q_len <= 16) {
+            if (max_k_len >= 8192) return 16;
+            if (max_k_len >= 1024) return 8;
+            return 4;
+        }
+        if (max_k_len >= 4096) return 4;
+        if (max_k_len >= 1024) return 2;
+        return 1;
+    }
+    if (q_len > 4 or max_k_len < 256) return 1;
     if (max_k_len >= 4096) return 16;
     if (max_k_len >= 1024) return 8;
     return 4;
+}
+
+/// Dispatch work budget matching `attn_kernels.zig` units: `batch * H_q * q_len * k_span`.
+fn dispatchBudget(use_nax: bool) i64 {
+    return if (use_nax) attn_kernels.ATTN_PD_NAX_DISPATCH_BUDGET else attn_kernels.FUSED256_DEFAULT_DISPATCH_BUDGET;
+}
+
+fn maxRowsPerDispatch(hq: u32, max_k_span: i64, use_nax: bool) usize {
+    const budget = dispatchBudget(use_nax);
+    const work_per_row: i64 = @max(std.math.mul(i64, @as(i64, hq), max_k_span) catch budget, 1);
+    return @intCast(@max(@divTrunc(budget, work_per_row), 1));
+}
+
+fn prefillChunkCount(total_t: usize, p0: usize, hq: u32, is_swa: bool, sliding_window: u32, use_nax: bool) usize {
+    const end_pos: i64 = @intCast(std.math.add(usize, p0, total_t) catch return total_t);
+    const max_k_span: i64 = if (is_swa and sliding_window > 0)
+        @min(end_pos, @as(i64, sliding_window))
+    else
+        end_pos;
+    const max_rows = maxRowsPerDispatch(hq, max_k_span, use_nax);
+    return (total_t + max_rows - 1) / max_rows;
 }
 
 /// Computes attention over `q [T, H_q*128]` against `cache [cap, row_bytes] uint8` starting at `p0`.
@@ -232,9 +267,9 @@ pub fn attention(
         @min(@as(i64, @intCast(end_pos)), @as(i64, sliding_window))
     else
         @as(i64, @intCast(end_pos));
-    // Work estimate per query row: H_q * K_span * 128.
-    const work_per_row: i64 = @max(@as(i64, hq) * max_k_span * 128, 1);
-    const max_rows_per_dispatch: usize = @intCast(@max(@divTrunc(prefill_dispatch_budget, work_per_row), 1));
+    const gqa: u32 = hq / n_kv_heads;
+    const use_nax = naxAttnAvailable() and gqa <= 16;
+    const max_rows_per_dispatch = maxRowsPerDispatch(hq, max_k_span, use_nax);
 
     if (total_t <= max_rows_per_dispatch) {
         return attentionChunk(q, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode);
@@ -638,4 +673,57 @@ test "glimmer_attn: rejects invalid softcap cap<=0/NaN and out-of-bounds global 
     try expectError(error.GlimmerContextExceeded, attention(q, bad_cache, 3, 1, false, 0, 0, .sym_i8_gs16));
     // Wrong row_bytes (bf16 expects 512, not 288) must fail with TensorShape!
     try expectError(error.TensorShape, attention(q, bad_cache, 0, 1, false, 0, 0, .bf16));
+}
+
+test "glimmer_attn: chooseSplits saturates M5 NAX across DFlash-2 verify T=1..16 and preserves M1 SIMD" {
+    // M5 NAX (hkv=2): short verify rounds T=1..16 must split to saturate 40 GPU cores.
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(1, 511, true));
+    try testing.expectEqual(@as(c_int, 4), chooseSplits(1, 512, true));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(1, 2048, true));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(1, 4096, true));
+
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(4, 2048, true));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(4, 4983, true));
+
+    // Critical T=4 -> T=5 cliff regression check.
+    try testing.expectEqual(@as(c_int, 4), chooseSplits(5, 600, true));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(5, 2048, true));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(5, 4983, true));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(8, 2048, true));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(8, 4983, true));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(12, 2048, true));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(16, 2048, true));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(16, 4983, true));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(16, 8192, true));
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(16, 256, true));
+
+    // Prefill rows (>32) never allocate Split-K temporaries.
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(33, 4983, true));
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(4983, 4983, true));
+
+    // M1–M4 SIMD (hq=32): split only for q_len<=4; q_len>=5 already has >=160 TGs.
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(1, 255, false));
+    try testing.expectEqual(@as(c_int, 4), chooseSplits(1, 256, false));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(4, 2048, false));
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(5, 2048, false));
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(8, 4983, false));
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(16, 4983, false));
+}
+
+test "glimmer_attn: prefill chunk budget uses batch*Hq*qL*kL units (1 dispatch at T=4983, watchdog-bounded at 128K)" {
+    // T=4983 Global (hq=32, k=4983): 32*4983*4983 = 794.6M <= 1B -> 1 dispatch (no *128 bug).
+    try testing.expectEqual(@as(usize, 6271), maxRowsPerDispatch(32, 4983, true));
+    try testing.expectEqual(@as(usize, 1), prefillChunkCount(4983, 0, 32, false, 0, true));
+    // T=4983 SWA (hq=32, win=2048): 1 dispatch per slack slice under budget.
+    try testing.expectEqual(@as(usize, 1), prefillChunkCount(4983, 0, 32, true, 2048, true));
+
+    // T=131072 Global (hq=32, k=131072): 1B / (32*131072) = 238 rows/dispatch -> 551 dispatches.
+    try testing.expectEqual(@as(usize, 238), maxRowsPerDispatch(32, 131072, true));
+    try testing.expectEqual(@as(usize, 551), prefillChunkCount(131072, 0, 32, false, 0, true));
+    try testing.expect(maxRowsPerDispatch(32, 131072, true) * 32 * 131072 <= @as(usize, @intCast(attn_kernels.ATTN_PD_NAX_DISPATCH_BUDGET)));
+
+    // Non-NAX SIMD uses FUSED256_DEFAULT_DISPATCH_BUDGET (250M).
+    try testing.expectEqual(@as(usize, 1567), maxRowsPerDispatch(32, 4983, false));
+    try testing.expectEqual(@as(usize, 4), prefillChunkCount(4983, 0, 32, false, 0, false));
+    try testing.expectEqual(@as(usize, 59), maxRowsPerDispatch(32, 131072, false));
 }

@@ -118,8 +118,9 @@ pub fn lmHead(
 }
 
 fn buildGroupPositions(allocator: std.mem.Allocator, groups: []const Group, total_rows: usize) !Arr {
-    const pos_host = try allocator.alloc(i32, total_rows);
-    defer allocator.free(pos_host);
+    var pos_stack: [types.max_batch]i32 = undefined;
+    const pos_host = if (total_rows <= pos_stack.len) pos_stack[0..total_rows] else try allocator.alloc(i32, total_rows);
+    defer if (total_rows > pos_stack.len) allocator.free(pos_host);
     var row_off: usize = 0;
     for (groups) |g| {
         const base = g.req.cache.pos;
@@ -178,12 +179,43 @@ pub fn forwardGroupsRaw(
     const positions = try buildGroupPositions(allocator, groups, total_rows);
     defer api.free(positions);
 
-    const h_bf = if (api.dtype(h_in) == .bfloat16) try api.retain(h_in) else try api.astype(h_in, .bfloat16);
-    defer api.free(h_bf);
-    var h = try api.contiguous(h_bf);
+    // Pre-slice per-group position views once outside the 52-layer loop (avoids 52*N slice calls).
+    var p_stack: [types.max_batch]Arr = undefined;
+    var p_groups: []Arr = &.{};
+    var made_p: usize = 0;
+    defer {
+        for (p_groups[0..made_p]) |a| api.free(a);
+        if (groups.len > p_stack.len and p_groups.len > 0) allocator.free(p_groups);
+    }
+    if (groups.len > 1) {
+        p_groups = if (groups.len <= p_stack.len) p_stack[0..groups.len] else try allocator.alloc(Arr, groups.len);
+        var row_off: usize = 0;
+        for (groups, 0..) |g, gi| {
+            const row_end = row_off + g.rows;
+            p_groups[gi] = try api.slice(positions, &.{@intCast(row_off)}, &.{@intCast(row_end)}, &.{1});
+            made_p += 1;
+            row_off = row_end;
+        }
+    }
+
+    var h = if (api.dtype(h_in) == .bfloat16) try api.contiguous(h_in) else blk: {
+        const h_bf = try api.astype(h_in, .bfloat16);
+        defer api.free(h_bf);
+        break :blk try api.contiguous(h_bf);
+    };
     errdefer api.free(h);
 
     var sc: dense_linear.Scratch = .{ .act_mode = .hybrid, .out_dtype = .bfloat16 };
+    var outs_stack: [types.max_batch]Arr = undefined;
+    var all_swa_fit_slack = true;
+    for (groups) |g| {
+        const slack: usize = @max(@as(usize, g.req.spec.ring_cap) -| @as(usize, c.sliding_window), 1);
+        const step_cap: usize = @min(slack, @max(@as(usize, g.req.spec.ring_cap), 1));
+        if (g.rows > step_cap) {
+            all_swa_fit_slack = false;
+            break;
+        }
+    }
 
     for (0..c.num_hidden_layers) |li| {
         const l = &w.layers[li];
@@ -240,53 +272,69 @@ pub fn forwardGroupsRaw(
                     g.req.spec.kv_mode,
                 );
             } else blk: {
-                var outs = try allocator.alloc(Arr, groups.len);
+                const outs = if (groups.len <= outs_stack.len) outs_stack[0..groups.len] else try allocator.alloc(Arr, groups.len);
                 var made: usize = 0;
                 defer {
                     for (outs[0..made]) |a| api.free(a);
-                    allocator.free(outs);
+                    if (groups.len > outs_stack.len) allocator.free(outs);
                 }
-                var row_off: usize = 0;
-                for (groups, 0..) |g, gi| {
-                    const row_end = row_off + g.rows;
-                    const q_g = try types.rows(qk_rot[0], row_off, row_end);
-                    defer api.free(q_g);
-                    const k_g = try types.rows(qk_rot[1], row_off, row_end);
-                    defer api.free(k_g);
-                    const v_g = try types.rows(qkvg[3], row_off, row_end);
-                    defer api.free(v_g);
-                    const p_g = try api.slice(positions, &.{@intCast(row_off)}, &.{@intCast(row_end)}, &.{1});
-                    defer api.free(p_g);
-
-                    const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
-                    if (is_swa) {
+                if (!is_swa or all_swa_fit_slack) {
+                    // Phase-batch all KV writes before attention so every slot's independent write
+                    // groups cleanly ahead of reads even across a 512-dispatch command-buffer boundary.
+                    var w_off: usize = 0;
+                    for (groups, 0..) |g, gi| {
+                        const row_end = w_off + g.rows;
+                        const k_g = try types.rows(qk_rot[1], w_off, row_end);
+                        defer api.free(k_g);
+                        const v_g = try types.rows(qkvg[3], w_off, row_end);
+                        defer api.free(v_g);
+                        const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
+                        if (is_swa) {
+                            try attn.swaWrite(k_g, v_g, p_groups[gi], cache_arr);
+                        } else {
+                            try attn.globalWrite(k_g, v_g, p_groups[gi], cache_arr, g.req.spec.kv_mode);
+                        }
+                        w_off = row_end;
+                    }
+                    var q_off: usize = 0;
+                    for (groups, 0..) |g, gi| {
+                        const row_end = q_off + g.rows;
+                        const q_g = try types.rows(qk_rot[0], q_off, row_end);
+                        defer api.free(q_g);
+                        const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
+                        outs[gi] = if (is_swa)
+                            try attn.attention(q_g, cache_arr, g.req.cache.pos, c.num_key_value_heads, true, c.sliding_window, g.req.spec.ring_cap, .bf16)
+                        else
+                            try attn.attention(q_g, cache_arr, g.req.cache.pos, c.num_key_value_heads, false, 0, 0, g.req.spec.kv_mode);
+                        made += 1;
+                        q_off = row_end;
+                    }
+                } else {
+                    var row_off: usize = 0;
+                    for (groups, 0..) |g, gi| {
+                        const row_end = row_off + g.rows;
+                        const q_g = try types.rows(qk_rot[0], row_off, row_end);
+                        defer api.free(q_g);
+                        const k_g = try types.rows(qk_rot[1], row_off, row_end);
+                        defer api.free(k_g);
+                        const v_g = try types.rows(qkvg[3], row_off, row_end);
+                        defer api.free(v_g);
+                        const cache_arr = g.req.cache.swa[slot_idx];
                         outs[gi] = try attn.swaWriteAndAttention(
                             allocator,
                             q_g,
                             k_g,
                             v_g,
-                            p_g,
+                            p_groups[gi],
                             cache_arr,
                             g.req.cache.pos,
                             c.num_key_value_heads,
                             c.sliding_window,
                             g.req.spec.ring_cap,
                         );
-                    } else {
-                        try attn.globalWrite(k_g, v_g, p_g, cache_arr, g.req.spec.kv_mode);
-                        outs[gi] = try attn.attention(
-                            q_g,
-                            cache_arr,
-                            g.req.cache.pos,
-                            c.num_key_value_heads,
-                            false,
-                            0,
-                            0,
-                            g.req.spec.kv_mode,
-                        );
+                        made += 1;
+                        row_off = row_end;
                     }
-                    made += 1;
-                    row_off = row_end;
                 }
                 break :blk try api.concat(outs, 0);
             };

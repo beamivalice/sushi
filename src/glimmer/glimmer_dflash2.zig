@@ -14,7 +14,7 @@
 //!   - Bigram `candidate_selector` (`rank = 256`, `top_k = 16`: GPU top-K + GPU bigram transition edges + path trace),
 //!   - Full-head scoring (`use_selector = false` or when `candidate_selector` weights are absent).
 //! - All 36 quantized matrices in `-INT4-assistant` run via `dense_linear.Linear` with `ActMode = .w4a16`.
-//! - All 7 custom Metal 4 kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
+//! - All 11 custom Metal 4 kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
 
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -819,6 +819,9 @@ var k_dyn_conv: ?api.Kernel = null;
 var k_qknorm_rope: ?api.Kernel = null;
 var k_kv_ring_write: ?api.Kernel = null;
 var k_swa_attn: ?api.Kernel = null;
+var k_swa_attn_part: ?api.Kernel = null;
+var k_swa_attn_merge: ?api.Kernel = null;
+var k_bf16_mm_nt: ?api.Kernel = null;
 var k_swiglu: ?api.Kernel = null;
 var k_topk_part: ?api.Kernel = null;
 var k_topk_merge: ?api.Kernel = null;
@@ -1023,6 +1026,39 @@ pub fn launchSwaAttn(
     return api.launch1(mk, &.{ q, k_ring, v_ring, k_blk, v_blk, cs_arr, ce_arr, ap_arr, sc_arr }, &cfg);
 }
 
+pub fn launchBf16MmNt(x: Arr, w: Arr) !Arr {
+    const xsh = api.getShape(x);
+    const wsh = api.getShape(w);
+    if (xsh.len != 2 or wsh.len != 2 or xsh[0] <= 0 or xsh[0] > 16 or xsh[1] <= 0 or xsh[1] != wsh[1] or @mod(xsh[1], 8) != 0) {
+        return error.InvalidDFlash2TensorShape;
+    }
+    const m: c_int = xsh[0];
+    const n: c_int = wsh[0];
+    const bm: c_int = if (m <= 8) 8 else 16;
+    const gx: c_int = @intCast(@divTrunc(@as(i64, n) + 3, 4) * 128);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, 1, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ m, n }, .bfloat16);
+    try cfg.addTemplate("T", .{ .dtype = .bfloat16 });
+    try cfg.addTemplate("BM", .{ .int = bm });
+
+    const mk = try getKernel(
+        &k_bf16_mm_nt,
+        "sushi_dflash2_bf16_mm_nt",
+        &.{ "x", "w" },
+        &.{"y"},
+        "x_shape w_shape",
+    );
+    return api.launch1(mk, &.{ x, w }, &cfg);
+}
+
+fn projectLinear(pass: Stream, lin: Linear, x: Arr, out: *Arr, scratch: ?*dense_linear.Scratch) !void {
+    try lin.project(pass, x, out, scratch);
+}
+
 fn launchSwiglu(gate: Arr, up: Arr) !Arr {
     const sh = api.getShape(gate);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.InvalidDFlash2TensorShape;
@@ -1145,7 +1181,6 @@ pub fn launchSelectorEdges(
     };
     try cfg.addOutput(&.{ m, k_top, k_top }, .float32);
     try cfg.addTemplate("T", .{ .dtype = dt });
-    try cfg.addTemplate("M_POS", .{ .int = m });
     try cfg.addTemplate("K", .{ .int = k_top });
     try cfg.addTemplate("RANK", .{ .int = rank });
 
@@ -1154,7 +1189,7 @@ pub fn launchSelectorEdges(
         "sushi_dflash2_selector_edges",
         &.{ "hp", "pred_cb", "succ_cb", "cand_ids", "anchor_id" },
         &.{"edges"},
-        "pred_cb_shape",
+        "hp_shape pred_cb_shape",
     );
     return api.launch1(mk, &.{ hp, pred_cb, succ_cb, cand_ids, anchor_arr }, &cfg);
 }
@@ -1227,7 +1262,7 @@ pub fn ingestTargetTaps(
     var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = weights.act_dtype };
     var fc_out = api.none;
     defer api.free(fc_out);
-    try weights.fc.project(pass, cat, &fc_out, &w4a16);
+    try projectLinear(pass, weights.fc, cat, &fc_out, &w4a16);
 
     const h_ctx = try rmsNorm(pass, fc_out, weights.hidden_norm, cfg.rms_norm_eps);
     defer api.free(h_ctx);
@@ -1297,7 +1332,7 @@ pub fn forwardHidden(
         var attn_dyn = api.none;
         defer api.free(attn_dyn);
         const attn_in = if (lw.attention_conv) |*cv| blk: {
-            try cv.kernel_projection.project(pass, normed, &attn_dyn, &w4a16);
+            try projectLinear(pass, cv.kernel_projection, normed, &attn_dyn, &w4a16);
             break :blk try launchDynConv(normed, attn_dyn, cv.base_kernel, null, cfg.conv_kernel_size, cfg.conv_group_size, 0);
         } else try api.retain(normed);
         defer api.free(attn_in);
@@ -1349,7 +1384,7 @@ pub fn forwardHidden(
         var mlp_dyn = api.none;
         defer api.free(mlp_dyn);
         const mlp_in = if (lw.mlp_conv) |*cv| blk: {
-            try cv.kernel_projection.project(pass, ff_normed, &mlp_dyn, &w4a16);
+            try projectLinear(pass, cv.kernel_projection, ff_normed, &mlp_dyn, &w4a16);
             break :blk try launchDynConv(ff_normed, mlp_dyn, cv.base_kernel, null, cfg.conv_kernel_size, cfg.conv_group_size, 0);
         } else try api.retain(ff_normed);
         defer api.free(mlp_in);
@@ -1544,7 +1579,7 @@ pub fn runCandidateSelector(
     var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = api.dtype(sel.predecessor_codebook) };
     var hp = api.none;
     defer api.free(hp);
-    try sel.hidden_projection.project(pass, draft_hidden, &hp, &w4a16);
+    try projectLinear(pass, sel.hidden_projection, draft_hidden, &hp, &w4a16);
 
     const edges = try launchSelectorEdges(hp, sel.predecessor_codebook, sel.successor_codebook, topk[1], anchor_id);
     defer api.free(edges);
@@ -2766,7 +2801,7 @@ test "glimmer_dflash2: DeepReview regressions (ingest-2048+rollback, takeLinear 
 
         // 7. NaN and all-(-inf) logits in both candidate_selector and full-head stochastic paths must never produce NaN probs/conf.
         const nan_logits_host = [_]f32{
-            std.math.nan(f32), -std.math.inf(f32), 2.0, 0.5,
+            std.math.nan(f32),  -std.math.inf(f32), 2.0,                0.5,
             -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32),
         };
         const nan_logits = try api.newData(&nan_logits_host, &.{ 2, 4 }, .float32);
