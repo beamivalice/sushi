@@ -81,6 +81,7 @@ pub const ResidentRules = struct {
     shared_nax_pair: bool = false,
     pm_down: enum { none, grouped, ungrouped } = .none,
     mid: bool = false,
+    mixed_kind: ?Kind = null,
 
     pub fn mixed(kind: Kind, group: c_int, pack_order: bool, pair_major: bool) ResidentRules {
         return .{
@@ -88,6 +89,7 @@ pub const ResidentRules = struct {
             .pack_pair = !kind.isDown() and pack_order,
             .pm_down = if (!kind.isDown() or !pair_major) .none else if (group > 0) .grouped else .ungrouped,
             .mid = kind == .down,
+            .mixed_kind = kind,
         };
     }
 };
@@ -145,7 +147,35 @@ pub fn residentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
 /// Metallib-folded variant of `residentBody`: uses `OT_STRIDE`/`OT_LO` function constants that
 /// default to 0 on TP1 so Metal PSO specialization eliminates the conditional with zero overhead.
 pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules) ![:0]u8 {
-    return patchResidentBody(a, body, rules, true);
+    const patched = try patchResidentBody(a, body, rules, true);
+    if (rules.mixed_kind == null) return patched;
+    errdefer a.free(patched);
+    const barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    // Each grid-z projection owns its partials. Only the barrier before the reduction is needed.
+    if (rules.mixed_kind == .pair_prepared and std.mem.indexOf(u8, patched, "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;") != null and
+        std.mem.indexOf(u8, patched, "for (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]") != null)
+    {
+        const reduced = try replaceEvery(a, patched, " = (trellis_out(sum));\n}\n" ++ barrier, " = (trellis_out(sum));\n}");
+        defer a.free(reduced);
+        const result = try a.dupeSentinel(u8, reduced, 0);
+        a.free(patched);
+        return result;
+    }
+
+    if (rules.mixed_kind == .pair_prepared or rules.mixed_kind == .pair_split or rules.mixed_kind == .down) return patched;
+
+    // The FC selects one live allocation at PSO specialization, as in pair_split.
+    const small = try replaceMatched(a, patched, .{
+        .{ "alignas(16) threadgroup half prepared[7680];", "alignas(16) threadgroup half prep_s[1536], prep_l[7680];\nthreadgroup half *prepared = KSPAN <= 768u ? prep_s : prep_l;" },
+        .{ "threadgroup half prepared[4096];", "threadgroup half prep_s[1536], prep_l[4096];\nthreadgroup half *prepared = uint(IDIM) <= 1536u ? prep_s : prep_l;" },
+        .{ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];", "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;" },
+        .{ " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}\n" ++ barrier, " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}" },
+    });
+    defer a.free(small.text);
+    if (small.hits == 0) return patched;
+    const result = try a.dupeSentinel(u8, small.text, 0);
+    a.free(patched);
+    return result;
 }
 
 pub fn foldResidentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
@@ -2318,4 +2348,13 @@ test "mixedSourceNsg and mixedGroupedSourceNsg reject more than max_groups * 2 d
         t.allocator.free(b);
         return error.TestUnexpectedResult;
     } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+}
+
+test "folded split projection refuses an incomplete low-register epilogue" {
+    const a = std.testing.allocator;
+    const broken = "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\n#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]";
+    if (foldResidentBody(a, broken, .mixed(.pair_prepared, 2, false, true))) |b| {
+        defer a.free(b);
+        return error.ExpectedMissingAnchor;
+    } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
 }

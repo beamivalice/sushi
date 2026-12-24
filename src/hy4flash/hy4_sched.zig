@@ -58,8 +58,7 @@ const SchedSpec = struct {
     pub const RowsWidthErr = error.Hy4RowsWidth;
 
     pub const cost_policy: group_policy.CostPolicy = .{
-        // GroupCost learns whole-batch draft time. Seed it at four concurrent slots.
-        .resident = .{ .base_ms = 13.6, .row_ms = 2.2, .draft_ms = 3.8 },
+        .resident = drafter_mod.group_resident,
         .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
         .plain_row_drift = 0.02,
         .require_measured_plain = true,

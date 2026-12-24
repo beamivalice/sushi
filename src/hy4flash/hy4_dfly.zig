@@ -492,6 +492,8 @@ pub const Drafter = struct {
         if (n_draft == 0) return error.Hy4RowsWidth;
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
+        const previous = Model.beginPass(.mtp_draft, 1, self.queryWidth(n_draft));
+        defer _ = api.engine.setPassPhase(previous);
         const out = try self.forwardBlockFor(&o, m, t1, n_draft, false);
         const best = out.best;
         const conf = out.conf;
@@ -655,37 +657,47 @@ pub const Drafter = struct {
         api.free(x);
         x = api.empty();
 
-        // Single batched target lm_head over all `n_draft` slots (1 GEMM instead of 7 sequential GEMVs).
-        const base_logits = try m.lmHead(o, hf);
+        return self.correctBlock(o, m, hf, &prev_e, 1, n_draft, need_logits);
+    }
 
-        var storage: [3 * max_probe_slots]Arr = undefined;
-        const parts = storage[0 .. 3 * n_draft];
-        for (0..n_draft) |s| {
+    // Position-major rows keep each correction step contiguous. Only the next embedding
+    // depends on the pick, so confidence can run once over the entire block.
+    fn correctBlock(self: *const Drafter, o: *Ops, m: *Model, hf_all: Arr, prev_e: *Arr, n: usize, n_use: usize, need_logits: bool) !Block {
+        const base_all = try m.lmHead(o, hf_all);
+
+        var logits: [max_probe_slots]Arr = undefined;
+        var best_steps: [max_probe_slots]Arr = undefined;
+        var low_steps: [max_probe_slots]Arr = undefined;
+        for (0..n_use) |s| {
             var os: Ops = .{ .s = o.s };
             defer os.deinit();
-            const r: c_int = @intCast(s);
-            const hs = try os.slice(hf, 0, r, r + 1);
-            const base_s = try os.slice(base_logits, 0, r, r + 1);
-            const c_s = try self.lcPrep(&os, hs, prev_e, dfly_eps);
+            const r0: c_int = @intCast(s * n);
+            const r1: c_int = @intCast((s + 1) * n);
+            const hs = try os.slice(hf_all, 0, r0, r1);
+            const base_s = try os.slice(base_all, 0, r0, r1);
+            const c_s = try self.lcPrep(&os, hs, prev_e.*, m.config.dfly.rms_norm_eps);
             const lc_low_s = try self.lcLow(&os, c_s, s);
             const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, need_logits);
-            const conf_s = try self.lcConf(&os, hs, lc_low_s);
-            if (need_logits) parts[s] = try o.own(try os.result(picked.logits));
-            parts[n_draft + s] = try o.own(try os.result(conf_s));
-            parts[2 * n_draft + s] = try o.own(try os.result(picked.best));
-            if (s + 1 < n_draft) {
-                const next_e = try os.result(try embedRowId(&os, m, picked.best));
-                api.free(prev_e);
-                prev_e = next_e;
+            if (need_logits) logits[s] = try o.own(try os.result(picked.logits));
+            best_steps[s] = try o.own(try os.result(picked.best));
+            low_steps[s] = try o.own(try os.result(lc_low_s));
+            if (s + 1 < n_use) {
+                const next_e = try os.result(try embedRowIds(&os, m, picked.best, n));
+                api.free(prev_e.*);
+                prev_e.* = next_e;
             } else {
-                api.free(prev_e);
-                prev_e = api.empty();
+                api.free(prev_e.*);
+                prev_e.* = api.empty();
             }
         }
+
+        const all_best = if (n_use == 1) best_steps[0] else try o.concat(best_steps[0..n_use], 0);
+        const low_all = if (n_use == 1) low_steps[0] else try o.concat(low_steps[0..n_use], 0);
+        const all_conf = try self.lcConf(o, hf_all, low_all);
         return .{
-            .logits = if (need_logits) try o.concat(parts[0..n_draft], 0) else api.empty(),
-            .conf = try o.reshape(try o.concat(parts[n_draft .. 2 * n_draft], 0), &.{@intCast(n_draft)}),
-            .best = try o.concat(parts[2 * n_draft ..], 0),
+            .logits = if (need_logits) try o.concat(logits[0..n_use], 0) else api.empty(),
+            .conf = all_conf,
+            .best = all_best,
         };
     }
 
@@ -718,6 +730,8 @@ pub const Drafter = struct {
         const t: c_int = @intCast(q_len);
         const total: usize = n * q_len;
         if (total > 64) return error.Hy4RowsWidth;
+        const previous = Model.beginPass(.mtp_draft, n, total);
+        defer _ = api.engine.setPassPhase(previous);
         const dim: c_int = @intCast(c.dim);
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
@@ -779,22 +793,27 @@ pub const Drafter = struct {
             const gate_all = try fwd.linearStored(&ol, a, ly.attn.gate);
             const kv_b32 = if (fwd.absorbServes(ol.s, ly.attn.kv_b, ly.geometry, t)) null else try ol.cast(ly.attn.kv_b, .float32);
             var gated_parts: [max_batch_slots]Arr = undefined;
-            for (reqs, 0..) |req_i, i| {
-                const lent = m.lend(req_i);
-                defer lent.end();
-                var sl: Ops = .{ .s = ol.s };
-                defer sl.deinit();
-                const r0: c_int = @intCast(i * q_len);
-                const r1: c_int = r0 + t;
-                const shared = try m.sharedRows(&sl, ly.target);
-                const keys_c = try sl.concat(&.{ shared.c, try sl.slice(pr.c, 0, r0, r1) }, 0);
-                const keys_pe = try sl.concat(&.{ shared.k_pe, try sl.slice(pr.k_pe, 0, r0, r1) }, 0);
-                const mask = try masks.get(&sl, &o, t, api.getShape(shared.c)[0], shared.keep);
-                const q_i = try sl.slice(pr.q_full.?, 1, r0, r1);
-                const q_raw_i = if (pr.q_raw) |qr| try sl.slice(qr, 1, r0, r1) else null;
-                const gate_i = try sl.slice(gate_all, 0, r0, r1);
-                const g_i = try fwd.attendDrafter(&sl, .{ .gate = gate_i, .kv_b32 = kv_b32, .whole = false, .q_raw = q_raw_i }, q_i, keys_c, keys_pe, ly.attn, ly.geometry, mask);
-                gated_parts[i] = try ol.own(try sl.result(g_i));
+            var first: usize = 0;
+            while (first < n) : (first += PackedKeys.capacity) {
+                var chunk: Ops = .{ .s = ol.s };
+                defer chunk.deinit();
+                const count = @min(n - first, PackedKeys.capacity);
+                const keys = try PackedKeys.join(&chunk, m, ly.target, reqs[first..][0..count], pr, first, t);
+                for (0..count) |j| {
+                    const i = first + j;
+                    var sl: Ops = .{ .s = ol.s };
+                    defer sl.deinit();
+                    const r0: c_int = @intCast(i * q_len);
+                    const r1: c_int = r0 + t;
+                    const keys_c = try sl.slice(keys.c, 0, keys.starts[j], keys.starts[j + 1]);
+                    const keys_pe = try sl.slice(keys.pe, 0, keys.starts[j], keys.starts[j + 1]);
+                    const mask = try masks.get(&sl, &o, t, keys.starts[j + 1] - keys.starts[j] - t, keys.keep[j]);
+                    const q_i = try sl.slice(pr.q_full.?, 1, r0, r1);
+                    const q_raw_i = if (pr.q_raw) |qr| try sl.slice(qr, 1, r0, r1) else null;
+                    const gate_i = try sl.slice(gate_all, 0, r0, r1);
+                    const g_i = try fwd.attendDrafter(&sl, .{ .gate = gate_i, .kv_b32 = kv_b32, .whole = false, .q_raw = q_raw_i }, q_i, keys_c, keys_pe, ly.attn, ly.geometry, mask);
+                    gated_parts[i] = try ol.own(try sl.result(g_i));
+                }
             }
             const attn_out = try fwd.output(&ol, try ol.concat(gated_parts[0..n], 0), ly.attn, ly.geometry, null);
             const x1 = try ol.binary(.add, x, attn_out);
@@ -816,36 +835,9 @@ pub const Drafter = struct {
         api.free(x);
         x = api.empty();
 
-        // Single batched base logits over `[n_use * n, vocab]`.
-        const base_all = try m.lmHead(&o, hf_all);
-
-        var best_steps: [max_probe_slots]Arr = undefined;
-        var conf_steps: [max_probe_slots]Arr = undefined;
-        for (0..n_use) |s| {
-            var os: Ops = .{ .s = o.s };
-            defer os.deinit();
-            const r0: c_int = @intCast(s * n);
-            const r1: c_int = @intCast((s + 1) * n);
-            const hs = try os.slice(hf_all, 0, r0, r1);
-            const base_s = try os.slice(base_all, 0, r0, r1);
-            const c_s = try self.lcPrep(&os, hs, prev_e, dfly_eps);
-            const lc_low_s = try self.lcLow(&os, c_s, s);
-            const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, false);
-            const conf_s = try self.lcConf(&os, hs, lc_low_s);
-            best_steps[s] = try o.own(try os.result(picked.best));
-            conf_steps[s] = try o.own(try os.result(conf_s));
-            if (s + 1 < n_use) {
-                const next_e = try os.result(try embedRowIds(&os, m, picked.best, n));
-                api.free(prev_e);
-                prev_e = next_e;
-            } else {
-                api.free(prev_e);
-                prev_e = api.empty();
-            }
-        }
-
-        const all_best = if (n_use == 1) best_steps[0] else try o.concat(best_steps[0..n_use], 0);
-        const all_conf = if (n_use == 1) conf_steps[0] else try o.concat(conf_steps[0..n_use], 0);
+        const block = try self.correctBlock(&o, m, hf_all, &prev_e, n, n_use, false);
+        const all_best = block.best;
+        const all_conf = block.conf;
         try api.evalAll(&.{ all_best, all_conf });
         const best_host = try api.hostResult(u32, all_best, @intCast(c.vocab));
         const conf_host = try api.hostResult(f32, all_conf, null);
@@ -982,18 +974,9 @@ fn embedRows(o: *Ops, m: *Model, ids: []const u32) !Arr {
     return o.reshape(try o.slice(streams, 1, 0, 1), &.{ @intCast(ids.len), @intCast(m.config.dim) });
 }
 
-fn embedRowId(o: *Ops, m: *Model, id: Arr) !Arr {
-    if (m.embed_gpu) |g| return o.own(try g.rowFromId(o.s, id));
-    if (m.embed_gather) |_| {
-        try api.eval(id);
-        const host_id = (try api.hostResult(u32, id, @intCast(m.config.vocab)))[0];
-        return embedRows(o, m, &.{host_id});
-    }
-    return o.cast(try o.take(m.embed, id, 0), .float32);
-}
-
 fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
     if (m.embed_gpu) |g| {
+        if (n == 1) return o.own(try g.rowFromId(o.s, ids));
         var parts: [Drafter.max_batch_slots]Arr = undefined;
         for (0..n) |i| {
             const ri: c_int = @intCast(i);
@@ -1008,6 +991,40 @@ fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
     }
     return o.cast(try o.take(m.embed, ids, 0), .float32);
 }
+
+// Cooler joins at most 16 contiguous inputs per dispatch. Alternate each request's
+// prefix with its own causal block so attention can consume contiguous row views.
+const PackedKeys = struct {
+    const capacity = 8;
+    c: Arr,
+    pe: Arr,
+    starts: [capacity + 1]c_int,
+    keep: [capacity]?Arr,
+
+    fn join(owner: *Ops, m: *Model, target: usize, reqs: []const *hy4_model.Request, pr: fwd.ProjectedJoined, first: usize, t: c_int) !PackedKeys {
+        var local: Ops = .{ .s = owner.s };
+        defer local.deinit();
+        var cs: [2 * capacity]Arr = undefined;
+        var pes: [2 * capacity]Arr = undefined;
+        var keys: PackedKeys = undefined;
+        keys.starts[0] = 0;
+        for (reqs, 0..) |req, j| {
+            const lent = m.lend(req);
+            defer lent.end();
+            const shared = try m.sharedRows(&local, target);
+            const r = ci(first + j) * t;
+            cs[2 * j] = shared.c;
+            pes[2 * j] = shared.k_pe;
+            cs[2 * j + 1] = try local.slice(pr.c, 0, r, r + t);
+            pes[2 * j + 1] = try local.slice(pr.k_pe, 0, r, r + t);
+            keys.starts[j + 1] = keys.starts[j] + api.getShape(shared.c)[0] + t;
+            keys.keep[j] = if (shared.keep) |kp| try owner.own(try local.result(kp)) else null;
+        }
+        keys.c = try owner.concat(cs[0 .. 2 * reqs.len], 0);
+        keys.pe = try owner.concat(pes[0 .. 2 * reqs.len], 0);
+        return keys;
+    }
+};
 
 // Within a draft, query width is fixed and each unfiltered prefix spans its request's
 // full context. Sparse keep bits can differ even at equal lengths.

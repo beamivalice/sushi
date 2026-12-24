@@ -141,8 +141,6 @@ fn probeIdentityOnce(s: api.Stream, hc: usize, d: usize) !void {
 
 var kernels: [2][7]?api.Kernel = @splat(@splat(null));
 
-/// The Metal body for `(form, wide)`. Shared between `kernel` and `metallib.zig`.
-
 /// The form's kernel: one threadgroup a row, or `wide`, `2·HC` threadgroups a row that count into the counter page.
 fn kernel(form: Form, wide: bool) !api.Kernel {
     const slot = &kernels[@intFromBool(wide)][@backingInt(form)];

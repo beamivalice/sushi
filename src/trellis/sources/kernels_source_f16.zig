@@ -960,7 +960,6 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 32u;
     \\if (output_base >= uint(ODIM)) return;
     \\const short2 origin = nax_origin(lane);
-    \\const uint last_row = uint(x_shape[0]) - 1u;
     \\const size_t k_step = (size_t)OT * PACKED_W;
     \\const uint pairs = IT >> 1u;
     \\threadgroup float4 scratch[512];
@@ -977,6 +976,8 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\  const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;
     \\  const bool is_cont = (win > 0u && run0 == start && wnlive[win - 1u] > 0u && (wstarts[win - 1u] + wnlive[win - 1u]) == start && uint(eids[run0 - 1u]) == eid);
     \\  const bool k8 = (max_win <= 16u) || (!is_cont && (run_end - run0) <= 16u);
+    \\  // Reuse the final live activation for padding instead of fetching later experts.
+    \\  const uint last_row = min(run_end, uint(x_shape[0])) - 1u;
     \\  uint base_r = run0;
     \\  while (base_r < run_end) {
     \\    const uint chunk = run_end - base_r;
@@ -1030,6 +1031,28 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\      const half4 a1 = *(const device half4 *)(x1 + ktail);
     \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = half(0.0h); left[12u + c] = half(0.0h); }
     \\      op.run(left, right, d);
+    \\    }
+    \\    // For <=8 rows only destination quarters 0 and 2 reach nax_store.
+    \\    // All seven peers fit in scratch at once. Preserve the (s, s+4) sum order.
+    \\    if (k8 && chunk <= 8u) {
+    \\      if (k != 0u) {
+    \\        for (uint i = 0u; i < 16u; i += 8u)
+    \\          scratch[k * 64u + i * 4u + lane] = float4(d[i], d[i+1u], d[i+2u], d[i+3u]);
+    \\      }
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (k == 0u) {
+    \\        for (uint i = 0u; i < 16u; i += 8u) {
+    \\          const uint off = i * 4u + lane;
+    \\          float4 v = float4(d[i], d[i+1u], d[i+2u], d[i+3u]) + scratch[256u + off];
+    \\          #pragma clang loop unroll(full)
+    \\          for (uint s = 1u; s < 4u; s++)
+    \\            v += scratch[s * 64u + off] + scratch[(s + 4u) * 64u + off];
+    \\          d[i] = v.x; d[i+1u] = v.y; d[i+2u] = v.z; d[i+3u] = v.w;
+    \\        }
+    \\        nax_store(d, y, m_base, uint(ODIM), output_base, origin, m_live);
+    \\      }
+    \\      if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      break;
     \\    }
     \\    const uint sbase = tile * R * 128u + lane;
     \\    if (k >= R) {
@@ -1649,8 +1672,7 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
     );
 };
 
-pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(
-    REDUCE_SHARED_SOURCE,
+pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(REDUCE_SHARED_SOURCE,
     \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
     \\const float scv = 0.08838834764831845f;

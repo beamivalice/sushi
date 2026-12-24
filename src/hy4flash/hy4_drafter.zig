@@ -4,6 +4,7 @@
 //! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const group_policy = @import("../group_spec_policy.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const spec_kind = @import("../spec_kind.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -42,6 +43,9 @@ pub fn drafterDiag() drafter_rows.Diag {
 pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (hy4_state.ofConst(xfm).model) |m| m.config.dfly.draft else drafter_rows.default_block;
 }
+
+// Anchor cold plainAt(4) near 23 ms. Extra verify rows share the resident weights.
+pub const group_resident: group_policy.CostPriors = .{ .base_ms = 19.0, .row_ms = 1.0, .draft_ms = 3.5, .outlier_cap_mult = 2.0 };
 
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
@@ -138,4 +142,21 @@ test "hy4 resident solo draft starts below the short-draft cost threshold" {
     try std.testing.expect(priors.draft_ms < 0.20 * priors.plain_ms);
     trunk.config.expert_resident = false;
     try std.testing.expect(soloCostPriors(&trunk) == null);
+}
+
+test "hy4 grouped resident cold start admits three likely drafts at four and eight slots" {
+    var policy = group_policy.CostPolicy.default;
+    policy.resident = group_resident;
+    const cost = group_policy.GroupCost.forLoad(policy, true);
+    const confidence = [_]f32{ 0.80, 0.80, 0.80 };
+    const probs: [8][]const f32 = @splat(&confidence);
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    const perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var templates: [hy4_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
+    for ([_]usize{ 4, 8 }) |n| {
+        const count = hy4_plan.groupWidthTemplates(7, 32, n, &templates);
+        const pick = group_policy.pickPlannedTemplate(n, templates[0..count], null, perm[0..n], mins[0..n], maxs[0..n], probs[0..n], cost.plainAt(n), cost.row_ms, true) orelse return error.NoTemplate;
+        for (templates[pick][0..n]) |width| try std.testing.expectEqual(@as(u16, 4), width);
+    }
 }

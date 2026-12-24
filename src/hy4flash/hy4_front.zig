@@ -52,7 +52,7 @@ pub fn applies(s: api.Stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int) bool
         (cd == .float32 or cd == .bfloat16) and (wd == .float32 or wd == .bfloat16);
 }
 
-const Key = struct { t: c_int, lat: c_int, half: c_int, in_dt: api.Dtype, c_dt: api.Dtype, w_dt: api.Dtype, base: c_int, eps: c_int, per_row: bool = false };
+const Key = struct { t: c_int, lat: c_int, half: c_int, in_dt: api.Dtype, c_dt: api.Dtype, w_dt: api.Dtype, theta_bits: c_int, eps: c_int, per_row: bool = false };
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
@@ -63,7 +63,8 @@ fn build(k: Key) !kcfg.Config {
     try cfg.addOutput(&.{ k.t, 2 * k.half }, .bfloat16);
     cfg.grid = .{ k.t * tg, 1, 1 };
     cfg.group = .{ tg, 1, 1 };
-    inline for (.{ "LAT", "CKW", "HALF", "BASE", "EPS", "SCALE" }, .{ k.lat, k.lat + 2 * k.half, k.half, k.base, k.eps, kcfg.bits(1.0) }) |n, v|
+    const theta: f32 = @bitCast(k.theta_bits);
+    inline for (.{ "LAT", "CKW", "HALF", "BASE", "EPS", "SCALE" }, .{ k.lat, k.lat + 2 * k.half, k.half, kcfg.bits(std.math.log2(theta)), k.eps, kcfg.bits(1.0) }) |n, v|
         try cfg.addTemplate(n, .{ .int = v });
     try cfg.addTemplate("T", .{ .dtype = k.in_dt });
     try cfg.addTemplate("OT", .{ .dtype = k.c_dt });
@@ -85,7 +86,7 @@ pub fn runPerRow(s: api.Stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int, th
 fn runWith(_: api.Stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int, theta: f32, eps: f32, positions: []const c_int, c_dt: api.Dtype, per_row: bool) !Front {
     const t = api.getShape(ckv)[0];
     if (per_row and positions.len != @as(usize, @intCast(t))) return error.Hy4RowsPositionsLen;
-    const cfg = try cfgs.get(.{ .t = t, .lat = latent, .half = @divExact(rope, 2), .in_dt = api.dtype(ckv), .c_dt = c_dt, .w_dt = api.dtype(w), .base = kcfg.bits(std.math.log2(theta)), .eps = kcfg.bits(eps), .per_row = per_row }, build);
+    const cfg = try cfgs.get(.{ .t = t, .lat = latent, .half = @divExact(rope, 2), .in_dt = api.dtype(ckv), .c_dt = c_dt, .w_dt = api.dtype(w), .theta_bits = kcfg.bits(theta), .eps = kcfg.bits(eps), .per_row = per_row }, build);
     const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
     defer api.free(pos);
     const out = try api.launch2(try getKernel(), &.{ ckv, w, pos }, cfg);
@@ -96,7 +97,7 @@ fn runWith(_: api.Stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int, theta: f
 /// When `s_dst` is non-null, writes `sym_i8_gs16` quantized `c` directly into `(c_dst: uint8, s_dst: float16)` (no bias plane).
 pub const Into = @import("hy4_forward_types.zig").FrontInto;
 
-const IntoKey = struct { t: c_int, lat: c_int, half: c_int, in_dt: api.Dtype, w_dt: api.Dtype, base: c_int, eps: c_int, kv8: bool = false };
+const IntoKey = struct { t: c_int, lat: c_int, half: c_int, in_dt: api.Dtype, w_dt: api.Dtype, theta_bits: c_int, eps: c_int, kv8: bool = false };
 var into_cfgs: kcfg.Cache(IntoKey) = .{};
 
 fn buildInto(k: IntoKey) !kcfg.Config {
@@ -112,7 +113,8 @@ fn buildInto(k: IntoKey) !kcfg.Config {
     try cfg.addOutput(&.{ 1, 2 * k.half }, .bfloat16);
     cfg.grid = .{ k.t * tg, 1, 1 };
     cfg.group = .{ tg, 1, 1 };
-    inline for (.{ "LAT", "CKW", "HALF", "BASE", "EPS", "SCALE" }, .{ k.lat, k.lat + 2 * k.half, k.half, k.base, k.eps, kcfg.bits(1.0) }) |n, v|
+    const theta: f32 = @bitCast(k.theta_bits);
+    inline for (.{ "LAT", "CKW", "HALF", "BASE", "EPS", "SCALE" }, .{ k.lat, k.lat + 2 * k.half, k.half, kcfg.bits(std.math.log2(theta)), k.eps, kcfg.bits(1.0) }) |n, v|
         try cfg.addTemplate(n, .{ .int = v });
     try cfg.addTemplate("T", .{ .dtype = k.in_dt });
     return cfg;
@@ -140,7 +142,7 @@ pub fn intoApplies(s: api.Stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int, 
 pub fn runInto(_: api.Stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int, theta: f32, eps: f32, pos0: c_int, into: Into) !void {
     const t = api.getShape(ckv)[0];
     const kv8 = into.isKv8();
-    const cfg = try into_cfgs.get(.{ .t = t, .lat = latent, .half = @divExact(rope, 2), .in_dt = api.dtype(ckv), .w_dt = api.dtype(w), .base = kcfg.bits(std.math.log2(theta)), .eps = kcfg.bits(eps), .kv8 = kv8 }, buildInto);
+    const cfg = try into_cfgs.get(.{ .t = t, .lat = latent, .half = @divExact(rope, 2), .in_dt = api.dtype(ckv), .w_dt = api.dtype(w), .theta_bits = kcfg.bits(theta), .eps = kcfg.bits(eps), .kv8 = kv8 }, buildInto);
     const mv = [_]i32{ pos0, into.start_row, into.ring_len };
     const meta = try api.newData(&mv, &.{3}, .int32);
     defer api.free(meta);

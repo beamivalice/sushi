@@ -20,11 +20,11 @@ pub const attn = struct {
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\const float scale2 = as_type<float>(meta[4]) * LOG2E;
         \\const int NL = L / 64;
-        \\constexpr int QS = 2, NK = KT / 16, NJ = KT / 16, SP_STRIDE = HB + 2, PF_STR = KT + 4;
+        \\constexpr int QS = 2, NK = KT / 16, NJ = KT / 16;
         \\const bool rsg = int(sg) == NL, work = int(sg) < NSG;
         \\const int d0 = rsg ? 0 : int(sg) * 64;
-        \\alignas(8) threadgroup float sp[NSG * KT * SP_STRIDE];
-        \\alignas(8) threadgroup bfloat16_t ph[HB * PF_STR], pl[HB * PF_STR];
+        \\alignas(8) threadgroup float sp[NSG * KT * HB];
+        \\alignas(8) threadgroup bfloat16_t ph[HB * KT], pl[HB * KT];
         \\threadgroup float cr[HB], rl[HB];
         \\threadgroup int rsrc[2][KT];
         \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
@@ -126,12 +126,14 @@ pub const attn = struct {
         \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qm[ks]);
         \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qh[ks]);
         \\    }
-        \\    threadgroup float* sp0 = sp + (int(sg) * KT + kt * 16 + int(r0)) * SP_STRIDE + int(c0f);
-        \\    threadgroup float* sp1 = sp0 + 8 * SP_STRIDE;
-        \\    *(threadgroup float2*)(sp0 + 0) = float2(s[0], s[1]);
-        \\    *(threadgroup float2*)(sp0 + 2) = float2(s[2], s[3]);
-        \\    *(threadgroup float2*)(sp1 + 0) = float2(s[4], s[5]);
-        \\    *(threadgroup float2*)(sp1 + 2) = float2(s[6], s[7]);
+        \\    // Pair keys eight apart in one bank row. XOR keeps the two heads of a
+        \\    // softmax SIMD group on distinct banks while preserving float2 alignment.
+        \\    threadgroup float* dst = sp + (int(sg) * KT + kt * 16) * HB + int(r0) * 32;
+        \\    const int col = int(c0f) ^ hy4_score_xor(r0);
+        \\    *(threadgroup float2*)(dst + col) = float2(s[0], s[1]);
+        \\    *(threadgroup float2*)(dst + (col ^ 2)) = float2(s[2], s[3]);
+        \\    *(threadgroup float2*)(dst + (col ^ HB)) = float2(s[4], s[5]);
+        \\    *(threadgroup float2*)(dst + (col ^ HB ^ 2)) = float2(s[6], s[7]);
         \\  }
         \\  }
     ;
@@ -140,13 +142,13 @@ pub const attn = struct {
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  if (soft) {
         \\    float sv[NJ], tmax = -INFINITY;
-        \\    constexpr int SP_STEP = KT * SP_STRIDE;
+        \\    constexpr int SP_STEP = KT * HB;
         \\    #pragma clang loop unroll(full)
         \\    for (int jj = 0; jj < NJ; ++jj) {
         \\      const int j = sub + jj * 16;
         \\      float v = -INFINITY;
         \\      if (TSRC(j) != -1) {
-        \\        const threadgroup float* spp = sp + j * SP_STRIDE + hh;
+        \\        const threadgroup float* spp = sp + jj * 16 * HB + (sub & 7) * 32 + (hh ^ hy4_score_xor(sub));
         \\        float a;
         \\        if (NSG == 9) {
         \\          const float s0 = (spp[0 * SP_STEP] + spp[1 * SP_STEP]) + (spp[2 * SP_STEP] + spp[3 * SP_STEP]);
@@ -170,12 +172,11 @@ pub const attn = struct {
         \\    float psum = 0.0f;
         \\    #pragma clang loop unroll(full)
         \\    for (int jj = 0; jj < NJ; ++jj) {
-        \\      const int j = sub + jj * 16;
         \\      const float p = (sv[jj] > -INFINITY) ? metal::exp2(sv[jj] - mn) : 0.0f;
         \\      const bfloat16_t hi = bfloat16_t(p);
         \\      psum += p;
-        \\      ph[hh * PF_STR + j] = hi;
-        \\      pl[hh * PF_STR + j] = bfloat16_t(p - float(hi));
+        \\      ph[(jj * HB + hh) * 16 + sub] = hi;
+        \\      pl[(jj * HB + hh) * 16 + sub] = bfloat16_t(p - float(hi));
         \\    }
         \\    #pragma clang loop unroll(full)
         \\    for (int off = 8; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
@@ -195,10 +196,10 @@ pub const attn = struct {
         \\    }
         \\    #pragma clang loop unroll(full)
         \\    for (int kt = 0; kt < NK; ++kt) {
-        \\      const metal::vec<bfloat16_t, 4> ah0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + int(r0) * PF_STR + kt * 16 + int(c0f));
-        \\      const metal::vec<bfloat16_t, 4> ah1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + (int(r0) + 8) * PF_STR + kt * 16 + int(c0f));
-        \\      const metal::vec<bfloat16_t, 4> al0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + int(r0) * PF_STR + kt * 16 + int(c0f));
-        \\      const metal::vec<bfloat16_t, 4> al1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + (int(r0) + 8) * PF_STR + kt * 16 + int(c0f));
+        \\      const metal::vec<bfloat16_t, 4> ah0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + (kt * HB + int(r0)) * 16 + int(c0f));
+        \\      const metal::vec<bfloat16_t, 4> ah1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + (kt * HB + int(r0) + 8) * 16 + int(c0f));
+        \\      const metal::vec<bfloat16_t, 4> al0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + (kt * HB + int(r0)) * 16 + int(c0f));
+        \\      const metal::vec<bfloat16_t, 4> al1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + (kt * HB + int(r0) + 8) * 16 + int(c0f));
         \\      const bfloat16_t ah[8] = { ah0[0], ah0[1], ah0[2], ah0[3], ah1[0], ah1[1], ah1[2], ah1[3] };
         \\      const bfloat16_t al[8] = { al0[0], al0[1], al0[2], al0[3], al1[0], al1[1], al1[2], al1[3] };
         \\      #pragma clang loop unroll(full)
@@ -238,6 +239,7 @@ pub const attn = struct {
 
     /// The matrix-unit fragment layout and product of `metal_def.NAX_HEADER`.
     pub const header: [:0]const u8 = metal_def.NAX_HEADER ++
+        \\inline int hy4_score_xor(int key) { return (((key ^ (key >> 3)) & 1) << 4) | ((key & 3) << 2) | ((key & 4) >> 1); }
         \\inline short hy4_nax_r(ushort lane, int i) { return sushi_nax_r(lane, i); }
         \\inline short hy4_nax_c(ushort lane, int i) { return sushi_nax_c(lane, i); }
         \\template <int N, int KK, typename AT, typename BT>
@@ -530,7 +532,6 @@ pub const attn = struct {
 
     pub const simd_range_source: [:0]const u8 = simd_head ++ "\n" ++ simd_range_rows ++ "\n" ++ simd_body;
     pub const simd_picks_source: [:0]const u8 = simd_head ++ "\n" ++ simd_picks_rows ++ "\n" ++ simd_body;
-
 };
 
 // ── hy4_hc.zig ──
@@ -677,12 +678,9 @@ pub const hc = struct {
         \\}
     ;
 
-    // The wide launch's `mix_sums`: MIXN threadgroups a row, each simdgroup one (virtual simdgroup `vs`, mix `j`) pair of
-    // the single threadgroup's, its lanes the same terms in the same order and the same `simd_sum`. Each sum goes to the
-    // row's partials in the counter page `ctr` (past its `CTR` counters) by relaxed atomics, fenced at device scope either
-    // side of the count; the row's last threadgroup to count itself in (`ctr[l]`, which it puts back to zero) reads them
-    // into `t_d` and `t_s` and runs `mix_tail`, the rest return, so none waits for another. Each threadgroup first loads
-    // the collapse's stream values and norm weight (`sv`, `wv`), so the last one's tail reads only the sums.
+    // One threadgroup per mix keeps the same lane and reduction order as mix_sums. On whole
+    // tiles the collapse prefetch also feeds the dot. The last group to publish its partials
+    // through the counter page owns the tail and resets the count. No group spins.
     const wide_sums =
         \\constexpr int MAX_DT = 6;
         \\threadgroup bool t_last[1];
@@ -708,27 +706,35 @@ pub const hc = struct {
         \\{
         \\  device metal::atomic_float *pr = (device metal::atomic_float *)(ctr + CTR) + size_t(l) * (MIXN + 1) * (TG / 32);
         \\  {
-        \\    const uint p = threadgroup_position_in_grid.x * uint(TG / 32) + sg;
-        \\    const int j = int(p % uint(MIXN));
-        \\    const uint vs = p / uint(MIXN);
+        \\    const int j = int(threadgroup_position_in_grid.x);
+        \\    const uint vs = sg;
         \\    float dd = 0.0f, ss = 0.0f;
-        \\    const int n_steps = (N + TG - 1) / TG;
-        \\#ifndef SUSHI_METALLIB
-        \\    #pragma clang loop unroll(full)
-        \\#endif
-        \\    for (int c = 0; c < n_steps; ++c) {
-        \\      const int k = int(vs * 32u + lane) + c * TG;
-        \\      if (k < N) {
-        \\        const float fv = fn[size_t(j) * N + k];
+        \\    if (D % TG == 0 && DT <= MAX_DT) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (int h = 0; h < HC; ++h) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (int i = 0; i < MAX_DT; ++i) {
+        \\          if (i >= DT) break;
+        \\          const int k = h * D + int(tid) + i * TG;
+        \\          const float v = sv[h][i];
+        \\          dd = metal::fma(v, fn[size_t(j) * N + k], dd);
+        \\          if (j == 0) {
+        \\            const size_t o = size_t(l) * N + k;
+        \\            STORE_M;
+        \\            ss = metal::fma(v, v, ss);
+        \\          }
+        \\        }
+        \\      }
+        \\    } else {
+        \\      for (int k = int(tid); k < N; k += TG) {
         \\        const size_t o = size_t(l) * N + k;
         \\        const float v = STREAM(o, k);
-        \\        if (j == 0) { STORE_M; }
-        \\        dd = metal::fma(v, fv, dd);
-        \\        ss = metal::fma(v, v, ss);
+        \\        dd = metal::fma(v, fn[size_t(j) * N + k], dd);
+        \\        if (j == 0) { STORE_M; ss = metal::fma(v, v, ss); }
         \\      }
         \\    }
         \\    dd = metal::simd_sum(dd);
-        \\    ss = metal::simd_sum(ss);
+        \\    if (j == 0) ss = metal::simd_sum(ss);
         \\    if (lane == 0) {
         \\      metal::atomic_store_explicit(&pr[j * (TG / 32) + vs], dd, metal::memory_order_relaxed);
         \\      if (j == 0) metal::atomic_store_explicit(&pr[MIXN * (TG / 32) + vs], ss, metal::memory_order_relaxed);
@@ -753,6 +759,52 @@ pub const hc = struct {
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\
     ;
+
+    // Wide groups need the same RMS scalar but consume columns in a different order.
+    // Re-read each column once for all streams, avoiding a full shared row and its fence.
+    fn wideNorm(comptime back: bool) []const u8 {
+        const load = if (back)
+            \\#define HY4_RAW(i) (HY4HC_RD(a, (i), TA_DT) + HY4HC_RD(b, (i), TB_DT))
+            \\#define HY4_WEIGHT(c) HY4HC_RD(wn, (c), TW_DT)
+            \\#define HY4_EPS EPS
+            \\#ifdef SUSHI_METALLIB
+            \\#define HY4_RAW4(i) (sushi_fc_ld4(a, (i), TA_DT) + sushi_fc_ld4(b, (i), TB_DT))
+            \\#else
+            \\#define HY4_RAW4(i) float4(HY4_RAW(i), HY4_RAW((i)+1), HY4_RAW((i)+2), HY4_RAW((i)+3))
+            \\#endif
+        else
+            \\#define HY4_RAW(i) oy[i]
+            \\#define HY4_RAW4(i) (*(const device float4*)(oy + (i)))
+            \\#define HY4_WEIGHT(c) HY4HC_RD(ow, (c), TW_DT)
+            \\#define HY4_EPS OEPS
+        ;
+        return load ++ "\n" ++
+            \\threadgroup float t_ls[32];
+            \\const uint blocks = (uint(D) + 127u) / 128u;
+            \\for (uint blk = sg; blk < blocks; blk += uint(TG) / 32u) {
+            \\  const uint c = blk * 128u + lane * 4u;
+            \\  const size_t off = size_t(l) * D + c;
+            \\  float4 v = 0.0f;
+            \\  if (D % 4 == 0 && c < uint(D)) v = HY4_RAW4(off);
+            \\  else for (uint i = 0; i < 4; ++i) if (c + i < uint(D)) v[i] = HY4_RAW(off + i);
+            \\  float acc = 0.0f;
+            \\  for (uint i = 0; i < 4; ++i) {
+        ++ (if (back) "acc += v[i] * v[i];" else "acc = metal::fma(v[i], v[i], acc);") ++
+            \\  }
+            \\  acc = metal::simd_sum(acc);
+            \\  if (lane == 0) t_ls[blk] = acc;
+            \\}
+            \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            \\const float inv_y = metal::precise::rsqrt(metal::simd_sum(lane < blocks ? t_ls[lane] : 0.0f) / uint(D) + as_type<float>(HY4_EPS));
+            \\auto norm_y = [&](int c) -> float {
+            \\  return HY4_WEIGHT(c) * (HY4_RAW(size_t(l) * D + c) * inv_y);
+            \\};
+            \\#undef HY4_RAW
+            \\#undef HY4_RAW4
+            \\#undef HY4_WEIGHT
+            \\#undef HY4_EPS
+        ;
+    }
 
     // The back form's first part, outside the mix's contract(off): `hy4_norm.rowsExpand`'s norm of `a + b` by `wn`
     // (MLX's `rms_single_row`: its RG threads of four columns each, here RR to a lane, the same simd sums in the same
@@ -1092,12 +1144,15 @@ pub const hc = struct {
     pub const Form = enum { plain, expand, back, back_inner, expand_norm, expand_parts, expand_rows };
 
     pub fn kernelSource(comptime f: Form, comptime w: bool) [:0]const u8 {
-        const stream = switch (f) {
+        const inline_y = w and (f == .back or f == .expand_rows);
+        const stream = if (inline_y)
+            "#define STREAM(o, k) (pin[l * HC + (k) / D] * norm_y((k) % D) + float(x[o]))\n#define STORE_M m[o] = v\n"
+        else switch (f) {
             .plain => "#define STREAM(o, k) float(x[o])\n#define STORE_M (void)0\n",
             .expand => "#define STREAM(o, k) (pin[l * HC + (k) / D] * HY4HC_RD(y, size_t(l) * D + (k) % D, TY_DT) + float(x[o]))\n#define STORE_M m[o] = v\n",
             .back, .back_inner, .expand_norm, .expand_parts, .expand_rows => "#define STREAM(o, k) (pin[l * HC + (k) / D] * t_y[(k) % D] + float(x[o]))\n#define STORE_M m[o] = v\n",
         };
-        const first = switch (f) {
+        const first = if (inline_y) wideNorm(f == .back) else switch (f) {
             .plain, .expand => "",
             .back => back_norm,
             .back_inner => back_inner_norm,
@@ -1116,27 +1171,28 @@ pub const hc = struct {
         \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
         \\#endif
         \\
-        ++ stream ++ head ++ gate ++ first ++ "{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
+        ++ stream ++ head ++ gate ++ first ++ "\n{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
     }
 
     pub const HC_HEADER: [:0]const u8 = shared_hc.HC_HEADER;
 
     fn identitySplit(comptime with_post: bool) []const u8 {
         return
-            \\#pragma clang fp contract(off)
-            \\const int l = threadgroup_position_in_grid.y;
-            \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-            \\const int D = x_shape[2];
-            \\threadgroup float t_pre[8];
-            \\if (tid < HC) {
-            \\  const float pv = 1.0f / (1.0f + metal::precise::exp(-z[l * ZW + tid])) + eps[1];
-            \\  t_pre[tid] = pv;
-            \\  pre[l * HC + tid] = pv;
-            \\
+        \\#pragma clang fp contract(off)
+        \\const int l = threadgroup_position_in_grid.y;
+        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\const int D = x_shape[2];
+        \\threadgroup float t_pre[8];
+        \\if (tid < HC) {
+        \\  const float pv = 1.0f / (1.0f + metal::precise::exp(-z[l * ZW + tid])) + eps[1];
+        \\  t_pre[tid] = pv;
+        \\  pre[l * HC + tid] = pv;
+        \\
         ++ (if (with_post)
             \\  post[l * HC + tid] = (1.0f / (1.0f + metal::precise::exp(-z[l * ZW + HC + tid]))) * eps[2] + eps[1];
             \\
-        else "") ++
+        else
+            "") ++
             \\}
             \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\float cp[8];
@@ -1183,9 +1239,7 @@ pub const hc = struct {
         return src[0..at] ++ new ++ src[at + old.len ..] ++ "";
     }
 
-    pub const HC_IDENT_MIX_EXPAND_SOURCE: [:0]const u8 = sub(
-        sub(shared_hc.HC_MIX_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"),
-        "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
+    pub const HC_IDENT_MIX_EXPAND_SOURCE: [:0]const u8 = sub(sub(shared_hc.HC_MIX_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"), "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
         \\float v = 0.0f;
         \\    if (l0 + r < L) {
         \\      const size_t o = size_t(l0 + r) * N + k;
@@ -1193,7 +1247,6 @@ pub const hc = struct {
         \\      if (threadgroup_position_in_grid.x == 0) m[o] = v;
         \\    }
     );
-
 };
 
 // ── hy4_row.zig ──
@@ -1456,7 +1509,6 @@ pub const row = struct {
         \\  }
         \\}
     ;
-
 };
 
 // ── hy4_norm.zig ──
@@ -1652,7 +1704,6 @@ pub const norm = struct {
         \\}
         \\#undef HY4N_RD
     ;
-
 };
 
 // ── hy4_rope.zig ──
@@ -1690,7 +1741,6 @@ pub const rope = struct {
         \\#undef HY4R_IN
         \\#undef HY4R_OUT
     ;
-
 };
 
 // ── hy4_absorb.zig ──
@@ -1780,8 +1830,7 @@ pub const absorb = struct {
         \\    if (rr < R) {
         \\      const size_t dst_row = ROW_MAJOR ? ((size_t)rr * (size_t)HEADS + (size_t)h) : ((size_t)h * (size_t)R + (size_t)rr);
         \\      device float* o = out + dst_row * (size_t)LAT + out_col;
-        \\      #pragma clang loop unroll(full)
-        \\      for (int tn = 0; tn < TN; ++tn) o[tn] = result[r][tn];
+        \\      *(device F4*)o = F4(result[r][0], result[r][1], result[r][2], result[r][3]);
         \\    }
         \\  }
         \\}
@@ -2440,7 +2489,6 @@ pub const absorb = struct {
         \\}
         \\#undef HY4P_GRD
     ;
-
 };
 
 // ── hy4_engram_gate.zig ──
@@ -2534,7 +2582,6 @@ pub const engram_gate = struct {
         \\size_t ht = (size_t)t * (size_t)h_strides[0] + (size_t)c * (size_t)h_strides[1] + (size_t)i * (size_t)h_strides[2];
         \\out[at] = static_cast<float>(h[ht]) + masked;
     ;
-
 };
 
 // ── hy4_chain.zig ──
@@ -3995,7 +4042,6 @@ pub const chain = struct {
     pub const steel_scores_direct_kv8_source: [:0]const u8 = steelScoresDirectSource(true);
     pub const steel_values_direct_source: [:0]const u8 = steelValuesDirectSource(false);
     pub const steel_values_direct_kv8_source: [:0]const u8 = steelValuesDirectSource(true);
-
 };
 
 // ── hy4_front.zig ──
@@ -4237,7 +4283,6 @@ pub const front = struct {
         \\#undef HY4I_IN
         \\#undef HY4I_W
     ;
-
 };
 
 // ── hy4_index.zig ──
@@ -4717,7 +4762,6 @@ pub const index = struct {
         \\  }
         \\}
     ;
-
 };
 
 // ── hy4_latent.zig ──
@@ -4883,7 +4927,6 @@ pub const latent = struct {
         \\  pe_out[(size_t(r) * size_t(w_len) + size_t(s)) * size_t(ROPE) + size_t(j)] = pv;
         \\}
     ;
-
 };
 
 // ── hy4_route.zig ──
@@ -5039,6 +5082,4 @@ pub const route = struct {
     ;
 
     pub const source: [:0]const u8 = head ++ fast_body ++ full_sort;
-
 };
-

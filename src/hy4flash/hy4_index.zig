@@ -50,7 +50,7 @@ pub fn scoresApply(s: api.Stream, q: Arr, keys: Arr, heads: c_int, rope_dims: c_
         rope_dims <= d and sm_need <= 5160 and api.dtype(q) == .float32 and api.dtype(keys) == .float32;
 }
 
-const Key = struct { t: c_int, nb: c_int, ih: c_int, ihd: c_int, nope: c_int, half: c_int, base: c_int, kscale: c_int };
+const Key = struct { t: c_int, nb: c_int, ih: c_int, ihd: c_int, nope: c_int, half: c_int, theta_bits: c_int, kscale: c_int };
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
@@ -60,7 +60,8 @@ fn build(k: Key) !kcfg.Config {
     try cfg.addOutput(&.{ k.t, k.nb }, .float32);
     cfg.grid = .{ @divTrunc(k.nb + kpt - 1, kpt) * score_tg, 1, 1 };
     cfg.group = .{ score_tg, 1, 1 };
-    inline for (.{ "TG", "IH", "IHD", "NOPE", "HALF", "BASE", "QSCALE", "KSCALE" }, .{ score_tg, k.ih, k.ihd, k.nope, k.half, k.base, kcfg.bits(1.0), k.kscale }) |n, v|
+    const theta: f32 = @bitCast(k.theta_bits);
+    inline for (.{ "TG", "IH", "IHD", "NOPE", "HALF", "BASE", "QSCALE", "KSCALE" }, .{ score_tg, k.ih, k.ihd, k.nope, k.half, kcfg.bits(std.math.log2(theta)), kcfg.bits(1.0), k.kscale }) |n, v|
         try cfg.addTemplate(n, .{ .int = v });
     return cfg;
 }
@@ -77,7 +78,7 @@ pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims:
     const sm_need: i64 = @as(i64, heads + @divExact(score_tg, heads)) * (@as(i64, d) + 1);
     if (sm_need > 5160) return error.Hy4IndexScratch;
     const half = @divExact(rope_dims, 2);
-    const cfg = try cfgs.get(.{ .t = api.getShape(q)[0], .nb = ks[0], .ih = heads, .ihd = d, .nope = d - rope_dims, .half = half, .base = kcfg.bits(std.math.log2(theta)), .kscale = kcfg.bits(@floatFromInt(ratio)) }, build);
+    const cfg = try cfgs.get(.{ .t = api.getShape(q)[0], .nb = ks[0], .ih = heads, .ihd = d, .nope = d - rope_dims, .half = half, .theta_bits = kcfg.bits(theta), .kscale = kcfg.bits(@floatFromInt(ratio)) }, build);
     const mv = [_]i32{ p0, ratio };
     const meta = try api.newData(&mv, &.{2}, .int32);
     defer api.free(meta);
@@ -90,7 +91,6 @@ pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims:
 /// `pick`: the top-k of each row's scores (`sparse.TOPK_BODY`, one threadgroup a row: the picks in ascending order,
 /// ties to the lower index), each pick written where `hy4_chain.recallGroups` and `recalledRows` write it (its group,
 /// its key rows and keep flags, in their f32 order), and the row's own group last.
-
 var pick_kernel: ?api.Kernel = null;
 
 fn pickKernel() !api.Kernel {
@@ -205,7 +205,6 @@ pub fn wideScores(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32
 
 /// Strict f32 `simdgroup_float8x8` prefill indexer scores: 8 query rows × 32 keys per threadgroup (1 simdgroup/row),
 /// keeping every dot product and head sum in f32 while accelerating `Q @ K^T` on the FP32 matrix unit.
-
 var wide_score_sg_kernel: ?api.Kernel = null;
 
 fn wideScoreSgKernel() !api.Kernel {
@@ -234,7 +233,6 @@ pub fn wideScoresSg(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i
     defer api.free(wsc);
     return api.launch1(try wideScoreSgKernel(), &.{ q, keys, w, meta, wsc }, cfg);
 }
-
 
 var wide_score_nax_kernel: ?api.Kernel = null;
 

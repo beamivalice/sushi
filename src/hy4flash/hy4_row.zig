@@ -21,21 +21,49 @@ pub var cfg_builds: std.atomic.Value(u64) = .init(0);
 
 pub fn Cache(comptime K: type) type {
     return struct {
+        // Decode cycles through a few shapes per layer. After spill the map owns
+        // every config and the ring only borrows the four most recent misses.
+        const Entry = struct { key: K, cfg: Config };
+        recent: [4]Entry = undefined,
+        used: usize = 0,
+        next: usize = 0,
         map: std.AutoHashMapUnmanaged(K, Config) = .empty,
 
         pub fn get(self: *@This(), key: K, comptime build_fn: fn (K) anyerror!Config) !Config {
-            if (self.map.get(key)) |c| return c;
+            for (self.recent[0..self.used]) |entry| {
+                if (std.meta.eql(entry.key, key)) return entry.cfg;
+            }
+            if (self.map.get(key)) |c| {
+                self.remember(key, c);
+                return c;
+            }
             if (self.map.count() >= cfg_cache_cap) self.clear();
             _ = cfg_builds.fetchAdd(1, .monotonic);
             const c = try build_fn(key);
-            self.map.put(cfg_gpa, key, c) catch |e| {
-                api.freeKernelConfig(c);
-                return e;
-            };
+            errdefer api.freeKernelConfig(c);
+            if (self.used == self.recent.len) {
+                if (self.map.count() == 0) {
+                    try self.map.ensureTotalCapacity(cfg_gpa, self.recent.len + 1);
+                    for (self.recent) |entry| self.map.putAssumeCapacity(entry.key, entry.cfg);
+                }
+                try self.map.put(cfg_gpa, key, c);
+            }
+            self.remember(key, c);
             return c;
         }
 
+        fn remember(self: *@This(), key: K, cfg: Config) void {
+            self.recent[self.next] = .{ .key = key, .cfg = cfg };
+            self.next = (self.next + 1) % self.recent.len;
+            self.used = @min(self.used + 1, self.recent.len);
+        }
+
         fn clear(self: *@This()) void {
+            if (self.map.count() == 0) {
+                for (self.recent[0..self.used]) |entry| api.freeKernelConfig(entry.cfg);
+            }
+            self.used = 0;
+            self.next = 0;
             var it = self.map.valueIterator();
             while (it.next()) |c| api.freeKernelConfig(c.*);
             self.map.clearRetainingCapacity();
@@ -47,7 +75,6 @@ pub fn Cache(comptime K: type) type {
 pub fn bits(v: f32) c_int {
     return @bitCast(v);
 }
-
 
 /// Output rows a simdgroup sums, and simdgroups a threadgroup: a router's 512 rows are 256 simdgroups.
 const tm = 2;
@@ -63,7 +90,6 @@ pub const thru_source = msl.thru_source;
 /// threadgroup's 8 simdgroups each take every eighth block of 128 inputs for its 4 rows (the last partial block read
 /// safe, zeros past K, as MLX's `load_safe`), the lanes fold by `simd_shuffle_down`, and simdgroup 0 adds the others'
 /// sums in order.
-
 var kernels: [2]?api.Kernel = .{ null, null };
 
 fn getKernel(wide: bool) !api.Kernel {
@@ -130,7 +156,6 @@ pub fn rowF32(_: api.Stream, x: Arr, w: Arr) !Arr {
 }
 
 // ── Absorbed BF16-operand GEMV (`rowsThru`, `rowsStored` — replaces deleted `hy4_gemv.zig`) ──
-
 
 var thru_kernel: ?api.Kernel = null;
 
@@ -310,4 +335,24 @@ test "hy4 row: 2, 3, 6 and 8 rows through a BF16 weight in one launch equal each
     const x17 = try o.zeros(&.{ 17, 3072 }, .float32);
     const w17 = try o.zeros(&.{ 512, 3072 }, .bfloat16);
     try testing.expect(!applies(es, x17, w17));
+}
+
+test "hy4 row: common launch shapes stay inline and survive cache spill" {
+    const Builder = struct {
+        fn make(_: u32) !Config {
+            return api.newKernelConfig();
+        }
+    };
+    var cache: Cache(u32) = .{};
+    defer cache.map.deinit(cfg_gpa);
+    defer cache.clear();
+    const first = try cache.get(0, Builder.make);
+    for (1..4) |i| _ = try cache.get(@intCast(i), Builder.make);
+    try testing.expectEqual(0, cache.map.count());
+    const fifth = try cache.get(4, Builder.make);
+    try testing.expectEqual(first, try cache.get(0, Builder.make));
+    try testing.expectEqual(fifth, try cache.get(4, Builder.make));
+    for (5..cfg_cache_cap + 1) |i| _ = try cache.get(@intCast(i), Builder.make);
+    try testing.expectEqual(1, cache.used);
+    try testing.expectEqual(0, cache.map.count());
 }
