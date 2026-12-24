@@ -861,13 +861,17 @@ pub const hc = struct {
     // The back form's first part, outside the mix's contract(off): `hy4_norm.rowsExpand`'s norm of `a + b` by `wn`
     // (MLX's `rms_single_row`: its RG threads of four columns each, here RR to a lane, the same simd sums in the same
     // lanes), the normed row into `t_y`.
-    fn backNorm(comptime add: bool) []const u8 {
-        return
+    const norm_storage =
         \\#ifdef SUSHI_METALLIB
         \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
         \\#else
         \\threadgroup float t_y[D], t_ls[32], t_inv[1];
         \\#endif
+        \\
+    ;
+
+    fn backNorm(comptime add: bool) []const u8 {
+        return
         \\{
         \\  const uint axis_size = uint(D);
         \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
@@ -962,11 +966,6 @@ pub const hc = struct {
     const back_norm = backNorm(true);
 
     const back_inner_norm =
-        \\#ifdef SUSHI_METALLIB
-        \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
-        \\#else
-        \\threadgroup float t_y[D], t_ls[32], t_inv[1];
-        \\#endif
         \\{
         \\#pragma clang fp contract(off)
         \\  const uint NB = uint(D) / 128u;
@@ -1190,6 +1189,110 @@ pub const hc = struct {
         \\
     ;
 
+    // Pack rows into vector components so each lane still owns exactly the scalar kernel's columns.
+    const tile_start =
+        \\const int tiles = TG == 1024 && D == 3072 && threads_per_grid.y < uint(x_shape[0]) ? x_shape[0] / 4 : 0;
+        \\const int group_row = int(threadgroup_position_in_grid.y);
+        \\const bool tiled = group_row < tiles;
+        \\const int first_row = tiled ? 4 * group_row : group_row + 3 * tiles;
+        \\float4 y4[3] = {};
+        \\#pragma clang loop unroll(disable)
+        \\for (int row = 0; row < (tiled ? 4 : 1); ++row) {
+        \\  const int l = first_row + row;
+        \\
+    ;
+
+    const tile_finish =
+        \\  if (tiled) {
+        \\    for (int i = 0; i < 3; ++i) y4[i] = float4(y4[i].yzw, t_y[tid + i * 1024]);
+        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  }
+        \\}
+        \\const int l = first_row;
+        \\if (tiled) {
+        \\#pragma clang fp contract(off)
+        \\  float4 streams[12], ss = 0.0f;
+        \\  #pragma clang loop unroll(full)
+        \\  for (int c = 0; c < 4; ++c) {
+        \\    float4 p;
+        \\    for (int r = 0; r < 4; ++r) p[r] = pin[(l + r) * 4 + c];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int i = 0; i < 3; ++i) {
+        \\      const int k = c * 3 + i;
+        \\      float4 v;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < 4; ++r) {
+        \\        const uint o = (l + r) * 12288u + k * 1024u + tid;
+        \\        v[r] = p[r] * y4[i][r] + x[o];
+        \\        m[o] = v[r];
+        \\      }
+        \\      streams[k] = v;
+        \\      ss = metal::fma(v, v, ss);
+        \\    }
+        \\  }
+        \\  // Reuse the retired norm row for 9 x 32 partials, four rows apiece.
+        \\  threadgroup float *parts = t_y;
+        \\  #pragma clang loop unroll(disable)
+        \\  for (int j = 0; j < 9; ++j) {
+        \\    float4 dot = 0.0f;
+        \\    if (j == 8) dot = ss;
+        \\    else {
+        \\      #pragma clang loop unroll(full)
+        \\      for (int k = 0; k < 12; ++k)
+        \\        dot = metal::fma(streams[k], float4(fn[j * 12288u + k * 1024u + tid]), dot);
+        \\    }
+        \\    for (int r = 0; r < 4; ++r) {
+        \\      const float v = metal::simd_sum(dot[r]);
+        \\      if (lane == 0) parts[(sg * 9 + j) * 4 + r] = v;
+        \\    }
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  threadgroup float *pre = parts + 9 * 128;
+        \\  if (tid < 32) {
+        \\    const int j = tid / 4, r = tid % 4;
+        \\    float da = 0.0f, ds = 0.0f;
+        \\    for (int g = 0; g < 32; ++g) {
+        \\      da += parts[(g * 9 + j) * 4 + r];
+        \\      ds += parts[(g * 9 + 8) * 4 + r];
+        \\    }
+        \\    const float z = da * metal::precise::rsqrt(ds / 12288.0f + e0) * scale[j / 4] + HY4HC_RD(base, j, TBASE_DT);
+        \\    const float v = 1.0f / (1.0f + metal::precise::exp(-z));
+        \\    if (j < 4) pre[j * 4 + r] = v + e1;
+        \\    else post[(l + r) * 4 + j - 4] = v * e2 + e1;
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  float4 hv[3], sq = 0.0f;
+        \\  #pragma clang loop unroll(full)
+        \\  for (int i = 0; i < 3; ++i) {
+        \\    float4 h = 0.0f;
+        \\    #pragma clang loop unroll(full)
+        \\    for (int j = 0; j < 4; ++j)
+        \\      for (int r = 0; r < 4; ++r) h[r] += pre[j * 4 + r] * streams[j * 3 + i][r];
+        \\    hv[i] = h;
+        \\    sq += h * h;
+        \\  }
+        \\  threadgroup float *norm = pre + 16;
+        \\  for (int r = 0; r < 4; ++r) {
+        \\    const float v = metal::simd_sum(sq[r]);
+        \\    if (lane == 0) norm[sg * 4 + r] = v;
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  if (tid < 4) {
+        \\    float total = 0.0f;
+        \\    for (int g = 0; g < 32; ++g) total += norm[g * 4 + tid];
+        \\    norm[tid] = metal::precise::rsqrt(total / 3072.0f + e0);
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  for (int i = 0; i < 3; ++i) {
+        \\    const uint d = tid + i * 1024u;
+        \\    const float weight = HY4HC_RD(w, d, TW_DT);
+        \\    for (int r = 0; r < 4; ++r) h_out[(l + r) * 3072u + d] = weight * (hv[i][r] * norm[r]);
+        \\  }
+        \\  return;
+        \\}
+        \\
+    ;
+
     /// A launch's form: the plain mix, the mix of the stream expanded by a sublayer's output `y`, or by the combine norm of
     /// `a + b` it computes first (`back`: the layer boundary); or expanded by `y` finished and normed from W_o's partials
     /// in the launch (`expand_parts`), or normed from W_o's finished rows (`expand_rows`).
@@ -1204,11 +1307,13 @@ pub const hc = struct {
             .expand => "#define STREAM(o, k) (pin[l * HC + (k) / D] * HY4HC_RD(y, size_t(l) * D + (k) % D, TY_DT) + float(x[o]))\n#define STORE_M m[o] = v\n",
             .back, .back_inner, .expand_norm, .expand_parts, .expand_rows => "#define STREAM(o, k) (pin[l * HC + (k) / D] * t_y[(k) % D] + float(x[o]))\n#define STORE_M m[o] = v\n",
         };
+        const tile = !w and (f == .expand_norm or f == .back_inner);
+        const prefix = if (tile) sub(head, "const int l = threadgroup_position_in_grid.y;", "") else head;
         const first = if (inline_y) wideNorm(f == .back) else switch (f) {
             .plain, .expand => "",
-            .back => back_norm,
-            .back_inner => back_inner_norm,
-            .expand_norm => comptime backNorm(false),
+            .back => norm_storage ++ back_norm,
+            .back_inner, .expand_norm => norm_storage ++ (if (tile) tile_start else "") ++
+                (if (f == .back_inner) back_inner_norm else backNorm(false)) ++ (if (tile) tile_finish else ""),
             .expand_parts => o_norm,
             .expand_rows => o_rows_norm,
         };
@@ -1223,7 +1328,7 @@ pub const hc = struct {
         \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
         \\#endif
         \\
-        ++ stream ++ head ++ gate ++ first ++ "\n{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
+        ++ stream ++ prefix ++ gate ++ first ++ "\n{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
     }
 
     pub const HC_HEADER: [:0]const u8 = shared_hc.HC_HEADER;

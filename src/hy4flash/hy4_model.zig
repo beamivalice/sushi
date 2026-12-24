@@ -2066,7 +2066,7 @@ fn soloCacheFits(kv: kv_quant.KVQuantConfig) bool {
 
 fn residentKick(layer: usize, layers: usize) bool {
     // Keep the last layer and readout in the same submission via submitState.
-    return layer + 1 < layers and (layer == 0 or layer == 3 or layer % 16 == 15);
+    return layer + 1 < layers and (layer == 3 or layer == 21);
 }
 
 comptime {
@@ -2074,9 +2074,10 @@ comptime {
         @compileError("solo online attention requires the default KV8 cache and must preserve BF16 reductions");
     for (0..42) |l| {
         const expected = switch (l) {
-            0, 3, 15, 31 => true,
+            3, 21 => true,
             else => false,
         };
         if (residentKick(l, 42) != expected) @compileError("unexpected resident submission boundary");
+        if (residentKick(l, l + 1)) @compileError("resident readout must share the final layer submission");
     }
 }

@@ -11,6 +11,8 @@ const Ops = @import("../tensor_ops.zig").Ops;
 const metal_def = @import("../metal_def.zig");
 const model_weights = @import("../model_weights.zig");
 const fwd = @import("hy4_forward_call.zig").fwd;
+const hy4_kv = @import("hy4_kv.zig");
+const latent = @import("hy4_forward_call.zig").latent;
 const hy4_model = @import("hy4_model.zig");
 const hy4_chain = @import("hy4_forward_call.zig").chain;
 const Arr = api.Arr;
@@ -1106,27 +1108,76 @@ const PackedKeys = struct {
     starts: [capacity + 1]c_int,
     keep: [capacity]?Arr,
 
+    const Prefix = struct {
+        kv: @import("../kv_quant.zig").KVQuantConfig,
+        keys: hy4_kv.LayerState,
+        pos: usize,
+        picks: ?hy4_kv.Picks,
+    };
+
     fn join(owner: *Ops, m: *Model, target: usize, reqs: []const *hy4_model.Request, pr: fwd.ProjectedJoined, first: usize, t: c_int) !PackedKeys {
+        if (m.layers[target].indexer == null) return error.Hy4DflyTargetNotSparse;
+        var shares: [capacity]Prefix = undefined;
+        for (reqs, 0..) |req, j| {
+            const st = &req.state[target];
+            if (req.pos == 0 or st.rows == null) return error.Hy4DflyNoContext;
+            shares[j] = .{ .kv = req.kv, .keys = hy4_kv.sparseKeys(req.kv, st), .pos = req.pos, .picks = req.last_picks[target] };
+        }
+        return pack(owner, shares[0..reqs.len], pr.c, pr.k_pe, first, t);
+    }
+
+    // Joining two stored planes and decoding once saves launches from four full prefixes on.
+    // Picks index separate stores, so never copy an entire long context to gather a few rows.
+    fn decodePrefixes(o: *Ops, shares: []const Prefix) !?Arr {
+        if (shares.len < 4) return null;
+        for (shares) |share| if (share.picks != null or share.keys.c_scales == null) return null;
+        var tmp: Ops = .{ .s = o.s };
+        defer tmp.deinit();
+        var codes: [capacity]Arr = undefined;
+        var scales: [capacity]Arr = undefined;
+        for (shares, 0..) |share, j| {
+            codes[j] = try tmp.slice(share.keys.c.?, 0, 0, ci(share.pos));
+            scales[j] = try tmp.slice(share.keys.c_scales.?, 0, 0, ci(share.pos));
+        }
+        const c = try tmp.own(try api.concat(codes[0..shares.len], 0));
+        const sc = try tmp.own(try api.concat(scales[0..shares.len], 0));
+        return try o.own(try latent.range(o.s, c, sc, latent.group_size));
+    }
+
+    fn pack(owner: *Ops, shares: []const Prefix, fresh: Arr, fresh_pe: Arr, first: usize, t: c_int) !PackedKeys {
         var local: Ops = .{ .s = owner.s };
         defer local.deinit();
+        const decoded = try decodePrefixes(&local, shares);
         var cs: [2 * capacity]Arr = undefined;
         var pes: [2 * capacity]Arr = undefined;
         var keys: PackedKeys = undefined;
         keys.starts[0] = 0;
-        for (reqs, 0..) |req, j| {
-            const lent = m.lend(req);
-            defer lent.end();
-            const shared = try m.sharedRows(&local, target);
+        for (shares, 0..) |share, j| {
             const r = ci(first + j) * t;
-            cs[2 * j] = shared.c;
-            pes[2 * j] = shared.k_pe;
-            cs[2 * j + 1] = try local.slice(pr.c, 0, r, r + t);
-            pes[2 * j + 1] = try local.slice(pr.k_pe, 0, r, r + t);
-            keys.starts[j + 1] = keys.starts[j] + api.getShape(shared.c)[0] + t;
-            keys.keep[j] = if (shared.keep) |kp| try owner.own(try local.result(kp)) else null;
+            var planes = share.keys;
+            const pe = planes.k_pe.?;
+            const end = ci(share.pos);
+            if (share.picks) |pk| {
+                cs[2 * j] = try hy4_kv.latentAt(share.kv, &local, &planes, pk.rows);
+                pes[2 * j] = try local.take(pe, pk.rows, 0);
+                keys.keep[j] = pk.keep;
+            } else {
+                const start = keys.starts[j] - ci(j) * t;
+                cs[2 * j] = if (decoded) |all|
+                    try local.slice(all, 0, start, start + end)
+                else
+                    try hy4_kv.latentRange(share.kv, &local, &planes, 0, end);
+                pes[2 * j] = try local.slice(pe, 0, 0, end);
+                keys.keep[j] = null;
+            }
+            cs[2 * j + 1] = try local.slice(fresh, 0, r, r + t);
+            pes[2 * j + 1] = try local.slice(fresh_pe, 0, r, r + t);
+            keys.starts[j + 1] = keys.starts[j] + api.getShape(cs[2 * j])[0] + t;
         }
-        keys.c = try owner.own(try api.concat(cs[0 .. 2 * reqs.len], 0));
-        keys.pe = try owner.own(try api.concat(pes[0 .. 2 * reqs.len], 0));
+        keys.c = try owner.own(try api.concat(cs[0 .. 2 * shares.len], 0));
+        // Both RoPE sources are BF16. Mixed-width concat would issue one copy per input.
+        const rope = try local.own(try api.concat(pes[0 .. 2 * shares.len], 0));
+        keys.pe = try owner.own(try local.result(try local.cast(rope, .float32)));
         return keys;
     }
 };
@@ -1311,8 +1362,8 @@ test "hy4 dfly21 gpu: grouped NAX attention matches independent requests with di
 }
 
 test "hy4 dfly21 bounded marks preserve the open prefix through exact closure" {
-    try std.testing.expect(!@import("hy4_kv.zig").saveOpen(2, 2, 4));
-    try std.testing.expect(@import("hy4_kv.zig").saveOpen(2, 3, 4));
+    try std.testing.expect(!hy4_kv.saveOpen(2, 2, 4));
+    try std.testing.expect(hy4_kv.saveOpen(2, 3, 4));
 }
 
 test "hy4 dfly21 verify journals only keys a partial acceptance can restore" {
@@ -1322,6 +1373,60 @@ test "hy4 dfly21 verify journals only keys a partial acceptance can restore" {
             const end = open + keep;
             if (end % group != 0 and end / group < (open + t) / group) needed = true;
         }
-        try std.testing.expectEqual(needed, @import("hy4_kv.zig").needsKeyJournal(open, t, group));
+        try std.testing.expectEqual(needed, hy4_kv.needsKeyJournal(open, t, group));
     };
+}
+
+test "hy4 dfly21 gpu: ragged KV8 prefixes interleave with fresh rows in six dispatches" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    var data: [16 * 128]f32 = undefined;
+    for (&data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 317)) - 143.25;
+    const fresh = try o.own(try api.newData(&data, &.{ 16, 128 }, .float32));
+    const pe = try o.cast(try o.own(try api.newData(&data, &.{ 16, 16 }, .float32)), .bfloat16);
+    var packed_kv = try latent.packSymI8(s, fresh, latent.group_size);
+    defer packed_kv.deinit();
+    const decoded = try o.own(try latent.range(s, packed_kv.codes, packed_kv.scales, latent.group_size));
+    var shares: [4]PackedKeys.Prefix = undefined;
+    var cs: [8]Arr = undefined;
+    var pes: [8]Arr = undefined;
+    for (&shares, 0..) |*share, i| {
+        const start = ci(4 * i);
+        const end = start + ci(i + 1);
+        share.* = .{ .kv = .engine_default, .pos = i + 1, .picks = null, .keys = .{
+            .c = try o.slice(packed_kv.codes, 0, start, start + 4),
+            .c_scales = try o.slice(packed_kv.scales, 0, start, start + 4),
+            .k_pe = try o.slice(pe, 0, start, start + 4),
+        } };
+        cs[2 * i] = try o.slice(decoded, 0, start, end);
+        pes[2 * i] = try o.cast(try o.slice(pe, 0, start, end), .float32);
+        cs[2 * i + 1] = try o.slice(fresh, 0, ci(i + 1), ci(i + 2));
+        pes[2 * i + 1] = try o.slice(pe, 0, ci(i + 1), ci(i + 2));
+    }
+    const want_c = try o.concat(&cs, 0);
+    const want_pe = try o.concat(&pes, 0);
+    const before = api.engine.stats().dispatches;
+    const got = try PackedKeys.pack(&o, &shares, fresh, pe, 1, 1);
+    try api.evalAll(&.{ got.c, got.pe, want_c, want_pe });
+    try std.testing.expectEqual(@as(u64, 6), api.engine.stats().dispatches - before);
+    try std.testing.expectEqualSlices(c_int, &.{ 0, 2, 5, 9, 14 }, got.starts[0..5]);
+    for ([_]Arr{ want_c, want_pe }, [_]Arr{ got.c, got.pe }) |want, actual|
+        try std.testing.expectEqualSlices(f32, try api.hostResult(f32, want, null), try api.hostResult(f32, actual, null));
+
+    // A picked suffix uses local row numbers and must keep its mask with that request.
+    const rows = try o.own(try api.newData(&[_]u32{ 3, 0 }, &.{2}, .uint32));
+    const keep = try o.own(try api.newData(&[_]bool{ true, false }, &.{ 1, 2 }, .bool_));
+    shares[3].picks = .{ .rows = rows, .keep = keep };
+    const mixed = try PackedKeys.pack(&o, &shares, fresh, pe, 1, 1);
+    try std.testing.expectEqualSlices(c_int, &.{ 0, 2, 5, 9, 12 }, mixed.starts[0..5]);
+    try std.testing.expect(mixed.keep[2] == null and mixed.keep[3].?.ctx == keep.ctx);
+    try api.evalAll(&.{ mixed.c, mixed.pe });
+    for ([_]Arr{ want_c, want_pe }, [_]Arr{ mixed.c, mixed.pe }, [_]usize{ 128, 16 }) |want, actual, width| {
+        const full = try api.hostResult(f32, want, null);
+        const selected = try api.hostResult(f32, actual, null);
+        for ([_]usize{ 12, 9, 13 }, 9..) |src, dst|
+            try std.testing.expectEqualSlices(f32, full[src * width ..][0..width], selected[dst * width ..][0..width]);
+    }
 }

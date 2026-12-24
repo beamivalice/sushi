@@ -171,9 +171,19 @@ test "hy4 resident solo draft starts below the short-draft cost threshold" {
     try std.testing.expect(soloCostPriors(&trunk) == null);
 }
 
+pub const group_cost_policy: group_policy.CostPolicy = .{
+    .resident = group_resident,
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .stale_plain_rounds = group_policy.GroupSchedState.plain_gain_probe_interval,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+};
+
 test "hy4 grouped resident cold start admits three likely drafts at four and eight slots" {
     var gs: group_policy.GroupSchedState = .{};
-    gs.ensure(@import("hy4_sched.zig").group_cost_policy, true);
+    gs.ensure(group_cost_policy, true);
     const confidence = [_]f32{ 0.80, 0.80, 0.80 };
     const probs: [8][]const f32 = @splat(&confidence);
     const mins: [8]usize = @splat(1);
@@ -192,7 +202,7 @@ test "hy4 grouped resident cold start admits three likely drafts at four and eig
 }
 
 test "hy4 resident wide verify learns a cliff without repricing sixteen rows" {
-    var cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
+    var cost = group_policy.GroupCost.forLoad(group_cost_policy, true);
     cost.observePlain(8, 26);
     const narrow = cost.expectedMs(8, 16);
     try std.testing.expect(narrow < 34);
@@ -203,7 +213,7 @@ test "hy4 resident wide verify learns a cliff without repricing sixteen rows" {
 }
 
 test "hy4 grouped resident reprices stale rows after one gain probe interval" {
-    var cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
+    var cost = group_policy.GroupCost.forLoad(group_cost_policy, true);
     const interval = group_policy.GroupSchedState.plain_gain_probe_interval;
     const mins: [8]usize = @splat(1);
     const maxs: [8]usize = @splat(4);

@@ -2508,6 +2508,12 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
     return o.binary(.mul, all, try o.reshape(try o.cast(live, .float32), &.{ t, 1, 1 }));
 }
 
+// One decode row per input keeps the same looped row reduction (Cooler switches at 32 rows).
+fn engramDecodeSums(o: *Ops, rows: []Arr) !void {
+    const sums = try o.reduce(try o.concat(rows, 0), -1, false, true);
+    for (rows, 0..) |*row, i| row.* = try o.slice(sums, 0, @intCast(i), @intCast(i + 1));
+}
+
 /// The streams after Engram, `h` widened plus `engram(h, rows, live, w)`: on a GPU stream the head norms, the value's
 /// bias and square, and the gates' write into the streams are a launch each (`hy4_engram_gate`), the key and query
 /// norms `hy4_norm`'s, with the ops' bytes.
@@ -2526,17 +2532,20 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
     const value = if (stacked) |a| try o.slice(a, 0, 0, 1) else try input.project(o, try engramValue(o, w.value_w), null);
     const vs = try hy4_engram_gate.valueSq(o.s, value, w.value_b);
     const v = try o.own(vs.v);
-    const vsum = try o.reduce(try o.own(vs.sq), -1, false, true);
-    var dsums: [8]Arr = undefined;
+    var sums: [9]Arr = undefined;
+    const dsums = sums[1..][0..w.key_w.len];
+    const sq = try o.own(vs.sq);
+    sums[0] = if (stacked != null) sq else try o.reduce(sq, -1, false, true);
     for (0..w.key_w.len) |c| {
         const bias = try o.reshape(w.key_b[c], &.{ 1, d });
         const key = if (stacked) |a| try o.slice(a, 0, @intCast(c + 1), @intCast(c + 2)) else try input.project(o, w.key_w[c], null);
         const k = try o.own(try hy4_norm.rows(o.s, key, bias, w.norm_key[c], engram_eps, .float32));
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
         const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
-        dsums[c] = try o.reduce(kq, -1, false, true);
+        dsums[c] = if (stacked != null) kq else try o.reduce(kq, -1, false, true);
     }
-    return o.own(try hy4_engram_gate.delta(o.s, h, v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
+    if (stacked != null) try engramDecodeSums(o, sums[0 .. 1 + dsums.len]);
+    return o.own(try hy4_engram_gate.delta(o.s, h, v, sums[0], w.gamma, dsums, w.scales, try o.cast(live, .float32), engram_eps));
 }
 
 test "hy4 prefill projections dispatch NAX inside the layer exact scope at 64 rows" {
@@ -2687,4 +2696,29 @@ test "hy4 Engram stacked decode preserves all five independent f32 projection by
     const want = try o.concat(&parts, 0);
     try api.evalAll(&.{ got, want });
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, want)), std.mem.sliceAsBytes(try api.data(f32, got)));
+}
+
+test "hy4 Engram decode sums preserve independent row bytes in two dispatches" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    var rows: [5]Arr = undefined;
+    var want: [5]Arr = undefined;
+    for (&rows, &want, 0..) |*row, *sum, i| {
+        const x = try arangeFrom(&o, @as(c_int, @intCast(i)) * 127 - 1600, 3072);
+        row.* = try o.reshape(try o.binary(.mul, x, try o.scalar(0.013, .float32)), &.{ 1, 3072 });
+        sum.* = try o.reduce(row.*, -1, false, true);
+    }
+    const before = api.engine.stats().dispatches;
+    try engramDecodeSums(&o, &rows);
+    try std.testing.expectEqual(@as(u64, 2), api.engine.stats().dispatches - before);
+    const got = try o.concat(&rows, 0);
+    const ref = try o.concat(&want, 0);
+    try api.evalAll(&.{ got, ref });
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, ref)), std.mem.sliceAsBytes(try api.data(f32, got)));
 }

@@ -4,7 +4,7 @@
 //! With `expand`, the stream it reads is `post·y + h` (`hc_kernels.mixExpandIdentity`'s two roundings), stored as `m`.
 //! With `back`, the `y` it expands by is a layer's combine norm, which the launch takes first (`hy4_norm.rowsExpand`'s),
 //! so a layer's write-back and the next layer's mix are one launch. On the engine's stream a row's mixes are summed
-//! over `2·HC` threadgroups that count into the engine's counter page (`wide_sums`); elsewhere one threadgroup a row.
+//! over `2·HC` threadgroups for decode. Prefill can share one group's weight loads across four rows.
 //! Each output is the bytes of the launches it replaces.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -183,7 +183,7 @@ fn kernel(form: Form, wide: bool) !api.Kernel {
     return k;
 }
 
-/// The most rows a launch takes: a decode block (a prefill keeps the tiled mix, whose tiles share each weight load).
+/// The most rows a wide decode launch takes.
 pub const rows_max = 8;
 
 /// Whether the launch serves `x` [L, HC, D] (f32) with mixes `fn` [2·HC, HC·D] f32 (no comb), `scale` [2] and `w`
@@ -222,7 +222,10 @@ fn build(k: Key) !kcfg.Config {
     if (k.wide) try cfg.addOutput(&.{api.engine.counter_page_words}, .uint32);
     // A wide grid of rows takes an even count (a padding row returns at once): a row whose threadgroups straddle the
     // middle of the grid counts in slower on the M5 Ultra (engine-kernels.md, Metal pitfalls).
-    const grid_rows = if (k.wide and k.rows > 1) k.rows + @rem(k.rows, 2) else k.rows;
+    // Full prefill tiles share the mix weights. Up to three trailing groups keep the single-row path.
+    const tiled = !k.wide and (k.form == .expand_norm or k.form == .back_inner) and
+        k.rows >= 32 and k.rows <= std.math.maxInt(u32) / (4 * 3072) and k.hc == 4 and k.d == 3072 and k.tg == 1024;
+    const grid_rows = if (tiled) @divTrunc(k.rows, 4) + @rem(k.rows, 4) else if (k.wide and k.rows > 1) k.rows + @rem(k.rows, 2) else k.rows;
     cfg.grid = .{ if (k.wide) 2 * k.hc * k.tg else k.tg, grid_rows, 1 };
     cfg.group = .{ k.tg, 1, 1 };
     inline for (.{ "TG", "HC", "MIXN", "D" }, .{ k.tg, k.hc, 2 * k.hc, k.d }) |n, v|
@@ -1409,6 +1412,44 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         try testing.expectEqualSlices(u8, try f32Bytes(bm), try f32Bytes(bgm));
         try testing.expectEqualSlices(u8, try f32Bytes(bwp), try f32Bytes(bgp));
         try testing.expectEqualSlices(u8, try f32Bytes(bwh), try f32Bytes(bgh));
+    }
+}
+
+test "hy4 hc: four-row prefill and its 65th row give the single-row bytes in one dispatch" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const old_tg = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = old_tg;
+    hck.shared().hc_tg = 1024;
+    try probeForms(es, 3072);
+    if (hck.shared().hc_tg != 1024) return error.SkipZigTest;
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const c = try FormCase.init(&o, 65, 3072, 1, 651);
+    for ([_]Form{ .expand_norm, .back_inner }) |form| {
+        const cfg = try build(.{ .rows = 65, .hc = 4, .d = 3072, .tg = 1024, .form = form, .wide = false, .w_dt = .bfloat16, .base_dt = .float32, .eps = kcfg.bits(1e-5) });
+        defer api.freeKernelConfig(cfg);
+        try testing.expectEqual(17, cfg.grid[1]);
+        cfg.grid[1] = 65;
+        const inputs: []const Arr = if (form == .expand_norm)
+            &.{ c.h, c.pin, c.y, c.wn, c.hw.fn_w, c.hw.scale, c.hw.base, c.eps, c.w }
+        else
+            &.{ c.h, c.pin, c.up_in, c.osvh, c.shared_in, c.osvh, c.wn, c.hw.fn_w, c.hw.scale, c.hw.base, c.eps, c.w };
+        var want: [3]Arr = @splat(api.none);
+        defer for (want) |a| api.free(a);
+        try api.launch(try kernel(form, false), inputs, cfg, &want);
+        try api.evalAll(&want);
+        const before = api.engine.stats().dispatches;
+        const got = try c.run(&o, form);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        const actual = [_]Arr{ got.post, got.h, got.m.? };
+        try api.evalAll(&actual);
+        for (want, actual) |ref, a| try testing.expectEqualSlices(u8, try f32Bytes(ref), try f32Bytes(a));
     }
 }
 

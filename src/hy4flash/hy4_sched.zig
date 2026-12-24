@@ -57,15 +57,7 @@ const SchedSpec = struct {
     pub const NoGeneratorErr = error.Hy4NoGenerator;
     pub const RowsWidthErr = error.Hy4RowsWidth;
 
-    pub const cost_policy: group_policy.CostPolicy = .{
-        .resident = drafter_mod.group_resident,
-        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
-        .plain_row_drift = 0.02,
-        .require_measured_plain = true,
-        .guard_sparse_verify = true,
-        .stale_plain_rounds = group_policy.GroupSchedState.plain_gain_probe_interval,
-        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
-    };
+    pub const cost_policy = drafter_mod.group_cost_policy;
 
     pub fn expertCounts(config: *const model.ModelConfig) struct { experts: usize, top_k: usize } {
         return if (hy4_config.ofPtr(config)) |h| .{ .experts = h.experts, .top_k = h.top_k } else .{ .experts = 0, .top_k = 0 };
@@ -137,7 +129,6 @@ const SchedSpec = struct {
 
 const Kit = cooler_kit.CoolerSched(SchedSpec);
 
-pub const group_cost_policy = Kit.GroupTraits.cost_policy;
 pub const facts = Kit.facts;
 pub const writeThrough = Kit.writeThrough;
 pub const flushResident = Kit.flushResident;
