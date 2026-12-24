@@ -2338,6 +2338,11 @@ pub const gdp_trace = struct {
                 "else reinterpret_cast<device float4*>(post)[i * 32 + lane] = s;\n");
     }
 
+    // TILE8=false is the legacy 4-token tile (12.1 KiB TG) for rows 1..=4 (and
+    // rows 5..=8 when SUSHI_M5_GDP_TRACE_TILE8=0).
+    // TILE8=true fuses conv+recurrence+gate+trace for rows 5..=16 in 8-token
+    // threadgroup tiles (24.1 KiB TG <= 32 KiB) with register-resident [64, 128]
+    // FP32 state across all tiles and a single final store to `post`.
     fn stepTraceFused() custom.KernelSpec {
         return .{
             .name = "sushi_m5_gdp_step_trace_fused",
@@ -2358,7 +2363,7 @@ pub const gdp_trace = struct {
                 output("z", .float32),
                 output("gates", .bfloat16),
             },
-            .params = gdp.specs[3].params,
+            .params = gdp.specs[3].params ++ &[_]custom.ParamSpec{.{ .name = "TILE8", .kind = .ct_bool }},
             .source =
             \\const uint tid = thread_position_in_threadgroup.x;
             \\const uint lane = tid & 31u, sg = tid >> 5u;
@@ -2367,130 +2372,291 @@ pub const gdp_trace = struct {
             \\const uint H = uint(HEADS);
             \\const uint stride = H * 176u;
             \\const uint T = uint(packed_in_shape[0]);
-            \\threadgroup float4 vec[4][176];
-            \\threadgroup float2 values[4][32];
-            \\threadgroup float4 dec_beta[4];
-            \\for (uint t0 = 0u; t0 < T; t0 += 4u) {
-            \\  const uint tb = min(4u, T - t0);
-            \\  // Parallel causal conv across all tokens in chunk (6 SIMD groups per token).
-            \\  for (uint g_idx = sg; g_idx < tb * 6u; g_idx += sg_stride) {
-            \\    const uint dt = g_idx / 6u;
-            \\    const uint c_sg = g_idx - dt * 6u;
-            \\    const uint c_tid = c_sg * 32u + lane;
-            \\    if (c_tid < 176u) {
-            \\      const uint t = t0 + dt;
-            \\      const uint c = c_tid < 32u ? head * 32u + c_tid
-            \\                   : c_tid < 128u ? H * 32u + head * 96u + (c_tid - 32u)
-            \\                   : H * 128u + head * 48u + (c_tid - 128u);
-            \\      const device bfloat4* p4 = reinterpret_cast<const device bfloat4*>(packed_in);
-            \\      const device float4* h4 = reinterpret_cast<const device float4*>(hist);
-            \\      const uint p_stride = H * 193u;
-            \\      const float4 p0 = int(t) < 3 ? (COLD ? float4(0.f) : h4[size_t(t) * stride + c]) : float4(p4[size_t(t - 3u) * p_stride + c]);
-            \\      const float4 p1 = int(t) < 2 ? (COLD ? float4(0.f) : h4[size_t(t + 1u) * stride + c]) : float4(p4[size_t(t - 2u) * p_stride + c]);
-            \\      const float4 p2 = int(t) < 1 ? (COLD ? float4(0.f) : h4[size_t(t + 2u) * stride + c]) : float4(p4[size_t(t - 1u) * p_stride + c]);
-            \\      const float4 x = float4(p4[size_t(t) * p_stride + c]);
-            \\      {
-            \\        device float4* hs4 = reinterpret_cast<device float4*>(hist_seq) + size_t(t) * 3u * stride + c;
-            \\        hs4[0] = p0;
-            \\        hs4[stride] = p1;
-            \\        hs4[2u * stride] = p2;
+            \\if constexpr (!TILE8) {
+            \\  threadgroup float4 vec[4][176];
+            \\  threadgroup float2 values[4][32];
+            \\  threadgroup float4 dec_beta[4];
+            \\  for (uint t0 = 0u; t0 < T; t0 += 4u) {
+            \\    const uint tb = min(4u, T - t0);
+            \\    // Parallel causal conv across all tokens in chunk (6 SIMD groups per token).
+            \\    for (uint g_idx = sg; g_idx < tb * 6u; g_idx += sg_stride) {
+            \\      const uint dt = g_idx / 6u;
+            \\      const uint c_sg = g_idx - dt * 6u;
+            \\      const uint c_tid = c_sg * 32u + lane;
+            \\      if (c_tid < 176u) {
+            \\        const uint t = t0 + dt;
+            \\        const uint c = c_tid < 32u ? head * 32u + c_tid
+            \\                     : c_tid < 128u ? H * 32u + head * 96u + (c_tid - 32u)
+            \\                     : H * 128u + head * 48u + (c_tid - 128u);
+            \\        const device bfloat4* p4 = reinterpret_cast<const device bfloat4*>(packed_in);
+            \\        const device float4* h4 = reinterpret_cast<const device float4*>(hist);
+            \\        const uint p_stride = H * 193u;
+            \\        const float4 p0 = int(t) < 3 ? (COLD ? float4(0.f) : h4[size_t(t) * stride + c]) : float4(p4[size_t(t - 3u) * p_stride + c]);
+            \\        const float4 p1 = int(t) < 2 ? (COLD ? float4(0.f) : h4[size_t(t + 1u) * stride + c]) : float4(p4[size_t(t - 2u) * p_stride + c]);
+            \\        const float4 p2 = int(t) < 1 ? (COLD ? float4(0.f) : h4[size_t(t + 2u) * stride + c]) : float4(p4[size_t(t - 1u) * p_stride + c]);
+            \\        const float4 x = float4(p4[size_t(t) * p_stride + c]);
+            \\        {
+            \\          device float4* hs4 = reinterpret_cast<device float4*>(hist_seq) + size_t(t) * 3u * stride + c;
+            \\          hs4[0] = p0;
+            \\          hs4[stride] = p1;
+            \\          hs4[2u * stride] = p2;
+            \\        }
+            \\        if (t + 1u == T) {
+            \\          device float4* ph4 = reinterpret_cast<device float4*>(post_hist) + c;
+            \\          ph4[0] = p1;
+            \\          ph4[stride] = p2;
+            \\          ph4[2u * stride] = x;
+            \\        }
+            \\        float4 y;
+            \\        if ((reinterpret_cast<size_t>(filter) & 15u) == 0u) {
+            \\          const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2u * c;
+            \\          const uint4 f0 = fptr[0];
+            \\          const uint4 f1 = fptr[1];
+            \\          const float4 t_0 = float4(as_type<bfloat4>(f0.xy));
+            \\          const float4 t_1 = float4(as_type<bfloat4>(f0.zw));
+            \\          const float4 t_2 = float4(as_type<bfloat4>(f1.xy));
+            \\          const float4 t_3 = float4(as_type<bfloat4>(f1.zw));
+            \\          y = float4(
+            \\            fma(x.x, t_0.w, fma(p2.x, t_0.z, fma(p1.x, t_0.y, p0.x * t_0.x))),
+            \\            fma(x.y, t_1.w, fma(p2.y, t_1.z, fma(p1.y, t_1.y, p0.y * t_1.x))),
+            \\            fma(x.z, t_2.w, fma(p2.z, t_2.z, fma(p1.z, t_2.y, p0.z * t_2.x))),
+            \\            fma(x.w, t_3.w, fma(p2.w, t_3.z, fma(p1.w, t_3.y, p0.w * t_3.x))));
+            \\        } else {
+            \\          const device bfloat4* fbf = reinterpret_cast<const device bfloat4*>(filter) + 4u * c;
+            \\          const float4 t_0 = float4(fbf[0]);
+            \\          const float4 t_1 = float4(fbf[1]);
+            \\          const float4 t_2 = float4(fbf[2]);
+            \\          const float4 t_3 = float4(fbf[3]);
+            \\          y = float4(
+            \\            fma(x.x, t_0.w, fma(p2.x, t_0.z, fma(p1.x, t_0.y, p0.x * t_0.x))),
+            \\            fma(x.y, t_1.w, fma(p2.y, t_1.z, fma(p1.y, t_1.y, p0.y * t_1.x))),
+            \\            fma(x.z, t_2.w, fma(p2.z, t_2.z, fma(p1.z, t_2.y, p0.z * t_2.x))),
+            \\            fma(x.w, t_3.w, fma(p2.w, t_3.z, fma(p1.w, t_3.y, p0.w * t_3.x))));
+            \\        }
+            \\        y *= 1.f / (1.f + metal::precise::exp(-y));
+            \\        if (c_sg < 4u)
+            \\          y *= (c_sg == 0u ? 0.08838834764831845f : 1.f) * metal::precise::rsqrt(simd_sum(dot(y, y)) + 1.e-6f);
+            \\        vec[dt][c_tid] = y;
+            \\        reinterpret_cast<device float4*>(z)[size_t(t) * stride + c] = y;
             \\      }
-            \\      if (t + 1u == T) {
-            \\        device float4* ph4 = reinterpret_cast<device float4*>(post_hist) + c;
-            \\        ph4[0] = p1;
-            \\        ph4[stride] = p2;
-            \\        ph4[2u * stride] = x;
-            \\      }
-            \\      float4 y;
-            \\      if ((reinterpret_cast<size_t>(filter) & 15u) == 0u) {
-            \\        const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2u * c;
-            \\        const uint4 f0 = fptr[0];
-            \\        const uint4 f1 = fptr[1];
-            \\        const float4 t_0 = float4(as_type<bfloat4>(f0.xy));
-            \\        const float4 t_1 = float4(as_type<bfloat4>(f0.zw));
-            \\        const float4 t_2 = float4(as_type<bfloat4>(f1.xy));
-            \\        const float4 t_3 = float4(as_type<bfloat4>(f1.zw));
-            \\        y = float4(
-            \\          fma(x.x, t_0.w, fma(p2.x, t_0.z, fma(p1.x, t_0.y, p0.x * t_0.x))),
-            \\          fma(x.y, t_1.w, fma(p2.y, t_1.z, fma(p1.y, t_1.y, p0.y * t_1.x))),
-            \\          fma(x.z, t_2.w, fma(p2.z, t_2.z, fma(p1.z, t_2.y, p0.z * t_2.x))),
-            \\          fma(x.w, t_3.w, fma(p2.w, t_3.z, fma(p1.w, t_3.y, p0.w * t_3.x))));
-            \\      } else {
-            \\        const device bfloat4* fbf = reinterpret_cast<const device bfloat4*>(filter) + 4u * c;
-            \\        const float4 t_0 = float4(fbf[0]);
-            \\        const float4 t_1 = float4(fbf[1]);
-            \\        const float4 t_2 = float4(fbf[2]);
-            \\        const float4 t_3 = float4(fbf[3]);
-            \\        y = float4(
-            \\          fma(x.x, t_0.w, fma(p2.x, t_0.z, fma(p1.x, t_0.y, p0.x * t_0.x))),
-            \\          fma(x.y, t_1.w, fma(p2.y, t_1.z, fma(p1.y, t_1.y, p0.y * t_1.x))),
-            \\          fma(x.z, t_2.w, fma(p2.z, t_2.z, fma(p1.z, t_2.y, p0.z * t_2.x))),
-            \\          fma(x.w, t_3.w, fma(p2.w, t_3.z, fma(p1.w, t_3.y, p0.w * t_3.x))));
-            \\      }
-            \\      y *= 1.f / (1.f + metal::precise::exp(-y));
-            \\      if (c_sg < 4u)
-            \\        y *= (c_sg == 0u ? 0.08838834764831845f : 1.f) * metal::precise::rsqrt(simd_sum(dot(y, y)) + 1.e-6f);
-            \\      vec[dt][c_tid] = y;
-            \\      reinterpret_cast<device float4*>(z)[size_t(t) * stride + c] = y;
             \\    }
-            \\  }
-            \\  // Compute decay/betas and mirror packed gates slice for Replay.
-            \\  if (sg == sg_stride - 1u && lane < tb) {
-            \\    const uint t = t0 + lane;
-            \\    const size_t p_row = size_t(t) * size_t(H) * 772u;
-            \\    const float x_d = float(packed_in[p_row + size_t(H) * 768u + head]) + bias[head];
-            \\    float g = -metal::precise::exp(alog[head]) * (x_d > 20.f ? x_d : metal::precise::log(1.f + metal::precise::exp(x_d)));
-            \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
-            \\    const size_t b_base = p_row + size_t(H) * 769u + head * 3u;
-            \\    dec_beta[lane] = float4(
-            \\      metal::precise::exp(g),
-            \\      1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 0u]))),
-            \\      1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 1u]))),
-            \\      1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 2u]))));
-            \\    *reinterpret_cast<device bfloat4*>(gates + size_t(t) * size_t(H) * 4u + head * 4u) =
-            \\      *reinterpret_cast<const device bfloat4*>(packed_in + p_row + size_t(H) * 768u + head * 4u);
-            \\  }
-            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-            \\  for (uint idx = sg; idx < 32u; idx += sg_stride) {
-            \\    const uint row0 = 2u * idx, i0 = head * 64u + row0, i1 = i0 + 1u;
-            \\    const device float4* src4 = reinterpret_cast<const device float4*>(t0 == 0u ? state : post);
-            \\    float4 s0 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i0) * 32u + lane];
-            \\    float4 s1 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i1) * 32u + lane];
-            \\    const uint v_slot = row0 >> 2u;
-            \\    const uint c0 = row0 & 3u, c1 = c0 + 1u;
-            \\    for (uint dt = 0u; dt < tb; ++dt) {
-            \\      const float4 db = dec_beta[dt];
-            \\      s0 *= db.x;
-            \\      s1 *= db.x;
-            \\      #pragma clang loop unroll(full)
-            \\      for (uint h = 0u; h < 3u; ++h) {
-            \\        const float4 key = vec[dt][32u + 32u * h + lane];
-            \\        const float4 vv = vec[dt][128u + 16u * h + v_slot];
-            \\        const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
-            \\        const float d0 = (vv[c0] - simd_sum(dot(s0, key))) * bh;
-            \\        const float d1 = (vv[c1] - simd_sum(dot(s1, key))) * bh;
-            \\        s0 = fma(key, float4(d0), s0);
-            \\        s1 = fma(key, float4(d1), s1);
-            \\      }
-            \\      const float4 qv = vec[dt][lane];
-            \\      const float2 pair = float2(simd_sum(dot(s0, qv)), simd_sum(dot(s1, qv)));
-            \\      if (!lane) values[dt][idx] = pair;
+            \\    // Compute decay/betas and mirror packed gates slice for Replay.
+            \\    if (sg == sg_stride - 1u && lane < tb) {
+            \\      const uint t = t0 + lane;
+            \\      const size_t p_row = size_t(t) * size_t(H) * 772u;
+            \\      const float x_d = float(packed_in[p_row + size_t(H) * 768u + head]) + bias[head];
+            \\      float g = -metal::precise::exp(alog[head]) * (x_d > 20.f ? x_d : metal::precise::log(1.f + metal::precise::exp(x_d)));
+            \\      if (BOUNDED) g = max(g, as_type<float>(LOWER));
+            \\      const size_t b_base = p_row + size_t(H) * 769u + head * 3u;
+            \\      dec_beta[lane] = float4(
+            \\        metal::precise::exp(g),
+            \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 0u]))),
+            \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 1u]))),
+            \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 2u]))));
+            \\      *reinterpret_cast<device bfloat4*>(gates + size_t(t) * size_t(H) * 4u + head * 4u) =
+            \\        *reinterpret_cast<const device bfloat4*>(packed_in + p_row + size_t(H) * 768u + head * 4u);
             \\    }
-            \\    device float4* post4 = reinterpret_cast<device float4*>(post);
-            \\    post4[size_t(i0) * 32u + lane] = s0;
-            \\    post4[size_t(i1) * 32u + lane] = s1;
-            \\  }
-            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-            \\  if (sg < tb) {
-            \\    const uint t = t0 + sg;
-            \\    const uint c = head * 32u + lane;
-            \\    const size_t i = size_t(t) * size_t(H) * 32u + c;
-            \\    const size_t off = (size_t(t) * 386u + 352u) * size_t(H) + c;
-            \\    const device bfloat16_t* wo_gate = packed_in;
-            \\    float2 y = values[sg][lane];
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    for (uint idx = sg; idx < 32u; idx += sg_stride) {
+            \\      const uint row0 = 2u * idx, i0 = head * 64u + row0, i1 = i0 + 1u;
+            \\      const device float4* src4 = reinterpret_cast<const device float4*>(t0 == 0u ? state : post);
+            \\      float4 s0 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i0) * 32u + lane];
+            \\      float4 s1 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i1) * 32u + lane];
+            \\      const uint v_slot = row0 >> 2u;
+            \\      const uint c0 = row0 & 3u, c1 = c0 + 1u;
+            \\      for (uint dt = 0u; dt < tb; ++dt) {
+            \\        const float4 db = dec_beta[dt];
+            \\        s0 *= db.x;
+            \\        s1 *= db.x;
+            \\        #pragma clang loop unroll(full)
+            \\        for (uint h = 0u; h < 3u; ++h) {
+            \\          const float4 key = vec[dt][32u + 32u * h + lane];
+            \\          const float4 vv = vec[dt][128u + 16u * h + v_slot];
+            \\          const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+            \\          const float d0 = (vv[c0] - simd_sum(dot(s0, key))) * bh;
+            \\          const float d1 = (vv[c1] - simd_sum(dot(s1, key))) * bh;
+            \\          s0 = fma(key, float4(d0), s0);
+            \\          s1 = fma(key, float4(d1), s1);
+            \\        }
+            \\        const float4 qv = vec[dt][lane];
+            \\        const float2 pair = float2(simd_sum(dot(s0, qv)), simd_sum(dot(s1, qv)));
+            \\        if (!lane) values[dt][idx] = pair;
+            \\      }
+            \\      device float4* post4 = reinterpret_cast<device float4*>(post);
+            \\      post4[size_t(i0) * 32u + lane] = s0;
+            \\      post4[size_t(i1) * 32u + lane] = s1;
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    if (sg < tb) {
+            \\      const uint t = t0 + sg;
+            \\      const uint c = head * 32u + lane;
+            \\      const size_t i = size_t(t) * size_t(H) * 32u + c;
+            \\      const size_t off = (size_t(t) * 386u + 352u) * size_t(H) + c;
+            \\      const device bfloat16_t* wo_gate = packed_in;
+            \\      float2 y = values[sg][lane];
             ++ "\n" ++ gdp.gate_body ++ "\n" ++
+                \\    }
+                \\    if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
                 \\  }
-                \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\} else {
+                \\  const uint p_stride = H * 193u;
+                \\  const device bfloat4* p4 = reinterpret_cast<const device bfloat4*>(packed_in);
+                \\  const device float4* h4 = reinterpret_cast<const device float4*>(hist);
+                \\  const device float4* state4 = reinterpret_cast<const device float4*>(state);
+                \\  device float4* post4 = reinterpret_cast<device float4*>(post);
+                \\  threadgroup float4 vec[8][176];
+                \\  threadgroup float2 values[8][32];
+                \\  threadgroup float4 dec_beta[8];
+                \\  float4 s0_reg = float4(0.f), s1_reg = float4(0.f);
+                \\  if (sg_stride == 32u && !COLD) {
+                \\    const uint i0 = head * 64u + 2u * sg;
+                \\    s0_reg = state4[size_t(i0) * 32u + lane];
+                \\    s1_reg = state4[size_t(i0 + 1u) * 32u + lane];
+                \\  }
+                \\  const float rate = -metal::precise::exp(alog[head]);
+                \\  const float dt_bias = bias[head];
+                \\  for (uint t0 = 0u; t0 < T; t0 += 8u) {
+                \\    const uint tb = min(8u, T - t0);
+                \\    // Parallel causal conv across up to 8 tokens in the tile (6 SIMD groups per token).
+                \\    for (uint g_idx = sg; g_idx < tb * 6u; g_idx += sg_stride) {
+                \\      const uint dt = g_idx / 6u;
+                \\      const uint c_sg = g_idx - dt * 6u;
+                \\      const uint c_tid = c_sg * 32u + lane;
+                \\      if (c_tid < 176u) {
+                \\        const uint t = t0 + dt;
+                \\        const uint c = c_tid < 32u ? head * 32u + c_tid
+                \\                     : c_tid < 128u ? H * 32u + head * 96u + (c_tid - 32u)
+                \\                     : H * 128u + head * 48u + (c_tid - 128u);
+                \\        const float4 p0 = t < 3u ? (COLD ? float4(0.f) : h4[size_t(t) * stride + c]) : float4(p4[size_t(t - 3u) * p_stride + c]);
+                \\        const float4 p1 = t < 2u ? (COLD ? float4(0.f) : h4[size_t(t + 1u) * stride + c]) : float4(p4[size_t(t - 2u) * p_stride + c]);
+                \\        const float4 p2 = t < 1u ? (COLD ? float4(0.f) : h4[size_t(t + 2u) * stride + c]) : float4(p4[size_t(t - 1u) * p_stride + c]);
+                \\        const float4 x = float4(p4[size_t(t) * p_stride + c]);
+                \\        {
+                \\          device float4* hs4 = reinterpret_cast<device float4*>(hist_seq) + size_t(t) * 3u * stride + c;
+                \\          hs4[0] = p0;
+                \\          hs4[stride] = p1;
+                \\          hs4[2u * stride] = p2;
+                \\        }
+                \\        if (t + 1u == T) {
+                \\          device float4* ph4 = reinterpret_cast<device float4*>(post_hist) + c;
+                \\          ph4[0] = p1;
+                \\          ph4[stride] = p2;
+                \\          ph4[2u * stride] = x;
+                \\        }
+                \\        float4 ft0, ft1, ft2, ft3;
+                \\        if ((reinterpret_cast<size_t>(filter) & 15u) == 0u) {
+                \\          const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2u * c;
+                \\          const uint4 f0 = fptr[0];
+                \\          const uint4 f1 = fptr[1];
+                \\          ft0 = float4(as_type<bfloat4>(f0.xy));
+                \\          ft1 = float4(as_type<bfloat4>(f0.zw));
+                \\          ft2 = float4(as_type<bfloat4>(f1.xy));
+                \\          ft3 = float4(as_type<bfloat4>(f1.zw));
+                \\        } else {
+                \\          const device bfloat4* fbf = reinterpret_cast<const device bfloat4*>(filter) + 4u * c;
+                \\          ft0 = float4(fbf[0]);
+                \\          ft1 = float4(fbf[1]);
+                \\          ft2 = float4(fbf[2]);
+                \\          ft3 = float4(fbf[3]);
+                \\        }
+                \\        const float4 w0 = float4(ft0.x, ft1.x, ft2.x, ft3.x);
+                \\        const float4 w1 = float4(ft0.y, ft1.y, ft2.y, ft3.y);
+                \\        const float4 w2 = float4(ft0.z, ft1.z, ft2.z, ft3.z);
+                \\        const float4 w3 = float4(ft0.w, ft1.w, ft2.w, ft3.w);
+                \\        float4 y = fma(x, w3, fma(p2, w2, fma(p1, w1, p0 * w0)));
+                \\        y *= 1.f / (1.f + metal::precise::exp(-y));
+                \\        if (c_sg < 4u)
+                \\          y *= (c_sg == 0u ? 0.08838834764831845f : 1.f) * metal::precise::rsqrt(simd_sum(dot(y, y)) + 1.e-6f);
+                \\        vec[dt][c_tid] = y;
+                \\        reinterpret_cast<device float4*>(z)[size_t(t) * stride + c] = y;
+                \\      }
+                \\    }
+                \\    // Compute decay/betas and mirror packed gates slice for Replay.
+                \\    if (sg == sg_stride - 1u && lane < tb) {
+                \\      const uint t = t0 + lane;
+                \\      const size_t p_row = size_t(t) * size_t(H) * 772u;
+                \\      const float x_d = float(packed_in[p_row + size_t(H) * 768u + head]) + dt_bias;
+                \\      float g = rate * (x_d > 20.f ? x_d : metal::precise::log(1.f + metal::precise::exp(x_d)));
+                \\      if (BOUNDED) g = max(g, as_type<float>(LOWER));
+                \\      const size_t b_base = p_row + size_t(H) * 769u + size_t(head) * 3u;
+                \\      dec_beta[lane] = float4(
+                \\        metal::precise::exp(g),
+                \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 0u]))),
+                \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 1u]))),
+                \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 2u]))));
+                \\      *reinterpret_cast<device bfloat4*>(gates + size_t(t) * size_t(H) * 4u + size_t(head) * 4u) =
+                \\        *reinterpret_cast<const device bfloat4*>(packed_in + p_row + size_t(H) * 768u + size_t(head) * 4u);
+                \\    }
+                \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\    if (sg_stride == 32u) {
+                \\      const uint row0 = 2u * sg;
+                \\      const uint v_slot = row0 >> 2u;
+                \\      const uint c0 = row0 & 3u, c1 = c0 + 1u;
+                \\      for (uint dt = 0u; dt < tb; ++dt) {
+                \\        const float4 db = dec_beta[dt];
+                \\        s0_reg *= db.x;
+                \\        s1_reg *= db.x;
+                \\        #pragma clang loop unroll(full)
+                \\        for (uint h = 0u; h < 3u; ++h) {
+                \\          const float4 key = vec[dt][32u + 32u * h + lane];
+                \\          const float4 vv = vec[dt][128u + 16u * h + v_slot];
+                \\          const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+                \\          const float d0 = (vv[c0] - simd_sum(dot(s0_reg, key))) * bh;
+                \\          const float d1 = (vv[c1] - simd_sum(dot(s1_reg, key))) * bh;
+                \\          s0_reg = fma(key, float4(d0), s0_reg);
+                \\          s1_reg = fma(key, float4(d1), s1_reg);
+                \\        }
+                \\        const float4 qv = vec[dt][lane];
+                \\        const float2 pair = float2(simd_sum(dot(s0_reg, qv)), simd_sum(dot(s1_reg, qv)));
+                \\        if (!lane) values[dt][sg] = pair;
+                \\      }
+                \\    } else {
+                \\      for (uint idx = sg; idx < 32u; idx += sg_stride) {
+                \\        const uint row0 = 2u * idx, i0 = head * 64u + row0, i1 = i0 + 1u;
+                \\        const device float4* src4 = t0 == 0u ? state4 : post4;
+                \\        float4 s0 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i0) * 32u + lane];
+                \\        float4 s1 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i1) * 32u + lane];
+                \\        const uint v_slot = row0 >> 2u;
+                \\        const uint c0 = row0 & 3u, c1 = c0 + 1u;
+                \\        for (uint dt = 0u; dt < tb; ++dt) {
+                \\          const float4 db = dec_beta[dt];
+                \\          s0 *= db.x;
+                \\          s1 *= db.x;
+                \\          #pragma clang loop unroll(full)
+                \\          for (uint h = 0u; h < 3u; ++h) {
+                \\            const float4 key = vec[dt][32u + 32u * h + lane];
+                \\            const float4 vv = vec[dt][128u + 16u * h + v_slot];
+                \\            const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+                \\            const float d0 = (vv[c0] - simd_sum(dot(s0, key))) * bh;
+                \\            const float d1 = (vv[c1] - simd_sum(dot(s1, key))) * bh;
+                \\            s0 = fma(key, float4(d0), s0);
+                \\            s1 = fma(key, float4(d1), s1);
+                \\          }
+                \\          const float4 qv = vec[dt][lane];
+                \\          const float2 pair = float2(simd_sum(dot(s0, qv)), simd_sum(dot(s1, qv)));
+                \\          if (!lane) values[dt][idx] = pair;
+                \\        }
+                \\        post4[size_t(i0) * 32u + lane] = s0;
+                \\        post4[size_t(i1) * 32u + lane] = s1;
+                \\      }
+                \\    }
+                \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\    if (sg < tb) {
+                \\      const uint t = t0 + sg;
+                \\      const uint c = head * 32u + lane;
+                \\      const size_t i = size_t(t) * size_t(H) * 32u + c;
+                \\      const size_t off = (size_t(t) * 386u + 352u) * size_t(H) + c;
+                \\      const device bfloat16_t* wo_gate = packed_in;
+                \\      float2 y = values[sg][lane];
+            ++ "\n" ++ gdp.gate_body ++ "\n" ++
+                \\    }
+                \\    if (t0 + 8u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\  }
+                \\  if (sg_stride == 32u) {
+                \\    const uint i0 = head * 64u + 2u * sg;
+                \\    post4[size_t(i0) * 32u + lane] = s0_reg;
+                \\    post4[size_t(i0 + 1u) * 32u + lane] = s1_reg;
+                \\  }
                 \\}
             ,
         };

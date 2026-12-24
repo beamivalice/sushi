@@ -360,6 +360,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     if (std.c.getenv("SUSHI_M5_P1_UP_NSG")) |v| d.add("SUSHI_M5_P1_UP_NSG", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_DOWN_NSG")) |v| d.add("SUSHI_M5_P1_DOWN_NSG", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_SPLITK")) |v| d.add("SUSHI_M5_P1_SPLITK", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_GDP_TRACE_TILE8")) |v| d.add("SUSHI_M5_GDP_TRACE_TILE8", std.mem.span(v));
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
     return d.hex();
@@ -721,6 +722,7 @@ test "mistral5 coolerPipelineScope separates expert_cache_slots, float specializ
         "SUSHI_M5_P1_UP_NSG",
         "SUSHI_M5_P1_DOWN_NSG",
         "SUSHI_M5_P1_SPLITK",
+        "SUSHI_M5_GDP_TRACE_TILE8",
         "SUSHI_TRELLIS_M16_F16",
         "SUSHI_TRELLIS_PAIR_NSG",
         "SUSHI_TRELLIS_DOWN_NSG",
