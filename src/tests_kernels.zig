@@ -37,6 +37,7 @@ comptime {
 test {
     _ = @import("affine_int8_nax.zig");
     _ = @import("attn_kernels.zig");
+    _ = @import("dense_linear.zig");
     _ = @import("expert_bf16_kernels.zig");
     _ = @import("fast6_dense.zig");
     _ = @import("fast8_dense.zig");
@@ -48,6 +49,7 @@ test {
     _ = @import("metal.zig");
     _ = @import("metal_def.zig");
     _ = @import("nax_gate.zig");
+    _ = @import("qad_int4.zig");
     _ = @import("tensor.zig");
     _ = @import("tensor_pages.zig");
     _ = @import("tensor_util.zig");
