@@ -1,0 +1,2395 @@
+//! Hy4.1-Flash's forward, composed from the engine's existing ops (`tensor_ops.Ops`) on Sushi 2.0 Cooler.
+//! stream when served and on the CPU stream against the oracle (tests/dump_hy4_fixtures.py). Each piece takes
+//! the release's own tensors by their checkpoint names (docs/hy4-flash-arch.md#the-forward-component-by-component).
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
+const hck = @import("../hc_kernels.zig");
+const sparse = @import("../sparse_select.zig");
+const Arr = api.Arr;
+const hy4_stq = @import("hy4_stq.zig");
+const hy4_absorb = @import("hy4_absorb.zig");
+const hy4_attn = @import("hy4_attn.zig");
+const hy4_rope = @import("hy4_rope.zig");
+const hy4_norm = @import("hy4_norm.zig");
+const hy4_chain = @import("hy4_chain.zig");
+const hy4_engram_gate = @import("hy4_engram_gate.zig");
+const hy4_route = @import("hy4_route.zig");
+const hy4_row = @import("hy4_row.zig");
+const hy4_hc = @import("hy4_hc.zig");
+const hy4_index = @import("hy4_index.zig");
+const hy4_front = @import("hy4_front.zig");
+const router_pf_nax = @import("../router_pf_nax.zig");
+/// A trunk linear: the stored weight, or an STQ pack's trellis bank (`hy4_stq`).
+pub const Lin = hy4_stq.Lin;
+
+/// One hyper-connection mix's tensors: `hc_fn` [2n, n·D], `hc_base` [2n], `hc_scale` [2] (f32 in the release).
+pub const Mix = struct { fn_: Arr, base: Arr, scale: Arr };
+
+/// What a mix gives: `post` [T, n], the weight each stream takes of the sublayer's output, and `x` [T, D], the
+/// collapsed row the sublayer reads.
+pub const Mixed = struct { post: Arr, x: Arr };
+
+/// What a calibration tap reads, by the linears that read it.
+pub const TapKind = enum {
+    /// The input norm's output [T, D]: q_a, kv_a, the attention gate, the indexer's token_key and head_weight.
+    attn_in,
+    /// `q_resid` [T, q_lora]: q_b and the indexer's query.
+    q_lora,
+    /// The normed latent [T, latent]: kv_b's k and v halves (absorbed).
+    kv_latent,
+    /// The gated attention [T, heads·v], one call per attention span of rows: o.
+    o_in,
+    /// The FFN norm's output [T, D]: lat_down, the router, the shared expert's gate and up; layer 0's dense gate and up.
+    ffn_in,
+    /// The routed experts' input `lat` [T, latent] in f32 (BF16 values at `products` .bf16).
+    expert_in,
+    /// The routed sum in the latent [T, latent]: lat_up.
+    lat_up_in,
+    /// The shared expert's SwiGLU [T, I] (layer 0's dense one [T, dense I]): its down.
+    shared_act,
+    /// The concatenated normed head rows `u` [T, heads·hd]: Engram's value_w and key_w.
+    engram_in,
+    /// The final norm's output on every row [T, D], whatever is read out: lm_head.
+    head_in,
+};
+
+/// Reads a forward without changing it. Arrays are valid for the call only; a sink that keeps one copies it.
+pub const Tap = struct {
+    ctx: *anyopaque,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) anyerror!void,
+    /// The router's picks (host, [T·k] expert ids, row-major) and the weights [T, k] f32 the layer applies.
+    routes: *const fn (ctx: *anyopaque, layer: usize, picks: []const u32, weights: Arr) anyerror!void,
+    /// The routed experts' down input `act` [P, I] as down reads it (BF16 at `products` .bf16, else f32; unweighted: the
+    /// weight applies after down), and each row's expert id (host, [P]). A layer may call it once per group or block.
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts: []const u32) anyerror!void,
+};
+
+/// The tap and the layer a piece of the forward runs for; null on the default path, which then makes no call of the
+/// tap's.
+pub const At = struct {
+    tap: *const Tap,
+    layer: usize,
+
+    pub fn input(at: ?At, kind: TapKind, x: Arr) !void {
+        if (at) |a| try a.tap.input(a.tap.ctx, a.layer, kind, x);
+    }
+};
+
+/// The iHC pre/post mix over the `n` streams `h` [T, n, D] (transformers `HYV4HyperConnection`, llama.cpp `hc_mixes`):
+/// `m = (flat · fnᵀ) · rsqrt(mean(flat²) + ε_norm)` over `flat` = the streams side by side in f32;
+/// `pre = σ(m[:n]·s₀ + b[:n]) + ε`, `post = magnitude·σ(m[n:]·s₁ + b[n:]) + ε`, `x = Σ_c pre_c · h_c`.
+pub fn mix(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32) !Mixed {
+    const shape = api.getShape(h);
+    const t = shape[0];
+    const d = shape[2];
+    const flat = try o.cast(try o.reshape(h, &.{ t, n * d }), .float32);
+    const mixes = try o.binary(.mul, try o.binary(.mm, flat, try o.transpose(try o.cast(w.fn_, .float32), &.{ 1, 0 })), try rowRsqrt(o, flat, norm_eps));
+    const scale = try o.cast(w.scale, .float32);
+    const base = try o.cast(w.base, .float32);
+    const pre_logit = try o.binary(.add, try o.binary(.mul, try o.slice(mixes, 1, 0, n), try o.slice(scale, 0, 0, 1)), try o.slice(base, 0, 0, n));
+    const post_logit = try o.binary(.add, try o.binary(.mul, try o.slice(mixes, 1, n, 2 * n), try o.slice(scale, 0, 1, 2)), try o.slice(base, 0, n, 2 * n));
+    const epsilon = try o.scalar(eps, .float32);
+    const pre = try o.binary(.add, try o.unary(.sigmoid, pre_logit), epsilon);
+    const post = try o.binary(.add, try o.binary(.mul, try o.unary(.sigmoid, post_logit), try o.scalar(magnitude, .float32)), epsilon);
+    return .{ .post = post, .x = try collapse(o, h, pre) };
+}
+
+
+
+fn hcKernels(o: *Ops) bool {
+    return api.streamIsGpu(o.s);
+}
+
+/// `mix`, then the collapsed row rms-normed by `norm_w`: on a GPU stream one mix kernel and one split, collapse and
+/// norm kernel, else the op chain.
+pub fn mixNorm(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Mixed {
+    if (!hcKernels(o)) {
+        const m = try mix(o, h, w, n, magnitude, eps, norm_eps);
+        return .{ .post = m.post, .x = try norm(o, m.x, norm_w, norm_eps) };
+    }
+    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const hf = try o.cast(h, .float32);
+    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+    if (hy4_hc.applies(o.s, hf, w.fn_, w.scale)) {
+        const r = try hy4_hc.mixNorm(o.s, try o.contiguous(hf), hw, k, norm_w);
+        return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
+    }
+    const z = try o.own(try hck.mixTiled(o.s, hf, hw, k, hck.hc_mix_tile));
+    const r = try hck.normIdentity(o.s, z, hf, norm_w, k);
+    _ = try o.own(r.pre);
+    return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
+}
+
+
+
+
+/// The most rows W_o finishes its own partials for: a block's last threadgroup to count in finishes every row alone, a
+/// tail that past three rows outweighs the partials the mix's threadgroups no longer re-read (hy4-flash-arch.md).
+pub const o_rows_max = @import("sushi_trellis").project_rows.COUNTED_ROWS_MAX;
+
+/// Whether `expandMixNormParts` (or `expandMixNormRows`) will take W_o's partials (or rows) for the streams `h`
+/// [rows, n, D] and the mix `w`, with W_o's `attn.o` and its norm: a caller asks before it makes them.
+pub fn oPartsReady(o: *Ops, h: Arr, w: Mix, attn: Attn) bool {
+    if (!hcKernels(o)) return false;
+    const b = attn.o.stq orelse return false;
+    const d = api.getShape(h)[api.getShape(h).len - 1];
+    const nd = api.dtype(attn.post_norm);
+    return hy4_hc.applies(o.s, h, w.fn_, w.scale) and @rem(d, 128) == 0 and d <= 3072 and b.outDim() == d and
+        api.size(attn.post_norm) == @as(usize, @intCast(d)) and (nd == .float32 or nd == .bfloat16);
+}
+
+/// `expandMixNorm(h, post, norm(W_o's rows))` from W_o's k-split partials `op` (`osplit` of them a row, `oPartsReady`),
+/// the finish and `attn.post_norm` in the mix's launch (`hy4_hc.mixExpandNormParts`): the same bytes, one launch fewer.
+pub fn expandMixNormParts(o: *Ops, h: Arr, post: Arr, op: Arr, osplit: c_int, attn: Attn, o_eps: f32, w: Mix, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
+    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+    const r = try hy4_hc.mixExpandNormParts(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), op, attn.o.stq.?.svh, osplit, attn.post_norm, o_eps, hw, k, norm_w);
+    return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+}
+
+/// `expandMixNormParts` from W_o's finished rows `y` [T, D] f32 (`OLeft.rows`), their norm in the mix's launch
+/// (`hy4_hc.mixExpandNormRows`): the same bytes.
+pub fn expandMixNormRows(o: *Ops, h: Arr, post: Arr, y: Arr, attn: Attn, o_eps: f32, w: Mix, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
+    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+    const r = try hy4_hc.mixExpandNormRows(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), y, attn.post_norm, o_eps, hw, k, norm_w);
+    return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+}
+
+/// `expandMixNorm` with the attention's `post_proj_norm` of `y` in the same launch on a GPU stream (`hy4_hc.expandNormMixNorm`).
+pub fn expandNormMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, y_norm_w: Arr, y_eps: f32, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
+    if (hcKernels(o)) {
+        const hf = try o.contiguous(try o.cast(h, .float32));
+        const pf = try o.contiguous(try o.cast(post, .float32));
+        if (hy4_hc.expandNormApplies(o.s, hf, pf, y, y_norm_w, w.fn_, w.scale)) {
+            const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+            const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+            const r = try hy4_hc.expandNormMixNorm(o.s, hf, pf, try o.contiguous(y), y_norm_w, y_eps, hw, k, norm_w);
+            return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+        }
+    }
+    return expandMixNorm(o, h, post, try norm(o, y, y_norm_w, y_eps), w, n, magnitude, eps, norm_eps, norm_w);
+}
+
+/// The streams after a sublayer's write-back `m` [T, n, D] and the next mix of them.
+pub const Expanded = struct { m: Arr, mixed: Mixed };
+
+pub fn expandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: OLeft, attn: Attn, o_eps: f32, w: Mix, hc: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
+    return switch (o_left) {
+        .parts => |osplit| expandMixNormParts(o, h, post, y, osplit, attn, o_eps, w, magnitude, eps, norm_eps, norm_w),
+        .rows => expandMixNormRows(o, h, post, y, attn, o_eps, w, magnitude, eps, norm_eps, norm_w),
+        .normed => expandMixNorm(o, h, post, y, w, hc, magnitude, eps, norm_eps, norm_w),
+    };
+}
+
+/// `expand(h, post, y)`, then `mixNorm` of it: on a GPU stream the expand rides the mix's launch.
+pub fn expandMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
+    if (!hcKernels(o)) {
+        const m = try expand(o, h, post, y);
+        return .{ .m = m, .mixed = try mixNorm(o, m, w, n, magnitude, eps, norm_eps, norm_w) };
+    }
+    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const hf = try o.cast(h, .float32);
+    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+    if (hy4_hc.applies(o.s, hf, w.fn_, w.scale) and api.dtype(y) == .float32) {
+        const r = try hy4_hc.mixExpandNorm(o.s, try o.contiguous(hf), try o.contiguous(y), try o.contiguous(try o.cast(post, .float32)), hw, k, norm_w);
+        return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+    }
+    const r = try hck.mixExpandIdentity(o.s, hf, y, try o.cast(post, .float32), hw, k, hck.hc_mix_tile);
+    const m = try o.own(r.m);
+    const z = try o.own(r.z);
+    const nr = try hck.normIdentity(o.s, z, m, norm_w, k);
+    _ = try o.own(nr.pre);
+    return .{ .m = m, .mixed = .{ .post = try o.own(nr.post), .x = try o.own(nr.h) } };
+}
+
+/// `head`, then the collapsed row rms-normed by `norm_w` (the final norm), as `mixNorm` runs it.
+pub fn headNorm(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32, norm_w: Arr) !Arr {
+    if (!hcKernels(o)) return norm(o, try head(o, h, w, n, eps, norm_eps), norm_w, norm_eps);
+    const k = try o.own(try hck.identityEps(norm_eps, eps, 1.0));
+    const hf = try o.cast(h, .float32);
+    const z = try o.own(try hck.mixTiled(o.s, hf, .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base }, k, hck.hc_mix_tile));
+    const r = try hck.headIdentity(o.s, z, hf, norm_w, k);
+    _ = try o.own(r.pre);
+    return o.own(r.h);
+}
+
+/// The head's collapse (`HYV4HyperHead`): one weight a stream, `pre = σ(m·s + b) + ε`, `x = Σ_c pre_c · h_c`; `hc_fn`
+/// [n, n·D], `hc_base` [n], `hc_scale` [1].
+pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) !Arr {
+    const shape = api.getShape(h);
+    const flat = try o.cast(try o.reshape(h, &.{ shape[0], n * shape[2] }), .float32);
+    const mixes = try o.binary(.mul, try o.binary(.mm, flat, try o.transpose(try o.cast(w.fn_, .float32), &.{ 1, 0 })), try rowRsqrt(o, flat, norm_eps));
+    const logit = try o.binary(.add, try o.binary(.mul, mixes, try o.cast(w.scale, .float32)), try o.cast(w.base, .float32));
+    const pre = try o.binary(.add, try o.unary(.sigmoid, logit), try o.scalar(eps, .float32));
+    return collapse(o, h, pre);
+}
+
+/// A sublayer's output `y` [T, D] written back into the streams: `h'_c = post_c · y + h_c`, in f32 (llama.cpp keeps
+/// the streams f32; transformers computes this sum in f32 too).
+pub fn expand(o: *Ops, h: Arr, post: Arr, y: Arr) !Arr {
+    if (hcKernels(o)) return o.own(try hck.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
+    const shape = api.getShape(post);
+    const yd = api.getShape(y);
+    const weighted = try o.binary(.mul, try o.reshape(post, &.{ shape[0], shape[1], 1 }), try o.reshape(try o.cast(y, .float32), &.{ yd[0], 1, yd[1] }));
+    return o.binary(.add, weighted, try o.cast(h, .float32));
+}
+
+/// `Σ_c w_c · h_c` over the stream axis, in f32: `w` [T, n], `h` [T, n, D].
+fn collapse(o: *Ops, h: Arr, w: Arr) !Arr {
+    const shape = api.getShape(w);
+    const weighted = try o.binary(.mul, try o.reshape(w, &.{ shape[0], shape[1], 1 }), try o.cast(h, .float32));
+    return o.reduce(weighted, 1, false, false);
+}
+
+/// `rsqrt(mean(x²) + ε)` a row, [T, 1]: the unweighted RMS norm's factor (`HYV4UnweightedRMSNorm`).
+fn rowRsqrt(o: *Ops, x: Arr, eps: f32) !Arr {
+    const mean = try o.reduce(try o.binary(.mul, x, x), -1, true, true);
+    return o.unary(.rsqrt, try o.binary(.add, mean, try o.scalar(eps, .float32)));
+}
+
+// ── norms, linears and the feed-forward ─────────────────────────────────────────────────────────────────────────────
+
+/// `RMSNorm_w(x)` (`HYV4RMSNorm`): `w ⊙ x · rsqrt(mean(x²) + ε)`, in f32.
+pub fn norm(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
+    return normAs(o, x, null, w, eps, .float32);
+}
+
+
+/// `norm(x + y, w, eps)` (`y` absent: of `x`; the add in f32) cast to `out_dt`.
+pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !Arr {
+    if (hy4_norm.applies(o.s, x, y, w)) return o.own(try hy4_norm.rows(o.s, x, y, w, eps, out_dt));
+    const v = if (y) |b| try o.binary(.add, try o.cast(x, .float32), try o.cast(b, .float32)) else x;
+    return o.cast(try o.rms(try o.cast(v, .float32), try o.cast(w, .float32), eps), out_dt);
+}
+
+/// The most of a weight a linear widens to f32 at once.
+pub var widen_block_bytes: u64 = default_widen_block_bytes;
+pub const default_widen_block_bytes: u64 = 64 << 20;
+
+
+/// `x · Wᵀ` for a linear's weight `W` [out, in], as f32. At `products` .bf16 a BF16 weight multiplies as stored: the rows rounded to BF16,
+/// the sums in f32 (MLX's BF16 product, as transformers' BF16 forward and llama.cpp's BF16 kernels take it), the result
+/// widened. Any other weight takes `linearF32`.
+pub fn linear(o: *Ops, x: Arr, lin: Lin) !Arr {
+    if (lin.stq) |b| return hy4_stq.apply(o, x, b);
+    // One row through a BF16 weight with the casts in the launch, the product's bytes.
+    const rows = api.getShape(x)[0];
+    if (rows >= 1 and rows <= joinedRowsMax() and hy4_row.appliesThru(o.s, x, lin.w)) return o.own(try hy4_row.rowsThru(o.s, x, lin.w));
+    return o.cast(try linearStored(o, x, lin), .float32);
+}
+
+/// `linear` before its widening, in the dtype its product rounds to: BF16 through a trellis bank or a BF16 weight at
+/// `.bf16`, else f32. Widening it is exact, so a caller may hold it narrow.
+pub fn linearStored(o: *Ops, x: Arr, lin: Lin) !Arr {
+    return linearStoredAs(o, x, lin, null);
+}
+
+/// `linearStored` with its product's kernel chosen as for `rows_as` rows on the engine (`matmulRowsAs`). A trellis
+/// bank's GEMM gives a row its bytes at any count past its rows arm (`trunk.matmul`), so it takes none.
+fn linearStoredAs(o: *Ops, x: Arr, lin: Lin, rows_as: ?c_int) !Arr {
+    if (lin.stq) |b| return hy4_stq.applyStored(o, x, b);
+    const w = lin.w;
+    if (api.dtype(w) != .bfloat16) return linearF32As(o, x, w, rows_as);
+    const rows = api.getShape(x)[0];
+    if (rows_as == null and rows >= 1 and rows <= verify_rows_max and hy4_row.appliesStored(o.s, x, w))
+        return o.own(try hy4_row.rowsStored(o.s, x, w));
+    return mmByRow(o, try o.cast(x, .bfloat16), try o.transpose(w, &.{ 1, 0 }), rows_as);
+}
+
+/// `x` cast to the dtype `linear` of `lin` reads it in, so a caller may hold it narrow.
+pub fn linearInput(o: *Ops, x: Arr, lin: Lin) !Arr {
+    return o.cast(x, linearInputDtype(lin));
+}
+
+/// The dtype `linearInput` gives `lin`'s rows.
+pub fn linearInputDtype(lin: Lin) api.Dtype {
+    const narrow = lin.stq != null or (api.dtype(lin.w) == .bfloat16);
+    return if (narrow) .bfloat16 else .float32;
+}
+
+/// `a · b` of matrices, on the engine with its kernel, tile and k split chosen as for `rows_as` rows of `a`.
+fn mmAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
+    const r = rows_as orelse return o.binary(.mm, a, b);
+    if (r < 2 or api.getShape(a)[0] <= r or !api.isStream(o.s)) return o.binary(.mm, a, b);
+    const out = try o.slot();
+    try api.check(api.engine.matmulRowsAs(out, a, b, @intCast(r)));
+    return out.*;
+}
+
+/// The widest block whose rows take their one-row step's shapes (a speculative verify).
+pub const verify_rows_max: c_int = @min(hy4_row.max_rows, hy4_absorb.max_rows);
+
+comptime {
+    if (@as(u32, @intCast(verify_rows_max)) != @import("hy4_config.zig").verify_rows_max) {
+        @compileError("hy4_config.verify_rows_max must match hy4_forward.verify_rows_max");
+    }
+}
+
+pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
+    if (slots == 0) return 0;
+    const block = @min(drafts + 1, @as(usize, @intCast(verify_rows_max)));
+    return @max(1, @min(block, cap / slots));
+}
+
+pub fn joinedRowsMax() c_int {
+    return @intCast(@import("../arch/sched.zig").hwJoinedRowsMax());
+}
+
+/// Whether a block (a verify block, or one span of a chunk) of `rows` rows takes the one-row shapes row by row, so
+/// each row's bytes are its decode step's. Every 2..8-row site asks this, by the span's own width.
+pub fn isVerifyBlock(rows: c_int) bool {
+    return rows >= 2 and rows <= verify_rows_max;
+}
+
+/// `a · b` with each of `a`'s rows its own one-row product up to `cap`, so a verify or joined row has the bytes its
+/// decode step has (MLX's kernel and tile change with the row count).
+fn mmByRowCap(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int, cap: c_int) !Arr {
+    const t = api.getShape(a)[0];
+    if (rows_as != null or t < 2 or t > cap) return mmAs(o, a, b, rows_as);
+    const tu: usize = @intCast(t);
+    var rows: [hy4_absorb.joined_max_rows]Arr = undefined;
+    for (0..tu) |r| {
+        const ri: c_int = @intCast(r);
+        rows[r] = try o.binary(.mm, try o.slice(a, 0, ri, ri + 1), b);
+    }
+    return o.concat(rows[0..tu], 0);
+}
+
+fn mmByRow(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
+    return mmByRowCap(o, a, b, rows_as, verify_rows_max);
+}
+
+/// `a · b` per head with each of `a`'s 2..8 rows its own one-row product: the absorb and value-out fallbacks when
+/// `hy4_absorb` does not serve.
+fn mmHeadsByRow(o: *Ops, a: Arr, b: Arr) !Arr {
+    const t = api.getShape(a)[1];
+    if (!isVerifyBlock(t)) return o.binary(.mm, a, b);
+    const tu: usize = @intCast(t);
+    var rows: [verify_rows_max]Arr = undefined;
+    for (0..tu) |r| {
+        const ri: c_int = @intCast(r);
+        rows[r] = try o.binary(.mm, try o.slice(a, 1, ri, ri + 1), b);
+    }
+    return o.concat(rows[0..tu], 1);
+}
+
+/// `mmHeadsByRow` with its rows computed as `rows_as`-row launches would compute them (`matmulRowsAs`), so a row's
+/// bytes do not depend on the span's width.
+fn mmHeadsAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
+    const r = rows_as orelse return mmHeadsByRow(o, a, b);
+    const t = api.getShape(a)[1];
+    if (r < 2 or t <= r or !api.isStream(o.s)) return mmHeadsByRow(o, a, b);
+    const full = t - @rem(t, r);
+    if (full == t) {
+        const out = try o.slot();
+        try api.check(api.engine.matmulRowsAs(out, a, b, @intCast(r)));
+        return out.*;
+    }
+    const whole = if (full > r) blk: {
+        const out = try o.slot();
+        try api.check(api.engine.matmulRowsAs(out, try o.slice(a, 1, 0, full), b, @intCast(r)));
+        break :blk out.*;
+    } else try mmHeadsByRow(o, try o.slice(a, 1, 0, full), b);
+    return o.concat(&.{ whole, try mmHeadsByRow(o, try o.slice(a, 1, full, t), b) }, 1);
+}
+
+/// `linearStored` of `x`'s rows as attention spans of `span` rows give each row its own span's launch: the whole spans
+/// in one launch, its product chosen as for one span, and a short last span in a launch of its own (a launch of a few
+/// rows takes the vector kernels, other sums).
+pub fn linearSpans(o: *Ops, x: Arr, lin: Lin, span: c_int) !Arr {
+    const t = api.getShape(x)[0];
+    if (t <= span) return linearStored(o, x, lin);
+    const full = t - @rem(t, span);
+    if (full == t) return linearStoredAs(o, x, lin, span);
+    const whole = if (full > span) try linearStoredAs(o, try o.slice(x, 0, 0, full), lin, span) else try linearStored(o, try o.slice(x, 0, 0, full), lin);
+    return o.concat(&.{ whole, try linearStored(o, try o.slice(x, 0, full, t), lin) }, 0);
+}
+
+/// `norm(linear(x, lin), w, eps)`, a trellis bank's finish and the norm in one dispatch where its launch serves it.
+pub fn linearNormed(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32) !Arr {
+    return linearNormedAs(o, x, lin, w, eps, .float32);
+}
+
+/// Whether a linear may take `x` as stored: a BF16 or plain weight, a BF16 input, or rows past the BF16 multi-row
+/// arm (`ROWS_NAX_BF16_MAX = 16`, where `17..32`-row `projectRowsI8` and wide GEMM natively consume/produce BF16);
+/// a `1..16`-row decode/verify/joined step through an STQ bank keeps its BF16 product in the launch.
+fn storedCheap(x: Arr, lin: Lin) bool {
+    return lin.stq == null or api.dtype(x) == .bfloat16 or api.getShape(x)[0] > @import("sushi_trellis").project_rows.ROWS_NAX_BF16_MAX;
+}
+
+fn linearNormedAs(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32, out_dt: api.Dtype) !Arr {
+    if (out_dt == .float32) if (lin.stq) |b| if (try hy4_stq.applyNormed(o, x, b, w, eps)) |y| return y;
+    if (api.streamIsGpu(o.s) and storedCheap(x, lin) and (lin.stq != null or api.getShape(x)[0] > 1))
+        return normAs(o, try linearStored(o, x, lin), null, w, eps, out_dt);
+    return normAs(o, try linear(o, x, lin), null, w, eps, out_dt);
+}
+
+/// `x · Wᵀ` in f32 throughout (f32 rows, the stored weight's values, f32 sums): the head (llama.cpp's f32 head), the
+/// router and the indexer, whose picks a rounding could move, and Engram. `W` is widened a block of output rows at a
+/// time, each in a scope of its own: a forward holds at most one block's f32 copy (`widen_block_bytes`).
+pub fn linearF32(o: *Ops, x: Arr, w: Arr) !Arr {
+    return linearF32As(o, x, w, null);
+}
+
+/// `linearF32` for prefill spans: rows past `hy4_row.max_rows` take the Steel GEMM path (`rows_as = t`) rather than
+/// `2x16` joined `hy4_row` chunking, so per-span `recalledAt(32)` and hoisted `indexPrepare(64..4096, span=32)` match
+/// bit-for-bit via 1-dispatch `matmulRowsAs` with zero 512-row cliff.
+fn linearF32Prefill(o: *Ops, x: Arr, w: Arr) !Arr {
+    const t = api.getShape(x)[0];
+    return linearF32As(o, x, w, if (t > hy4_row.max_rows) t else null);
+}
+
+/// `linearF32` over `x`'s rows in launches of `span` rows each (`linearF32As`), the tail its own: a row's bytes do not
+/// depend on how many rows run beside it.
+pub fn linearF32Spans(o: *Ops, x: Arr, w: Arr, span: c_int) !Arr {
+    const t = api.getShape(x)[0];
+    if (t <= span) return linearF32Prefill(o, x, w);
+    const full = t - @rem(t, span);
+    if (full == t) return linearF32As(o, x, w, span);
+    const whole = if (full > span) try linearF32As(o, try o.slice(x, 0, 0, full), w, span) else try linearF32Prefill(o, try o.slice(x, 0, 0, full), w);
+    return o.concat(&.{ whole, try linearF32Prefill(o, try o.slice(x, 0, full, t), w) }, 0);
+}
+
+fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
+    const shape = api.getShape(w);
+    const n: usize = @intCast(shape[0]);
+    const k: usize = @intCast(shape[1]);
+    const x32 = try o.cast(x, .float32);
+    const t = api.getShape(x32)[0];
+    // One row (up to `hy4_row.max_rows`) reads a BF16 weight as stored, with the widened product's bytes.
+    if ((rows_as == null or t == 1) and hy4_row.applies(o.s, x32, w)) return o.own(try hy4_row.rowF32(o.s, try o.contiguous(x32), w));
+    // At 17..32 joined rows (`rows_as == null`), chunk into at most 2 `hy4_row.max_rows` (16) slices so
+    // router/indexer/Engram/BF16-head stay bit-exact with 1-row solo decode without widening `w` to f32.
+    if (rows_as == null and t > hy4_row.max_rows and t <= joinedRowsMax()) {
+        const chunk = hy4_row.max_rows;
+        const max_chunks: usize = (@as(usize, @intCast(@import("sushi_trellis").project_rows.NAX_ROWS_MAX)) + @as(usize, @intCast(chunk)) - 1) / @as(usize, @intCast(chunk));
+        var ob: Ops = .{ .s = o.s };
+        defer ob.deinit();
+        const xc = try ob.contiguous(x32);
+        const head_x = try ob.slice(xc, 0, 0, chunk);
+        if (hy4_row.applies(o.s, head_x, w)) {
+            var parts: [max_chunks]Arr = undefined;
+            var n_parts: usize = 0;
+            var r0: c_int = 0;
+            while (r0 < t) : (r0 += chunk) {
+                const r1 = @min(t, r0 + chunk);
+                const sl = if (r0 == 0) head_x else try ob.slice(xc, 0, r0, r1);
+                parts[n_parts] = try ob.own(try hy4_row.rowF32(o.s, try ob.contiguous(sl), w));
+                n_parts += 1;
+            }
+            return o.own(try ob.result(try ob.concat(parts[0..n_parts], 0)));
+        }
+    }
+    const by_row_cap: c_int = @min(joinedRowsMax(), hy4_row.max_rows);
+    var per: usize = @max(1, widen_block_bytes / (k * 4));
+    if (per >= n) {
+        var ob: Ops = .{ .s = o.s };
+        defer ob.deinit();
+        const wf = try ob.cast(w, .float32);
+        return o.own(try ob.result(try mmByRowCap(&ob, x32, try ob.transpose(wf, &.{ 1, 0 }), rows_as, by_row_cap)));
+    }
+    const max_blocks = 128;
+    if ((n + per - 1) / per > max_blocks) per = (n + max_blocks - 1) / max_blocks;
+    var parts: [max_blocks]Arr = undefined;
+    var count: usize = 0;
+    var r0: usize = 0;
+    while (r0 < n) : (r0 += per) {
+        const r1 = @min(n, r0 + per);
+        var ob: Ops = .{ .s = o.s };
+        defer ob.deinit();
+        const wb = try ob.cast(try ob.slice(w, 0, @intCast(r0), @intCast(r1)), .float32);
+        parts[count] = try o.own(try ob.result(try mmByRowCap(&ob, x32, try ob.transpose(wb, &.{ 1, 0 }), rows_as, by_row_cap)));
+        count += 1;
+    }
+    return o.concat(parts[0..count], -1);
+}
+
+/// Whether a GPU stream runs Hy4's small f32 chains as `hy4_chain`'s one launch each rather than the ops. A test seam:
+/// both give the same bytes.
+
+/// A SwiGLU block's three linears.
+pub const Swiglu = struct { gate: Lin, up: Lin, down: Lin };
+
+/// A wide chunk's trellis SwiGLU with its finishes, the SwiGLU and the down bank's prepare in one launch
+/// (`hy4_chain.swigluFinishPrepare`); null where it does not serve (a tap, a narrow chunk, a BF16 bank).
+const PreparedDown = union(enum) {
+    f16: Arr,
+    i8: @import("sushi_trellis").kernels.PreparedI8,
+};
+
+fn swigluPreparedDown(o: *Ops, x: Arr, w: Swiglu, at: ?At) !?PreparedDown {
+    // The stream query comes first: a reading tap makes the untapped forward's MLX calls.
+    if (!api.streamIsGpu(o.s) or at != null) return null;
+    const gb = w.gate.stq orelse return null;
+    const ub = w.up.stq orelse return null;
+    const db = w.down.stq orelse return null;
+    if (!hy4_stq.wideInnerApplies(x, gb) or !hy4_stq.wideInnerApplies(x, ub) or gb.outDim() != ub.outDim() or gb.outDim() != db.inDim()) return null;
+    if (hy4_stq.bankInt8Serves(gb) and hy4_stq.bankInt8Serves(ub) and hy4_stq.bankInt8Serves(db)) {
+        const g_inner = try hy4_stq.applyInnerI8(o, x, gb);
+        const u_inner = try hy4_stq.applyInnerI8(o, x, ub);
+        const p = try hy4_chain.swigluFinishPrepareI8(o.s, g_inner, gb.svh, u_inner, ub.svh, db.suh);
+        const q = blk: {
+            errdefer api.free(p[1]);
+            break :blk try o.own(p[0]);
+        };
+        return .{ .i8 = .{ .q = q, .scales = try o.own(p[1]) } };
+    }
+    const g_inner = try hy4_stq.applyInner(o, x, gb);
+    const u_inner = try hy4_stq.applyInner(o, x, ub);
+    return .{ .f16 = try o.own(try hy4_chain.swigluFinishPrepare(o.s, g_inner, gb.svh, u_inner, ub.svh, db.suh)) };
+}
+
+fn applyPreparedDown(o: *Ops, prep: PreparedDown, b: hy4_stq.Bank) !Arr {
+    return switch (prep) {
+        .f16 => |a| hy4_stq.applyPreparedStored(o, a, b),
+        .i8 => |p| hy4_stq.applyPreparedStoredI8(o, p, b),
+    };
+}
+
+/// `down(silu(gate·x) ⊙ up·x)`: the dense layer's FFN and the shared expert (`HYV4FlashMLP`, before its norm).
+pub fn swiglu(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
+    if (try swigluPreparedDown(o, x, w, at)) |prep| return o.cast(try applyPreparedDown(o, prep, w.down.stq.?), .float32);
+    return linear(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down);
+}
+
+fn swigluStored(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
+    if (try swigluPreparedDown(o, x, w, at)) |prep| return applyPreparedDown(o, prep, w.down.stq.?);
+    return linearStored(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down);
+}
+
+/// `norm(swiglu(x, w), norm_w, eps)`: the dense layer's FFN and its `post_fc2_norm` (`linearNormed`).
+pub fn swigluNormed(o: *Ops, x: Arr, w: Swiglu, norm_w: Arr, eps: f32, at: ?At) !Arr {
+    if (try swigluPreparedDown(o, x, w, at)) |prep| return normAs(o, try applyPreparedDown(o, prep, w.down.stq.?), null, norm_w, eps, .float32);
+    return linearNormed(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down, norm_w, eps);
+}
+
+/// `silu(gate·x) ⊙ up·x` in f32, the rows `down` reads: through trellis banks one launch where it serves
+/// (`hy4_stq.applySwiglu`), else the two linears and the SwiGLU's launch.
+pub fn swigluAct(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
+    return swigluActAs(o, x, w, .float32, at);
+}
+
+fn swigluActAs(o: *Ops, x: Arr, w: Swiglu, out_dt: api.Dtype, at: ?At) !Arr {
+    if (w.gate.stq) |gb| if (w.up.stq) |ub| if (try hy4_stq.applySwiglu(o, x, gb, ub)) |act| {
+        try At.input(at, .shared_act, act);
+        return act;
+    };
+    const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1 and at == null;
+    const stored = narrow and storedCheap(x, w.gate) and storedCheap(x, w.up);
+    const g = if (stored) try linearStored(o, x, w.gate) else try linear(o, x, w.gate);
+    const u = if (stored) try linearStored(o, x, w.up) else try linear(o, x, w.up);
+    const act = if (hy4_chain.swigluApplies(o.s, g, u))
+        try o.own(try hy4_chain.swigluAs(o.s, g, u, if (narrow) out_dt else .float32))
+    else
+        try o.binary(.mul, try o.silu(try o.cast(g, .float32)), try o.cast(u, .float32));
+    try At.input(at, .shared_act, act);
+    return act;
+}
+
+/// The router's tensors: `gate.weight` [E, D] and the f32 `e_score_correction_bias` [E].
+pub const Router = struct { weight: Arr, bias: Arr };
+
+/// The experts a row routes to and the weight each takes: `picks` [T, k] int32, `weights` [T, k] f32.
+pub const Routed = struct { picks: Arr, weights: Arr };
+
+/// `routeMapped` output: routed picks+weights and optional resident-stream slot indices.
+pub const MappedRoute = struct { routed: Routed, slots: ?Arr };
+
+/// `HYV4TopkRouter` (one group): `s = σ(x·Wᵀ)` in f32, the top `k` of `s + bias` picked, their unbiased `s`
+/// normalized to sum 1 and scaled by `scale` (3.998 in the release).
+pub fn route(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32) !Routed {
+    return (try routeMapped(o, x, w, k, scale, null)).routed;
+}
+
+/// `route`, and with `map` [E] int32 (a resident stream's slots) each pick's slot [T, k] uint32: on a GPU stream a
+/// decode row's picks, weights and slots are one launch past the logits (`hy4_route.pick`).
+pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) !MappedRoute {
+    const rows: usize = @intCast(api.getShape(x)[0]);
+    const logits: Arr = if (rows > 8)
+        if (try router_pf_nax.matmulRowMajor(o.s, x, w.weight, 9)) |nax| try o.own(nax) else try linearF32(o, x, w.weight)
+    else
+        try linearF32(o, x, w.weight);
+    if (hy4_route.applies(o.s, logits, w.bias, k)) {
+        const p = try hy4_route.pick(o.s, logits, w.bias, k, scale, map);
+        return .{ .routed = .{ .picks = try o.own(p.picks), .weights = try o.own(p.weights) }, .slots = if (p.slots) |sl| try o.own(sl) else null };
+    }
+    const r = try routeFrom(o, logits, w, k, scale);
+    return .{ .routed = r, .slots = if (map) |m| try o.cast(try o.take(m, try o.cast(r.picks, .int32), 0), .uint32) else null };
+}
+
+/// `w` with the cache-favoring pick's penalty `pen` (`--expert-cache-bias`, f32 [E]: 0 where the expert cache holds an
+/// expert, -n elsewhere) added to its bias, so a held expert within n of a missed one wins; the weights stay the
+/// unbiased scores. Null `pen` is `w` as it is.
+pub fn cacheBiased(o: *Ops, w: Router, pen: ?Arr) !Router {
+    const p = pen orelse return w;
+    return .{ .weight = w.weight, .bias = try o.binary(.add, try o.cast(w.bias, .float32), p) };
+}
+
+fn routeFrom(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
+    const scores = try o.unary(.sigmoid, logits);
+    const choice = try o.binary(.add, scores, try o.cast(w.bias, .float32));
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
+    const picks = try o.slice(order, 1, 0, k);
+    const picked = try o.own(try api.takeAlongAxis(scores, picks, -1));
+    const total = try o.binary(.add, try o.reduce(picked, -1, false, true), try o.scalar(1e-20, .float32));
+    const weights = try o.binary(.mul, try o.binary(.div, picked, total), try o.scalar(scale, .float32));
+    return .{ .picks = picks, .weights = weights };
+}
+
+/// A latent MoE layer's tensors (`HYV4FlashMoE`): the router, the fused banks `gate_up` [E, 2I, L] (gate rows first)
+/// and `down` [E, L, I], the latent `lat_down` [L, D] and `lat_up` [D, L], the shared expert and the combine norm.
+pub const Moe = struct {
+    router: Router,
+    gate_up: Arr,
+    down: Arr,
+    lat_down: Lin,
+    lat_up: Lin,
+    shared: Swiglu,
+    combine: Arr,
+};
+
+pub const MoeGeometry = struct { top_k: c_int, inter: c_int, scale: f32, swiglu_limit: f32, eps: f32 };
+
+/// The latent MoE over `x` [T, D] with every expert resident: route, read the picks, then `moeTail` over the banks by
+/// pick.
+pub fn moe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, at: ?At) !struct { y: Arr, routed: Routed } {
+    const r = try route(o, x, w.router, g.top_k, g.scale);
+    const picks = try hostPicks(gpa, o, r.picks, @intCast(api.getShape(w.router.weight)[0]));
+    defer gpa.free(picks);
+    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, picks, r.weights);
+    return .{ .y = try moeTail(gpa, o, x, w, g, r, w.gate_up, w.down, picks, at), .routed = r };
+}
+
+fn readHostPicks(o: *Ops, picks: Arr, result: ?u32, eval_always: bool) ![]const u32 {
+    const c = if (api.dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
+    if (eval_always or !api.isStream(o.s)) try api.eval(c);
+    return if (result) |experts| try api.hostResult(u32, c, experts) else try api.data(u32, c);
+}
+
+fn copyPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), raw: []const u32) ![]u32 {
+    out.clearRetainingCapacity();
+    try out.ensureTotalCapacity(gpa, raw.len);
+    out.items.len = raw.len;
+    @memcpy(out.items, raw);
+    return out.items;
+}
+
+/// The picks [T, k] as host ids, position-major. With `result` (the experts they index), a readback that steers no
+/// shape, made up in a dry recording: the resident route bounds the groups they make (`hy4_expert_mv.plan`). Without, a
+/// plain readback, which a dry recording refuses: a streamed route's groups follow the picks.
+pub fn hostPicks(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    const raw = try readHostPicks(o, picks, result, true);
+    const out = try gpa.alloc(u32, raw.len);
+    @memcpy(out, raw);
+    return out;
+}
+
+/// `hostPicks` writing into a reusable caller-owned `ArrayList(u32)` scratch buffer.
+pub fn hostPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, true));
+}
+
+/// Like `hostPicksInto`, but reads contiguous `uint32` picks directly and waits only on the pass that wrote `picks`
+/// (`core.hostRead` via `mlx.hostResult`), skipping `evalPoint` (`syncState`) so later submitted GPU passes
+/// (e.g. `lat_down` + `moeShared`) run concurrently with host SSD fills.
+pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, false));
+}
+
+/// The latent MoE after its route: `lat = x·lat_downᵀ`, the routed experts (`routedExperts`) over `rows` (host, [T·k]:
+/// each pick's row in `gate_up_bank` [S, 2I, L] and `down_bank` [S, L, I], the layer's banks by expert when resident,
+/// the expert stream's slots when streamed), `lat_up` back to D, the shared expert added, then the combine norm.
+pub fn moeTail(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, r: Routed, gate_up_bank: Arr, down_bank: Arr, rows: []const u32, at: ?At) !Arr {
+    const lat = try linear(o, x, w.lat_down);
+    try At.input(at, .expert_in, lat);
+    const tap: ?ExpertTap = if (at) |a| .{ .at = a, .experts = rows } else null;
+    const routed = try o.own(try routedExperts(gpa, o.s, lat, r.weights, null, rows, g, gate_up_bank, down_bank, tap));
+    return moeFinish(o, x, w, g, routed, at);
+}
+
+/// The shared expert alone, for callers that start it ahead of a host wait (`moeStqStreamed`).
+pub fn moeShared(o: *Ops, x: Arr, w: Moe, at: ?At) !Arr {
+    const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
+    return if (narrow and storedCheap(x, w.shared.down)) try swigluStored(o, x, w.shared, at) else try swiglu(o, x, w.shared, at);
+}
+
+/// The MoE after its routed sum `routed` (in the latent): out through W_lat_up, the shared expert added, the combine
+/// norm. The routed sum is linear in the picks, so a caller may build it from groups of picks.
+pub fn moeFinish(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?At) !Arr {
+    return (try moeFinishBack(o, x, w, g, routed, at, null)).y;
+}
+
+/// `moeFinish` reusing a precomputed `shared` expert output (from `moeShared`).
+pub fn moeFinishWithShared(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, shared: Arr, at: ?At) !Arr {
+    try At.input(at, .lat_up_in, routed);
+    const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
+    const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
+    return normAs(o, up, shared, w.combine, g.eps, .float32);
+}
+
+/// The next layer's attention mix and norm (`mixNorm`'s operands), which a layer's write-back may run in its launch.
+pub const NextMix = struct { mix: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr };
+
+/// The streams a layer's FFN output is written back into (`expand`): `h` [T, n, D] and the mix's `post` [T, n]; with
+/// `next`, the next layer's mix of the streams after it.
+pub const Back = struct { h: Arr, post: Arr, next: ?NextMix = null };
+
+/// A sublayer's output, or with `expanded` the streams after its write-back; `next` is `Back.next`'s mix of them when
+/// the launch ran it.
+pub const Fin = struct { y: Arr, expanded: bool, next: ?Mixed = null };
+
+/// Whether a layer's combine norm and write-back run the next layer's mix and norm in their launch (`hy4_hc.backMixNorm`)
+/// rather than the norm's launch and the mix's. A test seam: both give the same bytes.
+pub var back_mix_on = true;
+
+/// `moeFinish`, and with `back` on a GPU stream the write-back `expand(back.h, back.post, y)` in the combine norm's
+/// launch (`hy4_norm.rowsExpand`, `hc_ident_expand`'s arithmetic), the streams returned instead of `y`; with
+/// `back.next`, that launch also runs the next layer's `mixNorm` of them (`hy4_hc.backMixNorm`).
+pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?At, back: ?Back) !Fin {
+    try At.input(at, .lat_up_in, routed);
+    // The shared expert first: launches that finish themselves run in the order made, so it runs beside the routed
+    // experts rather than after W_lat_up.
+    const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
+    if (back) |b| if (narrow and hcKernels(o)) {
+        if (w.shared.down.stq) |db| if (w.lat_up.stq) |ub| if (hy4_stq.wideInnerApplies(routed, ub)) {
+            if (try swigluPreparedDown(o, x, w.shared, at)) |prep| {
+                const shared_in = switch (prep) {
+                    .f16 => |a| try hy4_stq.applyPreparedInner(o, a, db),
+                    .i8 => |p| try hy4_stq.applyPreparedInnerI8(o, p, db),
+                };
+                const up_in = if (hy4_stq.bankInt8Serves(ub)) try hy4_stq.applyInnerI8(o, routed, ub) else try hy4_stq.applyInner(o, routed, ub);
+                const h = try o.contiguous(try o.cast(b.h, .float32));
+                const post = try o.contiguous(try o.cast(b.post, .float32));
+                if (b.next) |nx| if (back_mix_on and hy4_hc.backInnerApplies(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, nx.mix.fn_, nx.mix.scale)) {
+                    const k = try o.own(try hck.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+                    const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
+                    const r = try hy4_hc.backMixNormInner(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, g.eps, hw, k, nx.norm_w);
+                    return .{ .y = try o.own(r.m.?), .expanded = true, .next = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+                };
+                if (hy4_norm.expandInnerApplies(o.s, up_in, ub.svh, shared_in, db.svh, w.combine, h, post))
+                    return .{ .y = try o.own(try hy4_norm.rowsExpandInner(o.s, up_in, ub.svh, shared_in, db.svh, w.combine, g.eps, h, post)), .expanded = true };
+            }
+        };
+    };
+    const shared = if (narrow and storedCheap(x, w.shared.down)) try swigluStored(o, x, w.shared, at) else try swiglu(o, x, w.shared, at);
+    const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
+    if (back) |b| if (hcKernels(o)) {
+        const h = try o.contiguous(try o.cast(b.h, .float32));
+        const post = try o.contiguous(try o.cast(b.post, .float32));
+        if (b.next) |nx| if (back_mix_on and hy4_hc.backApplies(o.s, h, post, up, shared, w.combine, nx.mix.fn_, nx.mix.scale)) {
+            const k = try o.own(try hck.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+            const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
+            const r = try hy4_hc.backMixNorm(o.s, h, post, up, shared, w.combine, g.eps, hw, k, nx.norm_w);
+            return .{ .y = try o.own(r.m.?), .expanded = true, .next = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+        };
+        if (hy4_norm.expandApplies(o.s, up, shared, w.combine, h, post))
+            return .{ .y = try o.own(try hy4_norm.rowsExpand(o.s, up, shared, w.combine, g.eps, h, post)), .expanded = true };
+    };
+    return .{ .y = try normAs(o, up, shared, w.combine, g.eps, .float32), .expanded = false };
+}
+
+/// The latent `x · W_lat_downᵀ` [T, L] the trellis experts read: as stored, BF16, from a trellis bank where no tap reads
+/// it (its launch rounds the rows, the bytes of the f32 latent cast), else f32 as `linear` gives it.
+pub fn expertLatent(o: *Ops, x: Arr, w: Lin, at: ?At) !Arr {
+    return if (at == null and w.stq != null) linearStored(o, x, w) else linear(o, x, w);
+}
+
+/// A tap on the routed experts: each pick's expert id, beside `rows` (its bank row, a slot when streamed).
+pub const ExpertTap = struct { at: At, experts: []const u32 };
+
+/// The most picks one gathered block runs (`routedExperts`): a 4,096-row chunk's 65,536 picks in one block would hold
+/// about 5 GB of planes.
+pub const pick_block: usize = 8192;
+
+/// The routed experts over `lat` [T, L], summed by their weights [T, k] into [T, L] f32. `picks`: the flat [T, k]
+/// positions this call runs (a group of the stream's), or null for every pick in order; `rows`: each one's bank row.
+/// Each runs its bank row's clamped SwiGLU (`gate ≤ limit`, `|up| ≤ limit`) by two gathered products over the banks as
+/// stored (BF16, f32 sums; the SwiGLU in f32), is weighted, and lands at its position; each row then sums its k. A
+/// position no pick of this call names adds exactly nothing. The caller frees the result.
+pub fn routedExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) !Arr {
+    if (picks == null and rows.len <= pick_block) return (try runExperts(gpa, s, lat, weights, null, rows, g, gate_up_bank, down_bank, tap, null)).?;
+    const t = api.getShape(lat)[0];
+    var placed = try placedZeros(s, t, g.top_k, api.getShape(lat)[1]);
+    defer api.free(placed);
+    _ = try runExperts(gpa, s, lat, weights, picks, rows, g, gate_up_bank, down_bank, tap, &placed);
+    return sumPlaced(s, placed, t, g.top_k);
+}
+
+/// The most sorted picks one `routedBatched` gate-up block holds, bounding the SwiGLU's f32 planes.
+pub const batched_block: usize = 32768;
+
+/// `routedExperts` over the rows of several pieces at once, each piece's sum as `routedExperts` gives it, byte for byte:
+/// the picks are sorted by bank row so each expert's matrix is read once for many rows (`hy4_expert_mv`), where
+/// `routedExperts` reads it once per pick. `lat[i]` [T_i, L] and `weights[i]` [T_i, k] are piece `i`'s, `bank_rows` the
+/// bank row of each pick of every piece in order and `experts` its expert id (the tap's). `sums[i]` are the pieces'
+/// [T_i, L] f32 sums, lazy over the banks: the caller evaluates them before the banks are given back. The products are
+/// `products`' (BF16 or f32) over the BF16 banks, on the GPU.
+pub fn routedBatched(gpa: std.mem.Allocator, s: api.Stream, lat: []const Arr, weights: []const Arr, bank_rows: []const u32, experts: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, at: ?At, sums: []Arr) !void {
+    if (api.dtype(gate_up_bank) != .bfloat16 or !api.streamIsGpu(s)) return error.Hy4BatchedNeedsBf16BanksOnGpu;
+    const round: api.Dtype = .bfloat16;
+    const k: usize = @intCast(g.top_k);
+    if (lat.len == 0 or weights.len != lat.len or sums.len != lat.len) return error.Hy4PicksNotRows;
+    var total_rows: usize = 0;
+    for (lat) |a| total_rows += @intCast(api.getShape(a)[0]);
+    const picks = total_rows * k;
+    if (picks == 0 or bank_rows.len != picks or experts.len != picks) return error.Hy4PicksNotRows;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const l = api.getShape(lat[0])[1];
+    const slots_n = api.getShape(gate_up_bank)[0];
+    const gu_bank = try o.reshape(gate_up_bank, &.{ slots_n, 2 * g.inter, l });
+    const down = try o.reshape(down_bank, &.{ slots_n, l, g.inter });
+    const x = try o.cast(try o.concat(lat, 0), round);
+    const w_all = try o.reshape(try o.cast(try o.concat(weights, 0), .float32), &.{ @intCast(picks), 1 });
+
+    // The picks by bank row, a row's picks in position order.
+    const slots: usize = @intCast(slots_n);
+    const cursor = try gpa.alloc(u32, slots + 1);
+    defer gpa.free(cursor);
+    @memset(cursor, 0);
+    for (bank_rows) |r| {
+        if (r >= slots) return error.ExpertOutOfRange;
+        cursor[r + 1] += 1;
+    }
+    for (1..cursor.len) |i| cursor[i] += cursor[i - 1];
+    const order = try gpa.alloc(u32, picks);
+    defer gpa.free(order);
+    for (bank_rows, 0..) |r, q| {
+        order[cursor[r]] = @intCast(q);
+        cursor[r] += 1;
+    }
+    const operand = try gpa.alloc(u32, picks);
+    defer gpa.free(operand);
+    for (order, operand) |q, *d| d.* = q / @as(u32, @intCast(k));
+    const iota = try gpa.alloc(u32, picks);
+    defer gpa.free(iota);
+    for (iota, 0..) |*d, i| d.* = @intCast(i);
+    const tapped = try gpa.alloc(u32, if (at != null) picks else 0);
+    defer gpa.free(tapped);
+    if (at != null) {
+        for (tapped, order) |*d, q| d.* = experts[q];
+    }
+
+    const total_t = api.getShape(x)[0];
+    const x_3d = try o.reshape(x, &.{ total_t, 1, l });
+    const gu_t = try o.transpose(gu_bank, &.{ 0, 2, 1 });
+    const dn_t = try o.transpose(down, &.{ 0, 2, 1 });
+    const sorted_rows = try gpa.alloc(u32, picks);
+    defer gpa.free(sorted_rows);
+    for (order, sorted_rows) |q, *d| d.* = bank_rows[q];
+    var acts: std.ArrayList(Arr) = .empty;
+    defer {
+        for (acts.items) |a| api.free(a);
+        acts.deinit(gpa);
+    }
+    var b0: usize = 0;
+    while (b0 < picks) : (b0 += batched_block) {
+        const b1 = @min(picks, b0 + batched_block);
+        const pb: c_int = @intCast(b1 - b0);
+        var ob: Ops = .{ .s = s };
+        defer ob.deinit();
+        const lhs = try ob.own(try api.newData(operand[b0..b1].ptr, &.{pb}, .uint32));
+        const rhs = try ob.own(try api.newData(sorted_rows[b0..b1].ptr, &.{pb}, .uint32));
+        const gu = try ob.reshape(try ob.cast(try ob.own(try api.gatherMm(x_3d, gu_t, lhs, rhs, false)), .float32), &.{ pb, 2 * g.inter });
+        const limit = try ob.scalar(g.swiglu_limit, .float32);
+        const gate = try ob.binary(.min, try ob.slice(gu, 1, 0, g.inter), limit);
+        const up = try ob.binary(.max, try ob.binary(.min, try ob.slice(gu, 1, g.inter, 2 * g.inter), limit), try ob.unary(.negative, limit));
+        const act = try ob.cast(try ob.binary(.mul, try ob.silu(gate), up), round);
+        if (at) |a| try a.tap.expert_act(a.tap.ctx, a.layer, act, tapped[b0..b1]);
+        try acts.ensureUnusedCapacity(gpa, 1);
+        const kept = try ob.result(act);
+        errdefer api.free(kept);
+        try api.eval(kept);
+        acts.appendAssumeCapacity(kept);
+    }
+    const act_all = try o.concat(acts.items, 0);
+    const rhs_all = try o.own(try api.newData(sorted_rows.ptr, &.{@intCast(picks)}, .uint32));
+    const sorted_out = try o.own(try api.gatherMm(try o.reshape(act_all, &.{ @intCast(picks), 1, g.inter }), dn_t, api.none, rhs_all, false));
+    const inv = try gpa.alloc(u32, picks);
+    defer gpa.free(inv);
+    for (order, 0..) |q, si| inv[q] = @intCast(si);
+    const inv_arr = try o.own(try api.newData(inv.ptr, &.{@intCast(picks)}, .uint32));
+    const out = try o.take(try o.reshape(sorted_out, &.{ @intCast(picks), l }), inv_arr, 0);
+    try api.eval(out);
+    var q0: c_int = 0;
+    var made: usize = 0;
+    errdefer for (sums[0..made]) |a| {
+        api.free(a);
+    };
+    for (lat, sums) |piece, *sum| {
+        const t = api.getShape(piece)[0];
+        var ob: Ops = .{ .s = s };
+        defer ob.deinit();
+        const rows = try ob.slice(out, 0, q0 * g.top_k, (q0 + t) * g.top_k);
+        const weighted = try ob.binary(.mul, try ob.cast(rows, .float32), try ob.slice(w_all, 0, q0 * g.top_k, (q0 + t) * g.top_k));
+        sum.* = try ob.result(try ob.reduce(try ob.reshape(weighted, &.{ t, g.top_k, api.getShape(piece)[1] }), 1, false, false));
+        made += 1;
+        q0 += t;
+    }
+}
+
+/// The [T·k, L] f32 zeros `placeExperts` lands picks in, written on the GPU on the engine (a prefill chunk's are too
+/// large for the host ring). The caller frees it.
+pub fn placedZeros(s: api.Stream, t: c_int, k: c_int, l: c_int) !Arr {
+    _ = s;
+    return api.zerosOnGpu(&.{ t * k, l }, .float32);
+}
+
+/// `routedExperts`' picks `picks` (flat [T, k] positions; null: every pick in order) landed in `placed` [T·k, L] at their
+/// positions, each its weighted output: picks placed in any groups sum (`sumPlaced`) to the one call's bytes.
+pub fn placeExperts(gpa: std.mem.Allocator, s: api.Stream, placed: *Arr, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) !void {
+    _ = try runExperts(gpa, s, lat, weights, picks, rows, g, gate_up_bank, down_bank, tap, placed);
+}
+
+/// `sum` [T, L] set to `value` [T, L] row by row (`ids` 0..T-1) and evaluated: on the engine in `sum`'s own bytes, so a
+/// `plan.choose` arm that writes it hands up nothing it made.
+pub fn landRows(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) !void {
+    try landRowsAsync(o, sum, value, ids);
+    if (api.isStream(o.s)) return api.eval(sum.*);
+}
+
+/// `landRows` without the synchronous GPU wait: safe when the caller defers releasing backing slabs until a downstream
+/// dependency (e.g. next layer's `hostPicks` or forward readout) synchronizes the stream.
+pub fn landRowsAsync(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) !void {
+    const t: c_int = @intCast(ids.len);
+    const l = api.getShape(value)[1];
+    const at = try o.broadcast(try o.reshape(try o.own(try api.newData(ids.ptr, &.{t}, .uint32)), &.{ t, 1 }), &.{ t, l });
+    if (api.isStream(o.s)) return api.engine.putAlongInPlace(sum.*, at, value, 0);
+    const next = try api.putAlongAxis(sum.*, at, value, 0);
+    errdefer api.free(next);
+    try api.eval(next);
+    api.free(sum.*);
+    sum.* = next;
+}
+
+/// Each row's sum of its k placed picks, [T, L] f32. The caller frees it.
+pub fn sumPlaced(s: api.Stream, placed: Arr, t: c_int, k: c_int) !Arr {
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    return o.result(try o.reduce(try o.reshape(placed, &.{ t, k, api.getShape(placed)[1] }), 1, false, false));
+}
+
+/// The routed experts' blocks: summed per row when `placed` is null (every pick in order, one block), else landed in
+/// `placed`.
+fn runExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap, placed: ?*Arr) !?Arr {
+    const k: c_int = g.top_k;
+    const t = api.getShape(lat)[0];
+    const l = api.getShape(lat)[1];
+    const all: c_int = t * k;
+    const p: c_int = @intCast(rows.len);
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const slots = api.getShape(gate_up_bank)[0];
+    const round: api.Dtype = if (api.dtype(gate_up_bank) == .bfloat16) .bfloat16 else .float32;
+    const dt: api.Dtype = if (api.streamIsGpu(s)) round else .float32;
+    // Each pick's flat position, its row of `lat` (position / k) and its bank row.
+    const pos = try gpa.alloc(u32, rows.len);
+    defer gpa.free(pos);
+    if (picks) |ps| {
+        @memcpy(pos, ps);
+    } else {
+        for (pos, 0..) |*d, i| d.* = @intCast(i);
+    }
+    const row_of = try gpa.alloc(u32, rows.len);
+    defer gpa.free(row_of);
+    for (row_of, pos) |*d, q| d.* = q / @as(u32, @intCast(k));
+    const x = try o.reshape(try o.cast(try o.cast(lat, round), dt), &.{ t, 1, l });
+    // A BF16 bank on the GPU runs `hy4_expert_mv`: it reads the bank as stored and widens in the register, gather_mm's
+    // bytes at either product, each expert's matrix read once for up to `vectors` of its picks; no widened bank copy.
+    const gu_bank = try o.reshape(gate_up_bank, &.{ slots, 2 * g.inter, l });
+    const dn_bank = try o.reshape(down_bank, &.{ slots, l, g.inter });
+    const w_gu = try o.transpose(try o.cast(gu_bank, dt), &.{ 0, 2, 1 }); // [S, L, 2I]
+    const w_down = try o.transpose(try o.cast(dn_bank, dt), &.{ 0, 2, 1 }); // [S, I, L]
+    const w_flat = try o.reshape(try o.cast(weights, .float32), &.{all});
+    // Every pick in order in one block lands as it is; otherwise each block of at most `pick_block` picks lands at its
+    // positions in a [T·k, L] sum, so a wide chunk holds one block's planes.
+    const direct = placed == null;
+    if (direct and (picks != null or p > pick_block)) return error.Hy4PicksNotOneBlock;
+    var b0: usize = 0;
+    while (b0 < rows.len) : (b0 += pick_block) {
+        const b1 = @min(rows.len, b0 + pick_block);
+        const pb: c_int = @intCast(b1 - b0);
+        var ob: Ops = .{ .s = s };
+        defer ob.deinit();
+        const lhs = try ob.own(try api.newData(row_of[b0..b1].ptr, &.{pb}, .uint32));
+        const rhs = try ob.own(try api.newData(rows[b0..b1].ptr, &.{pb}, .uint32));
+        const at = try ob.own(try api.newData(pos[b0..b1].ptr, &.{pb}, .uint32));
+        const gu_out = try ob.own(try api.gatherMm(x, w_gu, lhs, rhs, false));
+        const gu = try ob.reshape(try ob.cast(try ob.cast(gu_out, round), .float32), &.{ pb, 2 * g.inter }); // [P, 2I]
+        const limit = try ob.scalar(g.swiglu_limit, .float32);
+        const gate = try ob.binary(.min, try ob.slice(gu, 1, 0, g.inter), limit);
+        const up = try ob.binary(.max, try ob.binary(.min, try ob.slice(gu, 1, g.inter, 2 * g.inter), limit), try ob.unary(.negative, limit));
+        const act = try ob.cast(try ob.binary(.mul, try ob.silu(gate), up), round);
+        if (tap) |et| try et.at.tap.expert_act(et.at.tap.ctx, et.at.layer, act, et.experts[b0..b1]);
+        const out = try ob.own(try api.gatherMm(try ob.reshape(try ob.cast(act, dt), &.{ pb, 1, g.inter }), w_down, api.none, rhs, false));
+        const w_at = try ob.reshape(try ob.take(w_flat, at, 0), &.{ pb, 1 });
+        const weighted = try ob.binary(.mul, try ob.reshape(try ob.cast(try ob.cast(out, round), .float32), &.{ pb, l }), w_at); // [P, L]
+        if (direct) return try o.result(try ob.reduce(try ob.reshape(weighted, &.{ t, k, l }), 1, false, false));
+        // On the engine each block lands its picks in the sum's own bytes, so no block hands a copy of it up.
+        if (api.isStream(s)) {
+            try api.engine.putAlongInPlace(placed.?.*, try ob.broadcast(try ob.reshape(at, &.{ pb, 1 }), &.{ pb, l }), weighted, 0);
+            try api.eval(placed.?.*);
+            continue;
+        }
+        // The positions broadcast along the row: the engine's put takes indices of the values' shape.
+        const at_rows = try ob.broadcast(try ob.reshape(at, &.{ pb, 1 }), &.{ pb, l });
+        const next = try api.putAlongAxis(placed.?.*, at_rows, weighted, 0);
+        try api.eval(next);
+        api.free(placed.?.*);
+        placed.?.* = next;
+    }
+    return null;
+}
+
+// ── attention ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// An MLA layer's tensors, by the release's names: `q_a_proj`, `q_a_layernorm`, `q_b_proj`, `kv_a_proj_with_mqa`,
+/// `kv_a_layernorm`, `kv_b_proj`, `linear_gate`, `o_proj`, `post_proj_norm`, `learnable_sink_param` (f32).
+pub const Attn = struct { q_a: Lin, q_a_norm: Arr, q_b: Lin, kv_a: Lin, kv_a_norm: Arr, kv_b: Arr, gate: Lin, o: Lin, post_norm: Arr, sinks: Arr };
+
+pub const AttnGeometry = struct {
+    heads: c_int,
+    nope: c_int,
+    rope: c_int,
+    v: c_int,
+    latent: c_int,
+    theta: f32,
+    eps: f32,
+};
+
+/// `rope(x)` over the trailing `rope` dims of `x` [H, T, d] at positions `pos0..pos0+T`: consecutive pairs
+/// (`(x₂ᵢ, x₂ᵢ₊₁)`, ggml `NORM`; transformers' hy_v4_vl `rotate_half`), `inv_freqᵢ = θ^(-2i/rope)`.
+pub fn rope(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int) !Arr {
+    return ropeScaled(o, x, rope_dims, theta, pos0, 1);
+}
+
+/// `rope` with row t at position `(pos0 + t) · step`: the indexer's group keys sit at their groups' first slots.
+pub fn ropeScaled(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int) !Arr {
+    return ropeScaledAs(o, x, rope_dims, theta, pos0, step, .float32);
+}
+
+/// Whether a GPU stream rotates through `hy4_rope.tail`'s one launch rather than the slice, rope and concat. A test
+/// seam: both give the same bytes.
+
+/// `ropeScaled` cast to `out_dt` (the kernel writes it so).
+fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
+    if (hy4_rope.applies(o.s, x, rope_dims)) return o.own(try hy4_rope.tail(o.s, x, rope_dims, theta, pos0, step, out_dt));
+    return o.cast(try ropeChain(o, x, rope_dims, theta, pos0, step), out_dt);
+}
+
+fn ropeChain(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int) !Arr {
+    const d = api.getShape(x)[2];
+    const pass = try o.slice(x, 2, 0, d - rope_dims);
+    const rot = try o.contiguous(try o.slice(x, 2, d - rope_dims, d));
+    const out = try o.own(try api.fastRope(rot, rope_dims, true, theta, @floatFromInt(step), pos0, api.none));
+    return o.concat(&.{ pass, out }, 2);
+}
+
+/// What an MLA layer's attention gives: its output [T, D] (after `post_proj_norm`) and `q_resid` [T, q_lora], which
+/// the indexer reads.
+pub const AttnOut = struct { y: Arr, q_resid: Arr };
+
+/// MLA over the rows `x` [T, D] at positions `pos0..` (`HYV4FlashAttention`): `q = W_qb·RMS(W_qa·x)` split into nope and
+/// rope; the latent `[c | k_pe] = W_kva·x`, `c = RMS(c)`, `[k_nope | v] = W_kvb·c` per head; the rope parts rotated;
+/// scores `q·k · (nope+rope)^-½` plus `mask` [T, T] (0 or -inf), a learned sink logit per head beside them in the
+/// softmax and dropped after; the output gated by `σ(W_gate·x)`, then `W_o` and `post_proj_norm`. Expanded per head
+/// as transformers runs it; llama.cpp's absorbed form is the same sum.
+pub fn attention(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, mask: Arr) !AttnOut {
+    const p = try project(o, x, w, g, pos0);
+    // The key rows as the cache holds them at its BF16 width.
+    return .{ .y = try attend(o, x, p.q, try o.cast(p.c, .bfloat16), try o.cast(p.k_pe, .bfloat16), w, g, mask, null), .q_resid = p.q_resid };
+}
+
+/// The new rows' projections: the rotated queries `q` [H, T, qk], the normalized latent `c` [T, latent] and the
+/// rotated `k_pe` [T, rope] at the cache's BF16 (a row the cache keeps for every later query), and `q_resid` for the
+/// indexer; a decode row also keeps `q_raw`, its queries before the rotation, for the absorb to read beside the rope.
+pub const Projected = struct { q: Arr, c: Arr, k_pe: Arr, q_resid: Arr, q_raw: ?Arr = null, stored_into: bool = false };
+
+pub fn project(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int) !Projected {
+    return projectWith(o, x, w, g, pos0, .float32, .float32, .float32, null);
+}
+
+/// `project` with the q residual written in `q_dt`: BF16 where `W_qb` reads its input at BF16 anyway.
+pub fn projectAsQ(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, q_dt: api.Dtype) !Projected {
+    return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, null);
+}
+
+/// `projectAsQ` writing BF16 `c` and rotated `k_pe` directly into `into` (ring or sparse store) in one launch when
+/// `hy4_front.intoApplies` serves (`stored_into == true`), skipping separate `copy_into_bf16` writes.
+pub fn projectAsQInto(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
+    return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, into);
+}
+
+fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, k_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
+    const t = api.getShape(x)[0];
+    const qk = g.nope + g.rope;
+    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    const qb_raw = if (t > 1 and api.streamIsGpu(o.s) and storedCheap(q_resid, w.q_b)) try linearStored(o, q_resid, w.q_b) else try linear(o, q_resid, w.q_b);
+    const q = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 }); // [H, T, qk]
+    const use_front = k_dt == .bfloat16;
+    const ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
+    // The latent's norm and its key's rotation in one launch, writing directly into the ring/store when provided.
+    if (into) |dst| if (use_front and c_dt == .bfloat16 and hy4_front.intoApplies(o.s, ckv, w.kv_a_norm, g.latent, g.rope, dst)) {
+        try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst);
+        return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = undefined, .k_pe = undefined, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null, .stored_into = true };
+    };
+    if (use_front and hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope)) {
+        const f = try hy4_front.run(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, c_dt);
+        const c = o.own(f.c) catch |e| {
+            api.free(f.k_pe);
+            return e;
+        };
+        const k_pe = try o.own(f.k_pe);
+        return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = c, .k_pe = k_pe, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null };
+    }
+    const c = try normAs(o, try o.slice(ckv, 1, 0, g.latent), null, w.kv_a_norm, g.eps, c_dt);
+    const k_pe = try o.reshape(try o.slice(ckv, 1, g.latent, g.latent + g.rope), &.{ 1, t, g.rope });
+    const k_rot = try o.reshape(try ropeScaledAs(o, k_pe, g.rope, g.theta, pos0, 1, k_dt), &.{ t, g.rope });
+    return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = c, .k_pe = k_rot, .q_resid = q_resid };
+}
+
+/// Joined attention projections for `T` rows at distinct positions `positions[0..T]`:
+/// on the GPU fast path (`q_pe_rows != null`), `q_raw` is the zero-copy `[H, T, qk]` view of `qb_raw` for
+/// `hy4_absorb.queryLatentRows`, and `q_pe_rows` is the rotated rope tail `[T, H, rope]` contiguous f32 (skipping
+/// any copy of the unrotated `nope` part). On the fallback path, `q_full` holds `[H, T, qk]` rotated.
+pub const ProjectedJoined = struct {
+    q_raw: ?Arr,
+    q_pe_rows: ?Arr,
+    q_full: ?Arr,
+    c: Arr,
+    k_pe: Arr,
+    q_resid: Arr,
+};
+
+pub fn projectRowsJoined(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) !ProjectedJoined {
+    return projectRowsJoinedWith(o, x, w, g, positions, c_dt, q_dt, false);
+}
+
+/// `projectRowsJoined` always returning full rotated queries `q_full` `[H, T, qk]` (used by batched DFly2 drafting).
+pub fn projectRowsJoinedFull(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) !ProjectedJoined {
+    return projectRowsJoinedWith(o, x, w, g, positions, c_dt, q_dt, true);
+}
+
+fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype, want_full: bool) !ProjectedJoined {
+    const t = api.getShape(x)[0];
+    if (positions.len != @as(usize, @intCast(t))) return error.Hy4RowsPositionsLen;
+    const qk = g.nope + g.rope;
+    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    const qb_raw = try linear(o, q_resid, w.q_b);
+    const ckv = try linear(o, x, w.kv_a);
+    const q_raw = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
+    const use_front = hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope);
+    if (use_front and hy4_rope.applies(o.s, q_raw, g.rope)) {
+        const f = try hy4_front.runPerRow(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, positions, c_dt);
+        const c = o.own(f.c) catch |e| {
+            api.free(f.k_pe);
+            return e;
+        };
+        const k_pe = try o.own(f.k_pe);
+        if (!want_full and hy4_absorb.appliesJoined(o.s, w.kv_b, absorbGeometry(g), t)) {
+            const q_tail = try o.slice(q_raw, 2, g.nope, qk);
+            const q_pe_rows = try o.own(try hy4_rope.tailRowsPerRow(o.s, q_tail, g.rope, g.theta, positions, 1, .float32));
+            return .{ .q_raw = q_raw, .q_pe_rows = q_pe_rows, .q_full = null, .c = c, .k_pe = k_pe, .q_resid = q_resid };
+        }
+        const q_full = try o.own(try hy4_rope.tailPerRow(o.s, q_raw, g.rope, g.theta, positions, 1, .float32));
+        return .{ .q_raw = q_raw, .q_pe_rows = null, .q_full = q_full, .c = c, .k_pe = k_pe, .q_resid = q_resid };
+    }
+    const tu: usize = @intCast(t);
+    var qs: [64]Arr = undefined;
+    var cs: [64]Arr = undefined;
+    var kpes: [64]Arr = undefined;
+    if (tu > qs.len) return error.Hy4RowsWidth;
+    for (0..tu) |r| {
+        const ri: c_int = @intCast(r);
+        const qb_r = try o.contiguous(try o.slice(qb_raw, 0, ri, ri + 1));
+        const q_r = try o.transpose(try o.reshape(qb_r, &.{ 1, g.heads, qk }), &.{ 1, 0, 2 });
+        qs[r] = try rope(o, q_r, g.rope, g.theta, positions[r]);
+        const ckv_r = try o.contiguous(try o.slice(ckv, 0, ri, ri + 1));
+        cs[r] = try normAs(o, try o.slice(ckv_r, 1, 0, g.latent), null, w.kv_a_norm, g.eps, c_dt);
+        const kpe = try o.reshape(try o.slice(ckv_r, 1, g.latent, g.latent + g.rope), &.{ 1, 1, g.rope });
+        kpes[r] = try o.reshape(try ropeScaledAs(o, kpe, g.rope, g.theta, positions[r], 1, .bfloat16), &.{ 1, g.rope });
+    }
+    return .{
+        .q_raw = q_raw,
+        .q_pe_rows = null,
+        .q_full = try o.concat(qs[0..tu], 1),
+        .c = try o.concat(cs[0..tu], 0),
+        .k_pe = try o.concat(kpes[0..tu], 0),
+        .q_resid = q_resid,
+    };
+}
+
+pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) ![]Projected {
+    const t = api.getShape(x)[0];
+    if (positions.len != t) return error.Hy4RowsPositionsLen;
+    const qk = g.nope + g.rope;
+    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    const qb_raw = try linear(o, q_resid, w.q_b);
+    const ckv = try linear(o, x, w.kv_a);
+    const out = try gpa.alloc(Projected, @intCast(t));
+    errdefer gpa.free(out);
+    const q_all_raw = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
+    const use_front = hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope);
+    if (use_front and hy4_rope.applies(o.s, q_all_raw, g.rope)) {
+        const f = try hy4_front.runPerRow(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, positions, c_dt);
+        const c_all = o.own(f.c) catch |e| {
+            api.free(f.k_pe);
+            return e;
+        };
+        const kpe_all = try o.own(f.k_pe);
+        const q_all_rot = try o.own(try hy4_rope.tailPerRow(o.s, q_all_raw, g.rope, g.theta, positions, 1, .float32));
+        for (0..@as(usize, @intCast(t))) |r| {
+            const ri: c_int = @intCast(r);
+            out[r] = .{
+                .q = try o.slice(q_all_rot, 1, ri, ri + 1),
+                .c = try o.slice(c_all, 0, ri, ri + 1),
+                .k_pe = try o.slice(kpe_all, 0, ri, ri + 1),
+                .q_resid = try o.slice(q_resid, 0, ri, ri + 1),
+                .q_raw = try o.slice(q_all_raw, 1, ri, ri + 1),
+            };
+        }
+        return out;
+    }
+    for (0..@as(usize, @intCast(t))) |r| {
+        const ri: c_int = @intCast(r);
+        const qb_r = try o.contiguous(try o.slice(qb_raw, 0, ri, ri + 1));
+        const q_r = try o.transpose(try o.reshape(qb_r, &.{ 1, g.heads, qk }), &.{ 1, 0, 2 });
+        const q_rot = try rope(o, q_r, g.rope, g.theta, positions[r]);
+        const ckv_r = try o.contiguous(try o.slice(ckv, 0, ri, ri + 1));
+        const c_r = try normAs(o, try o.slice(ckv_r, 1, 0, g.latent), null, w.kv_a_norm, g.eps, c_dt);
+        const kpe = try o.reshape(try o.slice(ckv_r, 1, g.latent, g.latent + g.rope), &.{ 1, 1, g.rope });
+        const kpe_r = try o.reshape(try ropeScaledAs(o, kpe, g.rope, g.theta, positions[r], 1, .bfloat16), &.{ 1, g.rope });
+        const qr_r = try o.contiguous(try o.slice(q_resid, 0, ri, ri + 1));
+        out[r] = .{ .q = q_rot, .c = c_r, .k_pe = kpe_r, .q_resid = qr_r, .q_raw = q_r };
+    }
+    return out;
+}
+
+/// The new rows' queries `q` [H, T, qk] over the key rows `c` [N, latent] and `k_pe` [N, rope] under `mask` [T, N]:
+/// scores `q·k · qk^-½` with `k = [W_k·c | k_pe]`, a learned sink logit per head beside them in the softmax and dropped
+/// after, values `W_v·c`; gated by `σ(W_gate·x)`, then `W_o` and `post_proj_norm`. Absorbed, as llama.cpp runs MLA
+/// (the same sums as transformers' per-head expansion): the queries go into the latent through `W_k` and the attended
+/// latent comes out through `W_v`, so no row of keys is expanded per head.
+pub fn attend(o: *Ops, x: Arr, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr, at: ?At) !Arr {
+    return attendGated(o, .{ .gate = try linearStored(o, x, w.gate), .whole = true }, q, c, k_pe, w, g, mask, at);
+}
+
+/// Drafter-block attention (`hy4_dfly`): runs scores and value sum as single batched GEMMs over the block `[H, T, N]`
+/// instead of `T` serial 1-row `mmInto` calls, cutting DFly2 attention from 18+1 to 3+1 launches per layer.
+pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr) !Arr {
+    const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw);
+    const t = api.getShape(ab.q_lat)[1];
+    const n = api.getShape(c)[0];
+    const c32 = try o.cast(c, .float32);
+    const pe32 = try o.cast(k_pe, .float32);
+    const s1 = try o.binary(.mm, ab.q_lat, try o.transpose(c32, &.{ 1, 0 }));
+    const s2 = try o.binary(.mm, ab.q_pe, try o.transpose(pe32, &.{ 1, 0 }));
+    const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, mask, w.sinks, true))
+        try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, mask, w.sinks, scaleOf(g), true))
+    else
+        try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, n, true);
+    const u_lat = try o.binary(.mm, p, c32);
+    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, null, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+}
+
+/// What an attention span reads beside its queries and keys: its rows' gate product as stored (`linearStored` of
+/// `W_g`, [T, H·v]), and `kv_b` widened to f32 once for every span of a forward (null: the span widens it, or a
+/// one-row span reads it as stored).
+/// A span's shared inputs; `whole` when it is the chunk's only span, so `attendGated` runs `W_o` and its norm itself.
+/// `o_left`: with `whole`, W_o's launch may leave its rows un-normed or its k-split partials for the iHC mix to finish:
+/// the span's result is then what it left, and which one lands here.
+/// A span's gated rows written in place: the chunk's block `W_o` reads, and the span's first row in it.
+/// With `suh`, the block holds `W_o`'s prepared rows (`hy4_chain.gatedPreparedInto`).
+pub const GatedDst = struct { block: Arr, row: c_int, suh: ?Arr = null };
+/// A sparse layer's indexer inputs made once for the chunk's rows from `r0` (`indexPrepare`): the rotated queries, the
+/// head weights and the rotated group keys, sliced per span.
+pub const IndexIn = struct { r0: c_int, qt: Arr, hw: Arr, k_rot: Arr };
+pub const SpanIn = struct { gate: Arr, kv_b32: ?Arr = null, whole: bool = false, o_left: ?*OLeft = null, dst: ?GatedDst = null, index: ?IndexIn = null, rows_as: ?c_int = null, q_raw: ?Arr = null, hold: ?*Arr = null };
+
+/// What a whole span's W_o left for the iHC mix: its rows normed, its k-split partials (`osplit` a row) for
+/// `expandMixNormParts`, or its finished rows for `expandMixNormRows`.
+pub const OLeft = union(enum) { normed, parts: c_int, rows };
+
+/// `attend` up to `W_o`: the gated attention [T, H·v] as `W_o` reads it (`linearInput`), or past `W_o` and its norm when
+/// `in.whole`.
+pub fn attendGated(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr, at: ?At) !Arr {
+    return attendGatedMask(o, in, q, c, k_pe, w, g, .{ .array = mask }, at);
+}
+
+/// `attendGated` for a decode row over a full window of keys (the context past the window): every key visible, the
+/// score and value products as steel launches.
+pub fn attendGatedFull(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, p0: c_int, at: ?At) !Arr {
+    return attendGatedMask(o, in, q, c, k_pe, w, g, .{ .causal = .{ .p0 = p0, .window = 0, .steel = true } }, at);
+}
+
+/// `attendGated` under the causal mask of rows at `p0..` (and only the `window` keys ending at each when `window` > 0),
+/// the mask taken inside the softmax launch where it serves, so no mask array is made.
+pub fn attendGatedCausal(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, p0: c_int, window: c_int, at: ?At) !Arr {
+    return attendGatedMask(o, in, q, c, k_pe, w, g, .{ .causal = .{ .p0 = p0, .window = window } }, at);
+}
+
+pub fn attendGatedRing(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, p0: c_int, window: c_int, ring_p0: c_int, at: ?At) !Arr {
+    return attendGatedMask(o, in, q, c, k_pe, w, g, .{ .causal = .{ .p0 = p0, .window = window, .ring_p0 = ring_p0 } }, at);
+}
+
+/// The mask an attention core reads: an additive or boolean array, or the causal mask by positions.
+pub const MaskSpec = union(enum) {
+    array: Arr,
+    causal: struct { p0: c_int, window: c_int, ring_p0: ?c_int = null, steel: bool = false },
+};
+
+fn freshBuf(o: *Ops, shape: []const c_int, dtype: api.Dtype) !Arr {
+    const out = try o.slot();
+    try api.check(api.engine.freshArray(out, shape, dtype));
+    return out.*;
+}
+
+fn mmInto(a: Arr, b: Arr, dst: Arr) !void {
+    try api.check(api.engine.matmulInto(a, b, dst));
+}
+
+fn attendGatedMask(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask_spec: MaskSpec, at: ?At) !Arr {
+    const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw); // [H, T, latent], [H, T, rope]
+    const u_lat = try causalLatent(o, ab.q_lat, ab.q_pe, c, k_pe, w, g, mask_spec);
+    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+}
+
+pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask_spec: MaskSpec) !Arr {
+    const t = api.getShape(q_lat)[1];
+    const n = api.getShape(c)[0];
+    const own_stream = api.isStream(o.s);
+    // A verify block's rows each take the one-row shapes of the score and value products: their bytes are the
+    // decode step's (MLX's GEMM picks its kernel by the row count).
+    return if (isVerifyBlock(t)) blk: {
+        const tu: usize = @intCast(t);
+        var u_rows: [verify_rows_max]Arr = undefined;
+        switch (mask_spec) {
+            .causal => |cm| {
+                const use_ring = cm.ring_p0 != null and hy4_chain.ringKeysApplies(o.s, c, k_pe, t, cm.p0, cm.window, cm.ring_p0.?);
+                const use_ring_steel = use_ring and own_stream and api.dtype(k_pe) == .bfloat16 and
+                    api.dtype(q_lat) == .float32 and api.dtype(q_pe) == .float32 and
+                    hy4_chain.steelScoresGroupsFits(g.heads, cm.window, g.latent, g.rope);
+                if (use_ring_steel) {
+                    var work: Ops = .{ .s = o.s };
+                    defer work.deinit();
+                    const built = try hy4_chain.ringKeysAs(o.s, c, k_pe, t, cm.p0, cm.window, cm.ring_p0.?, .bfloat16);
+                    const rc = work.own(built.c) catch |e| {
+                        api.free(built.pe);
+                        return e;
+                    };
+                    const rpe = try work.own(built.pe);
+                    const ql4 = try work.reshape(try work.contiguous(try work.transpose(q_lat, &.{ 1, 0, 2 })), &.{ t, g.heads, 1, g.latent });
+                    const qp4 = try work.reshape(try work.contiguous(try work.transpose(q_pe, &.{ 1, 0, 2 })), &.{ t, g.heads, 1, g.rope });
+                    const sc = try hy4_chain.steelScoresGroups(o.s, t, ql4, qp4, rc, rpe);
+                    const s1 = work.own(sc.s1) catch |e| {
+                        api.free(sc.s2);
+                        return e;
+                    };
+                    const s2 = try work.own(sc.s2);
+                    const p = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1, s2, w.sinks, false))
+                        try work.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1, s2, w.sinks, scaleOf(g), cm.window - 1, 0, false))
+                    else
+                        try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, try work.binary(.add, s1, s2), try work.scalar(scaleOf(g), .float32)), try causalMask(&work, 1, cm.window, cm.window - 1, 0)), w.sinks, g.heads, t, cm.window, false);
+                    const u = if (hy4_chain.steelValuesGroupsFits(g.heads, cm.window, g.latent))
+                        try work.own(try hy4_chain.steelValuesGroups(o.s, t, try work.reshape(p, &.{ t, g.heads, 1, cm.window }), rc))
+                    else
+                        try mmGrouped(&work, p, rc, false);
+                    const u_out = try o.own(try work.result(u));
+                    break :blk try o.transpose(u_out, &.{ 1, 0, 2 });
+                }
+                const ring = if (use_ring) rk: {
+                    const built = try hy4_chain.ringKeys(o.s, c, k_pe, t, cm.p0, cm.window, cm.ring_p0.?);
+                    const rc = o.own(built.c) catch |e| {
+                        api.free(built.pe);
+                        return e;
+                    };
+                    break :rk .{ .c = rc, .pe = try o.own(built.pe) };
+                } else null;
+                const c32 = if (use_ring) undefined else try o.cast(c, .float32);
+                const pe32 = if (use_ring) undefined else try o.cast(k_pe, .float32);
+                const u_buf: ?Arr = if (own_stream) try freshBuf(o, &.{ t, g.heads, g.latent }, .float32) else null;
+                for (0..tu) |r| {
+                    const ri: c_int = @intCast(r);
+                    var c_r: Arr = undefined;
+                    var pe_r: Arr = undefined;
+                    var nr: c_int = undefined;
+                    var p0_r: c_int = undefined;
+                    if (ring) |rk| {
+                        c_r = try o.reshape(try o.slice(rk.c, 0, ri, ri + 1), &.{ cm.window, g.latent });
+                        pe_r = try o.reshape(try o.slice(rk.pe, 0, ri, ri + 1), &.{ cm.window, g.rope });
+                        nr = cm.window;
+                        p0_r = cm.window - 1;
+                    } else {
+                        const hi = @min(n, cm.p0 + ri + 1);
+                        const lo: c_int = if (cm.window > 0) @max(0, cm.p0 + ri + 1 - cm.window) else 0;
+                        c_r = try o.slice(c32, 0, lo, hi);
+                        pe_r = try o.slice(pe32, 0, lo, hi);
+                        if (cm.ring_p0) |rp0| if (cm.window > 0 and rp0 + ri + 1 > cm.window) {
+                            const slot = @mod(rp0 + ri + 1 - cm.window, cm.window);
+                            if (slot != 0) {
+                                const cut = cm.window - slot;
+                                c_r = try o.concat(&.{ try o.slice(c_r, 0, cut, cm.window), try o.slice(c_r, 0, 0, cut) }, 0);
+                                pe_r = try o.concat(&.{ try o.slice(pe_r, 0, cut, cm.window), try o.slice(pe_r, 0, 0, cut) }, 0);
+                            }
+                        };
+                        nr = hi - lo;
+                        p0_r = if (cm.window > 0) nr - 1 else cm.p0 + ri;
+                    }
+                    const s1_r = try o.binary(.mm, try o.slice(q_lat, 1, ri, ri + 1), try o.transpose(c_r, &.{ 1, 0 }));
+                    const s2_r = try o.binary(.mm, try o.slice(q_pe, 1, ri, ri + 1), try o.transpose(pe_r, &.{ 1, 0 }));
+                    const p_r = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1_r, s2_r, w.sinks, true))
+                        try o.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1_r, s2_r, w.sinks, scaleOf(g), p0_r, 0, true))
+                    else
+                        try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1_r, s2_r), try o.scalar(scaleOf(g), .float32)), try causalMask(o, 1, nr, p0_r, 0)), w.sinks, g.heads, 1, nr, true);
+                    if (u_buf) |ub| {
+                        try mmInto(p_r, c_r, try o.reshape(try o.slice(ub, 0, ri, ri + 1), &.{ g.heads, 1, g.latent }));
+                    } else {
+                        u_rows[r] = try o.binary(.mm, p_r, c_r);
+                    }
+                }
+                if (u_buf) |ub| break :blk try o.transpose(ub, &.{ 1, 0, 2 });
+                break :blk try o.concat(u_rows[0..tu], 1);
+            },
+            .array => |m| {
+                const c32 = try o.cast(c, .float32);
+                const pe32 = try o.cast(k_pe, .float32);
+                const c32_t = try o.transpose(c32, &.{ 1, 0 });
+                const pe32_t = try o.transpose(pe32, &.{ 1, 0 });
+                if (own_stream) {
+                    const s1_t = try freshBuf(o, &.{ t, g.heads, n }, .float32);
+                    const s2_t = try freshBuf(o, &.{ t, g.heads, n }, .float32);
+                    for (0..tu) |r| {
+                        const ri: c_int = @intCast(r);
+                        try mmInto(try o.slice(q_lat, 1, ri, ri + 1), c32_t, try o.reshape(try o.slice(s1_t, 0, ri, ri + 1), &.{ g.heads, 1, n }));
+                        try mmInto(try o.slice(q_pe, 1, ri, ri + 1), pe32_t, try o.reshape(try o.slice(s2_t, 0, ri, ri + 1), &.{ g.heads, 1, n }));
+                    }
+                    const p_t = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1_t, s2_t, m, w.sinks, false))
+                        try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1_t, s2_t, m, w.sinks, scaleOf(g), false))
+                    else inner: {
+                        const m3 = if (api.getShape(m).len == 2) try o.reshape(m, &.{ t, 1, n }) else m;
+                        break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1_t, s2_t), try o.scalar(scaleOf(g), .float32)), m3), w.sinks, g.heads, t, n, false);
+                    };
+                    const u_buf = try freshBuf(o, &.{ t, g.heads, g.latent }, .float32);
+                    for (0..tu) |r| {
+                        const ri: c_int = @intCast(r);
+                        try mmInto(try o.reshape(try o.slice(p_t, 0, ri, ri + 1), &.{ g.heads, 1, n }), c32, try o.reshape(try o.slice(u_buf, 0, ri, ri + 1), &.{ g.heads, 1, g.latent }));
+                    }
+                    break :blk try o.transpose(u_buf, &.{ 1, 0, 2 });
+                }
+                var s1_rows: [verify_rows_max]Arr = undefined;
+                var s2_rows: [verify_rows_max]Arr = undefined;
+                for (0..tu) |r| {
+                    const ri: c_int = @intCast(r);
+                    s1_rows[r] = try o.binary(.mm, try o.slice(q_lat, 1, ri, ri + 1), c32_t);
+                    s2_rows[r] = try o.binary(.mm, try o.slice(q_pe, 1, ri, ri + 1), pe32_t);
+                }
+                const s1 = try o.concat(s1_rows[0..tu], 1);
+                const s2 = try o.concat(s2_rows[0..tu], 1);
+                const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, m, w.sinks, true))
+                    try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, m, w.sinks, scaleOf(g), true))
+                else
+                    try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), m), w.sinks, g.heads, t, n, true);
+                for (0..tu) |r| {
+                    const ri: c_int = @intCast(r);
+                    u_rows[r] = try o.binary(.mm, try o.slice(p, 1, ri, ri + 1), c32);
+                }
+                break :blk try o.concat(u_rows[0..tu], 1);
+            },
+        }
+    } else blk: {
+        const c32 = try o.cast(c, .float32);
+        const steel = t == 1 and mask_spec == .causal and mask_spec.causal.steel and hy4_chain.steelScoresApplies(o.s, q_lat, q_pe, c32, k_pe);
+        var s1: Arr = undefined;
+        var s2: Arr = undefined;
+        if (steel) {
+            const sc = try hy4_chain.steelScores(o.s, q_lat, q_pe, c32, k_pe);
+            s1 = try o.own(sc.s1);
+            s2 = try o.own(sc.s2);
+        } else {
+            const pe32 = try o.cast(k_pe, .float32);
+            s1 = try o.binary(.mm, q_lat, try o.transpose(c32, &.{ 1, 0 }));
+            s2 = try o.binary(.mm, q_pe, try o.transpose(pe32, &.{ 1, 0 }));
+        }
+        const p = switch (mask_spec) {
+            .causal => |cm| if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1, s2, w.sinks, true))
+                try o.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1, s2, w.sinks, scaleOf(g), cm.p0, cm.window, true))
+            else
+                try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), try causalMask(o, t, n, cm.p0, cm.window)), w.sinks, g.heads, t, n, true),
+            .array => |m| if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, m, w.sinks, true))
+                try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, m, w.sinks, scaleOf(g), true))
+            else
+                try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), m), w.sinks, g.heads, t, n, true),
+        };
+        if (steel and hy4_chain.steelValuesApplies(o.s, p, c32)) break :blk try o.own(try hy4_chain.steelValues(o.s, p, c32));
+        break :blk try o.binary(.mm, p, c32);
+    };
+}
+
+/// `attendGated` over each row's own key rows: `c_g` [T·S, latent] and `pe_g` [T·S, rope], row-major by query row, and
+/// `keep` [T, S] (whether each is one the row reads). A sparse layer past its selection threshold reads its recalled
+/// groups' rows this way, so a row's cost does not grow with the context.
+pub fn attendRowsGated(o: *Ops, in: SpanIn, q: Arr, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw);
+    const u_lat = try rowsLatent(o, ab.q_lat, ab.q_pe, c_g_flat, pe_g_flat, keep, w, g);
+    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+}
+
+pub fn attendStraddleGated(o: *Ops, in: SpanIn, q: Arr, cut: c_int, c: Arr, k_pe: Arr, p0: c_int, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    const t = api.getShape(q)[1];
+    const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw);
+    const u_d = try causalLatent(o, try o.slice(ab.q_lat, 1, 0, cut), try o.slice(ab.q_pe, 1, 0, cut), c, k_pe, w, g, .{ .causal = .{ .p0 = p0, .window = 0 } });
+    const u_g = try rowsLatent(o, try o.slice(ab.q_lat, 1, cut, t), try o.slice(ab.q_pe, 1, cut, t), c_g_flat, pe_g_flat, keep, w, g);
+    return gatedOut(o, in.gate, try o.concat(&.{ u_d, u_g }, 1), ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+}
+
+pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry) !Arr {
+    const t = api.getShape(q_lat_h)[1];
+    const sel = selectedWidth(keep);
+    if (isVerifyBlock(t) and api.isStream(o.s) and
+        api.dtype(pe_g_flat) == .bfloat16 and
+        api.dtype(q_lat_h) == .float32 and api.dtype(q_pe_h) == .float32 and
+        hy4_chain.steelScoresGroupsFits(g.heads, sel, g.latent, g.rope) and
+        hy4_chain.steelValuesGroupsFits(g.heads, sel, g.latent))
+    {
+        var work: Ops = .{ .s = o.s };
+        defer work.deinit();
+        const c_g = try work.reshape(try work.cast(c_g_flat, .float32), &.{ t, sel, g.latent });
+        const pe_g_bf = try work.reshape(pe_g_flat, &.{ t, sel, g.rope });
+        const ql4 = try work.reshape(try work.contiguous(try work.transpose(q_lat_h, &.{ 1, 0, 2 })), &.{ t, g.heads, 1, g.latent });
+        const qp4 = try work.reshape(try work.contiguous(try work.transpose(q_pe_h, &.{ 1, 0, 2 })), &.{ t, g.heads, 1, g.rope });
+        const sc = try hy4_chain.steelScoresGroups(o.s, t, ql4, qp4, c_g, pe_g_bf);
+        const s1 = work.own(sc.s1) catch |e| {
+            api.free(sc.s2);
+            return e;
+        };
+        const s2 = try work.own(sc.s2);
+        const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, keep, w.sinks, false))
+            try work.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, keep, w.sinks, scaleOf(g), false))
+        else inner: {
+            const scores = try work.binary(.add, s1, s2);
+            const mask = try work.reshape(try additive(&work, keep), &.{ t, 1, sel });
+            break :inner try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, scores, try work.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, sel, false);
+        };
+        const u = try work.own(try hy4_chain.steelValuesGroups(o.s, t, try work.reshape(p, &.{ t, g.heads, 1, sel }), c_g));
+        const u_out = try o.own(try work.result(u));
+        return o.transpose(u_out, &.{ 1, 0, 2 });
+    }
+    const c_g = try o.reshape(try o.cast(c_g_flat, .float32), &.{ t, sel, g.latent }); // [T, S, latent]
+    const pe_g_bf = try o.reshape(pe_g_flat, &.{ t, sel, g.rope });
+    const q_lat = try o.transpose(q_lat_h, &.{ 1, 0, 2 }); // [T, H, latent]
+    const q_pe = try o.transpose(q_pe_h, &.{ 1, 0, 2 });
+    const steel = t == 1 and hy4_chain.steelScoresApplies(o.s, q_lat, q_pe, c_g, pe_g_bf);
+    const pe_g = if (steel) pe_g_bf else try o.reshape(try o.cast(pe_g_flat, .float32), &.{ t, sel, g.rope });
+    const c_g_t = try o.transpose(c_g, &.{ 0, 2, 1 });
+    const pe_g_t = try o.transpose(pe_g, &.{ 0, 2, 1 });
+    // A verify block's rows each take the one-row shapes of the score and value products: their bytes are the
+    // decode step's (MLX's GEMM picks its kernel by the row count).
+    return if (isVerifyBlock(t)) blk: {
+        const tu: usize = @intCast(t);
+        const own_stream = api.isStream(o.s);
+        var s1: Arr = undefined;
+        var s2: Arr = undefined;
+        if (own_stream) {
+            s1 = try freshBuf(o, &.{ t, g.heads, sel }, .float32);
+            s2 = try freshBuf(o, &.{ t, g.heads, sel }, .float32);
+            for (0..tu) |r| {
+                const ri: c_int = @intCast(r);
+                try mmInto(try o.slice(q_lat, 0, ri, ri + 1), try o.slice(c_g_t, 0, ri, ri + 1), try o.slice(s1, 0, ri, ri + 1));
+                try mmInto(try o.slice(q_pe, 0, ri, ri + 1), try o.slice(pe_g_t, 0, ri, ri + 1), try o.slice(s2, 0, ri, ri + 1));
+            }
+        } else {
+            var s1_rows: [verify_rows_max]Arr = undefined;
+            var s2_rows: [verify_rows_max]Arr = undefined;
+            for (0..tu) |r| {
+                const ri: c_int = @intCast(r);
+                s1_rows[r] = try o.binary(.mm, try o.slice(q_lat, 0, ri, ri + 1), try o.slice(c_g_t, 0, ri, ri + 1));
+                s2_rows[r] = try o.binary(.mm, try o.slice(q_pe, 0, ri, ri + 1), try o.slice(pe_g_t, 0, ri, ri + 1));
+            }
+            s1 = try o.concat(s1_rows[0..tu], 0);
+            s2 = try o.concat(s2_rows[0..tu], 0);
+        }
+        const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, keep, w.sinks, false))
+            try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, keep, w.sinks, scaleOf(g), false))
+        else inner: {
+            const scores = try o.binary(.add, s1, s2);
+            const mask = try o.reshape(try additive(o, keep), &.{ t, 1, sel });
+            break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, scores, try o.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, sel, false);
+        };
+        if (own_stream) {
+            const u_buf = try freshBuf(o, &.{ t, g.heads, g.latent }, .float32);
+            for (0..tu) |r| {
+                const ri: c_int = @intCast(r);
+                try mmInto(try o.slice(p, 0, ri, ri + 1), try o.slice(c_g, 0, ri, ri + 1), try o.slice(u_buf, 0, ri, ri + 1));
+            }
+            break :blk try o.transpose(u_buf, &.{ 1, 0, 2 });
+        }
+        var u_rows: [verify_rows_max]Arr = undefined;
+        for (0..tu) |r| {
+            const ri: c_int = @intCast(r);
+            u_rows[r] = try o.binary(.mm, try o.slice(p, 0, ri, ri + 1), try o.slice(c_g, 0, ri, ri + 1));
+        }
+        break :blk try o.transpose(try o.concat(u_rows[0..tu], 0), &.{ 1, 0, 2 });
+    } else blk: {
+        var s1: Arr = undefined;
+        var s2: Arr = undefined;
+        if (steel) {
+            const sc = try hy4_chain.steelScores(o.s, q_lat, q_pe, c_g, pe_g_bf);
+            s1 = try o.own(sc.s1);
+            s2 = try o.own(sc.s2);
+        } else {
+            s1 = try o.binary(.mm, q_lat, c_g_t);
+            s2 = try o.binary(.mm, q_pe, pe_g_t);
+        }
+        const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, keep, w.sinks, false))
+            try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, keep, w.sinks, scaleOf(g), false))
+        else inner: {
+            const scores = try o.binary(.add, s1, s2);
+            const mask = try o.reshape(try additive(o, keep), &.{ t, 1, sel });
+            break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, scores, try o.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, sel, false);
+        };
+        if (steel and hy4_chain.steelValuesApplies(o.s, p, c_g)) break :blk try o.transpose(try o.own(try hy4_chain.steelValues(o.s, p, c_g)), &.{ 1, 0, 2 });
+        break :blk try o.transpose(try o.binary(.mm, p, c_g), &.{ 1, 0, 2 });
+    };
+}
+
+fn mmGrouped(o: *Ops, a: Arr, b: Arr, transposed_b: bool) !Arr {
+    var res = api.none;
+    errdefer api.free(res);
+    try api.check(api.engine.matmulGrouped(&res, a, b, transposed_b));
+    return o.own(res);
+}
+
+// The stacks keep their per-row reshapes on a scratch `Ops`, so `o` is asked one array per stack, not three per row.
+fn stackRows(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
+    var scratch: Ops = .{ .s = o.s };
+    defer scratch.deinit();
+    const parts = try gpa.alloc(Arr, rows.len);
+    defer gpa.free(parts);
+    for (rows, 0..) |r, i| {
+        const sh = api.getShape(r);
+        const shape: [3]c_int = if (sh.len == 2) .{ 1, sh[0], sh[1] } else .{ 1, sh[0], sh[2] };
+        parts[i] = try scratch.reshape(try scratch.contiguous(r), &shape);
+    }
+    return o.own(try Ops.share(try scratch.concat(parts, 0)));
+}
+
+/// Whether a joined decode tick runs its sliding layers' attention as one grouped chain over every row
+/// (`attendJoinedGated`) rather than each row's own: read only by a test build, the bytes are the same either way.
+
+/// Grouped chains run (`attendJoinedGated` calls): counted and read only by a test build.
+pub var grouped_chains_for_test: u64 = 0;
+
+/// Grouped sliding-layer attention core over `n` full rings: takes pre-absorbed `q_lat_rows` `[N, H, latent]` f32 and
+/// `q_pe_rows` `[N, H, rope]` f32, returns attended latents `[N, H, latent]` f32. On the release geometry (steel), this
+/// runs in 3 launches (`steelScoresGroups` + `sinkSoftmaxCausal(heads_first=false)` + `steelValuesGroups`) with zero
+/// per-row slices or copies of scores/probabilities. All internal temporaries are freed before returning.
+/// Runs batched sliding-window attention across `total` rows (1..16 across concurrent slots/groups) given pre-stacked
+/// `[total, W, latent]` f32 keys `c_l` and `[total, W, rope]` bf16 keys `pe_l` in 3 launches (`steelScoresGroups` +
+/// `sinkSoftmaxCausal(heads_first=false)` + `steelValuesGroups`).
+pub fn attendJoinedLatentStacked(o: *Ops, q_lat_rows: Arr, q_pe_rows: Arr, c_l: Arr, pe_l: Arr, w: Attn, g: AttnGeometry) !Arr {
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    if (@import("builtin").is_test) grouped_chains_for_test += 1;
+    const n_i = api.getShape(c_l)[0];
+    const keys = api.getShape(c_l)[1];
+    if (n_i < 2) return error.Hy4JoinedWidth;
+    var work: Ops = .{ .s = o.s };
+    defer work.deinit();
+    const steel = api.isStream(o.s) and
+        api.dtype(q_lat_rows) == .float32 and api.dtype(q_pe_rows) == .float32 and
+        hy4_chain.steelScoresGroupsFits(g.heads, keys, g.latent, g.rope);
+    if (steel) {
+        const ql4 = try work.reshape(q_lat_rows, &.{ n_i, g.heads, 1, g.latent });
+        const qp4 = try work.reshape(q_pe_rows, &.{ n_i, g.heads, 1, g.rope });
+        const sc = try hy4_chain.steelScoresGroups(o.s, n_i, ql4, qp4, c_l, pe_l);
+        const s1 = try work.own(sc.s1);
+        const s2 = try work.own(sc.s2);
+        const p = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1, s2, w.sinks, false))
+            try work.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1, s2, w.sinks, scaleOf(g), keys - 1, 0, false))
+        else
+            try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, try work.binary(.add, s1, s2), try work.scalar(scaleOf(g), .float32)), try causalMask(&work, 1, keys, keys - 1, 0)), w.sinks, g.heads, n_i, keys, false);
+        const u = if (hy4_chain.steelValuesGroupsFits(g.heads, keys, g.latent))
+            try work.own(try hy4_chain.steelValuesGroups(o.s, n_i, try work.reshape(p, &.{ n_i, g.heads, 1, keys }), c_l))
+        else
+            try mmGrouped(&work, p, c_l, false);
+        return o.own(try work.result(u));
+    }
+    const s1 = try mmGrouped(&work, q_lat_rows, c_l, true);
+    const s2 = try mmGrouped(&work, q_pe_rows, try work.cast(pe_l, .float32), true);
+    const p = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1, s2, w.sinks, false))
+        try work.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1, s2, w.sinks, scaleOf(g), keys - 1, 0, false))
+    else
+        try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, try work.binary(.add, s1, s2), try work.scalar(scaleOf(g), .float32)), try causalMask(&work, 1, keys, keys - 1, 0)), w.sinks, g.heads, n_i, keys, false);
+    const u = try mmGrouped(&work, p, c_l, false);
+    return o.own(try work.result(u));
+}
+
+pub fn attendJoinedLatent(gpa: std.mem.Allocator, o: *Ops, q_lat_rows: Arr, q_pe_rows: Arr, cs: []const Arr, pes: []const Arr, w: Attn, g: AttnGeometry) !Arr {
+    const n = cs.len;
+    if (n < 2 or pes.len != n) return error.Hy4JoinedWidth;
+    const keys: c_int = api.getShape(cs[0])[0];
+    for (0..n) |i| {
+        if (api.getShape(cs[i])[0] != keys or api.getShape(pes[i])[0] != keys) return error.Hy4JoinedWidth;
+    }
+    var work: Ops = .{ .s = o.s };
+    defer work.deinit();
+    const c_l = try stackRows(gpa, &work, cs);
+    const pe_l = try stackRows(gpa, &work, pes);
+    return o.own(try work.result(try attendJoinedLatentStacked(&work, q_lat_rows, q_pe_rows, c_l, pe_l, w, g)));
+}
+
+pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []const Arr, q_raws: []const ?Arr, gates: []const Arr, cs: []const Arr, pes: []const Arr, w: Attn, g: AttnGeometry) !void {
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    const n = qs.len;
+    if (n < 2 or out.len != n or q_raws.len != n or gates.len != n or cs.len != n or pes.len != n) return error.Hy4JoinedWidth;
+    const keys: c_int = api.getShape(cs[0])[0];
+    for (0..n) |i| {
+        if (api.getShape(cs[i])[0] != keys or api.getShape(pes[i])[0] != keys) return error.Hy4JoinedWidth;
+        if (api.getShape(qs[i])[1] != 1) return error.Hy4JoinedWidth;
+    }
+    var work: Ops = .{ .s = o.s };
+    defer work.deinit();
+    var q_lat_rows: Arr = undefined;
+    var q_pe_rows: Arr = undefined;
+    const n_i: c_int = @intCast(n);
+    if (hy4_absorb.appliesJoined(o.s, w.kv_b, absorbGeometry(g), n_i)) {
+        const raw_parts = try gpa.alloc(Arr, n);
+        defer gpa.free(raw_parts);
+        const pe_parts = try gpa.alloc(Arr, n);
+        defer gpa.free(pe_parts);
+        for (0..n) |j| {
+            const q32 = try work.cast(qs[j], .float32);
+            raw_parts[j] = if (q_raws[j]) |r| r else q32;
+            pe_parts[j] = try work.transpose(try work.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 });
+        }
+        const q_raw_all = try work.concat(raw_parts, 1);
+        q_lat_rows = try work.own(try hy4_absorb.queryLatentRows(o.s, q_raw_all, w.kv_b, absorbGeometry(g)));
+        q_pe_rows = try work.concat(pe_parts, 0);
+    } else {
+        const lat_parts = try gpa.alloc(Arr, n);
+        defer gpa.free(lat_parts);
+        const pe_parts = try gpa.alloc(Arr, n);
+        defer gpa.free(pe_parts);
+        for (0..n) |j| {
+            const ab = try absorb(&work, qs[j], w, g, null, null, q_raws[j]);
+            lat_parts[j] = try work.reshape(try work.contiguous(ab.q_lat), &.{ 1, g.heads, g.latent });
+            pe_parts[j] = try work.reshape(try work.contiguous(ab.q_pe), &.{ 1, g.heads, g.rope });
+        }
+        q_lat_rows = try work.concat(lat_parts, 0);
+        q_pe_rows = try work.concat(pe_parts, 0);
+    }
+    const u = try attendJoinedLatent(gpa, &work, q_lat_rows, q_pe_rows, cs, pes, w, g);
+    const gate_all = try work.concat(gates, 0);
+    const u_h = try work.transpose(u, &.{ 1, 0, 2 });
+    if (hy4_absorb.valueOutGatedJoinedApplies(o.s, u_h, w.kv_b, absorbGeometry(g), gate_all)) {
+        const gated_all = try work.own(try hy4_absorb.valueOutGated(o.s, u_h, w.kv_b, absorbGeometry(g), gate_all));
+        for (0..n) |j| {
+            const ji: c_int = @intCast(j);
+            try api.set(&out[j], try work.contiguous(try work.slice(gated_all, 0, ji, ji + 1)));
+        }
+        return;
+    }
+    for (0..n) |j| {
+        const ji: c_int = @intCast(j);
+        const u_j = try work.reshape(try work.contiguous(try work.slice(u, 0, ji, ji + 1)), &.{ g.heads, 1, g.latent });
+        const uv = try work.own(try hy4_absorb.valueOut(o.s, u_j, w.kv_b, absorbGeometry(g)));
+        const gated_row = if (hy4_chain.gatedApplies(o.s, uv, gates[j]))
+            try work.own(try hy4_chain.gated(o.s, uv, gates[j]))
+        else blk: {
+            const gate = try work.unary(.sigmoid, try work.transpose(try work.reshape(try work.cast(gates[j], .float32), &.{ 1, g.heads, g.v }), &.{ 1, 0, 2 }));
+            break :blk try work.reshape(try work.transpose(try work.binary(.mul, uv, gate), &.{ 1, 0, 2 }), &.{ 1, g.heads * g.v });
+        };
+        try api.set(&out[j], gated_row);
+    }
+}
+
+/// Whether a GPU stream runs a wide span's attention core (scores, sink softmax, value sum) as one launch on the matrix
+/// units (`hy4_attn`) rather than as the op chain. A test seam: the two agree to f32 rounding, not byte for byte.
+pub var core_kernel_on = true;
+
+/// Maximum row count served by the direct BF16 / inline-KV8 steel decode & verify attention path.
+pub const direct_rows_max: c_int = hy4_absorb.joined_max_rows;
+
+/// Whether the direct BF16 / inline-KV8 steel attention kernels serve `rows` rows of layer `g` over `n` keys per row
+/// at KV config `kv_off` / `(kv_bits, kv_group_size)`.
+pub fn directAttnFits(s: api.Stream, w: Attn, g: AttnGeometry, n: c_int, rows: c_int, kv_off: bool, kv_bits: u8, kv_group_size: u32) bool {
+    if (!api.streamIsGpu(s) or !api.isStream(s)) return false;
+    if (rows < 1 or rows > direct_rows_max or n >= 4096) return false;
+    if (!kv_off and (kv_bits != 8 or kv_group_size != 64)) return false;
+    const sdt = api.dtype(w.sinks);
+    if ((sdt != .float32 and sdt != .bfloat16) or api.getShape(w.sinks).len != 1 or api.getShape(w.sinks)[0] != g.heads) return false;
+    return hy4_chain.steelDirectFits(g.heads, n, g.latent, g.rope);
+}
+
+/// Bit-exact direct BF16 / inline-KV8 attention for 1..16 decode/verify rows: reads the stored ring/fresh/picked keys
+/// directly with zero `take`, `cast`, `ring_keys`, `concat2`, or `transpose`, running `steelDirectScores` +
+/// `sinkSoftmax*Single` + `steelDirectValues` and finishing via `gatedOut` (using `hy4_absorb` for 1..8 rows and
+/// Wave H1 `wideSg` for 9..16 rows).
+pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys, keep_mask: ?Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
+    const s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
+    const p = if (keep_mask) |km|
+        try o.own(try hy4_chain.sinkSoftmaxMaskSingle(o.s, s, km, w.sinks, scaleOf(g), false))
+    else
+        try o.own(try hy4_chain.sinkSoftmaxCausalSingle(o.s, s, w.sinks, scaleOf(g), keys.n - 1, 0, false));
+    const u_lat = try o.own(try hy4_chain.steelDirectValues(o.s, p, keys, g.latent, true));
+    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+}
+
+/// Whether `hy4_attn` serves a span of `rows` rows of a layer with `w` and `g`: a wide span only, so a decode row and a
+/// verify block (2..8 rows) never reach it and keep the chain's bytes.
+pub fn coreServes(s: api.Stream, w: Attn, g: AttnGeometry, rows: c_int) bool {
+    return core_kernel_on and rows > verify_rows_max and hy4_attn.fits(s, g.heads, g.latent, g.rope, w.sinks);
+}
+
+/// Where a wide span's keys are, as `hy4_attn` reads them: rows over a range of key rows, rows over their own picks of
+/// the layer's rows, or a span that straddles the selection threshold: its first `cut` rows over a range, the rest over
+/// their picks.
+pub const CoreKeys = union(enum) {
+    range: CoreRange,
+    picks: CorePicks,
+    straddle: struct { cut: c_int, range: CoreRange, picks: CorePicks },
+};
+
+/// Row `i` of the span (position `p0 + i` among `keys`) reads `keys` from `max(0, pos - window + 1)` to `pos`, or from
+/// the first when `window` is 0.
+pub const CoreRange = struct { keys: hy4_attn.Keys, p0: c_int, window: c_int };
+
+/// Row `i` reads `keys` at `rows[i, :]` where `keep[i, :]` (`recalledRows`' rows and keep mask).
+pub const CorePicks = struct { keys: hy4_attn.Keys, rows: Arr, keep: Arr };
+
+/// Whether the FP32 `simdgroup_float8x8` wide-span absorb kernels serve a core span of `rows` rows
+/// (reading BF16 `kv_b` directly without f32 widening and fusing output gating/Hadamard prep).
+pub fn coreAbsorbServes(s: api.Stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool {
+    return core_kernel_on and rows > verify_rows_max and hy4_absorb.wideSgApplies(s, kv_b, absorbGeometry(g), rows);
+}
+
+/// `attendGated` with the core as `hy4_attn`'s launch over `core`'s keys.
+pub fn attendCoreGated(o: *Ops, in: SpanIn, q: Arr, core: CoreKeys, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
+    const u_lat = try coreLatent(o, ab, core, w, g);
+    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+}
+
+/// The attended latent [H, T, latent] of the absorbed query `ab` over `core`.
+fn coreLatent(o: *Ops, ab: Absorbed, core: CoreKeys, w: Attn, g: AttnGeometry) !Arr {
+    const q: hy4_attn.Query = .{ .lat = ab.q_lat, .pe = ab.q_pe };
+    const t = api.getShape(ab.q_lat)[1];
+    const scale = scaleOf(g);
+    switch (core) {
+        inline .range, .picks => |c| if (!hy4_attn.applies(o.s, q, c.keys, w.sinks)) return error.Hy4CoreRefused,
+        .straddle => |sg| if (!hy4_attn.applies(o.s, q, sg.range.keys, w.sinks) or !hy4_attn.applies(o.s, q, sg.picks.keys, w.sinks)) return error.Hy4CoreRefused,
+    }
+    switch (core) {
+        .range => |r| return o.own(try hy4_attn.range(o.s, q, r.keys, w.sinks, scale, r.p0, r.window, 0, t)),
+        .picks => |p| return o.own(try hy4_attn.picks(o.s, q, p.keys, p.rows, p.keep, w.sinks, scale, 0)),
+        .straddle => |sg| {
+            const dense = try o.own(try hy4_attn.range(o.s, q, sg.range.keys, w.sinks, scale, sg.range.p0, sg.range.window, 0, sg.cut));
+            const picked = try o.own(try hy4_attn.picks(o.s, q, sg.picks.keys, sg.picks.rows, sg.picks.keep, w.sinks, scale, sg.cut));
+            return o.concat(&.{ dense, picked }, 1);
+        },
+    }
+}
+
+/// The key rows a row reads past the selection threshold (`recalledRows`): the second axis of its rows or keep mask.
+pub fn selectedWidth(rows: Arr) c_int {
+    return api.getShape(rows)[1];
+}
+
+fn scaleOf(g: AttnGeometry) f32 {
+    return std.math.pow(f32, @floatFromInt(g.nope + g.rope), -0.5);
+}
+
+/// `w_v` is null where a one-row forward reads `kv_b` as stored (`hy4_absorb`): `finish` then does too.
+const Absorbed = struct { q_lat: Arr, q_pe: Arr, w_v: ?Arr };
+
+/// `q` [H, T, qk] split: its nope part taken into the latent through `W_k` [H, nope, latent], its rope part kept; and
+/// `W_v` [H, v, latent], both from `kv_b` [H·(nope+v), latent] widened to f32 (`kv_b32` when the caller widened it).
+fn absorb(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_int, q_raw: ?Arr) !Absorbed {
+    return absorbWith(o, q, w, g, kv_b32, rows_as, q_raw, false);
+}
+
+fn absorbWith(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_int, q_raw: ?Arr, allow_wide_sg: bool) !Absorbed {
+    const rows = api.getShape(q)[1];
+    if (absorbServes(o.s, w.kv_b, g, rows)) {
+        // The absorb kernel reads the query's nope part in place.
+        const q32 = try o.contiguous(try o.cast(q, .float32));
+        return .{ .q_lat = try o.own(try hy4_absorb.queryLatent(o.s, q_raw orelse q32, w.kv_b, absorbGeometry(g))), .q_pe = try o.slice(q32, 2, g.nope, g.nope + g.rope), .w_v = null };
+    }
+    if (allow_wide_sg and coreAbsorbServes(o.s, w.kv_b, g, rows)) {
+        const q32 = try o.cast(q, .float32);
+        return .{ .q_lat = try o.own(try hy4_absorb.queryLatentWideSg(o.s, q32, w.kv_b, absorbGeometry(g))), .q_pe = try o.slice(q32, 2, g.nope, g.nope + g.rope), .w_v = null };
+    }
+    const kvb = try o.reshape(kv_b32 orelse try o.cast(w.kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
+    const w_k = try o.slice(kvb, 1, 0, g.nope);
+    const w_v = try o.slice(kvb, 1, g.nope, g.nope + g.v);
+    const q32 = try o.cast(q, .float32);
+    return .{ .q_lat = try mmHeadsAs(o, try o.slice(q32, 2, 0, g.nope), w_k, rows_as), .q_pe = try o.slice(q32, 2, g.nope, g.nope + g.rope), .w_v = w_v };
+}
+
+/// Softmax over the last axis (`n` keys) with each head's sink logit beside them, the sink's share dropped after.
+/// `logits` is [H, T, n] when `heads_first`, else [T, H, n].
+fn sinkSoftmax(o: *Ops, logits: Arr, sinks: Arr, heads: c_int, t: c_int, n: c_int, heads_first: bool) !Arr {
+    const shape: [3]c_int = if (heads_first) .{ heads, 1, 1 } else .{ 1, heads, 1 };
+    const full: [3]c_int = if (heads_first) .{ heads, t, 1 } else .{ t, heads, 1 };
+    const sink = try o.broadcast(try o.reshape(try o.cast(sinks, .float32), &shape), &full);
+    return o.slice(try o.softmax(try o.concat(&.{ logits, sink }, 2), 2), 2, 0, n);
+}
+
+fn absorbGeometry(g: AttnGeometry) hy4_absorb.Geometry {
+    return .{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.latent };
+}
+
+pub fn absorbServes(s: api.Stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool {
+    return hy4_absorb.applies(s, kv_b, absorbGeometry(g), rows);
+}
+
+pub fn absorbQueryRows(o: *Ops, q_raw: Arr, w: Attn, g: AttnGeometry) !Arr {
+    return o.own(try hy4_absorb.queryLatentRows(o.s, q_raw, w.kv_b, absorbGeometry(g)));
+}
+
+/// Attended latents `u_rows` `[T, H, latent]` f32 out through `W_v` and gated by `gate_rows` `[T, H·v]`: `[T, H·v]` f32.
+pub fn absorbValueGatedRows(o: *Ops, u_rows: Arr, gate_rows: Arr, w: Attn, g: AttnGeometry) !Arr {
+    const u_h = try o.transpose(u_rows, &.{ 1, 0, 2 });
+    if (hy4_absorb.valueOutGatedJoinedApplies(o.s, u_h, w.kv_b, absorbGeometry(g), gate_rows)) {
+        return o.own(try hy4_absorb.valueOutGated(o.s, u_h, w.kv_b, absorbGeometry(g), gate_rows));
+    }
+    const uv = try o.own(try hy4_absorb.valueOut(o.s, u_h, w.kv_b, absorbGeometry(g)));
+    if (hy4_chain.gatedApplies(o.s, uv, gate_rows)) return o.own(try hy4_chain.gated(o.s, uv, gate_rows));
+    const t = api.getShape(u_rows)[0];
+    const gate = try o.unary(.sigmoid, try o.transpose(try o.reshape(try o.cast(gate_rows, .float32), &.{ t, g.heads, g.v }), &.{ 1, 0, 2 }));
+    return o.reshape(try o.transpose(try o.binary(.mul, uv, gate), &.{ 1, 0, 2 }), &.{ t, g.heads * g.v });
+}
+
+/// The attended latent [H, T, latent] out through `W_v`, gated by `σ` of its rows' `gate` (as stored), as `W_o` reads it.
+fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeometry, at: ?At, whole: bool, o_left: ?*OLeft, dst: ?GatedDst, rows_as: ?c_int, hold: ?*Arr) !Arr {
+    const t = api.getShape(u_lat)[1];
+    const ag = absorbGeometry(g);
+    const wide_sg = w_v == null and !hy4_absorb.applies(o.s, w.kv_b, ag, t);
+    if (wide_sg and at == null and !whole) if (dst) |d| {
+        if (d.suh) |suh| if (hy4_absorb.wideSgPreparedIntoApplies(o.s, u_lat, w.kv_b, ag, gate_rows, suh, d.block)) {
+            try hy4_absorb.valueOutWideSgPreparedInto(o.s, u_lat, w.kv_b, ag, gate_rows, suh, d.block, d.row);
+            return api.none;
+        };
+        if (hy4_absorb.wideSgGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows, d.block)) {
+            try hy4_absorb.valueOutWideSgGatedInto(o.s, u_lat, w.kv_b, ag, gate_rows, d.block, d.row);
+            return api.none;
+        }
+    };
+    const wide_joined = wide_sg and dst == null and at == null and hy4_absorb.wideSgGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows, null);
+    // A span that writes into its chunk's block keeps that write; the joined launch returns rows only.
+    const joined = dst == null and w_v == null and hy4_absorb.valueOutGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows);
+    const u = if (joined or wide_joined) u_lat else if (w_v) |wv| try mmHeadsAs(o, u_lat, try o.transpose(wv, &.{ 0, 2, 1 }), rows_as) else if (wide_sg) try o.own(try hy4_absorb.valueOutWideSg(o.s, u_lat, w.kv_b, ag)) else try o.own(try hy4_absorb.valueOut(o.s, u_lat, w.kv_b, ag)); // [H, T, v]
+    if (!joined and !wide_joined and at == null and !whole) if (dst) |d| {
+        if (d.suh) |suh| if (hy4_chain.gatedPreparedIntoApplies(o.s, u, gate_rows, suh, d.block)) {
+            try hy4_chain.gatedPreparedInto(o.s, u, gate_rows, suh, d.block, d.row);
+            return api.none;
+        };
+        if (hy4_chain.gatedIntoApplies(o.s, u, gate_rows, d.block)) {
+            try hy4_chain.gatedInto(o.s, u, gate_rows, d.block, d.row);
+            return api.none;
+        }
+    };
+    const gated = if (wide_joined) try o.own(try hy4_absorb.valueOutWideSgGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (joined) try o.own(try hy4_absorb.valueOutGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (hy4_chain.gatedApplies(o.s, u, gate_rows)) try o.own(try hy4_chain.gated(o.s, u, gate_rows)) else blk: {
+        const gate = try o.unary(.sigmoid, try o.transpose(try o.reshape(try o.cast(gate_rows, .float32), &.{ t, g.heads, g.v }), &.{ 1, 0, 2 }));
+        break :blk try o.reshape(try o.transpose(try o.binary(.mul, u, gate), &.{ 1, 0, 2 }), &.{ t, g.heads * g.v });
+    };
+    try At.input(at, .o_in, gated);
+    if (hold) |h| {
+        try api.set(h, gated);
+        return gated;
+    }
+    // The chunk's only span: W_o and its norm in one launch here, the bytes `output` gives its rows.
+    if (whole) return outputWhole(o, gated, w, g, o_left);
+    return linearInput(o, gated, w.o);
+}
+
+pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) !Arr {
+    if (o_left) |ol| if (w.o.stq) |b| {
+        if (api.getShape(gated)[0] <= o_rows_max) if (try hy4_stq.applyFinished(o, gated, b)) |y| {
+            ol.* = .rows;
+            return y;
+        };
+        if (try hy4_stq.applyParts(o, gated, b)) |p| {
+            ol.* = .{ .parts = p.nsplit };
+            return p.part;
+        }
+    };
+    return linearNormed(o, gated, w.o, w.post_norm, g.eps);
+}
+
+/// The gated attention rows (`attendGated`, as `W_o` reads them) through `W_o` and `post_proj_norm`, in f32; with `span`
+/// each row as its own attention span's launch would give it (`linearSpans`).
+pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
+    const y = if (span) |r| blk: {
+        const s = try linearSpans(o, gated, w.o, r);
+        break :blk if (api.streamIsGpu(o.s)) s else try o.cast(s, .float32);
+    } else try linear(o, gated, w.o);
+    return norm(o, y, w.post_norm, g.eps);
+}
+
+/// The key rows each of rows `p0..p0+T` reads past the selection threshold: its recalled groups' `ratio` rows each
+/// (`recalled` [T, k] group ids, the row's own group last), clamped into `0..N` for the gather, and whether each is one
+/// the row reads: at or before its own position, and from an earlier group or the own group's own column. A row with
+/// fewer earlier groups than picks picks later ones too, its own among them: read once, not twice.
+pub fn recalledRows(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio: c_int) !struct { rows: Arr, keep: Arr } {
+    if (n <= 0 or ratio <= 0) return error.Hy4RowsWidth;
+    if (api.streamIsGpu(o.s) and api.dtype(recalled) == .float32) {
+        const r = try hy4_chain.recalledRows(o.s, recalled, p0, n, ratio);
+        return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+    }
+    const k = api.getShape(recalled)[1];
+    const groups = try o.cast(recalled, .float32);
+    const own_group = try o.slice(groups, 1, k - 1, k); // [T, 1]
+    const is_own_col = try o.binary(.le, try o.scalar(@floatFromInt(k - 1), .float32), try o.reshape(try arange(o, k), &.{ 1, k }));
+    const pick_ok = try o.binary(.lor, try o.binary(.less, groups, own_group), is_own_col); // [T, k]
+    const base = try o.binary(.mul, try o.reshape(groups, &.{ t, k, 1 }), try o.scalar(@floatFromInt(ratio), .float32));
+    const pos = try o.reshape(try o.binary(.add, base, try o.reshape(try arange(o, ratio), &.{ 1, 1, ratio })), &.{ t, k * ratio }); // [T, S]
+    const own = try o.reshape(try arangeFrom(o, p0, t), &.{ t, 1 });
+    const pick_rows = try o.reshape(try o.broadcast(try o.reshape(pick_ok, &.{ t, k, 1 }), &.{ t, k, ratio }), &.{ t, k * ratio });
+    const keep = try o.binary(.land, try o.binary(.le, pos, own), pick_rows);
+    const clamped = try o.binary(.min, pos, try o.scalar(@floatFromInt(n - 1), .float32));
+    return .{ .rows = try o.cast(clamped, .uint32), .keep = keep };
+}
+
+/// The additive mask [T, N] (0 kept, -inf dropped) of rows at positions `p0..p0+T` over keys at `0..N`: causal, and when
+/// `window` > 0 only the `window` keys ending at the query's own (`j > p - window`).
+pub fn causalMask(o: *Ops, t: c_int, n: c_int, p0: c_int, window: c_int) !Arr {
+    const rows = try o.reshape(try arangeFrom(o, p0, t), &.{ t, 1 });
+    const cols = try o.reshape(try arange(o, n), &.{ 1, n });
+    var keep = try o.binary(.le, cols, rows);
+    if (window > 0) {
+        const near = try o.own(try api.binary(.greater, cols, try o.binary(.sub, rows, try o.scalar(@floatFromInt(window), .float32))));
+        keep = try o.binary(.land, keep, near);
+    }
+    return additive(o, keep);
+}
+
+/// Causal ∧ (key j's group, `j / ratio`, is among row i's recalled groups `recalled` [T, k]): the indexer's
+/// selection, rows at `p0..p0+T` over keys at `0..N`.
+pub fn selectedMask(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio: c_int) !Arr {
+    const k = api.getShape(recalled)[1];
+    const groups = try o.reshape(try o.binary(.floor_div, try arange(o, n), try o.scalar(@floatFromInt(ratio), .float32)), &.{ 1, 1, n });
+    const eq = try o.own(try api.binary(.equal, try o.reshape(try o.cast(recalled, .float32), &.{ t, k, 1 }), groups));
+    const any = try o.own(try api.binary(.greater, try o.reduce(try o.cast(eq, .float32), 1, false, false), try o.scalar(0, .float32)));
+    const rows = try o.reshape(try arangeFrom(o, p0, t), &.{ t, 1 });
+    const cols = try o.reshape(try arange(o, n), &.{ 1, n });
+    return additive(o, try o.binary(.land, any, try o.binary(.le, cols, rows)));
+}
+
+fn arange(o: *Ops, n: c_int) !Arr {
+    return arangeFrom(o, 0, n);
+}
+
+fn arangeFrom(o: *Ops, start: c_int, n: c_int) !Arr {
+    return o.own(try api.arange(@floatFromInt(start), @floatFromInt(start + n), 1, .float32));
+}
+
+pub fn additive(o: *Ops, keep: Arr) !Arr {
+    return o.own(try api.where(keep, try o.scalar(0, .float32), try o.scalar(-std.math.inf(f32), .float32)));
+}
+
+// ── the compressed indexer ──────────────────────────────────────────────────────────────────────────────────────────
+
+/// The indexer's tensors (`self_attn.compressed_indexer.*`): `query_projection` [H·d, q_lora], `head_weight_projection`
+/// [H, D], `token_key_projection` [d, D], `token_key_norm` [d], the f32 pooling `key_value_projection` and
+/// `key_gate_projection` [d, d], `intra_group_ape` [ratio, d], `key_norm` [d].
+pub const Indexer = struct { query: Arr, head_weight: Arr, token_key: Arr, token_key_norm: Arr, key_value: Arr, key_gate: Arr, ape: Arr, key_norm: Arr };
+
+pub const IndexerGeometry = struct { heads: c_int, dim: c_int, rope: c_int, ratio: c_int, group_topk: c_int, theta: f32, eps: f32 };
+
+/// The token keys `RMS(W_k·x)` [T, d] of the rows `x`, which the layer keeps until their group closes.
+pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
+    return norm(o, try linearF32(o, x, w.token_key), w.token_key_norm, g.eps);
+}
+
+/// The pooled key of each complete group of `ratio` token keys (`pool_groups`): per group and channel
+/// `K = Σ_slot softmax_slot(W_g·k + ape) ⊙ (W_v·k)`, then `RMS` with `key_norm`. [G, d] for the `G = N / ratio`
+/// complete groups of `keys` [N, d].
+pub fn pool(o: *Ops, keys: Arr, w: Indexer, g: IndexerGeometry) !Arr {
+    const n = api.getShape(keys)[0];
+    const groups = @divTrunc(n, g.ratio);
+    const grouped = try o.reshape(try o.slice(keys, 0, 0, groups * g.ratio), &.{ groups, g.ratio, g.dim });
+    const values = try mmByRow(o, grouped, try o.transpose(try o.cast(w.key_value, .float32), &.{ 1, 0 }), null);
+    const gates = try o.binary(.add, try mmByRow(o, grouped, try o.transpose(try o.cast(w.key_gate, .float32), &.{ 1, 0 }), null), try o.cast(w.ape, .float32));
+    const pooled = try o.reduce(try o.binary(.mul, values, try o.softmax(gates, 1)), 1, false, false);
+    return norm(o, pooled, w.key_norm, g.eps);
+}
+
+/// `pool` over the token keys of the rows `x` themselves.
+pub fn pooledKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
+    return pool(o, try tokenKeys(o, x, w, g), w, g);
+}
+
+/// What the indexer gives: `groups` [T, group_topk] (f32 ids) and the `logits` [T, G] they were picked by (-inf at and
+/// past each row's own group). ReLU leaves exact-zero scores, so ties are common: a pick is held to the reference's
+/// margins (equal logits), never to an index order.
+pub const Recall = struct { groups: Arr, logits: Arr };
+
+pub fn recall(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry) !Recall {
+    return recallAt(o, x, q_resid, pooled, w, g, 0);
+}
+
+/// `recall` for rows at positions `p0..p0+T`.
+pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int) !Recall {
+    const t = api.getShape(x)[0];
+    const groups = api.getShape(pooled)[0];
+    const q_rows = try linearF32Prefill(o, q_resid, w.query);
+    const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
+    const take = @min(g.group_topk - 1, groups);
+    if (api.streamIsGpu(o.s) and take > 0) {
+        const logits = try indexLogits(o, x, q_rows, pooled, w, g, p0);
+        const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
+        return .{ .groups = try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), .logits = logits };
+    }
+    const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
+    const k = try rotateGroupKeys(o, pooled, g);
+    const relu = try o.binary(.max, try o.binary(.mm, q, try o.transpose(try o.cast(k, .float32), &.{ 1, 0 })), try o.scalar(0, .float32)); // [H, T, G]
+    const hw = try o.binary(.mul, try linearF32Prefill(o, x, w.head_weight), try o.scalar(scale, .float32)); // [T, H]
+    const logits = try o.reduce(try o.binary(.mul, relu, try o.reshape(try o.transpose(hw, &.{ 1, 0 }), &.{ g.heads, t, 1 })), 0, false, false); // [T, G]
+    const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
+    const later = try o.own(try api.binary(.greater_equal, try o.reshape(try arange(o, groups), &.{ 1, groups }), own));
+    const masked = try o.own(try api.where(later, try o.scalar(-std.math.inf(f32), .float32), logits));
+    if (take <= 0) return .{ .groups = own, .logits = masked };
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, masked), take - 1, -1));
+    return .{ .groups = try o.concat(&.{ try o.cast(try o.slice(order, 1, 0, take), .float32), own }, 1), .logits = masked };
+}
+
+/// `recallAt`'s scores on a GPU stream over pre-projected `q_rows` [T, H·d] f32 and `hw` [T, H] f32.
+fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometry, p0: c_int) !Arr {
+    const t = api.getShape(q_rows)[0];
+    const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
+    // The query's and the keys' rotations ride the score launch.
+    if (hy4_index.scoresApply(o.s, q_rows, pooled, g.heads, g.rope))
+        return o.own(try hy4_index.scores(o.s, try o.contiguous(q_rows), try o.contiguous(pooled), try o.contiguous(hw), g.heads, g.rope, g.theta, scale, p0, g.ratio));
+    const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
+    // The kernel counts the groups row l sees as (meta0 + l + 1) / ratio: from p0 - 1 that is the row's own group,
+    // which the indexer never scores (it is forced in below).
+    const qt = try o.contiguous(try o.transpose(try o.cast(q, .float32), &.{ 1, 0, 2 }));
+    const k_rot = try rotateGroupKeys(o, pooled, g);
+    if (t > hy4_index.rows_max and hy4_index.wideScoresNaxApply(o.s, qt, k_rot, hw))
+        return o.own(try hy4_index.wideScoresNax(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
+    if (hy4_index.wideScoresSgApply(o.s, qt, k_rot, hw))
+        return o.own(try hy4_index.wideScoresSg(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
+    if (hy4_index.wideScoresApply(o.s, qt, k_rot, hw))
+        return o.own(try hy4_index.wideScores(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
+    return o.own(try sparse.indexScores(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
+}
+
+/// `recallAt`'s scores on a GPU stream over the query projection's rows `q_rows` [T, H·d] f32.
+fn indexLogits(o: *Ops, x: Arr, q_rows: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int) !Arr {
+    const hw = try o.cast(try linearF32Prefill(o, x, w.head_weight), .float32);
+    return indexLogitsFrom(o, q_rows, hw, pooled, g, p0);
+}
+
+/// `recalledAt` using pre-projected `q_rows` [T, H·d] f32 and `hw` [T, H] f32 (hoisted across joined rows).
+pub fn recalledFromProjected(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
+    const t = api.getShape(q_rows)[0];
+    const groups = api.getShape(pooled)[0];
+    const take = @min(g.group_topk - 1, groups);
+    if (api.streamIsGpu(o.s) and take > 0) {
+        const logits = try indexLogitsFrom(o, q_rows, hw, pooled, g, p0);
+        if (hy4_index.pickApplies(o.s, logits, take)) {
+            const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
+            _ = try o.own(r.groups);
+            return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+        }
+        const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
+        const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
+    const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
+    const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
+    const k = try rotateGroupKeys(o, pooled, g);
+    const relu = try o.binary(.max, try o.binary(.mm, q, try o.transpose(try o.cast(k, .float32), &.{ 1, 0 })), try o.scalar(0, .float32));
+    const hw_s = try o.binary(.mul, hw, try o.scalar(scale, .float32));
+    const logits = try o.reduce(try o.binary(.mul, relu, try o.reshape(try o.transpose(hw_s, &.{ 1, 0 }), &.{ g.heads, t, 1 })), 0, false, false);
+    const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
+    if (take <= 0) {
+        const sel = try recalledRows(o, t, n, p0, own, g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
+    const later = try o.own(try api.binary(.greater_equal, try o.reshape(try arange(o, groups), &.{ 1, groups }), own));
+    const masked = try o.own(try api.where(later, try o.scalar(-std.math.inf(f32), .float32), logits));
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, masked), take - 1, -1));
+    const rec_groups = try o.concat(&.{ try o.cast(try o.slice(order, 1, 0, take), .float32), own }, 1);
+    const sel = try recalledRows(o, t, n, p0, rec_groups, g.ratio);
+    return .{ .rows = sel.rows, .keep = sel.keep };
+}
+
+/// Whether the selection of the rows at `p0..p0+t` splits its top-k over the groups closed by then
+/// (`sparse.topkSplits`), which takes passes and scratch of its own: a fact of a forward's structure.
+pub fn selectionSplits(g: IndexerGeometry, p0: c_int, t: c_int) bool {
+    const groups = @divFloor(p0 + t, g.ratio);
+    const take = @min(g.group_topk - 1, groups);
+    return take > 0 and sparse.topkSplits(@intCast(t), @intCast(groups), @intCast(take)) > 1;
+}
+
+/// The key rows [T, S] uint32 rows at positions `p0..` read past the selection over `n` keys, and their keep mask:
+/// `recalledRows` of `recallAt`'s groups. On a GPU stream the top-k launch writes them (`hy4_index.pick`).
+pub const Recalled = struct { rows: Arr, keep: Arr };
+
+pub fn recalledAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
+    const t = api.getShape(x)[0];
+    const take = @min(g.group_topk - 1, api.getShape(pooled)[0]);
+    if (api.streamIsGpu(o.s) and take > 0) {
+        const logits = try indexLogits(o, x, try linearF32Prefill(o, q_resid, w.query), pooled, w, g, p0);
+        if (hy4_index.pickApplies(o.s, logits, take)) {
+            const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
+            _ = try o.own(r.groups);
+            return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+        }
+        const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
+        const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
+    const rec = try recallAt(o, x, q_resid, pooled, w, g, p0);
+    const sel = try recalledRows(o, t, n, p0, rec.groups, g.ratio);
+    return .{ .rows = sel.rows, .keep = sel.keep };
+}
+
+/// The indexer's query and head-weight projections, rope and group keys once for every span of a chunk from `r0`, or
+/// null where the spans run their own (`recalledAt`).
+pub fn indexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int, r0: c_int, span: c_int) !?IndexIn {
+    const t = api.getShape(x)[0];
+    const take = @min(g.group_topk - 1, api.getShape(pooled)[0]);
+    if (!api.streamIsGpu(o.s) or !api.isStream(o.s) or take <= 0 or span <= verify_rows_max or t - r0 <= span) return null;
+    const rows = t - r0;
+    const xs = if (r0 == 0) x else try o.slice(x, 0, r0, t);
+    const qs = if (r0 == 0) q_resid else try o.slice(q_resid, 0, r0, t);
+    const q_rows = try linearF32Spans(o, qs, w.query, span);
+    const hw = try o.cast(try linearF32Spans(o, xs, w.head_weight, span), .float32);
+    const q_in = try o.transpose(try o.reshape(q_rows, &.{ rows, g.heads, g.dim }), &.{ 1, 0, 2 });
+    const qt = if (hy4_rope.applies(o.s, q_in, g.rope))
+        try o.own(try hy4_rope.tailRows(o.s, q_in, g.rope, g.theta, p0 + r0, 1, .float32))
+    else
+        try o.contiguous(try o.transpose(try o.cast(try rope(o, q_in, g.rope, g.theta, p0 + r0), .float32), &.{ 1, 0, 2 }));
+    const k_rot = try rotateGroupKeys(o, pooled, g);
+    return .{ .r0 = r0, .qt = qt, .hw = hw, .k_rot = k_rot };
+}
+
+/// `recalledAt` for rows `r0..r1` over the inputs `indexPrepare` made: the same picks, read from the shared inputs.
+pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_groups: c_int, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
+    const t = r1 - r0;
+    const s0 = r0 - idx.r0;
+    const s1 = r1 - idx.r0;
+    const take = @min(g.group_topk - 1, pooled_groups);
+    if (take <= 0) {
+        const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
+        const sel = try recalledRows(o, t, n, p0, own, g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
+    const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
+    const qt = try o.slice(idx.qt, 0, s0, s1);
+    const hw = try o.slice(idx.hw, 0, s0, s1);
+    const logits = if (t > hy4_index.rows_max and hy4_index.wideScoresNaxApply(o.s, qt, idx.k_rot, hw))
+        try o.own(try hy4_index.wideScoresNax(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
+    else if (hy4_index.wideScoresSgApply(o.s, qt, idx.k_rot, hw))
+        try o.own(try hy4_index.wideScoresSg(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
+    else if (hy4_index.wideScoresApply(o.s, qt, idx.k_rot, hw))
+        try o.own(try hy4_index.wideScores(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
+    else
+        try o.own(try sparse.indexScores(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
+    if (hy4_index.pickApplies(o.s, logits, take)) {
+        const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
+        _ = try o.own(r.groups);
+        return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+    }
+    const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
+    const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
+    return .{ .rows = sel.rows, .keep = sel.keep };
+}
+
+
+
+/// Pooled keys [G, d] rotated at their groups' first positions (`g · ratio`), on the trailing `rope` dims.
+fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
+    const groups = api.getShape(pooled)[0];
+    return o.reshape(try ropeScaled(o, try o.reshape(pooled, &.{ 1, groups, g.dim }), g.rope, g.theta, 0, g.ratio), &.{ groups, g.dim });
+}
+
+// ── Engram ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// A module's tensors past its table and token map (`engram_layer.*`): the per-head norms (one weight a hash head),
+/// and per hyper-connection stream a key projection with bias, key norm, query norm and mix scale; the value
+/// projection with bias and `unified_pre_gamma`.
+pub const Engram = struct {
+    head_norms: []const Arr,
+    key_w: []const Arr,
+    key_b: []const Arr,
+    norm_key: []const Arr,
+    norm_query: []const Arr,
+    scales: []const Arr,
+    value_w: Arr,
+    value_b: Arr,
+    gamma: Arr,
+};
+
+/// The f32 machine epsilon: Engram's norms (llama.cpp; transformers leaves them unset, which torch resolves from the
+/// input dtype).
+pub const engram_eps: f32 = std.math.floatEps(f32);
+
+/// Engram's delta to the `n` streams `h` [T, n, D] from its `rows` [T, heads, hd] (the table rows of each position's
+/// hash heads, as stored, widened), zero where `live` [T] (1 or 0) is 0, an image, video or pad id. Per head
+/// `RMSNorm(r_j)`, concatenated to `u`; per stream `k_c = RMSNorm(W_c·u + b_c)`, `d_c = <k_c, RMSNorm(h_c)> / √D`, the
+/// gate `σ(sign(d)·√max(|d|, 1e-6))`; `y = γ ⊙ RMS(W_v·u + b_v)`, and the delta `(gate_c + scale_c) ⊙ y`.
+pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
+    const hs = api.getShape(h);
+    const t = hs[0];
+    const d = hs[2];
+    const rs = api.getShape(rows);
+    var heads: [16]Arr = undefined;
+    for (w.head_norms, 0..) |nw, j| {
+        const r = try o.reshape(try o.slice(rows, 1, @intCast(j), @intCast(j + 1)), &.{ t, rs[2] });
+        heads[j] = try norm(o, r, nw, engram_eps);
+    }
+    const u = try o.concat(heads[0..w.head_norms.len], 1);
+    try At.input(at, .engram_in, u);
+    const v = try o.binary(.add, try linearF32(o, u, w.value_w), try o.cast(w.value_b, .float32));
+    const y = try o.binary(.mul, try o.binary(.mul, v, try rowRsqrt(o, v, engram_eps)), try o.cast(w.gamma, .float32));
+    const inv_sqrt_d = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(d))), .float32);
+    var streams: [8]Arr = undefined;
+    for (0..w.key_w.len) |c| {
+        const k = try norm(o, try o.binary(.add, try linearF32(o, u, w.key_w[c]), try o.cast(w.key_b[c], .float32)), w.norm_key[c], engram_eps);
+        const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
+        const q = try norm(o, hc, w.norm_query[c], engram_eps);
+        const dot = try o.binary(.mul, try o.reduce(try o.binary(.mul, k, q), -1, false, true), inv_sqrt_d);
+        const mag = try o.own(try api.unary(.sqrt, try o.binary(.max, try o.own(try api.unary(.abs, dot)), try o.scalar(1e-6, .float32))));
+        const gate = try o.unary(.sigmoid, try o.binary(.mul, mag, try o.own(try api.unary(.sign, dot))));
+        const delta = try o.binary(.mul, try o.binary(.add, gate, try o.cast(w.scales[c], .float32)), y);
+        streams[c] = try o.reshape(delta, &.{ t, 1, d });
+    }
+    const all = try o.concat(streams[0..w.key_w.len], 1);
+    return o.binary(.mul, all, try o.reshape(try o.cast(live, .float32), &.{ t, 1, 1 }));
+}
+
+/// The streams after Engram, `h` widened plus `engram(h, rows, live, w)`: on a GPU stream the head norms, the value's
+/// bias and square, and the gates' write into the streams are a launch each (`hy4_engram_gate`), the key and query
+/// norms `hy4_norm`'s, with the ops' bytes.
+pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
+    const heads = w.head_norms.len;
+    var same = true;
+    for (w.head_norms) |nw| same = same and api.dtype(nw) == api.dtype(w.head_norms[0]);
+    if (!same or !hy4_engram_gate.applies(o.s, h, rows, heads, w.key_w.len))
+        return o.binary(.add, try o.cast(h, .float32), try engram(o, h, rows, live, w, at));
+    const t = api.getShape(h)[0];
+    const d = api.getShape(h)[2];
+    const u = try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps));
+    try At.input(at, .engram_in, u);
+    const vs = try hy4_engram_gate.valueSq(o.s, try linearF32(o, u, w.value_w), w.value_b);
+    const v = try o.own(vs.v);
+    const vsum = try o.reduce(try o.own(vs.sq), -1, false, true);
+    var dsums: [8]Arr = undefined;
+    for (0..w.key_w.len) |c| {
+        const bias = try o.reshape(w.key_b[c], &.{ 1, d });
+        const k = try o.own(try hy4_norm.rows(o.s, try linearF32(o, u, w.key_w[c]), bias, w.norm_key[c], engram_eps, .float32));
+        const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
+        const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
+        dsums[c] = try o.reduce(kq, -1, false, true);
+    }
+    return o.own(try hy4_engram_gate.delta(o.s, h, v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
+}
+

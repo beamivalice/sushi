@@ -266,6 +266,8 @@ pub fn build(b: *std.Build) void {
         link_mod.addObject(su.server_api_admin);
         addSelectedArchObject(link_mod, su.mistral5_forward, archs, "mistral5");
         addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
+        addSelectedArchObject(link_mod, su.hy4flash_forward, archs, "hy4flash");
+        addSelectedArchObject(link_mod, su.hy4flash, archs, "hy4flash");
         link_mod.addObject(su.model_load_billing);
         link_mod.addObject(su.scheduler);
         link_mod.addObject(su.host_cli_ops);
@@ -385,6 +387,8 @@ pub fn build(b: *std.Build) void {
             addSelectedArchObject(m, su.qwen4, archs, "qwen4");
             addSelectedArchObject(m, su.mistral5_forward, archs, "mistral5");
             addSelectedArchObject(m, su.mistral5, archs, "mistral5");
+            addSelectedArchObject(m, su.hy4flash_forward, archs, "hy4flash");
+            addSelectedArchObject(m, su.hy4flash, archs, "hy4flash");
             m.addObject(su.scheduler);
             m.addObject(su.model_load_billing);
             m.addObject(su.trunk_kld);
@@ -627,6 +631,8 @@ pub fn build(b: *std.Build) void {
             o.addOption(bool, "unit_local_qwen4_attn", true);
             o.addOption(bool, "unit_local_mistral5", true);
             o.addOption(bool, "unit_local_mistral5_forward", true);
+            o.addOption(bool, "unit_local_hy4flash", true);
+            o.addOption(bool, "unit_local_hy4flash_forward", true);
             const om = o.createModule();
             om.strip = strip;
             break :blk om;
@@ -1107,12 +1113,15 @@ const SharedUnits = struct {
     dsv41_kld_aux: ?*std.Build.Step.Compile,
     mistral5: ?*std.Build.Step.Compile,
     mistral5_forward: ?*std.Build.Step.Compile,
+    hy4flash: ?*std.Build.Step.Compile,
+    hy4flash_forward: ?*std.Build.Step.Compile,
     bento: ?*std.Build.Step.Compile,
     bento_tune: ?*std.Build.Step.Compile,
     bento_codecs: ?*std.Build.Step.Compile,
     bento_qwen4: ?*std.Build.Step.Compile,
     bento_dsv41: ?*std.Build.Step.Compile,
     bento_mistral5: ?*std.Build.Step.Compile,
+    bento_hy4: ?*std.Build.Step.Compile,
 };
 
 const SharedUnitsCfg = struct {
@@ -1491,6 +1500,14 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         addArchUnit(b, "mistral5_forward", "src/mistral5_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
+    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash"))
+        addArchUnit(b, "hy4flash", "src/hy4flash_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash"))
+        addArchUnit(b, "hy4flash_forward", "src/hy4flash_forward_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
 
     const bento_objs: struct {
         bento: ?*std.Build.Step.Compile,
@@ -1499,6 +1516,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         bento_qwen4: ?*std.Build.Step.Compile,
         bento_dsv41: ?*std.Build.Step.Compile,
         bento_mistral5: ?*std.Build.Step.Compile,
+        bento_hy4: ?*std.Build.Step.Compile,
     } = if (cfg.build_bento) blk: {
         const makeBentoObj = struct {
             fn f(
@@ -1552,6 +1570,10 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
                 makeBentoObj(b, "bento_mistral5", "src/bento/arch_mistral5_unit.zig", "src/bento_unit_host_mistral5.zig", unit_opts_mod, cfg)
             else
                 null,
+            .bento_hy4 = if (hasFolder(cfg.folders, "hy4flash"))
+                makeBentoObj(b, "bento_hy4", "src/bento/arch_hy4_unit.zig", "src/bento_unit_host_hy4.zig", unit_opts_mod, cfg)
+            else
+                null,
         };
     } else .{
         .bento = null,
@@ -1560,6 +1582,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .bento_qwen4 = null,
         .bento_dsv41 = null,
         .bento_mistral5 = null,
+        .bento_hy4 = null,
     };
 
     return .{
@@ -1589,12 +1612,15 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .dsv41_kld_aux = dsv41_kld_aux_obj,
         .mistral5 = mistral5_obj,
         .mistral5_forward = mistral5_forward_obj,
+        .hy4flash = hy4flash_obj,
+        .hy4flash_forward = hy4flash_forward_obj,
         .bento = bento_objs.bento,
         .bento_tune = bento_objs.bento_tune,
         .bento_codecs = bento_objs.bento_codecs,
         .bento_qwen4 = bento_objs.bento_qwen4,
         .bento_dsv41 = bento_objs.bento_dsv41,
         .bento_mistral5 = bento_objs.bento_mistral5,
+        .bento_hy4 = bento_objs.bento_hy4,
     };
 }
 
@@ -1628,6 +1654,8 @@ const TestSharedUnits = struct {
     dsv41: ?*std.Build.Step.Compile,
     mistral5_forward: ?*std.Build.Step.Compile,
     mistral5: ?*std.Build.Step.Compile,
+    hy4flash_forward: ?*std.Build.Step.Compile,
+    hy4flash: ?*std.Build.Step.Compile,
     metallib_resolve: *std.Build.Step.Compile,
 };
 
@@ -1979,6 +2007,14 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         addArchUnit(b, "mistral5_forward_test", "src/mistral5_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
+    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash"))
+        addArchUnit(b, "hy4flash_test", "src/hy4flash_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash"))
+        addArchUnit(b, "hy4flash_forward_test", "src/hy4flash_forward_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
 
     const mr_test_opts = b.addOptions();
     mr_test_opts.addOption([]const []const u8, "archs", archs);
@@ -2030,6 +2066,8 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .dsv41 = dsv41_obj,
         .mistral5_forward = mistral5_forward_obj,
         .mistral5 = mistral5_obj,
+        .hy4flash_forward = hy4flash_forward_obj,
+        .hy4flash = hy4flash_obj,
         .metallib_resolve = metallib_resolve_obj,
     };
 }
@@ -2058,6 +2096,8 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     step.dependOn(&b.addInstallFile(su.server_api_admin.getEmittedBin(), "units/server_api_admin.o").step);
     if (su.mistral5_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5_forward.o").step);
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
+    if (su.hy4flash_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/hy4flash_forward.o").step);
+    if (su.hy4flash) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/hy4flash.o").step);
     step.dependOn(&b.addInstallFile(su.model_load_billing.getEmittedBin(), "units/model_load_billing.o").step);
     step.dependOn(&b.addInstallFile(su.scheduler.getEmittedBin(), "units/scheduler.o").step);
     step.dependOn(&b.addInstallFile(su.host_cli_ops.getEmittedBin(), "units/host_cli_ops.o").step);
@@ -2071,6 +2111,7 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     if (su.bento_dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_dsv41.o").step);
     if (su.bento_qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_qwen4.o").step);
     if (su.bento_mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_mistral5.o").step);
+    if (su.bento_hy4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_hy4.o").step);
     step.dependOn(&b.addInstallFile(su.cooler.getEmittedBin(), "units/cooler.o").step);
     step.dependOn(&b.addInstallFile(su.trellis.getEmittedBin(), "units/trellis.o").step);
     step.dependOn(&b.addInstallFile(su.kv_cache_io.getEmittedBin(), "units/kv_cache_io.o").step);
@@ -2093,6 +2134,8 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     step.dependOn(&b.addObject(.{ .name = "server_api_admin", .root_module = su.server_api_admin.root_module }).step);
     if (su.mistral5_forward) |o| step.dependOn(&b.addObject(.{ .name = "mistral5_forward", .root_module = o.root_module }).step);
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
+    if (su.hy4flash_forward) |o| step.dependOn(&b.addObject(.{ .name = "hy4flash_forward", .root_module = o.root_module }).step);
+    if (su.hy4flash) |o| step.dependOn(&b.addObject(.{ .name = "hy4flash", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "model_load_billing", .root_module = su.model_load_billing.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "scheduler", .root_module = su.scheduler.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "host_cli_ops", .root_module = su.host_cli_ops.root_module }).step);
@@ -2106,6 +2149,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     if (su.bento_dsv41) |o| step.dependOn(&b.addObject(.{ .name = "bento_dsv41", .root_module = o.root_module }).step);
     if (su.bento_qwen4) |o| step.dependOn(&b.addObject(.{ .name = "bento_qwen4", .root_module = o.root_module }).step);
     if (su.bento_mistral5) |o| step.dependOn(&b.addObject(.{ .name = "bento_mistral5", .root_module = o.root_module }).step);
+    if (su.bento_hy4) |o| step.dependOn(&b.addObject(.{ .name = "bento_hy4", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "cooler", .root_module = su.cooler.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "trellis", .root_module = su.trellis.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "kv_cache_io", .root_module = su.kv_cache_io.root_module }).step);
@@ -2184,6 +2228,7 @@ fn addBento(
 ) BentoBuild {
     if (shared_units) |su| {
         const link_bento_mistral5 = su.bento_mistral5 != null and (archs.len == 0 or hasFolder(archs, "mistral5"));
+        const link_bento_hy4 = su.bento_hy4 != null and (archs.len == 0 or hasFolder(archs, "hy4flash"));
         const bento_link_opts = b.addOptions();
         bento_link_opts.addOption(bool, "host_tier", false);
         bento_link_opts.addOption(bool, "metallib_codegen", false);
@@ -2191,6 +2236,7 @@ fn addBento(
         bento_link_opts.addOption(bool, "test_seams", false);
         bento_link_opts.addOption(bool, "units", true);
         bento_link_opts.addOption(bool, "link_bento_mistral5", link_bento_mistral5);
+        bento_link_opts.addOption(bool, "link_bento_hy4", link_bento_hy4);
         const bento_link_opts_mod = bento_link_opts.createModule();
         bento_link_opts_mod.strip = strip;
 
@@ -2248,6 +2294,7 @@ fn addBento(
         bento_mod.addObject(su.bento_dsv41.?);
         bento_mod.addObject(su.bento_qwen4.?);
         if (link_bento_mistral5) bento_mod.addObject(su.bento_mistral5.?);
+        if (link_bento_hy4) bento_mod.addObject(su.bento_hy4.?);
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.trellis);
         bento_mod.addObject(su.trunk_kld);
@@ -2321,7 +2368,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,kv_cache_io,expert_io_tp,qwen4,qwen4_forward,qwen4_attn,dsv41,dsv41_forward,dsv41_kld_aux,mistral5,mistral5_forward,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_mistral5,engram,media,server_api_infer,server_api_admin,scheduler,model_load_billing,trunk_kld,host_http,host_net_tls,host_cli_ops,mcp" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,kv_cache_io,expert_io_tp,qwen4,qwen4_forward,qwen4_attn,dsv41,dsv41_forward,dsv41_kld_aux,mistral5,mistral5_forward,hy4flash,hy4flash_forward,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_mistral5,bento_hy4,engram,media,server_api_infer,server_api_admin,scheduler,model_load_billing,trunk_kld,host_http,host_net_tls,host_cli_ops,mcp" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -2399,6 +2446,8 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     globals_run.addFileArg(su.server_api_admin.getEmittedBin());
     if (su.mistral5_forward) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.hy4flash_forward) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.hy4flash) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.model_load_billing.getEmittedBin());
     globals_run.addFileArg(su.scheduler.getEmittedBin());
     globals_run.addFileArg(su.host_cli_ops.getEmittedBin());
@@ -2412,6 +2461,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     if (su.bento_dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_hy4) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.cooler.getEmittedBin());
     globals_run.addFileArg(su.trellis.getEmittedBin());
     globals_run.addFileArg(su.kv_cache_io.getEmittedBin());
@@ -2457,7 +2507,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             "scripts/unit_globals.py",
             "--verbose",
             "--owners",
-            "shared_cells_test,text_chat_test,cooler_test,trellis_test,engram_test,media_test,kv_cache_io_test,expert_io_tp_test,scheduler_test,model_load_billing_test,trunk_kld_test,host_net_tls_test,host_cli_ops_test,mcp_test,server_api_infer_test,server_api_admin_test,bento_codecs_test,qwen4_forward_test,qwen4_attn_test,qwen4_test,dsv41_forward_test,dsv41_kld_aux_test,dsv41_test,mistral5_forward_test,mistral5_test,metallib_resolve_test",
+            "shared_cells_test,text_chat_test,cooler_test,trellis_test,engram_test,media_test,kv_cache_io_test,expert_io_tp_test,scheduler_test,model_load_billing_test,trunk_kld_test,host_net_tls_test,host_cli_ops_test,mcp_test,server_api_infer_test,server_api_admin_test,bento_codecs_test,qwen4_forward_test,qwen4_attn_test,qwen4_test,dsv41_forward_test,dsv41_kld_aux_test,dsv41_test,mistral5_forward_test,mistral5_test,hy4flash_forward_test,hy4flash_test,metallib_resolve_test",
         });
         if (tsu.dsv41_forward) |o| t_globals.addFileArg(o.getEmittedBin());
         if (tsu.dsv41_kld_aux) |o| t_globals.addFileArg(o.getEmittedBin());
@@ -2467,6 +2517,8 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         if (tsu.qwen4) |o| t_globals.addFileArg(o.getEmittedBin());
         if (tsu.mistral5_forward) |o| t_globals.addFileArg(o.getEmittedBin());
         if (tsu.mistral5) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.hy4flash_forward) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.hy4flash) |o| t_globals.addFileArg(o.getEmittedBin());
         t_globals.addFileArg(tsu.model_load_billing.getEmittedBin());
         t_globals.addFileArg(tsu.scheduler.getEmittedBin());
         t_globals.addFileArg(tsu.trunk_kld.getEmittedBin());
@@ -2555,6 +2607,8 @@ fn addUbench(
         o.addOption(bool, "unit_local_qwen4_attn", true);
         o.addOption(bool, "unit_local_mistral5", true);
         o.addOption(bool, "unit_local_mistral5_forward", true);
+        o.addOption(bool, "unit_local_hy4flash", true);
+        o.addOption(bool, "unit_local_hy4flash_forward", true);
         const om = o.createModule();
         om.strip = ubench_strip;
         break :blk om;
@@ -2716,6 +2770,8 @@ const TestLocalUnits = struct {
     qwen4_attn: bool = false,
     mistral5: bool = false,
     mistral5_forward: bool = false,
+    hy4flash: bool = false,
+    hy4flash_forward: bool = false,
     link_archs: bool = true,
     link_engram: bool = true,
     link_media: bool = true,
@@ -2743,6 +2799,7 @@ fn domainBuildPriority(name: []const u8) u16 {
     if (std.mem.eql(u8, name, "generate")) return 79;
     if (std.mem.eql(u8, name, "prefix-cache")) return 75;
     if (std.mem.eql(u8, name, "mistral5")) return 55;
+    if (std.mem.eql(u8, name, "hy4")) return 54;
     if (std.mem.eql(u8, name, "cooler")) return 52;
     if (std.mem.eql(u8, name, "cooler-requests")) return 50;
     return 40;
@@ -2755,6 +2812,7 @@ fn domainLocalUnits(name: []const u8) TestLocalUnits {
     if (std.mem.eql(u8, name, "qwen")) return .{ .qwen4 = true, .qwen4_forward = true, .qwen4_attn = true, .engram = true };
     if (std.mem.eql(u8, name, "qwen-ext")) return .{ .qwen4 = true, .qwen4_forward = true, .qwen4_attn = true };
     if (std.mem.eql(u8, name, "mistral5")) return .{ .mistral5 = true, .mistral5_forward = true };
+    if (std.mem.eql(u8, name, "hy4")) return .{ .hy4flash = true, .hy4flash_forward = true };
     if (std.mem.eql(u8, name, "prefix-cache")) return .{ .kv_cache_io = true };
     if (std.mem.eql(u8, name, "generate")) return .{ .scheduler = true };
     if (std.mem.eql(u8, name, "load")) return .{ .engram = true, .model_load_billing = true };
@@ -2816,6 +2874,8 @@ fn makeTestModule(
         o.addOption(bool, "unit_local_qwen4_attn", local.qwen4_attn);
         o.addOption(bool, "unit_local_mistral5", local.mistral5);
         o.addOption(bool, "unit_local_mistral5_forward", local.mistral5_forward);
+        o.addOption(bool, "unit_local_hy4flash", local.hy4flash);
+        o.addOption(bool, "unit_local_hy4flash_forward", local.hy4flash_forward);
         const m_opts = o.createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
@@ -2860,6 +2920,8 @@ fn makeTestModule(
             if (!local.qwen4) addSelectedArchObject(m, tsu.qwen4, mod_archs, "qwen4");
             if (!local.mistral5_forward) addSelectedArchObject(m, tsu.mistral5_forward, mod_archs, "mistral5");
             if (!local.mistral5) addSelectedArchObject(m, tsu.mistral5, mod_archs, "mistral5");
+            if (!local.hy4flash_forward) addSelectedArchObject(m, tsu.hy4flash_forward, mod_archs, "hy4flash");
+            if (!local.hy4flash) addSelectedArchObject(m, tsu.hy4flash, mod_archs, "hy4flash");
         }
         if (local.link_text_chat and !local.text_chat) m.addObject(tsu.text_chat);
         if (local.link_kv_cache_io and !local.kv_cache_io) m.addObject(tsu.kv_cache_io);
