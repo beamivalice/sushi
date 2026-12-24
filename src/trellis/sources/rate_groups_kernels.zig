@@ -144,10 +144,11 @@ pub fn residentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, patched, 0);
 }
 
-// One member can accumulate both output tiles with the same eight floats as two
-// members on one tile. Share its half4 load without widening the two-member rung.
-fn foldSingletonTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
-    const start = "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]";
+// Keep both output tiles live so each member loads its half4 once per K step.
+// The G2 ladder emits a singleton followed by a full group for each rate.
+fn foldPairTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
+    const start = "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc";
+    var singleton = true;
     const end = "threadgroup_barrier(mem_flags::mem_threadgroup);";
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -155,6 +156,9 @@ fn foldSingletonTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
     while (std.mem.indexOf(u8, rest, start)) |at| {
         try out.appendSlice(a, rest[0..at]);
         rest = rest[at + start.len ..];
+        const dims = if (singleton) "[1u][1u][4]" else "[uint(GROUP)][1u][4]";
+        if (!std.mem.startsWith(u8, rest, dims)) return error.RateGroupSourceAnchor;
+        rest = rest[dims.len..];
         const stop = std.mem.indexOf(u8, rest, end) orelse return error.RateGroupSourceAnchor;
         const rung = try replaceMatched(a, rest[0..stop], .{
             .{ "merged[1][1u]", "merged[1][OTPT_CAP]" },
@@ -166,11 +170,12 @@ fn foldSingletonTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
         });
         defer a.free(rung.text);
         if (rung.hits != 0b111111) return error.RateGroupSourceAnchor;
-        try out.appendSlice(a, "{\nfloat acc[1u][OTPT_CAP][4]");
+        try out.appendSlice(a, if (singleton) "{\nfloat acc[1u][OTPT_CAP][4]" else "{\nfloat acc[uint(GROUP)][OTPT_CAP][4]");
+        singleton = !singleton;
         try out.appendSlice(a, rung.text);
         rest = rest[stop..];
     }
-    if (rest.len == body.len) return error.RateGroupSourceAnchor;
+    if (!singleton or rest.len == body.len) return error.RateGroupSourceAnchor;
     try out.appendSlice(a, rest);
     return out.toOwnedSliceSentinel(a, 0);
 }
@@ -188,22 +193,43 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     {
         const reduced = try replaceEvery(a, patched, " = (trellis_out(sum));\n}\n" ++ barrier, " = (trellis_out(sum));\n}");
         defer a.free(reduced);
-        const result = try foldSingletonTiles(a, reduced);
+        const result = try foldPairTiles(a, reduced);
         a.free(patched);
         return result;
     }
 
     if (rules.mixed_kind == .pair_prepared or rules.mixed_kind == .pair_split) return patched;
 
+    // Stage down in the same lane order as pair. The scalar fallback uses the
+    // same permutation, including the upper pair of each four-half vector.
+    const decode = if (rules.mixed_kind == .down) try replaceMatched(a, patched, .{
+        .{ "prepared[base + lane", "prepared[base + " ++ src_f16.LANE_ORDER_SLOT },
+        .{ "const uint prow = (lane & 3u) * 2u;", "const uint prow = (lane & 3u) * 4u;" },
+        .{ "const uint row2 = prow + 8u;", "const uint row2 = prow + 2u;" },
+        .{ "const uint row3 = prow + 9u;", "const uint row3 = prow + 3u;" },
+        .{
+            "const float in0 = float(pp[u * SGS * TILE + row0]);\n" ++
+                "      const float in1 = float(pp[u * SGS * TILE + row1]);\n" ++
+                "      const float in2 = float(pp[u * SGS * TILE + row2]);\n" ++
+                "      const float in3 = float(pp[u * SGS * TILE + row3]);\n" ++
+                "      const float4 ins = float4(in0, in1, in2, in3);",
+            "const float4 ins = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + prow)));",
+        },
+        .{ "threadgroup half prepared[4096];", "alignas(16) threadgroup half prep_s[1536], prep_l[4096];\nthreadgroup half *prepared = uint(IDIM) <= 1536u ? prep_s : prep_l;" },
+        .{ "threadgroup half prepared[uint(IDIM)];", "alignas(16) threadgroup half prepared[uint(IDIM)];" },
+    }) else null;
+    defer if (decode) |d| a.free(d.text);
+    if (decode) |d| if (d.hits != 0b0111111 and d.hits != 0b1011111) return error.RateGroupSourceAnchor;
+
     // The FC selects one live allocation at PSO specialization, as in pair_split.
-    const small = try replaceMatched(a, patched, .{
+    const small = try replaceMatched(a, if (decode) |d| d.text else patched, .{
+        .{ "for (uint pj = 0u; pj < 2u; pj++) {", "#pragma clang loop unroll(full)\n    for (uint pj = 0u; pj < 2u; pj++) {" },
         .{ "alignas(16) threadgroup half prepared[7680];", "alignas(16) threadgroup half prep_s[1536], prep_l[7680];\nthreadgroup half *prepared = KSPAN <= 768u ? prep_s : prep_l;" },
-        .{ "threadgroup half prepared[4096];", "threadgroup half prep_s[1536], prep_l[4096];\nthreadgroup half *prepared = uint(IDIM) <= 1536u ? prep_s : prep_l;" },
         .{ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];", "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;" },
         .{ " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}\n" ++ barrier, " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}" },
     });
     defer a.free(small.text);
-    if (small.hits == 0) return patched;
+    if (small.hits == 0 and decode == null) return patched;
     const result = try a.dupeSentinel(u8, small.text, 0);
     a.free(patched);
     return result;
@@ -2410,4 +2436,16 @@ test "folded split projection handles multiple rates and both member counts" {
     defer a.free(src);
     const folded = try foldResidentBody(a, src, .mixed(.pair_prepared, 2, false, true));
     defer a.free(folded);
+}
+
+test "folded split projection rejects an incomplete two-member rung" {
+    const a = std.testing.allocator;
+    const src = try mixedGroupedSource(a, .pair_prepared, &.{.{ .gate = 32, .up = 32 }}, 2, true, false, true);
+    defer a.free(src);
+    const broken = try replaceOnce(a, src, "float acc[uint(GROUP)][1u][4]", "float acc[uint(GROUP)][2u][4]");
+    defer a.free(broken);
+    if (foldResidentBody(a, broken, .mixed(.pair_prepared, 2, false, true))) |b| {
+        defer a.free(b);
+        return error.ExpectedMissingAnchor;
+    } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
 }

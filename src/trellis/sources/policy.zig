@@ -67,6 +67,12 @@ pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool
     return .bm64_bn64_8sg;
 }
 
+pub fn gemmWindowsFirst(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int, min_rows: c_int, class: device.Class) bool {
+    // A 64-row activation tile spans 96 KiB at width 1536 and feeds 24 adjacent BN64 groups.
+    const square = class == .d and win == 64 and in_dim == 1536 and out_dim == in_dim;
+    return (out_dim >= in_dim and !square) or @as(i64, nwin) * win < min_rows;
+}
+
 /// Default non-Ultra (`Class.s` / M5 Max) 3-tier schedule helper.
 pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, tile_major: bool) MoeI8Schedule {
     return moeI8ScheduleFor(rows, experts, topk, tile_major, .s);
@@ -2021,6 +2027,17 @@ test "exl3 policy: joined verify admits both routed geometries through 64 rows" 
         try t.expect(!routedNaxPrefillOn(.none, geo, NAX_WIDE_JOINED_MAX + 1, (NAX_WIDE_JOINED_MAX + 1) * geo.topk, prof_m5_max, .{}));
         try t.expect(!routedNaxPrefillOn(.none, geo, NAX_WIDE_JOINED_MAX + 1, (NAX_WIDE_JOINED_MAX + 1) * geo.topk, prof_m5_ultra, .{}));
     }
+}
+
+test "exl3 policy: square routed GEMM reuses activations across columns on wide Ultra prefill" {
+    const t = std.testing;
+    try t.expect(!gemmWindowsFirst(1536, 1536, 512, 64, 32768, .d));
+    try t.expect(gemmWindowsFirst(1536, 1536, 511, 64, 32768, .d));
+    try t.expect(gemmWindowsFirst(1536, 1536, 512, 64, 32768, .s));
+    try t.expect(gemmWindowsFirst(1536, 1536, 1024, 32, 32768, .d));
+    try t.expect(gemmWindowsFirst(3072, 3072, 512, 64, 32768, .d));
+    try t.expect(gemmWindowsFirst(1536, 3072, 512, 64, 32768, .d));
+    try t.expect(!gemmWindowsFirst(3072, 1536, 512, 64, 32768, .s));
 }
 
 test "exl3 policy: moeI8Schedule 3-tier M crossovers (BM=16, BM=32, 8-SG 64x64) are strictly monotonic and moeI8Bm32WarmRows covers sealed prefill" {

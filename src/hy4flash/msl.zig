@@ -75,7 +75,7 @@ pub const attn = struct {
         \\const int pos = meta[0] + l, window = meta[1];
         \\const int c0 = window > 0 ? metal::max(0, pos - window + 1) : 0;
         \\const int c1 = metal::min(pos + metal::min(BQ, T - l) - 1, N - 1);
-        \\#define VALID(j) (TSRC(j) >= 0 && TSRC(j) <= pos + qi && (window <= 0 || TSRC(j) > pos + qi - window))
+        \\#define VALID(j) (t0 + (j) < total && t0 + (j) <= pos - c0 + qi && (window <= 0 || t0 + (j) > pos - c0 + qi - window))
         \\const int total = c1 >= c0 ? c1 - c0 + 1 : 0;
         \\#define SRC(t) ((t) < total ? c0 + (t) : -1)
         \\#define TSRC(jj) SRC(t0 + (jj))
@@ -97,7 +97,7 @@ pub const attn = struct {
         \\#define VALID(j) (TSRC(j) >= 0)
         \\#define TSRC(jj) rsrc[bb][(jj)]
         \\#define PRELUDE if (tid < KT) rsrc[0][tid] = pick_src(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\#define PREFETCH if (tid < KT) rsrc[bb ^ 1][tid] = pick_src(t0 + KT + int(tid));
+        \\#define PREFETCH if (t0 + KT < total && tid < KT) rsrc[bb ^ 1][tid] = pick_src(t0 + KT + int(tid));
     ;
 
     const tile_open: [:0]const u8 =

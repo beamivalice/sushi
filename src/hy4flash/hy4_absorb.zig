@@ -109,6 +109,8 @@ fn run(_: api.Stream, kernel: api.Kernel, inputs: []const Arr, g: Geometry, out_
 /// The query's first `nope` dims of each of `q`'s [H, T, ≥ nope] f32 rows (strided along H/T, contiguous along last
 /// axis; a rope part past them is not read) into the latent through `kv_b`'s key rows: [H, T, latent] f32.
 pub fn queryLatent(s: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) !Arr {
+    const sh = api.getShape(q_nope);
+    if (sh.len == 3 and useJoinedNax(g, sh[1])) return launchQuery(q_nope, kv_b, g, true, false);
     const k = try getKernel(&q_kernel, "sushi_hy4_absorb_q", &.{ "kvb", "q" }, q_source, "", false);
     const bn = gemvTSimdgroups(g.latent);
     return run(s, k, &.{ kv_b, q_nope }, g, g.latent, @divExact(g.latent, bn * 16), bn, false, false);
@@ -116,6 +118,8 @@ pub fn queryLatent(s: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) !Arr {
 
 /// `queryLatent` laid out row-major [T, H, latent] f32.
 pub fn queryLatentRows(s: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) !Arr {
+    const sh = api.getShape(q_nope);
+    if (sh.len == 3 and useJoinedNax(g, sh[1])) return launchQuery(q_nope, kv_b, g, true, true);
     const k = try getKernel(&q_kernel, "sushi_hy4_absorb_q", &.{ "kvb", "q" }, q_source, "", false);
     const bn = gemvTSimdgroups(g.latent);
     return run(s, k, &.{ kv_b, q_nope }, g, g.latent, @divExact(g.latent, bn * 16), bn, false, true);
@@ -146,8 +150,10 @@ pub fn valueOutGatedJoinedApplies(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geome
 }
 
 /// `valueOut` with the attention output gate in the same launch: each value times `σ(gate)`, written [T, H·v] as `W_o`
-/// reads it, the bytes of `valueOut` then `hy4_chain.gated`.
+/// reads it. Joined NAX rounds activations to BF16. GEMV matches `valueOut` then `hy4_chain.gated`.
 pub fn valueOutGated(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, gate: Arr) !Arr {
+    const sh = api.getShape(u_lat);
+    if (sh.len == 3 and useJoinedNax(g, sh[1])) return launchGated(u_lat, kv_b, g, gate, true);
     const k = try getKernel(&v_gated_kernel, "sushi_hy4_absorb_v_gated", &.{ "kvb", "u", "gate" }, v_source_gated, sigmoid_header, false);
     return run(s, k, &.{ kv_b, u_lat, gate }, g, g.v, @divExact(g.v, 16), 4, true, false);
 }
@@ -195,13 +201,31 @@ pub fn wideSgPreparedIntoApplies(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geomet
 const SgKind = enum { q, v, v_gated, v_prepared_into };
 pub var nax_absorb_on = true;
 
+var joined_nax_enabled: ?bool = null;
+
+fn joinedNaxEnabled() bool {
+    if (joined_nax_enabled) |enabled| return enabled;
+    const raw = std.c.getenv("SUSHI_HY4_ABSORB_JOINED_NAX");
+    const enabled = raw == null or @import("../io_util.zig").diagEnvValueOn(raw);
+    joined_nax_enabled = enabled;
+    return enabled;
+}
+
+fn useJoinedNax(g: Geometry, rows: c_int) bool {
+    return rows >= 12 and joinedNaxEnabled() and naxAvailable(g);
+}
+
 fn useNax(g: Geometry, rows: c_int) bool {
-    return nax_absorb_on and rows >= 32 and @rem(g.nope, 32) == 0 and
+    return rows >= 32 and naxAvailable(g);
+}
+
+fn naxAvailable(g: Geometry) bool {
+    return nax_absorb_on and @rem(g.nope, 32) == 0 and
         @rem(g.latent, 128) == 0 and @rem(g.v, 128) == 0 and nax_gate.verifyQmmNaxAvailable();
 }
 
 var nax_kernels: [4]?api.Kernel = @splat(null);
-const SgKey = struct { nax: bool, kind: SgKind, g: Geometry, rows: c_int, dst_rows: c_int = 0, out_dt: c_int = 0 };
+const SgKey = struct { nax: bool, kind: SgKind, g: Geometry, rows: c_int, dst_rows: c_int = 0, out_dt: c_int = 0, row_major: bool = false };
 var sg_cfgs: kcfg.Cache(SgKey) = .{};
 
 fn wideKernel(comptime kind: SgKind, nax: bool) !api.Kernel {
@@ -226,7 +250,7 @@ fn buildSg(k: SgKey) !kcfg.Config {
     const g = k.g;
     switch (k.kind) {
         .q => {
-            try cfg.addOutput(&.{ g.heads, k.rows, g.latent }, .float32);
+            try cfg.addOutput(if (k.row_major) &.{ k.rows, g.heads, g.latent } else &.{ g.heads, k.rows, g.latent }, .float32);
             cfg.grid = .{ @divExact(g.latent, 64) * 128, @divTrunc(k.rows + 63, 64), g.heads };
             cfg.group = .{ 128, 1, 1 };
             try cfg.addTemplate("ROWS", .{ .int = g.nope + g.v });
@@ -268,7 +292,9 @@ fn buildSg(k: SgKey) !kcfg.Config {
     if (k.nax) {
         const cols = if (k.kind == .q) g.latent else g.v;
         const tile: c_int = if (k.kind == .v_gated) nax_msl.gated_rows else nax_msl.tile_rows;
-        cfg.grid = .{ cols, @divTrunc(k.rows - 1, tile) + 1, g.heads };
+        const tiles = @divTrunc(k.rows - 1, tile) + 1;
+        // Flatten heads into Y for row-major queries so the shader can select the store stride without another FC.
+        cfg.grid = if (k.row_major) .{ cols, tiles * g.heads, 1 } else .{ cols, tiles, g.heads };
         cfg.group = .{ 128, 1, 1 };
     }
     return cfg;
@@ -277,9 +303,13 @@ fn buildSg(k: SgKey) !kcfg.Config {
 /// Wide-span `q_nope · W_k` (`[H, T, ≥ nope]` f32 × BF16 `kv_b` → `[H, T, latent]` f32).
 pub fn queryLatentWideSg(_: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) !Arr {
     const rows: c_int = api.getShape(q_nope)[1];
-    const nax = useNax(g, rows);
+    return launchQuery(q_nope, kv_b, g, useNax(g, rows), false);
+}
+
+fn launchQuery(q_nope: Arr, kv_b: Arr, g: Geometry, nax: bool, row_major: bool) !Arr {
+    const rows = api.getShape(q_nope)[1];
     const k = try wideKernel(.q, nax);
-    const cfg = try sg_cfgs.get(.{ .nax = nax, .kind = .q, .g = g, .rows = rows }, buildSg);
+    const cfg = try sg_cfgs.get(.{ .nax = nax, .kind = .q, .g = g, .rows = rows, .row_major = row_major }, buildSg);
     return api.launch1(k, &.{ kv_b, q_nope }, cfg);
 }
 
@@ -295,7 +325,11 @@ pub fn valueOutWideSg(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry) !Arr {
 /// Fused wide-span `u_lat · W_vᵀ ⊙ σ(gate)` → fresh `[T, H·v]` f32.
 pub fn valueOutWideSgGated(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, gate: Arr) !Arr {
     const rows: c_int = api.getShape(u_lat)[1];
-    const nax = useNax(g, rows);
+    return launchGated(u_lat, kv_b, g, gate, useNax(g, rows));
+}
+
+fn launchGated(u_lat: Arr, kv_b: Arr, g: Geometry, gate: Arr, nax: bool) !Arr {
+    const rows = api.getShape(u_lat)[1];
     const k = try wideKernel(.v_gated, nax);
     const cfg = try sg_cfgs.get(.{ .nax = nax, .kind = .v_gated, .g = g, .rows = rows, .dst_rows = rows, .out_dt = @backingInt(api.Dtype.float32) }, buildSg);
     const rv = [_]i32{0};
@@ -617,7 +651,7 @@ test "hy4 absorb: a decode row's value product gated in the same launch is the b
     }
 }
 
-test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi-row valueOutGated match single-row launches byte for byte up to 16 rows" {
+test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi-row valueOutGated match single-row launches with GEMV or BF16 NAX inputs" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -632,6 +666,8 @@ test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi
     const g: Geometry = .{ .heads = 64, .nope = 192, .v = 256, .latent = 512 };
     const qk = g.nope + 64;
     const max_t: c_int = 16;
+    try testing.expect(!useJoinedNax(g, 11));
+    try testing.expectEqual(nax_absorb_on and joinedNaxEnabled() and nax_gate.verifyQmmNaxAvailable(), useJoinedNax(g, 12));
     const ts = [_]c_int{ 4, 8, 12, 16 };
     var prng = std.Random.DefaultPrng.init(0x51a7);
     const rnd = prng.random();
@@ -697,6 +733,11 @@ test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi
         for (0..@intCast(t)) |r| {
             const ql_ref_data = try api.data(f32, ql_refs[r]);
             const vg_ref_data = try api.data(f32, vg_refs[r]);
+            if (useJoinedNax(g, t)) {
+                for (ql_ref_data[0..ql_row], ql_got_data[r * ql_row ..][0..ql_row]) |ref, got| try testing.expectApproxEqAbs(ref, got, 0.01);
+                for (vg_ref_data[0..vg_row], vg_got_data[r * vg_row ..][0..vg_row]) |ref, got| try testing.expectApproxEqAbs(ref, got, 0.01);
+                continue;
+            }
             try expectSameBytesSlice(std.mem.sliceAsBytes(ql_ref_data[0..ql_row]), std.mem.sliceAsBytes(ql_got_data[r * ql_row ..][0..ql_row]));
             try expectSameBytesSlice(std.mem.sliceAsBytes(vg_ref_data[0..vg_row]), std.mem.sliceAsBytes(vg_got_data[r * vg_row ..][0..vg_row]));
         }

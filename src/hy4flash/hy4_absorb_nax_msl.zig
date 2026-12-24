@@ -13,6 +13,8 @@ const query =
     \\#pragma clang fp contract(off)
     \\constexpr bool transpose_w = false;
     \\const int R = q_shape[1], K = NOPE, N = LAT;
+    \\const bool row_major = threadgroups_per_grid.z == 1 && q_shape[0] > 1;
+    \\const int heads = q_shape[0];
     \\const auto xs = q_strides;
     \\const auto x = q;
     \\
@@ -21,6 +23,8 @@ const value =
     \\#pragma clang fp contract(off)
     \\constexpr bool transpose_w = true;
     \\const int R = u_shape[1], K = LAT, N = VDIM;
+    \\constexpr bool row_major = false;
+    \\constexpr int heads = 1;
     \\const auto xs = u_strides;
     \\const auto x = u;
     \\
@@ -32,8 +36,9 @@ const setup =
     \\using B4 = metal::vec<B, 4>;
     \\const int sg = int(simdgroup_index_in_threadgroup);
     \\const int tid = int(thread_index_in_threadgroup);
-    \\const int h = int(threadgroup_position_in_grid.z);
-    \\const int m0 = int(threadgroup_position_in_grid.y) * M;
+    \\const int y_group = int(threadgroup_position_in_grid.y);
+    \\const int h = row_major ? y_group % heads : int(threadgroup_position_in_grid.z);
+    \\const int m0 = (row_major ? y_group / heads : y_group) * M;
     \\const int n0 = int(threadgroup_position_in_grid.x) * BN;
     \\const int n = n0 + sg * 32;
     \\const auto w = (device B*)(kvb + size_t(h) * ROWS * LAT +
@@ -77,14 +82,15 @@ const product =
 ;
 
 const plain =
-    \\auto y = out + (size_t(h) * R + m0) * N + n;
+    \\const int stride = row_major ? heads * N : N;
+    \\auto y = out + size_t(h) * (row_major ? 1 : R) * N + size_t(m0) * stride + n;
     \\if (m0 + M <= R) {
-    \\  auto tile = metal::tensor(y, metal::extents<int, 32, M>{}, metal::array<int, 2>{1, N});
+    \\  auto tile = metal::tensor(y, metal::extents<int, 32, M>{}, metal::array<int, 2>{1, stride});
     \\  acc.store(tile);
     \\} else {
     \\  for (ushort i = 0; i < acc.get_capacity(); ++i) {
     \\    const auto c = acc.get_multidimensional_index(i);
-    \\    if (m0 + c[1] < R) y[c[1] * N + c[0]] = acc[i];
+    \\    if (m0 + c[1] < R) y[c[1] * stride + c[0]] = acc[i];
     \\  }
     \\}
 ;

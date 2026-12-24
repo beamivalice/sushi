@@ -45,8 +45,8 @@ pub fn prefillFastOn() bool {
     return prefill_fast_override orelse true;
 }
 
-/// A narrowing routed NAX GEMM (`out_dim < in_dim`: gate and up) runs column tiles fastest once its window table holds
-/// at least this many padded rows (`nwin * win`); below it, and on down, windows run fastest. The table's size follows
+/// Narrowing GEMMs and the Ultra 1536-square path run column tiles fastest once the table holds
+/// at least this many padded rows (`nwin * win`). Below it, windows run fastest. The table's size follows
 /// only the chunk's rows and the group's expert count, so the warm's widest and narrowest chunks make both pipelines.
 /// Tests lower it to reach the column-tiles arm on a small fixture.
 pub var gemm_xy_min_padded_rows: c_int = 32768;
@@ -69,8 +69,8 @@ fn shapeGridOn() bool {
 /// transpose). Grid order changes no product: every arm writes the same bytes.
 pub fn gemmGridYx(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int) bool {
     if (!prefillFastOn() or nwin <= 1) return false;
-    if (!shapeGridOn() or out_dim >= in_dim) return true;
-    return @as(i64, nwin) * win < gemm_xy_min_padded_rows;
+    if (!shapeGridOn()) return true;
+    return policy.gemmWindowsFirst(in_dim, out_dim, nwin, win, gemm_xy_min_padded_rows, device.current().class);
 }
 
 /// Maximum `2 * (IDIM / NSPLIT)` half-elements held by `PAIR_GEMV_SOURCE`'s FC-folded
