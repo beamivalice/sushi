@@ -2788,8 +2788,8 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
 }
 
 test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
-    if (comptime !@hasField(@import("arch/meta.zig").Tag, "mistral5")) {
-        test_note.notePartSkipped("mistral5: not in this build (-Darchs)");
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "dsv41")) {
+        test_note.notePartSkipped("dsv41: not in this build (-Darchs)");
         return error.SkipZigTest;
     }
     try test_note.needArchs(&.{"qwen4"});
@@ -2797,14 +2797,14 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try tmp.dir.createDirPath(t.io, "mistral5");
+    try tmp.dir.createDirPath(t.io, "dsv41");
     try tmp.dir.writeFile(t.io, .{
-        .sub_path = "mistral5/config.json",
+        .sub_path = "dsv41/config.json",
         .data =
-        \\{"model_type":"mistral5","vision_config":{},"text_config":{
+        \\{"model_type":"deepseek_v41","vision_config":{},
         \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
-        \\  "max_position_embeddings":2048,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128
-        \\}}
+        \\  "max_position_embeddings":2048,"n_routed_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128
+        \\}
         ,
     });
     try tmp.dir.createDirPath(t.io, "qwen4");
@@ -2820,17 +2820,17 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
 
     const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root_abs);
-    const m5_path = try std.fmt.allocPrint(t.allocator, "{s}/mistral5", .{root_abs});
-    defer t.allocator.free(m5_path);
+    const dsv41_path = try std.fmt.allocPrint(t.allocator, "{s}/dsv41", .{root_abs});
+    defer t.allocator.free(dsv41_path);
     const qwen4_path = try std.fmt.allocPrint(t.allocator, "{s}/qwen4", .{root_abs});
     defer t.allocator.free(qwen4_path);
 
-    var m5_entry: LoadedModel = .{
+    var dsv41_entry: LoadedModel = .{
         .allocator = t.allocator,
-        .id = "mistral5-bf16",
-        .path = m5_path,
+        .id = "dsv41-bf16",
+        .path = dsv41_path,
         .bytes_on_disk = 1 << 30,
-        .arch_hint = .static("mistral5"),
+        .arch_hint = .static("deepseek_v41"),
         .streaming_index_complete = true,
         .config = null,
         .weights = null,
@@ -2847,13 +2847,13 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
         .state = .unloaded,
         .error_name = null,
     };
-    const m5_row = try renderModelEntry(t.allocator, t.io, &m5_entry);
-    defer t.allocator.free(m5_row);
-    try t.expect(std.mem.indexOf(u8, m5_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, m5_row, "\"vision\"") != null);
-    try t.expect(std.mem.indexOf(u8, m5_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+    const dsv41_row = try renderModelEntry(t.allocator, t.io, &dsv41_entry);
+    defer t.allocator.free(dsv41_row);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
 
-    var qwen4_entry = m5_entry;
+    var qwen4_entry = dsv41_entry;
     qwen4_entry.id = "qwen4-bf16";
     qwen4_entry.path = qwen4_path;
     qwen4_entry.arch_hint = .static("qwen4_exp");

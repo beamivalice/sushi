@@ -8,6 +8,11 @@ pub const sushi_unit = .cooler;
 pub const unit_split = @import("unit_split.zig");
 
 const std = @import("std");
+// Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29 with zero DWARF)
+// so kernel profiling, pool peak trace, dry-readback diagnostics, and FaultSites sweeps work in stripped ReleaseFast units.
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = true,
+};
 const shared_cell = @import("shared_cell.zig");
 const unit_call = @import("unit_call.zig");
 const cooler_call = @import("cooler_call.zig");
