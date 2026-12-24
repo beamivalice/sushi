@@ -80,6 +80,20 @@ const HeadMod = struct {
 // D97 guards joined groups by aggregate rows, independently of warm-up templates.
 pub const free_narrow_widths = true;
 
+/// Interpolate resident joined verify timings between four and eight slots.
+/// The wide kernels pay a fixed launch step before their per-row work.
+pub fn verifyCurve(n: usize) ?group_sched.VerifyCurve {
+    if (n < 4 or n > 8) return null;
+    const t = @as(f64, @floatFromInt(n - 4)) / 4;
+    return .{
+        .plain_ms = 21.4 + 9.8 * t,
+        .at16_ms = 33 + 4 * t,
+        .step_ms = 2 + t,
+        .at24_ms = 44 + 6 * t,
+        .at32_ms = 54 + 6 * t,
+    };
+}
+
 const Spec = struct {
     pub const arch_field = "hy4flash";
     pub const state_mod = hy4_state;

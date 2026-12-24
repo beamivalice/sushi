@@ -1377,7 +1377,20 @@ pub fn CoolerSched(comptime Spec: type) type {
 
             pub const forwardPlain = joined_fwd.forwardPlain;
 
-            pub const allocateWidths = if (free_narrow_widths) group_sched.allocateFreeWidths else group_sched.allocateTemplateWidths;
+            pub fn allocateWidths(
+                cost: *const group_policy.GroupCost,
+                n: usize,
+                cap: usize,
+                mins: []const usize,
+                maxs: []const usize,
+                probs: []const []const f32,
+                rows: []usize,
+                census: *group_policy.AllocCensus,
+            ) void {
+                if (!free_narrow_widths) return group_sched.allocateTemplateWidths(cost, n, cap, mins, maxs, probs, rows, census);
+                const curve = if (!cost.stream_mode and cap > 16 and exl3.kernels.gemmNaxOn()) drafter_mod.verifyCurve(n) else null;
+                group_sched.allocateFreeWidths(cost, n, cap, mins, maxs, probs, rows, census, curve);
+            }
             pub const resident_predraft = true;
 
             fn tryCopy(allocator: std.mem.Allocator, gen: *Generator, arm: drafter_round.CopyArm, max_d: usize, cap: usize, n: usize, copy_only: bool, scope: *DraftScope) !bool {

@@ -528,12 +528,23 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
 
 pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     src_f16.MID_MULTI_SOURCE,
-    \\  yd[xb + lane] = half((s0 + s2) * sc);
-    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\  *(device half4 *)(yd + xb) = half4(v * sc);
 ,
-    i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"),
+    \\  const float4 va = metal::abs(v);
+    \\  const float oa = max(max(va.x, va.y), max(va.z, va.w));
+    \\  const bool ofin = (simd_sum(uint(!metal::isfinite(oa))) == 0u);
+    \\  const float om = simd_max(oa);
+    \\  const bool otiny = ofin && (om > 0.0f) && (om < 0x1.0p-110f);
+    \\  const float omu = otiny ? ldexp(om, 64) : om;
+    \\  const float oi = (ofin && omu > 0.0f) ? (127.0f / omu) : 0.0f;
+    \\  float4 vq = v;
+    \\  if (otiny) vq = float4(ldexp(v.x, 64), ldexp(v.y, 64), ldexp(v.z, 64), ldexp(v.w, 64));
+    \\  *(device char4 *)(yd + xb) = char4(clamp(int4(metal::rint(vq * oi)), int4(-127), int4(127)));
+    \\  if (lane == 0u) {
+    \\    const float ost = omu * (sc / 127.0f);
+    \\    yd_s[(size_t)slot * (size_t)(uint(ODIM) / 128u) + block] = ofin ? ((omu > 0.0f && otiny) ? -ost : ost) : NAN;
+    \\  }
+,
 );
 
 /// Row-1..32 dense INT8 NAX projection reading L2-resident pre-quantized `(x, xs)` from `PREPARE_I8_SOURCE`,

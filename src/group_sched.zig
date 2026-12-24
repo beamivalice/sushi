@@ -515,6 +515,24 @@ fn allocationCost(cost: *const group_policy.GroupCost, n: usize) group_policy.Gr
     return priced;
 }
 
+/// Resident verify latency anchors in milliseconds, excluding the paid draft.
+pub const VerifyCurve = struct {
+    plain_ms: f64,
+    at16_ms: f64,
+    step_ms: f64,
+    at24_ms: f64,
+    at32_ms: f64,
+
+    fn extraMs(self: VerifyCurve, n: usize, total: usize) f64 {
+        const narrow = self.at16_ms - self.plain_ms;
+        if (total <= 16) return narrow * @as(f64, @floatFromInt(total - n)) / @as(f64, @floatFromInt(16 - n));
+        if (total <= 24) return narrow + self.step_ms +
+            (self.at24_ms - self.at16_ms - self.step_ms) * @as(f64, @floatFromInt(total - 16)) / 8;
+        return self.at24_ms - self.plain_ms +
+            (self.at32_ms - self.at24_ms) * @as(f64, @floatFromInt(total - 24)) / 8;
+    }
+};
+
 // Survival is non-increasing per slot, so the largest next marginal gives the
 // best allocation at each total. Compare every total across the kernel cliff.
 pub fn allocateFreeWidths(
@@ -526,9 +544,18 @@ pub fn allocateFreeWidths(
     probs: []const []const f32,
     rows: []usize,
     census: *group_policy.AllocCensus,
+    curve: ?VerifyCurve,
 ) void {
     census.* = .{};
-    const priced = allocationCost(cost, n);
+    var priced = allocationCost(cost, n);
+    if (curve) |c| {
+        if (cost.plain_ms[n] <= 0) {
+            const paid = cost.sunk_draft_ms;
+            priced.plain_ms[n] = c.plain_ms + if (std.math.isFinite(paid) and paid > 0) paid else 0;
+        }
+    }
+    const base = priced.plainAt(n);
+    var tokens: f64 = @floatFromInt(n);
     var trial: [max_rows]usize = undefined;
     var survival: [max_rows]f64 = @splat(1);
     var total: usize = 0;
@@ -538,12 +565,18 @@ pub fn allocateFreeWidths(
         total += trial[i];
         for (0..trial[i] - 1) |j| {
             survival[i] *= if (j < probs[i].len) group_policy.unitProb(probs[i][j]) else 0;
+            tokens += survival[i];
         }
     }
     var best_rate: f64 = -1;
     var best_total: usize = 0;
     while (true) {
-        const rate = group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
+        // The learned wide slope includes all rows since plain. Floor the
+        // whole prediction so the cliff is never charged twice.
+        const rate = if (curve) |c|
+            tokens / @max(priced.expectedMs(n, total), base + c.extraMs(n, total))
+        else
+            group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
         if (rate > best_rate) {
             best_rate = rate;
             best_total = total;
@@ -562,6 +595,7 @@ pub fn allocateFreeWidths(
             }
         }
         const i = next orelse break;
+        tokens += gain;
         survival[i] = gain;
         trial[i] += 1;
         total += 1;
@@ -2953,7 +2987,7 @@ test "group_sched: free widths preserve the piecewise allocation without templat
     for ([_]usize{ 16, 32 }) |cap| {
         var desired: [8]usize = undefined;
         var census: group_policy.AllocCensus = .{};
-        allocateFreeWidths(&gs.cost, 8, cap, &mins, &maxs, &probs, &desired, &census);
+        allocateFreeWidths(&gs.cost, 8, cap, &mins, &maxs, &probs, &desired, &census, null);
         var perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
         var rows: [8]usize = @splat(1);
         const decision = finalizeTemplateWidths(&gs, 8, cap, false, false, &.{}, &mins, &maxs, &probs, &desired, &perm, &rows, null);
@@ -2976,7 +3010,40 @@ test "group_sched: free widths prioritize survival over equal shares" {
     const probs = [_][]const f32{ &.{ 0.5, 0.5 }, &.{ 1, 1, 1, 1 } };
     var rows: [2]usize = undefined;
     var census: group_policy.AllocCensus = .{};
-    allocateFreeWidths(&gs.cost, 2, 6, &.{ 1, 1 }, &.{ 3, 5 }, &probs, &rows, &census);
+    allocateFreeWidths(&gs.cost, 2, 6, &.{ 1, 1 }, &.{ 3, 5 }, &probs, &rows, &census, null);
     try std.testing.expectEqual([2]usize{ 1, 5 }, rows);
     try std.testing.expectEqual(@as(u32, 2), census.refused_drafts[0]);
+}
+
+test "group_sched: free widths charge the whole batch for crossing the verify cliff" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 0.7, .wide_row_ms = 0.7, .cliff_rows = 16, .sunk_draft_ms = 3.2 };
+    const curve: VerifyCurve = .{ .plain_ms = 31.2, .at16_ms = 37, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]f32{ 0.45, 0.75 }, [_]usize{ 2, 3 }) |p, width| {
+        const tail = [_]f32{ 1, p, 0.4 };
+        const probs: [8][]const f32 = @splat(&tail);
+        allocateFreeWidths(&cost, 8, 32, &mins, &maxs, &probs, &rows, &census, curve);
+        try std.testing.expectEqual(@as([8]usize, @splat(width)), rows);
+        for (census.refused_drafts[0..8]) |count| try std.testing.expectEqual(@as(u32, 0), count);
+    }
+    cost.cliff_ms = 30;
+    const strong: [8][]const f32 = @splat(&.{ 1, 0.75, 0.4 });
+    allocateFreeWidths(&cost, 8, 32, &mins, &maxs, &strong, &rows, &census, curve);
+    try std.testing.expectEqual(@as([8]usize, @splat(2)), rows);
+}
+
+test "group_sched: four slots amortize paid draft time across a profitable wide block" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 0.7, .wide_row_ms = 0.7, .cliff_rows = 16 };
+    const curve: VerifyCurve = .{ .plain_ms = 21.4, .at16_ms = 33, .step_ms = 2, .at24_ms = 44, .at32_ms = 54 };
+    const probs: [4][]const f32 = @splat(&.{ 1, 1, 1, 0.64, 1, 0.5, 1 });
+    var rows: [4]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]f64{ 0, 3.2 }, [_]usize{ 4, 6 }) |paid, width| {
+        cost.sunk_draft_ms = paid;
+        allocateFreeWidths(&cost, 4, 32, &.{ 1, 1, 1, 1 }, &.{ 8, 8, 8, 8 }, &probs, &rows, &census, curve);
+        try std.testing.expectEqual(@as([4]usize, @splat(width)), rows);
+    }
 }

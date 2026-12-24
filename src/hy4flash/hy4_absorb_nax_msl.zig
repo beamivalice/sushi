@@ -58,20 +58,32 @@ const product =
     \\#pragma clang loop unroll(full)
     \\for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
     \\const int col = (tid & 7) * 4;
+    \\const auto first = x + h * xs[0] + m0 * xs[1];
+    \\const bool full_vectors = m0 + M <= R && xs[2] == 1 && (xs[1] & 3) == 0 &&
+    \\    (reinterpret_cast<size_t>(first) & 15u) == 0;
     \\for (int k = 0; k < K; k += BK) {
     \\  auto stage = panel + ((k / BK) & 1) * M * BK;
     \\  auto activations = metal::tensor(stage, metal::extents<int, BK, M>{});
-    \\  #pragma clang loop unroll(full)
-    \\  for (int j = 0; j < M / 16; ++j) {
-    \\    const int r = (tid >> 3) + j * 16;
-    \\    float4 a(0.f);
-    \\    if (m0 + r < R) {
-    \\      const auto p = x + h * xs[0] + (m0 + r) * xs[1] + (k + col) * xs[2];
-    \\      if (xs[2] == 1 && (reinterpret_cast<size_t>(p) & 15u) == 0)
-    \\        a = *(const device float4*)p;
-    \\      else a = float4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
+    \\  if (full_vectors) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < M / 16; ++j) {
+    \\      const int r = (tid >> 3) + j * 16;
+    \\      const float4 a = *(const device float4*)(first + r * xs[1] + k + col);
+    \\      *(threadgroup B4*)(stage + r * BK + col) = B4(a);
     \\    }
-    \\    *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\  } else {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < M / 16; ++j) {
+    \\      const int r = (tid >> 3) + j * 16;
+    \\      float4 a(0.f);
+    \\      if (m0 + r < R) {
+    \\        const auto p = first + r * xs[1] + (k + col) * xs[2];
+    \\        if (xs[2] == 1 && (reinterpret_cast<size_t>(p) & 15u) == 0)
+    \\          a = *(const device float4*)p;
+    \\        else a = float4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
+    \\      }
+    \\      *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\    }
     \\  }
     \\  auto weights = metal::tensor(w + (transpose_w ? k : k * LAT),
     \\      metal::extents<int, 32, 32>{}, metal::array<int, 2>{1, LAT});
@@ -111,19 +123,19 @@ const gate =
 // Materialize FP32 before regrouping by channel. MPP does not promise
 // consecutive accumulator indices correspond to adjacent columns.
 const gated_store =
-    \\auto scratch = reinterpret_cast<threadgroup float*>(panel);
-    \\auto tile = metal::tensor(scratch + sg * 32, metal::extents<int, 32, M>{}, metal::array<int, 2>{1, BN});
+    \\auto scratch = reinterpret_cast<threadgroup float*>(panel) + sg * M * 32;
+    \\auto tile = metal::tensor(scratch, metal::extents<int, 32, M>{});
     \\acc.store(tile);
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const size_t hv = size_t(HEADS) * VDIM;
-    \\const int col4 = (tid & 31) * 4;
-    \\const size_t channel = size_t(h) * VDIM + n0 + col4;
+    \\const int col4 = (tid & 7) * 4;
+    \\const size_t channel = size_t(h) * VDIM + n + col4;
     \\const bool packed = gate_strides[1] == 1 && (gate_strides[0] & 3) == 0 &&
     \\    (reinterpret_cast<size_t>(gate) & 15u) == 0 && (reinterpret_cast<size_t>(out) & 15u) == 0;
-    \\for (int r = sg; r < M && m0 + r < R; r += 4) {
+    \\for (int r = (tid & 31) >> 3; r < M && m0 + r < R; r += 4) {
     \\  const size_t gi = (m0 + r) * gate_strides[0] + channel * gate_strides[1];
     \\  const size_t yi = size_t(row0[0] + m0 + r) * hv + channel;
-    \\  const float4 a = *(threadgroup float4*)(scratch + r * BN + col4);
+    \\  const float4 a = *(threadgroup float4*)(scratch + r * 32 + col4);
     \\  if (packed) {
     \\    const float4 g = sushi_fc_ld4(gate, gi, TG_DT);
     \\    float4 v;

@@ -1509,66 +1509,41 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
-    \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint base = block * 128u + uint(lane) * 4u;
+    \\const uint slot0 = (uint(threadgroup_position_in_grid.y) * 4u + sg) * 8u;
     \\const float sc = 0.08838834764831845f;
+    \\// Adjacent components cover bits 0 and 1 before the five lane butterflies.
+    \\const auto h128 = [lane](float4 v) {
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 p = simd_shuffle_xor(v, bit);
+    \\    v = (lane & bit) == 0u ? (v + p) : (p - v);
+    \\  }
+    \\  return v;
+    \\};
     \\uint prev_eid = 0xffffffffu;
     \\float4 shg = 0.0f;
     \\float4 shu = 0.0f;
     \\float4 shd = 0.0f;
     \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
+    \\  const uint slot = slot0 + r;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid >= uint(svhg_shape[0])) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
-    \\    shg = float4(float(svhg[sb + lane]), float(svhg[sb + lane + 32u]), float(svhg[sb + lane + 64u]), float(svhg[sb + lane + 96u]));
-    \\    shu = float4(float(svhu[sb + lane]), float(svhu[sb + lane + 32u]), float(svhu[sb + lane + 64u]), float(svhu[sb + lane + 96u]));
-    \\    shd = float4(float(suhd[sb + lane]), float(suhd[sb + lane + 32u]), float(suhd[sb + lane + 64u]), float(suhd[sb + lane + 96u]));
+    \\    // Resident views can offset the scale row in half elements.
+    \\    shg = float4(*(const device packed_half4 *)(svhg + sb));
+    \\    shu = float4(*(const device packed_half4 *)(svhu + sb));
+    \\    shd = float4(*(const device packed_half4 *)(suhd + sb));
     \\  }
     \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
-    \\  float4 v = float4(float(ig[xb + lane]), float(ig[xb + lane + 32u]), float(ig[xb + lane + 64u]), float(ig[xb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  float s0 = v.x + v.y;
-    \\  float s1 = v.x - v.y;
-    \\  float s2 = v.z + v.w;
-    \\  float s3 = v.z - v.w;
-    \\  float g0 = (s0 + s2) * sc * shg.x;
-    \\  float g1 = (s1 + s3) * sc * shg.y;
-    \\  float g2 = (s0 - s2) * sc * shg.z;
-    \\  float g3 = (s1 - s3) * sc * shg.w;
-    \\  v = float4(float(iu[xb + lane]), float(iu[xb + lane + 32u]), float(iu[xb + lane + 64u]), float(iu[xb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  float u0 = (s0 + s2) * sc * shu.x;
-    \\  float u1 = (s1 + s3) * sc * shu.y;
-    \\  float u2 = (s0 - s2) * sc * shu.z;
-    \\  float u3 = (s1 - s3) * sc * shu.w;
+    \\  const float4 g = h128(float4(*(const device half4 *)(ig + xb))) * sc * shg;
+    \\  const float4 u = h128(float4(*(const device half4 *)(iu + xb))) * sc * shu;
+    \\  float g0 = g.x, g1 = g.y, g2 = g.z, g3 = g.w;
+    \\  float u0 = u.x, u1 = u.y, u2 = u.z, u3 = u.w;
     \\  if constexpr (CLAMP_LIMIT > 0) {
     \\    if constexpr (CLAMP_LIMIT <= 128) {
     \\      g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
@@ -1604,26 +1579,8 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\  const float h1 = silu1 * u1;
     \\  const float h2 = silu2 * u2;
     \\  const float h3 = silu3 * u3;
-    \\  v = float4(h0 * shd.x, h1 * shd.y, h2 * shd.z, h3 * shd.w);
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  yd[xb + lane] = half((s0 + s2) * sc);
-    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\  const float4 v = h128(float4(h0, h1, h2, h3) * shd);
+    \\  *(device half4 *)(yd + xb) = half4(v * sc);
     \\}
 ;
 
