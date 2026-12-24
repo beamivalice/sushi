@@ -1367,8 +1367,8 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\using bt_t = tensor<threadgroup int8_t, ext_b, tensor_inline>;
     \\auto ct = op_mul.get_destination_cooperative_tensor<at_t, bt_t, int32_t>();
     \\
-    \\half4 d0[4] = {half4(0.0h), half4(0.0h), half4(0.0h), half4(0.0h)};
-    \\half4 d1[4] = {half4(0.0h), half4(0.0h), half4(0.0h), half4(0.0h)};
+    \\float4 d0[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+    \\float4 d1[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
     \\
     \\{
     \\  const uint4 raw = w_src[0];
@@ -1442,10 +1442,8 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\      const float4 ow = float4(*(const threadgroup half4*)(Ob + sb_cur + off_c));
     \\      const float4 c0 = float4(ct[8u * n + 0u], ct[8u * n + 1u], ct[8u * n + 2u], ct[8u * n + 3u]);
     \\      const float4 c1 = float4(ct[8u * n + 4u], ct[8u * n + 5u], ct[8u * n + 6u], ct[8u * n + 7u]);
-    \\      const float4 s0 = fma(fma(ow, float4(xs0), c0), sw, float4(d0[n]));
-    \\      const float4 s1 = fma(fma(ow, float4(xs1), c1), sw, float4(d1[n]));
-    \\      d0[n] = half4(s0);
-    \\      d1[n] = half4(s1);
+    \\      d0[n] = fma(fma(ow, float4(xs0), c0), sw, d0[n]);
+    \\      d1[n] = fma(fma(ow, float4(xs1), c1), sw, d1[n]);
     \\    }
     \\  }
     \\}
@@ -1459,8 +1457,8 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (uint n = 0u; n < 4u; ++n) {
     \\    const uint col = y_col + n * 16u + uint(origin.x);
-    \\    if (l0) qad_st4(y, y0, col, N, float4(d0[n]) * ts0, OT_DT);
-    \\    if (l1) qad_st4(y, y1, col, N, float4(d1[n]) * ts1, OT_DT);
+    \\    if (l0) qad_st4(y, y0, col, N, d0[n] * ts0, OT_DT);
+    \\    if (l1) qad_st4(y, y1, col, N, d1[n] * ts1, OT_DT);
     \\  }
     \\}
 ;

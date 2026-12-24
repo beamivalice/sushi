@@ -1697,11 +1697,25 @@ pub fn ingestTargetTapsBatch(
     if (items.len == 0 or n_taps == 0) return;
     if (items.len == 1) return ingestTargetTaps(weights, items[0].state, pass, items[0].captures);
 
-    // Reject duplicate state pointers upfront (overlapping ring writes would race).
+    // Validate all items upfront (duplicates, tap counts, shapes, hidden dim, position overflow)
+    // before executing any chunk so invalid inputs never leave earlier chunks partially mutated.
     for (items, 0..) |it, i| {
         for (items[i + 1 ..]) |other| {
             if (it.state == other.state) return error.InvalidDFlash2TensorShape;
         }
+        if (it.captures.len != n_taps) return error.InvalidDFlash2TapCount;
+        var t_total: u32 = 0;
+        for (it.captures, 0..) |cap, ti| {
+            const sh = api.getShape(cap);
+            const rows_ti: u32 = if (sh.len == 2 and sh[0] >= 0 and sh[1] == @as(c_int, @intCast(cfg.hidden_size)))
+                @intCast(sh[0])
+            else if (sh.len == 3 and sh[0] == 1 and sh[1] >= 0 and sh[2] == @as(c_int, @intCast(cfg.hidden_size)))
+                @intCast(sh[1])
+            else
+                return error.InvalidDFlash2TensorShape;
+            if (ti == 0) t_total = rows_ti else if (rows_ti != t_total) return error.InvalidDFlash2TensorShape;
+        }
+        _ = std.math.add(u32, it.state.abs_pos, t_total) catch return error.DFlash2PositionOverflow;
     }
 
     const max_keep_cfg: u32 = if (cfg.allSliding()) cfg.sliding_window - 1 else std.math.maxInt(u32);
@@ -1711,14 +1725,8 @@ pub fn ingestTargetTapsBatch(
         var chunk_rows: usize = 0;
         while (chunk_end < items.len) {
             const it = items[chunk_end];
-            if (it.captures.len != n_taps) return error.InvalidDFlash2TapCount;
             const sh = api.getShape(it.captures[0]);
-            const raw_rows: u32 = if (sh.len == 2 and sh[0] >= 0)
-                @intCast(sh[0])
-            else if (sh.len == 3 and sh[0] == 1 and sh[1] >= 0)
-                @intCast(sh[1])
-            else
-                return error.InvalidDFlash2TensorShape;
+            const raw_rows: u32 = if (sh.len == 2) @intCast(sh[0]) else @intCast(sh[1]);
             const max_keep: u32 = @min(it.state.ring_cap, max_keep_cfg);
             const kept_i: usize = @min(raw_rows, max_keep);
             if (kept_i > max_batch_chunk_rows) {
@@ -1729,7 +1737,7 @@ pub fn ingestTargetTapsBatch(
                 chunk_rows = 0;
                 continue;
             }
-            if (chunk_end > chunk_start and chunk_rows + kept_i > max_batch_chunk_rows) break;
+            if (chunk_end > chunk_start and (chunk_rows + kept_i > max_batch_chunk_rows or (chunk_end - chunk_start) >= max_batch_chunk_rows)) break;
             chunk_rows += kept_i;
             chunk_end += 1;
         }
@@ -2408,6 +2416,7 @@ fn draftBlocksBatchChunk(
             const lsh = api.getShape(logits_cat);
             const vocab: usize = @intCast(lsh[1]);
             const k: usize = @min(@as(usize, cfg.selector_top_k), vocab);
+            if (k == 0 or k > MAX_TOPK) return error.InvalidDFlash2Config;
 
             const topk = try launchTopkLogits(logits_cat, @intCast(k));
             defer {
@@ -2691,7 +2700,7 @@ const TreeFrontierEntry = struct {
     cand_idx: u8,
     token: u32,
     cond_p: f32,
-    cum_log_p: f32,
+    cum_log_p: f64,
 };
 
 /// Greedy best-first optimal speculative tree construction over DFlash-2's `[m, k]` unary + `[m, k, k]`
@@ -2718,10 +2727,11 @@ pub fn buildCandidateTree(
     tree.anc_mask[0] = 1;
     const eff_budget = @min(@min(budget, types.dflash2_max_block), @min(tokens_out.len, conf_out.len) + 1);
     if (eff_budget <= 1 or m == 0 or k == 0 or k > MAX_TOPK) return tree;
+    const mk = std.math.mul(usize, m, k) catch return tree;
+    const mkk = std.math.mul(usize, mk, k) catch return tree;
+    if (unary_data.len < mk or cand_data.len < mk or edges_data.len < mkk) return tree;
     const t_eff: f64 = if (std.math.isFinite(tree_temp) and tree_temp > 0.0) @floatCast(tree_temp) else @floatCast(default_tree_temp);
 
-    var node_cum_log_p: [types.dflash2_max_block]f32 = @splat(0.0);
-    var node_cand_idx: [types.dflash2_max_block]u8 = @splat(0);
     var frontier: [types.dflash2_max_block * MAX_TOPK]TreeFrontierEntry = undefined;
     var frontier_len: usize = 0;
 
@@ -2730,7 +2740,7 @@ pub fn buildCandidateTree(
             p_node: u8,
             p_depth: u8,
             p_cand: u8,
-            p_cum: f32,
+            p_cum: f64,
             unary: []const f32,
             cand: []const u32,
             edges: []const f32,
@@ -2777,7 +2787,7 @@ pub fn buildCandidateTree(
                     -std.math.inf(f64);
                 if (!std.math.isFinite(cond_log_p_f64)) continue;
                 const cond_p: f32 = @floatCast(std.math.clamp(@exp(cond_log_p_f64), 0.0, 1.0));
-                const cum: f32 = p_cum + @as(f32, @floatCast(cond_log_p_f64));
+                const cum: f64 = p_cum + cond_log_p_f64;
 
                 // Deduplicate sibling token IDs under `p_node` (keeps highest-scoring entry).
                 var dup_idx: ?usize = null;
@@ -2834,8 +2844,6 @@ pub fn buildCandidateTree(
         tree.parent[u] = best.parent;
         tree.depth[u] = tree.depth[best.parent] + 1;
         tree.anc_mask[u] = tree.anc_mask[best.parent] | (@as(u16, 1) << @intCast(u));
-        node_cum_log_p[u] = best.cum_log_p;
-        node_cand_idx[u] = best.cand_idx;
         tree.len += 1;
 
         if (tree.len < eff_budget and tree.depth[u] < m) {
@@ -4675,6 +4683,33 @@ test "glimmer_dflash2: batched draftBlocksBatch + ingestTargetTapsBatch GPU pari
                 try testing.expectApproxEqAbs(ref_c, got_c, 1.0e-2);
             }
         }
+
+        // Verify ingestTargetTapsBatch handles >32 zero-row items without chunk overflow AND
+        // validates all items upfront so a late invalid item never mutates earlier chunks.
+        if (!use_qad) {
+            const zero_tap = try api.zerosOnGpu(&.{ 0, @intCast(h) }, .bfloat16);
+            defer api.free(zero_tap);
+            const zero_caps = [_]Arr{ zero_tap, zero_tap, zero_tap, zero_tap, zero_tap };
+            var z_states: [36]DFlash2State = undefined;
+            var z_built: usize = 0;
+            defer for (0..z_built) |zi| z_states[zi].deinit(al);
+            var z_items: [36]IngestBatchItem = undefined;
+            for (0..36) |zi| {
+                z_states[zi] = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
+                z_built = zi + 1;
+                z_items[zi] = .{ .state = &z_states[zi], .captures = &zero_caps };
+            }
+            try ingestTargetTapsBatch(&weights, s, &z_items);
+
+            // Late invalid item in chunk 2 must fail upfront without advancing chunk 1's state!
+            const one_tap = try api.zerosOnGpu(&.{ 1, @intCast(h) }, .bfloat16);
+            defer api.free(one_tap);
+            const one_caps = [_]Arr{ one_tap, one_tap, one_tap, one_tap, one_tap };
+            z_items[0].captures = &one_caps;
+            z_items[35].captures = one_caps[0 .. n_taps - 1];
+            try expectError(error.InvalidDFlash2TapCount, ingestTargetTapsBatch(&weights, s, &z_items));
+            try testing.expectEqual(@as(u32, 0), z_states[0].abs_pos);
+        }
     }
 }
 
@@ -4750,4 +4785,22 @@ test "glimmer_dflash2: buildCandidateTree linear collapse, optimal branching, si
             }
         }
     }
+
+    // 4. Edge guards: m == 0, m == 1, truncated slices, and extreme score spread (+-3e38, f64 cum_log_p).
+    const empty_t = buildCandidateTree(&unary, &cand, &edges, 0, k, 6, 1.4, &toks, &conf);
+    try testing.expectEqual(@as(u8, 1), empty_t.len);
+    const short_t = buildCandidateTree(unary[0..2], &cand, &edges, m, k, 6, 1.4, &toks, &conf);
+    try testing.expectEqual(@as(u8, 1), short_t.len);
+    const one_t = buildCandidateTree(&unary, &cand, &edges, 1, k, 6, 1.4, &toks, &conf);
+    try one_t.validate();
+    try testing.expectEqual(@as(u8, 3), one_t.len); // root + 2 distinct finite depth-1 siblings
+    for (1..one_t.len) |u| try testing.expectEqual(@as(u8, 1), one_t.depth[u]);
+    @memset(&unary, -3.0e38);
+    @memset(&edges, 0.0);
+    unary[0 * k + 0] = 3.0e38;
+    unary[0 * k + 1] = 2.999999e38;
+    cand[0 * k + 1] = 101;
+    const extreme_t = buildCandidateTree(&unary, &cand, &edges, 2, k, 4, 1.4, &toks, &conf);
+    try extreme_t.validate();
+    try testing.expect(extreme_t.len >= 2);
 }

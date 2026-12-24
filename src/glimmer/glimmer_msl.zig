@@ -1001,7 +1001,7 @@ pub const attn_reduce_spec: KernelSpec = .{
 // ── 12. Fused QK-Norm + Asymmetric Q*3.87 + Optional Half-Split RoPE + KV Cache Write (0 B TG SRAM) ──
 // Eliminates intermediate k_rot buffer allocation & DRAM round-trip and merges qknorm_rope + kv_write.
 // grid = { (hq + hkv * 2) * 32, n_rows, 1 }, group = { 32, 1, 1 }.
-// meta[3]: { ring_cap (0 for global), q_row_off, slot_pos_off (0 for linear, n_rows for tree) }
+// meta[4]: { ring_cap (0 for global), q_row_off, slot_pos_off (0 for linear, n_rows for tree), hq }
 
 pub const qknorm_rope_kv_write_spec: KernelSpec = .{
     .name = "sushi_glimmer_qknorm_rope_kv_write",
@@ -1018,12 +1018,13 @@ pub const qknorm_rope_kv_write_spec: KernelSpec = .{
         .{ .name = "DO_ROPE", .kind = .fc_bool },
         .{ .name = "IS_SWA", .kind = .fc_bool },
         .{ .name = "KV_MODE", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+        .{ .name = "IN_PLACE", .kind = .fc_bool },
     },
     .source =
     \\const uint head_global = threadgroup_position_in_grid.x;
     \\const uint row = threadgroup_position_in_grid.y;
     \\const uint lane = thread_position_in_threadgroup.x;
-    \\const uint hq = uint(q_in_shape[1]) >> 7u;
+    \\const uint hq = uint(meta[3]);
     \\const uint hkv = uint(k_in_shape[1]) >> 7u;
     \\const uint q_row_off = uint(meta[1]);
     \\const uint slot_pos_off = uint(meta[2]);
@@ -1084,9 +1085,9 @@ pub const qknorm_rope_kv_write_spec: KernelSpec = .{
     \\const bool is_q = (head_global < hq);
     \\const uint h = is_q ? head_global : (head_global - hq);
     \\const size_t src_base = is_q
-    \\    ? (size_t(row) * size_t(hq) + size_t(h)) * 128u
+    \\    ? (size_t(IN_PLACE ? (q_row_off + row) : row) * size_t(hq) + size_t(h)) * 128u
     \\    : (size_t(row) * size_t(hkv) + size_t(h)) * 128u;
-    \\const device bfloat16_t* src = (is_q ? q_in : k_in) + src_base;
+    \\const device bfloat16_t* src = is_q ? (IN_PLACE ? (q_out + src_base) : (q_in + src_base)) : (k_in + src_base);
     \\const uint i0 = lane * 2u;
     \\const float2 lo_f = float2(*reinterpret_cast<const device bfloat2*>(src + i0));
     \\const float2 hi_f = float2(*reinterpret_cast<const device bfloat2*>(src + 64u + i0));
@@ -1572,7 +1573,6 @@ pub const kv_compact_spec: KernelSpec = .{
     \\const uint keep = uint(meta[2]);
     \\const size_t row_bytes = size_t(uint(meta[3]));
     \\const size_t n_u4 = row_bytes >> 4u;
-    \\const size_t tail_off = n_u4 << 4u;
     \\for (uint i = 1u; i < keep; ++i) {
     \\    const uint src_rel = uint(meta[4u + i]);
     \\    if (src_rel == i) continue;
@@ -1582,11 +1582,14 @@ pub const kv_compact_spec: KernelSpec = .{
     \\    const uint dst_slot = (ring_cap > 0u) ? (dst_abs % ring_cap) : dst_abs;
     \\    const device uchar* src = cache + size_t(src_slot) * row_bytes;
     \\    device uchar* dst = cache + size_t(dst_slot) * row_bytes;
-    \\    for (size_t j = tid; j < n_u4; j += 256u) {
-    \\        reinterpret_cast<device uint4*>(dst)[j] = reinterpret_cast<const device uint4*>(src)[j];
-    \\    }
-    \\    for (size_t b = tail_off + tid; b < row_bytes; b += 256u) {
-    \\        dst[b] = src[b];
+    \\    if ((row_bytes & 15u) == 0u) {
+    \\        for (size_t j = tid; j < n_u4; j += 256u) {
+    \\            reinterpret_cast<device uint4*>(dst)[j] = reinterpret_cast<const device uint4*>(src)[j];
+    \\        }
+    \\    } else {
+    \\        for (size_t b = tid; b < row_bytes; b += 256u) {
+    \\            dst[b] = src[b];
+    \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_device);
     \\}

@@ -199,6 +199,13 @@ pub const Model = struct {
         return if (self.drafter) |df| (if (df.config.sliding_window > 0) df.config.sliding_window else 4096) else 2048;
     }
 
+    pub fn drafterTapLayers(self: *const Model, out: []usize) usize {
+        const df = self.drafter orelse return 0;
+        const n = @min(df.config.target_layer_ids.len, out.len);
+        for (df.config.target_layer_ids[0..n], 0..) |lid, i| out[i] = lid;
+        return n;
+    }
+
     fn ensureDFlashState(self: *Model, r: *Request, start_pos: u32) !*dflash2.DFlash2State {
         const df = self.drafter orelse return error.GlimmerDrafterMissing;
         if (r.dflash) |op| {
@@ -476,7 +483,7 @@ pub const Model = struct {
         const start_pos = r.verify_start_pos orelse return error.GlimmerVerifyNotOpen;
 
         const verified = r.cache.pos -| start_pos;
-        const keep = 1 + accepted;
+        const keep = std.math.add(usize, 1, accepted) catch return error.InvalidGlimmerInput;
         if (keep > verified) return error.InvalidGlimmerInput;
 
         // Ingest kept taps BEFORE committing `r.cache.pos` / clearing verify metadata so any error
@@ -515,6 +522,13 @@ pub const Model = struct {
         }
         if (!need_compact) {
             return self.finishVerify(r, keep - 1);
+        }
+
+        // Validate tap handles BEFORE compacting KV slots so malformed state fails atomically.
+        if (self.drafter != null and r.verify_tap_count > 0) {
+            for (0..r.verify_tap_count) |i| {
+                if (r.verify_taps[i].ctx == null) return error.GlimmerVerifyNotOpen;
+            }
         }
 
         // Compact target KV slots `start_pos + path[i] -> start_pos + i` (only touches slots >= start_pos,
@@ -565,13 +579,14 @@ pub const Model = struct {
             }
             const start_pos = r.verify_start_pos orelse return error.GlimmerVerifyNotOpen;
             const verified = r.cache.pos -| start_pos;
-            const keep = 1 + acc;
+            const keep = std.math.add(usize, 1, acc) catch return error.InvalidGlimmerInput;
             if (keep > verified) return error.InvalidGlimmerInput;
             start_positions[i] = start_pos;
             keeps[i] = keep;
             tap_counts[i] = r.verify_tap_count;
             if (want_taps > 0 and r.verify_tap_count > 0) {
                 if (r.verify_tap_count != want_taps) return error.InvalidDFlash2TapCount;
+                _ = std.math.cast(u32, start_pos) orelse return error.GlimmerContextExceeded;
                 for (0..want_taps) |ti| {
                     if (r.verify_taps[ti].ctx == null) return error.GlimmerVerifyNotOpen;
                 }
@@ -1246,6 +1261,12 @@ test "glimmer_model: DFlash-2 verifyPlain/finishVerify/abortVerify rollback, log
         var d_tree = try m.draftBlock(&r_tree, 43, 3, 0.0, null);
         defer d_tree.deinit();
         try testing.expectEqualSlices(u32, d_ser.ids, d_tree.ids);
+
+        // Verify drafterTapLayers reports the loaded drafter's exact target_layer_ids.
+        var tap_buf: [types.max_tap_layers]usize = undefined;
+        const n_taps = m.drafterTapLayers(&tap_buf);
+        try testing.expectEqual(@as(usize, 2), n_taps);
+        try testing.expectEqualSlices(usize, &.{ 1, 3 }, tap_buf[0..n_taps]);
     }
 }
 

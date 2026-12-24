@@ -41,9 +41,6 @@ pub const row_cap_override: sched.RowCapOverride = .{
     .why = "Muse-Glimmer-1.5 dense resident model schedules up to 64 concurrent slots",
 };
 
-/// Default Muse-Glimmer-1.5 DFlash-2 tap layers (`glimmer_dflash2.DEFAULT_TARGET_LAYER_IDS`).
-const default_tap_layers = [_]usize{ 1, 13, 25, 37, 49 };
-
 /// Grouped verify row budget: caps total joined verify rows at 32 (up to 2 `BM=16` NAX tiles on M5 Max).
 /// `allocateGroupWidthsPiecewise` with `cliff_rows=16` stays inside 1 tile (`<=16` rows, e.g. `4×4`)
 /// unless acceptance justifies crossing into 2 tiles (`17..32` rows).
@@ -496,8 +493,12 @@ pub const GroupTraits = struct {
         }
         const m_cfg = fwd_call.modelConfig(m);
         const has_drafter = fwd_call.modelHasDrafter(m);
+        var tap_layers_buf: [types.max_tap_layers]usize = undefined;
+        const n_taps: usize = if (has_drafter) fwd_call.modelDrafterTapLayers(m, &tap_layers_buf) else 0;
+        const tap_layers = tap_layers_buf[0..n_taps];
         if (has_drafter) {
-            for (default_tap_layers) |lid| {
+            if (n_taps == 0 or n_taps > types.max_tap_layers) return error.InvalidDFlash2TapCount;
+            for (tap_layers) |lid| {
                 if (lid >= m_cfg.num_hidden_layers) return error.InvalidDFlash2TapCount;
             }
         }
@@ -514,6 +515,7 @@ pub const GroupTraits = struct {
             for (groups[0..k]) |prev_g| {
                 if (prev_g.req == req) return error.InvalidGlimmerInput;
             }
+            if (has_drafter and req.verify_tap_count > 0) return error.GlimmerVerifyOpen;
             if (seg.len == 1) {
                 if (req.verify_start_pos != null) return error.GlimmerVerifyOpen;
                 const next_pos = std.math.add(usize, req.cache.pos, 1) catch return error.GlimmerContextExceeded;
@@ -534,14 +536,14 @@ pub const GroupTraits = struct {
         const emb = try fwd_call.modelEmbedNormed(m, flat_ids[0..total], null);
         defer api.free(emb);
 
-        var tap_outs: [default_tap_layers.len]api.Arr = @splat(api.none);
-        defer for (&tap_outs) |*a| {
+        var tap_outs: [types.max_tap_layers]api.Arr = @splat(api.none);
+        defer for (tap_outs[0..n_taps]) |*a| {
             api.free(a.*);
             a.* = api.none;
         };
         const tap_opt: ?types.TapSpec = if (has_drafter) .{
-            .layers = &default_tap_layers,
-            .outputs = &tap_outs,
+            .layers = tap_layers,
+            .outputs = tap_outs[0..n_taps],
         } else null;
 
         const prev_pp = mlx.engine.setPassPhase(.{
@@ -572,8 +574,7 @@ pub const GroupTraits = struct {
             const end = off + g.rows;
             try g.req.cache.advance(g.rows);
             if (has_drafter) {
-                if (g.req.verify_tap_count > 0) return error.GlimmerVerifyOpen;
-                for (0..default_tap_layers.len) |ti| {
+                for (0..n_taps) |ti| {
                     if (tap_outs[ti].ctx == null) return error.GlimmerVerifyNotOpen;
                     g.req.verify_taps[ti] = if (n == 1)
                         try api.retain(tap_outs[ti])

@@ -2086,3 +2086,65 @@ test "qad_int4: fused SwiGLU (m1_nr2 + bn16 + bn32) and shared3 (m1_nr2 + bn16 +
         }
     }
 }
+
+test "qad_int4: prefill_w4a8 cross-group accumulation never overflows fp16 range on large K / coherent rows" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+
+    // M=64 hits PREFILL_W4A8_64X64_16X64_SOURCE; K=4096 (KG=16) with scale=0.25 and coherent x=0.01
+    // yields |y| ~ 120 (finite) while un-rescaled |y / ts0| ~ 1.5e6 >> 65504 (HALF_MAX).
+    // A half4 accumulator overflows to +inf/NaN; float4 matches CPU FP64 accurately.
+    const m: usize = 64;
+    const n: usize = 64;
+    const k: usize = 4096;
+    const k_half = k / 2;
+    const kg = k / GROUP_SIZE;
+
+    const w_pk = try al.alloc(u8, n * k_half);
+    defer al.free(w_pk);
+    @memset(w_pk, 0xFF); // q = 15 everywhere
+    const w_sc = try al.alloc(f16, n * kg);
+    defer al.free(w_sc);
+    @memset(w_sc, @as(f16, 0.25));
+    const w_off = try al.alloc(f16, n * kg);
+    defer al.free(w_off);
+    // First half groups positive (+7), second half negative (-5) -> tests both large positive peak and cancellation.
+    for (0..n) |col| {
+        for (0..kg) |g| {
+            w_off[col * kg + g] = if (g < kg / 2) @as(f16, -8.0) else @as(f16, -20.0);
+        }
+    }
+    var w = blk: {
+        const pk_arr = try api.newData(w_pk.ptr, &.{ @intCast(n), @intCast(k_half) }, .uint8);
+        errdefer api.free(pk_arr);
+        const sc_arr = try api.newData(w_sc.ptr, &.{ @intCast(n), @intCast(kg) }, .float16);
+        errdefer api.free(sc_arr);
+        const off_arr = try api.newData(w_off.ptr, &.{ @intCast(n), @intCast(kg) }, .float16);
+        errdefer api.free(off_arr);
+        break :blk try Weight.init(pk_arr, sc_arr, off_arr);
+    };
+    defer w.deinit();
+
+    const wt = CpuQadWeight{ .w = w, .w_pk = w_pk, .w_sc = w_sc, .w_off = w_off };
+    const x_host = try al.alloc(f32, m * k);
+    defer al.free(x_host);
+    const x_val = roundToDtypeF32(0.01, .bfloat16);
+    @memset(x_host, x_val);
+    const x_f32 = try api.newData(x_host.ptr, &.{ @intCast(m), @intCast(k) }, .float32);
+    defer api.free(x_f32);
+    const x_bf = try api.astype(x_f32, .bfloat16);
+    defer api.free(x_bf);
+
+    const ref = try cpuRefQadFp64(al, x_host, wt, m, true, false);
+    defer al.free(ref);
+
+    const y = try matmul(s, x_bf, w, .w4a8, .float32);
+    defer api.free(y);
+    const got = try api.data(f32, y);
+    try testing.expectEqual(ref.len, got.len);
+    for (got, ref) |gv, rv| {
+        try testing.expect(std.math.isFinite(gv));
+        try testing.expect(@abs(@as(f64, gv) - rv) <= @max(1.0e-2, @abs(rv) * 1.0e-3));
+    }
+}

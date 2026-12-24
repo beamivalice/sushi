@@ -55,6 +55,7 @@ pub const Sigs = struct {
     pub const modelHasDrafter = fn (*const ModelOpaque) bool;
     pub const modelDrafterBlockSize = fn (*const ModelOpaque) u32;
     pub const modelDrafterWindow = fn (*const ModelOpaque) usize;
+    pub const modelDrafterTapLayers = fn (*const ModelOpaque, []usize) usize;
     pub const modelDraftBlock = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
     pub const modelDraftBlockTree = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
     pub const modelDraftBlocksBatch = fn (*ModelOpaque, []const *Request, []const u32, []const u32, f32, ?u64, []Draft) anyerror!void;
@@ -163,6 +164,10 @@ pub fn modelDrafterBlockSize(m: *const ModelOpaque) u32 {
 
 pub fn modelDrafterWindow(m: *const ModelOpaque) usize {
     return call("modelDrafterWindow", .{m});
+}
+
+pub fn modelDrafterTapLayers(m: *const ModelOpaque, out: []usize) usize {
+    return call("modelDrafterTapLayers", .{ m, out });
 }
 
 pub fn modelDraftBlock(m: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!Draft {

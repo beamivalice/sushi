@@ -41,7 +41,8 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 
 const topStageBlock = stageBlock;
 
-pub fn soloCostPriors(_: *const Trunk) ?drafter_rows.CostPriors {
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
     // M5 Max Muse-Glimmer-1.5-30B-INT4 resident priors: ~30 ms plain decode, flat ~0.08 ms/row verify
     // inside a single BM=16 NAX tile (1..16 rows), ~4.5 ms DFlash-2 draft pass.
     return .{ .plain_ms = 30.0, .step_ms = 0.08, .draft_ms = 4.5 };
@@ -206,8 +207,10 @@ pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
 
 test "glimmer_drafter: exposes block drafter contract, 16-row verify cap, and 2048 window" {
     var xfm: Trunk = undefined;
-    xfm.config = .{ .vocab_size = 202048 };
+    xfm.config = .{ .vocab_size = 202048, .expert_resident = false };
     xfm.arch_state = .{};
+    try std.testing.expectEqual(@as(?drafter_rows.CostPriors, null), soloCostPriors(&xfm));
+    xfm.config.expert_resident = true;
     try std.testing.expectEqual(@as(u8, 16), Hooks.max_verify_rows);
     try std.testing.expectEqual(@as(u32, 15), stageBlock(&xfm));
     try std.testing.expectEqual(@as(usize, 2048), Hooks.drafterWindow(&xfm));

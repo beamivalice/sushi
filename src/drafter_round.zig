@@ -534,6 +534,7 @@ pub fn Rounds(comptime A: type) type {
                 constraint == null and
                     sampler.isGreedyTemperature(self.sampling.temperature) and
                     !sampler.penaltyActive(self.sampling) and
+                    self.sampling.call_force == null and
                     !stochastic_on and
                     copied == 0
             else
@@ -608,7 +609,17 @@ pub fn Rounds(comptime A: type) type {
                     wanted = assist.rows;
                     stage_conf_len = assist.neural_drafts;
                     blind_replaced = assist.replaced;
-                    if (comptime has_tree_verify) tree_meta = null;
+                    if (comptime has_tree_verify) {
+                        if (tree_meta) |tm| {
+                            if (!assist.replaced) {
+                                // Only the maximal linear prefix of `tm` shares parent-chain semantics with linear PLD assist.
+                                var lin_k: usize = 0;
+                                while (lin_k < stage_conf_len and 1 + lin_k < tm.len and tm.parent[1 + lin_k] == lin_k) : (lin_k += 1) {}
+                                stage_conf_len = lin_k;
+                            }
+                            tree_meta = null;
+                        }
+                    }
                 } else if (tree_meta == null) {
                     wanted = try extendStageWithRoom(self, allocator, &ids_buf, stage_rows, block_len, think_room);
                     if (wanted > stage_rows) stage_conf_len = @min(block_len - 1, stage_rows - 1);

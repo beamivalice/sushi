@@ -128,7 +128,15 @@ pub const PostNormQuantResult = struct {
 /// Eliminates writing and re-reading the intermediate BF16 `norm_out` tensor.
 pub fn postNormAddRmsnormQuantA8(res: Arr, sub: Arr, w1: Arr, w2: Arr, eps1: f32, eps2: f32) !PostNormQuantResult {
     const sh = api.getShape(sub);
-    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @mod(sh[1], @as(c_int, qad_int4.GROUP_SIZE)) != 0) return error.TensorShape;
+    const rsh = api.getShape(res);
+    const w1sh = api.getShape(w1);
+    const w2sh = api.getShape(w2);
+    if (sh.len != 2 or rsh.len != 2 or w1sh.len != 1 or w2sh.len != 1 or
+        sh[0] <= 0 or sh[1] <= 0 or rsh[0] != sh[0] or rsh[1] != sh[1] or
+        w1sh[0] != sh[1] or w2sh[0] != sh[1] or
+        @mod(sh[1], @as(c_int, qad_int4.GROUP_SIZE)) != 0) return error.TensorShape;
+    if (api.dtype(res) != .bfloat16 or api.dtype(sub) != .bfloat16 or
+        api.dtype(w1) != .bfloat16 or api.dtype(w2) != .bfloat16) return error.TensorDtype;
     const rows = sh[0];
     const d = sh[1];
     const rpad = try padRowsForW4A8(rows);
@@ -243,7 +251,7 @@ pub fn qknormRopeKvWriteInto(
     q_slot: *QSlot,
     q_row_off: usize,
 ) !void {
-    return qknormRopeKvWriteIntoEx(q_in, k_in, v_in, positions, 0, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, q_slot, q_row_off);
+    return qknormRopeKvWriteIntoEx(q_in, k_in, v_in, positions, 0, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, q_slot, q_row_off, false);
 }
 
 fn qknormRopeKvWriteIntoEx(
@@ -261,6 +269,7 @@ fn qknormRopeKvWriteIntoEx(
     kv_mode: GlobalKvMode,
     q_slot: *QSlot,
     q_row_off: usize,
+    in_place: bool,
 ) !void {
     const qsh = api.getShape(q_in);
     const ksh = api.getShape(k_in);
@@ -268,10 +277,12 @@ fn qknormRopeKvWriteIntoEx(
     const psh = api.getShape(positions);
     const csh = api.getShape(cache);
     if (qsh.len != 2 or ksh.len != 2 or vsh.len != 2 or csh.len != 2 or psh.len != 1) return error.TensorShape;
+    if (api.dtype(q_in) != .bfloat16 or api.dtype(k_in) != .bfloat16 or api.dtype(v_in) != .bfloat16) return error.TensorDtype;
     if (qsh[0] <= 0 or qsh[0] != ksh[0] or qsh[0] != vsh[0]) return error.TensorShape;
     const t_len: usize = @intCast(qsh[0]);
     const need_pos = std.math.add(usize, slot_pos_off, t_len) catch return error.TensorShape;
-    if (psh[0] < @as(c_int, @intCast(need_pos))) return error.TensorShape;
+    const need_pos_c = std.math.cast(c_int, need_pos) orelse return error.TensorShape;
+    if (psh[0] < need_pos_c) return error.TensorShape;
     if (ksh[1] <= 0 or ksh[1] != vsh[1] or @mod(qsh[1], 128) != 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
     if (q_slot.total_rows == 0 or q_row_off > q_slot.total_rows or t_len > q_slot.total_rows - q_row_off) return error.TensorShape;
     const hq = @divExact(qsh[1], 128);
@@ -292,8 +303,9 @@ fn qknormRopeKvWriteIntoEx(
         if (is_swa) @intCast(ring_cap) else 0,
         std.math.cast(i32, q_row_off) orelse return error.TensorShape,
         std.math.cast(i32, slot_pos_off) orelse return error.TensorShape,
+        hq,
     };
-    const meta_arr = try api.newData(&meta, &.{3}, .int32);
+    const meta_arr = try api.newData(&meta, &.{4}, .int32);
     defer api.free(meta_arr);
 
     const q_out_shape = [2]c_int{ std.math.cast(c_int, q_slot.total_rows) orelse return error.TensorShape, qsh[1] };
@@ -306,21 +318,25 @@ fn qknormRopeKvWriteIntoEx(
     try cfg.addTemplate("DO_ROPE", .{ .boolean = do_rope });
     try cfg.addTemplate("IS_SWA", .{ .boolean = is_swa });
     try cfg.addTemplate("KV_MODE", .{ .int = if (is_swa) 0 else kv_mode.kernelMode() });
+    try cfg.addTemplate("IN_PLACE", .{ .boolean = in_place });
     const mk = try getKernel(
         &k_qknorm_rope_kv_write,
         "sushi_glimmer_qknorm_rope_kv_write",
         &.{ "q_in", "k_in", "v_in", "positions", "params", "meta" },
         &.{ "q_out", "cache" },
-        "q_in_shape k_in_shape",
+        "k_in_shape",
     );
     if (q_slot.buf.ctx == null) {
         q_slot.buf = try api.zerosOnGpu(&q_out_shape, .bfloat16);
     }
-    try api.launchInPlace(mk, &.{ q_in, k_in, v_in, positions, p_arr, meta_arr }, &cfg, &.{ q_slot.buf, cache });
+    // When transforming `q_slot.buf` in-place, bind a dummy input (`k_in`) to `q_in` so `api.launchInPlace`
+    // does not take a second store ref on `q_slot.buf` (which would defeat `core.sole` and force a GPU copy!).
+    const q_in_bind = if (in_place) k_in else q_in;
+    try api.launchInPlace(mk, &.{ q_in_bind, k_in, v_in, positions, p_arr, meta_arr }, &cfg, &.{ q_slot.buf, cache });
 }
 
 /// Fused QK-norm + asymmetric Q*q_scale + optional half-split RoPE + KV write,
-/// transforming `q_in_out` in place (zero `zerosOnGpu` allocation when caller owns `q_in_out`).
+/// transforming `q_in_out` in place (zero `zerosOnGpu` allocation and zero COW copy when caller owns `q_in_out`).
 pub fn qknormRopeKvWriteInPlace(
     q_in_out: Arr,
     k_in: Arr,
@@ -337,7 +353,7 @@ pub fn qknormRopeKvWriteInPlace(
     const qsh = api.getShape(q_in_out);
     if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
     var slot: QSlot = .{ .buf = q_in_out, .total_rows = @intCast(qsh[0]) };
-    try qknormRopeKvWriteIntoEx(q_in_out, k_in, v_in, positions, 0, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
+    try qknormRopeKvWriteIntoEx(q_in_out, k_in, v_in, positions, 0, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0, true);
 }
 
 /// Fused in-place QK-norm + tree-depth RoPE + contiguous-slot KV write (`positions_2t = [rope_pos[0..T], slot_pos[0..T]]`).
@@ -359,7 +375,7 @@ pub fn qknormRopeKvWriteInPlaceTree(
     if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
     const t_len: usize = @intCast(qsh[0]);
     var slot: QSlot = .{ .buf = q_in_out, .total_rows = t_len };
-    try qknormRopeKvWriteIntoEx(q_in_out, k_in, v_in, positions_2t, t_len, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
+    try qknormRopeKvWriteIntoEx(q_in_out, k_in, v_in, positions_2t, t_len, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0, true);
 }
 
 fn elemGrid4(n: usize) !struct { grid: [3]c_int, group: [3]c_int } {
@@ -400,7 +416,10 @@ pub fn swiglu(gate: Arr, up: Arr) !Arr {
 /// Eliminates the intermediate BF16 `mlp_act` DRAM round-trip before `mlp_down_proj`.
 pub fn swigluQuantA8(gate: Arr, up: Arr) !qad_int4.QuantizedAct {
     const sh = api.getShape(gate);
-    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @mod(sh[1], @as(c_int, qad_int4.GROUP_SIZE)) != 0) return error.TensorShape;
+    const ush = api.getShape(up);
+    if (sh.len != 2 or ush.len != 2 or sh[0] <= 0 or sh[1] <= 0 or ush[0] != sh[0] or ush[1] != sh[1] or
+        @mod(sh[1], @as(c_int, qad_int4.GROUP_SIZE)) != 0) return error.TensorShape;
+    if (api.dtype(gate) != .bfloat16 or api.dtype(up) != .bfloat16) return error.TensorDtype;
     const rows = sh[0];
     const k = sh[1];
     const rpad = try padRowsForW4A8(rows);
@@ -579,8 +598,9 @@ pub fn attention(
 /// Compacts accepted speculative tree KV slots `p0 + path[i]` -> `p0 + i` in-place.
 /// `path` must be strictly increasing with `path[0] == 0`. No-op if already contiguous.
 pub fn compactKv(cache: Arr, p0: usize, ring_cap: u32, path: []const u32) !void {
-    if (path.len <= 1) return;
+    if (path.len == 0) return;
     if (path.len > types.dflash2_max_block or path[0] != 0) return error.InvalidGlimmerTree;
+    if (path.len == 1) return;
     var need_copy = false;
     for (1..path.len) |i| {
         if (path[i] <= path[i - 1]) return error.InvalidGlimmerTree;
@@ -1643,7 +1663,13 @@ test "glimmer_attn: fused swigluQuantA8 & postNormAddRmsnormQuantA8 match separa
 
         const q_ref = try qknormRopeKvWrite(q_ref_in.arr, k.arr, v.arr, pos, c_ref, 1e-5, 3.87, 500000.0, false, 0, .sym_i8_gs16);
         defer api.free(q_ref);
+        const core = @import("../tensor/core.zig");
+        const st_before_ip = core.stats();
         try qknormRopeKvWriteInPlace(q_ip_in.arr, k.arr, v.arr, pos, c_ip, 1e-5, 3.87, 500000.0, false, 0, .sym_i8_gs16);
+        const st_after_ip = core.stats();
+        // True zero-copy in-place: both `q_ip_in` and `c_ip` must update in place with 0 COW copies!
+        try testing.expectEqual(st_before_ip.updates_copied, st_after_ip.updates_copied);
+        try testing.expectEqual(st_before_ip.updates_in_place + 2, st_after_ip.updates_in_place);
 
         const qr_f32 = try api.astype(q_ref, .float32);
         defer api.free(qr_f32);
@@ -1675,13 +1701,55 @@ test "glimmer_attn: fused swigluQuantA8 & postNormAddRmsnormQuantA8 match separa
             api.free(qk_tr_ref[1]);
         }
         try swaWrite(qk_tr_ref[1], v.arr, pos, swa_ref);
+        const st_before_tr = core.stats();
         try qknormRopeKvWriteInPlaceTree(q_tr_in.arr, k.arr, v.arr, pos_2t_arr, swa_tr, 1e-5, 3.87, 500000.0, true, 32, .bf16);
+        const st_after_tr = core.stats();
+        try testing.expectEqual(st_before_tr.updates_copied, st_after_tr.updates_copied);
+        try testing.expectEqual(st_before_tr.updates_in_place + 2, st_after_tr.updates_in_place);
         const qtr_r = try api.astype(qk_tr_ref[0], .float32);
         defer api.free(qtr_r);
         const qtr_g = try api.astype(q_tr_in.arr, .float32);
         defer api.free(qtr_g);
         try testing.expectEqualSlices(f32, try api.data(f32, qtr_r), try api.data(f32, qtr_g));
         try testing.expectEqualSlices(u8, try api.data(u8, swa_ref), try api.data(u8, swa_tr));
+
+        // 5. Validation guards on swigluQuantA8 / postNormAddRmsnormQuantA8 / compactKv (non-zero path[0], non-16B row_bytes).
+        const expectError = @import("../test_expect.zig").expectError;
+        const bad_u = try makeBf16Buf(al, &.{ 2, 256 }, 0x7250, 1.0);
+        defer {
+            api.free(bad_u.arr);
+            al.free(bad_u.host);
+        }
+        const ok_g = try makeBf16Buf(al, &.{ 3, 256 }, 0x7251, 1.0);
+        defer {
+            api.free(ok_g.arr);
+            al.free(ok_g.host);
+        }
+        try expectError(error.TensorShape, swigluQuantA8(ok_g.arr, bad_u.arr));
+        const ok_w = try makeBf16Buf(al, &.{256}, 0x7252, 0.2);
+        defer {
+            api.free(ok_w.arr);
+            al.free(ok_w.host);
+        }
+        try expectError(error.TensorShape, postNormAddRmsnormQuantA8(bad_u.arr, ok_g.arr, ok_w.arr, ok_w.arr, 1e-8, 1e-5));
+        try expectError(error.InvalidGlimmerTree, compactKv(swa_tr, 0, 32, &.{3}));
+
+        // Non-16B-aligned row_bytes (20 B) must compact cleanly via byte fallback without alignment UB.
+        const unaligned_rb: usize = 20;
+        var ua_host: [8 * unaligned_rb]u8 = undefined;
+        for (&ua_host, 0..) |*b, bi| b.* = @truncate(bi *% 37 +% 11);
+        const ua_cache = try api.newData(&ua_host, &.{ 8, @intCast(unaligned_rb) }, .uint8);
+        defer api.free(ua_cache);
+        const ua_path = [_]u32{ 0, 2, 5 };
+        try compactKv(ua_cache, 1, 0, &ua_path);
+        const ua_after = try api.data(u8, ua_cache);
+        for (ua_path, 0..) |src_rel, i| {
+            try testing.expectEqualSlices(
+                u8,
+                ua_host[(1 + src_rel) * unaligned_rb ..][0..unaligned_rb],
+                ua_after[(1 + i) * unaligned_rb ..][0..unaligned_rb],
+            );
+        }
     }
 }
 

@@ -133,6 +133,10 @@ pub const fns = struct {
         return asModelConst(op).drafterWindow();
     }
 
+    pub fn modelDrafterTapLayers(op: *const ModelOpaque, out: []usize) usize {
+        return asModelConst(op).drafterTapLayers(out);
+    }
+
     pub fn modelDraftBlock(op: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!types.Draft {
         return asModel(op).draftBlock(r, t1, limit, temp, seed);
     }
