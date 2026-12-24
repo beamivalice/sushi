@@ -135,10 +135,14 @@ pub fn smartResize(height: u32, width: u32, factor: u32, max_tokens: u32) ?struc
         }
     }
     if (!found) {
-        const rh: u64 = @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_h)));
-        const rw: u64 = @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_w)));
-        best_h = rh;
-        best_w = rw;
+        // Extreme aspect ratio (e.g. 1x20000): clamp to valid (h, w) with h >= 1, w >= 1, h * w <= max_tokens.
+        if (fh >= fw) {
+            best_h = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_h)))), 1, max_tokens);
+            best_w = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_w)))), 1, max_tokens / best_h);
+        } else {
+            best_w = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_w)))), 1, max_tokens);
+            best_h = std.math.clamp(@as(u64, @intFromFloat(@max(1.0, vision_common.roundHalfEven(ideal_h)))), 1, max_tokens / best_w);
+        }
     }
     return .{
         .h = @intCast(best_h * factor),
@@ -166,7 +170,7 @@ pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.Ima
 }
 
 pub fn planVideoGrid(src_w: u32, src_h: u32, pool_factor: u32, max_frame_tokens: u32) ?Grid {
-    if (pool_factor == 0) return null;
+    if (pool_factor == 0 or @as(u64, pool_factor) * pool_factor > vision.MAX_VIDEO_COMPRESSION_RATIO) return null;
     const cap = if (max_frame_tokens > 0) @min(max_frame_tokens, MAX_VIDEO_FRAME_TOKENS) else MAX_VIDEO_FRAME_TOKENS;
     const factor = PATCH_SIZE * MERGE_SIZE * pool_factor;
     const rs = smartResize(src_h, src_w, factor, cap) orelse return null;
@@ -371,8 +375,8 @@ pub fn preprocessVideoFrames(
         for (0..grid_t) |gi| ts[gi] = @as(f64, @floatFromInt(idxs[gi * PATCH_TEMPORAL])) / src_fps;
         sampled = .{ .indices = idxs, .group_timestamps = ts };
     }
-    errdefer sampled.deinit(a);
     defer a.free(sampled.indices);
+    errdefer a.free(sampled.group_timestamps);
 
     const grid_t: u32 = @intCast(sampled.indices.len / PATCH_TEMPORAL);
     const patches_per_group: usize = @as(usize, g.grid_h) * g.grid_w;
@@ -585,7 +589,7 @@ pub const Tower = struct {
 
         const key = emb_cache.keyDecoded(grid_h, grid_w, pixels);
         if (self.cache.get(key)) |hit| {
-            if (hit.rows == rows and hit.out_dim == self.dim and hit.dtype_raw == @intFromEnum(api.Dtype.bfloat16)) {
+            if (hit.rows == rows and hit.out_dim == self.dim and hit.dtype_raw == @backingInt(api.Dtype.bfloat16)) {
                 const cached = try api.newData(hit.bytes.ptr, &.{ 1, @intCast(rows), @intCast(self.dim) }, .bfloat16);
                 defer api.free(cached);
                 try buffers.writeRows(media, row0, cached, self.dim, api.stream());
@@ -599,7 +603,7 @@ pub const Tower = struct {
         defer api.free(encoded);
         if (self.cache.max_bytes > 0) {
             const raw_out = try api.data(u8, encoded);
-            self.cache.putCopy(key, @intCast(rows), self.dim, @intFromEnum(api.Dtype.bfloat16), raw_out);
+            self.cache.putCopy(key, @intCast(rows), self.dim, @backingInt(api.Dtype.bfloat16), raw_out);
         }
         try buffers.writeRows(media, row0, encoded, self.dim, api.stream());
     }
@@ -649,6 +653,40 @@ test "glimmer_media: aspect-ratio-preserving smartResize for images (mult 28, <=
     try t.expectEqual(@as(u32, 0), gv.height % VIDEO_FACTOR);
     try t.expect(gv.tokens <= MAX_VIDEO_FRAME_TOKENS);
     try t.expect(@as(u64, gv.grid_h) * gv.grid_w <= 4096);
+
+    // Extreme aspect ratios must strictly stay <= max_tokens.
+    const ext_wide = smartResize(1, 20000, VIDEO_FACTOR, MAX_VIDEO_FRAME_TOKENS).?;
+    try t.expectEqual(@as(u32, 0), ext_wide.h % VIDEO_FACTOR);
+    try t.expectEqual(@as(u32, 0), ext_wide.w % VIDEO_FACTOR);
+    try t.expect(@as(u64, ext_wide.h / VIDEO_FACTOR) * (ext_wide.w / VIDEO_FACTOR) <= MAX_VIDEO_FRAME_TOKENS);
+
+    const ext_tall = smartResize(20000, 1, IMAGE_FACTOR, MAX_IMAGE_TOKENS).?;
+    try t.expectEqual(@as(u32, 0), ext_tall.h % IMAGE_FACTOR);
+    try t.expectEqual(@as(u32, 0), ext_tall.w % IMAGE_FACTOR);
+    try t.expect(@as(u64, ext_tall.h / IMAGE_FACTOR) * (ext_tall.w / IMAGE_FACTOR) <= MAX_IMAGE_TOKENS);
+
+    try t.expect(planVideoGrid(224, 224, 8, 0) == null);
+}
+
+test "glimmer_media: preprocessVideoFrames OOM error paths have zero double-free or leak" {
+    const t = std.testing;
+    const base_a = t.allocator;
+    const fbytes: usize = 56 * 56 * 3;
+    const f0 = try base_a.alloc(u8, fbytes);
+    defer base_a.free(f0);
+    @memset(f0, 128);
+    const frames = [2][]const u8{ f0, f0 };
+
+    for (0..6) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(base_a, .{ .fail_index = fail_idx });
+        if (preprocessVideoFrames(fa.allocator(), &frames, 56, 56, 2.0, VIDEO_POOL_FACTOR, false)) |res_val| {
+            var res = res_val;
+            res.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }
 
 test "glimmer_media: image patchify (pt, c, py, px) layout and static temporal duplication" {
@@ -713,9 +751,15 @@ test "glimmer_media: video uniform sampling, odd-frame padding, and prompt token
     try t.expectEqual(@as(usize, 8), vid_rows); // 2 groups * (2*2) = 8
     try t.expectEqualSlices(u32, &.{
         VID_START_TOKEN_ID,
-        VIDEO_TOKEN_ID, VIDEO_TOKEN_ID, VIDEO_TOKEN_ID, VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
         VID_FRAME_SEP_TOKEN_ID,
-        VIDEO_TOKEN_ID, VIDEO_TOKEN_ID, VIDEO_TOKEN_ID, VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VIDEO_TOKEN_ID,
         VID_END_TOKEN_ID,
     }, vid_ids.items);
 
@@ -769,4 +813,3 @@ test "glimmer_media: bit-exact patchify parity against PyTorch golden inputs" {
         try t.expectEqualSlices(u8, want, got.pixels);
     }
 }
-

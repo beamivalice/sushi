@@ -46,6 +46,7 @@ pub const WINDOW_PATCHES: u32 = 32;
 pub const WINDOW_SIZE: u32 = WINDOW_PATCHES * PATCH_SIZE; // 448
 pub const MERGE_SIZE: u32 = 2;
 pub const VIDEO_COMPRESSION_RATIO: u32 = 4;
+pub const MAX_VIDEO_COMPRESSION_RATIO: u32 = 16; // pool_factor in {1, 2, 4} so 256 * (2*pf)^2 <= MAX_PATCHES_PER_CHUNK
 pub const VIDEO_POOL_FACTOR: u32 = 2;
 pub const OUT_HIDDEN_SIZE: u32 = HIDDEN_SIZE * MERGE_SIZE * MERGE_SIZE; // 6144
 pub const PROJECTOR_HIDDEN_SIZE: u32 = 4096;
@@ -95,7 +96,9 @@ pub const VisionConfig = struct {
     }
 
     pub fn videoPoolFactor(self: VisionConfig) !u32 {
-        if (self.video_compression_ratio == 0) return error.InvalidVisionConfig;
+        if (self.video_compression_ratio == 0 or self.video_compression_ratio > MAX_VIDEO_COMPRESSION_RATIO) {
+            return error.InvalidVisionConfig;
+        }
         const pf = std.math.sqrt(self.video_compression_ratio);
         if (pf * pf != self.video_compression_ratio) return error.InvalidVisionConfig;
         return pf;
@@ -124,30 +127,42 @@ pub fn imageRowsOf(grid_h: u32, grid_w: u32) !usize {
 /// Output token rows for one video of temporal-group patch grid `(grid_t, grid_h, grid_w)` with `pool_factor`.
 pub fn videoRowsOf(grid_t: u32, grid_h: u32, grid_w: u32, pool_factor: u32) !usize {
     if (grid_t == 0 or grid_h == 0 or grid_w == 0 or pool_factor == 0) return error.InvalidVideoGrid;
+    if (@as(u64, pool_factor) * pool_factor > MAX_VIDEO_COMPRESSION_RATIO) return error.InvalidVideoGrid;
     const step = MERGE_SIZE * pool_factor;
     if (grid_h % step != 0 or grid_w % step != 0) return error.InvalidVideoGrid;
+    const patches_per_group: u64 = @as(u64, grid_h) * grid_w;
+    if (patches_per_group > MAX_PATCHES_PER_CHUNK) return error.InvalidVideoGrid;
     const per_group: u64 = @as(u64, grid_h / step) * @as(u64, grid_w / step);
     if (per_group == 0 or per_group > MAX_VIDEO_FRAME_TOKENS) return error.InvalidVideoGrid;
     return @intCast(@as(u64, grid_t) * per_group);
 }
 
 /// Bounded transient GPU scratch bytes for one chunk of `n_patches` (`<= 16,384`).
-/// Because attention is flash-tiled (0 score-sheet allocation), MLP is striped at `MLP_ROW_STRIPE = 4096`,
-/// and videos chunk along temporal groups at `<= 16,384` patches, peak arena stays strictly `<= 256 MiB`.
+/// Accounts for exact peak simultaneously-live GPU buffers across pre-embed, flash attention
+/// (6 * h_bytes during launchRope2D: x + h1 + q_raw + k_raw + q_rot + k_rot + RoPE tables),
+/// striped MLP (x + h2 + accumulated stripes + h_slice + fc1_raw + act), and tail projection.
 pub fn scratchBytes(n_patches: u64, text_hidden: u32) u64 {
     if (n_patches == 0) return 0;
     const n: u64 = @min(n_patches, @as(u64, MAX_PATCHES_PER_CHUNK));
     const h_bytes: u64 = n * HIDDEN_SIZE * 2; // 48 MiB at N=16384
-    // Attention peak: x + q_rot + k_rot + v + attn_out (5 * h_bytes = 240 MiB at N=16384)
-    // + RoPE cos/sin tables (2 * N * 48 * 4 B = 6 MiB) + window indices/tiles (< 1 MiB).
-    const attn_peak: u64 = 5 * h_bytes + 2 * n * @as(u64, HEAD_DIM / 2) * 4 + (2 << 20);
-    // MLP peak (striped at <= 4096 rows): x (h_bytes) + norm (h_bytes) + fc1 (2 * stripe * 8960 * 2 B = 140 MiB).
+    // Pre-embed peak (tightly scoped inside pre_blk): x_in + 2*h_bytes + pos lookup buffers.
+    const pre_peak: u64 = n * PATCH_FEATURES * 2 + 2 * h_bytes + n * 36 + (2 << 20);
+    // Attention peak during launchRope2D: x + h1 + q_raw + k_raw + q_rot + k_rot (6 * h_bytes = 288 MiB at N=16384)
+    // + RoPE cos/sin tables (2 * N * 48 * 4 B = 6 MiB) + window tiles (< 2 MiB).
+    const attn_peak: u64 = 6 * h_bytes + 2 * n * @as(u64, HEAD_DIM / 2) * 4 + (2 << 20);
+    // MLP peak: unstriped (n <= 4096) holds x + h2 + fc1_raw + act;
+    // striped (n > 4096) holds x + h2 + accumulated parts (<= h_bytes) + h_slice + fc1_raw + act.
     const stripe: u64 = @min(n, @as(u64, MLP_ROW_STRIPE));
-    const mlp_peak: u64 = 2 * h_bytes + 2 * stripe * INTERMEDIATE_SIZE * 2 + (4 << 20);
-    // Tail adapter/projection peak on merged tokens (N/4 <= 4096): shuffled(48M) + a1(32M) + a2(32M) + proj(52M).
+    const mlp_base: u64 = if (n > MLP_ROW_STRIPE)
+        3 * h_bytes + stripe * HIDDEN_SIZE * 2
+    else
+        2 * h_bytes;
+    const mlp_peak: u64 = mlp_base + 2 * stripe * INTERMEDIATE_SIZE * 2 + (4 << 20);
+    // Tail peak (after x/tiles/cos/sin freed): max(unwin + post_normed + shuffled, a2 + projected + out).
     const n_out: u64 = @max(@as(u64, 1), n / (MERGE_SIZE * MERGE_SIZE));
-    const tail_peak: u64 = n_out * (@as(u64, OUT_HIDDEN_SIZE) + 2 * PROJECTOR_HIDDEN_SIZE + text_hidden) * 2 + (4 << 20);
-    return @max(attn_peak, @max(mlp_peak, tail_peak));
+    const tail_pool_peak: u64 = 2 * h_bytes + n_out * @as(u64, OUT_HIDDEN_SIZE) * 2 + (4 << 20);
+    const tail_proj_peak: u64 = n_out * (@as(u64, PROJECTOR_HIDDEN_SIZE) + 2 * @as(u64, text_hidden)) * 2 + (4 << 20);
+    return @max(@max(pre_peak, attn_peak), @max(mlp_peak, @max(tail_pool_peak, tail_proj_peak)));
 }
 
 // ── Weight Representation (BF16 via dense_linear + Meta PTQ Q4_1 / Q8_0 via tensor/quantized.zig) ──
@@ -268,6 +283,8 @@ fn buildAffineQ4(w_pk: Arr, w_sc: Arr, w_mn: Arr, n: usize, k: usize) !AffineWei
     const raw = try api.data(u8, w_pk);
     const w_u32 = try api.newData(raw.ptr, &.{ @intCast(n), @intCast(k / 8) }, .uint32);
     errdefer api.free(w_u32);
+    // Cast FP16 checkpoint scales/mins to BF16 to match BF16 activations in tensor/quantized.zig
+    // (avoids bf16+f16 -> f32 promotion and keeps Meta PTQ layers on fast BF16 NAX/SIMD QMM kernels).
     const scales_bf = if (api.dtype(w_sc) == .bfloat16) try api.retain(w_sc) else try api.astype(w_sc, .bfloat16);
     errdefer api.free(scales_bf);
     const biases_bf = if (api.dtype(w_mn) == .bfloat16) try api.retain(w_mn) else try api.astype(w_mn, .bfloat16);
@@ -296,7 +313,9 @@ fn buildAffineQ8FromSymI8(al: Allocator, w_i8: Arr, w_sc: Arr, n: usize, k: usiz
         return error.InvalidVisionWeight;
     }
     // Convert signed int8 [-127, 127] to unsigned uint8 [1, 255] via byte ^ 0x80 (q_u8 = w_i8 + 128),
-    // paired with exact bias = -128.0 * scale => q_u8 * scale + (-128 * scale) == w_i8 * scale (0 ULP exact!).
+    // paired with bias = -128.0 * scale => q_u8 * scale + (-128 * scale) == w_i8 * scale.
+    // Because -128 is an exact power of 2, the offset transform adds zero rounding beyond the
+    // FP16 -> BF16 scale cast required to keep BF16 activations on fast BF16 NAX/SIMD QMM kernels.
     const src = try api.data(u8, w_i8);
     const tmp = try al.alloc(u8, src.len);
     defer al.free(tmp);
@@ -1028,7 +1047,9 @@ pub const Tower = struct {
     pub fn encode(self: *const Tower, patches: Arr, grid_t: u32, grid_h: u32, grid_w: u32, pool_factor: u32) !Arr {
         const patches_per_group: usize = @as(usize, grid_h) * grid_w;
         const total_patches: usize = @as(usize, grid_t) * patches_per_group;
-        if (total_patches == 0) return error.InvalidVisionPatches;
+        if (total_patches == 0 or patches_per_group == 0 or patches_per_group > MAX_PATCHES_PER_CHUNK) {
+            return error.InvalidVisionPatches;
+        }
         const sh = api.getShape(patches);
         if (sh.len != 2 or sh[0] != @as(c_int, @intCast(total_patches)) or sh[1] != @as(c_int, PATCH_FEATURES)) {
             return error.InvalidVisionPatches;
@@ -1049,11 +1070,14 @@ pub const Tower = struct {
             const g = @min(groups_per_chunk, grid_t - g0);
             const row_start: c_int = @intCast(@as(usize, g0) * patches_per_group);
             const row_end: c_int = @intCast(@as(usize, g0 + g) * patches_per_group);
-            const scope = api.enter(api.stream());
-            const slice_p = try api.slice(patches, &.{ row_start, 0 }, &.{ row_end, @intCast(PATCH_FEATURES) }, &.{ 1, 1 });
-            scope.end();
+            const slice_p = slice_blk: {
+                const scope = api.enter(api.stream());
+                defer scope.end();
+                break :slice_blk try api.slice(patches, &.{ row_start, 0 }, &.{ row_end, @intCast(PATCH_FEATURES) }, &.{ 1, 1 });
+            };
             defer api.free(slice_p);
             const chunk_out = try self.encodeChunk(slice_p, g, grid_h, grid_w, pool_factor);
+            errdefer api.free(chunk_out);
             try parts.append(self.a, chunk_out);
         }
 
@@ -1065,6 +1089,7 @@ pub const Tower = struct {
         const scope = api.enter(api.stream());
         defer scope.end();
         const joined = try api.concat(parts.items, 0);
+        errdefer api.free(joined);
         try api.eval(joined);
         return joined;
     }
@@ -1090,167 +1115,227 @@ pub const Tower = struct {
         var rope = try computeAxialRope2D(self.a, grid_h, grid_w, win_plan.window_index, self.cfg.rope_theta);
         defer rope.deinit(self.a);
 
-        const pos_idx_arr = try api.newData(pos_lookup.indices.ptr, &.{ n, 4 }, .uint32);
-        defer api.free(pos_idx_arr);
-        const pos_wt_arr = try api.newData(pos_lookup.weights.ptr, &.{ n, 4 }, .float32);
-        defer api.free(pos_wt_arr);
-        const win_idx_arr = try api.newData(win_plan.window_index.ptr, &.{n}, .uint32);
-        defer api.free(win_idx_arr);
-        const inv_idx_arr = try api.newData(win_plan.inv_window_index.ptr, &.{n}, .uint32);
-        defer api.free(inv_idx_arr);
-        const win_tiles_n: c_int = @intCast(win_tiles_host.len / 3);
-        const full_tiles_n: c_int = @intCast(full_tiles_host.len / 3);
-        const win_tiles_arr = try api.newData(win_tiles_host.ptr, &.{ win_tiles_n, 3 }, .uint32);
-        defer api.free(win_tiles_arr);
-        const full_tiles_arr = try api.newData(full_tiles_host.ptr, &.{ full_tiles_n, 3 }, .uint32);
-        defer api.free(full_tiles_arr);
-        const cos_arr = try api.newData(rope.cos_half.ptr, &.{ n, @intCast(HEAD_DIM / 2) }, .float32);
-        defer api.free(cos_arr);
-        const sin_arr = try api.newData(rope.sin_half.ptr, &.{ n, @intCast(HEAD_DIM / 2) }, .float32);
-        defer api.free(sin_arr);
-
-        // 2. Patch embedding + bilinear pos embedding + ln_pre + window permutation
-        const x_in = if (api.dtype(patches) == .bfloat16) try api.retain(patches) else try api.astype(patches, .bfloat16);
-        defer api.free(x_in);
-        const patch_emb = try self.patch_embedding.project(s, x_in);
-        defer api.free(patch_emb);
-        const with_pos = try launchPosAdd(patch_emb, self.pos_table, pos_idx_arr, pos_wt_arr, n);
-        defer api.free(with_pos);
-        const pre_normed = try layerNormBf16(with_pos, self.ln_pre_w, self.ln_pre_b, self.cfg.layer_norm_eps, s);
-        defer api.free(pre_normed);
-        var x = try takeRows(pre_normed, win_idx_arr);
-        defer api.free(x);
-        try api.eval(x);
-
-        // 3. 50 ViT-G/14 encoder blocks (window_attention vs full_attention)
-        for (self.layers, 0..) |*l, li| {
-            const full = self.cfg.isFullAttentionLayer(@intCast(li));
-            const tiles_arr = if (full) full_tiles_arr else win_tiles_arr;
-            const tiles_n = if (full) full_tiles_n else win_tiles_n;
-
-            // Attention sublayer
-            const post_attn = blk: {
-                const h1 = try layerNormBf16(x, l.norm1_w, l.norm1_b, self.cfg.layer_norm_eps, s);
-                defer api.free(h1);
-                const q_raw = try l.q_proj.project(s, h1);
-                defer api.free(q_raw);
-                const k_raw = try l.k_proj.project(s, h1);
-                defer api.free(k_raw);
-                const qk = try launchRope2D(q_raw, k_raw, l.q_bias, l.k_bias, cos_arr, sin_arr, n);
-                defer api.free(qk[0]);
-                defer api.free(qk[1]);
-                const v_raw = try l.v_proj.project(s, h1);
-                defer api.free(v_raw);
-                const v = try api.binary(.add, v_raw, l.v_bias);
-                defer api.free(v);
-                const ctx = try launchVarlenAttn(qk[0], qk[1], v, tiles_arr, tiles_n, n, use_nax);
-                defer api.free(ctx);
-                const proj_raw = try l.proj.project(s, ctx);
-                defer api.free(proj_raw);
-                const proj = try api.binary(.add, proj_raw, l.proj_bias);
-                defer api.free(proj);
-                break :blk try api.binary(.add, x, proj);
+        const unwin = enc_blk: {
+            // 2. Patch embedding + bilinear pos embedding + ln_pre + window permutation
+            // Intermediates are freed immediately once consumed before entering the 50-layer loop.
+            var x = pre_blk: {
+                const with_pos = pos_blk: {
+                    const patch_emb = emb_blk: {
+                        const x_in = if (api.dtype(patches) == .bfloat16) try api.retain(patches) else try api.astype(patches, .bfloat16);
+                        defer api.free(x_in);
+                        break :emb_blk try self.patch_embedding.project(s, x_in);
+                    };
+                    defer api.free(patch_emb);
+                    const pos_idx_arr = try api.newData(pos_lookup.indices.ptr, &.{ n, 4 }, .uint32);
+                    defer api.free(pos_idx_arr);
+                    const pos_wt_arr = try api.newData(pos_lookup.weights.ptr, &.{ n, 4 }, .float32);
+                    defer api.free(pos_wt_arr);
+                    break :pos_blk try launchPosAdd(patch_emb, self.pos_table, pos_idx_arr, pos_wt_arr, n);
+                };
+                const pre_normed = norm_blk: {
+                    defer api.free(with_pos);
+                    break :norm_blk try layerNormBf16(with_pos, self.ln_pre_w, self.ln_pre_b, self.cfg.layer_norm_eps, s);
+                };
+                defer api.free(pre_normed);
+                const win_idx_arr = try api.newData(win_plan.window_index.ptr, &.{n}, .uint32);
+                defer api.free(win_idx_arr);
+                const win_x = try takeRows(pre_normed, win_idx_arr);
+                errdefer api.free(win_x);
+                try api.eval(win_x);
+                break :pre_blk win_x;
             };
-            api.free(x);
-            x = post_attn;
+            defer api.free(x);
 
-            // MLP sublayer (striped at MLP_ROW_STRIPE=4096 to keep peak scratch <= 256 MiB at N=16384)
-            const post_mlp = try self.runMlpBlock(s, x, l, n);
-            api.free(x);
-            x = post_mlp;
-            try api.eval(x);
-        }
+            // 3. 50 ViT-G/14 encoder blocks (window_attention vs full_attention)
+            {
+                const win_tiles_n: c_int = @intCast(win_tiles_host.len / 3);
+                const full_tiles_n: c_int = @intCast(full_tiles_host.len / 3);
+                const win_tiles_arr = try api.newData(win_tiles_host.ptr, &.{ win_tiles_n, 3 }, .uint32);
+                defer api.free(win_tiles_arr);
+                const full_tiles_arr = try api.newData(full_tiles_host.ptr, &.{ full_tiles_n, 3 }, .uint32);
+                defer api.free(full_tiles_arr);
+                const cos_arr = try api.newData(rope.cos_half.ptr, &.{ n, @intCast(HEAD_DIM / 2) }, .float32);
+                defer api.free(cos_arr);
+                const sin_arr = try api.newData(rope.sin_half.ptr, &.{ n, @intCast(HEAD_DIM / 2) }, .float32);
+                defer api.free(sin_arr);
 
-        // 4. Un-window -> ln_post -> [video avg-pool] -> pixel_shuffle -> adapter -> projection -> perception_emb_norm
-        const unwin = try takeRows(x, inv_idx_arr);
+                for (self.layers, 0..) |*l, li| {
+                    const full = self.cfg.isFullAttentionLayer(@intCast(li));
+                    const tiles_arr = if (full) full_tiles_arr else win_tiles_arr;
+                    const tiles_n = if (full) full_tiles_n else win_tiles_n;
+
+                    // Attention sublayer (free q_raw/k_raw/v_raw/h1/qk/v/ctx/proj_raw immediately once consumed)
+                    const post_attn = attn_blk: {
+                        const qkv = qkv_blk: {
+                            const h1 = try layerNormBf16(x, l.norm1_w, l.norm1_b, self.cfg.layer_norm_eps, s);
+                            defer api.free(h1);
+                            const qk = rope_blk: {
+                                const q_raw = try l.q_proj.project(s, h1);
+                                defer api.free(q_raw);
+                                const k_raw = try l.k_proj.project(s, h1);
+                                defer api.free(k_raw);
+                                break :rope_blk try launchRope2D(q_raw, k_raw, l.q_bias, l.k_bias, cos_arr, sin_arr, n);
+                            };
+                            errdefer {
+                                api.free(qk[0]);
+                                api.free(qk[1]);
+                            }
+                            const v = v_blk: {
+                                const v_raw = try l.v_proj.project(s, h1);
+                                defer api.free(v_raw);
+                                break :v_blk try api.binary(.add, v_raw, l.v_bias);
+                            };
+                            break :qkv_blk .{ qk[0], qk[1], v };
+                        };
+                        const ctx = varlen_blk: {
+                            defer api.free(qkv[0]);
+                            defer api.free(qkv[1]);
+                            defer api.free(qkv[2]);
+                            break :varlen_blk try launchVarlenAttn(qkv[0], qkv[1], qkv[2], tiles_arr, tiles_n, n, use_nax);
+                        };
+                        const proj = proj_blk: {
+                            defer api.free(ctx);
+                            const proj_raw = try l.proj.project(s, ctx);
+                            defer api.free(proj_raw);
+                            break :proj_blk try api.binary(.add, proj_raw, l.proj_bias);
+                        };
+                        defer api.free(proj);
+                        break :attn_blk try api.binary(.add, x, proj);
+                    };
+                    api.free(x);
+                    x = post_attn;
+                    try api.eval(x);
+
+                    // MLP sublayer (striped at MLP_ROW_STRIPE=4096 to keep scratch bounded at N=16384)
+                    const post_mlp = try self.runMlpBlock(s, x, l, n);
+                    api.free(x);
+                    x = post_mlp;
+                    try api.eval(x);
+                }
+            }
+
+            // 4a. Un-window back to raster order (releases x, tiles, and cos/sin before tail)
+            const inv_idx_arr = try api.newData(win_plan.inv_window_index.ptr, &.{n}, .uint32);
+            defer api.free(inv_idx_arr);
+            const u = try takeRows(x, inv_idx_arr);
+            errdefer api.free(u);
+            try api.eval(u);
+            break :enc_blk u;
+        };
         defer api.free(unwin);
+
+        // 4b. ln_post -> [video avg-pool] -> pixel_shuffle -> adapter -> projection -> perception_emb_norm
         return self.encodeTail(s, unwin, grid_t, grid_h, grid_w, pool_factor);
     }
 
     fn encodeTail(self: *const Tower, s: Stream, raster_x: Arr, grid_t: u32, grid_h: u32, grid_w: u32, pool_factor: u32) !Arr {
-        const post_normed = try layerNormBf16(raster_x, self.ln_post_w, self.ln_post_b, self.cfg.layer_norm_eps, s);
-        defer api.free(post_normed);
-
         const step = MERGE_SIZE * pool_factor;
         const n_out: c_int = @intCast(@as(usize, grid_t) * (grid_h / step) * (grid_w / step));
-        const dims_host = [_]u32{ grid_t, grid_h, grid_w, pool_factor };
-        const dims_arr = try api.newData(&dims_host, &.{4}, .uint32);
-        defer api.free(dims_arr);
-        const shuffled = try launchPoolShuffle(post_normed, dims_arr, n_out);
-        defer api.free(shuffled);
+
+        const shuffled = blk: {
+            const post_normed = try layerNormBf16(raster_x, self.ln_post_w, self.ln_post_b, self.cfg.layer_norm_eps, s);
+            defer api.free(post_normed);
+            const dims_host = [_]u32{ grid_t, grid_h, grid_w, pool_factor };
+            const dims_arr = try api.newData(&dims_host, &.{4}, .uint32);
+            defer api.free(dims_arr);
+            break :blk try launchPoolShuffle(post_normed, dims_arr, n_out);
+        };
 
         // Vision adapter (6144 -> 4096 -> 4096, GELU x 2, no bias)
-        const a1_raw = try self.adapter_fc1.project(s, shuffled);
-        defer api.free(a1_raw);
-        const a1 = try launchGeluBias(a1_raw, self.dummy_bias, false, n_out, @intCast(self.cfg.projector_hidden_size));
-        defer api.free(a1);
-        const a2_raw = try self.adapter_fc2.project(s, a1);
-        defer api.free(a2_raw);
-        const a2 = try launchGeluBias(a2_raw, self.dummy_bias, false, n_out, @intCast(self.cfg.projector_hidden_size));
-        defer api.free(a2);
+        const a1 = blk: {
+            defer api.free(shuffled);
+            const a1_raw = try self.adapter_fc1.project(s, shuffled);
+            defer api.free(a1_raw);
+            break :blk try launchGeluBias(a1_raw, self.dummy_bias, false, n_out, @intCast(self.cfg.projector_hidden_size));
+        };
+        const a2 = blk: {
+            defer api.free(a1);
+            const a2_raw = try self.adapter_fc2.project(s, a1);
+            defer api.free(a2_raw);
+            break :blk try launchGeluBias(a2_raw, self.dummy_bias, false, n_out, @intCast(self.cfg.projector_hidden_size));
+        };
 
         // Vision projection (4096 -> 6656, no bias) + weightless perception_emb_norm (eps = 1e-5)
-        const projected = try self.vision_projection.project(s, a2);
-        defer api.free(projected);
-        const out = try weightlessRmsNormBf16(projected, self.cfg.perception_norm_eps, s);
+        const out = blk: {
+            defer api.free(a2);
+            const projected = try self.vision_projection.project(s, a2);
+            defer api.free(projected);
+            break :blk try weightlessRmsNormBf16(projected, self.cfg.perception_norm_eps, s);
+        };
+        errdefer api.free(out);
         try api.eval(out);
         return out;
     }
 
     fn runMlpBlock(self: *const Tower, s: Stream, x: Arr, l: *const LayerWeights, n: c_int) !Arr {
         const inter: c_int = @intCast(self.cfg.intermediate_size);
-        const h2 = try layerNormBf16(x, l.norm2_w, l.norm2_b, self.cfg.layer_norm_eps, s);
-        defer api.free(h2);
 
         if (@as(usize, @intCast(n)) <= MLP_ROW_STRIPE) {
-            const fc1_raw = try l.fc1.project(s, h2);
-            defer api.free(fc1_raw);
-            const act = try launchGeluBias(fc1_raw, l.fc1_bias, true, n, inter);
-            defer api.free(act);
-            const fc2_raw = try l.fc2.project(s, act);
-            defer api.free(fc2_raw);
-            const fc2 = try api.binary(.add, fc2_raw, l.fc2_bias);
+            const fc2 = blk: {
+                const act = act_blk: {
+                    const h2 = try layerNormBf16(x, l.norm2_w, l.norm2_b, self.cfg.layer_norm_eps, s);
+                    defer api.free(h2);
+                    const fc1_raw = try l.fc1.project(s, h2);
+                    defer api.free(fc1_raw);
+                    break :act_blk try launchGeluBias(fc1_raw, l.fc1_bias, true, n, inter);
+                };
+                defer api.free(act);
+                const fc2_raw = try l.fc2.project(s, act);
+                defer api.free(fc2_raw);
+                break :blk try api.binary(.add, fc2_raw, l.fc2_bias);
+            };
             defer api.free(fc2);
             return api.binary(.add, x, fc2);
         }
 
-        // Row-striped MLP for large grids (N > 4096): exact same math, bounded scratch.
-        const max_stripes = (MAX_PATCHES_PER_CHUNK + MLP_ROW_STRIPE - 1) / MLP_ROW_STRIPE;
-        var parts: [max_stripes]Arr = @splat(api.none);
-        var count: usize = 0;
-        defer for (parts[0..count]) |p| api.free(p);
-
-        var r0: c_int = 0;
-        while (r0 < n) : (r0 += @intCast(MLP_ROW_STRIPE)) {
-            const r1 = @min(n, r0 + @as(c_int, @intCast(MLP_ROW_STRIPE)));
-            const rows = r1 - r0;
-            const h_slice = try api.slice(h2, &.{ r0, 0 }, &.{ r1, @intCast(HIDDEN_SIZE) }, &.{ 1, 1 });
-            defer api.free(h_slice);
-            const fc1_raw = try l.fc1.project(s, h_slice);
-            defer api.free(fc1_raw);
-            const act = try launchGeluBias(fc1_raw, l.fc1_bias, true, rows, inter);
-            defer api.free(act);
-            const fc2_raw = try l.fc2.project(s, act);
-            defer api.free(fc2_raw);
-            const fc2 = try api.binary(.add, fc2_raw, l.fc2_bias);
-            defer api.free(fc2);
-            const x_slice = try api.slice(x, &.{ r0, 0 }, &.{ r1, @intCast(HIDDEN_SIZE) }, &.{ 1, 1 });
-            defer api.free(x_slice);
-            const out_slice = try api.binary(.add, x_slice, fc2);
-            try api.eval(out_slice);
-            parts[count] = out_slice;
-            count += 1;
+        // Row-striped MLP for large grids (N > 4096): exact same math, dynamically sized stripe list.
+        var parts: std.ArrayList(Arr) = .empty;
+        defer {
+            for (parts.items) |p| api.free(p);
+            parts.deinit(self.a);
         }
-        return api.concat(parts[0..count], 0);
+        {
+            const h2 = try layerNormBf16(x, l.norm2_w, l.norm2_b, self.cfg.layer_norm_eps, s);
+            defer api.free(h2);
+
+            var r0: c_int = 0;
+            while (r0 < n) : (r0 += @intCast(MLP_ROW_STRIPE)) {
+                const r1 = @min(n, r0 + @as(c_int, @intCast(MLP_ROW_STRIPE)));
+                const rows = r1 - r0;
+                const fc2 = blk: {
+                    const act = act_blk: {
+                        const h_slice = try api.slice(h2, &.{ r0, 0 }, &.{ r1, @intCast(HIDDEN_SIZE) }, &.{ 1, 1 });
+                        defer api.free(h_slice);
+                        const fc1_raw = try l.fc1.project(s, h_slice);
+                        defer api.free(fc1_raw);
+                        break :act_blk try launchGeluBias(fc1_raw, l.fc1_bias, true, rows, inter);
+                    };
+                    defer api.free(act);
+                    const fc2_raw = try l.fc2.project(s, act);
+                    defer api.free(fc2_raw);
+                    break :blk try api.binary(.add, fc2_raw, l.fc2_bias);
+                };
+                defer api.free(fc2);
+                const x_slice = try api.slice(x, &.{ r0, 0 }, &.{ r1, @intCast(HIDDEN_SIZE) }, &.{ 1, 1 });
+                defer api.free(x_slice);
+                const out_slice = try api.binary(.add, x_slice, fc2);
+                errdefer api.free(out_slice);
+                try api.eval(out_slice);
+                try parts.append(self.a, out_slice);
+            }
+        }
+        return api.concat(parts.items, 0);
     }
 };
 
 // ── Host Unit Tests (No GPU Required) ──
 
-test "glimmer_vision: layer pattern, row counts, and bounded <= 256 MiB scratch bill" {
+test "glimmer_vision: layer pattern, row counts, vcr cap, and true peak scratch bill" {
     const t = std.testing;
     const cfg = try (VisionConfig{}).validated();
     try t.expectEqual(@as(u32, 2), try cfg.videoPoolFactor());
+    try expectError(error.InvalidVisionConfig, (VisionConfig{ .video_compression_ratio = 64 }).validated());
+    try expectError(error.InvalidVisionConfig, (VisionConfig{ .video_compression_ratio = 3 }).validated());
 
     // Exact 13 full_attention layers (3,7,...,47,49) + 37 window_attention layers.
     var full_n: u32 = 0;
@@ -1268,11 +1353,18 @@ test "glimmer_vision: layer pattern, row counts, and bounded <= 256 MiB scratch 
 
     try t.expectEqual(@as(usize, 32), try videoRowsOf(2, 16, 16, 2));
     try t.expectEqual(@as(usize, 256), try videoRowsOf(1, 64, 64, 2));
+    try t.expectEqual(@as(usize, 256), try videoRowsOf(1, 128, 128, 4));
     try expectError(error.InvalidVideoGrid, videoRowsOf(2, 14, 16, 2));
+    try expectError(error.InvalidVideoGrid, videoRowsOf(1, 256, 256, 8));
 
-    // Peak scratch at max chunk (16,384 patches) stays strictly <= 256 MiB.
-    const peak = scratchBytes(MAX_PATCHES_PER_CHUNK, TEXT_HIDDEN_SIZE);
-    try t.expect(peak <= 256 * 1024 * 1024);
+    // True peak scratch accurately covers 6 * h_bytes during rope2d + RoPE tables (and striped MLP),
+    // staying bounded at <= 320 MiB for max 16,384-patch chunk and <= 200 MiB for a 4,096-patch video group.
+    const peak_max = scratchBytes(MAX_PATCHES_PER_CHUNK, TEXT_HIDDEN_SIZE);
+    const h_max: u64 = @as(u64, MAX_PATCHES_PER_CHUNK) * HIDDEN_SIZE * 2;
+    try t.expect(peak_max >= 6 * h_max + 2 * @as(u64, MAX_PATCHES_PER_CHUNK) * (HEAD_DIM / 2) * 4);
+    try t.expect(peak_max <= 320 * 1024 * 1024);
+    const peak_vid = scratchBytes(4096, TEXT_HIDDEN_SIZE);
+    try t.expect(peak_vid <= 200 * 1024 * 1024);
 }
 
 test "glimmer_vision: bilinear pos lookup use_ij=true vs use_ij=false and zero-pad" {
@@ -1335,6 +1427,65 @@ test "glimmer_vision: multi-window plan, cu_seqlens, attention tiles, and 1-inde
     // Token 1 is (r=0, c=1) => (w=2, h=1): dim 0 uses w=2, dim 24 uses h=1!
     try t.expectApproxEqAbs(@cos(@as(f32, 2.0)), rope.cos_half[48 + 0], 1e-6);
     try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[48 + 24], 1e-6);
+}
+
+test "glimmer_vision: non-identity 2D multi-window permutation, un-window round-trip, and RoPE" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // grid_t=2, grid_h=36 (>32), grid_w=40 (>32), win_patches=32 => 4 windows per frame (8 total):
+    // [32x32=1024, 32x8=256, 4x32=128, 4x8=32] x 2 frames = 2880 patches.
+    const grid_t: u32 = 2;
+    const grid_h: u32 = 36;
+    const grid_w: u32 = 40;
+    const total: usize = @as(usize, grid_t) * grid_h * grid_w;
+    var plan = try computeWindowPlan(a, grid_t, grid_h, grid_w, 32);
+    defer plan.deinit(a);
+
+    try t.expectEqualSlices(u32, &.{ 0, 1024, 1280, 1408, 1440, 2464, 2720, 2848, 2880 }, plan.cu_window_seqlens);
+    try t.expectEqualSlices(u32, &.{ 0, 1440, 2880 }, plan.cu_full_seqlens);
+
+    // Strictly non-identity permutation (both H and W straddle window boundaries).
+    var moved: usize = 0;
+    for (plan.window_index, 0..) |orig, new_i| {
+        if (orig != new_i) moved += 1;
+        try t.expectEqual(@as(u32, @intCast(new_i)), plan.inv_window_index[orig]);
+    }
+    try t.expect(moved > total / 2);
+    // Spot-check key boundary mappings:
+    // new_i=32 is (t=0, r=1, c=0) => raster 40; new_i=1024 is (t=0, r=0, c=32) => raster 32.
+    try t.expectEqual(@as(u32, 40), plan.window_index[32]);
+    try t.expectEqual(@as(u32, 32), plan.window_index[1024]);
+    try t.expectEqual(@as(u32, 32 * 40 + 32), plan.window_index[1408]);
+    try t.expectEqual(@as(u32, 1440), plan.window_index[1440]);
+
+    // Full gather + un-window round-trip must recover raster payload bit-for-bit.
+    const orig_vals = try a.alloc(u32, total);
+    defer a.free(orig_vals);
+    const win_vals = try a.alloc(u32, total);
+    defer a.free(win_vals);
+    const restored = try a.alloc(u32, total);
+    defer a.free(restored);
+    for (0..total) |i| orig_vals[i] = @intCast(i * 17 + 3);
+    for (0..total) |i| win_vals[i] = orig_vals[plan.window_index[i]];
+    for (0..total) |i| restored[i] = win_vals[plan.inv_window_index[i]];
+    try t.expectEqualSlices(u32, orig_vals, restored);
+
+    // Axial 2D RoPE on window-reordered tokens uses each token's true 1-indexed (w+1, h+1) coords.
+    var rope = try computeAxialRope2D(a, grid_h, grid_w, plan.window_index, ROPE_THETA);
+    defer rope.deinit(a);
+    // new_i=32 => (r=1, c=0) => (w=1, h=2)
+    try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[32 * 48 + 0], 1e-6);
+    try t.expectApproxEqAbs(@cos(@as(f32, 2.0)), rope.cos_half[32 * 48 + 24], 1e-6);
+    // new_i=1024 => (r=0, c=32) => (w=33, h=1)
+    try t.expectApproxEqAbs(@cos(@as(f32, 33.0)), rope.cos_half[1024 * 48 + 0], 1e-6);
+    try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[1024 * 48 + 24], 1e-6);
+    // new_i=1408 => (r=32, c=32) => (w=33, h=33)
+    try t.expectApproxEqAbs(@cos(@as(f32, 33.0)), rope.cos_half[1408 * 48 + 0], 1e-6);
+    try t.expectApproxEqAbs(@cos(@as(f32, 33.0)), rope.cos_half[1408 * 48 + 24], 1e-6);
+    // new_i=1440 => frame 1 (r=0, c=0) => (w=1, h=1)
+    try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[1440 * 48 + 0], 1e-6);
+    try t.expectApproxEqAbs(@cos(@as(f32, 1.0)), rope.cos_half[1440 * 48 + 24], 1e-6);
 }
 
 // ── GPU Parity Tests (Synthetic NAX vs SIMD + Q4_1/Q8_0 + Real PyTorch Golden & Meta PTQ Shard 4) ──
@@ -1658,7 +1809,6 @@ test "glimmer_vision: GPU 50L PyTorch golden parity (img 224x224, img 476x56 ij+
             sc_t.end();
             defer api.free(tail_f32);
             const cs_tail = cosSim(try api.data(f32, tail_f32), ref_f32);
-            std.debug.print("[glimmer_vision BF16 Tail (L49->out)] {s}: CosSim = {d:.6}\n", .{ c.tag, cs_tail });
             try t.expect(cs_tail >= 0.9998);
         }
 
@@ -1678,7 +1828,6 @@ test "glimmer_vision: GPU 50L PyTorch golden parity (img 224x224, img 476x56 ij+
         defer api.free(out_f32);
         const got = try api.data(f32, out_f32);
         const cs_nax = cosSim(got, ref_f32);
-        std.debug.print("[glimmer_vision BF16 NAX] {s}: CosSim = {d:.6}\n", .{ c.tag, cs_nax });
         try t.expect(cs_nax >= 0.985);
 
         // Also verify M1-M4 SIMD fallback on all cases (proves NAX vs SIMD bit-tight parity too!).
@@ -1695,7 +1844,6 @@ test "glimmer_vision: GPU 50L PyTorch golden parity (img 224x224, img 476x56 ij+
         const simd_got = try api.data(f32, simd_f32);
         const cs_simd = cosSim(simd_got, ref_f32);
         const cs_nax_simd = cosSim(got, simd_got);
-        std.debug.print("[glimmer_vision BF16 SIMD] {s}: CosSim vs PyTorch = {d:.6}, vs NAX = {d:.6}\n", .{ c.tag, cs_simd, cs_nax_simd });
         try t.expect(cs_simd >= 0.985);
         try t.expect(cs_nax_simd >= 0.99);
     }
@@ -1712,7 +1860,7 @@ test "glimmer_vision: GPU 50L PyTorch golden parity (img 224x224, img 476x56 ij+
         defer qweights.deinit();
         var qtower = try Tower.init(a, cfg, &qweights);
         defer qtower.deinit();
-        std.debug.print("[glimmer_vision Meta PTQ Shard 4] residentBytes = {d} MiB\n", .{qtower.residentBytes() >> 20});
+        try t.expect(qtower.residentBytes() > 0);
 
         for ([_]Case{ cases[0], cases[2] }) |c| {
             const in_raw = try gdir.readFileAlloc(io, try std.fmt.bufPrint(&pbuf, "{s}_input_patches.bf16", .{c.tag}), a, .limited(64 << 20));
@@ -1737,17 +1885,14 @@ test "glimmer_vision: GPU 50L PyTorch golden parity (img 224x224, img 476x56 ij+
             scq.end();
             defer api.free(q_f32);
             const cs_q = cosSim(try api.data(f32, q_f32), ref_f32);
-            std.debug.print("[glimmer_vision Meta PTQ Q4_1/Q8_0] {s}: CosSim vs BF16 golden = {d:.6}\n", .{ c.tag, cs_q });
             try t.expect(cs_q >= 0.95);
             if (std.mem.eql(u8, c.tag, "img_224x224")) {
                 if (gdir.readFileAlloc(io, "img_224x224_ptq_shard4_output.f32", a, .limited(64 << 20))) |ptq_ref_raw| {
                     defer a.free(ptq_ref_raw);
                     const cs_ptq = cosSim(try api.data(f32, q_f32), std.mem.bytesAsSlice(f32, ptq_ref_raw));
-                    std.debug.print("[glimmer_vision Meta PTQ Q4_1/Q8_0] img_224x224: CosSim vs PyTorch dequant Shard 4 = {d:.6}\n", .{cs_ptq});
                     try t.expect(cs_ptq >= 0.98);
                 } else |_| {}
             }
         }
     } else |_| {}
 }
-
