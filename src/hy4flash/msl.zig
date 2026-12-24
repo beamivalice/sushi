@@ -1211,7 +1211,8 @@ pub const hc = struct {
         \\const int l = first_row;
         \\if (tiled) {
         \\#pragma clang fp contract(off)
-        \\  float4 streams[12], ss = 0.0f;
+        \\  // Scalar streams avoid keeping both vectors and their extracts live through the dot loop.
+        \\  float streams[12][4], ss[4] = {};
         \\  #pragma clang loop unroll(full)
         \\  for (int c = 0; c < 4; ++c) {
         \\    float4 p;
@@ -1219,27 +1220,29 @@ pub const hc = struct {
         \\    #pragma clang loop unroll(full)
         \\    for (int i = 0; i < 3; ++i) {
         \\      const int k = c * 3 + i;
-        \\      float4 v;
         \\      #pragma clang loop unroll(full)
         \\      for (int r = 0; r < 4; ++r) {
         \\        const uint o = (l + r) * 12288u + k * 1024u + tid;
-        \\        v[r] = p[r] * y4[i][r] + x[o];
-        \\        m[o] = v[r];
+        \\        const float v = p[r] * y4[i][r] + x[o];
+        \\        streams[k][r] = v;
+        \\        m[o] = v;
+        \\        ss[r] = metal::fma(v, v, ss[r]);
         \\      }
-        \\      streams[k] = v;
-        \\      ss = metal::fma(v, v, ss);
         \\    }
         \\  }
         \\  // Reuse the retired norm row for 9 x 32 partials, four rows apiece.
         \\  threadgroup float *parts = t_y;
         \\  #pragma clang loop unroll(disable)
         \\  for (int j = 0; j < 9; ++j) {
-        \\    float4 dot = 0.0f;
-        \\    if (j == 8) dot = ss;
-        \\    else {
+        \\    float dot[4] = {};
+        \\    if (j == 8) {
+        \\      for (int r = 0; r < 4; ++r) dot[r] = ss[r];
+        \\    } else {
         \\      #pragma clang loop unroll(full)
-        \\      for (int k = 0; k < 12; ++k)
-        \\        dot = metal::fma(streams[k], float4(fn[j * 12288u + k * 1024u + tid]), dot);
+        \\      for (int k = 0; k < 12; ++k) {
+        \\        const float weight = fn[j * 12288u + k * 1024u + tid];
+        \\        for (int r = 0; r < 4; ++r) dot[r] = metal::fma(streams[k][r], weight, dot[r]);
+        \\      }
         \\    }
         \\    for (int r = 0; r < 4; ++r) {
         \\      const float v = metal::simd_sum(dot[r]);
@@ -1261,15 +1264,12 @@ pub const hc = struct {
         \\    else post[(l + r) * 4 + j - 4] = v * e2 + e1;
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  float4 hv[3], sq = 0.0f;
+        \\  float hv[3][4] = {}, sq[4] = {};
         \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 3; ++i) {
-        \\    float4 h = 0.0f;
-        \\    #pragma clang loop unroll(full)
+        \\  for (int r = 0; r < 4; ++r) {
         \\    for (int j = 0; j < 4; ++j)
-        \\      for (int r = 0; r < 4; ++r) h[r] += pre[j * 4 + r] * streams[j * 3 + i][r];
-        \\    hv[i] = h;
-        \\    sq += h * h;
+        \\      for (int i = 0; i < 3; ++i) hv[i][r] += pre[j * 4 + r] * streams[j * 3 + i][r];
+        \\    for (int i = 0; i < 3; ++i) sq[r] += hv[i][r] * hv[i][r];
         \\  }
         \\  threadgroup float *norm = pre + 16;
         \\  for (int r = 0; r < 4; ++r) {

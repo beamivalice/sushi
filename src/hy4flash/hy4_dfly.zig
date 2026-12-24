@@ -25,6 +25,23 @@ pub const argmax_parts: usize = 256;
 
 // ── Cached Metal kernel defs (resolved from precompiled `sushi.metallib` via `hy4_dfly_msl`) ──
 
+const key_inputs = [_][*:0]const u8{
+    "c0", "s0", "r0", "c1", "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
+    "c4", "s4", "r4", "c5", "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
+    "fresh", "rot", "meta",
+};
+var short_keys_def: metal_def.Def = .{
+    .name = "hy4_dfly21_short_keys",
+    .ins = &key_inputs,
+    .outs = &.{ "kc", "kr" },
+    .source = "",
+};
+var short_probs_def: metal_def.Def = .{
+    .name = "hy4_dfly21_short_probs",
+    .ins = &.{ "parts", "rope", "sinks", "meta" },
+    .outs = &.{"prob"},
+    .source = "",
+};
 var embed_tiles_def: metal_def.Def = .{
     .name = "hy4_dfly21_embed_tiles",
     .ins = &.{"ids"},
@@ -95,6 +112,8 @@ var confidence_def: metal_def.Def = .{
 
 /// Releases cached `metal_def.Def` configs and handles (used by teardown / tests).
 pub fn deinitKernels() void {
+    short_keys_def.deinit();
+    short_probs_def.deinit();
     embed_tiles_def.deinit();
     embed_rows_def.deinit();
     fuse012_def.deinit();
@@ -696,10 +715,14 @@ pub const Drafter = struct {
             defer ol.deinit();
             const a = try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
             const pr = try fwd.project(&ol, a, ly.attn, ly.geometry, p0);
-            const shared = try m.sharedRows(&ol, ly.target);
-            const keys_c = try ol.concat(&.{ shared.c, pr.c }, 0);
-            const keys_pe = try ol.concat(&.{ shared.k_pe, pr.k_pe }, 0);
-            const mask = try masks.get(&ol, o, t, api.getShape(shared.c)[0], shared.keep);
+            const short = if (!need_logits and ShortKeys.serves(o.s, ly.geometry, t))
+                try ShortKeys.pack(&ol, &.{try PackedKeys.prefix(m, ly.target, req_)}, pr.c, pr.k_pe, 0, t)
+            else
+                null;
+            const shared = if (short == null) try m.sharedRows(&ol, ly.target) else null;
+            const keys_c = if (short) |k| k.c else try ol.concat(&.{ shared.?.c, pr.c }, 0);
+            const keys_pe = if (short) |k| k.pe else try ol.concat(&.{ shared.?.k_pe, pr.k_pe }, 0);
+            const mask = try masks.get(&ol, o, t, api.getShape(keys_c)[0] - t, if (shared) |sh| sh.keep else null);
             const attn_y = if (need_logits)
                 try fwd.attend(&ol, a, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask, null)
             else
@@ -854,9 +877,17 @@ pub const Drafter = struct {
                 var chunk: Ops = .{ .s = ol.s };
                 defer chunk.deinit();
                 const count = @min(n - first, PackedKeys.capacity);
-                const keys = try PackedKeys.join(&chunk, m, ly.target, reqs[first..][0..count], pr, first, t);
-                const group = q_lat != null and ly.geometry.latent == 512 and ly.geometry.rope == 64 and
-                    ly.geometry.heads == 32 and t <= 7 and api.streamIsGpu(ol.s) and api.engine.tf32Units();
+                var prefixes: [PackedKeys.capacity]PackedKeys.Prefix = undefined;
+                const shares = prefixes[0..count];
+                for (shares, reqs[first..][0..count]) |*share, req| share.* = try PackedKeys.prefix(m, ly.target, req);
+                const group = q_lat != null and ShortKeys.serves(ol.s, ly.geometry, t);
+                if (count > 1 and group and ly.geometry.nope == 192 and api.size(ly.attn.sinks) == 32 and checkDt(api.dtype(ly.attn.sinks))) {
+                    if (try ShortKeys.pack(&chunk, shares, pr.c, pr.k_pe, first, t)) |short| {
+                        try short.attend(&chunk, q_lat.?, pr.q_pe_rows.?, ly.attn.sinks, u_rows.?, ci(first) * t);
+                        continue;
+                    }
+                }
+                const keys = try PackedKeys.pack(&chunk, shares, pr.c, pr.k_pe, first, t);
                 var j: usize = 0;
                 while (j < count) {
                     const run = if (group) draftRun(keys.starts[0 .. count + 1], j) else 1;
@@ -1115,15 +1146,11 @@ const PackedKeys = struct {
         picks: ?hy4_kv.Picks,
     };
 
-    fn join(owner: *Ops, m: *Model, target: usize, reqs: []const *hy4_model.Request, pr: fwd.ProjectedJoined, first: usize, t: c_int) !PackedKeys {
+    fn prefix(m: *Model, target: usize, req: *const hy4_model.Request) !Prefix {
         if (m.layers[target].indexer == null) return error.Hy4DflyTargetNotSparse;
-        var shares: [capacity]Prefix = undefined;
-        for (reqs, 0..) |req, j| {
-            const st = &req.state[target];
-            if (req.pos == 0 or st.rows == null) return error.Hy4DflyNoContext;
-            shares[j] = .{ .kv = req.kv, .keys = hy4_kv.sparseKeys(req.kv, st), .pos = req.pos, .picks = req.last_picks[target] };
-        }
-        return pack(owner, shares[0..reqs.len], pr.c, pr.k_pe, first, t);
+        const st = &req.state[target];
+        if (req.pos == 0 or st.rows == null) return error.Hy4DflyNoContext;
+        return .{ .kv = req.kv, .keys = hy4_kv.sparseKeys(req.kv, st), .pos = req.pos, .picks = req.last_picks[target] };
     }
 
     // Joining two stored planes and decoding once saves launches from four full prefixes on.
@@ -1179,6 +1206,73 @@ const PackedKeys = struct {
         const rope = try local.own(try api.concat(pes[0 .. 2 * shares.len], 0));
         keys.pe = try owner.own(try local.result(try local.cast(rope, .float32)));
         return keys;
+    }
+};
+
+// Short unfiltered KV8 spans share the same two 256-channel score reductions.
+// Pad only the value GEMM's trailing terms. Softmax sees each original length.
+const ShortKeys = struct {
+    c: Arr,
+    pe: Arr,
+    meta: Arr,
+    groups: c_int,
+    t: c_int,
+    width: c_int,
+
+    fn serves(s: api.Stream, g: fwd.AttnGeometry, t: c_int) bool {
+        return g.latent == 512 and g.rope == 64 and g.heads == 32 and t <= 7 and api.streamIsGpu(s) and api.engine.tf32Units();
+    }
+
+    fn pack(o: *Ops, shares: []const PackedKeys.Prefix, fresh: Arr, rot: Arr, first: usize, t: c_int) !?ShortKeys {
+        var args: [key_inputs.len]Arr = undefined;
+        var meta: [2 + PackedKeys.capacity]c_int = @splat(0);
+        meta[0] = t;
+        for (shares, 0..) |share, j| {
+            if (share.picks != null or share.keys.c_scales == null or share.pos >= @as(usize, @intCast(256 - t))) return null;
+            meta[1] = @max(meta[1], ci(share.pos) + t);
+            meta[2 + j] = ci(share.pos);
+            args[3 * j] = share.keys.c.?;
+            args[3 * j + 1] = share.keys.c_scales.?;
+            args[3 * j + 2] = share.keys.k_pe.?;
+        }
+        const groups = ci(shares.len);
+        const width = meta[1];
+        const start = ci(first) * t;
+        for (shares.len * 3..24) |i| args[i] = args[i % 3];
+        args[24] = try o.slice(fresh, 0, start, start + groups * t);
+        args[25] = try o.slice(rot, 0, start, start + groups * t);
+        args[26] = try o.own(try api.newData(&meta, &.{meta.len}, .int32));
+        var outs: [2]Arr = undefined;
+        try metal_def.launch(o.s, &short_keys_def, &args, &.{
+            .{ .shape = &.{ groups * width, 512 }, .dt = .float32 },
+            .{ .shape = &.{ groups * width, 64 }, .dt = .float32 },
+        }, .{ 128, @intCast(width), shares.len }, .{ 128, 1, 1 }, &.{}, &.{}, &outs);
+        const c = o.own(outs[0]) catch |err| {
+            api.free(outs[1]);
+            return err;
+        };
+        return .{ .c = c, .pe = try o.own(outs[1]), .meta = args[26], .groups = groups, .t = t, .width = width };
+    }
+
+    fn attend(self: ShortKeys, o: *Ops, q: Arr, pe: Arr, sinks: Arr, dst: Arr, start: c_int) !void {
+        const n = self.groups;
+        const m = self.t * 32;
+        const end = start + n * self.t;
+        // A second batch axis keeps both halves independent without copying their strided views.
+        const a = try o.reshape(try o.slice(q, 0, start, end), &.{ n, m, 2, 256 });
+        const k = try o.reshape(self.c, &.{ n, self.width, 2, 256 });
+        const parts = try o.binary(.mm, try o.transpose(a, &.{ 0, 2, 1, 3 }), try o.transpose(k, &.{ 0, 2, 3, 1 }));
+        const qp = try o.reshape(try o.slice(pe, 0, start, end), &.{ n, m, 64 });
+        const kp = try o.reshape(self.pe, &.{ n, self.width, 64 });
+        const rope = try o.binary(.mm, qp, try o.transpose(kp, &.{ 0, 2, 1 }));
+        var out: [1]Arr = undefined;
+        try metal_def.launch(o.s, &short_probs_def, &.{ parts, rope, sinks, self.meta }, &.{
+            .{ .shape = &.{ n, m, self.width }, .dt = .float32 },
+        }, .{ @intCast(n * m * 64), 1, 1 }, .{ 64, 1, 1 }, &.{}, &.{}, &out);
+        const prob = try o.own(out[0]);
+        const u = try o.reshape(try o.slice(dst, 0, start, end), &.{ n, m, 512 });
+        const b = try o.reshape(self.c, &.{ n, self.width, 512 });
+        try api.check(api.engine.matmulInto(prob, b, u));
     }
 };
 
@@ -1429,4 +1523,63 @@ test "hy4 dfly21 gpu: ragged KV8 prefixes interleave with fresh rows in six disp
         for ([_]usize{ 12, 9, 13 }, 9..) |src, dst|
             try std.testing.expectEqualSlices(f32, full[src * width ..][0..width], selected[dst * width ..][0..width]);
     }
+}
+
+test "hy4 dfly21 gpu: ragged short KV8 attention preserves independent NAX bytes in five dispatches" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s) or !api.engine.tf32Units()) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const g: fwd.AttnGeometry = .{ .heads = 32, .nope = 192, .rope = 64, .latent = 512, .v = 256, .theta = 10000, .eps = 1e-5 };
+    const data = try std.testing.allocator.alloc(f32, 577 * 512);
+    defer std.testing.allocator.free(data);
+    var rng = std.Random.DefaultPrng.init(817);
+    for (data) |*x| x.* = rng.random().float(f32) - 0.5;
+    const rows = try o.own(try api.newData(data.ptr, &.{ 577, 512 }, .float32));
+    const wide = try o.own(try api.newData(&data[7], &.{ 577, 64 }, .float32));
+    const rope = try o.cast(wide, .bfloat16);
+    const q = try o.own(try api.newData(&data[9], &.{ 16, 32, 512 }, .float32));
+    const pe = try o.own(try api.newData(&data[11], &.{ 16, 32, 64 }, .float32));
+    var w: fwd.Attn = undefined;
+    w.sinks = try o.own(try api.newData(data.ptr, &.{32}, .float32));
+    var kv = try latent.packSymI8(s, rows, latent.group_size);
+    defer kv.deinit();
+    var shares: [8]PackedKeys.Prefix = undefined;
+    var start: c_int = 16;
+    for (&shares, [_]usize{ 1, 2, 3, 4, 47, 125, 126, 253 }) |*share, pos| {
+        const end = start + ci(pos);
+        share.* = .{ .kv = .engine_default, .pos = pos, .picks = null, .keys = .{
+            .c = try o.slice(kv.codes, 0, start, end),
+            .c_scales = try o.slice(kv.scales, 0, start, end),
+            .k_pe = try o.slice(rope, 0, start, end),
+        } };
+        start = end;
+    }
+    const solo = try o.zeros(&.{ 16, 32, 512 }, .float32);
+    const joined = try o.zeros(&.{ 16, 32, 512 }, .float32);
+    const before = api.engine.stats().dispatches;
+    const keys = try PackedKeys.pack(&o, &shares, rows, rope, 0, 2);
+    for (shares, 0..) |share, i| {
+        const r = ci(i * 2);
+        const c = try o.slice(keys.c, 0, keys.starts[i], keys.starts[i + 1]);
+        const kp = try o.slice(keys.pe, 0, keys.starts[i], keys.starts[i + 1]);
+        const mask = try blockMask(&o, 2, ci(share.pos), null);
+        _ = try fwd.attendDrafter(&o, .{
+            .gate = api.none,
+            .q_raw = try o.slice(q, 0, r, r + 2),
+            .dst = .{ .block = solo, .row = r },
+        }, try o.slice(pe, 0, r, r + 2), c, kp, w, g, mask);
+    }
+    const middle = api.engine.stats().dispatches;
+    const fast = (try ShortKeys.pack(&o, &shares, rows, rope, 0, 2)).?;
+    try fast.attend(&o, q, pe, w.sinks, joined, 0);
+    const count = api.engine.stats().dispatches - middle;
+    try std.testing.expectEqual(@as(u64, 5), count);
+    try std.testing.expect(count < middle - before);
+    // Solo projections retain fresh FP32 RoPE. Only cached rows are widened.
+    const one = (try ShortKeys.pack(&o, shares[0..1], rows, wide, 0, 2)).?;
+    const want = try o.concat(&.{ try o.slice(keys.pe, 0, 0, 1), try o.slice(wide, 0, 0, 2) }, 0);
+    try api.evalAll(&.{ solo, joined, one.pe, want });
+    try std.testing.expectEqualSlices(f32, try api.hostResult(f32, want, null), try api.hostResult(f32, one.pe, null));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.hostResult(f32, solo, null)), std.mem.sliceAsBytes(try api.hostResult(f32, joined, null)));
 }

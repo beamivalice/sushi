@@ -522,6 +522,17 @@ pub const VerifyCurve = struct {
     step_ms: f64,
     at24_ms: f64,
     at32_ms: f64,
+    spill16_ms: f64 = 0,
+    spill32_ms: f64 = 0,
+
+    pub fn narrowSlope(row_ms: f64) f64 {
+        return @min(row_ms, 2.1);
+    }
+
+    fn spillMs(self: VerifyCurve, total: usize) f64 {
+        if (total <= 16) return 0;
+        return self.spill16_ms + if (total > 32) self.spill32_ms else 0;
+    }
 
     fn extraMs(self: VerifyCurve, n: usize, total: usize) f64 {
         const narrow = self.at16_ms - self.plain_ms;
@@ -549,6 +560,7 @@ pub fn allocateFreeWidths(
     census.* = .{};
     var priced = allocationCost(cost, n);
     if (curve) |c| {
+        priced.row_ms = VerifyCurve.narrowSlope(priced.row_ms);
         if (cost.plain_ms[n] <= 0) {
             const paid = cost.sunk_draft_ms;
             priced.plain_ms[n] = c.plain_ms + if (std.math.isFinite(paid) and paid > 0) paid else 0;
@@ -574,7 +586,7 @@ pub fn allocateFreeWidths(
         // The learned wide slope includes all rows since plain. Floor the
         // whole prediction so the cliff is never charged twice.
         const rate = if (curve) |c|
-            tokens / @max(priced.expectedMs(n, total), base + c.extraMs(n, total))
+            tokens / @max(priced.expectedMs(n, total), base + c.extraMs(n, total) + c.spillMs(total))
         else
             group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
         if (rate > best_rate) {
@@ -3045,5 +3057,21 @@ test "group_sched: four slots amortize paid draft time across a profitable wide 
         cost.sunk_draft_ms = paid;
         allocateFreeWidths(&cost, 4, 32, &.{ 1, 1, 1, 1 }, &.{ 8, 8, 8, 8 }, &probs, &rows, &census, curve);
         try std.testing.expectEqual(@as([4]usize, @splat(width)), rows);
+    }
+}
+
+test "group_sched: resident narrow price keeps profitable first drafts at four and eight slots" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 6, .cliff_rows = 16 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(2);
+    const probs: [8][]const f32 = @splat(&.{0.75});
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]usize{ 4, 8 }) |n| {
+        cost.plain_ms[n] = 30;
+        const curve: VerifyCurve = .{ .plain_ms = 30, .at16_ms = 40, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+        allocateFreeWidths(&cost, n, 64, mins[0..n], maxs[0..n], probs[0..n], rows[0..n], &census, curve);
+        try std.testing.expectEqualSlices(usize, maxs[0..n], rows[0..n]);
+        try std.testing.expectEqual(@as(f64, 6), cost.row_ms);
     }
 }

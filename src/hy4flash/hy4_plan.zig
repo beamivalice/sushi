@@ -922,6 +922,10 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
     return list.count;
 }
 
+/// Soft target for resident drafts. Keep the full physical width available
+/// to warm-up, arena sizing and batches with long surviving prefixes.
+pub const group_draft_target_rows: usize = 32;
+
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     if (drafts == 0 or slots < 2 or slots > Drafter.max_batch_slots or slots >= joined) return 0;
     // The uniform template always fits. Avoid enumerating mixed verify shapes

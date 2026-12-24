@@ -353,6 +353,10 @@ fn mmHeadsAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
     return o.concat(&.{ whole, try mmHeadsByRow(o, try o.slice(a, 1, full, t), b) }, 1);
 }
 
+fn wideInt8Tail(rows: c_int) bool {
+    return rows > joinedRowsMax() and rows >= @import("sushi_trellis").kernels.DENSE_I8_FAST_MIN_ROWS;
+}
+
 /// `linearStored` of `x`'s rows as attention spans of `span` rows give each row its own span's launch: the whole spans
 /// in one launch, its product chosen as for one span, and a short last span in a launch of its own (a launch of a few
 /// rows takes the vector kernels, other sums).
@@ -361,6 +365,11 @@ pub fn linearSpans(o: *Ops, x: Arr, lin: Lin, span: c_int) !Arr {
     if (t <= span) return linearStored(o, x, lin);
     const full = t - @rem(t, span);
     if (full == t) return linearStoredAs(o, x, lin, span);
+    // Beyond both row cutoffs the INT8 bank uses the same GEMM and finish for every row.
+    if (lin.stq) |b| {
+        if (wideInt8Tail(t - full) and hy4_stq.wideInnerApplies(x, b) and hy4_stq.bankInt8Serves(b))
+            return linearStored(o, x, lin);
+    }
     const whole = if (full > span) try linearStoredAs(o, try o.slice(x, 0, 0, full), lin, span) else try linearStored(o, try o.slice(x, 0, 0, full), lin);
     return o.concat(&.{ whole, try linearStored(o, try o.slice(x, 0, full, t), lin) }, 0);
 }
@@ -2721,4 +2730,10 @@ test "hy4 Engram decode sums preserve independent row bytes in two dispatches" {
     const ref = try o.concat(&want, 0);
     try api.evalAll(&.{ got, ref });
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, ref)), std.mem.sliceAsBytes(try api.data(f32, got)));
+}
+
+test "hy4 wide INT8 projection keeps short span tails separate" {
+    const min = @max(joinedRowsMax() + 1, @import("sushi_trellis").kernels.DENSE_I8_FAST_MIN_ROWS);
+    try std.testing.expect(!wideInt8Tail(min - 1));
+    try std.testing.expect(wideInt8Tail(min));
 }

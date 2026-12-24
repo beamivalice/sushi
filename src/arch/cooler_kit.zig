@@ -1095,9 +1095,38 @@ pub fn CoolerDrafter(comptime Spec: type) type {
     };
 }
 
+// Keep one draft beyond the uniform verify share. A longer prefix can
+// displace another slot's drafts while its estimated survival stays above 40%.
+fn residentDraftWidth(target_rows: usize, priors: []const f32, limits: []const usize) usize {
+    const share = target_rows / priors.len;
+    var width: usize = 0;
+    for (priors, limits) |prior, limit| {
+        width = @max(width, @min(share, limit));
+        if (limit <= width) continue;
+        var survival: f32 = 1;
+        for (1..limit + 1) |d| {
+            survival *= prior;
+            if (survival < 0.4) break;
+            width = @max(width, d);
+        }
+    }
+    return width;
+}
+
+fn residentCurve(curve: group_sched.VerifyCurve, n: usize, cap: usize) group_sched.VerifyCurve {
+    var priced = curve;
+    // At five or more slots, stopping at sixteen rows starves the batch.
+    if (n <= 4) priced.spill16_ms = 6;
+    if (cap > 32) priced.spill32_ms = 9.57;
+    return priced;
+}
+
 /// Null skips the stage. The shared gate normally restricts exploration to streamed
 /// loads. Opt in for this block drafter without changing the load's observation policy.
-fn predraftFloor(gs: *group_policy.GroupSchedState, n: usize, cap: usize, priors: []const f32, limits: []const usize, forced: bool) ?f64 {
+fn predraftFloor(gs: *group_policy.GroupSchedState, n: usize, cap: usize, priors: []const f32, limits: []const usize, forced: bool, resident_curve: bool) ?f64 {
+    const slope = gs.cost.row_ms;
+    if (resident_curve) gs.cost.row_ms = group_sched.VerifyCurve.narrowSlope(slope);
+    defer gs.cost.row_ms = slope;
     const streamed = gs.cost.stream_mode;
     gs.cost.stream_mode = true;
     defer gs.cost.stream_mode = streamed;
@@ -1377,6 +1406,11 @@ pub fn CoolerSched(comptime Spec: type) type {
 
             pub const forwardPlain = joined_fwd.forwardPlain;
 
+            fn verifyCurve(cost: *const group_policy.GroupCost, n: usize, cap: usize) ?group_sched.VerifyCurve {
+                if (!free_narrow_widths or cost.stream_mode or cap <= 16 or !exl3.kernels.gemmNaxOn()) return null;
+                return residentCurve(drafter_mod.verifyCurve(n) orelse return null, n, cap);
+            }
+
             pub fn allocateWidths(
                 cost: *const group_policy.GroupCost,
                 n: usize,
@@ -1388,7 +1422,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 census: *group_policy.AllocCensus,
             ) void {
                 if (!free_narrow_widths) return group_sched.allocateTemplateWidths(cost, n, cap, mins, maxs, probs, rows, census);
-                const curve = if (!cost.stream_mode and cap > 16 and exl3.kernels.gemmNaxOn()) drafter_mod.verifyCurve(n) else null;
+                const curve = verifyCurve(cost, n, cap);
                 group_sched.allocateFreeWidths(cost, n, cap, mins, maxs, probs, rows, census, curve);
             }
             pub const resident_predraft = true;
@@ -1468,10 +1502,12 @@ pub fn CoolerSched(comptime Spec: type) type {
                 const copies = scope.n_copy;
                 if (candidates == 0) return if (copies > 0) null else if (copy_only) .gate else .ineligible;
 
-                const planned = groupDraftPlanWidth(block_drafts, cap, candidates, block_drafts);
+                const max_needed_d = std.mem.max(usize, limits[0..candidates]);
+                const planned = groupDraftPlanWidth(block_drafts, cap, candidates, max_needed_d);
                 if (planned == 0) return if (copies > 0) null else .cap;
                 for (limits[0..candidates]) |*lim| lim.* = @min(lim.*, planned);
-                const floor: ?f64 = if (build_options.test_seams) 0 else predraftFloor(gs, n, cap, priors[0..candidates], limits[0..candidates], forced);
+                const resident_curve = verifyCurve(&gs.cost, n, cap) != null;
+                const floor: ?f64 = if (build_options.test_seams) 0 else predraftFloor(gs, n, cap, priors[0..candidates], limits[0..candidates], forced, resident_curve);
                 var nd: usize = 0;
                 var draft_w: usize = 0;
                 for (draft_slot_idx[0..candidates], 0..) |i, k| {
@@ -1484,6 +1520,8 @@ pub fn CoolerSched(comptime Spec: type) type {
                     draft_ctxs[nd] = ctxs[i];
                     draft_t1s[nd] = batch[i].decodeState().?.next_token_id;
                     draft_slot_idx[nd] = i;
+                    priors[nd] = priors[k];
+                    limits[nd] = limits[k];
                     draft_w = @max(draft_w, limits[k]);
                     nd += 1;
                 }
@@ -1491,6 +1529,10 @@ pub fn CoolerSched(comptime Spec: type) type {
                     if (copies > 0) return null;
                     gs.tick_predraft_skip = true;
                     return .gain;
+                }
+                if (free_narrow_widths and resident_curve and !forced and nd >= 5 and cap > plan_mod.group_draft_target_rows) {
+                    draft_w = residentDraftWidth(plan_mod.group_draft_target_rows, priors[0..nd], limits[0..nd]);
+                    for (draft_slot_idx[0..nd]) |i| scope.slot_max_d[i] = @min(scope.slot_max_d[i], draft_w);
                 }
                 const blocks = scope.blocks[copies..][0..nd];
                 var draft_timer = io_util.Stopwatch.init(sch.io);
@@ -1769,17 +1811,65 @@ test "cooler grouped pre-draft gate probes cold and losing resident batches and 
     gs.ensure(.default, true);
     const low = [_]f32{ 0.05, 0.05 };
     const limits = [_]usize{ 3, 3 };
-    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, false));
+    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, false, false));
     gs.cost.plain_ms[2] = 10;
     gs.cost.row_ms = 1;
     gs.cost.draft_ms = 2;
     gs.cost.row_samples = 1;
     gs.gates[2].trial = false;
     for (1..group_policy.GroupSchedState.predraft_probe_interval) |_| {
-        try std.testing.expect(predraftFloor(&gs, 2, 8, &low, &limits, false) == null);
+        try std.testing.expect(predraftFloor(&gs, 2, 8, &low, &limits, false, false) == null);
     }
-    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, false));
-    try std.testing.expect(predraftFloor(&gs, 2, 8, &.{ 0.95, 0.05 }, &limits, false).? > low[1]);
-    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, true));
+    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, false, false));
+    try std.testing.expect(predraftFloor(&gs, 2, 8, &.{ 0.95, 0.05 }, &limits, false, false).? > low[1]);
+    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, true, false));
     try std.testing.expect(!gs.cost.stream_mode);
+}
+
+test "cooler resident draft width leaves room for strong slots and respects short limits" {
+    var priors: [8]f32 = @splat(0.78);
+    var limits: [8]usize = @splat(7);
+    for (4..9, [_]usize{ 7, 6, 5, 4, 4 }) |n, expected|
+        try std.testing.expectEqual(expected, residentDraftWidth(32, priors[0..n], limits[0..n]));
+    priors[7] = 0.95;
+    try std.testing.expectEqual(@as(usize, 7), residentDraftWidth(32, &priors, &limits));
+    limits[7] = 2;
+    try std.testing.expectEqual(@as(usize, 4), residentDraftWidth(32, &priors, &limits));
+    @memset(&limits, 2);
+    try std.testing.expectEqual(@as(usize, 2), residentDraftWidth(32, &priors, &limits));
+}
+
+test "cooler resident verify prices spare five to eight slots the first spill" {
+    const curve: group_sched.VerifyCurve = .{ .plain_ms = 31.2, .at16_ms = 37, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+    try std.testing.expectEqual(@as(f64, 6), residentCurve(curve, 4, 32).spill16_ms);
+    try std.testing.expectEqual(@as(f64, 0), residentCurve(curve, 5, 32).spill16_ms);
+    try std.testing.expectEqual(@as(f64, 0), residentCurve(curve, 8, 32).spill32_ms);
+    const priced = residentCurve(curve, 8, 64);
+    const cost: group_policy.GroupCost = .{ .row_ms = 0.7, .wide_row_ms = 0.7, .cliff_rows = 16, .sunk_draft_ms = 3.2 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(5);
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_][]const f32{ &.{ 1, 0.75 }, &.{ 1, 1, 1, 0.8 } }, [_]usize{ 3, 4 }) |tail, width| {
+        const probs: [8][]const f32 = @splat(tail);
+        group_sched.allocateFreeWidths(&cost, 8, 64, &mins, &maxs, &probs, &rows, &census, priced);
+        try std.testing.expectEqual(@as([8]usize, @splat(width)), rows);
+    }
+}
+
+test "cooler resident pre-draft gate bounds narrow slope without changing observations" {
+    const priors: [8]f32 = @splat(0.75);
+    const limits: [8]usize = @splat(4);
+    for ([_]usize{ 4, 8 }) |n| {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(.default, true);
+        gs.cost.plain_ms[n] = 30;
+        gs.cost.row_samples = 1;
+        gs.cost.row_ms = 6;
+        gs.cost.draft_ms = 3.2;
+        gs.gates[n].trial = false;
+        const floor = predraftFloor(&gs, n, 64, priors[0..n], limits[0..n], false, true);
+        try std.testing.expect(floor != null and floor.? < priors[0]);
+        try std.testing.expectEqual(@as(f64, 6), gs.cost.row_ms);
+    }
 }

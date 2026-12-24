@@ -400,7 +400,123 @@ const EMBED_ROWS_SOURCE: [:0]const u8 =
     \\}
 ;
 
+// Fixed buffer signature keeps the pipeline independent of slot count and prefix lengths.
+pub const key_inputs = [_][*:0]const u8{
+    "c0", "s0", "r0", "c1", "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
+    "c4", "s4", "r4", "c5", "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
+    "fresh", "rot", "meta",
+};
+
+const key_slots = blk: {
+    var slots: [key_inputs.len]custom.InputSlot = undefined;
+    for (key_inputs, 0..) |name, i| {
+        slots[i] = .{ .name = @import("std").mem.span(name), .ty = switch (i) {
+            24 => .{ .fixed = .float32 },
+            25 => .{ .param = "TR" },
+            26 => .{ .fixed = .int32 },
+            else => .{ .fixed = switch (i % 3) {
+                0 => .uint8,
+                1 => .float16,
+                else => .bfloat16,
+            } },
+        } };
+    }
+    break :blk slots;
+};
+
+const SHORT_KEYS: [:0]const u8 =
+    \\const uint x = thread_position_in_grid.x, row = thread_position_in_grid.y, b = thread_position_in_grid.z;
+    \\const uint t = uint(meta[0]), width = uint(meta[1]), prefix = uint(meta[2 + b]);
+    \\const uint dst = b * width + row;
+    \\float4 v = 0.0f;
+    \\float r = 0.0f;
+    \\if (row < prefix) {
+    \\  const device uchar* codes = c0;
+    \\  const device half* scales = s0;
+    \\  const device bfloat* ropes = r0;
+    \\  switch (b) {
+    \\    case 1: codes = c1; scales = s1; ropes = r1; break;
+    \\    case 2: codes = c2; scales = s2; ropes = r2; break;
+    \\    case 3: codes = c3; scales = s3; ropes = r3; break;
+    \\    case 4: codes = c4; scales = s4; ropes = r4; break;
+    \\    case 5: codes = c5; scales = s5; ropes = r5; break;
+    \\    case 6: codes = c6; scales = s6; ropes = r6; break;
+    \\    case 7: codes = c7; scales = s7; ropes = r7; break;
+    \\  }
+    \\  const char4 q = reinterpret_cast<const device char4*>(codes)[row * 128 + x];
+    \\  v = float4(q) * float(scales[row * 32 + x / 4]);
+    \\  if (x < 64) r = float(ropes[row * 64 + x]);
+    \\} else if (row < prefix + t) {
+    \\  const uint src = b * t + row - prefix;
+    \\  v = reinterpret_cast<const device float4*>(fresh)[src * 128 + x];
+    \\  if (x < 64) r = float(rot[src * 64 + x]);
+    \\}
+    \\reinterpret_cast<device float4*>(kc)[dst * 128 + x] = v;
+    \\if (x < 64) kr[dst * 64 + x] = r;
+;
+
+// Match sink_softmax_mask's four adjacent columns per lane and two-stage SIMD reductions.
+// The learned sink stays at the unpadded end of each request and has no value row.
+const SHORT_PROBS: [:0]const u8 =
+    \\#pragma clang fp contract(off)
+    \\const uint gid = threadgroup_position_in_grid.x, lid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const uint t = uint(meta[0]), width = uint(meta[1]), query = gid / 32;
+    \\const uint prefix = uint(meta[2 + query / t]), end = prefix + t;
+    \\const uint last = prefix + query % t;
+    \\const uint half_stride = t * 32 * width;
+    \\const uint base = gid * width + (query / t) * half_stride;
+    \\float v[4];
+    \\float mx = -metal::numeric_limits<float>::max();
+    \\for (uint i = 0; i < 4; ++i) {
+    \\  const uint col = lid * 4 + i, idx = gid * width + col;
+    \\  v[i] = col <= last ? ((parts[base + col] + parts[base + half_stride + col]) + rope[idx]) * 0.0625f :
+    \\         (col == end ? float(sinks[gid % 32]) : -INFINITY);
+    \\  mx = mx < v[i] ? v[i] : mx;
+    \\}
+    \\threadgroup float maxima[2], sums[2];
+    \\mx = simd_max(mx);
+    \\if (lane == 0) maxima[sg] = mx;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\mx = simd_max(lane < 2 ? maxima[lane] : -INFINITY);
+    \\float sum = 0.0f;
+    \\for (uint i = 0; i < 4; ++i) {
+    \\  v[i] = fast::exp(v[i] - mx);
+    \\  sum += v[i];
+    \\}
+    \\sum = simd_sum(sum);
+    \\if (lane == 0) sums[sg] = sum;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float inv = 1.0f / simd_sum(lane < 2 ? sums[lane] : 0.0f);
+    \\for (uint i = 0; i < 4; ++i) {
+    \\  const uint col = lid * 4 + i;
+    \\  if (col < width) prob[gid * width + col] = col < end ? v[i] * inv : 0.0f;
+    \\}
+;
+
 const specs_array = [_]KernelSpec{
+    .{
+        .name = "hy4_dfly21_short_keys",
+        .source = if (custom.is_codegen) SHORT_KEYS else "",
+        .inputs = &key_slots,
+        .outputs = &.{
+            .{ .name = "kc", .ty = .{ .fixed = .float32 } },
+            .{ .name = "kr", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{.{ .name = "TR", .kind = .io_dtype, .dtypes = &f32_bf16 }},
+    },
+    .{
+        .name = "hy4_dfly21_short_probs",
+        .source = if (custom.is_codegen) SHORT_PROBS else "",
+        .inputs = &.{
+            .{ .name = "parts", .ty = .{ .fixed = .float32 } },
+            .{ .name = "rope", .ty = .{ .fixed = .float32 } },
+            .{ .name = "sinks", .ty = .{ .param = "TS" } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{.{ .name = "prob", .ty = .{ .fixed = .float32 } }},
+        .params = &.{.{ .name = "TS", .kind = .io_dtype, .dtypes = &f32_bf16 }},
+    },
     .{
         .name = "hy4_dfly21_embed_tiles",
         .source = if (custom.is_codegen)
