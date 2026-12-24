@@ -88,6 +88,8 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_LOOP_DSPARK_OFF` | `src/dsv41/dsv41_loop.zig` | `1` disables `folded_dspark.safetensors` on DeepSeek-V4.1 while keeping folded trunk weights | load |
 | `SUSHI_LOOP_EXIT_COS` | `src/dsv41/dsv41_loop.zig` | Float in `(0.0, 1.0)` enables token-level adaptive loop early exit (up to 32 rows); unset/`0`/`1` disables | load |
 | `SUSHI_LOOP_RING_WINDOW` | `src/dsv41/dsv41_loop.zig`, `src/model.zig` | `<N>` caps the KV window for extra loop passes (`q >= 1`); `0`/unset keeps full-context behavior (hashed into TP config digest) | load |
+| `SUSHI_LOOP_KV` | `src/dsv41/dsv41_loop.zig` | Experimental `rings` or `last`, below `--loop-kv` and above saved settings | load |
+| `SUSHI_LOOP_ROUTE_REUSE` | `src/dsv41/dsv41_loop.zig` | Experimental `off`, `full` or `indices`, below `--loop-route-reuse` and above saved settings | load |
 
 ### Per-architecture serving levers
 

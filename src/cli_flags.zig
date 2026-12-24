@@ -621,7 +621,7 @@ pub fn tryParseLaunchArgs(
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-prefetch: expected an integer in 0..100 or auto; got '{s}'", .{args[i]}) };
                     };
                 },
-                .loop, .no_loop, .loop_depth, .loopcd_omega, .loopcd_ref, .loop_exit_cos => {
+                .loop, .no_loop, .loop_depth, .loopcd_omega, .loopcd_ref, .loop_exit_cos, .loop_kv, .loop_route_reuse => {
                     const parsed = loop_spec.parseOption(&out.loop, args, &i) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.missing_value, "unrecognized argument '{s}' — {s}", .{ arg, cli_mod.ArgReject.missing_value.hint() }) };
                     };
@@ -997,6 +997,8 @@ pub fn pinLaunchFlags(given: struct {
     if (given.loop.cd_omega_given) locks.modelMut("loop_cd_omega").pin("{d}", .{given.loop.cd_omega});
     if (given.loop.cd_ref_given) locks.modelMut("loop_cd_ref").pin("{s}", .{@tagName(given.loop.cd_ref)});
     if (given.loop.exit_cos_given) locks.modelMut("loop_exit_cos").pin("{d}", .{given.loop.exit_cos});
+    if (given.loop.kv_mode_given) locks.modelMut("loop_kv").pin("{s}", .{@tagName(given.loop.kv_mode)});
+    if (given.loop.route_reuse_given) locks.modelMut("loop_route_reuse").pin("{s}", .{@tagName(given.loop.route_reuse)});
 }
 
 /// Parses `--mcp-port <n>`: 0 (off) or 1..65535.
@@ -1253,7 +1255,7 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
 
     model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |k| {
+    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos", "loop_kv", "loop_route_reuse" }) |k| {
         try std.testing.expect(!model_settings_mod.shared().launch_locks.model(k).?.set);
     }
 
@@ -1265,13 +1267,15 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .vision = null,
         .models_dir = null,
         .no_update_check = false,
-        .loop = .{ .enabled = true, .dir = "/tmp/my-loop", .loop_flag_given = true, .depth = 4, .cd_omega = 0.25, .cd_omega_given = true, .cd_ref = .first, .cd_ref_given = true, .exit_cos = 0.999, .exit_cos_given = true },
+        .loop = .{ .enabled = true, .dir = "/tmp/my-loop", .loop_flag_given = true, .depth = 4, .cd_omega = 0.25, .cd_omega_given = true, .cd_ref = .first, .cd_ref_given = true, .exit_cos = 0.999, .exit_cos_given = true, .kv_mode = .last, .kv_mode_given = true, .route_reuse = .off, .route_reuse_given = true },
     });
     try std.testing.expectEqualStrings("--loop /tmp/my-loop", model_settings_mod.shared().launch_locks.model("loop").?.text());
     try std.testing.expectEqualStrings("4", model_settings_mod.shared().launch_locks.model("loop_depth").?.text());
     try std.testing.expectEqualStrings("0.25", model_settings_mod.shared().launch_locks.model("loop_cd_omega").?.text());
     try std.testing.expectEqualStrings("first", model_settings_mod.shared().launch_locks.model("loop_cd_ref").?.text());
     try std.testing.expectEqualStrings("0.999", model_settings_mod.shared().launch_locks.model("loop_exit_cos").?.text());
+    try std.testing.expectEqualStrings("last", model_settings_mod.shared().launch_locks.model("loop_kv").?.text());
+    try std.testing.expectEqualStrings("off", model_settings_mod.shared().launch_locks.model("loop_route_reuse").?.text());
 
     model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{

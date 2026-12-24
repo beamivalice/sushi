@@ -214,6 +214,22 @@ fn loopRefusal(vt: *const vtable.ArchVTable, model_type: []const u8, use: Launch
                 .{mt},
             ) catch "--loop-exit-cos is not supported on this model; drop the flag";
         }
+        if (use.loop.kv_mode != loop_spec.default_kv_mode or use.loop.kv_mode_given) {
+            const mt = if (model_type.len > 0) model_type else vt.model_types[0];
+            return std.fmt.bufPrint(
+                &refusal_bufs_tls.get().loop,
+                "--loop-kv is not supported on {s}; drop the flag",
+                .{mt},
+            ) catch "--loop-kv is not supported on this model; drop the flag";
+        }
+        if (use.loop.route_reuse != loop_spec.default_route_reuse or use.loop.route_reuse_given) {
+            const mt = if (model_type.len > 0) model_type else vt.model_types[0];
+            return std.fmt.bufPrint(
+                &refusal_bufs_tls.get().loop,
+                "--loop-route-reuse is not supported on {s}; drop the flag",
+                .{mt},
+            ) catch "--loop-route-reuse is not supported on this model; drop the flag";
+        }
     }
     return null;
 }
@@ -357,9 +373,12 @@ pub fn settingsLoopIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
         if (!supportsLoopExit(config) and config.overrides.loop_exit_cos != null) {
             return "model-settings.json loop_exit_cos is ignored: this model does not support adaptive early exit";
         }
+        if (!supportsLoopExit(config) and (config.overrides.loop_kv != null or config.overrides.loop_route_reuse != null)) {
+            return "model-settings.json loop_kv/loop_route_reuse are ignored: this model does not support loop KV/route reuse";
+        }
         return null;
     }
-    if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null and config.overrides.loop_exit_cos == null) return null;
+    if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null and config.overrides.loop_exit_cos == null and config.overrides.loop_kv == null and config.overrides.loop_route_reuse == null) return null;
     if (arch_config.tagOf(config)) |tag| {
         if (vtable.get(tag).flags.supports_loop) return "model-settings.json loop settings are ignored: looped decoding requires Sushi Cooler";
     }

@@ -48,6 +48,8 @@ pub const LoopProps = struct {
     default_cd_omega: f32 = 0,
     cd_ref: CdRef = .prev,
     exit_cos: f32 = default_exit_cos,
+    kv_mode: LoopKvMode = default_kv_mode,
+    route_reuse: LoopRouteReuse = default_route_reuse,
     source: Source = .default,
     download_repo: ?[]const u8 = null,
     download_bytes: u64 = 0,
@@ -499,6 +501,20 @@ pub fn findShardInIndex(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Di
 /// LoopCD-Hidden reference pass (`--loopcd-ref first|prev`).
 pub const CdRef = enum { first, prev };
 
+/// Per-pass KV caching strategy for looped decoders (`--loop-kv rings|last`).
+/// - `rings` (default): each pass past the first holds its own window rings (`extraLayers() > 0`).
+/// - `last`: single shared window ring overwritten in-place on every pass (`extraLayers() == 0`).
+pub const LoopKvMode = enum(u8) { rings, last };
+
+/// First-loop MoE expert route reuse strategy (`--loop-route-reuse off|full|indices`).
+/// - `off` (default): independent routing on every core pass.
+/// - `full`: passes `q >= 1` skip the router and reuse pass 0's `(idx, wts)`.
+/// - `indices`: passes `q >= 1` keep pass 0's expert indices `idx` and recompute normalized gating weights from pass `q` logits.
+pub const LoopRouteReuse = enum(u8) { off, full, indices };
+
+pub const default_kv_mode: LoopKvMode = .rings;
+pub const default_route_reuse: LoopRouteReuse = .off;
+
 /// Parsed launch-time loop configuration. Default-initialized means loop is OFF (0 B allocated,
 /// nothing probed or mapped). Carried explicitly by value rather than in global mutable state.
 pub const LoopSpec = struct {
@@ -511,6 +527,10 @@ pub const LoopSpec = struct {
     cd_ref_given: bool = false,
     exit_cos: f32 = default_exit_cos,
     exit_cos_given: bool = false,
+    kv_mode: LoopKvMode = default_kv_mode,
+    kv_mode_given: bool = false,
+    route_reuse: LoopRouteReuse = default_route_reuse,
+    route_reuse_given: bool = false,
     loop_flag_given: bool = false,
     no_loop: bool = false,
 
@@ -525,7 +545,7 @@ pub const LoopSpec = struct {
 
     /// True iff any `--loop*`, `--no-loop`, or `--loopcd-*` flag was supplied on the command line.
     pub fn anyFlagGiven(self: LoopSpec) bool {
-        return self.enabled or self.dir != null or self.loop_flag_given or self.depth != null or self.cd_omega != 0 or self.cd_omega_given or self.cd_ref_given or self.exit_cos != default_exit_cos or self.exit_cos_given or self.no_loop;
+        return self.enabled or self.dir != null or self.loop_flag_given or self.depth != null or self.cd_omega != 0 or self.cd_omega_given or self.cd_ref_given or self.exit_cos != default_exit_cos or self.exit_cos_given or self.kv_mode != default_kv_mode or self.kv_mode_given or self.route_reuse != default_route_reuse or self.route_reuse_given or self.no_loop;
     }
 
     /// First loop flag name set on `self`, for arch-refusal diagnostics; null when no loop flag was given.
@@ -536,6 +556,8 @@ pub const LoopSpec = struct {
         if (self.cd_omega != 0 or self.cd_omega_given) return "--loopcd-omega";
         if (self.cd_ref_given) return "--loopcd-ref";
         if (self.exit_cos != default_exit_cos or self.exit_cos_given) return "--loop-exit-cos";
+        if (self.kv_mode != default_kv_mode or self.kv_mode_given) return "--loop-kv";
+        if (self.route_reuse != default_route_reuse or self.route_reuse_given) return "--loop-route-reuse";
         return null;
     }
 
@@ -575,6 +597,16 @@ pub fn parseCdOmega(value: []const u8) ?f32 {
 /// Parses `--loopcd-ref` (`first` or `prev`).
 pub fn parseCdRef(value: []const u8) ?CdRef {
     return std.meta.stringToEnum(CdRef, value);
+}
+
+/// Parses `--loop-kv` (`rings` or `last`).
+pub fn parseKvMode(value: []const u8) ?LoopKvMode {
+    return std.meta.stringToEnum(LoopKvMode, value);
+}
+
+/// Parses `--loop-route-reuse` (`off`, `full`, or `indices`).
+pub fn parseRouteReuse(value: []const u8) ?LoopRouteReuse {
+    return std.meta.stringToEnum(LoopRouteReuse, value);
 }
 
 /// Parses `--loop-exit-cos` (`min_exit_cos..max_exit_cos`, i.e. `0.95..1` with up to 3 decimal digits; `1` = off).
@@ -674,6 +706,30 @@ pub fn parseOption(spec: *LoopSpec, args: []const []const u8, i: *usize) ?Parsed
             .got = val,
         } };
         spec.exit_cos_given = true;
+        return .applied;
+    }
+    if (std.mem.eql(u8, arg, "--loop-kv")) {
+        if (!flag_value.follows(args, i.*)) return null;
+        i.* += 1;
+        const val = args[i.*];
+        spec.kv_mode = parseKvMode(val) orelse return .{ .refused = .{
+            .name = "--loop-kv",
+            .expected = "expected rings or last",
+            .got = val,
+        } };
+        spec.kv_mode_given = true;
+        return .applied;
+    }
+    if (std.mem.eql(u8, arg, "--loop-route-reuse")) {
+        if (!flag_value.follows(args, i.*)) return null;
+        i.* += 1;
+        const val = args[i.*];
+        spec.route_reuse = parseRouteReuse(val) orelse return .{ .refused = .{
+            .name = "--loop-route-reuse",
+            .expected = "expected off, full, or indices",
+            .got = val,
+        } };
+        spec.route_reuse_given = true;
         return .applied;
     }
     return null;
@@ -2311,4 +2367,47 @@ test "loop spec: parseCdOmega canonicalizes -0.0 to +0.0" {
     const v = parseCdOmega("-0.0") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(v)));
     try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(parseCdOmega("0").?)));
+}
+
+test "loop spec: parses --loop-kv and --loop-route-reuse flags and reports firstFlagName" {
+    var spec: LoopSpec = .{};
+    var i: usize = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-kv", "last" }, &i).?);
+    try testing.expectEqual(LoopKvMode.last, spec.kv_mode);
+    try testing.expect(spec.kv_mode_given and spec.anyFlagGiven());
+    try testing.expectEqualStrings("--loop-kv", spec.firstFlagName().?);
+
+    i = 0;
+    spec = .{};
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-kv", "rings" }, &i).?);
+    try testing.expectEqual(LoopKvMode.rings, spec.kv_mode);
+    try testing.expect(spec.kv_mode_given and spec.anyFlagGiven());
+
+    i = 0;
+    switch (parseOption(&spec, &.{ "--loop-kv", "bad" }, &i).?) {
+        .refused => |r| try testing.expectEqualStrings("--loop-kv", r.name),
+        .applied => return error.TestUnexpectedResult,
+    }
+
+    i = 0;
+    spec = .{};
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-route-reuse", "full" }, &i).?);
+    try testing.expectEqual(LoopRouteReuse.full, spec.route_reuse);
+    try testing.expect(spec.route_reuse_given and spec.anyFlagGiven());
+    try testing.expectEqualStrings("--loop-route-reuse", spec.firstFlagName().?);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-route-reuse", "indices" }, &i).?);
+    try testing.expectEqual(LoopRouteReuse.indices, spec.route_reuse);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-route-reuse", "off" }, &i).?);
+    try testing.expectEqual(LoopRouteReuse.off, spec.route_reuse);
+    try testing.expect(spec.route_reuse_given and spec.anyFlagGiven());
+
+    i = 0;
+    switch (parseOption(&spec, &.{ "--loop-route-reuse", "invalid" }, &i).?) {
+        .refused => |r| try testing.expectEqualStrings("--loop-route-reuse", r.name),
+        .applied => return error.TestUnexpectedResult,
+    }
 }

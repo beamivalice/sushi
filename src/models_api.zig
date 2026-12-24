@@ -1492,6 +1492,8 @@ pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
         .default_cd_omega = arch_flags.defaultLoopCdOmega(config),
         .cd_ref = config.loop.cd_ref,
         .exit_cos = config.loop.exit_cos,
+        .kv_mode = config.loop.kv_mode,
+        .route_reuse = config.loop.route_reuse,
         .source = config.loop.source,
     };
 }
@@ -1515,8 +1517,8 @@ pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopPr
 
 pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
     try w.print(
-        "{{\"supported\":{},\"exit_supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"default_depth\":{d},\"cd_omega\":{d},\"default_cd_omega\":{d},\"cd_ref\":\"{s}\",\"exit_cos\":{d},\"source\":\"{s}\"",
-        .{ lp.supported, lp.exit_supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.default_depth, lp.cd_omega, lp.default_cd_omega, @tagName(lp.cd_ref), lp.exit_cos, @tagName(lp.source) },
+        "{{\"supported\":{},\"exit_supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"default_depth\":{d},\"cd_omega\":{d},\"default_cd_omega\":{d},\"cd_ref\":\"{s}\",\"exit_cos\":{d},\"kv_mode\":\"{s}\",\"route_reuse\":\"{s}\",\"source\":\"{s}\"",
+        .{ lp.supported, lp.exit_supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.default_depth, lp.cd_omega, lp.default_cd_omega, @tagName(lp.cd_ref), lp.exit_cos, @tagName(lp.kv_mode), @tagName(lp.route_reuse), @tagName(lp.source) },
     );
     if (lp.supported) {
         try w.writeAll(",\"download_repo\":");
@@ -3055,7 +3057,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
-    // 1. `/props` settings.loop carries all 8 required fields.
+    // 1. Loaded loop settings in /props.
     const frag = try settingsPropsJson(a, .{
         .engine = "sushi-cooler",
         .kv_quant = "8",
@@ -3079,6 +3081,8 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
             .cd_omega = 0.25,
             .cd_ref = .first,
             .exit_cos = 0.98,
+            .kv_mode = .last,
+            .route_reuse = .indices,
             .source = .model,
         },
     });
@@ -3095,6 +3099,8 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     try testing.expectApproxEqAbs(@as(f64, 0.25), lp.get("cd_omega").?.float, 1e-6);
     try testing.expectEqualStrings("first", lp.get("cd_ref").?.string);
     try testing.expectApproxEqAbs(@as(f64, 0.98), lp.get("exit_cos").?.float, 1e-6);
+    try testing.expectEqualStrings("last", lp.get("kv_mode").?.string);
+    try testing.expectEqualStrings("indices", lp.get("route_reuse").?.string);
     try testing.expectEqualStrings("model", lp.get("source").?.string);
 
     // 2. `/v1/models` stub and ready rows expose `meta.loop` cleanly without colliding with `/v1/settings`.
@@ -3130,6 +3136,8 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         try testing.expect(sl.get("baked_available").?.bool);
         try testing.expect(!sl.get("active").?.bool);
         try testing.expectEqual(@as(i64, 1), sl.get("exit_cos").?.integer);
+        try testing.expectEqualStrings("rings", sl.get("kv_mode").?.string);
+        try testing.expectEqualStrings("off", sl.get("route_reuse").?.string);
         try testing.expectEqualStrings("default", sl.get("source").?.string);
 
         var cfg = model_mod.ModelConfig{
@@ -3142,6 +3150,8 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
                 .cd_omega = 0.5,
                 .cd_ref = .prev,
                 .exit_cos = 0.95,
+                .kv_mode = .last,
+                .route_reuse = .full,
                 .source = .flag,
             },
         };
@@ -3162,6 +3172,8 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         try testing.expectEqual(@as(i64, 4), rl.get("trained_passes").?.integer);
         try testing.expectEqualStrings("prev", rl.get("cd_ref").?.string);
         try testing.expectApproxEqAbs(@as(f64, 0.95), rl.get("exit_cos").?.float, 1e-6);
+        try testing.expectEqualStrings("last", rl.get("kv_mode").?.string);
+        try testing.expectEqualStrings("full", rl.get("route_reuse").?.string);
         try testing.expectEqualStrings("flag", rl.get("source").?.string);
     }
 

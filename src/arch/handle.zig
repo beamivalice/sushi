@@ -78,9 +78,11 @@ pub fn reconfigLoopParams(
     cd_omega: ?f64,
     cd_ref: ?@import("../loop_spec.zig").CdRef,
     exit_cos: ?f64,
+    kv_mode: ?@import("../loop_spec.zig").LoopKvMode,
+    route_reuse: ?@import("../loop_spec.zig").LoopRouteReuse,
 ) bool {
     const f = vtable.get(h.tag).runtime.reconfig_loop_params orelse return false;
-    return f(allocator, h.ptr.toOpaque(), cfg, depth, cd_omega, cd_ref, exit_cos);
+    return f(allocator, h.ptr.toOpaque(), cfg, depth, cd_omega, cd_ref, exit_cos, kv_mode, route_reuse);
 }
 
 /// Expert prefetch lead-row count for this arch (0 when arch does not use rate-grouped SSD prefetch).

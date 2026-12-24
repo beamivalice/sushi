@@ -197,6 +197,11 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     try t.expect(!lp.earlyExitActive());
     try t.expect(m.widthExact());
 
+    lp.kv_mode = .last;
+    try t.expect(!Hooks.widthExact(&xfm));
+    try t.expect(Hooks.copyArm(&xfm) == null);
+    lp.kv_mode = .rings;
+
     // 3. Under TP (`tp.on()`), earlyExitActive is false so early exit is inert across widthExact/props/cache.
     lp.depth = 3;
     plan_api.current().mode = .dry;

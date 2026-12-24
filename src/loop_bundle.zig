@@ -58,11 +58,15 @@ pub fn checkCommonRefusal(spec: LoopSpec, check_exit_cos: bool) SpecDecision {
         if (spec.depth) |d| if (d >= 2) return .{ .stop = "--loop-depth >= 2 cannot be combined with --no-loop or --loop off" };
         if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return .{ .stop = "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop" };
         if (check_exit_cos and (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given)) return .{ .stop = "--loop-exit-cos cannot be combined with --no-loop" };
+        if (check_exit_cos and (spec.kv_mode != loop_spec.default_kv_mode or spec.kv_mode_given)) return .{ .stop = "--loop-kv cannot be combined with --no-loop" };
+        if (check_exit_cos and (spec.route_reuse != loop_spec.default_route_reuse or spec.route_reuse_given)) return .{ .stop = "--loop-route-reuse cannot be combined with --no-loop" };
         return .{ .stop = null };
     }
     if (!spec.isRequested()) {
         if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return .{ .stop = "--loopcd-omega and --loopcd-ref need --loop" };
         if (check_exit_cos and (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given)) return .{ .stop = "--loop-exit-cos needs --loop" };
+        if (check_exit_cos and (spec.kv_mode != loop_spec.default_kv_mode or spec.kv_mode_given)) return .{ .stop = "--loop-kv needs --loop" };
+        if (check_exit_cos and (spec.route_reuse != loop_spec.default_route_reuse or spec.route_reuse_given)) return .{ .stop = "--loop-route-reuse needs --loop" };
         return .{ .stop = null };
     }
     if (spec.cd_omega != 0) if (spec.depth) |d| if (d < 2) {

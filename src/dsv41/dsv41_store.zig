@@ -1718,7 +1718,7 @@ pub const PassFixed = struct {
     urows: [max_joined_slots]?A = @splat(null),
     cand_i32: [max_joined_slots]?A = @splat(null),
     cand_bool: [max_joined_slots]?A = @splat(null),
-    /// Loop-active (`loop_extra_layers > 0`) fixed owners for anchor stream, CD reference, and anchor selection.
+    /// Multi-pass fixed owners for anchor stream, CD reference, and anchor selection in either KV mode.
     anchor_x: ?A = null,
     anchor_pre: ?A = null,
     cd_ref: ?A = null,
@@ -1777,6 +1777,10 @@ pub const PassFixed = struct {
     }
 
     pub fn initWithSlots(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, slot_cap: usize, reach: usize, s: S) !PassFixed {
+        return initForLoop(c, act, has_dspark, has_spec, has_engram, engram_cols, slot_cap, reach, s, c.loopExtraLayers() > 0);
+    }
+
+    pub fn initForLoop(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, slot_cap: usize, reach: usize, s: S, multi_pass: bool) !PassFixed {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         var self: PassFixed = .{};
@@ -1850,7 +1854,7 @@ pub const PassFixed = struct {
             try fixed_ring.ensureSlice(self.cand_i32[0..n_slots], self.cand_i32_cap, .int32, s);
             try fixed_ring.ensureSlice(self.cand_bool[0..n_slots], self.cand_bool_cap, .bool_, s);
         }
-        if (c.loopExtraLayers() > 0) {
+        if (multi_pass) {
             try fixed_ring.ensureCap(&self.anchor_x, self.x_cap, act, s);
             try fixed_ring.ensureCap(&self.anchor_pre, self.cpre_cap, .float32, s);
             try fixed_ring.ensureCap(&self.cd_ref, self.x_cap, act, s);
@@ -2151,8 +2155,11 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
         for (2..7) |rows| try testing.expect(pf_joined.canCacheUnpacked(&c, slot, rows));
     }
 
-    var pf_solo = try PassFixed.init(&c, .bfloat16, false, false, false, 0, false, 64, s);
+    var pf_solo = try PassFixed.initForLoop(&c, .bfloat16, false, false, false, 0, 1, 64, s, true);
     defer pf_solo.deinit();
+    try testing.expect(pf_solo.anchor_x != null and pf_solo.anchor_pre != null);
+    try testing.expect(pf_solo.cd_ref != null and pf_solo.sel_topk[0] != null);
+    try testing.expect(pf_joined.anchor_x == null);
     try testing.expectEqual(@as(usize, 1), pf_solo.slot_cap);
     try testing.expect(pf_solo.urows[0] != null);
     try testing.expectEqual(want_cap, pf_solo.urows_cap[0]);

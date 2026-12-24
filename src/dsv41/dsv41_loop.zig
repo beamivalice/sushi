@@ -122,10 +122,122 @@ pub fn resolveEarlyExitCos(spec: LoopSpec) f32 {
     return resolveEarlyExitCosDetailed(spec, rawEarlyExitCosEnv()).cos;
 }
 pub const CdRef = loop_spec.CdRef;
+pub const LoopKvMode = loop_spec.LoopKvMode;
+pub const LoopRouteReuse = loop_spec.LoopRouteReuse;
 pub const LoopSpec = loop_spec.LoopSpec;
 pub const cdRefPass = loop_spec.cdRefPass;
 pub const cdApplies = loop_spec.cdApplies;
 pub const cdReference = loop_spec.cdReference;
+
+/// Opt-in env var for last-loop KV caching (`rings` or `last`).
+pub const kv_mode_env = "SUSHI_LOOP_KV";
+/// Opt-in env var for first-loop MoE expert route reuse (`off`, `full`, `indices`, `1`/`true` -> `full`, `0`/`false` -> `off`).
+pub const route_reuse_env = "SUSHI_LOOP_ROUTE_REUSE";
+
+pub const EnvSource = enum {
+    none,
+    cli,
+    env,
+    env_invalid,
+    setting,
+};
+
+pub const KvModeResolution = struct {
+    mode: LoopKvMode = .rings,
+    source: EnvSource = .none,
+};
+
+pub const RouteReuseResolution = struct {
+    mode: LoopRouteReuse = .off,
+    source: EnvSource = .none,
+};
+
+pub const KvModeEnvParse = union(enum) {
+    mode: LoopKvMode,
+    invalid,
+};
+
+pub const RouteReuseEnvParse = union(enum) {
+    mode: LoopRouteReuse,
+    invalid,
+};
+
+pub fn parseKvModeEnv(raw: []const u8) KvModeEnvParse {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "rings") or std.mem.eql(u8, t, "0")) return .{ .mode = .rings };
+    if (std.ascii.eqlIgnoreCase(t, "last") or std.mem.eql(u8, t, "1")) return .{ .mode = .last };
+    return .invalid;
+}
+
+pub fn parseRouteReuseEnv(raw: []const u8) RouteReuseEnvParse {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "off") or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false")) return .{ .mode = .off };
+    if (std.ascii.eqlIgnoreCase(t, "full") or std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true")) return .{ .mode = .full };
+    if (std.ascii.eqlIgnoreCase(t, "indices")) return .{ .mode = .indices };
+    return .invalid;
+}
+
+pub fn rawKvModeEnv() ?[]const u8 {
+    const raw = std.c.getenv(kv_mode_env) orelse return null;
+    return std.mem.span(raw);
+}
+
+pub fn rawRouteReuseEnv() ?[]const u8 {
+    const raw = std.c.getenv(route_reuse_env) orelse return null;
+    return std.mem.span(raw);
+}
+
+/// Precedence: CLI `--loop-kv` (`spec.kv_mode_given`) > `SUSHI_LOOP_KV` > `model-settings.json` `loop_kv` > `.rings`.
+pub fn resolveKvModeDetailed(spec: LoopSpec, env_raw: ?[]const u8) KvModeResolution {
+    if (spec.kv_mode_given) return .{ .mode = spec.kv_mode, .source = .cli };
+    if (env_raw) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            return switch (parseKvModeEnv(trimmed)) {
+                .mode => |m| .{ .mode = m, .source = .env },
+                .invalid => .{ .mode = .rings, .source = .env_invalid },
+            };
+        }
+    }
+    if (spec.kv_mode != loop_spec.default_kv_mode) return .{ .mode = spec.kv_mode, .source = .setting };
+    return .{ .mode = .rings, .source = .none };
+}
+
+pub fn resolveKvMode(spec: LoopSpec) LoopKvMode {
+    return resolveKvModeDetailed(spec, rawKvModeEnv()).mode;
+}
+
+/// Precedence: CLI `--loop-route-reuse` (`spec.route_reuse_given`) > `SUSHI_LOOP_ROUTE_REUSE` > `model-settings.json` `loop_route_reuse` > `.off`.
+pub fn resolveRouteReuseDetailed(spec: LoopSpec, env_raw: ?[]const u8) RouteReuseResolution {
+    if (spec.route_reuse_given) return .{ .mode = spec.route_reuse, .source = .cli };
+    if (env_raw) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            return switch (parseRouteReuseEnv(trimmed)) {
+                .mode => |m| .{ .mode = m, .source = .env },
+                .invalid => .{ .mode = .off, .source = .env_invalid },
+            };
+        }
+    }
+    if (spec.route_reuse != loop_spec.default_route_reuse) return .{ .mode = spec.route_reuse, .source = .setting };
+    return .{ .mode = .off, .source = .none };
+}
+
+pub fn resolveRouteReuse(spec: LoopSpec) LoopRouteReuse {
+    return resolveRouteReuseDetailed(spec, rawRouteReuseEnv()).mode;
+}
+
+/// Mixes A/B inference mode knobs (`kv_mode`, `route_reuse`) into `base_digest`.
+/// Bit-identical to `base_digest` when `kv_mode == .rings and route_reuse == .off`, and strictly
+/// distinct for every non-default combination so prefix caches and sealed plans never collide.
+pub fn mixAbDigest(base_digest: u64, kv_mode: LoopKvMode, route_reuse: LoopRouteReuse) u64 {
+    if (kv_mode == .rings and route_reuse == .off) return base_digest;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("sushi-dsv41-loop-ab-v1\x00");
+    h.update(std.mem.asBytes(&base_digest));
+    h.update(&[_]u8{ @backingInt(kv_mode), @backingInt(route_reuse) });
+    return bundle.finishDigestU64(&h);
+}
 
 const dsv41_loop_files = [_]loop_spec.CatalogFile{
     .{ .remote_path = "loop.json", .local_path = "loop.json" },
@@ -236,6 +348,12 @@ pub const Meta = struct {
 /// Extra window rings held past the backbone's `layers` rings: one per core layer for every pass past the first.
 pub fn extraLayers(mt: Meta, depth_t: usize) usize {
     return bundle.extraLayers(mt.core_start, mt.core_end, depth_t);
+}
+
+/// Extra window rings taking `LoopKvMode` into account: `0` under `.last` (single shared ring overwritten in place).
+pub fn extraLayersWithMode(mt: Meta, depth_t: usize, kv_mode: LoopKvMode) usize {
+    if (kv_mode == .last) return 0;
+    return extraLayers(mt, depth_t);
 }
 
 /// The logical ring index of core layer `j`'s window ring in pass `q`: the layer's own in pass 0; past the
@@ -497,7 +615,11 @@ pub const Loaded = struct {
     /// Bit-identical to `digestAt(depth_t)` when `folded_digest == null` (live LoRA), and strictly
     /// distinct whenever a folded trunk is active so prefix-cache entries and sealed plans never collide.
     pub fn digestWithFolded(self: *const Loaded, depth_t: usize, folded_digest: ?u64) u64 {
-        const base = self.digestAt(depth_t);
+        return digestForDepth(self.digest(), depth_t, folded_digest, null);
+    }
+
+    fn foldedBase(content: u64, depth_t: usize, folded_digest: ?u64) u64 {
+        const base = bundle.digestAt(content, depth_t);
         const fd = folded_digest orelse return base;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(folded_format ++ "\x00");
@@ -511,7 +633,11 @@ pub const Loaded = struct {
     /// `folded_dspark_digest == null`, and strictly distinct whenever `folded_dspark.safetensors` is active
     /// so DSpark stage windows in prefix caches and sealed plans never collide.
     pub fn digestWithFoldedAll(self: *const Loaded, depth_t: usize, folded_digest: ?u64, folded_dspark_digest: ?u64) u64 {
-        const base = self.digestWithFolded(depth_t, folded_digest);
+        return digestForDepth(self.digest(), depth_t, folded_digest, folded_dspark_digest);
+    }
+
+    pub fn digestForDepth(content: u64, depth_t: usize, folded_digest: ?u64, folded_dspark_digest: ?u64) u64 {
+        const base = foldedBase(content, depth_t, folded_digest);
         const dd = folded_dspark_digest orelse return base;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(folded_dspark_format ++ "\x00");
@@ -3146,6 +3272,9 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
     const loaded_dummy: Loaded = .{ .gpa = a, .meta = mt, .entries = &.{} };
     const d_base = loaded_dummy.digestWithFolded(3, 0xABCD);
     try testing.expectEqual(d_base, loaded_dummy.digestWithFoldedAll(3, 0xABCD, null));
+    const content = loaded_dummy.digest();
+    try testing.expectEqual(d_base, Loaded.digestForDepth(content, 3, 0xABCD, null));
+    try testing.expect(Loaded.digestForDepth(content, 2, 0xABCD, null) != d_base);
     try testing.expect(loaded_dummy.digestWithFoldedAll(3, 0xABCD, dm_mk_digest) != d_base);
 
     // 4. Env bypasses: SUSHI_LOOP_DSPARK_OFF=1 and SUSHI_LOOP_LIVE=1.
@@ -3576,4 +3705,86 @@ test "dsv41 loop: 1017 official adapter guard matches 1214 constant, refuses non
     try tmp.dir.writeFile(io, .{ .sub_path = "model/model-trunk-00.safetensors", .data = bad_shard });
     try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, true));
     try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, false));
+}
+
+test "dsv41 loop: kv_mode and route_reuse env parsing, precedence, extraLayers, digest uniqueness, and refusal" {
+    const mt: Meta = .{
+        .core_start = 4,
+        .core_end = 12,
+        .passes = 3,
+        .entry_rank = 16,
+        .dim = 64,
+        .hc = 4,
+        .lora_scale = 1.0,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0),
+        .has_core = true,
+        .has_coda = true,
+    };
+    try testing.expectEqual(@as(usize, 16), extraLayersWithMode(mt, 3, .rings));
+    try testing.expectEqual(@as(usize, 0), extraLayersWithMode(mt, 3, .last));
+    try testing.expectEqual(@as(usize, 0), extraLayersWithMode(mt, 1, .rings));
+
+    // All 6 (kv_mode x route_reuse) combinations produce strictly distinct digests; (rings, off) is unchanged.
+    const base_d: u64 = 0x1234_5678_9abc_def0;
+    try testing.expectEqual(base_d, mixAbDigest(base_d, .rings, .off));
+    var seen: [6]u64 = undefined;
+    var k: usize = 0;
+    for ([_]LoopKvMode{ .rings, .last }) |km| {
+        for ([_]LoopRouteReuse{ .off, .full, .indices }) |rr| {
+            const d = mixAbDigest(base_d, km, rr);
+            try testing.expect(d != 0);
+            for (seen[0..k]) |prev| try testing.expect(prev != d);
+            seen[k] = d;
+            k += 1;
+        }
+    }
+
+    // Env parsers.
+    try testing.expectEqual(KvModeEnvParse{ .mode = .last }, parseKvModeEnv(" last "));
+    try testing.expectEqual(KvModeEnvParse{ .mode = .last }, parseKvModeEnv("1"));
+    try testing.expectEqual(KvModeEnvParse{ .mode = .rings }, parseKvModeEnv("rings"));
+    try testing.expectEqual(KvModeEnvParse{ .mode = .rings }, parseKvModeEnv("0"));
+    try testing.expectEqual(KvModeEnvParse.invalid, parseKvModeEnv("bogus"));
+
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .full }, parseRouteReuseEnv("1"));
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .full }, parseRouteReuseEnv("TRUE"));
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .full }, parseRouteReuseEnv("full"));
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .indices }, parseRouteReuseEnv("indices"));
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .off }, parseRouteReuseEnv("0"));
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .off }, parseRouteReuseEnv("false"));
+    try testing.expectEqual(RouteReuseEnvParse{ .mode = .off }, parseRouteReuseEnv("off"));
+    try testing.expectEqual(RouteReuseEnvParse.invalid, parseRouteReuseEnv("maybe"));
+
+    // Precedence: CLI > env > model-settings > default.
+    const r_cli = resolveKvModeDetailed(.{ .kv_mode = .rings, .kv_mode_given = true }, "last");
+    try testing.expectEqual(LoopKvMode.rings, r_cli.mode);
+    try testing.expectEqual(EnvSource.cli, r_cli.source);
+    const r_env = resolveKvModeDetailed(.{ .kv_mode = .rings }, "last");
+    try testing.expectEqual(LoopKvMode.last, r_env.mode);
+    try testing.expectEqual(EnvSource.env, r_env.source);
+    const r_set = resolveKvModeDetailed(.{ .kv_mode = .last }, null);
+    try testing.expectEqual(LoopKvMode.last, r_set.mode);
+    try testing.expectEqual(EnvSource.setting, r_set.source);
+    const r_bad = resolveKvModeDetailed(.{ .kv_mode = .last }, "nope");
+    try testing.expectEqual(LoopKvMode.rings, r_bad.mode);
+    try testing.expectEqual(EnvSource.env_invalid, r_bad.source);
+
+    const rr_cli = resolveRouteReuseDetailed(.{ .route_reuse = .indices, .route_reuse_given = true }, "full");
+    try testing.expectEqual(LoopRouteReuse.indices, rr_cli.mode);
+    try testing.expectEqual(EnvSource.cli, rr_cli.source);
+    const rr_env = resolveRouteReuseDetailed(.{ .route_reuse = .off }, "1");
+    try testing.expectEqual(LoopRouteReuse.full, rr_env.mode);
+    try testing.expectEqual(EnvSource.env, rr_env.source);
+    const rr_set = resolveRouteReuseDetailed(.{ .route_reuse = .indices }, null);
+    try testing.expectEqual(LoopRouteReuse.indices, rr_set.mode);
+    try testing.expectEqual(EnvSource.setting, rr_set.source);
+
+    // Refusals.
+    try testing.expectEqualStrings("--loop-kv cannot be combined with --no-loop", refusal(.{ .no_loop = true, .kv_mode = .last }, null, 40).?);
+    try testing.expectEqualStrings("--loop-route-reuse cannot be combined with --no-loop", refusal(.{ .no_loop = true, .route_reuse = .full }, null, 40).?);
+    try testing.expectEqualStrings("--loop-kv needs --loop", refusal(.{ .kv_mode = .last }, null, 40).?);
+    try testing.expectEqualStrings("--loop-route-reuse needs --loop", refusal(.{ .route_reuse = .indices }, null, 40).?);
+    try testing.expect(refusal(.{ .enabled = true, .kv_mode = .last, .kv_mode_given = true, .route_reuse = .full, .route_reuse_given = true }, mt, 40) == null);
 }

@@ -43,6 +43,11 @@ Controls save to `~/.sushi/model-settings.json` with a **Next load** badge (**Re
 - **Reference pass** (`loop_cd_ref`): `Default (Previous pass)` / `Previous pass (prev)` / `First pass (first)`.
 - **Adaptive early exit (%)** (`loop_exit_cos`, DeepSeek-V4.1 only): `95.0%`–`100.0%`, step `0.1%`, `Default (100% · Off)` (stored as `0.95`–`1.0`; recommended starting value `98.0%`).
 
+- **Loop KV caching** (`loop_kv`, DeepSeek-V4.1 only) defaults to `rings`. Selecting `last` gives each core layer one shared window ring. Each chunk reads the last completed pass of previous chunks and uses its own pass for rows inside the chunk. Prefill chunk boundaries and verify width can therefore affect results. Early exit retains the last pass that ran.
+- **Route reuse** (`loop_route_reuse`, DeepSeek-V4.1 only) defaults to `off`. Select `full` to keep the first pass’s expert IDs and weights, or `indices` to keep the IDs and recompute unbiased weights on later passes. The selections last for one forward only.
+
+Both controls are experimental. Reload after changing either one. The API reports effective values as `loop.kv_mode` and `loop.route_reuse`. With `last`, `SUSHI_LOOP_RING_WINDOW` limits later reads while the physical ring retains the full first-pass capacity. Long chunks may temporarily save overwritten history.
+
 ## CLI & `model-settings.json` Quickstart
 
 ### Launch from the command line

@@ -817,10 +817,14 @@ pub fn reconfigLoopParams(
     cd_omega_opt: ?f64,
     cd_ref_opt: ?@import("../loop_spec.zig").CdRef,
     exit_cos_opt: ?f64,
+    kv_mode_opt: ?@import("../loop_spec.zig").LoopKvMode,
+    route_reuse_opt: ?@import("../loop_spec.zig").LoopRouteReuse,
 ) bool {
     const loop_spec = @import("../loop_spec.zig");
     const qwen4_loop = @import("qwen4_loop.zig");
     if (exit_cos_opt) |ec| if (!std.math.isFinite(ec) or ec < loop_spec.default_exit_cos) return false;
+    if (kv_mode_opt) |km| if (km != loop_spec.default_kv_mode) return false;
+    if (route_reuse_opt) |rr| if (rr != loop_spec.default_route_reuse) return false;
     const qs = qwen4_state.of(xfm);
     const lp = qs.loop orelse return false;
     const spec: loop_spec.LoopSpec = .{
@@ -1388,16 +1392,16 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
         var dummy: expert_stream.AsyncTask = undefined;
         dummy.kind = .warm_cache;
         streamed.async_task = &dummy;
-        try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 3, null, null, null));
+        try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 3, null, null, null, null, null));
         streamed.async_task = null;
         try t.expectEqual(@as(u32, 2), lp.depth);
         try t.expectEqual(@as(usize, 4), streamed.visitCount());
 
-        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 3, null, null, null));
+        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 3, null, null, null, null, null));
         try t.expectEqual(@as(usize, 5), streamed.visitCount());
         for ([_]u16{ 0, 1, 1, 1, 2 }, 0..) |want, v| try t.expectEqual(@as(?u16, want), streamed.visitLayer(v));
 
-        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 1, null, null, null));
+        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 1, null, null, null, null, null));
         try t.expect(streamed.visit_layers == null);
         try t.expectEqual(@as(usize, 3), streamed.visitCount());
 
@@ -1491,7 +1495,7 @@ test "qwen4 reconfigLoopParams refreshes live and folded digests and refuses non
         cfg.loop.digest = prior;
 
         spec.cd_omega = 0.5;
-        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 2, spec.cd_omega, null, null));
+        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 2, spec.cd_omega, null, null, null, null));
         const expected = lp.meta.runtimeDigestWithFolded(spec, folded);
         try t.expect(lp.digest != prior);
         try t.expectEqual(expected, lp.digest);
@@ -1499,7 +1503,7 @@ test "qwen4 reconfigLoopParams refreshes live and folded digests and refuses non
         try t.expectEqual(expected, cfg.loop.digest);
         try t.expectEqual(spec.cd_omega, lp.cd_omega);
     }
-    try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 2, 0.25, null, std.math.nan(f64)));
+    try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 2, 0.25, null, std.math.nan(f64), null, null));
 }
 
 test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compression ratio" {

@@ -116,6 +116,8 @@ Supported on Sushi Cooler for loop-capable architectures (`supports_loop`: DeepS
 | `--loopcd-omega <w>` | manifest or `0.25` (Qwen4) / `0.15` (DSv4.1); `0` disables (`0..4`) | LoopCD-Hidden extrapolation weight applied at the final pass on thinking rows; requires `--loop` and depth `>= 2`. Pins `<model>.loop_cd_omega`. | keep |
 | `--loopcd-ref <prev\|first>` | `prev` | LoopCD-Hidden reference pass: `prev` (`T - 2`) or `first` (`0`). Requires `--loop`. Pins `<model>.loop_cd_ref`. | keep |
 | `--loop-exit-cos <c>` | `1` (`0.95..1`, `<= 3` decimals) | Token-level adaptive early-exit cosine threshold (`1` = off) on `supports_loop_exit` architectures (DeepSeek-V4.1 on Cooler at depth `>= 3`). Outranks `SUSHI_LOOP_EXIT_COS` and pins `<model>.loop_exit_cos`. | keep |
+| `--loop-kv <mode>` | `rings` | DeepSeek-V4.1 with loop enabled. Use `last` to share the core window across passes. Pins `<model>.loop_kv`. | experimental |
+| `--loop-route-reuse <mode>` | `off` | DeepSeek-V4.1 with loop enabled. Reuse first-pass expert IDs with fresh weights (`indices`) or original weights (`full`). Pins `<model>.loop_route_reuse`. | experimental |
 
 ## Tensor parallelism & adaptive serving
 
@@ -241,7 +243,7 @@ Teacher fixture capture and KLD/top-1/NLL comparison (`src/kld.zig`; see [qualit
 | `--think` / `--no-think` | off | Score with thinking on or off (passed to both chat template and `ForwardCtx.enable_thinking`). |
 | `--no-logits` | off | `capture` only: omit `logits.f32` while recording NLL, PPL, entropy, and tokens. |
 | `--ctx-size`, `--kv-quant`, `--qwen-gdn`, `--drop-expert`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch`, `--expert-pick-tolerance`, `--expert-cache-bias`, `--wired`, `--wired-margin-gib`, `--mtp` / `--no-mtp` | serve equivalents (`--kv-quant` defaults dense BF16; `--no-mtp` default) | Mirror serve flags; lossy flags (`--drop-expert`, `--expert-pick-tolerance`, `--expert-cache-bias`) are refused on `capture`. |
-| `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
+| `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos`, `--loop-kv`, `--loop-route-reuse` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
 | `--loop-sweep <spec>` | none (repeatable) | Load once and evaluate comma-separated loop arms (or `@<file>`) in-place (`stock` or `[label:]d=<1..8>[:w=<0..4>][:ref=<first\|prev>][:exit=<0.95..1>][:think=<0\|1>]`). Mutually exclusive with `--layer-major`, `--no-loop`, and individual `--loop-depth`/`--loopcd-*`/`--loop-exit-cos`. |
 | `--layer-major` | off | Native GLM BF16 teacher or streamed/resident calibration capture (`--tokens 1`, resumable). |
 | `--batch-windows <n>`, `--imatrix-windows <n>`, `--pause-file <path>`, `--no-head-rows` | auto (`<= 32`), all, none, off | Layer-major capture controls (refused without `--layer-major`; `--no-head-rows` refused on `compare`). |

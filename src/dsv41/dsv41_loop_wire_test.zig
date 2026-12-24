@@ -864,6 +864,66 @@ test "dsv41 loop wire: DSpark verify partial accept and abortVerifyReq rollback 
     }
 }
 
+test "dsv41 loop wire: last KV joined DSpark abort and partial accept preserve the kept prefix (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeSyntheticLoopExport(gpa, io, tmp.dir, "last_verify", &cfg, .{});
+    defer gpa.free(path);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = path, .depth = 3, .kv_mode = .last, .kv_mode_given = true, .route_reuse = .full, .route_reuse_given = true }, true);
+    defer srv.deinit();
+    const m = srv.model();
+    m.serves_rows = true;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    var reqs: [2]dsv41_model.Request = @splat(.{});
+    defer for (&reqs) |*req| req.deinit();
+    const prompts = [_][4]u32{ .{ 3, 7, 11, 15 }, .{ 4, 8, 12, 16 } };
+    const drafts = [_]u32{ 5, 12, 20 };
+    for (&reqs, &prompts) |*req, *prompt| {
+        const sc = try dsv41_model.enterForward(m, req);
+        defer sc.endForward();
+        _ = mlx.mlx_array_free(try dsv41_model.extend(m, prompt, .last));
+        try testing.expectEqual(0, req.state.?.verify_extra_rings.len);
+    }
+    for (&reqs) |*req| try dsv41_forward.beginVerifyReq(m, req, drafts.len);
+    {
+        const armed = m.arm(.rows);
+        defer armed.end();
+        _ = mlx.mlx_array_free(try dsv41_forward.extendRows(m, &.{
+            .{ .request = &reqs[0], .ids = &drafts },
+            .{ .request = &reqs[1], .ids = &drafts },
+        }));
+    }
+    dsv41_forward.abortVerifyReq(m, &reqs[0]);
+    {
+        const sc = try dsv41_model.enterForward(m, &reqs[1]);
+        defer sc.endForward();
+        try dsv41_forward.finishVerify(m, 0);
+    }
+    for (&reqs, &prompts, 0..) |*req, *prompt, keep| {
+        try testing.expectEqual(prompt.len + keep, req.state.?.n);
+        const sc = try dsv41_model.enterForward(m, req);
+        defer sc.endForward();
+        const armed = m.arm(.step);
+        defer armed.end();
+        const got = try dsv41_model.extend(m, &.{31}, .last);
+        defer _ = mlx.mlx_array_free(got);
+        const actual = try gpa.dupe(f32, try evalSlice(got));
+        defer gpa.free(actual);
+        dsv41_model.resetState(m);
+        _ = mlx.mlx_array_free(try dsv41_model.extend(m, prompt, .last));
+        if (keep > 0) _ = mlx.mlx_array_free(try dsv41_model.extend(m, drafts[0..keep], .last));
+        const expected = try dsv41_model.extend(m, &.{31}, .last);
+        defer _ = mlx.mlx_array_free(expected);
+        try testing.expectEqualSlices(f32, try evalSlice(expected), actual);
+    }
+}
+
 test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/restore, billing, and refusals (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
@@ -960,6 +1020,45 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     const l2_r = try dsv41_model.extend(m, follow[1..2], .last);
     defer _ = mlx.mlx_array_free(l2_r);
     try testing.expectEqualSlices(f32, cont_uninterrupted, try evalSlice(l2_r));
+}
+
+test "dsv41 loop wire: last KV wrapped prefill and prefix replay with reused routes (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    var cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_last", &cfg, .{});
+    defer gpa.free(path);
+    const ids = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35 };
+    for ([_]dsv41_loop.LoopRouteReuse{ .full, .indices }) |mode| {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = path, .depth = 3, .kv_mode = .last, .kv_mode_given = true, .route_reuse = mode, .route_reuse_given = true }, false);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expectEqual(.last, srv.config.loop.kv_mode);
+        try testing.expectEqual(mode, srv.config.loop.route_reuse);
+        try testing.expectEqual(0, m.cfg.loopExtraLayers());
+        if (mode == .indices) m.loop.?.ring_window = 4;
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        _ = mlx.mlx_array_free(try dsv41_model.extend(m, &ids, .last));
+        try testing.expectEqual(0, m.dec_state.?.extra_rings.len);
+        var cp = try dsv41_prefix.capture(gpa, m, ids.len);
+        defer cp.deinit(gpa);
+        const lg = try dsv41_model.extend(m, &ids, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        const expected = try gpa.dupe(f32, try evalSlice(lg));
+        defer gpa.free(expected);
+        dsv41_model.resetState(m);
+        try dsv41_prefix.restore(m, &cp, &ids);
+        const replay = try dsv41_model.extend(m, &ids, .last);
+        defer _ = mlx.mlx_array_free(replay);
+        try testing.expectEqualSlices(f32, expected, try evalSlice(replay));
+    }
 }
 
 test "dsv41 loop wire: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape, and exact replay parity (DSV41_STQ_TINY)" {

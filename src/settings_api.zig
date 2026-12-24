@@ -166,7 +166,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
                     return val.toJsonValue();
                 } else if (comptime V == kv_quant_mod.KVQuantConfig) {
                     return .{ .string = val.wireName() };
-                } else if (comptime V == loop_spec.CdRef or V == @import("flag_value.zig").EngramRows) {
+                } else if (comptime V == loop_spec.CdRef or V == loop_spec.LoopKvMode or V == loop_spec.LoopRouteReuse or V == @import("flag_value.zig").EngramRows) {
                     return .{ .string = @tagName(val) };
                 } else {
                     return .{ .integer = @intCast(val) };
@@ -208,6 +208,8 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .loop_cd_omega = config.overrides.loop_cd_omega,
         .loop_cd_ref = config.overrides.loop_cd_ref,
         .loop_exit_cos = config.overrides.loop_exit_cos,
+        .loop_kv = config.overrides.loop_kv,
+        .loop_route_reuse = config.overrides.loop_route_reuse,
     };
     return o;
 }
@@ -243,6 +245,8 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .loop_cd_omega = 0,
         .loop_cd_ref = .prev,
         .loop_exit_cos = 1,
+        .loop_kv = .rings,
+        .loop_route_reuse = .off,
     };
     const widest = settings_resolve.defaultChunkMax(&bare);
     o.prefill_chunk_max = widest;
@@ -1699,7 +1703,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos", "loop_kv", "loop_route_reuse" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache", "download_connections" }) |key| {
@@ -1719,7 +1723,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos", "loop_kv", "loop_route_reuse" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1940,13 +1944,15 @@ pub fn applyModelEditsOnEntryWithResolver(
     if (!idle) return out;
     const eql = std.mem.eql;
 
-    // Group loop runtime edits (`loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`) so a combined
+    // Group loop runtime edits (`loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`, `loop_kv`, `loop_route_reuse`) so a combined
     // save validates and applies atomically in one `reconfigLoopParams` call.
     var loop_edit_count: usize = 0;
     var next_loop_depth: ?u32 = c.overrides.loop_depth;
     var next_loop_omega: ?f64 = c.overrides.loop_cd_omega;
     var next_loop_ref: ?loop_spec.CdRef = c.overrides.loop_cd_ref;
     var next_loop_exit: ?f64 = c.overrides.loop_exit_cos;
+    var next_loop_kv: ?loop_spec.LoopKvMode = c.overrides.loop_kv;
+    var next_loop_rr: ?loop_spec.LoopRouteReuse = c.overrides.loop_route_reuse;
     var loop_blocked_by_lock = false;
 
     for (edits) |e| {
@@ -2501,13 +2507,27 @@ pub fn applyModelEditsOnEntryWithResolver(
             } else {
                 next_loop_exit = if (e.value) |v| model_settings.parseExitCosJson(v) else null;
             }
+        } else if (eql(u8, e.key, "loop_kv")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_kv = if (e.value) |v| (if (v == .string) loop_spec.parseKvMode(v.string) else null) else null;
+            }
+        } else if (eql(u8, e.key, "loop_route_reuse")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_rr = if (e.value) |v| (if (v == .string) loop_spec.parseRouteReuse(v.string) else null) else null;
+            }
         }
     }
 
     if (loop_edit_count > 0 and !loop_blocked_by_lock and idle) {
         const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
         if (!has_disk) if (entry.handle) |h| {
-            if (arch_handle.reconfigLoopParams(h, allocator, c, next_loop_depth, next_loop_omega, next_loop_ref, next_loop_exit)) {
+            if (arch_handle.reconfigLoopParams(h, allocator, c, next_loop_depth, next_loop_omega, next_loop_ref, next_loop_exit, next_loop_kv, next_loop_rr)) {
                 if (entry.prefix_cache) |*hc| {
                     hc.invalidateAll("loop params reconfigured");
                     static_bill.syncParked(entry);
@@ -2516,11 +2536,15 @@ pub fn applyModelEditsOnEntryWithResolver(
                 c.overrides.loop_cd_omega = next_loop_omega;
                 c.overrides.loop_cd_ref = next_loop_ref;
                 c.overrides.loop_exit_cos = next_loop_exit;
+                c.overrides.loop_kv = next_loop_kv;
+                c.overrides.loop_route_reuse = next_loop_rr;
                 if (xfm) |x| {
                     x.config.overrides.loop_depth = next_loop_depth;
                     x.config.overrides.loop_cd_omega = next_loop_omega;
                     x.config.overrides.loop_cd_ref = next_loop_ref;
                     x.config.overrides.loop_exit_cos = next_loop_exit;
+                    x.config.overrides.loop_kv = next_loop_kv;
+                    x.config.overrides.loop_route_reuse = next_loop_rr;
                 }
                 out.applied += loop_edit_count;
             }
@@ -4929,6 +4953,8 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":4.1}}",
         "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":\"NaN\"}}",
         "{\"model\":\"m\",\"set\":{\"loop_cd_ref\":\"last\"}}",
+        "{\"model\":\"m\",\"set\":{\"loop_kv\":\"full\"}}",
+        "{\"model\":\"m\",\"set\":{\"loop_route_reuse\":true}}",
         "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0}}",
         "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0.94}}",
         "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0.9995}}",
@@ -4942,8 +4968,8 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
     }
 
     // 2. Valid loop settings parse cleanly.
-    const ok_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":true,\"loop_depth\":4,\"loop_cd_omega\":0.25,\"loop_cd_ref\":\"first\",\"loop_exit_cos\":0.98}}").ok;
-    try testing.expectEqual(@as(usize, 5), ok_plan.model_edits.len);
+    const ok_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":true,\"loop_depth\":4,\"loop_cd_omega\":0.25,\"loop_cd_ref\":\"first\",\"loop_exit_cos\":0.98,\"loop_kv\":\"last\",\"loop_route_reuse\":\"indices\"}}").ok;
+    try testing.expectEqual(@as(usize, 7), ok_plan.model_edits.len);
 
     // 3. Render exposes `models[i].loop`, `loaded_with`, `defaults`, `keys`, and launch lock state.
     var file = try model_settings.parse(a,
@@ -4961,7 +4987,7 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
             .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .supports_loop_exit = true, .loop_available = true },
             .loaded = .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first, .loop_exit_cos = 0.98 },
             .defaults = .{ .loop = false, .loop_cd_omega = 0, .loop_cd_ref = .prev, .loop_exit_cos = 1 },
-            .loop = .{ .supported = true, .exit_supported = true, .baked_available = true, .active = true, .depth = 4, .trained_passes = 4, .cd_omega = 0.25, .cd_ref = .first, .exit_cos = 0.98, .source = .flag },
+            .loop = .{ .supported = true, .exit_supported = true, .baked_available = true, .active = true, .depth = 4, .trained_passes = 4, .cd_omega = 0.25, .cd_ref = .first, .exit_cos = 0.98, .kv_mode = .last, .route_reuse = .indices, .source = .flag },
         },
         .{
             .id = "plain",
@@ -4985,6 +5011,8 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
     try testing.expectEqual(@as(i64, 4), lp0.get("trained_passes").?.integer);
     try testing.expectEqualStrings("first", lp0.get("cd_ref").?.string);
     try testing.expectApproxEqAbs(@as(f64, 0.98), lp0.get("exit_cos").?.float, 1e-6);
+    try testing.expectEqualStrings("last", lp0.get("kv_mode").?.string);
+    try testing.expectEqualStrings("indices", lp0.get("route_reuse").?.string);
     try testing.expectEqualStrings("flag", lp0.get("source").?.string);
     const s0 = m0.get("settings").?.object;
     try testing.expect(s0.get("loop").?.object.get("locked").?.bool);
@@ -5060,9 +5088,11 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expectEqual(@as(?f64, 0.25), o.loop_cd_omega);
         try testing.expectEqual(@as(?loop_spec.CdRef, .first), o.loop_cd_ref);
         try testing.expectEqual(@as(?f64, 0.98), o.loop_exit_cos);
+        try testing.expectEqual(@as(?loop_spec.LoopKvMode, .last), o.loop_kv);
+        try testing.expectEqual(@as(?loop_spec.LoopRouteReuse, .indices), o.loop_route_reuse);
     }
 
-    const clear_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":null,\"loop_depth\":null,\"loop_cd_omega\":null,\"loop_cd_ref\":null,\"loop_exit_cos\":null}}").ok;
+    const clear_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":null,\"loop_depth\":null,\"loop_cd_omega\":null,\"loop_cd_ref\":null,\"loop_exit_cos\":null,\"loop_kv\":null,\"loop_route_reuse\":null}}").ok;
     const cleared = try save(&host, arena, io, spath, clear_plan, "/m/looped", ok_fit);
     try testing.expect(cleared == .saved);
     {

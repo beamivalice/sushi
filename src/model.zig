@@ -158,6 +158,10 @@ pub const LoadOverrides = struct {
     loop_cd_ref: ?loop_spec.CdRef = null,
     /// Per-model `loop_exit_cos` (`0.95..1`, stored as f64 to avoid f32->f64 JSON drift); null/1 = off.
     loop_exit_cos: ?f64 = null,
+    /// Per-model `loop_kv` (`rings` | `last`); null = `rings`.
+    loop_kv: ?loop_spec.LoopKvMode = null,
+    /// Per-model `loop_route_reuse` (`off` | `full` | `indices`); null = `off`.
+    loop_route_reuse: ?loop_spec.LoopRouteReuse = null,
 };
 
 /// Resolved looped-decoder configuration, baked-adapter availability, and active runtime state
@@ -208,6 +212,10 @@ pub const LoopConfig = struct {
     cd_ref: loop_spec.CdRef = .prev,
     /// Effective token-level adaptive early-exit cosine threshold (`1.0` when off or inactive).
     exit_cos: f32 = loop_spec.default_exit_cos,
+    /// Effective per-pass KV caching mode (`rings` or `last`).
+    kv_mode: loop_spec.LoopKvMode = loop_spec.default_kv_mode,
+    /// Effective first-loop MoE expert route reuse mode (`off`, `full`, or `indices`).
+    route_reuse: loop_spec.LoopRouteReuse = loop_spec.default_route_reuse,
     /// Provenance of the loop enablement decision (`.flag` > `.model` > `.default`).
     source: Source = .default,
 
@@ -1332,6 +1340,8 @@ pub const ModelConfig = struct {
         const loop_cd_omega: u64 = if (self.loop.active and self.loop.cd_omega != 0.0) @as(u32, @bitCast(self.loop.cd_omega)) else 0;
         const loop_cd_ref: u64 = if (self.loop.active) @backingInt(self.loop.cd_ref) else 0;
         const loop_exit_cos: u64 = if (self.loop.active) @as(u32, @bitCast(self.loop.exit_cos)) else 0;
+        const loop_kv_mode: u64 = if (self.loop.active) @backingInt(self.loop.kv_mode) else 0;
+        const loop_route_reuse: u64 = if (self.loop.active) @backingInt(self.loop.route_reuse) else 0;
         const loop_ring_window: u64 = if (self.loop.active) blk: {
             const raw = (if (ov) |o| o.loop_ring_window else null) orelse
                 (if (std.c.getenv("SUSHI_LOOP_RING_WINDOW")) |p| std.mem.sliceTo(p, 0) else break :blk 0);
@@ -1379,6 +1389,8 @@ pub const ModelConfig = struct {
             loop_cd_omega,
             loop_cd_ref,
             loop_exit_cos,
+            loop_kv_mode,
+            loop_route_reuse,
             loop_ring_window,
         };
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));

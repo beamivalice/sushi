@@ -376,6 +376,12 @@ pub fn resolveLoopSpec(flag: loop_spec.LoopSpec, overrides: model_mod.LoadOverri
         if (!spec.exit_cos_given) if (overrides.loop_exit_cos) |e| {
             spec.exit_cos = @floatCast(e);
         };
+        if (!spec.kv_mode_given) if (overrides.loop_kv) |k| {
+            spec.kv_mode = k;
+        };
+        if (!spec.route_reuse_given) if (overrides.loop_route_reuse) |rr| {
+            spec.route_reuse = rr;
+        };
         return .{ .spec = spec, .source = .flag };
     }
     // Launch `--loop-depth 1` without `--loop` pins single-pass execution: model-settings.json
@@ -407,6 +413,18 @@ pub fn resolveLoopSpec(flag: loop_spec.LoopSpec, overrides: model_mod.LoadOverri
         } else if (overrides.loop_exit_cos) |e| {
             spec.exit_cos = @floatCast(e);
         }
+        if (flag.kv_mode_given) {
+            spec.kv_mode = flag.kv_mode;
+            spec.kv_mode_given = true;
+        } else if (overrides.loop_kv) |k| {
+            spec.kv_mode = k;
+        }
+        if (flag.route_reuse_given) {
+            spec.route_reuse = flag.route_reuse;
+            spec.route_reuse_given = true;
+        } else if (overrides.loop_route_reuse) |rr| {
+            spec.route_reuse = rr;
+        }
         return .{ .spec = spec, .source = .model };
     }
     return .{};
@@ -431,6 +449,8 @@ pub fn resolveLoopWith(config: *model_mod.ModelConfig, supported: bool, env: Res
         config.loop.cd_omega = 0;
         config.loop.cd_ref = .prev;
         config.loop.exit_cos = loop_spec.default_exit_cos;
+        config.loop.kv_mode = loop_spec.default_kv_mode;
+        config.loop.route_reuse = loop_spec.default_route_reuse;
     }
 }
 

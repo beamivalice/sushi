@@ -1000,7 +1000,13 @@ test "DeepSeek loop bill: extra_layers == 0 and resident == 0 are zero and leave
     try t.expectEqual(@as(u64, 0), dsv41_bill.loopExtraRingBytes(c, 0));
     try t.expectEqual(@as(u64, 0), dsv41_bill.loopExtraRingBytesWith(c, 0, false));
     const base_terms = dsv41_bill.ledgerTerms(&config, kv, 2048).?;
-    try t.expectEqual(base_terms.fixed, base_terms.fixed + dsv41_bill.loopExtraRingBytes(c, 0));
+    const stock_slot = dsv41_bill.slotRing(&config, kv).?;
+    config.loop = .{ .active = true, .depth = 3, .core_start = 24, .core_end = 36, .kv_mode = .last };
+    try t.expectEqual(stock_slot, dsv41_bill.slotRing(&config, kv).?);
+    try t.expectEqual(base_terms.fixed, dsv41_bill.ledgerTerms(&config, kv, 2048).?.fixed);
+    config.loop.kv_mode = .rings;
+    try t.expect(dsv41_bill.slotRing(&config, kv).? > stock_slot);
+    config.loop = .{};
 
     // Loop ON: residentBytes passes through exact adapter weight bytes; extra rings scale linearly with (depth - 1) * core_len.
     const adapter_bytes: u64 = 180 << 20;

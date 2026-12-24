@@ -258,14 +258,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         .resident => {},
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
-        const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
-        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and gateNaxMetallibReady();
-        const logits = if (rows <= gate_rows and c.dim % 8 == 0)
-            try kernels.gateLogits(sc, h, ly.gate_w)
-        else if (use_gate_nax)
-            try kernels.gateLogitsNax(sc, h, ly.gate_w)
-        else
-            try gateLogitsWide(sc, h, ly.gate_w);
+        const logits = try fusedGateLogits(sc, h, ly.gate_w, c.dim);
         // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
         if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.current().mode != .dry) switch (ctx.experts.*) {
             .hook => |hk| sampleRouterGaps(sc.a, hk, li, logits, sample_bias, c.experts, false),
@@ -302,6 +295,58 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     var wts = try sc.takeAlong(scores, idx, -1);
     if (norm) wts = try sc.div(wts, try sc.add(try sc.sum(wts, -1, true), try sc.f(1e-20)));
     const r: kernels.Routes = .{ .idx = idx, .wts = try sc.mul(wts, try sc.f(c.route_scale)), .logits = logits };
+    try traceRoutes(ctx, li, logits, r);
+    try tapRoutes(sc, ctx, li, r);
+    return r;
+}
+
+/// All forward paths cache global picks only. A streamed layer must resolve its current slots anew.
+pub fn forwardRoutes(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *const Shared, mix: *HcMix, queued: bool) !kernels.Routes {
+    if (sh.loop_route) |lr| {
+        if (lr.q > 0) {
+            const cached = lr.get(li) orelse return error.LoopRouteMissing;
+            if (lr.mode == .indices) return routeWeightsForFixed(sc, ctx, li, h, cached.idx);
+            const r: kernels.Routes = .{ .idx = try sc.share(cached.idx), .wts = try sc.share(cached.wts) };
+            try tapRoutes(sc, ctx, li, r);
+            return r;
+        }
+    }
+    const r = try router(sc, ctx, li, h, sh.img, sh.bos, mix, queued);
+    if (sh.loop_route) |lr| {
+        try lr.store(li, r.idx, r.wts);
+        // Streaming uses logits to substitute near misses. Every pass must execute the cached picks.
+        var exact = r;
+        exact.logits = none;
+        return exact;
+    }
+    return r;
+}
+
+fn fusedGateLogits(sc: *Scope, h: A, gate_w: A, width: usize) !A {
+    const rows = dim(h, 0);
+    const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
+    if (rows <= gate_rows and width % 8 == 0) return kernels.gateLogits(sc, h, gate_w);
+    if (rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, gate_w) and gateNaxMetallibReady())
+        return kernels.gateLogitsNax(sc, h, gate_w);
+    return gateLogitsWide(sc, h, gate_w);
+}
+
+/// Image, BOS and cache biases affect selection only. Gather the selected f32 logits
+/// before applying sqrt-softplus so only K scores per row need the transform.
+pub fn routeWeightsForFixed(sc: *Scope, ctx: MoeCtx, li: usize, h: A, fixed_idx: A) !kernels.Routes {
+    const c = ctx.cfg;
+    const ly = &ctx.layers[li];
+    const K = ly.top_k;
+    const norm = c.norm_topk and K > 1;
+    const logits = if (ctx.fusedOn(sc) and c.experts <= 1024)
+        try fusedGateLogits(sc, h, ly.gate_w, c.dim)
+    else
+        try gateLogitsWide(sc, h, ly.gate_w);
+    const idx_shared = try sc.share(fixed_idx);
+    const selected = try sc.takeAlong(logits, idx_shared, -1);
+    var wts = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, selected, try sc.f(0)));
+    if (norm) wts = try sc.div(wts, try sc.add(try sc.sum(wts, -1, true), try sc.f(1e-20)));
+    const r: kernels.Routes = .{ .idx = idx_shared, .wts = try sc.mul(wts, try sc.f(c.route_scale)) };
     try traceRoutes(ctx, li, logits, r);
     try tapRoutes(sc, ctx, li, r);
     return r;
@@ -486,11 +531,11 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
 
 /// One token's FFN as two kernels (routed and shared gate-up, then routed and shared down summed and expanded
 /// into `x1` by `sf`): the new stream, or null where they do not apply.
-pub fn ffnDecode(sc: *Scope, ctx: MoeCtx, li: usize, h: A, x1: A, bos: BosBias, mix: *HcMix) !?A {
+pub fn ffnDecode(sc: *Scope, ctx: MoeCtx, li: usize, h: A, x1: A, state: *const Shared, mix: *HcMix) !?A {
     const c = ctx.cfg;
     if (tp.on() or c.expert_dec != null or ctx.tap != null or !ctx.fusedOn(sc) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter) or w_mod.sharedLora(&ctx.layers[li])) return null;
     const sh = sharedQuant(&ctx.layers[li]) orelse return null;
-    const r = try router(sc, ctx, li, h, none, bos, mix, false);
+    const r = try forwardRoutes(sc, ctx, li, h, state, mix, false);
     const sf = try mix.splitOnce(sc, c);
     const lease = try leaseBanks(sc, ctx, li, r.idx);
     defer releaseBanks(ctx, li);

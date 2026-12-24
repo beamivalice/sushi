@@ -113,7 +113,9 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
     const dsv41_loop = @import("dsv41_loop.zig");
     try xfm.resetCache();
     const m = dsv41_state.modelOf(xfm) orelse return error.Dsv41NoModel;
-    try dsv.setLoopParams(m, arm.depth, arm.cd_omega, arm.cd_ref, arm.exit_cos);
+    const cur_kv: @import("../loop_spec.zig").LoopKvMode = if (m.loop) |lp| lp.kv_mode else .rings;
+    const cur_rr: @import("../loop_spec.zig").LoopRouteReuse = if (m.loop) |lp| lp.route_reuse else .off;
+    try dsv.setLoopParams(m, arm.depth, arm.cd_omega, arm.cd_ref, arm.exit_cos, cur_kv, cur_rr);
     if (xfm.expert_stream) |engine| {
         if (m.loop) |lp| {
             if (lp.depth > 1) {
@@ -133,6 +135,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
         const active = lp.depth > 1 or lp.meta.control;
         xfm.config.loop.active = active;
         xfm.config.loop.depth = @intCast(lp.depth);
+        xfm.config.loop.digest = lp.digest;
         xfm.config.loop.cd_omega = lp.cd_omega;
         xfm.config.loop.cd_ref = lp.cd_ref;
         xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;

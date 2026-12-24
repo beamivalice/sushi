@@ -89,6 +89,8 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_cd_omega = o.loop_cd_omega;
     config.overrides.loop_cd_ref = o.loop_cd_ref;
     config.overrides.loop_exit_cos = o.loop_exit_cos;
+    config.overrides.loop_kv = o.loop_kv;
+    config.overrides.loop_route_reuse = o.loop_route_reuse;
     settings_resolve.resolveConcurrency(config);
     // D97 plans the KV-offload slab pool here, once `max_concurrent` is known and before any ledger term is priced.
     // Re-planned against post-weights headroom (`replanKvOffloadForHeadroom`) once shard bytes and machine ceiling are known.
@@ -104,6 +106,10 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     if (!arch_flags.supportsLoopExit(config)) {
         config.loop.spec.exit_cos = loop_spec.default_exit_cos;
         config.loop.spec.exit_cos_given = false;
+        config.loop.spec.kv_mode = loop_spec.default_kv_mode;
+        config.loop.spec.kv_mode_given = false;
+        config.loop.spec.route_reuse = loop_spec.default_route_reuse;
+        config.loop.spec.route_reuse_given = false;
     }
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
     const resolved_budget = streaming_budget_mod.resolveBudgetDual(
@@ -303,6 +309,8 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
         config.loop.delta_rms_match = false;
         config.loop.w_dtype_tag = 0;
         config.loop.exit_cos = loop_spec.default_exit_cos;
+        config.loop.kv_mode = loop_spec.default_kv_mode;
+        config.loop.route_reuse = loop_spec.default_route_reuse;
         arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());
     }
 }

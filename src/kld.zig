@@ -312,6 +312,8 @@ pub const USAGE =
     \\  --loopcd-omega <w>    LoopCD-Hidden extrapolation weight 0..4 (0 = off), applied at the final pass
     \\  --loopcd-ref <r>      LoopCD-Hidden reference pass: 'prev' (T-2) or 'first' (0)
     \\  --loop-exit-cos <c>   token-level adaptive early-exit cosine threshold 0.95..1 (1 = off)
+    \\  --loop-kv <mode>      loop KV caching strategy: 'rings' (default) or 'last' (0 extra rings)
+    \\  --loop-route-reuse <m>  first-loop MoE expert route reuse on q >= 1: 'off' (default), 'full', or 'indices'
     \\  --loop-sweep <spec>   load the model once and run multiple loop arms in-place without reloading:
     \\                        comma-separated arms (or @<file> with one arm per line), each 'stock' or
     \\                        '[label:]d=<1..8>[:w=<0..4>][:ref=<first|prev>][:exit=<0.95..1>][:think=<0|1>]'
@@ -359,6 +361,8 @@ fn loopComboRefusal(spec: loop_spec.LoopSpec) ?[]const u8 {
         if (spec.depth) |d| if (d >= 2) return "--loop-depth >= 2 cannot be combined with --no-loop or --loop off";
         if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop";
         if (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) return "--loop-exit-cos cannot be combined with --no-loop";
+        if (spec.kv_mode != loop_spec.default_kv_mode or spec.kv_mode_given) return "--loop-kv cannot be combined with --no-loop";
+        if (spec.route_reuse != loop_spec.default_route_reuse or spec.route_reuse_given) return "--loop-route-reuse cannot be combined with --no-loop";
         return null;
     }
     if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) {
@@ -366,6 +370,8 @@ fn loopComboRefusal(spec: loop_spec.LoopSpec) ?[]const u8 {
         if (spec.depth) |d| if (d < 2) return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
     }
     if ((spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) and !spec.isRequested()) return "--loop-exit-cos needs --loop";
+    if ((spec.kv_mode != loop_spec.default_kv_mode or spec.kv_mode_given) and !spec.isRequested()) return "--loop-kv needs --loop";
+    if ((spec.route_reuse != loop_spec.default_route_reuse or spec.route_reuse_given) and !spec.isRequested()) return "--loop-route-reuse needs --loop";
     return null;
 }
 
@@ -537,6 +543,8 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
             @tagName(self.config.loop.cd_ref),
         });
         if (self.config.loop.exit_cos > 0 and self.config.loop.exit_cos < loop_spec.default_exit_cos) log.info("[kld] loop: early exit cos={d}\n", .{self.config.loop.exit_cos});
+        if (self.config.loop.kv_mode != .rings) log.info("[kld] loop: kv_mode={s}\n", .{@tagName(self.config.loop.kv_mode)});
+        if (self.config.loop.route_reuse != .off) log.info("[kld] loop: route_reuse={s}\n", .{@tagName(self.config.loop.route_reuse)});
     } else if (opts.loop.isRequested()) {
         log.info("[kld] loop: requested but inactive (no baked <model-dir>/loop/ adapter, or --loop-depth 1)\n", .{});
     }

@@ -226,6 +226,14 @@ const shared =
     \\                      0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
     \\                      decode step when passes 1 and 2 already agree (e.g. 0.999
     \\                      strictest, 0.98 balanced, 0.95 faster).
+    \\  --loop-kv <mode>    DeepSeek-V4.1 with --loop: KV caching strategy, rings
+    \\                      (default; separate ring per pass) or last (single shared
+    \\                      ring overwritten in place; 0 extra rings).
+    \\  --loop-route-reuse <mode>
+    \\                      DeepSeek-V4.1 with --loop: MoE expert route reuse on
+    \\                      passes q >= 1: off (default), full (reuse pass-0 experts
+    \\                      and weights), or indices (keep pass-0 experts, recompute
+    \\                      weights from pass-q logits).
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8, 6 or 4 — affine group quant; default 8 on
     \\                          every model but DeepSeek-V4.1, which has no

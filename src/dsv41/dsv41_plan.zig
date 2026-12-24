@@ -3540,6 +3540,8 @@ pub const LoopKey = struct {
     folded_dspark: ?LoopFoldedDsparkKey = null,
     early_exit: bool = false,
     ring_window: u32 = 0,
+    kv_mode: u8 = 0,
+    route_reuse: u8 = 0,
 };
 
 /// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
@@ -3764,6 +3766,8 @@ pub fn envelopeKeyFor(
             } else null,
             .early_exit = lp.earlyExitActive(),
             .ring_window = lp.ring_window,
+            .kv_mode = @backingInt(lp.kv_mode),
+            .route_reuse = @backingInt(lp.route_reuse),
         } else null,
     });
 }

@@ -721,6 +721,8 @@ pub fn reconfigLoopParams(
     cd_omega_opt: ?f64,
     cd_ref_opt: ?@import("../loop_spec.zig").CdRef,
     exit_cos_opt: ?f64,
+    kv_mode_opt: ?@import("../loop_spec.zig").LoopKvMode,
+    route_reuse_opt: ?@import("../loop_spec.zig").LoopRouteReuse,
 ) bool {
     const loop_spec = @import("../loop_spec.zig");
     const dsv41_loop = @import("dsv41_loop.zig");
@@ -736,18 +738,32 @@ pub fn reconfigLoopParams(
         .cd_ref_given = cd_ref_opt != null,
         .exit_cos = if (exit_cos_opt) |ec| @floatCast(ec) else loop_spec.default_exit_cos,
         .exit_cos_given = exit_cos_opt != null,
+        .kv_mode = kv_mode_opt orelse .rings,
+        .kv_mode_given = kv_mode_opt != null,
+        .route_reuse = route_reuse_opt orelse .off,
+        .route_reuse_given = route_reuse_opt != null,
     };
     if (dsv41_loop.refusal(spec, lp.meta, m.cfg.layers) != null) return false;
     const eff_depth = lp.meta.effectiveDepth(spec);
     const eff_omega = lp.meta.effectiveCdOmega(spec, eff_depth);
     const eff_ref = lp.meta.effectiveCdRef(spec);
+    const launch = config.loop.spec;
+    const eff_kv = if (launch.kv_mode_given or kv_mode_opt == config.overrides.loop_kv) lp.kv_mode else kv_mode_opt orelse .rings;
+    const eff_rr = if (launch.route_reuse_given or route_reuse_opt == config.overrides.loop_route_reuse) lp.route_reuse else route_reuse_opt orelse .off;
+    // resetCache only owns the trunk cache. Parked requests and their admission budgets
+    // retain the original geometry until reload, even without sealed plans.
+    if (eff_kv != lp.kv_mode or eff_rr != lp.route_reuse) return false;
+    if (eff_depth != lp.depth) {
+        if (lp.depth == 1 and lp.entries.len == 0) return false;
+        for (m.seats) |*seat| if (seat.holder != null or seat.req.state != null) return false;
+    }
     const raw_exit: f32 = if (exit_cos_opt) |ec| @floatCast(ec) else loop_spec.default_exit_cos;
     const eff_exit: f32 = if (eff_depth >= 3 and !tp.on() and std.math.isFinite(raw_exit) and raw_exit > 0.0 and raw_exit < loop_spec.default_exit_cos)
         raw_exit
     else
         0;
     if (m.plans != null) {
-        // Under sealed Cooler plans, depth/cd_armed/cd_ref/early_exit_active shape the recorded plan envelope;
+        // Under sealed Cooler plans, depth/cd_armed/cd_ref/early_exit_active/kv_mode/route_reuse shape the recorded plan envelope;
         // pure scalar changes (`cd_omega` while cd_armed unchanged, `exit_cos` while early_exit unchanged) apply in place.
         const next_cd_armed = eff_depth > 1 and eff_omega > 0;
         const next_early_exit = eff_exit > 0;
@@ -771,16 +787,22 @@ pub fn reconfigLoopParams(
         const prev_omega = lp.cd_omega;
         const prev_ref = lp.cd_ref;
         const prev_exit = lp.early_exit_cos;
+        const prev_kv = lp.kv_mode;
+        const prev_rr = lp.route_reuse;
+        const prev_digest = lp.digest;
         const prev_extra = m.cfg.loopExtraLayers();
         const prev_res = m.cfg.loopResidentBytes();
         xfm.resetCache() catch return false;
-        dsv41_model.setLoopParams(m, eff_depth, eff_omega, eff_ref, raw_exit) catch return false;
+        dsv41_model.setLoopParams(m, eff_depth, eff_omega, eff_ref, raw_exit, eff_kv, eff_rr) catch return false;
         if (xfm.expert_stream) |engine| {
             engine.setVisitSchedule(visit_sched) catch {
                 lp.depth = prev_depth;
                 lp.cd_omega = prev_omega;
                 lp.cd_ref = prev_ref;
                 lp.early_exit_cos = prev_exit;
+                lp.kv_mode = prev_kv;
+                lp.route_reuse = prev_rr;
+                lp.digest = prev_digest;
                 m.cfg.setLoopStats(prev_extra, prev_res);
                 return false;
             };
@@ -792,6 +814,9 @@ pub fn reconfigLoopParams(
     xfm.config.loop.cd_omega = lp.cd_omega;
     xfm.config.loop.cd_ref = lp.cd_ref;
     xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
+    xfm.config.loop.kv_mode = lp.kv_mode;
+    xfm.config.loop.route_reuse = lp.route_reuse;
+    xfm.config.loop.digest = lp.digest;
     if (config_file.ofMut(&xfm.config)) |c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
     config.loop = xfm.config.loop;
     if (config_file.ofMut(config)) |c| if (config_file.ofPtr(&xfm.config)) |xc| c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
@@ -1055,6 +1080,19 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     const before = xfm.config.loop;
     var config = xfm.config;
 
+    // Even an idle, unplanned model can have parked request states with the original ring layout.
+    for ([_]@import("../loop_spec.zig").LoopKvMode{ .rings, .last }) |mode| {
+        lp.kv_mode = mode;
+        const other: @import("../loop_spec.zig").LoopKvMode = if (mode == .last) .rings else .last;
+        try t.expect(!reconfigLoopParams(t.allocator, &xfm, &config, 2, null, null, null, other, .off));
+        try t.expectEqual(mode, lp.kv_mode);
+        try t.expectEqual(7, xfm.moe_seq_offset);
+        try t.expectEqualDeep(before, config.loop);
+    }
+    lp.kv_mode = .rings;
+    try t.expect(!reconfigLoopParams(t.allocator, &xfm, &config, 2, null, null, null, .rings, .full));
+    try t.expectEqual(.off, lp.route_reuse);
+
     // AsyncLoadActive is checked before the engine touches any prefetch resources.
     var engine: expert_stream.Engine = undefined;
     var task: expert_stream.AsyncTask = undefined;
@@ -1062,7 +1100,7 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     engine.async_task = if (oom) null else &task;
     xfm.expert_stream = &engine;
     const allocator = if (oom) t.failing_allocator else t.allocator;
-    try t.expect(!reconfigLoopParams(allocator, &xfm, &config, depth, if (depth > 1) 0.5 else null, .first, if (depth > 1) 0.9 else null));
+    try t.expect(!reconfigLoopParams(allocator, &xfm, &config, depth, if (depth > 1) 0.5 else null, .first, if (depth > 1) 0.9 else null, null, null));
     try t.expectEqual(2, lp.depth);
     try t.expectEqual(0.25, lp.cd_omega);
     try t.expectEqual(.prev, lp.cd_ref);
@@ -1243,6 +1281,15 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     loop_d3.loop.probed = true;
     loop_d3.loop.depth = 3;
     const s_d3 = scopeKey(&loop_d3);
+    var shared_ring = loop_d3;
+    shared_ring.loop.kv_mode = .last;
+    try testing.expect(!std.mem.eql(u8, &s_d3, &scopeKey(&shared_ring)));
+    var fixed_picks = loop_d3;
+    fixed_picks.loop.route_reuse = .indices;
+    try testing.expect(!std.mem.eql(u8, &s_d3, &scopeKey(&fixed_picks)));
+    const fixed_scope = scopeKey(&fixed_picks);
+    fixed_picks.loop.route_reuse = .full;
+    try testing.expect(!std.mem.eql(u8, &fixed_scope, &scopeKey(&fixed_picks)));
 
     var loop_d3_one = loop_d3;
     loop_d3_one.loop.spec.exit_cos = 1.0;

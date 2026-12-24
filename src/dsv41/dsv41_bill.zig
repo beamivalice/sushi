@@ -251,7 +251,7 @@ pub fn passFixedUrowsDeltaBytes(c: *const dsv41_config.Config, serves_rows: bool
 }
 
 fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) usize {
-    if (!config.loop.billedActive()) return 0;
+    if (!config.loop.billedActive() or config.loop.kv_mode == .last) return 0;
     const stamped = c.loopExtraLayers();
     if (stamped > 0) return stamped;
     if (config.loop.core_end > config.loop.core_start and config.loop.billedDepth() > 1) {

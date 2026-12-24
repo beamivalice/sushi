@@ -455,7 +455,7 @@ const GroupTraits = struct {
         if (!gs.inited and xfm.config.expert_resident) {
             if (modelOf(xfm)) |m| {
                 if (m.loop) |lp| {
-                    if (lp.depth > 1) gs.ensure(groupCostPolicy(m.cfg.layers, lp.extraLayers()), true);
+                    if (lp.depth > 1) gs.ensure(groupCostPolicy(m.cfg.layers, lp.extraVisits()), true);
                 }
             }
         }

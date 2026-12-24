@@ -759,6 +759,8 @@ pub const LoopKey = struct {
     cd_ref: u8 = 0,
     early_exit_cos_bits: u32 = 0,
     ring_window: u32 = 0,
+    kv_mode: u8 = 0,
+    route_reuse: u8 = 0,
 
     pub fn active(self: LoopKey) bool {
         return self.depth > 1 or self.digest != 0;
@@ -778,6 +780,8 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
             .cd_ref = @backingInt(lp.cd_ref),
             .early_exit_cos_bits = if (lp.earlyExitActive()) @bitCast(lp.early_exit_cos) else 0,
             .ring_window = lp.ring_window,
+            .kv_mode = @backingInt(lp.kv_mode),
+            .route_reuse = @backingInt(lp.route_reuse),
         } else .{})
     else
         .{};
@@ -846,6 +850,12 @@ pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn
         }
         if (loop_key.ring_window > 0) {
             try key.print(allocator, "-rw{d}", .{loop_key.ring_window});
+        }
+        if (loop_key.kv_mode != 0) {
+            try key.print(allocator, "-kv{d}", .{loop_key.kv_mode});
+        }
+        if (loop_key.route_reuse != 0) {
+            try key.print(allocator, "-rr{d}", .{loop_key.route_reuse});
         }
     }
     return key.toOwnedSlice(allocator);
@@ -2324,6 +2334,21 @@ test "dsv41 prefix: LoopKey early_exit_cos_bits isolates early-exit namespaces w
     const k_99 = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_99);
     defer alloc.free(k_99);
     try t.expect(!std.mem.eql(u8, k_98, k_99));
+    try t.expect(std.mem.indexOf(u8, k_off, "-kv") == null);
+    try t.expect(std.mem.indexOf(u8, k_off, "-rr") == null);
+
+    var lk_kv = base_lk;
+    lk_kv.kv_mode = 1;
+    const k_kv = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_kv);
+    defer alloc.free(k_kv);
+    try t.expect(std.mem.indexOf(u8, k_kv, "-kv1") != null);
+
+    var lk_rr = base_lk;
+    lk_rr.route_reuse = 2;
+    const k_rr = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_rr);
+    defer alloc.free(k_rr);
+    try t.expect(std.mem.indexOf(u8, k_rr, "-rr2") != null);
+    try t.expect(!std.mem.eql(u8, k_kv, k_rr));
 }
 
 test "dsv41 prefix: --no-mtp + lookup_spec omits st.ds from slotCount and diskLayoutKeyWithLoop while carrying verify slack" {

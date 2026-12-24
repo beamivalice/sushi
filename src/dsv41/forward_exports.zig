@@ -200,8 +200,8 @@ pub const fns = struct {
     pub fn attachLoopWithFolded(m: *Model, ex: *const loop_mod.Loaded, depth: usize, loop_dir: ?[]const u8, pack_dir: ?[]const u8, spec: loop_mod.LoopSpec) anyerror!void {
         return dsv41_model.attachLoopWithFolded(m, ex, depth, loop_dir, pack_dir, spec);
     }
-    pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32) anyerror!void {
-        return dsv41_model.setLoopParams(m, depth, cd_omega, cd_ref, exit_cos);
+    pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32, kv_mode: loop_mod.LoopKvMode, route_reuse: loop_mod.LoopRouteReuse) anyerror!void {
+        return dsv41_model.setLoopParams(m, depth, cd_omega, cd_ref, exit_cos, kv_mode, route_reuse);
     }
     pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
         return dsv41_model.microbatchSplit(m, L, span, end_layer);

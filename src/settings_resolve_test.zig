@@ -443,6 +443,41 @@ test "settings_resolve: ResolveEnv resolves concurrency, prefix cache, chunk bou
     try testing.expectEqual(@as(?u32, 3), cfg.loop.spec.depth);
 }
 
+test "settings_resolve: loop_kv and loop_route_reuse precedence across flags, model-settings, and --no-loop" {
+    // Model settings apply when loop is enabled and flags are unset.
+    const from_model = resolveLoopSpec(.{}, .{ .loop = true, .loop_kv = .last, .loop_route_reuse = .indices }, true);
+    try testing.expectEqual(loop_spec.LoopKvMode.last, from_model.spec.kv_mode);
+    try testing.expect(!from_model.spec.kv_mode_given);
+    try testing.expectEqual(loop_spec.LoopRouteReuse.indices, from_model.spec.route_reuse);
+    try testing.expect(!from_model.spec.route_reuse_given);
+
+    // Explicit flags outrank model settings (including resetting to rings/off).
+    const flag_wins = resolveLoopSpec(
+        .{ .enabled = true, .loop_flag_given = true, .kv_mode = .rings, .kv_mode_given = true, .route_reuse = .full, .route_reuse_given = true },
+        .{ .loop = true, .loop_kv = .last, .loop_route_reuse = .indices },
+        true,
+    );
+    try testing.expectEqual(loop_spec.LoopKvMode.rings, flag_wins.spec.kv_mode);
+    try testing.expect(flag_wins.spec.kv_mode_given);
+    try testing.expectEqual(loop_spec.LoopRouteReuse.full, flag_wins.spec.route_reuse);
+    try testing.expect(flag_wins.spec.route_reuse_given);
+
+    // `--loop` inherits model-settings when flag does not set them.
+    const inherit = resolveLoopSpec(.{ .enabled = true, .loop_flag_given = true }, .{ .loop = true, .loop_kv = .last, .loop_route_reuse = .full }, true);
+    try testing.expectEqual(loop_spec.LoopKvMode.last, inherit.spec.kv_mode);
+    try testing.expect(!inherit.spec.kv_mode_given);
+    try testing.expectEqual(loop_spec.LoopRouteReuse.full, inherit.spec.route_reuse);
+    try testing.expect(!inherit.spec.route_reuse_given);
+
+    // `--no-loop` and unsupported arches ignore saved loop_kv / loop_route_reuse.
+    const off = resolveLoopSpec(.{ .no_loop = true, .loop_flag_given = true }, .{ .loop = true, .loop_kv = .last, .loop_route_reuse = .full }, true);
+    try testing.expectEqual(loop_spec.LoopKvMode.rings, off.spec.kv_mode);
+    try testing.expectEqual(loop_spec.LoopRouteReuse.off, off.spec.route_reuse);
+    const unsup = resolveLoopSpec(.{}, .{ .loop = true, .loop_kv = .last, .loop_route_reuse = .full }, false);
+    try testing.expectEqual(loop_spec.LoopKvMode.rings, unsup.spec.kv_mode);
+    try testing.expectEqual(loop_spec.LoopRouteReuse.off, unsup.spec.route_reuse);
+}
+
 test "settings_schema: every model and server key has unique names and coherent SSD/load reach" {
     for (settings_schema.model_keys, 0..) |a, i| {
         for (settings_schema.model_keys[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));

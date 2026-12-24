@@ -231,7 +231,7 @@ pub const RuntimeTraits = struct {
 
     // Optional live hot-reconfig hooks (zero-reload parameter updates on an idle ready model).
     reconfig_seats: ?*const fn (*TrunkOpaque, u32) bool = null,
-    reconfig_loop_params: ?*const fn (std.mem.Allocator, *TrunkOpaque, *ModelConfig, ?u32, ?f64, ?loop_spec.CdRef, ?f64) bool = null,
+    reconfig_loop_params: ?*const fn (std.mem.Allocator, *TrunkOpaque, *ModelConfig, ?u32, ?f64, ?loop_spec.CdRef, ?f64, ?loop_spec.LoopKvMode, ?loop_spec.LoopRouteReuse) bool = null,
     prefetch_lead_rows: u8 = 0,
 };
 

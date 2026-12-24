@@ -116,7 +116,14 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     if (config.loop.spec.isRequested() or config.loop.active) {
         const eff_depth: u32 = if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0);
         d.addInt("loop active", 1);
-        if (eff_depth >= 2) d.addInt("loop multi pass", 1);
+        if (eff_depth >= 2) {
+            d.addInt("loop multi pass", 1);
+            const stamped = config.loop.active or config.loop.probed;
+            const kv = if (stamped) config.loop.kv_mode else dsv41_loop.resolveKvMode(config.loop.spec);
+            const reuse = if (stamped) config.loop.route_reuse else dsv41_loop.resolveRouteReuse(config.loop.spec);
+            if (kv != .rings) d.addInt("loop kv", @backingInt(kv));
+            if (reuse != .off) d.addInt("loop route reuse", @backingInt(reuse));
+        }
         d.addInt("loop trained passes", config.loop.trained_passes);
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
         if (config.drafterOn() and config.loop.folded_dspark_rate_n != 0) {

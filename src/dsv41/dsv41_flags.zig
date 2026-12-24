@@ -139,8 +139,10 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const n_layers: usize = if (dsv41_config.ofPtr(config)) |c| c.layers else config.num_hidden_layers;
     if (dsv41_loop.refusal(config.loop.spec, mt, n_layers) != null) return;
     const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
+    const eff_kv = dsv41_loop.resolveKvMode(config.loop.spec);
+    const eff_rr = dsv41_loop.resolveRouteReuse(config.loop.spec);
     const planned = eff_depth >= 2 or mt.control;
-    const extra_layers: u32 = std.math.cast(u32, dsv41_loop.extraLayers(mt, eff_depth)) orelse return;
+    const extra_layers: u32 = std.math.cast(u32, dsv41_loop.extraLayersWithMode(mt, eff_depth, eff_kv)) orelse return;
     var folded_rate_n: u32 = 0;
     var folded_dspark_rate_n: u32 = 0;
     var folded_dspark_has_extras = false;
@@ -182,6 +184,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.delta_rms_match = mt.delta_rms_match;
     config.loop.cd_omega = mt.effectiveCdOmega(config.loop.spec, eff_depth);
     config.loop.cd_ref = mt.effectiveCdRef(config.loop.spec);
+    config.loop.kv_mode = eff_kv;
+    config.loop.route_reuse = eff_rr;
     if (dsv41_config.ofMut(config)) |c| c.setLoopStats(extra_layers, resident);
 }
 

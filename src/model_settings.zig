@@ -416,6 +416,10 @@ pub const Override = struct {
     loop_cd_ref: ?loop_spec.CdRef = null,
     /// Per-model token-level adaptive early-exit cosine threshold (`0.95..1`, `1` = off, stored as f64 to avoid f32->f64 JSON drift).
     loop_exit_cos: ?f64 = null,
+    /// Per-model loop KV caching strategy (`rings` | `last`).
+    loop_kv: ?loop_spec.LoopKvMode = null,
+    /// Per-model first-loop MoE expert route reuse (`off` | `full` | `indices`).
+    loop_route_reuse: ?loop_spec.LoopRouteReuse = null,
 
     pub fn isEmpty(o: Override) bool {
         inline for (@typeInfo(Override).@"struct".field_names) |fname| {
@@ -515,6 +519,10 @@ fn fromValue(v: std.json.Value) Override {
                     if (accepts(spec.name, val)) o.expert_cache_bias = ExpertCacheBias.fromJsonValue(val);
                 } else if (comptime FieldT == ?loop_spec.CdRef) {
                     if (accepts(spec.name, val)) o.loop_cd_ref = loop_spec.parseCdRef(val.string);
+                } else if (comptime FieldT == ?loop_spec.LoopKvMode) {
+                    if (accepts(spec.name, val)) o.loop_kv = loop_spec.parseKvMode(val.string);
+                } else if (comptime FieldT == ?loop_spec.LoopRouteReuse) {
+                    if (accepts(spec.name, val)) o.loop_route_reuse = loop_spec.parseRouteReuse(val.string);
                 } else if (comptime std.mem.eql(u8, spec.name, "prefill_chunk_max") or std.mem.eql(u8, spec.name, "prefill_chunk_min")) {
                     if (accepts(spec.name, val)) @field(o, fname) = std.fmt.parseInt(u32, chunkChoice(val).?, 10) catch unreachable;
                 } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
@@ -817,7 +825,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} weight_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} weight_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d} loop_kv={s} loop_route_reuse={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -848,6 +856,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.loop_cd_omega,
         if (o.loop_cd_ref) |r| @tagName(r) else "default",
         o.loop_exit_cos,
+        if (o.loop_kv) |k| @tagName(k) else "-",
+        if (o.loop_route_reuse) |rr| @tagName(rr) else "-",
     });
     return o;
 }
@@ -876,6 +886,8 @@ pub const tenthsJsonValue = settings_schema.tenthsJsonValue;
 pub const parseExitCosJson = settings_schema.parseExitCosJson;
 pub const chunk_choices = settings_schema.chunk_choices;
 pub const loop_cd_ref_choices = settings_schema.loop_cd_ref_choices;
+pub const loop_kv_choices = settings_schema.loop_kv_choices;
+pub const loop_route_reuse_choices = settings_schema.loop_route_reuse_choices;
 pub const model_keys = settings_schema.model_keys;
 pub const server_keys = settings_schema.server_keys;
 pub const board_keys = settings_schema.board_keys;
@@ -1023,6 +1035,7 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     if (isLoopKey(key)) {
         if (!fit.supports_loop) return "This model does not support looped reasoning.";
         if (eql(u8, key, "loop_exit_cos") and !fit.supports_loop_exit) return "This model does not support adaptive early exit.";
+        if ((eql(u8, key, "loop_kv") or eql(u8, key, "loop_route_reuse")) and !fit.supports_loop_exit) return "This model does not support loop KV/route reuse.";
         if (!fit.loop_available) return "This model has no baked loop adapter (<model-dir>/loop/).";
         return null;
     }

@@ -442,10 +442,14 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Only applies when LoopCD ω > 0 and pass depth is at least 2. Takes effect the next time the model loads.", "LoopCD-Hidden reference pass"],
     loop_exit_cos: ["Adaptive early exit (%)", "Skips pass 3 on easy tokens once pass 2 already agrees with pass 1 (95.0–100.0%, step 0.1%). Leave empty or 100% for off; recommended starting value: 98.0%.", "--loop-exit-cos",
       "Stops looping early on tokens that have already settled after pass 2, while still giving harder tokens the full 3 passes. 100% (default) turns early exit off so every token runs all passes. Try 98.0% as the recommended balanced starting point (99.9% is strictest; 95.0% is fastest). Only active at pass depth 3 or higher, and takes effect the next time the model loads.", "token-level adaptive early exit"],
+    loop_kv: ["Loop KV caching", "Per-pass KV ring layout for looped decoding: Separate rings per pass (rings, default) or Last-loop shared ring (last; 0 extra rings).", "--loop-kv",
+      "Experimental zero-retraining memory/bandwidth optimization for DeepSeek-V4.1 looped decoding. 'last' overwrites one shared KV ring per core layer across passes so zero extra rings are allocated. Takes effect the next time the model loads.", "last-loop KV caching"],
+    loop_route_reuse: ["Route reuse", "Reuses pass 0 MoE expert picks on later core passes (q >= 1): Off (default), Full (reuse experts and weights), or Indices (keep experts, recompute weights).", "--loop-route-reuse",
+      "Experimental zero-retraining optimization for DeepSeek-V4.1 looped decoding. 'full' skips the router on passes q >= 1; 'indices' keeps pass 0 expert picks and recomputes gating weights from pass q logits. Takes effect the next time the model loads.", "first-loop expert route reuse"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
-  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
-  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos", "loop_kv", "loop_route_reuse"];
+  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" }, loop_kv: { rings: "Separate rings (rings)", last: "Last loop only (last)" }, loop_route_reuse: { off: "Off", full: "Full (experts + weights)", indices: "Indices only (fresh weights)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
@@ -464,6 +468,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     }
     if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
     if (spec.name === "loop_exit_cos") return "Default (100% · Off)";
+    if (spec.name === "loop_kv") return "Default (Separate rings)";
+    if (spec.name === "loop_route_reuse") return "Default (Off)";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
     if (spec.name === "prefix_cache_disk_gb") {
       const v = m.defaults?.prefix_cache_disk_gb;

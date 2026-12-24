@@ -447,9 +447,10 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const rows = dim(x_attn, 0);
     const K = ly.top_k;
     const mctx = m.moeCtx();
+    const reuse_route = if (sh.loop_route) |lr| lr.q > 0 else false;
     const seg_max_rows: usize = 8;
     const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").shared().pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
-    const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and !moe_mod.needsRowBias(ly, sh.bos.kind) and rows <= seg_max_rows and
+    const seg_ok = !reuse_route and (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and !moe_mod.needsRowBias(ly, sh.bos.kind) and rows <= seg_max_rows and
         c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.shared().width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li) or tp1_stream_seg) and
@@ -471,14 +472,17 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         try tapInput(m, li, .ffn_in, h2_p);
         if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
         if (w_mod.shared().width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, sh.bos, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
-        const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, sh.bos, &mix, sh.spec_on);
+        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, sh, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
+        const r_p = try moe_mod.forwardRoutes(sc, mctx, li, h2_p, sh, &mix, sh.spec_on);
         const sf_p = try mix.splitOnce(sc, c);
         break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
     };
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
+    if (seg_ok) {
+        if (sh.loop_route) |lr| try lr.store(li, r.idx, r.wts);
+    }
     if (build_options.test_seams) {
         if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
     }
@@ -1889,6 +1893,29 @@ pub fn attachLoopWithFolded(
         },
     };
 
+    const kv_res = loop_mod.resolveKvModeDetailed(spec, loop_mod.rawKvModeEnv());
+    const kv_mode: loop_mod.LoopKvMode = switch (kv_res.source) {
+        .env_invalid => blk: {
+            log.warn("[dsv41] loop: invalid {s} (expected rings or last); keeping rings\n", .{loop_mod.kv_mode_env});
+            break :blk .rings;
+        },
+        else => kv_res.mode,
+    };
+    const rr_res = loop_mod.resolveRouteReuseDetailed(spec, loop_mod.rawRouteReuseEnv());
+    const route_reuse: loop_mod.LoopRouteReuse = switch (rr_res.source) {
+        .env_invalid => blk: {
+            log.warn("[dsv41] loop: invalid {s} (expected off, full, indices, or 1/true); keeping off\n", .{loop_mod.route_reuse_env});
+            break :blk .off;
+        },
+        else => rr_res.mode,
+    };
+    const content_digest = ex.digest();
+    const base_digest = loop_mod.Loaded.digestForDepth(
+        content_digest,
+        depth,
+        if (folded_active) folded_digest else null,
+        if (folded_dspark_active) folded_dspark_digest else null,
+    );
     lp.* = .{
         .meta = mt,
         .depth = depth,
@@ -1906,15 +1933,32 @@ pub fn attachLoopWithFolded(
         .folded_dspark_block_size = folded_dspark_block_size,
         .folded_dspark_digest = folded_dspark_digest,
         .folded_dspark_rate_n = folded_dspark_rate_n,
-        .digest = ex.digestWithFoldedAll(
-            depth,
-            if (folded_active) folded_digest else null,
-            if (folded_dspark_active) folded_dspark_digest else null,
-        ),
+        .content_digest = content_digest,
+        .digest = loop_mod.mixAbDigest(base_digest, kv_mode, route_reuse),
         .resident_bytes = resident_bytes,
         .early_exit_cos = early_exit_cos,
         .ring_window = loop_mod.ringWindow(),
+        .kv_mode = kv_mode,
+        .route_reuse = route_reuse,
     };
+    if (lp.kv_mode == .last) {
+        const src: []const u8 = switch (kv_res.source) {
+            .cli => "--loop-kv",
+            .env => loop_mod.kv_mode_env,
+            .setting => "loop_kv",
+            else => "default",
+        };
+        log.info("[dsv41] loop: KV mode=last active ({s}, 0 extra ring(s))\n", .{src});
+    }
+    if (lp.route_reuse != .off) {
+        const src: []const u8 = switch (rr_res.source) {
+            .cli => "--loop-route-reuse",
+            .env => loop_mod.route_reuse_env,
+            .setting => "loop_route_reuse",
+            else => "default",
+        };
+        log.info("[dsv41] loop: route reuse={s} active ({s}, pass 0 picks reused on q >= 1)\n", .{ @tagName(lp.route_reuse), src });
+    }
     if (lp.ring_window > 0) {
         log.info("[dsv41] loop: SUSHI_LOOP_RING_WINDOW={d} active for extra passes q >= 1 (swa={d}, q=0 full context)\n", .{
             lp.ring_window,
@@ -1927,18 +1971,23 @@ pub fn attachLoopWithFolded(
 
 pub const verifyMax = types.verifyMax;
 
-/// Reconfigures an already-attached loop adapter in place (`depth`, `cd_omega`, `cd_ref`, `early_exit_cos`)
-/// for zero-reload offline KLD sweeps. Requires all decode state to have been reset (`m.dec_state == null`
-/// and `m.plans == null`) so extra-pass rings and stock/folded layer bindings match the new arm cleanly.
-pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32) !void {
+/// Reconfigures an already-attached loop adapter in place (`depth`, `cd_omega`, `cd_ref`, `early_exit_cos`,
+/// `kv_mode`, `route_reuse`) for zero-reload offline KLD sweeps and settings updates. Requires all decode
+/// state to have been reset (`m.dec_state == null` and `m.plans == null`) so extra-pass rings and
+/// stock/folded layer bindings match the new arm cleanly.
+pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32, kv_mode: loop_mod.LoopKvMode, route_reuse: loop_mod.LoopRouteReuse) !void {
     const default_exit = @import("../loop_spec.zig").default_exit_cos;
     const lp = m.loop orelse {
-        if (depth == 1 and cd_omega == 0 and exit_cos >= default_exit) return;
+        if (depth == 1 and cd_omega == 0 and exit_cos >= default_exit and kv_mode == .rings and route_reuse == .off) return;
         return error.LoopMissing;
     };
     if (m.plans != null) return error.LoopSweepUnsupported;
     if (depth < 1 or depth > loop_mod.max_depth or (lp.meta.control and depth > 1)) return error.LoopDepth;
-    if (m.dec_state != null) return error.LoopAttachLate;
+    if (m.dec_state != null or m.bound != null) return error.LoopAttachLate;
+    if (depth > 1 and lp.entries.len == 0 and lp.depth == 1) return error.LoopMissing;
+    if (depth != lp.depth or kv_mode != lp.kv_mode or route_reuse != lp.route_reuse) {
+        for (m.seats) |*seat| if (seat.holder != null or seat.req.state != null) return error.Dsv41SeatsInUse;
+    }
     restoreLoopStock(m, lp);
     lp.depth = depth;
     lp.cd_omega = if (depth > 1) cd_omega else 0;
@@ -1947,6 +1996,15 @@ pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.Cd
         exit_cos
     else
         0;
+    lp.kv_mode = kv_mode;
+    lp.route_reuse = route_reuse;
+    const base = loop_mod.Loaded.digestForDepth(
+        lp.content_digest,
+        depth,
+        if (lp.folded_active) lp.folded_digest else null,
+        if (lp.folded_dspark_active) lp.folded_dspark_digest else null,
+    );
+    lp.digest = loop_mod.mixAbDigest(base, kv_mode, route_reuse);
     lp.resetEarlyExitStats();
     m.cfg.setLoopStats(@intCast(lp.extraLayers()), lp.resident_bytes);
 }
@@ -2041,8 +2099,61 @@ pub fn bindTrailingCoda(m: *Model, li: usize) TrailingCodaGuard {
     return .{ .m = m, .li = li, .bound_lora = true };
 }
 
+pub fn checkLoopRings(st: *const State, lp: *const Loop) !void {
+    if (st.extra_rings.len != lp.extraLayers()) return error.Dsv41CheckpointMismatch;
+}
+
+pub const RingOverlap = struct { lo: usize, hi: usize };
+
+/// Returns the prior-token ring range `[lo, hi)` (with `hi <= p0`) that writing chunk `[p0, p0 + n)`
+/// into a ring of capacity `cap` will overwrite while queries in `[p0, p0 + n)` still need to read it.
+/// Returns `null` when no overlap exists (always `null` for decode `n == 1` and verify `n <= cap - window + 1`).
+pub fn lastKvOverlapSpan(p0: usize, n: usize, window: usize, cap: usize, floor: ?usize) ?RingOverlap {
+    if (p0 == 0 or n == 0 or window == 0 or cap == 0) return null;
+    const earliest_need = mla.windowLo(p0, window, floor);
+    if (earliest_need >= p0) return null;
+    if (n >= cap) return .{ .lo = earliest_need, .hi = p0 };
+    if (p0 + n <= earliest_need + cap) return null;
+    const ov_lo = @max(earliest_need, p0 -| cap);
+    const ov_hi = @min(p0, p0 + n -| cap);
+    if (ov_hi <= ov_lo) return null;
+    return .{ .lo = ov_lo, .hi = ov_hi };
+}
+
+/// Saves the overwritten prior-token ring rows across core layers `[cs, cs + core_len)` for `loop_kv == .last`.
+/// Ring.read gathers into independent storage before any pass writes the same physical slots.
+pub fn saveLastKvOverlap(m: *const Model, st: *const State, cs: usize, core_len: usize, ov: RingOverlap) ![]A {
+    const saved = try m.gpa.alloc(A, core_len);
+    @memset(saved, none);
+    errdefer {
+        for (saved) |*a| w_mod.freeHandle(a);
+        m.gpa.free(saved);
+    }
+    var sc = m.scope();
+    defer sc.deinit();
+    for (0..core_len) |j| {
+        const view = try st.layers[cs + j].win.read(&sc, ov.lo, ov.hi);
+        try store_mod.shareInto(&saved[j], view);
+    }
+    try evalAll(saved);
+    return saved;
+}
+
+pub fn restoreLastKvOverlap(st: *State, cs: usize, ov: RingOverlap, saved: []const A, s: S) !void {
+    for (saved, 0..) |rows, j| {
+        if (rows.ctx != null) try st.layers[cs + j].win.write(rows, ov.lo, s);
+    }
+}
+
+pub fn freeLastKvOverlap(gpa: std.mem.Allocator, saved: []A) void {
+    for (saved) |*a| w_mod.freeHandle(a);
+    if (saved.len > 0) gpa.free(saved);
+}
+
 /// Swaps the core layers' window rings with pass `q`'s `extra_rings` slots (`q >= 1`); pair with `defer` swap-back.
+/// No-op under `loop_kv == .last` (single shared ring overwritten in place).
 pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
+    if (lp.kv_mode == .last) return;
     const cs: usize = lp.meta.core_start;
     const core_len: usize = lp.meta.coreLen();
     const base_extra = (q - 1) * core_len;
@@ -2052,8 +2163,9 @@ pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
 /// Copies the `n` newly written KV rows at positions `[p0, p0 + n)` from active core pass `exited_q`
 /// (currently swapped into `st.layers[core_start..core_end]`) into every skipped pass `q2 > exited_q`
 /// (`st.extra_rings[(q2 - 1) * core_len .. q2 * core_len]`), keeping all pass rings 100% position-aligned.
+/// No-op under `loop_kv == .last` (single ring already holds the last executed pass's KV).
 pub fn syncSkippedPassRings(st: *State, lp: *const Loop, exited_q: usize, p0: usize, n: usize, s: S) !void {
-    if (n == 0 or exited_q + 1 >= lp.depth) return;
+    if (lp.kv_mode == .last or n == 0 or exited_q + 1 >= lp.depth) return;
     const cs: usize = lp.meta.core_start;
     const core_len: usize = lp.meta.coreLen();
     var q2: usize = exited_q + 1;
@@ -2845,6 +2957,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     };
     const cs: usize = lp.meta.core_start;
     const ce: usize = lp.meta.core_end;
+    try checkLoopRings(p.st, lp);
     std.debug.assert(from <= cs and to == m.cfg.layers);
     defer {
         restoreLoopStock(m, lp);
@@ -2882,6 +2995,23 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     const cd_at = lp.cdPass();
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and p.ids.len >= 1 and p.ids.len <= loop_mod.early_exit_max_rows;
     var early_exited = false;
+    var loop_route_state: ?types.LoopRouteState = if (lp.route_reuse != .off and lp.depth > 1)
+        try types.LoopRouteState.init(m.gpa, lp.route_reuse, cs, ce - cs)
+    else
+        null;
+    defer if (loop_route_state) |*lr| {
+        p.sh.loop_route = null;
+        lr.deinit(m.gpa);
+    };
+    const kv_ov: ?RingOverlap = if (lp.kv_mode == .last and lp.depth > 1)
+        lastKvOverlapSpan(p.p0, p.ids.len, m.extraRingWindow(), p.st.layers[cs].win.cap, p.sh.floor)
+    else
+        null;
+    const kv_saved: []A = if (kv_ov) |ov|
+        try saveLastKvOverlap(m, p.st, cs, ce - cs, ov)
+    else
+        &.{};
+    defer freeLastKvOverlap(m.gpa, kv_saved);
     for (0..lp.depth) |q| {
         var pin_anchor: ?AnchorPin = null;
         if (q == 0 and lp.depth > 1) {
@@ -2911,14 +3041,22 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         }
         p.loop_q = q;
         m.loop_pass = q;
+        if (loop_route_state) |*lr| {
+            lr.q = q;
+            p.sh.loop_route = lr;
+        }
         bindCorePass(m, lp, q);
         if (q > 0) {
-            swapPassRings(p.st, lp, q);
+            if (lp.kv_mode == .last) {
+                if (kv_ov) |ov| try restoreLastKvOverlap(p.st, cs, ov, kv_saved, s_state);
+            } else {
+                swapPassRings(p.st, lp, q);
+            }
             p.sh.loop_window = lp.ring_window;
             p.sh.clearTopkWindowed();
         }
         defer if (q > 0) {
-            swapPassRings(p.st, lp, q);
+            if (lp.kv_mode != .last) swapPassRings(p.st, lp, q);
             p.sh.loop_window = 0;
             p.sh.clearTopkWindowed();
         };
@@ -2987,6 +3125,11 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         sel = null;
     }
 
+    if (loop_route_state) |*lr| {
+        p.sh.loop_route = null;
+        lr.deinit(m.gpa);
+        loop_route_state = null;
+    }
     p.loop_q = 0;
     m.loop_pass = 0;
     bindCodaPass(m, lp);

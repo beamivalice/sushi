@@ -3,7 +3,7 @@
 
   const GiB = 1024 ** 3;
   const CONTEXT_FLOOR = { ctx_size: 256 };
-  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
+  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos", "loop_kv", "loop_route_reuse"];
   const LOOP_KEY_SET = new Set(LOOP_KEYS);
 
   const DOMAINS = [
@@ -40,7 +40,7 @@
       legacyGroup: "loop",
       title: "Looped reasoning",
       quick: ["loop", "loop_depth"],
-      tuning: ["loop_cd_omega", "loop_cd_ref", "loop_exit_cos"],
+      tuning: ["loop_cd_omega", "loop_cd_ref", "loop_exit_cos", "loop_kv", "loop_route_reuse"],
     },
     {
       id: "runtime",
@@ -548,9 +548,9 @@
       if (name === "ssd_budget_gb") {
         // Legacy alias: surface only when already saved, invalid, or directly pinned via --ssd-budget-gb.
         visible = Boolean(s?.file != null || s?.invalid != null || (s?.flag != null && !isCrossLockedSsdFlag(s.flag)));
-      } else if (name === "loop_exit_cos") {
+      } else if (name === "loop_exit_cos" || name === "loop_kv" || name === "loop_route_reuse") {
         visible = Boolean(
-          loopControlsVisible && (loopMeta?.exit_supported || keySet.has("loop_exit_cos") || s?.file != null || s?.flag != null)
+          loopControlsVisible && (loopMeta?.exit_supported || keySet.has(name) || s?.file != null || s?.flag != null)
         );
       } else if (LOOP_KEY_SET.has(name)) {
         visible = Boolean(loopControlsVisible);

@@ -62,7 +62,7 @@ pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (model) |m| if (m.loop) |lp| {
         const layers: usize = m.cfg.layers;
         if (lp.depth > 1 and layers > 0) {
-            plain_ms *= @as(f32, @floatFromInt(layers + lp.extraLayers())) / @as(f32, @floatFromInt(layers));
+            plain_ms *= @as(f32, @floatFromInt(layers + lp.extraVisits())) / @as(f32, @floatFromInt(layers));
         }
     };
     return .{ .plain_ms = plain_ms, .step_ms = 2.5, .draft_ms = 3.0 };
@@ -89,5 +89,6 @@ pub fn testLoopCostPriors() !void {
     m.loop = &lp;
     try std.testing.expectEqual(stock, soloCostPriors(&xfm).?);
     lp.depth = 3;
+    lp.kv_mode = .last;
     try std.testing.expectApproxEqAbs(@as(f32, 23.2), soloCostPriors(&xfm).?.plain_ms, 0.001);
 }

@@ -268,6 +268,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.core_end = ex.meta.core_end;
         shell.config.loop.resident_bytes = mdl.cfg.loopResidentBytes();
         shell.config.loop.digest = mdl.loop.?.digest;
+        shell.config.loop.kv_mode = mdl.loop.?.kv_mode;
+        shell.config.loop.route_reuse = mdl.loop.?.route_reuse;
         shell.config.loop.folded_rate_n = mdl.loop.?.folded_rate_n;
         shell.config.loop.folded_dspark_rate_n = mdl.loop.?.folded_dspark_rate_n;
         shell.config.loop.folded_dspark_has_extras = mdl.loop.?.folded_dspark_has_extras;
@@ -291,6 +293,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.folded_dspark_block_size = 0;
         shell.config.loop.delta_rms_match = false;
         shell.config.loop.exit_cos = @import("../loop_spec.zig").default_exit_cos;
+        shell.config.loop.kv_mode = .rings;
+        shell.config.loop.route_reuse = .off;
     }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);

@@ -656,6 +656,8 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
         try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
         return;
     };
+    if (ps.len > store_mod.max_joined_slots) return error.Dsv41RowsWidth;
+    for (ps) |*p| try dsv41_model.checkLoopRings(p.st, lp);
     const cs: usize = lp.meta.core_start;
     const ce: usize = lp.meta.core_end;
     defer {
@@ -696,6 +698,27 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
     const s_state = dsv41_model.stateStream(m);
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and total_rows >= 1 and total_rows <= loop_mod.early_exit_max_rows;
     var early_exited = false;
+    var loop_route_state: ?types.LoopRouteState = if (lp.route_reuse != .off and lp.depth > 1)
+        try types.LoopRouteState.init(m.gpa, lp.route_reuse, cs, ce - cs)
+    else
+        null;
+    defer if (loop_route_state) |*lr| {
+        joined.loop_route = null;
+        lr.deinit(m.gpa);
+    };
+    const core_len = ce - cs;
+    var kv_ovs: [store_mod.max_joined_slots]?dsv41_model.RingOverlap = @splat(null);
+    var kv_saved: [store_mod.max_joined_slots][]A = @splat(&.{});
+    defer for (kv_saved[0..@min(ps.len, kv_saved.len)]) |sv| dsv41_model.freeLastKvOverlap(m.gpa, sv);
+    if (lp.kv_mode == .last and lp.depth > 1) {
+        std.debug.assert(ps.len <= kv_ovs.len);
+        for (ps, 0..) |*p, pi| {
+            if (dsv41_model.lastKvOverlapSpan(p.p0, p.ids.len, m.extraRingWindow(), p.st.layers[cs].win.cap, p.sh.floor)) |ov| {
+                kv_ovs[pi] = ov;
+                kv_saved[pi] = try dsv41_model.saveLastKvOverlap(m, p.st, cs, core_len, ov);
+            }
+        }
+    }
 
     for (0..lp.depth) |q| {
         var pin_anchor: ?JoinedAnchorPin = null;
@@ -733,10 +756,18 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
         }
         rows.loop_q = q;
         m.loop_pass = q;
+        if (loop_route_state) |*lr| {
+            lr.q = q;
+            joined.loop_route = lr;
+        }
         dsv41_model.bindCorePass(m, lp, q);
         if (q > 0) {
-            for (ps) |*p| {
-                dsv41_model.swapPassRings(p.st, lp, q);
+            for (ps, 0..) |*p, pi| {
+                if (lp.kv_mode == .last) {
+                    if (kv_ovs[pi]) |ov| try dsv41_model.restoreLastKvOverlap(p.st, cs, ov, kv_saved[pi], s_state);
+                } else {
+                    dsv41_model.swapPassRings(p.st, lp, q);
+                }
                 p.sh.loop_window = lp.ring_window;
                 p.sh.clearTopkWindowed();
             }
@@ -745,7 +776,7 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
         }
         defer if (q > 0) {
             for (ps) |*p| {
-                dsv41_model.swapPassRings(p.st, lp, q);
+                if (lp.kv_mode != .last) dsv41_model.swapPassRings(p.st, lp, q);
                 p.sh.loop_window = 0;
                 p.sh.clearTopkWindowed();
             }
@@ -829,6 +860,11 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
     for (sels[0..sels_n]) |*sl| sl.deinit(m.gpa);
     sels_n = 0;
 
+    if (loop_route_state) |*lr| {
+        joined.loop_route = null;
+        lr.deinit(m.gpa);
+        loop_route_state = null;
+    }
     rows.loop_q = 0;
     m.loop_pass = 0;
     dsv41_model.bindCodaPass(m, lp);

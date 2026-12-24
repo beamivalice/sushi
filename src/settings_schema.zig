@@ -53,6 +53,8 @@ pub fn normalizeCacheBiasChoice(v: std.json.Value) ?[]const u8 {
 pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", "16384" };
 /// The LoopCD-Hidden reference pass choices.
 pub const loop_cd_ref_choices = [_][]const u8{ "prev", "first" };
+pub const loop_kv_choices = [_][]const u8{ "rings", "last" };
+pub const loop_route_reuse_choices = [_][]const u8{ "off", "full", "indices" };
 
 /// MCP Board defaults & bounds (`server.board.*` in `model-settings.json`).
 pub const default_board_enabled = false;
@@ -474,6 +476,8 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "loop_cd_omega", .kind = .number, .min = 0, .max = loop_spec.max_cd_omega, .reaches_load = true, .cli_flag = "--loopcd-omega" },
     .{ .name = "loop_cd_ref", .kind = .choice, .choices = &loop_cd_ref_choices, .reaches_load = true, .cli_flag = "--loopcd-ref" },
     .{ .name = "loop_exit_cos", .kind = .number, .min = loop_spec.min_exit_cos, .max = loop_spec.max_exit_cos, .max_decimals = loop_spec.exit_cos_max_decimals, .reaches_load = true, .cli_flag = "--loop-exit-cos" },
+    .{ .name = "loop_kv", .kind = .choice, .choices = &loop_kv_choices, .reaches_load = true, .cli_flag = "--loop-kv" },
+    .{ .name = "loop_route_reuse", .kind = .choice, .choices = &loop_route_reuse_choices, .reaches_load = true, .cli_flag = "--loop-route-reuse" },
 };
 
 /// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
@@ -542,7 +546,8 @@ pub fn reachesSsdTier(key: []const u8) bool {
 pub fn isLoopKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "loop") or std.mem.eql(u8, key, "loop_depth") or
         std.mem.eql(u8, key, "loop_cd_omega") or std.mem.eql(u8, key, "loop_cd_ref") or
-        std.mem.eql(u8, key, "loop_exit_cos");
+        std.mem.eql(u8, key, "loop_exit_cos") or std.mem.eql(u8, key, "loop_kv") or
+        std.mem.eql(u8, key, "loop_route_reuse");
 }
 
 pub fn isChunkBound(key: []const u8) bool {

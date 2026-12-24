@@ -146,7 +146,7 @@ pub const Sigs = struct {
     pub const beginPass = fn (*Model, *State, []const u32, usize, usize) anyerror!Pass;
     pub const imageRows = fn (*const Model, []const u32) usize;
     pub const attachLoopWithFolded = fn (*Model, *const loop_mod.Loaded, usize, ?[]const u8, ?[]const u8, loop_mod.LoopSpec) anyerror!void;
-    pub const setLoopParams = fn (*Model, usize, f32, loop_mod.CdRef, f32) anyerror!void;
+    pub const setLoopParams = fn (*Model, usize, f32, loop_mod.CdRef, f32, loop_mod.LoopKvMode, loop_mod.LoopRouteReuse) anyerror!void;
     pub const microbatchSplit = fn (*const Model, usize, usize, usize) ?usize;
     pub const passLayer = fn (*Model, *Pass, usize) anyerror!void;
     pub const finishPass = fn (*Model, *Pass, Want) anyerror!A;
@@ -373,8 +373,8 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) anyerror!
 pub fn attachLoopWithFolded(m: *Model, ex: *const loop_mod.Loaded, depth: usize, loop_dir: ?[]const u8, pack_dir: ?[]const u8, spec: loop_mod.LoopSpec) anyerror!void {
     return call("attachLoopWithFolded", .{ m, ex, depth, loop_dir, pack_dir, spec });
 }
-pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32) anyerror!void {
-    return call("setLoopParams", .{ m, depth, cd_omega, cd_ref, exit_cos });
+pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32, kv_mode: loop_mod.LoopKvMode, route_reuse: loop_mod.LoopRouteReuse) anyerror!void {
+    return call("setLoopParams", .{ m, depth, cd_omega, cd_ref, exit_cos, kv_mode, route_reuse });
 }
 pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
     return call("microbatchSplit", .{ m, L, span, end_layer });

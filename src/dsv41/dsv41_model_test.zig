@@ -2359,6 +2359,19 @@ fn expectMaskedRoute(sc: *Scope, full: *Model, cut: *Model, d: *const expert_usa
     const r = try router(sc, cut.moeCtx(), li, h, none, .{}, null, false);
     const idx = try sc_mod.hostI32(try sc.astype(r.idx, .int32));
     const wts = try sc_mod.hostF32(r.wts);
+    if (li == 0) {
+        var cache = try @import("dsv41_types.zig").LoopRouteState.init(testing.allocator, .full, li, 1);
+        defer cache.deinit(testing.allocator);
+        try cache.store(li, r.idx, r.wts);
+        const first = cache.get(li).?;
+        try cache.store(li, first.idx, first.wts);
+        const replay = cache.get(li).?;
+        try testing.expectEqualSlices(f32, wts, try sc_mod.hostF32(replay.wts));
+        const fixed = try moe_mod.routeWeightsForFixed(sc, cut.moeCtx(), li, h, replay.idx);
+        try testing.expect(fixed.local.ctx == null and fixed.logits.ctx == null);
+        const fresh = try sc_mod.hostF32(fixed.wts);
+        for (fresh, wts) |a, b| try testing.expectApproxEqRel(a, b, 1e-5);
+    }
 
     // Bit for bit against the router's own tiled product; the fused kernel against a plain product, within its rounding.
     const logits = if (exact)
@@ -4964,6 +4977,11 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
     // Active loop (`depth == 3`): both solo and joined suppress CB riding across core_start (4) and core_end (7),
     // and `activeLoopCoreEnd` returns 7.
     lp.depth = 3;
+    lp.kv_mode = .rings;
+    st.extra_rings = &.{};
+    try expectError(error.Dsv41CheckpointMismatch, dsv41_model.checkLoopRings(&st, &lp));
+    lp.kv_mode = .last;
+    try dsv41_model.checkLoopRings(&st, &lp);
     try testing.expectEqual(@as(usize, 7), dsv41_model.activeLoopCoreEnd(&m));
     try testing.expect(!dsv41_model.canNextSpecSolo(&m, &pass, 3));
     try testing.expect(!forward.canNextSpecRows(&m, 2, 3));
@@ -4971,4 +4989,37 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
     try testing.expect(!forward.canNextSpecRows(&m, 2, 6));
     try testing.expect(dsv41_model.canNextSpecSolo(&m, &pass, 4));
     try testing.expect(forward.canNextSpecRows(&m, 2, 4));
+}
+
+test "dsv41 loop: lastKvOverlapSpan and LoopRouteState CPU invariants" {
+    const t = std.testing;
+    // Decode and verify (with slack=16) never overlap prior window rows.
+    try t.expect(dsv41_model.lastKvOverlapSpan(0, 512, 2048, 2048, null) == null);
+    try t.expect(dsv41_model.lastKvOverlapSpan(1000, 512, 2048, 2048, null) == null);
+    try t.expect(dsv41_model.lastKvOverlapSpan(5000, 1, 2048, 2048, null) == null);
+    try t.expect(dsv41_model.lastKvOverlapSpan(5000, 16, 2048, 2064, null) == null);
+    try t.expect(dsv41_model.lastKvOverlapSpan(5000, 17, 2048, 2064, null) == null);
+    // Chunk exceeding slack overwrites the oldest needed window row(s).
+    const ov1 = dsv41_model.lastKvOverlapSpan(5000, 18, 2048, 2064, null).?;
+    try t.expectEqual(@as(usize, 2953), ov1.lo);
+    try t.expectEqual(@as(usize, 2954), ov1.hi);
+    const ov256 = dsv41_model.lastKvOverlapSpan(5000, 256, 2048, 2048, null).?;
+    try t.expectEqual(@as(usize, 2953), ov256.lo);
+    try t.expectEqual(@as(usize, 3208), ov256.hi);
+    // Chunk >= cap overwrites every slot, so the full prior window range must be saved.
+    const ov_full = dsv41_model.lastKvOverlapSpan(5000, 4096, 2048, 2048, null).?;
+    try t.expectEqual(@as(usize, 2953), ov_full.lo);
+    try t.expectEqual(@as(usize, 5000), ov_full.hi);
+    // Later passes read a capped window but always write modulo the physical backbone cap.
+    try t.expect(dsv41_model.lastKvOverlapSpan(20, 5, 4, 8, null) == null);
+    try t.expectEqualDeep(dsv41_model.RingOverlap{ .lo = 17, .hi = 18 }, dsv41_model.lastKvOverlapSpan(20, 6, 4, 8, null).?);
+    // Floor narrows earliest_need.
+    try t.expect(dsv41_model.lastKvOverlapSpan(5000, 18, 2048, 2064, 3000) == null);
+
+    // LoopRouteState CPU lifecycle (no Metal handles allocated, zero leaks).
+    var lr = try @import("dsv41_types.zig").LoopRouteState.init(t.allocator, .full, 4, 8);
+    defer lr.deinit(t.allocator);
+    try t.expect(lr.get(3) == null);
+    try t.expect(lr.get(4) == null);
+    try t.expect(lr.get(12) == null);
 }

@@ -1042,6 +1042,7 @@ pub const Shared = struct {
     visit: usize = 0,
     loop_window: u32 = 0,
     topk_windowed: []bool = &.{},
+    loop_route: ?*LoopRouteState = null,
 
     pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
         try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
@@ -1818,6 +1819,61 @@ pub const RouteStats = struct {
     }
 };
 
+/// Per-core-layer cached route pick from pass `q == 0` for `--loop-route-reuse full|indices`.
+pub const LoopRouteSlot = struct {
+    idx: A = none,
+    wts: A = none,
+
+    pub fn deinit(self: *LoopRouteSlot) void {
+        freeHandle(&self.idx);
+        freeHandle(&self.wts);
+    }
+};
+
+/// Ephemeral per-forward route-reuse cache owned by `runLayers` / `runLayersRows` (`defer deinit`).
+/// Only allocated when `lp.route_reuse != .off` and `lp.depth > 1`.
+pub const LoopRouteState = struct {
+    mode: loop_mod.LoopRouteReuse = .off,
+    core_start: usize = 0,
+    q: usize = 0,
+    slots: []LoopRouteSlot = &.{},
+
+    pub fn init(gpa: std.mem.Allocator, mode: loop_mod.LoopRouteReuse, core_start: usize, core_len: usize) !LoopRouteState {
+        const slots = try gpa.alloc(LoopRouteSlot, core_len);
+        @memset(slots, .{});
+        return .{ .mode = mode, .core_start = core_start, .q = 0, .slots = slots };
+    }
+
+    pub fn deinit(self: *LoopRouteState, gpa: std.mem.Allocator) void {
+        for (self.slots) |*sl| sl.deinit();
+        if (self.slots.len > 0) gpa.free(self.slots);
+        self.* = .{};
+    }
+
+    /// Saves pass-0 route picks for core layer `li`, freeing any prior handles (e.g. speculative rollback replay).
+    pub fn store(self: *LoopRouteState, li: usize, idx: A, wts: A) !void {
+        if (li < self.core_start) return;
+        const j = li - self.core_start;
+        if (j >= self.slots.len) return;
+        var next: LoopRouteSlot = .{};
+        errdefer next.deinit();
+        try store_mod.shareInto(&next.idx, idx);
+        if (self.mode == .full) try store_mod.shareInto(&next.wts, wts);
+        self.slots[j].deinit();
+        self.slots[j] = next;
+    }
+
+    pub fn get(self: *const LoopRouteState, li: usize) ?LoopRouteSlot {
+        if (li < self.core_start) return null;
+        const j = li - self.core_start;
+        if (j >= self.slots.len) return null;
+        const sl = self.slots[j];
+        if (sl.idx.ctx == null) return null;
+        if (self.mode == .full and sl.wts.ctx == null) return null;
+        return sl;
+    }
+};
+
 pub const Loop = struct {
     meta: loop_mod.Meta,
     depth: usize,
@@ -1835,6 +1891,7 @@ pub const Loop = struct {
     folded_dspark_block_size: u32 = 0,
     folded_dspark_digest: u64 = 0,
     folded_dspark_rate_n: u32 = 0,
+    content_digest: u64 = 0,
     digest: u64,
     resident_bytes: u64 = 0,
     cd_omega: f32 = 0,
@@ -1845,6 +1902,8 @@ pub const Loop = struct {
     early_exit_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     early_exit_eligible_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     ring_window: u32 = 0,
+    kv_mode: loop_mod.LoopKvMode = .rings,
+    route_reuse: loop_mod.LoopRouteReuse = .off,
     coda_sel_topk: [store_mod.max_joined_slots]?A = @splat(null),
     coda_sel_cand_i32: [store_mod.max_joined_slots]?A = @splat(null),
     coda_sel_cand_bool: [store_mod.max_joined_slots]?A = @splat(null),
@@ -1883,8 +1942,12 @@ pub const Loop = struct {
         return loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) != null;
     }
 
-    pub fn extraLayers(self: *const Loop) usize {
+    pub fn extraVisits(self: *const Loop) usize {
         return loop_mod.extraLayers(self.meta, self.depth);
+    }
+
+    pub fn extraLayers(self: *const Loop) usize {
+        return loop_mod.extraLayersWithMode(self.meta, self.depth, self.kv_mode);
     }
 };
 
@@ -2360,7 +2423,8 @@ pub const Model = struct {
         errdefer self.gpa.destroy(pf);
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
+        const multi_pass = if (self.loop) |lp| lp.depth > 1 or lp.meta.control else false;
+        pf.* = try store_mod.PassFixed.initForLoop(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self), multi_pass);
         errdefer pf.deinit();
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
@@ -2471,7 +2535,9 @@ pub const Model = struct {
     pub fn widthExact(self: *const Model) bool {
         if (!self.dspark_exact) return false;
         if (!self.widthExactLinears()) return false;
-        if (self.loop) |lp| if (lp.earlyExitActive()) return false;
+        // Within a verify chunk the earlier rows belong to the current pass. Across chunks they
+        // belong to the last completed pass, so shared rings cannot promise width-invariant logits.
+        if (self.loop) |lp| if (lp.earlyExitActive() or (lp.kv_mode == .last and lp.depth > 1)) return false;
         switch (self.experts) {
             .resident => {},
             .hook => |hk| {
