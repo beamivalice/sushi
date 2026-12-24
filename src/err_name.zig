@@ -1429,7 +1429,6 @@ pub const Known = error{
     UnsupportedPackEntry,
     UnsupportedTuneArchitecture,
     ValueMismatch,
-    VisionMatrixShape,
     WikitextChecksumMismatch,
     WikitextEntryMissing,
     WikitextFetchFailed,

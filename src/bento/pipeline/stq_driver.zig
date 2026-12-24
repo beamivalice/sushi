@@ -196,7 +196,7 @@ pub const Sums = struct {
     }
 };
 
-// ── dense trellis bank & synthetic helpers ───────────────────────────────────────────────────────────
+// ── dense trellis bank ───────────────────────────────────────────────────────────────────────────────
 
 pub const Dense = struct {
     trellis: []u16,

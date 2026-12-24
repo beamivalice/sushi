@@ -496,6 +496,23 @@ test "the arch gate text keeps the order its refusal has always listed" {
     try std.testing.expectEqualStrings("qwen4_exp, qwen4_moe, deepseek_v41, mistral5, mistral_large5", gate_text);
 }
 
+test "guest_model_types lists every enabled guest arch's model types in gate_order regardless of rank gaps" {
+    var expected: usize = 0;
+    var idx: usize = 0;
+    inline for (meta.gate_order) |t| {
+        const A = @field(meta.archs, @tagName(t));
+        if (A.guest) {
+            for (A.model_types) |m| {
+                try std.testing.expect(idx < meta.guest_model_types.len);
+                try std.testing.expectEqualStrings(m, meta.guest_model_types[idx]);
+                idx += 1;
+                expected += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(expected, meta.guest_model_types.len);
+}
+
 test "every published pack's tag names its bits per weight" {
     for (aliases()) |a| try std.testing.expect(std.math.isFinite(bitsPerWeight(a)));
 }
