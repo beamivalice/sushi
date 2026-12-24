@@ -103,6 +103,8 @@ pub const Options = struct {
     vision_codec: ?hy4.VisionCodec = null,
     /// Hy4.1-Flash only: Engram table codec (`--engram-codec sym_i8|bf16`, default `sym_i8`).
     engram_codec: ?hy4.EngramCodec = null,
+    hy4_range: ?struct { lo: u32, hi: u32 } = null,
+    identity_hessian: bool = false,
     window: format.Window = .w16,
     window_given: bool = false,
     calib: []const u8 = "",
@@ -156,7 +158,7 @@ pub const Target = enum { none, compensated };
 
 pub const Diag = struct { flag: []const u8 = "", subcommand: Subcommand = .top };
 
-const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, vision_codec, engram_codec, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
+const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, vision_codec, engram_codec, layer_range, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
 
 pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--model", .model },
@@ -171,6 +173,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--drafter-experts-k", .drafter_experts_k },
     .{ "--vision-codec", .vision_codec },
     .{ "--engram-codec", .engram_codec },
+    .{ "--layer-range", .layer_range },
     .{ "--window", .window },
     .{ "--pair1-window", .window },
     .{ "--calib", .calib },
@@ -197,7 +200,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--cpu-threads", .cpu_threads },
 };
 
-pub const switch_flags = [_][]const u8{ "--resume", "--fisher-swiglu", "--fisher-down-only", "--single-buffer", "--help", "-h" };
+pub const switch_flags = [_][]const u8{ "--resume", "--identity-hessian", "--fisher-swiglu", "--fisher-down-only", "--single-buffer", "--help", "-h" };
 
 pub const min_calib_tokens: u32 = 2048;
 pub const max_batch: u32 = 64;
@@ -277,9 +280,14 @@ pub const USAGE_PACK =
     \\                        spec1-w15, the only one the trunk serves)
     \\  --trunk-k <4|5|6>     with --trunk stq, the rate of the trunk banks in bits
     \\                        per weight (default 4); lm_head is always K6
-    \\  --drafter-k <4|5|6>   DeepSeek-V4.1 only: the rate of the
-    \\                        drafter's banks (DSpark's trunk) in bits per
-    \\                        weight (default: the trunk's rate)
+    \\  --drafter-k <4|5|6>   Drafter bits per weight for DeepSeek-V4.1 DSpark
+    \\                        (defaults to trunk rate) or Hy4.1-Flash DFly
+    \\                        (default 4, output projection fixed at 6)
+    \\  --layer-range <lo-hi> Hy4.1-Flash, inclusive 0-41 (also lo..hi).
+    \\                        Use a complete capture on each host. Assemble
+    \\                        shards and --resume without a range to finalize.
+    \\  --identity-hessian    Hy4.1-Flash only, skip required --capture for
+    \\                        testing with identity Hessians
     \\  --drafter-experts-k <K>
     \\                        DeepSeek-V4.1 only: the rate of DSpark's routed
     \\                        experts, 1.5 to 4 in steps of 0.125 (default 2)
@@ -295,9 +303,9 @@ pub const USAGE_PACK =
     \\  --calib-ids <file>    calibration token ids (little-endian u32), cut into
     \\                        the windows of --calib-windows (JSON lengths)
     \\  --calib-windows <file>
-    \\  --capture <dir>       DeepSeek-V4.1: the calib/ directory of a layer-major
+    \\  --capture <dir>       Hy4.1-Flash or DeepSeek-V4.1 layer-major
     \\                        calibration capture (rows, routes and trunk sums);
-    \\                        experts default to PAIR1, the trunk is SPEC1 at
+    \\                        DeepSeek experts default to PAIR1, trunk SPEC1 at
     \\                        --trunk-k (default 4), the head K6
     \\  --trunk <mode>        how the trunk's linears are rounded: gptq (default)
     \\                        rounds each by GPTQ on its inputs as the quantized
@@ -1360,6 +1368,10 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.fisher_swiglu = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--identity-hessian")) {
+            o.identity_hessian = true;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--single-buffer")) {
             o.double_buffer = false;
             continue;
@@ -1417,6 +1429,15 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             },
             .vision_codec => blk: {
                 o.vision_codec = std.meta.stringToEnum(hy4.VisionCodec, v) orelse break :blk true;
+                break :blk false;
+            },
+            .layer_range => blk: {
+                var parts = std.mem.splitSequence(u8, v, if (std.mem.indexOf(u8, v, "..") != null) ".." else "-");
+                if (std.mem.indexOfNone(u8, v, "0123456789.-") != null) break :blk true;
+                const lo = std.fmt.parseInt(u32, parts.first(), 10) catch break :blk true;
+                const hi = std.fmt.parseInt(u32, parts.next() orelse break :blk true, 10) catch break :blk true;
+                if (parts.next() != null or lo > hi or hi >= 42) break :blk true;
+                o.hy4_range = .{ .lo = lo, .hi = hi };
                 break :blk false;
             },
             .engram_codec => blk: {
@@ -1877,6 +1898,8 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1 or Hy4.1-Flash)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
+    if (opts.hy4_range != null and arch != .hy_v4_flash) return driverFlagRefusal("--layer-range");
+    if (opts.identity_hessian and arch != .hy_v4_flash) return driverFlagRefusal("--identity-hessian");
     if (opts.vision_codec != null and arch != .hy_v4_flash)
         return "VisionCodecHy4Only (--vision-codec sets the Hy4.1-Flash ViT codec)";
     if (opts.engram_codec != null and arch != .hy_v4_flash)
@@ -1938,7 +1961,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
 }
 
 fn driverFlagRefusal(flag: []const u8) []const u8 {
-    inline for (.{ "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens" }) |name| {
+    inline for (.{ "--layer-range", "--identity-hessian", "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens" }) |name| {
         if (std.mem.eql(u8, flag, name)) return "FlagUnsupported (" ++ name ++ " is not read by this source's arch writer; see docs/flags.md)";
     }
     unreachable;
@@ -2157,7 +2180,16 @@ fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.I
     printOut("converted {d} layers ({d} reused) and {d} DSpark stages into {s}; identity Hessians: gate/up {d}, down {d}, trunk {d}\n", .{ summary.layers_written, summary.layers_reused, summary.stages_written, opts.out, summary.gate_up_identity, summary.down_identity, summary.trunk_identity });
 }
 
+fn validateHy4Capture(opts: Options) !void {
+    if (opts.capture.len == 0 and !opts.identity_hessian) return error.CaptureMissing;
+    if (opts.capture.len != 0 and opts.identity_hessian) return error.CaptureConflict;
+}
+
 fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+    validateHy4Capture(opts) catch |err| {
+        printOut("bento pack: {s} (Hy4.1-Flash requires --capture <dir> or --identity-hessian, exclusively)\n", .{@errorName(err)});
+        return err;
+    };
     var cap_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cap_abs: []const u8 = if (opts.capture.len != 0) blk: {
         var cap = std.Io.Dir.cwd().openDir(io, opts.capture, .{}) catch |err| {
@@ -2169,7 +2201,9 @@ fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io,
     } else "";
     var only = std.ArrayList(u32).empty;
     defer only.deinit(allocator);
-    if (std.c.getenv("SUSHI_ENCODER_HY4_LAYERS")) |raw| {
+    if (opts.hy4_range) |range| {
+        for (range.lo..range.hi + 1) |l| try only.append(allocator, @intCast(l));
+    } else if (std.c.getenv("SUSHI_ENCODER_HY4_LAYERS")) |raw| {
         var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
         while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
     }
@@ -3238,4 +3272,19 @@ test "tune_cli: --eigen-swa and --which eigen-swa" {
     try t.expect(skipsMetalBoot(&write));
     try t.expectEqual(tune_types.ExportWhich.eigen_swa, (try expectParse(&write)).tune.export_which);
     try expectError(error.BadFlagValue, parseArgs(&(tune_base ++ .{ "--which", "eigen_swa" }), null));
+}
+
+test "convert cli: Hy4 distributed capture" {
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    try expectError(error.CaptureMissing, validateHy4Capture(try expectParse(&base)));
+    try validateHy4Capture(try expectParse(&(base ++ [_][]const u8{"--identity-hessian"})));
+    try expectError(error.CaptureConflict, validateHy4Capture(try expectParse(&(base ++ [_][]const u8{ "--capture", "c", "--identity-hessian" }))));
+    for ([_][]const u8{ "0-13", "14..27", "28-41" }, 0..) |range, i| {
+        const opts = try expectParse(&(base ++ [_][]const u8{ "--capture", "c", "--layer-range", range }));
+        try validateHy4Capture(opts);
+        try std.testing.expect(opts.hy4_range.?.lo == i * 14 and opts.hy4_range.?.hi == i * 14 + 13);
+        try std.testing.expect(archRefusal(opts, .deepseek_v41) != null);
+    }
+    for ([_][]const u8{ "42-42", "2-1", "0-", "1-2-3", "+0..13", "1-2_3" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--layer-range", bad }), null));
 }

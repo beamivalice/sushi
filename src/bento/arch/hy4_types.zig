@@ -70,7 +70,7 @@ pub const Options = struct {
     vision_codec: VisionCodec = .fast8,
     /// Engram table storage codec: `.sym_i8` (`U8 [rows, head_dim + 2]`, default) or `.bf16` (APFS clone).
     engram_codec: EngramCodec = .sym_i8,
-    /// Optional subset of backbone layers (timing runs): skips DFly, globals, index, and config.
+    /// Distributed selection, excluded from the revision. A partial run skips DFly, globals, index, and config.
     only_layers: ?[]const u32 = null,
     codes: Codes = .capture,
     /// Capture `calib/` directory when `codes == .capture`.

@@ -4,7 +4,7 @@
 //! - Bytes `0..head_dim`: signed `i8` codes (`clamp(rint(v / scale), -127, 127)`).
 //! - Bytes `head_dim..head_dim + 2`: little-endian `f16` row scale (`[0x1p-24, 65504.0]`, or `0.0`
 //!   with all-zero codes when `amax == 0`).
-//! - Header `__metadata__`: `{"engram_format": "sym_i8_row"}`.
+//! - Header `__metadata__`: `{"engram_format": "sym_i8_row", "pack_revision": "..."}`.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -35,7 +35,7 @@ inline fn bf16Vec8ToF32(bits: @Vector(8, u16)) @Vector(8, f32) {
     return @bitCast(u);
 }
 
-fn encodeRowBf16Impl(src_bf16: []const u16, dst_row: []u8) bool {
+fn encodeRowBf16Impl(src_bf16: []const u16, dst_row: []u8) !bool {
     const d = src_bf16.len;
     std.debug.assert(d > 0);
     std.debug.assert(dst_row.len == d + 2);
@@ -53,13 +53,14 @@ fn encodeRowBf16Impl(src_bf16: []const u16, dst_row: []u8) bool {
         const b8: @Vector(8, u16) = src_bf16[c..][0..8].*;
         const v = bf16Vec8ToF32(b8);
         const av = @abs(v);
-        const finite = @select(f32, av < inf_v, av, zero_v);
-        max_v = @max(max_v, finite);
+        if (!@reduce(.And, av < inf_v)) return error.NonFiniteEngramWeight;
+        max_v = @max(max_v, av);
     }
     var amax: f32 = @reduce(.Max, max_v);
     while (c < d) : (c += 1) {
         const v = bf16ToF32(src_bf16[c]);
-        if (std.math.isFinite(v)) amax = @max(amax, @abs(v));
+        if (!std.math.isFinite(v)) return error.NonFiniteEngramWeight;
+        amax = @max(amax, @abs(v));
     }
 
     if (amax == 0.0) {
@@ -75,8 +76,7 @@ fn encodeRowBf16Impl(src_bf16: []const u16, dst_row: []u8) bool {
     c = 0;
     while (c + 8 <= d) : (c += 8) {
         const b8: @Vector(8, u16) = src_bf16[c..][0..8].*;
-        const raw = bf16Vec8ToF32(b8);
-        const v = @select(f32, @abs(raw) < inf_v, raw, zero_v);
+        const v = bf16Vec8ToF32(b8);
         const z = v / sc_v;
         const abs_z = @min(@abs(z), max_q_v);
         // Adding/subtracting 2^23 yields IEEE round-to-nearest-even (rint) for magnitudes in [0, 127].
@@ -87,8 +87,7 @@ fn encodeRowBf16Impl(src_bf16: []const u16, dst_row: []u8) bool {
         @memcpy(dst_row[c..][0..8], &q_u8);
     }
     while (c < d) : (c += 1) {
-        const raw = bf16ToF32(src_bf16[c]);
-        const v: f32 = if (std.math.isFinite(raw)) raw else 0.0;
+        const v = bf16ToF32(src_bf16[c]);
         const z = v / sc_f32;
         const abs_z = @min(@abs(z), 127.0);
         const mag = (abs_z + 0x1p23) - 0x1p23;
@@ -102,9 +101,9 @@ fn encodeRowBf16Impl(src_bf16: []const u16, dst_row: []u8) bool {
 }
 
 /// Encodes one BF16 embedding row (`src_bf16.len == head_dim`) into a `sym_i8_row` destination
-/// slice (`dst_row.len == head_dim + 2`). Non-finite inputs are treated as `0.0`.
-pub fn encodeRowBf16(src_bf16: []const u16, dst_row: []u8) void {
-    _ = encodeRowBf16Impl(src_bf16, dst_row);
+/// slice (`dst_row.len == head_dim + 2`). Rejects non-finite weights.
+pub fn encodeRowBf16(src_bf16: []const u16, dst_row: []u8) !void {
+    _ = try encodeRowBf16Impl(src_bf16, dst_row);
 }
 
 const TensorLoc = struct {
@@ -164,13 +163,15 @@ fn readSourceHeader(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File,
     };
 }
 
-fn buildOutputHeader(allocator: std.mem.Allocator, tensor_name: []const u8, rows: u64, w_row: u32, dst_bytes: u64) ![]u8 {
+fn buildOutputHeader(allocator: std.mem.Allocator, tensor_name: []const u8, pack_revision: []const u8, rows: u64, w_row: u32, dst_bytes: u64) ![]u8 {
     const escaped_name = try std.json.Stringify.valueAlloc(allocator, tensor_name, .{});
     defer allocator.free(escaped_name);
+    const revision = try std.json.Stringify.valueAlloc(allocator, pack_revision, .{});
+    defer allocator.free(revision);
     return std.fmt.allocPrint(
         allocator,
-        "{{\"__metadata__\":{{\"engram_format\":\"{s}\"}},{s}:{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
-        .{ FORMAT_TAG, escaped_name, rows, w_row, dst_bytes },
+        "{{\"__metadata__\":{{\"engram_format\":\"{s}\",\"pack_revision\":{s}}},{s}:{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ FORMAT_TAG, revision, escaped_name, rows, w_row, dst_bytes },
     );
 }
 
@@ -181,7 +182,7 @@ const ChunkJob = struct {
     w_row: usize,
     rows: usize,
     parts: usize,
-    zeros: [MAX_WORKERS]u64 = @splat(0),
+    zeros: [MAX_WORKERS]error{NonFiniteEngramWeight}!u64 = @splat(0),
 
     fn runPart(self: *ChunkJob, part: usize) void {
         const lo = part * self.rows / self.parts;
@@ -190,13 +191,17 @@ const ChunkJob = struct {
         const d = self.head_dim;
         const wr = self.w_row;
         for (lo..hi) |r| {
-            if (encodeRowBf16Impl(self.src[r * d ..][0..d], self.dst[r * wr ..][0..wr])) zero_count += 1;
+            const zero = encodeRowBf16Impl(self.src[r * d ..][0..d], self.dst[r * wr ..][0..wr]) catch |err| {
+                self.zeros[part] = err;
+                return;
+            };
+            if (zero) zero_count += 1;
         }
         self.zeros[part] = zero_count;
     }
 };
 
-fn encodeChunk(src: []const u16, dst: []u8, rows: usize, head_dim: usize, w_row: usize, workers: usize) u64 {
+fn encodeChunk(src: []const u16, dst: []u8, rows: usize, head_dim: usize, w_row: usize, workers: usize) !u64 {
     const parts: usize = if (workers <= 1 or rows < PAR_MIN_ROWS) 1 else @min(workers, rows);
     var job: ChunkJob = .{
         .src = src,
@@ -219,7 +224,7 @@ fn encodeChunk(src: []const u16, dst: []u8, rows: usize, head_dim: usize, w_row:
         if (slot) |th| th.join() else job.runPart(p);
     }
     var total_zeros: u64 = 0;
-    for (job.zeros[0..parts]) |z| total_zeros += z;
+    for (job.zeros[0..parts]) |z| total_zeros += try z;
     return total_zeros;
 }
 
@@ -231,6 +236,7 @@ pub fn transcodeShard(
     src_path: []const u8,
     dst_path: []const u8,
     tensor_name: []const u8,
+    pack_revision: []const u8,
     workers: usize,
 ) !Stats {
     if (comptime builtin.cpu.arch.endian() != .little) return error.UnsupportedEndian;
@@ -254,19 +260,16 @@ pub fn transcodeShard(
     const dst_buf = try allocator.alloc(u8, chunk_cap * w_row);
     defer allocator.free(dst_buf);
 
-    const hdr_json = try buildOutputHeader(allocator, tensor_name, loc.rows, w_row_u32, dst_bytes);
+    const hdr_json = try buildOutputHeader(allocator, tensor_name, pack_revision, loc.rows, w_row_u32, dst_bytes);
     defer allocator.free(hdr_json);
     var hdr_len_bytes: [8]u8 = undefined;
     std.mem.writeInt(u64, &hdr_len_bytes, hdr_json.len, .little);
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{dst_path});
-    defer allocator.free(tmp_path);
-    const dst_file = try cwd.createFile(io, tmp_path, .{ .truncate = true });
-    var tmp_open = true;
-    errdefer {
-        if (tmp_open) dst_file.close(io);
-        cwd.deleteFile(io, tmp_path) catch {};
-    }
+    var parent = try cwd.openDir(io, std.fs.path.dirname(dst_path) orelse ".", .{ .iterate = true });
+    defer parent.close(io);
+    var staged = try parent.createFileAtomic(io, std.fs.path.basename(dst_path), .{ .replace = true });
+    defer staged.deinit(io);
+    const dst_file = staged.file;
 
     try dst_file.writePositionalAll(io, &hdr_len_bytes, 0);
     try dst_file.writePositionalAll(io, hdr_json, 8);
@@ -285,14 +288,15 @@ pub fn transcodeShard(
         if (try src_file.readPositionalAll(io, src_bytes_slice, src_data_start + done_rows * src_row_bytes) != in_bytes) {
             return error.TruncatedSafetensors;
         }
-        zero_rows += encodeChunk(src_buf[0 .. take * d], dst_buf[0..out_bytes], take, d, w_row, n_workers);
+        zero_rows += try encodeChunk(src_buf[0 .. take * d], dst_buf[0..out_bytes], take, d, w_row, n_workers);
         try dst_file.writePositionalAll(io, dst_buf[0..out_bytes], dst_data_start + done_rows * w_row);
         done_rows += take;
     }
 
-    dst_file.close(io);
-    tmp_open = false;
-    try cwd.rename(tmp_path, cwd, dst_path, io);
+    try dst_file.sync(io);
+    if (std.c.fsync(parent.handle) != 0) return error.SyncFailed;
+    try staged.replace(io);
+    if (std.c.fsync(parent.handle) != 0) return error.SyncFailed;
 
     return .{
         .rows = loc.rows,
@@ -315,30 +319,23 @@ fn f32ToBf16Bits(x: f32) u16 {
 test "hy4_engram_i8: encodeRowBf16 handles zero rows, non-finite inputs, and tiny/huge scales" {
     var src_zero: [96]u16 = @splat(0);
     var dst_zero: [98]u8 = @splat(0xaa);
-    try testing.expect(encodeRowBf16Impl(&src_zero, &dst_zero));
+    try testing.expect(try encodeRowBf16Impl(&src_zero, &dst_zero));
     try testing.expect(std.mem.allEqual(u8, &dst_zero, 0));
 
-    // Non-finite inputs are ignored cleanly so valid entries still encode finite.
-    var src_nf: [12]u16 = @splat(0);
-    src_nf[0] = 0x7fc0; // NaN
-    src_nf[1] = 0x7f80; // +Inf
-    src_nf[2] = 0xff80; // -Inf
-    src_nf[3] = f32ToBf16Bits(1.0);
-    src_nf[4] = f32ToBf16Bits(-0.5);
-    var dst_nf: [14]u8 = undefined;
-    encodeRowBf16(&src_nf, &dst_nf);
-    const sc_nf: f16 = @bitCast(std.mem.readInt(u16, dst_nf[12..14], .little));
-    try testing.expect(std.math.isFinite(sc_nf) and sc_nf > 0);
-    try testing.expectEqual(@as(i8, 0), @as(i8, @bitCast(dst_nf[0])));
-    try testing.expectEqual(@as(i8, 0), @as(i8, @bitCast(dst_nf[1])));
-    try testing.expectEqual(@as(i8, 0), @as(i8, @bitCast(dst_nf[2])));
-    try testing.expectEqual(@as(i8, 127), @as(i8, @bitCast(dst_nf[3])));
+    for ([_]u16{ 0x7fc0, 0x7f80, 0xff80 }) |bits| {
+        for ([_]usize{ 0, 11 }) |lane| {
+            var src_nf: [12]u16 = @splat(0);
+            src_nf[lane] = bits;
+            var dst_nf: [14]u8 = undefined;
+            if (encodeRowBf16(&src_nf, &dst_nf)) return error.TestExpectedError else |err| try testing.expectEqual(error.NonFiniteEngramWeight, err);
+        }
+    }
 
     // Huge magnitude clamps scale to f16 max (65504.0) and codes to ±127 without Inf/NaN.
     var src_huge: [10]u16 = @splat(f32ToBf16Bits(1e12));
     src_huge[1] = f32ToBf16Bits(-1e12);
     var dst_huge: [12]u8 = undefined;
-    encodeRowBf16(&src_huge, &dst_huge);
+    try encodeRowBf16(&src_huge, &dst_huge);
     const sc_huge: f16 = @bitCast(std.mem.readInt(u16, dst_huge[10..12], .little));
     try testing.expectEqual(@as(f16, 65504.0), sc_huge);
     try testing.expectEqual(@as(i8, 127), @as(i8, @bitCast(dst_huge[0])));
@@ -354,7 +351,7 @@ test "hy4_engram_i8: transcodeShard produces valid sym_i8_row safetensors with >
 
     var td = testing.tmpDir(.{});
     defer td.cleanup();
-    var path_buf: [512]u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
     const src_path = try std.fmt.allocPrint(gpa, "{s}/src.safetensors", .{dir});
     defer gpa.free(src_path);
@@ -394,7 +391,8 @@ test "hy4_engram_i8: transcodeShard produces valid sym_i8_row safetensors with >
     try src_file.writePositionalAll(io, std.mem.sliceAsBytes(src_bf16), 8 + src_hdr.len);
     src_file.close(io);
 
-    const stats = try transcodeShard(gpa, io, src_path, dst_path, name, 4);
+    try td.dir.writeFile(io, .{ .sub_path = "dst.safetensors.tmp", .data = "occupied" });
+    const stats = try transcodeShard(gpa, io, src_path, dst_path, name, "test-rev", 4);
     try testing.expectEqual(@as(u64, rows), stats.rows);
     try testing.expectEqual(@as(u32, d), stats.head_dim);
     try testing.expectEqual(@as(u32, d + 2), stats.w_row);
@@ -402,6 +400,17 @@ test "hy4_engram_i8: transcodeShard produces valid sym_i8_row safetensors with >
     try testing.expectEqual(@as(u64, rows * (d + 2)), stats.dst_bytes);
     try testing.expectEqual(@as(u64, 2), stats.zero_rows);
 
+    // A failure in the last worker must leave the published shard intact.
+    const bad = try std.Io.Dir.cwd().openFile(io, src_path, .{ .mode = .write_only });
+    defer bad.close(io);
+    try bad.writePositionalAll(io, &.{ 0x80, 0x7f }, 8 + src_hdr.len + src_bf16.len * 2 - 2);
+    if (transcodeShard(gpa, io, src_path, dst_path, name, "replacement", 4)) |_| {
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.NonFiniteEngramWeight, err);
+
+    const stale = try td.dir.readFileAlloc(io, "dst.safetensors.tmp", gpa, .limited(16));
+    defer gpa.free(stale);
+    try testing.expectEqualStrings("occupied", stale);
     const dst_bytes = try std.Io.Dir.cwd().readFileAlloc(io, dst_path, gpa, .limited(16 << 20));
     defer gpa.free(dst_bytes);
     const dst_hdr_len: usize = @intCast(std.mem.readInt(u64, dst_bytes[0..8], .little));
@@ -409,6 +418,7 @@ test "hy4_engram_i8: transcodeShard produces valid sym_i8_row safetensors with >
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, dst_hdr_raw, .{});
     defer parsed.deinit();
     const meta = parsed.value.object.get("__metadata__").?.object;
+    try testing.expectEqualStrings("test-rev", meta.get("pack_revision").?.string);
     try testing.expectEqualStrings(FORMAT_TAG, meta.get("engram_format").?.string);
     const tmeta = parsed.value.object.get(name).?.object;
     try testing.expectEqualStrings("U8", tmeta.get("dtype").?.string);

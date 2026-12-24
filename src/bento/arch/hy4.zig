@@ -3,13 +3,14 @@
 //! Calls `../codecs/call.zig` (`metal_search`, `quantize`, `pair_search`, `encode`) and therefore
 //! inherits `#1444` P1+P2 (`svh` refit + outlier-tile `g_scale` v2 + FP64 Cholesky guard) directly.
 //!
+//! Both recipes default to FAST8 vision and sym_i8_row Engram. Use --engram-codec bf16 for APFS clones.
 //! Supports both target release recipes:
 //! - **4bpw uniform:** `SPEC1 K6` trunk/lm_head/embed (`--trunk-k 6`), `PAIR1 K4` uniform experts
 //!   (`--expert-codebook pair1 --experts-k 4`), `--drafter-k 4` (`out_proj` at K6), `FAST8` ViT
-//!   (default `--vision-codec fast8`; `--vision-codec bf16` opt-out), APFS `clonefile` BF16 Engram.
+//!   (default `--vision-codec fast8`; `--vision-codec bf16` opt-out), default `sym_i8_row` Engram.
 //! - **2.25bpw 3-group Robust Fisher:** `SPEC1 K5` trunk/lm_head/embed (`--trunk-k 5`),
 //!   `PAIR1` 3-group experts (`k = 2.0 / 2.25 / 2.5`) via `--rate-plan` (or `use_default_3group`),
-//!   `--drafter-k 4` (`out_proj` at K6), `FAST8` ViT, APFS `clonefile` BF16 Engram.
+//!   `--drafter-k 4` (`out_proj` at K6), `FAST8` ViT, default `sym_i8_row` Engram.
 const std = @import("std");
 const host = @import("tensor_host");
 const api = @import("sushi_trellis");
@@ -261,27 +262,40 @@ fn fillSynthExpertBank(a: std.mem.Allocator, seed_key: []const u8, seed: u64, ex
     return .{ .trellis = trellis, .suh = suh, .svh = svh };
 }
 
-fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, dense_layers: u32, layers: []const u32) ![32]u8 {
-    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
-    defer dir.close(io);
-    const sorted = try a.dupe(u32, layers);
-    defer a.free(sorted);
-    std.mem.sortUnstable(u32, sorted, {}, std.sort.asc(u32));
+fn captureRows(io: std.Io, dir: std.Io.Dir, layer: usize, buf: []u8) !struct { name: []const u8, bf16: bool } {
+    var alt: [std.fs.max_path_bytes]u8 = undefined;
+    const bf = try std.fmt.bufPrint(buf, "mlp-in-{d:0>2}.bf16", .{layer});
+    const fp = try std.fmt.bufPrint(&alt, "mlp-in-{d:0>2}.f32", .{layer});
+    const has_bf = drv.exists(io, dir, bf);
+    const has_fp = drv.exists(io, dir, fp);
+    if (has_bf and has_fp) return error.CaptureRowsAmbiguous;
+    if (has_bf) return .{ .name = bf, .bf16 = true };
+    if (!has_fp) return error.CaptureFileMissing;
+    @memcpy(buf[0..fp.len], fp);
+    return .{ .name = buf[0..fp.len], .bf16 = false };
+}
+
+fn captureDigest(a: std.mem.Allocator, io: std.Io, opts: *const Options, dense_layers: u32, layer_count: u32) ![32]u8 {
+    const cwd = std.Io.Dir.cwd();
+    var capture = if (opts.codes == .capture) try cwd.openDir(io, opts.capture_dir, .{}) else null;
+    defer if (capture) |*dir| dir.close(io);
+    var fisher_dir = if (opts.fisher_dir) |path| try cwd.openDir(io, path, .{}) else null;
+    defer if (fisher_dir) |*fd| fd.close(io);
     const chunk = try a.alloc(u8, 4 << 20);
     defer a.free(chunk);
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var nb: [64]u8 = undefined;
-    try drv.hashCaptureFile(io, dir, "trunk-head.safetensors", &h, chunk);
-    for (sorted) |l| {
+    var nb: [std.fs.max_path_bytes]u8 = undefined;
+    if (capture) |dir| try drv.hashCaptureFile(io, dir, "trunk-head.safetensors", &h, chunk);
+    for (0..layer_count) |l| {
+        if (l >= dense_layers) {
+            if (fisher_dir) |fd| try drv.hashCaptureFile(io, fd, try std.fmt.bufPrint(&nb, "fisher-{d:0>2}.npz", .{l}), &h, chunk);
+        }
+        const dir = capture orelse continue;
         try drv.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "trunk-{d:0>2}.safetensors", .{l}), &h, chunk);
         if (l >= dense_layers) {
             try drv.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "route-{d:0>2}.u16", .{l}), &h, chunk);
-            const bf = try std.fmt.bufPrint(&nb, "mlp-in-{d:0>2}.bf16", .{l});
-            if (drv.exists(io, dir, bf)) {
-                try drv.hashCaptureFile(io, dir, bf, &h, chunk);
-            } else {
-                try drv.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "mlp-in-{d:0>2}.f32", .{l}), &h, chunk);
-            }
+            const rows = try captureRows(io, dir, l, &nb);
+            try drv.hashCaptureFile(io, dir, rows.name, &h, chunk);
         }
     }
     var out: [32]u8 = undefined;
@@ -289,16 +303,52 @@ fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, dens
     return out;
 }
 
+// Mirror quantize.envDefaultOn across the codec unit boundary.
+fn refitSetting(name: [*:0]const u8) bool {
+    const value = std.mem.span(std.c.getenv(name) orelse return true);
+    for ([_][]const u8{ "0", "false", "off", "no" }) |off|
+        if (std.ascii.eqlIgnoreCase(value, off)) return false;
+    return true;
+}
+
 fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index: []const u8, cap_digest: []const u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
     var num_buf: [64]u8 = undefined;
     h.update(opts.version);
-    h.update("|hy41|");
+    h.update("|hy41-v2|");
+    h.update(@tagName(opts.factor_precision));
+    h.update(hessians.gramTag());
+    const max_rows = if (std.c.getenv("SUSHI_ENCODER_HESSIAN_MAX_ROWS")) |raw| std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0 else 0;
+    var settings: [256]u8 = undefined;
+    h.update(try std.fmt.bufPrint(&settings, "|rows={d}|svh={}|gscale={}|tf32={}|batch={d}|", .{
+        max_rows, refitSetting("SUSHI_BENTO_SVH_REFIT"), refitSetting("SUSHI_BENTO_GSCALE_V2"), hessians.allowTf32(), opts.batch,
+    }));
+    // Search overrides can change the selected codes even with identical rates and inputs.
+    for ([_][:0]const u8{
+        "SUSHI_ENCODER_SHARE_GATE_UP_SUH", "SUSHI_ENCODER_PAIR1_BEAM",       "SUSHI_ENCODER_PAIR1_BEAM_COLD",
+        "SUSHI_ENCODER_PAIR1_FP16",        "SUSHI_ENCODER_PAIR1_LANES",      "SUSHI_ENCODER_PAIR1_INDIRECT_FB",
+        "SUSHI_ENCODER_PAIR1_SCALE_FAST",  "SUSHI_ENCODER_PAIR1_SPHERE",     "SUSHI_ENCODER_PAIR1_WAVA",
+        "SUSHI_ENCODER_SPEC1_PULL",        "SUSHI_ENCODER_SPEC1_SCALE_FAST", "SUSHI_ENCODER_SPEC1_WAVA",
+    }) |name| {
+        const value = std.c.getenv(name.ptr) orelse continue;
+        h.update(name);
+        h.update("=");
+        h.update(std.mem.span(value));
+        h.update("\x00");
+    }
+    if (opts.fisher_dir != null) {
+        h.update("|fisher|");
+        h.update(try opts.fisher_config.resumeTag(&settings));
+    }
+    h.update(codebook_tables.tables[trunk_dec.table.?].name);
     h.update(opts.codes.hessian());
     h.update(opts.rate.kText(&k_buf));
+    h.update("|");
     h.update(opts.trunk_rate.kText(&k_buf));
+    h.update("|");
     h.update(opts.drafterRate().kText(&k_buf));
+    h.update("|");
     h.update(opts.drafter_out_proj_rate.kText(&k_buf));
     h.update(@tagName(opts.expert_dec.codebook));
     h.update(@tagName(opts.expert_dec.window));
@@ -391,7 +441,7 @@ fn buildConfig(
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
-fn checkEngramI8Reusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file: []const u8, tensor_name: []const u8, rows: u64, w_row: u64) !bool {
+fn checkEngramI8Reusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file: []const u8, tensor_name: []const u8, rows: u64, w_row: u64, revision: []const u8) !bool {
     if (!try drv.validateShardFile(a, io, out, file)) return false;
     var f = try out.openFile(io, file, .{});
     defer f.close(io);
@@ -407,6 +457,8 @@ fn checkEngramI8Reusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file
     if (parsed.value != .object) return false;
     const meta_v = parsed.value.object.get("__metadata__") orelse return false;
     if (meta_v != .object) return false;
+    const rev = meta_v.object.get("pack_revision") orelse return error.ResumeRevisionMismatch;
+    if (rev != .string or !std.mem.eql(u8, rev.string, revision)) return error.ResumeRevisionMismatch;
     const fmt_v = meta_v.object.get("engram_format") orelse return false;
     if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, hy4_engram_i8.FORMAT_TAG)) return false;
     const tv = parsed.value.object.get(tensor_name) orelse return false;
@@ -416,7 +468,13 @@ fn checkEngramI8Reusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file
     const sh = tv.object.get("shape") orelse return false;
     if (sh != .array or sh.array.items.len != 2) return false;
     if (sh.array.items[0] != .integer or sh.array.items[1] != .integer) return false;
-    return sh.array.items[0].integer == @as(i64, @intCast(rows)) and sh.array.items[1].integer == @as(i64, @intCast(w_row));
+    if (sh.array.items[0].integer != rows or sh.array.items[1].integer != w_row) return false;
+    const offsets = tv.object.get("data_offsets") orelse return false;
+    if (offsets != .array or offsets.array.items.len != 2) return false;
+    const bounds = offsets.array.items;
+    const expected = std.math.mul(u64, rows, w_row) catch return false;
+    return bounds[0] == .integer and bounds[0].integer == 0 and bounds[1] == .integer and
+        bounds[1].integer == expected and (try f.stat(io)).size - 8 - hdr_len == expected;
 }
 
 fn transcodeEngramSymI8(
@@ -448,7 +506,7 @@ fn transcodeEngramSymI8(
         const rows: u64 = loc.shape[0];
         const w_row: u64 = loc.shape[1] + 2;
         const expected_bytes = rows * w_row;
-        const reusable = opts.resuming and try checkEngramI8Reusable(a, io, out_dir, dst_name, tensor_name, rows, w_row);
+        const reusable = opts.resuming and try checkEngramI8Reusable(a, io, out_dir, dst_name, tensor_name, rows, w_row, summary.revision());
         if (reusable) {
             summary.units_resumed += 1;
             extra_bytes += expected_bytes;
@@ -458,7 +516,7 @@ fn transcodeEngramSymI8(
             const dst_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ opts.out_dir, dst_name });
             defer a.free(dst_path);
             drv.say(sink, "hy4.1 Engram sym_i8_row ({s})", .{dst_name});
-            const stats = try hy4_engram_i8.transcodeShard(a, io, src_path, dst_path, tensor_name, workers);
+            const stats = try hy4_engram_i8.transcodeShard(a, io, src_path, dst_path, tensor_name, summary.revision(), workers);
             extra_bytes += stats.dst_bytes;
             summary.bytes_written += stats.dst_bytes;
         }
@@ -510,10 +568,8 @@ fn cloneEngram(
     return extra_bytes;
 }
 
-fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, cfg: *const hy4_config.Config, capture_dir: []const u8, layers: []const u32, check_head: bool) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
-    defer dir.close(io);
-    var nb: [128]u8 = undefined;
+fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, capture_dir: []const u8, layers: []const u32, check_head: bool) !void {
+    var nb: [std.fs.max_path_bytes]u8 = undefined;
     if (check_head) {
         const hp = try std.fmt.bufPrint(&nb, "{s}/trunk-head.safetensors", .{capture_dir});
         var h_sums = try drv.Sums.open(a, io, hp);
@@ -525,16 +581,6 @@ fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.Safetensors
         const tp = try std.fmt.bufPrint(&nb, "{s}/trunk-{d:0>2}.safetensors", .{ capture_dir, l });
         var sums = try drv.Sums.open(a, io, tp);
         defer sums.deinit(a);
-        if (l >= cfg.dense_layers) {
-            const rp = try std.fmt.bufPrint(&nb, "route-{d:0>2}.u16", .{l});
-            if (!drv.exists(io, dir, rp)) return error.CaptureFileMissing;
-            const bf = try std.fmt.bufPrint(&nb, "mlp-in-{d:0>2}.bf16", .{l});
-            const f32f = try std.fmt.bufPrint(&nb, "mlp-in-{d:0>2}.f32", .{l});
-            const has_bf = drv.exists(io, dir, bf);
-            const has_f32 = drv.exists(io, dir, f32f);
-            if (has_bf and has_f32) return error.CaptureRowsAmbiguous;
-            if (!has_bf and !has_f32) return error.CaptureFileMissing;
-        }
         var it = src.tensors.iterator();
         while (it.next()) |e| {
             const name = e.key_ptr.*;
@@ -660,12 +706,14 @@ fn convertExpertsLayer(
         const route_path = try std.fmt.bufPrint(&rp, "{s}/route-{d:0>2}.u16", .{ opts.capture_dir, layer });
         const ids = try drv.readRoutes(a, io, route_path, g.experts);
         defer a.free(ids);
+        if (ids.len == 0 or cfg.top_k == 0 or ids.len % cfg.top_k != 0) return error.CaptureRowsMismatch;
         const tokens = ids.len / cfg.top_k;
         var xp: [std.fs.max_path_bytes]u8 = undefined;
-        const bf_path = try std.fmt.bufPrint(&xp, "{s}/mlp-in-{d:0>2}.bf16", .{ opts.capture_dir, layer });
-        const is_bf16 = drv.exists(io, std.Io.Dir.cwd(), bf_path);
-        const rows_path = if (is_bf16) bf_path else try std.fmt.bufPrint(&xp, "{s}/mlp-in-{d:0>2}.f32", .{ opts.capture_dir, layer });
-        var x = try drv.fileMatrix(a, rows_path, tokens, g.latent, if (is_bf16) .bf16 else .f32);
+        var dir = try std.Io.Dir.cwd().openDir(io, opts.capture_dir, .{});
+        defer dir.close(io);
+        const rows = try captureRows(io, dir, layer, &rp);
+        const rows_path = try std.fmt.bufPrint(&xp, "{s}/{s}", .{ opts.capture_dir, rows.name });
+        var x = try drv.fileMatrix(a, rows_path, tokens, g.latent, if (rows.bf16) .bf16 else .f32);
         defer x.deinit();
         var rh = try hessians.RowsHessians.init(a, src, layer, false, geom, x.view(), ids, cfg.top_k);
         defer rh.deinit();
@@ -870,12 +918,12 @@ fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     defer if (opts.only_layers == null) a.free(layers);
     for (layers) |layer| if (layer >= cfg.layers) return error.LayerOutOfRange;
 
-    var cap_digest: [32]u8 = undefined;
-    if (opts.codes == .capture) {
-        try checkCapture(a, io, &src, &cfg, opts.capture_dir, layers, opts.only_layers == null);
-        cap_digest = try captureDigest(a, io, opts.capture_dir, cfg.dense_layers, layers);
-    }
-    const revision = try revisionId(&summary.pack_revision, &opts, conf.raw, index_raw, if (opts.codes == .capture) &cap_digest else "");
+    if (opts.codes == .capture) try checkCapture(a, io, &src, opts.capture_dir, layers, opts.only_layers == null);
+    const cap_digest = if (opts.codes == .capture or opts.fisher_dir != null)
+        try captureDigest(a, io, &opts, cfg.dense_layers, cfg.layers)
+    else
+        null;
+    const revision = try revisionId(&summary.pack_revision, &opts, conf.raw, index_raw, if (cap_digest) |*digest| digest else "");
     summary.pack_revision_len = revision.len;
 
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
@@ -903,7 +951,7 @@ fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         try convertExpertsLayer(a, io, out, &src, &cfg, layer, classes, &opts, revision, &summary);
     }
 
-    var nb: [64]u8 = undefined;
+    var nb: [std.fs.max_path_bytes]u8 = undefined;
     for (layers, perms) |layer, perm| {
         const file = try layerTrunkFile(&nb, layer);
         drv.say(sink, "hy4.1 trunk layer {d}/{d}", .{ layer + 1, cfg.layers });
@@ -1003,5 +1051,93 @@ test "hy4_bento: vision_codec fast8 vs bf16, engram_codec sym_i8 vs bf16, revisi
         const out_proj_loc: source.TensorLoc = .{ .shard_idx = 0, .dtype = &bf16_dt, .shape = &out_sh, .start = 0, .end = 0, .data_start = 0 };
         try t.expectEqual(Form.trunk_bank, formOf(census.Role.dfly2, "model.dfly_layers.logit_correction.out_proj.weight", out_proj_loc, .fast8));
         try t.expectEqual(dfly_out_proj_rate.n, bankRate("model.dfly_layers.logit_correction.out_proj.weight", &opts_default).n);
+    }
+}
+
+test "hy4_bento: Hy4 distributed capture" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    var opts: Options = .{ .model_dir = "m", .out_dir = "o", .capture_dir = path[0..try tmp.dir.realPath(io, &path)] };
+    var layers: [42]u32 = undefined;
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-head.safetensors", .data = "h" });
+    for (&layers, 0..) |*l, i| {
+        l.* = @intCast(i);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "trunk-{d:0>2}.safetensors", .{i}), .data = "t" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-41.u16", .data = "r" });
+    const expectError = @import("../core/test_expect.zig").expectError;
+    try expectError(error.CaptureFileMissing, captureDigest(t.allocator, io, &opts, 41, layers.len));
+    var rows_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try expectError(error.CaptureFileMissing, captureRows(io, tmp.dir, 41, &rows_buf));
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-41.bf16", .data = "b" });
+    try t.expect((try captureRows(io, tmp.dir, 41, &rows_buf)).bf16);
+    const digest = try captureDigest(t.allocator, io, &opts, 41, layers.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-41.f32", .data = "f" });
+    try expectError(error.CaptureRowsAmbiguous, captureRows(io, tmp.dir, 41, &rows_buf));
+    try expectError(error.CaptureRowsAmbiguous, captureDigest(t.allocator, io, &opts, 41, layers.len));
+    try tmp.dir.deleteFile(io, "mlp-in-41.bf16");
+    var buf: [64]u8 = undefined;
+    try t.expect(!(try captureRows(io, tmp.dir, 41, &rows_buf)).bf16);
+    const fp_digest = try captureDigest(t.allocator, io, &opts, 41, layers.len);
+    try t.expect(!std.mem.eql(u8, &digest, &fp_digest));
+    opts.resuming = true;
+    const full = try revisionId(&buf, &opts, "", "", &fp_digest);
+    opts.resuming = false;
+    for (0..3) |i| {
+        opts.only_layers = layers[i * 14 ..][0..14];
+        var other: [64]u8 = undefined;
+        try t.expectEqualStrings(full, try revisionId(&other, &opts, "", "", &try captureDigest(t.allocator, io, &opts, 41, layers.len)));
+    }
+    var changed: [64]u8 = undefined;
+    opts.factor_precision = .f32;
+    try t.expect(!std.mem.eql(u8, full, try revisionId(&changed, &opts, "", "", &fp_digest)));
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-00.safetensors", .data = "x" });
+    const updated = try captureDigest(t.allocator, io, &opts, 41, layers.len);
+    try t.expect(!std.mem.eql(u8, &fp_digest, &updated));
+}
+
+test "hy4_bento: Hy4 distributed capture requires an exact Engram revision" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const header =
+        \\{"__metadata__":{"engram_format":"sym_i8_row","pack_revision":"abc"},"table":{"dtype":"U8","shape":[1,3],"data_offsets":[0,3]}}
+    ;
+    var bytes: [8 + header.len + 3]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+    @memcpy(bytes[8..][0..header.len], header);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "table", .data = &bytes });
+    try t.expect(try checkEngramI8Reusable(t.allocator, t.io, tmp.dir, "table", "table", 1, 3, "abc"));
+    try @import("../core/test_expect.zig").expectError(error.ResumeRevisionMismatch, checkEngramI8Reusable(t.allocator, t.io, tmp.dir, "table", "table", 1, 3, "ab"));
+    bytes[8 + header.len - 4] = '2';
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "table", .data = &bytes });
+    try t.expect(!try checkEngramI8Reusable(t.allocator, t.io, tmp.dir, "table", "table", 1, 3, "abc"));
+}
+
+test "hy4_bento: revision binds Hessian and codec overrides" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const opts: Options = .{ .model_dir = "m", .out_dir = "o" };
+    for ([_][*:0]const u8{ "SUSHI_ENCODER_CPU_HESSIAN", "SUSHI_ENCODER_HESSIAN_MAX_ROWS", "SUSHI_BENTO_SVH_REFIT", "SUSHI_BENTO_GSCALE_V2", "SUSHI_ENCODER_PAIR1_FP16", "SUSHI_ENCODER_SPEC1_SCALE_FAST" }) |name| {
+        const saved = if (std.c.getenv(name)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved) |v| {
+            _ = env.setenv(name, v, 1);
+            t.allocator.free(v);
+        } else {
+            _ = env.unsetenv(name);
+        };
+        var a: [64]u8 = undefined;
+        var b: [64]u8 = undefined;
+        try t.expect(env.setenv(name, "0", 1) == 0);
+        const off = try revisionId(&a, &opts, "", "", "");
+        try t.expect(env.setenv(name, "1", 1) == 0);
+        try t.expect(!std.mem.eql(u8, off, try revisionId(&b, &opts, "", "", "")));
     }
 }
