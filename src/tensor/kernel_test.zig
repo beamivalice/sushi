@@ -647,3 +647,84 @@ test "kernel: launchInPlace and launchPrecompiledInPlace refuse non-sole persist
     const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(sum)));
     try testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, got);
 }
+
+test "kernel: sushi_trellis_bench_link keeps dep read live across bf16/f16/u32 and guards LEN==1" {
+    try mlx.requireGpu();
+    const def = try Def.createPrecompiled("sushi_trellis_bench_link", &.{ "a", "d" }, &.{"out"}, &.{}, true);
+    defer def.destroy();
+
+    // 1. LEN == 1 with u32 dep: sentinel 64768 negates a[0] without OOB a[1]; non-sentinel copies a[0].
+    {
+        const a_vals = [_]f32{3.5};
+        const d_hit_vals = [_]u32{64768};
+        const d_miss_vals = [_]u32{7};
+        const a = try core.fromHost(std.mem.sliceAsBytes(&a_vals), .float32, &.{1});
+        defer core.release(a);
+        const d_hit = try core.fromHost(std.mem.sliceAsBytes(&d_hit_vals), .uint32, &.{1});
+        defer core.release(d_hit);
+        const d_miss = try core.fromHost(std.mem.sliceAsBytes(&d_miss_vals), .uint32, &.{1});
+        defer core.release(d_miss);
+
+        var cfg: Config = .{ .grid = .{ 1, 1, 1 }, .group = .{ 256, 1, 1 } };
+        try cfg.addOutput(&.{1}, .float32);
+        try cfg.addTemplate("LEN", .{ .int = 1 });
+
+        var out_hit: [1]*Tensor = undefined;
+        try launch(def, &.{ a, d_hit }, &cfg, &out_hit);
+        defer core.release(out_hit[0]);
+        var out_miss: [1]*Tensor = undefined;
+        try launch(def, &.{ a, d_miss }, &cfg, &out_miss);
+        defer core.release(out_miss[0]);
+
+        try core.sync();
+        try testing.expectEqual(@as(f32, -3.5), std.mem.bytesAsSlice(f32, try core.hostBytes(out_hit[0]))[0]);
+        try testing.expectEqual(@as(f32, 3.5), std.mem.bytesAsSlice(f32, try core.hostBytes(out_miss[0]))[0]);
+    }
+
+    // 2. Non-256-aligned LEN == 300 with bf16/f16 dep buffers proves LLVM keeps d[0] live on narrow floats.
+    {
+        const len: usize = 300;
+        var a_host: [len]u16 = undefined;
+        for (&a_host, 0..) |*v, idx| {
+            const f: f32 = @floatFromInt(idx + 1);
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const a = try core.fromHost(std.mem.sliceAsBytes(&a_host), .bfloat16, &.{@intCast(len)});
+        defer core.release(a);
+
+        // 64768.0f: exact bf16 0x477D and exact f16 0x7BE8.
+        const d_bf_hit_val = [_]u16{0x477D};
+        const d_f16_hit_val = [_]u16{0x7BE8};
+        const d_bf_miss_val = [_]u16{0x3F80};
+        const d_bf_hit = try core.fromHost(std.mem.sliceAsBytes(&d_bf_hit_val), .bfloat16, &.{1});
+        defer core.release(d_bf_hit);
+        const d_f16_hit = try core.fromHost(std.mem.sliceAsBytes(&d_f16_hit_val), .float16, &.{1});
+        defer core.release(d_f16_hit);
+        const d_bf_miss = try core.fromHost(std.mem.sliceAsBytes(&d_bf_miss_val), .bfloat16, &.{1});
+        defer core.release(d_bf_miss);
+
+        var cfg: Config = .{ .grid = .{ @intCast(len), 1, 1 }, .group = .{ 256, 1, 1 } };
+        try cfg.addOutput(&.{@intCast(len)}, .bfloat16);
+        try cfg.addTemplate("LEN", .{ .int = @intCast(len) });
+
+        var out_bf_hit: [1]*Tensor = undefined;
+        try launch(def, &.{ a, d_bf_hit }, &cfg, &out_bf_hit);
+        defer core.release(out_bf_hit[0]);
+        var out_f16_hit: [1]*Tensor = undefined;
+        try launch(def, &.{ a, d_f16_hit }, &cfg, &out_f16_hit);
+        defer core.release(out_f16_hit[0]);
+        var out_miss: [1]*Tensor = undefined;
+        try launch(def, &.{ a, d_bf_miss }, &cfg, &out_miss);
+        defer core.release(out_miss[0]);
+
+        try core.sync();
+        const got_bf: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(out_bf_hit[0])));
+        const got_f16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(out_f16_hit[0])));
+        const got_miss: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(out_miss[0])));
+        try testing.expectEqual(a_host[1], got_bf[0]);
+        try testing.expectEqual(a_host[1], got_f16[0]);
+        try testing.expectEqualSlices(u16, a_host[1..], got_bf[1..]);
+        try testing.expectEqualSlices(u16, a_host[1..], got_f16[1..]);
+        try testing.expectEqualSlices(u16, &a_host, got_miss);
+    }
+}

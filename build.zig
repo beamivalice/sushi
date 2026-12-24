@@ -1032,7 +1032,7 @@ pub fn build(b: *std.Build) void {
     ubench_step.dependOn(&install_ubench_metallib.step);
     const ubench_mr = if (optimize == .fast) metallib_resolve_ubench_obj else null;
     const ubench_su = if (optimize == .fast) shared_units else null;
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, ubench_su, ubench_mr, target, strip_opt, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, native_shims.volume_space, ubench_su, ubench_mr, target, strip_opt, macos_sdk_frameworks), .{}).step);
 
     addLiteGpuTest(b, check_step, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
 
@@ -2513,6 +2513,7 @@ fn addUbench(
     archs: []const []const u8,
     engine_tree: *const engine_digest.TreeHashes,
     tp_shim: TpShim,
+    volume_space: *std.Build.Step.Compile,
     shared_units: ?SharedUnits,
     metallib_resolve_ubench_obj: ?*std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
@@ -2537,7 +2538,10 @@ fn addUbench(
         o.addOption(bool, "unit_local_engram", false);
         o.addOption(bool, "unit_local_media", false);
         o.addOption(bool, "unit_local_kv_cache_io", false);
-        o.addOption(bool, "unit_local_expert_io_tp", false);
+        // Keep `expert_io_tp` local because `unit_local_trellis = true` (no `trellis.o`), so
+        // `expert_io_tp.o` would have unresolved `_sushi_trellis_*` externs; `test_units_host`
+        // exports `_sushi_expert_io_tp_*` locally for `engram.o`.
+        o.addOption(bool, "unit_local_expert_io_tp", true);
         o.addOption(bool, "unit_local_bento_codecs", true);
         o.addOption(bool, "unit_local_scheduler", true);
         o.addOption(bool, "unit_local_model_load_billing", true);
@@ -2606,6 +2610,7 @@ fn addUbench(
         },
     }));
     linkApple(mod, macos_sdk_frameworks);
+    mod.linkLibrary(volume_space);
     attachTpShim(mod, tp_shim);
     if (use_units) {
         const su = shared_units.?;
@@ -2614,7 +2619,6 @@ fn addUbench(
         mod.addObject(su.engram);
         mod.addObject(su.media);
         mod.addObject(su.kv_cache_io);
-        mod.addObject(su.expert_io_tp);
         mod.addObject(su.shared_cells);
         mod.addObject(metallib_resolve_ubench_obj.?);
     } else if (metallib_resolve_ubench_obj) |mr| {
