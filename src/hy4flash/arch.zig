@@ -7,14 +7,15 @@ const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
 const config_file = @import("hy4_config.zig");
+const hy4_state = @import("hy4_state.zig");
 const Trunk = trunk.Trunk;
 
-pub const model_types = chat.model_types;
+pub const model_types = @import("../arch/meta.zig").archs.hy4flash.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 
 pub fn kvBytesPerToken(config: *const Config) ?u64 {
-    const c = config.hy4flash orelse return null;
-    return bill.latentBytesPerToken(&c);
+    const c = config_file.ofPtr(config) orelse return null;
+    return bill.latentBytesPerToken(c);
 }
 
 /// The SSD namespace of Hy4.1's stored points (`sym_i8_gs16` / BF16, zero `c_biases` plane).
@@ -37,7 +38,6 @@ pub const packs = struct { // slot:packs
 
 pub const flags = @import("hy4_flags.zig"); // slot:flags
 pub const sched = @import("hy4_sched.zig"); // slot:sched
-pub const chat = @import("hy4_chat.zig"); // slot:chat
 pub const prefix = @import("hy4_prefix.zig"); // slot:prefix
 pub const bill = @import("hy4_ledger.zig"); // slot:bill
 /// DFly2.1 drafter metadata & Generator-level rounds (folded into `hy4_drafter.zig`).
@@ -47,7 +47,6 @@ pub const media = @import("hy4_media.zig"); // slot:media
 pub const load = @import("hy4_load.zig");
 pub const kld = @import("hy4_kld_capture.zig");
 pub const repack: arch_config.Repack = .{ .hidden_key = "routed_expert_hidden_size" };
-pub const ubench = @import("ubench.zig");
 
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try load.streamedSplit(io, allocator, model_dir, config);
@@ -97,25 +96,25 @@ pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
 }
 
 pub fn releaseOwn() !OwnConfig {
-    return config_file.parseText(config_file.release_file);
+    return config_file.parseTextWith(std.heap.page_allocator, config_file.release_file);
 }
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
-    const own = config.hy4flash orelse return error.Hy4ConfigMissing;
-    const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
+    const own = (config_file.ofPtr(&config) orelse return error.Hy4ConfigMissing).*;
+    const model_stream = s;
     var shell = try arch_host.initHost(allocator, config, model_stream);
     errdefer arch_host.deinitHost(&shell);
-    const st = &shell.arch_state.hy4flash;
+    const st = hy4_state.of(&shell);
     errdefer st.deinit(allocator);
     errdefer {
         if (st.model) |m| m.experts = null;
         arch_host.destroyExpertEngine(allocator, &shell.expert_stream);
     }
     shell.expert_stream = try arch_host.startStreamedExperts(allocator, &config, model_stream, prefetch_lead_rows);
-    st.weights = try @import("hy4_state.zig").takeWeights(allocator, weights, &own);
+    st.weights = try hy4_state.takeWeights(allocator, weights, &own);
     st.loader_weights = weights;
     const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
-    const quant = try @import("hy4_stq.zig").readQuant(io, allocator, dir);
+    const quant = try @import("hy4_forward_call.zig").stq.readQuant(io, allocator, dir);
     try arch_host.prepareStqNax(&config, quant.expert, if (config.expert_tile_order == .pair_major) .tile_major else .pack, quant.trunk, model_stream);
     st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{
         .experts = shell.expert_stream,
@@ -140,12 +139,12 @@ const prefetch_lead_rows: u8 = 1;
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Hy4.1-Flash pack that ships DFly2.1";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .bf16_fused or layout == .exl3_k4;
+        return layout == .bf16_fused or layout == .trellis_k4;
     }
 };
 
 pub fn drafterOn(config: *const Config) bool {
-    const c = config.hy4flash orelse return false;
+    const c = config_file.ofPtr(config) orelse return false;
     return config.stream_mtp_head and c.dfly.layers > 0;
 }
 
@@ -189,7 +188,7 @@ pub fn resetCache(xfm: Model) !void {
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const c = config.hy4flash orelse return @splat('0');
+    const c = config_file.ofPtr(config) orelse return @splat('0');
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
@@ -217,7 +216,7 @@ fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @impo
 fn archWarmMarkerFor(
     scope: [16]u8,
     config: *const Config,
-    engine: ?*const @import("../expert_stream.zig").Engine,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
     joined: usize,
     kv: @import("../kv_quant.zig").KVQuantConfig,
     rates: []const u64,
@@ -226,14 +225,14 @@ fn archWarmMarkerFor(
     var d: manifest.Digest = .{};
     @import("../arch/cooler_pipelines.zig").addCommonWarmScope(&d, "scope", scope, joined, kv, engine, config);
     d.addInt("dfly21", @intFromBool(drafterOn(config)));
-    d.addInt("drafts", if (config.hy4flash) |c| c.dfly.draft else 0);
+    d.addInt("drafts", if (config_file.ofPtr(config)) |c| c.dfly.draft else 0);
     for (rates) |r| d.addInt("trunk bank", r);
     return d.hex();
 }
 
 fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.max_layers]u64) []const u64 {
     var n: usize = 0;
-    for (m.layers[0..m.config.layers]) |*layer| for ([_]@import("hy4_stq.zig").Lin{ layer.attn.gate, layer.attn.o }) |lin| {
+    for (m.layers[0..m.config.layers]) |*layer| for ([_]@import("hy4_forward_call.zig").stq.Lin{ layer.attn.gate, layer.attn.o }) |lin| {
         const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
         out[n] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
         n += 1;
@@ -246,15 +245,16 @@ pub fn warmup(xfm: Model) !void {
     const joined = @import("hy4_plan.zig").joinedRows(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [2 * config_file.max_layers]u64 = undefined;
-    const rates = if (xfm.arch_state.hy4flash.model) |m| trunkRates(m, &rates_buf) else &.{};
+    const st = hy4_state.of(xfm);
+    const rates = if (st.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
         archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
     else
         null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
     const hy4_warm = @import("hy4_warm.zig");
-    if (xfm.arch_state.hy4flash.model) |m| {
-        const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
+    if (st.model) |m| {
+        const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (st.drafter) |*d| d else null;
         try hy4_warm.warmAll(m, dfly, joined, kv);
     }
     try arch_host.warmupHost(xfm);
@@ -262,25 +262,26 @@ pub fn warmup(xfm: Model) !void {
 }
 
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
-    const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
+    const st = hy4_state.ofConst(xfm);
+    const m = st.model orelse return error.Hy4ModelMissing;
     if (m.plans != null or m.recorded != null) return;
     const bills_policy = @import("../billing/policy.zig");
     const bills_ledger = @import("../billing/ledger_plan.zig");
     const hy4_plan = @import("hy4_plan.zig");
-    const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
+    const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (st.drafter) |*d| d else null;
     const v = m.config.vision;
-    const tower_ptr: ?*const @import("hy4_vision.zig").Tower = if (loaded_tower) |lt|
-        (if (std.meta.activeTag(lt.arch) == .hy4flash) &lt.arch.hy4flash.tower else null)
+    const tower_ptr: ?*const @import("hy4_forward_call.zig").vision.Tower = if (loaded_tower) |lt|
+        (if (lt.as(.hy4flash, media.Tower)) |t| &t.tower else null)
     else
         null;
-    const has_tower_weight = tower_ptr != null or (v != null and if (xfm.arch_state.hy4flash.loader_weights) |w| w.get("vit.embeddings.patch_embedding.weight") != null else false);
+    const has_tower_weight = tower_ptr != null or (v != null and if (st.loader_weights) |w| w.get("vit.embeddings.patch_embedding.weight") != null else false);
     if (has_tower_weight != xfm.config.keeps_tower) return error.Hy4TowerUnbilled;
     const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
     const reach = bills_ledger.planReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = hy4_plan.joinedRows(&xfm.config);
     const masks: @import("hy4_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
-    const vision_attn_rows: u64 = if (tower_ptr) |tp| tp.attn_rows else if (has_tower_weight) @import("hy4_vision.zig").attn_query_rows else 0;
+    const vision_attn_rows: u64 = if (tower_ptr) |tp| tp.attn_rows else if (has_tower_weight) @import("hy4_forward_call.zig").vision.attn_query_rows else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
@@ -296,10 +297,10 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         }
     }
 
-    var temp_tower: ?@import("hy4_vision.zig").Tower = null;
+    var temp_tower: ?@import("hy4_forward_call.zig").vision.Tower = null;
     defer if (temp_tower) |*t| t.deinit();
-    const encode_tower: ?*const @import("hy4_vision.zig").Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
-        temp_tower = try @import("hy4_vision.zig").Tower.init(xfm.allocator, v.?, xfm.arch_state.hy4flash.loader_weights.?);
+    const encode_tower: ?*const @import("hy4_forward_call.zig").vision.Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
+        temp_tower = try @import("hy4_forward_call.zig").vision.Tower.init(xfm.allocator, v.?, st.loader_weights.?);
         break :blk &temp_tower.?;
     } else null;
     const encode: ?hy4_plan.Encode = if (encode_tower) |t| .{ .tower = t, .max_patches = max_patches } else null;
@@ -376,7 +377,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 };
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
-    const stq = config.expert_layout == .exl3_k4;
+    const stq = config.expert_layout == .trellis_k4;
     return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq };
 }
 
@@ -388,7 +389,7 @@ pub const memory_bill = struct {
     }
 
     pub fn disableDrafter(config: *Config) void {
-        if (config.hy4flash) |*c| c.dfly.layers = 0;
+        if (config_file.ofMut(config)) |c| c.dfly.layers = 0;
     }
 
     pub const catalogResidentSplit = load.catalogResidentSplit;
@@ -405,7 +406,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
 pub const kernel_traits: traits.KernelTraits = .{};
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
-    const m = xfm.arch_state.hy4flash.model orelse return true;
+    const m = hy4_state.ofConst(xfm).model orelse return true;
     m.setSeats(n) catch return false;
     return true;
 }
@@ -440,7 +441,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .prefetch_lead_rows = prefetch_lead_rows,
 });
 
-pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.CacheState);
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{

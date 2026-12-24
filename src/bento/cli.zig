@@ -99,6 +99,10 @@ pub const Options = struct {
     drafter_rate: ?format.Rate = null,
     /// DeepSeek-V4.1 only: the DSpark stages' routed-expert rate (`--drafter-experts-k`); null: the converter's own.
     drafter_experts_n: ?u32 = null,
+    /// Hy4.1-Flash only: ViT linear projection codec (`--vision-codec fast8|bf16`, default `fast8`).
+    vision_codec: ?hy4.VisionCodec = null,
+    /// Hy4.1-Flash only: Engram table codec (`--engram-codec sym_i8|bf16`, default `sym_i8`).
+    engram_codec: ?hy4.EngramCodec = null,
     window: format.Window = .w16,
     window_given: bool = false,
     calib: []const u8 = "",
@@ -152,7 +156,7 @@ pub const Target = enum { none, compensated };
 
 pub const Diag = struct { flag: []const u8 = "", subcommand: Subcommand = .top };
 
-const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
+const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, vision_codec, engram_codec, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
 
 pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--model", .model },
@@ -165,6 +169,8 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--trunk-k", .trunk_k },
     .{ "--drafter-k", .drafter_k },
     .{ "--drafter-experts-k", .drafter_experts_k },
+    .{ "--vision-codec", .vision_codec },
+    .{ "--engram-codec", .engram_codec },
     .{ "--window", .window },
     .{ "--pair1-window", .window },
     .{ "--calib", .calib },
@@ -277,6 +283,10 @@ pub const USAGE_PACK =
     \\  --drafter-experts-k <K>
     \\                        DeepSeek-V4.1 only: the rate of DSpark's routed
     \\                        experts, 1.5 to 4 in steps of 0.125 (default 2)
+    \\  --vision-codec <fast8|bf16>
+    \\                        Hy4.1-Flash only: ViT linear projection codec (default fast8)
+    \\  --engram-codec <sym_i8|bf16>
+    \\                        Hy4.1-Flash only: Engram table codec (default sym_i8)
     \\  --window <n>          trellis search window, 12 to 16 (default 16)
     \\  --pair1-window <16|18|16+18|auto>  18 requires pair1 at K2.75–4
     \\  --calib <file>        calibration text (default: a built-in 64k-token mix
@@ -1405,6 +1415,14 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 o.drafter_experts_n = parseExpertsN(v) orelse break :blk true;
                 break :blk false;
             },
+            .vision_codec => blk: {
+                o.vision_codec = std.meta.stringToEnum(hy4.VisionCodec, v) orelse break :blk true;
+                break :blk false;
+            },
+            .engram_codec => blk: {
+                o.engram_codec = std.meta.stringToEnum(hy4.EngramCodec, v) orelse break :blk true;
+                break :blk false;
+            },
             .capture => blk: {
                 o.capture = v;
                 break :blk false;
@@ -1859,6 +1877,10 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1 or Hy4.1-Flash)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
+    if (opts.vision_codec != null and arch != .hy_v4_flash)
+        return "VisionCodecHy4Only (--vision-codec sets the Hy4.1-Flash ViT codec)";
+    if (opts.engram_codec != null and arch != .hy_v4_flash)
+        return "EngramCodecHy4Only (--engram-codec sets the Hy4.1-Flash Engram codec)";
     if (opts.embed_bits != null and arch != .deepseek_v41)
         return "EmbedBitsDsv41Only (--embed-bits requires DeepSeek-V4.1)";
     if (opts.fisher_swiglu and arch != .deepseek_v41)
@@ -2167,6 +2189,8 @@ fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io,
         .expert_dec = expert_dec,
         .trunk_rate = trunk_rate,
         .drafter_rate = drafter_rate,
+        .vision_codec = opts.vision_codec orelse .fast8,
+        .engram_codec = opts.engram_codec orelse .sym_i8,
         .only_layers = if (only.items.len > 0) only.items else null,
         .codes = if (cap_abs.len != 0) .capture else .identity_hessian,
         .capture_dir = cap_abs,
@@ -2182,11 +2206,12 @@ fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io,
         printConvertError(err, "hy_v4_flash");
         return err;
     };
-    printOut("converted {d} Hy4.1 layers ({d} resumed, {d} groups), {d} trunk banks, {d} engram tables into {s}; identity Hessians: untapped {d}, short {d}\n", .{
+    printOut("converted {d} Hy4.1 layers ({d} resumed, {d} groups), {d} trunk banks, {d} vision fast8 banks, {d} engram tables into {s}; identity Hessians: untapped {d}, short {d}\n", .{
         summary.expert_layers,
         summary.experts_resumed,
         summary.expert_groups,
         summary.trunk_banks,
+        summary.vision_fast8_banks,
         summary.engram_tables,
         opts.out,
         summary.untapped_banks,

@@ -553,14 +553,14 @@ pub fn build(b: *std.Build) void {
     const count_guard = addCountGuard(b, target);
 
     // Keep GPU tests out of the host binary even when the runtime filter is broad.
-    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.tune_host:", "test.tune_cli:", "test.tune_m5_cpu", "test.tune_metal_common:", "test.source:", "test.convert cli:", "test.bento pair1 i8", "test.pair1 window 18 CLI", "test.pair1 window auto", "test.M5 PAIR1 CLI", "test.M5 PAIR1 CPU rate table", "test.M5 PAIR1 CPU dead banks", "test.M5 hybrid probe projection" };
+    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.tune_host:", "test.tune_cli:", "test.tune_m5_cpu", "test.tune_metal_common:", "test.source:", "test.convert cli:", "test.bento pair1 i8", "test.pair1 window 18 CLI", "test.pair1 window auto", "test.M5 PAIR1 CLI", "test.M5 PAIR1 CPU rate table", "test.M5 PAIR1 CPU dead banks", "test.M5 hybrid probe projection", "test.hy4_vision_fast8:", "test.hy4_engram_i8:", "test.hy4_bento:" };
     if (encoder_mod) |enc_mod| {
         const encoder_host_name = "test-host-encoder";
         runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
         const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
             b,
             "src/bento",
-            &.{ "root", "cli", "core/fisher", "core/source", "codecs/affine", "codecs/gpu_factor", "codecs/metal_ops", "codecs/metal_search", "codecs/pair_kernel", "pipeline/convert", "pipeline/hessians", "arch/dsv41", "arch/mistral5_stq_pack", "arch/mistral5_stq_probe", "arch/qwen4", "tune/tune_dp", "tune/tune_dsv41", "tune/tune_export", "tune/tune_m5_ops", "tune/tune_metal_common", "tune/tune_mistral5", "tune/tune_nax", "tune/tune_ops", "tune/tune_optim", "tune/tune_plan", "tune/tune_trainer", "tune/tune_types" },
+            &.{ "root", "cli", "core/fisher", "core/source", "codecs/affine", "codecs/gpu_factor", "codecs/metal_ops", "codecs/metal_search", "codecs/pair_kernel", "pipeline/convert", "pipeline/hessians", "arch/dsv41", "arch/hy4", "arch/hy4_vision_fast8", "arch/hy4_engram_i8", "arch/mistral5_stq_pack", "arch/mistral5_stq_probe", "arch/qwen4", "tune/tune_dp", "tune/tune_dsv41", "tune/tune_export", "tune/tune_m5_ops", "tune/tune_metal_common", "tune/tune_mistral5", "tune/tune_nax", "tune/tune_ops", "tune/tune_optim", "tune/tune_plan", "tune/tune_trainer", "tune/tune_types" },
             b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
             u,
         ) else true;

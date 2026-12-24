@@ -35,6 +35,13 @@ pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
+const hy4_decls = struct {
+    pub const config = @import("hy4flash/hy4_config.zig"); // arch:hy4flash
+    pub const census = @import("hy4flash/hy4_census.zig"); // arch:hy4flash
+};
+pub const has_hy4: bool = @hasDecl(hy4_decls, "config");
+pub const hy4_config = if (has_hy4) hy4_decls.config else struct {};
+pub const hy4_census = if (has_hy4) hy4_decls.census else struct {};
 
 // Entrypoint helpers consumed by `src/bento_main.zig` (kept in `bento_host` so `src/` files
 // belong to a single Zig module).

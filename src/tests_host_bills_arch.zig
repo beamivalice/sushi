@@ -44,4 +44,5 @@ test {
     // so both arch-bill host binaries compile in parallel.
     if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
+    if (comptime @hasField(registry.Tag, "hy4flash")) refHostTests(@import("hy4flash/arch_tests.zig").host_tests); // arch:hy4flash
 }

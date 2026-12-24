@@ -169,6 +169,8 @@ pub const mistral5_stq_plan = @import("arch/mistral5_stq_plan.zig");
 pub const mistral5_stq_pack = @import("arch/mistral5_stq_pack.zig");
 pub const mistral5_stq_probe = @import("arch/mistral5_stq_probe.zig");
 pub const hy4 = @import("arch/hy4.zig");
+pub const hy4_vision_fast8 = @import("arch/hy4_vision_fast8.zig");
+pub const hy4_engram_i8 = @import("arch/hy4_engram_i8.zig");
 
 // Parallel branch: tune/
 pub const tune_types = @import("tune/tune_types.zig");
@@ -191,6 +193,8 @@ test {
     _ = mistral5_stq_pack;
     _ = mistral5_stq_probe;
     _ = hy4;
+    _ = hy4_vision_fast8;
+    _ = hy4_engram_i8;
     _ = affine;
     _ = encode_common;
     _ = fast_dense;

@@ -4,8 +4,8 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
-const pc = @import("../prefix_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const model = @import("../model.zig");
 const hy4_model = @import("hy4_model.zig");
@@ -17,7 +17,7 @@ const prefix_controller = @import("../arch/prefix_controller.zig");
 const kv_quant = @import("../kv_quant.zig");
 
 const per_layer = 4;
-const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, null }, .{ 5, null } };
+const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, null }, .{ 3, null }, .{ 4, null } };
 
 const Spec = struct {
     pub const deps = .{
@@ -29,8 +29,8 @@ const Spec = struct {
         .live_points = live_points,
         .prefix_arch = prefix_arch,
         .pool_class = pool_class,
-        .restore_dump = @import("../restore_dump.zig"),
-        .prefix_vfs_tensors = @import("../prefix_vfs_tensors.zig"),
+        .restore_dump = @import("../restore_dump_client.zig"),
+        .prefix_vfs_tensors = @import("../safetensors.zig"),
         .model = model,
         .kv_quant = kv_quant,
     };
@@ -44,6 +44,7 @@ const Spec = struct {
     pub const per_layer = @import("hy4_prefix.zig").per_layer;
     pub const snap_slots = @import("hy4_prefix.zig").snap_slots;
     pub const arch_field = "hy4flash";
+    pub const state_mod = @import("hy4_state.zig");
     pub const log_tag = "[hy4-prefix]";
     pub const disk_log_name = "Hy4.1";
     pub const record_point_cap: u32 = prefix_controller.default_live_point_cap;
@@ -139,8 +140,8 @@ pub const planDiskRestore = P.planDiskRestore;
 /// split as DeepSeek's are: a point's small state in its own file, its rows in segments of `row_span` tokens.
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
-    const c = config.hy4flash orelse return;
-    try setRowSpan(allocator, &c, disk, row_span, @import("../billing/policy.zig").defaultKvBits(config));
+    const c = @import("hy4_config.zig").ofPtr(config) orelse return;
+    try setRowSpan(allocator, c, disk, row_span, @import("../billing/policy.zig").defaultKvBits(config));
 }
 
 pub fn setRowSpan(allocator: std.mem.Allocator, c: *const @import("hy4_config.zig").Config, disk: *kv_disk_cache.DiskTier, span: u32, kv_bits: u64) !void {

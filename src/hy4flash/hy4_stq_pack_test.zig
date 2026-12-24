@@ -72,7 +72,7 @@ fn writeFile(dir: []const u8, name: []const u8, data: []const u8) !void {
 fn readFile(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
     var d = try std.Io.Dir.openDirAbsolute(io(), dir, .{});
     defer d.close(io());
-    return d.readFileAlloc(io, name, a, .limited(64 << 20));
+    return d.readFileAlloc(io(), name, a, .limited(64 << 20));
 }
 
 fn writeShardFile(a: std.mem.Allocator, dir: []const u8, name: []const u8, meta: []const [2][]const u8, tensors: []const Tensor) !void {

@@ -31,6 +31,10 @@ pub const Sigs = struct {
     pub const table_open = fn (std.mem.Allocator, []const u8, et.Table.Names, u64, u32) anyerror!et.Table;
     pub const table_openBf16FromCatalog = fn (std.mem.Allocator, *const CheckpointCatalog, []const u8, u64, u32) anyerror!et.Table;
     pub const table_openBf16 = fn (std.mem.Allocator, []const u8, []const u8, u64, u32) anyerror!et.Table;
+    pub const table_openSymI8RowFromCatalog = fn (std.mem.Allocator, *const CheckpointCatalog, []const u8, u64, u32) anyerror!et.Table;
+    pub const table_openSymI8Row = fn (std.mem.Allocator, []const u8, []const u8, u64, u32) anyerror!et.Table;
+    pub const table_openAutoFromCatalog = fn (std.mem.Allocator, *const CheckpointCatalog, []const u8, u64, u32) anyerror!et.Table;
+    pub const table_openAuto = fn (std.mem.Allocator, []const u8, []const u8, u64, u32) anyerror!et.Table;
     pub const table_readSharded = fn (*const et.Table, std.mem.Allocator, []const u32, et.ShardExchange) anyerror!et.Table.Raw;
     pub const table_tryReadCached = fn (*const et.Table, std.mem.Allocator, []const u32) anyerror!?et.Table.Raw;
     pub const table_read = fn (*const et.Table, std.mem.Allocator, []const u32) anyerror!et.Table.Raw;
@@ -111,6 +115,18 @@ pub fn tableOpenBf16FromCatalog(gpa: std.mem.Allocator, catalog: *const Checkpoi
 }
 pub fn tableOpenBf16(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
     return call("table_openBf16", .{ gpa, dir_path, name, rows, head_dim });
+}
+pub fn tableOpenSymI8RowFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+    return call("table_openSymI8RowFromCatalog", .{ gpa, catalog, name, rows, head_dim });
+}
+pub fn tableOpenSymI8Row(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+    return call("table_openSymI8Row", .{ gpa, dir_path, name, rows, head_dim });
+}
+pub fn tableOpenAutoFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+    return call("table_openAutoFromCatalog", .{ gpa, catalog, name, rows, head_dim });
+}
+pub fn tableOpenAuto(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+    return call("table_openAuto", .{ gpa, dir_path, name, rows, head_dim });
 }
 pub fn tableReadSharded(self: *const et.Table, gpa: std.mem.Allocator, ids: []const u32, ex: et.ShardExchange) anyerror!et.Table.Raw {
     return call("table_readSharded", .{ self, gpa, ids, ex });

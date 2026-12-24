@@ -6,13 +6,13 @@ const std = @import("std");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const api = @import("../tensor/api.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const log = @import("../log.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
 const hy4_config = @import("hy4_config.zig");
-const hy4_vision = @import("hy4_vision.zig");
+const hy4_vision = @import("hy4_forward_call.zig").vision;
 const hy4_encode_plan = @import("hy4_encode_plan.zig");
 
 pub const mode = .hy4flash;
@@ -39,7 +39,7 @@ pub const Tower = struct {
     /// Writes one image's encoded rows into `media` starting at `row0`.
     /// Content-addressed repeat images are served from `vision_emb_cache` automatically by `vision_queue.zig`.
     pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
+        const m = @import("hy4_state.zig").ofConst(xfm).model orelse return error.Hy4ModelMissing;
         return hy4_encode_plan.run(m.plans, &self.tower, media, row0, pixels, grid_h, grid_w);
     }
 
@@ -55,17 +55,17 @@ pub const Tower = struct {
 };
 
 pub fn claims(config: *const model.ModelConfig) bool {
-    const c = config.hy4flash orelse return false;
+    const c = hy4_config.ofPtr(config) orelse return false;
     return c.vision != null;
 }
 
 pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
-    const v = (config.hy4flash orelse return .{}).vision orelse return .{};
+    const v = (hy4_config.ofPtr(config) orelse return .{}).vision orelse return .{};
     return .{ .mode = .hy4flash, .patch = v.patch, .tps = 1, .merge = v.merge, .min_pixels = min_pixels, .max_pixels = max_pixels };
 }
 
 pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
-    const v = (config.hy4flash orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
+    const v = (hy4_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
     if (weights.get("vit.embeddings.patch_embedding.weight") == null) return error.MissingVisionWeights;
     var tower = try hy4_vision.Tower.init(allocator, v, weights);
     errdefer tower.deinit();
@@ -75,7 +75,7 @@ pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weight
 }
 
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
-    const v = (config.hy4flash orelse return 0).vision orelse return 0;
+    const v = (hy4_config.ofPtr(config) orelse return 0).vision orelse return 0;
     if (patches == 0) return 0;
     const m: u64 = v.merge;
     const held = hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, @max(patches / m, m), m) catch |e| {
@@ -86,7 +86,7 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
 }
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) u64 {
-    const v = (config.hy4flash orelse return 0).vision orelse return 0;
+    const v = (hy4_config.ofPtr(config) orelse return 0).vision orelse return 0;
     return hy4_encode_plan.mediaBytes(v, rows) +| input_bytes;
 }
 

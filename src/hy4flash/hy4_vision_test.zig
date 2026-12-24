@@ -3,9 +3,12 @@
 const std = @import("std");
 const testing = std.testing;
 const api = @import("../tensor/api.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
 const matmul = @import("../tensor/matmul.zig");
 const vision_emb_cache = @import("../vision_emb_cache.zig");
 const hy4_config = @import("hy4_config.zig");
+const hy4_census = @import("hy4_census.zig");
+const hy4_ledger = @import("hy4_ledger.zig");
 const hy4_vision = @import("hy4_vision.zig");
 const hy4_encode_plan = @import("hy4_encode_plan.zig");
 const hy4_media = @import("hy4_media.zig");
@@ -61,7 +64,8 @@ test "hy4 vision: fillPositionsGrid SIMD matches scalar bit-for-bit" {
 test "hy4 vision: positionEdge validates class-token plus square grid" {
     try testing.expectEqual(@as(?u32, null), hy4_vision.positionEdge(0));
     try testing.expectEqual(@as(?u32, null), hy4_vision.positionEdge(1));
-    try testing.expectEqual(@as(?u32, null), hy4_vision.positionEdge(10));
+    try testing.expectEqual(@as(?u32, 3), hy4_vision.positionEdge(10));
+    try testing.expectEqual(@as(?u32, null), hy4_vision.positionEdge(11));
     try testing.expectEqual(@as(?u32, 32), hy4_vision.positionEdge(32 * 32 + 1));
     try testing.expectEqual(@as(?u32, 64), hy4_vision.positionEdge(64 * 64 + 1));
 }
@@ -139,4 +143,187 @@ test "hy4 vision: vision_emb_cache LRU hit, miss, and content-key separation" {
     try testing.expectEqualSlices(u8, &payload, hit.bytes);
     try testing.expect(cache.get(k_b) == null);
     try testing.expect(cache.get(k_enc) == null);
+}
+
+test "hy4 vision: census accepts FAST8 .scales and rejects invalid vit tensors" {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const accepted = [_][]const u8{
+        "vit.layers.0.self_attn.q_proj.scales",
+        "vit.layers.0.self_attn.k_proj.scales",
+        "vit.layers.0.self_attn.v_proj.scales",
+        "vit.layers.0.self_attn.o_proj.scales",
+        "vit.layers.26.mlp.dense_h_to_4h.scales",
+        "vit.layers.26.mlp.dense_4h_to_h.scales",
+        "vit.embeddings.position_embedding.weight",
+        "vit.perceive.proj.0.weight",
+    };
+    for (accepted) |name| {
+        try testing.expectEqual(hy4_census.Role.vision, (try hy4_census.roleOf(&c, name)).role);
+    }
+    try testing.expect(hy4_census.isVisionFast8Scale("vit.layers.0.mlp.dense_4h_to_h.scales"));
+    try testing.expect(!hy4_census.isVisionFast8Scale("vit.perceive.proj.0.scales"));
+
+    const rejected = [_][]const u8{
+        "vit.layers.27.self_attn.q_proj.scales",
+        "vit.layers.0.input_layernorm.scales",
+        "vit.layers.0.self_attn.q_proj.bias.scales",
+        "vit.embeddings.position_embedding.scales",
+        "vit.perceive.proj.0.scales",
+        "vit.perceive.proj.2.scales",
+        "vit.unknown.weight",
+    };
+    for (rejected) |name| {
+        try @import("../test_expect.zig").expectError(error.UnknownHy4Tensor, hy4_census.roleOf(&c, name));
+    }
+}
+
+test "hy4 vision: ledger bills exact BF16 and FAST8 resident bytes" {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const v = c.vision.?;
+    const bf16_bytes = hy4_ledger.visionResidentBytesDefault(v, .bf16);
+    const fast8_bytes = hy4_ledger.visionResidentBytesDefault(v, .fast8);
+    try testing.expectEqual(@as(u64, 933_258_720), bf16_bytes);
+    try testing.expectEqual(@as(u64, 530_127_552), fast8_bytes);
+    try testing.expectEqual(@as(u64, 403_131_168), bf16_bytes - fast8_bytes);
+    try testing.expect(hy4_ledger.encodeArenaBytesFor(&c, v, 1024, .fast8) > 0);
+    try testing.expect(hy4_ledger.encodeArenaBytesFor(&c, v, 1024, .bf16) > 0);
+}
+
+fn testSm64Sign(k: usize) f32 {
+    var z: u64 = @as(u64, k) +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z ^= z >> 31;
+    return if ((z & 1) != 0) -1.0 else 1.0;
+}
+
+fn testFwht128(x: *[128]f32) void {
+    inline for (.{ 1, 2, 4, 8, 16, 32, 64 }) |stride| {
+        const V = @Vector(stride, f32);
+        var j: usize = 0;
+        while (j < 128) : (j += 2 * stride) {
+            const a: V = x[j..][0..stride].*;
+            const b: V = x[j + stride ..][0..stride].*;
+            x[j..][0..stride].* = a + b;
+            x[j + stride ..][0..stride].* = a - b;
+        }
+    }
+}
+
+fn encodeTestFast8(a: std.mem.Allocator, w_f32: []const f32, n: usize, k: usize, k_pad: usize) !struct { codes: []i8, scales: []f16 } {
+    const groups = k_pad / 128;
+    const codes = try a.alloc(i8, n * k_pad);
+    errdefer a.free(codes);
+    const scales = try a.alloc(f16, groups * n);
+    errdefer a.free(scales);
+    const inv_sqrt128: f32 = 0.08838834764831845;
+    for (0..n) |row| {
+        for (0..groups) |g| {
+            var blk: [128]f32 = undefined;
+            for (0..128) |i| {
+                const col = g * 128 + i;
+                const val: f32 = if (col < k) w_f32[row * k + col] else 0.0;
+                blk[i] = val * testSm64Sign(col);
+            }
+            testFwht128(&blk);
+            var peak: f32 = 0.0;
+            for (&blk) |*v| {
+                v.* *= inv_sqrt128;
+                peak = @max(peak, @abs(v.*));
+            }
+            const sc: f16 = if (peak == 0) 0 else @floatCast(@max(peak / 127.0, 0x1p-14));
+            scales[g * n + row] = sc;
+            const inv_sc: f32 = if (sc == 0) 1.0 else @as(f32, @floatCast(sc));
+            for (0..128) |i| {
+                const z = blk[i] / inv_sc;
+                const q = @min(@round(@abs(z)), 127.0);
+                codes[row * k_pad + g * 128 + i] = @intFromFloat(if (z < 0) -q else q);
+            }
+        }
+    }
+    return .{ .codes = codes, .scales = scales };
+}
+
+test "hy4 vision: linearProj FAST8 GPU parity on K=1152, N=4304, and padded K=4304->4352" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const a = testing.allocator;
+    var rng = std.Random.DefaultPrng.init(0x5649_5338);
+    const r = rng.random();
+
+    const Shape = struct { name: []const u8, n: usize, k: usize, k_pad: usize };
+    const shapes = [_]Shape{
+        .{ .name = "attn_qkv_o", .n = 1152, .k = 1152, .k_pad = 1152 },
+        .{ .name = "mlp_h_to_4h", .n = 4304, .k = 1152, .k_pad = 1152 },
+        .{ .name = "mlp_4h_to_h_padded", .n = 1152, .k = 4304, .k_pad = 4352 },
+    };
+
+    for (shapes) |sh| {
+        const w_f32 = try a.alloc(f32, sh.n * sh.k);
+        defer a.free(w_f32);
+        const w_bf16 = try a.alloc(u16, sh.n * sh.k);
+        defer a.free(w_bf16);
+        for (w_f32, w_bf16) |*wf, *wb| {
+            const raw = (r.float(f32) * 2.0 - 1.0) * 0.05;
+            const u: u32 = @bitCast(raw);
+            const lsb = (u >> 16) & 1;
+            const bits: u16 = @intCast((u +% (0x7fff + lsb)) >> 16);
+            wb.* = bits;
+            wf.* = @bitCast(@as(u32, bits) << 16);
+        }
+        const enc = try encodeTestFast8(a, w_f32, sh.n, sh.k, sh.k_pad);
+        defer a.free(enc.codes);
+        defer a.free(enc.scales);
+
+        const scope = api.enter(api.stream());
+        defer scope.end();
+        const w_ref = try api.newData(w_bf16.ptr, &.{ @intCast(sh.n), @intCast(sh.k) }, .bfloat16);
+        defer api.free(w_ref);
+        const w_i8 = try api.newData(enc.codes.ptr, &.{ @intCast(sh.n), @intCast(sh.k_pad) }, .int8);
+        defer api.free(w_i8);
+        const sc_f16 = try api.newData(enc.scales.ptr, &.{ @intCast(sh.k_pad / 128), @intCast(sh.n) }, .float16);
+        defer api.free(sc_f16);
+
+        // Cover W8A16 GEMV (M=1, 4) and NAX W8A8 (M=8, 32, 64).
+        for ([_]usize{ 1, 4, 8, 32, 64 }) |m| {
+            const x_f32 = try a.alloc(f32, m * sh.k);
+            defer a.free(x_f32);
+            for (x_f32) |*v| v.* = r.float(f32) * 2.0 - 1.0;
+
+            var o: Ops = .{ .s = api.stream() };
+            defer o.deinit();
+            const x = try o.own(try api.newData(x_f32.ptr, &.{ @intCast(m), @intCast(sh.k) }, .float32));
+            const y_fast8 = try hy4_vision.linearProj(&o, x, w_i8, sc_f16);
+            const y_bf16 = try hy4_vision.linearProj(&o, x, w_ref, api.empty());
+            try api.eval(y_fast8);
+            try api.eval(y_bf16);
+
+            const got = try api.data(f32, y_fast8);
+            const want = try api.data(f32, y_bf16);
+            try testing.expectEqual(want.len, got.len);
+
+            var dot: f64 = 0;
+            var aa: f64 = 0;
+            var bb: f64 = 0;
+            var err2: f64 = 0;
+            var max_err: f64 = 0;
+            for (got, want) |g, ref| {
+                const dg: f64 = g;
+                const dr: f64 = ref;
+                dot += dg * dr;
+                aa += dg * dg;
+                bb += dr * dr;
+                err2 += (dg - dr) * (dg - dr);
+                max_err = @max(max_err, @abs(dg - dr));
+            }
+            const cosine = dot / @sqrt(aa * bb);
+            const rel_l2 = @sqrt(err2 / bb);
+            try testing.expect(cosine > 0.999);
+            try testing.expect(rel_l2 < 0.03);
+            try testing.expect(std.math.isFinite(max_err));
+        }
+    }
 }

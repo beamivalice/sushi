@@ -22,6 +22,7 @@ const roots = [_][]const u8{
     "tests_qwen.zig",
     "tests_qwen_ext.zig",
     "tests_mistral5.zig",
+    "tests_hy4.zig",
     "tests_kernels.zig",
     "tests_generate.zig",
     "tests_server.zig",

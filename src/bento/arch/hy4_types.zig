@@ -16,6 +16,9 @@ const rate_plan = @import("../pipeline/rate_plan.zig");
 pub const Sink = sink_mod.Sink;
 pub const CabiSink = sink_mod.CabiSink;
 
+pub const VisionCodec = enum { fast8, bf16 };
+pub const EngramCodec = enum { sym_i8, bf16 };
+
 pub const Codes = enum {
     synthetic,
     identity_hessian,
@@ -63,6 +66,10 @@ pub const Options = struct {
     drafter_rate: ?format.Rate = default_drafter_rate,
     /// Rate for `logit_correction.out_proj` (`[120832, 128]`), kept at K6 to protect draft acceptance.
     drafter_out_proj_rate: format.Rate = dfly_out_proj_rate,
+    /// ViT linear projection storage codec: `.fast8` (`I8-H128-B128H`, default) or `.bf16`.
+    vision_codec: VisionCodec = .fast8,
+    /// Engram table storage codec: `.sym_i8` (`U8 [rows, head_dim + 2]`, default) or `.bf16` (APFS clone).
+    engram_codec: EngramCodec = .sym_i8,
     /// Optional subset of backbone layers (timing runs): skips DFly, globals, index, and config.
     only_layers: ?[]const u32 = null,
     codes: Codes = .capture,
@@ -89,6 +96,7 @@ pub const Summary = struct {
     expert_layers: usize = 0,
     expert_groups: usize = 0,
     trunk_banks: usize = 0,
+    vision_fast8_banks: usize = 0,
     stored: usize = 0,
     engram_tables: usize = 0,
     untapped_banks: usize = 0,

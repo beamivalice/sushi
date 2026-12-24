@@ -103,7 +103,8 @@ test "Hy4.1's template renders high and no_think, and raises on max" {
         defer a.free(out);
         try std.testing.expectEqualStrings(c.want, out);
     }
-    try std.testing.expectError(error.TemplateRaised, renderRelease(true, "max"));
+    try @import("../test_expect.zig").expectError(error.ChatTemplateUnusable, renderRelease(true, "max"));
+    try std.testing.expect(std.mem.indexOf(u8, @import("../chat.zig").templateRefusal(), "reasoning_effort error : max") != null);
 }
 
 test "Hy4.1's template renders each reference case: system, history thinking, tools and results" {

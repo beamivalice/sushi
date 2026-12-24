@@ -1,21 +1,22 @@
 //! Hy4Flash precompiled custom kernels catalog (`sushi.metallib`).
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const trellis = @import("sushi_trellis");
-const sparse = @import("../sparse_select.zig");
+const trellis_sources = @import("sushi_trellis_sources");
+const sparse = @import("../kernels/msl/sparse.zig");
+const msl = @import("msl.zig");
 
-const hy4_attn = @import("hy4_attn.zig");
-const hy4_hc = @import("hy4_hc.zig");
-const hy4_row = @import("hy4_row.zig");
-const hy4_norm = @import("hy4_norm.zig");
-const hy4_rope = @import("hy4_rope.zig");
-const hy4_absorb = @import("hy4_absorb.zig");
-const hy4_engram_gate = @import("hy4_engram_gate.zig");
-const hy4_chain = @import("hy4_chain.zig");
-const hy4_front = @import("hy4_front.zig");
-const hy4_index = @import("hy4_index.zig");
-const hy4_latent = @import("hy4_latent.zig");
-const hy4_route = @import("hy4_route.zig");
+const hy4_attn = msl.attn;
+const hy4_hc = msl.hc;
+const hy4_row = msl.row;
+const hy4_norm = msl.norm;
+const hy4_rope = msl.rope;
+const hy4_absorb = msl.absorb;
+const hy4_engram_gate = msl.engram_gate;
+const hy4_chain = msl.chain;
+const hy4_front = msl.front;
+const hy4_index = msl.index;
+const hy4_latent = msl.latent;
+const hy4_route = msl.route;
 const hy4_dfly_msl = @import("hy4_dfly_msl.zig");
 
 const KernelSpec = custom.KernelSpec;
@@ -25,8 +26,20 @@ const OutputSlot = custom.OutputSlot;
 const Dtype = custom.Dtype;
 
 const f32_bf16: []const Dtype = &.{ .float32, .bfloat16 };
+const floats: []const Dtype = &.{ .float32, .bfloat16, .float16 };
 const bool_f32: []const Dtype = &.{ .bool_, .float32 };
 const map_dts: []const Dtype = &.{ .int32, .uint32, .float32, .bfloat16 };
+
+fn hcMixFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const tg = findIntTarg(targs, "TG") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const m = findIntTarg(targs, "M") orelse return false;
+    return tg >= 32 and tg <= 1024 and @rem(tg, 32) == 0 and r * m <= tg;
+}
+
+fn hcIdentFilter(vals: []const custom.CtVal) bool {
+    return vals[1].dtype == vals[0].dtype or vals[0].dtype == .float32;
+}
 
 fn idxSlot(n: []const u8) InputSlot {
     return .{ .name = n, .ty = .{ .fixed = .uint32 }, .allow_i32_as_u32 = true };
@@ -214,7 +227,7 @@ fn hcSpec(comptime f: hy4_hc.Form, comptime wide: bool) KernelSpec {
 
     return .{
         .name = name,
-        .header = if (custom.is_codegen and (f == .expand_parts or f == .back_inner)) trellis.project_rows.ROWS_HELPERS else "",
+        .header = if (custom.is_codegen and (f == .expand_parts or f == .back_inner)) trellis_sources.project_rows_source.ROWS_HELPERS else "",
         .source = if (custom.is_codegen) hy4_hc.kernelSource(f, wide) else "",
         .inputs = ins,
         .outputs = outs,
@@ -1389,6 +1402,93 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "MAP", .kind = .fc_bool },
         },
         .fc_filter = hy4RouteFcFilter,
+    },
+
+    // ── hy4_hc identity-comb fallbacks ──────────────────────────────────────────
+    .{
+        .name = "hc_ident_norm",
+        .source = if (custom.is_codegen) hy4_hc.HC_IDENT_NORM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "z", .ty = .{ .fixed = .float32 } },
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w", .ty = .{ .param = "WT" } },
+            .{ .name = "eps", .ty = .{ .fixed = .float32 } },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = .{ .fixed = .float32 } },
+            .{ .name = "post", .ty = .{ .fixed = .float32 } },
+            .{ .name = "h_out", .ty = .{ .param = "T" } },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "ZW", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = floats },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = floats },
+        },
+        .filter = hcIdentFilter,
+    },
+    .{
+        .name = "hc_ident_head",
+        .source = if (custom.is_codegen) hy4_hc.HC_IDENT_HEAD_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "z", .ty = .{ .fixed = .float32 } },
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w", .ty = .{ .param = "WT" } },
+            .{ .name = "eps", .ty = .{ .fixed = .float32 } },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = .{ .fixed = .float32 } },
+            .{ .name = "h_out", .ty = .{ .param = "T" } },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "ZW", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = floats },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = floats },
+        },
+        .filter = hcIdentFilter,
+    },
+    .{
+        .name = "hc_ident_expand",
+        .source = if (custom.is_codegen) hy4_hc.HC_IDENT_EXPAND_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "h", .ty = .{ .fixed = .float32 } },
+            .{ .name = "y", .ty = .{ .param = "YDT" } },
+            .{ .name = "post", .ty = .{ .fixed = .float32 } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
+        .params = &.{
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "YDT", .kind = .io_dtype, .dtypes = floats },
+        },
+    },
+    .{
+        .name = "hc_ident_mix_expand",
+        .header = if (custom.is_codegen) hy4_hc.HC_HEADER else "",
+        .source = if (custom.is_codegen) hy4_hc.HC_IDENT_MIX_EXPAND_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "h", .ty = .{ .fixed = .float32 } },
+            .{ .name = "y", .ty = .{ .param = "YDT" } },
+            .{ .name = "post", .ty = .{ .fixed = .float32 } },
+            .{ .name = "fn", .ty = .{ .fixed = .float32 } },
+            .{ .name = "scale", .ty = .{ .fixed = .float32 } },
+            .{ .name = "base", .ty = .{ .fixed = .float32 } },
+            .{ .name = "eps", .ty = .{ .fixed = .float32 } },
+        },
+        .outputs = &.{
+            .{ .name = "m", .ty = .{ .fixed = .float32 } },
+            .{ .name = "z", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "M", .kind = .fc_int, .ints = &.{ 1, 4, 8, 12 } },
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4, 8 } },
+            .{ .name = "YDT", .kind = .io_dtype, .dtypes = floats },
+        },
+        .fc_filter = hcMixFcFilter,
     },
 };
 

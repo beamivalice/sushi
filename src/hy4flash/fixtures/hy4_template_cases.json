@@ -1,5 +1,5 @@
 {
- "generator": "tests/dump_hy4_template.py: transformers c2ec8505 apply_chat_template",
+ "generator": "transformers c2ec8505 apply_chat_template",
  "cases": [
   {
    "label": "system and user",

@@ -44,7 +44,7 @@ const CatalogSpec = struct {
     pub const index_head_markers: []const []const u8 = &.{"\"model.dfly_layers.0."};
 
     pub fn ownConfig(config: *const ModelConfig) ?*const OwnConfig {
-        return if (config.hy4flash) |*c| c else null;
+        return @import("hy4_config.zig").ofPtr(config);
     }
 
     pub fn hasMtpConfig(c: *const OwnConfig) bool {
@@ -79,8 +79,8 @@ const CatalogSpec = struct {
 
     pub fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
         if (!embed_bank or !@import("../tensor/api.zig").noGpuBackend()) return 0;
-        const stq = @import("hy4_stq.zig");
-        return stq.EmbedGather.cacheBytes(config.hy4flash.?.dim, stq.EmbedGather.block_cache_bytes);
+        const stq = @import("hy4_forward_call.zig").stq;
+        return stq.EmbedGather.cacheBytes(@import("hy4_config.zig").ofPtr(config).?.dim, stq.EmbedGather.block_cache_bytes);
     }
 };
 
@@ -106,13 +106,14 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 
 /// DIAGNOSTIC (`SUSHI_HY4_DFLY_PROBE=<tokens>[,<every>]`, `SUSHI_HY4_DFLY_PROBE_TEXT=<abs path>`, read once at load):
 /// DFly2.1's teacher-forced acceptance on a load that keeps its drafter (`hy4_dfly.probe`), logged as `[dfly-probe]`.
-pub fn warmUbench(allocator: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, tok: *@import("../text/tokenizer.zig").Tokenizer) void {
+pub fn warmUbench(allocator: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, tok: *@import("../text/tokenizer_types.zig").TokenizerOpaque) void {
     const raw = std.c.getenv("SUSHI_HY4_DFLY_PROBE") orelse return;
     dflyProbe(allocator, xfm, kv, std.mem.sliceTo(raw, 0), tok) catch |err| log.warn("[dfly-probe] failed: {s}\n", .{@errorName(err)});
 }
 
 const UbenchSpec = struct {
     pub const arch_field = "hy4flash";
+    pub const state_mod = @import("hy4_state.zig");
     pub const Model = @import("hy4_model.zig").Model;
     pub const ModelMissingErr = error.Hy4ModelMissing;
     pub const PointMismatchErr = error.Hy4PointMismatch;
@@ -130,9 +131,10 @@ pub fn ubenchDropMark(xfm: *@import("../trunk.zig").Trunk) void {
     @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchDropMark(xfm);
 }
 
-fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, spec: []const u8, tok: *@import("../text/tokenizer.zig").Tokenizer) !void {
+fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, spec: []const u8, tok_op: *@import("../text/tokenizer_types.zig").TokenizerOpaque) !void {
     const dfly = @import("hy4_dfly.zig");
-    const st = &xfm.arch_state.hy4flash;
+    var tok = @import("../text_chat.zig").tokenizer.Tokenizer.fromOpaqueHandle(tok_op);
+    const st = @import("hy4_state.zig").of(xfm);
     const m = st.model orelse return error.Hy4ModelMissing;
     const d = &(st.drafter orelse return error.Hy4DflyMissing);
     const own = m.lendOwn();

@@ -1,6 +1,5 @@
 //! Hy4.1-Flash's launch face (the `flags` slot of `arch.zig`): its words for `--think`, the KV widths its latent cache
 //! stores (`sushi-int8` `sym_i8_gs16` default or BF16), and the DFly2.1 MTP depth cap (`draft = 7`, `verify_width = 8`).
-const std = @import("std");
 const kv_quant = @import("../kv_quant_config.zig");
 const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
@@ -13,7 +12,7 @@ const log = @import("../log.zig");
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
     const c = hy4_config.ofPtr(config) orelse return .{};
     const ram = @import("hy4_ledger.zig").engramCacheRamBytes(config);
-    return .{ .rows = c.engram.rows, .width = 2 * c.engram.head_dim, .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
+    return .{ .rows = c.engram.rows, .width = c.engram.rowBytes(), .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
 }
 
 pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
@@ -56,8 +55,8 @@ pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
 pub const serve = struct {
     pub fn loadLines(config: *const model.ModelConfig, _: arch_serve.LoadLog) void {
         const cap = mtpDepthCap(config) orelse return;
-        if (config.drafterOn() and depth_bounds.active.explicit()) {
-            const range = drafter_rows.Range.of(depth_bounds.active, cap.max_depth);
+        if (config.drafterOn() and depth_bounds.shared().active.explicit()) {
+            const range = drafter_rows.Range.of(depth_bounds.shared().active, cap.max_depth);
             log.info("[spec] DFly2.1 verifies {d}..{d} rows a round (--mtp-min-depth/--mtp-max-depth)\n", .{ range.min_rows, range.max_rows });
         }
     }

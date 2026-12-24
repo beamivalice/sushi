@@ -5,18 +5,18 @@
 //! `hy4_dfly`, `hy4_sched`, or other architecture folders.
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan.fixed_ring;
+const fixed_ring = @import("../tensor/plan/plan_host.zig").fixed_ring;
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const tensor_pages = @import("../tensor_pages.zig");
 const kv_quant = @import("../kv_quant.zig");
 const row_store = @import("../row_store.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
-const fwd = @import("hy4_forward.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_config = @import("hy4_config.zig");
-const hy4_latent = @import("hy4_latent.zig");
-const hy4_attn = @import("hy4_attn.zig");
-const hy4_weights = @import("hy4_weights.zig");
+const hy4_latent = @import("hy4_forward_call.zig").latent;
+const hy4_attn = @import("hy4_forward_call.zig").attn;
+const hy4_weights = @import("hy4_forward_call.zig").weights;
 
 const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;

@@ -139,7 +139,7 @@ test "hy4 dfly21: hostDraft validates null pointers and copies drafts + confiden
     const ids = try testing.allocator.alloc(u32, 8);
     defer testing.allocator.free(ids);
     ids[0] = 99;
-    try testing.expectError(error.HostRead, hy4_dfly.hostDraft(testing.allocator, ids, null, null));
+    try @import("../test_expect.zig").expectError(error.HostRead, hy4_dfly.hostDraft(testing.allocator, ids, null, null));
     const best = [_]u32{ 10, 11, 12, 13, 14, 15, 16 };
     const conf = [_]f32{ 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3 };
     const owned_ids = try testing.allocator.dupe(u32, ids);

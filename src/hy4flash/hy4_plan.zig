@@ -7,13 +7,14 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
 const hy4_config = @import("hy4_config.zig");
-const hy4_hc = @import("hy4_hc.zig");
-const fwd = @import("hy4_forward.zig");
+const hy4_hc = @import("hy4_forward_call.zig").hc;
+const fwd = @import("hy4_forward_call.zig").fwd;
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
@@ -54,8 +55,8 @@ pub const Phase = enum {
     joined,
 };
 
-pub const Encode = struct { tower: *const @import("hy4_vision.zig").Tower, max_patches: u64 };
-pub const ArenaHost = plan.arena_host.ArenaHost;
+pub const Encode = struct { tower: *const @import("hy4_forward_call.zig").vision.Tower, max_patches: u64 };
+pub const ArenaHost = plan_host.arena_host.ArenaHost;
 
 pub const Plans = struct {
     gpa: std.mem.Allocator,
@@ -273,8 +274,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
     if (drafts) {
         if (verify_max >= 2) {
-            var vrows_buf: [plan.cliffs.verify_buf_len]usize = undefined;
-            for (plan.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
+            var vrows_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
+            for (plan_host.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
                 probes += 1;
@@ -313,7 +314,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                     // Also measure the 9..16-row BF16 NAX arm when `n_use` runs 17..32-row INT8, and the SIMD arm
                     // (`total <= PROJECT_ROWS_MAX`) when `n_use` runs NAX, so pre-draft clamping stays within `p.narrow`.
                     var clamped_buf: [2]usize = undefined;
-                    for (plan.cliffs.draftBatchClampedWidths(slots, n_use, &clamped_buf)) |cw| {
+                    for (plan_host.cliffs.draftBatchClampedWidths(slots, n_use, &clamped_buf)) |cw| {
                         var cw_widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(cw));
                         try measureProbe(m, p, .{ .rows = cw, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = cw_widths[0..slots] });
                         probes += 1;
@@ -326,8 +327,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const deep = reach -| 1;
-        var plain_buf: [plan.cliffs.plain_joined_buf_len]usize = undefined;
-        for (plan.cliffs.plainJoinedWidths(p.joined, hy4_config.max_concurrent_slots, &plain_buf)) |jw| {
+        var plain_buf: [plan_host.cliffs.plain_joined_buf_len]usize = undefined;
+        for (plan_host.cliffs.plainJoinedWidths(p.joined, hy4_config.max_concurrent_slots, &plain_buf)) |jw| {
             try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
             probes += 1;
             if (jw > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
@@ -396,8 +397,8 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [plan.cliffs.wide_buf_len]usize = undefined;
-    const widths = plan.cliffs.wideCliffWidths(.{
+    var widths_buf: [plan_host.cliffs.wide_buf_len]usize = undefined;
+    const widths = plan_host.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,
         .nax_avail = trellis.kernels.gemmNaxOn(),
@@ -681,7 +682,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     const dry = plan.DryMakesGuard.begin();
     defer dry.end();
 
-    const made0 = core.pipelines;
+    const made0 = api.engine.pipelinesMade().count;
     const t0 = @import("../load_clock.zig").now();
     var passes_ran: usize = 0;
     for (specs) |sp| {
@@ -698,7 +699,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         passes.deinit();
     }
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[hy4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, specs.len, passes_ran, ms });
+    log.info("[hy4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ api.engine.pipelinesMade().count - made0, specs.len, passes_ran, ms });
     return true;
 }
 
@@ -716,13 +717,13 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
     const n_draft: usize = @min(max_drafts orelse cap, cap);
     const p = m.plans orelse return d.draftLimit(m, t1, n_draft);
     const req_ = m.reqConst();
-    const kind = plan.dispatch.execKindFor(.{
+    const kind = plan_host.dispatch.execKindFor(.{
         .rows = 1,
         .max_narrow = 1,
         .kv_matches = std.meta.eql(req_.kv, p.kv),
     });
     const at = req_.pos;
-    var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+    var guard = try plan_host.dispatch.enterArena(&p.host, kind, 0);
     defer guard.deinit();
     var drafted = blk: {
         const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
@@ -730,7 +731,7 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
         break :blk d.draftLimit(m, t1, n_draft);
     } catch |e| {
         guard.deinit();
-        if (plan.dispatch.logArenaRefusal("[plan]", n_draft, at, p.region_rows)) return error.WideFull;
+        if (plan_host.dispatch.logArenaRefusal("[plan]", n_draft, at, p.region_rows)) return error.WideFull;
         return e;
     };
     errdefer drafted.deinit();
@@ -785,13 +786,13 @@ pub fn runDraftBatch(
         defer scope.end();
         d.draftBatch(m, reqs, t1s, n_use, out_drafts) catch |e| {
             narrow.deinit();
-            if (plan.dispatch.logArenaRefusal("[plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+            if (plan_host.dispatch.logArenaRefusal("[plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
             return e;
         };
     }
     errdefer for (out_drafts) |*b| b.deinit();
     narrow.finish() catch |e| {
-        if (plan.dispatch.logArenaRefusal("[plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+        if (plan_host.dispatch.logArenaRefusal("[plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
         return e;
     };
 }
@@ -927,8 +928,8 @@ pub const EnvelopeKeyInput = struct {
 fn fwdFlagsMask() u32 {
     var mask: u32 = 0;
     const flags = [_]bool{
-        fwd.back_mix_on,
-        fwd.core_kernel_on,
+        fwd.backMixOn(),
+        fwd.coreKernelOn(),
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -939,7 +940,7 @@ fn fwdFlagsMask() u32 {
 fn trunkRatesHash(m: *const Model) [16]u8 {
     var d: manifest.Digest = .{};
     for (m.layers[0..m.config.layers]) |*layer| {
-        for ([_]@import("hy4_stq.zig").Lin{ layer.attn.gate, layer.attn.o }) |lin| {
+        for ([_]@import("hy4_forward_call.zig").stq.Lin{ layer.attn.gate, layer.attn.o }) |lin| {
             const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
             d.addInt("bank", if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0);
         }
@@ -1032,12 +1033,12 @@ pub fn envelopeKeyFor(
         .indexer_head_dim = m.config.indexer.head_dim,
         .kinds_hash = kindsHash(&m.config),
         .image_id = m.config.image_id,
-        .hc_tg = @import("../hc_kernels.zig").hc_tg,
-        .wide_on = hy4_hc.wide_on,
-        .pick_tg = @import("hy4_index.zig").pick_tg orelse 0,
+        .hc_tg = @import("../hc_kernels.zig").shared().hc_tg,
+        .wide_on = hy4_hc.wideOn(),
+        .pick_tg = @import("hy4_forward_call.zig").index.pickTg() orelse 0,
         .fwd_flags = fwdFlagsMask(),
-        .widen_block_bytes = fwd.widen_block_bytes,
-        .products = @backingInt(fwd.products),
+        .widen_block_bytes = fwd.widenBlockBytes(),
+        .products = 0,
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .trunk_rates_hash = trunkRatesHash(m),
         .expert_rates_hash = expertRatesHash(m),

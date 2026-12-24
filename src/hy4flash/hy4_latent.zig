@@ -9,178 +9,22 @@ const tensor_pages = @import("../tensor_pages.zig");
 const kcfg = @import("hy4_row.zig");
 const Arr = api.Arr;
 
-pub const group_size: u32 = 16;
-pub const append_rows_max: c_int = 16;
+const types = @import("hy4_forward_types.zig");
+pub const group_size: u32 = types.group_size;
+pub const append_rows_max: c_int = types.append_rows_max;
 
 /// Two-plane `sym_i8` packed latent rows (`codes`: `[N, W]` uint8 bitcast `int8_t`, `scales`: `[N, W/G]` float16).
-pub const Packed = struct {
-    codes: Arr,
-    scales: Arr,
-
-    pub fn deinit(self: *Packed) void {
-        api.free(self.codes);
-        api.free(self.scales);
-    }
-};
+pub const Packed = types.LatentPacked;
+pub const RingWindowsOut = types.RingWindowsOut;
 
 /// Exact `sym_i8` pack matching `src/kernels/dsv41/dsv41_pack_sym_i8.metal`.
-pub const pack_sym_i8_source: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\const size_t gid = size_t(thread_position_in_grid.x);
-    \\const size_t ng = size_t(x_shape[0]) * size_t(x_shape[1]) / size_t(G);
-    \\if (gid >= ng) return;
-    \\const size_t base = gid * size_t(G);
-    \\auto finite_x = [&](size_t i) {
-    \\  const float v = float(x[i]);
-    \\  return (as_type<uint>(v) & 0x7fffffffu) < 0x7f800000u ? v : 0.0f;
-    \\};
-    \\float amax = 0.0f;
-    \\for (uint k = 0; k < uint(G); ++k)
-    \\  amax = metal::max(amax, metal::fabs(finite_x(base + k)));
-    \\const half stored = amax == 0.0f ? half(0) :
-    \\    half(metal::clamp(amax * (1.0f / 127.0f), 0x1p-24f, 515.5f));
-    \\scales[gid] = stored;
-    \\const float sc = float(stored);
-    \\const float inv_s = sc > 0.0f ? 1.0f / sc : 0.0f;
-    \\for (uint k = 0; k < uint(G); ++k) {
-    \\  const float v = finite_x(base + k);
-    \\  const float a = metal::min(metal::fabs(v), 127.0f * sc);
-    \\  const int lo = int(metal::min(a * inv_s, 126.0f));
-    \\  const float mid = (float(lo) + 0.5f) * sc;
-    \\  const int q = lo + int(a > mid || (a == mid && (lo & 1)));
-    \\  codes[base + k] = as_type<uchar>(char(v < 0.0f ? -q : q));
-    \\}
-;
-
-/// Reads 4 consecutive `sym_i8` bytes (`uint32_t` word) times their group's `float16` scale into `float4`.
-pub const source: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\uint col_w = thread_position_in_grid.x;
-    \\uint out_row = thread_position_in_grid.y;
-    \\uint src_row = GATHER ? uint(idx[size_t(out_row) * size_t(idx_strides[0])]) : out_row;
-    \\const device uchar* row_c = codes + size_t(src_row) * size_t(codes_strides[0]) + size_t(col_w) * 4u;
-    \\uint g = (col_w * 4u) / uint(GS);
-    \\float s = float(scales[size_t(src_row) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
-    \\device float4* dst = reinterpret_cast<device float4*>(out + (size_t(out_row) * size_t(WORDS) + size_t(col_w)) * 4u);
-    \\*dst = float4(
-    \\  float(as_type<char>(row_c[0])) * s,
-    \\  float(as_type<char>(row_c[1])) * s,
-    \\  float(as_type<char>(row_c[2])) * s,
-    \\  float(as_type<char>(row_c[3])) * s);
-;
-
-/// Range read returning `bfloat16` (4 values per thread).
-pub const source_bf16: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\uint col_w = thread_position_in_grid.x;
-    \\uint out_row = thread_position_in_grid.y;
-    \\const device uchar* row_c = codes + size_t(out_row) * size_t(codes_strides[0]) + size_t(col_w) * 4u;
-    \\uint g = (col_w * 4u) / uint(GS);
-    \\float s = float(scales[size_t(out_row) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
-    \\device bfloat16_t* dst = out + (size_t(out_row) * size_t(WORDS) + size_t(col_w)) * 4u;
-    \\dst[0] = static_cast<bfloat16_t>(float(as_type<char>(row_c[0])) * s);
-    \\dst[1] = static_cast<bfloat16_t>(float(as_type<char>(row_c[1])) * s);
-    \\dst[2] = static_cast<bfloat16_t>(float(as_type<char>(row_c[2])) * s);
-    \\dst[3] = static_cast<bfloat16_t>(float(as_type<char>(row_c[3])) * s);
-;
-
-/// Packs `c` [rows, GROUPS*16] BF16 via `sym_i8_gs16` and writes `(c_dst, s_dst, pe_dst)` in place.
-/// Each thread handles 4 consecutive values; 4 consecutive lanes (16 values) form one symmetric group.
-pub const append_source: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\uint tid = thread_position_in_grid.x;
-    \\uint row = thread_position_in_grid.y;
-    \\uint start_row = uint(meta[0]);
-    \\uint ring_len = uint(meta[1]);
-    \\uint dst_row = ring_len > 0u ? ((start_row + row) % ring_len) : (start_row + row);
-    \\uint words = uint(GROUPS) * 4u;
-    \\if (tid < words) {
-    \\  float xv[4];
-    \\  float amax = 0.0f;
-    \\  size_t base = (size_t(row) * size_t(words) + size_t(tid)) * 4u;
-    \\  for (uint k = 0; k < 4u; ++k) {
-    \\    float v = float(c[base + k]);
-    \\    v = (as_type<uint>(v) & 0x7fffffffu) < 0x7f800000u ? v : 0.0f;
-    \\    xv[k] = v;
-    \\    amax = metal::max(amax, metal::fabs(v));
-    \\  }
-    \\  amax = metal::max(amax, simd_shuffle_xor(amax, ushort(1)));
-    \\  amax = metal::max(amax, simd_shuffle_xor(amax, ushort(2)));
-    \\  const half stored = amax == 0.0f ? half(0) :
-    \\      half(metal::clamp(amax * (1.0f / 127.0f), 0x1p-24f, 515.5f));
-    \\  const uint g = tid >> 2;
-    \\  if ((tid & 3u) == 0u) {
-    \\    s_dst[size_t(dst_row) * size_t(GROUPS) + size_t(g)] = stored;
-    \\  }
-    \\  const float sc = float(stored);
-    \\  const float inv_s = sc > 0.0f ? 1.0f / sc : 0.0f;
-    \\  device uchar* dst_c = c_dst + size_t(dst_row) * size_t(words * 4u) + size_t(tid) * 4u;
-    \\  for (uint k = 0; k < 4u; ++k) {
-    \\    const float v = xv[k];
-    \\    const float a = metal::min(metal::fabs(v), 127.0f * sc);
-    \\    const int lo = int(metal::min(a * inv_s, 126.0f));
-    \\    const float mid = (float(lo) + 0.5f) * sc;
-    \\    const int q = lo + int(a > mid || (a == mid && (lo & 1)));
-    \\    dst_c[k] = as_type<uchar>(char(v < 0.0f ? -q : q));
-    \\  }
-    \\}
-    \\for (uint j = tid; j < uint(ROPE); j += uint(GROUPS * 4u)) {
-    \\  pe_dst[size_t(dst_row) * size_t(ROPE) + size_t(j)] = k_pe[size_t(row) * size_t(ROPE) + size_t(j)];
-    \\}
-;
-
-/// Copies `rows` `sym_i8` rows `(c_codes, c_scales, k_pe)` between linear/ring stores in one launch.
-pub const copy_ring_source: [:0]const u8 =
-    \\const uint col = thread_position_in_grid.x;
-    \\const uint r = thread_position_in_grid.y;
-    \\const uint s0 = uint(meta[0]), d0 = uint(meta[1]), s_ring = uint(meta[2]), d_ring = uint(meta[3]);
-    \\const uint s_row = s_ring > 0u ? ((s0 + r) % s_ring) : (s0 + r);
-    \\const uint d_row = d_ring > 0u ? ((d0 + r) % d_ring) : (d0 + r);
-    \\if (col < uint(WIDTH)) {
-    \\  c_dst[size_t(d_row) * size_t(WIDTH) + size_t(col)] = c_src[size_t(s_row) * size_t(WIDTH) + size_t(col)];
-    \\}
-    \\if (col < uint(GROUPS)) {
-    \\  s_dst[size_t(d_row) * size_t(GROUPS) + size_t(col)] = s_src[size_t(s_row) * size_t(GROUPS) + size_t(col)];
-    \\}
-    \\if (col < uint(ROPE)) {
-    \\  pe_dst[size_t(d_row) * size_t(ROPE) + size_t(col)] = pe_src[size_t(s_row) * size_t(ROPE) + size_t(col)];
-    \\}
-;
-
-/// Builds all `rows` (`2..append_rows_max`) causal ring-order windows `[rows, win, width]` f32 and
-/// `[rows, win, rope]` bf16 in one launch from the post-update `sym_i8` ring plus `rows - 1` saved rows.
-pub const ring_windows_source: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\uint col_w = thread_position_in_grid.x;
-    \\uint s = thread_position_in_grid.y;
-    \\uint r = thread_position_in_grid.z;
-    \\uint p0_mod = uint(meta[0]);
-    \\uint w_len = uint(meta[1]);
-    \\uint d = (s + w_len - p0_mod) % w_len;
-    \\bool use_saved = (d >= 1u) && (d < uint(ROWS)) && (r < d);
-    \\float4 cv;
-    \\if (use_saved) {
-    \\  const device float4* src = reinterpret_cast<const device float4*>(saved_c + size_t(d - 1u) * size_t(saved_c_strides[0]) + size_t(col_w) * 4u);
-    \\  cv = *src;
-    \\} else {
-    \\  const device uchar* row_c = codes + size_t(s) * size_t(codes_strides[0]) + size_t(col_w) * 4u;
-    \\  uint g = (col_w * 4u) / uint(GS);
-    \\  float sc = float(scales[size_t(s) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
-    \\  cv = float4(
-    \\    float(as_type<char>(row_c[0])) * sc,
-    \\    float(as_type<char>(row_c[1])) * sc,
-    \\    float(as_type<char>(row_c[2])) * sc,
-    \\    float(as_type<char>(row_c[3])) * sc);
-    \\}
-    \\device float4* cdst = reinterpret_cast<device float4*>(c_out + ((size_t(r) * size_t(w_len) + size_t(s)) * size_t(WORDS) + size_t(col_w)) * 4u);
-    \\*cdst = cv;
-    \\for (uint j = col_w; j < uint(ROPE); j += uint(WORDS)) {
-    \\  bfloat16_t pv = use_saved
-    \\      ? saved_pe[size_t(d - 1u) * size_t(saved_pe_strides[0]) + size_t(j) * size_t(saved_pe_strides[1])]
-    \\      : k_pe[size_t(s) * size_t(k_pe_strides[0]) + size_t(j) * size_t(k_pe_strides[1])];
-    \\  pe_out[(size_t(r) * size_t(w_len) + size_t(s)) * size_t(ROPE) + size_t(j)] = pv;
-    \\}
-;
+const msl = @import("msl.zig").latent;
+pub const pack_sym_i8_source = msl.pack_sym_i8_source;
+pub const source = msl.source;
+pub const source_bf16 = msl.source_bf16;
+pub const append_source = msl.append_source;
+pub const copy_ring_source = msl.copy_ring_source;
+pub const ring_windows_source = msl.ring_windows_source;
 
 var pack_kernel: ?api.Kernel = null;
 var read_kernel: ?api.Kernel = null;
@@ -310,7 +154,10 @@ fn launchRead(_: api.Stream, codes: Arr, scales: Arr, idx: Arr, gather_on: bool,
 
 /// Every stored `sym_i8` row dequantized to f32: `[rows, width]`. Caller frees result.
 pub fn range(s: api.Stream, codes: Arr, scales: Arr, gs: u32) !Arr {
-    return launchRead(s, codes, scales, codes, false, api.getShape(codes)[0], gs, false);
+    const dummy_v = [_]u32{0};
+    const dummy = try api.newData(&dummy_v, &.{1}, .uint32);
+    defer api.free(dummy);
+    return launchRead(s, codes, scales, dummy, false, api.getShape(codes)[0], gs, false);
 }
 
 /// Every stored `sym_i8` row dequantized to BF16: `[rows, width]`. Caller frees result.
@@ -446,7 +293,7 @@ pub fn ringWindows(
     rows: c_int,
     win: c_int,
     gs: u32,
-) !struct { c: Arr, pe: Arr } {
+) !RingWindowsOut {
     const words = @divExact(api.getShape(codes)[1], 4);
     const rope = api.getShape(k_pe)[1];
     const cfg = try ring_windows_cfgs.get(.{ .rows = rows, .win = win, .words = words, .gs = @intCast(gs), .rope = rope }, buildRingWindows);
@@ -541,6 +388,13 @@ test "hy4 latent sym_i8_gs16: pack, range (f32/bf16), gather, append, copyRing m
         const want_v = @as(f32, @floatFromInt(want_codes[r * width + c_i])) * sc;
         try testing.expectEqual(want_v, got_rf[r * width + c_i]);
     };
+
+    // Range bf16 read matches cast(range_f32, bf16) byte for byte.
+    const got_rb = try o.own(try rangeBf16(es, p.codes, p.scales, group_size));
+    const want_rb = try o.cast(got_r, .bfloat16);
+    try api.eval(got_rb);
+    try api.eval(want_rb);
+    try testing.expectEqualSlices(u16, try api.data(u16, want_rb), try api.data(u16, got_rb));
 
     // Gather read matches picked rows.
     const idx_host = [_]u32{ 5, 0, 7, 5, 2 };

@@ -8,6 +8,7 @@
 //! Each output is the bytes of the launches it replaces.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const metal_def = @import("../metal_def.zig");
 const hck = @import("../hc_kernels.zig");
 const kcfg = @import("hy4_row.zig");
 const trellis = @import("sushi_trellis");
@@ -16,592 +17,131 @@ const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 // The row, its thread and the threadgroup arrays, declared at the body's scope for every form.
-const head =
-    \\const int l = threadgroup_position_in_grid.y;
-    \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    \\const int N = HC * D, DT = (D + TG - 1) / TG;
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float t_d[MIXN][32], t_s[32], t_pre[HC], t_s2[32];
-    \\#else
-    \\threadgroup float t_d[MIXN][TG / 32], t_s[TG / 32], t_pre[HC], t_s2[TG / 32];
-    \\#endif
-    \\const float e0 = eps[0], e1 = eps[1], e2 = eps[2];
-    \\const float zs = tid < uint(MIXN) ? scale[tid / uint(HC)] : 0.0f, zb = tid < uint(MIXN) ? HY4HC_RD(base, tid, TBASE_DT) : 0.0f;
-    \\
-;
+const msl = @import("msl.zig").hc;
+pub const Form = msl.Form;
+pub const kernelSource = msl.kernelSource;
 
-// The mixes' simd sums into `t_d` and `t_s`: thread `tid` the terms `k = tid + c·TG` in order.
-const mix_sums =
-    \\constexpr int MAX_DT = 6;
-    \\const bool cache_sv = (D % TG == 0) && (DT <= MAX_DT);
-    \\float sv[HC][MAX_DT];
-    \\#pragma clang loop unroll(full)
-    \\for (int hc_i = 0; hc_i < HC; ++hc_i)
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < MAX_DT; ++i) sv[hc_i][i] = 0.0f;
-    \\float dd[MIXN], ss = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < MIXN; ++j) dd[j] = 0.0f;
-    \\if (cache_sv) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int hc_i = 0; hc_i < HC; ++hc_i) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < MAX_DT; ++i) {
-    \\      if (i >= DT) break;
-    \\      const int k = int(tid) + (hc_i * DT + i) * TG;
-    \\      float fv[MIXN];
-    \\      #pragma clang loop unroll(full)
-    \\      for (int j = 0; j < MIXN; ++j) fv[j] = fn[size_t(j) * N + k];
-    \\      const size_t o = size_t(l) * N + k;
-    \\      const float v = STREAM(o, k);
-    \\      STORE_M;
-    \\      sv[hc_i][i] = v;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int j = 0; j < MIXN; ++j) dd[j] = metal::fma(v, fv[j], dd[j]);
-    \\      ss = metal::fma(v, v, ss);
-    \\    }
-    \\  }
-    \\} else {
-    \\  for (int k = int(tid); k < N; k += TG) {
-    \\    float fv[MIXN];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int j = 0; j < MIXN; ++j) fv[j] = fn[size_t(j) * N + k];
-    \\    const size_t o = size_t(l) * N + k;
-    \\    const float v = STREAM(o, k);
-    \\    STORE_M;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int j = 0; j < MIXN; ++j) dd[j] = metal::fma(v, fv[j], dd[j]);
-    \\    ss = metal::fma(v, v, ss);
-    \\  }
-    \\}
-    \\for (int j = 0; j < MIXN; ++j) { const float v = metal::simd_sum(dd[j]); if (lane == 0) t_d[j][sg] = v; }
-    \\{ const float v = metal::simd_sum(ss); if (lane == 0) t_s[sg] = v; }
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-;
+var hc_ident_norm_def = metal_def.Def{ .name = "hc_ident_norm", .ins = &.{ "z", "x", "w", "eps" }, .outs = &.{ "pre", "post", "h_out" }, .source = msl.HC_IDENT_NORM_SOURCE };
+var hc_ident_head_def = metal_def.Def{ .name = "hc_ident_head", .ins = &.{ "z", "x", "w", "eps" }, .outs = &.{ "pre", "h_out" }, .source = msl.HC_IDENT_HEAD_SOURCE };
+var hc_ident_expand_def = metal_def.Def{ .name = "hc_ident_expand", .ins = &.{ "h", "y", "post" }, .outs = &.{"out"}, .source = msl.HC_IDENT_EXPAND_SOURCE };
+var hc_ident_mix_expand_def = metal_def.Def{ .name = "hc_ident_mix_expand", .ins = &.{ "h", "y", "post", "fn", "scale", "base", "eps" }, .outs = &.{ "m", "z" }, .source = msl.HC_IDENT_MIX_EXPAND_SOURCE, .header = msl.HC_HEADER };
 
-// The split, the collapse by `pre` and the norm from the sums in `t_d` and `t_s`.
-const mix_tail =
-    \\if (tid < uint(MIXN)) {
-    \\  const int j = int(tid), c = j % HC;
-    \\  float a = 0.0f, b = 0.0f;
-    \\#ifndef SUSHI_METALLIB
-    \\  #pragma clang loop unroll(full)
-    \\#endif
-    \\  for (int g = 0; g < TG / 32; ++g) { a += t_d[j][g]; b += t_s[g]; }
-    \\  const float z = a * metal::precise::rsqrt(b / float(N) + e0) * zs + zb;
-    \\  if (j < HC) t_pre[c] = 1.0f / (1.0f + metal::precise::exp(-z)) + e1;
-    \\  else post[l * HC + c] = (1.0f / (1.0f + metal::precise::exp(-z))) * e2 + e1;
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\float cp[HC];
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < HC; ++j) cp[j] = t_pre[j];
-    \\if (DT <= MAX_DT) {
-    \\  float s2 = 0.0f, hv[MAX_DT];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < MAX_DT; ++i) {
-    \\    if (i >= DT) break;
-    \\    const int d = int(tid) + i * TG;
-    \\    hv[i] = 0.0f;
-    \\    if (d < D) {
-    \\      float h = 0.0f;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int j = 0; j < HC; ++j) h += cp[j] * SV(j, i, d);
-    \\      hv[i] = h;
-    \\      s2 += h * h;
-    \\    }
-    \\  }
-    \\  s2 = metal::simd_sum(s2);
-    \\  if (lane == 0) t_s2[sg] = s2;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  float tot = 0.0f;
-    \\#ifndef SUSHI_METALLIB
-    \\  #pragma clang loop unroll(full)
-    \\#endif
-    \\  for (int g = 0; g < TG / 32; ++g) tot += t_s2[g];
-    \\  const float inv = metal::precise::rsqrt(tot / float(D) + e0);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < MAX_DT; ++i) {
-    \\    if (i >= DT) break;
-    \\    const int d = int(tid) + i * TG;
-    \\    if (d < D) h_out[size_t(l) * D + d] = WV(i, d) * float(hv[i] * inv);
-    \\  }
-    \\} else {
-    \\  float s2 = 0.0f;
-    \\  for (int i = 0; i < DT; ++i) {
-    \\    const int d = int(tid) + i * TG;
-    \\    if (d < D) {
-    \\      float h = 0.0f;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int j = 0; j < HC; ++j) h += cp[j] * STREAM((size_t(l) * HC + j) * D + d, j * D + d);
-    \\      h_out[size_t(l) * D + d] = h;
-    \\      s2 += h * h;
-    \\    }
-    \\  }
-    \\  s2 = metal::simd_sum(s2);
-    \\  if (lane == 0) t_s2[sg] = s2;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  float tot = 0.0f;
-    \\#ifndef SUSHI_METALLIB
-    \\  #pragma clang loop unroll(full)
-    \\#endif
-    \\  for (int g = 0; g < TG / 32; ++g) tot += t_s2[g];
-    \\  const float inv = metal::precise::rsqrt(tot / float(D) + e0);
-    \\  for (int i = 0; i < DT; ++i) {
-    \\    const int d = int(tid) + i * TG;
-    \\    if (d < D) {
-    \\      const size_t o = size_t(l) * D + d;
-    \\      h_out[o] = HY4HC_RD(w, d, TW_DT) * float(h_out[o] * inv);
-    \\    }
-    \\  }
-    \\}
-;
-
-// The wide launch's `mix_sums`: MIXN threadgroups a row, each simdgroup one (virtual simdgroup `vs`, mix `j`) pair of
-// the single threadgroup's, its lanes the same terms in the same order and the same `simd_sum`. Each sum goes to the
-// row's partials in the counter page `ctr` (past its `CTR` counters) by relaxed atomics, fenced at device scope either
-// side of the count; the row's last threadgroup to count itself in (`ctr[l]`, which it puts back to zero) reads them
-// into `t_d` and `t_s` and runs `mix_tail`, the rest return, so none waits for another. Each threadgroup first loads
-// the collapse's stream values and norm weight (`sv`, `wv`), so the last one's tail reads only the sums.
-const wide_sums =
-    \\constexpr int MAX_DT = 6;
-    \\threadgroup bool t_last[1];
-    \\float sv[HC][MAX_DT], wv[MAX_DT];
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < MAX_DT; ++i) {
-    \\  wv[i] = 0.0f;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int j = 0; j < HC; ++j) sv[j][i] = 0.0f;
-    \\}
-    \\if (DT <= MAX_DT) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < MAX_DT; ++i) {
-    \\    if (i >= DT) break;
-    \\    const int d = int(tid) + i * TG;
-    \\    if (d < D) {
-    \\      wv[i] = HY4HC_RD(w, d, TW_DT);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int j = 0; j < HC; ++j) sv[j][i] = STREAM((size_t(l) * HC + j) * D + d, j * D + d);
-    \\    }
-    \\  }
-    \\}
-    \\{
-    \\  device metal::atomic_float *pr = (device metal::atomic_float *)(ctr + CTR) + size_t(l) * (MIXN + 1) * (TG / 32);
-    \\  {
-    \\    const uint p = threadgroup_position_in_grid.x * uint(TG / 32) + sg;
-    \\    const int j = int(p % uint(MIXN));
-    \\    const uint vs = p / uint(MIXN);
-    \\    float dd = 0.0f, ss = 0.0f;
-    \\    const int n_steps = (N + TG - 1) / TG;
-    \\#ifndef SUSHI_METALLIB
-    \\    #pragma clang loop unroll(full)
-    \\#endif
-    \\    for (int c = 0; c < n_steps; ++c) {
-    \\      const int k = int(vs * 32u + lane) + c * TG;
-    \\      if (k < N) {
-    \\        const float fv = fn[size_t(j) * N + k];
-    \\        const size_t o = size_t(l) * N + k;
-    \\        const float v = STREAM(o, k);
-    \\        if (j == 0) { STORE_M; }
-    \\        dd = metal::fma(v, fv, dd);
-    \\        ss = metal::fma(v, v, ss);
-    \\      }
-    \\    }
-    \\    dd = metal::simd_sum(dd);
-    \\    ss = metal::simd_sum(ss);
-    \\    if (lane == 0) {
-    \\      metal::atomic_store_explicit(&pr[j * (TG / 32) + vs], dd, metal::memory_order_relaxed);
-    \\      if (j == 0) metal::atomic_store_explicit(&pr[MIXN * (TG / 32) + vs], ss, metal::memory_order_relaxed);
-    \\    }
-    \\  }
-    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\  threadgroup_barrier(metal::mem_flags::mem_device);
-    \\  if (tid == 0) {
-    \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\    t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + l, 1u, metal::memory_order_relaxed) == uint(MIXN - 1);
-    \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (!t_last[0]) return;
-    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\  for (int i = int(tid); i < (MIXN + 1) * (TG / 32); i += TG) {
-    \\    const float v = metal::atomic_load_explicit(&pr[i], metal::memory_order_relaxed);
-    \\    if (i < MIXN * (TG / 32)) t_d[i / (TG / 32)][i % (TG / 32)] = v; else t_s[i - MIXN * (TG / 32)] = v;
-    \\  }
-    \\  if (tid == 0) metal::atomic_store_explicit((device metal::atomic_uint *)ctr + l, 0u, metal::memory_order_relaxed);
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-;
-
-// The back form's first part, outside the mix's contract(off): `hy4_norm.rowsExpand`'s norm of `a + b` by `wn`
-// (MLX's `rms_single_row`: its RG threads of four columns each, here RR to a lane, the same simd sums in the same
-// lanes), the normed row into `t_y`.
-fn backNorm(comptime add: bool) []const u8 {
-    return
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
-    \\#else
-    \\threadgroup float t_y[D], t_ls[32], t_inv[1];
-    \\#endif
-    \\{
-    \\  const uint axis_size = uint(D);
-    \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
-    \\  if (sg == 0) t_ls[lane] = 0;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (RR <= 2) {
-    \\    float thread_x[2][4];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < 2; ++r) {
-    \\      if (r >= RR) break;
-    \\      const uint vt = tid + uint(r * TG);
-    \\      if (vt < uint(RG)) {
-    \\        float acc = 0;
-    \\        for (int i = 0; i < 4; i++) {
-    \\          uint c = vt * 4 + i;
-    \\          float v = 0;
-    \\          if (c < axis_size) {
-    \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
-    \\
-    ++ (if (add)
-        \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
-        \\
-    else
-        "") ++
-        \\          }
-        \\          thread_x[r][i] = v;
-        \\          acc += thread_x[r][i] * thread_x[r][i];
-        \\        }
-        \\        acc = simd_sum(acc);
-        \\        if (lane == 0) t_ls[vt / 32] = acc;
-        \\      }
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    if (sg == 0) {
-        \\      float acc = simd_sum(t_ls[lane]);
-        \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    #pragma clang loop unroll(full)
-        \\    for (int r = 0; r < 2; ++r) {
-        \\      if (r >= RR) break;
-        \\      const uint vt = tid + uint(r * TG);
-        \\      for (int i = 0; i < 4; i++) {
-        \\        uint c = vt * 4 + i;
-        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * t_inv[0]);
-        \\      }
-        \\    }
-        \\  } else {
-        \\    for (int r = 0; r < RR; ++r) {
-        \\      const uint vt = tid + uint(r * TG);
-        \\      if (vt < uint(RG)) {
-        \\        float acc = 0;
-        \\        for (int i = 0; i < 4; i++) {
-        \\          uint c = vt * 4 + i;
-        \\          float v = 0;
-        \\          if (c < axis_size) {
-        \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
-        \\
-    ++ (if (add)
-        \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
-        \\
-    else
-        "") ++
-        \\            t_y[c] = v;
-        \\          }
-        \\          acc += v * v;
-        \\        }
-        \\        acc = simd_sum(acc);
-        \\        if (lane == 0) t_ls[vt / 32] = acc;
-        \\      }
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    if (sg == 0) {
-        \\      float acc = simd_sum(t_ls[lane]);
-        \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    for (int r = 0; r < RR; ++r) {
-        \\      const uint vt = tid + uint(r * TG);
-        \\      for (int i = 0; i < 4; i++) {
-        \\        uint c = vt * 4 + i;
-        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * t_inv[0]);
-        \\      }
-        \\    }
-        \\  }
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\}
-        \\
-    ;
+pub fn identityEps(rms_eps: f32, hc_eps: f32, magnitude: f32) !Arr {
+    return api.newData(&[_]f32{ rms_eps, hc_eps, magnitude }, &.{3}, .float32);
 }
 
-const back_norm = backNorm(true);
+pub const IdentityNormed = struct { pre: Arr, post: Arr, h: Arr };
+pub const MixExpanded = struct { m: Arr, z: Arr };
 
-const back_inner_norm =
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
-    \\#else
-    \\threadgroup float t_y[D], t_ls[32], t_inv[1];
-    \\#endif
-    \\{
-    \\#pragma clang fp contract(off)
-    \\  const uint NB = uint(D) / 128u;
-    \\  const float psc = 0.08838834764831845f;
-    \\  for (uint blk = sg; blk < NB; blk += uint(TG) / 32u) {
-    \\    const uint col = blk * 128u + lane;
-    \\    const size_t xb = (size_t)l * uint(D) + col;
-    \\    float4 va = exl3_h128(float4(float(a[xb]), float(a[xb + 32u]), float(a[xb + 64u]), float(a[xb + 96u])), lane);
-    \\    float4 vb = exl3_h128(float4(float(b[xb]), float(b[xb + 32u]), float(b[xb + 64u]), float(b[xb + 96u])), lane);
-    \\    t_y[col] = float(bfloat16_t(va.x * psc * float(asvh[col]))) + float(bfloat16_t(vb.x * psc * float(bsvh[col])));
-    \\    t_y[col + 32u] = float(bfloat16_t(va.y * psc * float(asvh[col + 32u]))) + float(bfloat16_t(vb.y * psc * float(bsvh[col + 32u])));
-    \\    t_y[col + 64u] = float(bfloat16_t(va.z * psc * float(asvh[col + 64u]))) + float(bfloat16_t(vb.z * psc * float(bsvh[col + 64u])));
-    \\    t_y[col + 96u] = float(bfloat16_t(va.w * psc * float(asvh[col + 96u]))) + float(bfloat16_t(vb.w * psc * float(bsvh[col + 96u])));
-    \\  }
-    \\}
-    \\{
-    \\  const uint axis_size = uint(D);
-    \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
-    \\  if (sg == 0) t_ls[lane] = 0;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (RR <= 2) {
-    \\    float thread_x[2][4];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < 2; ++r) {
-    \\      if (r >= RR) break;
-    \\      const uint vt = tid + uint(r * TG);
-    \\      if (vt < uint(RG)) {
-    \\        float acc = 0;
-    \\        for (int i = 0; i < 4; i++) {
-    \\          uint c = vt * 4 + i;
-    \\          float v = c < axis_size ? t_y[c] : 0;
-    \\          thread_x[r][i] = v;
-    \\          acc += thread_x[r][i] * thread_x[r][i];
-    \\        }
-    \\        acc = simd_sum(acc);
-    \\        if (lane == 0) t_ls[vt / 32] = acc;
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (sg == 0) {
-    \\      float acc = simd_sum(t_ls[lane]);
-    \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < 2; ++r) {
-    \\      if (r >= RR) break;
-    \\      const uint vt = tid + uint(r * TG);
-    \\      for (int i = 0; i < 4; i++) {
-    \\        uint c = vt * 4 + i;
-    \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * t_inv[0]);
-    \\      }
-    \\    }
-    \\  } else {
-    \\    for (int r = 0; r < RR; ++r) {
-    \\      const uint vt = tid + uint(r * TG);
-    \\      if (vt < uint(RG)) {
-    \\        float acc = 0;
-    \\        for (int i = 0; i < 4; i++) {
-    \\          uint c = vt * 4 + i;
-    \\          float v = c < axis_size ? t_y[c] : 0;
-    \\          acc += v * v;
-    \\        }
-    \\        acc = simd_sum(acc);
-    \\        if (lane == 0) t_ls[vt / 32] = acc;
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (sg == 0) {
-    \\      float acc = simd_sum(t_ls[lane]);
-    \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    for (int r = 0; r < RR; ++r) {
-    \\      const uint vt = tid + uint(r * TG);
-    \\      for (int i = 0; i < 4; i++) {
-    \\        uint c = vt * 4 + i;
-    \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * t_inv[0]);
-    \\      }
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\}
-    \\
-;
+fn dimOf(x: Arr, axis: usize) usize {
+    return @intCast(api.getShape(x)[axis]);
+}
 
-/// The expand form's `y` as `W_o`'s launch's finish and norm give it (`rows_finish_rms_thru`), from that launch's k-split
-/// partials `op` (`[L * OSPLIT, D]` f32), its `osvh` and the norm's `ow` and ε (`OEPS`, f32 bits): each simdgroup
-/// finishes its 128-blocks into `t_y` (the parts summed in order, H128, `psc · svh`, the bf16 rounding), squares four
-/// neighbours of a block by fused multiply-adds, sums them a block by `simd_sum` and the blocks' sums by simdgroup 0,
-/// and leaves `ow · (y · inv)` in `t_y`, as that finish's one threadgroup does.
-const o_norm =
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
-    \\#else
-    \\threadgroup float t_y[D], t_ls[32], t_inv[1];
-    \\#endif
-    \\{
-    \\#pragma clang fp contract(off)
-    \\  const uint NB = uint(D) / 128u;
-    \\  const float psc = 0.08838834764831845f;
-    \\  if (sg == 0) t_ls[lane] = 0.0f;
-    \\  for (uint blk = sg; blk < NB; blk += uint(TG) / 32u) {
-    \\    const uint b = blk * 128u + lane;
-    \\    float4 v = 0.0f;
-    \\#ifndef SUSHI_METALLIB
-    \\    #pragma clang loop unroll(full)
-    \\#endif
-    \\    for (uint s = 0u; s < uint(OSPLIT); s++) {
-    \\      const device float *p = op + ((size_t)l * uint(OSPLIT) + s) * uint(D) + b;
-    \\      v += float4(p[0], p[32], p[64], p[96]);
-    \\    }
-    \\    v = exl3_h128(v, lane);
-    \\    t_y[b] = float(bfloat16_t(v.x * psc * float(osvh[b])));
-    \\    t_y[b + 32u] = float(bfloat16_t(v.y * psc * float(osvh[b + 32u])));
-    \\    t_y[b + 64u] = float(bfloat16_t(v.z * psc * float(osvh[b + 64u])));
-    \\    t_y[b + 96u] = float(bfloat16_t(v.w * psc * float(osvh[b + 96u])));
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (uint blk = sg; blk < NB; blk += uint(TG) / 32u) {
-    \\    float acc = 0.0f;
-    \\    for (int i = 0; i < 4; i++) {
-    \\      const float tx = t_y[blk * 128u + lane * 4u + uint(i)];
-    \\      acc = metal::fma(tx, tx, acc);
-    \\    }
-    \\    acc = simd_sum(acc);
-    \\    if (lane == 0) t_ls[blk] = acc;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (sg == 0) {
-    \\    const float acc = simd_sum(t_ls[lane]);
-    \\    if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / uint(D) + as_type<float>(OEPS));
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (uint blk = sg; blk < NB; blk += uint(TG) / 32u) {
-    \\    for (int i = 0; i < 4; i++) {
-    \\      const uint c = blk * 128u + lane * 4u + uint(i);
-    \\      t_y[c] = HY4HC_RD(ow, c, TW_DT) * (t_y[c] * t_inv[0]);
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\}
-    \\
-;
+fn ci(v: usize) c_int {
+    return @intCast(v);
+}
 
-/// The expand form's `y` as `rows_finish_rms_thru` norms W_o's finished rows `oy` (`[L, D]` f32) by `ow` and ε (`OEPS`):
-/// `o_norm` past its finish, each simdgroup's 128-blocks read from `oy` in that finish's lanes, into `t_y`.
-const o_rows_norm =
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
-    \\#else
-    \\threadgroup float t_y[D], t_ls[32], t_inv[1];
-    \\#endif
-    \\{
-    \\#pragma clang fp contract(off)
-    \\  const uint NB = uint(D) / 128u, SGN = uint(TG) / 32u, BR = (NB + SGN - 1u) / SGN;
-    \\  const device float *yr = oy + size_t(l) * D;
-    \\  if (sg == 0 && lane >= NB) t_ls[lane] = 0.0f;
-    \\  if (BR <= 2u) {
-    \\    float tx[2][4];
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0u; i < 2u; i++) {
-    \\      if (i >= BR) break;
-    \\      const uint blk = sg + i * SGN;
-    \\      if (blk < NB) {
-    \\        float acc = 0.0f;
-    \\        for (int q = 0; q < 4; q++) {
-    \\          tx[i][q] = yr[blk * 128u + lane * 4u + uint(q)];
-    \\          acc = metal::fma(tx[i][q], tx[i][q], acc);
-    \\        }
-    \\        acc = simd_sum(acc);
-    \\        if (lane == 0) t_ls[blk] = acc;
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (sg == 0) {
-    \\      const float acc = simd_sum(t_ls[lane]);
-    \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / uint(D) + as_type<float>(OEPS));
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0u; i < 2u; i++) {
-    \\      if (i >= BR) break;
-    \\      const uint blk = sg + i * SGN;
-    \\      if (blk < NB) for (int q = 0; q < 4; q++) {
-    \\        const uint c = blk * 128u + lane * 4u + uint(q);
-    \\        t_y[c] = HY4HC_RD(ow, c, TW_DT) * (tx[i][q] * t_inv[0]);
-    \\      }
-    \\    }
-    \\  } else {
-    \\    for (uint i = 0u; i < BR; i++) {
-    \\      const uint blk = sg + i * SGN;
-    \\      if (blk < NB) {
-    \\        float acc = 0.0f;
-    \\        for (int q = 0; q < 4; q++) {
-    \\          const uint c = blk * 128u + lane * 4u + uint(q);
-    \\          const float v = yr[c];
-    \\          t_y[c] = v;
-    \\          acc = metal::fma(v, v, acc);
-    \\        }
-    \\        acc = simd_sum(acc);
-    \\        if (lane == 0) t_ls[blk] = acc;
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (sg == 0) {
-    \\      const float acc = simd_sum(t_ls[lane]);
-    \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / uint(D) + as_type<float>(OEPS));
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    for (uint i = 0u; i < BR; i++) {
-    \\      const uint blk = sg + i * SGN;
-    \\      if (blk < NB) for (int q = 0; q < 4; q++) {
-    \\        const uint c = blk * 128u + lane * 4u + uint(q);
-    \\        t_y[c] = HY4HC_RD(ow, c, TW_DT) * (t_y[c] * t_inv[0]);
-    \\      }
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\}
-    \\
-;
+fn identityInts(z: Arr, hc: usize) [3]metal_def.Tmpl {
+    return .{ .{ .name = "TG", .v = ci(hck.shared().hc_tg) }, .{ .name = "HC", .v = ci(hc) }, .{ .name = "ZW", .v = ci(dimOf(z, 1)) } };
+}
 
-/// A launch's form: the plain mix, the mix of the stream expanded by a sublayer's output `y`, or by the combine norm of
-/// `a + b` it computes first (`back`: the layer boundary); or expanded by `y` finished and normed from W_o's partials
-/// in the launch (`expand_parts`), or normed from W_o's finished rows (`expand_rows`).
-pub const Form = enum { plain, expand, back, back_inner, expand_norm, expand_parts, expand_rows };
+pub fn normIdentity(s: api.Stream, z: Arr, x: Arr, norm_w: Arr, eps: Arr) !IdentityNormed {
+    const L = dimOf(x, 0);
+    const hc = dimOf(x, 1);
+    const tg = hck.shared().hc_tg;
+    var o: [3]Arr = undefined;
+    try metal_def.launch(s, &hc_ident_norm_def, &.{ z, x, norm_w, eps }, &.{
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(dimOf(x, 2)) }, .dt = api.dtype(x) },
+    }, .{ tg, L, 1 }, .{ tg, 1, 1 }, &identityInts(z, hc), &.{.{ .name = "T", .dt = api.dtype(x) }}, &o);
+    return .{ .pre = o[0], .post = o[1], .h = o[2] };
+}
+
+pub fn headIdentity(s: api.Stream, z: Arr, x: Arr, norm_w: Arr, eps: Arr) !struct { pre: Arr, h: Arr } {
+    const L = dimOf(x, 0);
+    const hc = dimOf(x, 1);
+    const tg = hck.shared().hc_tg;
+    var o: [2]Arr = undefined;
+    try metal_def.launch(s, &hc_ident_head_def, &.{ z, x, norm_w, eps }, &.{
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(dimOf(x, 2)) }, .dt = api.dtype(x) },
+    }, .{ tg, L, 1 }, .{ tg, 1, 1 }, &identityInts(z, hc), &.{.{ .name = "T", .dt = api.dtype(x) }}, &o);
+    return .{ .pre = o[0], .h = o[1] };
+}
+
+pub fn expandIdentity(s: api.Stream, h: Arr, y: Arr, post: Arr) !Arr {
+    const L = dimOf(h, 0);
+    const hc = dimOf(h, 1);
+    var o: [1]Arr = undefined;
+    try metal_def.launch(s, &hc_ident_expand_def, &.{ h, y, post }, &.{.{ .shape = api.getShape(h), .dt = .float32 }}, .{ (dimOf(h, 2) + 255) / 256 * 256, L, hc }, .{ 256, 1, 1 }, &.{.{ .name = "HC", .v = ci(hc) }}, &.{}, &o);
+    return o[0];
+}
+
+pub fn mixExpandIdentity(s: api.Stream, h: Arr, y: Arr, post: Arr, hw: hck.HcWeights, eps: Arr, tile: hck.HcMixTile) !MixExpanded {
+    const L = dimOf(h, 0);
+    const hc = dimOf(h, 1);
+    const mix = dimOf(hw.fn_w, 0);
+    const tg = hck.shared().hc_tg;
+    const cols = if (tile.cols != 0 and mix % tile.cols == 0) tile.cols else 1;
+    if (tile.rows == 0 or tile.rows > 4 or cols == 0 or cols > 12 or hc == 0 or hc > 8 or tg < 32 or tg % 32 != 0 or tile.rows * cols > tg) return error.UnsupportedHcGeometry;
+    var o: [2]Arr = undefined;
+    try metal_def.launch(s, &hc_ident_mix_expand_def, &.{ h, y, post, hw.fn_w, hw.scale, hw.base, eps }, &.{
+        .{ .shape = api.getShape(h), .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(mix) }, .dt = .float32 },
+    }, .{ mix / cols * tg, (L + tile.rows - 1) / tile.rows, 1 }, .{ tg, 1, 1 }, &.{
+        .{ .name = "TG", .v = ci(tg) }, .{ .name = "R", .v = ci(tile.rows) }, .{ .name = "M", .v = ci(cols) }, .{ .name = "HC", .v = ci(hc) },
+    }, &.{}, &o);
+    return .{ .m = o[0], .z = o[1] };
+}
+
+pub fn probeIdentity(s: api.Stream, hc: usize, d: usize) !void {
+    while (true) {
+        probeIdentityOnce(s, hc, d) catch |e| {
+            if (e != error.ThreadGroupTooLarge or hck.shared().hc_tg <= 32) return e;
+            hck.shared().hc_tg /= 2;
+            continue;
+        };
+        return;
+    }
+}
+
+fn probeIdentityOnce(s: api.Stream, hc: usize, d: usize) !void {
+    const alloc = std.heap.page_allocator;
+    const zeros = try alloc.alloc(f32, 2 * hc * hc * d);
+    defer alloc.free(zeros);
+    @memset(zeros, 0);
+    var held: [10]Arr = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |a| api.free(a);
+    const x = try api.newData(zeros.ptr, &.{ 1, ci(hc), ci(d) }, .float32);
+    held[n] = x;
+    n += 1;
+    const w: hck.HcWeights = .{
+        .fn_w = try api.newData(zeros.ptr, &.{ ci(2 * hc), ci(hc * d) }, .float32),
+        .scale = try api.newData(zeros.ptr, &.{2}, .float32),
+        .base = try api.newData(zeros.ptr, &.{ci(2 * hc)}, .float32),
+    };
+    held[n..][0..3].* = .{ w.fn_w, w.scale, w.base };
+    n += 3;
+    const norm_w = try api.newData(zeros.ptr, &.{ci(d)}, .float32);
+    held[n] = norm_w;
+    n += 1;
+    const eps = try identityEps(1e-5, 1e-6, 2.0);
+    held[n] = eps;
+    n += 1;
+    const z = try hck.mixTiled(s, x, w, eps, hck.shared().hc_mix_tile);
+    held[n] = z;
+    n += 1;
+    const r = try normIdentity(s, z, x, norm_w, eps);
+    held[n..][0..3].* = .{ r.pre, r.post, r.h };
+    n += 3;
+    for ([_]Arr{ z, r.pre, r.post, r.h }) |a| try api.eval(a);
+}
 
 var kernels: [2][7]?api.Kernel = @splat(@splat(null));
 
 /// The Metal body for `(form, wide)`. Shared between `kernel` and `metallib.zig`.
-pub fn kernelSource(comptime f: Form, comptime w: bool) [:0]const u8 {
-    const stream = switch (f) {
-        .plain => "#define STREAM(o, k) float(x[o])\n#define STORE_M (void)0\n",
-        .expand => "#define STREAM(o, k) (pin[l * HC + (k) / D] * HY4HC_RD(y, size_t(l) * D + (k) % D, TY_DT) + float(x[o]))\n#define STORE_M m[o] = v\n",
-        .back, .back_inner, .expand_norm, .expand_parts, .expand_rows => "#define STREAM(o, k) (pin[l * HC + (k) / D] * t_y[(k) % D] + float(x[o]))\n#define STORE_M m[o] = v\n",
-    };
-    const first = switch (f) {
-        .plain, .expand => "",
-        .back => back_norm,
-        .back_inner => back_inner_norm,
-        .expand_norm => comptime backNorm(false),
-        .expand_parts => o_norm,
-        .expand_rows => o_rows_norm,
-    };
-    // Where the collapse reads its stream values and norm weight: the wide launch's prefetch, else the inputs.
-    const sums = if (w) "#define SV(j, i, d) sv[(j)][(i)]\n#define WV(i, d) wv[i]\n" ++ wide_sums else "#define SV(j, i, d) (cache_sv ? sv[(j)][(i)] : STREAM((size_t(l) * HC + (j)) * D + (d), (j) * D + (d)))\n#define WV(i, d) HY4HC_RD(w, d, TW_DT)\n" ++ mix_sums;
-    // A wide grid's padding row (`build`) returns before it reads.
-    const gate = if (w) "if (l >= x_shape[0]) return;\n" else "";
-    return
-    \\#ifdef SUSHI_METALLIB
-    \\#define HY4HC_RD(p, i, dt) sushi_fc_ld((p), (i), (dt))
-    \\#else
-    \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
-    \\#endif
-    \\
-    ++ stream ++ head ++ gate ++ first ++ "{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
-}
 
 /// The form's kernel: one threadgroup a row, or `wide`, `2·HC` threadgroups a row that count into the counter page.
 fn kernel(form: Form, wide: bool) !api.Kernel {
@@ -637,7 +177,7 @@ fn kernel(form: Form, wide: bool) !api.Kernel {
                     .expand_parts => "sushi_hy4_hc_expand_parts_mix_norm",
                     .expand_rows => "sushi_hy4_hc_expand_rows_mix_norm",
                 } ++ (if (w) "_wide" else "");
-                break :blk try api.createKernel(name, ins, outs[0..n_out], src, if (f == .expand_parts or f == .back_inner) trellis.project_rows.ROWS_HELPERS else "", true, false);
+                break :blk try api.createKernel(name, ins, outs[0..n_out], src, if (f == .expand_parts or f == .back_inner) trellis.project_rows.source.ROWS_HELPERS else "", true, false);
             },
         },
     };
@@ -665,7 +205,7 @@ fn takesWide(s: api.Stream, rows: c_int, hc: c_int) bool {
     comptime std.debug.assert(rows_max <= api.engine.counter_words);
     if (rows > rows_max) return false;
     const parts: usize = @intCast(rows * (2 * hc + 1));
-    return wide_on and api.isStream(s) and parts * (hck.hc_tg / 32) <= api.engine.counter_page_words - api.engine.counter_words;
+    return wide_on and api.isStream(s) and parts * (hck.shared().hc_tg / 32) <= api.engine.counter_page_words - api.engine.counter_words;
 }
 
 /// Whether the engine's stream takes the wide launch where it fits (`takesWide`); off, every row is one threadgroup.
@@ -706,7 +246,7 @@ fn run(s: api.Stream, inputs: []const Arr, x: Arr, w: Arr, base: Arr, form: Form
 fn runSplit(s: api.Stream, inputs: []const Arr, x: Arr, w: Arr, base: Arr, form: Form, eps_bits: c_int, osplit: c_int) !Normed {
     const xs = api.getShape(x);
     if (form != .plain and form != .expand and xs[2] > 3072) return error.Hy4HcPartsShape;
-    var key: Key = .{ .rows = xs[0], .hc = xs[1], .d = xs[2], .tg = @intCast(hck.hc_tg), .form = form, .wide = true, .w_dt = api.dtype(w), .base_dt = api.dtype(base), .eps = eps_bits, .osplit = osplit };
+    var key: Key = .{ .rows = xs[0], .hc = xs[1], .d = xs[2], .tg = @intCast(hck.shared().hc_tg), .form = form, .wide = true, .w_dt = api.dtype(w), .base_dt = api.dtype(base), .eps = eps_bits, .osplit = osplit };
     const wide = takesWide(s, xs[0], xs[1]);
     const pipe = pipeOf(key, inputs);
     const granted = if (wide) grants.get(pipe) else null;
@@ -778,6 +318,28 @@ pub const Census = struct {
 
 /// While set, a dry launch whose pipeline holds no grant is noted here instead of refused.
 pub var census: ?*Census = null;
+
+var active_census: Census = .{};
+
+pub fn beginCensus() void {
+    active_census.noted.clearRetainingCapacity();
+    census = &active_census;
+}
+
+pub fn stopCensus() void {
+    census = null;
+}
+
+pub fn probeAndEndCensus(s: api.Stream) !void {
+    census = null;
+    defer active_census.deinit();
+    try probeNoted(s, &active_census);
+}
+
+pub fn abortCensus() void {
+    census = null;
+    active_census.deinit();
+}
 
 /// Each pipeline `c` noted launched once for real, on zeros of its inputs' shapes, so its grant latches as a served
 /// launch latches it (the values make no difference to a grant).
@@ -965,7 +527,7 @@ fn applyWide(outs: []Arr, form: Form, inputs: []const Arr, cfg: kcfg.Config, s: 
     api.launchCounted(try kernel(form, true), inputs, cfg, outs) catch |e| switch (e) {
         error.ThreadGroupTooLarge => {
             try grants.put(gpa, pipe, false);
-            log.warn("[engine] hy4 hc: this GPU does not grant the wide {s} mix {d} threads a group; its rows run one threadgroup each\n", .{ @tagName(form), hck.hc_tg });
+            log.warn("[engine] hy4 hc: this GPU does not grant the wide {s} mix {d} threads a group; its rows run one threadgroup each\n", .{ @tagName(form), hck.shared().hc_tg });
             return false;
         },
         else => return e,
@@ -979,7 +541,7 @@ fn applyWide(outs: []Arr, form: Form, inputs: []const Arr, cfg: kcfg.Config, s: 
     return true;
 }
 
-/// Lowers `hck.hc_tg` to the widest halving this GPU grants every form's one-threadgroup launch of one row of 4 streams
+/// Lowers `hck.shared().hc_tg` to the widest halving this GPU grants every form's one-threadgroup launch of one row of 4 streams
 /// of `d` (an M1 caps the fused forms below 1024), so every hyper-connection kernel of the process, tiled or fused, runs
 /// at one width and the two give the same bytes. The load runs it after `hck.probeIdentity`, before it records a plan.
 pub fn probeForms(s: api.Stream, d: c_int) !void {
@@ -993,7 +555,7 @@ pub fn probeForms(s: api.Stream, d: c_int) !void {
         var o: Ops = .{ .s = s };
         defer o.deinit();
         const c = try FormCase.zeros(&o, 1, d, if (d >= 3072) 32 else 16);
-        var least: c_int = @intCast(hck.hc_tg);
+        var least: c_int = @intCast(hck.shared().hc_tg);
         for (std.enums.values(Form)) |f| {
             switch (f) {
                 .plain, .expand => {},
@@ -1006,9 +568,9 @@ pub fn probeForms(s: api.Stream, d: c_int) !void {
             while (it.next()) |tg| least = @min(least, tg.*);
         }
         forgetGrants();
-        if (least == hck.hc_tg) return;
+        if (least == hck.shared().hc_tg) return;
         log.info("[engine] hy4 hc: this GPU grants the fused mixes {d} threads a group; every hyper-connection kernel runs at it\n", .{least});
-        hck.hc_tg = @intCast(least);
+        hck.shared().hc_tg = @intCast(least);
     }
 }
 
@@ -1192,8 +754,8 @@ test "hy4 hc: a decode row's mix and its collapse and norm in one launch give th
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const tg_was = hck.hc_tg;
-    defer hck.hc_tg = tg_was;
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     for ([_]c_int{ 1, 6 }) |t| for ([_]c_int{ 3072, 128 }) |d| {
         try probeForms(es, d);
         var o: Ops = .{ .s = es };
@@ -1208,11 +770,11 @@ test "hy4 hc: a decode row's mix and its collapse and norm in one launch give th
             .base = try o.contiguous(try randomArr(&o, &.{8}, .float32, seed + 5, 1)),
         };
         const w = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, seed + 6, 0.3));
-        const eps = try o.own(try hck.identityEps(1e-6, 1e-6, 2.0));
+        const eps = try o.own(try identityEps(1e-6, 1e-6, 2.0));
         try testing.expect(applies(es, h, hw.fn_w, hw.scale));
         // The plain mix.
-        const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.hc_mix_tile));
-        const want = try hck.normIdentity(es, z, h, w, eps);
+        const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.shared().hc_mix_tile));
+        const want = try normIdentity(es, z, h, w, eps);
         _ = try o.own(want.pre);
         const wp = try bytesOf(&o, try o.own(want.post));
         const wh = try bytesOf(&o, try o.own(want.h));
@@ -1225,9 +787,9 @@ test "hy4 hc: a decode row's mix and its collapse and norm in one launch give th
         try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
         try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
         // The mix over the expanded stream.
-        const ex = try hck.mixExpandIdentity(es, h, y, pin, hw, eps, hck.hc_mix_tile);
+        const ex = try mixExpandIdentity(es, h, y, pin, hw, eps, hck.shared().hc_mix_tile);
         const em = try bytesOf(&o, try o.own(ex.m));
-        const wx = try hck.normIdentity(es, try o.own(ex.z), ex.m, w, eps);
+        const wx = try normIdentity(es, try o.own(ex.z), ex.m, w, eps);
         _ = try o.own(wx.pre);
         const xp = try bytesOf(&o, try o.own(wx.post));
         const xh = try bytesOf(&o, try o.own(wx.h));
@@ -1247,10 +809,10 @@ test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const tg_was = hck.hc_tg;
-    defer hck.hc_tg = tg_was;
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 1, 6 }) |t| for ([_]c_int{ 3072, 128 }) |d| {
-        hck.hc_tg = tg;
+        hck.shared().hc_tg = tg;
         // A GPU that grants the fused mixes less (an M1) runs every kernel of the case at what it grants.
         try probeForms(es, d);
         var o: Ops = .{ .s = es };
@@ -1267,7 +829,7 @@ test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and
             .base = try o.contiguous(try randomArr(&o, &.{8}, .float32, seed + 7, 1)),
         };
         const w = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, seed + 8, 0.3));
-        const eps = try o.own(try hck.identityEps(1e-5, 1e-6, 2.0));
+        const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
         try testing.expect(backApplies(es, h, pin, up, shared, wn, hw.fn_w, hw.scale));
         const m = try o.own(try hy4_norm.rowsExpand(es, up, shared, wn, 1e-5, h, pin));
         const want = try mixNorm(es, m, hw, eps, w);
@@ -1325,7 +887,7 @@ const FormCase = struct {
                 .base = try o.contiguous(try randomArr(o, &.{8}, .float32, seed + 11, 1)),
             },
             .w = try o.contiguous(try randomArr(o, &.{d}, .bfloat16, seed + 12, 0.3)),
-            .eps = try o.own(try hck.identityEps(1e-5, 1e-6, 2.0)),
+            .eps = try o.own(try identityEps(1e-5, 1e-6, 2.0)),
         };
     }
 
@@ -1351,7 +913,7 @@ const FormCase = struct {
             .osplit = osplit,
             .hw = .{ .fn_w = try z(o, &.{ 8, 4 * d }, .float32), .scale = try z(o, &.{3}, .float32), .base = try z(o, &.{8}, .float32) },
             .w = try z(o, &.{d}, .bfloat16),
-            .eps = try o.own(try hck.identityEps(1e-5, 1e-6, 2.0)),
+            .eps = try o.own(try identityEps(1e-5, 1e-6, 2.0)),
         };
     }
 
@@ -1378,13 +940,13 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const tg_was = hck.hc_tg;
-    defer hck.hc_tg = tg_was;
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     defer wide_on = true;
     forgetGrants();
     defer forgetGrants();
     for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 1, 3, 8 }) |t| for ([_]c_int{ 3072, 128 }) |d| {
-        hck.hc_tg = tg;
+        hck.shared().hc_tg = tg;
         // A GPU that grants the fused mixes less (an M1) runs every kernel of the case at what it grants.
         try probeForms(es, d);
         var o: Ops = .{ .s = es };
@@ -1420,11 +982,11 @@ test "hy4 hc: where the GPU grants the wide mix fewer threads a group than hc_tg
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const kn = api.kernel_mod;
+    const tp = api.kernel_mod.testPtrs();
     forgetGrants();
     defer {
-        kn.grant_cap = std.math.maxInt(usize);
-        kn.grant_cap_name = "";
+        tp.grant_cap.* = std.math.maxInt(usize);
+        tp.grant_cap_name.* = "";
         forgetGrants();
         wide_on = true;
     }
@@ -1434,8 +996,8 @@ test "hy4 hc: where the GPU grants the wide mix fewer threads a group than hc_tg
     wide_on = false;
     const want = try c.run(&o, .plain);
     wide_on = true;
-    kn.grant_cap = hck.hc_tg / 2;
-    kn.grant_cap_name = "sushi_hy4_hc_mix_norm_wide";
+    tp.grant_cap.* = hck.shared().hc_tg / 2;
+    tp.grant_cap_name.* = "sushi_hy4_hc_mix_norm_wide";
     for (0..2) |_| {
         const before = api.engine.stats().dispatches;
         const got = try c.run(&o, .plain);
@@ -1455,24 +1017,24 @@ test "hy4 hc: where the GPU grants a form's one-threadgroup launch fewer threads
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const kn = api.kernel_mod;
-    const tg_was = hck.hc_tg;
+    const tp = api.kernel_mod.testPtrs();
+    const tg_was = hck.shared().hc_tg;
     defer {
-        kn.grant_cap = std.math.maxInt(usize);
-        kn.grant_cap_name = "";
+        tp.grant_cap.* = std.math.maxInt(usize);
+        tp.grant_cap_name.* = "";
         forgetGrants();
         wide_on = true;
-        hck.hc_tg = tg_was;
+        hck.shared().hc_tg = tg_was;
     }
     var o: Ops = .{ .s = es };
     defer o.deinit();
     const c = try FormCase.init(&o, 1, 3072, 32, 11);
-    const rung = hck.hc_tg / 4;
+    const rung = hck.shared().hc_tg / 4;
     for ([_]Form{ .plain, .expand, .back, .expand_norm, .expand_parts, .expand_rows }) |form| {
         // Both widths of every form are capped, as an M1 caps a register-heavy pipeline (640, 384) below 1024.
         forgetGrants();
-        kn.grant_cap = rung;
-        kn.grant_cap_name = "sushi_hy4_hc_";
+        tp.grant_cap.* = rung;
+        tp.grant_cap_name.* = "sushi_hy4_hc_";
         var got: [2]Normed = undefined;
         for (&got) |*g| {
             g.* = try c.run(&o, form);
@@ -1482,13 +1044,13 @@ test "hy4 hc: where the GPU grants a form's one-threadgroup launch fewer threads
         var latched = narrow_tgs.valueIterator();
         try testing.expectEqual(@as(c_int, @intCast(rung)), latched.next().?.*);
         // What the form's one-threadgroup launch gives at that width on a GPU that grants it.
-        kn.grant_cap = std.math.maxInt(usize);
-        kn.grant_cap_name = "";
+        tp.grant_cap.* = std.math.maxInt(usize);
+        tp.grant_cap_name.* = "";
         forgetGrants();
         wide_on = false;
-        hck.hc_tg = rung;
+        hck.shared().hc_tg = rung;
         const want = try c.run(&o, form);
-        hck.hc_tg = tg_was;
+        hck.shared().hc_tg = tg_was;
         wide_on = true;
         for (got) |g| {
             try testing.expectEqualSlices(u8, try bytesOf(&o, want.post), try bytesOf(&o, g.post));
@@ -1508,8 +1070,8 @@ test "hy4 hc: a dry recording that meets a one-threadgroup launch no probe latch
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const tg_was = hck.hc_tg;
-    defer hck.hc_tg = tg_was;
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     defer forgetGrants();
     // The load's probe: hc_tg is then a width this GPU grants every form.
     try probeForms(es, 3072);
@@ -1565,10 +1127,10 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const kn = api.kernel_mod;
+    const tp = api.kernel_mod.testPtrs();
     defer {
-        kn.grant_cap = std.math.maxInt(usize);
-        kn.grant_cap_name = "";
+        tp.grant_cap.* = std.math.maxInt(usize);
+        tp.grant_cap_name.* = "";
         forgetGrants();
     }
     const forms = [_]Form{ .plain, .expand, .back, .expand_norm, .expand_parts, .expand_rows };
@@ -1606,8 +1168,8 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
     };
     for ([_]Form{ .expand, .expand_parts }) |capped| {
         forgetGrants();
-        kn.grant_cap = hck.hc_tg / 2;
-        kn.grant_cap_name = switch (capped) {
+        tp.grant_cap.* = hck.shared().hc_tg / 2;
+        tp.grant_cap_name.* = switch (capped) {
             .expand => "sushi_hy4_hc_mix_expand_norm_wide",
             else => "sushi_hy4_hc_expand_parts_mix_norm_wide",
         };
@@ -1685,8 +1247,8 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const tg_was = hck.hc_tg;
-    defer hck.hc_tg = tg_was;
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     for ([_]struct { t: c_int, d: c_int }{ .{ .t = 33, .d = 128 }, .{ .t = 64, .d = 3072 } }) |cs| {
         try probeForms(es, cs.d);
         var o: Ops = .{ .s = es };
@@ -1704,12 +1266,12 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
             .base = try o.contiguous(try randomArr(&o, &.{8}, .float32, seed + 8, 1)),
         };
         const w = try o.contiguous(try randomArr(&o, &.{cs.d}, .bfloat16, seed + 9, 0.3));
-        const eps = try o.own(try hck.identityEps(1e-5, 1e-6, 2.0));
+        const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
         try testing.expect(applies(es, h, hw.fn_w, hw.scale));
         try testing.expect(backApplies(es, h, pin, up, shared, wn, hw.fn_w, hw.scale));
 
-        const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.hc_mix_tile));
-        const want = try hck.normIdentity(es, z, h, w, eps);
+        const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.shared().hc_mix_tile));
+        const want = try normIdentity(es, z, h, w, eps);
         _ = try o.own(want.pre);
         const wp = try bytesOf(&o, try o.own(want.post));
         const wh = try bytesOf(&o, try o.own(want.h));
@@ -1722,9 +1284,9 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
         try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
 
-        const ex = try hck.mixExpandIdentity(es, h, y, pin, hw, eps, hck.hc_mix_tile);
+        const ex = try mixExpandIdentity(es, h, y, pin, hw, eps, hck.shared().hc_mix_tile);
         const em = try bytesOf(&o, try o.own(ex.m));
-        const wx = try hck.normIdentity(es, try o.own(ex.z), ex.m, w, eps);
+        const wx = try normIdentity(es, try o.own(ex.z), ex.m, w, eps);
         _ = try o.own(wx.pre);
         const xp = try bytesOf(&o, try o.own(wx.post));
         const xh = try bytesOf(&o, try o.own(wx.h));
@@ -1780,7 +1342,7 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
         .base = try o.contiguous(try randomArr(&o, &.{8}, .float32, 307, 1)),
     };
     const w = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, 308, 0.3));
-    const eps = try o.own(try hck.identityEps(1e-5, 1e-6, 2.0));
+    const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
     try testing.expect(expandNormApplies(es, h, pin, y_raw, wn, hw.fn_w, hw.scale));
 
     const y_norm = try o.own(try hy4_norm.rows(es, y_raw, null, wn, 1e-5, .float32));

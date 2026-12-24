@@ -5,11 +5,11 @@
 //!
 //! Supports both target release recipes:
 //! - **4bpw uniform:** `SPEC1 K6` trunk/lm_head/embed (`--trunk-k 6`), `PAIR1 K4` uniform experts
-//!   (`--expert-codebook pair1 --experts-k 4`), `--drafter-k 4` (`out_proj` at K6), BF16 ViT,
-//!   APFS `clonefile` BF16 Engram.
+//!   (`--expert-codebook pair1 --experts-k 4`), `--drafter-k 4` (`out_proj` at K6), `FAST8` ViT
+//!   (default `--vision-codec fast8`; `--vision-codec bf16` opt-out), APFS `clonefile` BF16 Engram.
 //! - **2.25bpw 3-group Robust Fisher:** `SPEC1 K5` trunk/lm_head/embed (`--trunk-k 5`),
 //!   `PAIR1` 3-group experts (`k = 2.0 / 2.25 / 2.5`) via `--rate-plan` (or `use_default_3group`),
-//!   `--drafter-k 4` (`out_proj` at K6), BF16 ViT, APFS `clonefile` BF16 Engram.
+//!   `--drafter-k 4` (`out_proj` at K6), `FAST8` ViT, APFS `clonefile` BF16 Engram.
 const std = @import("std");
 const host = @import("tensor_host");
 const api = @import("sushi_trellis");
@@ -18,22 +18,23 @@ const codebook_tables = api.codebook_tables;
 const source = @import("../core/source.zig");
 const shard = @import("../core/shard.zig");
 const pack = @import("../core/pack.zig");
-const st = @import("../core/safetensors.zig");
 const pool_mod = @import("../core/pool.zig");
 const fisher = @import("../core/fisher.zig");
 const stages_mod = @import("../core/stages.zig");
 const codecs_call = @import("../codecs/call.zig");
 const encode = codecs_call.encode;
-const quantize = codecs_call.quantize;
 const pair_search = codecs_call.pair_search;
 const convert = @import("../pipeline/convert.zig");
 const hessians = @import("../pipeline/hessians.zig");
 const rate_plan = @import("../pipeline/rate_plan.zig");
 const drv = @import("../pipeline/stq_driver.zig");
 const ht = @import("hy4_types.zig");
+const hy4_vision_fast8 = @import("hy4_vision_fast8.zig");
+const hy4_engram_i8 = @import("hy4_engram_i8.zig");
 
-const hy4_config = host.hy4_config;
-const census = host.hy4_census;
+const has_hy4: bool = !@hasDecl(host, "has_hy4") or host.has_hy4;
+const hy4_config = if (has_hy4) host.hy4_config else struct {};
+const census = if (has_hy4) host.hy4_census else struct {};
 
 pub const default_trunk_rate = ht.default_trunk_rate;
 pub const default_expert_rate = ht.default_expert_rate;
@@ -45,6 +46,8 @@ pub const default_expert_dec = ht.default_expert_dec;
 pub const globals_file = ht.globals_file;
 pub const dfly_file = ht.dfly_file;
 pub const fisher_3group_rates = ht.fisher_3group_rates;
+pub const VisionCodec = ht.VisionCodec;
+pub const EngramCodec = ht.EngramCodec;
 pub const Codes = ht.Codes;
 pub const Options = ht.Options;
 pub const Summary = ht.Summary;
@@ -52,7 +55,7 @@ pub const Sink = ht.Sink;
 pub const layerExpertsFile = drv.layerExpertsFile;
 pub const layerTrunkFile = drv.layerTrunkFile;
 
-const Form = enum { routed, router, trunk_bank, engram_table, stored };
+const Form = enum { routed, router, trunk_bank, vision_fast8, engram_table, stored };
 
 const Unit = union(enum) {
     layer: u32,
@@ -73,19 +76,22 @@ fn onGrid(shape: []const usize) bool {
 /// - `embedding`, `lm_head`, `attention`, `dense_ffn`, `shared_experts`, `latent_proj`, `dfly2`:
 ///   SPEC1 bank when BF16 2D on the 128 grid (`logit_correction.{gate,up,down,out}_proj` are all on-grid;
 ///   `kv_a_proj_with_mqa` [576, 3072], norms, `slot_scale`, `mtp_fusion.gate*`, `confidence_head.*` stay BF16).
-/// - `vision` and all small tensors: copied BF16 as stored.
-pub fn formOf(role: census.Role, name: []const u8, loc: source.TensorLoc) Form {
+/// - `vision`: the 6 per-layer ViT linears encode to `FAST8` (`I8 [N, K_pad]` + `F16 [K_pad/128, N]`) when
+///   `vision_codec == .fast8`; embeddings, norms, biases, and `vit.perceive.*` stay BF16 as stored.
+/// - all small tensors: copied BF16 as stored.
+fn formOf(role: anytype, name: []const u8, loc: source.TensorLoc, vision_codec: VisionCodec) Form {
     return switch (role) {
         .routed_experts => .routed,
         .router => .router,
         .engram_table => .engram_table,
         .embedding, .lm_head, .attention, .dense_ffn, .shared_experts, .latent_proj, .dfly2 => if (std.mem.endsWith(u8, name, ".weight") and
             std.mem.eql(u8, loc.dtype, "BF16") and onGrid(loc.shape)) .trunk_bank else .stored,
-        .final_norm, .hc_head, .layer_norm, .hc_mix, .indexer, .ffn_norm, .engram, .vision => .stored,
+        .vision => if (vision_codec == .fast8 and hy4_vision_fast8.isVisionLinearWeight(name)) .vision_fast8 else .stored,
+        .final_norm, .hc_head, .layer_norm, .hc_mix, .indexer, .ffn_norm, .engram => .stored,
     };
 }
 
-fn unitOf(entry: census.Entry) Unit {
+fn unitOf(entry: anytype) Unit {
     if (entry.role == .dfly2) return .dfly;
     if (entry.layer) |l| return .{ .layer = l };
     return .globals;
@@ -228,7 +234,9 @@ fn fillSynthBank(a: std.mem.Allocator, seed_key: []const u8, seed: u64, in_dim: 
     return .{ .trellis = trellis, .suh = suh, .svh = svh };
 }
 
-fn fillSynthExpertBank(a: std.mem.Allocator, seed_key: []const u8, seed: u64, experts: usize, in_dim: usize, out_dim: usize, rate: format.Rate, rms: f32) !struct { trellis: []u16, suh: []u16, svh: []u16 } {
+const SynthExpertBank = struct { trellis: []u16, suh: []u16, svh: []u16 };
+
+fn fillSynthExpertBank(a: std.mem.Allocator, seed_key: []const u8, seed: u64, experts: usize, in_dim: usize, out_dim: usize, rate: format.Rate, rms: f32) !SynthExpertBank {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var sb: [8]u8 = undefined;
     std.mem.writeInt(u64, &sb, seed, .little);
@@ -284,7 +292,7 @@ fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, dens
 fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index: []const u8, cap_digest: []const u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
-    var num_buf: [24]u8 = undefined;
+    var num_buf: [64]u8 = undefined;
     h.update(opts.version);
     h.update("|hy41|");
     h.update(opts.codes.hessian());
@@ -297,7 +305,11 @@ fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index:
     if (opts.expert_dec.table) |tid| h.update(codebook_tables.tables[tid].name);
     if (opts.plan) |p| h.update(&p.sha256);
     if (opts.use_default_3group) h.update("|3g");
-    h.update(std.fmt.bufPrint(&num_buf, "|{d}|{d}|{d}|", .{ opts.pin_pass, opts.min_rows, opts.seed }) catch unreachable);
+    h.update("|vision:");
+    h.update(@tagName(opts.vision_codec));
+    h.update("|engram:");
+    h.update(@tagName(opts.engram_codec));
+    h.update(try std.fmt.bufPrint(&num_buf, "|{d}|{d}|{d}|", .{ opts.pin_pass, opts.min_rows, opts.seed }));
     if (opts.expert_dec.codebook == .pair1) h.update(@tagName(opts.pair1_i8_aware orelse pair_search.getI8Aware()));
     h.update(source_config);
     h.update(index);
@@ -320,6 +332,7 @@ fn checkShardReusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file: [
     _ = try f.readPositionalAll(io, raw, 8);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer parsed.deinit();
+    if (parsed.value != .object) return error.ResumeRevisionMismatch;
     const meta_v = parsed.value.object.get("__metadata__") orelse return error.ResumeRevisionMismatch;
     if (meta_v != .object) return error.ResumeRevisionMismatch;
     const rev_v = meta_v.object.get("pack_revision") orelse return error.ResumeRevisionMismatch;
@@ -366,7 +379,8 @@ fn buildConfig(
         };
         try drv.putQuantObject(ar, &root, "drafter_quant", trunk_dec, opts.drafterRate().kText(&k_buf[2]), false, &dfly_extra);
     }
-    try root.put(ar, "engram_tables", .{ .string = "bf16" });
+    try root.put(ar, "engram_tables", .{ .string = if (opts.engram_codec == .sym_i8) hy4_engram_i8.FORMAT_TAG else "bf16" });
+    try root.put(ar, "vision_codec", .{ .string = @tagName(opts.vision_codec) });
     try root.put(ar, "synthetic", .{ .bool = opts.codes == .synthetic });
     var rev = std.json.ObjectMap.empty;
     try rev.put(ar, "id", .{ .string = revision });
@@ -375,6 +389,85 @@ fn buildConfig(
     try rev.put(ar, "unstamped", .{ .array = list });
     try root.put(ar, "pack_revision", .{ .object = rev });
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
+}
+
+fn checkEngramI8Reusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file: []const u8, tensor_name: []const u8, rows: u64, w_row: u64) !bool {
+    if (!try drv.validateShardFile(a, io, out, file)) return false;
+    var f = try out.openFile(io, file, .{});
+    defer f.close(io);
+    var len_buf: [8]u8 = undefined;
+    if (try f.readPositionalAll(io, &len_buf, 0) != 8) return false;
+    const hdr_len = std.mem.readInt(u64, &len_buf, .little);
+    if (hdr_len == 0 or hdr_len > hy4_engram_i8.MAX_HEADER_BYTES) return false;
+    const raw = try a.alloc(u8, @intCast(hdr_len));
+    defer a.free(raw);
+    if (try f.readPositionalAll(io, raw, 8) != raw.len) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const meta_v = parsed.value.object.get("__metadata__") orelse return false;
+    if (meta_v != .object) return false;
+    const fmt_v = meta_v.object.get("engram_format") orelse return false;
+    if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, hy4_engram_i8.FORMAT_TAG)) return false;
+    const tv = parsed.value.object.get(tensor_name) orelse return false;
+    if (tv != .object) return false;
+    const dt = tv.object.get("dtype") orelse return false;
+    if (dt != .string or !std.mem.eql(u8, dt.string, "U8")) return false;
+    const sh = tv.object.get("shape") orelse return false;
+    if (sh != .array or sh.array.items.len != 2) return false;
+    if (sh.array.items[0] != .integer or sh.array.items[1] != .integer) return false;
+    return sh.array.items[0].integer == @as(i64, @intCast(rows)) and sh.array.items[1].integer == @as(i64, @intCast(w_row));
+}
+
+fn transcodeEngramSymI8(
+    a: std.mem.Allocator,
+    io: std.Io,
+    out_dir: std.Io.Dir,
+    src: *const source.SafetensorsSource,
+    entries: *const std.StringHashMap(census.Entry),
+    opts: *const Options,
+    sink: ?Sink,
+    extra: *std.ArrayList(pack.IndexEntry),
+    summary: *Summary,
+) !u64 {
+    var extra_bytes: u64 = 0;
+    const workers = @max(@as(usize, 1), @min(pool_mod.cpuCount(), 16));
+    var it = entries.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.role != .engram_table) continue;
+        const tensor_name = e.key_ptr.*;
+        const loc = src.tensors.get(tensor_name).?;
+        if (loc.shape.len != 2) return error.InvalidGeometry;
+        const shard_name = src.shards[loc.shard_idx];
+        const dst_name = if (e.value_ptr.layer) |l|
+            try std.fmt.allocPrint(a, "engram-layer-{d:0>2}.safetensors", .{l})
+        else
+            try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+        errdefer a.free(dst_name);
+
+        const rows: u64 = loc.shape[0];
+        const w_row: u64 = loc.shape[1] + 2;
+        const expected_bytes = rows * w_row;
+        const reusable = opts.resuming and try checkEngramI8Reusable(a, io, out_dir, dst_name, tensor_name, rows, w_row);
+        if (reusable) {
+            summary.units_resumed += 1;
+            extra_bytes += expected_bytes;
+        } else {
+            const src_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ opts.model_dir, shard_name });
+            defer a.free(src_path);
+            const dst_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ opts.out_dir, dst_name });
+            defer a.free(dst_path);
+            drv.say(sink, "hy4.1 Engram sym_i8_row ({s})", .{dst_name});
+            const stats = try hy4_engram_i8.transcodeShard(a, io, src_path, dst_path, tensor_name, workers);
+            extra_bytes += stats.dst_bytes;
+            summary.bytes_written += stats.dst_bytes;
+        }
+        const tensor_dup = try a.dupe(u8, tensor_name);
+        errdefer a.free(tensor_dup);
+        try extra.append(a, .{ .tensor = tensor_dup, .file = dst_name });
+        summary.engram_tables += 1;
+    }
+    return extra_bytes;
 }
 
 fn cloneEngram(
@@ -482,7 +575,7 @@ fn convertExpertsLayer(
     if (opts.codes == .synthetic) {
         var groups = try a.alloc(shard.Group, classes.len);
         defer a.free(groups);
-        const allocs = try a.alloc([3]struct { trellis: []u16, suh: []u16, svh: []u16 }, classes.len);
+        const allocs = try a.alloc([3]SynthExpertBank, classes.len);
         defer a.free(allocs);
         var built: usize = 0;
         defer for (allocs[0..built]) |triple| for (triple) |b| {
@@ -631,7 +724,7 @@ fn writeUnitShard(
         const entry = e.value_ptr.*;
         if (!unitEql(unitOf(entry), unit)) continue;
         const loc = src.tensors.get(name) orelse continue;
-        const form = formOf(entry.role, name, loc);
+        const form = formOf(entry.role, name, loc, opts.vision_codec);
         switch (form) {
             .routed, .engram_table => {},
             .stored => {
@@ -639,6 +732,18 @@ fn writeUnitShard(
                 defer a.free(raw);
                 try builder.add(name, loc.dtype, loc.shape, raw);
                 summary.stored += 1;
+            },
+            .vision_fast8 => {
+                if (loc.shape.len != 2 or !std.mem.eql(u8, loc.dtype, "BF16")) return error.Hy4VisionLayout;
+                const raw = try src.readAllAlloc(a, name);
+                defer a.free(raw);
+                var enc = try hy4_vision_fast8.encodeBf16RowMajor(a, raw, loc.shape[0], loc.shape[1]);
+                defer enc.deinit(a);
+                try builder.add(name, "I8", &.{ enc.rows, enc.padded_cols }, std.mem.sliceAsBytes(enc.codes));
+                const sk = try hy4_vision_fast8.scaleKey(a, name);
+                defer a.free(sk);
+                try builder.add(sk, "F16", &.{ enc.groups(), enc.rows }, std.mem.sliceAsBytes(enc.scales));
+                summary.vision_fast8_banks += 1;
             },
             .router => {
                 const raw = try src.readAllAlloc(a, name);
@@ -703,9 +808,14 @@ fn writeUnitShard(
     summary.bytes_written += builder.size();
 }
 
-/// Converts a `tencent/Hy4.1-flash` checkpoint into a pair-major STQ pack with BF16 Engram clones
-/// and DFly2.1 `model-dfly.safetensors`.
+/// Converts a `tencent/Hy4.1-flash` checkpoint into a pair-major STQ pack with FAST8 ViT
+/// (default; `--vision-codec bf16` opts out), BF16 Engram clones, and DFly2.1 `model-dfly.safetensors`.
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
+    if (comptime !has_hy4) return error.ArchitectureNotConvertible;
+    return runImpl(a, io, opts, sink);
+}
+
+fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
     const prev_i8 = pair_search.getI8Aware();
     if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
     defer pair_search.setI8Aware(prev_i8);
@@ -821,11 +931,77 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         for (clones.items) |c| a.free(c);
         clones.deinit(a);
     }
-    const extra_bytes = try cloneEngram(a, io, src_dir, out, &src, &entries, opts.resuming, &extra, &clones, &summary);
+    const extra_bytes = switch (opts.engram_codec) {
+        .sym_i8 => try transcodeEngramSymI8(a, io, out, &src, &entries, &opts, sink, &extra, &summary),
+        .bf16 => try cloneEngram(a, io, src_dir, out, &src, &entries, opts.resuming, &extra, &clones, &summary),
+    };
     try drv.writePackIndex(a, io, out, opts.out_dir, true, extra.items, extra_bytes);
     _ = try pack.copySidecars(a, io, src_dir, out);
     const config_json = try buildConfig(a, conf.raw, widest, &opts, revision, clones.items, has_dfly);
     defer a.free(config_json);
     try shard.writeAtomicSynced(io, out, "config.json", config_json);
     return summary;
+}
+
+test "hy4_bento: vision_codec fast8 vs bf16, engram_codec sym_i8 vs bf16, revision, config stamp, and 3-group classes" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const src_cfg = "{\"model_type\":\"hy_v4_flash\"}";
+    const opts_default: Options = .{ .model_dir = "m", .out_dir = "o", .codes = .identity_hessian, .vision_codec = .fast8, .engram_codec = .sym_i8 };
+    const opts_bf16: Options = .{ .model_dir = "m", .out_dir = "o", .codes = .identity_hessian, .vision_codec = .bf16, .engram_codec = .bf16 };
+    const opts_vis_bf16_eng_i8: Options = .{ .model_dir = "m", .out_dir = "o", .codes = .identity_hessian, .vision_codec = .bf16, .engram_codec = .sym_i8 };
+
+    var rb1: [64]u8 = undefined;
+    var rb2: [64]u8 = undefined;
+    var rb3: [64]u8 = undefined;
+    const rev_default = try revisionId(&rb1, &opts_default, src_cfg, "", "");
+    const rev_bf16 = try revisionId(&rb2, &opts_bf16, src_cfg, "", "");
+    const rev_mixed = try revisionId(&rb3, &opts_vis_bf16_eng_i8, src_cfg, "", "");
+    try t.expect(!std.mem.eql(u8, rev_default, rev_bf16));
+    try t.expect(!std.mem.eql(u8, rev_default, rev_mixed));
+    try t.expect(!std.mem.eql(u8, rev_bf16, rev_mixed));
+
+    const cfg_default = try buildConfig(a, src_cfg, default_expert_rate, &opts_default, rev_default, &.{}, true);
+    defer a.free(cfg_default);
+    try t.expect(std.mem.indexOf(u8, cfg_default, "\"vision_codec\": \"fast8\"") != null);
+    try t.expect(std.mem.indexOf(u8, cfg_default, "\"engram_tables\": \"sym_i8_row\"") != null);
+    try t.expect(std.mem.indexOf(u8, cfg_default, "\"drafter_quant\"") != null);
+
+    const cfg_bf16 = try buildConfig(a, src_cfg, default_expert_rate, &opts_bf16, rev_bf16, &.{}, false);
+    defer a.free(cfg_bf16);
+    try t.expect(std.mem.indexOf(u8, cfg_bf16, "\"vision_codec\": \"bf16\"") != null);
+    try t.expect(std.mem.indexOf(u8, cfg_bf16, "\"engram_tables\": \"bf16\"") != null);
+    try t.expect(std.mem.indexOf(u8, cfg_bf16, "\"drafter_quant\"") == null);
+
+    const classes = try default3GroupClasses(a, 512);
+    defer drv.freeClasses(a, classes);
+    try t.expectEqual(@as(usize, 3), classes.len);
+    try t.expectEqual(@as(u32, 40), classes[0].gate_up.n);
+    try t.expectEqual(@as(u32, 36), classes[1].gate_up.n);
+    try t.expectEqual(@as(u32, 32), classes[2].gate_up.n);
+    var seen: [512]bool = @splat(false);
+    var total: usize = 0;
+    for (classes) |cl| {
+        for (cl.ids) |id| {
+            try t.expect(!seen[id]);
+            seen[id] = true;
+            total += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 512), total);
+
+    if (comptime has_hy4) {
+        var bf16_dt = "BF16".*;
+        var vis_sh = [_]usize{ 1152, 4304 };
+        const bf16_2d: source.TensorLoc = .{ .shard_idx = 0, .dtype = &bf16_dt, .shape = &vis_sh, .start = 0, .end = 0, .data_start = 0 };
+        try t.expectEqual(Form.vision_fast8, formOf(census.Role.vision, "vit.layers.0.mlp.dense_4h_to_h.weight", bf16_2d, .fast8));
+        try t.expectEqual(Form.stored, formOf(census.Role.vision, "vit.layers.0.mlp.dense_4h_to_h.weight", bf16_2d, .bf16));
+        try t.expectEqual(Form.stored, formOf(census.Role.vision, "vit.embeddings.patch_embedding.weight", bf16_2d, .fast8));
+        try t.expectEqual(Form.stored, formOf(census.Role.vision, "vit.perceive.proj.0.weight", bf16_2d, .fast8));
+        var out_sh = [_]usize{ 120832, 128 };
+        const out_proj_loc: source.TensorLoc = .{ .shard_idx = 0, .dtype = &bf16_dt, .shape = &out_sh, .start = 0, .end = 0, .data_start = 0 };
+        try t.expectEqual(Form.trunk_bank, formOf(census.Role.dfly2, "model.dfly_layers.logit_correction.out_proj.weight", out_proj_loc, .fast8));
+        try t.expectEqual(dfly_out_proj_rate.n, bankRate("model.dfly_layers.logit_correction.out_proj.weight", &opts_default).n);
+    }
 }

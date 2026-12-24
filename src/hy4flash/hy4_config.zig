@@ -2,7 +2,7 @@
 //! take. Zero-MLX. Every key the forward reads is checked against the verified Hy4.1-flash / DFly2.1 contract;
 //! anything else is refused by name so a checkpoint we never served cannot load with a silently wrong reading.
 const std = @import("std");
-const engram_store = @import("../engram_store.zig");
+const engram_store = @import("../engram_store_types.zig");
 const log = @import("../log.zig");
 
 pub const max_layers = 64;
@@ -53,8 +53,15 @@ pub const Engram = struct {
     primes: [max_engram][max_engram_primes]u64 = @splat(@splat(0)),
     /// Table rows per module: the sum of its primes.
     rows: [max_engram]u64 = @splat(0),
-    /// Matches live Hy4.1 `engram_fp8_embedding: false` (BF16 tables on SSD).
+    /// Matches live Hy4.1 `engram_fp8_embedding: false` (BF16 or `sym_i8_row` tables on SSD).
     fp8_embedding: bool = false,
+    /// True when pack `config.json` stamps `"engram_tables": "sym_i8_row"` (`U8 [rows, head_dim + 2]`, 98 B/row).
+    sym_i8_row: bool = false,
+
+    /// On-disk & RowCache bytes per Engram row (`98` for `sym_i8_row`, `192` for BF16 on Hy4.1).
+    pub fn rowBytes(self: Engram) u32 {
+        return if (self.sym_i8_row) self.head_dim + 2 else 2 * self.head_dim;
+    }
 
     pub fn primeCount(self: Engram) u32 {
         return (self.max_ngram - 1) * self.heads;
@@ -88,10 +95,10 @@ pub fn engramCacheBytesForRam(e: Engram, ram_bytes: u64) u64 {
     return engramCacheBytesWithCap(e, engramCacheRowsCap(ram_bytes));
 }
 
-/// Host bytes held by `e`'s BF16 `RowCache`s when capped at `cap_rows` per table.
+/// Host bytes held by `e`'s `RowCache`s (`w_row = e.rowBytes()`, `sdim = 0`) when capped at `cap_rows` per table.
 pub fn engramCacheBytesWithCap(e: Engram, cap_rows: u64) u64 {
     if (cap_rows == 0 or e.n == 0 or e.head_dim == 0) return 0;
-    const wl: u32 = 2 * e.head_dim;
+    const wl: u32 = e.rowBytes();
     var total: u64 = 0;
     for (e.rows[0..e.n]) |rows| {
         total +|= engram_store.RowCache.bytesFor(@min(cap_rows, rows), wl, 0);
@@ -324,6 +331,14 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     if (c.hc_mult == 0 or c.hc_mult > 8 or !std.math.isFinite(c.hc_eps) or !(c.hc_eps > 0) or !std.math.isFinite(c.hc_magnitude) or !(c.hc_magnitude > 0)) return refuse("hc_mult {d}", .{c.hc_mult});
 
     c.engram = try parseEngram(text, c);
+    if (field(root, "engram_tables")) |et_v| {
+        if (et_v != .string) return refuse("engram_tables is not a string", .{});
+        if (std.mem.eql(u8, et_v.string, "sym_i8_row")) {
+            c.engram.sym_i8_row = true;
+        } else if (!std.mem.eql(u8, et_v.string, "bf16")) {
+            return refuse("engram_tables '{s}' is unsupported", .{et_v.string});
+        }
+    }
     c.dfly = try parseDfly(root, c);
     c.vision = try parseVision(root, c);
     c.image_id = try uint(u32, root, "image_token_id");
@@ -648,7 +663,8 @@ pub fn parseTextWith(allocator: std.mem.Allocator, json: []const u8) !Config {
     return parse(try obj(parsed.value.object, "text_config"), parsed.value.object);
 }
 
-/// Parses `json` with `std.testing.allocator`.
+/// Parses `json` with `std.testing.allocator` in test builds or `std.heap.page_allocator` in unit/app builds.
 pub fn parseText(json: []const u8) !Config {
-    return parseTextWith(std.testing.allocator, json);
+    const a = if (@import("builtin").is_test) std.testing.allocator else std.heap.page_allocator;
+    return parseTextWith(a, json);
 }

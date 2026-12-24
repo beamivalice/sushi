@@ -12,7 +12,8 @@ const model_load_streaming = @import("../model_load/streaming.zig");
 const model_settings = @import("../model_settings.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const bills_machine = @import("../billing/machine.zig");
-const expectError = @import("../test_expect.zig").expectError;
+const hy4_config = @import("hy4_config.zig");
+const hy4_state = @import("hy4_state.zig");
 
 /// The launch options Hy4 cannot honor, refused by name before the load: a flag that would silently do nothing, or
 /// a latent width the model does not serve.
@@ -93,7 +94,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
-    const c = cfg.hy4flash orelse return error.Hy4ConfigMissing;
+    const c = hy4_config.ofPtr(&cfg) orelse return error.Hy4ConfigMissing;
     const mode = try layer_major.modeFromOpts(opts);
     const asked = try applyCaptureSettings(a, io, &cfg, opts);
     layerMajorLoad(&cfg);
@@ -105,9 +106,9 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     const loaded = try kld.loadModel(io, a, loadOptions(opts, floor, cfg.expert_memory_budget_tenths));
     defer loaded.deinit();
     // A window's pieces are measured on the load, dry (D104): the batch is what the budget holds beside it.
-    const window = try layer_major.windowBytes(loaded.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing, a, rows, chunk);
-    const batch = if (opts.batch_windows != 0) opts.batch_windows else try layer_major.batchWindows(&c, budget, floor, rows, window);
-    try layer_major.checkBatch(&c, budget, floor, rows, window, batch);
+    const window = try layer_major.windowBytes(hy4_state.ofConst(&loaded.xfm).model orelse return error.Hy4ModelMissing, a, rows, chunk);
+    const batch = if (opts.batch_windows != 0) opts.batch_windows else try layer_major.batchWindows(c, budget, floor, rows, window);
+    try layer_major.checkBatch(c, budget, floor, rows, window, batch);
     try layer_major.runLoaded(a, io, loaded, opts, batch, chunk, out, mode);
     return true;
 }
@@ -125,12 +126,12 @@ fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options) !u64 {
 /// The cheapest `--ssd-budget-gb` the streamed load accepts with a layer's whole union pinned: the trunk it keeps, the
 /// expert pool, the union, one token's picks, the bounce buffers and two slots a layer.
 pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
-    const c = cfg.hy4flash orelse return error.Hy4ConfigMissing;
+    const c = hy4_config.ofPtr(cfg) orelse return error.Hy4ConfigMissing;
     const split = try @import("hy4_load.zig").streamedSplit(io, a, model_dir, cfg);
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const layout = try expert_plan.quant.streamingLayoutOfDir(a, io, cfg.model_type, model_dir, @intCast(cfg.num_hidden_layers), cfg.expertGeometry().first_moe_layer);
     const per_expert = (try expert_plan.expertBillFor(a, model_dir, cfg.expertGeometry(), layout)).expert_bytes;
-    return layer_major.floorBudget(&c, split.trunk +| @import("hy4_ledger.zig").engramCacheBytes(cfg) +| cfg.expertPoolBytes(), per_expert);
+    return layer_major.floorBudget(c, split.trunk +| @import("hy4_ledger.zig").engramCacheBytes(cfg) +| cfg.expertPoolBytes(), per_expert);
 }
 
 /// The latent widths the model stores (`arch.zig` `kvWidth`): BF16, or the engine's sym_i8_gs16 (zero bias).

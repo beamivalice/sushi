@@ -16,20 +16,17 @@
 //! The forward's per-layer entry, pinned union and taps are `hy4_model`'s and `hy4_forward`'s.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const model = @import("../model.zig");
-const model_parse = @import("../model_parse.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
 const calib = @import("../kld_calib.zig");
 const lm = @import("../kld_layer_major.zig");
-const expert_plan = @import("../expert_plan.zig");
-const expert_metrics = @import("../expert_stream/metrics.zig");
+const expert_plan = @import("../expert_plan_types.zig");
+const expert_metrics = @import("../expert_stream_types.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
-const fwd = @import("hy4_forward.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_ledger = @import("hy4_ledger.zig");
-const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 /// Windows a batch holds at most.
@@ -207,9 +204,6 @@ pub fn diskBytes(c: *const hy4_config.Config, tokens: u64, windows: u64, mlp_in_
     for (0..c.layers + 1) |l| sums += layerSumsBytes(c, l);
     return tokens * per_token + 2 * sums + windows * @as(u64, c.vocab) * 4;
 }
-
-/// The head's input rows, in `calib/`.
-const head_rows_file = lm.head_rows_file;
 
 /// Capture output mode (`head_rows` is on by default; opt out via `SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows`).
 pub const Mode = lm.ModeWith(error.Hy4CaptureLeanNeedsHeadRows);
@@ -411,7 +405,7 @@ fn layoutOf(c: *const hy4_config.Config, bf16: bool, mode: Mode) Layout {
 /// pieces as the window-major capture prefills them; `mode` adds the head's input rows and can keep only those.
 pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
     _ = try mode.check();
-    const m = l.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
+    const m = @import("hy4_state.zig").ofConst(&l.xfm).model orelse return error.Hy4ModelMissing;
     const c = &m.config;
     const bf16 = true;
     // Each window starts from no state, and the teacher's latent is BF16 (`accepts` refuses a quantized one).
@@ -455,9 +449,176 @@ pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Opt
         records.deinit(a);
     }
     const started = std.Io.Timestamp.now(io, .awake);
-    try lm.capturePromptsLoop(a, io, &ledger, &folder, prompts.items, inputs, run.row, batch, opts.pause_file, out, &records, &run, error.Hy4CaptureDiskTooSmall, error.Hy4CaptureRowCountMismatch);
+    try capturePromptsLoop(a, io, &ledger, &folder, prompts.items, inputs, run.row, batch, opts.pause_file, out, &records, &run, error.Hy4CaptureDiskTooSmall, error.Hy4CaptureRowCountMismatch);
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try lm.finalizeCalibRun(a, io, &ledger, staging, calib_dir, opts, kld.ropeOf(&l.config), kld.capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes), elapsed, records.items, &config_sha, &stat_sha, c.layers, mode.lean, layoutOf(c, bf16, mode), "Hy4-Flash", out, error.Hy4CaptureSourceChanged);
+    try finalizeCalibRun(a, io, &ledger, staging, calib_dir, opts, kld.ropeOf(&l.config), kld.capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes), elapsed, records.items, &config_sha, &stat_sha, c.layers, mode.lean, layoutOf(c, bf16, mode), "Hy4-Flash", out, error.Hy4CaptureSourceChanged);
+}
+
+fn capturePromptsLoop(
+    a: std.mem.Allocator,
+    io: std.Io,
+    ledger: *calib.Ledger,
+    folder: *calib.Folder,
+    prompts: []const fixture_mod.Prompt,
+    inputs: []const []u32,
+    row: []f32,
+    batch: u32,
+    pause_file: []const u8,
+    out: *kld.Out,
+    records: *std.ArrayList(fixture_mod.PromptRecord),
+    runner: anytype,
+    comptime disk_err: anyerror,
+    comptime row_count_err: anyerror,
+) !void {
+    for (ledger.records) |r| {
+        try records.ensureUnusedCapacity(a, 1);
+        records.appendAssumeCapacity(try lm.restoredPromptRecord(a, io, ledger.staging, r, row, error.CalibLogCorrupt, error.CalibWindowChanged));
+    }
+    try runner.truncateCapture(ledger.committed_tokens);
+    try ledger.truncateTokens();
+    var next = ledger.records.len;
+    ledger.dropStale(next);
+    var remaining: u64 = 0;
+    for (inputs[next..]) |ids| remaining += ids.len;
+    const needed = runner.diskBytesRemaining(remaining, prompts.len - next);
+    try lm.checkDiskSpace(ledger.calib, needed, disk_err);
+
+    const run_clock = expert_metrics.Clock.init();
+    var run_tokens: u64 = 0;
+    const results = try a.alloc(lm.WindowResult, batch);
+    defer a.free(results);
+    var lines: std.ArrayList(calib.WindowRecord) = .empty;
+    defer lines.deinit(a);
+
+    while (next < prompts.len) {
+        try util.waitWhilePaused(a, io, pause_file, next, out);
+        const end = @min(prompts.len, next + batch);
+        const batch_results = results[0 .. end - next];
+        @memset(batch_results, .{});
+        defer for (batch_results) |r| if (r.record) |rec| rec.deinit(a);
+        const stats: lm.BatchStats = try runner.runBatch(next, end, batch_results);
+        try folder.drain();
+        try runner.syncCapture();
+        lines.clearRetainingCapacity();
+        var offset = ledger.committed_tokens;
+        var tokens: u64 = 0;
+        const ids_shas = try a.alloc([64]u8, end - next);
+        defer a.free(ids_shas);
+        for (batch_results, next.., ids_shas) |*res, i, *ids_sha| {
+            const record = res.record orelse return row_count_err;
+            try lm.syncWindowFixtureFiles(a, ledger.staging, record.dir);
+            ids_sha.* = util.shaHex(std.mem.sliceAsBytes(inputs[i]));
+            try lines.append(a, .{
+                .window = i,
+                .id = record.id,
+                .dir = record.dir,
+                .tokens = inputs[i].len,
+                .token_offset = offset,
+                .chosen = res.chosen,
+                .nll_bits = @bitCast(record.strict_nll_mean),
+                .entropy_bits = @bitCast(record.entropy_mean),
+                .logits_dtype = "float32",
+                .ids_sha256 = ids_sha,
+                .logits_sha256 = &res.logits_sha256,
+            });
+            offset += inputs[i].len;
+            tokens += inputs[i].len;
+        }
+        try ledger.commit(inputs[next..end], lines.items);
+        ledger.dropStale(end);
+        for (batch_results) |*res| {
+            try records.append(a, res.record.?);
+            res.record = null;
+        }
+        const wall = @as(f64, @floatFromInt(stats.wall_ns)) / 1e9;
+        const pin = @as(f64, @floatFromInt(stats.pin_ns)) / 1e9;
+        const extra = @as(f64, @floatFromInt(stats.extra_ns)) / 1e9;
+        const forward = wall - pin - extra;
+        run_tokens += tokens;
+        remaining -= tokens;
+        const rate = @as(f64, @floatFromInt(run_tokens)) / (@as(f64, @floatFromInt(run_clock.start.untilNow(run_clock.io, .boot).nanoseconds)) / 1e9);
+        try util.json(a, io, ledger.staging, "progress.json", .{
+            .complete = false,
+            .phase = "layer-major",
+            .committed_windows = end,
+            .total_windows = prompts.len,
+            .batch_windows = batch,
+            .batch_seconds = wall,
+            .batch_forward_seconds = forward,
+            .batch_pin_seconds = pin,
+            .batch_extra_seconds = extra,
+            .batch_fill_seconds = @as(f64, @floatFromInt(stats.fill_ns)) / 1e9,
+            .batch_fill_bytes = stats.fill_bytes,
+            .batch_tokens = tokens,
+            .tokens_per_second = rate,
+            .eta_hours = @as(f64, @floatFromInt(remaining)) / rate / 3600,
+        });
+        out.print("[kld] layer-major windows {d}..{d} of {d}: {d} tokens in {d:.1} s ({d:.2} tok/s), read {d:.1} GB; forward {d:.1} s, expert pin {d:.1} s, capture extras {d:.1} s; {d:.2} h left\n", .{
+            next,
+            end,
+            prompts.len,
+            tokens,
+            wall,
+            @as(f64, @floatFromInt(tokens)) / wall,
+            @as(f64, @floatFromInt(stats.fill_bytes)) / 1e9,
+            forward,
+            pin,
+            extra,
+            @as(f64, @floatFromInt(remaining)) / rate / 3600,
+        });
+        next = end;
+    }
+}
+
+fn finalizeCalibRun(
+    a: std.mem.Allocator,
+    io: std.Io,
+    ledger: *calib.Ledger,
+    staging: []const u8,
+    calib_dir: []const u8,
+    opts: kld.Options,
+    rope: ?fixture_mod.Rope,
+    ssd_budget_gb: u64,
+    elapsed: f64,
+    records: []const fixture_mod.PromptRecord,
+    config_sha: *const [64]u8,
+    stat_sha: *const [64]u8,
+    num_layers: usize,
+    lean: bool,
+    layout_val: anytype,
+    arch_label: []const u8,
+    out: *kld.Out,
+    comptime source_changed_err: anyerror,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    ledger.dropStale(records.len);
+    try fixture_mod.writeBaseline(a, io, staging, .{
+        .rope = rope,
+        .label = opts.label,
+        .model = opts.model_dir,
+        .run = opts.label,
+        .kv_cache_format = "bf16",
+        .inference_profile = "greedy",
+        .prompt_set = opts.prompts,
+        .ssd_budget_gb = ssd_budget_gb,
+        .tokens_per_prompt = opts.tokens,
+        .top_k = opts.top_k,
+        .elapsed_secs = elapsed,
+    }, records);
+    try util.completeBaseline(a, io, staging, records.len, opts.tokens);
+    if (!std.mem.eql(u8, config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or
+        !std.mem.eql(u8, stat_sha, &try calib.sourceStatSha(a, io, opts.model_dir)))
+        return source_changed_err;
+    if (!lean) try calib.finalizeSums(a, io, calib_dir, num_layers, records.len);
+    try util.json(a, io, calib_dir, "layout.json", layout_val);
+    try util.json(a, io, staging, "progress.json", .{
+        .complete = true,
+        .phase = "complete",
+        .completed_prompts = records.len,
+        .tokens = ledger.committed_tokens,
+    });
+    try cwd.renamePreserve(staging, cwd, opts.out_dir, io);
+    out.print("[kld] layer-major {s} captured {d} windows into {s}\n", .{ arch_label, records.len, opts.out_dir });
 }
 
 const Run = struct {

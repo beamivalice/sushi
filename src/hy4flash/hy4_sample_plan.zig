@@ -1,10 +1,8 @@
 //! Hy4.1-Flash's samples on the arena (D97 everywhere), backed by `sample_binding`.
-const std = @import("std");
-const plan = @import("../tensor/plan/plan_api.zig");
-const sample_arena = plan.sample_arena;
+const sample_arena = @import("../tensor/plan/plan_host.zig").sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");
 const hy4_model = @import("hy4_model.zig");
-const fwd = @import("hy4_forward.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
 
 const Spec = struct {
     pub const Model = hy4_model.Model;

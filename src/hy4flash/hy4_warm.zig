@@ -4,19 +4,19 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const log = @import("../log.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const kv_quant = @import("../kv_quant.zig");
-const fwd = @import("hy4_forward.zig");
-const hy4_index = @import("hy4_index.zig");
-const hy4_row = @import("hy4_row.zig");
-const hy4_absorb = @import("hy4_absorb.zig");
-const hy4_chain = @import("hy4_chain.zig");
-const hy4_stq = @import("hy4_stq.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
+const hy4_index = @import("hy4_forward_call.zig").index;
+const hy4_row = @import("hy4_forward_call.zig").row;
+const hy4_absorb = @import("hy4_forward_call.zig").absorb;
+const hy4_chain = @import("hy4_forward_call.zig").chain;
+const hy4_stq = @import("hy4_forward_call.zig").stq;
 const hy4_dfly = @import("hy4_dfly.zig");
 const hy4_plan = @import("hy4_plan.zig");
-const hy4_moe = @import("hy4_moe.zig");
+const hy4_moe = @import("hy4_forward_call.zig").moe;
 const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
 const trellis = @import("sushi_trellis");
@@ -67,7 +67,7 @@ pub fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv:
         defer dry_guard.end();
         var stage = plan_api.DryStage.init(self.gpa);
         defer stage.deinit();
-        const made0 = core.pipelines;
+        const made0 = api.engine.pipelinesMade().count;
         const t0 = @import("../load_clock.zig").now();
         try runDryStage(self, &stage, self, warmKernelsBody);
         try runDryStage(self, &stage, JoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
@@ -98,7 +98,7 @@ pub fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv:
             }.run);
         }
         const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-        log.info("[hy4-warm] dry arch warm (sym_i8_gs16/DFly2.1): {d} pipelines in {d} ms\n", .{ core.pipelines - made0, ms });
+        log.info("[hy4-warm] dry arch warm (sym_i8_gs16/DFly2.1): {d} pipelines in {d} ms\n", .{ api.engine.pipelinesMade().count - made0, ms });
         return;
     }
     try warmKernelsBody(self);

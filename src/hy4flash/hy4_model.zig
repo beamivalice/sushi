@@ -7,29 +7,29 @@
 //! architecture folders.
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan.fixed_ring;
+const fixed_ring = @import("../tensor/plan/plan_host.zig").fixed_ring;
 const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const model_weights = @import("../model_weights.zig");
-const engram_mod = @import("../engram.zig");
+const engram_mod = @import("../engram_types.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const tensor_pages = @import("../tensor_pages.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const kv_quant = @import("../kv_quant.zig");
 const row_store = @import("../row_store.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
-const fwd = @import("hy4_forward.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_config = @import("hy4_config.zig");
-const hy4_latent = @import("hy4_latent.zig");
-const hy4_attn = @import("hy4_attn.zig");
-const hy4_chain = @import("hy4_chain.zig");
-const hy4_front = @import("hy4_front.zig");
-const hy4_stq = @import("hy4_stq.zig");
-const hy4_weights = @import("hy4_weights.zig");
+const hy4_latent = @import("hy4_forward_call.zig").latent;
+const hy4_attn = @import("hy4_forward_call.zig").attn;
+const hy4_chain = @import("hy4_forward_call.zig").chain;
+const hy4_front = @import("hy4_forward_call.zig").front;
+const hy4_stq = @import("hy4_forward_call.zig").stq;
+const hy4_weights = @import("hy4_forward_call.zig").weights;
 const hy4_kv = @import("hy4_kv.zig");
-const hy4_moe = @import("hy4_moe.zig");
+const hy4_moe = @import("hy4_forward_call.zig").moe;
 const trellis = @import("sushi_trellis");
 
 const Arr = api.Arr;
@@ -577,7 +577,7 @@ pub const Model = struct {
         quant: hy4_stq.Quant = .{},
         served: bool = false,
         engram_cache_rows: ?u64 = null,
-        engram_source: @import("../engram_store.zig").Source = .default,
+        engram_source: @import("../engram_store_types.zig").Source = .default,
     };
 
     pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: api.Stream, src: Sources) !*Model {
@@ -638,10 +638,10 @@ pub const Model = struct {
             .engram_source = src.engram_source,
         }, weights, src.dir);
         if (api.streamIsGpu(s)) {
-            try @import("../hc_kernels.zig").probeIdentity(s, config.hc_mult, config.dim);
-            if (config.hc_mult == 4 and api.engine.side(.{s}) == .engine) try @import("hy4_hc.zig").probeForms(s, @intCast(config.dim));
+            try @import("hy4_forward_call.zig").hc.probeIdentity(s, config.hc_mult, config.dim);
+            if (config.hc_mult == 4 and api.engine.side(.{s}) == .engine) try @import("hy4_forward_call.zig").hc.probeForms(s, @intCast(config.dim));
         }
-        if (api.streamIsGpu(s)) try @import("hy4_index.zig").probeTopk(s);
+        if (api.streamIsGpu(s)) try @import("hy4_forward_call.zig").index.probeTopk(s);
         {
             const host = api.enter(s);
             defer host.end();
@@ -1963,14 +1963,14 @@ pub const Model = struct {
     /// latch their own grants as they run. The state is left empty.
     pub fn probeWide(self: *Model) !void {
         const core = @import("../tensor/core.zig");
-        const hy4_hc = @import("hy4_hc.zig");
+        const hy4_hc = @import("hy4_forward_call.zig").hc;
         const own = self.lendOwn();
         defer own.end();
-        var census: hy4_hc.Census = .{};
-        defer census.deinit();
+        hy4_hc.beginCensus();
+        var done = false;
+        defer if (!done) hy4_hc.abortCensus();
         {
-            hy4_hc.census = &census;
-            defer hy4_hc.census = null;
+            defer hy4_hc.stopCensus();
             const ids: [hy4_hc.rows_max]u32 = @splat(0);
             for (1..hy4_hc.rows_max + 1) |rows| {
                 self.reset();
@@ -1988,6 +1988,7 @@ pub const Model = struct {
                 try core.endRecording();
             }
         }
-        try hy4_hc.probeNoted(self.s, &census);
+        try hy4_hc.probeAndEndCensus(self.s);
+        done = true;
     }
 };

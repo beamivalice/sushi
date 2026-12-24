@@ -17,7 +17,21 @@ pub const EmbedGather = stq_bank.EmbedGather;
 pub const decoded_max_weights = stq_bank.decoded_max_weights;
 
 pub const bankInt8Serves = stq_bank.bankInt8Serves;
-pub const makeIdentityBf16 = stq_bank.makeIdentityBf16;
+pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: api.Stream, in: usize) !Arr {
+    const scope = api.enter(s);
+    defer scope.end();
+    const eye = try gpa.alloc(f32, in * in);
+    defer gpa.free(eye);
+    @memset(eye, 0);
+    for (0..in) |i| eye[i * in + i] = 1;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const x = try o.own(try api.newData(eye.ptr, &.{ @intCast(in), @intCast(in) }, .float32));
+    const out = try o.result(try o.cast(x, .bfloat16));
+    errdefer api.free(out);
+    try api.eval(out);
+    return out;
+}
 pub const decodeDenseWithEye = stq_bank.decodeDenseWithEye;
 pub const decodeDense = stq_bank.decodeDense;
 

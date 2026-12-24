@@ -140,9 +140,13 @@ fn runSpanLinears(run: *report.Run) anyerror!void {
                 @memset(x_h, 0.01);
                 const x0 = try api.newData(x_h.ptr, &.{ @intCast(rows), dim }, .float32);
                 defer api.free(x0);
-                const per_ns = try timeSpan(s, x0, gate, o, kind.span, true, 4);
-                const whole_ns = try timeSpan(s, x0, gate, o, kind.span, false, 4);
-                _ = run.cell(&.{ kind.name, k_text, r_text }, &.{ per_ns, whole_ns });
+                const label = try std.fmt.allocPrint(run.a, "kind={s} k={s} rows={s}", .{ kind.name, k_text, r_text });
+                const Ctx = struct { s: api.Stream, x0: Arr, gate: Bank, o: Bank, span: usize, steps: usize };
+                try run.interleave(label, Ctx{ .s = s, .x0 = x0, .gate = gate, .o = o, .span = kind.span, .steps = run.steps(span_linears.steps) }, struct {
+                    fn f(ctx: Ctx, arm: usize) anyerror!f64 {
+                        return timeSpan(ctx.s, ctx.x0, ctx.gate, ctx.o, ctx.span, arm == 0, ctx.steps);
+                    }
+                }.f);
             }
         }
     }
@@ -183,24 +187,27 @@ fn runDfly21Lc(run: *report.Run) anyerror!void {
         try api.eval(w1);
         api.free(w1);
 
-        const steps: usize = 8;
-        const t0 = std.Io.Timestamp.now(io, .awake);
-        for (0..steps) |_| {
-            const logits = try hy4_dfly.lcAddLogitsLaunch(s, base_a, w_arr, lc_a, .float32);
-            defer api.free(logits);
-            const am = try api.argmaxAxis(logits, 1, false);
-            defer api.free(am);
-            try api.eval(am);
-        }
-        const add_ns = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / @as(f64, @floatFromInt(steps));
-
-        const t1 = std.Io.Timestamp.now(io, .awake);
-        for (0..steps) |_| {
-            const am = try hy4_dfly.lcAddArgmaxLaunch(s, base_a, w_arr, lc_a, null);
-            defer api.free(am);
-            try api.eval(am);
-        }
-        const fused_ns = @as(f64, @floatFromInt(t1.untilNow(io, .awake).toNanoseconds())) / @as(f64, @floatFromInt(steps));
-        _ = run.cell(&.{b_text}, &.{ add_ns, fused_ns });
+        const steps = run.steps(dfly21_lc.steps);
+        const label = try std.fmt.allocPrint(run.a, "batch={s}", .{b_text});
+        const Ctx = struct { io: std.Io, s: api.Stream, base_a: Arr, w_arr: Arr, lc_a: Arr, steps: usize };
+        try run.interleave(label, Ctx{ .io = io, .s = s, .base_a = base_a, .w_arr = w_arr, .lc_a = lc_a, .steps = steps }, struct {
+            fn f(ctx: Ctx, arm: usize) anyerror!f64 {
+                const t0 = std.Io.Timestamp.now(ctx.io, .awake);
+                for (0..ctx.steps) |_| {
+                    if (arm == 0) {
+                        const logits = try hy4_dfly.lcAddLogitsLaunch(ctx.s, ctx.base_a, ctx.w_arr, ctx.lc_a, .float32);
+                        defer api.free(logits);
+                        const am = try api.argmaxAxis(logits, 1, false);
+                        defer api.free(am);
+                        try api.eval(am);
+                    } else {
+                        const am = try hy4_dfly.lcAddArgmaxLaunch(ctx.s, ctx.base_a, ctx.w_arr, ctx.lc_a, null);
+                        defer api.free(am);
+                        try api.eval(am);
+                    }
+                }
+                return @as(f64, @floatFromInt(t0.untilNow(ctx.io, .awake).toNanoseconds())) / @as(f64, @floatFromInt(ctx.steps));
+            }
+        }.f);
     }
 }

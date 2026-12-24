@@ -3,11 +3,11 @@
 const std = @import("std");
 const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
-const arch_state = @import("../arch/handle.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
 const group_spec_policy = @import("../group_spec_policy.zig");
+const Trunk = trunk.Trunk;
 
 pub var joined_ticks_for_test: u64 = 0;
 
@@ -15,8 +15,27 @@ pub const Ctx = struct {
     request: ?*hy4_model.Request = null,
 };
 
+const empty_state: State = .{};
+const empty_ctx: Ctx = .{};
+
+pub fn of(t: *Trunk) *State {
+    return t.arch_state.ensure(.hy4flash, State);
+}
+
+pub fn ofConst(t: *const Trunk) *const State {
+    return t.arch_state.get(State) orelse &empty_state;
+}
+
+pub fn ctxOf(c: *trunk.ForwardCtx) *Ctx {
+    return c.arch_ctx.ensure(.hy4flash, Ctx);
+}
+
+pub fn ctxOfConst(c: *const trunk.ForwardCtx) *const Ctx {
+    return c.arch_ctx.get(Ctx) orelse &empty_ctx;
+}
+
 pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*hy4_model.Request {
-    return if (comptime @hasField(arch_state.Ctx, "hy4flash")) ctx.arch_ctx.hy4flash.request else null;
+    return if (ctx.arch_ctx.get(Ctx)) |c| c.request else null;
 }
 
 pub const State = struct {

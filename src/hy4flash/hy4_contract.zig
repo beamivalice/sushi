@@ -5,6 +5,7 @@ const api = @import("../tensor/api.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const contract_util = @import("../arch/contract_util.zig");
+const hy4_state = @import("hy4_state.zig");
 
 pub const fixtures = [_][:0]const u8{ "HY4_BF16_TINY", "HY4_STQ_TINY" };
 
@@ -30,17 +31,17 @@ pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
 
 /// The weights of a Cooler load held outside an owned region: every tensor the model reads is one the load placed.
 pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
-    const w = xfm.arch_state.hy4flash.weights orelse return error.Hy4ModelMissing;
+    const w = hy4_state.ofConst(xfm).weights orelse return error.Hy4ModelMissing;
     return contract_util.weightsMapOutsideRegions(w);
 }
 
 /// Whether the load holds DFly2.1, which a fixture that ships it drafts with.
 pub fn headLoaded(xfm: *Trunk) bool {
-    return xfm.arch_state.hy4flash.drafter != null;
+    return hy4_state.ofConst(xfm).drafter != null;
 }
 
 /// Whether a verify row is its serial step's bytes, so a greedy round says greedy's tokens.
-pub const specIsGreedy = contract_util.isExl3K4;
+pub const specIsGreedy = contract_util.isTrellisK4;
 
 /// `n` greedy tokens over `ids` in DFly2.1 rounds, every round width swept: the spec path a request takes.
 pub fn specTokens(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32) !std.ArrayList(u32) {
@@ -58,7 +59,7 @@ pub fn specTokensAt(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32,
 }
 
 fn specRounds(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams, diag: @import("../drafter_rows.zig").Diag) !std.ArrayList(u32) {
-    if (xfm.arch_state.hy4flash.drafter == null) return error.SkipZigTest;
+    if (hy4_state.ofConst(xfm).drafter == null) return error.SkipZigTest;
     return contract_util.collectSpecTokens(a, xfm, ids, n, sampling, .{ .drafter_enabled = true }, diag, @import("hy4_drafter.zig").nextDrafterRound);
 }
 

@@ -12,95 +12,11 @@ const max_heads = 32;
 const max_streams = 8;
 
 /// MLX's Sigmoid and Maximum functors on a float (`unary_ops.h`, `binary_ops.h`; the engine's `sushi_*`).
-pub const header: [:0]const u8 =
-    \\inline float hy4_sigmoid(float x) {
-    \\  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    \\  return (x < 0) ? y : 1 - y;
-    \\}
-    \\inline float hy4_maximum(float x, float y) {
-    \\  if (metal::isnan(x)) return x;
-    \\  return x > y ? x : y;
-    \\}
-;
-
-/// The head norms' body after `HEAD_W` (the head's weight pointer) is chosen: `hy4_norm`'s single-row norm.
-pub const heads_body =
-    \\constexpr int N_READS = 4;
-    \\constexpr int SIMD_SIZE = 32;
-    \\uint gid = threadgroup_position_in_grid.x;
-    \\uint lid = thread_position_in_threadgroup.x;
-    \\uint simd_lane_id = thread_index_in_simdgroup;
-    \\uint simd_group_id = simdgroup_index_in_threadgroup;
-    \\const uint axis_size = uint(D);
-    \\uint t = gid / uint(NH);
-    \\uint j = gid % uint(NH);
-    \\threadgroup float local_inv_mean[1];
-    \\threadgroup float local_sums[SIMD_SIZE];
-    \\float acc = 0;
-    \\float thread_x[N_READS];
-    \\const device T* xr = x + (size_t)t * (size_t)x_strides[0] + (size_t)j * (size_t)x_strides[1];
-    \\for (int i = 0; i < N_READS; i++) {
-    \\  uint c = lid * N_READS + i;
-    \\  thread_x[i] = c < axis_size ? static_cast<float>(xr[(size_t)c * (size_t)x_strides[2]]) : 0;
-    \\  acc += thread_x[i] * thread_x[i];
-    \\}
-    \\acc = simd_sum(acc);
-    \\if (simd_group_id == 0) {
-    \\  local_sums[simd_lane_id] = 0;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (simd_lane_id == 0) {
-    \\  local_sums[simd_group_id] = acc;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (simd_group_id == 0) {
-    \\  acc = simd_sum(local_sums[simd_lane_id]);
-    \\  if (simd_lane_id == 0) {
-    \\    local_inv_mean[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-    \\  }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\device float* o = out + (size_t)gid * (size_t)D;
-    \\for (int i = 0; i < N_READS; i++) {
-    \\  uint c = lid * N_READS + i;
-    \\  if (c < axis_size) {
-    \\    o[c] = static_cast<float>(hw[c]) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
-    \\  }
-    \\}
-;
-
-/// `v = lin + b` (the bias widened) and `v · v`.
-pub const value_source: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\uint i = thread_position_in_grid.x;
-    \\uint t = thread_position_in_grid.y;
-    \\size_t at = (size_t)t * (size_t)threads_per_grid.x + i;
-    \\float v = lin[at] + static_cast<float>(b[i]);
-    \\out_v[at] = v;
-    \\out_sq[at] = v * v;
-;
-
-/// The delta's body (no contraction) after the stream's sum and scale pointers (`ds`, `sc`) are chosen: `INV_N` is
-/// `1 / D` as the mean takes it (in f64, stored f32), `INV_SQRT_D` the f32 `1 / √D`, both f32 bits.
-pub const delta_body =
-    \\uint i = thread_position_in_grid.x;
-    \\uint c = thread_position_in_grid.y;
-    \\uint t = thread_position_in_grid.z;
-    \\float mean = vsum[t] * as_type<float>(INV_N);
-    \\float rs = metal::precise::rsqrt(mean + as_type<float>(EPS));
-    \\float vr = v[(size_t)t * (size_t)D + i] * rs;
-    \\float y = vr * static_cast<float>(gamma[i]);
-    \\float dot = ds[t] * as_type<float>(INV_SQRT_D);
-    \\float mag = metal::precise::sqrt(hy4_maximum(metal::abs(dot), 1e-6f));
-    \\float sg = static_cast<float>((dot > 0.0f) - (dot < 0.0f));
-    \\float gate = hy4_sigmoid(mag * sg);
-    \\float with_scale = gate + static_cast<float>(sc[i]);
-    \\float delta = with_scale * y;
-    \\float masked = delta * live[t];
-    \\size_t at = ((size_t)t * (size_t)NC + c) * (size_t)D + i;
-    \\size_t ht = (size_t)t * (size_t)h_strides[0] + (size_t)c * (size_t)h_strides[1] + (size_t)i * (size_t)h_strides[2];
-    \\out[at] = static_cast<float>(h[ht]) + masked;
-;
+const msl = @import("msl.zig").engram_gate;
+pub const header = msl.header;
+pub const heads_body = msl.heads_body;
+pub const value_source = msl.value_source;
+pub const delta_body = msl.delta_body;
 
 const Made = struct { n: usize = 0, kernel: ?api.Kernel = null };
 var heads_kernels: [max_heads + 1]Made = @splat(.{});

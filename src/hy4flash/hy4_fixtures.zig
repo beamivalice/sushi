@@ -2,4 +2,4 @@
 //! reached through its chat face.
 
 /// The checkpoint's `config.json`.
-pub const config = @import("hy4_config.zig").release_file;
+pub const config = @embedFile("fixtures/hy_v4_flash.json");

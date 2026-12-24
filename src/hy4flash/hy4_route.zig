@@ -6,7 +6,6 @@
 //! resident stream's), the picks' slots are written too, as the take over the map and the casts gave them.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const metal_keys = @import("../metal_keys.zig");
 const Arr = api.Arr;
 const kcfg = @import("hy4_row.zig");
 const router_pf_nax = @import("../router_pf_nax.zig");
@@ -25,157 +24,10 @@ pub const max_k = 32;
 // barriers between the phases. Otherwise one bitonic sort of the threadgroup's keys (`N`, a power of two of at least
 // 32): strides under 32 by simd shuffles, the rest through threadgroup memory.
 /// A threadgroup barrier statement.
-const bar = "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
-
-/// The simdgroup helpers: ascending bitonic sort of 32 keys, the merge of a 32-lane bitonic sequence, and the 16 best of
-/// four sorted lists of 16 (`lists`, one after another), left in lanes 0 to 15 ascending. Every shuffle runs on all 32
-/// lanes: a lane a shuffle reads must be active.
-pub const header = metal_keys.HEADER ++
-    \\inline ulong sg_shuffle(ulong v, ushort l) {
-    \\  return (ulong(metal::simd_shuffle(uint(v >> 32), l)) << 32) | ulong(metal::simd_shuffle(uint(v), l));
-    \\}
-    \\inline ulong sg_xor(ulong v, ushort j) {
-    \\  return (ulong(metal::simd_shuffle_xor(uint(v >> 32), j)) << 32) | ulong(metal::simd_shuffle_xor(uint(v), j));
-    \\}
-    \\inline ulong sg_sort32(ulong key, uint lane) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint k = 2; k <= 32; k <<= 1) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint j = k >> 1; j > 0; j >>= 1) {
-    \\      ulong other = sg_xor(key, ushort(j));
-    \\      key = (((lane & j) == 0) == ((lane & k) == 0)) ? metal::min(key, other) : metal::max(key, other);
-    \\    }
-    \\  }
-    \\  return key;
-    \\}
-    \\inline ulong sg_merge32(ulong key, uint lane) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint j = 16; j > 0; j >>= 1) {
-    \\    ulong other = sg_xor(key, ushort(j));
-    \\    key = ((lane & j) == 0) ? metal::min(key, other) : metal::max(key, other);
-    \\  }
-    \\  return key;
-    \\}
-    \\inline ulong sg_best16_of4(threadgroup const ulong* lists, uint lane) {
-    \\  ulong a = sg_merge32(lane < 16 ? lists[lane] : lists[16 + (31 - lane)], lane);
-    \\  ulong b = sg_merge32(lane < 16 ? lists[32 + lane] : lists[48 + (31 - lane)], lane);
-    \\  ulong b_rev = sg_shuffle(b, ushort(31 - lane));
-    \\  return sg_merge32(lane < 16 ? a : b_rev, lane);
-    \\}
-;
-
-const head =
-    \\#pragma clang fp contract(off)
-    \\uint i = thread_position_in_threadgroup.x;
-    \\uint row = threadgroup_position_in_grid.y;
-    \\uint lane = i & 31;
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float sc[1024];
-    \\threadgroup ulong keys[1024];
-    \\threadgroup ulong cand[256];
-    \\threadgroup ulong cand2[64];
-    \\threadgroup uint picked_id[32];
-    \\#else
-    \\threadgroup float sc[E];
-    \\threadgroup ulong keys[(N > 32 && !FAST) ? N : 1];
-    \\threadgroup ulong cand[FAST ? 256 : 1];
-    \\threadgroup ulong cand2[FAST ? 64 : 1];
-    \\threadgroup uint picked_id[FAST ? 1 : K];
-    \\#endif
-    \\threadgroup float total[1];
-    \\ulong key = ~0ul;
-    \\if (i < uint(E)) {
-    \\  float x = logits[size_t(row) * E + i];
-    \\  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    \\  float s = (x < 0) ? y : 1 - y;
-    \\  sc[i] = s;
-    \\  float a = -(s + static_cast<float>(bias[i]));
-    \\  uint hi = sushi_float_key_nan_high(a);
-    \\  key = (ulong(hi) << 32) | ulong(i);
-    \\}
-    \\if (FAST) {
-    \\
-;
-
-/// The selection path's phases; a barrier joins each to the next and none sits inside one.
-const fast_phases = [_][]const u8{
-    \\key = sg_sort32(key, lane);
-    \\if (lane < 16) cand[(i >> 5) * 16 + lane] = key;
-    \\
-    ,
-    \\if ((i >> 5) < 4) {
-    \\  ulong best = sg_best16_of4(cand + (i >> 5) * 64, lane);
-    \\  if (lane < 16) cand2[(i >> 5) * 16 + lane] = best;
-    \\}
-    \\
-    ,
-    \\if ((i >> 5) == 0) {
-    \\  uint e = uint(sg_best16_of4(cand2, lane));
-    \\  float t = 0;
-    \\  for (int r = 0; r < K; ++r) t = sc[metal::simd_shuffle(e, ushort(r))] + t;
-    \\  float tot = t + 1e-20f;
-    \\  if (lane < uint(K)) {
-    \\    size_t out_i = size_t(row) * K + lane;
-    \\    picks[out_i] = e;
-    \\    float q = sc[e] / tot;
-    \\    weights[out_i] = q * as_type<float>(SCALE);
-    \\    if (MAP) slots[out_i] = static_cast<uint>(map[e]);
-    \\  }
-    \\}
-    \\
-};
-
-/// The barriers of the selection path: one between each pair of phases.
-pub const fast_barriers: u32 = fast_phases.len - 1;
-
-const fast_body = blk: {
-    var out: []const u8 = "";
-    for (fast_phases, 0..) |ph, n| {
-        if (std.mem.indexOf(u8, ph, "threadgroup_barrier") != null) @compileError("a selection phase holds a barrier");
-        out = out ++ (if (n > 0) bar else "") ++ ph;
-    }
-    break :blk out;
-};
-
-const full_sort =
-    \\} else {
-    \\for (uint k = 2; k <= uint(N); k <<= 1) {
-    \\  for (uint j = k >> 1; j > 0; j >>= 1) {
-    \\    ulong other;
-    \\    if (j < 32) {
-    \\      other = sg_xor(key, ushort(j));
-    \\    } else {
-    \\      keys[i] = key;
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\      other = keys[i ^ j];
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    }
-    \\    bool low = (i & j) == 0;
-    \\    bool up = (i & k) == 0;
-    \\    key = (low == up) ? metal::min(key, other) : metal::max(key, other);
-    \\  }
-    \\}
-    \\if (i < uint(K)) picked_id[i] = uint(key);
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (i == 0) {
-    \\  float t = 0;
-    \\  for (int r = 0; r < K; ++r) t = sc[picked_id[r]] + t;
-    \\  total[0] = t + 1e-20f;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (i < uint(K)) {
-    \\  uint e = picked_id[i];
-    \\  size_t out_i = size_t(row) * K + i;
-    \\  picks[out_i] = e;
-    \\  float q = sc[e] / total[0];
-    \\  weights[out_i] = q * as_type<float>(SCALE);
-    \\  if (MAP) slots[out_i] = static_cast<uint>(map[e]);
-    \\}
-    \\}
-    \\
-;
-
-pub const source: [:0]const u8 = head ++ fast_body ++ full_sort;
+const msl = @import("msl.zig").route;
+pub const header = msl.header;
+pub const fast_barriers = msl.fast_barriers;
+pub const source = msl.source;
 
 var kernel: ?api.Kernel = null;
 

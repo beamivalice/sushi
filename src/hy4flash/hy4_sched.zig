@@ -7,25 +7,20 @@ const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
 const hy4_prefix = @import("hy4_prefix.zig");
 const hy4_state = @import("hy4_state.zig");
-const hy4_forward = @import("hy4_forward.zig");
+const hy4_forward = @import("hy4_forward_call.zig").fwd;
 const hy4_config = @import("hy4_config.zig");
-const Slot = @import("../scheduler.zig").Slot;
-const Scheduler = @import("../scheduler.zig").Scheduler;
-const ForwardCtx = @import("../model_handle.zig").ForwardCtx;
-const Generator = @import("../generate.zig").Generator;
-const arch_handle = @import("../arch/handle.zig");
-const sched = @import("../arch/sched.zig");
+const sched = @import("../arch/sched_types.zig");
+const Slot = sched.SlotView;
 const group_policy = @import("../group_spec_policy.zig");
-const group_sched = @import("../group_sched.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
 // Folded from legacy `hy4_sched_zig`.
-pub var groups_on_for_test: bool = false;
-pub var group_ticks_for_test: u64 = 0;
-pub var groups_refused_for_test: u64 = 0;
-pub const CopyStreamForTest = struct { request: *hy4_model.Request, tokens: []const u32 };
-pub var copy_streams_for_test: ?[]const CopyStreamForTest = null;
-pub var last_draft_w_for_test: usize = 0;
-pub var draft_batch_calls_for_test: u64 = 0;
+var groups_on_for_test: bool = false;
+var group_ticks_for_test: u64 = 0;
+var groups_refused_for_test: u64 = 0;
+const CopyStreamForTest = struct { request: *hy4_model.Request, tokens: []const u32 };
+var copy_streams_for_test: ?[]const CopyStreamForTest = null;
+var last_draft_w_for_test: usize = 0;
+var draft_batch_calls_for_test: u64 = 0;
 
 pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?hy4_model.Request {
     _ = config;
@@ -38,7 +33,6 @@ comptime {
 }
 
 pub const rows_company_min: usize = 2;
-const pickPlannedTemplate = group_policy.pickPlannedTemplate;
 
 const SchedSpec = struct {
     pub const arch_field = "hy4flash";
@@ -73,7 +67,7 @@ const SchedSpec = struct {
     };
 
     pub fn expertCounts(config: *const model.ModelConfig) struct { experts: usize, top_k: usize } {
-        return if (config.hy4flash) |h| .{ .experts = h.experts, .top_k = h.top_k } else .{ .experts = 0, .top_k = 0 };
+        return if (hy4_config.ofPtr(config)) |h| .{ .experts = h.experts, .top_k = h.top_k } else .{ .experts = 0, .top_k = 0 };
     }
 
     pub fn defaultJoinedCap() usize {
@@ -120,7 +114,7 @@ const SchedSpec = struct {
     pub fn afterTestDraftBatch(batch: []const *Slot, reqs: []const *hy4_model.Request, draft_slot_idx: []const usize, blocks: []@import("hy4_dfly.zig").Drafter.Draft) void {
         if (copy_streams_for_test) |streams| {
             for (draft_slot_idx, 0..) |i, di| {
-                const gen = &batch[i].legacy_gen.?;
+                const gen = batch[i].decodeState().?;
                 const req = reqs[i];
                 for (streams) |cs| if (cs.request == req) {
                     const at = gen.generated_ids.items.len;
@@ -141,12 +135,6 @@ const SchedSpec = struct {
 };
 
 const Kit = cooler_kit.CoolerSched(SchedSpec);
-const GroupTraits = Kit.GroupTraits;
-const group_rt = Kit.group_rt;
-const cost_policy = SchedSpec.cost_policy;
-const groupBudget = SchedSpec.groupBudget;
-const groupDraftPlanWidth = Kit.groupDraftPlanWidth;
-const slotMaxDrafts = Kit.slotMaxDrafts;
 
 pub const facts = Kit.facts;
 pub const writeThrough = Kit.writeThrough;

@@ -8,11 +8,12 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const model_weights = @import("../model_weights.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const engram_mod = @import("../engram.zig");
+const engram_mod = @import("../engram_types.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
+const types = @import("hy4_forward_types.zig");
 const status_mod = @import("../status.zig");
 const trellis = @import("sushi_trellis");
 
@@ -24,96 +25,23 @@ const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
 const none: Arr = api.none;
 
-pub const Ffn = union(enum) {
-    dense: struct { sw: fwd.Swiglu, post_norm: Arr },
-    moe: fwd.Moe,
-};
+pub const Ffn = types.Ffn;
+pub const EngramW = types.EngramW;
+pub const Layer = types.Layer;
+pub const DflyWeights = types.DflyWeights;
+pub const LoadCtx = types.LoadCtx;
+pub const EngramCtx = types.EngramCtx;
 
-pub const EngramW = struct {
-    /// The module's index in the hash (`Hash.rows` writes its columns at this slot).
-    module: usize,
-    /// The table resident in the pack's tensors, or on SSD read by row (a streamed load's).
-    table: Arr,
-    disk: ?engram_mod.Table = null,
-    tensors: fwd.Engram,
-    norms: [16]Arr,
-    /// Per stream: key projection weight and bias, key norm, query norm, mix scale.
-    streams: [5][8]Arr,
-};
-
-pub const Layer = struct {
-    attn: fwd.Attn,
-    geometry: fwd.AttnGeometry,
-    indexer: ?fwd.Indexer,
-    mix_attn: fwd.Mix,
-    mix_ffn: fwd.Mix,
-    input_norm: Arr,
-    post_norm: Arr,
-    ffn: Ffn,
-    engram: ?*EngramW,
-};
-
-/// DFly2.1 non-layer weights (`model.dfly_layers.*`): `mtp_fusion` (`fuse012`), `logit_correction`
-/// (rank-128 SwiGLU + `out_proj` + `slot_scale[7]`), widened `confidence_head.proj [1, 3200]`,
-/// and `final_norm`. All legacy `hidden_correction.*` weights are removed.
-pub const DflyWeights = struct {
-    /// `model.dfly_layers.mtp_fusion.*`
-    mtp_fusion_enorm: Arr,
-    mtp_fusion_hnorm: Arr,
-    mtp_fusion_eh_proj: fwd.Lin,
-    mtp_fusion_gate: Arr,
-    mtp_fusion_gate1: Arr,
-    mtp_fusion_gate2: Arr,
-    /// `model.dfly_layers.final_norm.weight`
-    final_norm: Arr,
-    /// `model.dfly_layers.logit_correction.*`
-    lc_embed_norm: Arr,
-    lc_hidden_norm: Arr,
-    lc_gate_proj: fwd.Lin,
-    lc_up_proj: fwd.Lin,
-    lc_down_proj: fwd.Lin,
-    lc_out_proj: fwd.Lin,
-    lc_slot_scale: Arr,
-    /// `model.dfly_layers.confidence_head.proj.*` (widened `[1, 3200]` = `3072 + 128`)
-    conf_proj_weight: Arr,
-    conf_proj_bias: Arr,
-};
-
-/// Mutable weight-loading context borrowing the load's STQ ownership lists and temporary decode identity.
-pub const LoadCtx = struct {
-    gpa: std.mem.Allocator,
-    config: hy4_config.Config,
-    s: api.Stream,
-    quant: hy4_stq.Quant,
-    streamed: bool,
-    stq_owned: *std.ArrayList(Arr),
-    stq_experts: *[max_layers]?trellis.Ragged,
-    stq_decoded_bytes: *u64,
-    decode_eye: *?Arr,
-    decode_eye_dim: *usize,
-};
-
-/// Mutable Engram initialization context borrowing the model's layer table and Engram handles.
-pub const EngramCtx = struct {
-    gpa: std.mem.Allocator,
-    config: hy4_config.Config,
-    layers: *[max_layers]Layer,
-    hash: *?engram_mod.Hash,
-    token_map: *[]u32,
-    engram_store: *[]EngramW,
-    engram_pool: *?*engram_mod.ReadPool,
-    /// Optional per-table RowCache row cap override; null derives from physical RAM via `hy4_config.engramCacheRowsCap`.
-    engram_cache_rows: ?u64 = null,
-    engram_source: @import("../engram_store.zig").Source = .default,
-};
-
-pub fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
-    var buf: [160]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buf, fmt, args);
+pub fn getByName(w: *const model_weights.Weights, name: []const u8) !Arr {
     return w.get(name) orelse {
         std.log.err("hy_v4_flash: the pack has no tensor {s}", .{name});
         return error.Hy4TensorMissing;
     };
+}
+
+pub fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    return getByName(w, try std.fmt.bufPrint(&buf, fmt, args));
 }
 
 pub fn mixAt(w: *const model_weights.Weights, l: usize, comptime which: []const u8) !fwd.Mix {
@@ -155,21 +83,19 @@ pub fn gatherOf(ctx: LoadCtx, w: *model_weights.Weights, base: []const u8) !?hy4
     return g;
 }
 
+pub fn linByName(ctx: LoadCtx, w: *const model_weights.Weights, base: []const u8) !fwd.Lin {
+    if (try bankOf(ctx, w, base)) |b| return .{ .w = none, .stq = b };
+    var wb: [168]u8 = undefined;
+    return fwd.Lin.dense(try getByName(w, try std.fmt.bufPrint(&wb, "{s}.weight", .{base})));
+}
+
 /// A trunk linear `<base>`: its trellis bank, or its stored `<base>.weight`.
 pub fn lin(ctx: LoadCtx, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
     var buf: [160]u8 = undefined;
-    const base = try std.fmt.bufPrint(&buf, fmt, args);
-    if (try bankOf(ctx, w, base)) |b| return .{ .w = none, .stq = b };
-    var wb: [168]u8 = undefined;
-    return fwd.Lin.dense(try get(w, "{s}", .{try std.fmt.bufPrint(&wb, "{s}.weight", .{base})}));
+    return linByName(ctx, w, try std.fmt.bufPrint(&buf, fmt, args));
 }
 
-/// `<base>` as a dense weight: its trellis bank decoded once to BF16 (a weight the forward slices), or as stored.
-/// The bank is dropped from `w` once decoded: the load holds the decoded rows alone (`hy4_load.residentLoadBytes`
-/// bills them in the bank's place).
-pub fn denseOf(ctx: LoadCtx, w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
-    var buf: [160]u8 = undefined;
-    const base = try std.fmt.bufPrint(&buf, fmt, args);
+pub fn denseOfByName(ctx: LoadCtx, w: *model_weights.Weights, base: []const u8) !Arr {
     var views: std.ArrayList(Arr) = .empty;
     defer {
         for (views.items) |v| api.free(v);
@@ -190,7 +116,15 @@ pub fn denseOf(ctx: LoadCtx, w: *model_weights.Weights, comptime fmt: []const u8
         return dense;
     }
     var wb: [168]u8 = undefined;
-    return get(w, "{s}", .{try std.fmt.bufPrint(&wb, "{s}.weight", .{base})});
+    return getByName(w, try std.fmt.bufPrint(&wb, "{s}.weight", .{base}));
+}
+
+/// `<base>` as a dense weight: its trellis bank decoded once to BF16 (a weight the forward slices), or as stored.
+/// The bank is dropped from `w` once decoded: the load holds the decoded rows alone (`hy4_load.residentLoadBytes`
+/// bills them in the bank's place).
+pub fn denseOf(ctx: LoadCtx, w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    return denseOfByName(ctx, w, try std.fmt.bufPrint(&buf, fmt, args));
 }
 
 /// Resolves all DFly2.1 non-layer tensors (supporting both BF16 and STQ-packed `eh_proj` / `logit_correction.*`).
@@ -373,9 +307,9 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
                 return error.Hy4TensorMissing;
             };
             store.disk = if (catalog_mod.CheckpointCatalog.currentFor(from)) |cat|
-                try engram_mod.Table.openBf16FromCatalog(ctx.gpa, cat, table_name, e.rows[i], e.head_dim)
+                try engram_mod.Table.openAutoFromCatalog(ctx.gpa, cat, table_name, e.rows[i], e.head_dim)
             else
-                try engram_mod.Table.openBf16(ctx.gpa, from, table_name, e.rows[i], e.head_dim);
+                try engram_mod.Table.openAuto(ctx.gpa, from, table_name, e.rows[i], e.head_dim);
             if (ctx.engram_pool.* == null) ctx.engram_pool.* = engram_mod.ReadPool.create(ctx.gpa) catch null;
             store.disk.?.pool = ctx.engram_pool.*;
             const cache_rows = @min(cap_rows, e.rows[i]);
@@ -399,7 +333,7 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
     }
     var label: [96]u8 = undefined;
     @import("../log.zig").info("[engram] {d} table(s): total={d:.2} GB RAM, row_cache={s}, config={s}, tune via --engram-cache-rows or WebUI Advanced\n", .{
-        e.n, @as(f64, @floatFromInt(cache_bytes)) / 1e9, @import("../engram_store.zig").cacheLabel(&label, cap_rows, cache_bytes), @tagName(ctx.engram_source),
+        e.n, @as(f64, @floatFromInt(cache_bytes)) / 1e9, @import("../engram_store_types.zig").cacheLabel(&label, cap_rows, cache_bytes), @tagName(ctx.engram_source),
     });
 }
 
@@ -429,7 +363,7 @@ pub fn initPrefetchBias(
     layers: *const [max_layers]Layer,
     router_bias_host: *[max_layers]?[]f32,
 ) !void {
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     var sources: [max_layers]expert_stream.BiasSource = @splat(.skip);
     for (0..config.layers) |l| {
         switch (layers[l].ffn) {
@@ -441,5 +375,5 @@ pub fn initPrefetchBias(
 }
 
 pub fn freePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
-    @import("../expert_stream.zig").freePrefetchBiases(gpa, router_bias_host);
+    @import("../expert_stream_types.zig").freePrefetchBiases(gpa, router_bias_host);
 }

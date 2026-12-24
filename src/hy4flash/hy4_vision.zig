@@ -2,13 +2,16 @@
 //! 16x16 patch embedding with learned position table bilinearly resampled to the grid,
 //! 27 pre-norm ViT blocks (LayerNorm with bias, full MHA with biases and no RoPE, tanh-GELU MLP),
 //! then RMSNorm, 2x2 stride-2 conv as linear, tanh GELU, 1x1 conv, and row-closing image newline.
-//! Zero-MLX BF16/F32 Cooler implementation (`vision_quant` MLX-affine path removed).
+//! Zero-MLX Cooler implementation supporting both BF16/F32 and `FAST8` (`I8 [N, K_pad]` + `F16 [K_pad/128, N]`)
+//! per-layer vision linears (`vision_quant` MLX-affine path removed).
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
+const fast8_dense = @import("../fast8_dense.zig");
 const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const fwd = @import("hy4_forward.zig");
+const types = @import("hy4_forward_types.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
 const matmul = @import("../tensor/matmul.zig");
@@ -146,308 +149,258 @@ const Replay = struct {
     }
 };
 
-const Block = struct {
-    norm1_w: Arr,
-    norm1_b: Arr,
-    q: Arr,
-    q_b: Arr,
-    k: Arr,
-    k_b: Arr,
-    v: Arr,
-    v_b: Arr,
-    o: Arr,
-    o_b: Arr,
-    norm2_w: Arr,
-    norm2_b: Arr,
-    fc1: Arr,
-    fc1_b: Arr,
-    fc2: Arr,
-    fc2_b: Arr,
-};
+const Proj = types.VisionProj;
+const Block = types.VisionBlock;
 
 /// Leak-safe optional stage capture (mirrors #1446 `VisionStages` error hygiene: clears handles on error
 /// and frees only populated slots on `deinit`).
-pub const Stages = struct {
-    embed: ?Arr = null,
-    blocks: []Arr = &.{},
+pub const Stages = types.VisionStages;
+pub const Tower = types.VisionTower;
 
-    pub fn clear(self: *Stages) void {
-        self.embed = null;
-        for (self.blocks) |*slot| slot.* = api.empty();
+pub fn towerInit(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_weights.Weights) !Tower {
+    const blocks = try gpa.alloc(Block, v.layers);
+    errdefer gpa.free(blocks);
+    const l = "vit.layers.{d}.";
+    for (blocks, 0..) |*b, i| b.* = .{
+        .norm1_w = try get(w, l ++ "input_layernorm.weight", .{i}),
+        .norm1_b = try get(w, l ++ "input_layernorm.bias", .{i}),
+        .q = try getProj(w, l ++ "self_attn.q_proj", .{i}),
+        .q_b = try get(w, l ++ "self_attn.q_proj.bias", .{i}),
+        .k = try getProj(w, l ++ "self_attn.k_proj", .{i}),
+        .k_b = try get(w, l ++ "self_attn.k_proj.bias", .{i}),
+        .v = try getProj(w, l ++ "self_attn.v_proj", .{i}),
+        .v_b = try get(w, l ++ "self_attn.v_proj.bias", .{i}),
+        .o = try getProj(w, l ++ "self_attn.o_proj", .{i}),
+        .o_b = try get(w, l ++ "self_attn.o_proj.bias", .{i}),
+        .norm2_w = try get(w, l ++ "post_attention_layernorm.weight", .{i}),
+        .norm2_b = try get(w, l ++ "post_attention_layernorm.bias", .{i}),
+        .fc1 = try getProj(w, l ++ "mlp.dense_h_to_4h", .{i}),
+        .fc1_b = try get(w, l ++ "mlp.dense_h_to_4h.bias", .{i}),
+        .fc2 = try getProj(w, l ++ "mlp.dense_4h_to_h", .{i}),
+        .fc2_b = try get(w, l ++ "mlp.dense_4h_to_h.bias", .{i}),
+    };
+    const pos = try get(w, "vit.embeddings.position_embedding.weight", .{});
+    const rows: u64 = @intCast(api.getShape(pos)[0]);
+    const edge = positionEdge(rows) orelse return error.Hy4VisionPositionTable;
+    return .{
+        .gpa = gpa,
+        .v = v,
+        .edge = edge,
+        .patch = try getFloat(w, "vit.embeddings.patch_embedding.weight", .{}),
+        .patch_b = try get(w, "vit.embeddings.patch_embedding.bias", .{}),
+        .pos = pos,
+        .blocks = blocks,
+        .merge_norm = try get(w, "vit.perceive.norm.weight", .{}),
+        .merge = try getFloat(w, "vit.perceive.proj.0.weight", .{}),
+        .merge_b = try get(w, "vit.perceive.proj.0.bias", .{}),
+        .out = try getFloat(w, "vit.perceive.proj.2.weight", .{}),
+        .out_b = try get(w, "vit.perceive.proj.2.bias", .{}),
+        .newline = try get(w, "vit.perceive.image_newline", .{}),
+    };
+}
+
+/// Encodes patches `[N, 3·P·P]` into `[rowsOf, out_hidden]` f32.
+/// On error, any populated `stages` slots are cleared so callers never double-free or dangle (#1446).
+pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid_w: u32, stages: ?*Stages) !Arr {
+    if (stages) |st| st.clear();
+    errdefer if (stages) |st| st.clear();
+    const host = api.enter(o.s);
+    defer host.end();
+    const v = self.v;
+    const n: c_int = @intCast(grid_h * grid_w);
+    if (grid_h == 0 or grid_w == 0 or grid_h % v.merge != 0 or grid_w % v.merge != 0) return error.Hy4VisionGrid;
+
+    var x = blk: {
+        var eo: Ops = .{ .s = o.s };
+        defer eo.deinit();
+        const e = try eo.binary(.add, try linear(&eo, patches, .{ .w = self.patch }), try eo.cast(self.patch_b, .float32));
+        break :blk try eo.result(try eo.binary(.add, e, try towerPositions(self, &eo, grid_h, grid_w)));
+    };
+    {
+        errdefer api.free(x);
+        try api.eval(x);
+        try handOver();
+        if (stages) |st| st.embed = try o.own(try o.result(x));
     }
-
-    pub fn deinit(self: *Stages) void {
-        if (self.embed) |e| {
-            if (e.ctx != null) api.free(e);
-            self.embed = null;
-        }
-        for (self.blocks) |*slot| {
-            if (slot.ctx != null) {
-                api.free(slot.*);
-                slot.* = api.empty();
-            }
-        }
-    }
-};
-
-pub const Tower = struct {
-    gpa: std.mem.Allocator,
-    v: hy4_config.Vision,
-    /// Table grid side: rows past the class token are `edge x edge` positions.
-    edge: u32,
-    patch: Arr,
-    patch_b: Arr,
-    pos: Arr,
-    blocks: []Block,
-    merge_norm: Arr,
-    merge: Arr,
-    merge_b: Arr,
-    out: Arr,
-    out_b: Arr,
-    newline: Arr,
-    /// Query rows one attention step scores at a time.
-    attn_rows: u32 = attn_query_rows,
-
-    pub fn init(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_weights.Weights) !Tower {
-        const blocks = try gpa.alloc(Block, v.layers);
-        errdefer gpa.free(blocks);
-        const l = "vit.layers.{d}.";
-        for (blocks, 0..) |*b, i| b.* = .{
-            .norm1_w = try get(w, l ++ "input_layernorm.weight", .{i}),
-            .norm1_b = try get(w, l ++ "input_layernorm.bias", .{i}),
-            .q = try getFloat(w, l ++ "self_attn.q_proj.weight", .{i}),
-            .q_b = try get(w, l ++ "self_attn.q_proj.bias", .{i}),
-            .k = try getFloat(w, l ++ "self_attn.k_proj.weight", .{i}),
-            .k_b = try get(w, l ++ "self_attn.k_proj.bias", .{i}),
-            .v = try getFloat(w, l ++ "self_attn.v_proj.weight", .{i}),
-            .v_b = try get(w, l ++ "self_attn.v_proj.bias", .{i}),
-            .o = try getFloat(w, l ++ "self_attn.o_proj.weight", .{i}),
-            .o_b = try get(w, l ++ "self_attn.o_proj.bias", .{i}),
-            .norm2_w = try get(w, l ++ "post_attention_layernorm.weight", .{i}),
-            .norm2_b = try get(w, l ++ "post_attention_layernorm.bias", .{i}),
-            .fc1 = try getFloat(w, l ++ "mlp.dense_h_to_4h.weight", .{i}),
-            .fc1_b = try get(w, l ++ "mlp.dense_h_to_4h.bias", .{i}),
-            .fc2 = try getFloat(w, l ++ "mlp.dense_4h_to_h.weight", .{i}),
-            .fc2_b = try get(w, l ++ "mlp.dense_4h_to_h.bias", .{i}),
-        };
-        const pos = try get(w, "vit.embeddings.position_embedding.weight", .{});
-        const rows: u64 = @intCast(api.getShape(pos)[0]);
-        const edge = positionEdge(rows) orelse return error.Hy4VisionPositionTable;
-        return .{
-            .gpa = gpa,
-            .v = v,
-            .edge = edge,
-            .patch = try getFloat(w, "vit.embeddings.patch_embedding.weight", .{}),
-            .patch_b = try get(w, "vit.embeddings.patch_embedding.bias", .{}),
-            .pos = pos,
-            .blocks = blocks,
-            .merge_norm = try get(w, "vit.perceive.norm.weight", .{}),
-            .merge = try getFloat(w, "vit.perceive.proj.0.weight", .{}),
-            .merge_b = try get(w, "vit.perceive.proj.0.bias", .{}),
-            .out = try getFloat(w, "vit.perceive.proj.2.weight", .{}),
-            .out_b = try get(w, "vit.perceive.proj.2.bias", .{}),
-            .newline = try get(w, "vit.perceive.image_newline", .{}),
-        };
-    }
-
-    pub fn deinit(self: *Tower) void {
-        self.gpa.free(self.blocks);
-    }
-
-    /// Prompt rows produced by an image of `grid_h` x `grid_w` patches (merged rows + newline).
-    pub fn rowsOf(self: *const Tower, grid_h: u32, grid_w: u32) u32 {
-        return (grid_h / self.v.merge) * (grid_w / self.v.merge + 1);
-    }
-
-    /// Encodes patches `[N, 3·P·P]` into `[rowsOf, out_hidden]` f32.
-    /// On error, any populated `stages` slots are cleared so callers never double-free or dangle (#1446).
-    pub fn forward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid_w: u32, stages: ?*Stages) !Arr {
-        if (stages) |st| st.clear();
-        errdefer if (stages) |st| st.clear();
-        const host = api.enter(o.s);
-        defer host.end();
-        const v = self.v;
-        const n: c_int = @intCast(grid_h * grid_w);
-        if (grid_h == 0 or grid_w == 0 or grid_h % v.merge != 0 or grid_w % v.merge != 0) return error.Hy4VisionGrid;
-
-        var x = blk: {
-            var eo: Ops = .{ .s = o.s };
-            defer eo.deinit();
-            const e = try eo.binary(.add, try linear(&eo, patches, self.patch), try eo.cast(self.patch_b, .float32));
-            break :blk try eo.result(try eo.binary(.add, e, try self.positions(&eo, grid_h, grid_w)));
-        };
-        {
+    for (self.blocks, 0..) |*b, i| {
+        const next = blk: {
             errdefer api.free(x);
-            try api.eval(x);
-            try handOver();
-            if (stages) |st| st.embed = try o.own(try o.result(x));
-        }
-        for (self.blocks, 0..) |*b, i| {
-            const next = blk: {
-                errdefer api.free(x);
-                var bo: Ops = .{ .s = o.s };
-                defer bo.deinit();
-                const a = try bo.layerNorm(x, try bo.cast(b.norm1_w, .float32), try bo.cast(b.norm1_b, .float32), eps);
-                const y = try bo.binary(.add, x, try self.attention(&bo, a, b, n));
-                const m = try bo.layerNorm(y, try bo.cast(b.norm2_w, .float32), try bo.cast(b.norm2_b, .float32), eps);
-                const h = try geluTanh(&bo, try affine(&bo, m, b.fc1, b.fc1_b));
-                const out = try bo.result(try bo.binary(.add, y, try affine(&bo, h, b.fc2, b.fc2_b)));
-                errdefer api.free(out);
-                try api.eval(out);
-                break :blk out;
-            };
-            api.free(x);
-            x = next;
-            errdefer api.free(x);
-            try handOver();
-            if (stages) |st| if (i < st.blocks.len) {
-                st.blocks[i] = try o.own(try o.result(x));
-            };
-        }
-        return self.merger(o, try o.own(x), grid_h, grid_w);
+            var bo: Ops = .{ .s = o.s };
+            defer bo.deinit();
+            const a = try bo.layerNorm(x, try bo.cast(b.norm1_w, .float32), try bo.cast(b.norm1_b, .float32), eps);
+            const y = try bo.binary(.add, x, try towerAttention(self, &bo, a, b, n));
+            const m = try bo.layerNorm(y, try bo.cast(b.norm2_w, .float32), try bo.cast(b.norm2_b, .float32), eps);
+            const h = try geluTanh(&bo, try affine(&bo, m, b.fc1, b.fc1_b));
+            const out = try bo.result(try bo.binary(.add, y, try affine(&bo, h, b.fc2, b.fc2_b)));
+            errdefer api.free(out);
+            try api.eval(out);
+            break :blk out;
+        };
+        api.free(x);
+        x = next;
+        errdefer api.free(x);
+        try handOver();
+        if (stages) |st| if (i < st.blocks.len) {
+            st.blocks[i] = try o.own(try o.result(x));
+        };
     }
+    return towerMerger(self, o, try o.own(x), grid_h, grid_w);
+}
 
-    pub fn encodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {
-        const n: usize = @as(usize, grid_h) * grid_w;
-        const feat: usize = 3 * @as(usize, self.v.patch) * self.v.patch;
-        if (pixels.len != n * feat * @sizeOf(f32)) return error.Hy4VisionPatches;
+pub fn towerEncodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {
+    const n: usize = @as(usize, grid_h) * grid_w;
+    const feat: usize = 3 * @as(usize, self.v.patch) * self.v.patch;
+    if (pixels.len != n * feat * @sizeOf(f32)) return error.Hy4VisionPatches;
+    const patches = blk: {
+        const scope = api.enter(o.s);
+        defer scope.end();
+        break :blk try api.newData(pixels.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
+    };
+    defer api.free(patches);
+    return towerForward(self, o, patches, grid_h, grid_w, null);
+}
+
+fn towerAttention(self: *const Tower, o: *Ops, x: Arr, b: *const Block, n: c_int) !Arr {
+    const heads: c_int = @intCast(self.v.heads);
+    const hd: c_int = @intCast(self.v.hidden / self.v.heads);
+    const q = try splitHeads(o, try affine(o, x, b.q, b.q_b), n, heads, hd);
+    const k = try splitHeads(o, try affine(o, x, b.k, b.k_b), n, heads, hd);
+    const vv = try splitHeads(o, try affine(o, x, b.v, b.v_b), n, heads, hd);
+    const scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
+    const kt = try o.transpose(k, &.{ 0, 2, 1 });
+    const rows: c_int = @intCast(@min(self.attn_rows, @as(u32, @intCast(n))));
+    const chunks: usize = @intCast(@divFloor(n + rows - 1, rows));
+    const outs = try self.gpa.alloc(Arr, chunks);
+    defer self.gpa.free(outs);
+    for (outs, 0..) |*out, ci| {
+        const r0: c_int = @as(c_int, @intCast(ci)) * rows;
+        var co: Ops = .{ .s = o.s };
+        defer co.deinit();
+        out.* = try o.own(try co.result(try chunkContext(&co, q, kt, vv, scale, r0, @min(n, r0 + rows))));
+        try api.eval(out.*);
+        try handOver();
+    }
+    const ctx = if (chunks == 1) outs[0] else try o.concat(outs, 1);
+    const flat = try o.reshape(try o.transpose(ctx, &.{ 1, 0, 2 }), &.{ n, heads * hd });
+    return affine(o, flat, b.o, b.o_b);
+}
+
+const warm_patches = [_]u32{ 4, 16, 60, 64, 256, 1020, 1024 };
+const context_keys: u32 = 8192;
+
+pub fn towerCodecTag(self: *const Tower) []const u8 {
+    var fast8_n: usize = 0;
+    var total_n: usize = 0;
+    for (self.blocks) |b| {
+        inline for (.{ b.q, b.k, b.v, b.o, b.fc1, b.fc2 }) |p| {
+            total_n += 1;
+            if (fast8_dense.isFast8(p.w)) fast8_n += 1;
+        }
+    }
+    if (fast8_n == 0) return "bf16";
+    if (fast8_n == total_n) return "fast8";
+    return "mixed";
+}
+
+pub fn towerWarmEngine(self: *const Tower) !void {
+    if (self.blocks.len == 0) return;
+    const v = self.v;
+    var key_buf: [128]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "hy4/{s}/{d}.{d}.{d}.{d}.{d}.{d}/w3", .{
+        towerCodecTag(self), v.hidden, v.heads, v.inter, v.merge, v.out_hidden, self.attn_rows,
+    }) catch return error.Hy4VisionKey;
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    if (cooler_pipelines.takeVisionWarmMarker(key)) return;
+    const making = @import("../arch/handle.zig").making(true).?;
+    defer making.end();
+    var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    const made_before = api.engine.pipelinesMade().count;
+    var one = self.*;
+    one.blocks = self.blocks[0..1];
+    const es = api.stream();
+    const feat: usize = 3 * @as(usize, v.patch) * v.patch;
+    const cell = v.merge * v.merge;
+    const gemv_cells: u32 = @intCast(fwd.joinedRowsMax());
+    for (0..gemv_cells + warm_patches.len) |i| {
+        const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
+        const cells = n / cell;
+        const zeros = try self.gpa.alloc(f32, n * feat);
+        defer self.gpa.free(zeros);
+        @memset(zeros, 0);
+        api.engine.room(&.{zeros.len * @sizeOf(f32)});
         const patches = blk: {
-            const scope = api.enter(o.s);
+            const scope = api.enter(es);
             defer scope.end();
-            break :blk try api.newData(pixels.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
+            break :blk try api.newData(zeros.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
         };
         defer api.free(patches);
-        return self.forward(o, patches, grid_h, grid_w, null);
-    }
-
-    fn attention(self: *const Tower, o: *Ops, x: Arr, b: *const Block, n: c_int) !Arr {
-        const heads: c_int = @intCast(self.v.heads);
-        const hd: c_int = @intCast(self.v.hidden / self.v.heads);
-        const q = try splitHeads(o, try affine(o, x, b.q, b.q_b), n, heads, hd);
-        const k = try splitHeads(o, try affine(o, x, b.k, b.k_b), n, heads, hd);
-        const vv = try splitHeads(o, try affine(o, x, b.v, b.v_b), n, heads, hd);
-        const scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
-        const kt = try o.transpose(k, &.{ 0, 2, 1 });
-        const rows: c_int = @intCast(@min(self.attn_rows, @as(u32, @intCast(n))));
-        const chunks: usize = @intCast(@divFloor(n + rows - 1, rows));
-        const outs = try self.gpa.alloc(Arr, chunks);
-        defer self.gpa.free(outs);
-        for (outs, 0..) |*out, ci| {
-            const r0: c_int = @as(c_int, @intCast(ci)) * rows;
-            var co: Ops = .{ .s = o.s };
-            defer co.deinit();
-            out.* = try o.own(try co.result(try chunkContext(&co, q, kt, vv, scale, r0, @min(n, r0 + rows))));
-            try api.eval(out.*);
-            try handOver();
-        }
-        const ctx = if (chunks == 1) outs[0] else try o.concat(outs, 1);
-        const flat = try o.reshape(try o.transpose(ctx, &.{ 1, 0, 2 }), &.{ n, heads * hd });
-        return affine(o, flat, b.o, b.o_b);
-    }
-
-    const warm_patches = [_]u32{ 4, 16, 60, 64, 256, 1020, 1024 };
-    const context_keys: u32 = 8192;
-
-    pub fn warmEngine(self: *const Tower) !void {
-        if (self.blocks.len == 0) return;
-        const v = self.v;
-        var key_buf: [128]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "hy4/bf16/{d}.{d}.{d}.{d}.{d}.{d}/w3", .{
-            v.hidden, v.heads, v.inter, v.merge, v.out_hidden, self.attn_rows,
-        }) catch return error.Hy4VisionKey;
-        const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
-        const making = @import("../arch/handle.zig").making(true).?;
-        defer making.end();
-        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-        const made_before = api.engine.pipelinesMade().count;
-        var one = self.*;
-        one.blocks = self.blocks[0..1];
-        const es = api.stream();
-        const feat: usize = 3 * @as(usize, v.patch) * v.patch;
-        const cell = v.merge * v.merge;
-        const gemv_cells: u32 = @intCast(fwd.joinedRowsMax());
-        for (0..gemv_cells + warm_patches.len) |i| {
-            const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
-            const cells = n / cell;
-            const zeros = try self.gpa.alloc(f32, n * feat);
-            defer self.gpa.free(zeros);
-            @memset(zeros, 0);
-            api.engine.room(&.{zeros.len * @sizeOf(f32)});
-            const patches = blk: {
-                const scope = api.enter(es);
-                defer scope.end();
-                break :blk try api.newData(zeros.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
-            };
-            defer api.free(patches);
-            var o: Ops = .{ .s = es };
-            defer o.deinit();
-            const rows = try one.forward(&o, patches, cells * v.merge, v.merge, null);
-            try api.eval(rows);
-        }
-        try self.warmContext(context_keys);
-        api.engine.trim();
-        log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-        cooler_pipelines.recordVisionWarmMarker(key);
-    }
-
-    fn warmContext(self: *const Tower, keys: u32) !void {
-        const heads: c_int = @intCast(self.v.heads);
-        const hd: c_int = @intCast(self.v.hidden / self.v.heads);
-        const n: c_int = @intCast(keys);
-        const es = api.stream();
-        const width: usize = self.v.hidden;
-        api.engine.room(&.{ 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, @intCast(heads)) * 4 * keys });
-        const scope = api.enter(es);
-        defer scope.end();
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        var parts: [3]Arr = undefined;
-        for (&parts) |*part| {
-            const zeros = try o.own(try api.zeros(&.{ n, @intCast(width) }, .float32));
-            part.* = try splitHeads(&o, zeros, n, heads, hd);
-        }
-        const kt = try o.transpose(parts[1], &.{ 0, 2, 1 });
-        const scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
-        const ctx = try chunkContext(&o, parts[0], kt, parts[2], scale, 0, 4);
-        try api.eval(ctx);
+        const rows = try towerForward(&one, &o, patches, cells * v.merge, v.merge, null);
+        try api.eval(rows);
     }
+    try towerWarmContext(self, context_keys);
+    api.engine.trim();
+    log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
+    cooler_pipelines.recordVisionWarmMarker(key);
+}
 
-    fn positions(self: *const Tower, o: *Ops, grid_h: u32, grid_w: u32) !Arr {
-        const a = self.gpa;
-        const n: usize = grid_h * grid_w;
-        const idx = try a.alloc(u32, 4 * n);
-        defer a.free(idx);
-        const wts = try a.alloc(f32, 4 * n);
-        defer a.free(wts);
-        const ys = try axis(a, grid_h, self.edge);
-        defer a.free(ys);
-        const xs = try axis(a, grid_w, self.edge);
-        defer a.free(xs);
-        try fillPositionsGrid(a, self.edge, ys, xs, idx, wts);
-        const ni: c_int = @intCast(n);
-        const ids = try o.own(try api.newData(idx.ptr, &.{4 * ni}, .uint32));
-        const ws = try o.own(try api.newData(wts.ptr, &.{ 4, ni, 1 }, .float32));
-        const rows = try o.reshape(try o.cast(try o.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
-        return o.reduce(try o.binary(.mul, rows, ws), 0, false, false);
+fn towerWarmContext(self: *const Tower, keys: u32) !void {
+    const heads: c_int = @intCast(self.v.heads);
+    const hd: c_int = @intCast(self.v.hidden / self.v.heads);
+    const n: c_int = @intCast(keys);
+    const es = api.stream();
+    const width: usize = self.v.hidden;
+    api.engine.room(&.{ 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, @intCast(heads)) * 4 * keys });
+    const scope = api.enter(es);
+    defer scope.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    var parts: [3]Arr = undefined;
+    for (&parts) |*part| {
+        const zeros = try o.own(try api.zeros(&.{ n, @intCast(width) }, .float32));
+        part.* = try splitHeads(&o, zeros, n, heads, hd);
     }
+    const kt = try o.transpose(parts[1], &.{ 0, 2, 1 });
+    const scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
+    const ctx = try chunkContext(&o, parts[0], kt, parts[2], scale, 0, 4);
+    try api.eval(ctx);
+}
 
-    fn merger(self: *const Tower, o: *Ops, x: Arr, grid_h: u32, grid_w: u32) !Arr {
-        const m: c_int = @intCast(self.v.merge);
-        const c: c_int = @intCast(self.v.hidden);
-        const hb: c_int = @intCast(grid_h / self.v.merge);
-        const wb: c_int = @intCast(grid_w / self.v.merge);
-        const out: c_int = @intCast(self.v.out_hidden);
-        const normed = try o.rms(x, try o.cast(self.merge_norm, .float32), eps);
-        const grid = try o.reshape(normed, &.{ hb, m, wb, m, c });
-        const cells = try o.reshape(try o.transpose(grid, &.{ 0, 2, 4, 1, 3 }), &.{ hb * wb, c * m * m });
-        const conv = try affine(o, cells, self.merge, self.merge_b);
-        const proj = try affine(o, try geluTanh(o, conv), self.out, self.out_b);
-        const nl = try o.broadcast(try o.reshape(try o.cast(self.newline, .float32), &.{ 1, 1, out }), &.{ hb, 1, out });
-        const rows = try o.concat(&.{ try o.reshape(proj, &.{ hb, wb, out }), nl }, 1);
-        return o.reshape(rows, &.{ hb * (wb + 1), out });
-    }
-};
+fn towerPositions(self: *const Tower, o: *Ops, grid_h: u32, grid_w: u32) !Arr {
+    const a = self.gpa;
+    const n: usize = grid_h * grid_w;
+    const idx = try a.alloc(u32, 4 * n);
+    defer a.free(idx);
+    const wts = try a.alloc(f32, 4 * n);
+    defer a.free(wts);
+    const ys = try axis(a, grid_h, self.edge);
+    defer a.free(ys);
+    const xs = try axis(a, grid_w, self.edge);
+    defer a.free(xs);
+    try fillPositionsGrid(a, self.edge, ys, xs, idx, wts);
+    const ni: c_int = @intCast(n);
+    const ids = try o.own(try api.newData(idx.ptr, &.{4 * ni}, .uint32));
+    const ws = try o.own(try api.newData(wts.ptr, &.{ 4, ni, 1 }, .float32));
+    const rows = try o.reshape(try o.cast(try o.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
+    return o.reduce(try o.binary(.mul, rows, ws), 0, false, false);
+}
+
+fn towerMerger(self: *const Tower, o: *Ops, x: Arr, grid_h: u32, grid_w: u32) !Arr {
+    const m: c_int = @intCast(self.v.merge);
+    const c: c_int = @intCast(self.v.hidden);
+    const hb: c_int = @intCast(grid_h / self.v.merge);
+    const wb: c_int = @intCast(grid_w / self.v.merge);
+    const out: c_int = @intCast(self.v.out_hidden);
+    const normed = try o.rms(x, try o.cast(self.merge_norm, .float32), eps);
+    const grid = try o.reshape(normed, &.{ hb, m, wb, m, c });
+    const cells = try o.reshape(try o.transpose(grid, &.{ 0, 2, 4, 1, 3 }), &.{ hb * wb, c * m * m });
+    const conv = try affine(o, cells, .{ .w = self.merge }, self.merge_b);
+    const proj = try affine(o, try geluTanh(o, conv), .{ .w = self.out }, self.out_b);
+    const nl = try o.broadcast(try o.reshape(try o.cast(self.newline, .float32), &.{ 1, 1, out }), &.{ hb, 1, out });
+    const rows = try o.concat(&.{ try o.reshape(proj, &.{ hb, wb, out }), nl }, 1);
+    return o.reshape(rows, &.{ hb * (wb + 1), out });
+}
 
 fn splitHeads(o: *Ops, t: Arr, n: c_int, heads: c_int, hd: c_int) !Arr {
     return o.transpose(try o.reshape(t, &.{ n, heads, hd }), &.{ 1, 0, 2 });
@@ -561,13 +514,39 @@ pub fn axis(a: std.mem.Allocator, len: u32, edge: u32) ![]Tap {
     return taps;
 }
 
-fn linear(o: *Ops, x: Arr, w_raw: Arr) !Arr {
+/// Dispatches a vision linear (`q/k/v/o_proj`, `dense_h_to_4h`, `dense_4h_to_h`) through
+/// `fast8_dense.linearF32Out` when `fast8_dense.isFast8(w)` (right-zero-padding `x` along the
+/// last axis when `w.shape[1] > x.shape[ndim-1]`, e.g. `4304 -> 4352` on `dense_4h_to_h`),
+/// or falls back to the BF16/F32 path unchanged.
+pub fn linearProj(o: *Ops, x: Arr, w_raw: Arr, sc: Arr) !Arr {
+    if (fast8_dense.isFast8(w_raw)) {
+        if (sc.ctx == null) return error.Hy4VisionTensorFormat;
+        const x_sh = api.getShape(x);
+        const w_sh = api.getShape(w_raw);
+        if (x_sh.len < 2 or x_sh.len > 4 or w_sh.len != 2) return error.Hy4VisionShapeMismatch;
+        const last = x_sh.len - 1;
+        const x_k = x_sh[last];
+        const w_k = w_sh[1];
+        if (w_k < x_k or @mod(w_k, 128) != 0) return error.Hy4VisionShapeMismatch;
+        const x_in = if (w_k > x_k) blk: {
+            var pad_sh: [4]c_int = undefined;
+            @memcpy(pad_sh[0..x_sh.len], x_sh);
+            pad_sh[last] = w_k - x_k;
+            const pad = try o.zeros(pad_sh[0..x_sh.len], api.dtype(x));
+            break :blk try o.concat(&.{ x, pad }, @intCast(last));
+        } else x;
+        return o.own(try fast8_dense.linearF32Out(o.s, x_in, w_raw, sc));
+    }
     const w = if (api.getShape(w_raw).len == 2) w_raw else try o.reshape(w_raw, &.{ api.getShape(w_raw)[0], -1 });
     return fwd.linear(o, x, .{ .w = w });
 }
 
-fn affine(o: *Ops, x: Arr, w: Arr, b: Arr) !Arr {
-    return o.binary(.add, try linear(o, x, w), try o.cast(b, .float32));
+fn linear(o: *Ops, x: Arr, proj: Proj) !Arr {
+    return linearProj(o, x, proj.w, proj.sc);
+}
+
+fn affine(o: *Ops, x: Arr, proj: Proj, b: Arr) !Arr {
+    return o.binary(.add, try linear(o, x, proj), try o.cast(b, .float32));
 }
 
 fn geluTanh(o: *Ops, x: Arr) !Arr {
@@ -575,6 +554,30 @@ fn geluTanh(o: *Ops, x: Arr) !Arr {
     const inner = try o.binary(.add, x, try o.binary(.mul, x3, try o.scalar(0.044715, .float32)));
     const z = try o.binary(.mul, inner, try o.scalar(2.0 * @sqrt(2.0 / std.math.pi), .float32));
     return o.binary(.mul, x, try o.unary(.sigmoid, z));
+}
+
+fn getProj(w: *const model_weights.Weights, comptime prefix: []const u8, args: anytype) !Proj {
+    const wt = try get(w, prefix ++ ".weight", args);
+    if (fast8_dense.isFast8(wt)) {
+        const sc = try get(w, prefix ++ ".scales", args);
+        const wsh = api.getShape(wt);
+        const ssh = api.getShape(sc);
+        if (wsh.len != 2 or wsh[0] <= 0 or wsh[1] <= 0 or @mod(wsh[1], 128) != 0) {
+            if (!@import("builtin").is_test) std.log.err("hy_v4_flash: invalid FAST8 vision weight shape for {s}.weight", .{prefix});
+            return error.Hy4VisionTensorFormat;
+        }
+        if (api.dtype(sc) != .float16 or ssh.len != 2 or ssh[1] != wsh[0] or ssh[0] * 128 != wsh[1]) {
+            if (!@import("builtin").is_test) std.log.err("hy_v4_flash: invalid FAST8 vision scale tensor for {s}.scales", .{prefix});
+            return error.Hy4VisionTensorFormat;
+        }
+        return .{ .w = wt, .sc = sc };
+    }
+    const dt = api.dtype(wt);
+    if (dt != .bfloat16 and dt != .float32) {
+        if (!@import("builtin").is_test) std.log.err("hy_v4_flash: vision tensor must be BF16, F32, or FAST8 I8", .{});
+        return error.Hy4VisionTensorFormat;
+    }
+    return .{ .w = wt };
 }
 
 fn getFloat(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {

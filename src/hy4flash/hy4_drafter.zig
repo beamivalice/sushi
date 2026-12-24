@@ -12,12 +12,11 @@ const cooler_kit = @import("../arch/cooler_kit.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
 const hy4_plan = @import("hy4_plan.zig");
-const hy4_forward = @import("hy4_forward.zig");
+const hy4_forward = @import("hy4_forward_call.zig").fwd;
 const hy4_model = @import("hy4_model.zig");
 const hy4_state = @import("hy4_state.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const Trunk = trunk_mod.Trunk;
-const ForwardCtx = trunk_mod.ForwardCtx;
 
 /// Widest verify a round runs: anchor token plus drafts (verify_width = 8 on Hy4.1-flash, capped at 16).
 pub const max_rows: usize = 16;
@@ -41,7 +40,7 @@ pub fn drafterDiag() drafter_rows.Diag {
 }
 
 pub fn stageBlock(xfm: *const Trunk) u32 {
-    return if (xfm.arch_state.hy4flash.model) |m| m.config.dfly.draft else drafter_rows.default_block;
+    return if (hy4_state.ofConst(xfm).model) |m| m.config.dfly.draft else drafter_rows.default_block;
 }
 
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
@@ -61,7 +60,8 @@ const HeadMod = struct {
     pub const soloCostPriors = @import("hy4_drafter.zig").soloCostPriors;
 
     pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?*Trunk {
-        return if (xfm.arch_state.hy4flash.model != null and xfm.arch_state.hy4flash.drafter != null) xfm else null;
+        const st = hy4_state.ofConst(xfm);
+        return if (st.model != null and st.drafter != null) xfm else null;
     }
 };
 
@@ -91,7 +91,7 @@ const Spec = struct {
     }
 
     pub fn widthExact(xfm: *Trunk) bool {
-        const m = xfm.arch_state.hy4flash.model orelse return false;
+        const m = hy4_state.ofConst(xfm).model orelse return false;
         if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
         if (m.quant.trunk == null or m.quant.expert == null) return false;
         // DFly2.1: verify_width = draft + 1 (8 on Hy4.1-flash) must fit verify_rows_max.
@@ -100,17 +100,17 @@ const Spec = struct {
     }
 
     pub fn vocab(xfm: *Trunk) usize {
-        return if (xfm.arch_state.hy4flash.model) |m| m.config.vocab else 0;
+        return if (hy4_state.ofConst(xfm).model) |m| m.config.vocab else 0;
     }
 
     pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {
-        const m = xfm.arch_state.hy4flash.model orelse return null;
+        const m = hy4_state.ofConst(xfm).model orelse return null;
         if (!exact) return null;
         return .{ .exact_rows = @intCast(hy4_forward.verify_rows_max), .block = m.config.dfly.draft };
     }
 
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
-        const m = xfm.arch_state.hy4flash.model orelse return null;
+        const m = hy4_state.ofConst(xfm).model orelse return null;
         const p = m.plans orelse return null;
         return if (p.drafter != null) @intCast(hy4_forward.verify_rows_max) else 1;
     }

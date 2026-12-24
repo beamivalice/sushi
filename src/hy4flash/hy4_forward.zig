@@ -1,6 +1,6 @@
 //! Hy4.1-Flash's forward, composed from the engine's existing ops (`tensor_ops.Ops`) on Sushi 2.0 Cooler.
-//! stream when served and on the CPU stream against the oracle (tests/dump_hy4_fixtures.py). Each piece takes
-//! the release's own tensors by their checkpoint names (docs/hy4-flash-arch.md#the-forward-component-by-component).
+//! Runs on the GPU engine stream when served and on the CPU stream in parity tests. Each piece takes
+//! the release's own tensors by their checkpoint names.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
@@ -20,61 +20,26 @@ const hy4_hc = @import("hy4_hc.zig");
 const hy4_index = @import("hy4_index.zig");
 const hy4_front = @import("hy4_front.zig");
 const router_pf_nax = @import("../router_pf_nax.zig");
+const types = @import("hy4_forward_types.zig");
 /// A trunk linear: the stored weight, or an STQ pack's trellis bank (`hy4_stq`).
-pub const Lin = hy4_stq.Lin;
+pub const Lin = types.Lin;
 
 /// One hyper-connection mix's tensors: `hc_fn` [2n, n·D], `hc_base` [2n], `hc_scale` [2] (f32 in the release).
-pub const Mix = struct { fn_: Arr, base: Arr, scale: Arr };
+pub const Mix = types.Mix;
 
 /// What a mix gives: `post` [T, n], the weight each stream takes of the sublayer's output, and `x` [T, D], the
 /// collapsed row the sublayer reads.
-pub const Mixed = struct { post: Arr, x: Arr };
+pub const Mixed = types.Mixed;
 
 /// What a calibration tap reads, by the linears that read it.
-pub const TapKind = enum {
-    /// The input norm's output [T, D]: q_a, kv_a, the attention gate, the indexer's token_key and head_weight.
-    attn_in,
-    /// `q_resid` [T, q_lora]: q_b and the indexer's query.
-    q_lora,
-    /// The normed latent [T, latent]: kv_b's k and v halves (absorbed).
-    kv_latent,
-    /// The gated attention [T, heads·v], one call per attention span of rows: o.
-    o_in,
-    /// The FFN norm's output [T, D]: lat_down, the router, the shared expert's gate and up; layer 0's dense gate and up.
-    ffn_in,
-    /// The routed experts' input `lat` [T, latent] in f32 (BF16 values at `products` .bf16).
-    expert_in,
-    /// The routed sum in the latent [T, latent]: lat_up.
-    lat_up_in,
-    /// The shared expert's SwiGLU [T, I] (layer 0's dense one [T, dense I]): its down.
-    shared_act,
-    /// The concatenated normed head rows `u` [T, heads·hd]: Engram's value_w and key_w.
-    engram_in,
-    /// The final norm's output on every row [T, D], whatever is read out: lm_head.
-    head_in,
-};
+pub const TapKind = types.TapKind;
 
 /// Reads a forward without changing it. Arrays are valid for the call only; a sink that keeps one copies it.
-pub const Tap = struct {
-    ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) anyerror!void,
-    /// The router's picks (host, [T·k] expert ids, row-major) and the weights [T, k] f32 the layer applies.
-    routes: *const fn (ctx: *anyopaque, layer: usize, picks: []const u32, weights: Arr) anyerror!void,
-    /// The routed experts' down input `act` [P, I] as down reads it (BF16 at `products` .bf16, else f32; unweighted: the
-    /// weight applies after down), and each row's expert id (host, [P]). A layer may call it once per group or block.
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts: []const u32) anyerror!void,
-};
+pub const Tap = types.Tap;
 
 /// The tap and the layer a piece of the forward runs for; null on the default path, which then makes no call of the
 /// tap's.
-pub const At = struct {
-    tap: *const Tap,
-    layer: usize,
-
-    pub fn input(at: ?At, kind: TapKind, x: Arr) !void {
-        if (at) |a| try a.tap.input(a.tap.ctx, a.layer, kind, x);
-    }
-};
+pub const At = types.At;
 
 /// The iHC pre/post mix over the `n` streams `h` [T, n, D] (transformers `HYV4HyperConnection`, llama.cpp `hc_mixes`):
 /// `m = (flat · fnᵀ) · rsqrt(mean(flat²) + ε_norm)` over `flat` = the streams side by side in f32;
@@ -108,15 +73,15 @@ pub fn mixNorm(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm
         const m = try mix(o, h, w, n, magnitude, eps, norm_eps);
         return .{ .post = m.post, .x = try norm(o, m.x, norm_w, norm_eps) };
     }
-    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
     const hf = try o.cast(h, .float32);
     const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
     if (hy4_hc.applies(o.s, hf, w.fn_, w.scale)) {
         const r = try hy4_hc.mixNorm(o.s, try o.contiguous(hf), hw, k, norm_w);
         return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
     }
-    const z = try o.own(try hck.mixTiled(o.s, hf, hw, k, hck.hc_mix_tile));
-    const r = try hck.normIdentity(o.s, z, hf, norm_w, k);
+    const z = try o.own(try hck.mixTiled(o.s, hf, hw, k, hck.shared().hc_mix_tile));
+    const r = try hy4_hc.normIdentity(o.s, z, hf, norm_w, k);
     _ = try o.own(r.pre);
     return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
 }
@@ -126,7 +91,7 @@ pub fn mixNorm(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm
 
 /// The most rows W_o finishes its own partials for: a block's last threadgroup to count in finishes every row alone, a
 /// tail that past three rows outweighs the partials the mix's threadgroups no longer re-read (hy4-flash-arch.md).
-pub const o_rows_max = @import("sushi_trellis").project_rows.COUNTED_ROWS_MAX;
+pub const o_rows_max: c_int = 3;
 
 /// Whether `expandMixNormParts` (or `expandMixNormRows`) will take W_o's partials (or rows) for the streams `h`
 /// [rows, n, D] and the mix `w`, with W_o's `attn.o` and its norm: a caller asks before it makes them.
@@ -142,7 +107,7 @@ pub fn oPartsReady(o: *Ops, h: Arr, w: Mix, attn: Attn) bool {
 /// `expandMixNorm(h, post, norm(W_o's rows))` from W_o's k-split partials `op` (`osplit` of them a row, `oPartsReady`),
 /// the finish and `attn.post_norm` in the mix's launch (`hy4_hc.mixExpandNormParts`): the same bytes, one launch fewer.
 pub fn expandMixNormParts(o: *Ops, h: Arr, post: Arr, op: Arr, osplit: c_int, attn: Attn, o_eps: f32, w: Mix, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
-    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
     const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
     const r = try hy4_hc.mixExpandNormParts(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), op, attn.o.stq.?.svh, osplit, attn.post_norm, o_eps, hw, k, norm_w);
     return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
@@ -151,7 +116,7 @@ pub fn expandMixNormParts(o: *Ops, h: Arr, post: Arr, op: Arr, osplit: c_int, at
 /// `expandMixNormParts` from W_o's finished rows `y` [T, D] f32 (`OLeft.rows`), their norm in the mix's launch
 /// (`hy4_hc.mixExpandNormRows`): the same bytes.
 pub fn expandMixNormRows(o: *Ops, h: Arr, post: Arr, y: Arr, attn: Attn, o_eps: f32, w: Mix, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
-    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
     const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
     const r = try hy4_hc.mixExpandNormRows(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), y, attn.post_norm, o_eps, hw, k, norm_w);
     return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
@@ -163,7 +128,7 @@ pub fn expandNormMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, y_norm_w: Arr, y_ep
         const hf = try o.contiguous(try o.cast(h, .float32));
         const pf = try o.contiguous(try o.cast(post, .float32));
         if (hy4_hc.expandNormApplies(o.s, hf, pf, y, y_norm_w, w.fn_, w.scale)) {
-            const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+            const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
             const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
             const r = try hy4_hc.expandNormMixNorm(o.s, hf, pf, try o.contiguous(y), y_norm_w, y_eps, hw, k, norm_w);
             return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
@@ -173,7 +138,7 @@ pub fn expandNormMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, y_norm_w: Arr, y_ep
 }
 
 /// The streams after a sublayer's write-back `m` [T, n, D] and the next mix of them.
-pub const Expanded = struct { m: Arr, mixed: Mixed };
+pub const Expanded = types.Expanded;
 
 pub fn expandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: OLeft, attn: Attn, o_eps: f32, w: Mix, hc: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
     return switch (o_left) {
@@ -189,17 +154,17 @@ pub fn expandMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, w: Mix, n: c_int, magni
         const m = try expand(o, h, post, y);
         return .{ .m = m, .mixed = try mixNorm(o, m, w, n, magnitude, eps, norm_eps, norm_w) };
     }
-    const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
+    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
     const hf = try o.cast(h, .float32);
     const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
     if (hy4_hc.applies(o.s, hf, w.fn_, w.scale) and api.dtype(y) == .float32) {
         const r = try hy4_hc.mixExpandNorm(o.s, try o.contiguous(hf), try o.contiguous(y), try o.contiguous(try o.cast(post, .float32)), hw, k, norm_w);
         return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
     }
-    const r = try hck.mixExpandIdentity(o.s, hf, y, try o.cast(post, .float32), hw, k, hck.hc_mix_tile);
+    const r = try hy4_hc.mixExpandIdentity(o.s, hf, y, try o.cast(post, .float32), hw, k, hck.shared().hc_mix_tile);
     const m = try o.own(r.m);
     const z = try o.own(r.z);
-    const nr = try hck.normIdentity(o.s, z, m, norm_w, k);
+    const nr = try hy4_hc.normIdentity(o.s, z, m, norm_w, k);
     _ = try o.own(nr.pre);
     return .{ .m = m, .mixed = .{ .post = try o.own(nr.post), .x = try o.own(nr.h) } };
 }
@@ -207,10 +172,10 @@ pub fn expandMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, w: Mix, n: c_int, magni
 /// `head`, then the collapsed row rms-normed by `norm_w` (the final norm), as `mixNorm` runs it.
 pub fn headNorm(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32, norm_w: Arr) !Arr {
     if (!hcKernels(o)) return norm(o, try head(o, h, w, n, eps, norm_eps), norm_w, norm_eps);
-    const k = try o.own(try hck.identityEps(norm_eps, eps, 1.0));
+    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, 1.0));
     const hf = try o.cast(h, .float32);
-    const z = try o.own(try hck.mixTiled(o.s, hf, .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base }, k, hck.hc_mix_tile));
-    const r = try hck.headIdentity(o.s, z, hf, norm_w, k);
+    const z = try o.own(try hck.mixTiled(o.s, hf, .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base }, k, hck.shared().hc_mix_tile));
+    const r = try hy4_hc.headIdentity(o.s, z, hf, norm_w, k);
     _ = try o.own(r.pre);
     return o.own(r.h);
 }
@@ -229,7 +194,7 @@ pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) !Arr {
 /// A sublayer's output `y` [T, D] written back into the streams: `h'_c = post_c · y + h_c`, in f32 (llama.cpp keeps
 /// the streams f32; transformers computes this sum in f32 too).
 pub fn expand(o: *Ops, h: Arr, post: Arr, y: Arr) !Arr {
-    if (hcKernels(o)) return o.own(try hck.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
+    if (hcKernels(o)) return o.own(try hy4_hc.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
     const shape = api.getShape(post);
     const yd = api.getShape(y);
     const weighted = try o.binary(.mul, try o.reshape(post, &.{ shape[0], shape[1], 1 }), try o.reshape(try o.cast(y, .float32), &.{ yd[0], 1, yd[1] }));
@@ -334,7 +299,7 @@ pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
 }
 
 pub fn joinedRowsMax() c_int {
-    return @intCast(@import("../arch/sched.zig").hwJoinedRowsMax());
+    return @intCast(@import("../arch/sched_types.zig").hwJoinedRowsMax());
 }
 
 /// Whether a block (a verify block, or one span of a chunk) of `rows` rows takes the one-row shapes row by row, so
@@ -510,7 +475,7 @@ fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
 /// both give the same bytes.
 
 /// A SwiGLU block's three linears.
-pub const Swiglu = struct { gate: Lin, up: Lin, down: Lin };
+pub const Swiglu = types.Swiglu;
 
 /// A wide chunk's trellis SwiGLU with its finishes, the SwiGLU and the down bank's prepare in one launch
 /// (`hy4_chain.swigluFinishPrepare`); null where it does not serve (a tap, a narrow chunk, a BF16 bank).
@@ -589,13 +554,13 @@ fn swigluActAs(o: *Ops, x: Arr, w: Swiglu, out_dt: api.Dtype, at: ?At) !Arr {
 }
 
 /// The router's tensors: `gate.weight` [E, D] and the f32 `e_score_correction_bias` [E].
-pub const Router = struct { weight: Arr, bias: Arr };
+pub const Router = types.Router;
 
 /// The experts a row routes to and the weight each takes: `picks` [T, k] int32, `weights` [T, k] f32.
-pub const Routed = struct { picks: Arr, weights: Arr };
+pub const Routed = types.Routed;
 
 /// `routeMapped` output: routed picks+weights and optional resident-stream slot indices.
-pub const MappedRoute = struct { routed: Routed, slots: ?Arr };
+pub const MappedRoute = types.MappedRoute;
 
 /// `HYV4TopkRouter` (one group): `s = σ(x·Wᵀ)` in f32, the top `k` of `s + bias` picked, their unbiased `s`
 /// normalized to sum 1 and scaled by `scale` (3.998 in the release).
@@ -640,21 +605,14 @@ fn routeFrom(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
 
 /// A latent MoE layer's tensors (`HYV4FlashMoE`): the router, the fused banks `gate_up` [E, 2I, L] (gate rows first)
 /// and `down` [E, L, I], the latent `lat_down` [L, D] and `lat_up` [D, L], the shared expert and the combine norm.
-pub const Moe = struct {
-    router: Router,
-    gate_up: Arr,
-    down: Arr,
-    lat_down: Lin,
-    lat_up: Lin,
-    shared: Swiglu,
-    combine: Arr,
-};
+pub const Moe = types.Moe;
 
-pub const MoeGeometry = struct { top_k: c_int, inter: c_int, scale: f32, swiglu_limit: f32, eps: f32 };
+pub const MoeGeometry = types.MoeGeometry;
+pub const MoeOut = types.MoeOut;
 
 /// The latent MoE over `x` [T, D] with every expert resident: route, read the picks, then `moeTail` over the banks by
 /// pick.
-pub fn moe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, at: ?At) !struct { y: Arr, routed: Routed } {
+pub fn moe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, at: ?At) !MoeOut {
     const r = try route(o, x, w.router, g.top_k, g.scale);
     const picks = try hostPicks(gpa, o, r.picks, @intCast(api.getShape(w.router.weight)[0]));
     defer gpa.free(picks);
@@ -730,15 +688,15 @@ pub fn moeFinishWithShared(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr,
 }
 
 /// The next layer's attention mix and norm (`mixNorm`'s operands), which a layer's write-back may run in its launch.
-pub const NextMix = struct { mix: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr };
+pub const NextMix = types.NextMix;
 
 /// The streams a layer's FFN output is written back into (`expand`): `h` [T, n, D] and the mix's `post` [T, n]; with
 /// `next`, the next layer's mix of the streams after it.
-pub const Back = struct { h: Arr, post: Arr, next: ?NextMix = null };
+pub const Back = types.Back;
 
 /// A sublayer's output, or with `expanded` the streams after its write-back; `next` is `Back.next`'s mix of them when
 /// the launch ran it.
-pub const Fin = struct { y: Arr, expanded: bool, next: ?Mixed = null };
+pub const Fin = types.Fin;
 
 /// Whether a layer's combine norm and write-back run the next layer's mix and norm in their launch (`hy4_hc.backMixNorm`)
 /// rather than the norm's launch and the mix's. A test seam: both give the same bytes.
@@ -763,7 +721,7 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
                 const h = try o.contiguous(try o.cast(b.h, .float32));
                 const post = try o.contiguous(try o.cast(b.post, .float32));
                 if (b.next) |nx| if (back_mix_on and hy4_hc.backInnerApplies(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, nx.mix.fn_, nx.mix.scale)) {
-                    const k = try o.own(try hck.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+                    const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
                     const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
                     const r = try hy4_hc.backMixNormInner(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, g.eps, hw, k, nx.norm_w);
                     return .{ .y = try o.own(r.m.?), .expanded = true, .next = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
@@ -779,7 +737,7 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
         const h = try o.contiguous(try o.cast(b.h, .float32));
         const post = try o.contiguous(try o.cast(b.post, .float32));
         if (b.next) |nx| if (back_mix_on and hy4_hc.backApplies(o.s, h, post, up, shared, w.combine, nx.mix.fn_, nx.mix.scale)) {
-            const k = try o.own(try hck.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+            const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
             const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
             const r = try hy4_hc.backMixNorm(o.s, h, post, up, shared, w.combine, g.eps, hw, k, nx.norm_w);
             return .{ .y = try o.own(r.m.?), .expanded = true, .next = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
@@ -797,7 +755,7 @@ pub fn expertLatent(o: *Ops, x: Arr, w: Lin, at: ?At) !Arr {
 }
 
 /// A tap on the routed experts: each pick's expert id, beside `rows` (its bank row, a slot when streamed).
-pub const ExpertTap = struct { at: At, experts: []const u32 };
+pub const ExpertTap = types.ExpertTap;
 
 /// The most picks one gathered block runs (`routedExperts`): a 4,096-row chunk's 65,536 picks in one block would hold
 /// about 5 GB of planes.
@@ -1047,17 +1005,9 @@ fn runExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, pic
 
 /// An MLA layer's tensors, by the release's names: `q_a_proj`, `q_a_layernorm`, `q_b_proj`, `kv_a_proj_with_mqa`,
 /// `kv_a_layernorm`, `kv_b_proj`, `linear_gate`, `o_proj`, `post_proj_norm`, `learnable_sink_param` (f32).
-pub const Attn = struct { q_a: Lin, q_a_norm: Arr, q_b: Lin, kv_a: Lin, kv_a_norm: Arr, kv_b: Arr, gate: Lin, o: Lin, post_norm: Arr, sinks: Arr };
+pub const Attn = types.Attn;
 
-pub const AttnGeometry = struct {
-    heads: c_int,
-    nope: c_int,
-    rope: c_int,
-    v: c_int,
-    latent: c_int,
-    theta: f32,
-    eps: f32,
-};
+pub const AttnGeometry = types.AttnGeometry;
 
 /// `rope(x)` over the trailing `rope` dims of `x` [H, T, d] at positions `pos0..pos0+T`: consecutive pairs
 /// (`(x₂ᵢ, x₂ᵢ₊₁)`, ggml `NORM`; transformers' hy_v4_vl `rotate_half`), `inv_freqᵢ = θ^(-2i/rope)`.
@@ -1089,7 +1039,7 @@ fn ropeChain(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c
 
 /// What an MLA layer's attention gives: its output [T, D] (after `post_proj_norm`) and `q_resid` [T, q_lora], which
 /// the indexer reads.
-pub const AttnOut = struct { y: Arr, q_resid: Arr };
+pub const AttnOut = types.AttnOut;
 
 /// MLA over the rows `x` [T, D] at positions `pos0..` (`HYV4FlashAttention`): `q = W_qb·RMS(W_qa·x)` split into nope and
 /// rope; the latent `[c | k_pe] = W_kva·x`, `c = RMS(c)`, `[k_nope | v] = W_kvb·c` per head; the rope parts rotated;
@@ -1105,7 +1055,7 @@ pub fn attention(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, mask: A
 /// The new rows' projections: the rotated queries `q` [H, T, qk], the normalized latent `c` [T, latent] and the
 /// rotated `k_pe` [T, rope] at the cache's BF16 (a row the cache keeps for every later query), and `q_resid` for the
 /// indexer; a decode row also keeps `q_raw`, its queries before the rotation, for the absorb to read beside the rope.
-pub const Projected = struct { q: Arr, c: Arr, k_pe: Arr, q_resid: Arr, q_raw: ?Arr = null, stored_into: bool = false };
+pub const Projected = types.Projected;
 
 pub fn project(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int) !Projected {
     return projectWith(o, x, w, g, pos0, .float32, .float32, .float32, null);
@@ -1154,14 +1104,7 @@ fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api
 /// on the GPU fast path (`q_pe_rows != null`), `q_raw` is the zero-copy `[H, T, qk]` view of `qb_raw` for
 /// `hy4_absorb.queryLatentRows`, and `q_pe_rows` is the rotated rope tail `[T, H, rope]` contiguous f32 (skipping
 /// any copy of the unrotated `nope` part). On the fallback path, `q_full` holds `[H, T, qk]` rotated.
-pub const ProjectedJoined = struct {
-    q_raw: ?Arr,
-    q_pe_rows: ?Arr,
-    q_full: ?Arr,
-    c: Arr,
-    k_pe: Arr,
-    q_resid: Arr,
-};
+pub const ProjectedJoined = types.ProjectedJoined;
 
 pub fn projectRowsJoined(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) !ProjectedJoined {
     return projectRowsJoinedWith(o, x, w, g, positions, c_dt, q_dt, false);
@@ -1302,15 +1245,15 @@ pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g:
 /// the span's result is then what it left, and which one lands here.
 /// A span's gated rows written in place: the chunk's block `W_o` reads, and the span's first row in it.
 /// With `suh`, the block holds `W_o`'s prepared rows (`hy4_chain.gatedPreparedInto`).
-pub const GatedDst = struct { block: Arr, row: c_int, suh: ?Arr = null };
+pub const GatedDst = types.GatedDst;
 /// A sparse layer's indexer inputs made once for the chunk's rows from `r0` (`indexPrepare`): the rotated queries, the
 /// head weights and the rotated group keys, sliced per span.
-pub const IndexIn = struct { r0: c_int, qt: Arr, hw: Arr, k_rot: Arr };
-pub const SpanIn = struct { gate: Arr, kv_b32: ?Arr = null, whole: bool = false, o_left: ?*OLeft = null, dst: ?GatedDst = null, index: ?IndexIn = null, rows_as: ?c_int = null, q_raw: ?Arr = null, hold: ?*Arr = null };
+pub const IndexIn = types.IndexIn;
+pub const SpanIn = types.SpanIn;
 
 /// What a whole span's W_o left for the iHC mix: its rows normed, its k-split partials (`osplit` a row) for
 /// `expandMixNormParts`, or its finished rows for `expandMixNormRows`.
-pub const OLeft = union(enum) { normed, parts: c_int, rows };
+pub const OLeft = types.OLeft;
 
 /// `attend` up to `W_o`: the gated attention [T, H·v] as `W_o` reads it (`linearInput`), or past `W_o` and its norm when
 /// `in.whole`.
@@ -1335,10 +1278,7 @@ pub fn attendGatedRing(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, 
 }
 
 /// The mask an attention core reads: an additive or boolean array, or the causal mask by positions.
-pub const MaskSpec = union(enum) {
-    array: Arr,
-    causal: struct { p0: c_int, window: c_int, ring_p0: ?c_int = null, steel: bool = false },
-};
+pub const MaskSpec = types.MaskSpec;
 
 fn freshBuf(o: *Ops, shape: []const c_int, dtype: api.Dtype) !Arr {
     const out = try o.slot();
@@ -1818,7 +1758,7 @@ pub const direct_rows_max: c_int = hy4_absorb.joined_max_rows;
 pub fn directAttnFits(s: api.Stream, w: Attn, g: AttnGeometry, n: c_int, rows: c_int, kv_off: bool, kv_bits: u8, kv_group_size: u32) bool {
     if (!api.streamIsGpu(s) or !api.isStream(s)) return false;
     if (rows < 1 or rows > direct_rows_max or n >= 4096) return false;
-    if (!kv_off and (kv_bits != 8 or kv_group_size != 64)) return false;
+    if (!kv_off and (kv_bits != 8 or kv_group_size != 16)) return false;
     const sdt = api.dtype(w.sinks);
     if ((sdt != .float32 and sdt != .bfloat16) or api.getShape(w.sinks).len != 1 or api.getShape(w.sinks)[0] != g.heads) return false;
     return hy4_chain.steelDirectFits(g.heads, n, g.latent, g.rope);
@@ -1848,18 +1788,14 @@ pub fn coreServes(s: api.Stream, w: Attn, g: AttnGeometry, rows: c_int) bool {
 /// Where a wide span's keys are, as `hy4_attn` reads them: rows over a range of key rows, rows over their own picks of
 /// the layer's rows, or a span that straddles the selection threshold: its first `cut` rows over a range, the rest over
 /// their picks.
-pub const CoreKeys = union(enum) {
-    range: CoreRange,
-    picks: CorePicks,
-    straddle: struct { cut: c_int, range: CoreRange, picks: CorePicks },
-};
+pub const CoreKeys = types.CoreKeys;
 
 /// Row `i` of the span (position `p0 + i` among `keys`) reads `keys` from `max(0, pos - window + 1)` to `pos`, or from
 /// the first when `window` is 0.
-pub const CoreRange = struct { keys: hy4_attn.Keys, p0: c_int, window: c_int };
+pub const CoreRange = types.CoreRange;
 
 /// Row `i` reads `keys` at `rows[i, :]` where `keep[i, :]` (`recalledRows`' rows and keep mask).
-pub const CorePicks = struct { keys: hy4_attn.Keys, rows: Arr, keep: Arr };
+pub const CorePicks = types.CorePicks;
 
 /// Whether the FP32 `simdgroup_float8x8` wide-span absorb kernels serve a core span of `rows` rows
 /// (reading BF16 `kv_b` directly without f32 widening and fusing output gating/Hadamard prep).
@@ -2097,9 +2033,9 @@ pub fn additive(o: *Ops, keep: Arr) !Arr {
 /// The indexer's tensors (`self_attn.compressed_indexer.*`): `query_projection` [H·d, q_lora], `head_weight_projection`
 /// [H, D], `token_key_projection` [d, D], `token_key_norm` [d], the f32 pooling `key_value_projection` and
 /// `key_gate_projection` [d, d], `intra_group_ape` [ratio, d], `key_norm` [d].
-pub const Indexer = struct { query: Arr, head_weight: Arr, token_key: Arr, token_key_norm: Arr, key_value: Arr, key_gate: Arr, ape: Arr, key_norm: Arr };
+pub const Indexer = types.Indexer;
 
-pub const IndexerGeometry = struct { heads: c_int, dim: c_int, rope: c_int, ratio: c_int, group_topk: c_int, theta: f32, eps: f32 };
+pub const IndexerGeometry = types.IndexerGeometry;
 
 /// The token keys `RMS(W_k·x)` [T, d] of the rows `x`, which the layer keeps until their group closes.
 pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
@@ -2127,7 +2063,7 @@ pub fn pooledKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
 /// What the indexer gives: `groups` [T, group_topk] (f32 ids) and the `logits` [T, G] they were picked by (-inf at and
 /// past each row's own group). ReLU leaves exact-zero scores, so ties are common: a pick is held to the reference's
 /// margins (equal logits), never to an index order.
-pub const Recall = struct { groups: Arr, logits: Arr };
+pub const Recall = types.Recall;
 
 pub fn recall(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry) !Recall {
     return recallAt(o, x, q_resid, pooled, w, g, 0);
@@ -2230,7 +2166,7 @@ pub fn selectionSplits(g: IndexerGeometry, p0: c_int, t: c_int) bool {
 
 /// The key rows [T, S] uint32 rows at positions `p0..` read past the selection over `n` keys, and their keep mask:
 /// `recalledRows` of `recallAt`'s groups. On a GPU stream the top-k launch writes them (`hy4_index.pick`).
-pub const Recalled = struct { rows: Arr, keep: Arr };
+pub const Recalled = types.Recalled;
 
 pub fn recalledAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
     const t = api.getShape(x)[0];
@@ -2316,17 +2252,7 @@ fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
 /// A module's tensors past its table and token map (`engram_layer.*`): the per-head norms (one weight a hash head),
 /// and per hyper-connection stream a key projection with bias, key norm, query norm and mix scale; the value
 /// projection with bias and `unified_pre_gamma`.
-pub const Engram = struct {
-    head_norms: []const Arr,
-    key_w: []const Arr,
-    key_b: []const Arr,
-    norm_key: []const Arr,
-    norm_query: []const Arr,
-    scales: []const Arr,
-    value_w: Arr,
-    value_b: Arr,
-    gamma: Arr,
-};
+pub const Engram = types.Engram;
 
 /// The f32 machine epsilon: Engram's norms (llama.cpp; transformers leaves them unset, which torch resolves from the
 /// input dtype).

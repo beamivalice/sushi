@@ -8,7 +8,6 @@
 //!
 //! Every kernel keeps threadgroup SRAM <= 64 B (well below the 8,192 B budget), zero stack allocas,
 //! and erases float32/bfloat16 buffers through `fc_dtype` (`uint8_t*`) to avoid variant duplication.
-const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
 
 const KernelSpec = custom.KernelSpec;
@@ -44,11 +43,12 @@ pub const HEADER: [:0]const u8 =
     \\    reinterpret_cast<device float*>(p)[idx] = v;
     \\  }
     \\}
-    \\static inline float dfly21_silu(float x) {
-    \\  return x / (1.0f + metal::exp(-x));
-    \\}
     \\static inline float dfly21_sigmoid(float x) {
-    \\  return 1.0f / (1.0f + metal::exp(-x));
+    \\  const float y = 1.0f / (1.0f + metal::exp(metal::fabs(x)));
+    \\  return (x < 0.0f) ? y : (1.0f - y);
+    \\}
+    \\static inline float dfly21_silu(float x) {
+    \\  return x * dfly21_sigmoid(x);
     \\}
     \\static inline float dfly21_dot_row(const device uint8_t* w_row, const device uint8_t* x_row, uint r, uint lane, int tw_dt, int tx_dt) {
     \\  float acc = 0.0f;
@@ -135,7 +135,7 @@ pub const LC_PREP_SOURCE: [:0]const u8 =
     \\if (sg == 0u) {
     \\  const float t = (lane < 8u) ? sg_sum[lane] : 0.0f;
     \\  const float tot = metal::simd_sum(t);
-    \\  if (lane == 0u) sg_sum[0] = metal::rsqrt(tot / float(dim) + eps);
+    \\  if (lane == 0u) sg_sum[0] = metal::precise::rsqrt(tot / float(dim) + eps);
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const float rrms = sg_sum[0];

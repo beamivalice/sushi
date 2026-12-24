@@ -5,13 +5,13 @@
 //! never imported by `hy4_weights`, `hy4_kv`, `hy4_moe`, or `hy4_model`.
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan.fixed_ring;
+const fixed_ring = @import("../tensor/plan/plan_host.zig").fixed_ring;
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
-const fwd = @import("hy4_forward.zig");
-const hy4_latent = @import("hy4_latent.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
+const hy4_latent = @import("hy4_forward_call.zig").latent;
 const hy4_kv = @import("hy4_kv.zig");
-const hy4_moe = @import("hy4_moe.zig");
+const hy4_moe = @import("hy4_forward_call.zig").moe;
 const hy4_model = @import("hy4_model.zig");
 const trellis = @import("sushi_trellis");
 

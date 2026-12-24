@@ -6,8 +6,7 @@ const model_mod = @import("../model.zig");
 const ledger = @import("../billing/ledger.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_server_state = @import("../server_state.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const bills_server_state = @import("../runtime_state.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -106,7 +105,7 @@ pub fn pickBytes(c: *const hy4_config.Config) u64 {
     var s: Sum = .{};
     s.add(c.sparseCount(), width * 4);
     s.add(c.sparseCount(), width);
-    const rows: u64 = @intCast(@import("hy4_forward.zig").verify_rows_max);
+    const rows: u64 = @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max);
     s.add(c.sparseCount(), rows * width * 4);
     s.add(c.sparseCount(), rows * width);
     s.add(c.sparseCount(), rows * c.indexer.head_dim * f32b);
@@ -118,7 +117,7 @@ pub fn pickBytes(c: *const hy4_config.Config) u64 {
 /// batched `[7, vocab]` base logits). Zero `hidden_correction` reservation.
 pub fn dflyLogitCorrectionBytes(c: *const hy4_config.Config) u64 {
     if (c.dfly.layers == 0 or c.dfly.draft == 0) return 0;
-    const query_width: u64 = c.dfly.draft; // sample_from_anchor = true -> query_width = 7
+    const query_width: u64 = c.dfly.queryWidth(); // sample_from_anchor = true -> query_width = 7
     const rank: u64 = c.dfly.logit_correction_rank;
     const inter: u64 = c.dfly.logit_correction_intermediate_size;
     var s: Sum = .{};
@@ -137,7 +136,7 @@ pub fn hiddenBytes(c: *const hy4_config.Config) u64 {
 }
 
 pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
-    const rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward.zig").verify_rows_max)), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
+    const rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max)), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
     var s: Sum = .{};
     s.add(2, rows * @as(u64, c.vocab) * f32b);
     return s.total;
@@ -146,8 +145,8 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    if (stride == 0 or !prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
-    return bills_server_state.disk_writer_permit_bytes;
+    if (stride == 0 or !bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
+    return bills_server_state.shared().disk_writer_permit_bytes;
 }
 
 fn heldRate(rate: u64) u64 {
@@ -157,21 +156,63 @@ fn heldRate(rate: u64) u64 {
 
 /// What a Hy4.1 load's requests hold on the ledger.
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
-    const c = config.hy4flash orelse return null;
+    const c = hy4_config.ofPtr(config) orelse return null;
     const drafts = @import("arch.zig").drafterOn(config) and bills_policy.mtpHeadDefaultOn(config);
-    const rate = heldRate(stateBytesPerToken(&c, kv_bits));
+    const rate = heldRate(stateBytesPerToken(c, kv_bits));
     const sparse: u64 = c.sparseCount();
     const floor_rows: u64 = 65 * @as(u64, c.indexer.group);
-    const floors = heldRate(floor_rows *| stateBytesPerToken(&c, kv_bits)) +| sparse * 4 * pool_class.page_bytes;
+    const floors = heldRate(floor_rows *| stateBytesPerToken(c, kv_bits)) +| sparse * 4 * pool_class.page_bytes;
     const spec_rows: u64 = if (drafts) @import("../sampler_draw.zig").max_rows - 1 else 0;
     const holds = @import("arch.zig").drafterOn(config);
-    const handover = if (holds) pickBytes(&c) +| hiddenBytes(&c) +| markBytes(&c, kv_bits) +| dflyLogitCorrectionBytes(&c) else 0;
+    const handover = if (holds) pickBytes(c) +| hiddenBytes(c) +| markBytes(c, kv_bits) +| dflyLogitCorrectionBytes(c) else 0;
     return .{
         .per_token = rate,
-        .fixed = stateBytes(&c, kv_bits, 0) +| floors +| rate *| spec_rows +| handover +| logitsBytes(&c, @intCast(@import("hy4_plan.zig").joinedRows(config))),
-        .points = pointsBytes(&c, kv_bits, holds),
+        .fixed = stateBytes(c, kv_bits, 0) +| floors +| rate *| spec_rows +| handover +| logitsBytes(c, @intCast(@import("hy4_plan.zig").joinedRows(config))),
+        .points = pointsBytes(c, kv_bits, holds),
         .copy_cap = checkpointCap(config, chunk),
     };
+}
+
+pub const VisionCodec = enum { bf16, fast8 };
+/// Release `vit.embeddings.position_embedding.weight` rows (`128 * 128 + 1`).
+pub const default_vision_pos_rows: u64 = 128 * 128 + 1;
+
+fn alignUp128(k: u64) u64 {
+    const rem = k % 128;
+    return if (rem == 0) k else k + (128 - rem);
+}
+
+fn fast8WeightBytes(out_w: u64, in_w: u64) u64 {
+    const k_pad = alignUp128(in_w);
+    return out_w *| k_pad +| (k_pad / 128) *| out_w *| f16b;
+}
+
+/// Resident weight (+ scale) bytes for Hy4.1's vision tower under `codec`.
+/// Under `.fast8`, the 6 ViT layer projections are `I8 [N, K_pad]` + `F16 [K_pad/128, N]`
+/// (`dense_4h_to_h` padded `4304 -> 4352`), while `patch_embedding`, `position_embedding`,
+/// norms, biases, and `vit.perceive.*` remain BF16:
+/// - release `.bf16`: `933,258,720` B (~`0.869 GiB`)
+/// - release `.fast8`: `530,127,552` B (~`0.494 GiB`, saving `403,131,168` B / `384.5 MiB`)
+pub fn visionResidentBytes(v: hy4_config.Vision, pos_rows: u64, codec: VisionCodec) u64 {
+    const d: u64 = v.hidden;
+    const inter: u64 = v.inter;
+    const p: u64 = v.patch;
+    const m: u64 = v.merge;
+    const out: u64 = v.out_hidden;
+    const dm: u64 = d *| m *| m;
+    const patch = (d *| 3 *| p *| p +| d) *| bf16b;
+    const pos = pos_rows *| d *| bf16b;
+    const perceive = (d +| dm *| dm +| dm +| out *| dm +| out +| out) *| bf16b;
+    const per_layer_fixed = (4 *| d +| 5 *| d +| inter) *| bf16b;
+    const per_layer_linear = switch (codec) {
+        .bf16 => (4 *| d *| d +| 2 *| d *| inter) *| bf16b,
+        .fast8 => 4 *| fast8WeightBytes(d, d) +| fast8WeightBytes(inter, d) +| fast8WeightBytes(d, inter),
+    };
+    return patch +| pos +| perceive +| @as(u64, v.layers) *| (per_layer_fixed +| per_layer_linear);
+}
+
+pub fn visionResidentBytesDefault(v: hy4_config.Vision, codec: VisionCodec) u64 {
+    return visionResidentBytes(v, default_vision_pos_rows, codec);
 }
 
 fn denseLinearBytes(rows: u64, in_w: u64, out_w: u64) u64 {
@@ -180,8 +221,19 @@ fn denseLinearBytes(rows: u64, in_w: u64, out_w: u64) u64 {
     return 2 *| rows *| in_w +| 10 *| rows *| out_w +| 4 *| out_w +| partials;
 }
 
-/// Pre-load closed-form D97 arena bound for Hy4.1's BF16 vision tower (`hy4_vision.Tower.forward`) over `n` patches.
-pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u64) u64 {
+fn fast8LinearBytes(rows: u64, in_w: u64, out_w: u64) u64 {
+    if (rows == 0 or in_w == 0 or out_w == 0) return 0;
+    const k_pad = alignUp128(in_w);
+    const pad_bytes: u64 = if (k_pad > in_w) f32b *| rows *| (k_pad - in_w) +| f32b *| rows *| k_pad else 0;
+    const rpad = rows +| 128;
+    const quant_bytes = rpad *| k_pad +| f32b *| rpad *| (k_pad / 128);
+    // Conservative upper bound covering W8A8 split-K partials when rows <= 64.
+    const splitk_bytes: u64 = if (rows <= 64) 8 *| f32b *| rows *| out_w else 0;
+    return pad_bytes +| quant_bytes +| f32b *| rows *| out_w +| f32b *| out_w +| splitk_bytes;
+}
+
+/// Pre-load closed-form D97 arena bound for Hy4.1's vision tower (`hy4_vision.Tower.forward`) over `n` patches.
+pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n: u64, codec: VisionCodec) u64 {
     if (n == 0) return 0;
     const d: u64 = v.hidden;
     const inter: u64 = v.inter;
@@ -191,18 +243,26 @@ pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u6
     const cells: u64 = n / (m *| m);
     const dm: u64 = d *| m *| m;
     const out: u64 = v.out_hidden;
+    const projBytes = struct {
+        fn calc(rows_: u64, in_w: u64, out_w: u64, kind: VisionCodec) u64 {
+            return switch (kind) {
+                .bf16 => denseLinearBytes(rows_, in_w, out_w),
+                .fast8 => fast8LinearBytes(rows_, in_w, out_w),
+            };
+        }
+    }.calc;
     const host_raw = 4 *| n *| feat +| 32 *| n;
     const s_embed = denseLinearBytes(n, feat, d) +| 48 *| n *| d;
     const rows = @min(@as(u64, hy4_config.vision_attn_query_rows), n);
-    const s_attn_prefix = 4 *| n *| d +| (4 *| n *| d +| 8 *| d) +| 3 *| denseLinearBytes(n, d, d) +| 4 *| n *| d;
+    const s_attn_prefix = 4 *| n *| d +| (4 *| n *| d +| 8 *| d) +| 3 *| projBytes(n, d, d, codec) +| 4 *| n *| d;
     const s_block_attn = s_attn_prefix +| 12 *| h *| rows *| n;
     const s_block_mlp = s_attn_prefix +|
         (if (n > rows) 4 *| n *| d else 0) +|
         4 *| n *| d +|
-        denseLinearBytes(n, d, d) +| 4 *| n *| d +|
+        projBytes(n, d, d, codec) +| 4 *| n *| d +|
         4 *| n *| d +| 8 *| d +|
-        denseLinearBytes(n, d, inter) +| 28 *| n *| inter +|
-        denseLinearBytes(n, inter, d) +| 4 *| n *| d;
+        projBytes(n, d, inter, codec) +| 28 *| n *| inter +|
+        projBytes(n, inter, d, codec) +| 4 *| n *| d;
     const rows_max = 2 *| cells;
     const s_merger = 12 *| n *| d +|
         denseLinearBytes(cells, dm, dm) +| 28 *| cells *| dm +|
@@ -216,17 +276,22 @@ pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u6
     return wide_bytes +| narrow_floor;
 }
 
+/// Pre-load closed-form D97 arena bound for Hy4.1's BF16 vision tower (`hy4_vision.Tower.forward`) over `n` patches.
+pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u64) u64 {
+    return encodeArenaBytesFor(c, v, n, .bf16);
+}
+
 pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
     if (!config.keeps_tower) return 0;
-    const c = config.hy4flash orelse return 0;
+    const c = hy4_config.ofPtr(config) orelse return 0;
     const v = c.vision orelse return 0;
     const max_px = vision_common.effectivePixelBounds(hy4_config.vision_min_pixels, hy4_config.vision_max_pixels).max;
     const patches: u64 = max_px / @max(@as(u64, v.patch) *| v.patch, 1);
-    return encodeArenaBytes(&c, v, patches);
+    return @max(encodeArenaBytesFor(c, v, patches, .bf16), encodeArenaBytesFor(c, v, patches, .fast8));
 }
 
 pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
-    if (config.hy4flash == null) return null;
+    if (hy4_config.ofPtr(config) == null) return null;
     return visionEncodeArenaFloor(config);
 }
 
@@ -246,6 +311,6 @@ pub fn engramCacheRows(config: *const model_mod.ModelConfig) u64 {
 }
 
 pub fn engramCacheBytes(config: *const model_mod.ModelConfig) u64 {
-    const c = config.hy4flash orelse return 0;
+    const c = hy4_config.ofPtr(config) orelse return 0;
     return hy4_config.engramCacheBytesWithCap(c.engram, engramCacheRows(config));
 }

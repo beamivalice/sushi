@@ -8,77 +8,23 @@ const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
 const hy4_weights = @import("hy4_weights.zig");
+const types = @import("hy4_forward_types.zig");
 const trellis = @import("sushi_trellis");
-const prefetch_rows_max: usize = @import("../expert_stream/prefetch.zig").Prefetcher.rows_max;
+const prefetch_rows_max: usize = expert_stream.Prefetcher.rows_max;
 
 const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
 const Layer = hy4_weights.Layer;
 
-pub const Pinned = struct { layer: u16, prepared: expert_stream.Prepared };
-
-/// Reusable host scratch buffers owned by `Model` for `moeStqStreamed`, eliminating per-layer heap allocations.
-pub const StreamScratch = struct {
-    picks: std.ArrayList(u32) = .empty,
-    occurrences: std.ArrayList(u16) = .empty,
-    slots: std.ArrayList(u32) = .empty,
-    groups: std.ArrayList(u32) = .empty,
-    seen: std.ArrayList(u32) = .empty,
-    row_ids: std.ArrayList(u32) = .empty,
-    mask_v: std.ArrayList(f32) = .empty,
-    penalty: std.ArrayList(f32) = .empty,
-    in_use: bool = false,
-
-    pub fn ensure(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n: usize) ![]T {
-        list.clearRetainingCapacity();
-        try list.ensureTotalCapacity(gpa, n);
-        list.items.len = n;
-        return list.items;
-    }
-
-    pub fn deinit(self: *StreamScratch, gpa: std.mem.Allocator) void {
-        self.picks.deinit(gpa);
-        self.occurrences.deinit(gpa);
-        self.slots.deinit(gpa);
-        self.groups.deinit(gpa);
-        self.seen.deinit(gpa);
-        self.row_ids.deinit(gpa);
-        self.mask_v.deinit(gpa);
-        self.penalty.deinit(gpa);
-        self.* = .{};
-    }
-};
-
-pub const StqBatches = struct {
-    max_groups: u32,
-    groups: []u32,
-};
-
-/// Execution context for Hy4 FFN/MoE dispatch, borrowing the model's weight, stream, and scratch state.
-pub const MoeCtx = struct {
-    gpa: std.mem.Allocator,
-    config: hy4_config.Config,
-    s: api.Stream,
-    layers: *const [max_layers]Layer,
-    experts: ?*expert_stream.Engine,
-    stq_experts: *const [max_layers]?trellis.Ragged,
-    quant: hy4_stq.Quant,
-    pinned: ?*const Pinned,
-    stream_scratch: *StreamScratch,
-    last_moe_acc: *?Arr,
-    router_bias_host: *const [max_layers]?[]f32,
-    prefetch_lead_rows: u8,
-    prefetch_n: u8,
-    prefetch_m: u8,
-    tap: ?*const fwd.Tap,
-    /// Allows `9..16`-row routed MoE calls to take the sorted BF16 NAX path (false keeps SIMD exactness).
-    routed_nax: bool = true,
-};
+pub const Pinned = types.Pinned;
+pub const StreamScratch = types.StreamScratch;
+pub const StqBatches = types.StqBatches;
+pub const MoeCtx = types.MoeCtx;
 
 pub fn dropLastMoeAcc(last_moe_acc: *?Arr) void {
     if (last_moe_acc.*) |a| {
@@ -530,7 +476,7 @@ fn mostGroups(picks: usize, experts: usize, slots: u16) u32 {
 }
 
 fn prepareRoute(engine: *expert_stream.Engine, layer: u16, occurrences: []const u16, distinct: usize) !expert_stream.Prepared {
-    if (plan.session.mode != .dry) return engine.prepareHost(layer, occurrences);
+    if (plan.current().mode != .dry) return engine.prepareHost(layer, occurrences);
     const workspace = engine.routeMayOverflow(layer, distinct) and plan.choose(@src(), bool, false);
     return engine.prepareDry(layer, occurrences, workspace);
 }

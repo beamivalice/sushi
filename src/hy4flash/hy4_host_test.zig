@@ -7,7 +7,7 @@ const hy4_flags = @import("hy4_flags.zig");
 const kv_quant = @import("../kv_quant_config.zig");
 const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
-const engram_store = @import("../engram_store.zig");
+const engram_store = @import("../engram_store_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const release_tensors = @embedFile("fixtures/hy4_tensors.txt");
@@ -123,6 +123,20 @@ test "hy4.1 config: Engram RowCache row cap and byte bill gate on RAM headroom" 
         try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCap(ram));
         try testing.expectEqual((@as(u64, 802) << 20) + owners, hy4_config.engramCacheBytesForRam(c.engram, ram));
     }
+
+    // sym_i8_row Engram pack bills 98 B/row (vs 192 B/row BF16) and census validates U8 [rows, 98].
+    const c_i8 = try parseEdited("\"dtype\": \"bfloat16\",", "\"dtype\": \"bfloat16\", \"engram_tables\": \"sym_i8_row\",");
+    try testing.expect(c_i8.engram.sym_i8_row);
+    try testing.expectEqual(@as(u32, 98), c_i8.engram.rowBytes());
+    try testing.expectEqual(@as(u32, 192), c.engram.rowBytes());
+    const bf16_bytes = hy4_config.engramCacheBytesForRam(c.engram, 128 * gib);
+    const i8_bytes = hy4_config.engramCacheBytesForRam(c_i8.engram, 128 * gib);
+    try testing.expect(i8_bytes < bf16_bytes);
+    try testing.expectEqual(4 * engram_store.RowCache.bytesFor(1 << 20, 98, 0), i8_bytes);
+    try testing.expect(hy4_census.isEngramTableShape(&c_i8, c_i8.engram.layers[0], "U8", &.{ c_i8.engram.rows[0], 98 }));
+    try testing.expect(hy4_census.isEngramTableShape(&c_i8, c_i8.engram.layers[0], "BF16", &.{ c_i8.engram.rows[0], 96 }));
+    try testing.expect(!hy4_census.isEngramTableShape(&c_i8, c_i8.engram.layers[0], "U8", &.{ c_i8.engram.rows[0], 96 }));
+    try testing.expect(!hy4_census.isEngramTableShape(&c_i8, 0, "U8", &.{ c_i8.engram.rows[0], 98 }));
 }
 
 test "hy4.1 census: all 1,968 tensors map to their roles and exact byte totals" {

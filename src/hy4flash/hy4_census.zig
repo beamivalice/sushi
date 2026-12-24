@@ -75,8 +75,8 @@ pub fn roleOf(c: *const hy4_config.Config, name: []const u8) Error!Entry {
         return roleOf(c, base);
     };
     if (std.mem.startsWith(u8, name, "vit.")) {
-        if (c.vision == null) return refuse(name, "the config declares no vision tower");
-        return .{ .role = .vision };
+        const v = c.vision orelse return refuse(name, "the config declares no vision tower");
+        return vision(v, name);
     }
     if (std.mem.startsWith(u8, name, "model.dfly_layers.")) return dfly(c, name);
     if (std.mem.eql(u8, name, "lm_head.weight")) return .{ .role = .lm_head };
@@ -158,6 +158,71 @@ const dfly_top_names = [_][]const u8{
     "mtp_fusion.gate2",
 };
 
+const vision_fixed_names = [_][]const u8{
+    "embeddings.patch_embedding.weight",
+    "embeddings.patch_embedding.bias",
+    "embeddings.position_embedding.weight",
+    "perceive.image_newline",
+    "perceive.norm.weight",
+    "perceive.proj.0.weight",
+    "perceive.proj.0.bias",
+    "perceive.proj.2.weight",
+    "perceive.proj.2.bias",
+};
+
+const vision_layer_names = [_][]const u8{
+    "input_layernorm.weight",
+    "input_layernorm.bias",
+    "post_attention_layernorm.weight",
+    "post_attention_layernorm.bias",
+    "self_attn.q_proj.weight",
+    "self_attn.q_proj.bias",
+    "self_attn.q_proj.scales",
+    "self_attn.k_proj.weight",
+    "self_attn.k_proj.bias",
+    "self_attn.k_proj.scales",
+    "self_attn.v_proj.weight",
+    "self_attn.v_proj.bias",
+    "self_attn.v_proj.scales",
+    "self_attn.o_proj.weight",
+    "self_attn.o_proj.bias",
+    "self_attn.o_proj.scales",
+    "mlp.dense_h_to_4h.weight",
+    "mlp.dense_h_to_4h.bias",
+    "mlp.dense_h_to_4h.scales",
+    "mlp.dense_4h_to_h.weight",
+    "mlp.dense_4h_to_h.bias",
+    "mlp.dense_4h_to_h.scales",
+};
+
+const vision_fast8_scale_names = [_][]const u8{
+    "self_attn.q_proj.scales",
+    "self_attn.k_proj.scales",
+    "self_attn.v_proj.scales",
+    "self_attn.o_proj.scales",
+    "mlp.dense_h_to_4h.scales",
+    "mlp.dense_4h_to_h.scales",
+};
+
+/// True for a `FAST8` vision linear companion scale tensor (`vit.layers.<N>.*.scales`).
+pub fn isVisionFast8Scale(name: []const u8) bool {
+    const rest = stripPrefix(name, "vit.layers.") orelse return false;
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    _ = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
+    return oneOf(rest[dot + 1 ..], "", &vision_fast8_scale_names);
+}
+
+fn vision(v: hy4_config.Vision, name: []const u8) Error!Entry {
+    const rest = name["vit.".len..];
+    if (oneOf(rest, "", &vision_fixed_names)) return .{ .role = .vision };
+    const layer_rest = stripPrefix(rest, "layers.") orelse return refuse(name, "not a vision tensor the release ships");
+    const dot = std.mem.indexOfScalar(u8, layer_rest, '.') orelse return refuse(name, "no vision layer index");
+    const layer = std.fmt.parseInt(u32, layer_rest[0..dot], 10) catch return refuse(name, "no vision layer index");
+    if (layer >= v.layers) return refuse(name, "a vision layer past the config's count");
+    if (oneOf(layer_rest[dot + 1 ..], "", &vision_layer_names)) return .{ .role = .vision };
+    return refuse(name, "not a vision tensor the release ships");
+}
+
 fn dfly(c: *const hy4_config.Config, name: []const u8) Error!Entry {
     const rest = name["model.dfly_layers.".len..];
     if (oneOf(rest, "", &dfly_top_names)) return .{ .role = .dfly2 };
@@ -172,6 +237,20 @@ fn dfly(c: *const hy4_config.Config, name: []const u8) Error!Entry {
 
 fn engramAt(c: *const hy4_config.Config, layer: u32) bool {
     for (c.engram.layers[0..c.engram.n]) |l| if (l == layer) return true;
+    return false;
+}
+
+/// Validates an Engram embedding table's on-disk dtype and 2D shape:
+/// accepts either raw BF16 `[rows, head_dim]` (`96`) or 8-bit `sym_i8_row` `U8 [rows, head_dim + 2]` (`98`).
+pub fn isEngramTableShape(c: *const hy4_config.Config, layer: u32, dtype: []const u8, shape: []const u64) bool {
+    if (shape.len != 2) return false;
+    for (c.engram.layers[0..c.engram.n], c.engram.rows[0..c.engram.n]) |l, rows| {
+        if (l != layer) continue;
+        if (shape[0] != rows) return false;
+        if (std.mem.eql(u8, dtype, "BF16") and shape[1] == c.engram.head_dim) return true;
+        if (std.mem.eql(u8, dtype, "U8") and c.engram.head_dim != 2 and shape[1] == @as(u64, c.engram.head_dim) + 2) return true;
+        return false;
+    }
     return false;
 }
 

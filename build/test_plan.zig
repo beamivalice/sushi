@@ -17,7 +17,7 @@ pub const TestProfile = enum { auto, @"32g", @"80g", @"200g", off };
 
 pub const SlotCaps = struct { gpu: u32 = 0, pso: u32 = 0 };
 
-pub const TestModel = enum { qwen4, dsv41, mistral5, trellis, enc };
+pub const TestModel = enum { qwen4, dsv41, mistral5, hy4flash, trellis, enc };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
@@ -258,6 +258,17 @@ pub const test_domains = [_]TestDomain{
         .weight = 10,
         .steps = &.{
             .{ .name = "test-mistral5", .rest = true, .run_gib = 3, .weight = 10 },
+        },
+    },
+    .{
+        .name = "hy4",
+        .root = "src/tests_hy4.zig",
+        .scoped_arch = "hy4flash",
+        .compile_gib = 3,
+        .run_gib = 4,
+        .weight = 10,
+        .steps = &.{
+            .{ .name = "test-hy4", .rest = true, .run_gib = 4, .weight = 10 },
         },
     },
     .{

@@ -54,170 +54,15 @@ const tm = 2;
 const nsg = 2;
 pub const max_rows: c_int = 16;
 
-pub const source: [:0]const u8 =
-    \\using B4 = metal::vec<bfloat16_t, 4>;
-    \\using F4 = metal::vec<float, 4>;
-    \\constexpr int TN = 4;
-    \\constexpr int BLOCK_N = 32 * TN;
-    \\constexpr int MAX_R = 16;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\int out_row = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * TM;
-    \\const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
-    \\#ifndef SUSHI_METALLIB
-    \\static_assert(K % BLOCK_N == 0, "a row off the gemv tile");
-    \\#endif
-    \\float result[MAX_R][TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < MAX_R; ++r) {
-    \\  if (r >= R) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int t = 0; t < TM; ++t) result[r][t] = 0.0f;
-    \\}
-    \\int bn = int(lane) * TN;
-    \\const int n_iter = K / BLOCK_N;
-    \\for (int i = 0; i < n_iter; ++i) {
-    \\  float inter[TM][TN];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int t = 0; t < TM; ++t) {
-    \\    const B4 mv = *(const device B4*)(mat + (size_t)t * (size_t)K + bn);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; ++tn) inter[t][tn] = static_cast<float>(mv[tn]);
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; ++r) {
-    \\    if (r >= R) break;
-    \\    const F4 cv = *(const device F4*)(x + (size_t)r * (size_t)K + bn);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int t = 0; t < TM; ++t) {
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) result[r][t] += inter[t][tn] * cv[tn];
-    \\    }
-    \\  }
-    \\  bn += BLOCK_N;
-    \\}
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < MAX_R; ++r) {
-    \\  if (r >= R) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int t = 0; t < TM; ++t) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (ushort sn = 16; sn >= 1; sn >>= 1) result[r][t] += simd_shuffle_down(result[r][t], sn);
-    \\  }
-    \\}
-    \\if (lane == 0u) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; ++r) {
-    \\    if (r >= R) break;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int t = 0; t < TM; ++t) out[(size_t)r * (size_t)N + out_row + t] = result[r][t];
-    \\  }
-    \\}
-;
+const msl = @import("msl.zig").row;
+pub const source = msl.source;
+pub const wide_source = msl.wide_source;
+pub const thru_source = msl.thru_source;
 
 /// The arm for `K ≥ 16·N` (the indexer's token key and head weights): MLX's `gemv` at bm1 bn8 sm1 sn32 tm4 tn4. A
 /// threadgroup's 8 simdgroups each take every eighth block of 128 inputs for its 4 rows (the last partial block read
 /// safe, zeros past K, as MLX's `load_safe`), the lanes fold by `simd_shuffle_down`, and simdgroup 0 adds the others'
 /// sums in order.
-pub const wide_source: [:0]const u8 =
-    \\constexpr int TM = 4, TN = 4, BN = 8, SN = 32;
-    \\constexpr int BLOCK_N = BN * SN * TN;
-    \\constexpr int MAX_R = 16;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\threadgroup float tgp[BN * MAX_R * TM];
-    \\float result[MAX_R][TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < MAX_R; r++) {
-    \\  if (r >= R) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; tm++) result[r][tm] = 0.0f;
-    \\}
-    \\float inter[TM][TN];
-    \\float v_coeff[TN];
-    \\const int out_row = int(threadgroup_position_in_grid.x) * TM;
-    \\const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
-    \\int bn = (SN * int(sg) + int(lane)) * TN;
-    \\const int n_iter = K / BLOCK_N;
-    \\const int leftover = K - BLOCK_N * n_iter;
-    \\for (int i = 0; i < n_iter; ++i) {
-    \\  int mat_offset = 0;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; tm++) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; tn++) inter[tm][tn] = static_cast<float>(mat[mat_offset + bn + tn]);
-    \\    mat_offset += K;
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; r++) {
-    \\    if (r >= R) break;
-    \\    const device float* xr = x + (size_t)r * (size_t)K;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; tn++) v_coeff[tn] = xr[bn + tn];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; tm++) {
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; tn++) result[r][tm] += inter[tm][tn] * v_coeff[tn];
-    \\    }
-    \\  }
-    \\  bn += BLOCK_N;
-    \\}
-    \\if (leftover > 0) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; tm++) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; tn++) inter[tm][tn] = bn + tn < K ? static_cast<float>(mat[tm * K + bn + tn]) : 0.0f;
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; r++) {
-    \\    if (r >= R) break;
-    \\    const device float* xr = x + (size_t)r * (size_t)K;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; tn++) v_coeff[tn] = bn + tn < K ? xr[bn + tn] : 0.0f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; tm++) {
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; tn++) result[r][tm] += inter[tm][tn] * v_coeff[tn];
-    \\    }
-    \\  }
-    \\}
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < MAX_R; r++) {
-    \\  if (r >= R) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; tm++) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (ushort sn = SN / 2; sn >= 1; sn >>= 1) result[r][tm] += simd_shuffle_down(result[r][tm], sn);
-    \\  }
-    \\}
-    \\threadgroup float* mine = tgp + sg * (R * TM);
-    \\if (lane == 0) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; r++) {
-    \\    if (r >= R) break;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; tm++) mine[r * TM + tm] = result[r][tm];
-    \\  }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0 && lane == 0) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int sgn = 1; sgn < BN; sgn++) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < MAX_R; r++) {
-    \\      if (r >= R) break;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tm = 0; tm < TM; tm++) result[r][tm] += tgp[sgn * (R * TM) + r * TM + tm];
-    \\    }
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; r++) {
-    \\    if (r >= R) break;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; tm++) out[(size_t)r * (size_t)N + out_row + tm] = result[r][tm];
-    \\  }
-    \\}
-;
 
 var kernels: [2]?api.Kernel = .{ null, null };
 
@@ -286,103 +131,6 @@ pub fn rowF32(_: api.Stream, x: Arr, w: Arr) !Arr {
 
 // ── Absorbed BF16-operand GEMV (`rowsThru`, `rowsStored` — replaces deleted `hy4_gemv.zig`) ──
 
-pub const thru_source: [:0]const u8 =
-    \\using B4 = metal::vec<bfloat16_t, 4>;
-    \\using F4 = metal::vec<float, 4>;
-    \\#ifndef SUSHI_METALLIB
-    \\using X4 = metal::vec<decltype(x[0] + x[0]), 4>;
-    \\#endif
-    \\constexpr int TM = 2;
-    \\constexpr int NSG = 2;
-    \\constexpr int TN = 4;
-    \\constexpr int BLOCK_N = 32 * TN;
-    \\constexpr int MAX_R = 16;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\int out_row = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * TM;
-    \\const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
-    \\#ifndef SUSHI_METALLIB
-    \\static_assert(K % BLOCK_N == 0, "a row off the gemv tile");
-    \\#endif
-    \\float result[MAX_R][TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < MAX_R; ++r) {
-    \\  if (r >= R) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int t = 0; t < TM; ++t) result[r][t] = 0.0f;
-    \\}
-    \\int bn = int(lane) * TN;
-    \\const int n_iter = K / BLOCK_N;
-    \\for (int i = 0; i < n_iter; ++i) {
-    \\  F4 cv[MAX_R];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; ++r) {
-    \\    if (r >= R) break;
-    \\#if defined(SUSHI_METALLIB)
-    \\    const float4 sv = sushi_fc_ld4(x, (size_t)r * (size_t)K + (size_t)bn, XT_DT);
-    \\#else
-    \\    const X4 sv = *(const device X4*)(x + (size_t)r * (size_t)K + (size_t)bn);
-    \\#endif
-    \\    const auto xv = sv;
-    \\    cv[r] = F4(
-    \\      static_cast<float>(static_cast<bfloat16_t>(xv[0])),
-    \\      static_cast<float>(static_cast<bfloat16_t>(xv[1])),
-    \\      static_cast<float>(static_cast<bfloat16_t>(xv[2])),
-    \\      static_cast<float>(static_cast<bfloat16_t>(xv[3])));
-    \\  }
-    \\  const B4 m0 = *(const device B4*)(mat + bn);
-    \\  const B4 m1 = *(const device B4*)(mat + (size_t)K + bn);
-    \\  {
-    \\    const float w0 = static_cast<float>(m0[0]), w1 = static_cast<float>(m0[1]);
-    \\    const float w2 = static_cast<float>(m0[2]), w3 = static_cast<float>(m0[3]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < MAX_R; ++r) {
-    \\      if (r >= R) break;
-    \\      result[r][0] += w0 * cv[r][0];
-    \\      result[r][0] += w1 * cv[r][1];
-    \\      result[r][0] += w2 * cv[r][2];
-    \\      result[r][0] += w3 * cv[r][3];
-    \\    }
-    \\  }
-    \\  {
-    \\    const float w0 = static_cast<float>(m1[0]), w1 = static_cast<float>(m1[1]);
-    \\    const float w2 = static_cast<float>(m1[2]), w3 = static_cast<float>(m1[3]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < MAX_R; ++r) {
-    \\      if (r >= R) break;
-    \\      result[r][1] += w0 * cv[r][0];
-    \\      result[r][1] += w1 * cv[r][1];
-    \\      result[r][1] += w2 * cv[r][2];
-    \\      result[r][1] += w3 * cv[r][3];
-    \\    }
-    \\  }
-    \\  bn += BLOCK_N;
-    \\}
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < MAX_R; ++r) {
-    \\  if (r >= R) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int t = 0; t < TM; ++t) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (ushort sn = 16; sn >= 1; sn >>= 1) result[r][t] += simd_shuffle_down(result[r][t], sn);
-    \\  }
-    \\}
-    \\if (lane == 0u) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < MAX_R; ++r) {
-    \\    if (r >= R) break;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int t = 0; t < TM; ++t) {
-    \\      const bfloat16_t bv = static_cast<bfloat16_t>(result[r][t]);
-    \\#if defined(SUSHI_METALLIB)
-    \\      sushi_fc_st(out, (size_t)r * (size_t)N + out_row + t, static_cast<float>(bv), OT_DT);
-    \\#else
-    \\      out[(size_t)r * (size_t)N + out_row + t] = static_cast<OT>(bv);
-    \\#endif
-    \\    }
-    \\  }
-    \\}
-;
 
 var thru_kernel: ?api.Kernel = null;
 
@@ -421,7 +169,6 @@ fn buildThru(key: ThruKey) !Config {
     try cfg.addOutput(&.{ key.rows, key.n }, key.odt);
     cfg.grid = .{ 32 * @divExact(key.n, tm * nsg), nsg, 1 };
     cfg.group = .{ 32, nsg, 1 };
-    try cfg.addTemplate("XT", .{ .dtype = key.xdt });
     try cfg.addTemplate("OT", .{ .dtype = key.odt });
     try cfg.addTemplate("K", .{ .int = key.k });
     try cfg.addTemplate("N", .{ .int = key.n });

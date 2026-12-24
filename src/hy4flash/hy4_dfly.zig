@@ -9,10 +9,9 @@ const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const metal_def = @import("../metal_def.zig");
 const model_weights = @import("../model_weights.zig");
-const fwd = @import("hy4_forward.zig");
+const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_model = @import("hy4_model.zig");
-const hy4_chain = @import("hy4_chain.zig");
-const msl = @import("hy4_dfly_msl.zig");
+const hy4_chain = @import("hy4_forward_call.zig").chain;
 const Arr = api.Arr;
 const Model = hy4_model.Model;
 
@@ -99,10 +98,15 @@ fn checkDt(dt: api.Dtype) bool {
 /// Caller owns the returned array.
 pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(e);
-    if (sh.len != 2 or q == 0) return error.Hy4DflyShape;
+    const fsh = api.getShape(f);
+    if (sh.len != 2 or fsh.len != 2 or q == 0) return error.Hy4DflyShape;
     const total_rows: usize = @intCast(sh[0]);
     const dim: usize = @intCast(sh[1]);
-    if (total_rows % q != 0 or dim == 0) return error.Hy4DflyShape;
+    if (total_rows == 0 or total_rows % q != 0 or dim == 0) return error.Hy4DflyShape;
+    const bs = total_rows / q;
+    if (@as(usize, @intCast(fsh[0])) != bs or @as(usize, @intCast(fsh[1])) != dim) return error.Hy4DflyShape;
+    if (api.size(gate) != dim or api.size(gate1) != dim or api.size(gate2) != dim) return error.Hy4DflyShape;
+    if (api.dtype(gate1) != api.dtype(gate) or api.dtype(gate2) != api.dtype(gate)) return error.Hy4DflyShape;
     var outs = [1]Arr{api.empty()};
     try metal_def.launch(
         s,
@@ -127,9 +131,12 @@ pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2
 /// Caller owns the returned array.
 pub fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(h);
-    if (sh.len != 2) return error.Hy4DflyShape;
+    const esh = api.getShape(e);
+    if (sh.len != 2 or esh.len != 2 or sh[0] != esh[0] or sh[1] != esh[1]) return error.Hy4DflyShape;
     const bs: usize = @intCast(sh[0]);
     const dim: usize = @intCast(sh[1]);
+    if (bs == 0 or dim == 0) return error.Hy4DflyShape;
+    if (api.size(h_norm) != dim or api.size(e_norm) != dim or api.dtype(h_norm) != api.dtype(e_norm)) return error.Hy4DflyShape;
     const eps_bits: i32 = @bitCast(eps);
     var outs = [1]Arr{api.empty()};
     try metal_def.launch(
@@ -161,6 +168,8 @@ pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot:
     var n: usize = 1;
     for (sh) |d| n *= @intCast(d);
     if (n == 0) return error.Hy4DflyShape;
+    if (mode != 1 and api.size(b) != n) return error.Hy4DflyShape;
+    if (mode != 0 and slot >= api.size(slot_scale)) return error.Hy4DflyShape;
     var outs = [1]Arr{api.empty()};
     try metal_def.launch(
         s,
@@ -190,7 +199,9 @@ pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot:
 pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, out_dt: api.Dtype) !Arr {
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
-    if (bsh.len != 2 or wsh.len != 2) return error.Hy4DflyShape;
+    const xsh = api.getShape(lc_low);
+    if (bsh.len != 2 or wsh.len != 2 or xsh.len != 2) return error.Hy4DflyShape;
+    if (bsh[0] <= 0 or bsh[1] <= 0 or wsh[1] <= 0 or wsh[0] != bsh[1] or xsh[0] != bsh[0] or xsh[1] != wsh[1]) return error.Hy4DflyShape;
     const bs: usize = @intCast(bsh[0]);
     const vocab: usize = @intCast(bsh[1]);
     const rank: usize = @intCast(wsh[1]);
@@ -225,7 +236,9 @@ pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, o
 pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, parts_override: ?usize) !Arr {
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
-    if (bsh.len != 2 or wsh.len != 2) return error.Hy4DflyShape;
+    const xsh = api.getShape(lc_low);
+    if (bsh.len != 2 or wsh.len != 2 or xsh.len != 2) return error.Hy4DflyShape;
+    if (bsh[0] <= 0 or bsh[1] <= 0 or wsh[1] <= 0 or wsh[0] != bsh[1] or xsh[0] != bsh[0] or xsh[1] != wsh[1]) return error.Hy4DflyShape;
     const bs: usize = @intCast(bsh[0]);
     const vocab: usize = @intCast(bsh[1]);
     const rank: usize = @intCast(wsh[1]);
@@ -278,10 +291,11 @@ pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, p
 pub fn confidenceLaunch(s: api.Stream, h: Arr, lc_low: Arr, w_conf: Arr, b_conf: Arr) !Arr {
     const hsh = api.getShape(h);
     const xsh = api.getShape(lc_low);
-    if (hsh.len != 2 or xsh.len != 2 or hsh[0] != xsh[0]) return error.Hy4DflyShape;
+    if (hsh.len != 2 or xsh.len != 2 or hsh[0] != xsh[0] or hsh[0] <= 0 or hsh[1] <= 0 or xsh[1] <= 0) return error.Hy4DflyShape;
     const bs: usize = @intCast(hsh[0]);
     const dim: usize = @intCast(hsh[1]);
     const rank: usize = @intCast(xsh[1]);
+    if (api.size(w_conf) != dim + rank or api.size(b_conf) < 1) return error.Hy4DflyShape;
     var outs = [1]Arr{api.empty()};
     try metal_def.launch(
         s,
@@ -376,7 +390,7 @@ pub const Drafter = struct {
                     .v = @intCast(c.v_dim),
                     .latent = @intCast(c.kv_lora),
                     .theta = @floatCast(c.sparse_rope.theta),
-                    .eps = c.eps,
+                    .eps = d.rms_norm_eps,
                 },
                 .input_norm = try get(w, p ++ "{d}.input_layernorm.weight", .{i}),
                 .post_norm = try get(w, p ++ "{d}.post_attention_layernorm.weight", .{i}),
@@ -391,13 +405,15 @@ pub const Drafter = struct {
 
         const lc = p ++ "logit_correction.";
         const lc_out = try m.lin(w, lc ++ "out_proj", .{});
-        const lc_out_sh = api.getShape(lc_out.w);
         const lc_rank: usize = if (d.logit_correction_rank > 0)
             @intCast(d.logit_correction_rank)
-        else if (lc_out_sh.len == 2 and lc_out.stq == null)
-            @intCast(lc_out_sh[1])
-        else
+        else if (lc_out.stq) |b|
+            @intCast(b.inDim())
+        else blk: {
+            const lc_out_sh = api.getShape(lc_out.w);
+            if (lc_out_sh.len == 2) break :blk @intCast(lc_out_sh[1]);
             return error.Hy4DflyConfig;
+        };
 
         const slot_scale = try get(w, lc ++ "slot_scale", .{});
         const ss_sh = api.getShape(slot_scale);
@@ -501,7 +517,9 @@ pub const Drafter = struct {
     }
 
     fn applyFuse012(self: *const Drafter, o: *Ops, e: Arr, f: Arr, q: usize, dim: c_int) !Arr {
-        if (api.streamIsGpu(o.s) and checkDt(api.dtype(e)) and checkDt(api.dtype(f)) and checkDt(api.dtype(self.fusion_gate))) {
+        if (api.streamIsGpu(o.s) and checkDt(api.dtype(e)) and checkDt(api.dtype(f)) and checkDt(api.dtype(self.fusion_gate)) and
+            api.dtype(self.fusion_gate1) == api.dtype(self.fusion_gate) and api.dtype(self.fusion_gate2) == api.dtype(self.fusion_gate))
+        {
             return o.own(try fuse012Launch(o.s, e, f, self.fusion_gate, self.fusion_gate1, self.fusion_gate2, q, .float32));
         }
         // CPU fallback (bit-exact equation for non-GPU host tests).
@@ -525,7 +543,9 @@ pub const Drafter = struct {
     }
 
     fn lcPrep(self: *const Drafter, o: *Ops, h: Arr, prev_e: Arr, eps: f32) !Arr {
-        if (api.streamIsGpu(o.s) and checkDt(api.dtype(h)) and checkDt(api.dtype(prev_e)) and checkDt(api.dtype(self.lc_hidden_norm))) {
+        if (api.streamIsGpu(o.s) and checkDt(api.dtype(h)) and checkDt(api.dtype(prev_e)) and
+            checkDt(api.dtype(self.lc_hidden_norm)) and api.dtype(self.lc_embed_norm) == api.dtype(self.lc_hidden_norm))
+        {
             return o.own(try lcPrepLaunch(o.s, h, prev_e, self.lc_hidden_norm, self.lc_embed_norm, eps, .float32));
         }
         // Exact SGLang PR #61121 order: hidden_norm FIRST, embed_norm SECOND.
@@ -599,18 +619,20 @@ pub const Drafter = struct {
             defer init_o.deinit();
             const e = try embedRows(&init_o, m, ids); // [Q, D]
             const e0 = try init_o.slice(e, 0, 0, 1);
-            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, try init_o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps), self.hnorm, c.eps);
-            const f = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0, self.enorm, c.eps), hn }, 1), self.eh_proj);
+            const dfly_eps = c.dfly.rms_norm_eps;
+            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, try init_o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps), self.hnorm, dfly_eps);
+            const f = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0, self.enorm, dfly_eps), hn }, 1), self.eh_proj);
             x = try init_o.result(try self.applyFuse012(&init_o, e, f, q_len, dim));
             prev_e = try init_o.result(e0);
         }
 
         // 5 draft decoder layers: single-stream pre-norm + causal GatedMLA (shared target sym_i8_gs16 KV)
         // + post_proj_norm (wired via ly.attn.post_norm) + dense SwiGLU FFN.
+        const dfly_eps = c.dfly.rms_norm_eps;
         for (self.layers) |*ly| {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
-            const a = try fwd.norm(&ol, x, ly.input_norm, c.eps);
+            const a = try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
             const pr = try fwd.project(&ol, a, ly.attn, ly.geometry, p0);
             const shared = try m.sharedRows(&ol, ly.target);
             const keys_c = try ol.concat(&.{ shared.c, pr.c }, 0);
@@ -621,14 +643,14 @@ pub const Drafter = struct {
             else
                 try fwd.attendDrafter(&ol, .{ .gate = try fwd.linearStored(&ol, a, ly.attn.gate), .whole = true }, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask);
             const x1 = try ol.binary(.add, x, attn_y);
-            const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
+            const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, dfly_eps), ly.mlp, null));
             const next_x = try ol.result(x2);
             api.free(x);
             x = next_x;
         }
 
         const off: c_int = @intCast(self.slotOffset());
-        const hf = try fwd.norm(o, try o.slice(x, 0, off, off + @as(c_int, @intCast(n_draft))), self.final_norm, c.eps);
+        const hf = try fwd.norm(o, try o.slice(x, 0, off, off + @as(c_int, @intCast(n_draft))), self.final_norm, dfly_eps);
         api.free(x);
         x = api.empty();
 
@@ -643,7 +665,7 @@ pub const Drafter = struct {
             const r: c_int = @intCast(s);
             const hs = try os.slice(hf, 0, r, r + 1);
             const base_s = try os.slice(base_logits, 0, r, r + 1);
-            const c_s = try self.lcPrep(&os, hs, prev_e, c.eps);
+            const c_s = try self.lcPrep(&os, hs, prev_e, dfly_eps);
             const lc_low_s = try self.lcLow(&os, c_s, s);
             const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, need_logits);
             const conf_s = try self.lcConf(&os, hs, lc_low_s);
@@ -725,9 +747,10 @@ pub const Drafter = struct {
                 const h = req_i.last_hidden orelse return error.Hy4DflyNoHandover;
                 h_parts[i] = try init_o.reshape(h, &.{ 1, dim });
             }
+            const dfly_eps = c.dfly.rms_norm_eps;
             const h_all = try init_o.concat(h_parts[0..n], 0);
-            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, h_all, m.final_norm, c.eps), self.hnorm, c.eps);
-            const f_all = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0_all, self.enorm, c.eps), hn }, 1), self.eh_proj);
+            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, h_all, m.final_norm, c.eps), self.hnorm, dfly_eps);
+            const f_all = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0_all, self.enorm, dfly_eps), hn }, 1), self.eh_proj);
 
             var e_parts: [2 * max_batch_slots]Arr = undefined;
             var np: usize = 0;
@@ -745,10 +768,11 @@ pub const Drafter = struct {
             prev_e = try init_o.result(e0_all);
         }
 
+        const dfly_eps = c.dfly.rms_norm_eps;
         for (self.layers) |*ly| {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
-            const a = try fwd.norm(&ol, x, ly.input_norm, c.eps);
+            const a = try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
             const pr = try fwd.projectRowsJoinedFull(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, .float32);
             const gate_all = try fwd.linearStored(&ol, a, ly.attn.gate);
             var gated_parts: [max_batch_slots]Arr = undefined;
@@ -771,7 +795,7 @@ pub const Drafter = struct {
             }
             const attn_out = try fwd.output(&ol, try ol.concat(gated_parts[0..n], 0), ly.attn, ly.geometry, null);
             const x1 = try ol.binary(.add, x, attn_out);
-            const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
+            const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, dfly_eps), ly.mlp, null));
             const next_x = try ol.result(x2);
             api.free(x);
             x = next_x;
@@ -784,7 +808,7 @@ pub const Drafter = struct {
             const x3 = try mo.reshape(x, &.{ @intCast(n), t, dim });
             const slots = try mo.slice(x3, 1, off, off + @as(c_int, @intCast(n_use)));
             const slots_t = try mo.contiguous(try mo.transpose(slots, &.{ 1, 0, 2 }));
-            break :blk try o.own(try mo.result(try fwd.norm(&mo, try mo.reshape(slots_t, &.{ @intCast(n_use * n), dim }), self.final_norm, c.eps)));
+            break :blk try o.own(try mo.result(try fwd.norm(&mo, try mo.reshape(slots_t, &.{ @intCast(n_use * n), dim }), self.final_norm, dfly_eps)));
         };
         api.free(x);
         x = api.empty();
@@ -801,7 +825,7 @@ pub const Drafter = struct {
             const r1: c_int = @intCast((s + 1) * n);
             const hs = try os.slice(hf_all, 0, r0, r1);
             const base_s = try os.slice(base_all, 0, r0, r1);
-            const c_s = try self.lcPrep(&os, hs, prev_e, c.eps);
+            const c_s = try self.lcPrep(&os, hs, prev_e, dfly_eps);
             const lc_low_s = try self.lcLow(&os, c_s, s);
             const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, false);
             const conf_s = try self.lcConf(&os, hs, lc_low_s);
@@ -876,7 +900,36 @@ pub const Tally = struct {
             for (&@field(self, f), @field(other, f)) |*a, b| a.* += b;
         }
     }
+
+    pub fn log(self: *const Tally, label: []const u8, slots: usize) void {
+        const sushi_log = @import("../log.zig");
+        var sum: usize = 0;
+        for (self.accepted[0..slots]) |n| sum += n;
+        const blocks: f64 = @floatFromInt(@max(self.blocks, 1));
+        sushi_log.info("[dfly-probe] {s}: {d} blocks, {d:.3} accepted a block (of {d})\n", .{ label, self.blocks, @as(f64, @floatFromInt(sum)) / blocks, slots });
+        for (0..slots) |k| {
+            const reached: f64 = @floatFromInt(@max(self.reached[k], 1));
+            sushi_log.info("[dfly-probe] {s} slot {d}: accepted {d:.3} given the slots before ({d}/{d}), matched alone {d:.3}, confidence {d:.3}\n", .{
+                label,                                               k + 1,
+                @as(f64, @floatFromInt(self.accepted[k])) / reached, self.accepted[k],
+                self.reached[k],                                     @as(f64, @floatFromInt(self.alone[k])) / blocks,
+                self.conf[k] / blocks,
+            });
+        }
+    }
 };
+
+/// The probe's built-in prompts, chat-formatted with thinking off: a code reply and a prose reply.
+pub const probe_prompts = [_][]const u8{
+    probeTurn("Write a Python function that parses an ISO 8601 date string into a datetime, with a docstring and three unit tests."),
+    probeTurn("Explain in three paragraphs why the sky is blue and why sunsets are red."),
+};
+
+fn probeTurn(comptime user: []const u8) []const u8 {
+    return "<\u{ff5c}hy_start:opensource\u{ff5c}>system<\u{ff5c}hy_middle:opensource\u{ff5c}><\u{ff5c}reasoning_mode:opensource\u{ff5c}>reasoning_effort:no_think<\u{ff5c}hy_end:opensource\u{ff5c}>" ++
+        "<\u{ff5c}hy_start:opensource\u{ff5c}>user<\u{ff5c}hy_middle:opensource\u{ff5c}>" ++ user ++ "<\u{ff5c}hy_end:opensource\u{ff5c}>" ++
+        "<\u{ff5c}hy_start:opensource\u{ff5c}>assistant<\u{ff5c}hy_middle:opensource\u{ff5c}><think:opensource></think:opensource>";
+}
 
 /// Scores drafted blocks against greedy continuation every `every` tokens, then resets `m`.
 pub fn probe(d: *const Drafter, m: *Model, prompt: []const u32, tokens: usize, every: usize, tally: *Tally) !void {
