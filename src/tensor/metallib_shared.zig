@@ -2597,8 +2597,10 @@ const static_specs = [_]KernelSpec{
 pub const specs: []const KernelSpec = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs ++
     fast8_dense.metallib_specs ++ fast6_dense.metallib_specs ++ qad_int4.metallib_specs;
 
-/// Engine / Metal / Route contract self-test kernels (5 tiny contract-specific self-tests; excluded from
+/// Engine / Metal / Route contract self-test and ubench link kernels (excluded from
 /// shipping `sushi.metallib` and stitched only into test/ubench metallibs when `include_test_kernels = true`).
+const link_dep_dtypes = floats ++ i32_u32;
+
 pub const test_specs: []const KernelSpec = &.{
     .{
         .name = "sushi_test_add",
@@ -2676,14 +2678,17 @@ pub const test_specs: []const KernelSpec = &.{
     },
     // `trellis_ubench/bench_util.zig`'s chain link helper: copies `a` and waits on `d`, so
     // dependent bench chains run on the zero-MLX Cooler engine (test/ubench metallibs only).
+    // Sentinel `64768.0f` (253 * 256) is exact in bf16/f16/f32/i32/u32 so LLVM cannot fold
+    // the `d[0]` load away on narrow float or integer dep buffers; `(LEN > 1)` guards `LEN == 1`.
     .{
         .name = "sushi_trellis_bench_link",
-        .source =
-        \\const uint i = thread_position_in_grid.x;
-        \\if (i >= uint(LEN)) return;
-        \\out[i] = a[i];
-        \\if (i == 0u && float(d[0]) == 1.5e30f) out[0] = a[1];
-        ,
+        .source = if (custom.is_codegen)
+            \\const uint i = thread_position_in_grid.x;
+            \\if (LEN <= 0 || i >= uint(LEN)) return;
+            \\out[i] = a[i];
+            \\if (i == 0u && float(d[0]) == 64768.0f) out[0] = (LEN > 1) ? a[1] : -a[0];
+        else
+            "",
         .inputs = &.{
             .{ .name = "a", .ty = par("AT") },
             .{ .name = "d", .ty = par("DT") },
@@ -2691,7 +2696,7 @@ pub const test_specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "out", .ty = par("AT") }},
         .params = &.{
             .{ .name = "AT", .kind = .io_dtype, .dtypes = &floats },
-            .{ .name = "DT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "DT", .kind = .io_dtype, .dtypes = &link_dep_dtypes },
             .{ .name = "LEN", .kind = .fc_int },
         },
     },
@@ -2841,12 +2846,21 @@ test "trellis bench link resolves across input and output dtypes" {
     var out: custom.Resolved = undefined;
     const a_bf = custom.RuntimeInput{ .name = "a", .dtype = .bfloat16 };
     const a_f32 = custom.RuntimeInput{ .name = "a", .dtype = .float32 };
+    const a_u32 = custom.RuntimeInput{ .name = "a", .dtype = .uint32 };
     const d_bf = custom.RuntimeInput{ .name = "d", .dtype = .bfloat16 };
     const d_f16 = custom.RuntimeInput{ .name = "d", .dtype = .float16 };
+    const d_u32 = custom.RuntimeInput{ .name = "d", .dtype = .uint32 };
+    const d_i32 = custom.RuntimeInput{ .name = "d", .dtype = .int32 };
     const len = custom.RuntimeTarg{ .name = "LEN", .value = ci(4096) };
+    const len1 = custom.RuntimeTarg{ .name = "LEN", .value = ci(1) };
+    try std.testing.expect(!custom.resolveSpecs(specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
     try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
     try std.testing.expectEqual(@as(usize, 1), out.n_ints);
     try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_f16 }, &.{.float32}, &.{len}, &out));
     try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_u32 }, &.{.float32}, &.{len1}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_i32 }, &.{.bfloat16}, &.{len}, &out));
     try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_u32, d_bf }, &.{.uint32}, &.{len}, &out));
 }

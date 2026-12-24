@@ -139,10 +139,11 @@ test "served model types list each enabled arch's types once" {
 
 test "built arches expose their ubench modules through the registry" {
     const testing = std.testing;
+    // Check declarations only (`@hasDecl`) so `test-load` never evaluates bench bodies or compiles microbenches.
     if (comptime @hasField(Tag, "dsv41")) {
         const U = registry.Ubench(.dsv41);
         try testing.expect(@hasDecl(U, "benches"));
-        if (comptime @hasDecl(U, "benches")) try testing.expect(U.benches.len > 0);
+        try testing.expect(@hasDecl(U, "topk"));
     }
     if (comptime @hasField(Tag, "qwen4")) {
         const U = registry.Ubench(.qwen4);

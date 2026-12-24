@@ -2538,7 +2538,10 @@ fn addUbench(
         o.addOption(bool, "unit_local_engram", false);
         o.addOption(bool, "unit_local_media", false);
         o.addOption(bool, "unit_local_kv_cache_io", false);
-        o.addOption(bool, "unit_local_expert_io_tp", false);
+        // Keep `expert_io_tp` local because `unit_local_trellis = true` (no `trellis.o`), so
+        // `expert_io_tp.o` would have unresolved `_sushi_trellis_*` externs; `test_units_host`
+        // exports `_sushi_expert_io_tp_*` locally for `engram.o`.
+        o.addOption(bool, "unit_local_expert_io_tp", true);
         o.addOption(bool, "unit_local_bento_codecs", true);
         o.addOption(bool, "unit_local_scheduler", true);
         o.addOption(bool, "unit_local_model_load_billing", true);
@@ -2595,7 +2598,17 @@ fn addUbench(
     mod.addImport("module_root", mod);
     const trellis = addTrellisModule(b, mod, ubench_device, ubench_trellis_spec, target, .ReleaseFast, ubench_strip);
     mod.addImport("sushi_bento", addBentoModule(b, mod, trellis, ubench_device, ubench_mxfp8, target, .ReleaseFast, ubench_strip));
-    addTrellisUbenchModule(b, mod, trellis, ubench_device, target, .ReleaseFast, ubench_strip);
+    mod.addImport("sushi_trellis_ubench", b.createModule(.{
+        .root_source_file = b.path("src/trellis_ubench/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .strip = ubench_strip,
+        .imports = &.{
+            .{ .name = "tensor_host", .module = mod },
+            .{ .name = "sushi_trellis", .module = trellis },
+            .{ .name = "sushi_device", .module = ubench_device },
+        },
+    }));
     linkApple(mod, macos_sdk_frameworks);
     mod.linkLibrary(volume_space);
     attachTpShim(mod, tp_shim);
@@ -2606,7 +2619,6 @@ fn addUbench(
         mod.addObject(su.engram);
         mod.addObject(su.media);
         mod.addObject(su.kv_cache_io);
-        mod.addObject(su.expert_io_tp);
         mod.addObject(su.shared_cells);
         mod.addObject(metallib_resolve_ubench_obj.?);
     } else if (metallib_resolve_ubench_obj) |mr| {
@@ -2841,8 +2853,6 @@ fn makeTestModule(
         addTrellisClientModule(b, m, env.device_mod, env.trellis_spec_mod, env.target, env.optimize, env.strip)
     else
         addTrellisModule(b, m, env.device_mod, env.trellis_spec_mod, env.target, env.optimize, env.strip);
-    // The load test root imports `arch/registry_test.zig`, whose Ubench check reaches `sushi_trellis_ubench`.
-    if (std.mem.eql(u8, root_path, "src/tests.zig")) addTrellisUbenchModule(b, m, trellis, env.device_mod, env.target, env.optimize, env.strip);
     if (env.test_shared_units) |tsu| {
         // Longest-pole-first (LPT) object registration so shared `*_test.o` heavy poles launch first.
         if (local.link_archs) {
@@ -2997,20 +3007,6 @@ fn addTrellisModuleWithRoot(b: *std.Build, root_path: []const u8, host: *std.Bui
 
 fn addTrellisModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     return addTrellisModuleWithRoot(b, "src/trellis/root.zig", host, device, trellis_spec, target, optimize, strip);
-}
-
-fn addTrellisUbenchModule(b: *std.Build, host: *std.Build.Module, trellis: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) void {
-    host.addImport("sushi_trellis_ubench", b.createModule(.{
-        .root_source_file = b.path("src/trellis_ubench/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{
-            .{ .name = "tensor_host", .module = host },
-            .{ .name = "sushi_trellis", .module = trellis },
-            .{ .name = "sushi_device", .module = device },
-        },
-    }));
 }
 
 fn addTrellisClientModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
