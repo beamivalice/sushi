@@ -90,7 +90,6 @@ pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims:
 /// `pick`: the top-k of each row's scores (`sparse.TOPK_BODY`, one threadgroup a row: the picks in ascending order,
 /// ties to the lower index), each pick written where `hy4_chain.recallGroups` and `recalledRows` write it (its group,
 /// its key rows and keep flags, in their f32 order), and the row's own group last.
-
 var pick_kernel: ?api.Kernel = null;
 
 fn pickKernel() !api.Kernel {
@@ -205,7 +204,6 @@ pub fn wideScores(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32
 
 /// Strict f32 `simdgroup_float8x8` prefill indexer scores: 8 query rows × 32 keys per threadgroup (1 simdgroup/row),
 /// keeping every dot product and head sum in f32 while accelerating `Q @ K^T` on the FP32 matrix unit.
-
 var wide_score_sg_kernel: ?api.Kernel = null;
 
 fn wideScoreSgKernel() !api.Kernel {
@@ -234,7 +232,6 @@ pub fn wideScoresSg(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i
     defer api.free(wsc);
     return api.launch1(try wideScoreSgKernel(), &.{ q, keys, w, meta, wsc }, cfg);
 }
-
 
 var wide_score_nax_kernel: ?api.Kernel = null;
 
@@ -324,14 +321,38 @@ fn probePickOnce(s: api.Stream) !void {
 const testing = std.testing;
 const hy4_rope = @import("hy4_rope.zig");
 
+const gauss_period = 32749;
+var gauss_base: [gauss_period]f32 = undefined;
+var gauss_ready = false;
+
+fn ensureGauss() []const f32 {
+    if (!gauss_ready) {
+        var r = std.Random.DefaultPrng.init(0x1d3c_5eeda11);
+        const rnd = r.random();
+        for (&gauss_base) |*d| d.* = @floatCast(rnd.floatNorm(f64));
+        gauss_ready = true;
+    }
+    return &gauss_base;
+}
+
 fn randomArr(o: *Ops, shape: []const c_int, seed: u64, sc: f64) !Arr {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
     const v = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(v);
-    var r = std.Random.DefaultPrng.init(seed);
-    for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * sc);
+    const base = ensureGauss();
+    const s: f32 = @floatCast(sc);
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
+    for (v) |*d| {
+        d.* = base[idx] * s;
+        idx += 1;
+        if (idx == base.len) idx = 0;
+    }
     return o.own(try api.newData(v.ptr, shape, .float32));
+}
+
+fn f32Bytes(a: Arr) ![]const u8 {
+    return std.mem.sliceAsBytes(try api.data(f32, a));
 }
 
 fn bytesOf(o: *Ops, a: Arr) ![]const u8 {
@@ -374,13 +395,12 @@ test "hy4 index: a decode row's indexer scores with the query's and the pooled k
         const qt = try o.contiguous(try o.transpose(qr, &.{ 1, 0, 2 }));
         const kr = try o.own(try hy4_rope.tail(es, try o.reshape(keys, &.{ 1, c.g, c.d }), c.rope, 1e7, 0, ratio, .float32));
         const want = try o.own(try sparse.indexScores(es, qt, try o.reshape(kr, &.{ c.g, c.d }), w, scale, p0 - 1, @intCast(ratio)));
-        const wb = try bytesOf(&o, want);
         try testing.expect(scoresApply(es, q, keys, c.h, c.rope));
         const before = api.engine.stats().dispatches;
         const got = try o.own(try scores(es, q, keys, w, c.h, c.rope, 1e7, scale, p0, ratio));
-        try api.eval(got);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, wb, try bytesOf(&o, got));
+        try api.evalAll(&.{ want, got });
+        try testing.expectEqualSlices(u8, try f32Bytes(want), try f32Bytes(got));
     }
 }
 
@@ -389,11 +409,14 @@ fn pickScores(o: *Ops, t: c_int, g: c_int, p0: c_int, ratio: c_int, seed: u64) !
     const n: usize = @intCast(t * g);
     const v = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(v);
-    var r = std.Random.DefaultPrng.init(seed);
+    const base = ensureGauss();
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
     for (v, 0..) |*d, i| {
         const row: c_int = @intCast(i / @as(usize, @intCast(g)));
         const col: c_int = @intCast(i % @as(usize, @intCast(g)));
-        d.* = if (col < @divTrunc(p0 + row, ratio)) @max(0, @as(f32, @floatCast(r.random().floatNorm(f64)))) else -std.math.inf(f32);
+        d.* = if (col < @divTrunc(p0 + row, ratio)) @max(0, base[idx]) else -std.math.inf(f32);
+        idx += 1;
+        if (idx == base.len) idx = 0;
     }
     return o.own(try api.newData(v.ptr, &.{ t, g }, .float32));
 }
@@ -431,20 +454,19 @@ test "hy4 index: a decode row's group picks written as their key rows and keep m
         const order = try o.own(try sparse.topkIndicesSplit(es, scores_, @intCast(c.k), 1));
         const groups = try o.own(try hy4_chain.recallGroups(es, order, p0, ratio));
         const want = try hy4_chain.recalledRows(es, groups, p0, n, ratio);
-        const wr = try valueBytes(&o, try o.own(want.rows));
-        const wk = try valueBytes(&o, try o.own(want.keep));
-        const wg = try bytesOf(&o, groups);
+        const wr = try o.own(want.rows);
+        const wk = try o.own(want.keep);
         try testing.expect(pickApplies(es, scores_, c.k));
         const before = api.engine.stats().dispatches;
         const got = try pick(es, scores_, c.k, p0, n, ratio);
         const gg = try o.own(got.groups);
         const gr = try o.own(got.rows);
         const gk = try o.own(got.keep);
-        try api.eval(gk);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, wg, try bytesOf(&o, gg));
-        try testing.expectEqualSlices(u8, wr, try valueBytes(&o, gr));
-        try testing.expectEqualSlices(u8, wk, try valueBytes(&o, gk));
+        try api.evalAll(&.{ groups, wr, wk, gg, gr, gk });
+        try testing.expectEqualSlices(u8, try f32Bytes(groups), try f32Bytes(gg));
+        try testing.expectEqualSlices(u32, try api.data(u32, wr), try api.data(u32, gr));
+        try testing.expectEqualSlices(bool, try api.data(bool, wk), try api.data(bool, gk));
     };
 }
 
@@ -474,13 +496,12 @@ test "hy4 index: wide prefill scores match sparse.indexScores byte for byte acro
         const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
         const p0: c_int = ratio * c.g - c.t + 1;
         const want = try o.own(try sparse.indexScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        const wb = try bytesOf(&o, want);
         try testing.expect(wideScoresApply(es, q, keys, w));
         const before = api.engine.stats().dispatches;
         const got = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try api.eval(got);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, wb, try bytesOf(&o, got));
+        try api.evalAll(&.{ want, got });
+        try testing.expectEqualSlices(u8, try f32Bytes(want), try f32Bytes(got));
     }
 }
 
@@ -509,12 +530,11 @@ test "hy4 index: simdgroup_float8x8 wide prefill scores match wideScores to f32 
         const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
         const p0: c_int = ratio * c.g - c.t + 1;
         const want = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try api.eval(want);
         try testing.expect(wideScoresSgApply(es, q, keys, w));
         const before = api.engine.stats().dispatches;
         const got = try o.own(try wideScoresSg(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try api.eval(got);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        try api.evalAll(&.{ want, got });
         const n = api.size(want);
         const wp = (try api.data(f32, want))[0..n];
         const gp = (try api.data(f32, got))[0..n];
@@ -562,7 +582,6 @@ test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 to
         const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
         const p0: c_int = c.p0 orelse (ratio * c.g - c.t + 1);
         const want = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try api.eval(want);
         try testing.expect(wideScoresNaxApply(es, q, keys, w));
         // Non-NAX (`device.simdOnly()`) must bypass NAX cleanly.
         {
@@ -573,8 +592,8 @@ test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 to
         }
         const before = api.engine.stats().dispatches;
         const got = try o.own(try wideScoresNax(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try api.eval(got);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        try api.evalAll(&.{ want, got });
         const n = api.size(want);
         const wp = (try api.data(f32, want))[0..n];
         const gp = (try api.data(f32, got))[0..n];

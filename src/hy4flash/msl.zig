@@ -530,7 +530,6 @@ pub const attn = struct {
 
     pub const simd_range_source: [:0]const u8 = simd_head ++ "\n" ++ simd_range_rows ++ "\n" ++ simd_body;
     pub const simd_picks_source: [:0]const u8 = simd_head ++ "\n" ++ simd_picks_rows ++ "\n" ++ simd_body;
-
 };
 
 // ── hy4_hc.zig ──
@@ -1123,20 +1122,21 @@ pub const hc = struct {
 
     fn identitySplit(comptime with_post: bool) []const u8 {
         return
-            \\#pragma clang fp contract(off)
-            \\const int l = threadgroup_position_in_grid.y;
-            \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-            \\const int D = x_shape[2];
-            \\threadgroup float t_pre[8];
-            \\if (tid < HC) {
-            \\  const float pv = 1.0f / (1.0f + metal::precise::exp(-z[l * ZW + tid])) + eps[1];
-            \\  t_pre[tid] = pv;
-            \\  pre[l * HC + tid] = pv;
-            \\
+        \\#pragma clang fp contract(off)
+        \\const int l = threadgroup_position_in_grid.y;
+        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\const int D = x_shape[2];
+        \\threadgroup float t_pre[8];
+        \\if (tid < HC) {
+        \\  const float pv = 1.0f / (1.0f + metal::precise::exp(-z[l * ZW + tid])) + eps[1];
+        \\  t_pre[tid] = pv;
+        \\  pre[l * HC + tid] = pv;
+        \\
         ++ (if (with_post)
             \\  post[l * HC + tid] = (1.0f / (1.0f + metal::precise::exp(-z[l * ZW + HC + tid]))) * eps[2] + eps[1];
             \\
-        else "") ++
+        else
+            "") ++
             \\}
             \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\float cp[8];
@@ -1183,9 +1183,7 @@ pub const hc = struct {
         return src[0..at] ++ new ++ src[at + old.len ..] ++ "";
     }
 
-    pub const HC_IDENT_MIX_EXPAND_SOURCE: [:0]const u8 = sub(
-        sub(shared_hc.HC_MIX_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"),
-        "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
+    pub const HC_IDENT_MIX_EXPAND_SOURCE: [:0]const u8 = sub(sub(shared_hc.HC_MIX_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"), "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
         \\float v = 0.0f;
         \\    if (l0 + r < L) {
         \\      const size_t o = size_t(l0 + r) * N + k;
@@ -1193,7 +1191,6 @@ pub const hc = struct {
         \\      if (threadgroup_position_in_grid.x == 0) m[o] = v;
         \\    }
     );
-
 };
 
 // ── hy4_row.zig ──
@@ -1456,7 +1453,6 @@ pub const row = struct {
         \\  }
         \\}
     ;
-
 };
 
 // ── hy4_norm.zig ──
@@ -1652,7 +1648,6 @@ pub const norm = struct {
         \\}
         \\#undef HY4N_RD
     ;
-
 };
 
 // ── hy4_rope.zig ──
@@ -1690,7 +1685,6 @@ pub const rope = struct {
         \\#undef HY4R_IN
         \\#undef HY4R_OUT
     ;
-
 };
 
 // ── hy4_absorb.zig ──
@@ -2440,7 +2434,6 @@ pub const absorb = struct {
         \\}
         \\#undef HY4P_GRD
     ;
-
 };
 
 // ── hy4_engram_gate.zig ──
@@ -2534,7 +2527,6 @@ pub const engram_gate = struct {
         \\size_t ht = (size_t)t * (size_t)h_strides[0] + (size_t)c * (size_t)h_strides[1] + (size_t)i * (size_t)h_strides[2];
         \\out[at] = static_cast<float>(h[ht]) + masked;
     ;
-
 };
 
 // ── hy4_chain.zig ──
@@ -3995,7 +3987,6 @@ pub const chain = struct {
     pub const steel_scores_direct_kv8_source: [:0]const u8 = steelScoresDirectSource(true);
     pub const steel_values_direct_source: [:0]const u8 = steelValuesDirectSource(false);
     pub const steel_values_direct_kv8_source: [:0]const u8 = steelValuesDirectSource(true);
-
 };
 
 // ── hy4_front.zig ──
@@ -4237,7 +4228,6 @@ pub const front = struct {
         \\#undef HY4I_IN
         \\#undef HY4I_W
     ;
-
 };
 
 // ── hy4_index.zig ──
@@ -4717,7 +4707,6 @@ pub const index = struct {
         \\  }
         \\}
     ;
-
 };
 
 // ── hy4_latent.zig ──
@@ -4883,7 +4872,6 @@ pub const latent = struct {
         \\  pe_out[(size_t(r) * size_t(w_len) + size_t(s)) * size_t(ROPE) + size_t(j)] = pv;
         \\}
     ;
-
 };
 
 // ── hy4_route.zig ──
@@ -5039,6 +5027,4 @@ pub const route = struct {
     ;
 
     pub const source: [:0]const u8 = head ++ fast_body ++ full_sort;
-
 };
-

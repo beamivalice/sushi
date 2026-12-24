@@ -44,6 +44,7 @@ pub const Unit = enum {
     mistral5_forward,
     hy4flash,
     hy4flash_forward,
+    hy4flash_aux,
     bento,
     bento_tune,
     bento_codecs,

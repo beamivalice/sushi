@@ -1,23 +1,25 @@
 //! Hy4Flash precompiled custom kernels catalog (`sushi.metallib`).
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const trellis_sources = @import("sushi_trellis_sources");
-const sparse = @import("../kernels/msl/sparse.zig");
-const msl = @import("msl.zig");
+const trellis_sources = if (custom.is_codegen) @import("sushi_trellis_sources") else struct {};
+const sparse = if (custom.is_codegen) @import("../kernels/msl/sparse.zig") else struct {};
+const msl = if (custom.is_codegen) @import("msl.zig") else struct {};
 
-const hy4_attn = msl.attn;
-const hy4_hc = msl.hc;
-const hy4_row = msl.row;
-const hy4_norm = msl.norm;
-const hy4_rope = msl.rope;
-const hy4_absorb = msl.absorb;
-const hy4_engram_gate = msl.engram_gate;
-const hy4_chain = msl.chain;
-const hy4_front = msl.front;
-const hy4_index = msl.index;
-const hy4_latent = msl.latent;
-const hy4_route = msl.route;
+const hy4_attn = if (custom.is_codegen) msl.attn else struct {};
+const hy4_hc = if (custom.is_codegen) msl.hc else struct {};
+const hy4_row = if (custom.is_codegen) msl.row else struct {};
+const hy4_norm = if (custom.is_codegen) msl.norm else struct {};
+const hy4_rope = if (custom.is_codegen) msl.rope else struct {};
+const hy4_absorb = if (custom.is_codegen) msl.absorb else struct {};
+const hy4_engram_gate = if (custom.is_codegen) msl.engram_gate else struct {};
+const hy4_chain = if (custom.is_codegen) msl.chain else struct {};
+const hy4_front = if (custom.is_codegen) msl.front else struct {};
+const hy4_index = if (custom.is_codegen) msl.index else struct {};
+const hy4_latent = if (custom.is_codegen) msl.latent else struct {};
+const hy4_route = if (custom.is_codegen) msl.route else struct {};
 const hy4_dfly_msl = @import("hy4_dfly_msl.zig");
+
+const HcForm = if (custom.is_codegen) msl.hc.Form else enum { plain, expand, back, back_inner, expand_norm, expand_parts, expand_rows };
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -26,7 +28,6 @@ const OutputSlot = custom.OutputSlot;
 const Dtype = custom.Dtype;
 
 const f32_bf16: []const Dtype = &.{ .float32, .bfloat16 };
-const floats: []const Dtype = &.{ .float32, .bfloat16, .float16 };
 const bool_f32: []const Dtype = &.{ .bool_, .float32 };
 const map_dts: []const Dtype = &.{ .int32, .uint32, .float32, .bfloat16 };
 
@@ -35,10 +36,6 @@ fn hcMixFcFilter(targs: []const custom.RuntimeTarg) bool {
     const r = findIntTarg(targs, "R") orelse return false;
     const m = findIntTarg(targs, "M") orelse return false;
     return tg >= 32 and tg <= 1024 and @rem(tg, 32) == 0 and r * m <= tg;
-}
-
-fn hcIdentFilter(vals: []const custom.CtVal) bool {
-    return vals[1].dtype == vals[0].dtype or vals[0].dtype == .float32;
 }
 
 fn idxSlot(n: []const u8) InputSlot {
@@ -79,7 +76,7 @@ fn hy4RouteFcFilter(targs: []const custom.RuntimeTarg) bool {
     return true;
 }
 
-fn hcSpec(comptime f: hy4_hc.Form, comptime wide: bool) KernelSpec {
+fn hcSpec(comptime f: HcForm, comptime wide: bool) KernelSpec {
     const name = switch (f) {
         .plain => "sushi_hy4_hc_mix_norm",
         .expand => "sushi_hy4_hc_mix_expand_norm",
@@ -236,6 +233,7 @@ fn hcSpec(comptime f: hy4_hc.Form, comptime wide: bool) KernelSpec {
 }
 
 fn engramHeadsSource(a: std.mem.Allocator, nh: usize) ![]const u8 {
+    if (!custom.is_codegen) unreachable;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.appendSlice(a, "auto hw = ");
@@ -251,6 +249,7 @@ fn engramHeadsSource(a: std.mem.Allocator, nh: usize) ![]const u8 {
 }
 
 fn engramDeltaSource(a: std.mem.Allocator, nc: usize) ![]const u8 {
+    if (!custom.is_codegen) unreachable;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.appendSlice(a, "#pragma clang fp contract(off)\n");
@@ -304,8 +303,8 @@ const base_specs: []const KernelSpec = &.{
     .{
         .name = "sushi_hy4_attn_range",
         .nax = true,
-        .header = hy4_attn.header,
-        .source = hy4_attn.range_source,
+        .header = if (custom.is_codegen) hy4_attn.header else "",
+        .source = if (custom.is_codegen) hy4_attn.range_source else "",
         .inputs = &.{
             .{ .name = "ql", .ty = .{ .fixed = .float32 } },
             .{ .name = "qp", .ty = .{ .fixed = .float32 } },
@@ -327,8 +326,8 @@ const base_specs: []const KernelSpec = &.{
     .{
         .name = "sushi_hy4_attn_picks",
         .nax = true,
-        .header = hy4_attn.header,
-        .source = hy4_attn.picks_source,
+        .header = if (custom.is_codegen) hy4_attn.header else "",
+        .source = if (custom.is_codegen) hy4_attn.picks_source else "",
         .inputs = &.{
             .{ .name = "ql", .ty = .{ .fixed = .float32 } },
             .{ .name = "qp", .ty = .{ .fixed = .float32 } },
@@ -352,8 +351,8 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_attn (SIMD, non-NAX `simdgroup_float8x8`) ──────────────────────────
     .{
         .name = "sushi_hy4_attn_simd_range",
-        .header = hy4_attn.simd_header,
-        .source = hy4_attn.simd_range_source,
+        .header = if (custom.is_codegen) hy4_attn.simd_header else "",
+        .source = if (custom.is_codegen) hy4_attn.simd_range_source else "",
         .inputs = &.{
             .{ .name = "ql", .ty = .{ .fixed = .float32 } },
             .{ .name = "qp", .ty = .{ .fixed = .float32 } },
@@ -374,8 +373,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_attn_simd_picks",
-        .header = hy4_attn.simd_header,
-        .source = hy4_attn.simd_picks_source,
+        .header = if (custom.is_codegen) hy4_attn.simd_header else "",
+        .source = if (custom.is_codegen) hy4_attn.simd_picks_source else "",
         .inputs = &.{
             .{ .name = "ql", .ty = .{ .fixed = .float32 } },
             .{ .name = "qp", .ty = .{ .fixed = .float32 } },
@@ -466,7 +465,7 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_norm ────────────────────────────────────────────────────────────────
     .{
         .name = "sushi_hy4_rms",
-        .source = hy4_norm.source,
+        .source = if (custom.is_codegen) hy4_norm.source else "",
         .inputs = &.{
             .{ .name = "x", .ty = .{ .param = "T" } },
             .{ .name = "y", .ty = .{ .param = "TY" } },
@@ -493,7 +492,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_rms_expand_inner",
-        .source = hy4_norm.expand_inner_source,
+        .source = if (custom.is_codegen) hy4_norm.expand_inner_source else "",
         .inputs = &.{
             .{ .name = "a", .ty = .{ .fixed = .float16 } },
             .{ .name = "asvh", .ty = .{ .fixed = .float16 } },
@@ -516,7 +515,7 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_rope ────────────────────────────────────────────────────────────────
     .{
         .name = "sushi_hy4_rope_tail",
-        .source = hy4_rope.source,
+        .source = if (custom.is_codegen) hy4_rope.source else "",
         .inputs = &.{
             .{ .name = "x", .ty = .{ .param = "T" } },
             .{ .name = "pos", .ty = .{ .fixed = .int32 } },
@@ -681,12 +680,12 @@ const base_specs: []const KernelSpec = &.{
         .name = "sushi_hy4_engram_heads",
         .disambig = "nh4",
         .header = if (custom.is_codegen) hy4_engram_gate.header else "",
-        .source_fn = custom.codegenFn(engramHeadsSource),
+        .source_fn = if (custom.is_codegen) custom.codegenFn(engramHeadsSource) else null,
         .source_arg = 4,
         .inputs = engramHeadsInputs(4),
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = f32_bf16 },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} },
             .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
             .{ .name = "D", .kind = .fc_int },
             .{ .name = "NH", .kind = .fc_int },
@@ -697,12 +696,12 @@ const base_specs: []const KernelSpec = &.{
         .name = "sushi_hy4_engram_heads",
         .disambig = "nh16",
         .header = if (custom.is_codegen) hy4_engram_gate.header else "",
-        .source_fn = custom.codegenFn(engramHeadsSource),
+        .source_fn = if (custom.is_codegen) custom.codegenFn(engramHeadsSource) else null,
         .source_arg = 16,
         .inputs = engramHeadsInputs(16),
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = f32_bf16 },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} },
             .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
             .{ .name = "D", .kind = .fc_int },
             .{ .name = "NH", .kind = .fc_int },
@@ -729,7 +728,7 @@ const base_specs: []const KernelSpec = &.{
         .name = "sushi_hy4_engram_delta",
         .disambig = "nc4",
         .header = if (custom.is_codegen) hy4_engram_gate.header else "",
-        .source_fn = custom.codegenFn(engramDeltaSource),
+        .source_fn = if (custom.is_codegen) custom.codegenFn(engramDeltaSource) else null,
         .source_arg = 4,
         .inputs = engramDeltaInputs(4),
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
@@ -748,8 +747,8 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_chain (14 SIMD kernels) ─────────────────────────────────────────────
     .{
         .name = "sushi_hy4_swiglu",
-        .header = hy4_chain.header,
-        .source = hy4_chain.swiglu_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.swiglu_source else "",
         .inputs = &.{
             .{ .name = "g", .ty = .{ .param = "TG" } },
             .{ .name = "u", .ty = .{ .param = "TU" } },
@@ -763,8 +762,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_swiglu_finish_prepare",
-        .header = hy4_chain.header,
-        .source = hy4_chain.swiglu_finish_prepare_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.swiglu_finish_prepare_source else "",
         .inputs = &.{
             .{ .name = "g_inner", .ty = .{ .fixed = .float16 } },
             .{ .name = "g_svh", .ty = .{ .fixed = .float16 } },
@@ -777,8 +776,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_swiglu_finish_prepare_i8",
-        .header = hy4_chain.header,
-        .source = hy4_chain.swiglu_finish_prepare_i8_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.swiglu_finish_prepare_i8_source else "",
         .inputs = &.{
             .{ .name = "g_inner", .ty = .{ .fixed = .float16 } },
             .{ .name = "g_svh", .ty = .{ .fixed = .float16 } },
@@ -791,8 +790,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_recall_groups",
-        .header = hy4_chain.header,
-        .source = hy4_chain.groups_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.groups_source else "",
         .inputs = &.{
             .{ .name = "order", .ty = .{ .fixed = .int32 } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
@@ -801,8 +800,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_recalled_rows",
-        .header = hy4_chain.header,
-        .source = hy4_chain.rows_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.rows_source else "",
         .inputs = &.{
             .{ .name = "groups", .ty = .{ .fixed = .float32 } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
@@ -814,8 +813,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_gated",
-        .header = hy4_chain.header,
-        .source = hy4_chain.gate_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.gate_source else "",
         .inputs = &.{
             .{ .name = "u", .ty = .{ .fixed = .float32 } },
             .{ .name = "gate", .ty = .{ .param = "TG" } },
@@ -828,8 +827,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_gated_into",
-        .header = hy4_chain.header,
-        .source = hy4_chain.gate_into_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.gate_into_source else "",
         .inputs = &.{
             .{ .name = "u", .ty = .{ .fixed = .float32 } },
             .{ .name = "gate", .ty = .{ .param = "TG" } },
@@ -844,8 +843,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_gated_prepared_into",
-        .header = hy4_chain.header,
-        .source = hy4_chain.gate_prepared_into_source,
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.gate_prepared_into_source else "",
         .inputs = &.{
             .{ .name = "u", .ty = .{ .fixed = .float32 } },
             .{ .name = "gate", .ty = .{ .param = "TG" } },
@@ -1107,7 +1106,7 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_front ───────────────────────────────────────────────────────────────
     .{
         .name = "sushi_hy4_front",
-        .source = hy4_front.source,
+        .source = if (custom.is_codegen) hy4_front.source else "",
         .inputs = &.{
             .{ .name = "ckv", .ty = .{ .param = "T" } },
             .{ .name = "w", .ty = .{ .param = "TW" } },
@@ -1204,8 +1203,8 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_index_pick",
-        .header = sparse.TOPK_HEADER,
-        .source = hy4_index.pick_source,
+        .header = if (custom.is_codegen) sparse.TOPK_HEADER else "",
+        .source = if (custom.is_codegen) hy4_index.pick_source else "",
         .inputs = &.{
             .{ .name = "x", .ty = .{ .fixed = .float32 } },
             .{ .name = "kk", .ty = .{ .fixed = .int32 } },
@@ -1220,7 +1219,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_index_wide",
-        .source = hy4_index.wide_score_source,
+        .source = if (custom.is_codegen) hy4_index.wide_score_source else "",
         .inputs = &.{
             .{ .name = "q", .ty = .{ .fixed = .float32 } },
             .{ .name = "keys", .ty = .{ .fixed = .float32 } },
@@ -1273,7 +1272,7 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_latent (`sym_i8_gs16`: 2 planes, zero bias) ─────────────────────────
     .{
         .name = "sushi_hy4_pack_sym_i8",
-        .source = hy4_latent.pack_sym_i8_source,
+        .source = if (custom.is_codegen) hy4_latent.pack_sym_i8_source else "",
         .inputs = &.{
             .{ .name = "x", .ty = .{ .param = "T" } },
         },
@@ -1288,7 +1287,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_latent_read",
-        .source = hy4_latent.source,
+        .source = if (custom.is_codegen) hy4_latent.source else "",
         .inputs = &.{
             .{ .name = "codes", .ty = .{ .fixed = .uint8 } },
             .{ .name = "scales", .ty = .{ .fixed = .float16 } },
@@ -1303,7 +1302,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_latent_read_bf16",
-        .source = hy4_latent.source_bf16,
+        .source = if (custom.is_codegen) hy4_latent.source_bf16 else "",
         .inputs = &.{
             .{ .name = "codes", .ty = .{ .fixed = .uint8 } },
             .{ .name = "scales", .ty = .{ .fixed = .float16 } },
@@ -1317,7 +1316,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_latent_append",
-        .source = hy4_latent.append_source,
+        .source = if (custom.is_codegen) hy4_latent.append_source else "",
         .inputs = &.{
             .{ .name = "c", .ty = .{ .fixed = .bfloat16 } },
             .{ .name = "k_pe", .ty = .{ .fixed = .bfloat16 } },
@@ -1335,7 +1334,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_latent_copy_ring",
-        .source = hy4_latent.copy_ring_source,
+        .source = if (custom.is_codegen) hy4_latent.copy_ring_source else "",
         .inputs = &.{
             .{ .name = "c_src", .ty = .{ .fixed = .uint8 } },
             .{ .name = "s_src", .ty = .{ .fixed = .float16 } },
@@ -1355,7 +1354,7 @@ const base_specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_hy4_latent_ring_windows",
-        .source = hy4_latent.ring_windows_source,
+        .source = if (custom.is_codegen) hy4_latent.ring_windows_source else "",
         .inputs = &.{
             .{ .name = "codes", .ty = .{ .fixed = .uint8 } },
             .{ .name = "scales", .ty = .{ .fixed = .float16 } },
@@ -1379,8 +1378,8 @@ const base_specs: []const KernelSpec = &.{
     // ── hy4_route ───────────────────────────────────────────────────────────────
     .{
         .name = "sushi_hy4_route",
-        .header = hy4_route.header,
-        .source = hy4_route.source,
+        .header = if (custom.is_codegen) hy4_route.header else "",
+        .source = if (custom.is_codegen) hy4_route.source else "",
         .inputs = &.{
             .{ .name = "logits", .ty = .{ .fixed = .float32 } },
             .{ .name = "bias", .ty = .{ .param = "TB" } },
@@ -1423,10 +1422,9 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "HC", .kind = .fc_int },
             .{ .name = "ZW", .kind = .fc_int },
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = floats },
-            .{ .name = "WT", .kind = .io_dtype, .dtypes = floats },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
-        .filter = hcIdentFilter,
     },
     .{
         .name = "hc_ident_head",
@@ -1445,10 +1443,9 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "HC", .kind = .fc_int },
             .{ .name = "ZW", .kind = .fc_int },
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = floats },
-            .{ .name = "WT", .kind = .io_dtype, .dtypes = floats },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
-        .filter = hcIdentFilter,
     },
     .{
         .name = "hc_ident_expand",
@@ -1461,7 +1458,7 @@ const base_specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{
             .{ .name = "HC", .kind = .fc_int },
-            .{ .name = "YDT", .kind = .io_dtype, .dtypes = floats },
+            .{ .name = "YDT", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
     },
     .{
@@ -1486,7 +1483,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "R", .kind = .fc_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "M", .kind = .fc_int, .ints = &.{ 1, 4, 8, 12 } },
             .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4, 8 } },
-            .{ .name = "YDT", .kind = .io_dtype, .dtypes = floats },
+            .{ .name = "YDT", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
         .fc_filter = hcMixFcFilter,
     },

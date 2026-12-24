@@ -210,20 +210,27 @@ fn testFwht128(x: *[128]f32) void {
     }
 }
 
-fn encodeTestFast8(a: std.mem.Allocator, w_f32: []const f32, n: usize, k: usize, k_pad: usize) !struct { codes: []i8, scales: []f16 } {
+fn encodeTestFast8Basis(a: std.mem.Allocator, w_basis: []const f32, basis_rows: usize, k: usize, k_pad: usize) !struct { codes: []i8, scales: []f16 } {
     const groups = k_pad / 128;
-    const codes = try a.alloc(i8, n * k_pad);
+    const signs = try a.alloc(f32, k_pad);
+    defer a.free(signs);
+    for (signs, 0..) |*s, col| s.* = testSm64Sign(col);
+
+    const codes = try a.alloc(i8, basis_rows * k_pad);
     errdefer a.free(codes);
-    const scales = try a.alloc(f16, groups * n);
+    const scales = try a.alloc(f16, groups * basis_rows);
     errdefer a.free(scales);
     const inv_sqrt128: f32 = 0.08838834764831845;
-    for (0..n) |row| {
+    for (0..basis_rows) |row| {
+        const w_row = w_basis[row * k ..][0..k];
+        const c_row = codes[row * k_pad ..][0..k_pad];
         for (0..groups) |g| {
+            const col0 = g * 128;
             var blk: [128]f32 = undefined;
             for (0..128) |i| {
-                const col = g * 128 + i;
-                const val: f32 = if (col < k) w_f32[row * k + col] else 0.0;
-                blk[i] = val * testSm64Sign(col);
+                const col = col0 + i;
+                const val: f32 = if (col < k) w_row[col] else 0.0;
+                blk[i] = val * signs[col];
             }
             testFwht128(&blk);
             var peak: f32 = 0.0;
@@ -232,12 +239,12 @@ fn encodeTestFast8(a: std.mem.Allocator, w_f32: []const f32, n: usize, k: usize,
                 peak = @max(peak, @abs(v.*));
             }
             const sc: f16 = if (peak == 0) 0 else @floatCast(@max(peak / 127.0, 0x1p-14));
-            scales[g * n + row] = sc;
+            scales[g * basis_rows + row] = sc;
             const inv_sc: f32 = if (sc == 0) 1.0 else @as(f32, @floatCast(sc));
             for (0..128) |i| {
                 const z = blk[i] / inv_sc;
                 const q = @min(@round(@abs(z)), 127.0);
-                codes[row * k_pad + g * 128 + i] = @intFromFloat(if (z < 0) -q else q);
+                c_row[col0 + i] = @intFromFloat(if (z < 0) -q else q);
             }
         }
     }
@@ -260,13 +267,25 @@ test "hy4 vision: linearProj FAST8 GPU parity on K=1152, N=4304, and padded K=43
         .{ .name = "mlp_h_to_4h", .n = 4304, .k = 1152, .k_pad = 1152 },
         .{ .name = "mlp_4h_to_h_padded", .n = 1152, .k = 4304, .k_pad = 4352 },
     };
+    const ms = [_]usize{ 1, 4, 8, 32, 64 };
+    // Encode a prime-sized bank of distinct random rows (with full-width FWHT128 + K padding)
+    // and tile across the release N dimension so Debug CPU encoding stays fast without weakening
+    // tile-edge, scale-layout ([groups, N]), or padding coverage.
+    const basis_rows: usize = 61;
+
+    var max_k: usize = 0;
+    for (shapes) |sh| max_k = @max(max_k, sh.k);
+    const x_pool = try a.alloc(f32, 64 * max_k);
+    defer a.free(x_pool);
+    for (x_pool) |*v| v.* = r.float(f32) * 2.0 - 1.0;
 
     for (shapes) |sh| {
-        const w_f32 = try a.alloc(f32, sh.n * sh.k);
-        defer a.free(w_f32);
-        const w_bf16 = try a.alloc(u16, sh.n * sh.k);
-        defer a.free(w_bf16);
-        for (w_f32, w_bf16) |*wf, *wb| {
+        const groups = sh.k_pad / 128;
+        const w_basis_f32 = try a.alloc(f32, basis_rows * sh.k);
+        defer a.free(w_basis_f32);
+        const w_basis_bf16 = try a.alloc(u16, basis_rows * sh.k);
+        defer a.free(w_basis_bf16);
+        for (w_basis_f32, w_basis_bf16) |*wf, *wb| {
             const raw = (r.float(f32) * 2.0 - 1.0) * 0.05;
             const u: u32 = @bitCast(raw);
             const lsb = (u >> 16) & 1;
@@ -274,35 +293,56 @@ test "hy4 vision: linearProj FAST8 GPU parity on K=1152, N=4304, and padded K=43
             wb.* = bits;
             wf.* = @bitCast(@as(u32, bits) << 16);
         }
-        const enc = try encodeTestFast8(a, w_f32, sh.n, sh.k, sh.k_pad);
-        defer a.free(enc.codes);
-        defer a.free(enc.scales);
+        const enc_basis = try encodeTestFast8Basis(a, w_basis_f32, basis_rows, sh.k, sh.k_pad);
+        defer a.free(enc_basis.codes);
+        defer a.free(enc_basis.scales);
+
+        const w_bf16 = try a.alloc(u16, sh.n * sh.k);
+        defer a.free(w_bf16);
+        const codes = try a.alloc(i8, sh.n * sh.k_pad);
+        defer a.free(codes);
+        const scales = try a.alloc(f16, groups * sh.n);
+        defer a.free(scales);
+
+        for (0..sh.n) |row| {
+            const ri = (row * 13 + (row >> 5)) % basis_rows;
+            @memcpy(w_bf16[row * sh.k ..][0..sh.k], w_basis_bf16[ri * sh.k ..][0..sh.k]);
+            @memcpy(codes[row * sh.k_pad ..][0..sh.k_pad], enc_basis.codes[ri * sh.k_pad ..][0..sh.k_pad]);
+        }
+        for (0..groups) |g| {
+            const src_sc = enc_basis.scales[g * basis_rows ..][0..basis_rows];
+            const dst_sc = scales[g * sh.n ..][0..sh.n];
+            for (dst_sc, 0..) |*sc, row| sc.* = src_sc[(row * 13 + (row >> 5)) % basis_rows];
+        }
 
         const scope = api.enter(api.stream());
         defer scope.end();
         const w_ref = try api.newData(w_bf16.ptr, &.{ @intCast(sh.n), @intCast(sh.k) }, .bfloat16);
         defer api.free(w_ref);
-        const w_i8 = try api.newData(enc.codes.ptr, &.{ @intCast(sh.n), @intCast(sh.k_pad) }, .int8);
+        const w_i8 = try api.newData(codes.ptr, &.{ @intCast(sh.n), @intCast(sh.k_pad) }, .int8);
         defer api.free(w_i8);
-        const sc_f16 = try api.newData(enc.scales.ptr, &.{ @intCast(sh.k_pad / 128), @intCast(sh.n) }, .float16);
+        const sc_f16 = try api.newData(scales.ptr, &.{ @intCast(groups), @intCast(sh.n) }, .float16);
         defer api.free(sc_f16);
 
-        // Cover W8A16 GEMV (M=1, 4) and NAX W8A8 (M=8, 32, 64).
-        for ([_]usize{ 1, 4, 8, 32, 64 }) |m| {
-            const x_f32 = try a.alloc(f32, m * sh.k);
-            defer a.free(x_f32);
-            for (x_f32) |*v| v.* = r.float(f32) * 2.0 - 1.0;
+        // Cover W8A16 GEMV (M=1, 4) and NAX W8A8 (M=8, 32, 64) in one batched evalAll per shape.
+        var o: Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        const x_all = try o.own(try api.newData(x_pool.ptr, &.{ 64, @intCast(sh.k) }, .float32));
+        var y_fast8s: [ms.len]api.Arr = undefined;
+        var y_bf16s: [ms.len]api.Arr = undefined;
+        var to_eval: [ms.len * 2]api.Arr = undefined;
+        for (ms, 0..) |m, mi| {
+            const x = if (m == 64) x_all else try o.slice(x_all, 0, 0, @intCast(m));
+            y_fast8s[mi] = try hy4_vision.linearProj(&o, x, w_i8, sc_f16);
+            y_bf16s[mi] = try hy4_vision.linearProj(&o, x, w_ref, api.empty());
+            to_eval[mi * 2] = y_fast8s[mi];
+            to_eval[mi * 2 + 1] = y_bf16s[mi];
+        }
+        try api.evalAll(&to_eval);
 
-            var o: Ops = .{ .s = api.stream() };
-            defer o.deinit();
-            const x = try o.own(try api.newData(x_f32.ptr, &.{ @intCast(m), @intCast(sh.k) }, .float32));
-            const y_fast8 = try hy4_vision.linearProj(&o, x, w_i8, sc_f16);
-            const y_bf16 = try hy4_vision.linearProj(&o, x, w_ref, api.empty());
-            try api.eval(y_fast8);
-            try api.eval(y_bf16);
-
-            const got = try api.data(f32, y_fast8);
-            const want = try api.data(f32, y_bf16);
+        for (ms, 0..) |_, mi| {
+            const got = try api.data(f32, y_fast8s[mi]);
+            const want = try api.data(f32, y_bf16s[mi]);
             try testing.expectEqual(want.len, got.len);
 
             var dot: f64 = 0;

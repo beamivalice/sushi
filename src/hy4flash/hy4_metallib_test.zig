@@ -108,3 +108,105 @@ test "hy4 norm: FC-folded sushi_hy4_rms resolves all 64 f32/bf16 combinations to
         try testing.expect(pso.max_threads >= 1024);
     }
 }
+
+test "hy4 metallib: engram_heads and hc_ident resolve live f32/bf16 dtypes and reject trimmed dead variants" {
+    const catalog = @import("../metallib_catalog.zig");
+    var res: catalog.Resolved = undefined;
+
+    inline for (.{ 4, 16 }) |nh| {
+        var ins: [1 + nh]catalog.RuntimeInput = undefined;
+        ins[0] = .{ .name = "x", .dtype = .float32 };
+        inline for (0..nh) |i| {
+            ins[1 + i] = .{ .name = std.fmt.comptimePrint("w{d}", .{i}), .dtype = .bfloat16 };
+        }
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = .float32 } },
+            .{ .name = "D", .value = .{ .int = 96 } },
+            .{ .name = "NH", .value = .{ .int = nh } },
+            .{ .name = "EPS", .value = .{ .int = kcfg.bits(1e-5) } },
+        };
+        try testing.expect(catalog.resolve("sushi_hy4_engram_heads", &ins, &.{.float32}, &targs, &res));
+        inline for (0..nh) |i| ins[1 + i].dtype = .float32;
+        try testing.expect(catalog.resolve("sushi_hy4_engram_heads", &ins, &.{.float32}, &targs, &res));
+
+        ins[0].dtype = .bfloat16;
+        const bad_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "D", .value = .{ .int = 96 } },
+            .{ .name = "NH", .value = .{ .int = nh } },
+            .{ .name = "EPS", .value = .{ .int = kcfg.bits(1e-5) } },
+        };
+        try testing.expect(!catalog.resolve("sushi_hy4_engram_heads", &ins, &.{.float32}, &bad_targs, &res));
+    }
+
+    const ident_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "TG", .value = .{ .int = 256 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "ZW", .value = .{ .int = 8 } },
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+    };
+    const f32_bf16 = [_]catalog.Dtype{ .float32, .bfloat16 };
+    for (f32_bf16) |wdt| {
+        const norm_ins = [_]catalog.RuntimeInput{
+            .{ .name = "z", .dtype = .float32 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "w", .dtype = wdt },
+            .{ .name = "eps", .dtype = .float32 },
+        };
+        try testing.expect(catalog.resolve("hc_ident_norm", &norm_ins, &.{ .float32, .float32, .float32 }, &ident_targs, &res));
+        try testing.expect(catalog.resolve("hc_ident_head", &norm_ins, &.{ .float32, .float32 }, &ident_targs, &res));
+    }
+    const f16_norm_ins = [_]catalog.RuntimeInput{
+        .{ .name = "z", .dtype = .float32 },
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "w", .dtype = .float16 },
+        .{ .name = "eps", .dtype = .float32 },
+    };
+    try testing.expect(!catalog.resolve("hc_ident_norm", &f16_norm_ins, &.{ .float32, .float32, .float32 }, &ident_targs, &res));
+    try testing.expect(!catalog.resolve("hc_ident_head", &f16_norm_ins, &.{ .float32, .float32 }, &ident_targs, &res));
+
+    const exp_targs = [_]catalog.RuntimeTarg{.{ .name = "HC", .value = .{ .int = 4 } }};
+    for (f32_bf16) |ydt| {
+        const exp_ins = [_]catalog.RuntimeInput{
+            .{ .name = "h", .dtype = .float32 },
+            .{ .name = "y", .dtype = ydt },
+            .{ .name = "post", .dtype = .float32 },
+        };
+        try testing.expect(catalog.resolve("hc_ident_expand", &exp_ins, &.{.float32}, &exp_targs, &res));
+    }
+    const f16_exp_ins = [_]catalog.RuntimeInput{
+        .{ .name = "h", .dtype = .float32 },
+        .{ .name = "y", .dtype = .float16 },
+        .{ .name = "post", .dtype = .float32 },
+    };
+    try testing.expect(!catalog.resolve("hc_ident_expand", &f16_exp_ins, &.{.float32}, &exp_targs, &res));
+
+    const mix_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "TG", .value = .{ .int = 256 } },
+        .{ .name = "R", .value = .{ .int = 1 } },
+        .{ .name = "M", .value = .{ .int = 4 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+    };
+    for (f32_bf16) |ydt| {
+        const mix_ins = [_]catalog.RuntimeInput{
+            .{ .name = "h", .dtype = .float32 },
+            .{ .name = "y", .dtype = ydt },
+            .{ .name = "post", .dtype = .float32 },
+            .{ .name = "fn", .dtype = .float32 },
+            .{ .name = "scale", .dtype = .float32 },
+            .{ .name = "base", .dtype = .float32 },
+            .{ .name = "eps", .dtype = .float32 },
+        };
+        try testing.expect(catalog.resolve("hc_ident_mix_expand", &mix_ins, &.{ .float32, .float32 }, &mix_targs, &res));
+    }
+    const f16_mix_ins = [_]catalog.RuntimeInput{
+        .{ .name = "h", .dtype = .float32 },
+        .{ .name = "y", .dtype = .float16 },
+        .{ .name = "post", .dtype = .float32 },
+        .{ .name = "fn", .dtype = .float32 },
+        .{ .name = "scale", .dtype = .float32 },
+        .{ .name = "base", .dtype = .float32 },
+        .{ .name = "eps", .dtype = .float32 },
+    };
+    try testing.expect(!catalog.resolve("hc_ident_mix_expand", &f16_mix_ins, &.{ .float32, .float32 }, &mix_targs, &res));
+}

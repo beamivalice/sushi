@@ -677,6 +677,14 @@ HY4FLASH_FORWARD_FILES = {
     "src/hy4flash_forward_unit.zig",
 }
 
+HY4FLASH_AUX_FILES = {
+    "src/hy4flash/aux_unit.zig",
+    "src/hy4flash/aux_exports.zig",
+    "src/hy4flash/hy4_kld_capture.zig",
+    "src/hy4flash/hy4_layer_major.zig",
+    "src/hy4flash_aux_unit.zig",
+}
+
 HY4FLASH_UPPER_FILES = {
     "src/hy4flash/unit.zig",
     "src/hy4flash/arch.zig",
@@ -697,8 +705,6 @@ HY4FLASH_UPPER_FILES = {
     "src/hy4flash/hy4_sample_plan.zig",
     "src/hy4flash/hy4_drafter.zig",
     "src/hy4flash/hy4_media.zig",
-    "src/hy4flash/hy4_kld_capture.zig",
-    "src/hy4flash/hy4_layer_major.zig",
     "src/hy4flash/hy4_contract.zig",
     "src/hy4flash_unit.zig",
 }
@@ -1296,15 +1302,21 @@ UNITS = {
     },
     "hy4flash": {
         "root": "src/hy4flash/unit.zig",
-        "allow": _make_arch_allow("hy4flash", HY4FLASH_FORWARD_FILES),
+        "allow": _make_arch_allow("hy4flash", HY4FLASH_FORWARD_FILES | HY4FLASH_AUX_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch model/serving unit (Hy4.1-Flash)",
     },
     "hy4flash_forward": {
         "root": "src/hy4flash/forward_unit.zig",
-        "allow": _make_arch_allow("hy4flash", HY4FLASH_UPPER_FILES),
+        "allow": _make_arch_allow("hy4flash", HY4FLASH_UPPER_FILES | HY4FLASH_AUX_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch forward compute unit (Hy4.1-Flash)",
+    },
+    "hy4flash_aux": {
+        "root": "src/hy4flash/aux_unit.zig",
+        "allow": _make_arch_allow("hy4flash", HY4FLASH_FORWARD_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch KLD capture + layer-major calibration unit (Hy4.1-Flash)",
     },
     "bento": {
         "root": "src/bento/unit.zig",
@@ -1425,6 +1437,7 @@ UNIT_ORDER = (
     "mistral5_forward",
     "hy4flash",
     "hy4flash_forward",
+    "hy4flash_aux",
     "bento",
     "bento_tune",
     "bento_codecs",

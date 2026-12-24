@@ -45,7 +45,7 @@ pub const drafter = @import("hy4_drafter.zig"); // slot:drafter
 pub const spec_rounds = @import("hy4_drafter.zig");
 pub const media = @import("hy4_media.zig"); // slot:media
 pub const load = @import("hy4_load.zig");
-pub const kld = @import("hy4_kld_capture.zig");
+pub const kld = @import("hy4_aux_call.zig");
 pub const repack: arch_config.Repack = .{ .hidden_key = "routed_expert_hidden_size" };
 
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {

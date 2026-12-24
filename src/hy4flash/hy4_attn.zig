@@ -218,6 +218,49 @@ fn bf16Round(x: f32) f32 {
     return @bitCast((u +% 0x7fff +% ((u >> 16) & 1)) & 0xffff_0000);
 }
 
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+/// Prime-length N(0, 1) Gaussian table (coprime to every tested dim: 16, 32, 64, 128, 512)
+/// so large KV stores fill via chunked `@memcpy` in sub-millisecond Debug time.
+const gauss_period = 32749;
+var gauss_f32: [gauss_period]f32 = undefined;
+var gauss_bf16_f32: [gauss_period]f32 = undefined;
+var gauss_ready = false;
+
+fn ensureGauss() void {
+    if (gauss_ready) return;
+    var prng = std.Random.DefaultPrng.init(0x4a77_5eeda11);
+    const inv: f32 = 2.0 / 8388608.0;
+    var i: usize = 0;
+    while (i < gauss_period) {
+        const b1 = prng.next();
+        const b2 = prng.next();
+        const u = @as(f32, @floatFromInt(b1 & 0x7fffff)) * inv - 1.0;
+        const v = @as(f32, @floatFromInt(b2 & 0x7fffff)) * inv - 1.0;
+        const s = u * u + v * v;
+        if (s == 0 or s >= 1.0) continue;
+        const m = @sqrt(-2.0 * @log(s) / s);
+        gauss_f32[i] = u * m;
+        gauss_bf16_f32[i] = bf16Round(gauss_f32[i]);
+        i += 1;
+        if (i < gauss_period) {
+            gauss_f32[i] = v * m;
+            gauss_bf16_f32[i] = bf16Round(gauss_f32[i]);
+            i += 1;
+        }
+    }
+    gauss_ready = true;
+}
+
+fn bf16ToHostF32(dst: []f32, a: Arr) !void {
+    try api.eval(a);
+    const src = (try api.data(u16, a))[0..dst.len];
+    for (dst, src) |*d, u| d.* = @bitCast(@as(u32, u) << 16);
+}
+
 /// The largest |got - want| over the largest |want|.
 fn drift(got: []const f32, want: []const f64) f64 {
     var peak: f64 = 1e-30;
@@ -247,23 +290,24 @@ const Host = struct {
     kp: []f32,
     sinks: []f32,
 
-    fn fillNorm(prng: *std.Random.DefaultPrng, dst: []f32, scale: f32) void {
-        var i: usize = 0;
-        const inv: f32 = 2.0 / 8388608.0;
-        while (i < dst.len) {
-            const b1 = prng.next();
-            const b2 = prng.next();
-            const u = @as(f32, @floatFromInt(b1 & 0x7fffff)) * inv - 1.0;
-            const v = @as(f32, @floatFromInt(b2 & 0x7fffff)) * inv - 1.0;
-            const s = u * u + v * v;
-            if (s == 0 or s >= 1.0) continue;
-            const m = @sqrt(-2.0 * @log(s) / s) * scale;
-            dst[i] = u * m;
-            i += 1;
-            if (i < dst.len) {
-                dst[i] = v * m;
-                i += 1;
+    fn fillNorm(prng: *std.Random.DefaultPrng, dst: []f32, scale: f32, bf16_rounded: bool) void {
+        ensureGauss();
+        const src = if (bf16_rounded) &gauss_bf16_f32 else &gauss_f32;
+        var off = @as(usize, @intCast(prng.next() % gauss_period));
+        if (scale == 1.0) {
+            var pos: usize = 0;
+            while (pos < dst.len) {
+                const take = @min(gauss_period - off, dst.len - pos);
+                @memcpy(dst[pos..][0..take], src[off..][0..take]);
+                pos += take;
+                off = 0;
             }
+            return;
+        }
+        for (dst) |*d| {
+            d.* = src[off] * scale;
+            off += 1;
+            if (off == gauss_period) off = 0;
         }
     }
 
@@ -278,16 +322,15 @@ const Host = struct {
         const nu: usize = @intCast(n);
         const x: Host = .{ .h = hu, .t = tu, .latent = lu, .rope = ru, .ql = try a.alloc(f32, hu * tu * lu), .qp = try a.alloc(f32, hu * tu * ru), .kc = try a.alloc(f32, nu * lu), .kp = try a.alloc(f32, nu * ru), .sinks = try a.alloc(f32, hu) };
         var local = std.Random.DefaultPrng.init(rnd.int(u64));
-        fillNorm(&local, x.ql, q_std);
-        fillNorm(&local, x.qp, q_std);
-        fillNorm(&local, x.kc, 1.0);
-        if (outlier) for (0..nu) |row| {
-            x.kc[row * lu + 3] *= 30;
-        };
-        for (x.kc) |*e| e.* = bf16Round(e.*);
-        fillNorm(&local, x.kp, 1.0);
-        for (x.kp) |*e| e.* = bf16Round(e.*);
-        fillNorm(&local, x.sinks, 1.5);
+        fillNorm(&local, x.ql, q_std, false);
+        fillNorm(&local, x.qp, q_std, false);
+        fillNorm(&local, x.kc, 1.0, !outlier);
+        if (outlier) {
+            for (0..nu) |row| x.kc[row * lu + 3] *= 30;
+            for (x.kc) |*e| e.* = bf16Round(e.*);
+        }
+        fillNorm(&local, x.kp, 1.0, true);
+        fillNorm(&local, x.sinks, 1.5, false);
         if (outlier) for (0..hu * tu) |i| {
             x.ql[i * lu + 3] *= 4;
         };
@@ -296,6 +339,13 @@ const Host = struct {
 
     fn deinit(x: Host) void {
         for ([_][]f32{ x.ql, x.qp, x.kc, x.kp, x.sinks }) |v| testing.allocator.free(v);
+    }
+
+    fn uploadBf16(o: *Ops, src: []const f32, shape: []const c_int) !Arr {
+        const tmp = try testing.allocator.alloc(u16, src.len);
+        defer testing.allocator.free(tmp);
+        for (tmp, src) |*d, v| d.* = f32ToBf16(v);
+        return o.own(try api.newData(tmp.ptr, shape, .bfloat16));
     }
 
     /// The query and the keys as arrays; the rope part of the query is a view of a roped query three times as wide.
@@ -317,74 +367,206 @@ const Host = struct {
         } else try o.own(try api.newData(x.qp.ptr, &.{ h, t, rp }, .float32));
         return .{
             .q = .{ .lat = try o.own(try api.newData(x.ql.ptr, &.{ h, t, lat }, .float32)), .pe = q_pe },
-            .keys = .{ .c = try o.cast(try o.own(try api.newData(x.kc.ptr, &.{ n, lat }, .float32)), .bfloat16), .k_pe = try o.cast(try o.own(try api.newData(x.kp.ptr, &.{ n, rp }, .float32)), .bfloat16) },
+            .keys = .{ .c = try uploadBf16(o, x.kc, &.{ n, lat }), .k_pe = try uploadBf16(o, x.kp, &.{ n, rp }) },
             .sinks = try o.own(try api.newData(x.sinks.ptr, &.{h}, .float32)),
         };
     }
 
-    fn truthHeads(x: Host, scale: f64, keys: []const []u32, out: []f64, h0: usize, h1: usize, score: []f64) void {
+    fn truthHeads(x: Host, scale: f64, keys: []const []u32, out: []f64, h0: usize, h1: usize, score_buf: []f64) void {
         const V4f = @Vector(4, f32);
         const V4d = @Vector(4, f64);
         const lu = x.latent;
         const ru = x.rope;
-        for (h0..h1) |hh| for (0..x.t) |l| {
-            const ks = keys[l];
-            const ql_row = x.ql[(hh * x.t + l) * lu ..][0..lu];
-            const qp_row = x.qp[(hh * x.t + l) * ru ..][0..ru];
-            var m: f64 = x.sinks[hh];
-            for (ks, 0..) |j, ji| {
-                const kc_row = x.kc[j * lu ..][0..lu];
-                const kp_row = x.kp[j * ru ..][0..ru];
-                var acc0: V4d = @splat(0);
-                var acc1: V4d = @splat(0);
-                var d: usize = 0;
-                while (d + 8 <= lu) : (d += 8) {
-                    const q0: V4d = @as(V4f, ql_row[d..][0..4].*);
-                    const k0: V4d = @as(V4f, kc_row[d..][0..4].*);
-                    const q1: V4d = @as(V4f, ql_row[d + 4 ..][0..4].*);
-                    const k1: V4d = @as(V4f, kc_row[d + 4 ..][0..4].*);
-                    acc0 += q0 * k0;
-                    acc1 += q1 * k1;
+        const max_k = score_buf.len / 4;
+        std.debug.assert(lu <= 512 and ru <= 64 and lu % 4 == 0 and ru % 4 == 0);
+        @setRuntimeSafety(false);
+
+        var qf: [4][512]f64 = undefined;
+        var qpf: [4][64]f64 = undefined;
+        var kf: [512]f64 = undefined;
+        var pf: [64]f64 = undefined;
+        var o_blk: [4][512]f64 = undefined;
+
+        var hh = h0;
+        while (hh < h1) {
+            const hb_n = @min(@as(usize, 4), h1 - hh);
+            for (0..x.t) |l| {
+                const ks = keys[l];
+                var m: [4]f64 = undefined;
+                for (0..hb_n) |b| {
+                    const ql_row = x.ql[((hh + b) * x.t + l) * lu ..][0..lu];
+                    const qp_row = x.qp[((hh + b) * x.t + l) * ru ..][0..ru];
+                    var d: usize = 0;
+                    while (d + 4 <= lu) : (d += 4) {
+                        const qv: V4d = @as(V4f, ql_row[d..][0..4].*);
+                        qf[b][d..][0..4].* = qv;
+                    }
+                    while (d < lu) : (d += 1) qf[b][d] = ql_row[d];
+                    var rd: usize = 0;
+                    while (rd + 4 <= ru) : (rd += 4) {
+                        const qr: V4d = @as(V4f, qp_row[rd..][0..4].*);
+                        qpf[b][rd..][0..4].* = qr;
+                    }
+                    while (rd < ru) : (rd += 1) qpf[b][rd] = qp_row[rd];
+                    m[b] = x.sinks[hh + b];
+                    @memset(o_blk[b][0..lu], 0);
                 }
-                var a: f64 = @reduce(.Add, acc0 + acc1);
-                while (d < lu) : (d += 1) a += @as(f64, ql_row[d]) * kc_row[d];
-                var racc: V4d = @splat(0);
-                var rd: usize = 0;
-                while (rd + 4 <= ru) : (rd += 4) {
-                    const qr: V4d = @as(V4f, qp_row[rd..][0..4].*);
-                    const kr: V4d = @as(V4f, kp_row[rd..][0..4].*);
-                    racc += qr * kr;
+                if (hb_n == 4) {
+                    const s0 = score_buf[0 * max_k ..][0..ks.len];
+                    const s1 = score_buf[1 * max_k ..][0..ks.len];
+                    const s2 = score_buf[2 * max_k ..][0..ks.len];
+                    const s3 = score_buf[3 * max_k ..][0..ks.len];
+                    for (ks, 0..) |j, ji| {
+                        const kc_row = x.kc[j * lu ..][0..lu];
+                        const kp_row = x.kp[j * ru ..][0..ru];
+                        var a0: V4d = @splat(0);
+                        var a1: V4d = @splat(0);
+                        var a2: V4d = @splat(0);
+                        var a3: V4d = @splat(0);
+                        var d: usize = 0;
+                        while (d + 4 <= lu) : (d += 4) {
+                            const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
+                            a0 += @as(V4d, qf[0][d..][0..4].*) * kv;
+                            a1 += @as(V4d, qf[1][d..][0..4].*) * kv;
+                            a2 += @as(V4d, qf[2][d..][0..4].*) * kv;
+                            a3 += @as(V4d, qf[3][d..][0..4].*) * kv;
+                        }
+                        var rd: usize = 0;
+                        while (rd + 4 <= ru) : (rd += 4) {
+                            const kr: V4d = @as(V4f, kp_row[rd..][0..4].*);
+                            a0 += @as(V4d, qpf[0][rd..][0..4].*) * kr;
+                            a1 += @as(V4d, qpf[1][rd..][0..4].*) * kr;
+                            a2 += @as(V4d, qpf[2][rd..][0..4].*) * kr;
+                            a3 += @as(V4d, qpf[3][rd..][0..4].*) * kr;
+                        }
+                        const v0 = @reduce(.Add, a0) * scale;
+                        const v1 = @reduce(.Add, a1) * scale;
+                        const v2 = @reduce(.Add, a2) * scale;
+                        const v3 = @reduce(.Add, a3) * scale;
+                        s0[ji] = v0;
+                        s1[ji] = v1;
+                        s2[ji] = v2;
+                        s3[ji] = v3;
+                        m[0] = @max(m[0], v0);
+                        m[1] = @max(m[1], v1);
+                        m[2] = @max(m[2], v2);
+                        m[3] = @max(m[3], v3);
+                    }
+                    var den: [4]f64 = .{
+                        @exp(@as(f64, x.sinks[hh + 0]) - m[0]),
+                        @exp(@as(f64, x.sinks[hh + 1]) - m[1]),
+                        @exp(@as(f64, x.sinks[hh + 2]) - m[2]),
+                        @exp(@as(f64, x.sinks[hh + 3]) - m[3]),
+                    };
+                    for (ks, 0..) |j, ji| {
+                        const d0 = s0[ji] - m[0];
+                        const d1 = s1[ji] - m[1];
+                        const d2 = s2[ji] - m[2];
+                        const d3 = s3[ji] - m[3];
+                        const ok0 = d0 >= -60.0;
+                        const ok1 = d1 >= -60.0;
+                        const ok2 = d2 >= -60.0;
+                        const ok3 = d3 >= -60.0;
+                        if (!(ok0 or ok1 or ok2 or ok3)) continue;
+                        const p0: f64 = if (ok0) @exp(d0) else 0;
+                        const p1: f64 = if (ok1) @exp(d1) else 0;
+                        const p2: f64 = if (ok2) @exp(d2) else 0;
+                        const p3: f64 = if (ok3) @exp(d3) else 0;
+                        den[0] += p0;
+                        den[1] += p1;
+                        den[2] += p2;
+                        den[3] += p3;
+                        const pv0: V4d = @splat(p0);
+                        const pv1: V4d = @splat(p1);
+                        const pv2: V4d = @splat(p2);
+                        const pv3: V4d = @splat(p3);
+                        const kc_row = x.kc[j * lu ..][0..lu];
+                        var d: usize = 0;
+                        if (ok0 and ok1 and ok2 and ok3) {
+                            while (d + 4 <= lu) : (d += 4) {
+                                const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
+                                o_blk[0][d..][0..4].* = @as(V4d, o_blk[0][d..][0..4].*) + pv0 * kv;
+                                o_blk[1][d..][0..4].* = @as(V4d, o_blk[1][d..][0..4].*) + pv1 * kv;
+                                o_blk[2][d..][0..4].* = @as(V4d, o_blk[2][d..][0..4].*) + pv2 * kv;
+                                o_blk[3][d..][0..4].* = @as(V4d, o_blk[3][d..][0..4].*) + pv3 * kv;
+                            }
+                        } else {
+                            while (d + 4 <= lu) : (d += 4) {
+                                const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
+                                if (ok0) o_blk[0][d..][0..4].* = @as(V4d, o_blk[0][d..][0..4].*) + pv0 * kv;
+                                if (ok1) o_blk[1][d..][0..4].* = @as(V4d, o_blk[1][d..][0..4].*) + pv1 * kv;
+                                if (ok2) o_blk[2][d..][0..4].* = @as(V4d, o_blk[2][d..][0..4].*) + pv2 * kv;
+                                if (ok3) o_blk[3][d..][0..4].* = @as(V4d, o_blk[3][d..][0..4].*) + pv3 * kv;
+                            }
+                        }
+                    }
+                    for (0..4) |b| {
+                        const o = out[((hh + b) * x.t + l) * lu ..][0..lu];
+                        const iv: V4d = @splat(1.0 / den[b]);
+                        var d: usize = 0;
+                        while (d + 4 <= lu) : (d += 4) o[d..][0..4].* = @as(V4d, o_blk[b][d..][0..4].*) * iv;
+                    }
+                } else {
+                    for (ks, 0..) |j, ji| {
+                        const kc_row = x.kc[j * lu ..][0..lu];
+                        const kp_row = x.kp[j * ru ..][0..ru];
+                        var d: usize = 0;
+                        while (d + 4 <= lu) : (d += 4) kf[d..][0..4].* = @as(V4d, @as(V4f, kc_row[d..][0..4].*));
+                        while (d < lu) : (d += 1) kf[d] = kc_row[d];
+                        var rd: usize = 0;
+                        while (rd + 4 <= ru) : (rd += 4) pf[rd..][0..4].* = @as(V4d, @as(V4f, kp_row[rd..][0..4].*));
+                        while (rd < ru) : (rd += 1) pf[rd] = kp_row[rd];
+                        for (0..hb_n) |b| {
+                            var acc: V4d = @splat(0);
+                            d = 0;
+                            while (d + 4 <= lu) : (d += 4) acc += @as(V4d, qf[b][d..][0..4].*) * @as(V4d, kf[d..][0..4].*);
+                            var a: f64 = @reduce(.Add, acc);
+                            while (d < lu) : (d += 1) a += qf[b][d] * kf[d];
+                            var racc: V4d = @splat(0);
+                            rd = 0;
+                            while (rd + 4 <= ru) : (rd += 4) racc += @as(V4d, qpf[b][rd..][0..4].*) * @as(V4d, pf[rd..][0..4].*);
+                            a += @reduce(.Add, racc);
+                            while (rd < ru) : (rd += 1) a += qpf[b][rd] * pf[rd];
+                            const sv = a * scale;
+                            score_buf[b * max_k + ji] = sv;
+                            m[b] = @max(m[b], sv);
+                        }
+                    }
+                    var den: [4]f64 = undefined;
+                    for (0..hb_n) |b| den[b] = @exp(@as(f64, x.sinks[hh + b]) - m[b]);
+                    for (ks, 0..) |j, ji| {
+                        var any = false;
+                        var ps: [4]f64 = .{ 0, 0, 0, 0 };
+                        for (0..hb_n) |b| {
+                            const diff = score_buf[b * max_k + ji] - m[b];
+                            if (diff >= -60.0) {
+                                ps[b] = @exp(diff);
+                                den[b] += ps[b];
+                                any = true;
+                            }
+                        }
+                        if (!any) continue;
+                        const kc_row = x.kc[j * lu ..][0..lu];
+                        for (0..hb_n) |b| {
+                            if (ps[b] == 0) continue;
+                            const pv: V4d = @splat(ps[b]);
+                            var d: usize = 0;
+                            while (d + 4 <= lu) : (d += 4) o_blk[b][d..][0..4].* = @as(V4d, o_blk[b][d..][0..4].*) + pv * @as(V4d, @as(V4f, kc_row[d..][0..4].*));
+                            while (d < lu) : (d += 1) o_blk[b][d] += ps[b] * kc_row[d];
+                        }
+                    }
+                    for (0..hb_n) |b| {
+                        const o = out[((hh + b) * x.t + l) * lu ..][0..lu];
+                        const inv_den = 1.0 / den[b];
+                        const iv: V4d = @splat(inv_den);
+                        var d: usize = 0;
+                        while (d + 4 <= lu) : (d += 4) o[d..][0..4].* = @as(V4d, o_blk[b][d..][0..4].*) * iv;
+                        while (d < lu) : (d += 1) o[d] = o_blk[b][d] * inv_den;
+                    }
                 }
-                a += @reduce(.Add, racc);
-                while (rd < ru) : (rd += 1) a += @as(f64, qp_row[rd]) * kp_row[rd];
-                score[ji] = a * scale;
-                m = @max(m, score[ji]);
             }
-            const o = out[(hh * x.t + l) * lu ..][0..lu];
-            @memset(o, 0);
-            var den: f64 = @exp(@as(f64, x.sinks[hh]) - m);
-            for (ks, 0..) |j, ji| {
-                const p = @exp(score[ji] - m);
-                den += p;
-                const pv: V4d = @splat(p);
-                const kc_row = x.kc[j * lu ..][0..lu];
-                var d: usize = 0;
-                while (d + 4 <= lu) : (d += 4) {
-                    const ov: V4d = o[d..][0..4].*;
-                    const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
-                    o[d..][0..4].* = ov + pv * kv;
-                }
-                while (d < lu) : (d += 1) o[d] += p * kc_row[d];
-            }
-            const inv_den: f64 = 1.0 / den;
-            const iv: V4d = @splat(inv_den);
-            var d: usize = 0;
-            while (d + 4 <= lu) : (d += 4) {
-                const ov: V4d = o[d..][0..4].*;
-                o[d..][0..4].* = ov * iv;
-            }
-            while (d < lu) : (d += 1) o[d] *= inv_den;
-        };
+            hh += hb_n;
+        }
     }
 
     /// The f64 truth of the attended latent [H, T, latent]: row `l` reads the key rows `keys[l]` and each head's sink logit
@@ -395,9 +577,12 @@ const Host = struct {
         var max_k: usize = 1;
         for (keys) |ks| max_k = @max(max_k, ks.len);
         const work = x.h * x.t * max_k;
-        const n_threads: usize = if (work >= 65_536 and x.h >= 8) @min(x.h, 8) else 1;
+        const cpu = std.Thread.getCpuCount() catch 8;
+        const max_threads: usize = @min(cpu, 16);
+        const n_threads: usize = if (work >= 32_768 and x.h >= 8) @min(x.h / 4, max_threads) else 1;
+        const stride = 4 * max_k;
         if (n_threads <= 1) {
-            const score = try testing.allocator.alloc(f64, max_k);
+            const score = try testing.allocator.alloc(f64, stride);
             defer testing.allocator.free(score);
             x.truthHeads(scale, keys, out, 0, x.h, score);
             return out;
@@ -414,17 +599,21 @@ const Host = struct {
                 ctx.x.truthHeads(ctx.scale, ctx.keys, ctx.out, ctx.h0, ctx.h1, ctx.score);
             }
         };
-        const scores = try testing.allocator.alloc(f64, n_threads * max_k);
+        const scores = try testing.allocator.alloc(f64, n_threads * stride);
         defer testing.allocator.free(scores);
-        var ctxs: [8]Ctx = undefined;
-        var threads: [7]std.Thread = undefined;
+        var ctxs: [16]Ctx = undefined;
+        var threads: [15]std.Thread = undefined;
         var spawned: usize = 0;
         defer for (threads[0..spawned]) |th| th.join();
         const per = (x.h + n_threads - 1) / n_threads;
         for (0..n_threads) |ti| {
             const h0 = ti * per;
             const h1 = @min(x.h, h0 + per);
-            ctxs[ti] = .{ .x = x, .scale = scale, .keys = keys, .out = out, .h0 = h0, .h1 = h1, .score = scores[ti * max_k ..][0..max_k] };
+            if (h0 >= h1) {
+                ctxs[ti] = .{ .x = x, .scale = scale, .keys = keys, .out = out, .h0 = h0, .h1 = h0, .score = scores[ti * stride ..][0..stride] };
+                continue;
+            }
+            ctxs[ti] = .{ .x = x, .scale = scale, .keys = keys, .out = out, .h0 = h0, .h1 = h1, .score = scores[ti * stride ..][0..stride] };
             if (ti + 1 < n_threads) {
                 threads[spawned] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[ti]});
                 spawned += 1;
@@ -478,17 +667,26 @@ fn rangeCells(es: api.Stream, check_simd: bool) !void {
             l.* = try testing.allocator.alloc(u32, c1 + 1 - c0);
             for (l.*, 0..) |*e, j| e.* = @intCast(c0 + j);
         }
+        const got0 = try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t));
+        var got1: ?Arr = null;
+        if (check_simd) {
+            const simd = device.withProfile(device.simdOnly());
+            defer simd.end();
+            try testing.expect(applies(es, arr.q, arr.keys, arr.sinks));
+            got1 = try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t));
+        }
+        // Overlap CPU f64 truth computation with GPU kernel execution.
+        if (got1) |g1| try api.asyncEval(&.{ got0, g1 }) else try api.asyncEval(&.{got0});
         const want = try x.truth(scale, lists);
         defer testing.allocator.free(want);
-        const passes: usize = if (check_simd) 2 else 1;
-        for (0..passes) |pi| {
-            const simd = if (pi == 1) device.withProfile(device.simdOnly()) else null;
-            defer if (simd) |s| s.end();
-            try testing.expect(applies(es, arr.q, arr.keys, arr.sinks));
-            const got = try hostF32(&o, try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t)));
-            const d = drift(got, want);
-            if (trace()) std.debug.print("hy4 attn range case {d} (simd={}): drift {e}\n", .{ ci, pi == 1, d });
-            try testing.expect(d <= c.bar);
+        if (got1) |g1| try api.evalAll(&.{ got0, g1 }) else try api.evalAll(&.{got0});
+        const d0 = drift(try api.data(f32, got0), want);
+        if (trace()) std.debug.print("hy4 attn range case {d} (simd=false): drift {e}\n", .{ ci, d0 });
+        try testing.expect(d0 <= c.bar);
+        if (got1) |g1| {
+            const d1 = drift(try api.data(f32, g1), want);
+            if (trace()) std.debug.print("hy4 attn range case {d} (simd=true): drift {e}\n", .{ ci, d1 });
+            try testing.expect(d1 <= c.bar);
         }
     }
 }
@@ -535,7 +733,7 @@ fn picksCells(es: api.Stream, check_simd: bool) !void {
         defer if (qk8) |*q| q.deinit();
         const keys: Keys = .{ .c = if (qk8) |q| try o.own(try hy4_latent.rangeBf16(es, q.codes, q.scales, 16)) else arr.keys.c, .k_pe = arr.keys.k_pe };
         // The truth reads the rows the kernel reads: the dequantized rows, at the width the store gives them.
-        @memcpy(x.kc, try hostF32(&o, keys.c));
+        if (qk8 != null) try bf16ToHostF32(x.kc, keys.c);
         const scale = std.math.pow(f32, @floatFromInt(3 * c.rope), -0.5);
         const n_picks: usize = @intCast(c.t * c.s);
         const idx = try testing.allocator.alloc(u32, n_picks);
@@ -570,17 +768,26 @@ fn picksCells(es: api.Stream, check_simd: bool) !void {
             };
             l.* = try testing.allocator.realloc(l.*, k);
         }
+        try testing.expect(applies(es, arr.q, keys, arr.sinks));
+        const got0 = try o.own(try picks(es, arr.q, keys, rows_idx, keep, arr.sinks, scale, 0));
+        var got1: ?Arr = null;
+        if (check_simd) {
+            const simd = device.withProfile(device.simdOnly());
+            defer simd.end();
+            try testing.expect(applies(es, arr.q, keys, arr.sinks));
+            got1 = try o.own(try picks(es, arr.q, keys, rows_idx, keep, arr.sinks, scale, 0));
+        }
+        if (got1) |g1| try api.asyncEval(&.{ got0, g1 }) else try api.asyncEval(&.{got0});
         const want = try x.truth(scale, lists);
         defer testing.allocator.free(want);
-        const passes: usize = if (check_simd) 2 else 1;
-        for (0..passes) |pi| {
-            const simd = if (pi == 1) device.withProfile(device.simdOnly()) else null;
-            defer if (simd) |s| s.end();
-            try testing.expect(applies(es, arr.q, keys, arr.sinks));
-            const got = try hostF32(&o, try o.own(try picks(es, arr.q, keys, rows_idx, keep, arr.sinks, scale, 0)));
-            const d = drift(got, want);
-            if (trace()) std.debug.print("hy4 attn picks case {d} (simd={}): drift {e}\n", .{ ci, pi == 1, d });
-            try testing.expect(d <= bar);
+        if (got1) |g1| try api.evalAll(&.{ got0, g1 }) else try api.evalAll(&.{got0});
+        const d0 = drift(try api.data(f32, got0), want);
+        if (trace()) std.debug.print("hy4 attn picks case {d} (simd=false): drift {e}\n", .{ ci, d0 });
+        try testing.expect(d0 <= bar);
+        if (got1) |g1| {
+            const d1 = drift(try api.data(f32, g1), want);
+            if (trace()) std.debug.print("hy4 attn picks case {d} (simd=true): drift {e}\n", .{ ci, d1 });
+            try testing.expect(d1 <= bar);
         }
     }
 }
@@ -651,7 +858,7 @@ fn outlierCells(es: api.Stream, check_simd: bool) !void {
         const scale: f32 = 1.0 / 16.0;
         const g: fwd.AttnGeometry = .{ .heads = c.h, .nope = 192, .rope = 64, .v = 256, .latent = 512, .theta = 1e4, .eps = 1e-5 };
         const w: fwd.Attn = .{ .q_a = undefined, .q_a_norm = undefined, .q_b = undefined, .kv_a = undefined, .kv_a_norm = undefined, .kv_b = undefined, .gate = undefined, .o = undefined, .post_norm = undefined, .sinks = arr.sinks };
-        const chain_got = try hostF32(&o, try fwd.causalLatent(&o, arr.q.lat, arr.q.pe, arr.keys.c, arr.keys.k_pe, w, g, .{ .causal = .{ .p0 = c.p0, .window = c.window } }));
+        const chain_arr = try o.contiguous(try fwd.causalLatent(&o, arr.q.lat, arr.q.pe, arr.keys.c, arr.keys.k_pe, w, g, .{ .causal = .{ .p0 = c.p0, .window = c.window } }));
         const lists = try testing.allocator.alloc([]u32, x.t);
         defer freeLists(lists);
         for (lists, 0..) |*l, i| {
@@ -661,18 +868,29 @@ fn outlierCells(es: api.Stream, check_simd: bool) !void {
             l.* = try testing.allocator.alloc(u32, c1 + 1 - c0);
             for (l.*, 0..) |*e, j| e.* = @intCast(c0 + j);
         }
+        const got0 = try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t));
+        var got1: ?Arr = null;
+        if (check_simd) {
+            const simd = device.withProfile(device.simdOnly());
+            defer simd.end();
+            got1 = try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t));
+        }
+        if (got1) |g1| try api.asyncEval(&.{ chain_arr, got0, g1 }) else try api.asyncEval(&.{ chain_arr, got0 });
         const want = try x.truth(scale, lists);
         defer testing.allocator.free(want);
-        const d_chain = drift(chain_got, want);
-        const passes: usize = if (check_simd) 2 else 1;
-        for (0..passes) |pi| {
-            const simd = if (pi == 1) device.withProfile(device.simdOnly()) else null;
-            defer if (simd) |s| s.end();
-            const got = try hostF32(&o, try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t)));
-            const d_core = drift(got, want);
-            if (trace()) std.debug.print("hy4 attn outliers {s} (simd={}): core {e} chain {e}\n", .{ c.name, pi == 1, d_core, d_chain });
-            if (!(d_core <= c.bar and d_core <= @max(d_chain * 2.0, bar))) {
-                std.debug.print("hy4 attn outliers {s}: core {e} > bar {e} (chain {e})\n", .{ c.name, d_core, c.bar, d_chain });
+        if (got1) |g1| try api.evalAll(&.{ chain_arr, got0, g1 }) else try api.evalAll(&.{ chain_arr, got0 });
+        const d_chain = drift(try api.data(f32, chain_arr), want);
+        const d0 = drift(try api.data(f32, got0), want);
+        if (trace()) std.debug.print("hy4 attn outliers {s} (simd=false): core {e} chain {e}\n", .{ c.name, d0, d_chain });
+        if (!(d0 <= c.bar and d0 <= @max(d_chain * 2.0, bar))) {
+            std.debug.print("hy4 attn outliers {s}: core {e} > bar {e} (chain {e})\n", .{ c.name, d0, c.bar, d_chain });
+            return error.TestUnexpectedResult;
+        }
+        if (got1) |g1| {
+            const d1 = drift(try api.data(f32, g1), want);
+            if (trace()) std.debug.print("hy4 attn outliers {s} (simd=true): core {e} chain {e}\n", .{ c.name, d1, d_chain });
+            if (!(d1 <= c.bar and d1 <= @max(d_chain * 2.0, bar))) {
+                std.debug.print("hy4 attn outliers {s}: core {e} > bar {e} (chain {e})\n", .{ c.name, d1, c.bar, d_chain });
                 return error.TestUnexpectedResult;
             }
         }

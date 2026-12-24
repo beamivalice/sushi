@@ -298,20 +298,34 @@ pub fn valueOutWideSgPreparedInto(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geome
 const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
 
+const rand_pool_len: usize = 16_381; // prime, coprime to all absorb/row dimensions
+
+fn tileFill(comptime T: type, out: []T, seed_len: usize) void {
+    var filled = seed_len;
+    while (filled < out.len) {
+        const take = @min(filled, out.len - filled);
+        @memcpy(out[filled..][0..take], out[0..take]);
+        filled += take;
+    }
+}
+
 fn randomBf16(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]u16 {
     const out = try gpa.alloc(u16, n);
-    for (out) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.05)))) >> 16);
+    const seed_len = @min(n, rand_pool_len);
+    for (out[0..seed_len]) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.05)))) >> 16);
+    tileFill(u16, out, seed_len);
     return out;
 }
 
 fn randomF32(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]f32 {
     const out = try gpa.alloc(f32, n);
-    for (out) |*v| v.* = @floatCast(rnd.floatNorm(f64));
+    const seed_len = @min(n, rand_pool_len);
+    for (out[0..seed_len]) |*v| v.* = @floatCast(rnd.floatNorm(f64));
+    tileFill(f32, out, seed_len);
     return out;
 }
 
-fn expectSameBytes(got: Arr, want: Arr) !void {
-    try api.evalAll(&.{ got, want });
+fn expectSameBytesNoEval(got: Arr, want: Arr) !void {
     try testing.expectEqual(api.dtype(want), api.dtype(got));
     try testing.expectEqualSlices(c_int, api.getShape(want), api.getShape(got));
     const n = api.size(want);
@@ -354,8 +368,11 @@ fn parityCase(s: api.Stream, g: Geometry, seed: u64) !void {
     const q_nope = try o.slice(q, 2, 0, g.nope);
     const want_q = try o.binary(.mm, q_nope, try o.slice(kvb, 1, 0, g.nope));
     const want_v = try o.binary(.mm, u, try o.transpose(try o.slice(kvb, 1, g.nope, g.nope + g.v), &.{ 0, 2, 1 }));
-    try expectSameBytes(try o.own(try queryLatent(s, try o.contiguous(q_nope), kv_b, g)), want_q);
-    try expectSameBytes(try o.own(try valueOut(s, u, kv_b, g)), want_v);
+    const got_q = try o.own(try queryLatent(s, try o.contiguous(q_nope), kv_b, g));
+    const got_v = try o.own(try valueOut(s, u, kv_b, g));
+    try api.evalAll(&.{ got_q, want_q, got_v, want_v });
+    try expectSameBytesNoEval(got_q, want_q);
+    try expectSameBytesNoEval(got_v, want_v);
 }
 
 test "hy4 absorb: a decode row's query and value products over kv_b as stored are the f32 products' bytes, at the release's sliding and sparse heads and at the tiny's" {
@@ -373,34 +390,79 @@ test "hy4 absorb: a decode row's query and value products over kv_b as stored ar
     try parityCase(es, .{ .heads = 8, .nope = 32, .v = 32, .latent = 128 }, 3);
 }
 
-fn blockCase(s: api.Stream, g: Geometry, t: c_int, seed: u64) !void {
+fn blockGeomCase(s: api.Stream, g: Geometry, seed: u64) !void {
     const gpa = testing.allocator;
+    const max_t: c_int = 8;
+    const ts = [_]struct { t: c_int, lo: c_int }{
+        .{ .t = 2, .lo = 0 },
+        .{ .t = 6, .lo = 2 },
+        .{ .t = 8, .lo = 0 },
+    };
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     const qk = g.nope + 64;
     const w_bits = try randomBf16(gpa, rnd, @intCast(g.heads * (g.nope + g.v) * g.latent));
     defer gpa.free(w_bits);
-    const q_host = try randomF32(gpa, rnd, @intCast(g.heads * t * qk));
+    const q_host = try randomF32(gpa, rnd, @intCast(g.heads * max_t * qk));
     defer gpa.free(q_host);
-    const u_host = try randomF32(gpa, rnd, @intCast(g.heads * t * g.latent));
+    const u_host = try randomF32(gpa, rnd, @intCast(g.heads * max_t * g.latent));
     defer gpa.free(u_host);
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const kv_b = try o.own(try api.newData(w_bits.ptr, &.{ g.heads * (g.nope + g.v), g.latent }, .bfloat16));
-    const q = try o.own(try api.newData(q_host.ptr, &.{ g.heads, t, qk }, .float32));
-    const u = try o.own(try api.newData(u_host.ptr, &.{ g.heads, t, g.latent }, .float32));
-    try testing.expect(applies(s, kv_b, g, t));
-    try api.evalAll(&.{ kv_b, q, u });
-    const before = api.engine.stats().dispatches;
-    const q_lat = try o.own(try queryLatent(s, q, kv_b, g));
-    const v_out = try o.own(try valueOut(s, u, kv_b, g));
-    try api.evalAll(&.{ q_lat, v_out });
-    try testing.expectEqual(@as(u64, 2), api.engine.stats().dispatches - before);
-    for (0..@intCast(t)) |r| {
+    const q_all = try o.own(try api.newData(q_host.ptr, &.{ g.heads, max_t, qk }, .float32));
+    const u_all = try o.own(try api.newData(u_host.ptr, &.{ g.heads, max_t, g.latent }, .float32));
+    try api.evalAll(&.{ kv_b, q_all, u_all });
+
+    var q_refs: [max_t]Arr = undefined;
+    var v_refs: [max_t]Arr = undefined;
+    var to_eval: [max_t * 2 + ts.len * 2]Arr = undefined;
+    var ev_n: usize = 0;
+    for (0..@intCast(max_t)) |r| {
         const lo: c_int = @intCast(r);
-        const q_nope = try o.contiguous(try o.slice(try o.slice(q, 1, lo, lo + 1), 2, 0, g.nope));
-        try expectSameBytes(try o.contiguous(try o.slice(q_lat, 1, lo, lo + 1)), try o.own(try queryLatent(s, q_nope, kv_b, g)));
-        try expectSameBytes(try o.contiguous(try o.slice(v_out, 1, lo, lo + 1)), try o.own(try valueOut(s, try o.contiguous(try o.slice(u, 1, lo, lo + 1)), kv_b, g)));
+        const q_nope = try o.contiguous(try o.slice(try o.slice(q_all, 1, lo, lo + 1), 2, 0, g.nope));
+        const u_one = try o.slice(u_all, 1, lo, lo + 1);
+        q_refs[r] = try o.own(try queryLatent(s, q_nope, kv_b, g));
+        v_refs[r] = try o.own(try valueOut(s, u_one, kv_b, g));
+        to_eval[ev_n] = q_refs[r];
+        to_eval[ev_n + 1] = v_refs[r];
+        ev_n += 2;
+    }
+
+    var q_gots: [ts.len]Arr = undefined;
+    var v_gots: [ts.len]Arr = undefined;
+    for (ts, 0..) |case, ti| {
+        try testing.expect(applies(s, kv_b, g, case.t));
+        const q_in = if (case.t == max_t and case.lo == 0) q_all else try o.slice(q_all, 1, case.lo, case.lo + case.t);
+        const u_in = if (case.t == max_t and case.lo == 0) u_all else try o.slice(u_all, 1, case.lo, case.lo + case.t);
+        const before = api.engine.stats().dispatches;
+        q_gots[ti] = try o.own(try queryLatent(s, q_in, kv_b, g));
+        v_gots[ti] = try o.own(try valueOut(s, u_in, kv_b, g));
+        try testing.expectEqual(@as(u64, 2), api.engine.stats().dispatches - before);
+        to_eval[ev_n] = q_gots[ti];
+        to_eval[ev_n + 1] = v_gots[ti];
+        ev_n += 2;
+    }
+    try api.evalAll(to_eval[0..ev_n]);
+
+    const hu: usize = @intCast(g.heads);
+    const lat: usize = @intCast(g.latent);
+    const vu: usize = @intCast(g.v);
+    for (ts, 0..) |case, ti| {
+        const tu: usize = @intCast(case.t);
+        const lou: usize = @intCast(case.lo);
+        const q_got_data = try api.data(f32, q_gots[ti]);
+        const v_got_data = try api.data(f32, v_gots[ti]);
+        for (0..tu) |r| {
+            const q_ref_data = try api.data(f32, q_refs[lou + r]);
+            const v_ref_data = try api.data(f32, v_refs[lou + r]);
+            for (0..hu) |h| {
+                const q_off = (h * tu + r) * lat;
+                const v_off = (h * tu + r) * vu;
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(q_ref_data[h * lat ..][0..lat]), std.mem.sliceAsBytes(q_got_data[q_off..][0..lat]));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(v_ref_data[h * vu ..][0..vu]), std.mem.sliceAsBytes(v_got_data[v_off..][0..vu]));
+            }
+        }
     }
 }
 
@@ -417,10 +479,8 @@ test "hy4 absorb: 2, 6 and 8 rows through queryLatent and valueOut in one launch
         .{ .heads = 32, .nope = 192, .v = 256, .latent = 512 },
         .{ .heads = 8, .nope = 32, .v = 32, .latent = 128 },
     };
-    for ([_]c_int{ 2, 6, 8 }, 0..) |t, ti| {
-        for (geometries, 0..) |g, gi| {
-            try blockCase(es, g, t, 200 + ti * 8 + gi);
-        }
+    for (geometries, 0..) |g, gi| {
+        try blockGeomCase(es, g, 200 + gi);
     }
     var o: Ops = .{ .s = es };
     defer o.deinit();
@@ -458,16 +518,21 @@ test "hy4 absorb: a decode row's value product gated in the same launch is the b
         const kv_b = try o.own(try api.newData(w_bits.ptr, &.{ @intCast(rows), g.latent }, .bfloat16));
         const u = try o.own(try api.newData(u_host.ptr, &.{ g.heads, 1, g.latent }, .float32));
         const gate32 = try o.own(try api.newData(gate_host.ptr, &.{ 1, g.heads * g.v }, .float32));
-        for ([_]Arr{ gate32, try o.cast(gate32, .bfloat16) }) |gate| {
-            try api.eval(gate);
-            const value = try o.own(try valueOut(es, u, kv_b, g));
-            const want = try o.own(try chain.gated(es, value, gate));
+        const gate_bf = try o.cast(gate32, .bfloat16);
+        const value = try o.own(try valueOut(es, u, kv_b, g));
+        try api.evalAll(&.{ kv_b, u, gate32, gate_bf, value });
+        var wants: [2]Arr = undefined;
+        var gots: [2]Arr = undefined;
+        for ([_]Arr{ gate32, gate_bf }, 0..) |gate, gi| {
+            wants[gi] = try o.own(try chain.gated(es, value, gate));
             try testing.expect(valueOutGatedApplies(es, u, kv_b, g, gate));
             const before = api.engine.stats().dispatches;
-            const got = try o.own(try valueOutGated(es, u, kv_b, g, gate));
+            gots[gi] = try o.own(try valueOutGated(es, u, kv_b, g, gate));
             try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-            try expectSameBytes(got, want);
         }
+        try api.evalAll(&.{ wants[0], gots[0], wants[1], gots[1] });
+        try expectSameBytesNoEval(gots[0], wants[0]);
+        try expectSameBytesNoEval(gots[1], wants[1]);
     }
 }
 
@@ -485,42 +550,74 @@ test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi
     const gpa = testing.allocator;
     const g: Geometry = .{ .heads = 64, .nope = 192, .v = 256, .latent = 512 };
     const qk = g.nope + 64;
-    for ([_]c_int{ 4, 8, 12, 16 }, 0..) |t, ti| {
-        var prng = std.Random.DefaultPrng.init(0x51a7 + ti);
-        const rnd = prng.random();
-        const w_bits = try randomBf16(gpa, rnd, @intCast(g.heads * (g.nope + g.v) * g.latent));
-        defer gpa.free(w_bits);
-        const q_rm = try randomF32(gpa, rnd, @intCast(t * g.heads * qk));
-        defer gpa.free(q_rm);
-        const u_rm = try randomF32(gpa, rnd, @intCast(t * g.heads * g.latent));
-        defer gpa.free(u_rm);
-        const g_host = try randomF32(gpa, rnd, @intCast(t * g.heads * g.v));
-        defer gpa.free(g_host);
-        var o: Ops = .{ .s = es };
-        defer o.deinit();
-        const kv_b = try o.own(try api.newData(w_bits.ptr, &.{ g.heads * (g.nope + g.v), g.latent }, .bfloat16));
-        const q_rows = try o.own(try api.newData(q_rm.ptr, &.{ t, g.heads, qk }, .float32));
+    const max_t: c_int = 16;
+    const ts = [_]c_int{ 4, 8, 12, 16 };
+    var prng = std.Random.DefaultPrng.init(0x51a7);
+    const rnd = prng.random();
+    const w_bits = try randomBf16(gpa, rnd, @intCast(g.heads * (g.nope + g.v) * g.latent));
+    defer gpa.free(w_bits);
+    const q_rm = try randomF32(gpa, rnd, @intCast(max_t * g.heads * qk));
+    defer gpa.free(q_rm);
+    const u_rm = try randomF32(gpa, rnd, @intCast(max_t * g.heads * g.latent));
+    defer gpa.free(u_rm);
+    const g_host = try randomF32(gpa, rnd, @intCast(max_t * g.heads * g.v));
+    defer gpa.free(g_host);
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const kv_b = try o.own(try api.newData(w_bits.ptr, &.{ g.heads * (g.nope + g.v), g.latent }, .bfloat16));
+    const q_rows_all = try o.own(try api.newData(q_rm.ptr, &.{ max_t, g.heads, qk }, .float32));
+    const u_rows_all = try o.own(try api.newData(u_rm.ptr, &.{ max_t, g.heads, g.latent }, .float32));
+    const gate_all = try o.cast(try o.own(try api.newData(g_host.ptr, &.{ max_t, g.heads * g.v }, .float32)), .bfloat16);
+    const q_t_all = try o.transpose(q_rows_all, &.{ 1, 0, 2 });
+    const u_t_all = try o.transpose(u_rows_all, &.{ 1, 0, 2 });
+    try api.evalAll(&.{ kv_b, q_rows_all, u_rows_all, gate_all });
+
+    var ql_refs: [max_t]Arr = undefined;
+    var vg_refs: [max_t]Arr = undefined;
+    var to_eval: [max_t * 2 + ts.len * 2]Arr = undefined;
+    var ev_n: usize = 0;
+    for (0..@intCast(max_t)) |r| {
+        const ri: c_int = @intCast(r);
+        const q_one = try o.contiguous(try o.slice(q_t_all, 1, ri, ri + 1));
+        ql_refs[r] = try o.contiguous(try o.transpose(try o.own(try queryLatent(es, q_one, kv_b, g)), &.{ 1, 0, 2 }));
+        const u_one = try o.contiguous(try o.slice(u_t_all, 1, ri, ri + 1));
+        const g_one = try o.slice(gate_all, 0, ri, ri + 1);
+        vg_refs[r] = try o.own(try chain.gated(es, try o.own(try valueOut(es, u_one, kv_b, g)), g_one));
+        to_eval[ev_n] = ql_refs[r];
+        to_eval[ev_n + 1] = vg_refs[r];
+        ev_n += 2;
+    }
+
+    var ql_gots: [ts.len]Arr = undefined;
+    var vg_gots: [ts.len]Arr = undefined;
+    for (ts, 0..) |t, ti| {
+        const q_rows = if (t == max_t) q_rows_all else try o.slice(q_rows_all, 0, 0, t);
         const q_t = try o.transpose(q_rows, &.{ 1, 0, 2 }); // strided [H, T, qk]
-        const u_rows = try o.own(try api.newData(u_rm.ptr, &.{ t, g.heads, g.latent }, .float32));
+        const u_rows = if (t == max_t) u_rows_all else try o.slice(u_rows_all, 0, 0, t);
         const u_t = try o.transpose(u_rows, &.{ 1, 0, 2 }); // strided [H, T, LAT]
-        const gate_bf = try o.cast(try o.own(try api.newData(g_host.ptr, &.{ t, g.heads * g.v }, .float32)), .bfloat16);
+        const gate_bf = if (t == max_t) gate_all else try o.slice(gate_all, 0, 0, t);
         try testing.expect(appliesJoined(es, kv_b, g, t));
         try testing.expect(valueOutGatedJoinedApplies(es, u_t, kv_b, g, gate_bf));
-        try api.evalAll(&.{ kv_b, q_rows, u_rows, gate_bf });
         const before = api.engine.stats().dispatches;
-        const ql_got = try o.own(try queryLatentRows(es, q_t, kv_b, g));
-        const vg_got = try o.own(try valueOutGated(es, u_t, kv_b, g, gate_bf));
-        try api.evalAll(&.{ ql_got, vg_got });
+        ql_gots[ti] = try o.own(try queryLatentRows(es, q_t, kv_b, g));
+        vg_gots[ti] = try o.own(try valueOutGated(es, u_t, kv_b, g, gate_bf));
         try testing.expectEqual(@as(u64, 2), api.engine.stats().dispatches - before);
+        to_eval[ev_n] = ql_gots[ti];
+        to_eval[ev_n + 1] = vg_gots[ti];
+        ev_n += 2;
+    }
+    try api.evalAll(to_eval[0..ev_n]);
+
+    const ql_row: usize = @intCast(g.heads * g.latent);
+    const vg_row: usize = @intCast(g.heads * g.v);
+    for (ts, 0..) |t, ti| {
+        const ql_got_data = try api.data(f32, ql_gots[ti]);
+        const vg_got_data = try api.data(f32, vg_gots[ti]);
         for (0..@intCast(t)) |r| {
-            const ri: c_int = @intCast(r);
-            const q_one = try o.contiguous(try o.slice(q_t, 1, ri, ri + 1));
-            const ql_want = try o.transpose(try o.own(try queryLatent(es, q_one, kv_b, g)), &.{ 1, 0, 2 });
-            try expectSameBytes(try o.contiguous(try o.slice(ql_got, 0, ri, ri + 1)), try o.contiguous(ql_want));
-            const u_one = try o.contiguous(try o.slice(u_t, 1, ri, ri + 1));
-            const g_one = try o.contiguous(try o.slice(gate_bf, 0, ri, ri + 1));
-            const vg_want = try o.own(try chain.gated(es, try o.own(try valueOut(es, u_one, kv_b, g)), g_one));
-            try expectSameBytes(try o.contiguous(try o.slice(vg_got, 0, ri, ri + 1)), vg_want);
+            const ql_ref_data = try api.data(f32, ql_refs[r]);
+            const vg_ref_data = try api.data(f32, vg_refs[r]);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ql_ref_data[0..ql_row]), std.mem.sliceAsBytes(ql_got_data[r * ql_row ..][0..ql_row]));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(vg_ref_data[0..vg_row]), std.mem.sliceAsBytes(vg_got_data[r * vg_row ..][0..vg_row]));
         }
     }
 }
@@ -538,68 +635,77 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
     const chain = @import("hy4_chain.zig");
     const gpa = testing.allocator;
 
-    for ([_]struct { heads: c_int, t: c_int }{ .{ .heads = 64, .t = 12 }, .{ .heads = 64, .t = 61 }, .{ .heads = 32, .t = 128 } }, 0..) |case, ci| {
-        const g: Geometry = .{ .heads = case.heads, .nope = 192, .v = 256, .latent = 512 };
+    const head_groups = [_]struct { heads: c_int, ts: []const c_int }{
+        .{ .heads = 64, .ts = &.{ 12, 61 } },
+        .{ .heads = 32, .ts = &.{128} },
+    };
+    for (head_groups, 0..) |hg, hi| {
+        const g: Geometry = .{ .heads = hg.heads, .nope = 192, .v = 256, .latent = 512 };
         const qk = g.nope + 64;
         const hv = g.heads * g.v;
-        var prng = std.Random.DefaultPrng.init(0x7a1e + ci);
+        var prng = std.Random.DefaultPrng.init(0x7a1e + hi);
         const rnd = prng.random();
         const w_bits = try randomBf16(gpa, rnd, @intCast(g.heads * (g.nope + g.v) * g.latent));
         defer gpa.free(w_bits);
-        const q_host = try randomF32(gpa, rnd, @intCast(g.heads * (case.t + 32) * qk));
-        defer gpa.free(q_host);
-        const u_host = try randomF32(gpa, rnd, @intCast(g.heads * case.t * g.latent));
-        defer gpa.free(u_host);
-        const gate_host = try randomF32(gpa, rnd, @intCast(case.t * hv));
-        defer gpa.free(gate_host);
-        const suh_host = try randomF32(gpa, rnd, @intCast(hv));
-        defer gpa.free(suh_host);
-
         var o: Ops = .{ .s = es };
         defer o.deinit();
         const kv_b = try o.own(try api.newData(w_bits.ptr, &.{ g.heads * (g.nope + g.v), g.latent }, .bfloat16));
-        const q_full = try o.own(try api.newData(q_host.ptr, &.{ g.heads, case.t + 32, qk }, .float32));
-        // Non-zero offset strided slice along axis 1 (mirrors prefill span 2).
-        const q_slice = try o.slice(q_full, 1, 32, case.t + 32);
-        const u_f32 = try o.own(try api.newData(u_host.ptr, &.{ g.heads, case.t, g.latent }, .float32));
-        const gate_bf = try o.cast(try o.own(try api.newData(gate_host.ptr, &.{ case.t, hv }, .float32)), .bfloat16);
-        const suh_f16 = try o.cast(try o.own(try api.newData(suh_host.ptr, &.{hv}, .float32)), .float16);
-
-        try testing.expect(wideSgApplies(es, kv_b, g, case.t));
-        try testing.expect(wideSgGatedApplies(es, u_f32, kv_b, g, gate_bf, null));
-
         const kvb = try o.reshape(try o.cast(kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
         const w_k = try o.slice(kvb, 1, 0, g.nope);
         const w_v = try o.slice(kvb, 1, g.nope, g.nope + g.v);
+        const w_vt = try o.transpose(w_v, &.{ 0, 2, 1 });
+        const suh_host = try randomF32(gpa, rnd, @intCast(hv));
+        defer gpa.free(suh_host);
+        const suh_f16 = try o.cast(try o.own(try api.newData(suh_host.ptr, &.{hv}, .float32)), .float16);
 
-        const want_q = try o.binary(.mm, try o.slice(q_slice, 2, 0, g.nope), w_k);
-        const got_q = try o.own(try queryLatentWideSg(es, q_slice, kv_b, g));
-        try expectSameBytes(got_q, want_q);
+        for (hg.ts) |t| {
+            const q_host = try randomF32(gpa, rnd, @intCast(g.heads * (t + 32) * qk));
+            defer gpa.free(q_host);
+            const u_host = try randomF32(gpa, rnd, @intCast(g.heads * t * g.latent));
+            defer gpa.free(u_host);
+            const gate_host = try randomF32(gpa, rnd, @intCast(t * hv));
+            defer gpa.free(gate_host);
 
-        const want_v = try o.binary(.mm, u_f32, try o.transpose(w_v, &.{ 0, 2, 1 }));
-        const got_v = try o.own(try valueOutWideSg(es, u_f32, kv_b, g));
-        try expectSameBytes(got_v, want_v);
+            const q_full = try o.own(try api.newData(q_host.ptr, &.{ g.heads, t + 32, qk }, .float32));
+            // Non-zero offset strided slice along axis 1 (mirrors prefill span 2).
+            const q_slice = try o.slice(q_full, 1, 32, t + 32);
+            const u_f32 = try o.own(try api.newData(u_host.ptr, &.{ g.heads, t, g.latent }, .float32));
+            const gate_bf = try o.cast(try o.own(try api.newData(gate_host.ptr, &.{ t, hv }, .float32)), .bfloat16);
 
-        const want_vg = try o.own(try chain.gated(es, want_v, gate_bf));
-        const got_vg = try o.own(try valueOutWideSgGated(es, u_f32, kv_b, g, gate_bf));
-        try expectSameBytes(got_vg, want_vg);
+            try testing.expect(wideSgApplies(es, kv_b, g, t));
+            try testing.expect(wideSgGatedApplies(es, u_f32, kv_b, g, gate_bf, null));
 
-        // GatedInto (BF16) at non-zero row offset r0 = 17.
-        const total_rows: c_int = case.t + 25;
-        const r0: c_int = 17;
-        const dst_want = try o.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
-        const dst_got = try o.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
-        try testing.expect(wideSgGatedApplies(es, u_f32, kv_b, g, gate_bf, dst_got));
-        try chain.gatedInto(es, want_v, gate_bf, dst_want, r0);
-        try valueOutWideSgGatedInto(es, u_f32, kv_b, g, gate_bf, dst_got, r0);
-        try expectSameBytes(dst_got, dst_want);
+            const want_q = try o.binary(.mm, try o.slice(q_slice, 2, 0, g.nope), w_k);
+            const got_q = try o.own(try queryLatentWideSg(es, q_slice, kv_b, g));
 
-        // PreparedInto (F16 Hadamard-128) at non-zero row offset r0 = 17.
-        const prep_want = try o.own(try api.zeros(&.{ total_rows, hv }, .float16));
-        const prep_got = try o.own(try api.zeros(&.{ total_rows, hv }, .float16));
-        try testing.expect(wideSgPreparedIntoApplies(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got));
-        try chain.gatedPreparedInto(es, want_v, gate_bf, suh_f16, prep_want, r0);
-        try valueOutWideSgPreparedInto(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got, r0);
-        try expectSameBytes(prep_got, prep_want);
+            const want_v = try o.binary(.mm, u_f32, w_vt);
+            const got_v = try o.own(try valueOutWideSg(es, u_f32, kv_b, g));
+
+            const want_vg = try o.own(try chain.gated(es, want_v, gate_bf));
+            const got_vg = try o.own(try valueOutWideSgGated(es, u_f32, kv_b, g, gate_bf));
+
+            // GatedInto (BF16) at non-zero row offset r0 = 17.
+            const total_rows: c_int = t + 25;
+            const r0: c_int = 17;
+            const dst_want = try o.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
+            const dst_got = try o.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
+            try testing.expect(wideSgGatedApplies(es, u_f32, kv_b, g, gate_bf, dst_got));
+            try chain.gatedInto(es, want_v, gate_bf, dst_want, r0);
+            try valueOutWideSgGatedInto(es, u_f32, kv_b, g, gate_bf, dst_got, r0);
+
+            // PreparedInto (F16 Hadamard-128) at non-zero row offset r0 = 17.
+            const prep_want = try o.own(try api.zeros(&.{ total_rows, hv }, .float16));
+            const prep_got = try o.own(try api.zeros(&.{ total_rows, hv }, .float16));
+            try testing.expect(wideSgPreparedIntoApplies(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got));
+            try chain.gatedPreparedInto(es, want_v, gate_bf, suh_f16, prep_want, r0);
+            try valueOutWideSgPreparedInto(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got, r0);
+
+            try api.evalAll(&.{ got_q, want_q, got_v, want_v, got_vg, want_vg, dst_got, dst_want, prep_got, prep_want });
+            try expectSameBytesNoEval(got_q, want_q);
+            try expectSameBytesNoEval(got_v, want_v);
+            try expectSameBytesNoEval(got_vg, want_vg);
+            try expectSameBytesNoEval(dst_got, dst_want);
+            try expectSameBytesNoEval(prep_got, prep_want);
+        }
     }
 }
