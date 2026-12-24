@@ -819,7 +819,6 @@ pub fn byteSize(weights: *const DFlash2Weights, state: ?*const DFlash2State) usi
 // ── Precompiled Kernel Handles (resolved from `sushi.metallib`, zero runtime MSL compilation) ──
 
 var k_dyn_conv: ?api.Kernel = null;
-var k_qknorm_rope: ?api.Kernel = null;
 var k_qknorm_rope_pair: ?api.Kernel = null;
 var k_kv_ring_write: ?api.Kernel = null;
 var k_swa_attn: ?api.Kernel = null;
@@ -946,46 +945,6 @@ pub fn launchQkNormRopePair(
         "",
     );
     return api.launch2(mk, &.{ q, k, qw, kw, eps_arr, theta_arr, pos_arr }, &cfg);
-}
-
-pub fn launchQkNormRope(
-    x: Arr,
-    w: Arr,
-    n_heads: u32,
-    head_dim: u32,
-    eps: f32,
-    theta: f32,
-    start_pos: u32,
-) !Arr {
-    const sh = api.getShape(x);
-    if (sh.len != 2 or sh[0] <= 0) return error.InvalidDFlash2TensorShape;
-    const dt = api.dtype(x);
-    const l_c = sh[0];
-
-    const eps_arr = try api.newFloat(eps);
-    defer api.free(eps_arr);
-    const theta_arr = try api.newFloat(theta);
-    defer api.free(theta_arr);
-    const pos_arr = try api.newInt(@intCast(start_pos));
-    defer api.free(pos_arr);
-
-    var cfg: api.KernelConfig = .{
-        .grid = .{ 32, @intCast(n_heads), l_c },
-        .group = .{ 32, 1, 1 },
-    };
-    try cfg.addOutput(sh, dt);
-    try cfg.addTemplate("T", .{ .dtype = dt });
-    try cfg.addTemplate("N_HEADS", .{ .int = @intCast(n_heads) });
-    try cfg.addTemplate("D", .{ .int = @intCast(head_dim) });
-
-    const mk = try getKernel(
-        &k_qknorm_rope,
-        "sushi_dflash2_qknorm_rope",
-        &.{ "x", "w", "eps", "theta", "start_pos" },
-        &.{"y"},
-        "",
-    );
-    return api.launch1(mk, &.{ x, w, eps_arr, theta_arr, pos_arr }, &cfg);
 }
 
 fn launchKvRingWrite(
@@ -2252,87 +2211,6 @@ fn forwardHiddenBatchChunk(
     return final_h;
 }
 
-/// Batched 5-layer bidirectional SWA-2048 DFlash-2 forward across multiple slots.
-/// Chunks slots into sub-batches of `<= 32` total rows so every linear projection stays on
-/// the fast `M <= 32` NAX (`bn32`/`n16`/`bf16_skinny_mm_nax`) kernel path while reading
-/// DFlash-2 weights ONCE per chunk. Does NOT mutate any slot's KV ring buffer.
-pub fn forwardHiddenBatch(
-    weights: *const DFlash2Weights,
-    states: []const *const DFlash2State,
-    anchor_positions: []const u32,
-    block_lens: []const u32,
-    pass: Stream,
-    noise_embeds_cat: Arr,
-) !Arr {
-    const n = states.len;
-    if (n == 0 or n != anchor_positions.len or n != block_lens.len) {
-        return error.InvalidDFlash2TensorShape;
-    }
-    const x0_2d = try ensure2D(noise_embeds_cat, weights.config.hidden_size);
-    defer api.free(x0_2d);
-    var total_l: usize = 0;
-    for (block_lens) |bl| {
-        if (bl == 0) return error.InvalidDFlash2BlockSize;
-        total_l = std.math.add(usize, total_l, bl) catch return error.InvalidDFlash2TensorShape;
-    }
-    if (@as(usize, @intCast(api.getShape(x0_2d)[0])) != total_l) return error.InvalidDFlash2TensorShape;
-
-    if (n == 1) return forwardHidden(weights, states[0], pass, x0_2d, anchor_positions[0]);
-    if (total_l <= max_batch_chunk_rows) {
-        return forwardHiddenBatchChunk(weights, states, anchor_positions, block_lens, pass, x0_2d);
-    }
-
-    var chunk_outs: [64]Arr = @splat(api.none);
-    var n_chunks: usize = 0;
-    defer for (chunk_outs[0..n_chunks]) |a| api.free(a);
-
-    var dyn_outs: std.ArrayList(Arr) = .empty;
-    defer {
-        for (dyn_outs.items) |a| api.free(a);
-        dyn_outs.deinit(std.heap.page_allocator);
-    }
-
-    var row_off: usize = 0;
-    var cs: usize = 0;
-    while (cs < n) {
-        var ce: usize = cs;
-        var chunk_l: usize = 0;
-        while (ce < n) {
-            const bl: usize = block_lens[ce];
-            if (ce > cs and chunk_l + bl > max_batch_chunk_rows) break;
-            chunk_l += bl;
-            ce += 1;
-            if (bl > max_batch_chunk_rows) break;
-        }
-        const x_sub = try sliceRows2D(x0_2d, row_off, row_off + chunk_l);
-        defer api.free(x_sub);
-        const h_sub = if (ce - cs == 1)
-            try forwardHidden(weights, states[cs], pass, x_sub, anchor_positions[cs])
-        else
-            try forwardHiddenBatchChunk(weights, states[cs..ce], anchor_positions[cs..ce], block_lens[cs..ce], pass, x_sub);
-        if (n_chunks < chunk_outs.len) {
-            chunk_outs[n_chunks] = h_sub;
-            n_chunks += 1;
-        } else {
-            dyn_outs.append(std.heap.page_allocator, h_sub) catch |err| {
-                api.free(h_sub);
-                return err;
-            };
-        }
-        row_off += chunk_l;
-        cs = ce;
-    }
-
-    if (dyn_outs.items.len == 0) {
-        return concatAxis0OrRetain(chunk_outs[0..n_chunks]);
-    }
-    var all_outs: std.ArrayList(Arr) = .empty;
-    defer all_outs.deinit(std.heap.page_allocator);
-    try all_outs.appendSlice(std.heap.page_allocator, chunk_outs[0..n_chunks]);
-    try all_outs.appendSlice(std.heap.page_allocator, dyn_outs.items);
-    return concatAxis0OrRetain(all_outs.items);
-}
-
 // ── Drafting (Full-Head + Bigram Candidate Selector) ──
 
 pub const default_tree_temp: f32 = 1.4;
@@ -3499,13 +3377,14 @@ test "glimmer_dflash2: bidirectional SWA-2048 + KV ring wrap + rollback GPU pari
         al.free(vb_raw.host);
     }
 
-    const q_rot = try launchQkNormRope(q_raw.arr, q_norm.arr, n_q, d, eps, theta, anchor_pos);
-    defer api.free(q_rot);
-    const kb_rot = try launchQkNormRope(kb_raw.arr, k_norm.arr, n_kv, d, eps, theta, anchor_pos);
-    defer api.free(kb_rot);
+    const qk_rot = try launchQkNormRopePair(q_raw.arr, kb_raw.arr, q_norm.arr, k_norm.arr, n_q, n_kv, d, eps, theta, anchor_pos);
+    defer {
+        api.free(qk_rot[0]);
+        api.free(qk_rot[1]);
+    }
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
-    const out = try launchSwaAttn(q_rot, k_ring, v_ring, kb_rot, vb_raw.arr, n_q, n_kv, d, ring_cap, window, ctx_start, ctx_end, anchor_pos, scale);
+    const out = try launchSwaAttn(qk_rot[0], k_ring, v_ring, qk_rot[1], vb_raw.arr, n_q, n_kv, d, ring_cap, window, ctx_start, ctx_end, anchor_pos, scale);
     defer api.free(out);
     const out_f32 = try api.astype(out, .float32);
     defer api.free(out_f32);
@@ -4617,7 +4496,7 @@ test "glimmer_dflash2: skinny-M BF16 NAX & SIMD matmul + fused QK norm/RoPE pair
         try checkRmse(got, ref, 1.0e-3);
     }
 
-    // 3. Fused QK norm+RoPE pair matches separate launchQkNormRope calls bit-for-bit.
+    // 3. Fused QK norm+RoPE pair matches CPU FP64 reference across all heads and positions.
     {
         const n_q: u32 = 32;
         const n_kv: u32 = 8;
@@ -4647,27 +4526,53 @@ test "glimmer_dflash2: skinny-M BF16 NAX & SIMD matmul + fused QK norm/RoPE pair
             al.free(kw.host);
         }
 
-        const q_ref = try launchQkNormRope(q.arr, qw.arr, n_q, d, eps, theta, start_pos);
-        defer api.free(q_ref);
-        const k_ref = try launchQkNormRope(k.arr, kw.arr, n_kv, d, eps, theta, start_pos);
-        defer api.free(k_ref);
         const pair = try launchQkNormRopePair(q.arr, k.arr, qw.arr, kw.arr, n_q, n_kv, d, eps, theta, start_pos);
         defer {
             api.free(pair[0]);
             api.free(pair[1]);
         }
 
-        const q_rf = try api.astype(q_ref, .float32);
-        defer api.free(q_rf);
-        const k_rf = try api.astype(k_ref, .float32);
-        defer api.free(k_rf);
         const q_pf = try api.astype(pair[0], .float32);
         defer api.free(q_pf);
         const k_pf = try api.astype(pair[1], .float32);
         defer api.free(k_pf);
-        try api.evalAll(&.{ q_rf, k_rf, q_pf, k_pf });
-        try testing.expectEqualSlices(f32, try api.data(f32, q_rf), try api.data(f32, q_pf));
-        try testing.expectEqualSlices(f32, try api.data(f32, k_rf), try api.data(f32, k_pf));
+        try api.evalAll(&.{ q_pf, k_pf });
+
+        const q_ref = try al.alloc(f64, @as(usize, l) * n_q * d);
+        defer al.free(q_ref);
+        const k_ref = try al.alloc(f64, @as(usize, l) * n_kv * d);
+        defer al.free(k_ref);
+        const hd: usize = d / 2;
+        const log_th = @log(@as(f64, theta));
+        const fillRef = struct {
+            fn run(dst: []f64, src: []const f32, w: []const f32, nh: usize, len: usize, dim: usize, half_d: usize, sp: usize, eps_v: f64, lth: f64) void {
+                for (0..len) |t| {
+                    const pos_f: f64 = @floatFromInt(sp + t);
+                    for (0..nh) |h| {
+                        const base = (t * nh + h) * dim;
+                        var ss: f64 = 0.0;
+                        for (0..dim) |i| {
+                            const v: f64 = src[base + i];
+                            ss += v * v;
+                        }
+                        const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(dim)) + eps_v);
+                        for (0..half_d) |i| {
+                            const lo = @as(f64, src[base + i]) * inv * @as(f64, w[i]);
+                            const hi = @as(f64, src[base + i + half_d]) * inv * @as(f64, w[i + half_d]);
+                            const ang = pos_f * @exp(-2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(dim)) * lth);
+                            const cs = @cos(ang);
+                            const sn = @sin(ang);
+                            dst[base + i] = lo * cs - hi * sn;
+                            dst[base + i + half_d] = hi * cs + lo * sn;
+                        }
+                    }
+                }
+            }
+        };
+        fillRef.run(q_ref, q.host, qw.host, n_q, l, d, hd, start_pos, eps, log_th);
+        fillRef.run(k_ref, k.host, kw.host, n_kv, l, d, hd, start_pos, eps, log_th);
+        try checkRmse(try api.data(f32, q_pf), q_ref, 3.0e-3);
+        try checkRmse(try api.data(f32, k_pf), k_ref, 3.0e-3);
     }
 
     // 4. Native-BF16 NAX SWA attention handles extreme outliers (1e5) without FP16 overflow.

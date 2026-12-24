@@ -1,13 +1,12 @@
 //! Pure MSL kernel sources and `metallib_specs` for Muse-Glimmer-1.5 DFlash-2 speculative drafter.
 //! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
 //!
-//! All 14 custom kernels are precompiled into `sushi.metallib` (zero runtime MSL compilation),
+//! All 13 custom kernels are precompiled into `sushi.metallib` (zero runtime MSL compilation),
 //! stay strictly <= 8 KiB TG SRAM on main hot paths (zero Apple10 occupancy cliff), and have zero `alloca`.
 //!
 //! Kernels:
 //! 1.  `sushi_dflash2_dyn_conv`:           Vectorized dynamic grouped causal convolution (`k=2, g=16`) + optional residual add (0 B TG).
-//! 2.  `sushi_dflash2_qknorm_rope`:        Fused per-head RMSNorm + half-split RoPE in `[L, H*D]` layout (0 B TG).
-//! 3.  `sushi_dflash2_qknorm_rope_pair`:   Fused `(Q, K)` per-head RMSNorm + half-split RoPE in one launch (0 B TG).
+//! 2.  `sushi_dflash2_qknorm_rope_pair`:   Fused `(Q, K)` per-head RMSNorm + half-split RoPE in one launch (0 B TG).
 //! 4.  `sushi_dflash2_kv_ring_write`:      Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
 //! 5.  `sushi_dflash2_swa_attn`:           Single-pass bidirectional SWA-2048 attention (2,080 B TG; F32 / D != 128 / GQA > 8).
 //! 6.  `sushi_dflash2_swa_attn_nax`:       Metal 4 NAX native-BF16 `matmul2d` bidirectional SWA-2048 (`D=128, GQA<=16`, 5,184 B TG).
@@ -167,56 +166,7 @@ pub const DYN_CONV_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 2. Fused Per-Head RMSNorm + Half-Split RoPE (0 B TG SRAM, zero alloca) ──
-//
-// x: [L, N_HEADS * D]
-// w: [D]
-// y: [L, N_HEADS * D]
-// Supports D <= 128, D % 2 == 0. Grid: (32, N_HEADS, L), Group: (32, 1, 1).
-
-pub const QKNORM_ROPE_SOURCE: [:0]const u8 =
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint h = threadgroup_position_in_grid.y;
-    \\const uint tok = threadgroup_position_in_grid.z;
-    \\const uint dim = uint(D);
-    \\const uint half_d = dim >> 1u;
-    \\const size_t off = ((size_t)tok * uint(N_HEADS) + h) * dim;
-    \\const device T* xr = x + off;
-    \\device T* yr = y + off;
-    \\const uint p0 = lane;
-    \\const uint p1 = lane + 32u;
-    \\const bool a0 = (p0 < half_d);
-    \\const bool a1 = (p1 < half_d);
-    \\const float x0_lo = a0 ? float(xr[p0]) : 0.0f;
-    \\const float x0_hi = a0 ? float(xr[p0 + half_d]) : 0.0f;
-    \\const float x1_lo = a1 ? float(xr[p1]) : 0.0f;
-    \\const float x1_hi = a1 ? float(xr[p1 + half_d]) : 0.0f;
-    \\const float ss = simd_sum(fma(x0_lo, x0_lo, fma(x0_hi, x0_hi, fma(x1_lo, x1_lo, x1_hi * x1_hi))));
-    \\const float inv_rms = rsqrt(ss / float(dim) + eps);
-    \\const float log_theta = log(theta);
-    \\const float pos = float(start_pos + int(tok));
-    \\const float inv_dim = -2.0f / float(dim);
-    \\if (a0) {
-    \\  const float k_lo = x0_lo * inv_rms * float(w[p0]);
-    \\  const float k_hi = x0_hi * inv_rms * float(w[p0 + half_d]);
-    \\  const float ang = pos * exp(float(p0) * inv_dim * log_theta);
-    \\  const float cs = cos(ang);
-    \\  const float sn = sin(ang);
-    \\  yr[p0] = T(fma(k_lo, cs, -k_hi * sn));
-    \\  yr[p0 + half_d] = T(fma(k_hi, cs, k_lo * sn));
-    \\}
-    \\if (a1) {
-    \\  const float k_lo = x1_lo * inv_rms * float(w[p1]);
-    \\  const float k_hi = x1_hi * inv_rms * float(w[p1 + half_d]);
-    \\  const float ang = pos * exp(float(p1) * inv_dim * log_theta);
-    \\  const float cs = cos(ang);
-    \\  const float sn = sin(ang);
-    \\  yr[p1] = T(fma(k_lo, cs, -k_hi * sn));
-    \\  yr[p1 + half_d] = T(fma(k_hi, cs, k_lo * sn));
-    \\}
-;
-
-// ── 2b. Fused (Q, K) Per-Head RMSNorm + Half-Split RoPE (0 B TG SRAM, zero alloca) ──
+// ── 2. Fused (Q, K) Per-Head RMSNorm + Half-Split RoPE (0 B TG SRAM, zero alloca) ──
 //
 // q: [L, N_Q * D], qw: [D], q_out: [L, N_Q * D]
 // k: [L, N_KV * D], kw: [D], k_out: [L, N_KV * D]
@@ -1591,12 +1541,6 @@ fn dynConvFcFilter(targs: []const custom.RuntimeTarg) bool {
     return ks >= 1 and ks <= 8 and gs >= 1 and (half == 0 or half == 1);
 }
 
-fn qkRopeFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const nh = findIntTarg(targs, "N_HEADS") orelse return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    return nh >= 1 and d >= 2 and d <= 128 and @rem(d, 2) == 0;
-}
-
 fn qkRopePairFcFilter(targs: []const custom.RuntimeTarg) bool {
     const nq = findIntTarg(targs, "N_Q") orelse return false;
     const nkv = findIntTarg(targs, "N_KV") orelse return false;
@@ -1655,7 +1599,7 @@ fn selectorEdgesFcFilter(targs: []const custom.RuntimeTarg) bool {
     return k >= 1 and k <= 64 and r >= 1 and r <= 512;
 }
 
-// ── Precompiled Metallib Specs (14 kernels) ──
+// ── Precompiled Metallib Specs (13 kernels) ──
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
     .{
@@ -1677,24 +1621,6 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "ADD_RESIDUAL", .kind = .fc_bool },
         },
         .fc_filter = dynConvFcFilter,
-    },
-    .{
-        .name = "sushi_dflash2_qknorm_rope",
-        .source = if (custom.is_codegen) QKNORM_ROPE_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .param = "T" } },
-            .{ .name = "w", .ty = .{ .param = "T" } },
-            .{ .name = "eps", .ty = .{ .fixed = .float32 }, .scalar = true },
-            .{ .name = "theta", .ty = .{ .fixed = .float32 }, .scalar = true },
-            .{ .name = "start_pos", .ty = .{ .fixed = .int32 }, .scalar = true },
-        },
-        .outputs = &.{.{ .name = "y", .ty = .{ .param = "T" } }},
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_floats },
-            .{ .name = "N_HEADS", .kind = .fc_int },
-            .{ .name = "D", .kind = .fc_int },
-        },
-        .fc_filter = qkRopeFcFilter,
     },
     .{
         .name = "sushi_dflash2_kv_ring_write",

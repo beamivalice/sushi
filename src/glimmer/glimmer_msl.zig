@@ -307,37 +307,7 @@ pub const qknorm_rope_spec: KernelSpec = .{
     ,
 };
 
-// ── 4. Fused Attention Output Gate: attn_out * sigmoid(gate) (0 B TG SRAM, 16 B uint4) ──
-
-pub const gate_mul_spec: KernelSpec = .{
-    .name = "sushi_glimmer_gate_mul",
-    .inputs = &.{ inp("attn", .bfloat16), inp("gate", .bfloat16) },
-    .outputs = &.{outp("out", .bfloat16)},
-    .source =
-    \\const size_t idx8 = size_t(thread_position_in_grid.x) * 8u;
-    \\const size_t n = size_t(attn_shape[0]) * size_t(attn_shape[1]);
-    \\if (idx8 + 7u < n) {
-    \\    const uint4 araw = *reinterpret_cast<const device uint4*>(attn + idx8);
-    \\    const uint4 graw = *reinterpret_cast<const device uint4*>(gate + idx8);
-    \\    const float4 alo = float4(as_type<bfloat4>(araw.xy));
-    \\    const float4 ahi = float4(as_type<bfloat4>(araw.zw));
-    \\    const float4 glo = float4(as_type<bfloat4>(graw.xy));
-    \\    const float4 ghi = float4(as_type<bfloat4>(graw.zw));
-    \\    const bfloat4 slo = bfloat4(1.0f / (1.0f + precise::exp(-glo)));
-    \\    const bfloat4 shi = bfloat4(1.0f / (1.0f + precise::exp(-ghi)));
-    \\    const bfloat4 olo = bfloat4(alo * float4(slo));
-    \\    const bfloat4 ohi = bfloat4(ahi * float4(shi));
-    \\    *reinterpret_cast<device uint4*>(out + idx8) = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
-    \\} else {
-    \\    for (size_t i = idx8; i < n; ++i) {
-    \\        const bfloat16_t sig = bfloat16_t(1.0f / (1.0f + precise::exp(-float(gate[i]))));
-    \\        out[i] = bfloat16_t(float(attn[i]) * float(sig));
-    \\    }
-    \\}
-    ,
-};
-
-// ── 5. Fused SwiGLU: silu(gate) * up (0 B TG SRAM, 16 B uint4) ──
+// ── 4. Fused SwiGLU: silu(gate) * up (0 B TG SRAM, 16 B uint4) ──
 
 pub const swiglu_spec: KernelSpec = .{
     .name = "sushi_glimmer_swiglu",
@@ -1812,7 +1782,6 @@ pub const specs = [_]KernelSpec{
     post_norm_add_spec,
     post_norm_add_rmsnorm_spec,
     qknorm_rope_spec,
-    gate_mul_spec,
     swiglu_spec,
     softcap_spec,
     swa_write_spec,

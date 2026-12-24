@@ -7,7 +7,7 @@
 //! - Exact dequant:   `w = (float(q) + float(weight_offset)) * float(weight_scale)`
 //! - Shapes: `K % 256 == 0` and any `N >= 1` (optimized for `N % 64 == 0`, e.g. `vocab_size = 202,048`).
 //!
-//! All 23 kernels resolve exclusively to precompiled functions in `sushi.metallib`
+//! All 30 kernels resolve exclusively to precompiled functions in `sushi.metallib`
 //! (`src/kernels/qad_int4_msl.zig`, registered in `src/tensor/metallib_shared.zig`) — zero runtime Metal compilation.
 
 const std = @import("std");
@@ -138,7 +138,6 @@ pub fn byteSize(n: usize, k: usize) usize {
 
 var k_quant_a8: ?api.Kernel = null;
 var k_gemv_m1_nr2: ?api.Kernel = null;
-var k_gemv_mr4_u4: ?api.Kernel = null;
 var k_gemv_m1_nr2_shared2: ?api.Kernel = null;
 var k_gemv_m1_nr2_shared3: ?api.Kernel = null;
 var k_gemv_m1_nr2_swiglu: ?api.Kernel = null;
@@ -150,7 +149,6 @@ var k_nax_kpar_f16_bn32_shared3: ?api.Kernel = null;
 var k_nax_kpar_f16_bn32_shared4: ?api.Kernel = null;
 var k_nax_kpar_f16_bn16: ?api.Kernel = null;
 var k_nax_kpar_f16_bn16_shared2: ?api.Kernel = null;
-var k_nax_kpar_f16_bn16_shared3: ?api.Kernel = null;
 var k_nax_kpar_f16_bn16_swiglu: ?api.Kernel = null;
 var k_nax_kpar_f16_bn16_shared4: ?api.Kernel = null;
 var k_nax_kpar_i8_bn32: ?api.Kernel = null;
@@ -298,26 +296,6 @@ fn launchGemvM1Nr2(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype) !Arr {
     const mk = try getKernel(
         &k_gemv_m1_nr2,
         "sushi_qad_gemv_m1_nr2",
-        &.{ "x", "w_pk", "w_sc", "w_off" },
-        &.{"y"},
-        "x_shape w_pk_shape",
-    );
-    return api.launch1(mk, &.{ x2, w.weight_packed, w.weight_scale, w.weight_offset }, &cfg);
-}
-
-fn launchGemvMr4U4(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype) !Arr {
-    const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
-    const gx: c_int = std.math.cast(c_int, ceilDiv(@as(i64, n_c), 4) * 128) orelse return error.ShapeOverflow;
-    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), 4)) orelse return error.ShapeOverflow;
-    var cfg: api.KernelConfig = .{
-        .grid = .{ gx, gy, 1 },
-        .group = .{ 128, 1, 1 },
-    };
-    try cfg.addOutput(&.{ rows, n_c }, out_dtype);
-    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
-    const mk = try getKernel(
-        &k_gemv_mr4_u4,
-        "sushi_qad_gemv_mr4_u4",
         &.{ "x", "w_pk", "w_sc", "w_off" },
         &.{"y"},
         "x_shape w_pk_shape",
@@ -629,42 +607,6 @@ fn launchNaxKparF16Bn16Shared2(x2: Arr, weights: []const Weight, rows: c_int, ou
         weights[1].weight_packed,
         weights[1].weight_scale,
         weights[1].weight_offset,
-    }, &cfg);
-}
-
-fn launchNaxKparF16Bn16Shared3(x2: Arr, weights: []const Weight, rows: c_int, out_dtype: Dtype) ![3]Arr {
-    const n0: c_int = std.math.cast(c_int, weights[0].n) orelse return error.ShapeOverflow;
-    const n1: c_int = std.math.cast(c_int, weights[1].n) orelse return error.ShapeOverflow;
-    const n2: c_int = std.math.cast(c_int, weights[2].n) orelse return error.ShapeOverflow;
-    const tgs = ceilDiv(@as(i64, n0), 16) + ceilDiv(@as(i64, n1), 16) + ceilDiv(@as(i64, n2), 16);
-    const gx: c_int = std.math.cast(c_int, tgs * 128) orelse return error.ShapeOverflow;
-    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), 16)) orelse return error.ShapeOverflow;
-    var cfg: api.KernelConfig = .{
-        .grid = .{ gx, gy, 1 },
-        .group = .{ 128, 1, 1 },
-    };
-    try cfg.addOutput(&.{ rows, n0 }, out_dtype);
-    try cfg.addOutput(&.{ rows, n1 }, out_dtype);
-    try cfg.addOutput(&.{ rows, n2 }, out_dtype);
-    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
-    const mk = try getKernel(
-        &k_nax_kpar_f16_bn16_shared3,
-        "sushi_qad_nax_kpar_f16_n16_shared3",
-        &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off", "w2_pk", "w2_sc", "w2_off" },
-        &.{ "y0", "y1", "y2" },
-        "x_shape w0_pk_shape w1_pk_shape w2_pk_shape",
-    );
-    return api.launch3(mk, &.{
-        x2,
-        weights[0].weight_packed,
-        weights[0].weight_scale,
-        weights[0].weight_offset,
-        weights[1].weight_packed,
-        weights[1].weight_scale,
-        weights[1].weight_offset,
-        weights[2].weight_packed,
-        weights[2].weight_scale,
-        weights[2].weight_offset,
     }, &cfg);
 }
 
@@ -1612,19 +1554,6 @@ test "qad_int4: all 9 GPU kernels parity vs CPU FP64 across M=1,4,8,16,32,128 an
             defer api.free(y_a8);
             const m_a8 = try evalMetrics(al, y_a8, ref8);
             try testing.expect(m_a8.rmse < 5.0e-4 and m_a8.cossim >= 0.999999);
-        }
-        for ([_]usize{ 2, 3, 4 }) |mr| {
-            const act = try makeSyntheticAct(al, &.{ @intCast(mr), @intCast(k) }, .bfloat16, 0xB200 + n + mr);
-            defer {
-                api.free(act.arr);
-                al.free(act.host);
-            }
-            const ref16 = try cpuRefQadFp64(al, act.host, wt, mr, false, false);
-            defer al.free(ref16);
-            const y_mr = try launchGemvMr4U4(act.arr, wt.w, @intCast(mr), .float32);
-            defer api.free(y_mr);
-            const m_mr = try evalMetrics(al, y_mr, ref16);
-            try testing.expect(m_mr.rmse < 5.0e-4 and m_mr.cossim >= 0.999999);
         }
 
         // 2. Auto-dispatched matmul across M=1,4,8,16,32,128 for w4a8, w4a16, hybrid (f16 -> f16 and bf16 -> f32).

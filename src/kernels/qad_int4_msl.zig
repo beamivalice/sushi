@@ -231,86 +231,7 @@ pub const GEMV_M1_NR2_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 2b. M=2..4 (and non-NAX multi-row) W4A16 Multi-Row GEMV NR=1, 16B uint4 (0 B TG, 0 barriers, ~63 GPR) ──
-
-pub const GEMV_MR4_U4_SOURCE: [:0]const u8 =
-    \\const uint M = uint(x_shape[0]);
-    \\const uint K = uint(x_shape[1]);
-    \\const uint N = uint(w_pk_shape[0]);
-    \\const uint KG = K >> 8u;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint n0 = threadgroup_position_in_grid.x * 4u + sg;
-    \\const uint m0 = threadgroup_position_in_grid.y * 4u;
-    \\if (n0 >= N || m0 >= M) return;
-    \\const uint ml = min(4u, M - m0);
-    \\
-    \\const size_t k_half = K >> 1u;
-    \\const device uint4* w0 = (const device uint4*)(w_pk + (size_t)n0 * k_half);
-    \\const device half* sc0 = w_sc + (size_t)n0 * KG;
-    \\const device half* of0 = w_off + (size_t)n0 * KG;
-    \\const uint g_off = lane >> 3u;
-    \\const uint sub = lane & 7u;
-    \\
-    \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    \\#pragma clang loop unroll(disable)
-    \\for (uint gb = 0u; gb < KG; gb += 4u) {
-    \\  const uint g = gb + g_off;
-    \\  if (g < KG) {
-    \\    const uint idx = g * 8u + sub;
-    \\    const uint4 pk = w0[idx];
-    \\    const uint k_base = idx * 32u;
-    \\    const float sv = float(sc0[g]);
-    \\    const float ov = float(of0[g]);
-    \\    for (uint i = 0u; i < 4u; ++i) {
-    \\      const uint p = (i < 2u) ? ((i == 0u) ? pk.x : pk.y) : ((i == 2u) ? pk.z : pk.w);
-    \\      const float4 wq0 = (qad_unpack_u4x4_f4(ushort(p & 0xFFFFu)) + float4(ov)) * sv;
-    \\      const float4 wq1 = (qad_unpack_u4x4_f4(ushort(p >> 16u)) + float4(ov)) * sv;
-    \\      const uint k_off = k_base + i * 8u;
-    \\      {
-    \\        const uint4 raw = *(const device uint4*)(x + (size_t)m0 * K + k_off);
-    \\        const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\        const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\        a0 += dot(float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])), wq0) +
-    \\              dot(float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])), wq1);
-    \\      }
-    \\      if (ml > 1u) {
-    \\        const uint4 raw = *(const device uint4*)(x + (size_t)(m0 + 1u) * K + k_off);
-    \\        const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\        const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\        a1 += dot(float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])), wq0) +
-    \\              dot(float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])), wq1);
-    \\      }
-    \\      if (ml > 2u) {
-    \\        const uint4 raw = *(const device uint4*)(x + (size_t)(m0 + 2u) * K + k_off);
-    \\        const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\        const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\        a2 += dot(float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])), wq0) +
-    \\              dot(float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])), wq1);
-    \\      }
-    \\      if (ml > 3u) {
-    \\        const uint4 raw = *(const device uint4*)(x + (size_t)(m0 + 3u) * K + k_off);
-    \\        const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\        const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\        a3 += dot(float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])), wq0) +
-    \\              dot(float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])), wq1);
-    \\      }
-    \\    }
-    \\  }
-    \\}
-    \\const float y0 = simd_sum(a0);
-    \\const float y1 = (ml > 1u) ? simd_sum(a1) : 0.0f;
-    \\const float y2 = (ml > 2u) ? simd_sum(a2) : 0.0f;
-    \\const float y3 = (ml > 3u) ? simd_sum(a3) : 0.0f;
-    \\if (lane == 0u) {
-    \\  sushi_fc_st(y, (size_t)(m0 + 0u) * N + n0, y0, OT_DT);
-    \\  if (ml > 1u) sushi_fc_st(y, (size_t)(m0 + 1u) * N + n0, y1, OT_DT);
-    \\  if (ml > 2u) sushi_fc_st(y, (size_t)(m0 + 2u) * N + n0, y2, OT_DT);
-    \\  if (ml > 3u) sushi_fc_st(y, (size_t)(m0 + 3u) * N + n0, y3, OT_DT);
-    \\}
-;
-
-// ── 2c. Fused 2-way & 4-way Shared-Input M=1 W4A16 GEMV NR=2 (0 B TG, 0 barriers, ~42 GPR) ──
+// ── 2b. Fused 2-way, 3-way, SwiGLU & 4-way Shared-Input M=1 W4A16 GEMV NR=2 (0 B TG, 0 barriers, ~42 GPR) ──
 
 pub const GEMV_M1_NR2_SHARED2_SOURCE: [:0]const u8 =
     \\const uint M = uint(x_shape[0]);
@@ -969,38 +890,6 @@ pub const NAX_KPAR_F16_BN16_SHARED2_SOURCE: [:0]const u8 =
     \\uint N, local_tgx;
     \\if (tgx < tg0) { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
     \\else           { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint n0 = local_tgx * 16u;
-    \\if (n0 >= N) return;
-    \\const uint m_base = m_block;
-    \\
-++ NAX_KPAR_F16_BN16_BODY;
-
-pub const NAX_KPAR_F16_BN16_SHARED3_SOURCE: [:0]const u8 =
-    \\threadgroup float4 scratch[128];
-    \\const uint M = uint(x_shape[0]);
-    \\const uint K = uint(x_shape[1]);
-    \\const uint KG = K >> 8u;
-    \\const uint m_block = threadgroup_position_in_grid.y * 16u;
-    \\if (m_block >= M) return;
-    \\const uint n0_a = uint(w0_pk_shape[0]);
-    \\const uint n1_a = uint(w1_pk_shape[0]);
-    \\const uint n2_a = uint(w2_pk_shape[0]);
-    \\const uint tg0 = (n0_a + 15u) >> 4u;
-    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
-    \\const uint tg2 = tg1 + ((n2_a + 15u) >> 4u);
-    \\const uint tgx = threadgroup_position_in_grid.x;
-    \\if (tgx >= tg2) return;
-    \\
-    \\const device uint8_t* w_pk;
-    \\const device half* w_sc;
-    \\const device half* w_off;
-    \\device uint8_t* y_out;
-    \\uint N, local_tgx;
-    \\if (tgx < tg0)      { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
-    \\else if (tgx < tg1) { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
-    \\else                { w_pk = w2_pk; w_sc = w2_sc; w_off = w2_off; y_out = y2; N = n2_a; local_tgx = tgx - tg1; }
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint n0 = local_tgx * 16u;
@@ -2461,22 +2350,6 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
     },
     .{
-        .name = "sushi_qad_gemv_mr4_u4",
-        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
-        .source = if (custom.is_codegen) GEMV_MR4_U4_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .param = "T" } },
-            .{ .name = "w_pk", .ty = .{ .fixed = .uint8 } },
-            .{ .name = "w_sc", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
-        },
-        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
-            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
-        },
-    },
-    .{
         .name = "sushi_qad_gemv_m1_nr2_shared2",
         .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
         .source = if (custom.is_codegen) GEMV_M1_NR2_SHARED2_SOURCE else "",
@@ -2693,33 +2566,6 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         .outputs = &.{
             .{ .name = "y0", .ty = .{ .param = "OT" } },
             .{ .name = "y1", .ty = .{ .param = "OT" } },
-        },
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
-            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
-        },
-    },
-    .{
-        .name = "sushi_qad_nax_kpar_f16_n16_shared3",
-        .nax = true,
-        .header = if (custom.is_codegen) QAD_NAX_HEADER else "",
-        .source = if (custom.is_codegen) NAX_KPAR_F16_BN16_SHARED3_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .param = "T" } },
-            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
-            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
-            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w2_pk", .ty = .{ .fixed = .uint8 } },
-            .{ .name = "w2_sc", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w2_off", .ty = .{ .fixed = .float16 } },
-        },
-        .outputs = &.{
-            .{ .name = "y0", .ty = .{ .param = "OT" } },
-            .{ .name = "y1", .ty = .{ .param = "OT" } },
-            .{ .name = "y2", .ty = .{ .param = "OT" } },
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },

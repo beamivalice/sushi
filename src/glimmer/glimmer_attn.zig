@@ -24,7 +24,6 @@ var k_post_norm_add_rmsnorm: ?api.Kernel = null;
 var k_post_norm_add_rmsnorm_quant_a8: ?api.Kernel = null;
 var k_qknorm_rope: ?api.Kernel = null;
 var k_qknorm_rope_kv_write: ?api.Kernel = null;
-var k_gate_mul: ?api.Kernel = null;
 var k_swiglu: ?api.Kernel = null;
 var k_swiglu_quant_a8: ?api.Kernel = null;
 var k_softcap: ?api.Kernel = null;
@@ -390,16 +389,6 @@ fn elemGrid8(n: usize) !struct { grid: [3]c_int, group: [3]c_int } {
     const tg: c_int = 256;
     const gx: c_int = std.math.cast(c_int, @divTrunc(groups8 + tg - 1, tg) * tg) orelse return error.TensorShape;
     return .{ .grid = .{ @max(gx, tg), 1, 1 }, .group = .{ tg, 1, 1 } };
-}
-
-pub fn gateMul(attn: Arr, gate: Arr) !Arr {
-    const sh = api.getShape(attn);
-    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
-    const g = try elemGrid8(api.size(attn));
-    var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
-    try cfg.addOutput(sh, .bfloat16);
-    const mk = try getKernel(&k_gate_mul, "sushi_glimmer_gate_mul", &.{ "attn", "gate" }, &.{"out"}, "attn_shape");
-    return api.launch1(mk, &.{ attn, gate }, &cfg);
 }
 
 pub fn swiglu(gate: Arr, up: Arr) !Arr {
@@ -1502,7 +1491,7 @@ test "glimmer_attn: fused qknormRopeKvWrite matches separate qknormRope + swaWri
     try testing.expectEqualSlices(f32, try api.data(f32, q_ref_f32), try api.data(f32, q_multi_f32));
 }
 
-test "glimmer_attn: fused HAS_GATE matches separate attention + gateMul (non-split + split-K, NAX + simdOnly)" {
+test "glimmer_attn: fused HAS_GATE matches separate attention * sigmoid(gate) (non-split + split-K, NAX + simdOnly)" {
     try api.requireGpu();
     const scope = api.enter(api.stream());
     defer scope.end();
@@ -1541,20 +1530,24 @@ test "glimmer_attn: fused HAS_GATE matches separate attention + gateMul (non-spl
     defer api.free(g_cache);
     try globalWrite(k_buf.arr, v_buf.arr, pos_arr, g_cache, .bf16);
 
+    const ref_host = try al.alloc(f32, 2 * hq * d);
+    defer al.free(ref_host);
     for ([_]bool{ false, true }) |force_simd| {
         const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
         defer if (dev_scope) |ds| ds.end();
         for ([_]usize{ 32, k_len - 2 }) |p0| {
             const un = try attention(q_buf.arr, g_cache, p0, hkv, false, 0, 0, .bf16);
             defer api.free(un);
-            const ref = try gateMul(un, g_buf.arr);
-            defer api.free(ref);
-            const ref_f32 = try api.astype(ref, .float32);
-            defer api.free(ref_f32);
+            const un_f32 = try api.astype(un, .float32);
+            defer api.free(un_f32);
+            const un_data = try api.data(f32, un_f32);
+            for (un_data, g_buf.host, 0..) |av, gv, idx| {
+                ref_host[idx] = av * (1.0 / (1.0 + @exp(-gv)));
+            }
 
             const fused = try attentionGated(q_buf.arr, g_buf.arr, g_cache, p0, hkv, false, 0, 0, .bf16);
             defer api.free(fused);
-            try checkCosRmse(fused, try api.data(f32, ref_f32), 5e-3, 0.9999);
+            try checkCosRmse(fused, ref_host, 5e-3, 0.9999);
         }
     }
 }
