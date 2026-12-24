@@ -2706,6 +2706,7 @@ fn normalizeRgbFramesToVideo(
     const rh = rs.h;
     const rw = rs.w;
     const C: u32 = 3;
+    if (rh % vp.patch != 0 or rw % vp.patch != 0) return .unreadable;
     const gh = rh / vp.patch;
     const gw = rw / vp.patch;
     if (gh == 0 or gw == 0) return .unreadable;
@@ -2716,7 +2717,8 @@ fn normalizeRgbFramesToVideo(
     if (output_pixels > remaining_output_pixels) return .pixel_budget_exceeded;
 
     const frame_rgb_len = std.math.mul(usize, std.math.mul(usize, h, w) catch return .unreadable, C) catch return .unreadable;
-    if (rgb_all.len < frame_rgb_len * n_frames) return .unreadable;
+    const need_rgb_all = std.math.mul(usize, frame_rgb_len, n_frames) catch return .unreadable;
+    if (rgb_all.len < need_rgb_all) return .unreadable;
 
     const packs_group = arch_media.packsVideoGroup(vp);
     const direct_chw = !packs_group and arch_media.decodesItself(vp);
@@ -2975,6 +2977,7 @@ fn decodeVideoUrlContentChecked(
     const rh = rs.h;
     const rw = rs.w;
     const C: u32 = 3;
+    if (rh % vp.patch != 0 or rw % vp.patch != 0) return .unreadable;
     const gh = rh / vp.patch;
     const gw = rw / vp.patch;
     if (gh == 0 or gw == 0) return .unreadable;
@@ -5343,4 +5346,114 @@ test "request_media: placeRequestMediaTarget accepts null tokenizer, addAudio re
     defer rm.allocator = a;
     rm.addAudio(slot, "AAAAAA==", .{ .list = "messages", .index = 0 });
     try std.testing.expect(rm.fault != null);
+}
+
+test "packed-video media pipeline: header plan parity, interleaved multi-image/video placement, tiny fps safety, and billing" {
+    const a = std.testing.allocator;
+    const cfg = arch_media.testConfig("muse_glimmer") orelse return;
+    const vp = visionPreprocFromConfig(&cfg);
+    try std.testing.expect(arch_media.modeNamed("glimmer") == vp.mode);
+    try std.testing.expect(arch_media.packsVideoGroup(vp));
+    try std.testing.expect(arch_media.hasVideo(vp));
+
+    // 1. Header plan matches full decode across 1x1, extreme aspect ratios, and HD.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 224, 224 }, .{ 476, 56 }, .{ 100, 3 }, .{ 3, 100 } }) |sz| {
+        const url = try testPngUrl(a, sz[0], sz[1]);
+        defer a.free(url);
+        const b64 = url[std.mem.indexOf(u8, url, ";base64,").? + 8 ..];
+        const eager = parseImageUrlContent(a, url, vp) orelse return error.DecodeFailed;
+        defer a.free(eager.pixels);
+        const lazy = planEncodedImage(a, b64, vp) orelse return error.DecodeFailed;
+        defer a.free(lazy.pixels);
+        try std.testing.expectEqual(eager.width, lazy.width);
+        try std.testing.expectEqual(eager.height, lazy.height);
+        try std.testing.expectEqual(eager.grid_h, lazy.grid_h);
+        try std.testing.expectEqual(eager.grid_w, lazy.grid_w);
+        try std.testing.expectEqual(
+            arch_media.imageRows(&cfg, vp.merge, eager.grid_h, eager.grid_w),
+            arch_media.imageRows(&cfg, vp.merge, lazy.grid_h, lazy.grid_w),
+        );
+    }
+
+    // 2. Multi-image + multi-video interleaved request (including tiny fps: 1e-200) parses, places,
+    //    keys for prefix cache, and matches skippedMedia row accounting without error or 500 crash.
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ test_png_0 ++ "\"}}," ++
+        "{\"type\":\"video_url\",\"video_url\":{\"fps\":1e-200,\"frames\":[\"" ++ test_png_0 ++ "\",\"" ++ test_png_1 ++ "\",\"" ++ test_png_2 ++ "\"]}}," ++
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ test_png_1 ++ "\"}}," ++
+        "{\"type\":\"video_url\",\"video_url\":{\"fps\":2,\"frames\":[\"" ++ test_png_2 ++ "\",\"" ++ test_png_0 ++ "\"]}}," ++
+        "{\"type\":\"text\",\"text\":\"describe all\"}" ++
+        "]}]}";
+    const parsed = try request_parse.parseSpelled(a, body);
+    defer parsed.deinit();
+    var wire = WireMessages.init(a);
+    defer wire.deinit();
+    try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
+    try std.testing.expect(wire.media.refusal() == null);
+    try std.testing.expectEqual(@as(usize, 1), wire.messages.items.len);
+    const msg = wire.messages.items[0];
+    try std.testing.expectEqual(@as(usize, 2), msg.images.?.len);
+    try std.testing.expectEqual(@as(usize, 2), msg.videos.?.len);
+    // 3 frames -> grid_t=2 (odd tail padded); 2 frames -> grid_t=1.
+    try std.testing.expectEqual(@as(u32, 2), msg.videos.?[0].grid_t);
+    try std.testing.expectEqual(@as(u32, 1), msg.videos.?[1].grid_t);
+
+    var flat = try flattenMedia(a, wire.messages.items);
+    defer flat.deinit(a);
+    try std.testing.expectEqualSlices(chat_mod.MediaPart.Kind, &.{ .image, .video, .image, .video }, flat.order);
+
+    const img_tok = cfg.image_token_id;
+    const vid_tok = cfg.video_token_id;
+    const raw_ids = [_]u32{ 10, img_tok, vid_tok, img_tok, vid_tok, 20 };
+    var placed = try placeMedia(a, &raw_ids, &cfg, flat.images, flat.videos, flat.order, null);
+    defer placed.deinit(a);
+
+    // Count actual placeholder tokens emitted in placed.ids: must equal placed.rows exactly!
+    var actual_img_toks: usize = 0;
+    var actual_vid_toks: usize = 0;
+    for (placed.ids) |tok| {
+        if (tok == img_tok) actual_img_toks += 1;
+        if (tok == vid_tok) actual_vid_toks += 1;
+    }
+    try std.testing.expectEqual(placed.rows, actual_img_toks + actual_vid_toks);
+    try std.testing.expectEqual(@as(usize, 4), placed.items.len);
+    try std.testing.expectEqual(chat_mod.MediaPart.Kind.image, placed.items[0].kind);
+    try std.testing.expectEqual(chat_mod.MediaPart.Kind.video, placed.items[1].kind);
+    try std.testing.expectEqual(chat_mod.MediaPart.Kind.image, placed.items[2].kind);
+    try std.testing.expectEqual(chat_mod.MediaPart.Kind.video, placed.items[3].kind);
+
+    // Prefix-cache skip accounting across interleaved blocks.
+    var blocks: [4]vision_queue.MediaBlock = undefined;
+    for (placed.items, &blocks) |it, *b| b.* = .{ .kind = it.kind, .rows = it.rows };
+    const skip_after_2 = vision_queue.skippedMedia(&blocks, blocks[0].rows + blocks[1].rows);
+    try std.testing.expectEqual(@as(usize, 2), skip_after_2.blocks);
+    try std.testing.expectEqual(@as(usize, 1), skip_after_2.images);
+    try std.testing.expectEqual(@as(usize, 1), skip_after_2.videos);
+    try std.testing.expectEqual(blocks[0].rows + blocks[1].rows, skip_after_2.rows);
+
+    // Partial-block restore (mid-video) must NOT skip the partially covered video block.
+    const skip_mid = vision_queue.skippedMedia(&blocks, blocks[0].rows + blocks[1].rows - 1);
+    try std.testing.expectEqual(@as(usize, 1), skip_mid.blocks);
+    try std.testing.expectEqual(@as(usize, 1), skip_mid.images);
+    try std.testing.expectEqual(@as(usize, 0), skip_mid.videos);
+
+    // Content-addressed chain keys over undecoded Glimmer images + packed BF16 videos succeed.
+    var bad: usize = 0;
+    const chain = try keyMedia(a, &cfg, placed.items, flat.images, flat.videos, &bad);
+    defer a.free(chain);
+    try std.testing.expectEqual(@as(usize, 4), chain.len);
+    for (chain, placed.items) |span, it| {
+        try std.testing.expectEqual(it.start, span.start);
+        try std.testing.expectEqual(it.token_len, span.len);
+        try std.testing.expect(span.key != 0);
+    }
+
+    // Largest-image encode bill covers extreme aspect ratios admitted by Glimmer.
+    const reserve = arch_media.largestImageEncodeBytes(&cfg);
+    for ([_][2]u32{ .{ 1, 1 }, .{ 1920, 1080 }, .{ 16384, 1 }, .{ 1, 16384 }, .{ 8192, 8192 } }) |s| {
+        const plan = arch_media.planImage(vp, s[0], s[1]).?;
+        const img = [_]chat_mod.ImageData{.{ .pixels = "", .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w }};
+        const rows = arch_media.imageRows(&cfg, vp.merge, plan.grid_h, plan.grid_w);
+        try std.testing.expect(visionEncodeBill(&cfg, &img, &.{}, rows).bytes <= reserve);
+    }
 }

@@ -351,8 +351,10 @@ test "at most one arch claims a parsed config, whatever the claim order" {
         const config = try model_parse.parseConfigFromJson(std.testing.allocator, doc);
         try std.testing.expect(claimCount(&config) <= 1);
     }
-    const dsv = testConfig("deepseek_v41") orelse return;
-    try std.testing.expect(claimCount(&dsv) <= 1);
+    const dsv = testConfig("deepseek_v41");
+    if (dsv) |c| try std.testing.expect(claimCount(&c) <= 1);
+    const glim = testConfig("muse_glimmer");
+    if (glim) |c| try std.testing.expectEqual(@as(usize, 1), claimCount(&c));
 }
 
 fn claimCount(config: *const model.ModelConfig) usize {

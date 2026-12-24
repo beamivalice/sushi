@@ -81,7 +81,7 @@ pub const MediaEncode = struct {
         for (self.videos, self.vids) |vid, *v| v.* = .{ .pixels = vid.pixels, .grid_t = vid.grid_t, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
         self.order = try allocator.alloc(chat_mod.MediaPart.Kind, blocks.len);
         for (blocks, self.order) |b, *k| k.* = b.kind;
-        const cfg = target.config.?;
+        const cfg = target.config orelse return error.VisionEncoderNotLoaded;
         self.req.images = self.pix;
         self.req.videos = self.vids;
         self.req.order = self.order;
@@ -136,7 +136,6 @@ pub const MediaEncode = struct {
             encoded = true;
             return .{ .embeddings = null, .skipped_rows = self.skip.rows };
         }
-        const cfg = req.model.config.?;
         if (req.errorName()) |name| {
             if (std.mem.eql(u8, name, encode_cancelled_error)) return error.Cancelled;
             if (std.mem.eql(u8, name, image_undecodable_error)) {
@@ -146,7 +145,10 @@ pub const MediaEncode = struct {
             // A refusal for memory is the request's own 503, as a prefill's is.
             if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
             if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
-            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.ctx.vision.fit_fault) |f| media_state.VisionHooks.callFitFault(f, cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
+            const fit = if (std.mem.eql(u8, name, vision_headroom_error))
+                (if (req.model.config) |cfg| (if (self.ctx.vision.fit_fault) |f| media_state.VisionHooks.callFitFault(f, cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null)
+            else
+                null;
             refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
             return error.MediaRefused;
         }
@@ -443,9 +445,11 @@ pub const ImageDecodeWindow = struct {
 /// and yields [1, N/merge², hidden].
 fn encodeImageBlock(vision_enc: *VisionEncoder, img: VisionImagePixels) !mlx.mlx_array {
     if (@import("build_options").test_seams) if (vision_block_test_hook) |hook| return hook(img);
-    if (img.grid_h > 0) {
+    if (img.grid_h > 0 and img.grid_w > 0) {
         const n: usize = @as(usize, img.grid_h) * img.grid_w;
-        const feat: usize = (img.pixels.len / 4) / n;
+        const stride = std.math.mul(usize, n, 4) catch return error.InvalidVisionPatches;
+        if (img.pixels.len == 0 or img.pixels.len % stride != 0) return error.InvalidVisionPatches;
+        const feat: usize = img.pixels.len / stride;
         const shape = [_]c_int{ @intCast(n), @intCast(feat) };
         const pixel_arr = blk: {
             const host = mlx.engine.enter(vision_enc.s);
@@ -461,11 +465,16 @@ fn encodeImageBlock(vision_enc: *VisionEncoder, img: VisionImagePixels) !mlx.mlx
 /// Temporal-patch group `t` of a video through the tower. A group never attends to another (`cu_seqlens` cut at
 /// group edges), so the groups' rows joined in order are the whole video's, and only one group's patches are uploaded.
 fn encodeVideoGroup(vision_enc: *VisionEncoder, vid: VisionVideoPixels, t: u32) !mlx.mlx_array {
+    if (vid.grid_t == 0 or vid.pixels.len == 0 or vid.pixels.len % vid.grid_t != 0) return error.InvalidVisionPatches;
     const bytes = vid.pixels.len / vid.grid_t;
     const group = VisionVideoPixels{ .pixels = vid.pixels[t * bytes ..][0..bytes], .grid_t = 1, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
     if (@import("build_options").test_seams) if (video_group_test_hook) |hook| return hook(group);
     const n: usize = @as(usize, group.grid_h) * group.grid_w;
-    const shape = [_]c_int{ @intCast(n), @intCast((bytes / 4) / n) };
+    if (n == 0) return error.InvalidVisionPatches;
+    const stride = std.math.mul(usize, n, 4) catch return error.InvalidVisionPatches;
+    if (bytes % stride != 0) return error.InvalidVisionPatches;
+    const feat: usize = bytes / stride;
+    const shape = [_]c_int{ @intCast(n), @intCast(feat) };
     const pixel_arr = blk: {
         const host = mlx.engine.enter(vision_enc.s);
         defer host.end();
@@ -716,6 +725,10 @@ pub const EncodeRun = struct {
                 return image_undecodable_error;
             };
             defer self.window.release(self.next_image);
+            if (im.undecoded and im.grid_h > 0 and im.grid_w > 0 and (px.grid_h != im.grid_h or px.grid_w != im.grid_w)) {
+                req.failed_image = self.next_image;
+                return image_undecodable_error;
+            }
             if (allow_cache and vision_enc.emb_cache.max_bytes > 0) {
                 const use_raw = raw_key != null and px.grid_h == im.grid_h and px.grid_w == im.grid_w;
                 const key = if (use_raw) raw_key.? else vision_emb_cache.keyDecoded(px.grid_h, px.grid_w, px.pixels);
@@ -749,6 +762,7 @@ pub const EncodeRun = struct {
         } else blk: {
             const vid = req.videos[self.next_video];
             if (self.media) |*md| {
+                if (vid.grid_t == 0 or vid.pixels.len == 0 or vid.pixels.len % vid.grid_t != 0) return "InvalidVisionPatches";
                 const bytes = vid.pixels.len / vid.grid_t;
                 const group_pixels = vid.pixels[self.group * bytes ..][0..bytes];
                 const cfg = req.model.config.?;
@@ -1096,4 +1110,71 @@ test "vision_queue: finishVisionRequest preserves OutOfMemory and Cancelled even
 
     finishVisionRequest(enc.ctx, &enc.req, encode_cancelled_error);
     try @import("test_expect.zig").expectError(error.Cancelled, enc.finish(&refusal));
+}
+
+test "vision_queue: undecoded grid mismatch returns 400 image_undecodable_error and ragged video fails cleanly" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Probe = struct {
+        fn decodeMismatch(allocator: std.mem.Allocator, _: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
+            const px = allocator.dupe(u8, "abcd") catch return null;
+            // Planned grid was 4x4, but decoded payload produced 2x2.
+            return .{ .pixels = px, .width = 28, .height = 28, .grid_h = 2, .grid_w = 2 };
+        }
+        fn noopImg(_: VisionImagePixels) anyerror!mlx.mlx_array {
+            return error.ShouldNotRunTower;
+        }
+        fn noopVid(_: VisionVideoPixels) anyerror!mlx.mlx_array {
+            return error.ShouldNotRunTower;
+        }
+    };
+
+    const sch = EncodeContext{
+        .allocator = testing.allocator,
+        .io = io,
+        .vision = .{ .image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decodeMismatch) },
+    };
+    var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_patch = 14, .qv_temporal_patch = 2 };
+    var encoder = VisionEncoder{ .allocator = testing.allocator, .s = mlx.engine.stream() };
+    const model = EncodeTarget{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = @ptrCast(@alignCast(&encoder)),
+    };
+
+    vision_block_test_hook = Probe.noopImg;
+    video_group_test_hook = Probe.noopVid;
+    defer {
+        vision_block_test_hook = null;
+        video_group_test_hook = null;
+    }
+
+    // 1. Decoded grid mismatch must refuse as 400 (non-server_error) before invoking the tower.
+    const imgs = [_]chat_mod.ImageData{
+        .{ .pixels = "raw-bytes", .width = 56, .height = 56, .grid_h = 4, .grid_w = 4, .undecoded = true },
+    };
+    const img_blocks = [_]MediaBlock{.{ .kind = .image, .rows = 4 }};
+    const img_media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &img_blocks };
+    var refusal: ?MediaRefusal = null;
+    var enc: MediaEncode = undefined;
+    try enc.begin(&sch, &model, &img_media, 0, .{});
+    defer enc.end();
+    while (enc.step() == .more) {}
+    try @import("test_expect.zig").expectError(error.MediaRefused, enc.finish(&refusal));
+    try testing.expect(refusal != null);
+    try testing.expect(!refusal.?.server_error);
+
+    // 2. Ragged video pixel buffer (len % grid_t != 0) must fail cleanly instead of silently slicing.
+    const vids = [_]chat_mod.VideoData{
+        .{ .pixels = "12345", .grid_t = 2, .grid_h = 4, .grid_w = 4 },
+    };
+    const vid_blocks = [_]MediaBlock{.{ .kind = .video, .rows = 2 }};
+    const vid_media = DeferredMedia{ .allocator = testing.allocator, .images = &.{}, .videos = &vids, .blocks = &vid_blocks };
+    var vid_refusal: ?MediaRefusal = null;
+    var venc: MediaEncode = undefined;
+    try venc.begin(&sch, &model, &vid_media, 0, .{});
+    defer venc.end();
+    while (venc.step() == .more) {}
+    try @import("test_expect.zig").expectError(error.MediaRefused, venc.finish(&vid_refusal));
+    try testing.expect(vid_refusal != null);
+    try testing.expect(std.mem.indexOf(u8, vid_refusal.?.text(), "InvalidVisionPatches") != null);
 }
