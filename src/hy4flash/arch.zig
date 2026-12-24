@@ -31,8 +31,8 @@ pub const Ctx = @import("hy4_state.zig").Ctx;
 pub const packs = struct { // slot:packs
     pub const product = "Hy4.1-Flash";
     pub const aliases = [_]@import("../arch/config.zig").Alias{
-        .{ .name = "hy4.1-flash", .tag = "4bpw", .repo = "beamster/Hy4.1-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96 },
-        .{ .name = "hy4.1-flash", .tag = "2.25bpw", .repo = "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw", .tier_gb = 64, .recommend_gb = 48 },
+        .{ .name = "hy4.1-flash", .tag = "2.25bpw", .repo = "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw", .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
+        .{ .name = "hy4.1-flash", .tag = "4bpw", .repo = "beamster/Hy4.1-Flash-Sushi-STQ", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams_experts = true },
     };
 };
 
