@@ -1,7 +1,7 @@
 //! Pure-MSL kernel specifications for Muse-Glimmer-1.5 (`sushi.metallib`).
 //! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
 //!
-//! All 13 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
+//! All 15 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
 //! (max `5,184 B` in `sushi_glimmer_attn_nax`).
 const custom = @import("../tensor/metallib_custom.zig");
 const KernelSpec = custom.KernelSpec;
@@ -1159,6 +1159,376 @@ pub const qknorm_rope_kv_write_spec: KernelSpec = .{
     ,
 };
 
+// ── 13. Fused SwiGLU + Dynamic Per-Token Symmetric INT8 Quant + Per-256 xsum ──
+// Matches sushi_glimmer_swiglu + sushi_qad_quant_a8_per_tok bit-for-bit, zero DRAM round-trip of BF16 mlp_act.
+// 512 threads/TG (16 SGs), 64 B TG SRAM. For KG <= 80 (K <= 20480, covers K=19968), caches silu(gate)*up in
+// 5 uint4 registers/thread (1 DRAM read of gate/up, 1 exp() pass, Alloca=0B); falls back to 2-pass for KG > 80.
+
+pub const swiglu_quant_a8_spec: KernelSpec = .{
+    .name = "sushi_glimmer_swiglu_quant_a8",
+    .inputs = &.{ inp("gate", .bfloat16), inp("up", .bfloat16) },
+    .outputs = &.{ outp("xq", .int8), outp("xs", .float16), outp("xsum", .float32) },
+    .source =
+    \\const uint M = uint(gate_shape[0]);
+    \\const uint K = uint(gate_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\device int8_t* xqr = xq + size_t(row) * size_t(K);
+    \\device float* xsr = xsum + size_t(row) * size_t(KG);
+    \\if (row >= M) {
+    \\    for (uint k = tid * 8u; k < K; k += 512u * 8u)
+    \\        *reinterpret_cast<device uint2*>(xqr + k) = uint2(0u);
+    \\    for (uint g = tid; g < KG; g += 512u)
+    \\        xsr[g] = 0.0f;
+    \\    if (tid == 0u) xs[row] = half(0.0h);
+    \\    return;
+    \\}
+    \\const device bfloat16_t* gr = gate + size_t(row) * size_t(K);
+    \\const device bfloat16_t* ur = up + size_t(row) * size_t(K);
+    \\threadgroup uint sg_max[16];
+    \\if (KG <= 80u) {
+    \\    uint4 vc[5];
+    \\    uint local_max_bits = 0u;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint it = 0u; it < 5u; ++it) {
+    \\        const uint g = sg + it * 16u;
+    \\        vc[it] = uint4(0u);
+    \\        if (g < KG) {
+    \\            const uint k = g * 256u + lane * 8u;
+    \\            const uint4 graw = *reinterpret_cast<const device uint4*>(gr + k);
+    \\            const uint4 uraw = *reinterpret_cast<const device uint4*>(ur + k);
+    \\            const float4 glo = float4(as_type<bfloat4>(graw.xy));
+    \\            const float4 ghi = float4(as_type<bfloat4>(graw.zw));
+    \\            const float4 ulo = float4(as_type<bfloat4>(uraw.xy));
+    \\            const float4 uhi = float4(as_type<bfloat4>(uraw.zw));
+    \\            const bfloat4 slo = bfloat4(glo / (1.0f + precise::exp(-glo)));
+    \\            const bfloat4 shi = bfloat4(ghi / (1.0f + precise::exp(-ghi)));
+    \\            const bfloat4 olo = bfloat4(float4(slo) * ulo);
+    \\            const bfloat4 ohi = bfloat4(float4(shi) * uhi);
+    \\            vc[it] = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
+    \\            const float4 f0 = float4(olo);
+    \\            const float4 f1 = float4(ohi);
+    \\            const uint4 ab = max(as_type<uint4>(f0) & 0x7FFFFFFFu, as_type<uint4>(f1) & 0x7FFFFFFFu);
+    \\            local_max_bits = max(local_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    \\        }
+    \\    }
+    \\    const uint sm = simd_max(local_max_bits);
+    \\    if (lane == 0u) sg_max[sg] = sm;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint m0 = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    \\    const uint m1 = max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7]));
+    \\    const uint m2 = max(max(sg_max[8], sg_max[9]), max(sg_max[10], sg_max[11]));
+    \\    const uint m3 = max(max(sg_max[12], sg_max[13]), max(sg_max[14], sg_max[15]));
+    \\    const uint amax_bits = max(max(m0, m1), max(m2, m3));
+    \\    if (amax_bits > 0x7F800000u) {
+    \\        for (uint k = tid * 8u; k < K; k += 512u * 8u)
+    \\            *reinterpret_cast<device uint2*>(xqr + k) = uint2(0u);
+    \\        for (uint g = tid; g < KG; g += 512u)
+    \\            xsr[g] = 0.0f;
+    \\        if (tid == 0u) xs[row] = as_type<half>(ushort(0x7E00u));
+    \\        return;
+    \\    }
+    \\    const float amax = as_type<float>(amax_bits);
+    \\    const half scale_h = half(clamp(amax / 127.0f, 0x1p-24f, 65504.0f));
+    \\    const float inv_s = 1.0f / float(scale_h);
+    \\    if (tid == 0u) xs[row] = scale_h;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint it = 0u; it < 5u; ++it) {
+    \\        const uint g = sg + it * 16u;
+    \\        if (g < KG) {
+    \\            const uint k = g * 256u + lane * 8u;
+    \\            const uint4 raw = vc[it];
+    \\            const float4 f0 = float4(as_type<bfloat4>(raw.xy)) * inv_s;
+    \\            const float4 f1 = float4(as_type<bfloat4>(raw.zw)) * inv_s;
+    \\            const int4 q0 = int4(clamp(rint(f0), float4(-127.0f), float4(127.0f)));
+    \\            const int4 q1 = int4(clamp(rint(f1), float4(-127.0f), float4(127.0f)));
+    \\            *reinterpret_cast<device uint2*>(xqr + k) = uint2(as_type<uint>(char4(q0)), as_type<uint>(char4(q1)));
+    \\            const int lsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+    \\            const int gsum = simd_sum(lsum);
+    \\            if (lane == 0u) xsr[g] = float(gsum);
+    \\        }
+    \\    }
+    \\} else {
+    \\    uint local_max_bits = 0u;
+    \\    for (uint g = sg; g < KG; g += 16u) {
+    \\        const uint k = g * 256u + lane * 8u;
+    \\        const uint4 graw = *reinterpret_cast<const device uint4*>(gr + k);
+    \\        const uint4 uraw = *reinterpret_cast<const device uint4*>(ur + k);
+    \\        const float4 glo = float4(as_type<bfloat4>(graw.xy));
+    \\        const float4 ghi = float4(as_type<bfloat4>(graw.zw));
+    \\        const float4 ulo = float4(as_type<bfloat4>(uraw.xy));
+    \\        const float4 uhi = float4(as_type<bfloat4>(uraw.zw));
+    \\        const bfloat4 slo = bfloat4(glo / (1.0f + precise::exp(-glo)));
+    \\        const bfloat4 shi = bfloat4(ghi / (1.0f + precise::exp(-ghi)));
+    \\        const float4 f0 = float4(bfloat4(float4(slo) * ulo));
+    \\        const float4 f1 = float4(bfloat4(float4(shi) * uhi));
+    \\        const uint4 ab = max(as_type<uint4>(f0) & 0x7FFFFFFFu, as_type<uint4>(f1) & 0x7FFFFFFFu);
+    \\        local_max_bits = max(local_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    \\    }
+    \\    const uint sm = simd_max(local_max_bits);
+    \\    if (lane == 0u) sg_max[sg] = sm;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint m0 = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    \\    const uint m1 = max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7]));
+    \\    const uint m2 = max(max(sg_max[8], sg_max[9]), max(sg_max[10], sg_max[11]));
+    \\    const uint m3 = max(max(sg_max[12], sg_max[13]), max(sg_max[14], sg_max[15]));
+    \\    const uint amax_bits = max(max(m0, m1), max(m2, m3));
+    \\    if (amax_bits > 0x7F800000u) {
+    \\        for (uint k = tid * 8u; k < K; k += 512u * 8u)
+    \\            *reinterpret_cast<device uint2*>(xqr + k) = uint2(0u);
+    \\        for (uint g = tid; g < KG; g += 512u)
+    \\            xsr[g] = 0.0f;
+    \\        if (tid == 0u) xs[row] = as_type<half>(ushort(0x7E00u));
+    \\        return;
+    \\    }
+    \\    const float amax = as_type<float>(amax_bits);
+    \\    const half scale_h = half(clamp(amax / 127.0f, 0x1p-24f, 65504.0f));
+    \\    const float inv_s = 1.0f / float(scale_h);
+    \\    if (tid == 0u) xs[row] = scale_h;
+    \\    for (uint g = sg; g < KG; g += 16u) {
+    \\        const uint k = g * 256u + lane * 8u;
+    \\        const uint4 graw = *reinterpret_cast<const device uint4*>(gr + k);
+    \\        const uint4 uraw = *reinterpret_cast<const device uint4*>(ur + k);
+    \\        const float4 glo = float4(as_type<bfloat4>(graw.xy));
+    \\        const float4 ghi = float4(as_type<bfloat4>(graw.zw));
+    \\        const float4 ulo = float4(as_type<bfloat4>(uraw.xy));
+    \\        const float4 uhi = float4(as_type<bfloat4>(uraw.zw));
+    \\        const bfloat4 slo = bfloat4(glo / (1.0f + precise::exp(-glo)));
+    \\        const bfloat4 shi = bfloat4(ghi / (1.0f + precise::exp(-ghi)));
+    \\        const float4 f0 = float4(bfloat4(float4(slo) * ulo)) * inv_s;
+    \\        const float4 f1 = float4(bfloat4(float4(shi) * uhi)) * inv_s;
+    \\        const int4 q0 = int4(clamp(rint(f0), float4(-127.0f), float4(127.0f)));
+    \\        const int4 q1 = int4(clamp(rint(f1), float4(-127.0f), float4(127.0f)));
+    \\        *reinterpret_cast<device uint2*>(xqr + k) = uint2(as_type<uint>(char4(q0)), as_type<uint>(char4(q1)));
+    \\        const int lsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+    \\        const int gsum = simd_sum(lsum);
+    \\        if (lane == 0u) xsr[g] = float(gsum);
+    \\    }
+    \\}
+    ,
+};
+
+// ── 14. Fused Post-Norm Add + Centered RMSNorm + Dynamic Per-Token Symmetric INT8 Quant ──
+// Matches sushi_glimmer_post_norm_add_rmsnorm + sushi_qad_quant_a8_per_tok bit-for-bit without ever
+// writing norm_out BF16 to DRAM! 256 threads/TG (8 SGs), 96 B TG SRAM.
+// For KG <= 32 (D <= 8192, covers D=6656), reuses 4 uint4 registers/thread across sub -> h_new -> norm_out
+// (strictly 1 DRAM read of res/sub, 1 DRAM write of res_out/xq/xsum, Alloca=0B).
+
+pub const post_norm_add_rmsnorm_quant_a8_spec: KernelSpec = .{
+    .name = "sushi_glimmer_post_norm_add_rmsnorm_quant_a8",
+    .inputs = &.{ inp("res", .bfloat16), inp("sub", .bfloat16), inp("w1", .bfloat16), inp("w2", .bfloat16), inp("params", .float32) },
+    .outputs = &.{ outp("res_out", .bfloat16), outp("xq", .int8), outp("xs", .float16), outp("xsum", .float32) },
+    .source =
+    \\const uint M = uint(sub_shape[0]);
+    \\const uint D = uint(sub_shape[1]);
+    \\const uint KG = D >> 8u;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\device int8_t* xqr = xq + size_t(row) * size_t(D);
+    \\device float* xsr = xsum + size_t(row) * size_t(KG);
+    \\if (row >= M) {
+    \\    for (uint k = tid * 8u; k < D; k += 256u * 8u)
+    \\        *reinterpret_cast<device uint2*>(xqr + k) = uint2(0u);
+    \\    for (uint g = tid; g < KG; g += 256u)
+    \\        xsr[g] = 0.0f;
+    \\    if (tid == 0u) xs[row] = half(0.0h);
+    \\    return;
+    \\}
+    \\const size_t roff = size_t(row) * size_t(D);
+    \\const device bfloat16_t* rr = res + roff;
+    \\const device bfloat16_t* sr = sub + roff;
+    \\device bfloat16_t* yr = res_out + roff;
+    \\threadgroup float sg_sum[8];
+    \\threadgroup float sg_sum2[8];
+    \\threadgroup uint sg_max[8];
+    \\if (KG <= 32u) {
+    \\    uint4 buf[4];
+    \\    float acc1 = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint it = 0u; it < 4u; ++it) {
+    \\        const uint g = sg + it * 8u;
+    \\        buf[it] = uint4(0u);
+    \\        if (g < KG) {
+    \\            const uint i = g * 256u + lane * 8u;
+    \\            const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\            buf[it] = sraw;
+    \\            const float4 vlo = float4(as_type<bfloat4>(sraw.xy));
+    \\            const float4 vhi = float4(as_type<bfloat4>(sraw.zw));
+    \\            acc1 += vlo.x * vlo.x + vlo.y * vlo.y + vlo.z * vlo.z + vlo.w * vlo.w
+    \\                  + vhi.x * vhi.x + vhi.y * vhi.y + vhi.z * vhi.z + vhi.w * vhi.w;
+    \\        }
+    \\    }
+    \\    const float s1 = simd_sum(acc1);
+    \\    if (lane == 0u) sg_sum[sg] = s1;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total1 = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                       + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms1 = 1.0f / precise::sqrt(total1 / float(D) + params[0]);
+    \\    float acc2 = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint it = 0u; it < 4u; ++it) {
+    \\        const uint g = sg + it * 8u;
+    \\        if (g < KG) {
+    \\            const uint i = g * 256u + lane * 8u;
+    \\            const uint4 sraw = buf[it];
+    \\            const uint4 w1raw = *reinterpret_cast<const device uint4*>(w1 + i);
+    \\            const uint4 rraw = *reinterpret_cast<const device uint4*>(rr + i);
+    \\            const bfloat4 nlo = bfloat4(float4(as_type<bfloat4>(sraw.xy)) * inv_rms1 * (float4(1.0f) + float4(as_type<bfloat4>(w1raw.xy))));
+    \\            const bfloat4 nhi = bfloat4(float4(as_type<bfloat4>(sraw.zw)) * inv_rms1 * (float4(1.0f) + float4(as_type<bfloat4>(w1raw.zw))));
+    \\            const bfloat4 olo = bfloat4(float4(as_type<bfloat4>(rraw.xy)) + float4(nlo));
+    \\            const bfloat4 ohi = bfloat4(float4(as_type<bfloat4>(rraw.zw)) + float4(nhi));
+    \\            const uint4 oraw = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
+    \\            *reinterpret_cast<device uint4*>(yr + i) = oraw;
+    \\            buf[it] = oraw;
+    \\            const float4 flo = float4(olo);
+    \\            const float4 fhi = float4(ohi);
+    \\            acc2 += flo.x * flo.x + flo.y * flo.y + flo.z * flo.z + flo.w * flo.w
+    \\                  + fhi.x * fhi.x + fhi.y * fhi.y + fhi.z * fhi.z + fhi.w * fhi.w;
+    \\        }
+    \\    }
+    \\    const float s2 = simd_sum(acc2);
+    \\    if (lane == 0u) sg_sum2[sg] = s2;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total2 = (sg_sum2[0] + sg_sum2[1]) + (sg_sum2[2] + sg_sum2[3])
+    \\                       + (sg_sum2[4] + sg_sum2[5]) + (sg_sum2[6] + sg_sum2[7]);
+    \\    const float inv_rms2 = 1.0f / precise::sqrt(total2 / float(D) + params[1]);
+    \\    uint local_max_bits = 0u;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint it = 0u; it < 4u; ++it) {
+    \\        const uint g = sg + it * 8u;
+    \\        if (g < KG) {
+    \\            const uint i = g * 256u + lane * 8u;
+    \\            const uint4 yraw = buf[it];
+    \\            const uint4 w2raw = *reinterpret_cast<const device uint4*>(w2 + i);
+    \\            const bfloat4 mlo = bfloat4(float4(as_type<bfloat4>(yraw.xy)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.xy))));
+    \\            const bfloat4 mhi = bfloat4(float4(as_type<bfloat4>(yraw.zw)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.zw))));
+    \\            buf[it] = uint4(as_type<uint2>(mlo), as_type<uint2>(mhi));
+    \\            const float4 f0 = float4(mlo);
+    \\            const float4 f1 = float4(mhi);
+    \\            const uint4 ab = max(as_type<uint4>(f0) & 0x7FFFFFFFu, as_type<uint4>(f1) & 0x7FFFFFFFu);
+    \\            local_max_bits = max(local_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    \\        }
+    \\    }
+    \\    const uint sm = simd_max(local_max_bits);
+    \\    if (lane == 0u) sg_max[sg] = sm;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint amax_bits = max(
+    \\        max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
+    \\        max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7])));
+    \\    if (amax_bits > 0x7F800000u) {
+    \\        for (uint k = tid * 8u; k < D; k += 256u * 8u)
+    \\            *reinterpret_cast<device uint2*>(xqr + k) = uint2(0u);
+    \\        for (uint g = tid; g < KG; g += 256u)
+    \\            xsr[g] = 0.0f;
+    \\        if (tid == 0u) xs[row] = as_type<half>(ushort(0x7E00u));
+    \\        return;
+    \\    }
+    \\    const float amax = as_type<float>(amax_bits);
+    \\    const half scale_h = half(clamp(amax / 127.0f, 0x1p-24f, 65504.0f));
+    \\    const float inv_s = 1.0f / float(scale_h);
+    \\    if (tid == 0u) xs[row] = scale_h;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint it = 0u; it < 4u; ++it) {
+    \\        const uint g = sg + it * 8u;
+    \\        if (g < KG) {
+    \\            const uint i = g * 256u + lane * 8u;
+    \\            const uint4 mraw = buf[it];
+    \\            const float4 f0 = float4(as_type<bfloat4>(mraw.xy)) * inv_s;
+    \\            const float4 f1 = float4(as_type<bfloat4>(mraw.zw)) * inv_s;
+    \\            const int4 q0 = int4(clamp(rint(f0), float4(-127.0f), float4(127.0f)));
+    \\            const int4 q1 = int4(clamp(rint(f1), float4(-127.0f), float4(127.0f)));
+    \\            *reinterpret_cast<device uint2*>(xqr + i) = uint2(as_type<uint>(char4(q0)), as_type<uint>(char4(q1)));
+    \\            const int lsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+    \\            const int gsum = simd_sum(lsum);
+    \\            if (lane == 0u) xsr[g] = float(gsum);
+    \\        }
+    \\    }
+    \\} else {
+    \\    float acc1 = 0.0f;
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\        const float4 vlo = float4(as_type<bfloat4>(sraw.xy));
+    \\        const float4 vhi = float4(as_type<bfloat4>(sraw.zw));
+    \\        acc1 += vlo.x * vlo.x + vlo.y * vlo.y + vlo.z * vlo.z + vlo.w * vlo.w
+    \\              + vhi.x * vhi.x + vhi.y * vhi.y + vhi.z * vhi.z + vhi.w * vhi.w;
+    \\    }
+    \\    const float s1 = simd_sum(acc1);
+    \\    if (lane == 0u) sg_sum[sg] = s1;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total1 = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                       + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms1 = 1.0f / precise::sqrt(total1 / float(D) + params[0]);
+    \\    float acc2 = 0.0f;
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\        const uint4 w1raw = *reinterpret_cast<const device uint4*>(w1 + i);
+    \\        const uint4 rraw = *reinterpret_cast<const device uint4*>(rr + i);
+    \\        const bfloat4 nlo = bfloat4(float4(as_type<bfloat4>(sraw.xy)) * inv_rms1 * (float4(1.0f) + float4(as_type<bfloat4>(w1raw.xy))));
+    \\        const bfloat4 nhi = bfloat4(float4(as_type<bfloat4>(sraw.zw)) * inv_rms1 * (float4(1.0f) + float4(as_type<bfloat4>(w1raw.zw))));
+    \\        const bfloat4 olo = bfloat4(float4(as_type<bfloat4>(rraw.xy)) + float4(nlo));
+    \\        const bfloat4 ohi = bfloat4(float4(as_type<bfloat4>(rraw.zw)) + float4(nhi));
+    \\        *reinterpret_cast<device uint4*>(yr + i) = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
+    \\        const float4 flo = float4(olo);
+    \\        const float4 fhi = float4(ohi);
+    \\        acc2 += flo.x * flo.x + flo.y * flo.y + flo.z * flo.z + flo.w * flo.w
+    \\              + fhi.x * fhi.x + fhi.y * fhi.y + fhi.z * fhi.z + fhi.w * fhi.w;
+    \\    }
+    \\    const float s2 = simd_sum(acc2);
+    \\    if (lane == 0u) sg_sum2[sg] = s2;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total2 = (sg_sum2[0] + sg_sum2[1]) + (sg_sum2[2] + sg_sum2[3])
+    \\                       + (sg_sum2[4] + sg_sum2[5]) + (sg_sum2[6] + sg_sum2[7]);
+    \\    const float inv_rms2 = 1.0f / precise::sqrt(total2 / float(D) + params[1]);
+    \\    uint local_max_bits = 0u;
+    \\    for (uint g = sg; g < KG; g += 8u) {
+    \\        const uint i = g * 256u + lane * 8u;
+    \\        const uint4 yraw = *reinterpret_cast<const device uint4*>(yr + i);
+    \\        const uint4 w2raw = *reinterpret_cast<const device uint4*>(w2 + i);
+    \\        const float4 f0 = float4(bfloat4(float4(as_type<bfloat4>(yraw.xy)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.xy)))));
+    \\        const float4 f1 = float4(bfloat4(float4(as_type<bfloat4>(yraw.zw)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.zw)))));
+    \\        const uint4 ab = max(as_type<uint4>(f0) & 0x7FFFFFFFu, as_type<uint4>(f1) & 0x7FFFFFFFu);
+    \\        local_max_bits = max(local_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    \\    }
+    \\    const uint sm = simd_max(local_max_bits);
+    \\    if (lane == 0u) sg_max[sg] = sm;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint amax_bits = max(
+    \\        max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
+    \\        max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7])));
+    \\    if (amax_bits > 0x7F800000u) {
+    \\        for (uint k = tid * 8u; k < D; k += 256u * 8u)
+    \\            *reinterpret_cast<device uint2*>(xqr + k) = uint2(0u);
+    \\        for (uint g = tid; g < KG; g += 256u)
+    \\            xsr[g] = 0.0f;
+    \\        if (tid == 0u) xs[row] = as_type<half>(ushort(0x7E00u));
+    \\        return;
+    \\    }
+    \\    const float amax = as_type<float>(amax_bits);
+    \\    const half scale_h = half(clamp(amax / 127.0f, 0x1p-24f, 65504.0f));
+    \\    const float inv_s = 1.0f / float(scale_h);
+    \\    if (tid == 0u) xs[row] = scale_h;
+    \\    for (uint g = sg; g < KG; g += 8u) {
+    \\        const uint i = g * 256u + lane * 8u;
+    \\        const uint4 yraw = *reinterpret_cast<const device uint4*>(yr + i);
+    \\        const uint4 w2raw = *reinterpret_cast<const device uint4*>(w2 + i);
+    \\        const float4 f0 = float4(bfloat4(float4(as_type<bfloat4>(yraw.xy)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.xy))))) * inv_s;
+    \\        const float4 f1 = float4(bfloat4(float4(as_type<bfloat4>(yraw.zw)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.zw))))) * inv_s;
+    \\        const int4 q0 = int4(clamp(rint(f0), float4(-127.0f), float4(127.0f)));
+    \\        const int4 q1 = int4(clamp(rint(f1), float4(-127.0f), float4(127.0f)));
+    \\        *reinterpret_cast<device uint2*>(xqr + i) = uint2(as_type<uint>(char4(q0)), as_type<uint>(char4(q1)));
+    \\        const int lsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+    \\        const int gsum = simd_sum(lsum);
+    \\        if (lane == 0u) xsr[g] = float(gsum);
+    \\    }
+    \\}
+    ,
+};
+
 pub const specs = [_]KernelSpec{
     rmsnorm_spec,
     post_norm_add_spec,
@@ -1173,4 +1543,6 @@ pub const specs = [_]KernelSpec{
     attn_simd_spec,
     attn_reduce_spec,
     qknorm_rope_kv_write_spec,
+    swiglu_quant_a8_spec,
+    post_norm_add_rmsnorm_quant_a8_spec,
 };

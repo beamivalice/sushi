@@ -55,9 +55,11 @@ pub const Sigs = struct {
     pub const modelDrafterBlockSize = fn (*const ModelOpaque) u32;
     pub const modelDrafterWindow = fn (*const ModelOpaque) usize;
     pub const modelDraftBlock = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
+    pub const modelDraftBlocksBatch = fn (*ModelOpaque, []const *Request, []const u32, []const u32, f32, ?u64, []Draft) anyerror!void;
     pub const modelVerifyPlain = fn (*ModelOpaque, *Request, u32) anyerror!Arr;
     pub const modelVerifyBlock = fn (*ModelOpaque, *Request, []const u32) anyerror!Arr;
     pub const modelFinishVerify = fn (*ModelOpaque, *Request, usize) anyerror!void;
+    pub const modelFinishVerifyBatch = fn (*ModelOpaque, []const *Request, []const usize) anyerror!void;
     pub const modelAbortVerify = fn (*ModelOpaque, *Request) void;
     pub const dflashStateDeinit = fn (*types.DFlash2StateOpaque) void;
     pub const dflashStateReset = fn (*types.DFlash2StateOpaque, u32) void;
@@ -163,6 +165,10 @@ pub fn modelDraftBlock(m: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp:
     return call("modelDraftBlock", .{ m, r, t1, limit, temp, seed });
 }
 
+pub fn modelDraftBlocksBatch(m: *ModelOpaque, reqs: []const *Request, t1s: []const u32, limits: []const u32, temp: f32, seed: ?u64, out_drafts: []Draft) anyerror!void {
+    return call("modelDraftBlocksBatch", .{ m, reqs, t1s, limits, temp, seed, out_drafts });
+}
+
 pub fn modelVerifyPlain(m: *ModelOpaque, r: *Request, id: u32) anyerror!Arr {
     return call("modelVerifyPlain", .{ m, r, id });
 }
@@ -173,6 +179,10 @@ pub fn modelVerifyBlock(m: *ModelOpaque, r: *Request, ids: []const u32) anyerror
 
 pub fn modelFinishVerify(m: *ModelOpaque, r: *Request, accepted: usize) anyerror!void {
     return call("modelFinishVerify", .{ m, r, accepted });
+}
+
+pub fn modelFinishVerifyBatch(m: *ModelOpaque, reqs: []const *Request, accepteds: []const usize) anyerror!void {
+    return call("modelFinishVerifyBatch", .{ m, reqs, accepteds });
 }
 
 pub fn modelAbortVerify(m: *ModelOpaque, r: *Request) void {

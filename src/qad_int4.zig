@@ -934,7 +934,7 @@ fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax_pref
     }
     if (rows <= 32) {
         if (nax_coop) {
-            if (rows <= 8 or w.n <= 8192) return launchNaxKparF16Bn16(x2, w, rows, out_dtype);
+            if ((rows <= 8 and w.n <= 65536) or (rows <= 16 and w.n <= 8192)) return launchNaxKparF16Bn16(x2, w, rows, out_dtype);
             return launchNaxKparF16(x2, w, rows, out_dtype);
         }
         if (rows <= 4) return launchGemvMr4U4(x2, w, rows, out_dtype);
@@ -1074,7 +1074,7 @@ pub fn matmulShared(
         return;
     }
     if (nax_coop and flat.rows >= 2 and flat.rows <= 32 and weights.len == 4) {
-        const ys = if (flat.rows <= 8)
+        const ys = if (flat.rows <= 16)
             try launchNaxKparF16Bn16Shared4(flat.x2, weights, flat.rows, out_dtype)
         else
             try launchNaxKparF16Shared4(flat.x2, weights, flat.rows, out_dtype);
@@ -1085,10 +1085,7 @@ pub fn matmulShared(
         return;
     }
     if (nax_coop and flat.rows >= 2 and flat.rows <= 32 and weights.len == 3) {
-        const ys = if (flat.rows <= 8)
-            try launchNaxKparF16Bn16Shared3(flat.x2, weights, flat.rows, out_dtype)
-        else
-            try launchNaxKparF16Shared3(flat.x2, weights, flat.rows, out_dtype);
+        const ys = try launchNaxKparF16Shared3(flat.x2, weights, flat.rows, out_dtype);
         for (ys, 0..) |y2, i| {
             const n_c: c_int = std.math.cast(c_int, weights[i].n) orelse return error.ShapeOverflow;
             outs[i] = try reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
@@ -1096,7 +1093,7 @@ pub fn matmulShared(
         return;
     }
     if (nax_coop and flat.rows >= 2 and flat.rows <= 32 and weights.len == 2) {
-        const ys = if (flat.rows <= 8)
+        const ys = if (flat.rows <= 12)
             try launchNaxKparF16Bn16Shared2(flat.x2, weights, flat.rows, out_dtype)
         else
             try launchNaxKparF16Shared2(flat.x2, weights, flat.rows, out_dtype);

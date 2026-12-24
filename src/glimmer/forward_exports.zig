@@ -137,6 +137,10 @@ pub const fns = struct {
         return asModel(op).draftBlock(r, t1, limit, temp, seed);
     }
 
+    pub fn modelDraftBlocksBatch(op: *ModelOpaque, reqs: []const *Request, t1s: []const u32, limits: []const u32, temp: f32, seed: ?u64, out_drafts: []types.Draft) anyerror!void {
+        return asModel(op).draftBlocksBatch(reqs, t1s, limits, temp, seed, out_drafts);
+    }
+
     pub fn modelVerifyPlain(op: *ModelOpaque, r: *Request, id: u32) anyerror!Arr {
         return asModel(op).verifyPlain(r, id);
     }
@@ -147,6 +151,10 @@ pub const fns = struct {
 
     pub fn modelFinishVerify(op: *ModelOpaque, r: *Request, accepted: usize) anyerror!void {
         return asModel(op).finishVerify(r, accepted);
+    }
+
+    pub fn modelFinishVerifyBatch(op: *ModelOpaque, reqs: []const *Request, accepteds: []const usize) anyerror!void {
+        return asModel(op).finishVerifyBatch(reqs, accepteds);
     }
 
     pub fn modelAbortVerify(op: *ModelOpaque, r: *Request) void {

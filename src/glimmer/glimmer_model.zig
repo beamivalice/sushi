@@ -225,22 +225,33 @@ pub const Model = struct {
     }
 
     fn ingestGroupTaps(self: *Model, groups: []const Group, start_positions: []const usize, taps: []const Arr) !void {
-        if (self.drafter == null or taps.len == 0) return;
+        const df = self.drafter orelse return;
+        if (taps.len == 0) return;
         if (groups.len == 1) {
             try self.ingestTapsFor(groups[0].req, start_positions[0], taps);
             return;
         }
+        var sub_taps: [types.max_batch][types.max_tap_layers]Arr = undefined;
+        var items: [types.max_batch]dflash2.IngestBatchItem = undefined;
+        var built: usize = 0;
+        defer for (0..built) |bi| {
+            for (sub_taps[bi][0..taps.len]) |a| api.free(a);
+        };
         var row_off: usize = 0;
         for (groups, 0..) |g, gi| {
             const row_end = row_off + g.rows;
-            var sub_taps: [types.max_tap_layers]Arr = @splat(api.none);
-            defer for (sub_taps[0..taps.len]) |a| api.free(a);
+            const pos_u32: u32 = std.math.cast(u32, start_positions[gi]) orelse return error.GlimmerContextExceeded;
+            const st = try self.ensureDFlashState(g.req, pos_u32);
+            if (st.abs_pos != pos_u32) st.reset(pos_u32);
+            @memset(sub_taps[gi][0..taps.len], api.none);
+            built = gi + 1;
             for (taps, 0..) |full_t, ti| {
-                sub_taps[ti] = try types.rows(full_t, row_off, row_end);
+                sub_taps[gi][ti] = try types.rows(full_t, row_off, row_end);
             }
-            try self.ingestTapsFor(g.req, start_positions[gi], sub_taps[0..taps.len]);
+            items[gi] = .{ .state = st, .captures = sub_taps[gi][0..taps.len] };
             row_off = row_end;
         }
+        try dflash2.ingestTargetTapsBatch(df, self.s, items[0..groups.len]);
     }
 
     pub fn draftBlock(self: *Model, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) !types.Draft {
@@ -290,6 +301,106 @@ pub const Model = struct {
             .ids = ids_out,
             .conf = conf_out,
         };
+    }
+
+    pub fn draftBlocksBatch(
+        self: *Model,
+        reqs: []const *Request,
+        t1s: []const u32,
+        limits: []const u32,
+        temp: f32,
+        seed: ?u64,
+        out_drafts: []types.Draft,
+    ) !void {
+        const n = reqs.len;
+        if (n == 0 or n > types.max_batch or t1s.len != n or limits.len != n or out_drafts.len != n) {
+            return error.InvalidGlimmerInput;
+        }
+        if (n == 1) {
+            out_drafts[0] = try self.draftBlock(reqs[0], t1s[0], limits[0], temp, seed);
+            return;
+        }
+        const df = self.drafter orelse return error.GlimmerDrafterMissing;
+        const scope = api.enter(self.s);
+        defer scope.end();
+
+        const max_drafts: u32 = df.config.block_size -| 1;
+        var states: [types.max_batch]*dflash2.DFlash2State = undefined;
+        var n_drafts_buf: [types.max_batch]u32 = undefined;
+        var total_rows: usize = 0;
+        for (reqs, limits, 0..) |r, lim, i| {
+            if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
+            const pos_u32: u32 = std.math.cast(u32, r.cache.pos) orelse return error.GlimmerContextExceeded;
+            const st = try self.ensureDFlashState(r, pos_u32);
+            if (st.abs_pos != pos_u32) st.reset(pos_u32);
+            states[i] = st;
+            const nd: u32 = @max(@as(u32, 1), @min(max_drafts, lim));
+            n_drafts_buf[i] = nd;
+            total_rows += nd + 1;
+        }
+
+        const phase_guard = PhaseGuard.begin(.{
+            .kind = .mtp_draft,
+            .active_slots = @intCast(n),
+            .total_rows = @intCast(@min(total_rows, std.math.maxInt(u16))),
+        });
+        defer phase_guard.end();
+
+        var ids_bufs: [types.max_batch][]u32 = undefined;
+        var conf_bufs: [types.max_batch][]f32 = undefined;
+        var items: [types.max_batch]dflash2.DraftBatchItem = undefined;
+        var alloc_done: usize = 0;
+        errdefer for (0..alloc_done) |i| {
+            self.allocator.free(ids_bufs[i]);
+            self.allocator.free(conf_bufs[i]);
+        };
+
+        for (0..n) |i| {
+            const nd: usize = n_drafts_buf[i];
+            const ids_out = try self.allocator.alloc(u32, 1 + nd);
+            errdefer self.allocator.free(ids_out);
+            const conf_out = try self.allocator.alloc(f32, nd);
+            ids_out[0] = t1s[i];
+            ids_bufs[i] = ids_out;
+            conf_bufs[i] = conf_out;
+            items[i] = .{
+                .state = states[i],
+                .anchor_token = t1s[i],
+                .block_len = n_drafts_buf[i] + 1,
+                .draft_out = ids_out[1..],
+                .conf_out = conf_out,
+            };
+            alloc_done = i + 1;
+        }
+
+        var prng = std.Random.DefaultPrng.init(seed orelse 0x9e37_79b9_7f4a_7c15);
+        try dflash2.draftBlocksBatch(
+            self.allocator,
+            df,
+            self.s,
+            self.weights.embed_tokens,
+            self.weights.lm_head,
+            items[0..n],
+            .{
+                .use_selector = true,
+                .temperature = temp,
+                .random = if (temp > 0.0) prng.random() else null,
+                .head_act_mode = .w4a16,
+            },
+        );
+
+        for (0..n) |i| {
+            for (conf_bufs[i]) |*dst| {
+                const p = dst.*;
+                const pc = std.math.clamp(if (std.math.isFinite(p)) p else 0.5, 1.0e-4, 1.0 - 1.0e-4);
+                dst.* = @log(pc / (1.0 - pc));
+            }
+            out_drafts[i] = .{
+                .allocator = self.allocator,
+                .ids = ids_bufs[i],
+                .conf = conf_bufs[i],
+            };
+        }
     }
 
     pub fn verifyPlain(self: *Model, r: *Request, id: u32) !Arr {
@@ -361,6 +472,72 @@ pub const Model = struct {
         // O(1) target rollback: 13 Global NoPE caches are linear and 39 SWA-2048 rings carry 512 slack rows (>> 16).
         r.cache.pos = start_pos + keep;
         r.clearVerify();
+    }
+
+    pub fn finishVerifyBatch(self: *Model, reqs: []const *Request, accepteds: []const usize) !void {
+        const n = reqs.len;
+        if (n == 0) return;
+        if (n > types.max_batch or accepteds.len != n) return error.InvalidGlimmerInput;
+        if (n == 1) return self.finishVerify(reqs[0], accepteds[0]);
+
+        const scope = api.enter(self.s);
+        defer scope.end();
+
+        var start_positions: [types.max_batch]usize = undefined;
+        var keeps: [types.max_batch]usize = undefined;
+        var tap_counts: [types.max_batch]usize = undefined;
+        const want_taps: usize = if (self.drafter) |df| df.config.target_layer_ids.len else 0;
+
+        for (reqs, accepteds, 0..) |r, acc, i| {
+            for (reqs[i + 1 ..]) |other| {
+                if (other == r) return error.InvalidGlimmerInput;
+            }
+            const start_pos = r.verify_start_pos orelse return error.GlimmerVerifyNotOpen;
+            const verified = r.cache.pos -| start_pos;
+            const keep = 1 + acc;
+            if (keep > verified) return error.InvalidGlimmerInput;
+            start_positions[i] = start_pos;
+            keeps[i] = keep;
+            tap_counts[i] = r.verify_tap_count;
+            if (want_taps > 0 and r.verify_tap_count > 0) {
+                if (r.verify_tap_count != want_taps) return error.InvalidDFlash2TapCount;
+                for (0..want_taps) |ti| {
+                    if (r.verify_taps[ti].ctx == null) return error.GlimmerVerifyNotOpen;
+                }
+            }
+        }
+
+        if (self.drafter) |df| {
+            var kept_taps: [types.max_batch][types.max_tap_layers]Arr = undefined;
+            var items: [types.max_batch]dflash2.IngestBatchItem = undefined;
+            var n_items: usize = 0;
+            defer for (0..n_items) |ii| {
+                for (kept_taps[ii][0..want_taps]) |a| api.free(a);
+            };
+            for (reqs, 0..) |r, i| {
+                if (tap_counts[i] == 0) continue;
+                const pos_u32: u32 = std.math.cast(u32, start_positions[i]) orelse return error.GlimmerContextExceeded;
+                const st = try self.ensureDFlashState(r, pos_u32);
+                if (st.abs_pos != pos_u32) st.reset(pos_u32);
+                const verified = r.cache.pos -| start_positions[i];
+                @memset(kept_taps[n_items][0..want_taps], api.none);
+                const slot_idx = n_items;
+                n_items += 1;
+                for (0..want_taps) |ti| {
+                    const full_t = r.verify_taps[ti];
+                    kept_taps[slot_idx][ti] = if (keeps[i] == verified) try api.retain(full_t) else try types.rows(full_t, 0, keeps[i]);
+                }
+                items[slot_idx] = .{ .state = st, .captures = kept_taps[slot_idx][0..want_taps] };
+            }
+            if (n_items > 0) {
+                try dflash2.ingestTargetTapsBatch(df, self.s, items[0..n_items]);
+            }
+        }
+
+        for (reqs, 0..) |r, i| {
+            r.cache.pos = start_positions[i] + keeps[i];
+            r.clearVerify();
+        }
     }
 
     pub fn abortVerify(self: *Model, r: *Request) void {

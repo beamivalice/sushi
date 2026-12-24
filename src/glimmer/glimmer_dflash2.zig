@@ -1523,6 +1523,213 @@ pub fn ingestTargetTaps(
     state.max_written = @max(state.max_written, end_pos);
 }
 
+fn sliceRows2D(a: Arr, start: usize, end: usize) !Arr {
+    const sh = api.getShape(a);
+    if (sh.len != 2 or sh[0] <= 0 or start >= end or end > @as(usize, @intCast(sh[0]))) {
+        return error.InvalidDFlash2TensorShape;
+    }
+    return api.slice(a, &.{ @intCast(start), 0 }, &.{ @intCast(end), sh[1] }, &.{ 1, 1 });
+}
+
+fn concatAxis0OrRetain(parts: []const Arr) !Arr {
+    if (parts.len == 0) return error.InvalidDFlash2TensorShape;
+    if (parts.len == 1) return api.retain(parts[0]);
+    return api.concat(parts, 0);
+}
+
+const max_batch_chunk_rows: usize = 32;
+
+pub const IngestBatchItem = struct {
+    state: *DFlash2State,
+    captures: []const Arr,
+};
+
+fn ingestTargetTapsChunk(
+    weights: *const DFlash2Weights,
+    pass: Stream,
+    items: []const IngestBatchItem,
+) !void {
+    const cfg = &weights.config;
+    const n_taps = cfg.target_layer_ids.len;
+    if (items.len == 0 or n_taps == 0) return;
+    if (items.len == 1) return ingestTargetTaps(weights, items[0].state, pass, items[0].captures);
+    if (items.len > max_batch_chunk_rows) return error.InvalidDFlash2TensorShape;
+
+    var item_cats: [max_batch_chunk_rows]Arr = @splat(api.none);
+    var kept_lens: [max_batch_chunk_rows]u32 = undefined;
+    var start_positions: [max_batch_chunk_rows]u32 = undefined;
+    var end_positions: [max_batch_chunk_rows]u32 = undefined;
+    var skips: [max_batch_chunk_rows]u32 = undefined;
+    var active_idx: [max_batch_chunk_rows]usize = undefined;
+    var n_active: usize = 0;
+    defer for (item_cats[0..n_active]) |a| api.free(a);
+
+    const h_c: c_int = @intCast(cfg.hidden_size);
+    const max_keep_cfg: u32 = if (cfg.allSliding()) cfg.sliding_window - 1 else std.math.maxInt(u32);
+
+    for (items, 0..) |item, i| {
+        if (item.captures.len != n_taps) return error.InvalidDFlash2TapCount;
+        var flat_caps: [16]Arr = @splat(api.none);
+        if (n_taps > flat_caps.len) return error.InvalidDFlash2TapCount;
+        defer for (flat_caps[0..n_taps]) |a| api.free(a);
+
+        var t_total: u32 = 0;
+        for (item.captures, 0..) |cap, ti| {
+            flat_caps[ti] = try ensure2D(cap, cfg.hidden_size);
+            const rows: u32 = @intCast(api.getShape(flat_caps[ti])[0]);
+            if (ti == 0) t_total = rows else if (rows != t_total) return error.InvalidDFlash2TensorShape;
+        }
+        if (t_total == 0) continue;
+
+        const max_keep: u32 = @min(item.state.ring_cap, max_keep_cfg);
+        const skip: u32 = if (t_total > max_keep) t_total - max_keep else 0;
+        const end_pos = std.math.add(u32, item.state.abs_pos, t_total) catch return error.DFlash2PositionOverflow;
+        const start_pos = item.state.abs_pos + skip;
+
+        var trimmed_caps: [16]Arr = @splat(api.none);
+        defer for (trimmed_caps[0..n_taps]) |a| api.free(a);
+        for (0..n_taps) |ti| {
+            trimmed_caps[ti] = if (skip > 0)
+                try api.slice(flat_caps[ti], &.{ @intCast(skip), 0 }, &.{ @intCast(t_total), h_c }, &.{ 1, 1 })
+            else
+                try api.retain(flat_caps[ti]);
+        }
+
+        const cat_raw = if (n_taps == 1) try api.retain(trimmed_caps[0]) else try api.concat(trimmed_caps[0..n_taps], 1);
+        defer api.free(cat_raw);
+        item_cats[n_active] = if (api.dtype(cat_raw) == weights.act_dtype)
+            try api.retain(cat_raw)
+        else
+            try api.astype(cat_raw, weights.act_dtype);
+        kept_lens[n_active] = t_total - skip;
+        start_positions[n_active] = start_pos;
+        end_positions[n_active] = end_pos;
+        skips[n_active] = skip;
+        active_idx[n_active] = i;
+        n_active += 1;
+    }
+
+    if (n_active == 0) return;
+    if (n_active == 1) {
+        const idx = active_idx[0];
+        return ingestTargetTaps(weights, items[idx].state, pass, items[idx].captures);
+    }
+
+    const cat = try concatAxis0OrRetain(item_cats[0..n_active]);
+    defer api.free(cat);
+
+    var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = weights.act_dtype };
+    var fc_out = api.none;
+    defer api.free(fc_out);
+    try projectLinear(pass, weights.fc, cat, &fc_out, &w4a16);
+
+    const h_ctx = try rmsNorm(pass, fc_out, weights.hidden_norm, cfg.rms_norm_eps);
+    defer api.free(h_ctx);
+
+    var wrote_any = false;
+    errdefer if (wrote_any) {
+        for (0..n_active) |ai| {
+            const st = items[active_idx[ai]].state;
+            st.max_written = @max(st.max_written, end_positions[ai]);
+        }
+    };
+
+    for (weights.layers, 0..) |*lw, li| {
+        var kv_outs = [_]Arr{ api.none, api.none };
+        defer for (kv_outs) |a| api.free(a);
+        try dense_linear.projectShared(pass, h_ctx, &.{ lw.k_proj, lw.v_proj }, &kv_outs, &w4a16);
+        wrote_any = true;
+        var off: usize = 0;
+        for (0..n_active) |ai| {
+            const end = off + kept_lens[ai];
+            const k_i = try sliceRows2D(kv_outs[0], off, end);
+            defer api.free(k_i);
+            const v_i = try sliceRows2D(kv_outs[1], off, end);
+            defer api.free(v_i);
+            const st = items[active_idx[ai]].state;
+            try launchKvRingWrite(
+                k_i,
+                v_i,
+                lw.k_norm,
+                st.layers[li].k,
+                st.layers[li].v,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                st.ring_cap,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                start_positions[ai],
+            );
+            off = end;
+        }
+    }
+
+    for (0..n_active) |ai| {
+        const st = items[active_idx[ai]].state;
+        if (skips[ai] > 0) {
+            st.written_start_pos = start_positions[ai];
+        }
+        st.abs_pos = end_positions[ai];
+        st.max_written = @max(st.max_written, end_positions[ai]);
+    }
+}
+
+/// Batched target-tap ingestion across multiple slots.
+/// Concatenates kept taps across slots into chunks of `<= 32` rows so `fc` and `5×(k_proj, v_proj)`
+/// weights are read ONCE per chunk instead of once per slot.
+pub fn ingestTargetTapsBatch(
+    weights: *const DFlash2Weights,
+    pass: Stream,
+    items: []const IngestBatchItem,
+) !void {
+    const cfg = &weights.config;
+    const n_taps = cfg.target_layer_ids.len;
+    if (items.len == 0 or n_taps == 0) return;
+    if (items.len == 1) return ingestTargetTaps(weights, items[0].state, pass, items[0].captures);
+
+    // Reject duplicate state pointers upfront (overlapping ring writes would race).
+    for (items, 0..) |it, i| {
+        for (items[i + 1 ..]) |other| {
+            if (it.state == other.state) return error.InvalidDFlash2TensorShape;
+        }
+    }
+
+    const max_keep_cfg: u32 = if (cfg.allSliding()) cfg.sliding_window - 1 else std.math.maxInt(u32);
+    var chunk_start: usize = 0;
+    while (chunk_start < items.len) {
+        var chunk_end: usize = chunk_start;
+        var chunk_rows: usize = 0;
+        while (chunk_end < items.len) {
+            const it = items[chunk_end];
+            if (it.captures.len != n_taps) return error.InvalidDFlash2TapCount;
+            const sh = api.getShape(it.captures[0]);
+            const raw_rows: u32 = if (sh.len == 2 and sh[0] >= 0)
+                @intCast(sh[0])
+            else if (sh.len == 3 and sh[0] == 1 and sh[1] >= 0)
+                @intCast(sh[1])
+            else
+                return error.InvalidDFlash2TensorShape;
+            const max_keep: u32 = @min(it.state.ring_cap, max_keep_cfg);
+            const kept_i: usize = @min(raw_rows, max_keep);
+            if (kept_i > max_batch_chunk_rows) {
+                if (chunk_end > chunk_start) break;
+                try ingestTargetTaps(weights, it.state, pass, it.captures);
+                chunk_start += 1;
+                chunk_end = chunk_start;
+                chunk_rows = 0;
+                continue;
+            }
+            if (chunk_end > chunk_start and chunk_rows + kept_i > max_batch_chunk_rows) break;
+            chunk_rows += kept_i;
+            chunk_end += 1;
+        }
+        if (chunk_end > chunk_start) {
+            try ingestTargetTapsChunk(weights, pass, items[chunk_start..chunk_end]);
+            chunk_start = chunk_end;
+        }
+    }
+}
+
 /// Runs the 5 bidirectional SWA-2048 DFlash-2 layers + `final_norm` over raw `noise_embeds` (`[L, H]`).
 /// Does NOT mutate `state`'s KV ring buffers (block KV stays transient).
 pub fn forwardHidden(
@@ -1663,6 +1870,290 @@ pub fn forwardHidden(
     return final_h;
 }
 
+fn dynConvBatch(
+    x_cat: Arr,
+    dyn_cat: Arr,
+    base_kernel: Arr,
+    residual_cat: ?Arr,
+    block_lens: []const u32,
+    ksize: u32,
+    gsize: u32,
+    half: u32,
+) !Arr {
+    const n = block_lens.len;
+    var parts: [max_batch_chunk_rows]Arr = @splat(api.none);
+    defer for (parts[0..n]) |a| api.free(a);
+    var off: usize = 0;
+    for (block_lens, 0..) |bl, i| {
+        const end = off + bl;
+        const x_i = try sliceRows2D(x_cat, off, end);
+        defer api.free(x_i);
+        const dyn_i = try sliceRows2D(dyn_cat, off, end);
+        defer api.free(dyn_i);
+        const res_i: ?Arr = if (residual_cat) |rc| try sliceRows2D(rc, off, end) else null;
+        defer if (res_i) |ri| api.free(ri);
+        parts[i] = try launchDynConv(x_i, dyn_i, base_kernel, res_i, ksize, gsize, half);
+        off = end;
+    }
+    return concatAxis0OrRetain(parts[0..n]);
+}
+
+/// Single `<= 32`-row chunk of batched 5-layer bidirectional SWA-2048 forward.
+fn forwardHiddenBatchChunk(
+    weights: *const DFlash2Weights,
+    states: []const *const DFlash2State,
+    anchor_positions: []const u32,
+    block_lens: []const u32,
+    pass: Stream,
+    noise_embeds_cat: Arr,
+) !Arr {
+    const n = states.len;
+    if (n == 0 or n != anchor_positions.len or n != block_lens.len or n > max_batch_chunk_rows) {
+        return error.InvalidDFlash2TensorShape;
+    }
+    if (n == 1) return forwardHidden(weights, states[0], pass, noise_embeds_cat, anchor_positions[0]);
+
+    const cfg = &weights.config;
+    const x0_2d = try ensure2D(noise_embeds_cat, cfg.hidden_size);
+    defer api.free(x0_2d);
+    var total_l: usize = 0;
+    for (block_lens) |bl| {
+        if (bl == 0) return error.InvalidDFlash2BlockSize;
+        total_l += bl;
+    }
+    if (@as(usize, @intCast(api.getShape(x0_2d)[0])) != total_l or total_l > max_batch_chunk_rows) {
+        return error.InvalidDFlash2TensorShape;
+    }
+
+    var x = if (api.dtype(x0_2d) == weights.act_dtype)
+        try api.retain(x0_2d)
+    else
+        try api.astype(x0_2d, weights.act_dtype);
+    errdefer api.free(x);
+
+    var swa_ctx_starts: [max_batch_chunk_rows]u32 = undefined;
+    var full_ctx_starts: [max_batch_chunk_rows]u32 = undefined;
+    var ctx_ends: [max_batch_chunk_rows]u32 = undefined;
+    for (states, 0..) |st, i| {
+        swa_ctx_starts[i] = st.validStartPos();
+        full_ctx_starts[i] = st.writtenStartPos();
+        ctx_ends[i] = st.abs_pos;
+    }
+
+    var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = weights.act_dtype };
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+    const use_nax_swa = swaAttnNaxAvailable() and
+        weights.act_dtype == .bfloat16 and
+        cfg.head_dim == 128 and
+        cfg.num_key_value_heads >= 1 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        (cfg.num_attention_heads / cfg.num_key_value_heads) <= 16;
+
+    for (weights.layers, 0..) |*lw, li| {
+        // 1. Attention sublayer: weights run ONCE across full `[total_L, H]`; conv & SWA slice per slot.
+        const normed = try rmsNorm(pass, x, lw.input_layernorm, cfg.rms_norm_eps);
+        defer api.free(normed);
+
+        var attn_dyn = api.none;
+        defer api.free(attn_dyn);
+        const attn_in = if (lw.attention_conv) |*cv| blk: {
+            try projectLinear(pass, cv.kernel_projection, normed, &attn_dyn, &w4a16);
+            break :blk try dynConvBatch(normed, attn_dyn, cv.base_kernel, null, block_lens, cfg.conv_kernel_size, cfg.conv_group_size, 0);
+        } else try api.retain(normed);
+        defer api.free(attn_in);
+
+        var qkv = [_]Arr{ api.none, api.none, api.none };
+        defer for (qkv) |a| api.free(a);
+        try dense_linear.projectShared(pass, attn_in, &.{ lw.q_proj, lw.k_proj, lw.v_proj }, &qkv, &w4a16);
+
+        const win: u32 = if (lw.is_sliding) cfg.sliding_window else 0;
+        var attn_parts: [max_batch_chunk_rows]Arr = @splat(api.none);
+        defer for (attn_parts[0..n]) |a| api.free(a);
+        var off: usize = 0;
+        for (states, anchor_positions, block_lens, 0..) |st, anchor_pos, bl, i| {
+            const end = off + bl;
+            const q_i = try sliceRows2D(qkv[0], off, end);
+            defer api.free(q_i);
+            const k_i = try sliceRows2D(qkv[1], off, end);
+            defer api.free(k_i);
+            const v_i = try sliceRows2D(qkv[2], off, end);
+            defer api.free(v_i);
+
+            const qk_rot = try launchQkNormRopePair(q_i, k_i, lw.q_norm, lw.k_norm, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos);
+            defer api.free(qk_rot[0]);
+            defer api.free(qk_rot[1]);
+
+            const ctx_start: u32 = if (lw.is_sliding) swa_ctx_starts[i] else full_ctx_starts[i];
+            const ring = &st.layers[li];
+            attn_parts[i] = if (use_nax_swa)
+                try launchSwaAttnNax(
+                    qk_rot[0],
+                    ring.k,
+                    ring.v,
+                    qk_rot[1],
+                    v_i,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    st.ring_cap,
+                    win,
+                    ctx_start,
+                    ctx_ends[i],
+                    anchor_pos,
+                    attn_scale,
+                )
+            else
+                try launchSwaAttn(
+                    qk_rot[0],
+                    ring.k,
+                    ring.v,
+                    qk_rot[1],
+                    v_i,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    st.ring_cap,
+                    win,
+                    ctx_start,
+                    ctx_ends[i],
+                    anchor_pos,
+                    attn_scale,
+                );
+            off = end;
+        }
+        const attn_out = try concatAxis0OrRetain(attn_parts[0..n]);
+        defer api.free(attn_out);
+
+        var o_out = api.none;
+        defer api.free(o_out);
+        try lw.o_proj.project(pass, attn_out, &o_out, &w4a16);
+
+        const h_post_attn = if (lw.attention_conv) |*cv|
+            try dynConvBatch(o_out, attn_dyn, cv.base_kernel, x, block_lens, cfg.conv_kernel_size, cfg.conv_group_size, 1)
+        else
+            try api.binary(.add, x, o_out);
+        api.free(x);
+        x = h_post_attn;
+
+        // 2. MLP sublayer: weights run ONCE across full `[total_L, H]`; conv slices per slot.
+        const ff_normed = try rmsNorm(pass, x, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        defer api.free(ff_normed);
+
+        var mlp_dyn = api.none;
+        defer api.free(mlp_dyn);
+        const mlp_in = if (lw.mlp_conv) |*cv| blk: {
+            try projectLinear(pass, cv.kernel_projection, ff_normed, &mlp_dyn, &w4a16);
+            break :blk try dynConvBatch(ff_normed, mlp_dyn, cv.base_kernel, null, block_lens, cfg.conv_kernel_size, cfg.conv_group_size, 0);
+        } else try api.retain(ff_normed);
+        defer api.free(mlp_in);
+
+        const act = if (try dense_linear.tryProjectSwiglu(pass, mlp_in, lw.gate_proj, lw.up_proj, &w4a16)) |fused|
+            fused
+        else blk: {
+            var gu = [_]Arr{ api.none, api.none };
+            defer for (gu) |a| api.free(a);
+            try dense_linear.projectShared(pass, mlp_in, &.{ lw.gate_proj, lw.up_proj }, &gu, &w4a16);
+            break :blk try launchSwiglu(gu[0], gu[1]);
+        };
+        defer api.free(act);
+
+        var down = api.none;
+        defer api.free(down);
+        try lw.down_proj.project(pass, act, &down, &w4a16);
+
+        const h_next = if (lw.mlp_conv) |*cv|
+            try dynConvBatch(down, mlp_dyn, cv.base_kernel, x, block_lens, cfg.conv_kernel_size, cfg.conv_group_size, 1)
+        else
+            try api.binary(.add, x, down);
+        api.free(x);
+        x = h_next;
+    }
+
+    const final_h = try rmsNorm(pass, x, weights.final_norm, cfg.rms_norm_eps);
+    api.free(x);
+    return final_h;
+}
+
+/// Batched 5-layer bidirectional SWA-2048 DFlash-2 forward across multiple slots.
+/// Chunks slots into sub-batches of `<= 32` total rows so every linear projection stays on
+/// the fast `M <= 32` NAX (`bn32`/`n16`/`bf16_skinny_mm_nax`) kernel path while reading
+/// DFlash-2 weights ONCE per chunk. Does NOT mutate any slot's KV ring buffer.
+pub fn forwardHiddenBatch(
+    weights: *const DFlash2Weights,
+    states: []const *const DFlash2State,
+    anchor_positions: []const u32,
+    block_lens: []const u32,
+    pass: Stream,
+    noise_embeds_cat: Arr,
+) !Arr {
+    const n = states.len;
+    if (n == 0 or n != anchor_positions.len or n != block_lens.len) {
+        return error.InvalidDFlash2TensorShape;
+    }
+    const x0_2d = try ensure2D(noise_embeds_cat, weights.config.hidden_size);
+    defer api.free(x0_2d);
+    var total_l: usize = 0;
+    for (block_lens) |bl| {
+        if (bl == 0) return error.InvalidDFlash2BlockSize;
+        total_l = std.math.add(usize, total_l, bl) catch return error.InvalidDFlash2TensorShape;
+    }
+    if (@as(usize, @intCast(api.getShape(x0_2d)[0])) != total_l) return error.InvalidDFlash2TensorShape;
+
+    if (n == 1) return forwardHidden(weights, states[0], pass, x0_2d, anchor_positions[0]);
+    if (total_l <= max_batch_chunk_rows) {
+        return forwardHiddenBatchChunk(weights, states, anchor_positions, block_lens, pass, x0_2d);
+    }
+
+    var chunk_outs: [64]Arr = @splat(api.none);
+    var n_chunks: usize = 0;
+    defer for (chunk_outs[0..n_chunks]) |a| api.free(a);
+
+    var dyn_outs: std.ArrayList(Arr) = .empty;
+    defer {
+        for (dyn_outs.items) |a| api.free(a);
+        dyn_outs.deinit(std.heap.page_allocator);
+    }
+
+    var row_off: usize = 0;
+    var cs: usize = 0;
+    while (cs < n) {
+        var ce: usize = cs;
+        var chunk_l: usize = 0;
+        while (ce < n) {
+            const bl: usize = block_lens[ce];
+            if (ce > cs and chunk_l + bl > max_batch_chunk_rows) break;
+            chunk_l += bl;
+            ce += 1;
+            if (bl > max_batch_chunk_rows) break;
+        }
+        const x_sub = try sliceRows2D(x0_2d, row_off, row_off + chunk_l);
+        defer api.free(x_sub);
+        const h_sub = if (ce - cs == 1)
+            try forwardHidden(weights, states[cs], pass, x_sub, anchor_positions[cs])
+        else
+            try forwardHiddenBatchChunk(weights, states[cs..ce], anchor_positions[cs..ce], block_lens[cs..ce], pass, x_sub);
+        if (n_chunks < chunk_outs.len) {
+            chunk_outs[n_chunks] = h_sub;
+            n_chunks += 1;
+        } else {
+            dyn_outs.append(std.heap.page_allocator, h_sub) catch |err| {
+                api.free(h_sub);
+                return err;
+            };
+        }
+        row_off += chunk_l;
+        cs = ce;
+    }
+
+    if (dyn_outs.items.len == 0) {
+        return concatAxis0OrRetain(chunk_outs[0..n_chunks]);
+    }
+    var all_outs: std.ArrayList(Arr) = .empty;
+    defer all_outs.deinit(std.heap.page_allocator);
+    try all_outs.appendSlice(std.heap.page_allocator, chunk_outs[0..n_chunks]);
+    try all_outs.appendSlice(std.heap.page_allocator, dyn_outs.items);
+    return concatAxis0OrRetain(all_outs.items);
+}
+
 // ── Drafting (Full-Head + Bigram Candidate Selector) ──
 
 pub const DraftOptions = struct {
@@ -1794,6 +2285,385 @@ pub fn draftBlock(
     return res;
 }
 
+pub const DraftBatchItem = struct {
+    state: *const DFlash2State,
+    anchor_token: u32,
+    block_len: u32,
+    draft_out: []u32,
+    conf_out: []f32,
+};
+
+pub const DraftBatchOptions = struct {
+    /// Uses `candidate_selector` when true and selector weights are present; otherwise full-head scoring.
+    use_selector: bool = true,
+    /// `<= 0` greedy argmax; `> 0` stochastic softmax sampling.
+    temperature: f32 = 0.0,
+    /// Required when `temperature > 0`.
+    random: ?std.Random = null,
+    /// `qad_int4.ActMode` for target's borrowed `lm_head`.
+    head_act_mode: qad_int4.ActMode = .w4a16,
+};
+
+fn draftBlocksBatchChunk(
+    allocator: Allocator,
+    weights: *const DFlash2Weights,
+    pass: Stream,
+    embed_tokens: Linear,
+    lm_head: Linear,
+    items: []const DraftBatchItem,
+    opts: DraftBatchOptions,
+) !void {
+    const n = items.len;
+    if (n == 0 or n > max_batch_chunk_rows) return error.InvalidDFlash2TensorShape;
+    const cfg = &weights.config;
+    if (n == 1) {
+        const it = items[0];
+        var res = try draftBlock(allocator, weights, it.state, pass, embed_tokens, lm_head, it.anchor_token, .{
+            .block_size = it.block_len,
+            .use_selector = opts.use_selector,
+            .temperature = opts.temperature,
+            .random = opts.random,
+            .return_logits = false,
+            .head_act_mode = opts.head_act_mode,
+        });
+        defer res.deinit(allocator);
+        const m: usize = it.block_len - 1;
+        @memcpy(it.draft_out[0..m], res.tokens[0..m]);
+        @memcpy(it.conf_out[0..m], res.conf[0..m]);
+        return;
+    }
+
+    // 1. Build concatenated `[anchor_0, MASK, ..., anchor_1, MASK, ...]` and gather RAW embeddings ONCE.
+    var ids_buf: [max_batch_chunk_rows]u32 = undefined;
+    var states: [max_batch_chunk_rows]*const DFlash2State = undefined;
+    var anchors: [max_batch_chunk_rows]u32 = undefined;
+    var block_lens: [max_batch_chunk_rows]u32 = undefined;
+    var total_l: usize = 0;
+    for (items, 0..) |it, i| {
+        const bl: usize = it.block_len;
+        ids_buf[total_l] = it.anchor_token;
+        for (1..bl) |j| ids_buf[total_l + j] = cfg.mask_token_id;
+        states[i] = it.state;
+        anchors[i] = it.state.abs_pos;
+        block_lens[i] = it.block_len;
+        total_l += bl;
+    }
+    const ids_arr = try api.newData(&ids_buf, &.{@intCast(total_l)}, .uint32);
+    defer api.free(ids_arr);
+
+    var noise_embeds = api.none;
+    defer api.free(noise_embeds);
+    try embed_tokens.embedGather(pass, ids_arr, &noise_embeds);
+
+    // 2. ONE 5-layer bidirectional SWA-2048 drafter forward + final_norm across all slots.
+    const hidden_cat = try forwardHiddenBatchChunk(weights, states[0..n], anchors[0..n], block_lens[0..n], pass, noise_embeds);
+    defer api.free(hidden_cat);
+
+    // 3. Drop row 0 (anchor) from every slot and concat into `[total_m, H]`.
+    var draft_parts: [max_batch_chunk_rows]Arr = @splat(api.none);
+    defer for (draft_parts[0..n]) |a| api.free(a);
+    var off: usize = 0;
+    for (items, 0..) |it, i| {
+        const end = off + it.block_len;
+        draft_parts[i] = try sliceRows2D(hidden_cat, off + 1, end);
+        off = end;
+    }
+    const draft_hidden_cat = try concatAxis0OrRetain(draft_parts[0..n]);
+    defer api.free(draft_hidden_cat);
+
+    // 4. ONE target `lm_head` projection across all slots' draft rows (`output_multiplier = 1.0`, NO softcap).
+    var head_sc: dense_linear.Scratch = .{
+        .act_mode = opts.head_act_mode,
+        .out_dtype = if (weights.act_dtype == .float32) .float32 else .bfloat16,
+    };
+    var logits_cat = api.none;
+    defer api.free(logits_cat);
+    try lm_head.project(pass, draft_hidden_cat, &logits_cat, &head_sc);
+
+    // 5a. Bigram candidate selector: ONE top-K + ONE hidden_projection + per-slot edges + ONE evalAll!
+    if (opts.use_selector) {
+        if (weights.selector) |*sel| {
+            const lsh = api.getShape(logits_cat);
+            const vocab: usize = @intCast(lsh[1]);
+            const k: usize = @min(@as(usize, cfg.selector_top_k), vocab);
+
+            const topk = try launchTopkLogits(logits_cat, @intCast(k));
+            defer {
+                api.free(topk[0]);
+                api.free(topk[1]);
+            }
+
+            var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = api.dtype(sel.predecessor_codebook) };
+            var hp_cat = api.none;
+            defer api.free(hp_cat);
+            try projectLinear(pass, sel.hidden_projection, draft_hidden_cat, &hp_cat, &w4a16);
+
+            var edge_arrs: [max_batch_chunk_rows]Arr = @splat(api.none);
+            defer for (edge_arrs[0..n]) |a| api.free(a);
+            var eval_list: [max_batch_chunk_rows + 2]Arr = undefined;
+            eval_list[0] = topk[0];
+            eval_list[1] = topk[1];
+
+            var m_off: usize = 0;
+            for (items, 0..) |it, i| {
+                const m_i: usize = it.block_len - 1;
+                const hp_i = try sliceRows2D(hp_cat, m_off, m_off + m_i);
+                defer api.free(hp_i);
+                const cand_i = try sliceRows2D(topk[1], m_off, m_off + m_i);
+                defer api.free(cand_i);
+                edge_arrs[i] = try launchSelectorEdges(hp_i, sel.predecessor_codebook, sel.successor_codebook, cand_i, it.anchor_token);
+                eval_list[2 + i] = edge_arrs[i];
+                m_off += m_i;
+            }
+
+            try api.evalAll(eval_list[0 .. 2 + n]);
+            const unary_all = try api.data(f32, topk[0]);
+            const cand_all = try api.data(u32, topk[1]);
+
+            m_off = 0;
+            for (items, 0..) |it, i| {
+                const m_i: usize = it.block_len - 1;
+                const elem_off = m_off * k;
+                const elem_len = m_i * k;
+                const edges_data = try api.data(f32, edge_arrs[i]);
+                traceSelectorRows(
+                    unary_all[elem_off .. elem_off + elem_len],
+                    cand_all[elem_off .. elem_off + elem_len],
+                    edges_data,
+                    m_i,
+                    k,
+                    opts.temperature,
+                    opts.random,
+                    it.draft_out[0..m_i],
+                    it.conf_out[0..m_i],
+                    null,
+                );
+                m_off += m_i;
+            }
+            return;
+        }
+    }
+
+    // 5b. Full-head scoring path.
+    if (opts.temperature <= 0.0) {
+        const top1 = try launchTopkLogits(logits_cat, 1);
+        defer {
+            api.free(top1[0]);
+            api.free(top1[1]);
+        }
+        const logits_f32 = if (api.dtype(logits_cat) == .float32)
+            try api.retain(logits_cat)
+        else
+            try api.astype(logits_cat, .float32);
+        defer api.free(logits_f32);
+        const shifted = try api.binary(.subtract, logits_f32, top1[0]);
+        defer api.free(shifted);
+        const exps = try api.unary(.exp, shifted);
+        defer api.free(exps);
+        const denom = try api.sumAxis(exps, 1, false);
+        defer api.free(denom);
+        try api.evalAll(&.{ top1[1], denom });
+        const ids_all = try api.data(u32, top1[1]);
+        const denom_all = try api.data(f32, denom);
+        var m_off: usize = 0;
+        for (items) |it| {
+            const m_i: usize = it.block_len - 1;
+            @memcpy(it.draft_out[0..m_i], ids_all[m_off .. m_off + m_i]);
+            for (0..m_i) |t| {
+                const dv = denom_all[m_off + t];
+                it.conf_out[t] = if (std.math.isFinite(dv) and dv > 0.0) (1.0 / dv) else 0.0;
+            }
+            m_off += m_i;
+        }
+        return;
+    }
+
+    const logits_f32 = if (api.dtype(logits_cat) == .float32)
+        try api.retain(logits_cat)
+    else
+        try api.astype(logits_cat, .float32);
+    defer api.free(logits_f32);
+    const data_all = try api.data(f32, logits_f32);
+    const vocab: usize = @intCast(api.getShape(logits_cat)[1]);
+    var m_off: usize = 0;
+    for (items) |it| {
+        const m_i: usize = it.block_len - 1;
+        sampleFullHeadRows(data_all[m_off * vocab .. (m_off + m_i) * vocab], m_i, vocab, opts.temperature, opts.random.?, it.draft_out[0..m_i], it.conf_out[0..m_i]);
+        m_off += m_i;
+    }
+}
+
+/// Batched DFlash-2 speculative block drafting across multiple concurrent slots.
+/// Reads DFlash-2 trunk, `embed_tokens`, `lm_head`, and `selector.hidden_projection` weights
+/// ONCE per `<= 32`-row chunk instead of once per slot, and finishes with a single `api.evalAll` sync.
+pub fn draftBlocksBatch(
+    allocator: Allocator,
+    weights: *const DFlash2Weights,
+    pass: Stream,
+    embed_tokens: Linear,
+    lm_head: Linear,
+    items: []const DraftBatchItem,
+    opts: DraftBatchOptions,
+) !void {
+    if (items.len == 0) return;
+    if (!std.math.isFinite(opts.temperature)) return error.InvalidDFlash2Config;
+    if (opts.temperature > 0.0 and opts.random == null) return error.MissingRandomGenerator;
+
+    const cfg = &weights.config;
+    const emb_vocab = embed_tokens.rows();
+    if (@as(usize, cfg.mask_token_id) >= emb_vocab) return error.DFlash2TokenOutOfRange;
+    var sel_cb_vocab: ?usize = null;
+    if (opts.use_selector) {
+        if (weights.selector) |*sel| {
+            const cb_vocab: usize = @intCast(api.getShape(sel.predecessor_codebook)[0]);
+            if (lm_head.rows() > cb_vocab or @as(usize, @intCast(api.getShape(sel.successor_codebook)[0])) < lm_head.rows()) {
+                return error.DFlash2SelectorVocabMismatch;
+            }
+            sel_cb_vocab = cb_vocab;
+        }
+    }
+
+    for (items) |it| {
+        if (it.block_len < 2 or it.block_len > cfg.block_size) return error.InvalidDFlash2BlockSize;
+        const m: usize = it.block_len - 1;
+        if (it.draft_out.len < m or it.conf_out.len < m) return error.InvalidDFlash2TensorShape;
+        if (@as(usize, it.anchor_token) >= emb_vocab) return error.DFlash2TokenOutOfRange;
+        if (sel_cb_vocab) |cb_v| {
+            if (@as(usize, it.anchor_token) >= cb_v) return error.DFlash2TokenOutOfRange;
+        }
+    }
+
+    if (items.len == 1) {
+        return draftBlocksBatchChunk(allocator, weights, pass, embed_tokens, lm_head, items, opts);
+    }
+
+    var cs: usize = 0;
+    while (cs < items.len) {
+        var ce: usize = cs;
+        var chunk_l: usize = 0;
+        while (ce < items.len) {
+            const bl: usize = items[ce].block_len;
+            if (ce > cs and chunk_l + bl > max_batch_chunk_rows) break;
+            chunk_l += bl;
+            ce += 1;
+            if (bl > max_batch_chunk_rows) break;
+        }
+        try draftBlocksBatchChunk(allocator, weights, pass, embed_tokens, lm_head, items[cs..ce], opts);
+        cs = ce;
+    }
+}
+
+fn traceSelectorRows(
+    unary_data: []const f32,
+    cand_data: []const u32,
+    edges_data: []const f32,
+    m: usize,
+    k: usize,
+    temperature: f32,
+    random: ?std.Random,
+    tokens_out: []u32,
+    conf_out: []f32,
+    cand_probs_out: ?[]f32,
+) void {
+    const stochastic = temperature > 0.0;
+    var scores_buf: [MAX_TOPK]f32 = undefined;
+    var prev_idx: usize = 0;
+    for (0..m) |t| {
+        const scores = scores_buf[0..k];
+        const edge_row_off = (t * k + (if (t == 0) 0 else prev_idx)) * k;
+        for (scores, 0..) |*sc, j| {
+            const raw = unary_data[t * k + j] + edges_data[edge_row_off + j];
+            sc.* = if (std.math.isNan(raw)) -std.math.inf(f32) else raw;
+        }
+
+        var choice: usize = 0;
+        if (!stochastic) {
+            for (scores, 0..) |sc, j| {
+                if (sc > scores[choice] or (sc == scores[choice] and cand_data[t * k + j] < cand_data[t * k + choice])) {
+                    choice = j;
+                }
+            }
+            conf_out[t] = softmaxShare(scores, choice, 1.0);
+        } else {
+            var q_local: [MAX_TOPK]f32 = undefined;
+            const q_row = if (cand_probs_out) |cp| cp[t * k .. (t + 1) * k] else q_local[0..k];
+            var mx: f32 = -std.math.inf(f32);
+            for (scores) |sc| mx = @max(mx, sc);
+            var total: f32 = 0.0;
+            if (std.math.isFinite(mx)) {
+                for (scores, q_row) |sc, *qv| {
+                    qv.* = @exp((sc - mx) / temperature);
+                    total += qv.*;
+                }
+            }
+            if (!std.math.isFinite(total) or total <= 0.0) {
+                const u_prob: f32 = 1.0 / @as(f32, @floatFromInt(k));
+                @memset(q_row, u_prob);
+            } else {
+                for (q_row) |*qv| qv.* /= total;
+            }
+            const u = random.?.float(f32);
+            var acc: f32 = 0.0;
+            choice = k - 1;
+            for (q_row, 0..) |qv, j| {
+                acc += qv;
+                if (u < acc) {
+                    choice = j;
+                    break;
+                }
+            }
+            conf_out[t] = q_row[choice];
+        }
+
+        tokens_out[t] = cand_data[t * k + choice];
+        prev_idx = choice;
+    }
+}
+
+fn sampleFullHeadRows(
+    data: []const f32,
+    m: usize,
+    vocab: usize,
+    temperature: f32,
+    rnd: std.Random,
+    tokens_out: []u32,
+    conf_out: []f32,
+) void {
+    for (0..m) |t| {
+        const row = data[t * vocab .. (t + 1) * vocab];
+        var mx: f32 = -std.math.inf(f32);
+        for (row) |v| {
+            if (!std.math.isNan(v)) mx = @max(mx, v);
+        }
+        var sum: f64 = 0.0;
+        if (std.math.isFinite(mx)) {
+            for (row) |v| {
+                if (!std.math.isNan(v)) sum += @exp(@as(f64, (v - mx) / temperature));
+            }
+        }
+        if (!std.math.isFinite(sum) or sum <= 0.0) {
+            const chosen = rnd.uintLessThan(usize, vocab);
+            tokens_out[t] = @intCast(chosen);
+            conf_out[t] = 1.0 / @as(f32, @floatFromInt(vocab));
+            continue;
+        }
+        const target = @as(f64, rnd.float(f32)) * sum;
+        var acc: f64 = 0.0;
+        var chosen: usize = vocab - 1;
+        for (row, 0..) |v, j| {
+            if (std.math.isNan(v)) continue;
+            acc += @exp(@as(f64, (v - mx) / temperature));
+            if (target < acc) {
+                chosen = j;
+                break;
+            }
+        }
+        tokens_out[t] = @intCast(chosen);
+        const cv = row[chosen];
+        conf_out[t] = if (std.math.isNan(cv)) 0.0 else @floatCast(@exp(@as(f64, (cv - mx) / temperature)) / sum);
+    }
+}
+
 /// Exact Meta DFlash-2 `CandidateSelector`:
 /// 1. GPU exact 1-pass top-K `(cand_ids, unary)` over `[m, V]` logits.
 /// 2. `hp = hidden_projection(draft_hidden)` (`[m, rank]`).
@@ -1850,57 +2720,18 @@ pub fn runCandidateSelector(
     const cand_probs: ?[]f32 = if (stochastic) try allocator.alloc(f32, m * k) else null;
     errdefer if (cand_probs) |p| allocator.free(p);
 
-    var scores_buf: [MAX_TOPK]f32 = undefined;
-    var prev_idx: usize = 0;
-    for (0..m) |t| {
-        const scores = scores_buf[0..k];
-        const edge_row_off = (t * k + (if (t == 0) 0 else prev_idx)) * k;
-        for (scores, 0..) |*sc, j| {
-            const raw = unary_data[t * k + j] + edges_data[edge_row_off + j];
-            sc.* = if (std.math.isNan(raw)) -std.math.inf(f32) else raw;
-        }
-
-        var choice: usize = 0;
-        if (!stochastic) {
-            for (scores, 0..) |sc, j| {
-                if (sc > scores[choice] or (sc == scores[choice] and cand_data[t * k + j] < cand_data[t * k + choice])) {
-                    choice = j;
-                }
-            }
-            conf[t] = softmaxShare(scores, choice, 1.0);
-        } else {
-            const q_row = cand_probs.?[t * k .. (t + 1) * k];
-            var mx: f32 = -std.math.inf(f32);
-            for (scores) |sc| mx = @max(mx, sc);
-            var total: f32 = 0.0;
-            if (std.math.isFinite(mx)) {
-                for (scores, q_row) |sc, *qv| {
-                    qv.* = @exp((sc - mx) / temperature);
-                    total += qv.*;
-                }
-            }
-            if (!std.math.isFinite(total) or total <= 0.0) {
-                const u_prob: f32 = 1.0 / @as(f32, @floatFromInt(k));
-                @memset(q_row, u_prob);
-            } else {
-                for (q_row) |*qv| qv.* /= total;
-            }
-            const u = random.?.float(f32);
-            var acc: f32 = 0.0;
-            choice = k - 1;
-            for (q_row, 0..) |qv, j| {
-                acc += qv;
-                if (u < acc) {
-                    choice = j;
-                    break;
-                }
-            }
-            conf[t] = q_row[choice];
-        }
-
-        tokens[t] = cand_data[t * k + choice];
-        prev_idx = choice;
-    }
+    traceSelectorRows(
+        unary_data[0 .. m * k],
+        cand_data[0 .. m * k],
+        edges_data,
+        m,
+        k,
+        temperature,
+        random,
+        tokens,
+        conf,
+        cand_probs,
+    );
 
     return .{
         .tokens = tokens,
@@ -1955,40 +2786,7 @@ fn runFullHeadSelect(
     defer api.free(logits_f32);
     const data = try api.data(f32, logits_f32);
     const vocab: usize = @intCast(api.getShape(logits)[1]);
-    const rnd = random.?;
-    for (0..m) |t| {
-        const row = data[t * vocab .. (t + 1) * vocab];
-        var mx: f32 = -std.math.inf(f32);
-        for (row) |v| {
-            if (!std.math.isNan(v)) mx = @max(mx, v);
-        }
-        var sum: f64 = 0.0;
-        if (std.math.isFinite(mx)) {
-            for (row) |v| {
-                if (!std.math.isNan(v)) sum += @exp(@as(f64, (v - mx) / temperature));
-            }
-        }
-        if (!std.math.isFinite(sum) or sum <= 0.0) {
-            const chosen = rnd.uintLessThan(usize, vocab);
-            tokens[t] = @intCast(chosen);
-            conf[t] = 1.0 / @as(f32, @floatFromInt(vocab));
-            continue;
-        }
-        const target = @as(f64, rnd.float(f32)) * sum;
-        var acc: f64 = 0.0;
-        var chosen: usize = vocab - 1;
-        for (row, 0..) |v, j| {
-            if (std.math.isNan(v)) continue;
-            acc += @exp(@as(f64, (v - mx) / temperature));
-            if (target < acc) {
-                chosen = j;
-                break;
-            }
-        }
-        tokens[t] = @intCast(chosen);
-        const cv = row[chosen];
-        conf[t] = if (std.math.isNan(cv)) 0.0 else @floatCast(@exp(@as(f64, (cv - mx) / temperature)) / sum);
-    }
+    sampleFullHeadRows(data[0 .. m * vocab], m, vocab, temperature, random.?, tokens, conf);
     return .{ .tokens = tokens, .conf = conf };
 }
 
@@ -3387,5 +4185,275 @@ test "glimmer_dflash2: skinny-M BF16 NAX & SIMD matmul + fused QK norm/RoPE pair
         defer api.free(out_f32);
         const vals = try api.data(f32, out_f32);
         for (vals) |v| try testing.expect(std.math.isFinite(v));
+    }
+}
+
+test "glimmer_dflash2: batched draftBlocksBatch + ingestTargetTapsBatch GPU parity across heterogeneous slots" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+
+    const h: u32 = 256;
+    const inter: u32 = 512;
+    const n_layers: u32 = 5;
+    const n_q: u32 = 8;
+    const n_kv: u32 = 2;
+    const d: u32 = 32;
+    const vocab: u32 = 320;
+    const bs: u32 = 16;
+    const n_taps: usize = 5;
+    const sel_rank: u32 = 32;
+    const sel_topk: u32 = 8;
+
+    const makeLin = struct {
+        fn f(a: Allocator, qad: bool, n: usize, k: usize, seed: u64) !Linear {
+            if (qad) {
+                const m = try makeQadLinear(a, n, k, seed);
+                a.free(m.dense);
+                return m.lin;
+            } else {
+                const m = try makeBf16Linear(a, n, k, seed, 0.08);
+                a.free(m.dense);
+                return m.lin;
+            }
+        }
+    }.f;
+
+    for ([_]bool{ false, true }) |use_qad| {
+        var owned_by_weights = false;
+        const tl = try al.dupe(u32, &DEFAULT_TARGET_LAYER_IDS);
+        errdefer if (!owned_by_weights) al.free(tl);
+        const sl = try al.alloc(bool, n_layers);
+        errdefer if (!owned_by_weights) al.free(sl);
+        @memset(sl, true);
+
+        const cfg = DFlash2Config{
+            .hidden_size = h,
+            .intermediate_size = inter,
+            .num_hidden_layers = n_layers,
+            .num_attention_heads = n_q,
+            .num_key_value_heads = n_kv,
+            .head_dim = d,
+            .vocab_size = vocab,
+            .rms_norm_eps = 1e-5,
+            .rope_theta = 500000.0,
+            .sliding_window = 32,
+            .block_size = bs,
+            .mask_token_id = 319,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
+            .selector_rank = sel_rank,
+            .selector_top_k = sel_topk,
+            .target_layer_ids = tl,
+            .is_sliding = sl,
+        };
+
+        var fc = try makeLin(al, use_qad, h, n_taps * h, 0xB001);
+        errdefer if (!owned_by_weights) fc.deinit();
+        const h_norm = try makeNormArray(al, h, 0xB002);
+        al.free(h_norm.host);
+        errdefer if (!owned_by_weights) api.free(h_norm.arr);
+        const f_norm = try makeNormArray(al, h, 0xB003);
+        al.free(f_norm.host);
+        errdefer if (!owned_by_weights) api.free(f_norm.arr);
+
+        const layers = try al.alloc(LayerWeights, n_layers);
+        var built: usize = 0;
+        errdefer if (!owned_by_weights) {
+            for (layers[0..built]) |*lw| lw.deinit();
+            al.free(layers);
+        };
+        for (0..n_layers) |li| {
+            const sd: u64 = 0xB100 + li * 32;
+            var layer_transferred = false;
+            const in_n = try makeNormArray(al, h, sd + 1);
+            al.free(in_n.host);
+            errdefer if (!layer_transferred) api.free(in_n.arr);
+            const post_n = try makeNormArray(al, h, sd + 2);
+            al.free(post_n.host);
+            errdefer if (!layer_transferred) api.free(post_n.arr);
+            const q_n = try makeNormArray(al, d, sd + 3);
+            al.free(q_n.host);
+            errdefer if (!layer_transferred) api.free(q_n.arr);
+            const k_n = try makeNormArray(al, d, sd + 4);
+            al.free(k_n.host);
+            errdefer if (!layer_transferred) api.free(k_n.arr);
+            const ac_b = try makeBf16Array(al, &.{ 2, 2, @intCast(h) }, sd + 5, 0.15);
+            al.free(ac_b.host);
+            errdefer if (!layer_transferred) api.free(ac_b.arr);
+            const mc_b = try makeBf16Array(al, &.{ 2, 2, @intCast(h) }, sd + 6, 0.15);
+            al.free(mc_b.host);
+            errdefer if (!layer_transferred) api.free(mc_b.arr);
+            const groups = h / 16;
+
+            var q_proj = try makeLin(al, use_qad, n_q * d, h, sd + 7);
+            errdefer if (!layer_transferred) q_proj.deinit();
+            var k_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 8);
+            errdefer if (!layer_transferred) k_proj.deinit();
+            var v_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 9);
+            errdefer if (!layer_transferred) v_proj.deinit();
+            var o_proj = try makeLin(al, use_qad, h, n_q * d, sd + 10);
+            errdefer if (!layer_transferred) o_proj.deinit();
+            var gate_proj = try makeLin(al, use_qad, inter, h, sd + 11);
+            errdefer if (!layer_transferred) gate_proj.deinit();
+            var up_proj = try makeLin(al, use_qad, inter, h, sd + 12);
+            errdefer if (!layer_transferred) up_proj.deinit();
+            var down_proj = try makeLin(al, use_qad, h, inter, sd + 13);
+            errdefer if (!layer_transferred) down_proj.deinit();
+            var ac_proj = try makeLin(al, false, 2 * 2 * groups, h, sd + 14);
+            errdefer if (!layer_transferred) ac_proj.deinit();
+            const mc_proj = try makeLin(al, false, 2 * 2 * groups, h, sd + 15);
+
+            layers[li] = .{
+                .is_sliding = true,
+                .input_layernorm = in_n.arr,
+                .post_attention_layernorm = post_n.arr,
+                .q_norm = q_n.arr,
+                .k_norm = k_n.arr,
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .v_proj = v_proj,
+                .o_proj = o_proj,
+                .gate_proj = gate_proj,
+                .up_proj = up_proj,
+                .down_proj = down_proj,
+                .attention_conv = .{ .base_kernel = ac_b.arr, .kernel_projection = ac_proj },
+                .mlp_conv = .{ .base_kernel = mc_b.arr, .kernel_projection = mc_proj },
+            };
+            layer_transferred = true;
+            built += 1;
+        }
+
+        const pred_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(sel_rank) }, 0xB901, 0.15);
+        al.free(pred_cb.host);
+        errdefer if (!owned_by_weights) api.free(pred_cb.arr);
+        const succ_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(sel_rank) }, 0xB902, 0.15);
+        al.free(succ_cb.host);
+        errdefer if (!owned_by_weights) api.free(succ_cb.arr);
+        const sel_hp = try makeLin(al, false, sel_rank, h, 0xB900);
+
+        var weights = DFlash2Weights{
+            .config = cfg,
+            .fc = fc,
+            .hidden_norm = h_norm.arr,
+            .final_norm = f_norm.arr,
+            .layers = layers,
+            .selector = .{
+                .hidden_projection = sel_hp,
+                .predecessor_codebook = pred_cb.arr,
+                .successor_codebook = succ_cb.arr,
+            },
+            .act_dtype = .bfloat16,
+        };
+        owned_by_weights = true;
+        defer weights.deinit(al);
+
+        var embed = try makeLin(al, use_qad, vocab, h, 0xBA01);
+        defer embed.deinit();
+        var lm_head = try makeLin(al, use_qad, vocab, h, 0xBA02);
+        defer lm_head.deinit();
+
+        // 3 slots with heterogeneous context lengths {3, 7, 11}, distinct KV contents, and distinct block lengths {4, 6, 5}.
+        const ctx_lens = [_]u32{ 3, 7, 11 };
+        const block_lens = [_]u32{ 4, 6, 5 };
+        const anchors = [_]u32{ 11, 47, 123 };
+
+        var seq_states: [3]DFlash2State = undefined;
+        var bat_states: [3]DFlash2State = undefined;
+        var taps_per_slot: [3][n_taps]Arr = undefined;
+        for (0..3) |si| {
+            seq_states[si] = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
+            bat_states[si] = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
+            for (0..n_taps) |ti| {
+                const m = try makeBf16Array(al, &.{ @intCast(ctx_lens[si]), @intCast(h) }, 0xBB00 + si * 16 + ti, 0.3);
+                al.free(m.host);
+                taps_per_slot[si][ti] = m.arr;
+            }
+        }
+        defer for (0..3) |si| {
+            seq_states[si].deinit(al);
+            bat_states[si].deinit(al);
+            for (taps_per_slot[si]) |a| api.free(a);
+        };
+
+        // Sequential vs batched ingestTargetTapsBatch must match abs_pos & KV ring contents closely.
+        for (0..3) |si| {
+            try ingestTargetTaps(&weights, &seq_states[si], s, &taps_per_slot[si]);
+        }
+        const ingest_items = [_]IngestBatchItem{
+            .{ .state = &bat_states[0], .captures = &taps_per_slot[0] },
+            .{ .state = &bat_states[1], .captures = &taps_per_slot[1] },
+            .{ .state = &bat_states[2], .captures = &taps_per_slot[2] },
+        };
+        try ingestTargetTapsBatch(&weights, s, &ingest_items);
+
+        for (0..3) |si| {
+            try testing.expectEqual(seq_states[si].abs_pos, bat_states[si].abs_pos);
+            try testing.expectEqual(seq_states[si].validStartPos(), bat_states[si].validStartPos());
+        }
+
+        // Verify both candidate_selector (`true`) and full-head (`false`) match single-slot `draftBlock`!
+        for ([_]bool{ true, false }) |use_sel| {
+            var batch_toks: [3][15]u32 = undefined;
+            var batch_conf: [3][15]f32 = undefined;
+            var draft_items: [3]DraftBatchItem = undefined;
+            for (0..3) |si| {
+                const m: usize = block_lens[si] - 1;
+                draft_items[si] = .{
+                    .state = &bat_states[si],
+                    .anchor_token = anchors[si],
+                    .block_len = block_lens[si],
+                    .draft_out = batch_toks[si][0..m],
+                    .conf_out = batch_conf[si][0..m],
+                };
+            }
+            try draftBlocksBatch(al, &weights, s, embed, lm_head, &draft_items, .{
+                .use_selector = use_sel,
+                .temperature = 0.0,
+                .head_act_mode = .w4a16,
+            });
+
+            for (0..3) |si| {
+                const m: usize = block_lens[si] - 1;
+                var solo = try draftBlock(al, &weights, &seq_states[si], s, embed, lm_head, anchors[si], .{
+                    .block_size = block_lens[si],
+                    .use_selector = use_sel,
+                    .temperature = 0.0,
+                    .head_act_mode = .w4a16,
+                });
+                defer solo.deinit(al);
+                try testing.expectEqualSlices(u32, solo.tokens[0..m], batch_toks[si][0..m]);
+                for (solo.conf[0..m], batch_conf[si][0..m]) |ref_c, got_c| {
+                    try testing.expectApproxEqAbs(ref_c, got_c, 1.0e-2);
+                }
+            }
+        }
+
+        // Verify multi-chunk path (`total_L = 12 + 12 + 12 = 36 > 32`) also matches solo!
+        var mc_toks: [3][15]u32 = undefined;
+        var mc_conf: [3][15]f32 = undefined;
+        const mc_items = [_]DraftBatchItem{
+            .{ .state = &bat_states[0], .anchor_token = anchors[0], .block_len = 12, .draft_out = mc_toks[0][0..11], .conf_out = mc_conf[0][0..11] },
+            .{ .state = &bat_states[1], .anchor_token = anchors[1], .block_len = 12, .draft_out = mc_toks[1][0..11], .conf_out = mc_conf[1][0..11] },
+            .{ .state = &bat_states[2], .anchor_token = anchors[2], .block_len = 12, .draft_out = mc_toks[2][0..11], .conf_out = mc_conf[2][0..11] },
+        };
+        try draftBlocksBatch(al, &weights, s, embed, lm_head, &mc_items, .{
+            .use_selector = true,
+            .temperature = 0.0,
+            .head_act_mode = .w4a16,
+        });
+        for (0..3) |si| {
+            var solo = try draftBlock(al, &weights, &seq_states[si], s, embed, lm_head, anchors[si], .{
+                .block_size = 12,
+                .use_selector = true,
+                .temperature = 0.0,
+                .head_act_mode = .w4a16,
+            });
+            defer solo.deinit(al);
+            try testing.expectEqualSlices(u32, solo.tokens[0..11], mc_toks[si][0..11]);
+            for (solo.conf[0..11], mc_conf[si][0..11]) |ref_c, got_c| {
+                try testing.expectApproxEqAbs(ref_c, got_c, 1.0e-2);
+            }
+        }
     }
 }

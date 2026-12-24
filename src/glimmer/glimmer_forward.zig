@@ -7,6 +7,7 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const dense_linear = @import("../dense_linear.zig");
+const qad_int4 = @import("../qad_int4.zig");
 const cfg = @import("glimmer_config.zig");
 const types = @import("glimmer_types.zig");
 const state = @import("glimmer_state.zig");
@@ -133,6 +134,14 @@ fn buildGroupPositions(allocator: std.mem.Allocator, groups: []const Group, tota
     return api.newData(pos_host.ptr, &.{@intCast(total_rows)}, .int32);
 }
 
+fn allQadSameK(linears: []const dense_linear.Linear, expected_k: usize) bool {
+    if (expected_k == 0 or expected_k % qad_int4.GROUP_SIZE != 0) return false;
+    for (linears) |lin| {
+        if (lin != .qad_int4 or lin.qad_int4.k != expected_k) return false;
+    }
+    return true;
+}
+
 /// Runs all 52 layers on a packed batch of 1..N requests (`groups`) whose concatenated normed
 /// input embeddings are `h_in [total_rows, hidden]` BF16. Advances no `req.cache.pos` itself
 /// (caller advances after writing all layers cleanly).
@@ -217,8 +226,15 @@ pub fn forwardGroupsRaw(
         }
     }
 
+    const rows_c: c_int = std.math.cast(c_int, total_rows) orelse return error.GlimmerContextExceeded;
+    const h_dim_c: c_int = std.math.cast(c_int, c.hidden_size) orelse return error.GlimmerContextExceeded;
+    const x_shape = [_]c_int{ rows_c, h_dim_c };
+    const use_w4a8_prefill = qad_int4.usesW4A8(sc.act_mode, rows_c);
+
     var x_in: Arr = try attn.rmsnorm(h, w.layers[0].input_layernorm, c.rms_norm_eps, .centered);
     errdefer api.free(x_in);
+    var x_in_qa: ?qad_int4.QuantizedAct = null;
+    errdefer if (x_in_qa) |*qa| qa.deinit();
 
     for (0..c.num_hidden_layers) |li| {
         const l = &w.layers[li];
@@ -230,17 +246,30 @@ pub fn forwardGroupsRaw(
         // free immediately before the MLP sublayer allocates.
         var x_ff: Arr = api.none;
         errdefer api.free(x_ff);
+        var x_ff_qa: ?qad_int4.QuantizedAct = null;
+        errdefer if (x_ff_qa) |*qa| qa.deinit();
         {
             // 1. Pre-attention centered RMSNorm (already computed by layer 0 entry or previous layer's fused post-FF norm).
             defer {
                 api.free(x_in);
                 x_in = api.none;
+                if (x_in_qa) |*qa| {
+                    qa.deinit();
+                    x_in_qa = null;
+                }
             }
 
-            // 2. 4-way shared Q/Gate/K/V projection (W4A8 activation quantization runs ONCE!).
+            // 2. 4-way shared Q/Gate/K/V projection (W4A8 activation quantization runs ONCE, fused into previous post-FF norm on prefill!).
             var qkvg = [_]Arr{ api.none, api.none, api.none, api.none };
             defer for (qkvg) |a| api.free(a);
-            try dense_linear.projectShared(s, x_in, &.{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj }, &qkvg, &sc);
+            if (x_in_qa) |qa| {
+                const projs = [_]dense_linear.Linear{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj };
+                for (projs, 0..) |proj, pi| {
+                    qkvg[pi] = try qad_int4.matmulPreQuant(s, qa, &x_shape, proj.qad_int4, .bfloat16);
+                }
+            } else {
+                try dense_linear.projectShared(s, x_in, &.{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj }, &qkvg, &sc);
+            }
 
             // 3+4+5. Fused QK-norm/RoPE/KV-write + Attention with fused `* sigmoid(gate)` epilogue.
             const attn_gated: Arr = if (groups.len == 1) blk: {
@@ -249,7 +278,7 @@ pub fn forwardGroupsRaw(
                 const slack: usize = @max(@as(usize, g.req.spec.ring_cap) -| @as(usize, c.sliding_window), 1);
                 const step_cap: usize = @min(slack, @max(@as(usize, g.req.spec.ring_cap), 1));
                 if (!is_swa or g.rows <= step_cap) {
-                    const q_rot = try attn.qknormRopeKvWrite(
+                    try attn.qknormRopeKvWriteInPlace(
                         qkvg[0],
                         qkvg[2],
                         qkvg[3],
@@ -262,9 +291,8 @@ pub fn forwardGroupsRaw(
                         if (is_swa) g.req.spec.ring_cap else 0,
                         if (is_swa) .bf16 else g.req.spec.kv_mode,
                     );
-                    defer api.free(q_rot);
                     break :blk try attn.attentionGated(
-                        q_rot,
+                        qkvg[0],
                         qkvg[1],
                         cache_arr,
                         g.req.cache.pos,
@@ -405,11 +433,18 @@ pub fn forwardGroupsRaw(
             defer api.free(o_out);
             try l.o_proj.project(s, attn_gated, &o_out, &sc);
 
-            // 6+7. Fused post-attention norm add (1+w, eps=1e-8) + pre-feedforward norm (1+w, eps=1e-5).
-            const post_pair = try attn.postNormAddRmsnorm(h, o_out, l.post_attention_layernorm, l.pre_feedforward_layernorm, c.post_norm_eps, c.rms_norm_eps);
-            api.free(h);
-            h = post_pair[0];
-            x_ff = post_pair[1];
+            // 6+7. Fused post-attention norm add (1+w, eps=1e-8) + pre-feedforward norm (1+w, eps=1e-5) [+ W4A8 quant on prefill].
+            if (use_w4a8_prefill and allQadSameK(&.{ l.mlp_gate_proj, l.mlp_up_proj }, c.hidden_size)) {
+                const post_q = try attn.postNormAddRmsnormQuantA8(h, o_out, l.post_attention_layernorm, l.pre_feedforward_layernorm, c.post_norm_eps, c.rms_norm_eps);
+                api.free(h);
+                h = post_q.res_out;
+                x_ff_qa = post_q.qa;
+            } else {
+                const post_pair = try attn.postNormAddRmsnorm(h, o_out, l.post_attention_layernorm, l.pre_feedforward_layernorm, c.post_norm_eps, c.rms_norm_eps);
+                api.free(h);
+                h = post_pair[0];
+                x_ff = post_pair[1];
+            }
         }
 
         // MLP sublayer in its own scope.
@@ -417,29 +452,66 @@ pub fn forwardGroupsRaw(
             defer {
                 api.free(x_ff);
                 x_ff = api.none;
+                if (x_ff_qa) |*qa| {
+                    qa.deinit();
+                    x_ff_qa = null;
+                }
             }
 
-            // 8+9. Fused QAD Gate+Up+SwiGLU on decode/verify (M<=32), else 2-way shared projection + SwiGLU.
-            const mlp_act = if (try dense_linear.tryProjectSwiglu(s, x_ff, l.mlp_gate_proj, l.mlp_up_proj, &sc)) |fused|
-                fused
-            else blk: {
-                var gu = [_]Arr{ api.none, api.none };
-                defer for (gu) |a| api.free(a);
-                try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
-                break :blk try attn.swiglu(gu[0], gu[1]);
-            };
-            defer api.free(mlp_act);
-
+            // 8+9+10(prefill). Fused W4A8 Gate+Up -> SwiGLU+QuantA8 -> down_proj on prefill,
+            // fused W4A16 Gate+Up+SwiGLU on decode/verify (M<=32), or generic shared fallback.
             var mlp_out: Arr = api.none;
             defer api.free(mlp_out);
-            try l.mlp_down_proj.project(s, mlp_act, &mlp_out, &sc);
+            const fuse_swiglu_qa = use_w4a8_prefill and l.mlp_down_proj == .qad_int4 and l.mlp_down_proj.qad_int4.k % qad_int4.GROUP_SIZE == 0;
+            if (x_ff_qa != null or fuse_swiglu_qa) {
+                var gu = [_]Arr{ api.none, api.none };
+                defer for (gu) |a| api.free(a);
+                if (x_ff_qa) |qa| {
+                    gu[0] = try qad_int4.matmulPreQuant(s, qa, &x_shape, l.mlp_gate_proj.qad_int4, .bfloat16);
+                    gu[1] = try qad_int4.matmulPreQuant(s, qa, &x_shape, l.mlp_up_proj.qad_int4, .bfloat16);
+                } else {
+                    try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
+                }
+                if (fuse_swiglu_qa) {
+                    const dw = l.mlp_down_proj.qad_int4;
+                    var mlp_qa = try attn.swigluQuantA8(gu[0], gu[1]);
+                    defer mlp_qa.deinit();
+                    api.free(gu[0]);
+                    api.free(gu[1]);
+                    gu = .{ api.none, api.none };
+                    mlp_out = try qad_int4.matmulPreQuant(s, mlp_qa, &.{ rows_c, @intCast(dw.k) }, dw, .bfloat16);
+                } else {
+                    const mlp_act = try attn.swiglu(gu[0], gu[1]);
+                    defer api.free(mlp_act);
+                    try l.mlp_down_proj.project(s, mlp_act, &mlp_out, &sc);
+                }
+            } else {
+                const mlp_act = if (try dense_linear.tryProjectSwiglu(s, x_ff, l.mlp_gate_proj, l.mlp_up_proj, &sc)) |fused|
+                    fused
+                else blk: {
+                    var gu = [_]Arr{ api.none, api.none };
+                    defer for (gu) |a| api.free(a);
+                    try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
+                    break :blk try attn.swiglu(gu[0], gu[1]);
+                };
+                defer api.free(mlp_act);
+                try l.mlp_down_proj.project(s, mlp_act, &mlp_out, &sc);
+            }
 
-            // 10 (+ next layer's 1). Fused post-feedforward norm add + next layer's input norm.
+            // 10 (+ next layer's 1 [+ W4A8 quant on prefill]). Fused post-feedforward norm add + next layer's input norm.
             if (li + 1 < c.num_hidden_layers) {
-                const next_pair = try attn.postNormAddRmsnorm(h, mlp_out, l.post_feedforward_layernorm, w.layers[li + 1].input_layernorm, c.post_norm_eps, c.rms_norm_eps);
-                api.free(h);
-                h = next_pair[0];
-                x_in = next_pair[1];
+                const nl = &w.layers[li + 1];
+                if (use_w4a8_prefill and allQadSameK(&.{ nl.q_proj, nl.gate_proj, nl.k_proj, nl.v_proj }, c.hidden_size)) {
+                    const next_q = try attn.postNormAddRmsnormQuantA8(h, mlp_out, l.post_feedforward_layernorm, nl.input_layernorm, c.post_norm_eps, c.rms_norm_eps);
+                    api.free(h);
+                    h = next_q.res_out;
+                    x_in_qa = next_q.qa;
+                } else {
+                    const next_pair = try attn.postNormAddRmsnorm(h, mlp_out, l.post_feedforward_layernorm, nl.input_layernorm, c.post_norm_eps, c.rms_norm_eps);
+                    api.free(h);
+                    h = next_pair[0];
+                    x_in = next_pair[1];
+                }
             } else {
                 const h_next = try attn.postNormAdd(h, mlp_out, l.post_feedforward_layernorm, c.post_norm_eps);
                 api.free(h);

@@ -8,6 +8,7 @@ const api = @import("../tensor/api.zig");
 const device = @import("sushi_device");
 const nax_gate = @import("../nax_gate.zig");
 const attn_kernels = @import("../attn_kernels.zig");
+const qad_int4 = @import("../qad_int4.zig");
 const types = @import("glimmer_types.zig");
 const testing = std.testing;
 
@@ -20,10 +21,12 @@ pub const prefill_dispatch_budget: i64 = attn_kernels.ATTN_PD_NAX_DISPATCH_BUDGE
 var k_rmsnorm: ?api.Kernel = null;
 var k_post_norm_add: ?api.Kernel = null;
 var k_post_norm_add_rmsnorm: ?api.Kernel = null;
+var k_post_norm_add_rmsnorm_quant_a8: ?api.Kernel = null;
 var k_qknorm_rope: ?api.Kernel = null;
 var k_qknorm_rope_kv_write: ?api.Kernel = null;
 var k_gate_mul: ?api.Kernel = null;
 var k_swiglu: ?api.Kernel = null;
+var k_swiglu_quant_a8: ?api.Kernel = null;
 var k_softcap: ?api.Kernel = null;
 var k_swa_write: ?api.Kernel = null;
 var k_global_write: ?api.Kernel = null;
@@ -100,6 +103,66 @@ pub fn postNormAddRmsnorm(res: Arr, sub: Arr, w1: Arr, w2: Arr, eps1: f32, eps2:
     try cfg.addOutput(sh, .bfloat16);
     const mk = try getKernel(&k_post_norm_add_rmsnorm, "sushi_glimmer_post_norm_add_rmsnorm", &.{ "res", "sub", "w1", "w2", "params" }, &.{ "res_out", "norm_out" }, "sub_shape");
     return api.launch2(mk, &.{ res, sub, w1, w2, p_arr }, &cfg);
+}
+
+fn padRowsForW4A8(rows: c_int) !c_int {
+    const pad_unit: i64 = if (rows > 32) 64 else 16;
+    const padded = @divTrunc(@as(i64, rows) + pad_unit - 1, pad_unit) * pad_unit;
+    return std.math.cast(c_int, padded) orelse return error.TensorShape;
+}
+
+pub const PostNormQuantResult = struct {
+    res_out: Arr,
+    qa: qad_int4.QuantizedAct,
+
+    pub fn deinit(self: *PostNormQuantResult) void {
+        api.free(self.res_out);
+        self.res_out = api.none;
+        self.qa.deinit();
+    }
+};
+
+/// Fused centered post-norm residual add (`w1`, `eps1`) + next centered RMSNorm (`w2`, `eps2`)
+/// + dynamic per-token symmetric INT8 quantization (`qad_int4.QuantizedAct`).
+/// Eliminates writing and re-reading the intermediate BF16 `norm_out` tensor.
+pub fn postNormAddRmsnormQuantA8(res: Arr, sub: Arr, w1: Arr, w2: Arr, eps1: f32, eps2: f32) !PostNormQuantResult {
+    const sh = api.getShape(sub);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @mod(sh[1], @as(c_int, qad_int4.GROUP_SIZE)) != 0) return error.TensorShape;
+    const rows = sh[0];
+    const d = sh[1];
+    const rpad = try padRowsForW4A8(rows);
+    const kg: c_int = @divExact(d, @as(c_int, qad_int4.GROUP_SIZE));
+    const params = [_]f32{ eps1, eps2 };
+    const p_arr = try api.newData(&params, &.{2}, .float32);
+    defer api.free(p_arr);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 256, rpad, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(sh, .bfloat16);
+    try cfg.addOutput(&.{ rpad, d }, .int8);
+    try cfg.addOutput(&.{rpad}, .float16);
+    try cfg.addOutput(&.{ rpad, kg }, .float32);
+    const mk = try getKernel(
+        &k_post_norm_add_rmsnorm_quant_a8,
+        "sushi_glimmer_post_norm_add_rmsnorm_quant_a8",
+        &.{ "res", "sub", "w1", "w2", "params" },
+        &.{ "res_out", "xq", "xs", "xsum" },
+        "sub_shape",
+    );
+    var outs = [4]Arr{ api.none, api.none, api.none, api.none };
+    try api.launch(mk, &.{ res, sub, w1, w2, p_arr }, &cfg, &outs);
+    return .{
+        .res_out = outs[0],
+        .qa = .{
+            .xq = outs[1],
+            .xs = outs[2],
+            .xsum = outs[3],
+            .rows = rows,
+            .rpad = rpad,
+            .k = d,
+        },
+    };
 }
 
 pub fn qknormRope(q_in: Arr, k_in: Arr, positions: Arr, eps: f32, q_scale: f32, rope_theta: f32) ![2]Arr {
@@ -233,6 +296,27 @@ pub fn qknormRopeKvWriteInto(
     try api.launchInPlace(mk, &.{ q_in, k_in, v_in, positions, p_arr, meta_arr }, &cfg, &.{ q_slot.buf, cache });
 }
 
+/// Fused QK-norm + asymmetric Q*q_scale + optional half-split RoPE + KV write,
+/// transforming `q_in_out` in place (zero `zerosOnGpu` allocation when caller owns `q_in_out`).
+pub fn qknormRopeKvWriteInPlace(
+    q_in_out: Arr,
+    k_in: Arr,
+    v_in: Arr,
+    positions: Arr,
+    cache: Arr,
+    eps: f32,
+    q_scale: f32,
+    rope_theta: f32,
+    is_swa: bool,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+) !void {
+    const qsh = api.getShape(q_in_out);
+    if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
+    var slot: QSlot = .{ .buf = q_in_out, .total_rows = @intCast(qsh[0]) };
+    try qknormRopeKvWriteInto(q_in_out, k_in, v_in, positions, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
+}
+
 fn elemGrid4(n: usize) !struct { grid: [3]c_int, group: [3]c_int } {
     const groups4: i64 = std.math.cast(i64, (n +| 3) / 4) orelse return error.TensorShape;
     const tg: c_int = 256;
@@ -265,6 +349,40 @@ pub fn swiglu(gate: Arr, up: Arr) !Arr {
     try cfg.addOutput(sh, .bfloat16);
     const mk = try getKernel(&k_swiglu, "sushi_glimmer_swiglu", &.{ "gate", "up" }, &.{"out"}, "gate_shape");
     return api.launch1(mk, &.{ gate, up }, &cfg);
+}
+
+/// Fused SwiGLU (`silu(gate) * up`) + dynamic per-token symmetric INT8 quantization (`qad_int4.QuantizedAct`).
+/// Eliminates the intermediate BF16 `mlp_act` DRAM round-trip before `mlp_down_proj`.
+pub fn swigluQuantA8(gate: Arr, up: Arr) !qad_int4.QuantizedAct {
+    const sh = api.getShape(gate);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @mod(sh[1], @as(c_int, qad_int4.GROUP_SIZE)) != 0) return error.TensorShape;
+    const rows = sh[0];
+    const k = sh[1];
+    const rpad = try padRowsForW4A8(rows);
+    const kg: c_int = @divExact(k, @as(c_int, qad_int4.GROUP_SIZE));
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 512, rpad, 1 },
+        .group = .{ 512, 1, 1 },
+    };
+    try cfg.addOutput(&.{ rpad, k }, .int8);
+    try cfg.addOutput(&.{rpad}, .float16);
+    try cfg.addOutput(&.{ rpad, kg }, .float32);
+    const mk = try getKernel(
+        &k_swiglu_quant_a8,
+        "sushi_glimmer_swiglu_quant_a8",
+        &.{ "gate", "up" },
+        &.{ "xq", "xs", "xsum" },
+        "gate_shape",
+    );
+    const outs = try api.launch3(mk, &.{ gate, up }, &cfg);
+    return .{
+        .xq = outs[0],
+        .xs = outs[1],
+        .xsum = outs[2],
+        .rows = rows,
+        .rpad = rpad,
+        .k = k,
+    };
 }
 
 pub fn softcap(logits: Arr, output_multiplier: f32, cap: f32) !Arr {
@@ -1258,5 +1376,141 @@ test "glimmer_attn: fused HAS_GATE matches separate attention + gateMul (non-spl
             defer api.free(fused);
             try checkCosRmse(fused, try api.data(f32, ref_f32), 5e-3, 0.9999);
         }
+    }
+}
+
+test "glimmer_attn: fused swigluQuantA8 & postNormAddRmsnormQuantA8 match separate ops bit-for-bit" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const al = testing.allocator;
+
+    // 1. swigluQuantA8: covers cached KG<=80 (K=19968), fallback KG>80 (K=20736), and M>32 rpad=64 padding!
+    for ([_][2]usize{ .{ 1, 19968 }, .{ 33, 19968 }, .{ 3, 20736 } }) |dims| {
+        const m: c_int = @intCast(dims[0]);
+        const k: c_int = @intCast(dims[1]);
+        const gate = try makeBf16Buf(al, &.{ m, k }, 0x7001 + dims[0] + dims[1], 2.0);
+        defer {
+            api.free(gate.arr);
+            al.free(gate.host);
+        }
+        const up = try makeBf16Buf(al, &.{ m, k }, 0x7002 + dims[0] + dims[1], 1.5);
+        defer {
+            api.free(up.arr);
+            al.free(up.host);
+        }
+
+        const act_ref = try swiglu(gate.arr, up.arr);
+        defer api.free(act_ref);
+        var qa_ref = try qad_int4.quantizeAct(api.stream(), act_ref);
+        defer qa_ref.deinit();
+
+        var qa_fused = try swigluQuantA8(gate.arr, up.arr);
+        defer qa_fused.deinit();
+
+        try testing.expectEqual(qa_ref.rows, qa_fused.rows);
+        try testing.expectEqual(qa_ref.rpad, qa_fused.rpad);
+        try testing.expectEqual(qa_ref.k, qa_fused.k);
+        try testing.expectEqualSlices(i8, try api.data(i8, qa_ref.xq), try api.data(i8, qa_fused.xq));
+        try testing.expectEqualSlices(u16, try api.data(u16, qa_ref.xs), try api.data(u16, qa_fused.xs));
+        try testing.expectEqualSlices(f32, try api.data(f32, qa_ref.xsum), try api.data(f32, qa_fused.xsum));
+    }
+
+    // 2. postNormAddRmsnormQuantA8: covers cached KG<=32 (D=6656), fallback KG>32 (D=8448), and M>32 rpad=64 padding!
+    for ([_][2]usize{ .{ 3, 6656 }, .{ 33, 6656 }, .{ 2, 8448 } }) |dims| {
+        const m: c_int = @intCast(dims[0]);
+        const d: c_int = @intCast(dims[1]);
+        const res = try makeBf16Buf(al, &.{ m, d }, 0x7101 + dims[0] + dims[1], 0.8);
+        defer {
+            api.free(res.arr);
+            al.free(res.host);
+        }
+        const sub = try makeBf16Buf(al, &.{ m, d }, 0x7102 + dims[0] + dims[1], 0.8);
+        defer {
+            api.free(sub.arr);
+            al.free(sub.host);
+        }
+        const w1 = try makeBf16Buf(al, &.{d}, 0x7103 + dims[0] + dims[1], 0.3);
+        defer {
+            api.free(w1.arr);
+            al.free(w1.host);
+        }
+        const w2 = try makeBf16Buf(al, &.{d}, 0x7104 + dims[0] + dims[1], 0.3);
+        defer {
+            api.free(w2.arr);
+            al.free(w2.host);
+        }
+
+        const ref_pair = try postNormAddRmsnorm(res.arr, sub.arr, w1.arr, w2.arr, 1e-8, 1e-5);
+        defer {
+            api.free(ref_pair[0]);
+            api.free(ref_pair[1]);
+        }
+        var qa_ref = try qad_int4.quantizeAct(api.stream(), ref_pair[1]);
+        defer qa_ref.deinit();
+
+        var fused = try postNormAddRmsnormQuantA8(res.arr, sub.arr, w1.arr, w2.arr, 1e-8, 1e-5);
+        defer fused.deinit();
+
+        const rr_f32 = try api.astype(ref_pair[0], .float32);
+        defer api.free(rr_f32);
+        const rf_f32 = try api.astype(fused.res_out, .float32);
+        defer api.free(rf_f32);
+        try testing.expectEqualSlices(f32, try api.data(f32, rr_f32), try api.data(f32, rf_f32));
+
+        try testing.expectEqual(qa_ref.rows, fused.qa.rows);
+        try testing.expectEqual(qa_ref.rpad, fused.qa.rpad);
+        try testing.expectEqual(qa_ref.k, fused.qa.k);
+        try testing.expectEqualSlices(i8, try api.data(i8, qa_ref.xq), try api.data(i8, fused.qa.xq));
+        try testing.expectEqualSlices(u16, try api.data(u16, qa_ref.xs), try api.data(u16, fused.qa.xs));
+        try testing.expectEqualSlices(f32, try api.data(f32, qa_ref.xsum), try api.data(f32, fused.qa.xsum));
+    }
+
+    // 3. qknormRopeKvWriteInPlace matches qknormRopeKvWrite bit-for-bit (SWA & Global sym_i8_gs16)!
+    {
+        const t_len: usize = 5;
+        const hq: usize = 32;
+        const hkv: usize = 2;
+        const d: usize = 128;
+        const q_ref_in = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hq * d) }, 0x7201, 1.0);
+        defer {
+            api.free(q_ref_in.arr);
+            al.free(q_ref_in.host);
+        }
+        const q_ip_in = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hq * d) }, 0x7201, 1.0);
+        defer {
+            api.free(q_ip_in.arr);
+            al.free(q_ip_in.host);
+        }
+        const k = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hkv * d) }, 0x7202, 0.8);
+        defer {
+            api.free(k.arr);
+            al.free(k.host);
+        }
+        const v = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hkv * d) }, 0x7203, 0.8);
+        defer {
+            api.free(v.arr);
+            al.free(v.host);
+        }
+        const pos_host = [_]i32{ 14, 15, 16, 17, 18 };
+        const pos = try api.newData(&pos_host, &.{@intCast(t_len)}, .int32);
+        defer api.free(pos);
+
+        const rb: c_int = @intCast(GlobalKvMode.sym_i8_gs16.rowBytes(hkv, d));
+        const c_ref = try api.zerosOnGpu(&.{ 24, rb }, .uint8);
+        defer api.free(c_ref);
+        const c_ip = try api.zerosOnGpu(&.{ 24, rb }, .uint8);
+        defer api.free(c_ip);
+
+        const q_ref = try qknormRopeKvWrite(q_ref_in.arr, k.arr, v.arr, pos, c_ref, 1e-5, 3.87, 500000.0, false, 0, .sym_i8_gs16);
+        defer api.free(q_ref);
+        try qknormRopeKvWriteInPlace(q_ip_in.arr, k.arr, v.arr, pos, c_ip, 1e-5, 3.87, 500000.0, false, 0, .sym_i8_gs16);
+
+        const qr_f32 = try api.astype(q_ref, .float32);
+        defer api.free(qr_f32);
+        const qi_f32 = try api.astype(q_ip_in.arr, .float32);
+        defer api.free(qi_f32);
+        try testing.expectEqualSlices(f32, try api.data(f32, qr_f32), try api.data(f32, qi_f32));
+        try testing.expectEqualSlices(u8, try api.data(u8, c_ref), try api.data(u8, c_ip));
     }
 }

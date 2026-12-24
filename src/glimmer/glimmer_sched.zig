@@ -311,10 +311,14 @@ pub const GroupTraits = struct {
 
         const api_scope = api.enter(fwd_call.modelStream(m));
         defer api_scope.end();
-        const prev_pp = mlx.engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = @intCast(n), .total_rows = @intCast(n) });
-        defer _ = mlx.engine.setPassPhase(prev_pp);
 
-        var timer = Stopwatch.init(sch.io);
+        var batch_reqs: [types.max_batch]Request = undefined;
+        var batch_t1s: [types.max_batch]u32 = undefined;
+        var batch_widths: [types.max_batch]u32 = undefined;
+        var batch_slot_idx: [types.max_batch]usize = undefined;
+        var n_elig: usize = 0;
+        var total_rows: usize = 0;
+
         for (batch, ctxs, reqs, wants, 0..) |slot, ctx, req, want, i| {
             if (!want) continue;
             const gen = slot.decodeState() orelse return NoGeneratorErr;
@@ -324,17 +328,43 @@ pub const GroupTraits = struct {
             const width: u32 = @intCast(@min(limit, cap / n -| 1));
             if (width == 0) continue;
             if (req.cache.pos != ctx.cache.step or req.verify_start_pos != null) return error.GlimmerCachePositionMismatch;
-            const block = try fwd_call.modelDraftBlock(m, req, gen.next_token_id, width, 0.0, null);
-            const d = scope.n_drafting;
-            scope.blocks[d] = block;
-            scope.slot_draft_idx[i] = d;
-            scope.n_drafting += 1;
+            batch_reqs[n_elig] = req;
+            batch_t1s[n_elig] = gen.next_token_id;
+            batch_widths[n_elig] = width;
+            batch_slot_idx[n_elig] = i;
+            total_rows += width + 1;
+            n_elig += 1;
         }
-        if (scope.n_drafting > 0) {
-            scope.draft_ns = timer.read();
-            gs.cost.sunk_draft_ms = @as(f64, @floatFromInt(scope.draft_ns)) / 1e6;
+        if (n_elig == 0) return .ineligible;
+
+        const prev_pp = mlx.engine.setPassPhase(.{
+            .kind = .mtp_draft,
+            .active_slots = @intCast(n_elig),
+            .total_rows = @intCast(@min(total_rows, std.math.maxInt(u16))),
+        });
+        defer _ = mlx.engine.setPassPhase(prev_pp);
+
+        var timer = Stopwatch.init(sch.io);
+        if (n_elig == 1) {
+            scope.blocks[0] = try fwd_call.modelDraftBlock(m, batch_reqs[0], batch_t1s[0], batch_widths[0], 0.0, null);
+        } else {
+            try fwd_call.modelDraftBlocksBatch(
+                m,
+                batch_reqs[0..n_elig],
+                batch_t1s[0..n_elig],
+                batch_widths[0..n_elig],
+                0.0,
+                null,
+                scope.blocks[0..n_elig],
+            );
         }
-        return if (scope.n_drafting == 0) .ineligible else null;
+        scope.draft_ns = timer.read();
+        scope.n_drafting = n_elig;
+        for (0..n_elig) |d| {
+            scope.slot_draft_idx[batch_slot_idx[d]] = d;
+        }
+        gs.cost.sunk_draft_ms = @as(f64, @floatFromInt(scope.draft_ns)) / 1e6;
+        return null;
     }
 
     pub fn fillSlotBounds(
@@ -571,13 +601,25 @@ pub const GroupTraits = struct {
         _: *const DraftScope,
         opened_ctxs: []?*ForwardCtx,
     ) !void {
+        const vc = verify_ctxs.len;
+        if (vc == 0) return;
         const m = try fwd_call.of(xfm);
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
-        for (0..verify_ctxs.len) |vi| {
-            const r = fwd_call.modelRequest(m, verify_ctxs[vi]);
-            try fwd_call.modelFinishVerify(m, r, accepteds[vi]);
-            verify_ctxs[vi].cache.step = r.cache.pos;
+        if (vc == 1) {
+            const r = fwd_call.modelRequest(m, verify_ctxs[0]);
+            try fwd_call.modelFinishVerify(m, r, accepteds[0]);
+            verify_ctxs[0].cache.step = r.cache.pos;
+            opened_ctxs[verify_slot_idx[0]] = null;
+            return;
+        }
+        var reqs_buf: [types.max_batch]Request = undefined;
+        for (0..vc) |vi| {
+            reqs_buf[vi] = fwd_call.modelRequest(m, verify_ctxs[vi]);
+        }
+        try fwd_call.modelFinishVerifyBatch(m, reqs_buf[0..vc], accepteds[0..vc]);
+        for (0..vc) |vi| {
+            verify_ctxs[vi].cache.step = reqs_buf[vi].cache.pos;
             opened_ctxs[verify_slot_idx[vi]] = null;
         }
     }
