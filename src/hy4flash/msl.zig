@@ -797,12 +797,11 @@ pub const hc = struct {
         \\      if (j == 0) metal::atomic_store_explicit(&pr[MIXN * (TG / 32) + vs], ss, metal::memory_order_relaxed);
         \\    }
         \\  }
-        \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+        \\  // Publish all SIMD partials through the counter. Only the last group consumes them.
         \\  threadgroup_barrier(metal::mem_flags::mem_device);
         \\  if (tid == 0) {
         \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
         \\    t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + l, 1u, metal::memory_order_relaxed) == uint(MIXN - 1);
-        \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  if (!t_last[0]) return;
@@ -817,8 +816,7 @@ pub const hc = struct {
         \\
     ;
 
-    // Wide groups need the same RMS scalar but consume columns in a different order.
-    // Re-read each column once for all streams, avoiding a full shared row and its fence.
+    // Share the RMS loads across the mix's column order using the existing reduction barrier.
     fn wideNorm(comptime back: bool) []const u8 {
         const load = if (back)
             \\#define HY4_RAW(i) (HY4HC_RD(a, (i), TA_DT) + HY4HC_RD(b, (i), TB_DT))
@@ -836,6 +834,7 @@ pub const hc = struct {
             \\#define HY4_EPS OEPS
         ;
         return load ++ "\n" ++
+            \\alignas(16) threadgroup float t_raw[3072];
             \\threadgroup float t_ls[32];
             \\const uint blocks = (uint(D) + 127u) / 128u;
             \\for (uint blk = sg; blk < blocks; blk += uint(TG) / 32u) {
@@ -844,6 +843,7 @@ pub const hc = struct {
             \\  float4 v = 0.0f;
             \\  if (D % 4 == 0 && c < uint(D)) v = HY4_RAW4(off);
             \\  else for (uint i = 0; i < 4; ++i) if (c + i < uint(D)) v[i] = HY4_RAW(off + i);
+            \\  if (c < uint(D)) *((threadgroup float4*)(t_raw + c)) = v;
             \\  float acc = 0.0f;
             \\  for (uint i = 0; i < 4; ++i) {
         ++ (if (back) "acc += v[i] * v[i];" else "acc = metal::fma(v[i], v[i], acc);") ++
@@ -854,7 +854,7 @@ pub const hc = struct {
             \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\const float inv_y = metal::precise::rsqrt(metal::simd_sum(lane < blocks ? t_ls[lane] : 0.0f) / uint(D) + as_type<float>(HY4_EPS));
             \\auto norm_y = [&](int c) -> float {
-            \\  return HY4_WEIGHT(c) * (HY4_RAW(size_t(l) * D + c) * inv_y);
+            \\  return HY4_WEIGHT(c) * (t_raw[c] * inv_y);
             \\};
             \\#undef HY4_RAW
             \\#undef HY4_RAW4

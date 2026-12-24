@@ -939,6 +939,57 @@ pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     "const size_t k_step = 2u * PACKED_W;",
 );
 
+const kpar_step =
+    \\      const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+    \\      const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+    \\      const nfrag w10 = nax_wfrag_k<N>(wp + k_step, lane);
+    \\      const nfrag w11 = nax_wfrag_k<N>(wp + k_step + PACKED_W, lane);
+    \\      wp += wp_stride;
+    \\      for (short s = 0; s < 8; s++) {
+    \\        right[s] = w00[s];
+    \\        right[8 + s] = w01[s];
+    \\        right[16 + s] = w10[s];
+    \\        right[24 + s] = w11[s];
+    \\      }
+    \\      const half4 a0 = *(const device half4 *)(x0 + kbase);
+    \\      const half4 a1 = short_rows ? a0 : *(const device half4 *)(x1 + kbase);
+    \\      const half4 a2 = *(const device half4 *)(x0 + kbase + TILE);
+    \\      const half4 a3 = short_rows ? a2 : *(const device half4 *)(x1 + kbase + TILE);
+    \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
+    \\      op.run(left, right, d);
+    \\
+;
+
+const kpar_loop =
+    \\    const size_t wp_stride = (size_t)(2u * P) * k_step;
+    \\    const bool short_rows = chunk <= 8u;
+    \\    #pragma clang loop unroll(disable)
+    \\    for (uint tk = k; tk < pairs; tk += P) {
+    \\      const uint kbase = tk * 32u;
+    \\
+++ kpar_step ++
+    \\    }
+;
+
+// A short run consumes only the first eight MMA rows. Keep the second row
+// load and the dynamic K split out of the loop on full pairs of KPAR=8 steps.
+const kpar_short_loop =
+    \\    if (k8 && chunk <= 8u && (IT & 31u) == 0u) {
+    \\      const size_t wp_stride = 16u * k_step;
+    \\      constexpr bool short_rows = true;
+    \\      #pragma clang loop unroll_count(2)
+    \\      for (uint t = 0u; t < IT / 16u; t++) {
+    \\        const uint kbase = (sg + t * 8u) * 32u;
+    \\
+++ kpar_step ++
+    \\      }
+    \\    } else {
+    \\
+++ kpar_loop ++
+    \\
+    \\    }
+;
+
 /// Narrow-TG K-parallel lossless F16 NAX MoE GEMM (`BN=32`, `256t` = 8 SGs, `8 KiB` TG reduction):
 /// uses native `16x32x32` MMA, dynamically selecting `KPAR=8` (`1M x 8K`) when a run chunk has `<= 16`
 /// rows and `KPAR=4` (`2M x 4K`) when `> 16` rows, avoiding INT8 quantization on low-M expert runs.
@@ -998,28 +1049,9 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\    const device auto *x0 = x + nax_row(m_base + uint(origin.y), last_row, uint(IDIM), origin);
     \\    const device auto *x1 = x + nax_row(m_base + uint(origin.y) + 8u, last_row, uint(IDIM), origin);
     \\    const device uint *wp = wp_base + (size_t)(2u * k) * k_step;
-    \\    const size_t wp_stride = (size_t)(2u * P) * k_step;
-    \\    #pragma clang loop unroll(disable)
-    \\    for (uint tk = k; tk < pairs; tk += P) {
-    \\      const uint kbase = tk * 32u;
-    \\      const nfrag w00 = nax_wfrag_k<N>(wp, lane);
-    \\      const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
-    \\      const nfrag w10 = nax_wfrag_k<N>(wp + k_step, lane);
-    \\      const nfrag w11 = nax_wfrag_k<N>(wp + k_step + PACKED_W, lane);
-    \\      wp += wp_stride;
-    \\      for (short s = 0; s < 8; s++) {
-    \\        right[s] = w00[s];
-    \\        right[8 + s] = w01[s];
-    \\        right[16 + s] = w10[s];
-    \\        right[24 + s] = w11[s];
-    \\      }
-    \\      const half4 a0 = *(const device half4 *)(x0 + kbase);
-    \\      const half4 a1 = chunk <= 8u ? a0 : *(const device half4 *)(x1 + kbase);
-    \\      const half4 a2 = *(const device half4 *)(x0 + kbase + TILE);
-    \\      const half4 a3 = chunk <= 8u ? a2 : *(const device half4 *)(x1 + kbase + TILE);
-    \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
-    \\      op.run(left, right, d);
-    \\    }
+    \\
+++ kpar_loop ++
+    \\
     \\    if ((IT & 1u) != 0u && k == 0u) {
     \\      const uint ktail = (IT - 1u) * TILE;
     \\      const device uint *wt = wp_base + (size_t)(IT - 1u) * k_step;
@@ -1101,7 +1133,7 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
 ;
 
 pub const GEMM_NAX_KPAR_TM_SOURCE: [:0]const u8 = metalReplaceFound(
-    metalReplaceFound(GEMM_NAX_KPAR_SOURCE, "const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;", "const device uint *wp_base = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
+    metalReplaceFound(metalReplaceFound(GEMM_NAX_KPAR_SOURCE, kpar_loop, kpar_short_loop), "const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;", "const device uint *wp_base = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
     "const size_t k_step = (size_t)OT * PACKED_W;",
     "const size_t k_step = 2u * PACKED_W;",
 );

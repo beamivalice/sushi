@@ -8298,6 +8298,8 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
         .{ .it = 16, .ot = 8, .rate_n = 48, .runs = &.{ 1, 14, 17, 37 } },
         // One expert per window, including a continuation on the next grid pass.
         .{ .it = 16, .ot = 8, .rate_n = 64, .runs = &.{ 1, 2, 37, 8 }, .grid = 2 },
+        // Two K steps per SG. Cross the short-run boundary and retain KPAR=4 on the continuation.
+        .{ .it = 32, .ot = 2, .rate_n = 64, .runs = &.{ 1, 8, 9, 33 }, .grid = 2 },
     };
 
     {
@@ -8402,6 +8404,8 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
 
             const tiles: kernels.TileView = .{ .it = @intCast(it), .ot = @intCast(ot) };
             const tab: kernels.WindowTable = .{ .starts = st_arr, .nlives = nl_arr, .nwin = @intCast(nwin), .f16_kpar = true, .group_grid = case.grid };
+            const pack_bits = try alloc.alloc(u32, total_rows * out_dim);
+            defer alloc.free(pack_bits);
             for ([_]bool{ false, true }) |yx| {
                 kernels.prefill_fast_override = yx;
                 for ([_]struct { order: kernels.TileOrder, tr: mlx.mlx_array }{
@@ -8415,6 +8419,8 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
                     try mlx.check(mlx.mlx_astype(&y_f32, y_kpar, .float32, s));
                     try mlx.check(mlx.mlx_array_eval(y_f32));
                     const got = mlx.mlx_array_data_float32(y_f32) orelse return error.Unreadable;
+                    const bits = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got[0..pack_bits.len]));
+                    if (lay.order == .pack) @memcpy(pack_bits, bits) else try t.expectEqualSlices(u32, pack_bits, bits);
                     var max_abs: f32 = 0.0;
                     var sum_sq: f64 = 0.0;
                     var ref_sq: f64 = 0.0;
