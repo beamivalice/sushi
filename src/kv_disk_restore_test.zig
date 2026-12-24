@@ -2618,7 +2618,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
     }
 }
 
-test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and reject malformed or multi-layer mixing" {
+test "kv_disk_restore: layer-0 uint8 row markers are checkpoint-only and reject hybrid, KV-prefix, orphan, or malformed chunks" {
     try mlx.requireGpu();
     const io = testing.io;
     const s = mlx.gpuStream();
@@ -2655,8 +2655,10 @@ test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and rej
         }
     }.make;
 
-    // 1. Uniform layer-0 [1,1,n,1] uint8 row markers succeed ONLY when SSM checkpoints exist, across dense/sym_i8/affine,
-    //    in both sequential and parallel restore, and fail with DiskCacheCorruptChunk without SSM checkpoints.
+    // 1. Uniform layer-0 [1,1,n,1] uint8 row markers succeed ONLY on checkpoint-only restores
+    //    (`restoreCheckpointInto` with SSM checkpoints) across dense/sym_i8/affine in both sequential and parallel
+    //    paths. Standard KV (`restorePrefixInto`) and hybrid real-KV+SSM restores (`restoreIntoHybrid`,
+    //    `restoreIntoKda`) MUST reject layer-0 uint8 marker chunks even when SSM checkpoints exist!
     for ([_]kv_quant.KVQuantConfig{ kv_quant.KVQuantConfig.dense, kv_quant.KVQuantConfig.symI8(), kv_quant.KVQuantConfig.affine(4) }) |quant| {
         for ([_]bool{ true, false }) |has_ssm| {
             for ([_]bool{ true, false }) |force_seq| {
@@ -2680,25 +2682,65 @@ test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and rej
                 const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
                 defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
 
-                var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
-                defer dst.deinit();
-                if (has_ssm) {
-                    try tier.restorePrefixInto(&dst, 0, 512, s);
-                    try testing.expectEqual(@as(usize, 512), dst.step);
-                    try testing.expect(dst.entries[0].initialized);
-                    try testing.expect(!dst.entries[1].initialized);
-                } else {
+                // Standard KV restorePrefixInto must ALWAYS reject uint8 markers (even if has_ssm).
+                {
+                    var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                    defer dst.deinit();
                     try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&dst, 0, 512, s));
                     try testing.expectEqual(@as(usize, 0), dst.step);
+                }
+
+                if (has_ssm) {
+                    // Hybrid Qwen4/KDA paths have real attention KV alongside SSM and must NEVER accept uint8 markers.
+                    {
+                        var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                        defer dst.deinit();
+                        var ssm_dst = [3]trunk.SSMCacheEntry{
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                        };
+                        defer freeHybridEntries(&ssm_dst);
+                        try expectError(error.DiskCacheCorruptChunk, tier.restoreIntoHybrid(&dst, &ssm_dst, 0, 512, s));
+                        try testing.expectEqual(@as(usize, 0), dst.step);
+                        try testing.expect(!dst.entries[0].initialized);
+                        try testing.expect(!ssm_dst[0].initialized);
+                    }
+                    {
+                        var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                        defer dst.deinit();
+                        var ssm_dst = [3]trunk.SSMCacheEntry{
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                        };
+                        defer freeHybridEntries(&ssm_dst);
+                        try expectError(error.DiskCacheCorruptChunk, tier.restoreIntoKda(&dst, &ssm_dst, 0, 512, s));
+                        try testing.expectEqual(@as(usize, 0), dst.step);
+                        try testing.expect(!dst.entries[0].initialized);
+                        try testing.expect(!ssm_dst[0].initialized);
+                    }
+                    // Checkpoint-only restore (DSv4.1 / Mistral5 state-only cache) accepts uniform layer-0 markers.
+                    {
+                        var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                        defer dst.deinit();
+                        var got = try tier.restoreCheckpointInto(&dst, 0, 512, ssm_src.len, s);
+                        defer got.deinit(testing.allocator);
+                        try testing.expectEqual(@as(usize, 512), dst.step);
+                        try testing.expect(dst.entries[0].initialized);
+                        try testing.expect(!dst.entries[1].initialized);
+                    }
                 }
             }
         }
     }
 
-    // 2. Malformed marker chunks (bad width=2, mixed dtype on l0, or real l1 layer alongside l0 marker) must be rejected
-    //    even when SSM checkpoints are present, in both sequential and parallel paths.
-    const quant = kv_quant.KVQuantConfig.dense;
-    for ([_]enum { bad_width, mixed_l0, multi_layer }{ .bad_width, .mixed_l0, .multi_layer }) |case| {
+    // 2. Malformed marker chunks (bad width=2, mixed dtype on l0, real l1 layer alongside l0 marker,
+    //    orphan l1.v without l1.k, extra tensor beyond n_layers, or orphan sym_i8 scale) must be rejected
+    //    even on checkpoint-only `restoreCheckpointInto`, in both sequential and parallel paths.
+    const BadCase = enum { bad_width, mixed_l0, multi_layer, orphan_l1_v, extra_beyond_layers, orphan_sym_i8_scale };
+    for ([_]BadCase{ .bad_width, .mixed_l0, .multi_layer, .orphan_l1_v, .extra_beyond_layers, .orphan_sym_i8_scale }) |case| {
+        const quant = if (case == .orphan_sym_i8_scale) kv_quant.KVQuantConfig.symI8() else kv_quant.KVQuantConfig.dense;
         for ([_]bool{ true, false }) |force_seq| {
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
@@ -2725,6 +2767,9 @@ test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and rej
             const f32_1 = try testing.allocator.alloc(f32, 128);
             defer testing.allocator.free(f32_1);
             @memset(f32_1, 0);
+            const f16_1 = try testing.allocator.alloc(u16, 128);
+            defer testing.allocator.free(f16_1);
+            @memset(f16_1, 0);
 
             const m1 = try mlx.newData(u8_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .uint8);
             defer _ = mlx.mlx_array_free(m1);
@@ -2732,11 +2777,16 @@ test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and rej
             defer _ = mlx.mlx_array_free(m2);
             const f1 = try mlx.newData(f32_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .float32);
             defer _ = mlx.mlx_array_free(f1);
+            const h1 = try mlx.newData(f16_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .float16);
+            defer _ = mlx.mlx_array_free(h1);
 
             const entries_slice: []const safetensors.Tensor = switch (case) {
                 .bad_width => &.{ .{ .key = "l0.k", .arr = m2 }, .{ .key = "l0.v", .arr = m2 } },
                 .mixed_l0 => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = f1 } },
                 .multi_layer => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l1.k", .arr = f1 }, .{ .key = "l1.v", .arr = f1 } },
+                .orphan_l1_v => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l1.v", .arr = f1 } },
+                .extra_beyond_layers => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l5.k", .arr = f1 } },
+                .orphan_sym_i8_scale => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l0.ks", .arr = m1 }, .{ .key = "l0.vs", .arr = m1 }, .{ .key = "l1.ks", .arr = h1 } },
             };
             const st = try safetensors.serialize(testing.allocator, entries_slice, &.{}, s);
             defer testing.allocator.free(st);
@@ -2751,7 +2801,7 @@ test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and rej
             defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
             var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
             defer dst.deinit();
-            try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&dst, 0, 512, s));
+            try expectError(error.DiskCacheCorruptChunk, tier.restoreCheckpointInto(&dst, 0, 512, ssm_src.len, s));
             try testing.expectEqual(@as(usize, 0), dst.step);
         }
     }

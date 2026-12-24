@@ -6953,113 +6953,152 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 tp.shared().size = old_size;
                 tp.shared().rank = old_rank;
             }
-            // Warm all three greedy-head PSOs before pool refusal / seal, then verify masked greedy verify
-            // compiles 0 new PSOs after unmasked verify has warmed the test's skipped trunk PSOs
-            // (`fx.prepare` sets `test_skip_warm = true`, matching `dsv41_serving.zig`).
+            // Warm unrelated TP2 L=1 and L=3 trunk/head-projection PSOs with `head_plan == null` (non-greedy,
+            // no allGatherVocab) because `fx.prepare` sets `test_skip_warm = true`. None of the three greedy-head
+            // PSOs run during this warmup; `warmOwnGreedyHead` warms them next, and then `pick` (L=1), `vpick`
+            // (L=3 unmasked), and `mpick` (L=3 masked) must all compile 0 late PSOs.
+            {
+                var warm_req: dsv.Request = .{};
+                defer warm_req.deinit();
+                const saved_hp = m.head_plan;
+                const saved_lf = m.logits_fixed;
+                m.head_plan = null;
+                m.logits_fixed = .{ null, null };
+                defer {
+                    m.head_plan = saved_hp;
+                    m.logits_fixed = saved_lf;
+                }
+                const fscope = try dsv.enterForward(m, &warm_req);
+                defer fscope.endForward();
+                m.s = fx.xfm.s;
+                try dsv.reserveNew(m, reach);
+                const own = dsv.ownBegin(m);
+                defer dsv.ownEnd(m, own);
+                {
+                    const arm_step = m.arm(.step);
+                    defer arm_step.end();
+                    const w0 = try dsv.extend(m, ids[0..1], .last);
+                    defer _ = mlx.mlx_array_free(w0);
+                    try mlx.check(mlx.mlx_array_eval(w0));
+                    const w1 = try dsv.extend(m, &.{1}, .last);
+                    defer _ = mlx.mlx_array_free(w1);
+                    try mlx.check(mlx.mlx_array_eval(w1));
+                }
+                const w3 = try dsv41_forward.verify(m, &.{ ids[0], ids[1], ids[2] });
+                defer _ = mlx.mlx_array_free(w3);
+                try mlx.check(mlx.mlx_array_eval(w3));
+                try dsv41_forward.finishVerify(m, 0);
+            }
             try dsv41_warm.warmOwnGreedyHead(m);
+            const pso_after_warm = core.testPtrs().pipelines.*;
             const gate = core.poolGate();
             try core.closePool(.refuse);
             defer core.closePool(gate) catch {};
-            const input = (try @import("arch.zig").forwardIds(&fx.xfm, &.{1})).?;
-            defer _ = mlx.mlx_array_free(input);
-            try mlx.check(mlx.mlx_array_eval(input));
-            // With no peer attached, the compact head reduces only the local shard.
-            var single_cache = ctx.cache.*;
-            single_cache.step = plain.position();
-            var single_ctx = ctx;
-            single_ctx.cache = &single_cache;
-            dsv41_state.ctxOf(&single_ctx).request = &plain;
-            single_ctx.argmax_only = true;
-            single_ctx.lazy_logits = false;
-            // Release this view before the two verifies reuse the request's pair of pick buffers.
             {
-                const pick = try dsv41_serving.forwardDsv41With(&fx.xfm, &single_ctx, input, m);
-                defer _ = mlx.mlx_array_free(pick);
-                try mlx.check(mlx.mlx_array_eval(pick));
-                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick));
-                try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(pick));
-            }
+                mlx.engine.seal(true);
+                defer mlx.engine.seal(false);
+                const input = (try @import("arch.zig").forwardIds(&fx.xfm, &.{1})).?;
+                defer _ = mlx.mlx_array_free(input);
+                try mlx.check(mlx.mlx_array_eval(input));
+                // With no peer attached, the compact head reduces only the local shard.
+                var single_cache = ctx.cache.*;
+                single_cache.step = plain.position();
+                var single_ctx = ctx;
+                single_ctx.cache = &single_cache;
+                dsv41_state.ctxOf(&single_ctx).request = &plain;
+                single_ctx.argmax_only = true;
+                single_ctx.lazy_logits = false;
+                // Release this view before the two verifies reuse the request's pair of pick buffers.
+                {
+                    const pick = try dsv41_serving.forwardDsv41With(&fx.xfm, &single_ctx, input, m);
+                    defer _ = mlx.mlx_array_free(pick);
+                    try mlx.check(mlx.mlx_array_eval(pick));
+                    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick));
+                    try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(pick));
+                    try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                }
 
-            // Multi-row sharded dsv41VerifyImpl with argmax_only=true: unmasked, masked, undersized-mask
-            // leader fallback, and follower error when allow_suppress cannot prepare its slice.
-            {
-                const verify_ids = [_]u32{ ids[0], ids[1], ids[2] };
-                var vcache = ctx.cache.*;
-                vcache.step = plain.position();
-                var vctx = ctx;
-                vctx.cache = &vcache;
-                dsv41_state.ctxOf(&vctx).request = &plain;
-                vctx.argmax_only = true;
-                vctx.allow_suppress = true;
-                const prev_sm = fx.xfm.suppress_mask;
-                defer fx.xfm.suppress_mask = prev_sm;
+                // Multi-row sharded dsv41VerifyImpl with argmax_only=true: unmasked, masked, undersized-mask
+                // leader fallback, and follower error when allow_suppress cannot prepare its slice.
+                {
+                    const verify_ids = [_]u32{ ids[0], ids[1], ids[2] };
+                    var vcache = ctx.cache.*;
+                    vcache.step = plain.position();
+                    var vctx = ctx;
+                    vctx.cache = &vcache;
+                    dsv41_state.ctxOf(&vctx).request = &plain;
+                    vctx.argmax_only = true;
+                    vctx.allow_suppress = true;
+                    const prev_sm = fx.xfm.suppress_mask;
+                    defer fx.xfm.suppress_mask = prev_sm;
 
-                // 1. Unmasked greedy verify returns [L] uint32 with 0 late PSOs.
-                fx.xfm.suppress_mask = null;
-                const vpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
-                defer _ = mlx.mlx_array_free(vpick);
-                try mlx.check(mlx.mlx_array_eval(vpick));
-                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(vpick));
-                try testing.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(vpick));
-                try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(vpick));
-                const unmasked_top0 = (mlx.mlx_array_data_uint32(vpick) orelse return error.TestUnexpectedResult)[0];
-                try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
-                // Rewind plain state back to `vcache.step`? No, finishVerify advanced by 1; update vcache.step!
-                vcache.step = plain.position();
+                    // 1. Unmasked greedy verify returns [L] uint32 with 0 late PSOs.
+                    fx.xfm.suppress_mask = null;
+                    const vpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
+                    defer _ = mlx.mlx_array_free(vpick);
+                    try mlx.check(mlx.mlx_array_eval(vpick));
+                    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(vpick));
+                    try testing.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(vpick));
+                    try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(vpick));
+                    try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                    const unmasked_top0 = (mlx.mlx_array_data_uint32(vpick) orelse return error.TestUnexpectedResult)[0];
+                    try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
+                    // Rewind plain state back to `vcache.step`? No, finishVerify advanced by 1; update vcache.step!
+                    vcache.step = plain.position();
 
-                // 2. Masked greedy verify suppressing `unmasked_top0` returns [L] uint32 with 0 late PSOs
-                //    and never picks the suppressed token id (`warmOwnGreedyHead` already warmed
-                //    `dsv41_local_argmax_masked` before pool refusal).
-                const pso_before_masked = core.testPtrs().pipelines.*;
-                const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
-                defer testing.allocator.free(mask_buf);
-                @memset(mask_buf, false);
-                try testing.expect(unmasked_top0 >= m.vocab_lo and unmasked_top0 < m.vocab_hi);
-                mask_buf[unmasked_top0] = true;
-                const mask_sh = [_]c_int{@intCast(m.cfg.vocab)};
-                // Only fixture allocation may use the pool. An empty mask selects full-vocab gather,
-                // which cannot stitch two shards in this peerless test.
-                const full_mask = blk: {
-                    const owned = mlx.engine.widePhase();
-                    defer owned.end();
-                    break :blk try mlx.newData(mask_buf.ptr, &mask_sh, .bool_);
-                };
-                defer _ = mlx.mlx_array_free(full_mask);
-                fx.xfm.suppress_mask = full_mask;
-                const mpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
-                defer _ = mlx.mlx_array_free(mpick);
-                try mlx.check(mlx.mlx_array_eval(mpick));
-                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
-                try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
-                try testing.expectEqual(pso_before_masked, core.testPtrs().pipelines.*);
-                const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
-                for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
-                try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
-                vcache.step = plain.position();
+                    // 2. Masked greedy verify suppressing `unmasked_top0` returns [L] uint32 with 0 late PSOs
+                    //    and never picks the suppressed token id (`warmOwnGreedyHead` already warmed
+                    //    `dsv41_local_argmax_masked` before pool refusal).
+                    const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
+                    defer testing.allocator.free(mask_buf);
+                    @memset(mask_buf, false);
+                    try testing.expect(unmasked_top0 >= m.vocab_lo and unmasked_top0 < m.vocab_hi);
+                    mask_buf[unmasked_top0] = true;
+                    const mask_sh = [_]c_int{@intCast(m.cfg.vocab)};
+                    // Only fixture allocation may use the pool. An empty mask selects full-vocab gather,
+                    // which cannot stitch two shards in this peerless test.
+                    const full_mask = blk: {
+                        const owned = mlx.engine.widePhase();
+                        defer owned.end();
+                        break :blk try mlx.newData(mask_buf.ptr, &mask_sh, .bool_);
+                    };
+                    defer _ = mlx.mlx_array_free(full_mask);
+                    fx.xfm.suppress_mask = full_mask;
+                    const mpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
+                    defer _ = mlx.mlx_array_free(mpick);
+                    try mlx.check(mlx.mlx_array_eval(mpick));
+                    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
+                    try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
+                    try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                    const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
+                    for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
+                    try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
+                    vcache.step = plain.position();
 
-                // 3. Undersized suppress_mask on leader (prepareSuppressSlice == false): must NOT bypass
-                //    suppression; resolveGreedyHead forces greedy_head=false so ranks stay on allGatherVocab.
-                const tiny_mask_data = [_]bool{true};
-                const tiny_mask_sh = [_]c_int{1};
-                const tiny_mask = blk: {
-                    const owned = mlx.engine.widePhase();
-                    defer owned.end();
-                    break :blk try mlx.newData(&tiny_mask_data, &tiny_mask_sh, .bool_);
-                };
-                defer _ = mlx.mlx_array_free(tiny_mask);
-                fx.xfm.suppress_mask = tiny_mask;
-                const gh = try dsv41_serving.resolveGreedyHead(&fx.xfm, m, &vctx);
-                try testing.expect(!gh.greedy_head);
-                try testing.expect(!gh.use_suppress);
+                    // 3. Undersized suppress_mask on leader (prepareSuppressSlice == false): must NOT bypass
+                    //    suppression; resolveGreedyHead forces greedy_head=false so ranks stay on allGatherVocab.
+                    const tiny_mask_data = [_]bool{true};
+                    const tiny_mask_sh = [_]c_int{1};
+                    const tiny_mask = blk: {
+                        const owned = mlx.engine.widePhase();
+                        defer owned.end();
+                        break :blk try mlx.newData(&tiny_mask_data, &tiny_mask_sh, .bool_);
+                    };
+                    defer _ = mlx.mlx_array_free(tiny_mask);
+                    fx.xfm.suppress_mask = tiny_mask;
+                    const gh = try dsv41_serving.resolveGreedyHead(&fx.xfm, m, &vctx);
+                    try testing.expect(!gh.greedy_head);
+                    try testing.expect(!gh.use_suppress);
 
-                // 4. TP follower with allow_suppress=true and missing/undersized suppress_mask must fail
-                //    with Dsv41InvalidTpPayload rather than silently running unmasked.
-                tp.shared().rank = 1;
-                defer tp.shared().rank = 0;
-                fx.xfm.suppress_mask = null;
-                try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
-                fx.xfm.suppress_mask = tiny_mask;
-                try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                    // 4. TP follower with allow_suppress=true and missing/undersized suppress_mask must fail
+                    //    with Dsv41InvalidTpPayload rather than silently running unmasked.
+                    tp.shared().rank = 1;
+                    defer tp.shared().rank = 0;
+                    fx.xfm.suppress_mask = null;
+                    try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                    fx.xfm.suppress_mask = tiny_mask;
+                    try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                }
             }
             const draft_base = Peak.begin();
             const sharded_cap = bill.forwardCapWith(&m.cfg, dsv41_config.verify_rows, step + 1, true);

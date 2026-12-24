@@ -599,7 +599,9 @@ const SelLayer = struct {
     }
 };
 
-fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !bool {
+const LayerFlip = enum { none, route, attn };
+
+fn layerFlipKind(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !LayerFlip {
     var cand_a = try SelLayer.load(sc, a, "cand", li);
     defer if (cand_a) |*x| x.deinit();
     var cand_b = if (cand_a != null) (try SelLayer.load(sc, b, "cand", li)) orelse return error.TraceMissing else null;
@@ -612,7 +614,8 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
     defer ra.deinit();
     var rb = try RouteLayer.load(sc, m, li, b);
     defer rb.deinit();
-    var flipped = false;
+    var attn_flipped = false;
+    var route_flipped = false;
     for (0..rows) |row| {
         if (cand_a) |*ca| {
             var x = try ca.rowAt(row);
@@ -621,7 +624,7 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
             defer y.deinit();
             if (!x.sameSet(&y)) {
                 try expectTie("cand", li, &x, &y);
-                flipped = true;
+                attn_flipped = true;
             }
         }
         if (idx_a) |*ia| {
@@ -631,12 +634,18 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
             defer y.deinit();
             if (!x.sameSet(&y)) {
                 try expectTie("index", li, &x, &y);
-                flipped = true;
+                attn_flipped = true;
             }
         }
-        if (try routeRowDiffers(li, ra.rowAt(row), rb.rowAt(row))) flipped = true;
+        if (try routeRowDiffers(li, ra.rowAt(row), rb.rowAt(row))) route_flipped = true;
     }
-    return flipped;
+    if (attn_flipped) return .attn;
+    if (route_flipped) return .route;
+    return .none;
+}
+
+fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !bool {
+    return (try layerFlipKind(sc, m, li, a, b, rows)) != .none;
 }
 
 fn cosine(a: []const f32, b: []const f32) f64 {
@@ -2491,26 +2500,31 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     served.m.trace = null;
     defer _ = mlx.mlx_array_free(sl);
 
-    // Under TF32, verify every layer up to the first verified top-k near-tie flip (`layerDiffers` checks
-    // `expectTie` on any flipped index/route pick) plus pre-selection projections (`attn_in`, `sa_q`, `sa_kv`)
-    // on the flipped layer itself.
+    // Under TF32, verify every layer up to the first verified top-k near-tie flip (`layerFlipKind` checks
+    // `expectTie` on any flipped index/cand pick and `routeRowDiffers` on any flipped route pick), plus
+    // every pre-flip trace on the flipped layer itself (`attn_in`/`sa_q`/`sa_kv` for an attention-selection
+    // flip, or `attn_in`/`attn`/`ffn_in` for a router-only flip so `attn` is never dropped).
     var first_flip: usize = 5;
+    var first_flip_kind: LayerFlip = .none;
     for (0..5) |li| {
-        if (try layerDiffers(&sc, served.m, li, &st, &tt, ids.len)) {
+        const fk = try layerFlipKind(&sc, served.m, li, &st, &tt, ids.len);
+        if (fk != .none) {
             first_flip = li;
+            first_flip_kind = fk;
             break;
         }
     }
     for (0..5) |li| {
         if (li > first_flip) break;
-        const names: []const []const u8 = if (li == first_flip)
-            &.{ "attn_in", "sa_q", "sa_kv" }
-        else
-            &.{ "attn_in", "attn", "ffn", "stream" };
+        const names: []const []const u8 = if (li == first_flip) switch (first_flip_kind) {
+            .attn => &.{ "attn_in", "sa_q", "sa_kv" },
+            .route => &.{ "attn_in", "attn", "ffn_in" },
+            .none => unreachable,
+        } else &.{ "attn_in", "attn", "ffn", "stream" };
         for (names) |nm| {
             var nb: [32]u8 = undefined;
             const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
-            const t = traceOf(&sc, &tt, name) catch continue;
+            const t = try traceOf(&sc, &tt, name);
             defer testing.allocator.free(t);
             const a = try traceOf(&sc, &wt, name);
             defer testing.allocator.free(a);
@@ -2525,7 +2539,7 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     }
 
     // With exact f32 attention/indexer matmuls (`exact_matmul = true`, no TF32 near-tie flips), all 5 layers
-    // (`0..4`) must hold the strict `< 2e-2` bound against exact f32 truth.
+    // (`0..4`) must have zero selection/route flips and hold the strict `< 2e-2` bound against exact f32 truth.
     if (first_flip < 5) {
         w_mod.shared().exact_matmul = true;
         defer w_mod.shared().exact_matmul = false;
@@ -2539,10 +2553,11 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
         const esl = try model.extendSpan(exact_served.m, ids, .all, 64);
         exact_served.m.trace = null;
         defer _ = mlx.mlx_array_free(esl);
+        for (0..5) |li| try testing.expectEqual(LayerFlip.none, try layerFlipKind(&sc, exact_served.m, li, &est, &tt, ids.len));
         for (0..5) |li| for ([_][]const u8{ "attn_in", "attn", "ffn", "stream" }) |nm| {
             var nb: [32]u8 = undefined;
             const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
-            const t = traceOf(&sc, &tt, name) catch continue;
+            const t = try traceOf(&sc, &tt, name);
             defer testing.allocator.free(t);
             const b = try traceOf(&sc, &est, name);
             defer testing.allocator.free(b);

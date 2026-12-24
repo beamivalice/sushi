@@ -191,8 +191,9 @@ fn isRowMarkerTensor(allow_row_markers: bool, li: usize, shape0: c_int, shape1: 
 }
 
 /// Validates a KV chunk tensor's dtype and width, allowing the legacy DSv4.1 layer-0 `[1, 1, n, 1]` `.uint8`
-/// row-marker sentinel (`dsv41_prefix.markRows`) strictly when `allow_row_markers` is set (SSM checkpoint entry),
-/// uniformly across all layer-0 `kinds`, and with no `li > 0` layers present.
+/// row-marker sentinel (`dsv41_prefix.markRows`) strictly when `allow_row_markers` is set (checkpoint-only
+/// restores `restoreCheckpointInto*`/`endPoint` with SSM checkpoints), uniformly across all layer-0 `kinds`,
+/// with zero `li > 0` layers and zero extra/orphan tensors.
 fn validateKvChunkTensorLayout(
     quant: kv_quant.KVQuantConfig,
     allow_row_markers: bool,
@@ -530,8 +531,14 @@ fn applyKvChunkToBuffers(
         for (kinds, 0..) |kind, ki| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
             var arr = loaded.take(key) orelse {
-                // A layer holds KV in every chunk or in none.
-                if (ki == 0 and !present[li]) break;
+                // A layer holds KV in every chunk or in none; reject orphan kinds (e.g. l1.v/l1.ks without l1.k).
+                if (ki == 0 and !present[li]) {
+                    for (kinds[1..]) |other_kind| {
+                        const okey = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, other_kind });
+                        if (loaded.get(okey) != null) return error.DiskCacheCorruptChunk;
+                    }
+                    break;
+                }
                 return error.DiskCacheCorruptChunk;
             };
             defer if (arr.ctx != null) {
@@ -586,6 +593,8 @@ fn applyKvChunkToBuffers(
             _ = mlx.mlx_vector_array_append_value(chunk_arrays, updated);
         }
     }
+    // Marker-only chunks must carry ONLY layer-0's marker tensors (reject any extra/orphan keys even past n_layers).
+    if (marker_only_layer0 and loaded.count() != 0) return error.DiskCacheCorruptChunk;
     // A CHECKED eval: lazy Load reads the file here, so a corrupt chunk surfaces its MLX
     // error before install and the caller falls back to cold prefill.
     try mlx.check(mlx.mlx_eval(chunk_arrays));
@@ -1176,7 +1185,13 @@ fn tryParallelRestoreKv(
                 const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
                 const ti_opt = by_key.get(key);
                 if (ti_opt == null) {
-                    if (ki == 0 and !present[li]) break;
+                    if (ki == 0 and !present[li]) {
+                        for (kinds[1..]) |other_kind| {
+                            const okey = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, other_kind });
+                            if (by_key.get(okey) != null) return error.DiskCacheCorruptChunk;
+                        }
+                        break;
+                    }
                     return error.DiskCacheCorruptChunk;
                 }
                 if (ki == 0) {
@@ -1240,6 +1255,8 @@ fn tryParallelRestoreKv(
                 }
             }
         }
+        // Marker-only chunks must carry ONLY layer-0's marker tensors (reject any extra/orphan keys even past n_layers).
+        if (marker_only_layer0 and parsed.entries.len != kinds.len) return error.DiskCacheCorruptChunk;
         if (ci == 0 and !allow_empty_chunks and n_layers > 0) {
             const any_present = for (present) |p| {
                 if (p) break true;
@@ -1838,7 +1855,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             const all_ringed = for (cp.entries) |*src| {
                 if (!src.initialized) break false;
             } else true;
-            try restoreKvIntoImpl(self, cache, e, len, all_ringed, s);
+            try restoreKvIntoImpl(self, cache, e, len, all_ringed, false, s);
             for (cache.entries, cp.entries) |*dst, *src| {
                 if (src.initialized and dst.initialized) return error.DiskCacheCorruptRing;
             }
@@ -2047,7 +2064,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
             var cp = try loadSsmFileWithAlt(self, e.id, cp_pos, n_layers, alt_n_layers);
             errdefer cp.deinit(self.allocator);
-            try restoreKvInto(self, cache, e, cp_pos, s);
+            try restoreKvIntoImpl(self, cache, e, cp_pos, false, true, s);
             e.last_used = index.bump(self);
             e.meta_dirty = true;
             return cp;
@@ -2130,7 +2147,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 if (en.id == job.id) break en;
             } else return error.DiskCacheNoCheckpoint;
             if (e.poisoned or job.pos > e.kv_len or std.mem.indexOfScalar(u32, e.ssm_positions, job.pos) == null) return error.DiskCacheNoCheckpoint;
-            try restoreKvInto(self, cache, e, job.pos, s);
+            try restoreKvIntoImpl(self, cache, e, job.pos, false, true, s);
             e.last_used = index.bump(self);
             e.meta_dirty = true;
         }
@@ -2174,10 +2191,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         /// Shared chunk-loading body: rebuild positions [0, limit) of entry `e`
         /// into `cache`.
         pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, s: mlx.mlx_stream) !void {
-            return restoreKvIntoImpl(self, cache, e, limit, false, s);
+            return restoreKvIntoImpl(self, cache, e, limit, false, false, s);
         }
 
-        fn restoreKvIntoImpl(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, allow_empty_chunks: bool, s: mlx.mlx_stream) !void {
+        fn restoreKvIntoImpl(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, allow_empty_chunks: bool, allow_row_markers: bool, s: mlx.mlx_stream) !void {
             const quant = e.quant;
             if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
             if (limit == 0 or limit > e.kv_len or self.chunk_tokens == 0) return error.DiskCacheEmptyEntry;
@@ -2219,7 +2236,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer self.allocator.free(present);
             @memset(present, false);
 
-            const allow_row_markers = e.ssm_positions.len > 0;
+            const row_markers_allowed = allow_row_markers and e.ssm_positions.len > 0;
             // Two-phase parallel header-prescan direct-pread wave for multi-chunk restores (`O_NOFOLLOW`, `F_NOCACHE=1`,
             // `F_RDAHEAD=0`, peak 1 open FD in Phase 1, up to `min(n_chunks, 8)` workers in Phase 2). Falls back cleanly
             // to sequential `self.fs.loadTensors` for single-chunk restores, unsupported layouts, or exhausted FDs.
@@ -2238,7 +2255,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                     allow_empty_chunks,
                     n_layers,
                     quant,
-                    allow_row_markers,
+                    row_markers_allowed,
                     kinds,
                     dsts,
                     present,
@@ -2268,7 +2285,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 defer self.allocator.free(path);
                 var loaded = try self.fs.loadTensors(path, cpu);
                 defer loaded.deinit();
-                try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, quant, allow_row_markers, kinds, dsts, present, s);
+                try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, quant, row_markers_allowed, kinds, dsts, present, s);
                 if (chunk_i == 0 and !allow_empty_chunks and n_layers > 0) {
                     const any_present = for (present) |p| {
                         if (p) break true;
