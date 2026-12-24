@@ -66,9 +66,12 @@ pub const families = [_]Family{
     .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
     // Mistral 5 / Tekken v15: `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (no closing tag; ends at the balanced JSON object).
     .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .cut_reads = mistralReadsAsCall, .values = .mistral, .token_opener = true },
+    // Muse-Glimmer-1.5 ATEM XML: `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`.
+    .{ .openers = &.{tool_syntax.ATEM_CALLS_OPEN}, .closers = &.{tool_syntax.ATEM_CALLS_CLOSE}, .values = .atem, .container = true },
+    .{ .openers = &.{tool_syntax.ATEM_INVOKE.invoke}, .closers = &.{tool_syntax.ATEM_INVOKE.invoke_close}, .body_reads = atemInvokeReadsAsCall, .values = .atem },
 };
 
-const mistral_family: *const Family = &families[families.len - 1];
+const mistral_family: *const Family = &families[families.len - 3];
 
 const MistralShape = enum { none, wait, call };
 
@@ -168,6 +171,20 @@ fn dsmlInvokeReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
     const own = text[from..next];
     return std.mem.indexOf(u8, own, "<｜DSML｜parameter") != null or std.mem.indexOf(u8, own, "<｜DSML｜ parameter") != null or
         std.mem.indexOf(u8, own, "</｜DSML｜invoke>") != null or std.mem.indexOf(u8, own, "</｜DSML｜ invoke>") != null;
+}
+
+/// `<atem:invoke name="x">` with an `<atem:parameter` or its close before the next `<atem:invoke`, or text stopping inside it.
+fn atemInvokeReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
+    const tail = text[at..];
+    const after = tool_syntax.ATEM_INVOKE.invoke.len;
+    if (tail.len <= after or !std.ascii.isWhitespace(tail[after])) return false;
+    const gt = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, 512)], '>') orelse return tail.len < 512;
+    if ((tool_syntax.dsmlAttr(tail[after .. gt + 1], "name") orelse return false).len == 0) return false;
+    const from = at + gt + 1;
+    const next = scan.atem_invoke.find(text, from) orelse return true;
+    const own = text[from..next];
+    return std.mem.indexOf(u8, own, tool_syntax.ATEM_INVOKE.param) != null or
+        std.mem.indexOf(u8, own, tool_syntax.ATEM_INVOKE.invoke_close) != null;
 }
 
 /// `<invoke name="x">` with a `<parameter ` of its own before the next `<invoke`: the opener alone is prose.
@@ -271,6 +288,7 @@ comptime {
         if (o.spelling[0] != '<') @compileError("opener must start with '<' or '[': " ++ o.spelling);
         switch (o.spelling[1]) {
             't' => if (!std.mem.startsWith(u8, o.spelling, "<tool")) @compileError("'t' opener must start with '<tool': " ++ o.spelling),
+            'a' => if (!std.mem.startsWith(u8, o.spelling, "<atem:")) @compileError("'a' opener must start with '<atem:': " ++ o.spelling),
             0xef => if (!std.mem.startsWith(u8, o.spelling, "<｜DSML｜")) @compileError("0xef opener must start with '<｜DSML｜': " ++ o.spelling),
             'f', 'i' => {},
             else => @compileError("opener_table has unexpected 2nd byte: " ++ o.spelling),
@@ -295,6 +313,7 @@ pub const Scan = struct {
     call_tag: Next = .{ .needle = "<tool_call" },
     dsml_invoke: Next = .{ .needle = "<｜DSML｜invoke" },
     dsml_invoke_spaced: Next = .{ .needle = "<｜DSML｜ invoke" },
+    atem_invoke: Next = .{ .needle = tool_syntax.ATEM_INVOKE.invoke },
     spans: Spans = .{},
     /// Reading a text for calls (the default) or looking for leaked markup to cut: the cut takes an opener alone as
     /// markup, quoted in a code span or not, whatever follows it.
@@ -339,6 +358,10 @@ fn openerAt(text: []const u8, at: usize, scan: *Scan) ?Opener {
         't' => blk: {
             if (!std.mem.startsWith(u8, text[at..], "<tool")) return null;
             break :blk comptime openersWithSecondByte('t');
+        },
+        'a' => blk: {
+            if (!std.mem.startsWith(u8, text[at..], "<atem:")) return null;
+            break :blk comptime openersWithSecondByte('a');
         },
         0xef => blk: {
             if (!std.mem.startsWith(u8, text[at..], "<｜DSML｜")) return null;
@@ -917,6 +940,11 @@ pub fn isMistralCall(_: []const u8, call: Call) bool {
     return call.family.values == .mistral;
 }
 
+/// A call of Muse-Glimmer-1.5's `<atem:function_calls><atem:invoke ...>` dialect.
+pub fn isAtemCall(_: []const u8, call: Call) bool {
+    return call.family.values == .atem;
+}
+
 /// A call of GLM's `<tool_call>NAME<arg_key>…` dialect: a bare `<tool_call>` whose body is neither JSON nor a
 /// `<function=` tag.
 pub fn isArgKeyCall(text: []const u8, call: Call) bool {
@@ -1055,7 +1083,7 @@ fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) M
                     }
                 }
             },
-            'f', 'i' => {
+            'a', 'f', 'i' => {
                 const o = openerAt(text, at, &scan) orelse continue;
                 const start = o.at - o.lead;
                 switch (scan.spans.read(text, o.at, complete)) {
@@ -1112,6 +1140,7 @@ fn isOwnOpener(reading: reply_tags.Reading, o: Opener) bool {
         .text, .token => true,
         .call_token => o.lead > 0,
         .dsml => o.family.values == .dsml,
+        .recipient_token => o.family.values == .atem,
     };
 }
 
@@ -1271,6 +1300,12 @@ pub fn openerMayGrow(tail: []const u8) bool {
         },
         'i' => {
             for (comptime openersWithSecondByte('i')) |o| {
+                if (tail.len < o.spelling.len and std.mem.startsWith(u8, o.spelling, tail)) return true;
+            }
+            return false;
+        },
+        'a' => {
+            for (comptime openersWithSecondByte('a')) |o| {
                 if (tail.len < o.spelling.len and std.mem.startsWith(u8, o.spelling, tail)) return true;
             }
             return false;

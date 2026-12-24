@@ -27,6 +27,7 @@ const stripParametersWrapper = xml_hermes.stripParametersWrapper;
 const parseSelfClosingToolTag = xml_hermes.parseSelfClosingToolTag;
 const parseXmlElementTagToolCall = xml_hermes.parseXmlElementTagToolCall;
 const parseDsmlToolCalls = xml_hermes.parseDsmlToolCalls;
+const parseAtemToolCalls = xml_hermes.parseAtemToolCalls;
 const parseInvokeToolCalls = xml_hermes.parseInvokeToolCalls;
 const parseArgKeyToolCalls = xml_hermes.parseArgKeyToolCalls;
 const parseXmlElementToolCall = xml_hermes.parseXmlElementToolCall;
@@ -655,7 +656,7 @@ fn dropUnnamedCalls(allocator: std.mem.Allocator, calls: *std.ArrayList(ParsedTo
     calls.items.len = named;
 }
 
-const TaggedFamily = enum { dsml, arg_key, mistral };
+const TaggedFamily = enum { dsml, arg_key, mistral, atem };
 
 /// Parse Mistral 5 Tekken v15 tool calls:
 ///   `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` or `[TOOL_CALLS][{...}, ...]`
@@ -693,23 +694,26 @@ fn parseMistralToolCalls(allocator: std.mem.Allocator, masked: []const u8, text:
     }
 }
 
-/// DeepSeek's DSML, GLM's arg_key, and Mistral 5's `[TOOL_CALLS]` calls, each family's calls kept only under a valid
-/// name. A served dialect's family is read first and the others only when it found no call (marked `inferred` so schema
-/// name filtering protects prose); with no dialect all three are read, DSML first.
+/// DeepSeek's DSML, GLM's arg_key, Mistral 5's `[TOOL_CALLS]`, and Glimmer's ATEM calls, each family's calls kept
+/// only under a valid name. A served dialect's family is read first and the others only when it found no call (marked
+/// `inferred` so schema name filtering protects prose); with no dialect all four are read, DSML first.
 fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect, sink: NoteSink) !void {
-    const order: [3]TaggedFamily = switch (dialect orelse .dsml) {
-        .mistral => .{ .mistral, .dsml, .arg_key },
-        .arg_key => .{ .arg_key, .dsml, .mistral },
-        .dsml, .function_tag => .{ .dsml, .arg_key, .mistral },
+    const order: [4]TaggedFamily = switch (dialect orelse .dsml) {
+        .atem => .{ .atem, .dsml, .arg_key, .mistral },
+        .mistral => .{ .mistral, .dsml, .arg_key, .atem },
+        .arg_key => .{ .arg_key, .dsml, .mistral, .atem },
+        .dsml, .function_tag => .{ .dsml, .arg_key, .mistral, .atem },
     };
     for (order) |fam| {
         if (dialect != null and calls.items.len > 0) return;
         if (fam == .mistral and std.mem.indexOf(u8, text, tool_syntax.MISTRAL_CALL_OPEN) == null) continue;
+        if (fam == .atem and std.mem.indexOf(u8, text, tool_syntax.ATEM_INVOKE.invoke) == null) continue;
         const start = calls.items.len;
         const keep: *const fn ([]const u8, tool_reading.Call) bool = switch (fam) {
             .dsml => tool_reading.isDsmlCall,
             .arg_key => tool_reading.isArgKeyCall,
             .mistral => tool_reading.isMistralCall,
+            .atem => tool_reading.isAtemCall,
         };
         // A family reads only its own calls: another family's markup in a value is payload.
         const own = try tool_reading.maskedExcept(reading, allocator, text, keep);
@@ -718,12 +722,14 @@ fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator
             .dsml => try parseDsmlToolCalls(allocator, own orelse text, calls),
             .arg_key => try parseArgKeyToolCalls(allocator, own orelse text, calls),
             .mistral => try parseMistralToolCalls(allocator, own orelse text, text, calls, sink),
+            .atem => try parseAtemToolCalls(allocator, own orelse text, calls),
         }
         if (dialect) |d| {
             const is_served = switch (fam) {
                 .dsml => d == .dsml,
                 .arg_key => d == .arg_key,
                 .mistral => d == .mistral,
+                .atem => d == .atem,
             };
             if (!is_served) for (calls.items[start..]) |*tc| {
                 tc.inferred = true;

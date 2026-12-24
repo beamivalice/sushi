@@ -351,6 +351,154 @@ pub const InvokeDialect = struct {
 pub const BARE_INVOKE: InvokeDialect = .{ .invoke = "<invoke", .param = "<parameter", .param_close = "</parameter>", .invoke_close = "</invoke>", .inferred = true };
 pub const FUNCTION_CALLS_TAG = "<function_calls>";
 
+// ── ATEM (<atem:function_calls> / <atem:invoke> / <atem:parameter>) dialect ──
+
+pub const ATEM_CALLS_OPEN = "<atem:function_calls>";
+pub const ATEM_CALLS_CLOSE = "</atem:function_calls>";
+pub const ATEM_INVOKE: InvokeDialect = .{
+    .invoke = "<atem:invoke",
+    .param = "<atem:parameter",
+    .param_close = "</atem:parameter>",
+    .invoke_close = "</atem:invoke>",
+    .inferred = false,
+};
+
+/// Single-pass XML attribute entity unescaper matching Glimmer's `esc_attr`:
+/// `&quot;` -> `"`, `&#39;` / `&apos;` -> `'`, `&lt;` -> `<`, `&gt;` -> `>`, `&amp;` -> `&`.
+/// Returns an owned slice (always caller-freed) without double-unescaping `&amp;quot;`.
+pub fn unescapeXmlAttr(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, raw, '&') == null) return allocator.dupe(u8, raw);
+    var out = try std.ArrayList(u8).initCapacity(allocator, raw.len);
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '&') {
+            const rest = raw[i..];
+            if (std.mem.startsWith(u8, rest, "&quot;")) {
+                out.appendAssumeCapacity('"');
+                i += 6;
+                continue;
+            } else if (std.mem.startsWith(u8, rest, "&#39;")) {
+                out.appendAssumeCapacity('\'');
+                i += 5;
+                continue;
+            } else if (std.mem.startsWith(u8, rest, "&apos;")) {
+                out.appendAssumeCapacity('\'');
+                i += 6;
+                continue;
+            } else if (std.mem.startsWith(u8, rest, "&lt;")) {
+                out.appendAssumeCapacity('<');
+                i += 4;
+                continue;
+            } else if (std.mem.startsWith(u8, rest, "&gt;")) {
+                out.appendAssumeCapacity('>');
+                i += 4;
+                continue;
+            } else if (std.mem.startsWith(u8, rest, "&amp;")) {
+                out.appendAssumeCapacity('&');
+                i += 5;
+                continue;
+            }
+        }
+        out.appendAssumeCapacity(raw[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Linear monotonic cursor for ATEM `<atem:parameter>` / `</atem:parameter>` scanning.
+pub const AtemParamCursor = struct {
+    param_open: reply_tags.Next = .{ .needle = ATEM_INVOKE.param },
+    param_close: reply_tags.Next = .{ .needle = ATEM_INVOKE.param_close },
+};
+
+fn atemParamEndsAt(body: []const u8, p: usize) bool {
+    var i = skipSpace(body, p);
+    if (i == body.len) return true;
+    if (reply_tags.leadLenAt(body, i) > 0) return true;
+    if (std.mem.startsWith(u8, body[i..], ATEM_INVOKE.param) or
+        std.mem.startsWith(u8, body[i..], ATEM_INVOKE.invoke) or
+        std.mem.startsWith(u8, body[i..], "<|eom|>") or
+        std.mem.startsWith(u8, body[i..], "<|eot|>")) return true;
+    var closed = false;
+    while (true) {
+        const close_len: usize = if (std.mem.startsWith(u8, body[i..], ATEM_INVOKE.invoke_close))
+            ATEM_INVOKE.invoke_close.len
+        else if (std.mem.startsWith(u8, body[i..], ATEM_CALLS_CLOSE))
+            ATEM_CALLS_CLOSE.len
+        else
+            break;
+        closed = true;
+        i = skipSpace(body, i + close_len);
+    }
+    return closed and !std.mem.startsWith(u8, body[i..], ATEM_INVOKE.param_close);
+}
+
+/// Linear closer scan for one ATEM parameter value starting at `vstart` via `reply_tags.Next`:
+/// selects the first `</atem:parameter>` followed by the next parameter, call close, framing marker, or EOF;
+/// falls back to the first `</atem:parameter>` if none qualifies.
+pub fn atemParamClose(body: []const u8, vstart: usize, cursor: *AtemParamCursor) ?usize {
+    const first = cursor.param_close.find(body, vstart) orelse return null;
+    if (atemParamEndsAt(body, first + ATEM_INVOKE.param_close.len)) return first;
+    var probe = first + ATEM_INVOKE.param_close.len;
+    while (cursor.param_close.find(body, probe)) |at| {
+        if (atemParamEndsAt(body, at + ATEM_INVOKE.param_close.len)) return at;
+        probe = at + ATEM_INVOKE.param_close.len;
+    }
+    return first;
+}
+
+/// Next `<atem:parameter name="K">V</atem:parameter>` in `body` from `from` using a linear `AtemParamCursor`.
+pub fn nextAtemParam(body: []const u8, from: usize, cursor: *AtemParamCursor) ?InvokeParam {
+    var pos = from;
+    while (cursor.param_open.find(body, pos)) |p| {
+        const after = p + ATEM_INVOKE.param.len;
+        const seg = body[after..];
+        if (seg.len > 0 and !std.ascii.isWhitespace(seg[0])) {
+            pos = after;
+            continue;
+        }
+        const te = std.mem.indexOfScalar(u8, seg, '>') orelse return null;
+        const pname = dsmlAttr(seg[0 .. te + 1], "name") orelse {
+            pos = after;
+            continue;
+        };
+        const vstart = after + te + 1;
+        const vend = atemParamClose(body, vstart, cursor);
+        return .{ .open = p, .name = pname, .vstart = vstart, .vend = vend };
+    }
+    return null;
+}
+
+/// First `</atem:invoke>` outside every ATEM parameter value, scanned linearly via `reply_tags.Next`.
+pub fn atemInvokeCloserOutsideValue(body: []const u8) ?usize {
+    var close_next: reply_tags.Next = .{ .needle = ATEM_INVOKE.invoke_close };
+    var pcur: AtemParamCursor = .{};
+    var closer = close_next.find(body, 0) orelse return null;
+    var pos: usize = 0;
+    while (true) {
+        if (closer < pos) {
+            closer = close_next.find(body, pos) orelse return null;
+        }
+        const param = nextAtemParam(body, pos, &pcur) orelse return closer;
+        if (closer < param.open) return closer;
+        const vend = param.vend orelse return null;
+        pos = vend + ATEM_INVOKE.param_close.len;
+    }
+}
+
+fn atemValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
+    var pcur: AtemParamCursor = .{};
+    var pos = from;
+    while (nextAtemParam(text, pos, &pcur)) |param| {
+        if (param.open >= at) return null;
+        const vend = param.vend orelse return never;
+        if (at < vend) return vend;
+        pos = vend + ATEM_INVOKE.param_close.len;
+    }
+    return null;
+}
+
 /// One `<parameter name="k">` of an invoke body: where its value starts and where it ends, with no end when the text
 /// stops inside the value.
 pub const InvokeParam = struct { open: usize, name: []const u8, vstart: usize, vend: ?usize };
@@ -530,6 +678,8 @@ pub const ValueSpans = enum {
     function_tag,
     /// `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` JSON object body.
     mistral,
+    /// `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`.
+    atem,
 };
 
 /// The end of a value that never ends: the text stops inside it.
@@ -717,8 +867,9 @@ pub const CloserCursor = struct {
     invoke_pos: usize = 0,
     invoke_cur: ?InvokeParam = null,
     invoke_known: bool = false,
+    atem_cursor: AtemParamCursor = .{},
 
-    const Mode = enum { none, json, hermes, arg_value, dsml, invoke };
+    const Mode = enum { none, json, hermes, arg_value, dsml, invoke, atem };
 
     pub fn init(reading: reply_tags.Reading, spans: ValueSpans, text: []const u8, from: usize) CloserCursor {
         var cur: CloserCursor = .{ .reading = reading, .from = from, .mode = .none };
@@ -756,6 +907,10 @@ pub const CloserCursor = struct {
                         cur.json = jc;
                     }
                 }
+            },
+            .atem => {
+                cur.mode = .atem;
+                cur.invoke_pos = from;
             },
         }
         return cur;
@@ -824,6 +979,26 @@ pub const CloserCursor = struct {
                     self.invoke_known = false;
                 }
             },
+            .atem => blk: {
+                if (at < self.invoke_pos) {
+                    self.invoke_pos = self.from;
+                    self.invoke_cur = null;
+                    self.invoke_known = false;
+                    self.atem_cursor = .{};
+                }
+                while (true) {
+                    if (!self.invoke_known) {
+                        self.invoke_cur = nextAtemParam(text, self.invoke_pos, &self.atem_cursor);
+                        self.invoke_known = true;
+                    }
+                    const param = self.invoke_cur orelse break :blk null;
+                    if (param.open >= at) break :blk null;
+                    const vend = param.vend orelse break :blk never;
+                    if (at < vend) break :blk vend;
+                    self.invoke_pos = vend + ATEM_INVOKE.param_close.len;
+                    self.invoke_known = false;
+                }
+            },
         };
     }
 };
@@ -848,6 +1023,7 @@ pub fn closerValueEnd(reading: reply_tags.Reading, spans: ValueSpans, text: []co
             if (at <= span.args_start) break :blk null;
             break :blk if (jsonBodyStringEnd(text[span.args_start..], at - span.args_start)) |e| span.args_start +| e else null;
         },
+        .atem => atemValueEndAt(text, from, at),
     };
 }
 

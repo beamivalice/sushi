@@ -1,0 +1,670 @@
+//! Muse-Glimmer-1.5 host-tier chat face: 4-level effort dialect (`low`/`medium`/`high`/`xhigh`,
+//! default `xhigh`), conflicting-effort rejection, ATEM XML tool calling, and multi-message
+//! recipient channel protocol (`to=self` / `to=commentary` / `to=<tool>` / `to=user`).
+//! Zero Metal/Cooler imports.
+const std = @import("std");
+const eff = @import("../effort.zig");
+const chat = @import("../chat.zig");
+const tpl = @import("../template/template.zig");
+const tool_syntax = @import("../tool_syntax.zig");
+const reply_tags = @import("../reply_tags.zig");
+const think_tags = @import("../think_tags.zig");
+const reply = @import("../reply.zig");
+const reply_stream = @import("../reply_stream.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
+const o200k = @import("../text/tokenizer_o200k.zig");
+const expectError = @import("../test_expect.zig").expectError;
+const testing = std.testing;
+
+pub const model_types = [_][]const u8{ "muse_glimmer", "muse_glimmer_text" };
+pub const fixtures = @import("glimmer_fixtures.zig");
+pub const default_effort: eff.Effort = .xhigh;
+pub const think_off_refusal = "Muse-Glimmer-1.5 supports low, medium, high and xhigh reasoning effort. Thinking cannot be disabled.";
+
+pub const effort: eff.Offer = .{ .table = eff.makeSpec("glimmer", "Muse-Glimmer-1.5", &.{ .low, .medium, .high, .xhigh }, &.{}, false, .{ .default = .xhigh, .rows = .{
+    .{ .offered = false },
+    .{ .offered = true, .sends = .{ .word = .low } },
+    .{ .offered = true, .sends = .{ .word = .medium } },
+    .{ .offered = true, .sends = .{ .word = .high } },
+    .{ .offered = true, .sends = .{ .word = .xhigh } },
+    .{ .offered = false, .fold_to = .xhigh },
+} }) };
+
+pub const bos_token = "<|begin_of_text|>";
+pub const eos_token = "<|end_of_text|>";
+pub const eom_token = "<|eom|>";
+pub const eot_token = "<|eot|>";
+pub const start_token = "<|start|>";
+pub const message_token = "<|message|>";
+
+pub const bos_token_id: u32 = 200000;
+pub const end_of_text_id: u32 = 200001;
+pub const eom_token_id: u32 = 200007;
+pub const eot_token_id: u32 = 200008;
+pub const start_token_id: u32 = 200022;
+pub const message_token_id: u32 = 200023;
+
+/// Only `<|end_of_text|>` (200001) and `<|eot|>` (200008) end an assistant turn.
+/// `<|start|>` (200022), `<|message|>` (200023), and `<|eom|>` (200007) stay unmasked and non-EOS.
+pub const eos_token_ids = [_]u32{ end_of_text_id, eot_token_id };
+pub const non_eos_framing_ids = [_]u32{ eom_token_id, start_token_id, message_token_id };
+
+pub fn isEosId(id: u32) bool {
+    return id == end_of_text_id or id == eot_token_id;
+}
+
+pub const EffortResolveError = error{ ConflictingReasoningEffort, UnsupportedEffort };
+
+fn parseGlimmerEffortValue(val: std.json.Value) EffortResolveError!eff.Effort {
+    if (val != .string) return error.UnsupportedEffort;
+    const w = eff.parseEffort(val.string) orelse return error.UnsupportedEffort;
+    return switch (w) {
+        .low, .medium, .high, .xhigh => w,
+        else => error.UnsupportedEffort,
+    };
+}
+
+/// Resolve effort across `reasoning_effort`, `reasoning.effort`, and `chat_template_kwargs.reasoning_effort`.
+/// Rejects conflicting values across sources (`error.ConflictingReasoningEffort`) and unsupported words
+/// (`error.UnsupportedEffort`), matching `muse-inference`.
+pub fn resolveRequestEffort(root: std.json.ObjectMap) EffortResolveError!?eff.Effort {
+    var chosen: ?eff.Effort = null;
+    if (root.get("reasoning_effort")) |v| if (v != .null) {
+        chosen = try parseGlimmerEffortValue(v);
+    };
+    if (root.get("reasoning")) |r| if (r == .object) {
+        if (r.object.get("effort")) |v| if (v != .null) {
+            const e = try parseGlimmerEffortValue(v);
+            if (chosen) |prev| if (prev != e) return error.ConflictingReasoningEffort;
+            chosen = e;
+        };
+    };
+    if (root.get("chat_template_kwargs")) |kw| if (kw == .object) {
+        if (kw.object.get("reasoning_effort")) |v| if (v != .null) {
+            const e = try parseGlimmerEffortValue(v);
+            if (chosen) |prev| if (prev != e) return error.ConflictingReasoningEffort;
+            chosen = e;
+        };
+    };
+    return chosen;
+}
+
+/// Render OpenAI-shaped JSON inputs through Glimmer's release `chat_template.jinja`.
+pub fn renderPrompt(
+    arena: std.mem.Allocator,
+    messages_json: []const u8,
+    tools_json: ?[]const u8,
+    response_format_json: ?[]const u8,
+    level: ?eff.Effort,
+    now_unix: ?i64,
+) ![]const u8 {
+    const arms = effort.table.table.offeredArms();
+    const chosen = eff.findEffortArm(arms.slice(), level orelse default_effort) orelse return error.UnsupportedEffort;
+    var extra_buf = std.ArrayList(u8).empty;
+    defer extra_buf.deinit(arena);
+    try extra_buf.print(arena, "{{\"bos_token\":\"{s}\",\"reasoning_effort\":\"{s}\"", .{ bos_token, eff.templateValue(chosen) });
+    if (response_format_json) |rf| {
+        try extra_buf.appendSlice(arena, ",\"response_format\":");
+        try extra_buf.appendSlice(arena, rf);
+    }
+    try extra_buf.append(arena, '}');
+    var diag: tpl.Diagnostic = .{};
+    return tpl.renderJson(arena, .{
+        .template = fixtures.chat_template,
+        .messages_json = messages_json,
+        .tools_json = tools_json,
+        .extra_json = extra_buf.items,
+        .add_generation_prompt = true,
+        .now_unix = now_unix,
+    }, &diag);
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn testChatConfig() !chat.ChatConfig {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = fixtures.chat_template });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tokenizer_config.json",
+        .data = "{\"bos_token\":\"<|begin_of_text|>\",\"eos_token\":\"<|end_of_text|>\",\"add_bos_token\":false}",
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    return chat.loadChatConfig(io, testing.allocator, path_buf[0..dir_len], null);
+}
+
+fn loadOptionalGlimmerTokenizer(a: std.mem.Allocator, ar: std.mem.Allocator) !?tokenizer_mod.Tokenizer {
+    const root_c = std.c.getenv("SUSHI_MODELS_DIR") orelse return null;
+    const dir = try std.fs.path.join(ar, &.{ std.mem.span(root_c), "Muse-Glimmer-1.5-30B" });
+    const tok_path = try std.fs.path.join(ar, &.{ dir, "tokenizer.json" });
+    std.Io.Dir.cwd().access(testing.io, tok_path, .{}) catch return null;
+    return try tokenizer_mod.loadTokenizer(testing.io, a, dir);
+}
+
+test "glimmer: 4-level effort dialect and conflicting-effort rejection" {
+    const arms = effort.table.table.offeredArms();
+    try testing.expect(!effort.table.off_offerable);
+    try testing.expectEqual(eff.Effort.xhigh, effort.table.table.default);
+    for ([_]eff.Effort{ .low, .medium, .high, .xhigh }) |e| {
+        const pick = eff.selectEffortPick(arms.slice(), e).?;
+        try testing.expectEqual(e, pick.effort);
+        try testing.expect(pick.rerouted_from == null);
+    }
+    try testing.expectEqual(@as(?eff.Effort, null), eff.selectEffort(arms.slice(), .off));
+    try testing.expectEqual(@as(?eff.Effort, .xhigh), eff.selectEffort(arms.slice(), .max));
+
+    const a = testing.allocator;
+    // Agreeing values across all three sources succeed.
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":\"medium\",\"reasoning\":{\"effort\":\"medium\"},\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"}}", .{});
+        defer p.deinit();
+        try testing.expectEqual(@as(?eff.Effort, .medium), try resolveRequestEffort(p.value.object));
+    }
+    // Omitted returns null (defaults to xhigh).
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+        defer p.deinit();
+        try testing.expectEqual(@as(?eff.Effort, null), try resolveRequestEffort(p.value.object));
+    }
+    // Conflicting values across any pair are rejected.
+    for ([_][]const u8{
+        "{\"reasoning_effort\":\"low\",\"reasoning\":{\"effort\":\"high\"}}",
+        "{\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}",
+        "{\"reasoning\":{\"effort\":\"medium\"},\"chat_template_kwargs\":{\"reasoning_effort\":\"high\"}}",
+    }) |body| {
+        const p = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer p.deinit();
+        try expectError(error.ConflictingReasoningEffort, resolveRequestEffort(p.value.object));
+    }
+    // Unsupported words (off, minimal, ultra) are rejected.
+    for ([_][]const u8{
+        "{\"reasoning_effort\":\"off\"}",
+        "{\"reasoning\":{\"effort\":\"minimal\"}}",
+        "{\"chat_template_kwargs\":{\"reasoning_effort\":\"ultra\"}}",
+    }) |body| {
+        const p = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer p.deinit();
+        try expectError(error.UnsupportedEffort, resolveRequestEffort(p.value.object));
+    }
+}
+
+test "glimmer: o200k 35-vector pre-tokenization parity and exact HF token-ID parity" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    const Vec = struct {
+        name: []const u8,
+        input: []const u8,
+        pretok_pieces: []const []const u8,
+        token_ids: []const u32,
+        token_ids_with_bos: []const u32,
+    };
+    const Doc = struct {
+        bos_token_id: u32,
+        eos_token_id: u32,
+        vectors: []const Vec,
+    };
+    const doc = try std.json.parseFromSliceLeaky(Doc, ar, fixtures.o200k_cases, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(usize, 35), doc.vectors.len);
+
+    var real_tok = try loadOptionalGlimmerTokenizer(a, ar);
+    defer if (real_tok) |*t| t.deinit();
+    if (real_tok) |*t| {
+        try testing.expectEqual(tokenizer_mod.PretokStyle.o200k, t.pretok_style);
+        try testing.expectEqual(@as(?u32, bos_token_id), t.bos_id);
+        try testing.expectEqual(@as(?u32, end_of_text_id), t.eos_id);
+    }
+
+    var words = std.ArrayList([]const u8).empty;
+    defer words.deinit(a);
+    for (doc.vectors) |v| {
+        // Pure pre-tokenizer piece check on inputs without special tokens (HF splits specials before pre-tokenization).
+        if (std.mem.indexOf(u8, v.input, "<|") == null) {
+            words.clearRetainingCapacity();
+            try o200k.preTokenize(a, v.input, &words);
+            if (words.items.len != v.pretok_pieces.len) {
+                std.debug.print("[o200k:{s}] piece count got={d} want={d}\n", .{ v.name, words.items.len, v.pretok_pieces.len });
+                return error.TestUnexpectedResult;
+            }
+            for (v.pretok_pieces, words.items) |want, got| {
+                testing.expectEqualStrings(want, got) catch |e| {
+                    std.debug.print("[o200k:{s}] piece mismatch: want={s} got={s}\n", .{ v.name, want, got });
+                    return e;
+                };
+            }
+        }
+        // Full BPE + special-token ID check against the release tokenizer.json when present.
+        if (real_tok) |*t| {
+            const ids = try t.encode(a, v.input);
+            defer a.free(ids);
+            testing.expectEqualSlices(u32, v.token_ids, ids) catch |e| {
+                std.debug.print("[o200k:{s}] token_ids mismatch\n", .{v.name});
+                return e;
+            };
+        }
+    }
+}
+
+test "glimmer: Jinja2 10-vector byte-exact parity against Python Jinja2 oracle" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    // 2026-04-01 12:00:00 UTC
+    const fixed_now_unix: i64 = 1775044800;
+
+    const Vec = struct {
+        name: []const u8,
+        inputs: std.json.Value,
+        rendered: []const u8,
+        token_ids: []const u32,
+    };
+    const Doc = struct {
+        bos_token: []const u8,
+        vectors: []const Vec,
+    };
+    const doc = try std.json.parseFromSliceLeaky(Doc, ar, fixtures.template_cases, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(usize, 10), doc.vectors.len);
+
+    var real_tok = try loadOptionalGlimmerTokenizer(a, ar);
+    defer if (real_tok) |*t| t.deinit();
+
+    for (doc.vectors) |v| {
+        const obj = v.inputs.object;
+        const msgs_json = try std.json.Stringify.valueAlloc(ar, obj.get("messages").?, .{});
+        const tools_json: ?[]const u8 = if (obj.get("tools")) |tv|
+            try std.json.Stringify.valueAlloc(ar, tv, .{})
+        else
+            null;
+        const add_gen = if (obj.get("add_generation_prompt")) |gv| gv.bool else false;
+
+        var extra_map = std.json.ObjectMap.empty;
+        try extra_map.put(ar, "bos_token", .{ .string = doc.bos_token });
+        if (obj.get("reasoning_effort")) |re| try extra_map.put(ar, "reasoning_effort", re);
+        if (obj.get("response_format")) |rf| try extra_map.put(ar, "response_format", rf);
+        if (obj.get("cutoff_date")) |cd| try extra_map.put(ar, "cutoff_date", cd);
+        if (obj.get("current_date")) |cd| try extra_map.put(ar, "current_date", cd);
+        const extra_json = try std.json.Stringify.valueAlloc(ar, std.json.Value{ .object = extra_map }, .{});
+
+        var diag: tpl.Diagnostic = .{};
+        const got = tpl.renderJson(ar, .{
+            .template = fixtures.chat_template,
+            .messages_json = msgs_json,
+            .tools_json = tools_json,
+            .extra_json = extra_json,
+            .add_generation_prompt = add_gen,
+            .now_unix = fixed_now_unix,
+        }, &diag) catch |e| {
+            std.debug.print("[jinja:{s}] render failed: {s} ({s})\n", .{ v.name, @errorName(e), diag.message() });
+            return e;
+        };
+        if (!std.mem.eql(u8, got, v.rendered)) {
+            const at = std.mem.indexOfDiff(u8, got, v.rendered) orelse 0;
+            std.debug.print("[jinja:{s}] differs at byte {d}:\n  want: {s}\n  got:  {s}\n", .{
+                v.name,
+                at,
+                v.rendered[at..@min(v.rendered.len, at + 160)],
+                got[at..@min(got.len, at + 160)],
+            });
+            return error.TestUnexpectedResult;
+        }
+        if (real_tok) |*t| {
+            const ids = try t.encode(a, got);
+            defer a.free(ids);
+            testing.expectEqualSlices(u32, v.token_ids, ids) catch |e| {
+                std.debug.print("[jinja:{s}] token_ids mismatch\n", .{v.name});
+                return e;
+            };
+        }
+    }
+}
+
+test "glimmer: chat.zig effort dialect, response_format forwarding, ATEM detection and CallForce" {
+    const a = testing.allocator;
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+
+    try testing.expect(chat.templateSupportsThinking(&cfg));
+    try testing.expect(chat.templateConsumesEffort(&cfg));
+    try testing.expect(chat.templateReadsResponseFormat(&cfg));
+    try testing.expectEqual(@as(?tool_syntax.Dialect, .atem), try chat.callDialect(a, &cfg));
+
+    const opener = (try chat.callOpener(a, &cfg)).?;
+    defer a.free(opener);
+    try testing.expectEqualStrings("<atem:function_calls>", opener);
+
+    const sep = (try chat.answerSeparator(a, &cfg)).?;
+    defer a.free(sep);
+    try testing.expectEqualStrings("<|start|>assistant to=user<|message|>", sep);
+
+    // CallForce forcedCallText for named tool and required tool.
+    var named = (try chat.forcedCallText(a, &cfg, "read_file")).?;
+    defer named.deinit(a);
+    try testing.expectEqualStrings("<|start|>assistant", named.sep);
+    try testing.expectEqualStrings(" to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n", named.call);
+    try testing.expectEqual(@as(usize, 1), named.name_tails.len);
+    try testing.expectEqualStrings("\">\n", named.name_tails[0]);
+
+    var req = (try chat.forcedCallText(a, &cfg, null)).?;
+    defer req.deinit(a);
+    try testing.expectEqualStrings("<|start|>assistant", req.sep);
+    try testing.expectEqualStrings(" to=", req.call);
+    try testing.expectEqualStrings("<|message|><atem:function_calls>\n", req.name_tails[0]);
+
+    // Effort mapping: null -> xhigh (512), low (8), medium (32), high (256), xhigh (512).
+    const msgs = [_]chat.Message{.{ .role = "user", .content = "Hi" }};
+    const cases = [_]struct { eff: ?[]const u8, needle: []const u8 }{
+        .{ .eff = null, .needle = "Reasoning strength: 512." },
+        .{ .eff = "low", .needle = "Reasoning strength: 8." },
+        .{ .eff = "medium", .needle = "Reasoning strength: 32." },
+        .{ .eff = "high", .needle = "Reasoning strength: 256." },
+        .{ .eff = "xhigh", .needle = "Reasoning strength: 512." },
+    };
+    for (cases) |c| {
+        const out = try chat.renderChatTemplate(a, &msgs, &cfg, null, null, true, c.eff, false);
+        defer a.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, c.needle) != null);
+        try testing.expect(std.mem.endsWith(u8, out, "<|start|>assistant"));
+    }
+
+    // response_format (json_schema) forwarding through chat.renderChatTemplateWithResponseFormat.
+    const rf =
+        \\{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}
+    ;
+    const with_rf = try chat.renderChatTemplateWithResponseFormat(a, &msgs, &cfg, null, null, true, "high", false, rf);
+    defer a.free(with_rf);
+    try testing.expect(std.mem.indexOf(u8, with_rf, "In your final response to the user's latest message the output must adhere to the following json schema: ") != null);
+    try testing.expect(std.mem.indexOf(u8, with_rf, "\"city\"") != null);
+}
+
+test "glimmer: ATEM parser XML entities, verbatim whitespace, embedded closers, schema coercion, linear work" {
+    const a = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"ns.write&\"file'","parameters":{"type":"object","properties":{"text":{"type":"string"},"count":{"type":"integer"},"flag":{"type":"boolean"},"items":{"type":"array","items":{"type":"string"}},"meta":{"type":"object"}}}}}]
+    ;
+    const raw =
+        \\<atem:function_calls>
+        \\<atem:invoke name="ns.write&amp;&quot;file&#39;">
+        \\<atem:parameter name="text">  leading and trailing spaces
+        \\and embedded </atem:parameter> and </atem:invoke> tags  </atem:parameter>
+        \\<atem:parameter name="count">42</atem:parameter>
+        \\<atem:parameter name="flag">true</atem:parameter>
+        \\<atem:parameter name="items">["a", "b"]</atem:parameter>
+        \\<atem:parameter name="meta">{"k": 1}</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls>
+    ;
+    const settled = try reply.settle(a, .{
+        .text = raw,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = .text,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = tools,
+        .allow_parallel = true,
+        .dialect = .atem,
+        .opens_think = false,
+    });
+    defer settled.deinit(a);
+    const tr = settled.reply orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), tr.calls.len);
+    try testing.expectEqualStrings("ns.write&\"file'", tr.calls[0].name);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, tr.calls[0].arguments, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    // Verbatim whitespace preserved — NO stripping of leading or trailing spaces!
+    try testing.expectEqualStrings(
+        "  leading and trailing spaces\nand embedded </atem:parameter> and </atem:invoke> tags  ",
+        obj.get("text").?.string,
+    );
+    try testing.expectEqual(@as(i64, 42), obj.get("count").?.integer);
+    try testing.expectEqual(true, obj.get("flag").?.bool);
+    try testing.expectEqual(@as(usize, 2), obj.get("items").?.array.items.len);
+    try testing.expectEqual(@as(i64, 1), obj.get("meta").?.object.get("k").?.integer);
+
+    // Double-unescape guard: &amp;quot; -> &quot; (not ").
+    const single_pass = try tool_syntax.unescapeXmlAttr(a, "&amp;quot;&lt;&gt;&#39;&apos;&quot;");
+    defer a.free(single_pass);
+    try testing.expectEqualStrings("&quot;<>''\"", single_pass);
+}
+
+test "glimmer: framing/EOS guard keeps <|start|>, <|message|>, <|eom|> unmasked and activates Reading.recipient_token" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, ar, &.{
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|reserved_special_token_2|>",
+        "<|eom|>",
+        "<|eot|>",
+        "<|finetune_right_pad|>",
+        "<|start|>",
+        "<|message|>",
+        "<|patch|>",
+        "<|video|>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var flagged = std.ArrayList(tokenizer_mod.FlaggedSpecial).empty;
+    var sit = tok.special_tokens.iterator();
+    while (sit.next()) |e| try flagged.append(ar, .{ .id = e.value_ptr.*, .content = e.key_ptr.* });
+    tok.flagged_specials = flagged.items;
+
+    // Before bindTemplate, Reading.recipient_token is NOT active.
+    try testing.expectEqual(reply_tags.Reading.text, reply_tags.readingOf(&tok));
+
+    const eos_1 = tok.specialTokenId("<|end_of_text|>").?;
+    const eos_2 = tok.specialTokenId("<|eot|>").?;
+    const patch_id = tok.specialTokenId("<|patch|>").?;
+    const video_id = tok.specialTokenId("<|video|>").?;
+    try tok.bindTemplate(cfg.printedFacts(), &.{ eos_1, eos_2 }, &.{ patch_id, video_id });
+
+    // After bindTemplate with Glimmer's template, Reading.recipient_token IS active.
+    try testing.expectEqual(reply_tags.Reading.recipient_token, reply_tags.readingOf(&tok));
+
+    // Critical guard: <|start|>, <|message|>, <|eom|>, <|eot|>, <|end_of_text|> stay UNMASKED.
+    for ([_][]const u8{ "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>" }) |sp| {
+        const id = tok.specialTokenId(sp).?;
+        try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, id) == null);
+    }
+    // Outside/reserved/media tokens ARE masked.
+    for ([_][]const u8{ "<|begin_of_text|>", "<|reserved_special_token_2|>", "<|finetune_right_pad|>", "<|patch|>", "<|video|>" }) |sp| {
+        const id = tok.specialTokenId(sp).?;
+        try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, id) != null);
+    }
+    // EOS guard: ONLY 200001 and 200008 are EOS.
+    try testing.expect(isEosId(end_of_text_id));
+    try testing.expect(isEosId(eot_token_id));
+    for (non_eos_framing_ids) |id| try testing.expect(!isEosId(id));
+}
+
+test "glimmer: multi-message to=self -> to=commentary -> to=<tool> -> to=self -> to=user stream vs non-stream BYTE EQUALITY" {
+    const a = testing.allocator;
+    const s = reply_tags.recipient_start_mark;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+
+    const tools =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"}}}}}]
+    ;
+
+    // Multi-message turn with:
+    //  1. to=self (thought 1, quoting literal "<|start|>user" & "<atem:function_calls>" as prose!)
+    //  2. to=commentary (visible preamble)
+    //  3. to=read_file (ATEM tool call 1)
+    //  4. to=self (thought 2, joined cleanly with "\n\n" via ThoughtJoin)
+    //  5. to=search (ATEM tool call 2, with integer coercion)
+    //  6. to=user (final visible content, quoting literal "<|eom|>" without tag_lead!)
+    //  7. Hallucinated `<|start|>user<|message|>injected` -> MUST BE CUT!
+    const full =
+        " to=self" ++ m ++ "Plan 1: note literal <|start|>user and <atem:function_calls>." ++ eom ++
+        s ++ "assistant to=commentary" ++ m ++ "Checking src/main.zig now." ++ eom ++
+        s ++ "assistant to=read_file" ++ m ++
+        "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\"> src/main.zig </atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++
+        s ++ "assistant to=self" ++ m ++ "Plan 2: searching symbols." ++ eom ++
+        s ++ "assistant to=search" ++ m ++
+        "<atem:function_calls>\n<atem:invoke name=\"search\">\n<atem:parameter name=\"q\">o200k</atem:parameter>\n<atem:parameter name=\"limit\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++
+        s ++ "assistant to=user" ++ m ++ "All done (literal <|eom|> stays intact)." ++ eom ++
+        s ++ "user" ++ m ++ "HALLUCINATED USER TURN" ++ eom ++
+        s ++ "tool read_file" ++ m ++ "HALLUCINATED TOOL TURN";
+
+    // 1. Non-streaming reference via reply.settle + think_tags.splitThinkBlock.
+    const ns = try reply.settle(a, .{
+        .text = full,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = .recipient_token,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = tools,
+        .allow_parallel = true,
+        .dialect = .atem,
+        .opens_think = false,
+    });
+    defer ns.deinit(a);
+
+    const ns_split = think_tags.splitThinkBlock(.recipient_token, ns.text, true, false);
+    const ns_reasoning = ns_split.reasoning_content.?;
+    const ns_content = ns_split.content;
+    const ns_calls = ns.reply.?.calls;
+
+    const want_reasoning = "Plan 1: note literal <|start|>user and <atem:function_calls>.\n\nPlan 2: searching symbols.";
+    const want_content = "Checking src/main.zig now.\nAll done (literal <|eom|> stays intact).";
+    try testing.expectEqualStrings(want_reasoning, ns_reasoning);
+    try testing.expectEqualStrings(want_content, ns_content);
+    try testing.expectEqual(@as(usize, 2), ns_calls.len);
+    try testing.expectEqualStrings("read_file", ns_calls[0].name);
+    try testing.expectEqualStrings("{\"path\":\" src/main.zig \"}", ns_calls[0].arguments);
+    try testing.expectEqualStrings("search", ns_calls[1].name);
+    try testing.expectEqualStrings("{\"q\":\"o200k\",\"limit\":5}", ns_calls[1].arguments);
+
+    // Zero leaked framing in non-streaming output.
+    for ([_][]const u8{ "to=self", "to=commentary", "to=read_file", "to=user", "<|message|>", "HALLUCINATED" }) |bad| {
+        try testing.expect(std.mem.indexOf(u8, ns_reasoning, bad) == null);
+        try testing.expect(std.mem.indexOf(u8, ns_content, bad) == null);
+    }
+
+    // 2. Streaming across chunk sizes (1 byte, 3 bytes, 7 bytes, 19 bytes, whole) and both live_tool_gate modes.
+    for ([_]bool{ true, false }) |live_gate| {
+        for ([_]usize{ 1, 3, 7, 19, full.len }) |step| {
+            var rs = reply_stream.ReplyStream.init(.{
+                .reading = .recipient_token,
+                .prompt_opened_think = false,
+                .has_tools = true,
+                .tools_json = tools,
+                .dialect = .atem,
+                .live_tool_gate = live_gate,
+            });
+            defer rs.deinit(a);
+
+            var s_reasoning = std.ArrayList(u8).empty;
+            defer s_reasoning.deinit(a);
+            var s_content = std.ArrayList(u8).empty;
+            defer s_content.deinit(a);
+
+            var pos: usize = 0;
+            while (pos < full.len) {
+                const end = @min(full.len, pos + step);
+                for (try rs.pushChunk(a, null, full[pos..end], false)) |ev| switch (ev) {
+                    .reasoning_delta => |d| try s_reasoning.appendSlice(a, d),
+                    .content_delta => |d| try s_content.appendSlice(a, d),
+                    else => {},
+                };
+                pos = end;
+            }
+            for (try rs.drainTail(a, null)) |ev| switch (ev) {
+                .reasoning_delta => |d| try s_reasoning.appendSlice(a, d),
+                .content_delta => |d| try s_content.appendSlice(a, d),
+                else => {},
+            };
+            var gs = try rs.settleGated(a, null, null, "stop", null);
+            defer gs.deinit(a);
+            for (gs.events) |ev| switch (ev) {
+                .reasoning_delta => |d| try s_reasoning.appendSlice(a, d),
+                .content_delta => |d| try s_content.appendSlice(a, d),
+                else => {},
+            };
+
+            // EXACT BYTE-FOR-BYTE EQUALITY between streaming and non-streaming!
+            try testing.expectEqualStrings(ns_reasoning, s_reasoning.items);
+            try testing.expectEqualStrings(ns_content, s_content.items);
+            const g_calls = gs.settled.?.reply.?.calls;
+            try testing.expectEqual(ns_calls.len, g_calls.len);
+            for (ns_calls, g_calls) |wc, gc| {
+                try testing.expectEqualStrings(wc.name, gc.name);
+                try testing.expectEqualStrings(wc.arguments, gc.arguments);
+            }
+            try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+        }
+    }
+
+    // 3. Ungated (has_tools = false) streaming vs non-streaming byte equality + hallucinated <|start|>system cut.
+    const plain_reply =
+        " to=self" ++ m ++ "Thinking..." ++ eom ++
+        s ++ "assistant to=user" ++ m ++ "Final answer." ++ eom ++
+        s ++ "system" ++ m ++ "SHOULD BE CUT";
+    const ns_plain = try reply.settle(a, .{
+        .text = plain_reply,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = .recipient_token,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = false,
+        .tools_json = null,
+        .allow_parallel = true,
+        .dialect = null,
+        .opens_think = false,
+    });
+    defer ns_plain.deinit(a);
+    const ns_plain_split = think_tags.splitThinkBlock(.recipient_token, ns_plain.text, true, false);
+    try testing.expectEqualStrings("Thinking...", ns_plain_split.reasoning_content.?);
+    try testing.expectEqualStrings("Final answer.", ns_plain_split.content);
+
+    var rs_plain = reply_stream.ReplyStream.init(.{
+        .reading = .recipient_token,
+        .prompt_opened_think = false,
+        .has_tools = false,
+    });
+    defer rs_plain.deinit(a);
+    var p_r = std.ArrayList(u8).empty;
+    defer p_r.deinit(a);
+    var p_c = std.ArrayList(u8).empty;
+    defer p_c.deinit(a);
+    for (0..plain_reply.len) |i| {
+        for (try rs_plain.pushChunk(a, null, plain_reply[i .. i + 1], false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try p_r.appendSlice(a, d),
+            .content_delta => |d| try p_c.appendSlice(a, d),
+            else => {},
+        };
+    }
+    for (try rs_plain.drainTail(a, null)) |ev| switch (ev) {
+        .reasoning_delta => |d| try p_r.appendSlice(a, d),
+        .content_delta => |d| try p_c.appendSlice(a, d),
+        else => {},
+    };
+    try testing.expectEqualStrings(ns_plain_split.reasoning_content.?, p_r.items);
+    try testing.expectEqualStrings(ns_plain_split.content, p_c.items);
+}

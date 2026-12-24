@@ -200,22 +200,23 @@ pub const Settled = abi.ReplySettled;
 /// holds and the finish a stop leaves. A call left open, by whatever ended the generation, is not a call and is named
 /// (`Settled.declined`).
 pub fn settle(allocator: std.mem.Allocator, gen: Generated, ask: Ask) !Settled {
-    const cut = stop_seq_mod.cut(gen.text, ask.stops, gen.source);
+    const stop_cut = stop_seq_mod.cut(gen.text, ask.stops, gen.source);
+    const base_text = think_tags.recipientHallucinationCut(ask.reading, stop_cut.text);
     var out: Settled = .{
-        .text = cut.text,
-        .stop = cut.stop,
-        .finish_reason = if (cut.stop != null) "stop" else gen.finish_reason,
+        .text = base_text,
+        .stop = stop_cut.stop,
+        .finish_reason = if (stop_cut.stop != null) "stop" else gen.finish_reason,
         .reply = null,
         .declined = null,
         .normalized = null,
     };
     errdefer out.deinit(allocator);
     if (ask.normalize) {
-        out.normalized = try think_tags.normalizeEmbeddedThinkBlocks(ask.reading, allocator, cut.text, ask.opens_think);
+        out.normalized = try think_tags.normalizeEmbeddedThinkBlocks(ask.reading, allocator, base_text, ask.opens_think);
         if (out.normalized) |n| out.text = n;
     }
     if (ask.has_tools and shouldParseToolCalls(gen.finish_details)) {
-        const model_ended = cut.stop == null and std.mem.eql(u8, gen.finish_reason, "stop");
+        const model_ended = stop_cut.stop == null and std.mem.eql(u8, gen.finish_reason, "stop");
         const origin: Origin = .{ .reading = ask.reading, .dialect = ask.dialect, .opens_think = ask.opens_think, .model_ended = model_ended };
         out.reply = try toolReply(allocator, out.text, ask.tools_json, ask.allow_parallel, origin);
         out.declined = try declinedCall(allocator, out.text, origin, ask.tools_json);
@@ -1506,12 +1507,13 @@ test "r173-f-foreign-opener: a finished call whose value spells think tags keeps
     const value = "a <think>b</think> c";
     const leads = [_][]const u8{ "", "<think>plan</think>\n\n", "plan</think>\n\n" };
     var bad: usize = 0;
-    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml, .mistral }) |dialect| {
+    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml, .mistral, .atem }) |dialect| {
         const call = switch (dialect.?) {
             .function_tag => "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>",
             .arg_key => "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>",
             .dsml => "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"write_file\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">a.md</\u{ff5c}DSML\u{ff5c}parameter>\n<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">" ++ value ++ "</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
             .mistral => "[TOOL_CALLS]write_file[CALL_ID]c1[ARGS]{\"path\":\"a.md\",\"content\":\"" ++ value ++ "\"}",
+            .atem => "<atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.md</atem:parameter>\n<atem:parameter name=\"content\">" ++ value ++ "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
         };
         const text = try std.mem.concat(a, u8, &.{ lead, call });
         defer a.free(text);

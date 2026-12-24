@@ -54,10 +54,12 @@ test {
     _ = @import("text/tokenizer_test.zig");
     _ = @import("text/tokenizer_nfc.zig");
     _ = @import("text/tokenizer_deepseek.zig");
+    _ = @import("text/tokenizer_o200k.zig");
     _ = @import("text/tokenizer_tekken.zig");
     _ = @import("text/pretok_json.zig");
     _ = @import("text/utf8_seq.zig");
     _ = @import("text/script_ban.zig");
     _ = @import("text/json_text.zig");
     _ = @import("text/row_grammar.zig");
+    _ = @import("glimmer/glimmer_chat.zig");
 }

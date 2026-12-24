@@ -12,6 +12,7 @@ const segment_cache_mod = @import("segment_cache.zig");
 const prompt_tok_cache_mod = @import("prompt_tok_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
+const o200k_mod = @import("tokenizer_o200k.zig");
 const tekken_mod = @import("tokenizer_tekken.zig");
 const tokenizer_types = @import("tokenizer_types.zig");
 pub const TokenizerOpaque = tokenizer_types.TokenizerOpaque;
@@ -345,6 +346,9 @@ pub const Tokenizer = struct {
     reserved_ids: []const u32 = &.{},
     /// Sorted ids whose text in an assistant message is text, not the token (`bindTemplate`); owned.
     assistant_blocked: []const u32 = &.{},
+    /// True when the bound template emits Glimmer's recipient protocol (`assistant to=self<|message|>`)
+    /// and the tokenizer carries `<|start|>`, `<|message|>`, and `<|eom|>` as added tokens.
+    has_recipient_protocol: bool = false,
     /// The ids of segments already encoded, shared by every thread that encodes with this tokenizer
     /// (`enableSegmentCache`); owned, dropped with the tokenizer at unload.
     segment_cache: ?*segment_cache_mod.SegmentCache = null,
@@ -661,13 +665,30 @@ pub const Tokenizer = struct {
     /// ones and the stops, none of which the model writes inside a turn. No template: none of either. A media
     /// placeholder (`media_ids`, 0 for none) is placed by the media path alone: it is in both, template or not.
     pub fn bindTemplate(self: *Tokenizer, printed: ?TemplatePrinting, stop_ids: []const u32, media_ids: []const u32) !void {
+        const recipient_proto = if (printed) |p|
+            p.facts.emits("assistant to=self<|message|>") and
+                self.special_tokens.contains("<|start|>") and
+                self.special_tokens.contains("<|message|>") and
+                self.special_tokens.contains("<|eom|>")
+        else
+            false;
         var reserved = std.ArrayList(u32).fromOwnedSlice(try reservedOutputIds(self.allocator, self.flagged_specials, if (printed) |p| p.facts else null, stop_ids));
         errdefer reserved.deinit(self.allocator);
         if (printed) |p| {
             const framing = try self.framingIds(self.allocator, p);
             defer self.allocator.free(framing);
             const before = reserved.items.len;
-            for (framing) |id| if (std.mem.indexOfScalar(u32, stop_ids, id) == null) try reserved.append(self.allocator, id);
+            for (framing) |id| {
+                if (std.mem.indexOfScalar(u32, stop_ids, id) != null) continue;
+                // Multi-message recipient framing tokens stay unmasked and non-EOS during generation.
+                if (recipient_proto) {
+                    const tok_bytes = self.id_to_token.get(id) orelse "";
+                    if (std.mem.eql(u8, tok_bytes, "<|start|>") or
+                        std.mem.eql(u8, tok_bytes, "<|message|>") or
+                        std.mem.eql(u8, tok_bytes, "<|eom|>")) continue;
+                }
+                try reserved.append(self.allocator, id);
+            }
             try self.logFraming(reserved.items[before..]);
         }
         var blocked = std.ArrayList(u32).empty;
@@ -689,6 +710,7 @@ pub const Tokenizer = struct {
         if (self.assistant_blocked.len > 0) self.allocator.free(self.assistant_blocked);
         self.reserved_ids = reserved_owned;
         self.assistant_blocked = owned;
+        self.has_recipient_protocol = recipient_proto;
         if (self.prompt_tok_cache) |c| c.clear();
     }
 
@@ -1147,9 +1169,11 @@ pub const Tokenizer = struct {
         // never retains pointers past `text`'s lifetime.
         scratch.words.clearRetainingCapacity();
         defer scratch.words.clearRetainingCapacity();
-        if (self.pretok_style == .gpt2) {
-            try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &scratch.words);
-        } else try arch_chat.preTokenize(self.pretok_style, allocator, text, &scratch.words);
+        switch (self.pretok_style) {
+            .gpt2 => try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &scratch.words),
+            .o200k => try o200k_mod.preTokenize(allocator, text, &scratch.words),
+            else => try arch_chat.preTokenize(self.pretok_style, allocator, text, &scratch.words),
+        }
 
         // Pre-size output conservatively: each pre-token produces at least one token ID.
         try all_ids.ensureUnusedCapacity(allocator, scratch.words.items.len);
@@ -3384,8 +3408,8 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
 
     // Try to find BOS/EOS from common special token patterns
     const sp = &tok.special_tokens;
-    tok.bos_id = sp.get("<bos>") orelse sp.get("<|startoftext|>") orelse sp.get("[CLS]");
-    tok.eos_id = sp.get("<eos>") orelse sp.get("<|im_end|>") orelse sp.get("<|endoftext|>") orelse sp.get("[SEP]");
+    tok.bos_id = sp.get("<bos>") orelse sp.get("<|begin_of_text|>") orelse sp.get("<|startoftext|>") orelse sp.get("[CLS]");
+    tok.eos_id = sp.get("<eos>") orelse sp.get("<|im_end|>") orelse sp.get("<|end_of_text|>") orelse sp.get("<|endoftext|>") orelse sp.get("[SEP]");
 
     for (0..256) |b| try tok.unicode_to_byte.put(tok.byte_to_unicode[b], @intCast(b));
     tok.uses_std_byte_map = true;
@@ -3398,7 +3422,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
 
     if (root.get("pre_tokenizer")) |pt| {
         tok.digit_group = digitGroupFromPreTokenizer(pt);
-        tok.pretok_style = arch_chat.pretokStyleOf(pt);
+        tok.pretok_style = if (pretok_json.isO200kPreTokenizer(pt)) .o200k else arch_chat.pretokStyleOf(pt);
         tok.word_rules = wordRulesFromPreTokenizer(pt);
     }
     tok.ignore_merges = if (model_obj.get("ignore_merges")) |v| v == .bool and v.bool else false;

@@ -349,6 +349,7 @@ const TemplateProfile = struct {
         effort_words,
         scale_style,
         effort_off_ladder,
+        reasoning_strength,
         effort_ladder,
         no_think_word,
         reasoning_header,
@@ -360,6 +361,7 @@ const TemplateProfile = struct {
     scale_style: bool = false,
     reads_preserve_thinking: bool = false,
     reads_preserved_thinking: bool = false,
+    reads_response_format: bool = false,
     reads_tools: bool = false,
     compares_tool: bool = false,
     reads_effort: bool = false,
@@ -375,6 +377,8 @@ const TemplateProfile = struct {
             .scale_style
         else if (asks.effortOffLadder(f))
             .effort_off_ladder
+        else if (asks.reasoningStrength(f))
+            .reasoning_strength
         else if (asks.effortLadder(f))
             .effort_ladder
         else if (asks.noThinkWord(f))
@@ -390,6 +394,7 @@ const TemplateProfile = struct {
             .scale_style = scale_style,
             .reads_preserve_thinking = f.reads("preserve_thinking"),
             .reads_preserved_thinking = f.reads("preserved_thinking"),
+            .reads_response_format = f.reads("response_format"),
             .reads_tools = asks.tools(f),
             .compares_tool = asks.toolRole(f),
             .reads_effort = asks.effort(f),
@@ -492,6 +497,15 @@ pub const asks = struct {
     pub fn effortOffLadder(f: *const Facts) bool {
         return f.reads("reasoning_effort") and f.hasLiteral("xhigh") and f.hasLiteral("off");
     }
+    /// Muse-Glimmer-1.5's 4-level effort dialect: reads `reasoning_effort` with `low|medium|high|xhigh` (default `xhigh`)
+    /// and emits `"Reasoning strength: "`.
+    pub fn reasoningStrength(f: *const Facts) bool {
+        return f.reads("reasoning_effort") and f.emits("Reasoning strength: ") and f.hasLiteral("xhigh");
+    }
+    /// Glimmer's multi-message recipient protocol (`<|start|>assistant to=self<|message|>...<|eom|>`).
+    pub fn recipientProtocol(f: *const Facts) bool {
+        return f.emits("assistant to=self<|message|>");
+    }
     /// Qwen3.8's effort ladder: the literal 'xhigh' among its accepted words.
     pub fn effortLadder(f: *const Facts) bool {
         return f.hasLiteral("xhigh");
@@ -545,7 +559,7 @@ pub const asks = struct {
     }
     /// It reads `enable_thinking` or prints a think opener: the model can produce reasoning_content.
     pub fn reasoning(f: *const Facts) bool {
-        return enableThinking(f) or f.emits("<think>") or f.emits("[THINK]") or f.emits("thought");
+        return enableThinking(f) or f.emits("<think>") or f.emits("[THINK]") or f.emits("thought") or recipientProtocol(f);
     }
 };
 
@@ -729,7 +743,22 @@ pub fn formatChat(
     /// Extend the trailing assistant message instead of answering after it.
     continue_final: bool,
 ) ![]u32 {
-    const rendered = try renderChatSpans(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    return formatChatWithResponseFormat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final, null);
+}
+
+pub fn formatChatWithResponseFormat(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+    response_format_json: ?[]const u8,
+) ![]u32 {
+    const rendered = try renderChatSpansWithResponseFormat(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final, response_format_json);
     defer freeSpans(allocator, rendered);
 
     const body = try tok.encodeSpans(allocator, rendered);
@@ -761,7 +790,21 @@ pub fn renderChatTemplate(
     effort: ?[]const u8,
     continue_final: bool,
 ) ![]const u8 {
-    const rendered = try renderChatSpans(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    return renderChatTemplateWithResponseFormat(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final, null);
+}
+
+pub fn renderChatTemplateWithResponseFormat(
+    allocator: std.mem.Allocator,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+    response_format_json: ?[]const u8,
+) ![]const u8 {
+    const rendered = try renderChatSpansWithResponseFormat(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final, response_format_json);
     allocator.free(rendered.runs);
     return rendered.bytes;
 }
@@ -814,6 +857,20 @@ pub fn renderChatSpans(
     /// Extend the trailing assistant message instead of answering after it —
     /// the prompt ends mid-turn and generation resumes from its last word.
     continue_final: bool,
+) !Spans {
+    return renderChatSpansWithResponseFormat(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final, null);
+}
+
+pub fn renderChatSpansWithResponseFormat(
+    allocator: std.mem.Allocator,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+    response_format_json: ?[]const u8,
 ) !Spans {
     // Split the partial reply off FIRST, so every transform below (tool
     // fallback synthesis) sees exactly the message list
@@ -943,13 +1000,13 @@ pub fn renderChatSpans(
     }
 
     var failure: EngineFailure = .{};
-    const context = RenderContext{ .messages = effective_messages, .image_atom = chat_config.image_placeholder, .tools = effective_tools_json, .settings = &settings };
+    const context = RenderContext{ .messages = effective_messages, .image_atom = chat_config.image_placeholder, .tools = effective_tools_json, .response_format = response_format_json, .settings = &settings };
     if (try renderEngine(allocator, render_tpl, &context, true, &failure)) |first_out| {
         var engine_out = first_out;
         defer freeSpans(allocator, engine_out);
         if (unforced) |plain_messages| {
             var plain_failure: EngineFailure = .{};
-            const plain_context = RenderContext{ .messages = plain_messages, .image_atom = chat_config.image_placeholder, .tools = effective_tools_json, .settings = &settings };
+            const plain_context = RenderContext{ .messages = plain_messages, .image_atom = chat_config.image_placeholder, .tools = effective_tools_json, .response_format = response_format_json, .settings = &settings };
             if (try renderEngine(allocator, render_tpl, &plain_context, true, &plain_failure)) |plain| {
                 if (keepsEveryByte(plain.bytes, engine_out.bytes)) freeSpans(allocator, plain) else {
                     freeSpans(allocator, engine_out);
@@ -1400,6 +1457,12 @@ fn locateProbeCall(rendered: []const u8) ?ProbeCall {
 /// What the template writes between a thought's closer and the answer after it (`\n\n` on Qwen, none on GLM), or null
 /// when it writes no closer before an answer. The caller frees it.
 pub fn answerSeparator(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?[]u8 {
+    var own: ?*Compiled = null;
+    defer if (own) |c| c.deinit(allocator);
+    const compiled = try templatesOf(allocator, chat_config, &own);
+    if (asks.recipientProtocol(compiled.facts())) {
+        return try allocator.dupe(u8, "<|start|>assistant to=user<|message|>");
+    }
     const rendered = (try renderProbeCall(allocator, chat_config, .answer)) orelse return null;
     defer allocator.free(rendered);
     const at = std.mem.indexOf(u8, rendered, Probe.answer_marker) orelse return null;
@@ -1407,9 +1470,12 @@ pub fn answerSeparator(allocator: std.mem.Allocator, chat_config: *const ChatCon
     return try allocator.dupe(u8, rendered[closer.pos + closer.len .. at]);
 }
 
-/// The `<tag>` or `[TAG]` the template opens every tool call with (`<tool_call>`, `[TOOL_CALLS]`), or null when its
-/// call markup does not start with one.
+/// The `<tag>` or `[TAG]` the template opens every tool call with (`<tool_call>`, `[TOOL_CALLS]`, `<atem:function_calls>`),
+/// or null when its call markup does not start with one.
 pub fn callOpener(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?[]u8 {
+    if (try callDialect(allocator, chat_config) == .atem) {
+        return try allocator.dupe(u8, tool_syntax.ATEM_CALLS_OPEN);
+    }
     const rendered = (try renderProbeCall(allocator, chat_config, .call)) orelse return null;
     defer allocator.free(rendered);
     const head = (locateProbeCall(rendered) orelse return null).head;
@@ -1429,8 +1495,12 @@ pub fn callDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig)
     return probeCallDialect(allocator, chat_config);
 }
 
-/// The dialect read from the template's own rendering of a call.
+/// The dialect read from compiled template AST facts or the template's own rendering of a call.
 fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_syntax.Dialect {
+    var own: ?*Compiled = null;
+    defer if (own) |c| c.deinit(allocator);
+    const compiled = try templatesOf(allocator, chat_config, &own);
+    if (compiled.facts().emits(tool_syntax.ATEM_CALLS_OPEN)) return .atem;
     const rendered = (try renderProbeCall(allocator, chat_config, .call)) orelse return null;
     defer allocator.free(rendered);
     const name_at = std.mem.indexOf(u8, rendered, probe_name) orelse return null;
@@ -1463,6 +1533,25 @@ fn nameClose(after: []const u8) ?[]const u8 {
 }
 
 pub fn forcedCallText(allocator: std.mem.Allocator, chat_config: *const ChatConfig, name: ?[]const u8) !?ForcedCall {
+    if (try callDialect(allocator, chat_config) == .atem) {
+        const owned_sep = try allocator.dupe(u8, "<|start|>assistant");
+        errdefer allocator.free(owned_sep);
+        var tails = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (tails.items) |t| allocator.free(t);
+            tails.deinit(allocator);
+        }
+        try tails.ensureTotalCapacity(allocator, 1);
+        const call = if (name) |n| blk: {
+            tails.appendAssumeCapacity(try allocator.dupe(u8, "\">\n"));
+            break :blk try std.fmt.allocPrint(allocator, " to={s}<|message|><atem:function_calls>\n<atem:invoke name=\"{s}\">\n", .{ n, n });
+        } else blk: {
+            tails.appendAssumeCapacity(try allocator.dupe(u8, "<|message|><atem:function_calls>\n"));
+            break :blk try allocator.dupe(u8, " to=");
+        };
+        errdefer allocator.free(call);
+        return .{ .sep = owned_sep, .call = call, .name_tails = try tails.toOwnedSlice(allocator) };
+    }
     const rendered = (try renderProbeCall(allocator, chat_config, .call)) orelse return null;
     defer allocator.free(rendered);
     const at = locateProbeCall(rendered) orelse return null;
@@ -1998,6 +2087,8 @@ const RenderContext = struct {
     image_atom: ?[]const u8 = null,
     /// The request's tool list as JSON text; null or empty, the template gets no `tools`.
     tools: ?[]const u8 = null,
+    /// Optional OpenAI `response_format` JSON object forwarded when `facts.reads("response_format")`.
+    response_format: ?[]const u8 = null,
     settings: *const Settings,
     /// The facts of the template rendering this context: `renderEngine` sets them.
     facts: *const Facts = &no_facts,
@@ -2023,6 +2114,10 @@ const RenderContext = struct {
         const extra = try template_engine.fromInput(arena, self.settings.*, .template, "extra context", diag);
         for (extra.dict.entries.items) |*e| if (std.mem.eql(u8, e.key.str().?, "reasoning_effort")) {
             if (e.value == .string) e.value.string.origin = .input;
+        };
+        if (self.response_format) |rf| if (rf.len > 0 and self.facts.reads("response_format")) {
+            const rf_val = try template_engine.readJson(arena, rf, "response_format", .input, diag);
+            try extra.dict.entries.append(arena, .{ .key = .plain("response_format"), .value = rf_val });
         };
         return .{ .messages = messages, .tools = tools, .extra = extra };
     }
@@ -2089,6 +2184,11 @@ pub fn templateConsumesEffort(chat_config: *const ChatConfig) bool {
     return chat_config.profile().reads_effort;
 }
 
+/// Whether the template reads `response_format` directly (e.g. Muse-Glimmer-1.5 `json_schema` system injection).
+pub fn templateReadsResponseFormat(chat_config: *const ChatConfig) bool {
+    return chat_config.profile().reads_response_format;
+}
+
 /// The model can produce reasoning_content: its template reads `enable_thinking` or prints a think opener (`<think>`).
 pub fn templateSupportsThinking(chat_config: *const ChatConfig) bool {
     return chat_config.profile().supports_reasoning;
@@ -2151,6 +2251,14 @@ fn offLadderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
     return "high";
 }
 
+fn strengthEffortFor(effort: ?[]const u8) []const u8 {
+    const e = effort orelse return "xhigh";
+    if (std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "none")) return "low";
+    if (std.mem.eql(u8, e, "medium")) return "medium";
+    if (std.mem.eql(u8, e, "high")) return "high";
+    return "xhigh";
+}
+
 /// `effort` is the client's raw `reasoning_effort` string (null when the
 /// request didn't send one). The scale, ladder and word dialects each map it into their template; any other
 /// template keeps a fixed vocabulary.
@@ -2170,6 +2278,8 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .scale_style => scaleEffort(scaleEffortFor(effort)),
         // Qwen4's vocabulary (`xhigh|high|low|off`): `enable_thinking=false` requires `off`, and default thinking is `high`.
         .effort_off_ladder => .{ .word = offLadderEffortFor(effort, enable_thinking) },
+        // Muse-Glimmer-1.5's 4-level vocabulary (`low|medium|high|xhigh`, default `xhigh`).
+        .reasoning_strength => .{ .word = strengthEffortFor(effort) },
         // Qwen3.8's vocabulary, keyed on the literal 'xhigh': every 3.8 template raises on OpenAI's "high".
         .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
         // no_think|high|max templates: the arm's word as the effort table sends it (xhigh and max send max).

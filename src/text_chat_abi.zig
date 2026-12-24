@@ -168,30 +168,35 @@ pub const Reading = enum {
     token,
     call_token,
     dsml,
+    recipient_token,
 
     pub fn lead(self: Reading) []const u8 {
         return switch (self) {
             .text => "",
-            .token, .call_token, .dsml => reply_lead.leadBytes(),
+            .token, .call_token, .dsml, .recipient_token => reply_lead.leadBytes(),
         };
     }
 
     pub fn open(self: Reading) []const u8 {
         return switch (self) {
             .text => "<think>",
-            .token, .call_token, .dsml => comptime reply_lead.leadBytes() ++ "<think>",
+            .token, .call_token, .dsml, .recipient_token => comptime reply_lead.leadBytes() ++ "<think>",
         };
     }
 
     pub fn close(self: Reading) []const u8 {
         return switch (self) {
             .text => "</think>",
-            .token, .call_token, .dsml => comptime reply_lead.leadBytes() ++ "</think>",
+            .token, .call_token, .dsml, .recipient_token => comptime reply_lead.leadBytes() ++ "</think>",
         };
     }
 
     pub fn readsChannel(self: Reading) bool {
         return self == .text;
+    }
+
+    pub fn isRecipient(self: Reading) bool {
+        return self == .recipient_token;
     }
 };
 
@@ -228,6 +233,7 @@ pub const Dialect = enum {
     arg_key,
     dsml,
     mistral,
+    atem,
 };
 
 pub const ParsedToolCall = struct {

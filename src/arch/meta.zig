@@ -218,9 +218,9 @@ fn hasName(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Pre-tokenizer grammar styles: `gpt2` plus every unique `pretok_style` declared by enabled archs.
+/// Pre-tokenizer grammar styles: `gpt2` and `o200k` plus every unique `pretok_style` declared by enabled archs.
 pub const PretokStyle = blk: {
-    var names: []const []const u8 = &.{"gpt2"};
+    var names: []const []const u8 = &.{ "gpt2", "o200k" };
     for (std.meta.tags(Tag)) |t| {
         if (@field(archs, @tagName(t)).pretok_style) |s| {
             if (!hasName(names, s)) names = names ++ &[_][]const u8{s};

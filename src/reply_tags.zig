@@ -233,10 +233,29 @@ pub const Reading = abi.Reading;
 pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:opensource>", "<tool_call:opensource>", "[TOOL_CALLS]" };
 const dsml_token = "｜DSML｜";
 
-/// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags are added tokens (Qwen,
+pub const recipient_start_token = "<|start|>";
+pub const recipient_message_token = "<|message|>";
+pub const recipient_eom_token = "<|eom|>";
+pub const recipient_start_mark = tag_lead ++ recipient_start_token;
+pub const recipient_message_mark = tag_lead ++ recipient_message_token;
+pub const recipient_eom_mark = tag_lead ++ recipient_eom_token;
+
+pub const RecipientTokens = struct { start: u32, message: u32, eom: u32 };
+
+pub fn recipientTokens(tok: *const Tokenizer) ?RecipientTokens {
+    const start = addedToken(tok, recipient_start_token) orelse return null;
+    const message = addedToken(tok, recipient_message_token) orelse return null;
+    const eom = addedToken(tok, recipient_eom_token) orelse return null;
+    return .{ .start = start, .message = message, .eom = eom };
+}
+
+/// The reading of a model's replies, from its tokenizer and bound template facts. `.recipient_token`
+/// when the tokenizer has `<|start|>`, `<|message|>`, `<|eom|>` and the bound template emits
+/// `assistant to=self<|message|>`; `.text` unless both think tags are added tokens (Qwen,
 /// DeepSeek; `:opensource` pairs alias to them); then `.call_token` when a call opener is an added
 /// token, `.dsml` when the DSML marker is, else `.token`.
 pub fn readingOf(tok: *const Tokenizer) Reading {
+    if (tok.has_recipient_protocol and recipientTokens(tok) != null) return .recipient_token;
     if (thinkTokens(tok) == null) return .text;
     for (call_opener_tokens) |t| if (addedToken(tok, t) != null) return .call_token;
     return if (addedToken(tok, dsml_token) != null) .dsml else .token;
@@ -269,11 +288,33 @@ fn markedSpelling(tok: *const Tokenizer, reading: Reading, think: ThinkTokens, i
     return null;
 }
 
+fn markedRecipientSpelling(rt: RecipientTokens, id: u32) ?[]const u8 {
+    if (id == rt.start) return recipient_start_token;
+    if (id == rt.message) return recipient_message_token;
+    if (id == rt.eom) return recipient_eom_token;
+    return null;
+}
+
 /// A reply's tokens as the text every reply surface reads. A structural token of the reading (a think tag; in
-/// `.call_token` a call opener) is `tag_lead` and its spelling; a noncharacter a plain piece spells is the replacement
-/// character, so no plain text carries the lead.
+/// `.call_token` a call opener; in `.recipient_token` `<|start|>`, `<|message|>`, `<|eom|>`) is `tag_lead` and
+/// its spelling; a noncharacter a plain piece spells is the replacement character, so no plain text carries the lead.
 pub fn decodeReply(allocator: std.mem.Allocator, tok: *const Tokenizer, reading: Reading, ids: []const u32) ![]u8 {
     if (reading == .text) return tok.decode(allocator, ids);
+    if (reading == .recipient_token) {
+        const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var run: usize = 0;
+        for (ids, 0..) |id, i| {
+            const spelling = markedRecipientSpelling(rt, id) orelse continue;
+            try appendPlain(allocator, tok, &out, ids[run..i]);
+            try out.appendSlice(allocator, tag_lead);
+            try out.appendSlice(allocator, spelling);
+            run = i + 1;
+        }
+        try appendPlain(allocator, tok, &out, ids[run..]);
+        return out.toOwnedSlice(allocator);
+    }
     const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -337,8 +378,14 @@ pub const ReplyDecoder = struct {
             try tok.decodeAppend(allocator, id, out);
             return .{ .flush_end = before, .token_from = before, .token_to = out.items.len };
         }
-        const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
-        if (markedSpelling(tok, self.reading, think, id)) |spelling| {
+        const marked: ?[]const u8 = if (self.reading == .recipient_token) blk: {
+            const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
+            break :blk markedRecipientSpelling(rt, id);
+        } else blk: {
+            const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
+            break :blk markedSpelling(tok, self.reading, think, id);
+        };
+        if (marked) |spelling| {
             if (self.carry_len > 0) {
                 try out.appendSlice(allocator, self.carry[0..self.carry_len]);
                 self.carry_len = 0;
@@ -402,8 +449,14 @@ pub const ReplyDecoder = struct {
             try tok.decodeAppend(allocator, token_id, out);
             return out.items;
         }
-        const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
-        if (markedSpelling(tok, self.reading, think, token_id)) |spelling| {
+        const marked: ?[]const u8 = if (self.reading == .recipient_token) blk: {
+            const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
+            break :blk markedRecipientSpelling(rt, token_id);
+        } else blk: {
+            const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
+            break :blk markedSpelling(tok, self.reading, think, token_id);
+        };
+        if (marked) |spelling| {
             const n = self.carry_len;
             try out.ensureUnusedCapacity(allocator, n + tag_lead.len + spelling.len);
             if (n > 0) {

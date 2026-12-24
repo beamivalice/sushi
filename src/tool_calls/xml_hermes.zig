@@ -678,6 +678,86 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
     return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = map }, .{});
 }
 
+/// Muse-Glimmer-1.5 ATEM XML tool-call parser:
+///   `<atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="K">V</atem:parameter>\n</atem:invoke>\n</atem:function_calls>`
+/// Exact ATEM semantics (`chat_template.jinja:108`):
+///   - Unescapes XML entities in `name` attributes (`&quot;`, `&#39;`, `&apos;`, `&lt;`, `&gt;`, `&amp;`).
+///   - Preserves parameter value whitespace verbatim (never trims spaces or newlines).
+///   - Linear closer scanning via `reply_tags.Next` (`AtemParamCursor` + `atemInvokeCloserOutsideValue`).
+///   - Emits raw string parameter values into valid JSON; `tool_schema.coerceToolArgsToSchema` types scalars/containers.
+pub fn parseAtemToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+    const d = tool_syntax.ATEM_INVOKE;
+    var inv_next: reply_tags.Next = .{ .needle = d.invoke };
+    var pos: usize = 0;
+    while (inv_next.find(text, pos)) |inv| {
+        const after_tag = inv + d.invoke.len;
+        const seg = text[after_tag..];
+        if (seg.len > 0 and !std.ascii.isWhitespace(seg[0])) {
+            pos = after_tag;
+            continue;
+        }
+        const raw_name = dsmlAttr(seg[0..@min(seg.len, 512)], "name") orelse {
+            pos = after_tag;
+            continue;
+        };
+        var name_slice = raw_name;
+        if (std.mem.indexOf(u8, name_slice, "<|") != null) {
+            name_slice = trailingNameRun(name_slice, name_slice.len);
+        }
+        if (name_slice.len == 0) {
+            pos = after_tag;
+            continue;
+        }
+        const name = try tool_syntax.unescapeXmlAttr(allocator, name_slice);
+        errdefer allocator.free(name);
+        if (name.len == 0) {
+            allocator.free(name);
+            pos = after_tag;
+            continue;
+        }
+
+        var args_json: ?[]const u8 = null;
+        errdefer if (args_json) |aj| allocator.free(aj);
+        if (std.mem.indexOfScalar(u8, seg, '>')) |te| {
+            const body_all = seg[te + 1 ..];
+            const closer = tool_syntax.atemInvokeCloserOutsideValue(body_all);
+            args_json = try atemParamsToJson(allocator, body_all[0 .. closer orelse body_all.len]);
+            pos = if (closer) |c|
+                after_tag + te + 1 + c + d.invoke_close.len
+            else
+                text.len;
+        } else {
+            pos = text.len;
+        }
+
+        const arguments = if (args_json) |aj| blk: {
+            args_json = null;
+            break :blk aj;
+        } else try allocator.dupe(u8, "{}");
+        errdefer allocator.free(arguments);
+        try calls.append(allocator, .{ .name = name, .arguments = arguments, .inferred = false });
+    }
+}
+
+fn atemParamsToJson(allocator: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var map: std.json.ObjectMap = .empty;
+    var pcur: tool_syntax.AtemParamCursor = .{};
+    var pos: usize = 0;
+    var found = false;
+    while (tool_syntax.nextAtemParam(body, pos, &pcur)) |param| {
+        const vend = param.vend orelse break;
+        const key = try tool_syntax.unescapeXmlAttr(aa, param.name);
+        try map.put(aa, key, .{ .string = body[param.vstart..vend] });
+        found = true;
+        pos = vend + tool_syntax.ATEM_INVOKE.param_close.len;
+    }
+    if (!found) return null;
+    return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = map }, .{});
+}
+
 /// GLM's tag-format tool calls: a BARE `<tool_call>` opener, the NAME, then
 /// `<arg_key>K</arg_key><arg_value>V</arg_value>` pairs:
 ///   <tool_call>NAME

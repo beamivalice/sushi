@@ -32,6 +32,30 @@ const PendingEvent = union(enum) {
     tool_beat: tool_progress.Beat,
 };
 
+const RecipientPhase = enum { header, body_self, body_visible, body_tool, between, halted };
+
+const RecipientState = struct {
+    phase: RecipientPhase = .header,
+    after_start: bool = false,
+    ever_saw_header: bool = false,
+    block_started: bool = false,
+    any_visible_emitted: bool = false,
+    vis_cut_atem: bool = false,
+    buf: std.ArrayList(u8) = .empty,
+    ws_hold: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *RecipientState, allocator: std.mem.Allocator) void {
+        self.buf.deinit(allocator);
+        self.ws_hold.deinit(allocator);
+    }
+
+    fn consume(self: *RecipientState, n: usize) void {
+        const rest = self.buf.items.len - n;
+        if (rest > 0) std.mem.copyForwards(u8, self.buf.items[0..rest], self.buf.items[n..]);
+        self.buf.shrinkRetainingCapacity(rest);
+    }
+};
+
 pub const ReplyStream = struct {
     cfg: Config,
     gated_stream: bool,
@@ -49,6 +73,7 @@ pub const ReplyStream = struct {
     thought_mark: think_tags.MarkupCut,
     join: think_tags.ThoughtJoin = .{},
     tool_stream: tool_progress.Progress = .{},
+    recip: RecipientState = .{},
 
     think_buf: std.ArrayList(u8) = .empty,
     text_buf: std.ArrayList(u8) = .empty,
@@ -104,6 +129,7 @@ pub const ReplyStream = struct {
         if (self.delivery) |*d| d.deinit(allocator);
         self.content.deinit(allocator);
         self.tool_stream.deinit(allocator);
+        self.recip.deinit(allocator);
         self.think_buf.deinit(allocator);
         self.text_buf.deinit(allocator);
         self.token_lens.deinit(allocator);
@@ -115,6 +141,7 @@ pub const ReplyStream = struct {
     }
 
     pub fn armsWait(self: *const ReplyStream) bool {
+        if (self.cfg.reading == .recipient_token) return self.delivery == null and self.recip.buf.items.len > 0;
         return !self.gated_stream and self.delivery == null and
             (self.content.waiting() or (self.in_think_block and self.think_buf.items.len > 0));
     }
@@ -149,6 +176,13 @@ pub const ReplyStream = struct {
             return self.finishEvents(allocator);
         }
 
+        if (self.cfg.reading == .recipient_token) {
+            if (!self.gated_stream or self.cfg.live_tool_gate) {
+                try self.stepRecipient(allocator, token_text, reply_over);
+            }
+            return self.finishEvents(allocator);
+        }
+
         if (self.gated_stream) {
             if (self.cfg.live_tool_gate and self.tool_stream.opened == null and token_text.len > 0) {
                 self.live_hold_tokens += 1;
@@ -166,13 +200,16 @@ pub const ReplyStream = struct {
     pub fn onKeepalive(self: *ReplyStream, allocator: std.mem.Allocator, io: std.Io, tok: ?*const Tokenizer) ![]const Event {
         self.beginEvents();
         if (!self.gated_stream or self.delivery != null) return self.finishEvents(allocator);
+        if (self.cfg.reading == .recipient_token and !self.cfg.live_tool_gate) return self.finishEvents(allocator);
         const origin = self.currentOrigin(false);
         const b = (try self.tool_stream.beatAt(allocator, io, self.text_buf.items, origin, self.cfg.tools_json, self.cfg.tool_progress_policy)) orelse {
             return self.finishEvents(allocator);
         };
         switch (b) {
             .open => |start| {
-                try self.flushPendingPrefix(allocator, tok, self.text_buf.items[0..start]);
+                if (self.cfg.reading != .recipient_token) {
+                    try self.flushPendingPrefix(allocator, tok, self.text_buf.items[0..start]);
+                }
                 self.text_delivered = @max(self.text_delivered, start);
                 self.live_hold_tokens = 0;
                 self.token_lens.clearRetainingCapacity();
@@ -195,6 +232,13 @@ pub const ReplyStream = struct {
             d.clearOutput();
             try d.finish(allocator);
             try self.emitConstrainedDelivery(allocator, d);
+            return self.finishEvents(allocator);
+        }
+
+        if (self.cfg.reading == .recipient_token) {
+            if (!self.gated_stream or self.cfg.live_tool_gate) {
+                try self.stepRecipient(allocator, "", true);
+            }
             return self.finishEvents(allocator);
         }
 
@@ -253,6 +297,46 @@ pub const ReplyStream = struct {
             return .{
                 .settled = null,
                 .finish_reason = if (stop_matched != null) "stop" else finish_reason,
+                .events = try self.finishEvents(allocator),
+            };
+        }
+
+        if (self.cfg.reading == .recipient_token) {
+            if (self.cfg.live_tool_gate) {
+                try self.stepRecipient(allocator, "", true);
+            }
+            var settled_r = try reply_mod.settle(allocator, .{
+                .text = self.text_buf.items,
+                .source = .{ .gated = stop_matched },
+                .finish_reason = finish_reason,
+                .finish_details = finish_details,
+            }, .{
+                .reading = .recipient_token,
+                .stops = self.cfg.stop_sequences,
+                .normalize = self.cfg.constrained_proto == null,
+                .has_tools = self.cfg.has_tools,
+                .tools_json = self.cfg.tools_json,
+                .allow_parallel = self.cfg.allow_parallel_tools,
+                .dialect = self.cfg.dialect,
+                .opens_think = false,
+            });
+            errdefer settled_r.deinit(allocator);
+            if (!self.cfg.live_tool_gate) {
+                // Buffered gated mode: replay the cut buffer through the identical recipient state machine.
+                try self.stepRecipient(allocator, self.text_buf.items, true);
+            }
+            if (settled_r.reply) |tr| {
+                self.tool_stream.settle(if (tr.calls.len > 0) tr.calls[0] else null);
+                return .{
+                    .settled = settled_r,
+                    .finish_reason = reply_mod.toolCallFinishReason(settled_r.finish_reason),
+                    .events = try self.finishEvents(allocator),
+                };
+            }
+            self.tool_stream.settle(null);
+            return .{
+                .settled = settled_r,
+                .finish_reason = settled_r.finish_reason,
                 .events = try self.finishEvents(allocator),
             };
         }
@@ -400,6 +484,259 @@ pub const ReplyStream = struct {
             .finish_reason = settled.finish_reason,
             .events = try self.finishEvents(allocator),
         };
+    }
+
+    fn emitRecipientReasoningChunk(self: *ReplyStream, allocator: std.mem.Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        var s = chunk;
+        if (!self.recip.block_started) {
+            s = std.mem.trimStart(u8, s, "\n ");
+            if (s.len == 0) return;
+        }
+        const trimmed_end = std.mem.trimEnd(u8, s, "\n ");
+        const tail_ws = s[trimmed_end.len..];
+        if (trimmed_end.len > 0) {
+            if (!self.budget_exhausted) {
+                if (self.recip.ws_hold.items.len > 0) {
+                    try self.emitReasoning(allocator, self.recip.ws_hold.items);
+                }
+                try self.emitReasoning(allocator, trimmed_end);
+            }
+            self.recip.ws_hold.clearRetainingCapacity();
+            self.recip.block_started = true;
+        }
+        if (tail_ws.len > 0) {
+            try self.recip.ws_hold.appendSlice(allocator, tail_ws);
+        }
+    }
+
+    fn emitRecipientVisibleChunk(self: *ReplyStream, allocator: std.mem.Allocator, chunk: []const u8) !void {
+        if (self.recip.vis_cut_atem or chunk.len == 0) return;
+        var s = chunk;
+        if (think_tags.leakedToolMarkupStart(.recipient_token, s)) |mark| {
+            self.recip.vis_cut_atem = true;
+            s = s[0..mark];
+        }
+        if (!self.recip.block_started) {
+            s = std.mem.trimStart(u8, s, "\n ");
+            if (s.len == 0) return;
+        }
+        const trimmed_end = std.mem.trimEnd(u8, s, "\n ");
+        const tail_ws = s[trimmed_end.len..];
+        if (trimmed_end.len > 0) {
+            if (!self.recip.block_started and self.recip.any_visible_emitted) {
+                try self.emitContentRaw(allocator, think_tags.content_join);
+            }
+            if (self.recip.ws_hold.items.len > 0) {
+                try self.emitContentRaw(allocator, self.recip.ws_hold.items);
+                self.recip.ws_hold.clearRetainingCapacity();
+            }
+            try self.emitContentRaw(allocator, trimmed_end);
+            self.recip.block_started = true;
+            self.recip.any_visible_emitted = true;
+        }
+        if (!self.recip.vis_cut_atem and tail_ws.len > 0) {
+            try self.recip.ws_hold.appendSlice(allocator, tail_ws);
+        } else if (self.recip.vis_cut_atem) {
+            self.recip.ws_hold.clearRetainingCapacity();
+        }
+    }
+
+    fn stepRecipient(self: *ReplyStream, allocator: std.mem.Allocator, token_text: []const u8, reply_over: bool) !void {
+        const r_start = reply_tags.recipient_start_mark;
+        const r_msg = reply_tags.recipient_message_mark;
+        const r_eom = reply_tags.recipient_eom_mark;
+        if (self.recip.phase == .halted) return;
+        if (token_text.len > 0) try self.recip.buf.appendSlice(allocator, token_text);
+
+        while (true) {
+            const buf = self.recip.buf.items;
+            switch (self.recip.phase) {
+                .halted => {
+                    self.recip.buf.clearRetainingCapacity();
+                    return;
+                },
+                .between => {
+                    var ws: usize = 0;
+                    while (ws < buf.len and (buf[ws] == ' ' or buf[ws] == '\t' or buf[ws] == '\r' or buf[ws] == '\n')) : (ws += 1) {}
+                    if (ws > 0) {
+                        self.recip.consume(ws);
+                        continue;
+                    }
+                    if (buf.len == 0) return;
+                    if (std.mem.startsWith(u8, buf, r_eom)) {
+                        self.recip.consume(r_eom.len);
+                        continue;
+                    }
+                    if (std.mem.startsWith(u8, buf, r_start)) {
+                        self.recip.consume(r_start.len);
+                        self.recip.phase = .header;
+                        self.recip.after_start = true;
+                        continue;
+                    }
+                    if (!reply_over and ((buf.len < r_start.len and std.mem.startsWith(u8, r_start, buf)) or
+                        (buf.len < r_eom.len and std.mem.startsWith(u8, r_eom, buf))))
+                    {
+                        return;
+                    }
+                    self.recip.phase = .header;
+                    self.recip.after_start = false;
+                },
+                .header => {
+                    if (!self.recip.after_start and std.mem.startsWith(u8, std.mem.trimStart(u8, buf, " \t\r\n"), r_start)) {
+                        const lead_ws = buf.len - std.mem.trimStart(u8, buf, " \t\r\n").len;
+                        self.recip.consume(lead_ws + r_start.len);
+                        self.recip.after_start = true;
+                        continue;
+                    }
+                    const msg_at = std.mem.indexOf(u8, buf, r_msg);
+                    const eom_at = std.mem.indexOf(u8, buf, r_eom);
+                    const start_at = std.mem.indexOf(u8, buf, r_start);
+                    const next_delim: ?usize = if (eom_at) |a| (if (start_at) |b| @min(a, b) else a) else start_at;
+                    if (self.recip.after_start) {
+                        const scan_end = if (msg_at) |m| (if (next_delim) |d| @min(m, d) else m) else (next_delim orelse buf.len);
+                        const trimmed = std.mem.trimStart(u8, buf[0..scan_end], " \t\r\n");
+                        if (trimmed.len > 0) {
+                            const role_end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
+                            const role = trimmed[0..role_end];
+                            const role_done = role_end < trimmed.len or scan_end < buf.len;
+                            if ((role_done and !std.mem.eql(u8, role, "assistant")) or
+                                (!role_done and !std.mem.startsWith(u8, "assistant", role)))
+                            {
+                                self.recip.phase = .halted;
+                                self.recip.buf.clearRetainingCapacity();
+                                return;
+                            }
+                        }
+                    }
+                    if (msg_at != null and (next_delim == null or msg_at.? < next_delim.?)) {
+                        const kind = think_tags.classifyRecipientHeader(buf[0..msg_at.?], self.recip.after_start);
+                        self.recip.consume(msg_at.? + r_msg.len);
+                        self.recip.ever_saw_header = true;
+                        self.recip.block_started = false;
+                        self.recip.vis_cut_atem = false;
+                        self.recip.ws_hold.clearRetainingCapacity();
+                        self.recip.phase = switch (kind) {
+                            .self => .body_self,
+                            .visible => .body_visible,
+                            .tool => .body_tool,
+                            .invalid_role => .halted,
+                        };
+                        if (self.recip.phase == .halted) self.recip.buf.clearRetainingCapacity();
+                        continue;
+                    }
+                    if (next_delim) |nd| {
+                        if (eom_at != null and nd == eom_at.?) {
+                            self.recip.consume(nd + r_eom.len);
+                            self.recip.phase = .between;
+                        } else {
+                            self.recip.consume(nd + r_start.len);
+                            self.recip.after_start = true;
+                        }
+                        continue;
+                    }
+                    if (reply_over) {
+                        if (!self.recip.after_start and !self.recip.ever_saw_header and !think_tags.looksLikeRecipientHeaderPrefix(buf)) {
+                            const plain = try allocator.dupe(u8, buf);
+                            defer allocator.free(plain);
+                            self.recip.buf.clearRetainingCapacity();
+                            try self.emitRecipientVisibleChunk(allocator, plain);
+                            self.recip.ws_hold.clearRetainingCapacity();
+                        } else {
+                            self.recip.buf.clearRetainingCapacity();
+                        }
+                    }
+                    return;
+                },
+                .body_self => {
+                    const eom_at = std.mem.indexOf(u8, buf, r_eom);
+                    const start_at = std.mem.indexOf(u8, buf, r_start);
+                    const end_opt: ?usize = if (eom_at) |a| (if (start_at) |b| @min(a, b) else a) else start_at;
+                    if (end_opt) |end| {
+                        try self.emitRecipientReasoningChunk(allocator, buf[0..end]);
+                        self.recip.ws_hold.clearRetainingCapacity();
+                        try self.closeReasoning(allocator);
+                        if (eom_at != null and end == eom_at.?) {
+                            self.recip.consume(end + r_eom.len);
+                            self.recip.phase = .between;
+                        } else {
+                            self.recip.consume(end + r_start.len);
+                            self.recip.phase = .header;
+                            self.recip.after_start = true;
+                        }
+                        continue;
+                    }
+                    if (reply_over) {
+                        try self.emitRecipientReasoningChunk(allocator, buf);
+                        self.recip.ws_hold.clearRetainingCapacity();
+                        self.recip.buf.clearRetainingCapacity();
+                        return;
+                    }
+                    const hold = reply_tags.partialTagTailLen(buf, &.{ r_eom, r_start });
+                    const send_len = buf.len - hold;
+                    if (send_len > 0) {
+                        try self.emitRecipientReasoningChunk(allocator, buf[0..send_len]);
+                        self.recip.consume(send_len);
+                    }
+                    return;
+                },
+                .body_visible => {
+                    const eom_at = std.mem.indexOf(u8, buf, r_eom);
+                    const start_at = std.mem.indexOf(u8, buf, r_start);
+                    const end_opt: ?usize = if (eom_at) |a| (if (start_at) |b| @min(a, b) else a) else start_at;
+                    if (end_opt) |end| {
+                        try self.emitRecipientVisibleChunk(allocator, buf[0..end]);
+                        self.recip.ws_hold.clearRetainingCapacity();
+                        if (eom_at != null and end == eom_at.?) {
+                            self.recip.consume(end + r_eom.len);
+                            self.recip.phase = .between;
+                        } else {
+                            self.recip.consume(end + r_start.len);
+                            self.recip.phase = .header;
+                            self.recip.after_start = true;
+                        }
+                        continue;
+                    }
+                    if (reply_over) {
+                        try self.emitRecipientVisibleChunk(allocator, buf);
+                        self.recip.ws_hold.clearRetainingCapacity();
+                        self.recip.buf.clearRetainingCapacity();
+                        return;
+                    }
+                    const hold = reply_tags.partialTagTailLen(buf, &.{ r_eom, r_start, tool_syntax.ATEM_CALLS_OPEN, tool_syntax.ATEM_INVOKE.invoke });
+                    const send_len = buf.len - hold;
+                    if (send_len > 0) {
+                        try self.emitRecipientVisibleChunk(allocator, buf[0..send_len]);
+                        self.recip.consume(send_len);
+                    }
+                    return;
+                },
+                .body_tool => {
+                    const eom_at = std.mem.indexOf(u8, buf, r_eom);
+                    const start_at = std.mem.indexOf(u8, buf, r_start);
+                    const end_opt: ?usize = if (eom_at) |a| (if (start_at) |b| @min(a, b) else a) else start_at;
+                    if (end_opt) |end| {
+                        if (eom_at != null and end == eom_at.?) {
+                            self.recip.consume(end + r_eom.len);
+                            self.recip.phase = .between;
+                        } else {
+                            self.recip.consume(end + r_start.len);
+                            self.recip.phase = .header;
+                            self.recip.after_start = true;
+                        }
+                        continue;
+                    }
+                    if (reply_over) {
+                        self.recip.buf.clearRetainingCapacity();
+                        return;
+                    }
+                    const hold = reply_tags.partialTagTailLen(buf, &.{ r_eom, r_start });
+                    const drop_len = buf.len - hold;
+                    if (drop_len > 0) self.recip.consume(drop_len);
+                    return;
+                },
+            }
+        }
     }
 
     fn currentOrigin(self: *const ReplyStream, model_ended: bool) reply_mod.Origin {
