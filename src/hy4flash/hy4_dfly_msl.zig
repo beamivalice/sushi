@@ -6,7 +6,7 @@
 //!   - `pub const specs: []const custom.KernelSpec`
 //!   - `pub fn registerSpecs() []const custom.KernelSpec`
 //!
-//! Every kernel keeps threadgroup SRAM <= 64 B (well below the 8,192 B budget), zero stack allocas,
+//! Every kernel keeps threadgroup SRAM <= 512 B, zero stack allocas,
 //! and erases float32/bfloat16 buffers through `fc_dtype` (`uint8_t*`) to avoid variant duplication.
 const custom = @import("../tensor/metallib_custom.zig");
 
@@ -93,7 +93,8 @@ pub const FUSE012_SOURCE: [:0]const u8 =
     \\const uint slot = row % q;
     \\const uint b = row / q;
     \\const size_t off = size_t(row) * size_t(D) + size_t(d);
-    \\float val = dfly21_ld(e, off, T_DT);
+    \\const uint erow = MASK_ROW == 0 ? row : (slot == 0u ? b : uint(MASK_ROW));
+    \\float val = dfly21_ld(e, size_t(erow) * size_t(D) + d, T_DT);
     \\if (slot < 3u) {
     \\  const float fv = dfly21_ld(f, size_t(b) * size_t(D) + size_t(d), TF_DT);
     \\  const float g = (slot == 0u) ? dfly21_ld(gate, d, TG_DT)
@@ -215,15 +216,28 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\const device uint8_t* x_row = lc_low + size_t(b) * size_t(r) * size_t(TX_DT == SUSHI_DT_F32 ? 4u : 2u);
     \\float best_v = -INFINITY;
     \\uint best_i = 0xFFFFFFFFu;
-    \\const uint stride = parts * 8u;
-    \\for (uint v = part * 8u + sg; v < vocab; v += stride) {
-    \\  const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
-    \\  const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
-    \\  if (lane == 0u) {
-    \\    const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
+    \\if (r == 0u) {
+    \\  for (uint v = part * 256u + sg * 32u + lane; v < vocab; v += parts * 256u) {
+    \\    const float val = dfly21_ld(base, base_off + v, TL_DT) + dfly21_ld(out_proj, base_off + v, TW_DT);
     \\    if (dfly21_better(val, v, best_v, best_i)) {
     \\      best_v = val;
     \\      best_i = v;
+    \\    }
+    \\  }
+    \\  const float mx = metal::simd_max(best_v);
+    \\  best_i = metal::simd_min(best_v == mx ? best_i : 0xFFFFFFFFu);
+    \\  best_v = mx;
+    \\} else {
+    \\  const uint stride = parts * 8u;
+    \\  for (uint v = part * 8u + sg; v < vocab; v += stride) {
+    \\    const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
+    \\    const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
+    \\    if (lane == 0u) {
+    \\      const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
+    \\      if (dfly21_better(val, v, best_v, best_i)) {
+    \\        best_v = val;
+    \\        best_i = v;
+    \\      }
     \\    }
     \\  }
     \\}
@@ -333,7 +347,62 @@ pub const CONFIDENCE_SOURCE: [:0]const u8 =
     \\
 ;
 
+// Same accumulation order as Trellis ROW_FROM_ID_SOURCE, one decoded 128-row block per id.
+const EMBED_ROWS_SOURCE: [:0]const u8 =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint ch = threadgroup_position_in_grid.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint id = ids[row];
+    \\const uint col = id % 128u;
+    \\constexpr float HSCALE = 0.08838834764831845f;
+    \\threadgroup float tmp[128];
+    \\{
+    \\  const uint k = tid;
+    \\  float acc = 0.0f;
+    \\  const device half *col_ptr = dense + size_t(row) * 128u * uint(DIM) + ch * 128u + k;
+    \\  for (uint o = 0u; o < 128u; ++o) {
+    \\    const float h = ((metal::popcount(o & col) & 1u) ? -HSCALE : HSCALE);
+    \\    acc = acc + h * float(col_ptr[size_t(o) * uint(DIM)]);
+    \\  }
+    \\  tmp[k] = acc;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\{
+    \\  const uint c = tid;
+    \\  float acc = 0.0f;
+    \\  for (uint k = 0u; k < 128u; ++k) {
+    \\    const float h = ((metal::popcount(k & c) & 1u) ? -HSCALE : HSCALE);
+    \\    acc = acc + h * tmp[k];
+    \\  }
+    \\  const uint i = ch * 128u + c;
+    \\  e[size_t(row) * uint(DIM) + i] = acc * (float(suh[i]) * float(svh[id]));
+    \\}
+;
+
 const specs_array = [_]KernelSpec{
+    .{
+        .name = "hy4_dfly21_embed_tiles",
+        .source = if (custom.is_codegen)
+            \\const uint i = thread_position_in_grid.x;
+            \\tiles[i] = int((ids[i / 8u] / 128u) * 8u + i % 8u);
+        else
+            "",
+        .inputs = &.{.{ .name = "ids", .ty = .{ .fixed = .uint32 } }},
+        .outputs = &.{.{ .name = "tiles", .ty = .{ .fixed = .int32 } }},
+    },
+    .{
+        .name = "hy4_dfly21_embed_rows",
+        .source = if (custom.is_codegen) EMBED_ROWS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "dense", .ty = .{ .fixed = .float16 } },
+            .{ .name = "suh", .ty = .{ .fixed = .float16 } },
+            .{ .name = "svh", .ty = .{ .fixed = .float16 } },
+            .{ .name = "ids", .ty = .{ .fixed = .uint32 } },
+        },
+        .outputs = &.{.{ .name = "e", .ty = .{ .fixed = .float32 } }},
+        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
+    },
     .{
         .name = "hy4_dfly21_fuse012",
         .header = if (custom.is_codegen) HEADER else "",
@@ -352,6 +421,7 @@ const specs_array = [_]KernelSpec{
             .{ .name = "TG", .kind = .fc_dtype, .dtypes = &f32_bf16 },
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
             .{ .name = "Q", .kind = .fc_int },
+            .{ .name = "MASK_ROW", .kind = .fc_int },
             .{ .name = "D", .kind = .fc_int },
         },
     },

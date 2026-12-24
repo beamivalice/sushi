@@ -5,6 +5,7 @@
 //! one batched `lm_head(H_draft)` and a sequential rank-128 `logit_correction` + `confidence_head_with_lc`
 //! chain (`[1, 3200]`). Zero legacy `hidden_correction` paths; zero MLX imports.
 const std = @import("std");
+const trellis = @import("sushi_trellis");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const metal_def = @import("../metal_def.zig");
@@ -22,6 +23,18 @@ pub const argmax_parts: usize = 256;
 
 // ── Cached Metal kernel defs (resolved from precompiled `sushi.metallib` via `hy4_dfly_msl`) ──
 
+var embed_tiles_def: metal_def.Def = .{
+    .name = "hy4_dfly21_embed_tiles",
+    .ins = &.{"ids"},
+    .outs = &.{"tiles"},
+    .source = "",
+};
+var embed_rows_def: metal_def.Def = .{
+    .name = "hy4_dfly21_embed_rows",
+    .ins = &.{ "dense", "suh", "svh", "ids" },
+    .outs = &.{"e"},
+    .source = "",
+};
 var fuse012_def: metal_def.Def = .{
     .name = "hy4_dfly21_fuse012",
     .ins = &.{ "e", "f", "gate", "gate1", "gate2" },
@@ -74,6 +87,8 @@ var confidence_def: metal_def.Def = .{
 
 /// Releases cached `metal_def.Def` configs and handles (used by teardown / tests).
 pub fn deinitKernels() void {
+    embed_tiles_def.deinit();
+    embed_rows_def.deinit();
     fuse012_def.deinit();
     lc_prep_def.deinit();
     lc_swiglu_scale_def.deinit();
@@ -97,14 +112,18 @@ fn checkDt(dt: api.Dtype) bool {
 /// `f` has shape `[B, D]`; `gate`, `gate1`, `gate2` have shape `[D]`.
 /// Caller owns the returned array.
 pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
+    return fuseRows(s, e, f, gate, gate1, gate2, q, out_dt, false);
+}
+
+fn fuseRows(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype, compact: bool) !Arr {
     const sh = api.getShape(e);
     const fsh = api.getShape(f);
-    if (sh.len != 2 or fsh.len != 2 or q == 0) return error.Hy4DflyShape;
-    const total_rows: usize = @intCast(sh[0]);
+    if (sh.len != 2 or fsh.len != 2 or q == 0 or fsh[0] <= 0 or sh[1] <= 0 or fsh[1] != sh[1]) return error.Hy4DflyShape;
+    const bs: usize = @intCast(fsh[0]);
     const dim: usize = @intCast(sh[1]);
-    if (total_rows == 0 or total_rows % q != 0 or dim == 0) return error.Hy4DflyShape;
-    const bs = total_rows / q;
-    if (@as(usize, @intCast(fsh[0])) != bs or @as(usize, @intCast(fsh[1])) != dim) return error.Hy4DflyShape;
+    const total_rows = std.math.mul(usize, bs, q) catch return error.Hy4DflyShape;
+    const input_rows = if (compact) bs + @as(usize, @intFromBool(q > 1)) else total_rows;
+    if (total_rows > std.math.maxInt(c_int) or sh[0] != input_rows) return error.Hy4DflyShape;
     if (api.size(gate) != dim or api.size(gate1) != dim or api.size(gate2) != dim) return error.Hy4DflyShape;
     if (api.dtype(gate1) != api.dtype(gate) or api.dtype(gate2) != api.dtype(gate)) return error.Hy4DflyShape;
     var outs = [1]Arr{api.empty()};
@@ -115,7 +134,7 @@ pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2
         &.{.{ .shape = &.{ ci(total_rows), ci(dim) }, .dt = out_dt }},
         .{ dim, total_rows, 1 },
         .{ @min(dim, 256), 1, 1 },
-        &.{ .{ .name = "Q", .v = ci(q) }, .{ .name = "D", .v = ci(dim) } },
+        &.{ .{ .name = "Q", .v = ci(q) }, .{ .name = "MASK_ROW", .v = if (compact) ci(bs) else 0 }, .{ .name = "D", .v = ci(dim) } },
         &.{
             .{ .name = "T", .dt = api.dtype(e) },
             .{ .name = "TF", .dt = api.dtype(f) },
@@ -233,22 +252,28 @@ pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, o
 /// Two-stage fused rank-R vocab correction + argmax (`[B]` `uint32`), avoiding writing/re-reading
 /// full `[B, V]` corrected logits during greedy drafting. Lowest-index tie breaking.
 /// Caller owns the returned array.
-pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, parts_override: ?usize) !Arr {
+/// With no low vector, out_proj is the stored STQ product [B,V]. R=0 skips the dot.
+pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: ?Arr, parts_override: ?usize) !Arr {
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
-    const xsh = api.getShape(lc_low);
-    if (bsh.len != 2 or wsh.len != 2 or xsh.len != 2) return error.Hy4DflyShape;
-    if (bsh[0] <= 0 or bsh[1] <= 0 or wsh[1] <= 0 or wsh[0] != bsh[1] or xsh[0] != bsh[0] or xsh[1] != wsh[1]) return error.Hy4DflyShape;
+    if (bsh.len != 2 or wsh.len != 2 or bsh[0] <= 0 or bsh[1] <= 0) return error.Hy4DflyShape;
+    const x = lc_low orelse out_proj;
+    if (!checkDt(api.dtype(base)) or !checkDt(api.dtype(out_proj)) or !checkDt(api.dtype(x))) return error.Hy4DflyShape;
+    if (lc_low != null) {
+        const xsh = api.getShape(x);
+        if (xsh.len != 2 or wsh[1] <= 0 or wsh[0] != bsh[1] or xsh[0] != bsh[0] or xsh[1] != wsh[1]) return error.Hy4DflyShape;
+    } else if (!std.mem.eql(c_int, bsh, wsh)) return error.Hy4DflyShape;
     const bs: usize = @intCast(bsh[0]);
     const vocab: usize = @intCast(bsh[1]);
-    const rank: usize = @intCast(wsh[1]);
-    const parts: usize = parts_override orelse @min(argmax_parts, (vocab + 7) / 8);
+    const rank: usize = if (lc_low == null) 0 else @intCast(wsh[1]);
+    const span: usize = if (lc_low == null) 256 else 8;
+    const parts: usize = parts_override orelse @min(argmax_parts, (vocab + span - 1) / span);
     if (parts == 0) return error.Hy4DflyShape;
     var stage1 = [2]Arr{ api.empty(), api.empty() };
     try metal_def.launch(
         s,
         &lc_add_argmax_def,
-        &.{ base, out_proj, lc_low },
+        &.{ base, out_proj, x },
         &.{
             .{ .shape = &.{ ci(bs), ci(parts) }, .dt = .float32 },
             .{ .shape = &.{ ci(bs), ci(parts) }, .dt = .uint32 },
@@ -263,7 +288,7 @@ pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, p
         &.{
             .{ .name = "TL", .dt = api.dtype(base) },
             .{ .name = "TW", .dt = api.dtype(out_proj) },
-            .{ .name = "TX", .dt = api.dtype(lc_low) },
+            .{ .name = "TX", .dt = api.dtype(x) },
         },
         &stage1,
     );
@@ -522,18 +547,18 @@ pub const Drafter = struct {
         if (api.streamIsGpu(o.s) and checkDt(api.dtype(e)) and checkDt(api.dtype(f)) and checkDt(api.dtype(self.fusion_gate)) and
             api.dtype(self.fusion_gate1) == api.dtype(self.fusion_gate) and api.dtype(self.fusion_gate2) == api.dtype(self.fusion_gate))
         {
-            return o.own(try fuse012Launch(o.s, e, f, self.fusion_gate, self.fusion_gate1, self.fusion_gate2, q, .float32));
+            return o.own(try fuseRows(o.s, e, f, self.fusion_gate, self.fusion_gate1, self.fusion_gate2, q, .float32, true));
         }
         // CPU fallback (bit-exact equation for non-GPU host tests).
-        const total = api.getShape(e)[0];
-        const bs: usize = @intCast(@divExact(total, @as(c_int, @intCast(q))));
+        const bs: usize = @intCast(api.getShape(f)[0]);
+        const total = bs * q;
         const gates = [_]Arr{ self.fusion_gate, self.fusion_gate1, self.fusion_gate2 };
-        var rows = try self.gpa.alloc(Arr, @intCast(total));
+        var rows = try self.gpa.alloc(Arr, total);
         defer self.gpa.free(rows);
         for (0..bs) |b| {
             const fb = try o.slice(f, 0, @intCast(b), @intCast(b + 1));
             for (0..q) |s| {
-                const ri: c_int = @intCast(b * q + s);
+                const ri: c_int = ci(if (s == 0) b else bs);
                 const es = try o.slice(e, 0, ri, ri + 1);
                 rows[b * q + s] = if (s < 3)
                     try o.binary(.add, es, try o.binary(.mul, fb, try o.reshape(try o.cast(gates[s], .float32), &.{ 1, dim })))
@@ -558,13 +583,14 @@ pub const Drafter = struct {
     }
 
     fn lcLow(self: *const Drafter, o: *Ops, c_s: Arr, slot: usize) !Arr {
-        const g = try fwd.linear(o, c_s, self.lc_gate);
-        const u = try fwd.linear(o, c_s, self.lc_up);
+        const project = if (api.streamIsGpu(o.s) and checkDt(api.dtype(self.lc_slot_scale))) &fwd.linearStored else &fwd.linear;
+        const g = try project(o, c_s, self.lc_gate);
+        const u = try project(o, c_s, self.lc_up);
         const act = if (api.streamIsGpu(o.s) and checkDt(api.dtype(g)) and checkDt(api.dtype(u)) and checkDt(api.dtype(self.lc_slot_scale)))
             try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, 0, .float32))
         else
             try o.binary(.mul, try o.silu(g), u);
-        const down = try fwd.linear(o, act, self.lc_down);
+        const down = try project(o, act, self.lc_down);
         if (api.streamIsGpu(o.s) and checkDt(api.dtype(down)) and checkDt(api.dtype(self.lc_slot_scale))) {
             return o.own(try lcSwigluScaleLaunch(o.s, down, down, self.lc_slot_scale, slot, 1, .float32));
         }
@@ -575,6 +601,10 @@ pub const Drafter = struct {
     fn lcCorrectAndPick(self: *const Drafter, o: *Ops, base_s: Arr, lc_low_s: Arr, need_logits: bool) !struct { logits: Arr, best: Arr } {
         const can_dense_msl = api.streamIsGpu(o.s) and self.lc_out.stq == null and
             checkDt(api.dtype(base_s)) and checkDt(api.dtype(self.lc_out.w)) and checkDt(api.dtype(lc_low_s));
+        if (!need_logits and api.streamIsGpu(o.s) and self.lc_out.stq != null) {
+            const delta = try fwd.linearStored(o, lc_low_s, self.lc_out);
+            return .{ .logits = api.empty(), .best = try o.own(try lcAddArgmaxLaunch(o.s, base_s, delta, null, null)) };
+        }
         if (can_dense_msl and !need_logits) {
             const best = try o.own(try lcAddArgmaxLaunch(o.s, base_s, self.lc_out.w, lc_low_s, null));
             return .{ .logits = api.empty(), .best = best };
@@ -606,10 +636,7 @@ pub const Drafter = struct {
         const req_ = m.reqConst();
         const h = req_.last_hidden orelse return error.Hy4DflyNoHandover;
         const p0: c_int = @intCast(req_.pos);
-        const ids = try self.gpa.alloc(u32, q_len);
-        defer self.gpa.free(ids);
-        ids[0] = t1;
-        @memset(ids[1..], c.dfly.mask_id);
+        const ids = [_]u32{ t1, c.dfly.mask_id };
         const dim: c_int = @intCast(c.dim);
 
         var x: Arr = api.empty();
@@ -619,7 +646,7 @@ pub const Drafter = struct {
         {
             var init_o: Ops = .{ .s = o.s };
             defer init_o.deinit();
-            const e = try embedRows(&init_o, m, ids); // [Q, D]
+            const e = try embedRows(&init_o, m, ids[0..@min(q_len, 2)]);
             const e0 = try init_o.slice(e, 0, 0, 1);
             const dfly_eps = c.dfly.rms_norm_eps;
             const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, try init_o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps), self.hnorm, dfly_eps);
@@ -695,7 +722,7 @@ pub const Drafter = struct {
         const low_all = if (n_use == 1) low_steps[0] else try o.concat(low_steps[0..n_use], 0);
         const all_conf = try self.lcConf(o, hf_all, low_all);
         return .{
-            .logits = if (need_logits) try o.concat(logits[0..n_use], 0) else api.empty(),
+            .logits = if (!need_logits) api.empty() else if (n_use == 1) logits[0] else try o.concat(logits[0..n_use], 0),
             .conf = all_conf,
             .best = all_best,
         };
@@ -752,11 +779,8 @@ pub const Drafter = struct {
             var embed_ids: [max_batch_slots + 1]u32 = undefined;
             @memcpy(embed_ids[0..n], t1s);
             embed_ids[n] = c.dfly.mask_id;
-            const e_in = try embedRows(&init_o, m, embed_ids[0 .. n + 1]);
+            const e_in = try embedRows(&init_o, m, embed_ids[0 .. n + @as(usize, @intFromBool(q_len > 1))]);
             const e0_all = try init_o.slice(e_in, 0, 0, @intCast(n));
-            const mask_row = try init_o.slice(e_in, 0, @intCast(n), @intCast(n + 1));
-            const mask_block = if (q_len > 1) try init_o.broadcast(mask_row, &.{ @intCast(q_len - 1), dim }) else api.empty();
-
             var h_parts: [max_batch_slots]Arr = undefined;
             for (reqs, 0..) |req_i, i| {
                 const h = req_i.last_hidden orelse return error.Hy4DflyNoHandover;
@@ -767,19 +791,7 @@ pub const Drafter = struct {
             const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, h_all, m.final_norm, c.eps), self.hnorm, dfly_eps);
             const f_all = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0_all, self.enorm, dfly_eps), hn }, 1), self.eh_proj);
 
-            var e_parts: [2 * max_batch_slots]Arr = undefined;
-            var np: usize = 0;
-            for (0..n) |i| {
-                const ri: c_int = @intCast(i);
-                e_parts[np] = try init_o.slice(e0_all, 0, ri, ri + 1);
-                np += 1;
-                if (q_len > 1) {
-                    e_parts[np] = mask_block;
-                    np += 1;
-                }
-            }
-            const e_blocks = try init_o.concat(e_parts[0..np], 0);
-            x = try init_o.result(try self.applyFuse012(&init_o, e_blocks, f_all, q_len, dim));
+            x = try init_o.result(try self.applyFuse012(&init_o, e_in, f_all, q_len, dim));
             prev_e = try init_o.result(e0_all);
         }
 
@@ -970,26 +982,43 @@ fn greedy(m: *Model, ids: []const u32) !u32 {
 }
 
 fn embedRows(o: *Ops, m: *Model, ids: []const u32) !Arr {
+    if (m.embed_gpu) |g| return o.own(try g.rows(m.gpa, o.s, ids));
+    if (m.embed_gather == null) {
+        return embedRowIds(o, m, try o.own(try api.newData(ids.ptr, &.{ci(ids.len)}, .uint32)), ids.len);
+    }
     const streams = try o.own(try m.embedStreams(ids));
     return o.reshape(try o.slice(streams, 1, 0, 1), &.{ @intCast(ids.len), @intCast(m.config.dim) });
 }
 
 fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
-    if (m.embed_gpu) |g| {
-        if (n == 1) return o.own(try g.rowFromId(o.s, ids));
-        var parts: [Drafter.max_batch_slots]Arr = undefined;
-        for (0..n) |i| {
-            const ri: c_int = @intCast(i);
-            parts[i] = try o.own(try g.rowFromId(o.s, try o.slice(ids, 0, ri, ri + 1)));
-        }
-        return o.concat(parts[0..n], 0);
-    }
+    if (m.embed_gpu) |g| return embedPredictions(o, g, ids, n, m.config.dim, m.config.vocab);
     if (m.embed_gather) |_| {
         try api.eval(ids);
         const host_ptr = try api.hostResult(u32, ids, @intCast(m.config.vocab));
         return embedRows(o, m, host_ptr[0..n]);
     }
     return o.cast(try o.take(m.embed, ids, 0), .float32);
+}
+
+fn embedPredictions(o: *Ops, g: trellis.stq_embed.Gather, ids: Arr, n: usize, dim: usize, vocab: usize) !Arr {
+    const b = g.bank;
+    const sh = api.getShape(b.w);
+    if (sh.len != 4 or sh[0] != 1 or sh[1] != dim / 16 or sh[2] <= 0 or sh[3] <= 0 or
+        trellis.format.kFromPackedDim(@intCast(sh[3])) == null or
+        dim == 0 or dim % 128 != 0 or @rem(sh[2], 8) != 0 or @as(usize, @intCast(sh[2])) * 16 < vocab or
+        api.dtype(b.w) != .uint16 or api.dtype(b.suh) != .float16 or api.dtype(b.svh) != .float16 or
+        api.size(b.suh) < dim or api.size(b.svh) < @as(usize, @intCast(sh[2])) * 16 or api.size(ids) != n or api.dtype(ids) != .uint32)
+        return error.BadTrellisShape;
+    try b.dec.requireTable();
+
+    // Gather eight adjacent output tiles per id, keeping each Hadamard block intact.
+    var out = [1]Arr{api.empty()};
+    try metal_def.launch(o.s, &embed_tiles_def, &.{ids}, &.{.{ .shape = &.{ci(n * 8)}, .dt = .int32 }}, .{ n * 8, 1, 1 }, .{ @min(256, n * 8), 1, 1 }, &.{}, &.{}, &out);
+    const tiles = try o.own(out[0]);
+    const sub = try o.contiguous(try o.take(b.w, tiles, 2));
+    const dense = try o.own(try trellis.trunk_gemm.decodeDenseFor(o.s, sub, b.dec));
+    try metal_def.launch(o.s, &embed_rows_def, &.{ dense, b.suh, b.svh, ids }, &.{.{ .shape = &.{ ci(n), ci(dim) }, .dt = .float32 }}, .{ dim, n, 1 }, .{ 128, 1, 1 }, &.{.{ .name = "DIM", .v = ci(dim) }}, &.{}, &out);
+    return o.own(out[0]);
 }
 
 // Cooler joins at most 16 contiguous inputs per dispatch. Alternate each request's
@@ -1092,4 +1121,52 @@ test "hy4 dfly21 gpu: draft masks reuse full prefixes and isolate sparse keeps" 
     const sparse = try masks.get(&local, &owner, 1, 2, keep);
     try api.eval(sparse);
     try std.testing.expectEqualSlices(f32, &.{ -std.math.inf(f32), 0, 0 }, try api.hostResult(f32, sparse, null));
+}
+
+test "hy4 dfly21 gpu: projected deltas pick independently across rows and break ties by id" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const base = try o.own(try api.newData(&[_]f32{ 1, 2, 0, 3, 1, 2 }, &.{ 2, 3 }, .float32));
+    const delta = try o.cast(try o.own(try api.newData(&[_]f32{ 2, 0, 3, -2, 0, 1 }, &.{ 2, 3 }, .float32)), .bfloat16);
+    const best = try o.own(try lcAddArgmaxLaunch(s, base, delta, null, null));
+    try api.eval(best);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, try api.hostResult(u32, best, 3));
+}
+
+test "hy4 dfly21 gpu: compact fusion repeats only the mask across requests" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const e = try o.own(try api.newData(&[_]f32{ 1, 2, 7 }, &.{ 3, 1 }, .float32));
+    const f = try o.own(try api.newData(&[_]f32{ 1, 3 }, &.{ 2, 1 }, .float32));
+    const gate = try o.own(try api.newData(&[_]f32{2}, &.{1}, .float32));
+    const x = try o.own(try fuseRows(s, e, f, gate, gate, gate, 4, .float32, true));
+    try api.eval(x);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 9, 9, 7, 8, 13, 13, 7 }, try api.hostResult(f32, x, null));
+}
+
+test "hy4 dfly21 gpu: device embeddings preserve scalar gather order across repeated blocks" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    var words: [8 * 16 * 64]u16 = undefined;
+    for (&words, 0..) |*w, i| w.* = @truncate(i * 7919 + i / 3);
+    const scales: [256]f16 = @splat(1);
+    const g: trellis.stq_embed.Gather = .{ .bank = .{
+        .w = try o.own(try api.newData(&words, &.{ 1, 8, 16, 64 }, .uint16)),
+        .suh = try o.own(try api.newData(&scales, &.{128}, .float16)),
+        .svh = try o.own(try api.newData(&scales, &.{256}, .float16)),
+        .dec = .mul1,
+    } };
+    const ids = try o.own(try api.newData(&[_]u32{ 128, 127, 255 }, &.{3}, .uint32));
+    const batch = try embedPredictions(&o, g, ids, 3, 128, 256);
+    var rows: [3]Arr = undefined;
+    for (&rows, 0..) |*row, i| row.* = try o.own(try g.rowFromId(s, try o.slice(ids, 0, ci(i), ci(i + 1))));
+    const scalar = try o.concat(&rows, 0);
+    try api.evalAll(&.{ batch, scalar });
+    try std.testing.expectEqualSlices(f32, try api.hostResult(f32, scalar, null), try api.hostResult(f32, batch, null));
 }

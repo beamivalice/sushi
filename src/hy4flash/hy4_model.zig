@@ -1830,11 +1830,12 @@ pub const Model = struct {
         // stream joins them, where a write would copy the block.
         const placed = !in.whole and api.isStream(self.s);
         const fuse_o_norm = api.streamIsGpu(self.s) and !in.whole and at == null;
-        // A chunk whose W_o runs the sorted GEMM takes its rows prepared by the spans that write them.
+        // INT8 preparation needs raw BF16 gated rows. Span-side rotation would bypass INT8 dispatch.
         const rem_o = @rem(t, span);
         const prep_o = placed and at == null and fuse_o_norm and L.attn.o.stq != null and
             (rem_o == 0 or (@rem(span, trellis.kernels.gemmWindowRows()) == 0 and trellis.trunk.gemmRows(@intCast(rem_o), false))) and
-            @rem(L.geometry.heads * L.geometry.v, 128) == 0 and trellis.trunk.gemmRows(@intCast(t), false);
+            @rem(L.geometry.heads * L.geometry.v, 128) == 0 and trellis.trunk.gemmRows(@intCast(t), false) and
+            !trellis.stq_bank.bankInt8Serves(L.attn.o.stq.?);
         var rows_block: ?Arr = null;
         defer if (rows_block) |b| {
             api.free(b);
