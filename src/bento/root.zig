@@ -9,6 +9,7 @@ const sink_mod = @import("core/sink.zig");
 const qwen4_exports = @import("arch/qwen4_exports.zig");
 const dsv41_exports = @import("arch/dsv41_exports.zig");
 const mistral5_exports = @import("arch/mistral5_exports.zig");
+const hy4_exports = @import("arch/hy4_exports.zig");
 
 const LocalBackends = struct {
     pub const qwen4 = struct {
@@ -83,6 +84,18 @@ const LocalBackends = struct {
 
     pub const mistral5 = mistral5_exports.fns;
 
+    pub const hy4 = struct {
+        pub fn run(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/hy4_types.zig").Options,
+            sink: ?@import("arch/hy4_types.zig").Sink,
+        ) anyerror!@import("arch/hy4_types.zig").Summary {
+            var adapter = sink_mod.Adapter{};
+            return hy4_exports.fns.run(allocator, io, opts, adapter.bind(sink));
+        }
+    };
+
     pub fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
         return tune_trainer.run(allocator, io, cfg);
     }
@@ -155,6 +168,7 @@ pub const mistral5_lossless_pack = @import("arch/mistral5_lossless_pack.zig");
 pub const mistral5_stq_plan = @import("arch/mistral5_stq_plan.zig");
 pub const mistral5_stq_pack = @import("arch/mistral5_stq_pack.zig");
 pub const mistral5_stq_probe = @import("arch/mistral5_stq_probe.zig");
+pub const hy4 = @import("arch/hy4.zig");
 
 // Parallel branch: tune/
 pub const tune_types = @import("tune/tune_types.zig");
@@ -176,6 +190,7 @@ test {
     _ = mistral5_stq_plan;
     _ = mistral5_stq_pack;
     _ = mistral5_stq_probe;
+    _ = hy4;
     _ = affine;
     _ = encode_common;
     _ = fast_dense;

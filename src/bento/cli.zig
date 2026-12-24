@@ -14,6 +14,7 @@ const rate_plan = @import("pipeline/rate_plan.zig");
 const gpu_factor = codecs_call.gpu_factor;
 const source = @import("core/source.zig");
 const dsv41 = @import("arch/dsv41_call.zig");
+const hy4 = @import("arch/hy4_call.zig");
 const mistral5 = @import("arch/mistral5_call.zig");
 const stq_tensor = codecs_call.stq_tensor;
 const expectError = @import("core/test_expect.zig").expectError;
@@ -202,7 +203,7 @@ pub const USAGE =
     \\  bento <command> [options]
     \\
     \\commands:
-    \\  pack         Convert a source checkpoint (DeepSeek-V4.1, Qwen4) into a Sushi STQ pack
+    \\  pack         Convert a source checkpoint (DeepSeek-V4.1, Hy4.1-Flash, Qwen4) into a Sushi STQ pack
     \\  quant        Quantize 2D/3D .safetensors tensors to STQ (SPEC1 or PAIR1)
     \\  dequant      Reconstruct STQ .safetensors back to BF16, F16, or F32
     \\  verify       Measure per-tensor and weighted NMSE of STQ tensors against a source
@@ -240,10 +241,10 @@ pub const USAGE_PACK =
     \\usage:
     \\  bento pack --model <dir> --out <dir> [options]
     \\
-    \\  Converts a DeepSeek-V4.1 or Qwen4 source checkpoint (BF16, FP8 block,
-    \\  or MXFP4) into a Sushi STQ pack: routed experts in PAIR1 or SPEC1, and
-    \\  every other tensor in the format that model's packs serve. Any other
-    \\  architecture or format is refused by name.
+    \\  Converts a DeepSeek-V4.1, Hy4.1-Flash or Qwen4 source checkpoint (BF16,
+    \\  FP8 block, or MXFP4) into a Sushi STQ pack: routed experts in PAIR1 or
+    \\  SPEC1, and every other tensor in the format that model's packs serve. Any
+    \\  other architecture or format is refused by name.
     \\
     \\options:
     \\  --model <dir>         source checkpoint directory
@@ -1641,6 +1642,7 @@ pub fn skipsMetalBoot(args: []const []const u8) bool {
 pub const RemoteBackends = struct {
     pub const qwen4 = @import("arch/qwen4_call.zig");
     pub const dsv41 = @import("arch/dsv41_call.zig");
+    pub const hy4 = @import("arch/hy4_call.zig");
     pub const mistral5 = @import("arch/mistral5_call.zig");
 
     pub fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
@@ -1740,7 +1742,7 @@ pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io:
     };
     defer model_dir.close(io);
     const arch = source.identifySourceDir(allocator, io, model_dir) catch |err| {
-        printOut("bento pack: {s}: {s} is not a checkpoint this tool converts (DeepSeek-V4.1, Qwen4)\n", .{ @errorName(err), opts.model });
+        printOut("bento pack: {s}: {s} is not a checkpoint this tool converts (DeepSeek-V4.1, Hy4.1-Flash, Qwen4)\n", .{ @errorName(err), opts.model });
         return err;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1776,6 +1778,7 @@ pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io:
         std.process.exit(1);
     }
     if (arch == .deepseek_v41) return convertDsv41(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
+    if (arch == .hy_v4_flash) return convertHy4(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
     if (opts.trunk == .stq) return convertStqTrunk(Backends, allocator, io, opts, model_abs, arch, trunk_abs);
 
     var windows: ?calib.Windows = null;
@@ -1852,8 +1855,8 @@ fn printConvertError(err: anyerror, context: []const u8) void {
 /// The refusal of a flag the source's arch does not honor, or null: every flag a convert takes is either used by
 /// that arch's writer or refused by name before anything runs.
 fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
-    if (opts.drafter_rate != null and arch != .deepseek_v41)
-        return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1)";
+    if (opts.drafter_rate != null and arch != .deepseek_v41 and arch != .hy_v4_flash)
+        return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1 or Hy4.1-Flash)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
     if (opts.embed_bits != null and arch != .deepseek_v41)
@@ -1862,8 +1865,8 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
         return "FisherSwigluDsv41Only (--fisher-swiglu requires DeepSeek-V4.1)";
     if (!opts.double_buffer and arch != .deepseek_v41)
         return "SingleBufferDsv41Only (--single-buffer controls DeepSeek-V4.1 inter-layer double-buffering only)";
-    if (opts.trunk_from.len != 0 and arch == .deepseek_v41)
-        return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; DeepSeek-V4.1 writes its own from the source)";
+    if (opts.trunk_from.len != 0 and (arch == .deepseek_v41 or arch == .hy_v4_flash))
+        return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; DeepSeek-V4.1 and Hy4.1-Flash write their own from the source)";
     return unhonoredFlag(opts, arch);
 }
 
@@ -1871,17 +1874,17 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
 const DriverFlag = struct { name: []const u8, given: bool };
 
 /// The refusal of a flag only the generic driver reads, given to a writer that never calls it; `--calib*` is built
-/// for Qwen alone, and `--capture` is read by the DeepSeek-V4.1 writer alone.
+/// for Qwen alone, and `--capture` is read by the DeepSeek-V4.1 and Hy4.1-Flash writers.
 fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
-    const own_writer = arch == .deepseek_v41;
+    const own_writer = arch == .deepseek_v41 or arch == .hy_v4_flash;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
-        .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 and arch != .deepseek_v41 },
+        .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 and !own_writer },
         .{ .name = "--target-boundaries", .given = opts.target_boundaries.len != 0 },
         .{ .name = "--target", .given = opts.target != null },
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
         .{ .name = "--trunk-group", .given = opts.trunk_group != null },
-        .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and arch != .deepseek_v41 },
+        .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and !own_writer },
         .{ .name = "--trunk", .given = (opts.trunk_given or opts.trunk != .gptq) and !(opts.trunk == .stq and opts.trunk_k_given) },
     };
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
@@ -2130,6 +2133,65 @@ fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.I
         return err;
     };
     printOut("converted {d} layers ({d} reused) and {d} DSpark stages into {s}; identity Hessians: gate/up {d}, down {d}, trunk {d}\n", .{ summary.layers_written, summary.layers_reused, summary.stages_written, opts.out, summary.gate_up_identity, summary.down_identity, summary.trunk_identity });
+}
+
+fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+    var cap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cap_abs: []const u8 = if (opts.capture.len != 0) blk: {
+        var cap = std.Io.Dir.cwd().openDir(io, opts.capture, .{}) catch |err| {
+            printOut("bento pack: cannot open --capture {s}: {s}\n", .{ opts.capture, @errorName(err) });
+            return err;
+        };
+        defer cap.close(io);
+        break :blk cap_buf[0..try cap.realPath(io, &cap_buf)];
+    } else "";
+    var only = std.ArrayList(u32).empty;
+    defer only.deinit(allocator);
+    if (std.c.getenv("SUSHI_ENCODER_HY4_LAYERS")) |raw| {
+        var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
+        while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
+    }
+    pool.setCpuCap(opts.cpu_threads);
+    const trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else hy4.default_trunk_rate;
+    const drafter_rate = opts.drafter_rate orelse hy4.default_drafter_rate;
+    const expert_dec: format.Decode = .{
+        .codebook = opts.expert_codebook,
+        .window = opts.window,
+        .table = if (opts.expert_codebook_table) |t| codebook_tables.index(t) else null,
+    };
+    const summary = Backends.hy4.run(allocator, io, .{
+        .model_dir = model_abs,
+        .out_dir = opts.out,
+        .rate = .{ .n = opts.experts_n },
+        .plan = plan,
+        .expert_dec = expert_dec,
+        .trunk_rate = trunk_rate,
+        .drafter_rate = drafter_rate,
+        .only_layers = if (only.items.len > 0) only.items else null,
+        .codes = if (cap_abs.len != 0) .capture else .identity_hessian,
+        .capture_dir = cap_abs,
+        .fisher_dir = if (opts.fisher_dir.len != 0) opts.fisher_dir else null,
+        .fisher_config = opts.fisher_config,
+        .batch = opts.batch,
+        .factor_precision = opts.factor_precision,
+        .pin_pass = opts.pin_pass,
+        .pair1_i8_aware = opts.pair1_i8_aware,
+        .resuming = opts.resuming,
+        .version = version,
+    }, .{ .write = progress }) catch |err| {
+        printConvertError(err, "hy_v4_flash");
+        return err;
+    };
+    printOut("converted {d} Hy4.1 layers ({d} resumed, {d} groups), {d} trunk banks, {d} engram tables into {s}; identity Hessians: untapped {d}, short {d}\n", .{
+        summary.expert_layers,
+        summary.experts_resumed,
+        summary.expert_groups,
+        summary.trunk_banks,
+        summary.engram_tables,
+        opts.out,
+        summary.untapped_banks,
+        summary.short_banks,
+    });
 }
 
 fn expectParse(args: []const []const u8) !Options {
