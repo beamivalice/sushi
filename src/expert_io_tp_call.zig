@@ -103,6 +103,7 @@ pub const Sigs = struct {
 
     // ── Expert Stream Cache / BiasAuto / Prefetch / Slabs / Prepared ───────
     pub const es_gcInit = fn (std.mem.Allocator, u16, u16, *anyopaque) anyerror!void;
+    pub const es_gcInitWithPolicy = fn (std.mem.Allocator, u16, u16, u8, *anyopaque) anyerror!void;
     pub const es_gcDeinit = fn (*anyopaque) void;
     pub const es_gcReset = fn (*anyopaque) void;
     pub const es_gcResolveInto = fn (*anyopaque, *anyopaque, []const u16, bool, *anyopaque) anyerror!void;

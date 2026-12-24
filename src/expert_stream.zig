@@ -509,6 +509,14 @@ pub const Engine = struct {
         }
         const allot = if (plan.resident) null else try store_mod.profiledAllotForVisits(allocator, model_dir, &engine.store, geometry, plan, opts.visit_layers);
         defer if (allot) |bytes| allocator.free(bytes);
+        const policy_env = cache_mod.policyFromEnv();
+        if (policy_env.unknown) |bad| {
+            log.warn("expert-stream: unknown SUSHI_EXPERT_CACHE_POLICY={s}, using slru\n", .{bad});
+        }
+        const cache_policy = policy_env.policy;
+        if (!plan.resident and policy_env.explicit) {
+            log.info("[expert-stream] cache eviction policy: {s}\n", .{@tagName(cache_policy)});
+        }
         var any_uniform = false;
         for (layers, 0..) |*layer, layer_index| {
             initialized += 1;
@@ -518,7 +526,7 @@ pub const Engine = struct {
                 const layer_allot = if (plan.resident)
                     groups.allBytes(geometry.hidden, geometry.intermediate)
                 else if (allot) |bytes| bytes[layer_index] else @as(u64, plan.slots_per_layer) * plan.expert_bytes;
-                grouped.* = GroupedLayer.init(allocator, groups.*, geometry.hidden, geometry.intermediate, layer_allot, opts.tile_major, q.tile_order == .pair_major) catch |err| {
+                grouped.* = GroupedLayer.initWithPolicy(allocator, groups.*, geometry.hidden, geometry.intermediate, layer_allot, opts.tile_major, q.tile_order == .pair_major, cache_policy) catch |err| {
                     allocator.destroy(grouped);
                     return err;
                 };
@@ -530,7 +538,7 @@ pub const Engine = struct {
                 continue;
             };
             any_uniform = true;
-            layer.* = .{ .cache = try GroupCache.init(allocator, plan.slots_per_layer, geometry.experts), .active = true };
+            layer.* = .{ .cache = try GroupCache.initWithPolicy(allocator, plan.slots_per_layer, geometry.experts, cache_policy), .active = true };
             layer.slabs = try slabs_mod.createSlabSetAt(allocator, &engine.store, @intCast(layer_index), plan.slots_per_layer, s);
             engine.slab_imports += slabs_mod.presentSlabCount(layer.slabs);
         }

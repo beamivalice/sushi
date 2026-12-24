@@ -86,6 +86,12 @@ comptime {
     assertIdenticalUnionLayout(es_cache.CacheUndo, expert_stream_types.CacheUndo);
     assertIdenticalLayout(es_cache.RouteScratch, expert_stream_types.RouteScratchClient);
     assertIdenticalLayout(es_cache.GroupCache, expert_stream_types.GroupCacheClient);
+    if (@sizeOf(es_cache.EvictionPolicy) != @sizeOf(expert_stream_types.EvictionPolicyClient) or
+        @backingInt(es_cache.EvictionPolicy.lru) != @backingInt(expert_stream_types.EvictionPolicyClient.lru) or
+        @backingInt(es_cache.EvictionPolicy.slru) != @backingInt(expert_stream_types.EvictionPolicyClient.slru))
+    {
+        @compileError("EvictionPolicy ABI mismatch between cache.zig and expert_stream_types.zig");
+    }
     assertIdenticalLayout(es_bias_auto.Calibrator, expert_stream_types.bias_auto.CalibratorClient);
     assertIdenticalLayout(es_bias_auto.Adaptive, expert_stream_types.bias_auto.AdaptiveClient);
     assertIdenticalLayout(es_slabs.SlabOperand, expert_stream_types.SlabOperand);
@@ -442,6 +448,16 @@ pub const Impl = struct {
         dst.* = try es_cache.GroupCache.init(allocator, capacity, expert_count);
     }
 
+    pub fn es_gcInitWithPolicy(allocator: std.mem.Allocator, capacity: u16, expert_count: u16, policy_raw: u8, out_gc: *anyopaque) anyerror!void {
+        const dst: *es_cache.GroupCache = @ptrCast(@alignCast(out_gc));
+        const policy: es_cache.EvictionPolicy = switch (policy_raw) {
+            @backingInt(es_cache.EvictionPolicy.lru) => .lru,
+            @backingInt(es_cache.EvictionPolicy.slru) => .slru,
+            else => .slru,
+        };
+        dst.* = try es_cache.GroupCache.initWithPolicy(allocator, capacity, expert_count, policy);
+    }
+
     pub fn es_gcDeinit(gc: *anyopaque) void {
         const ptr: *es_cache.GroupCache = @ptrCast(@alignCast(gc));
         ptr.deinit();
@@ -548,7 +564,7 @@ pub const Impl = struct {
     }
 
     pub fn es_rankPicks(score_raw: u8, logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-        const mode: es_prefetch_mod.PickScore = @enumFromInt(score_raw);
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(score_raw));
         switch (mode) {
             .sigmoid => es_prefetch_mod.rankPicks(.sigmoid, logits, bias, penalty, out, best),
             .sqrt_softplus => es_prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best),
@@ -741,7 +757,7 @@ pub const Impl = struct {
     }
 
     pub fn es_issueRankedPrefetch(eng: *anyopaque, mode_raw: u8, s: Stream, pred_layer: usize, pred_logits: Arr, bias: []const f32, top_k: usize, prefetch_n: u8, prefetch_m: u8) void {
-        const mode: es_prefetch_mod.PickScore = @enumFromInt(mode_raw);
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(mode_raw));
         switch (mode) {
             .sigmoid => asEng(eng).issueRankedPrefetch(.sigmoid, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m),
             .sqrt_softplus => asEng(eng).issueRankedPrefetch(.sqrt_softplus, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m),
