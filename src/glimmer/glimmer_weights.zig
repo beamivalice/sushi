@@ -65,9 +65,11 @@ pub const GlimmerWeights = struct {
         const norm = try loadNorm(w, prefix, "norm", c.hidden_size);
         errdefer api.free(norm);
 
-        var lm_head = loadLinearRoot(w, "lm_head", c.vocab_size, c.hidden_size, &has_qad) catch |err| blk: {
-            if (err != error.GlimmerMissingWeight) return err;
-            break :blk try loadLinear(w, prefix, "lm_head", c.vocab_size, c.hidden_size, &has_qad);
+        var lm_head = loadLmHead(w, prefix, c.vocab_size, c.hidden_size, &has_qad) catch |err| blk: {
+            if (err == error.GlimmerMissingWeight and c.tie_word_embeddings) {
+                break :blk try embed.retain();
+            }
+            return err;
         };
         errdefer lm_head.deinit();
 
@@ -166,13 +168,19 @@ fn loadNorm(w: *model_weights.Weights, prefix: []const u8, name: []const u8, exp
     const key = try std.fmt.bufPrint(&buf, "{s}.{s}.weight", .{ prefix, name });
     const raw = w.get(key) orelse return error.GlimmerMissingWeight;
     const sh = api.getShape(raw);
-    if (sh.len != 1 or @as(u32, @intCast(sh[0])) != expected_dim) return error.GlimmerWeightShapeMismatch;
+    if (sh.len != 1 or sh[0] <= 0 or std.math.cast(u32, sh[0]) != expected_dim) return error.GlimmerWeightShapeMismatch;
     if (api.dtype(raw) == .bfloat16) return api.retain(raw);
     return api.astype(raw, .bfloat16);
 }
 
-fn loadLinearRoot(w: *model_weights.Weights, name: []const u8, expected_n: u32, expected_k: u32, has_qad: *bool) !Linear {
-    return loadLinearByStem(w, name, expected_n, expected_k, has_qad);
+fn loadLmHead(w: *model_weights.Weights, prefix: []const u8, expected_n: u32, expected_k: u32, has_qad: *bool) !Linear {
+    return loadLinearByStem(w, "lm_head", expected_n, expected_k, has_qad) catch |err| {
+        if (err != error.GlimmerMissingWeight) return err;
+        return loadLinear(w, prefix, "lm_head", expected_n, expected_k, has_qad) catch |err2| {
+            if (err2 != error.GlimmerMissingWeight) return err2;
+            return loadLinearByStem(w, "language_model.lm_head", expected_n, expected_k, has_qad);
+        };
+    };
 }
 
 fn loadLinear(w: *model_weights.Weights, prefix: []const u8, name: []const u8, expected_n: u32, expected_k: u32, has_qad: *bool) !Linear {

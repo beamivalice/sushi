@@ -101,8 +101,9 @@ pub const Cache = struct {
     }
 
     pub fn advance(self: *Cache, n: usize) !void {
-        if (self.spec.full_count > 0 and self.pos + n > self.capacity) return error.GlimmerContextExceeded;
-        self.pos += n;
+        const next_pos = std.math.add(usize, self.pos, n) catch return error.GlimmerContextExceeded;
+        if (self.spec.full_count > 0 and next_pos > self.capacity) return error.GlimmerContextExceeded;
+        self.pos = next_pos;
     }
 
     pub fn reset(self: *Cache) void {
@@ -133,9 +134,10 @@ pub const Request = struct {
     verify_tap_count: usize = 0,
 
     pub fn initFor(c: *const Config, kv_mode: GlobalKvMode) Request {
+        const spec = Spec.fromConfig(c, kv_mode);
         return .{
-            .spec = Spec.fromConfig(c, kv_mode),
-            .cache = .{},
+            .spec = spec,
+            .cache = .{ .spec = spec },
             .limit = c.max_position_embeddings,
         };
     }
@@ -170,7 +172,7 @@ pub const Request = struct {
         else if (self.cache.capacity == 0)
             @min(@max(need, 256), self.limit)
         else
-            @min(((need + 255) / 256) * 256, self.limit);
+            @min(((need +| 255) / 256) *| 256, self.limit);
 
         if (!have_swa) {
             var next = try Cache.init(self.spec, next_cap);
@@ -180,8 +182,10 @@ pub const Request = struct {
             return;
         }
 
-        // SWA rings already exist; grow one global layer at a time so peak copy overhead is 1
-        // global layer (and any partial failure leaves every layer's rows 0..pos intact).
+        // SWA rings already exist (or swa_count == 0); ensure cache.spec stays synced and grow
+        // one global layer at a time so peak copy overhead is 1 global layer (and any partial
+        // failure leaves every layer's rows 0..pos intact).
+        self.cache.spec = self.spec;
         const g_rb = self.spec.globalRowBytes();
         const gc: c_int = std.math.cast(c_int, next_cap) orelse return error.GlimmerContextExceeded;
         for (0..self.spec.full_count) |i| {

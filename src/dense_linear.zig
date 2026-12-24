@@ -44,6 +44,15 @@ pub const Bf16Weight = struct {
     pub fn byteSize(self: Bf16Weight) usize {
         return self.n * self.k * api.itemsize(self.weight);
     }
+
+    pub fn retain(self: Bf16Weight) !Bf16Weight {
+        if (self.weight.ctx == null) return error.InvalidDenseWeight;
+        return .{
+            .weight = try api.retain(self.weight),
+            .n = self.n,
+            .k = self.k,
+        };
+    }
 };
 
 /// Optional pass-scoped projection configuration.
@@ -83,6 +92,28 @@ pub const Linear = union(enum) {
             .bf16 => |*w| w.deinit(),
             .qad_int4 => |*w| w.deinit(),
         }
+    }
+
+    pub fn retain(self: Linear) !Linear {
+        return switch (self) {
+            .bf16 => |w| .{ .bf16 = try w.retain() },
+            .qad_int4 => |w| blk: {
+                if (!w.isValid()) return error.InvalidQadWeight;
+                const pk = try api.retain(w.weight_packed);
+                errdefer api.free(pk);
+                const sc = try api.retain(w.weight_scale);
+                errdefer api.free(sc);
+                const off = try api.retain(w.weight_offset);
+                errdefer api.free(off);
+                break :blk .{ .qad_int4 = .{
+                    .weight_packed = pk,
+                    .weight_scale = sc,
+                    .weight_offset = off,
+                    .n = w.n,
+                    .k = w.k,
+                } };
+            },
+        };
     }
 
     /// Projects `x` (`[..., M, K]`) -> `out.*` (`[..., M, N]`), handling BF16 and QAD INT4
@@ -592,4 +623,12 @@ test "dense_linear: edge contracts (empty/mixed hybrid/>8 projectShared, 3D, neg
     var y_err: Arr = api.none;
     try expectError(error.UnsupportedDtype, bf.lin.project(s, ids_i32, &y_err, null));
     try expectError(error.UnsupportedDtype, q0.lin.project(s, ids_i32, &y_err, null));
+
+    // Linear.retain clones refcounts independently for both .bf16 and .qad_int4 (tied embeddings).
+    var bf_dup = try bf.lin.retain();
+    defer bf_dup.deinit();
+    var q0_dup = try q0.lin.retain();
+    defer q0_dup.deinit();
+    try testing.expectEqual(bf.lin.rows(), bf_dup.rows());
+    try testing.expectEqual(q0.lin.cols(), q0_dup.cols());
 }

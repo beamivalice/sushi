@@ -17,6 +17,7 @@ pub const isVisionKey = @import("glimmer_types.zig").isVisionKey;
 pub fn isTextKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "model.language_model.") or
         std.mem.startsWith(u8, key, "language_model.model.") or
+        std.mem.startsWith(u8, key, "language_model.lm_head.") or
         std.mem.startsWith(u8, key, "lm_head.") or
         std.mem.startsWith(u8, key, "model.embed_tokens.") or
         std.mem.startsWith(u8, key, "model.layers.") or
