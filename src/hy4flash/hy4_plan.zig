@@ -830,6 +830,10 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
             list.add(&.{ 6, 4, 4, 1 });
             list.add(&.{ 5, 4, 4, 1 });
             list.add(&.{ 4, 4, 2, 2 });
+            list.add(&.{ 4, 3, 2, 1 });
+            list.add(&.{ 5, 4, 3, 2 });
+            list.add(&.{ 6, 5, 3, 2 });
+            list.add(&.{ 6, 4, 3, 1 });
         },
         else => {
             for ([_]struct { hi: u16, max_k: usize }{
@@ -842,6 +846,28 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
                 for (1..lim_k + 1) |k| list.addFill(k, spec.hi);
             }
             for (1..slots) |k| list.addFill(k, 2);
+            // Cover mixed confidence within a full batch and with plain siblings.
+            // Probe selection still samples only the largest, widest and BF16 boundary shapes.
+            if (slots <= 8) {
+                for ([_][8]u16{
+                    .{ 4, 4, 3, 3, 2, 2, 1, 1 },
+                    .{ 5, 4, 3, 3, 2, 2, 1, 1 },
+                    .{ 6, 4, 3, 2, 2, 2, 1, 1 },
+                    .{ 4, 3, 3, 2, 2, 2, 2, 1 },
+                    .{ 4, 3, 2, 2, 2, 1, 1, 1 },
+                    .{ 3, 3, 2, 2, 2, 2, 1, 1 },
+                    .{ 3, 2, 2, 2, 2, 2, 2, 1 },
+                }) |row| list.add(row[0..slots]);
+                for (1..slots) |k| {
+                    var row: [8]u16 = @splat(2);
+                    @memset(row[0..k], 3);
+                    list.add(row[0..slots]);
+                    @memset(row[0..k], 4);
+                    list.add(row[0..slots]);
+                    @memset(row[k..slots], 3);
+                    list.add(row[0..slots]);
+                }
+            }
             list.addTwoTier(&.{
                 .{ 5, 3, 3, 1 },
                 .{ 4, 4, 3, 1 },
@@ -856,9 +882,9 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
 
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     if (drafts == 0 or slots < 2 or slots > Drafter.max_batch_slots or slots >= joined) return 0;
-    var templates: [max_group_templates][joined_rows_max]u16 = undefined;
-    const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
-    return group_policy.groupDraftWidthFrom(templates[0..n_tpl], fwd.groupRows(drafts, joined, slots), slots);
+    // The uniform template always fits. Avoid enumerating mixed verify shapes
+    // on both sides of every batch draft just to recover its uniform share.
+    return @min(fwd.groupRows(drafts, joined, slots), 64 / slots) -| 1;
 }
 
 pub const beginJoinedGroups = Exec.beginJoinedGroups;
@@ -871,7 +897,7 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
 
 pub const endJoinedGroups = Exec.endJoinedGroups;
 
-pub const envelope_arch = "hy4flash-v2";
+pub const envelope_arch = "hy4flash-v3";
 
 pub const DrafterKey = struct {
     draft: u32 = 0,
@@ -1091,4 +1117,3 @@ pub fn saveEnvelope(m: *const Model, p: *Plans) void {
     defer p.gpa.free(grants_bytes);
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, grants_bytes, &p.envelope_dirty);
 }
-

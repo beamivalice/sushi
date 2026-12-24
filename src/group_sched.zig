@@ -410,22 +410,43 @@ pub fn slotMaxDrafts(
 /// Shared draft-block scope for uniform-width batched block drafters.
 pub fn BlockDraftScope(comptime Draft: type) type {
     return struct {
+        // Copy candidates occupy the prefix. Only the stage suffix owns Draft allocations.
         blocks: [max_rows]Draft = undefined,
+        copy_ids: [max_rows][1 + @import("drafter_rows.zig").max_drafts]u32 = undefined,
+        copy_len: [max_rows]usize = undefined,
+        copy_strong: [max_rows]bool = undefined,
+        n_copy: usize = 0,
+        predraft_gated: [max_rows]bool = @splat(false),
         slot_max_d: [max_rows]usize = @splat(0),
         slot_draft_idx: [max_rows]?usize = @splat(null),
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
 
         pub fn deinit(self: *@This()) void {
-            for (self.blocks[0..self.n_drafting]) |*b| b.deinit();
+            for (self.blocks[self.n_copy..self.n_drafting]) |*b| b.deinit();
             self.n_drafting = 0;
+            self.n_copy = 0;
+        }
+
+        pub fn predraftGated(self: *const @This(), i: usize) bool {
+            return self.predraft_gated[i];
+        }
+
+        pub fn isCopy(self: *const @This(), d: usize) bool {
+            return d < self.n_copy;
+        }
+
+        pub fn allCopy(self: *const @This()) bool {
+            return self.n_copy > 0 and self.n_copy == self.n_drafting;
         }
 
         pub fn idsFor(self: *const @This(), d: usize) []const u32 {
+            if (self.isCopy(d)) return self.copy_ids[d][0..self.copy_len[d]];
             return self.blocks[d].ids;
         }
 
         pub fn confFor(self: *const @This(), d: usize) []const f32 {
+            if (self.isCopy(d)) return &.{};
             return self.blocks[d].conf;
         }
     };
@@ -486,29 +507,77 @@ pub fn fillTemplateSlotBounds(
     }
 }
 
-fn pickProbeTemplate(
+// A completed draft is paid on both the plain and verify paths. Keep observations pristine.
+fn allocationCost(cost: *const group_policy.GroupCost, n: usize) group_policy.GroupCost {
+    var priced = cost.*;
+    if (std.math.isFinite(cost.sunk_draft_ms) and cost.sunk_draft_ms > 0)
+        priced.plain_ms[n] = cost.plainAt(n) + cost.sunk_draft_ms;
+    return priced;
+}
+
+pub fn allocateTemplateWidths(
+    cost: *const group_policy.GroupCost,
+    n: usize,
+    cap: usize,
+    mins: []const usize,
+    maxs: []const usize,
+    probs: []const []const f32,
+    rows: []usize,
+    census: *group_policy.AllocCensus,
+) void {
+    census.* = .{};
+    const priced = allocationCost(cost, n);
+    const crosses = n <= priced.cliff_rows and cap > priced.cliff_rows;
+    if (crosses) {
+        group_policy.allocateGroupWidthsPiecewise(&priced, n, cap, mins, maxs, probs, rows);
+        var sum: usize = 0;
+        for (rows) |w| sum += w;
+        if (sum < cap) return;
+    }
+    // Only a full physical cap can refuse drafts. Replay the winning wide curve
+    // for its census, or run the single curve once when no cliff is reachable.
+    @import("spec/planner.zig").allocateGroupWidthsCurve(
+        n,
+        cap,
+        priced.plainAt(n) + if (crosses) priced.cliff_ms else 0,
+        if (crosses) priced.wide_row_ms else priced.row_ms,
+        priced.moe_row_decay,
+        priced.moe_floor_frac,
+        mins,
+        maxs,
+        probs,
+        rows,
+        census,
+    );
+}
+
+const TemplatePick = struct { index: ?usize = null, fits: bool = false };
+
+fn pickTemplate(
     n: usize,
     cap: usize,
     templates: []const [max_rows]u16,
     perm: []const usize,
     max_rows_slot: []const usize,
     probs: []const []const f32,
-    base_ms: f64,
-    row_ms: f64,
-    probe_rows: []const usize,
-) ?usize {
+    cost: *const group_policy.GroupCost,
+    target: []const usize,
+    probe: bool,
+    allow_plain: bool,
+) TemplatePick {
     var probe_extra: usize = 0;
-    for (probe_rows[0..n]) |w| probe_extra += w -| 1;
+    for (target[0..n]) |w| probe_extra += w -| 1;
     const min_dense_extra = @min(probe_extra, group_policy.GroupCost.minDenseExtraRows(n));
 
-    var best_ti: ?usize = null;
+    const min_rate = if (allow_plain) 1.01 * @as(f64, @floatFromInt(n)) / @max(cost.plainAt(n), 1e-3) else 0;
+    var pick: TemplatePick = .{};
     var best_tier: u8 = 3;
     var best_extra_match: usize = 0;
     var best_rate: f64 = 0.0;
     for (templates, 0..) |tpl, ti| {
         var sum: usize = 0;
         var fits = true;
-        var covers_probe = true;
+        var covers_target = true;
         for (0..n) |k| {
             const orig = perm[k];
             const w: usize = tpl[k];
@@ -516,20 +585,22 @@ fn pickProbeTemplate(
                 fits = false;
                 break;
             }
-            if (w < probe_rows[orig]) covers_probe = false;
+            if (w < target[orig]) covers_target = false;
             sum += w;
         }
         if (!fits or sum > cap or sum <= n) continue;
+        pick.fits = true;
         const tpl_extra = sum - n;
-        const tier: u8 = if (covers_probe)
+        const tier: u8 = if (covers_target)
             0
-        else if (tpl_extra >= min_dense_extra)
+        else if (!probe or tpl_extra >= min_dense_extra)
             1
         else
             2;
         const extra_match = @min(tpl_extra, probe_extra);
-        const rate = group_policy.expectedTemplateRate(n, tpl[0..n], perm, probs, base_ms, row_ms);
-        const better = if (best_ti == null)
+        const rate = group_policy.expectedTemplateRate(n, tpl[0..n], perm, probs, cost.expectedMs(n, sum), 0);
+        if (!(rate > min_rate)) continue;
+        const better = if (pick.index == null)
             true
         else if (tier != best_tier)
             tier < best_tier
@@ -538,13 +609,13 @@ fn pickProbeTemplate(
         else
             rate > best_rate;
         if (better) {
-            best_ti = ti;
+            pick.index = ti;
             best_tier = tier;
             best_extra_match = extra_match;
             best_rate = rate;
         }
     }
-    return best_ti;
+    return pick;
 }
 
 fn tryProbeTemplateWidths(
@@ -566,17 +637,19 @@ fn tryProbeTemplateWidths(
     }
     group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
     if (!use_narrow) return .probed;
-    if (pickProbeTemplate(
+    const priced = allocationCost(&gs.cost, n);
+    if (pickTemplate(
         n,
         cap,
         narrow_templates,
         perm,
         max_rows_slot,
         prob_slices,
-        gs.cost.plainAt(n),
-        gs.cost.row_ms,
+        &priced,
         final_rows,
-    )) |probe_ti| {
+        true,
+        false,
+    ).index) |probe_ti| {
         for (0..n) |k| final_rows[perm[k]] = narrow_templates[probe_ti][k];
         return .probed;
     }
@@ -622,20 +695,10 @@ pub fn finalizeTemplateWidths(
         } };
     }
     if (use_narrow) {
-        const base_ms = gs.cost.plainAt(n);
+        const priced = allocationCost(&gs.cost, n);
         const allow_plain = !build_options.test_seams and !any_forced;
-        if (group_policy.pickPlannedTemplate(
-            n,
-            narrow_templates,
-            null,
-            perm,
-            min_rows_slot,
-            max_rows_slot,
-            prob_slices,
-            base_ms,
-            gs.cost.row_ms,
-            allow_plain,
-        )) |best_ti| {
+        const pick = pickTemplate(n, cap, narrow_templates, perm, max_rows_slot, prob_slices, &priced, min_rows_slot, false, allow_plain);
+        if (pick.index) |best_ti| {
             for (0..n) |k| final_rows[perm[k]] = narrow_templates[best_ti][k];
             gs.resetPlainGain();
         } else {
@@ -644,18 +707,7 @@ pub fn finalizeTemplateWidths(
                 for (0..n) |k| sorted_w[k] = @intCast(desired_rows[perm[k]]);
                 f(sorted_w[0..n]);
             };
-            const no_template_fit = !allow_plain or group_policy.pickPlannedTemplate(
-                n,
-                narrow_templates,
-                null,
-                perm,
-                min_rows_slot,
-                max_rows_slot,
-                prob_slices,
-                base_ms,
-                gs.cost.row_ms,
-                false,
-            ) == null;
+            const no_template_fit = !pick.fits;
             if (!no_template_fit and !any_forced) {
                 if (tryProbeTemplateWidths(gs, n, cap, true, narrow_templates, max_rows_slot, prob_slices, desired_rows, perm, final_rows) == .probed) {
                     return .proceed;
@@ -1612,11 +1664,11 @@ pub fn Runtime(comptime Traits: type) type {
                 desired_rows[0..n],
             );
 
-            // Price marginal verify rows against true plain tick latency (`plainAt(n)`, excluding sunk `draft_ms`)
-            // so we only spend extra verify rows whose marginal tokens/ms beat plain joined decode.
             var alloc_census: group_policy.AllocCensus = .{};
             if (comptime !(Traits.uniform_widths_in_test and build_options.test_seams)) {
-                group_policy.allocateGroupWidthsWithCensus(
+                if (comptime @hasDecl(Traits, "allocateWidths")) {
+                    Traits.allocateWidths(&gs.cost, n, cap, min_rows_slot[0..n], max_rows_slot[0..n], prob_slices[0..n], desired_rows[0..n], &alloc_census);
+                } else group_policy.allocateGroupWidthsWithCensus(
                     n,
                     cap,
                     gs.cost.plainAt(n),
@@ -1651,7 +1703,7 @@ pub fn Runtime(comptime Traits: type) type {
                 )) {
                     .proceed => {},
                     .plain_fallback => |fb| {
-                        if (gs.cost.stream_mode) {
+                        if (gs.cost.stream_mode or (comptime @hasDecl(Traits, "resident_predraft") and Traits.resident_predraft)) {
                             if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
                                 for (batch.*, 0..) |slot, i| {
                                     if (slot.decodeState()) |gen| if (gen.drafter_on) {
@@ -2780,4 +2832,54 @@ test "group_sched: forced zero-verify tick skips plain_ms/gate observation and c
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "group_sched: template pricing respects the cliff and paid draft time" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.plain_ms[2] = 10;
+    gs.cost.row_ms = 1;
+    gs.cost.wide_row_ms = 2;
+    gs.cost.cliff_rows = 4;
+    gs.cost.cliff_ms = 5;
+    var templates: [2][max_rows]u16 = @splat(@splat(2));
+    templates[1][0] = 3;
+    const probs: [2][]const f32 = @splat(&.{ 1, 0.95 });
+    var perm = [_]usize{ 0, 1 };
+    var rows: [2]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]f64{ 0, 30 }, [_]usize{ 2, 3 }) |paid, first| {
+        gs.cost.sunk_draft_ms = paid;
+        var desired: [2]usize = undefined;
+        allocateTemplateWidths(&gs.cost, 2, 5, &.{ 1, 1 }, &.{ 3, 3 }, &probs, &desired, &census);
+        try std.testing.expectEqual([2]usize{ first, 2 }, desired);
+        try std.testing.expectEqual(@as(u32, @intFromBool(paid > 0)), census.refused_drafts[1]);
+        const decision = finalizeTemplateWidths(&gs, 2, 5, false, true, &templates, &.{ 1, 1 }, &.{ 3, 3 }, &probs, &desired, &perm, &rows, null);
+        try std.testing.expect(decision == .proceed);
+        try std.testing.expectEqual([2]usize{ first, 2 }, rows);
+        try std.testing.expectEqual(@as(f64, 10), gs.cost.plainAt(2));
+    }
+}
+
+test "group_sched: mixed copy and stage drafts keep ownership and confidence separate" {
+    const Draft = struct {
+        ids: []const u32,
+        conf: []const f32,
+        freed: *bool,
+        pub fn deinit(self: *@This()) void {
+            self.freed.* = true;
+        }
+    };
+    var freed = false;
+    var scope: BlockDraftScope(Draft) = .{};
+    scope.copy_ids[0][0..2].* = .{ 8, 9 };
+    scope.copy_len[0] = 2;
+    scope.n_copy = 1;
+    scope.blocks[1] = .{ .ids = &.{ 6, 7 }, .conf = &.{0.8}, .freed = &freed };
+    scope.n_drafting = 2;
+    try std.testing.expect(scope.isCopy(0) and !scope.allCopy());
+    try std.testing.expectEqualSlices(u32, &.{ 8, 9 }, scope.idsFor(0));
+    try std.testing.expectEqual(@as(usize, 0), scope.confFor(0).len);
+    try std.testing.expectEqualSlices(f32, &.{0.8}, scope.confFor(1));
+    scope.deinit();
+    try std.testing.expect(freed);
 }

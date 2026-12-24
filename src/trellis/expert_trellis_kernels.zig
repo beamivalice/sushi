@@ -544,13 +544,13 @@ pub fn m16F16KparForce() ?bool {
     return env_m16_f16_kpar.getDual("SUSHI_TRELLIS_M16_F16", "SUSHI_EXL3_M16_F16");
 }
 
-/// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128` unfused / `BM=32, BN=128` fused) on/off (`null` = ON).
+/// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128`) on/off (`null` = ON).
 var dense_i8_fast_force_local: ?bool = null;
 pub inline fn denseI8FastForcePtr() *?bool {
     return if (comptime build_options.test_seams) &types.testFlags().dense_i8_fast_force else &dense_i8_fast_force_local;
 }
 
-/// Minimum row count where decode-once dense INT8 NAX (`BM=32`) amortizes over zero-scratch on-the-fly decode.
+/// Minimum row count where decode-once dense INT8 NAX amortizes over zero-scratch on-the-fly decode.
 pub const DENSE_I8_FAST_MIN_ROWS: c_int = 32;
 
 /// Default maximum weight count for direct `innerDenseNaxI8View` decode-once (`1 << 26` weights = `64 MiB` of `int8`,
@@ -586,7 +586,7 @@ pub fn denseI8FastEnabled() bool {
     return denseI8FastForcePtr().* orelse true;
 }
 
-/// Whether the decode-once dense INT8 NAX path (`BM=64, BN=128` 8-SG unfused / `BM=32, BN=128` 4-SG fused) can serve
+/// Whether the decode-once dense INT8 NAX path (`BM=64, BN=128` 8-SG) can serve
 /// stream `s`. Cooler (`host_side.of(s) == 1`) requires `sushi_trellis_dense_i8_decode` / `sushi_trellis_dense_i8_gemm` /
 /// `sushi_trellis_dense_i8_gemm_fused` registered in `metallib_trellis_dense.zig`.
 pub fn denseI8FastServes(s: mlx.mlx_stream) bool {
@@ -1800,7 +1800,7 @@ pub fn innerDenseNaxI8FastW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     return out;
 }
 
-/// Decode-once `BM=32, BN=128` 4-SG dense INT8 NAX GEMM with fused `half`-rounded `H128 * svh` epilogue,
+/// Decode-once `BM=64, BN=128` 8-SG dense INT8 NAX GEMM with fused `half`-rounded `H128 * svh` epilogue,
 /// returning `[rows, groups * out_dim]` when `row_major_out` else `[groups * rows, out_dim]` in `out_dt`.
 pub fn denseNaxI8FastFused(
     s: mlx.mlx_stream,

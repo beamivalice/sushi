@@ -1015,10 +1015,6 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
 /// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
 /// Use the same 32-row fragment order as GEMM_NAX_I8_DENSE_SOURCE: both 16-row halves
 /// share one B load per K slice, at the cost of keeping 32 integer results live per lane.
-/// `ep_tg` is the exact `[BM][128]` tile (8,192 B at `BM=32`): the old `+8`-half row padding (136-wide,
-/// 8,704 B, 3 TG/core) is replaced by a bijective `half4`-chunk XOR swizzle, `chunk ^ ((row & 7) << 2)`,
-/// applied identically on the write and read sides (bit-exact), so one SG's fragment writes and the
-/// per-row `half4` reads do not share threadgroup banks.
 pub const DenseI8Tile = struct {
     sgm: u32,
     sgn: u32,
@@ -1062,7 +1058,6 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\const uint sg_n = sg % SGN;
         \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
         \\const bool active = sg_row_in_grp < rows;
-        \\const uint nlive = active ? min(RPS, rows - sg_row_in_grp) : 0u;
         \\const uint row0 = grp * rows + sg_row_in_grp;
         \\const uint rem_rows = active ? (rows - 1u - sg_row_in_grp) : 0u;
         \\uint x_off[2u * NP];
@@ -1151,6 +1146,7 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
 pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
     return denseI8FastBody(t,
         \\if (active) {
+        \\  const uint nlive = min(RPS, rows - sg_row_in_grp);
         \\  #pragma clang loop unroll(full)
         \\  for (uint h = 0u; h < NP; h++) {
         \\    if (nlive > 16u * h) nax_i8_store16(acc + 4u * h, y, row0 + 16u * h, uint(ODIM), output_base + sg_n * 32u, origin, nlive - 16u * h, sw_f32);
@@ -1159,19 +1155,13 @@ pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
     );
 }
 
-/// `denseI8FastSource` plus the fused `half`-rounded `H128 * svh` epilogue (`BN == 128`, `BM <= 32`): the
-/// accumulators round to `half4` through a `[BM][128]` threadgroup tile (matching `nax_i8_store16` + `FINISH_SOURCE`),
-/// then each row's Walsh-Hadamard butterfly runs in one SG. Rows are XOR-swizzled on the `half4` chunk
-/// index, `swz_chunk = chunk ^ ((row & 7) << 2)` (`chunk = col / 4` in `0..31`), identically on write
-/// and read, instead of the former `+8`-half padding: 8,192 B (4 TG/core) rather than 8,704 B (3 TG/core).
-/// `bT_tg` in `GEMM_NAX_I8_SOURCE` / `GEMM_NAX_I8_DENSE_SOURCE` is deliberately left unswizzled: both its
-/// writer (`lane`-consecutive `uint` stores per SG) and its readers (`lane`-consecutive `uint` loads)
-/// already touch all 32 banks exactly once per access, so a swizzle could only add inner-loop ALU.
+/// Stage one 32-row stripe at a time so both halves share 8 KiB. The half4 XOR swizzle
+/// spreads fragment stores across banks and cancels on read before the H128 butterfly.
 pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
-    if (t.bm() > 32) @compileError("fused dense INT8 epilogue needs BM <= 32");
+    if (t.rps != 32) @compileError("fused dense INT8 epilogue needs 32 rows per SIMD group");
     const defs =
-        \\alignas(16) threadgroup half4 ep_tg[BM][32];
+        \\alignas(16) threadgroup half4 ep_tg[RPS][32];
         \\
     ;
     return denseI8FastBody(t, defs ++
@@ -1179,43 +1169,48 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
         \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
         \\using Out4 = vec<OutT, 4>;
-        \\// Stage complete fragments. Tail rows use clamped inputs and m_live excludes them on read.
+        \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
         \\#pragma clang loop unroll(full)
-        \\for (uint h = 0u; h < NP; h++) {
-        \\  const uint r = (sg_m * NP + h) * 16u + uint(origin.y);
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint ct = 0u; ct < 2u; ct++) {
-        \\    const uint chunk = sg_n * 8u + ct * 4u + (uint(origin.x) >> 2u);
-        \\    const uint swz = chunk ^ ((r & 7u) << 2u);
-        \\    const uint aoff = h * 4u + ct * 2u;
-        \\    ep_tg[r][swz] = half4(acc[aoff] * sw_f32);
-        \\    ep_tg[r + 8u][swz] = half4(acc[aoff + 1u] * sw_f32);
-        \\  }
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (row_in_grp < rows) {
-        \\  const uint m_live = min(BM, rows - row_in_grp);
-        \\  const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
-        \\  for (uint r = sg; r < m_live; r += NSG) {
-        \\    const uint swz = lane ^ ((r & 7u) << 2u);
-        \\    float4 v = float4(ep_tg[r][swz]);
-        \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-        \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-        \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\      const float4 p = simd_shuffle_xor(v, bit);
-        \\      const bool lower = (lane & bit) == 0u;
-        \\      v = lower ? (v + p) : (p - v);
+        \\for (uint phase = 0u; phase < SGM; phase++) {
+        \\  const uint stripe = row_in_grp + phase * RPS;
+        \\  if (stripe < rows) {
+        \\    if (phase != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg_m == phase) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint h = 0u; h < NP; h++) {
+        \\        const uint r = h * 16u + uint(origin.y);
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint ct = 0u; ct < 2u; ct++) {
+        \\          const uint chunk = sg_n * 8u + ct * 4u + (uint(origin.x) >> 2u);
+        \\          const uint swz = chunk ^ ((r & 7u) << 2u);
+        \\          const uint aoff = h * 4u + ct * 2u;
+        \\          ep_tg[r][swz] = half4(acc[aoff] * sw_f32);
+        \\          ep_tg[r + 8u][swz] = half4(acc[aoff + 1u] * sw_f32);
+        \\        }
+        \\      }
         \\    }
-        \\    const uint out_row = (ROW_MAJOR_OUT != 0) ? (row_in_grp + r) : (grp * rows + row_in_grp + r);
-        \\    *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    const uint m_live = min(RPS, rows - stripe);
+        \\    for (uint r = sg; r < m_live; r += NSG) {
+        \\      const uint swz = lane ^ ((r & 7u) << 2u);
+        \\      float4 v = float4(ep_tg[r][swz]);
+        \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+        \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\        const float4 p = simd_shuffle_xor(v, bit);
+        \\        const bool lower = (lane & bit) == 0u;
+        \\        v = lower ? (v + p) : (p - v);
+        \\      }
+        \\      const uint out_row = (ROW_MAJOR_OUT != 0) ? (stripe + r) : (grp * rows + stripe + r);
+        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\    }
         \\  }
         \\}
     );
 }
 
-/// The shipped tilings: 8 SGs `BM=64, BN=128` unfused; 4 SGs `BM=32, BN=128` fused (`BN` is the Hadamard block).
 pub const dense_i8_tile: DenseI8Tile = .{ .sgm = 2, .sgn = 4, .rps = 32 };
-pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
+pub const dense_i8_fused_tile = dense_i8_tile;
 
 pub const GEMM_NAX_I8_FAST_SOURCE: [:0]const u8 = denseI8FastSource(dense_i8_tile);
 pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);
@@ -1228,4 +1223,46 @@ test "prepare i8 spreads small batches across four SIMD groups per threadgroup" 
     try std.testing.expectEqual(2, prepareI8GridY(33));
     try std.testing.expectEqual(2, prepareI8GridY(64));
     try std.testing.expectEqual(67108864, prepareI8GridY(std.math.maxInt(c_int)));
+}
+
+test "dense i8 fused BM64 preserves every half4 entering H128 across scratch reuse" {
+    const t = dense_i8_fused_tile;
+    try std.testing.expectEqual(64, t.bm());
+    try std.testing.expectEqual(128, t.bn());
+    try std.testing.expectEqual(256, t.threads());
+
+    // A unique tag per half4 checks the entire input permutation before the unchanged butterfly.
+    var scratch: [t.rps][32]u64 = undefined;
+    try std.testing.expectEqual(8192, @sizeOf(@TypeOf(scratch)));
+    for (1..65) |rows| {
+        var flushed: usize = 0;
+        for (0..t.sgm) |phase| {
+            const base = phase * t.rps;
+            if (base >= rows) continue;
+            for (0..t.sgn) |n| {
+                for (0..32) |lane| {
+                    const x = ((lane >> 2) & 2) | (lane & 1);
+                    const y = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+                    for (0..4) |j| {
+                        const r = y + j * 8;
+                        for (0..2) |ct| {
+                            const chunk = n * 8 + ct * 4 + x;
+                            scratch[r][chunk ^ ((r & 7) << 2)] = (base + r) * 32 + chunk;
+                        }
+                    }
+                }
+            }
+            const nsg = t.threads() / 32;
+            for (0..nsg) |sg| {
+                var r = sg;
+                while (r < @min(t.rps, rows - base)) : (r += nsg) {
+                    for (0..32) |lane| {
+                        try std.testing.expectEqual((base + r) * 32 + lane, scratch[r][lane ^ ((r & 7) << 2)]);
+                    }
+                    flushed += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(rows, flushed);
+    }
 }

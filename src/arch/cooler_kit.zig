@@ -1095,6 +1095,16 @@ pub fn CoolerDrafter(comptime Spec: type) type {
     };
 }
 
+/// Null skips the stage. The shared gate normally restricts exploration to streamed
+/// loads. Opt in for this block drafter without changing the load's observation policy.
+fn predraftFloor(gs: *group_policy.GroupSchedState, n: usize, cap: usize, priors: []const f32, limits: []const usize, forced: bool) ?f64 {
+    const streamed = gs.cost.stream_mode;
+    gs.cost.stream_mode = true;
+    defer gs.cost.stream_mode = streamed;
+    if (gs.shouldSkipPredraftBatch(n, cap, priors, limits, forced)) return null;
+    return gs.predraftSlotMinPrior(n, forced);
+}
+
 /// Shared `*_sched.zig` mechanical glue for Cooler architectures with seated prefix records,
 /// joined plain decode, and grouped speculative verify via `group_sched.Runtime`.
 pub fn CoolerSched(comptime Spec: type) type {
@@ -1366,54 +1376,120 @@ pub fn CoolerSched(comptime Spec: type) type {
 
             pub const forwardPlain = joined_fwd.forwardPlain;
 
-            pub fn draftGroup(
+            pub const allocateWidths = group_sched.allocateTemplateWidths;
+            pub const resident_predraft = true;
+
+            fn tryCopy(allocator: std.mem.Allocator, gen: *Generator, arm: drafter_round.CopyArm, max_d: usize, cap: usize, n: usize, copy_only: bool, scope: *DraftScope) !bool {
+                if (!gen.drafter_copy or gen.opts.lookup_disabled or group_sched.slotForcesDraft(gen)) return false;
+                if (gen.prompt_ids_owned.len + gen.generated_ids.items.len < @import("../mtp_lookup.zig").NGRAM - 1) return false;
+                const d = scope.n_copy;
+                const ids = &scope.copy_ids[d];
+                ids[0] = gen.next_token_id;
+                const result = group_policy.probeGroupCopy(try gen.ensureLookupIndex(allocator), ids[0], &gen.drafter_copy_backoff, .{
+                    .verify_rows_cap = @min(arm.exact_rows, gen.drafter_copy_rows orelse arm.exact_rows, gen.drafter_policy.range.max_rows, arm.block + 1),
+                    .rem_tokens = gen.max_tokens -| gen.completion_tokens,
+                    .cap = cap,
+                    .n = n,
+                    .stage_max_d = max_d,
+                    .min_d = 1,
+                    .copy_narrow = drafter_mod.copy_narrow,
+                    .max_drafts_cap = Rounds.max_drafts,
+                    .copy_only = copy_only,
+                }, ids[1..]);
+                if (result.len == 0) return false;
+                const rows = Rounds.roundRows(gen, ids[0 .. result.len + 1], result.len + 1);
+                if (rows < 2) return false;
+                scope.copy_len[d] = rows;
+                scope.copy_strong[d] = result.strong;
+                return true;
+            }
+
+            pub fn draftGroupWithCopy(
                 sch: BatchCtx,
+                allocator: std.mem.Allocator,
                 xfm: *Trunk,
                 m: Model,
-                _: *group_policy.GroupSchedState,
+                gs: *group_policy.GroupSchedState,
                 batch: []const *Slot,
                 ctxs: []const *ForwardCtx,
                 reqs: []const Request,
                 wants_draft: []const bool,
                 cap: usize,
+                copy_only: bool,
                 scope: *DraftScope,
             ) !?group_policy.PlainReason {
+                gs.cost.sunk_draft_ms = 0;
                 const block_drafts = Spec.draftBlockLen(m);
                 if (block_drafts == 0) return .ineligible;
                 const n = batch.len;
+                const arm = if (build_options.test_seams) null else drafter_mod.copyArm(xfm);
                 var draft_ctxs: [max_rows]*ForwardCtx = undefined;
                 var draft_t1s: [max_rows]u32 = undefined;
                 var draft_slot_idx: [max_rows]usize = undefined;
-                var max_needed_d: usize = 0;
-                var nd: usize = 0;
-                for (batch, ctxs, 0..) |slot, ctx, i| {
+                var priors: [max_rows]f32 = undefined;
+                var limits: [max_rows]usize = undefined;
+                var forced = false;
+                var candidates: usize = 0;
+                for (batch, 0..) |slot, i| {
                     if (!wants_draft[i]) continue;
                     const gen = slot.decodeState().?;
                     const max_d = slotMaxDrafts(gen, block_drafts, cap, n);
                     if (max_d == 0) continue;
-                    scope.slot_draft_idx[i] = nd;
-                    scope.slot_max_d[i] = max_d;
-                    draft_ctxs[nd] = ctx;
-                    draft_t1s[nd] = gen.next_token_id;
+                    if (arm) |a| {
+                        if (try tryCopy(allocator, gen, a, max_d, cap, n, copy_only, scope)) {
+                            scope.slot_draft_idx[i] = scope.n_copy;
+                            scope.slot_max_d[i] = scope.copy_len[scope.n_copy] - 1;
+                            scope.n_copy += 1;
+                            scope.n_drafting = scope.n_copy;
+                            continue;
+                        }
+                    }
+                    if (copy_only) continue;
+                    forced = forced or group_sched.slotForcesDraft(gen);
+                    draft_slot_idx[candidates] = i;
+                    priors[candidates] = gen.drafter_policy.group_accept_prior;
+                    limits[candidates] = max_d;
+                    candidates += 1;
+                }
+                const copies = scope.n_copy;
+                if (candidates == 0) return if (copies > 0) null else if (copy_only) .gate else .ineligible;
+
+                const planned = groupDraftPlanWidth(block_drafts, cap, candidates, block_drafts);
+                if (planned == 0) return if (copies > 0) null else .cap;
+                for (limits[0..candidates]) |*lim| lim.* = @min(lim.*, planned);
+                const floor: ?f64 = if (build_options.test_seams) 0 else predraftFloor(gs, n, cap, priors[0..candidates], limits[0..candidates], forced);
+                var nd: usize = 0;
+                var draft_w: usize = 0;
+                for (draft_slot_idx[0..candidates], 0..) |i, k| {
+                    if (floor == null or priors[k] < floor.?) {
+                        scope.predraft_gated[i] = true;
+                        continue;
+                    }
+                    scope.slot_draft_idx[i] = copies + nd;
+                    scope.slot_max_d[i] = limits[k];
+                    draft_ctxs[nd] = ctxs[i];
+                    draft_t1s[nd] = batch[i].decodeState().?.next_token_id;
                     draft_slot_idx[nd] = i;
-                    max_needed_d = @max(max_needed_d, max_d);
+                    draft_w = @max(draft_w, limits[k]);
                     nd += 1;
                 }
-                if (nd == 0 or max_needed_d == 0) return .ineligible;
-
-                const draft_w: usize = groupDraftPlanWidth(block_drafts, cap, nd, max_needed_d);
-                if (draft_w == 0) return .cap;
-
+                if (nd == 0) {
+                    if (copies > 0) return null;
+                    gs.tick_predraft_skip = true;
+                    return .gain;
+                }
+                const blocks = scope.blocks[copies..][0..nd];
                 var draft_timer = io_util.Stopwatch.init(sch.io);
                 if (comptime build_options.test_seams and @hasDecl(Spec, "onTestDraftBatch")) {
                     Spec.onTestDraftBatch(draft_w);
                 }
-                try drafter_mod.draftBatch(xfm, draft_ctxs[0..nd], draft_t1s[0..nd], draft_w, scope.blocks[0..nd]);
-                scope.n_drafting = nd;
+                try drafter_mod.draftBatch(xfm, draft_ctxs[0..nd], draft_t1s[0..nd], draft_w, blocks);
+                scope.n_drafting = copies + nd;
                 scope.draft_ns = draft_timer.read();
+                gs.cost.sunk_draft_ms = @as(f64, @floatFromInt(scope.draft_ns)) / 1e6;
 
                 if (comptime build_options.test_seams and @hasDecl(Spec, "afterTestDraftBatch")) {
-                    Spec.afterTestDraftBatch(batch, reqs, draft_slot_idx[0..nd], scope.blocks[0..nd]);
+                    Spec.afterTestDraftBatch(batch, reqs, draft_slot_idx[0..nd], blocks);
                 }
                 return null;
             }
@@ -1459,6 +1535,13 @@ pub fn CoolerSched(comptime Spec: type) type {
                     prob_slices,
                     desired_rows,
                 );
+                for (scope.slot_draft_idx[0..n], 0..) |idx, i| {
+                    const d = idx orelse continue;
+                    if (!scope.isCopy(d)) continue;
+                    const probs = prob_buf[i][0 .. max_rows_slot[i] - 1];
+                    @memset(probs, gs.copy_accept.probability(scope.copy_strong[d]));
+                    prob_slices[i] = probs;
+                }
             }
 
             pub fn finalizeWidths(
@@ -1536,18 +1619,31 @@ pub fn CoolerSched(comptime Spec: type) type {
                 }
             }
 
+            pub fn onPlainSlotAfterDraft(gen: *Generator, draft_idx: ?usize, probs: []const f32) void {
+                if (draft_idx != null and probs.len > 0 and !group_sched.slotForcesDraft(gen))
+                    gen.drafter_policy.observeGroupPrior(probs[0], 1);
+            }
+
             pub fn afterPublishVerifySlot(
                 gs: *group_policy.GroupSchedState,
                 _: *Slot,
-                _: *Generator,
+                gen: *Generator,
                 _: []const u32,
                 conf_slice: []const f32,
-                _: []const u32,
+                ids: []const u32,
                 verdict: Rounds.Verdict,
             ) void {
-                if (comptime !build_options.test_seams) if (conf_slice.len > 0) {
-                    gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(verdict.accepted));
-                };
+                if (build_options.test_seams) return;
+                // Every stage draft carries confidence. Copy drafts deliberately carry none.
+                if (conf_slice.len == 0) {
+                    gs.copy_accept.observe(ids.len - 1, verdict.accepted);
+                    return;
+                }
+                gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(verdict.accepted));
+                if (!group_sched.slotForcesDraft(gen)) {
+                    const trials = @min(conf_slice.len, verdict.accepted + 1);
+                    gen.drafter_policy.observeGroupPrior(@floatFromInt(verdict.accepted), @floatFromInt(trials));
+                }
             }
         };
 
@@ -1652,4 +1748,24 @@ test "CoolerArchKit: appendUniqueWarmSpec deduplicates and filters invalid bound
     try std.testing.expectEqual(@as(usize, 1), list.items.len);
     try std.testing.expectEqual(@as(usize, 4), list.items[0].rows);
     try std.testing.expectEqual(@as(usize, 12), list.items[0].n);
+}
+
+test "cooler grouped pre-draft gate probes cold and losing resident batches and respects forced widths" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(.default, true);
+    const low = [_]f32{ 0.05, 0.05 };
+    const limits = [_]usize{ 3, 3 };
+    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, false));
+    gs.cost.plain_ms[2] = 10;
+    gs.cost.row_ms = 1;
+    gs.cost.draft_ms = 2;
+    gs.cost.row_samples = 1;
+    gs.gates[2].trial = false;
+    for (1..group_policy.GroupSchedState.predraft_probe_interval) |_| {
+        try std.testing.expect(predraftFloor(&gs, 2, 8, &low, &limits, false) == null);
+    }
+    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, false));
+    try std.testing.expect(predraftFloor(&gs, 2, 8, &.{ 0.95, 0.05 }, &limits, false).? > low[1]);
+    try std.testing.expectEqual(@as(?f64, 0), predraftFloor(&gs, 2, 8, &low, &limits, true));
+    try std.testing.expect(!gs.cost.stream_mode);
 }

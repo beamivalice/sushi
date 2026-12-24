@@ -4,6 +4,7 @@
 //! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const group_sched = @import("../group_sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const spec_kind = @import("../spec_kind.zig");
@@ -51,8 +52,7 @@ pub const group_resident: group_policy.CostPriors = .{
     .cliff_rows = 16,
     .outlier_cap_mult = 1.5,
     .plain_row_drift = 0.08,
-    // Both allocation and template scoring charge a flat row price. Fit that same slope.
-    .moe_row_decay = 1.0,
+    .moe_row_decay = 496.0 / 512.0,
 };
 
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
@@ -135,6 +135,8 @@ pub const head_kind = Kit.head_kind;
 pub const Head = Kit.Head;
 pub const headOf = Kit.headOf;
 pub const groupEligible = Kit.groupEligible;
+pub const copyArm = Kit.Hooks.copyArm;
+pub const copy_narrow = Kit.Hooks.copy_narrow;
 pub const draftBlock = Kit.draftBlock;
 pub const draftBatch = Kit.draftBatch;
 pub const beginGroupVerify = Kit.beginGroupVerify;
@@ -153,19 +155,22 @@ test "hy4 resident solo draft starts below the short-draft cost threshold" {
 }
 
 test "hy4 grouped resident cold start admits three likely drafts at four and eight slots" {
-    const cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(@import("hy4_sched.zig").group_cost_policy, true);
     const confidence = [_]f32{ 0.80, 0.80, 0.80 };
     const probs: [8][]const f32 = @splat(&confidence);
     const mins: [8]usize = @splat(1);
     const maxs: [8]usize = @splat(4);
-    const perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
     var templates: [hy4_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
     for ([_]usize{ 4, 8 }) |n| {
         try std.testing.expectEqual(32 / n - 1, hy4_plan.groupDraftWidth(7, 32, n));
         try std.testing.expectEqual(16 / n - 1, hy4_plan.groupDraftWidth(7, 16, n));
         const count = hy4_plan.groupWidthTemplates(7, 32, n, &templates);
-        const pick = group_policy.pickPlannedTemplate(n, templates[0..count], null, perm[0..n], mins[0..n], maxs[0..n], probs[0..n], cost.plainAt(n), cost.row_ms, true) orelse return error.NoTemplate;
-        for (templates[pick][0..n]) |width| try std.testing.expectEqual(@as(u16, 4), width);
+        var rows: [8]usize = undefined;
+        const dec = group_sched.finalizeTemplateWidths(&gs, n, 32, false, true, templates[0..count], mins[0..n], maxs[0..n], probs[0..n], maxs[0..n], perm[0..n], rows[0..n], null);
+        try std.testing.expect(dec == .proceed);
+        for (rows[0..n]) |width| try std.testing.expectEqual(@as(usize, 4), width);
     }
 }
 
@@ -187,12 +192,31 @@ test "hy4 grouped resident reprices stale rows after one gain probe interval" {
     const maxs: [8]usize = @splat(4);
     const probs: [8][]const f32 = @splat(&.{ 0.75, 0.75, 0.75 });
     var widths: [8]usize = undefined;
-    cost.row_ms = 3.1;
+    // Just above break-even at the eighth row after expert reuse.
+    cost.row_ms = 3.8;
+    cost.wide_row_ms = cost.row_ms;
     for (0..interval - 1) |_| cost.observePlainWithFillOptDrift(8, 32, null, false);
-    try std.testing.expectEqual(@as(f64, 3.1), cost.row_ms);
-    group_policy.allocateGroupWidths(8, 32, cost.plainAt(8), cost.row_ms, &mins, &maxs, &probs, &widths);
+    try std.testing.expectEqual(@as(f64, 3.8), cost.row_ms);
+    group_policy.allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs, &widths);
     try std.testing.expectEqual(mins, widths);
     cost.observePlainWithFillOptDrift(8, 32, null, false);
-    group_policy.allocateGroupWidths(8, 32, cost.plainAt(8), cost.row_ms, &mins, &maxs, &probs, &widths);
+    group_policy.allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs, &widths);
     for (widths) |width| try std.testing.expect(width >= 2);
+}
+
+test "hy4 grouped mixed batches fit planned widths at eight slots" {
+    var templates: [hy4_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
+    const count = hy4_plan.groupWidthTemplates(7, 32, 8, &templates);
+    for ([_][8]u16{
+        .{ 4, 4, 3, 3, 2, 2, 1, 1 },
+        .{ 3, 3, 3, 3, 2, 2, 2, 2 },
+        .{ 5, 4, 3, 3, 2, 2, 1, 1 },
+        .{ 6, 4, 3, 2, 2, 2, 1, 1 },
+        .{ 4, 3, 3, 2, 2, 2, 2, 1 },
+    }) |expected| {
+        for (templates[0..count]) |tpl| {
+            if (std.mem.eql(u16, tpl[0..8], &expected)) break;
+        } else return error.MissingMixedTemplate;
+    }
+    try std.testing.expectEqual(@as(f64, 496.0 / 512.0), group_resident.moe_row_decay);
 }
