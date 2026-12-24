@@ -4,24 +4,26 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
-## v2.0.0-preview1 — Zero-MLX Cooler Engine, Unified 8-Bit Symmetric KV Cache & Non-NAX / HSA-Spec Speedups (2026-12-24)
+## v2.0.0-preview1 — Zero-MLX Cooler Engine, `sushi-int8` KV Cache, Non-NAX / HSA-Spec & DeepSeek-V4.1 Prefill Speedups (2026-12-24)
 
 ### Highlights
 
-- **Unified 8-Bit Symmetric KV Cache (`sym_i8_gs16`, `#1439`, `#1448`)**:
-  - **Replaces legacy 8-bit affine (`gs=64`) with unified symmetric INT8 (`gs=16`, zero bias, `576 B/tok` / `432 B/tok`)** across Qwen4 (`moe` + `exp`), Mistral 5 (`Nano` / `Flash`), and opt-in DeepSeek-V4.1 (`--kv-quant 8`, bypassing FP4 QAT math).
+- **`sushi-int8` KV Cache — Symmetric 8-Bit Integer, Group Size 16 (`#1439`, `#1448`)**:
+  - **Replaces legacy 8-bit affine (`gs=64`) with `sushi-int8` (symmetric 8-bit integer, group size 16, zero bias, `576 B/tok` / `432 B/tok`)** across Qwen4 (`moe` + `exp`), Mistral 5 (`Nano` / `Flash`), and opt-in DeepSeek-V4.1 (`--kv-quant 8`, bypassing FP4 QAT math).
   - **Shared `unpack_f16` kernel path** runs fast on both Apple M5 NAX and M1–M4 non-NAX hardware, hardened across disk prefix restore, Qwen4 probes, and DeepSeek-V4.1 offload gates (`#1448`).
 - **Community Speedups by `@odokododok` (`#1369`, `#1370`, `#1371`)**:
   - **Head-less Lookup Speculation (`HSA-Spec`) & EV-ZMSC lossless tail-clamping** for DeepSeek-V4.1 `--no-mtp` (`#1371`).
   - **Non-NAX 32-TG `simdgroup_matrix` MLA decode, bit-exact indexer & EXL3/Trellis SMAT thresholds** for M1–M4 Macs (`#1370`).
   - **64-bit funnel-shift PAIR1 unpack** replacing `rotate()` (`#1369`).
+- **DeepSeek-V4.1 Prefill Speedups by `@STRML` (`#1416`, `#1423`)**:
+  - **Fused single-plane MoE gate, decoded `engram.wkv`, and `>=256 GiB` default Engram 4M + resident scales** for `+6.6–7.6%` faster cold prefill (`#1416`).
+  - **Hoisted indexer projections, cached FP4 KV hoist, widened 64K stream tile, and lowered `emit_ids` cutoff** (`#1423`).
 - **Zero MLX, Zero C++, Zero Homebrew Runtime Dependencies (`#1385`–`#1403`)**:
   - Removed all MLX submodules, `libmlx` / `libmlxc` / `libc++` linkage, `mlx.metallib`, and legacy MLX runtime fallbacks. `sushi`, `bento`, `sushibar`, and `libsushi_engine.dylib` link strictly against Apple system frameworks (`Metal`, `Foundation`, `CoreFoundation`, `IOKit`, `IOSurface`, `AVFoundation`, `CoreMedia`, `CoreGraphics`, `ImageIO`, `libSystem`, `libobjc`).
   - Pure-Zig WebP decoder (`src/webp/`) replaces external `libwebp` / `libsharpyuv`. Requires macOS 26.2+ on Apple Silicon.
   - **Supported Architectures (100% Native Cooler)**: `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, and `Qwen4` (STQ, including `Qwen3.8-Flash-Next`). Step-5 extracted and parked on branch `feat/step-5` (`#1456`). Legacy 1.x users (`GLM-5`, `MiMo-V2`, `HY-V4`) can install `sushi@1` (`sushi1`) side-by-side via `brew install beamivalice/tap/sushi@1`.
-- **DeepSeek-V4.1, Metal 4 NAX & Shared Kernel Upgrades (`#1416`, `#1423`, `#1435`–`#1438`, `#1455`)**:
-  - Natural DeepSeek-V4.1 `NVFP4 → half` (`unpack_f16`, zero BF16 hoist, zero-alloca split-K/decode, `#1435`), shared Metal 4 NAX prefill router `sushi_router_pf_nax` across DSv4.1 / Mistral 5 / Qwen4 (`#1436`), single-CB GPU indirect-dispatch MTP (`#1437`), and per-row `verify_ms_by_rows` / `SUSHI_REP_STAGE` telemetry (`#1438`).
-  - DeepSeek-V4.1 cold prefill & streaming wins: fused single-plane MoE, decoded `engram.wkv`, and `>=256 GiB` default Engram 4M + resident scales (`#1416`, `@STRML`); hoisted indexer projections & 64K stream tile (`#1423`, `@STRML`); partial miss-only settle redo on shared-LoRA streamed layers (`#1382`, `@jasontitus`).
+- **Metal 4 NAX & Shared Kernel Upgrades (`#1382`, `#1435`–`#1438`, `#1455`)**:
+  - Natural DeepSeek-V4.1 `NVFP4 → half` (`unpack_f16`, zero BF16 hoist, zero-alloca split-K/decode, `#1435`), shared Metal 4 NAX prefill router `sushi_router_pf_nax` across DSv4.1 / Mistral 5 / Qwen4 (`#1436`), single-CB GPU indirect-dispatch MTP (`#1437`), per-row `verify_ms_by_rows` / `SUSHI_REP_STAGE` telemetry (`#1438`), and partial miss-only settle redo on shared-LoRA streamed layers (`#1382`, `@jasontitus`).
   - Added precompiled `fractional_q4_gs256` (QAD INT4) kernels and common `dense_linear.zig` shim (`#1455`).
 - **Bento Quantizer & Parallel 32-Unit Build (`#1404`–`#1434`, `#1444`)**:
   - Bento P1 post-LDLQ exact FP16 H-weighted `svh` refit + P2 outlier-tile `g_scale` & FP64 Cholesky guard (`#1444`, `-13%..-23%` excess KLD on Qwen4-35B GDN).
