@@ -33,6 +33,7 @@ var k_global_write: ?api.Kernel = null;
 var k_attn_nax: ?api.Kernel = null;
 var k_attn_simd: ?api.Kernel = null;
 var k_attn_reduce: ?api.Kernel = null;
+var k_kv_compact: ?api.Kernel = null;
 
 fn getKernel(
     slot: *?api.Kernel,
@@ -242,15 +243,36 @@ pub fn qknormRopeKvWriteInto(
     q_slot: *QSlot,
     q_row_off: usize,
 ) !void {
+    return qknormRopeKvWriteIntoEx(q_in, k_in, v_in, positions, 0, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, q_slot, q_row_off);
+}
+
+fn qknormRopeKvWriteIntoEx(
+    q_in: Arr,
+    k_in: Arr,
+    v_in: Arr,
+    positions: Arr,
+    slot_pos_off: usize,
+    cache: Arr,
+    eps: f32,
+    q_scale: f32,
+    rope_theta: f32,
+    is_swa: bool,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+    q_slot: *QSlot,
+    q_row_off: usize,
+) !void {
     const qsh = api.getShape(q_in);
     const ksh = api.getShape(k_in);
     const vsh = api.getShape(v_in);
     const psh = api.getShape(positions);
     const csh = api.getShape(cache);
     if (qsh.len != 2 or ksh.len != 2 or vsh.len != 2 or csh.len != 2 or psh.len != 1) return error.TensorShape;
-    if (qsh[0] <= 0 or qsh[0] != ksh[0] or qsh[0] != vsh[0] or psh[0] != qsh[0]) return error.TensorShape;
-    if (ksh[1] <= 0 or ksh[1] != vsh[1] or @mod(qsh[1], 128) != 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    if (qsh[0] <= 0 or qsh[0] != ksh[0] or qsh[0] != vsh[0]) return error.TensorShape;
     const t_len: usize = @intCast(qsh[0]);
+    const need_pos = std.math.add(usize, slot_pos_off, t_len) catch return error.TensorShape;
+    if (psh[0] < @as(c_int, @intCast(need_pos))) return error.TensorShape;
+    if (ksh[1] <= 0 or ksh[1] != vsh[1] or @mod(qsh[1], 128) != 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
     if (q_slot.total_rows == 0 or q_row_off > q_slot.total_rows or t_len > q_slot.total_rows - q_row_off) return error.TensorShape;
     const hq = @divExact(qsh[1], 128);
     const hkv = @divExact(ksh[1], 128);
@@ -269,8 +291,9 @@ pub fn qknormRopeKvWriteInto(
     const meta = [_]i32{
         if (is_swa) @intCast(ring_cap) else 0,
         std.math.cast(i32, q_row_off) orelse return error.TensorShape,
+        std.math.cast(i32, slot_pos_off) orelse return error.TensorShape,
     };
-    const meta_arr = try api.newData(&meta, &.{2}, .int32);
+    const meta_arr = try api.newData(&meta, &.{3}, .int32);
     defer api.free(meta_arr);
 
     const q_out_shape = [2]c_int{ std.math.cast(c_int, q_slot.total_rows) orelse return error.TensorShape, qsh[1] };
@@ -314,7 +337,29 @@ pub fn qknormRopeKvWriteInPlace(
     const qsh = api.getShape(q_in_out);
     if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
     var slot: QSlot = .{ .buf = q_in_out, .total_rows = @intCast(qsh[0]) };
-    try qknormRopeKvWriteInto(q_in_out, k_in, v_in, positions, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
+    try qknormRopeKvWriteIntoEx(q_in_out, k_in, v_in, positions, 0, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
+}
+
+/// Fused in-place QK-norm + tree-depth RoPE + contiguous-slot KV write (`positions_2t = [rope_pos[0..T], slot_pos[0..T]]`).
+/// Eliminates the 39 split `qknormRope` + `swaWrite` dispatches and 78 temp allocations on speculative tree verify.
+pub fn qknormRopeKvWriteInPlaceTree(
+    q_in_out: Arr,
+    k_in: Arr,
+    v_in: Arr,
+    positions_2t: Arr,
+    cache: Arr,
+    eps: f32,
+    q_scale: f32,
+    rope_theta: f32,
+    is_swa: bool,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+) !void {
+    const qsh = api.getShape(q_in_out);
+    if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
+    const t_len: usize = @intCast(qsh[0]);
+    var slot: QSlot = .{ .buf = q_in_out, .total_rows = t_len };
+    try qknormRopeKvWriteIntoEx(q_in_out, k_in, v_in, positions_2t, t_len, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
 }
 
 fn elemGrid4(n: usize) !struct { grid: [3]c_int, group: [3]c_int } {
@@ -531,6 +576,43 @@ pub fn attention(
     return attentionGated(q, null, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode);
 }
 
+/// Compacts accepted speculative tree KV slots `p0 + path[i]` -> `p0 + i` in-place.
+/// `path` must be strictly increasing with `path[0] == 0`. No-op if already contiguous.
+pub fn compactKv(cache: Arr, p0: usize, ring_cap: u32, path: []const u32) !void {
+    if (path.len <= 1) return;
+    if (path.len > types.dflash2_max_block or path[0] != 0) return error.InvalidGlimmerTree;
+    var need_copy = false;
+    for (1..path.len) |i| {
+        if (path[i] <= path[i - 1]) return error.InvalidGlimmerTree;
+        if (path[i] != @as(u32, @intCast(i))) need_copy = true;
+    }
+    if (!need_copy) return;
+    const csh = api.getShape(cache);
+    if (csh.len != 2 or csh[0] <= 0 or csh[1] <= 0) return error.TensorShape;
+    const max_src = std.math.add(usize, p0, path[path.len - 1]) catch return error.GlimmerContextExceeded;
+    if (ring_cap > 0) {
+        if (ring_cap > @as(u32, @intCast(csh[0])) or path[path.len - 1] >= ring_cap) return error.TensorShape;
+    } else {
+        if (max_src >= @as(usize, @intCast(csh[0]))) return error.GlimmerContextExceeded;
+    }
+    var meta: [4 + types.dflash2_max_block]i32 = @splat(0);
+    meta[0] = std.math.cast(i32, p0) orelse return error.GlimmerContextExceeded;
+    meta[1] = @intCast(ring_cap);
+    meta[2] = @intCast(path.len);
+    meta[3] = csh[1];
+    for (path, 0..) |idx, i| meta[4 + i] = @intCast(idx);
+    const meta_arr = try api.newData(&meta, &.{@intCast(4 + path.len)}, .int32);
+    defer api.free(meta_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 256, 1, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(csh, .uint8);
+    const mk = try getKernel(&k_kv_compact, "sushi_glimmer_kv_compact", &.{"meta"}, &.{"cache"}, "");
+    try api.launchInPlace(mk, &.{meta_arr}, &cfg, &.{cache});
+}
+
 /// Computes attention with optional fused `* sigmoid(gate)` epilogue (eliminates `gate_mul` dispatch).
 pub fn attentionGated(
     q: Arr,
@@ -549,6 +631,45 @@ pub fn attentionGated(
     defer slot.deinit();
     errdefer api.free(slot.buf);
     try attentionIntoGated(q, gate, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, &slot, 0);
+    return slot.take();
+}
+
+/// Computes speculative tree attention (`HAS_TREE_MASK = true`) with optional fused `* sigmoid(gate)`.
+pub fn attentionGatedTree(
+    q: Arr,
+    gate: ?Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    is_swa: bool,
+    sliding_window: u32,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+    tree: types.TreeMeta,
+) !Arr {
+    try tree.validate();
+    const qsh = api.getShape(q);
+    const csh = api.getShape(cache);
+    if (qsh.len != 2 or csh.len != 2 or qsh[0] != @as(c_int, tree.len) or qsh[1] <= 0 or @mod(qsh[1], 128) != 0) return error.TensorShape;
+    if (gate) |ga| {
+        const gsh = api.getShape(ga);
+        if (gsh.len != 2 or gsh[0] != qsh[0] or gsh[1] != qsh[1]) return error.TensorShape;
+    }
+    if (csh[0] <= 0 or n_kv_heads == 0) return error.TensorShape;
+    const hq: u32 = @intCast(@divExact(qsh[1], 128));
+    if (hq % n_kv_heads != 0) return error.TensorShape;
+    const end_pos = std.math.add(usize, p0, tree.len) catch return error.GlimmerContextExceeded;
+    if (is_swa) {
+        if (ring_cap == 0 or ring_cap > @as(u32, @intCast(csh[0]))) return error.TensorShape;
+        if (csh[1] != @as(c_int, @intCast(n_kv_heads * 512))) return error.TensorShape;
+    } else {
+        if (end_pos > @as(usize, @intCast(csh[0]))) return error.GlimmerContextExceeded;
+        if (csh[1] != @as(c_int, @intCast(kv_mode.rowBytes(n_kv_heads, 128)))) return error.TensorShape;
+    }
+    var slot: OutSlot = .{ .total_rows = tree.len };
+    defer slot.deinit();
+    errdefer api.free(slot.buf);
+    try attentionChunkInto(q, gate, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, &slot, 0, tree);
     return slot.take();
 }
 
@@ -612,7 +733,7 @@ pub fn attentionIntoGated(
     const max_rows_per_dispatch = maxRowsPerDispatch(hq, max_k_span, use_nax);
 
     if (total_t <= max_rows_per_dispatch) {
-        try attentionChunkInto(q, gate, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off);
+        try attentionChunkInto(q, gate, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off, null);
         return;
     }
 
@@ -623,7 +744,7 @@ pub fn attentionIntoGated(
         defer api.free(q_sub);
         const g_sub: ?Arr = if (gate) |ga| try types.rows(ga, off, off + take) else null;
         defer if (g_sub) |gs| api.free(gs);
-        try attentionChunkInto(q_sub, g_sub, cache, p0 + off, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off + off);
+        try attentionChunkInto(q_sub, g_sub, cache, p0 + off, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off + off, null);
         off += take;
     }
 }
@@ -709,6 +830,7 @@ fn attentionChunkInto(
     kv_mode: GlobalKvMode,
     slot: *OutSlot,
     out_row_off: usize,
+    tree: ?types.TreeMeta,
 ) !void {
     const qsh = api.getShape(q);
     const t_len: c_int = qsh[0];
@@ -723,19 +845,35 @@ fn attentionChunkInto(
     const splits = chooseSplits(t_len, max_k_len, use_nax);
     const split_k = splits > 1;
     const has_gate = gate != null;
+    const has_tree = tree != null;
     const gate_in = gate orelse q;
     const eff_kv_mode: i32 = if (is_swa) 0 else kv_mode.kernelMode();
     const out_shape = [2]c_int{ std.math.cast(c_int, slot.total_rows) orelse return error.TensorShape, qsh[1] };
 
-    const meta = [_]i32{
-        @intCast(p0),
-        if (is_swa) @intCast(sliding_window) else 0,
-        if (is_swa) @intCast(ring_cap) else 0,
-        splits,
-        hkv,
-        std.math.cast(i32, out_row_off) orelse return error.TensorShape,
-    };
-    const meta_arr = try api.newData(&meta, &.{6}, .int32);
+    var meta_buf: [39]i32 = @splat(0);
+    meta_buf[0] = @intCast(p0);
+    meta_buf[1] = if (is_swa) @intCast(sliding_window) else 0;
+    meta_buf[2] = if (is_swa) @intCast(ring_cap) else 0;
+    meta_buf[3] = splits;
+    meta_buf[4] = hkv;
+    meta_buf[5] = std.math.cast(i32, out_row_off) orelse return error.TensorShape;
+    const meta_len: c_int = if (tree) |tr| blk: {
+        meta_buf[6] = @intCast(tr.len);
+        for (0..tr.len) |i| {
+            var mask: u16 = tr.anc_mask[i];
+            if (is_swa and sliding_window > 0) {
+                const p_cur_i: usize = p0 + tr.depth[i];
+                const k_lo_i: usize = p_cur_i + 1 -| sliding_window;
+                for (0..tr.len) |j| {
+                    if (p0 + tr.depth[j] < k_lo_i) mask &= ~(@as(u16, 1) << @intCast(j));
+                }
+            }
+            meta_buf[7 + i] = @intCast(mask);
+            meta_buf[23 + i] = @intCast(tr.depth[i]);
+        }
+        break :blk 39;
+    } else 6;
+    const meta_arr = try api.newData(&meta_buf, &.{meta_len}, .int32);
     defer api.free(meta_arr);
 
     var cfg: api.KernelConfig = .{
@@ -755,6 +893,7 @@ fn attentionChunkInto(
     try cfg.addTemplate("IS_SWA", .{ .boolean = is_swa });
     try cfg.addTemplate("SPLIT_K", .{ .boolean = split_k });
     try cfg.addTemplate("HAS_GATE", .{ .boolean = has_gate });
+    try cfg.addTemplate("HAS_TREE_MASK", .{ .boolean = has_tree });
 
     const mk = if (use_nax)
         try getKernel(&k_attn_nax, "sushi_glimmer_attn_nax", &.{ "q", "cache", "meta", "gate" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape")
@@ -1512,5 +1651,280 @@ test "glimmer_attn: fused swigluQuantA8 & postNormAddRmsnormQuantA8 match separa
         defer api.free(qi_f32);
         try testing.expectEqualSlices(f32, try api.data(f32, qr_f32), try api.data(f32, qi_f32));
         try testing.expectEqualSlices(u8, try api.data(u8, c_ref), try api.data(u8, c_ip));
+
+        // 4. qknormRopeKvWriteInPlaceTree matches separate qknormRope(rope_pos) + swaWrite(slot_pos) bit-for-bit!
+        const rope_pos = [_]i32{ 14, 15, 15, 16, 16 };
+        const pos_2t = [_]i32{ 14, 15, 15, 16, 16, 14, 15, 16, 17, 18 };
+        const rope_pos_arr = try api.newData(&rope_pos, &.{@intCast(t_len)}, .int32);
+        defer api.free(rope_pos_arr);
+        const pos_2t_arr = try api.newData(&pos_2t, &.{@intCast(t_len * 2)}, .int32);
+        defer api.free(pos_2t_arr);
+        const swa_rb: c_int = @intCast(hkv * 512);
+        const swa_ref = try api.zerosOnGpu(&.{ 32, swa_rb }, .uint8);
+        defer api.free(swa_ref);
+        const swa_tr = try api.zerosOnGpu(&.{ 32, swa_rb }, .uint8);
+        defer api.free(swa_tr);
+        const q_tr_in = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hq * d) }, 0x7201, 1.0);
+        defer {
+            api.free(q_tr_in.arr);
+            al.free(q_tr_in.host);
+        }
+        const qk_tr_ref = try qknormRope(q_ref_in.arr, k.arr, rope_pos_arr, 1e-5, 3.87, 500000.0);
+        defer {
+            api.free(qk_tr_ref[0]);
+            api.free(qk_tr_ref[1]);
+        }
+        try swaWrite(qk_tr_ref[1], v.arr, pos, swa_ref);
+        try qknormRopeKvWriteInPlaceTree(q_tr_in.arr, k.arr, v.arr, pos_2t_arr, swa_tr, 1e-5, 3.87, 500000.0, true, 32, .bf16);
+        const qtr_r = try api.astype(qk_tr_ref[0], .float32);
+        defer api.free(qtr_r);
+        const qtr_g = try api.astype(q_tr_in.arr, .float32);
+        defer api.free(qtr_g);
+        try testing.expectEqualSlices(f32, try api.data(f32, qtr_r), try api.data(f32, qtr_g));
+        try testing.expectEqualSlices(u8, try api.data(u8, swa_ref), try api.data(u8, swa_tr));
+    }
+}
+
+fn cpuRefTreeAttn(
+    al: std.mem.Allocator,
+    q: []const f32,
+    gate: []const f32,
+    k: []const f32,
+    v: []const f32,
+    p0: usize,
+    hq: usize,
+    hkv: usize,
+    window: ?usize,
+    tree: types.TreeMeta,
+) ![]f32 {
+    const d: usize = 128;
+    const gqa = hq / hkv;
+    const scale: f64 = 1.0 / @sqrt(128.0);
+    const t_len: usize = tree.len;
+    const k_len: usize = p0 + t_len;
+    const out = try al.alloc(f32, t_len * hq * d);
+    @memset(out, 0.0);
+    const scores = try al.alloc(f64, k_len);
+    defer al.free(scores);
+
+    for (0..t_len) |ti| {
+        const p_cur: usize = p0 + tree.depth[ti];
+        const k_start: usize = if (window) |w| (if (p_cur + 1 > w) p_cur + 1 - w else 0) else 0;
+        const k_end: usize = p0 + ti + 1;
+        const mask = tree.anc_mask[ti];
+        for (0..hq) |hi| {
+            const hk = hi / gqa;
+            const qr = q[(ti * hq + hi) * d ..][0..d];
+            var peak: f64 = -std.math.inf(f64);
+            for (k_start..k_end) |ki| {
+                const ok = if (ki < p0)
+                    true
+                else blk: {
+                    const j = ki - p0;
+                    const in_win = if (window != null) (p0 + tree.depth[j] >= k_start) else true;
+                    break :blk in_win and (((mask >> @intCast(j)) & 1) != 0);
+                };
+                if (!ok) {
+                    scores[ki] = -std.math.inf(f64);
+                    continue;
+                }
+                const kr = k[(ki * hkv + hk) * d ..][0..d];
+                var dot: f64 = 0.0;
+                for (0..d) |j| dot += @as(f64, qr[j]) * @as(f64, kr[j]);
+                const s = dot * scale;
+                scores[ki] = s;
+                if (s > peak) peak = s;
+            }
+            var z: f64 = 0.0;
+            for (k_start..k_end) |ki| {
+                if (std.math.isFinite(scores[ki])) {
+                    scores[ki] = @exp(scores[ki] - peak);
+                    z += scores[ki];
+                } else {
+                    scores[ki] = 0.0;
+                }
+            }
+            const out_r = out[(ti * hq + hi) * d ..][0..d];
+            const gr = gate[(ti * hq + hi) * d ..][0..d];
+            for (0..d) |j| {
+                var acc: f64 = 0.0;
+                for (k_start..k_end) |ki| {
+                    if (scores[ki] == 0.0) continue;
+                    const vr = v[(ki * hkv + hk) * d ..][0..d];
+                    acc += scores[ki] * @as(f64, vr[j]);
+                }
+                const sig = 1.0 / (1.0 + @exp(-@as(f64, gr[j])));
+                out_r[j] = @floatCast((acc / z) * sig);
+            }
+        }
+    }
+    return out;
+}
+
+test "glimmer_attn: attentionGatedTree (NAX + simdOnly) and compactKv parity across SWA wrapped ring and Global BF16/I8/KV4" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const al = testing.allocator;
+
+    const hq: usize = 32;
+    const hkv: usize = 2;
+    const d: usize = 128;
+
+    // 10-node branching tree: 0 -> {1, 3, 7}; 1 -> {2, 5}; 2 -> {6}; 6 -> {9}; 3 -> {4}; 4 -> {8}.
+    var tree: types.TreeMeta = .{ .len = 10 };
+    const parents = [_]u8{ 0, 0, 1, 0, 3, 1, 2, 0, 4, 6 };
+    tree.parent[0] = 0;
+    tree.depth[0] = 0;
+    tree.anc_mask[0] = 1;
+    for (1..tree.len) |i| {
+        const p = parents[i];
+        tree.parent[i] = p;
+        tree.depth[i] = tree.depth[p] + 1;
+        tree.anc_mask[i] = tree.anc_mask[p] | (@as(u16, 1) << @intCast(i));
+    }
+    try tree.validate();
+    try testing.expect(!tree.isLinear());
+
+    // 1. SWA wrapped ring (`window=16, ring_cap=32, slack=16 >= 10, p0=26` wraps 31->0 mid-tree!).
+    {
+        const p0: usize = 26;
+        const total_k: usize = p0 + parents.len;
+        const window: u32 = 16;
+        const ring_cap: u32 = 32;
+        const k_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x8001, 0.5);
+        defer {
+            api.free(k_buf.arr);
+            al.free(k_buf.host);
+        }
+        const v_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x8002, 0.5);
+        defer {
+            api.free(v_buf.arr);
+            al.free(v_buf.host);
+        }
+        const q_buf = try makeBf16Buf(al, &.{ tree.len, @intCast(hq * d) }, 0x8003, 1.4);
+        defer {
+            api.free(q_buf.arr);
+            al.free(q_buf.host);
+        }
+        const g_buf = try makeBf16Buf(al, &.{ tree.len, @intCast(hq * d) }, 0x8004, 1.1);
+        defer {
+            api.free(g_buf.arr);
+            al.free(g_buf.host);
+        }
+
+        const ref = try cpuRefTreeAttn(al, q_buf.host, g_buf.host, k_buf.host, v_buf.host, p0, hq, hkv, window, tree);
+        defer al.free(ref);
+
+        var pos_all: [total_k]i32 = undefined;
+        for (0..total_k) |i| pos_all[i] = @intCast(i);
+        const pos_arr = try api.newData(&pos_all, &.{@intCast(total_k)}, .int32);
+        defer api.free(pos_arr);
+
+        const swa_cache = try api.zerosOnGpu(&.{ @intCast(ring_cap), @intCast(hkv * 512) }, .uint8);
+        defer api.free(swa_cache);
+        // Write prefix + tree rows into ring.
+        var off: usize = 0;
+        while (off < total_k) {
+            const take = @min(total_k - off, 8);
+            const ks = try types.rows(k_buf.arr, off, off + take);
+            defer api.free(ks);
+            const vs = try types.rows(v_buf.arr, off, off + take);
+            defer api.free(vs);
+            const ps = try api.slice(pos_arr, &.{@intCast(off)}, &.{@intCast(off + take)}, &.{1});
+            defer api.free(ps);
+            try swaWrite(ks, vs, ps, swa_cache);
+            off += take;
+        }
+
+        for ([_]bool{ false, true }) |force_simd| {
+            const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
+            defer if (dev_scope) |ds| ds.end();
+            const got = try attentionGatedTree(q_buf.arr, g_buf.arr, swa_cache, p0, hkv, true, window, ring_cap, .bf16, tree);
+            defer api.free(got);
+            try checkCosRmse(got, ref, 6e-3, 0.9999);
+        }
+
+        // Verify compactKv across SWA ring wrap (`path = [0, 3, 4, 8]`, slots 26,29,30,2 -> 26,27,28,29).
+        const before = try al.dupe(u8, try api.data(u8, swa_cache));
+        defer al.free(before);
+        const path = [_]u32{ 0, 3, 4, 8 };
+        try compactKv(swa_cache, p0, ring_cap, &path);
+        const after = try api.data(u8, swa_cache);
+        const rb: usize = hkv * 512;
+        for (path, 0..) |src_rel, i| {
+            const src_slot = (p0 + src_rel) % ring_cap;
+            const dst_slot = (p0 + i) % ring_cap;
+            try testing.expectEqualSlices(u8, before[src_slot * rb ..][0..rb], after[dst_slot * rb ..][0..rb]);
+        }
+        // Prefix slots [p0 - 15 .. p0) must remain completely intact!
+        for (p0 - 15 .. p0) |abs_p| {
+            const s_idx = abs_p % ring_cap;
+            try testing.expectEqualSlices(u8, before[s_idx * rb ..][0..rb], after[s_idx * rb ..][0..rb]);
+        }
+    }
+
+    // 2. Global NoPE tree attention (Split-K active: p0=590) across BF16, sym_i8_gs16, kv4_affine + chained compactKv!
+    {
+        const p0: usize = 590;
+        const total_k: usize = p0 + parents.len;
+        const k_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x8101, 0.5);
+        defer {
+            api.free(k_buf.arr);
+            al.free(k_buf.host);
+        }
+        const v_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x8102, 0.5);
+        defer {
+            api.free(v_buf.arr);
+            al.free(v_buf.host);
+        }
+        const q_buf = try makeBf16Buf(al, &.{ tree.len, @intCast(hq * d) }, 0x8103, 1.4);
+        defer {
+            api.free(q_buf.arr);
+            al.free(q_buf.host);
+        }
+        const g_buf = try makeBf16Buf(al, &.{ tree.len, @intCast(hq * d) }, 0x8104, 1.1);
+        defer {
+            api.free(g_buf.arr);
+            al.free(g_buf.host);
+        }
+        var pos_host: [total_k]i32 = undefined;
+        for (0..total_k) |i| pos_host[i] = @intCast(i);
+        const pos_arr = try api.newData(&pos_host, &.{@intCast(total_k)}, .int32);
+        defer api.free(pos_arr);
+
+        const ref = try cpuRefTreeAttn(al, q_buf.host, g_buf.host, k_buf.host, v_buf.host, p0, hq, hkv, null, tree);
+        defer al.free(ref);
+
+        const cases = [_]struct { mode: GlobalKvMode, max_rmse: f64, min_cos: f64 }{
+            .{ .mode = .bf16, .max_rmse = 6e-3, .min_cos = 0.9999 },
+            .{ .mode = .sym_i8_gs16, .max_rmse = 1.2e-2, .min_cos = 0.9995 },
+            .{ .mode = .kv4_affine, .max_rmse = 5e-2, .min_cos = 0.99 },
+        };
+        for (cases) |tc| {
+            const rb: usize = tc.mode.rowBytes(hkv, d);
+            const g_cache = try api.zerosOnGpu(&.{ @intCast(total_k), @intCast(rb) }, .uint8);
+            defer api.free(g_cache);
+            try globalWrite(k_buf.arr, v_buf.arr, pos_arr, g_cache, tc.mode);
+
+            for ([_]bool{ false, true }) |force_simd| {
+                const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
+                defer if (dev_scope) |ds| ds.end();
+                const got = try attentionGatedTree(q_buf.arr, g_buf.arr, g_cache, p0, hkv, false, 0, 0, tc.mode, tree);
+                defer api.free(got);
+                try checkCosRmse(got, ref, tc.max_rmse, tc.min_cos);
+            }
+
+            // Chained compaction: path = [0, 2, 3, 7] copies 2->1 then 3->2 then 7->3 (verifies zero hazard!).
+            const before = try al.dupe(u8, try api.data(u8, g_cache));
+            defer al.free(before);
+            const path = [_]u32{ 0, 2, 3, 7 };
+            try compactKv(g_cache, p0, 0, &path);
+            const after = try api.data(u8, g_cache);
+            for (path, 0..) |src_rel, i| {
+                try testing.expectEqualSlices(u8, before[(p0 + src_rel) * rb ..][0..rb], after[(p0 + i) * rb ..][0..rb]);
+            }
+            try testing.expectEqualSlices(u8, before[0 .. p0 * rb], after[0 .. p0 * rb]);
+        }
     }
 }

@@ -134,6 +134,18 @@ fn buildGroupPositions(allocator: std.mem.Allocator, groups: []const Group, tota
     return api.newData(pos_host.ptr, &.{@intCast(total_rows)}, .int32);
 }
 
+fn buildTreePositions2T(base: usize, tree: types.TreeMeta) !Arr {
+    var pos_buf: [types.dflash2_max_block * 2]i32 = undefined;
+    const n: usize = tree.len;
+    for (0..n) |i| {
+        const rp = std.math.add(usize, base, tree.depth[i]) catch return error.GlimmerContextExceeded;
+        const sp = std.math.add(usize, base, i) catch return error.GlimmerContextExceeded;
+        pos_buf[i] = std.math.cast(i32, rp) orelse return error.GlimmerContextExceeded;
+        pos_buf[n + i] = std.math.cast(i32, sp) orelse return error.GlimmerContextExceeded;
+    }
+    return api.newData(&pos_buf, &.{@intCast(n * 2)}, .int32);
+}
+
 fn allQadSameK(linears: []const dense_linear.Linear, expected_k: usize) bool {
     if (expected_k == 0 or expected_k % qad_int4.GROUP_SIZE != 0) return false;
     for (linears) |lin| {
@@ -154,7 +166,25 @@ pub fn forwardGroupsRaw(
     h_in: Arr,
     taps: ?TapSpec,
 ) !Arr {
+    return forwardGroupsRawTree(allocator, s, c, w, groups, h_in, taps, null);
+}
+
+/// Runs all 52 layers on `groups`, with optional single-request speculative tree attention mask (`tree`).
+pub fn forwardGroupsRawTree(
+    allocator: std.mem.Allocator,
+    s: api.Stream,
+    c: *const Config,
+    w: *const GlimmerWeights,
+    groups: []const Group,
+    h_in: Arr,
+    taps: ?TapSpec,
+    tree: ?types.TreeMeta,
+) !Arr {
     if (groups.len == 0) return error.InvalidGlimmerInput;
+    if (tree) |tr| {
+        try tr.validate();
+        if (groups.len != 1 or groups[0].rows != tr.len) return error.InvalidGlimmerTree;
+    }
     var total_rows: usize = 0;
     for (groups, 0..) |g, gi| {
         if (g.rows == 0) return error.InvalidGlimmerInput;
@@ -187,6 +217,9 @@ pub fn forwardGroupsRaw(
 
     const positions = try buildGroupPositions(allocator, groups, total_rows);
     defer api.free(positions);
+
+    const tree_positions_2t: Arr = if (tree) |tr| try buildTreePositions2T(groups[0].req.cache.pos, tr) else api.none;
+    defer api.free(tree_positions_2t);
 
     // Pre-slice per-group position views once outside the 52-layer loop (avoids 52*N slice calls).
     var p_stack: [types.max_batch]Arr = undefined;
@@ -277,6 +310,35 @@ pub fn forwardGroupsRaw(
                 const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
                 const slack: usize = @max(@as(usize, g.req.spec.ring_cap) -| @as(usize, c.sliding_window), 1);
                 const step_cap: usize = @min(slack, @max(@as(usize, g.req.spec.ring_cap), 1));
+                if (tree) |tr| {
+                    if (is_swa and g.rows > step_cap) return error.InvalidGlimmerTree;
+                    // Single fused in-place QK-norm + tree-depth RoPE + contiguous-slot KV write across all 52 layers!
+                    try attn.qknormRopeKvWriteInPlaceTree(
+                        qkvg[0],
+                        qkvg[2],
+                        qkvg[3],
+                        tree_positions_2t,
+                        cache_arr,
+                        c.rms_norm_eps,
+                        c.qk_scale_factor,
+                        theta,
+                        is_swa,
+                        if (is_swa) g.req.spec.ring_cap else 0,
+                        if (is_swa) .bf16 else g.req.spec.kv_mode,
+                    );
+                    break :blk try attn.attentionGatedTree(
+                        qkvg[0],
+                        qkvg[1],
+                        cache_arr,
+                        g.req.cache.pos,
+                        c.num_key_value_heads,
+                        is_swa,
+                        if (is_swa) c.sliding_window else 0,
+                        if (is_swa) g.req.spec.ring_cap else 0,
+                        if (is_swa) .bf16 else g.req.spec.kv_mode,
+                        tr,
+                    );
+                }
                 if (!is_swa or g.rows <= step_cap) {
                     try attn.qknormRopeKvWriteInPlace(
                         qkvg[0],

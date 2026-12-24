@@ -265,7 +265,7 @@ pub const SoloCost = struct {
         }
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
         const streamed = self.streamed;
-        const min_step: f32 = if (streamed) 1.0 else 0.3;
+        const min_step: f32 = if (streamed) 1.0 else @max(@min(self.prior, 0.3), 0.05);
         const clamped_step = @max(step, min_step);
         const eff_step = if (streamed) self.medianStep(clamped_step) else clamped_step;
         self.step_ms = std.math.clamp(bounded(self.step_ms, eff_step), min_step, 40);

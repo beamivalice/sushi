@@ -524,9 +524,18 @@ pub fn Rounds(comptime A: type) type {
             const need_handover = wants_draft and if (comptime @hasDecl(A, "hasHandover")) !A.hasHandover(xfm, &self.ctx) else false;
             const forced: ?usize = if (need_handover or (think_room != null and think_room.? <= 1)) 1 else policy_rows;
             const has_stochastic_draft = comptime @hasDecl(A, "draftMeasuredSampled") and @hasField(A.Draft, "logits");
+            const has_tree_verify = comptime @hasDecl(A, "verifyTree") and @hasDecl(A, "finishTree") and @hasField(A.Draft, "tree");
             const stochastic_on: bool = if (has_stochastic_draft)
                 spec_commit.stochasticSpecEligible(self.sampling) and
                     (if (comptime @hasDecl(A, "stochasticDraftEnabled")) A.stochasticDraftEnabled() else true)
+            else
+                false;
+            const tree_eligible: bool = if (comptime has_tree_verify)
+                constraint == null and
+                    sampler.isGreedyTemperature(self.sampling.temperature) and
+                    !sampler.penaltyActive(self.sampling) and
+                    !stochastic_on and
+                    copied == 0
             else
                 false;
             const stochastic_base_root: u64 = if (stochastic_on)
@@ -557,6 +566,11 @@ pub fn Rounds(comptime A: type) type {
                             break :blk try A.draftMeasuredSampled(xfm, &self.ctx, t1, lim, self.sampling, stochastic_round_root, stochastic_draw_base, meter);
                         }
                     }
+                    if (comptime has_tree_verify and @hasDecl(A, "draftMeasuredTree")) {
+                        if (tree_eligible) {
+                            break :blk try A.draftMeasuredTree(xfm, &self.ctx, t1, lim, meter);
+                        }
+                    }
                     break :blk try A.draftMeasured(xfm, &self.ctx, t1, lim, meter);
                 } else try A.draft(xfm, &self.ctx, t1);
                 block_len = block.?.ids.len;
@@ -566,12 +580,24 @@ pub fn Rounds(comptime A: type) type {
             }
             const draft_ns = timer.read();
             timer.reset();
-            if (forced) |f| if (f > block_len) for (block_len..f) |i| {
-                ids_buf[i] = ids_buf[block_len - 1];
-            };
+            const TreeMetaTy = if (has_tree_verify) ?@TypeOf(@as(A.Draft, undefined).tree) else ?void;
+            var tree_meta: TreeMetaTy = if (comptime has_tree_verify)
+                (if (tree_eligible and block != null and block.?.tree.isActive() and !block.?.tree.isLinear()) block.?.tree else null)
+            else
+                null;
+            if (tree_meta == null) {
+                if (forced) |f| if (f > block_len) for (block_len..f) |i| {
+                    ids_buf[i] = ids_buf[block_len - 1];
+                };
+            }
             // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed,
             // and adaptive selection never exceeds the initialized entries in `ids_buf[0..block_len]`.
-            const stage_rows: usize = if (forced) |f| f else @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
+            const stage_rows: usize = if (comptime has_tree_verify) blk_sr: {
+                if (tree_meta) |tm| {
+                    break :blk_sr if (forced) |f| @min(f, block_len) else @min(policy.treeRows(tm.parent[0..block_len], conf_buf[0 .. block_len - 1]), block_len);
+                }
+                break :blk_sr if (forced) |f| f else @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
+            } else if (forced) |f| f else @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
             var wanted: usize = stage_rows;
             var stage_conf_len: usize = block_len - 1;
             var blind_replaced: bool = false;
@@ -582,14 +608,46 @@ pub fn Rounds(comptime A: type) type {
                     wanted = assist.rows;
                     stage_conf_len = assist.neural_drafts;
                     blind_replaced = assist.replaced;
-                } else {
+                    if (comptime has_tree_verify) tree_meta = null;
+                } else if (tree_meta == null) {
                     wanted = try extendStageWithRoom(self, allocator, &ids_buf, stage_rows, block_len, think_room);
                     if (wanted > stage_rows) stage_conf_len = @min(block_len - 1, stage_rows - 1);
                 }
             }
-            const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
-            var rows: usize = drafterRowsForRoom(mtp_plan.rowsThroughId(turn, self.drafter_round_ends_at), think_room);
-            if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
+            var max_tree_commit: usize = self.max_tokens -| self.completion_tokens;
+            if (think_room) |tr| max_tree_commit = @min(max_tree_commit, @max(@as(usize, 1), tr));
+            var rows: usize = undefined;
+            if (comptime has_tree_verify) {
+                if (tree_meta) |tm| {
+                    const t1_stops = std.mem.indexOfScalar(u32, self.eos_token_ids, t1) != null or
+                        (self.drafter_round_ends_at != null and t1 == self.drafter_round_ends_at.?) or
+                        max_tree_commit <= 1;
+                    if (t1_stops) {
+                        rows = 1;
+                        tree_meta = null;
+                    } else {
+                        rows = @min(wanted, tm.len);
+                        if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
+                        const tr_cut = tm.truncated(rows);
+                        if (tr_cut.isLinear()) {
+                            tree_meta = null;
+                            const turn_lin = ids_buf[0..roundRows(self, &ids_buf, rows)];
+                            rows = drafterRowsForRoom(mtp_plan.rowsThroughId(turn_lin, self.drafter_round_ends_at), think_room);
+                            if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
+                        } else {
+                            tree_meta = tr_cut;
+                        }
+                    }
+                } else {
+                    const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
+                    rows = drafterRowsForRoom(mtp_plan.rowsThroughId(turn, self.drafter_round_ends_at), think_room);
+                    if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
+                }
+            } else {
+                const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
+                rows = drafterRowsForRoom(mtp_plan.rowsThroughId(turn, self.drafter_round_ends_at), think_room);
+                if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
+            }
             const vocab: usize = A.vocab(xfm);
             var rows_masked = false;
             if (constraint) |c| {
@@ -628,6 +686,11 @@ pub fn Rounds(comptime A: type) type {
                 errdefer if (comptime @hasDecl(A, "endLookupVerify")) {
                     if (lookup_verify_active) _ = A.endLookupVerify(xfm, rows);
                 };
+                if (comptime has_tree_verify) {
+                    if (tree_meta) |tm| {
+                        break :blk_lg try A.verifyTree(xfm, &self.ctx, ids_buf[0..rows], tm);
+                    }
+                }
                 const out_lg = if (comptime @hasDecl(A, "verifyPlain"))
                     if (next_plain) try A.verifyPlain(xfm, &self.ctx, ids_buf[0]) else try A.verify(xfm, &self.ctx, ids_buf[0..rows])
                 else
@@ -642,7 +705,25 @@ pub fn Rounds(comptime A: type) type {
             // An arch whose open verify holds state until `finish` gives it up if the round fails before then.
             var finished = false;
             errdefer if (!finished) if (comptime @hasDecl(A, "abort")) A.abort(xfm, &self.ctx);
-            const verdict = if (comptime has_stochastic_draft) blk_v: {
+            var tree_verdict: ?TreeVerdict = null;
+            const verdict: Verdict = if (comptime has_tree_verify) blk_tv: {
+                if (tree_meta) |tm| {
+                    const tv = try sampleTreeVerdict(self, logits, ids_buf[0..rows], tm.parent[0..rows], max_tree_commit);
+                    tree_verdict = tv;
+                    break :blk_tv .{ .accepted = tv.accepted, .pending = tv.pending };
+                }
+                if (comptime has_stochastic_draft) {
+                    const draft_gpu: mlx.mlx_array = if (comptime @hasField(A.Draft, "logits_gpu"))
+                        (if (block) |b| b.logits_gpu else mlx.mlx_array_new())
+                    else
+                        mlx.mlx_array_new();
+                    const has_draft_q = block != null and (draft_gpu.ctx != null or block.?.logits.len > 0);
+                    if (stochastic_on and !rows_masked and has_draft_q and mlx.mlx_array_dtype(logits) == .float32) {
+                        break :blk_tv try sampleRejectionVerdict(self, allocator, logits, ids_buf[0..rows], block.?.logits, draft_gpu, vocab, stochastic_round_root, stochastic_draw_base);
+                    }
+                }
+                break :blk_tv try sampleVerdictBounded(self, logits, ids_buf[0..rows], exact_rows, if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
+            } else if (comptime has_stochastic_draft) blk_v: {
                 const draft_gpu: mlx.mlx_array = if (comptime @hasField(A.Draft, "logits_gpu"))
                     (if (block) |b| b.logits_gpu else mlx.mlx_array_new())
                 else
@@ -656,13 +737,24 @@ pub fn Rounds(comptime A: type) type {
             const accepted = verdict.accepted;
             const pending = verdict.pending;
             if (meter) |m| m.mark(.verdict);
-            try A.finish(xfm, &self.ctx, accepted);
+            if (comptime has_tree_verify) {
+                if (tree_verdict) |tv| {
+                    try A.finishTree(xfm, &self.ctx, tv.path[0..tv.path_len]);
+                } else {
+                    try A.finish(xfm, &self.ctx, accepted);
+                }
+            } else {
+                try A.finish(xfm, &self.ctx, accepted);
+            }
             finished = true;
             const verify_ns = timer.read();
             if (meter) |m| m.mark(.finish);
 
             const n_commit: usize = 1 + accepted;
-            const tokens = try allocator.dupe(u32, ids_buf[0..n_commit]);
+            const tokens = if (tree_verdict) |tv|
+                try allocator.dupe(u32, tv.tokens[0..tv.path_len])
+            else
+                try allocator.dupe(u32, ids_buf[0..n_commit]);
             errdefer allocator.free(tokens);
             if (constraint) |c| for (tokens, self.generated_ids.items.len..) |t, index| try drafterObserve(self, c, index, t);
             try self.generated_ids.appendSlice(allocator, tokens);
@@ -703,7 +795,16 @@ pub fn Rounds(comptime A: type) type {
                 if (lookup_mode and self.spec_cost_solo and !epoch_moved) lookup_spec.observeRoundEx(lookup_pick, rows, exact_rows, accepted, draft_ms + verify_ms);
                 if (epoch_moved) {
                     if (!copy_round and block != null) {
-                        policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);
+                        if (comptime has_tree_verify) {
+                            if (tree_meta) |tm| {
+                                const tv = tree_verdict.?;
+                                policy.observeGroupedTreeRound(tm.parent[0..rows], conf_buf[0..stage_conf_len], @intCast(rows), tv.path[0..tv.path_len]);
+                            } else {
+                                policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);
+                            }
+                        } else {
+                            policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);
+                        }
                     }
                 } else if (copy_round) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
@@ -711,7 +812,16 @@ pub fn Rounds(comptime A: type) type {
                 } else {
                     const pld_extended = rows > 1 + stage_conf_len;
                     if (!pld_extended) self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
-                    if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
+                    if (block == null)
+                        policy.observePlain(verify_ms)
+                    else if (comptime has_tree_verify) blk_obs: {
+                        if (tree_meta) |tm| {
+                            const tv = tree_verdict.?;
+                            policy.observeTreeRound(tm.parent[0..rows], conf_buf[0..stage_conf_len], @intCast(rows), tv.path[0..tv.path_len], draft_ms, verify_ms);
+                            break :blk_obs;
+                        }
+                        policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
+                    } else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
                 }
             }
             if (meter) |m| {
@@ -900,6 +1010,14 @@ pub fn Rounds(comptime A: type) type {
 
         pub const Verdict = struct { accepted: u32, pending: u32 };
 
+        pub const TreeVerdict = struct {
+            accepted: u32,
+            pending: u32,
+            path_len: u8,
+            path: [max_drafts + 1]u32,
+            tokens: [max_drafts + 1]u32,
+        };
+
         pub const Streams = struct { ops: mlx.mlx_stream, greedy: mlx.mlx_stream, draws: mlx.mlx_stream };
 
         /// What a verify block's verdict reads: its rows' logits `[1, rows, vocab]` and ids (`[t1, drafts...]`), the
@@ -946,6 +1064,42 @@ pub fn Rounds(comptime A: type) type {
             };
             try run.end();
             if (!sampler.isGreedyTemperature(self.sampling.temperature)) self.sampling.draw +%= v.accepted + 1;
+            return v;
+        }
+
+        pub fn sampleTreeVerdict(
+            self: *Generator,
+            logits: mlx.mlx_array,
+            ids: []const u32,
+            parents: []const u8,
+            max_commit: usize,
+        ) !TreeVerdict {
+            const xfm = self.xfm;
+            const streams: Streams = .{ .ops = xfm.outStream(), .greedy = A.verdictStream(xfm, xfm.outStream()), .draws = A.verdictStream(xfm, xfm.s) };
+            const in: VerdictIn = .{ .logits = logits, .ids = ids, .exact_rows = ids.len, .sampling = self.sampling, .committed = null, .counter = &self.seen_counter, .masks = null, .streams = streams };
+            if (mlx.mlx_array_dtype(logits) == .uint32 and mlx.mlx_array_ndim(logits) == 1) {
+                var lv = try verdictBegin(in);
+                defer lv.deinit();
+                try mlx.check(mlx.mlx_array_eval(lv.lazy()));
+                return lv.readTree(ids, parents, max_commit, self.eos_token_ids, self.drafter_round_ends_at, self.consecutive_pad);
+            }
+            const run = try arch_cooler.beginSample(self.xfm, in.mix());
+            const v = blk: {
+                var lv = verdictBegin(in) catch |e| {
+                    run.fail();
+                    return e;
+                };
+                defer lv.deinit();
+                mlx.check(mlx.mlx_array_eval(lv.lazy())) catch |e| {
+                    run.fail();
+                    return e;
+                };
+                break :blk lv.readTree(ids, parents, max_commit, self.eos_token_ids, self.drafter_round_ends_at, self.consecutive_pad) catch |e| {
+                    run.fail();
+                    return e;
+                };
+            };
+            try run.end();
             return v;
         }
 
@@ -1112,6 +1266,73 @@ pub fn Rounds(comptime A: type) type {
                 const drawn = try mlx.hostResult(i32, self.draws, self.vocab);
                 while (accepted < drafts.len and @as(u32, @intCast(drawn[accepted])) == drafts[accepted]) accepted += 1;
                 return .{ .accepted = accepted, .pending = @intCast(drawn[accepted]) };
+            }
+
+            pub fn readTree(
+                self: *const LazyVerdict,
+                ids: []const u32,
+                parents: []const u8,
+                max_commit: usize,
+                eos_ids: []const u32,
+                ends_at: ?u32,
+                consecutive_pad: u32,
+            ) !TreeVerdict {
+                if (!self.greedy or ids.len == 0 or ids.len > max_drafts + 1 or parents.len != ids.len or self.rows < ids.len) {
+                    return error.SpecDecodeUnsupported;
+                }
+                const pre_best: ?[]const u32 = if (self.pre_picked.ctx != null) try mlx.hostResult(u32, self.pre_picked, null) else null;
+                const arg_best: ?[]const i32 = if (pre_best == null) try self.verified.?.result(self.rows, self.vocab) else null;
+                const bestAt = struct {
+                    fn get(pb: ?[]const u32, ab: ?[]const i32, row: usize) u32 {
+                        return if (pb) |p| p[row] else @intCast(ab.?[row]);
+                    }
+                }.get;
+
+                var out: TreeVerdict = .{
+                    .accepted = 0,
+                    .pending = 0,
+                    .path_len = 1,
+                    .path = @splat(0),
+                    .tokens = @splat(0),
+                };
+                out.path[0] = 0;
+                out.tokens[0] = ids[0];
+                var cur: usize = 0;
+                var cur_pad: u32 = consecutive_pad;
+                const lim = @max(@as(usize, 1), @min(max_commit, ids.len));
+                while (true) {
+                    const pred = bestAt(pre_best, arg_best, cur);
+                    if (out.path_len >= lim) {
+                        out.pending = pred;
+                        break;
+                    }
+                    if (pred == 0 and cur_pad +| 1 >= spec_commit_core.CONSECUTIVE_PAD_LIMIT) {
+                        out.pending = pred;
+                        break;
+                    }
+                    var matched: ?usize = null;
+                    for (cur + 1..ids.len) |c| {
+                        if (parents[c] == cur and ids[c] == pred) {
+                            matched = c;
+                            break;
+                        }
+                    }
+                    const child = matched orelse {
+                        out.pending = pred;
+                        break;
+                    };
+                    out.path[out.path_len] = @intCast(child);
+                    out.tokens[out.path_len] = pred;
+                    out.path_len += 1;
+                    cur_pad = if (pred == 0) cur_pad +| 1 else 0;
+                    cur = child;
+                    if (std.mem.indexOfScalar(u32, eos_ids, pred) != null or (ends_at != null and pred == ends_at.?)) {
+                        out.pending = bestAt(pre_best, arg_best, cur);
+                        break;
+                    }
+                }
+                out.accepted = @as(u32, out.path_len) - 1;
+                return out;
             }
         };
 

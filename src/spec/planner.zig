@@ -336,6 +336,85 @@ pub const SoloPolicy = struct {
         return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
     }
 
+    /// Optimal verify row count for a topological speculative tree (`parents[0] = 0`, `parents[k] < k`),
+    /// where `conf[k - 1]` is the log-odds conditional probability of node `k` given its parent.
+    pub fn treeRows(self: *const SoloPolicy, parents: []const u8, conf: []const f32) u32 {
+        const n_nodes = @min(parents.len, @min(conf.len + 1, @as(usize, MAX_ROWS)));
+        const max_nodes = @min(n_nodes, @as(usize, self.range.max_rows));
+        if (max_nodes <= 1) return std.math.clamp(@as(u32, 1), self.range.min_rows, self.range.max_rows);
+        const split_tail = !self.isStreamedCost();
+        var tokens: [MAX_ROWS + 1]f32 = undefined;
+        var path_p: [MAX_ROWS]f32 = undefined;
+        tokens[1] = 1.0;
+        path_p[0] = 1.0;
+        for (1..max_nodes) |k| {
+            const p_idx: usize = parents[k];
+            const cal = if (p_idx == 0 or !split_tail) &self.calib else &self.calib_tail;
+            const own = cal.probability(sigmoidF32(conf[k - 1]));
+            path_p[k] = (if (own >= 0) @min(own, 1.0) else 0.0) * (if (p_idx < k) path_p[p_idx] else 0.0);
+            tokens[k + 1] = tokens[k] + path_p[k];
+        }
+        const costs = self.cost.costs();
+        const tie: f32 = if (!self.isStreamedCost() and self.cost.step_ms <= 0.5) 0.002 else ROW_TIE;
+        var best: f32 = 0.0;
+        for (1..max_nodes + 1) |r| best = @max(best, tokens[r] / costs[r]);
+        var chosen: u32 = 1;
+        for (1..max_nodes + 1) |r| {
+            if (tokens[r] / costs[r] >= best * (1.0 - tie)) {
+                chosen = @intCast(r);
+                break;
+            }
+        }
+        if (chosen == 1 and max_nodes >= 2) {
+            const r1 = 1.0 / costs[1];
+            const r2 = tokens[2] / costs[2];
+            if (r2 > r1) chosen = 2;
+        }
+        return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
+    }
+
+    fn observeTreeCalib(self: *SoloPolicy, parents: []const u8, p: []const f32, verified: u32, accepted_path: []const u32) void {
+        const n_nodes = @min(@as(usize, verified), @min(parents.len, @min(p.len + 1, @as(usize, MAX_ROWS))));
+        var on_path: [MAX_ROWS]bool = @splat(false);
+        for (accepted_path) |row| {
+            if (row < n_nodes) on_path[row] = true;
+        }
+        const split_tail = !self.isStreamedCost();
+        for (1..n_nodes) |row| {
+            const p_idx: usize = parents[row];
+            if (p_idx < row and on_path[p_idx]) {
+                const cal = if (p_idx == 0 or !split_tail) &self.calib else &self.calib_tail;
+                cal.observe(p[row - 1], on_path[row]);
+            }
+        }
+    }
+
+    pub fn observeGroupedTreeRound(self: *SoloPolicy, parents: []const u8, conf: []const f32, verified: u32, accepted_path: []const u32) void {
+        var p: [MAX_DRAFTS]f32 = undefined;
+        const n: usize = @min(conf.len, p.len);
+        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
+        const accepted: u32 = @intCast(accepted_path.len -| 1);
+        self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
+        self.updateDraftLadder(accepted, true);
+        if (verified > 1) self.observeTreeCalib(parents, p[0..n], verified, accepted_path);
+    }
+
+    pub fn observeTreeRound(self: *SoloPolicy, parents: []const u8, conf: []const f32, verified: u32, accepted_path: []const u32, draft_ms: f32, verify_ms: f32) void {
+        self.observeGroupedTreeRound(parents, conf, verified, accepted_path);
+        const accepted: u32 = @intCast(accepted_path.len -| 1);
+        if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured) {
+            self.cost.observeDraftOnly(draft_ms);
+        } else {
+            self.cost.observeRound(verified, verify_ms, draft_ms);
+        }
+        const round_ms: f32 = draft_ms + verify_ms;
+        const backoff_ref: ?f32 = if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured)
+            null
+        else
+            self.cost.streamed_backoff_ms orelse self.cost.plain_ms;
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, backoff_ref);
+    }
+
     fn observeCalib(self: *SoloPolicy, p: []const f32, drafts: u32, accepted: u32) void {
         const m: usize = @min(@min(drafts, p.len), MAX_DRAFTS);
         const split_tail = !self.isStreamedCost();

@@ -7,6 +7,7 @@ const cfg = @import("glimmer_config.zig");
 const types = @import("glimmer_types.zig");
 const state = @import("glimmer_state.zig");
 const weights_mod = @import("glimmer_weights.zig");
+const attn = @import("glimmer_attn.zig");
 const fwd = @import("glimmer_forward.zig");
 const dflash2 = @import("glimmer_dflash2.zig");
 
@@ -255,6 +256,14 @@ pub const Model = struct {
     }
 
     pub fn draftBlock(self: *Model, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) !types.Draft {
+        return self.draftBlockInternal(r, t1, limit, temp, seed, false);
+    }
+
+    pub fn draftBlockTree(self: *Model, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) !types.Draft {
+        return self.draftBlockInternal(r, t1, limit, temp, seed, temp <= 0.0);
+    }
+
+    fn draftBlockInternal(self: *Model, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64, build_tree: bool) !types.Draft {
         const df = self.drafter orelse return error.GlimmerDrafterMissing;
         if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
         const scope = api.enter(self.s);
@@ -281,6 +290,8 @@ pub const Model = struct {
                 .temperature = temp,
                 .random = if (temp > 0.0) prng.random() else null,
                 .return_logits = false,
+                .build_tree = build_tree,
+                .tree_temp = dflash2.default_tree_temp,
             },
         );
         defer res.deinit(self.allocator);
@@ -300,6 +311,7 @@ pub const Model = struct {
             .allocator = self.allocator,
             .ids = ids_out,
             .conf = conf_out,
+            .tree = res.tree,
         };
     }
 
@@ -410,6 +422,16 @@ pub const Model = struct {
     }
 
     pub fn verifyBlock(self: *Model, r: *Request, ids: []const u32) !Arr {
+        return self.verifyInternal(r, ids, null);
+    }
+
+    pub fn verifyTree(self: *Model, r: *Request, ids: []const u32, tree: types.TreeMeta) !Arr {
+        try tree.validate();
+        if (ids.len != tree.len) return error.InvalidGlimmerTree;
+        return self.verifyInternal(r, ids, tree);
+    }
+
+    fn verifyInternal(self: *Model, r: *Request, ids: []const u32, tree: ?types.TreeMeta) !Arr {
         const scope = api.enter(self.s);
         defer scope.end();
         if (ids.len == 0 or ids.len > types.dflash2_max_block) return error.InvalidGlimmerInput;
@@ -441,6 +463,7 @@ pub const Model = struct {
             .mode = .logits,
             .all_logits = true,
             .taps = tap_opt,
+            .tree = tree,
         });
         defer api.free(logits_2d);
         const lsh = api.getShape(logits_2d);
@@ -470,6 +493,54 @@ pub const Model = struct {
         }
 
         // O(1) target rollback: 13 Global NoPE caches are linear and 39 SWA-2048 rings carry 512 slack rows (>> 16).
+        r.cache.pos = start_pos + keep;
+        r.clearVerify();
+    }
+
+    /// Finishes a speculative tree verify frame along strictly increasing `path` (`path[0] == 0`),
+    /// compacting non-contiguous SWA/Global KV slots into `[start_pos, start_pos + path.len)` and
+    /// gathering exact accepted taps for DFlash-2 ingestion. Skips compaction when `path` is contiguous.
+    pub fn finishVerifyTree(self: *Model, r: *Request, path: []const u32) !void {
+        const scope = api.enter(self.s);
+        defer scope.end();
+        const start_pos = r.verify_start_pos orelse return error.GlimmerVerifyNotOpen;
+        const verified = r.cache.pos -| start_pos;
+        const keep = path.len;
+        if (keep == 0 or keep > verified or keep > types.dflash2_max_block or path[0] != 0) return error.InvalidGlimmerInput;
+
+        var need_compact = false;
+        for (1..keep) |i| {
+            if (path[i] <= path[i - 1] or path[i] >= verified) return error.InvalidGlimmerInput;
+            if (path[i] != @as(u32, @intCast(i))) need_compact = true;
+        }
+        if (!need_compact) {
+            return self.finishVerify(r, keep - 1);
+        }
+
+        // Compact target KV slots `start_pos + path[i] -> start_pos + i` (only touches slots >= start_pos,
+        // so `0..start_pos-1` stays untouched if a subsequent step fails and caller calls `abortVerify`).
+        for (r.cache.swaSlice()) |swa_c| {
+            try attn.compactKv(swa_c, start_pos, r.spec.ring_cap, path);
+        }
+        for (r.cache.globalSlice()) |glob_c| {
+            try attn.compactKv(glob_c, start_pos, 0, path);
+        }
+
+        if (self.drafter != null and r.verify_tap_count > 0) {
+            const idx_arr = try api.newData(path.ptr, &.{@intCast(keep)}, .uint32);
+            defer api.free(idx_arr);
+            var kept_taps: [types.max_tap_layers]Arr = @splat(api.none);
+            defer for (kept_taps[0..r.verify_tap_count]) |a| api.free(a);
+            var o: @import("../tensor_ops.zig").Ops = .{ .s = self.s };
+            defer o.deinit();
+            for (0..r.verify_tap_count) |i| {
+                const full_t = r.verify_taps[i];
+                if (full_t.ctx == null) return error.GlimmerVerifyNotOpen;
+                kept_taps[i] = try o.result(try o.take(full_t, idx_arr, 0));
+            }
+            try self.ingestTapsFor(r, start_pos, kept_taps[0..r.verify_tap_count]);
+        }
+
         r.cache.pos = start_pos + keep;
         r.clearVerify();
     }
@@ -593,7 +664,7 @@ pub const Model = struct {
         defer api.free(emb);
 
         const groups = [_]Group{.{ .req = req, .rows = t_len }};
-        const h = try fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, &groups, emb, opts.taps);
+        const h = try fwd.forwardGroupsRawTree(self.allocator, self.s, &self.config, &self.weights, &groups, emb, opts.taps, opts.tree);
         defer api.free(h);
 
         // Compute output BEFORE advancing `req.cache.pos` so an `lmHead` failure never desyncs
@@ -1097,6 +1168,85 @@ test "glimmer_model: DFlash-2 verifyPlain/finishVerify/abortVerify rollback, log
     defer draft_after_reset.deinit();
     try testing.expectEqual(@as(usize, 3), draft_after_reset.ids.len);
     try testing.expectEqual(@as(u32, 2), box1.state.abs_pos);
+
+    // 8. End-to-end speculative tree verify + non-contiguous KV/tap compaction matches serial token-by-token forward!
+    {
+        var r_ser = Request.initFor(&g_c, .sym_i8_gs16);
+        defer r_ser.deinit();
+        var r_tree = Request.initFor(&g_c, .sym_i8_gs16);
+        defer r_tree.deinit();
+        try r_ser.reserve(64);
+        try r_tree.reserve(64);
+
+        const prefix = [_]u32{ 1, 10, 20, 30 };
+        const p_emb = try m.embedNormed(&prefix, null);
+        defer api.free(p_emb);
+        for ([_]*Request{ &r_ser, &r_tree }) |req| {
+            const g_p = [_]Group{.{ .req = req, .rows = prefix.len }};
+            const ph = try m.forwardGroupsAutoTaps(&g_p, p_emb);
+            defer api.free(ph);
+            try req.cache.advance(prefix.len);
+        }
+
+        // Branching 6-node tree: 0 -> {1, 3}; 1 -> {2}; 3 -> {4}; 4 -> {5}. Accept non-contiguous branch [0, 3, 4, 5]!
+        var tree: types.TreeMeta = .{ .len = 6 };
+        const parents = [_]u8{ 0, 0, 1, 0, 3, 4 };
+        tree.parent[0] = 0;
+        tree.depth[0] = 0;
+        tree.anc_mask[0] = 1;
+        for (1..tree.len) |i| {
+            tree.parent[i] = parents[i];
+            tree.depth[i] = tree.depth[parents[i]] + 1;
+            tree.anc_mask[i] = tree.anc_mask[parents[i]] | (@as(u16, 1) << @intCast(i));
+        }
+        try tree.validate();
+        const tree_ids = [_]u32{ 5, 11, 12, 13, 14, 15 };
+        const accept_path = [_]u32{ 0, 3, 4, 5 };
+        const accept_toks = [_]u32{ 5, 13, 14, 15 };
+
+        const tree_logits = try m.verifyTree(&r_tree, &tree_ids, tree);
+        defer api.free(tree_logits);
+        const tl_data = try al.dupe(f32, try api.data(f32, tree_logits));
+        defer al.free(tl_data);
+
+        // Run identical serial steps on `r_ser` (including DFlash-2 tap ingestion) and compare every accepted row's logits.
+        const vocab: usize = 320;
+        for (accept_toks, accept_path) |tok, row_idx| {
+            const ser_l = try m.verifyPlain(&r_ser, tok);
+            defer api.free(ser_l);
+            const sl_data = try api.data(f32, ser_l);
+            const got_row = tl_data[row_idx * vocab ..][0..vocab];
+            var max_diff: f32 = 0.0;
+            for (sl_data, got_row) |sv, gv| max_diff = @max(max_diff, @abs(sv - gv));
+            try testing.expect(max_diff < 5e-3);
+            try m.finishVerify(&r_ser, 0);
+        }
+
+        // Compact `r_tree` along `[0, 3, 4, 5]` and verify subsequent target forward + DFlash-2 draft parity!
+        try m.finishVerifyTree(&r_tree, &accept_path);
+        try testing.expectEqual(r_ser.cache.pos, r_tree.cache.pos);
+        const bs_ser: *DFlash2Box = @ptrCast(@alignCast(r_ser.dflash.?));
+        const bs_tree: *DFlash2Box = @ptrCast(@alignCast(r_tree.dflash.?));
+        try testing.expectEqual(bs_ser.state.abs_pos, bs_tree.state.abs_pos);
+
+        const next_ser = try m.verifyPlain(&r_ser, 42);
+        defer api.free(next_ser);
+        const next_tree = try m.verifyPlain(&r_tree, 42);
+        defer api.free(next_tree);
+        const ns_data = try api.data(f32, next_ser);
+        const nt_data = try api.data(f32, next_tree);
+        var next_diff: f32 = 0.0;
+        for (ns_data, nt_data) |sv, gv| next_diff = @max(next_diff, @abs(sv - gv));
+        try testing.expect(next_diff < 5e-3);
+        try m.finishVerify(&r_ser, 0);
+        try m.finishVerify(&r_tree, 0);
+
+        var d_ser = try m.draftBlock(&r_ser, 43, 3, 0.0, null);
+        defer d_ser.deinit();
+        var d_tree = try m.draftBlock(&r_tree, 43, 3, 0.0, null);
+        defer d_tree.deinit();
+        try testing.expectEqualSlices(u32, d_ser.ids, d_tree.ids);
+    }
 }
 
 test "glimmer_model: host contracts for 0-SWA Request.initFor cache.spec and mlx-vlm language_model.lm_head isTextKey" {

@@ -24,12 +24,66 @@ pub const dflash2_max_block: usize = 16;
 pub const dflash2_max_drafts: usize = dflash2_max_block - 1;
 pub const dflash2_max_rows: u8 = @intCast(dflash2_max_block);
 
+/// Compact host-safe topological speculative tree descriptor (`len <= dflash2_max_block = 16`).
+/// Node 0 is always the anchor token `t1` (`parent[0] = 0`, `depth[0] = 0`, `anc_mask[0] = 1`).
+/// Every draft node `i in 1..len-1` satisfies `parent[i] < i`, `depth[i] = depth[parent[i]] + 1`,
+/// and `anc_mask[i] = anc_mask[parent[i]] | (1 << i)`.
+pub const TreeMeta = struct {
+    len: u8 = 0,
+    parent: [dflash2_max_block]u8 = @splat(0),
+    depth: [dflash2_max_block]u8 = @splat(0),
+    anc_mask: [dflash2_max_block]u16 = @splat(0),
+
+    pub fn linear(len: usize) TreeMeta {
+        var t: TreeMeta = .{ .len = @intCast(@min(len, dflash2_max_block)) };
+        for (0..t.len) |i| {
+            t.parent[i] = if (i == 0) 0 else @intCast(i - 1);
+            t.depth[i] = @intCast(i);
+            t.anc_mask[i] = @intCast((@as(u32, 1) << @intCast(i + 1)) - 1);
+        }
+        return t;
+    }
+
+    pub fn isActive(self: TreeMeta) bool {
+        return self.len >= 2;
+    }
+
+    pub fn isLinear(self: TreeMeta) bool {
+        if (self.len <= 1) return true;
+        for (1..self.len) |i| {
+            if (self.parent[i] != @as(u8, @intCast(i - 1))) return false;
+        }
+        return true;
+    }
+
+    /// Truncates the tree to its first `new_len` nodes (valid because `parent[i] < i`).
+    pub fn truncated(self: TreeMeta, new_len: usize) TreeMeta {
+        var out = self;
+        out.len = @intCast(@min(new_len, self.len));
+        return out;
+    }
+
+    /// Validates topological invariants (`len in 1..16`, root 0, `parent[i] < i`, consistent `depth` and `anc_mask`).
+    pub fn validate(self: TreeMeta) !void {
+        if (self.len == 0 or self.len > dflash2_max_block) return error.InvalidGlimmerTree;
+        if (self.parent[0] != 0 or self.depth[0] != 0 or self.anc_mask[0] != 1) return error.InvalidGlimmerTree;
+        for (1..self.len) |i| {
+            const p = self.parent[i];
+            if (p >= i) return error.InvalidGlimmerTree;
+            if (self.depth[i] != self.depth[p] + 1) return error.InvalidGlimmerTree;
+            const want_mask: u16 = self.anc_mask[p] | (@as(u16, 1) << @intCast(i));
+            if (self.anc_mask[i] != want_mask) return error.InvalidGlimmerTree;
+        }
+    }
+};
+
 /// Pure-host block draft result passed between `glimmer_forward.o` and `drafter_round.Rounds`.
 pub const Draft = struct {
     allocator: std.mem.Allocator,
     ids: []u32,
     conf: []f32,
     logits: []f32 = &.{},
+    tree: TreeMeta = .{},
 
     pub fn deinit(self: *Draft) void {
         self.allocator.free(self.ids);
@@ -282,6 +336,7 @@ pub const ForwardOpts = struct {
     skip_softcap: bool = false,
     vision: ?VisionInput = null,
     taps: ?TapSpec = null,
+    tree: ?TreeMeta = null,
 };
 
 pub fn bytes(a: Arr) u64 {

@@ -1,7 +1,7 @@
 //! Pure-MSL kernel specifications for Muse-Glimmer-1.5 (`sushi.metallib`).
 //! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
 //!
-//! All 15 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
+//! All 16 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
 //! (max `5,184 B` in `sushi_glimmer_attn_nax`).
 const custom = @import("../tensor/metallib_custom.zig");
 const KernelSpec = custom.KernelSpec;
@@ -519,6 +519,7 @@ const attn_nax_header =
 // 128 threads/TG (4 SGs x 32 dims = 128), 5,184 B TG SRAM (<= 8,192 B, 4+ TG/slice on Apple10).
 // Native bfloat Q/K/V/P eliminates QSAFE, V_SHIFT, and BF16->FP32->clamp->FP16 conversions (+1.14x–1.72x on BF16).
 // meta[6]: { p0, window_size (0 for global), ring_cap (0 for global), num_splits, hkv, out_row_off }
+// When HAS_TREE_MASK=true, meta[39] appends: meta[6]=tree_len, meta[7..23]=anc_mask[0..16], meta[23..39]=depth[0..16].
 
 pub const attn_nax_spec: KernelSpec = .{
     .name = "sushi_glimmer_attn_nax",
@@ -531,6 +532,7 @@ pub const attn_nax_spec: KernelSpec = .{
         .{ .name = "IS_SWA", .kind = .fc_bool },
         .{ .name = "SPLIT_K", .kind = .fc_bool },
         .{ .name = "HAS_GATE", .kind = .fc_bool },
+        .{ .name = "HAS_TREE_MASK", .kind = .fc_bool },
     },
     .source =
     \\constexpr uint BD = 128u;
@@ -548,6 +550,8 @@ pub const attn_nax_spec: KernelSpec = .{
     \\uint seg_len;
     \\uint abs_start;
     \\uint ring_cap;
+    \\uint tree_mask = 0u;
+    \\uint tree_p0 = 0u;
     \\const device uchar* cache_h;
     \\size_t row_bytes;
     \\uint gqa_init;
@@ -564,9 +568,14 @@ pub const attn_nax_spec: KernelSpec = .{
     \\    const uint tg_x = threadgroup_position_in_grid.x;
     \\    const uint hk = SPLIT_K ? (tg_x / num_splits) : tg_x;
     \\    const uint sp = SPLIT_K ? (tg_x % num_splits) : 0u;
-    \\    const int p_cur = p0 + int(t_row);
+    \\    const int p_cur = HAS_TREE_MASK ? (p0 + meta[23u + t_row]) : (p0 + int(t_row));
     \\    const int k_start = (IS_SWA && win > 0) ? max(0, p_cur + 1 - win) : 0;
-    \\    const int k_total = p_cur + 1 - k_start;
+    \\    const int k_end = HAS_TREE_MASK ? (p0 + int(t_row) + 1) : (p_cur + 1);
+    \\    const int k_total = k_end - k_start;
+    \\    if (HAS_TREE_MASK) {
+    \\        tree_mask = uint(meta[7u + t_row]);
+    \\        tree_p0 = uint(p0);
+    \\    }
     \\    const uint chunk = SPLIT_K ? ((uint(k_total) + num_splits - 1u) / num_splits) : uint(k_total);
     \\    const uint lo_rel = SPLIT_K ? (sp * chunk) : 0u;
     \\    const uint hi_rel = SPLIT_K ? min(uint(k_total), lo_rel + chunk) : uint(k_total);
@@ -675,8 +684,15 @@ pub const attn_nax_spec: KernelSpec = .{
     \\            const uint idx = h * 16u + sub + k2 * 8u;
     \\            const float dot = (qk_scratch[idx] + qk_scratch[256u + idx])
     \\                            + (qk_scratch[512u + idx] + qk_scratch[768u + idx]);
-    \\            score[aa * 2u + k2] = (all_in || b + aa * 16u + sub + k2 * 8u < seg_len)
-    \\                ? (dot * ATTN_SCALE_LOG2E) : -INFINITY;
+    \\            const uint rel_k = b + aa * 16u + sub + k2 * 8u;
+    \\            bool valid = all_in || (rel_k < seg_len);
+    \\            if (HAS_TREE_MASK && valid) {
+    \\                const uint abs_k = (abs_start - r) + rel_k;
+    \\                if (abs_k >= tree_p0) {
+    \\                    valid = ((tree_mask >> (abs_k - tree_p0)) & 1u) != 0u;
+    \\                }
+    \\            }
+    \\            score[aa * 2u + k2] = valid ? (dot * ATTN_SCALE_LOG2E) : -INFINITY;
     \\        }
     \\        if (aa == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
@@ -714,26 +730,29 @@ pub const attn_nax_spec: KernelSpec = .{
     \\        bfloat4 v0 = bfloat4(0.0bf), v1 = bfloat4(0.0bf);
     \\        if (all_in || (b + r + 8u * rk < seg_len)) {
     \\            const uint abs_i = abs_start + b + 8u * rk;
-    \\            const uint si = IS_SWA ? (abs_i % ring_cap) : abs_i;
-    \\            const device uchar* hp = cache_h + size_t(si) * row_bytes;
-    \\            if (IS_SWA || KV_MODE == 0) {
-    \\                const device bfloat16_t* vp = reinterpret_cast<const device bfloat16_t*>(hp + 256u) + d + c;
-    \\                v0 = *reinterpret_cast<const device bfloat4*>(vp);
-    \\                v1 = *reinterpret_cast<const device bfloat4*>(vp + 16u);
-    \\            } else if (KV_MODE == 1) {
-    \\                const half2 vsc = *reinterpret_cast<const device half2*>(hp + 272u + sg * 4u);
-    \\                const uint raw0 = *reinterpret_cast<const device uint*>(hp + 128u + d + c);
-    \\                const uint raw1 = *reinterpret_cast<const device uint*>(hp + 128u + d + c + 16u);
-    \\                v0 = bfloat4(glimmer_unpack_sym_i8(raw0, vsc.x));
-    \\                v1 = bfloat4(glimmer_unpack_sym_i8(raw1, vsc.y));
-    \\            } else {
-    \\                const half2 vsb = reinterpret_cast<const device half2*>(hp + 136u)[k_grp_i4];
-    \\                const uint off0 = (d + c) >> 1u;
-    \\                const uint off1 = (d + c + 16u) >> 1u;
-    \\                const ushort p0_u16 = *reinterpret_cast<const device ushort*>(hp + 64u + off0);
-    \\                const ushort p1_u16 = *reinterpret_cast<const device ushort*>(hp + 64u + off1);
-    \\                v0 = bfloat4(glimmer_unpack_kv4_lo(uint(p0_u16), vsb.x, vsb.y));
-    \\                v1 = bfloat4(glimmer_unpack_kv4_lo(uint(p1_u16), vsb.x, vsb.y));
+    \\            const bool v_ok = !HAS_TREE_MASK || abs_i < tree_p0 || (((tree_mask >> (abs_i - tree_p0)) & 1u) != 0u);
+    \\            if (v_ok) {
+    \\                const uint si = IS_SWA ? (abs_i % ring_cap) : abs_i;
+    \\                const device uchar* hp = cache_h + size_t(si) * row_bytes;
+    \\                if (IS_SWA || KV_MODE == 0) {
+    \\                    const device bfloat16_t* vp = reinterpret_cast<const device bfloat16_t*>(hp + 256u) + d + c;
+    \\                    v0 = *reinterpret_cast<const device bfloat4*>(vp);
+    \\                    v1 = *reinterpret_cast<const device bfloat4*>(vp + 16u);
+    \\                } else if (KV_MODE == 1) {
+    \\                    const half2 vsc = *reinterpret_cast<const device half2*>(hp + 272u + sg * 4u);
+    \\                    const uint raw0 = *reinterpret_cast<const device uint*>(hp + 128u + d + c);
+    \\                    const uint raw1 = *reinterpret_cast<const device uint*>(hp + 128u + d + c + 16u);
+    \\                    v0 = bfloat4(glimmer_unpack_sym_i8(raw0, vsc.x));
+    \\                    v1 = bfloat4(glimmer_unpack_sym_i8(raw1, vsc.y));
+    \\                } else {
+    \\                    const half2 vsb = reinterpret_cast<const device half2*>(hp + 136u)[k_grp_i4];
+    \\                    const uint off0 = (d + c) >> 1u;
+    \\                    const uint off1 = (d + c + 16u) >> 1u;
+    \\                    const ushort p0_u16 = *reinterpret_cast<const device ushort*>(hp + 64u + off0);
+    \\                    const ushort p1_u16 = *reinterpret_cast<const device ushort*>(hp + 64u + off1);
+    \\                    v0 = bfloat4(glimmer_unpack_kv4_lo(uint(p0_u16), vsb.x, vsb.y));
+    \\                    v1 = bfloat4(glimmer_unpack_kv4_lo(uint(p1_u16), vsb.x, vsb.y));
+    \\                }
     \\            }
     \\        }
     \\        const uint base_v = (rk >> 1u) * 16u + (rk & 1u) * 4u;
@@ -816,6 +835,7 @@ pub const attn_simd_spec: KernelSpec = .{
         .{ .name = "IS_SWA", .kind = .fc_bool },
         .{ .name = "SPLIT_K", .kind = .fc_bool },
         .{ .name = "HAS_GATE", .kind = .fc_bool },
+        .{ .name = "HAS_TREE_MASK", .kind = .fc_bool },
     },
     .source =
     \\constexpr uint BD = 128u;
@@ -836,9 +856,12 @@ pub const attn_simd_spec: KernelSpec = .{
     \\const uint sg = tid >> 5u;
     \\const uint lane = tid & 31u;
     \\
-    \\const int p_cur = p0 + int(t_row);
+    \\const int p_cur = HAS_TREE_MASK ? (p0 + meta[23u + t_row]) : (p0 + int(t_row));
     \\const int k_start = (IS_SWA && win > 0) ? max(0, p_cur + 1 - win) : 0;
-    \\const int k_total = p_cur + 1 - k_start;
+    \\const int k_end = HAS_TREE_MASK ? (p0 + int(t_row) + 1) : (p_cur + 1);
+    \\const int k_total = k_end - k_start;
+    \\const uint tree_mask = HAS_TREE_MASK ? uint(meta[7u + t_row]) : 0u;
+    \\const uint tree_p0 = HAS_TREE_MASK ? uint(p0) : 0u;
     \\const uint chunk = SPLIT_K ? ((uint(k_total) + num_splits - 1u) / num_splits) : uint(k_total);
     \\const uint lo_rel = SPLIT_K ? (sp * chunk) : 0u;
     \\const uint hi_rel = SPLIT_K ? min(uint(k_total), lo_rel + chunk) : uint(k_total);
@@ -857,6 +880,9 @@ pub const attn_simd_spec: KernelSpec = .{
     \\
     \\for (uint rel = lo_rel + sg; rel < hi_rel; rel += 4u) {
     \\    const uint abs_pos = uint(k_start) + rel;
+    \\    if (HAS_TREE_MASK && abs_pos >= tree_p0 && (((tree_mask >> (abs_pos - tree_p0)) & 1u) == 0u)) {
+    \\        continue;
+    \\    }
     \\    const uint slot = IS_SWA ? (abs_pos % ring_cap) : abs_pos;
     \\    const device uchar* hp = cache + size_t(slot) * row_bytes + head_off;
     \\    float4 kv;
@@ -975,7 +1001,7 @@ pub const attn_reduce_spec: KernelSpec = .{
 // ── 12. Fused QK-Norm + Asymmetric Q*3.87 + Optional Half-Split RoPE + KV Cache Write (0 B TG SRAM) ──
 // Eliminates intermediate k_rot buffer allocation & DRAM round-trip and merges qknorm_rope + kv_write.
 // grid = { (hq + hkv * 2) * 32, n_rows, 1 }, group = { 32, 1, 1 }.
-// meta[2]: { ring_cap (0 for global), q_row_off }
+// meta[3]: { ring_cap (0 for global), q_row_off, slot_pos_off (0 for linear, n_rows for tree) }
 
 pub const qknorm_rope_kv_write_spec: KernelSpec = .{
     .name = "sushi_glimmer_qknorm_rope_kv_write",
@@ -1000,10 +1026,11 @@ pub const qknorm_rope_kv_write_spec: KernelSpec = .{
     \\const uint hq = uint(q_in_shape[1]) >> 7u;
     \\const uint hkv = uint(k_in_shape[1]) >> 7u;
     \\const uint q_row_off = uint(meta[1]);
+    \\const uint slot_pos_off = uint(meta[2]);
     \\if (head_global >= hq + hkv) {
     \\    // V write: contiguous bfloat4 per lane (exact parity with swa_write / global_write).
     \\    const uint hk = head_global - hq - hkv;
-    \\    const uint pos_u = uint(positions[row]);
+    \\    const uint pos_u = uint(positions[slot_pos_off + row]);
     \\    const uint slot = IS_SWA ? (pos_u % uint(meta[0])) : pos_u;
     \\    const uint head_bytes = (IS_SWA || KV_MODE == 0) ? 512u : ((KV_MODE == 1) ? 288u : 144u);
     \\    device uchar* hbase = cache + size_t(slot) * size_t(hkv) * size_t(head_bytes) + size_t(hk) * size_t(head_bytes);
@@ -1090,7 +1117,7 @@ pub const qknorm_rope_kv_write_spec: KernelSpec = .{
     \\    *reinterpret_cast<device bfloat2*>(dst + i0) = bx;
     \\    *reinterpret_cast<device bfloat2*>(dst + 64u + i0) = by;
     \\} else {
-    \\    const uint pos_u = uint(positions[row]);
+    \\    const uint pos_u = uint(positions[slot_pos_off + row]);
     \\    const uint slot = IS_SWA ? (pos_u % uint(meta[0])) : pos_u;
     \\    const uint head_bytes = (IS_SWA || KV_MODE == 0) ? 512u : ((KV_MODE == 1) ? 288u : 144u);
     \\    device uchar* hbase = cache + size_t(slot) * size_t(hkv) * size_t(head_bytes) + size_t(h) * size_t(head_bytes);
@@ -1529,6 +1556,43 @@ pub const post_norm_add_rmsnorm_quant_a8_spec: KernelSpec = .{
     ,
 };
 
+// ── 15. In-Place Speculative Tree KV Cache Compaction (0 B TG SRAM, 256 threads/TG, 16 B uint4) ──
+// Copies accepted tree slots `p0 + path[i]` -> `p0 + i` sequentially for strictly increasing `path[0..keep-1]`
+// (zero overwrite hazard because `path[j] > path[i] >= i` for all `j > i`, separated by `mem_device` barrier).
+// meta[4 + keep]: { p0, ring_cap (0 for global), keep, row_bytes, path[0..keep-1] }.
+
+pub const kv_compact_spec: KernelSpec = .{
+    .name = "sushi_glimmer_kv_compact",
+    .inputs = &.{inp("meta", .int32)},
+    .outputs = &.{outp("cache", .uint8)},
+    .source =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint p0 = uint(meta[0]);
+    \\const uint ring_cap = uint(meta[1]);
+    \\const uint keep = uint(meta[2]);
+    \\const size_t row_bytes = size_t(uint(meta[3]));
+    \\const size_t n_u4 = row_bytes >> 4u;
+    \\const size_t tail_off = n_u4 << 4u;
+    \\for (uint i = 1u; i < keep; ++i) {
+    \\    const uint src_rel = uint(meta[4u + i]);
+    \\    if (src_rel == i) continue;
+    \\    const uint src_abs = p0 + src_rel;
+    \\    const uint dst_abs = p0 + i;
+    \\    const uint src_slot = (ring_cap > 0u) ? (src_abs % ring_cap) : src_abs;
+    \\    const uint dst_slot = (ring_cap > 0u) ? (dst_abs % ring_cap) : dst_abs;
+    \\    const device uchar* src = cache + size_t(src_slot) * row_bytes;
+    \\    device uchar* dst = cache + size_t(dst_slot) * row_bytes;
+    \\    for (size_t j = tid; j < n_u4; j += 256u) {
+    \\        reinterpret_cast<device uint4*>(dst)[j] = reinterpret_cast<const device uint4*>(src)[j];
+    \\    }
+    \\    for (size_t b = tail_off + tid; b < row_bytes; b += 256u) {
+    \\        dst[b] = src[b];
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_device);
+    \\}
+    ,
+};
+
 pub const specs = [_]KernelSpec{
     rmsnorm_spec,
     post_norm_add_spec,
@@ -1545,4 +1609,5 @@ pub const specs = [_]KernelSpec{
     qknorm_rope_kv_write_spec,
     swiglu_quant_a8_spec,
     post_norm_add_rmsnorm_quant_a8_spec,
+    kv_compact_spec,
 };

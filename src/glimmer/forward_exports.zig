@@ -137,6 +137,10 @@ pub const fns = struct {
         return asModel(op).draftBlock(r, t1, limit, temp, seed);
     }
 
+    pub fn modelDraftBlockTree(op: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!types.Draft {
+        return asModel(op).draftBlockTree(r, t1, limit, temp, seed);
+    }
+
     pub fn modelDraftBlocksBatch(op: *ModelOpaque, reqs: []const *Request, t1s: []const u32, limits: []const u32, temp: f32, seed: ?u64, out_drafts: []types.Draft) anyerror!void {
         return asModel(op).draftBlocksBatch(reqs, t1s, limits, temp, seed, out_drafts);
     }
@@ -149,8 +153,16 @@ pub const fns = struct {
         return asModel(op).verifyBlock(r, ids);
     }
 
+    pub fn modelVerifyTree(op: *ModelOpaque, r: *Request, ids: []const u32, tree: types.TreeMeta) anyerror!Arr {
+        return asModel(op).verifyTree(r, ids, tree);
+    }
+
     pub fn modelFinishVerify(op: *ModelOpaque, r: *Request, accepted: usize) anyerror!void {
         return asModel(op).finishVerify(r, accepted);
+    }
+
+    pub fn modelFinishVerifyTree(op: *ModelOpaque, r: *Request, path: []const u32) anyerror!void {
+        return asModel(op).finishVerifyTree(r, path);
     }
 
     pub fn modelFinishVerifyBatch(op: *ModelOpaque, reqs: []const *Request, accepteds: []const usize) anyerror!void {

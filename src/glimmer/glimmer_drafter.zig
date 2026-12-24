@@ -42,20 +42,19 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 const topStageBlock = stageBlock;
 
 pub fn soloCostPriors(_: *const Trunk) ?drafter_rows.CostPriors {
-    // M5 Max Muse-Glimmer-1.5-30B-INT4 resident priors: ~30 ms plain decode, flat ~0.55 ms/row verify,
-    // ~4.0 ms DFlash-2 draft pass (prevents slow EMA climb from an underpriced 6.5 ms baseline).
-    return .{ .plain_ms = 30.0, .step_ms = 0.55, .draft_ms = 4.0 };
+    // M5 Max Muse-Glimmer-1.5-30B-INT4 resident priors: ~30 ms plain decode, flat ~0.08 ms/row verify
+    // inside a single BM=16 NAX tile (1..16 rows), ~4.5 ms DFlash-2 draft pass.
+    return .{ .plain_ms = 30.0, .step_ms = 0.08, .draft_ms = 4.5 };
 }
 
 /// Adaptive DFlash-2 draft depth from `SoloPolicy.draftLimit()`.
-/// Gives `SoloPolicy` +3 drafts of headroom above the current ladder rung so easy/code prompts
-/// climb rapidly to full `L=16` (`15` drafts) while hard reasoning / cold start stays at `6..8`
-/// drafts (avoiding bidirectional 15-`[MASK]` attention dilution).
-/// Preserves exact `limit` for `0`/`1` (end-of-generation `rem_tokens` clamps) and honors `cap`.
+/// DFlash-2 is trained at `block_size = 16` (`15` masks) and runs in a single BM=16 NAX tile;
+/// keeping the full `cap` for any `limit >= 2` matches training context and gives adaptive tree
+/// expansion full depth/branch headroom while preserving exact `0`/`1` end-of-generation clamps and `cap`.
 pub fn adaptiveDraftLimit(cap: u32, limit: ?u32) u32 {
     const lim = limit orelse return cap;
     if (lim <= 1) return @min(cap, lim);
-    return @min(cap, @max(@as(u32, 6), lim +| 3));
+    return cap;
 }
 
 pub const Hooks = struct {
@@ -93,6 +92,14 @@ pub const Hooks = struct {
     }
 
     pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter) !Draft {
+        return draftMeasuredInternal(xfm, ctx, t1, limit, meter, false);
+    }
+
+    pub fn draftMeasuredTree(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter) !Draft {
+        return draftMeasuredInternal(xfm, ctx, t1, limit, meter, true);
+    }
+
+    fn draftMeasuredInternal(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter, build_tree: bool) !Draft {
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
         if (r.cache.pos != ctx.cache.step or r.verify_start_pos != null) return error.GlimmerCachePositionMismatch;
@@ -104,7 +111,10 @@ pub const Hooks = struct {
         const bounds = @import("../mtp_depth_bounds.zig").shared().active;
         const cap: u32 = if (bounds.max != 0) @min(stage_cap, bounds.max) else stage_cap;
         const eff_limit: u32 = adaptiveDraftLimit(cap, limit);
-        const block = try fwd_call.modelDraftBlock(m, r, t1, eff_limit, 0.0, null);
+        const block = if (build_tree)
+            try fwd_call.modelDraftBlockTree(m, r, t1, eff_limit, 0.0, null)
+        else
+            try fwd_call.modelDraftBlock(m, r, t1, eff_limit, 0.0, null);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }
@@ -136,6 +146,20 @@ pub const Hooks = struct {
         return logits;
     }
 
+    pub fn verifyTree(xfm: *Trunk, ctx: *Ctx, ids: []const u32, tree: types.TreeMeta) !api.Arr {
+        const m = try fwd_call.of(xfm);
+        const r = fwd_call.modelRequest(m, ctx);
+        if (r.cache.pos != ctx.cache.step) return error.GlimmerCachePositionMismatch;
+        const scope = api.enter(fwd_call.modelStream(m));
+        defer scope.end();
+        const v_rows: u16 = @intCast(@min(ids.len, std.math.maxInt(u16)));
+        const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
+        defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
+        const logits = try fwd_call.modelVerifyTree(m, r, ids, tree);
+        ctx.cache.step = r.cache.pos;
+        return logits;
+    }
+
     pub fn abort(xfm: *Trunk, ctx: *Ctx) void {
         const m = fwd_call.of(xfm) catch return;
         const r = fwd_call.modelRequest(m, ctx);
@@ -151,6 +175,15 @@ pub const Hooks = struct {
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
         try fwd_call.modelFinishVerify(m, r, accepted);
+        ctx.cache.step = r.cache.pos;
+    }
+
+    pub fn finishTree(xfm: *Trunk, ctx: *Ctx, path: []const u32) !void {
+        const m = try fwd_call.of(xfm);
+        const r = fwd_call.modelRequest(m, ctx);
+        const scope = api.enter(fwd_call.modelStream(m));
+        defer scope.end();
+        try fwd_call.modelFinishVerifyTree(m, r, path);
         ctx.cache.step = r.cache.pos;
     }
 
@@ -187,14 +220,38 @@ test "glimmer_drafter: exposes block drafter contract, 16-row verify cap, and 20
     const priors = soloCostPriors(&xfm).?;
     try std.testing.expect(priors.step_ms > 0 and priors.step_ms < priors.plain_ms);
 
-    // Adaptive draft_k across SoloPolicy ladder rungs {2, 5, 8, 12, null} + explicit caps + tail rem_tokens.
+    // Adaptive draft_k keeps full `cap` for any limit >= 2 (training block_size=16) and preserves 0/1/cap clamps.
     try std.testing.expectEqual(@as(u32, 0), adaptiveDraftLimit(15, 0));
     try std.testing.expectEqual(@as(u32, 1), adaptiveDraftLimit(15, 1));
-    try std.testing.expectEqual(@as(u32, 6), adaptiveDraftLimit(15, 2));
-    try std.testing.expectEqual(@as(u32, 8), adaptiveDraftLimit(15, 5));
-    try std.testing.expectEqual(@as(u32, 11), adaptiveDraftLimit(15, 8));
+    try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, 2));
+    try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, 5));
+    try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, 8));
     try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, 12));
     try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, null));
     try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, 2));
     try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, null));
+
+    // TreeMeta + SoloPolicy.treeRows: resident Glimmer priors (step_ms=0.12) keep all 16 profitable tree nodes!
+    var pol = drafter_rows.Policy.initWithPriors(.{}, 15, priors);
+    var tree: types.TreeMeta = .{ .len = 16 };
+    const parents = [_]u8{ 0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10 };
+    tree.parent[0] = 0;
+    tree.depth[0] = 0;
+    tree.anc_mask[0] = 1;
+    for (1..tree.len) |i| {
+        tree.parent[i] = parents[i];
+        tree.depth[i] = tree.depth[parents[i]] + 1;
+        tree.anc_mask[i] = tree.anc_mask[parents[i]] | (@as(u16, 1) << @intCast(i));
+    }
+    try tree.validate();
+    try std.testing.expect(!tree.isLinear());
+    // Moderate conditional probs (p=0.45 at depth 1, 0.55 at depth 2..4) -> log-odds ~ -0.2 .. +0.2.
+    var conf: [15]f32 = @splat(0.2);
+    conf[0] = -0.2;
+    conf[1] = -0.6;
+    conf[10] = -1.4;
+    const picked = pol.treeRows(tree.parent[0..16], &conf);
+    try std.testing.expect(picked >= 12);
+    pol.observeTreeRound(tree.parent[0..16], &conf, picked, &.{ 0, 2, 5, 9 }, 4.0, 30.5);
+    try std.testing.expect(pol.cost.step_ms <= 0.25);
 }

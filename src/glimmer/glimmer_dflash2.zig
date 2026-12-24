@@ -19,6 +19,8 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const dense_linear = @import("../dense_linear.zig");
+const glimmer_attn = @import("glimmer_attn.zig");
+const types = @import("glimmer_types.zig");
 const nax_gate = @import("../nax_gate.zig");
 const qad_int4 = @import("../qad_int4.zig");
 const safetensors = @import("../safetensors.zig");
@@ -846,6 +848,14 @@ fn getKernel(
 // ── Kernel Launch Wrappers ──
 
 fn rmsNorm(pass: Stream, x: Arr, w: Arr, eps: f32) !Arr {
+    // Use single-rounded BF16 `glimmer_attn.rmsnorm(..., .standard)` (bfloat4(x * inv_rms * w),
+    // 256-thread uint4) instead of `mlx_fast_rms_norm` which double-rounds BF16 (`w * bf16(x * inv_rms)`).
+    if (api.dtype(x) == .bfloat16 and api.dtype(w) == .bfloat16) {
+        const sh = api.getShape(x);
+        if (sh.len == 2 and sh[0] > 0 and sh[1] > 0 and @mod(sh[1], 4) == 0) {
+            return glimmer_attn.rmsnorm(x, w, eps, .standard);
+        }
+    }
     var out = api.none;
     errdefer api.free(out);
     try api.check(api.engine.mlx_fast_rms_norm(&out, x, w, eps, pass));
@@ -2156,6 +2166,8 @@ pub fn forwardHiddenBatch(
 
 // ── Drafting (Full-Head + Bigram Candidate Selector) ──
 
+pub const default_tree_temp: f32 = 1.4;
+
 pub const DraftOptions = struct {
     /// Block size `L` (`1` anchor + `L - 1` draft tokens). Defaults to `weights.config.block_size`.
     block_size: ?u32 = null,
@@ -2169,19 +2181,26 @@ pub const DraftOptions = struct {
     return_logits: bool = false,
     /// `qad_int4.ActMode` for target's borrowed `lm_head`.
     head_act_mode: qad_int4.ActMode = .w4a16,
+    /// When true (with greedy + `use_selector`), builds an adaptive best-first speculative tree over
+    /// DFlash-2's `[m, K]` unary + `[m, K, K]` bigram selector lattice instead of a single linear chain.
+    build_tree: bool = false,
+    /// Softmax temperature scaling raw unscaled `lm_head` + bigram scores during adaptive tree expansion.
+    tree_temp: f32 = default_tree_temp,
 };
 
 pub const DraftResult = struct {
-    /// `[m]` drafted token IDs (`m = block_size - 1`).
+    /// `[n_drafts]` drafted token IDs (`n_drafts = tree.len - 1`, equals `block_size - 1` on linear).
     tokens: []u32,
     /// `[m * top_k]` candidate IDs when `candidate_selector` ran, else null.
     cand_ids: ?[]u32 = null,
     /// `[m * top_k]` proposal distribution `q` over `cand_ids` when sampled with selector, else null.
     cand_probs: ?[]f32 = null,
-    /// `[m]` per-position confidence (chosen candidate's softmax share).
+    /// `[n_drafts]` per-node conditional probability (softmax share given parent).
     conf: []f32,
     /// Optional `[m, V]` draft logits when `opts.return_logits == true`, else `api.none`.
     logits: Arr = api.none,
+    /// Topological tree metadata (`len = 1 + tokens.len`; linear chain when `build_tree == false`).
+    tree: types.TreeMeta = .{},
 
     pub fn deinit(self: *DraftResult, allocator: Allocator) void {
         allocator.free(self.tokens);
@@ -2255,7 +2274,7 @@ pub fn draftBlock(
     // 5a. Bigram candidate selector path.
     if (opts.use_selector) {
         if (weights.selector) |*sel| {
-            var res = try runCandidateSelector(
+            var res = try runCandidateSelectorEx(
                 allocator,
                 sel,
                 cfg.selector_top_k,
@@ -2265,6 +2284,8 @@ pub fn draftBlock(
                 last_accepted_tok,
                 opts.temperature,
                 opts.random,
+                opts.build_tree,
+                opts.tree_temp,
             );
             if (opts.return_logits) {
                 res.logits = logits;
@@ -2277,6 +2298,7 @@ pub fn draftBlock(
 
     // 5b. Full-head scoring path (greedy or sampled).
     var res = try runFullHeadSelect(allocator, logits, m, opts.temperature, opts.random);
+    res.tree = types.TreeMeta.linear(1 + res.tokens.len);
     if (opts.return_logits) {
         res.logits = logits;
     } else {
@@ -2664,6 +2686,165 @@ fn sampleFullHeadRows(
     }
 }
 
+const TreeFrontierEntry = struct {
+    parent: u8,
+    cand_idx: u8,
+    token: u32,
+    cond_p: f32,
+    cum_log_p: f32,
+};
+
+/// Greedy best-first optimal speculative tree construction over DFlash-2's `[m, k]` unary + `[m, k, k]`
+/// bigram selector lattice. Since `E[accepted] = sum_{v != root} P(path to v)` and `P(child) <= P(parent)`,
+/// repeatedly expanding the highest-cumulative-probability frontier node builds the globally optimal
+/// `budget`-node tree (`budget <= dflash2_max_block = 16`):
+/// - High-confidence verbatim copy automatically collapses to a depth-15 linear chain (`16 tok/round`).
+/// - Uncertain reasoning automatically branches across top candidates at shallow depths (`0..4`).
+/// Output nodes `1..tree.len-1` are in topological order (`parent[u] < u`) with sibling tokens deduplicated.
+pub fn buildCandidateTree(
+    unary_data: []const f32,
+    cand_data: []const u32,
+    edges_data: []const f32,
+    m: usize,
+    k: usize,
+    budget: usize,
+    tree_temp: f32,
+    tokens_out: []u32,
+    conf_out: []f32,
+) types.TreeMeta {
+    var tree: types.TreeMeta = .{ .len = 1 };
+    tree.parent[0] = 0;
+    tree.depth[0] = 0;
+    tree.anc_mask[0] = 1;
+    const eff_budget = @min(@min(budget, types.dflash2_max_block), @min(tokens_out.len, conf_out.len) + 1);
+    if (eff_budget <= 1 or m == 0 or k == 0 or k > MAX_TOPK) return tree;
+    const t_eff: f64 = if (std.math.isFinite(tree_temp) and tree_temp > 0.0) @floatCast(tree_temp) else @floatCast(default_tree_temp);
+
+    var node_cum_log_p: [types.dflash2_max_block]f32 = @splat(0.0);
+    var node_cand_idx: [types.dflash2_max_block]u8 = @splat(0);
+    var frontier: [types.dflash2_max_block * MAX_TOPK]TreeFrontierEntry = undefined;
+    var frontier_len: usize = 0;
+
+    const expand = struct {
+        fn run(
+            p_node: u8,
+            p_depth: u8,
+            p_cand: u8,
+            p_cum: f32,
+            unary: []const f32,
+            cand: []const u32,
+            edges: []const f32,
+            m_lim: usize,
+            k_lim: usize,
+            temp_f64: f64,
+            front: []TreeFrontierEntry,
+            f_len: *usize,
+        ) void {
+            const t: usize = p_depth;
+            if (t >= m_lim) return;
+            const pred_idx: usize = if (t == 0) 0 else p_cand;
+            const edge_row_off = (t * k_lim + pred_idx) * k_lim;
+
+            var scores: [MAX_TOPK]f64 = undefined;
+            var mx: f64 = -std.math.inf(f64);
+            for (0..k_lim) |j| {
+                const raw: f32 = unary[t * k_lim + j] + edges[edge_row_off + j];
+                const sc: f64 = if (std.math.isFinite(raw)) @floatCast(raw) else -std.math.inf(f64);
+                scores[j] = sc;
+                if (sc > mx) mx = sc;
+            }
+
+            var sum_exp: f64 = 0.0;
+            const finite_mx = std.math.isFinite(mx);
+            if (finite_mx) {
+                for (0..k_lim) |j| {
+                    if (std.math.isFinite(scores[j])) {
+                        sum_exp += @exp((scores[j] - mx) / temp_f64);
+                    }
+                }
+            }
+            const uniform = !finite_mx or !std.math.isFinite(sum_exp) or sum_exp <= 0.0;
+            const log_z: f64 = if (uniform) @log(@as(f64, @floatFromInt(k_lim))) else @log(sum_exp);
+            const start_fi = f_len.*;
+
+            for (0..k_lim) |j| {
+                const tok = cand[t * k_lim + j];
+                const cond_log_p_f64: f64 = if (uniform)
+                    -log_z
+                else if (std.math.isFinite(scores[j]))
+                    (scores[j] - mx) / temp_f64 - log_z
+                else
+                    -std.math.inf(f64);
+                if (!std.math.isFinite(cond_log_p_f64)) continue;
+                const cond_p: f32 = @floatCast(std.math.clamp(@exp(cond_log_p_f64), 0.0, 1.0));
+                const cum: f32 = p_cum + @as(f32, @floatCast(cond_log_p_f64));
+
+                // Deduplicate sibling token IDs under `p_node` (keeps highest-scoring entry).
+                var dup_idx: ?usize = null;
+                for (start_fi..f_len.*) |fi| {
+                    if (front[fi].token == tok) {
+                        dup_idx = fi;
+                        break;
+                    }
+                }
+                if (dup_idx) |di| {
+                    if (cum > front[di].cum_log_p) {
+                        front[di] = .{
+                            .parent = p_node,
+                            .cand_idx = @intCast(j),
+                            .token = tok,
+                            .cond_p = cond_p,
+                            .cum_log_p = cum,
+                        };
+                    }
+                } else if (f_len.* < front.len) {
+                    front[f_len.*] = .{
+                        .parent = p_node,
+                        .cand_idx = @intCast(j),
+                        .token = tok,
+                        .cond_p = cond_p,
+                        .cum_log_p = cum,
+                    };
+                    f_len.* += 1;
+                }
+            }
+        }
+    }.run;
+
+    expand(0, 0, 0, 0.0, unary_data, cand_data, edges_data, m, k, t_eff, &frontier, &frontier_len);
+
+    while (tree.len < eff_budget and frontier_len > 0) {
+        var best_fi: usize = 0;
+        for (1..frontier_len) |fi| {
+            const a = frontier[fi];
+            const b = frontier[best_fi];
+            if (a.cum_log_p > b.cum_log_p or
+                (a.cum_log_p == b.cum_log_p and (a.parent < b.parent or (a.parent == b.parent and a.token < b.token))))
+            {
+                best_fi = fi;
+            }
+        }
+        const best = frontier[best_fi];
+        frontier_len -= 1;
+        frontier[best_fi] = frontier[frontier_len];
+
+        const u: u8 = tree.len;
+        tokens_out[u - 1] = best.token;
+        conf_out[u - 1] = best.cond_p;
+        tree.parent[u] = best.parent;
+        tree.depth[u] = tree.depth[best.parent] + 1;
+        tree.anc_mask[u] = tree.anc_mask[best.parent] | (@as(u16, 1) << @intCast(u));
+        node_cum_log_p[u] = best.cum_log_p;
+        node_cand_idx[u] = best.cand_idx;
+        tree.len += 1;
+
+        if (tree.len < eff_budget and tree.depth[u] < m) {
+            expand(u, tree.depth[u], best.cand_idx, best.cum_log_p, unary_data, cand_data, edges_data, m, k, t_eff, &frontier, &frontier_len);
+        }
+    }
+    return tree;
+}
+
 /// Exact Meta DFlash-2 `CandidateSelector`:
 /// 1. GPU exact 1-pass top-K `(cand_ids, unary)` over `[m, V]` logits.
 /// 2. `hp = hidden_projection(draft_hidden)` (`[m, rank]`).
@@ -2679,6 +2860,22 @@ pub fn runCandidateSelector(
     anchor_id: u32,
     temperature: f32,
     random: ?std.Random,
+) !DraftResult {
+    return runCandidateSelectorEx(allocator, sel, top_k, pass, draft_hidden, logits, anchor_id, temperature, random, false, default_tree_temp);
+}
+
+fn runCandidateSelectorEx(
+    allocator: Allocator,
+    sel: *const SelectorWeights,
+    top_k: u32,
+    pass: Stream,
+    draft_hidden: Arr,
+    logits: Arr,
+    anchor_id: u32,
+    temperature: f32,
+    random: ?std.Random,
+    build_tree: bool,
+    tree_temp: f32,
 ) !DraftResult {
     const lsh = api.getShape(logits);
     const m: usize = @intCast(lsh[0]);
@@ -2710,34 +2907,57 @@ pub fn runCandidateSelector(
     const edges_data = try api.data(f32, edges);
 
     const stochastic = temperature > 0.0;
-    const tokens = try allocator.alloc(u32, m);
+    const use_tree = build_tree and !stochastic and m >= 2;
+    const alloc_len: usize = if (use_tree) @min(m, types.dflash2_max_drafts) else m;
+    var tokens = try allocator.alloc(u32, alloc_len);
     errdefer allocator.free(tokens);
     const cand_ids = try allocator.alloc(u32, m * k);
     errdefer allocator.free(cand_ids);
     @memcpy(cand_ids, cand_data[0 .. m * k]);
-    const conf = try allocator.alloc(f32, m);
+    var conf = try allocator.alloc(f32, alloc_len);
     errdefer allocator.free(conf);
     const cand_probs: ?[]f32 = if (stochastic) try allocator.alloc(f32, m * k) else null;
     errdefer if (cand_probs) |p| allocator.free(p);
 
-    traceSelectorRows(
-        unary_data[0 .. m * k],
-        cand_data[0 .. m * k],
-        edges_data,
-        m,
-        k,
-        temperature,
-        random,
-        tokens,
-        conf,
-        cand_probs,
-    );
+    var tree: types.TreeMeta = types.TreeMeta.linear(1 + alloc_len);
+    if (use_tree) {
+        tree = buildCandidateTree(
+            unary_data[0 .. m * k],
+            cand_data[0 .. m * k],
+            edges_data,
+            m,
+            k,
+            1 + alloc_len,
+            tree_temp,
+            tokens,
+            conf,
+        );
+        const n_drafts: usize = @as(usize, tree.len) -| 1;
+        if (n_drafts < tokens.len) {
+            tokens = try allocator.realloc(tokens, n_drafts);
+            conf = try allocator.realloc(conf, n_drafts);
+        }
+    } else {
+        traceSelectorRows(
+            unary_data[0 .. m * k],
+            cand_data[0 .. m * k],
+            edges_data,
+            m,
+            k,
+            temperature,
+            random,
+            tokens,
+            conf,
+            cand_probs,
+        );
+    }
 
     return .{
         .tokens = tokens,
         .cand_ids = cand_ids,
         .cand_probs = cand_probs,
         .conf = conf,
+        .tree = tree,
     };
 }
 
@@ -4453,6 +4673,80 @@ test "glimmer_dflash2: batched draftBlocksBatch + ingestTargetTapsBatch GPU pari
             try testing.expectEqualSlices(u32, solo.tokens[0..11], mc_toks[si][0..11]);
             for (solo.conf[0..11], mc_conf[si][0..11]) |ref_c, got_c| {
                 try testing.expectApproxEqAbs(ref_c, got_c, 1.0e-2);
+            }
+        }
+    }
+}
+
+test "glimmer_dflash2: buildCandidateTree linear collapse, optimal branching, sibling dedup, and topological invariants" {
+    const m: usize = 6;
+    const k: usize = 4;
+    var unary: [m * k]f32 = @splat(0.0);
+    var cand: [m * k]u32 = undefined;
+    var edges: [m * k * k]f32 = @splat(0.0);
+    for (0..m) |t| {
+        for (0..k) |j| cand[t * k + j] = @intCast(100 * (t + 1) + j);
+    }
+
+    // 1. High-confidence verbatim chain collapses to a pure linear chain (`depth[i] == i`, `isLinear() == true`).
+    for (0..m) |t| {
+        unary[t * k + 0] = 30.0;
+        for (1..k) |j| unary[t * k + j] = 0.0;
+    }
+    var toks: [15]u32 = undefined;
+    var conf: [15]f32 = undefined;
+    const lin = buildCandidateTree(&unary, &cand, &edges, m, k, m + 1, 3.5, &toks, &conf);
+    try lin.validate();
+    try testing.expectEqual(@as(u8, m + 1), lin.len);
+    try testing.expect(lin.isLinear());
+    for (0..m) |t| {
+        try testing.expectEqual(@as(u32, @intCast(100 * (t + 1))), toks[t]);
+        try testing.expect(conf[t] > 0.99);
+    }
+
+    // 2. Uncertain depth 0 (top-2 close) with strong continuations under BOTH branches expands both!
+    @memset(&unary, 0.0);
+    @memset(&edges, 0.0);
+    unary[0 * k + 0] = 10.0;
+    unary[0 * k + 1] = 9.0;
+    unary[0 * k + 2] = 2.0;
+    unary[0 * k + 3] = 0.0;
+    // Strong continuation at t=1 for prev=0 (-> cand 0) and prev=1 (-> cand 2)!
+    edges[(1 * k + 0) * k + 0] = 25.0;
+    edges[(1 * k + 1) * k + 2] = 25.0;
+    const br = buildCandidateTree(&unary, &cand, &edges, m, k, 7, 3.5, &toks, &conf);
+    try br.validate();
+    try testing.expectEqual(@as(u8, 7), br.len);
+    try testing.expect(!br.isLinear());
+    // Node 1 is top-1 at depth 0 (tok=100, parent=0); second branch (tok=101, parent=0) and its bigram child (tok=202) must be present!
+    try testing.expectEqual(@as(u32, 100), toks[0]);
+    try testing.expectEqual(@as(u8, 0), br.parent[1]);
+    var saw_b1 = false;
+    var b1_node: u8 = 0;
+    var saw_b1_child = false;
+    for (1..br.len) |u| {
+        if (br.parent[u] == 0 and toks[u - 1] == 101) {
+            saw_b1 = true;
+            b1_node = @intCast(u);
+        }
+    }
+    try testing.expect(saw_b1);
+    for (1..br.len) |u| {
+        if (br.parent[u] == b1_node and toks[u - 1] == 202) saw_b1_child = true;
+    }
+    try testing.expect(saw_b1_child);
+
+    // 3. Duplicate sibling token IDs + NaN resilience never produce duplicate siblings or non-finite conf.
+    cand[0 * k + 1] = cand[0 * k + 0];
+    unary[0 * k + 2] = std.math.nan(f32);
+    const dedup = buildCandidateTree(&unary, &cand, &edges, m, k, 6, 3.5, &toks, &conf);
+    try dedup.validate();
+    try testing.expectEqual(@as(u8, 6), dedup.len);
+    for (1..dedup.len) |u| {
+        try testing.expect(std.math.isFinite(conf[u - 1]) and conf[u - 1] >= 0.0 and conf[u - 1] <= 1.0);
+        for (u + 1..dedup.len) |v| {
+            if (dedup.parent[u] == dedup.parent[v]) {
+                try testing.expect(toks[u - 1] != toks[v - 1]);
             }
         }
     }

@@ -29,6 +29,7 @@ pub const VisionInput = types.VisionInput;
 pub const TapSpec = types.TapSpec;
 pub const VisionConfig = types.VisionConfig;
 pub const Draft = types.Draft;
+pub const TreeMeta = types.TreeMeta;
 
 pub const HostPolicySigs = struct {
     pub const loadCatalogResidentSplit = fn (std.mem.Allocator, *const CheckpointCatalog, *const ModelConfig, bool, bool, bool, bool) anyerror!?model_weights.ResidentSplit;
@@ -55,10 +56,13 @@ pub const Sigs = struct {
     pub const modelDrafterBlockSize = fn (*const ModelOpaque) u32;
     pub const modelDrafterWindow = fn (*const ModelOpaque) usize;
     pub const modelDraftBlock = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
+    pub const modelDraftBlockTree = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
     pub const modelDraftBlocksBatch = fn (*ModelOpaque, []const *Request, []const u32, []const u32, f32, ?u64, []Draft) anyerror!void;
     pub const modelVerifyPlain = fn (*ModelOpaque, *Request, u32) anyerror!Arr;
     pub const modelVerifyBlock = fn (*ModelOpaque, *Request, []const u32) anyerror!Arr;
+    pub const modelVerifyTree = fn (*ModelOpaque, *Request, []const u32, TreeMeta) anyerror!Arr;
     pub const modelFinishVerify = fn (*ModelOpaque, *Request, usize) anyerror!void;
+    pub const modelFinishVerifyTree = fn (*ModelOpaque, *Request, []const u32) anyerror!void;
     pub const modelFinishVerifyBatch = fn (*ModelOpaque, []const *Request, []const usize) anyerror!void;
     pub const modelAbortVerify = fn (*ModelOpaque, *Request) void;
     pub const dflashStateDeinit = fn (*types.DFlash2StateOpaque) void;
@@ -165,6 +169,10 @@ pub fn modelDraftBlock(m: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp:
     return call("modelDraftBlock", .{ m, r, t1, limit, temp, seed });
 }
 
+pub fn modelDraftBlockTree(m: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!Draft {
+    return call("modelDraftBlockTree", .{ m, r, t1, limit, temp, seed });
+}
+
 pub fn modelDraftBlocksBatch(m: *ModelOpaque, reqs: []const *Request, t1s: []const u32, limits: []const u32, temp: f32, seed: ?u64, out_drafts: []Draft) anyerror!void {
     return call("modelDraftBlocksBatch", .{ m, reqs, t1s, limits, temp, seed, out_drafts });
 }
@@ -177,8 +185,16 @@ pub fn modelVerifyBlock(m: *ModelOpaque, r: *Request, ids: []const u32) anyerror
     return call("modelVerifyBlock", .{ m, r, ids });
 }
 
+pub fn modelVerifyTree(m: *ModelOpaque, r: *Request, ids: []const u32, tree: TreeMeta) anyerror!Arr {
+    return call("modelVerifyTree", .{ m, r, ids, tree });
+}
+
 pub fn modelFinishVerify(m: *ModelOpaque, r: *Request, accepted: usize) anyerror!void {
     return call("modelFinishVerify", .{ m, r, accepted });
+}
+
+pub fn modelFinishVerifyTree(m: *ModelOpaque, r: *Request, path: []const u32) anyerror!void {
+    return call("modelFinishVerifyTree", .{ m, r, path });
 }
 
 pub fn modelFinishVerifyBatch(m: *ModelOpaque, reqs: []const *Request, accepteds: []const usize) anyerror!void {
