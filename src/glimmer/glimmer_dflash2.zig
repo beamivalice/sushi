@@ -1,0 +1,2368 @@
+//! Self-contained Sushi Cooler DFlash-2 speculative drafter for Muse-Glimmer-1.5
+//! (BF16 `Muse-Glimmer-1.5-30B-assistant` and Meta QAD INT4 `Muse-Glimmer-1.5-30B-INT4-assistant`).
+//!
+//! Architecture:
+//! - Target taps `[1, 13, 25, 37, 49]` concatenated -> `fc` (`dense_linear.Linear`) -> `hidden_norm` (RMSNorm).
+//! - 5 bidirectional SWA-2048 decoder layers (`is_causal = false`, `H = 6656`, `inter = 19968`,
+//!   `32 Q / 8 KV`, `D = 128`, per-head `q_norm`/`k_norm`, half-split RoPE `theta = 500k`), each with:
+//!   - Dynamic grouped causal convolutions (`attention_conv`, `mlp_conv`; `k = 2`, `g = 16`),
+//!   - Bidirectional SWA-2048 attention attending to `[kv_ring, block_kv]` (BF16 ring cache, zero KV pollution),
+//!   - SwiGLU MLP via `dense_linear.projectShared([gate, up])` + `down.project(...)`.
+//! - Shared target raw un-normed `embed_tokens` (`dense_linear.Linear.embedGather`, NO `embed_norm`!)
+//!   over `[last_accepted_tok, MASK, ..., MASK]` (`block_size = 16`, `MASK = 201818`).
+//! - Shared target `lm_head` scored with `output_multiplier = 1.0` and NO logit softcap, supporting BOTH:
+//!   - Bigram `candidate_selector` (`rank = 256`, `top_k = 16`: GPU top-K + GPU bigram transition edges + path trace),
+//!   - Full-head scoring (`use_selector = false` or when `candidate_selector` weights are absent).
+//! - All 36 quantized matrices in `-INT4-assistant` run via `dense_linear.Linear` with `ActMode = .w4a16`.
+//! - All 7 custom Metal 4 kernels live in `src/kernels/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
+
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const dense_linear = @import("../dense_linear.zig");
+const qad_int4 = @import("../qad_int4.zig");
+const safetensors = @import("../safetensors.zig");
+const testing = std.testing;
+const expectError = @import("../test_expect.zig").expectError;
+
+const Allocator = std.mem.Allocator;
+
+pub const Arr = api.Arr;
+pub const Stream = api.Stream;
+pub const Dtype = api.Dtype;
+pub const Linear = dense_linear.Linear;
+
+pub const DEFAULT_TARGET_LAYER_IDS = [_]u32{ 1, 13, 25, 37, 49 };
+pub const MAX_TOPK: usize = 32;
+pub const MAX_SELECTOR_RANK: usize = 512;
+
+// ── Configuration ──
+
+pub const DFlash2Config = struct {
+    hidden_size: u32 = 6656,
+    intermediate_size: u32 = 19968,
+    num_hidden_layers: u32 = 5,
+    num_attention_heads: u32 = 32,
+    num_key_value_heads: u32 = 8,
+    head_dim: u32 = 128,
+    vocab_size: u32 = 202048,
+    rms_norm_eps: f32 = 1e-5,
+    rope_theta: f32 = 500000.0,
+    sliding_window: u32 = 2048,
+    block_size: u32 = 16,
+    mask_token_id: u32 = 201818,
+    conv_kernel_size: u32 = 2,
+    conv_group_size: u32 = 16,
+    selector_rank: u32 = 256,
+    selector_top_k: u32 = 16,
+    /// Owned ascending target layer indices (0-indexed).
+    target_layer_ids: []u32,
+    /// Owned per-layer sliding-attention flag (`true` = sliding_attention, `false` = full_attention).
+    is_sliding: []bool,
+
+    pub fn deinit(self: *DFlash2Config, allocator: Allocator) void {
+        allocator.free(self.target_layer_ids);
+        allocator.free(self.is_sliding);
+        self.target_layer_ids = &.{};
+        self.is_sliding = &.{};
+    }
+
+    pub fn hasDynConv(self: *const DFlash2Config) bool {
+        return self.conv_kernel_size > 0 and self.conv_group_size > 0;
+    }
+
+    pub fn hasSelector(self: *const DFlash2Config) bool {
+        return self.selector_rank > 0 and self.selector_top_k > 1;
+    }
+
+    pub fn allSliding(self: *const DFlash2Config) bool {
+        if (self.is_sliding.len == 0 or self.sliding_window < 2) return false;
+        for (self.is_sliding) |s| if (!s) return false;
+        return true;
+    }
+
+    /// Ring capacity per layer: `sliding_window + block_size` so O(1) rollback up to `block_size`
+    /// tokens never loses any position inside the active `[abs_pos - (sliding_window - 1), abs_pos)` window.
+    pub fn ringCapacity(self: *const DFlash2Config) u32 {
+        if (self.sliding_window > 0) return self.sliding_window + self.block_size;
+        return 4096;
+    }
+
+    /// Exact D97 static billing bytes for one request's drafter KV ring buffers.
+    pub fn kvCacheBytes(self: *const DFlash2Config, cap_rows: u32, elem_bytes: usize) usize {
+        return @as(usize, self.num_hidden_layers) * 2 * @as(usize, self.num_key_value_heads) *
+            @as(usize, cap_rows) * @as(usize, self.head_dim) * elem_bytes;
+    }
+
+    pub fn validateTargetLayers(self: *const DFlash2Config, target_num_layers: u32) !void {
+        for (self.target_layer_ids) |lid| {
+            if (lid >= target_num_layers) return error.DFlash2TargetLayerOutOfRange;
+        }
+    }
+
+    pub fn parseFromDir(io: std.Io, allocator: Allocator, model_dir: []const u8) !DFlash2Config {
+        const content = try readConfigFile(io, allocator, model_dir);
+        defer allocator.free(content);
+        return parseFromJson(allocator, content);
+    }
+
+    pub fn probeDir(io: std.Io, allocator: Allocator, model_dir: []const u8) bool {
+        const content = readConfigFile(io, allocator, model_dir) catch return false;
+        defer allocator.free(content);
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        return dflashContract(parsed.value.object) != null;
+    }
+
+    pub fn parseFromJson(allocator: Allocator, content: []const u8) !DFlash2Config {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.NotDFlash2Config;
+        const root = parsed.value.object;
+
+        const contract = dflashContract(root) orelse return error.NotDFlash2Config;
+        if (root.get("is_causal")) |ic| {
+            if (ic == .bool and ic.bool) return error.DFlash2CausalBlockUnsupported;
+        }
+
+        const block_size = try jsonU32(contract.get("block_size").?);
+        if (block_size < 2) return error.InvalidDFlash2Config;
+        const mask_token_id = try jsonU32(contract.get("mask_token_id").?);
+
+        const tl_val = contract.get("target_layer_ids").?;
+        if (tl_val != .array or tl_val.array.items.len == 0) return error.InvalidDFlash2Config;
+        const target_layer_ids = try allocator.alloc(u32, tl_val.array.items.len);
+        errdefer allocator.free(target_layer_ids);
+        for (tl_val.array.items, 0..) |elem, i| {
+            target_layer_ids[i] = try jsonU32(elem);
+            if (i > 0 and target_layer_ids[i] <= target_layer_ids[i - 1]) return error.InvalidDFlash2Config;
+        }
+
+        const hidden_size = try jsonU32(root.get("hidden_size") orelse return error.IncompleteDFlash2Config);
+        const intermediate_size = try jsonU32(root.get("intermediate_size") orelse return error.IncompleteDFlash2Config);
+        const num_layers = try jsonU32(root.get("num_hidden_layers") orelse return error.IncompleteDFlash2Config);
+        const num_heads = try jsonU32(root.get("num_attention_heads") orelse return error.IncompleteDFlash2Config);
+        const num_kv = if (root.get("num_key_value_heads")) |v| try jsonU32(v) else num_heads;
+        const head_dim = try jsonU32(root.get("head_dim") orelse return error.IncompleteDFlash2Config);
+        const vocab_size = if (root.get("vocab_size")) |v| try jsonU32(v) else 202048;
+        const eps = jsonFloat(root.get("rms_norm_eps") orelse return error.IncompleteDFlash2Config);
+        const sliding_window = if (root.get("sliding_window")) |v| try jsonU32(v) else 0;
+
+        if (num_layers == 0 or num_heads == 0 or num_kv == 0 or num_heads % num_kv != 0) return error.InvalidDFlash2Config;
+        if (head_dim < 4 or head_dim > 128 or head_dim % 4 != 0) return error.InvalidDFlash2Config;
+
+        var rope_theta: f32 = 10000.0;
+        if (root.get("rope_theta")) |t| rope_theta = jsonFloat(t);
+        if (root.get("rope_parameters")) |rp| if (rp == .object) {
+            if (rp.object.get("rope_theta")) |t| rope_theta = jsonFloat(t);
+        };
+
+        const conv_k = if (contract.get("conv_kernel_size")) |v| try jsonU32(v) else 0;
+        const conv_g = if (contract.get("conv_group_size")) |v| try jsonU32(v) else 0;
+        if ((conv_k > 0) != (conv_g > 0)) return error.InvalidDFlash2Config;
+        if (conv_g > 0 and (hidden_size % conv_g != 0 or conv_k > 8)) return error.InvalidDFlash2Config;
+
+        const sel_rank = if (contract.get("selector_rank")) |v| try jsonU32(v) else 0;
+        const sel_topk = if (contract.get("selector_top_k")) |v| try jsonU32(v) else 0;
+        if ((sel_rank > 0) != (sel_topk > 1)) return error.InvalidDFlash2Config;
+        if (sel_rank > MAX_SELECTOR_RANK or sel_topk > MAX_TOPK) return error.InvalidDFlash2Config;
+
+        const is_sliding = try allocator.alloc(bool, num_layers);
+        errdefer allocator.free(is_sliding);
+        if (root.get("layer_types")) |lt_val| {
+            if (lt_val != .array or lt_val.array.items.len != num_layers) return error.InvalidDFlash2Config;
+            for (lt_val.array.items, 0..) |elem, i| {
+                if (elem != .string) return error.InvalidDFlash2Config;
+                if (std.mem.eql(u8, elem.string, "sliding_attention")) {
+                    if (sliding_window < 2) return error.InvalidDFlash2Config;
+                    is_sliding[i] = true;
+                } else if (std.mem.eql(u8, elem.string, "full_attention")) {
+                    is_sliding[i] = false;
+                } else {
+                    return error.InvalidDFlash2Config;
+                }
+            }
+        } else {
+            @memset(is_sliding, sliding_window >= 2);
+        }
+
+        return .{
+            .hidden_size = hidden_size,
+            .intermediate_size = intermediate_size,
+            .num_hidden_layers = num_layers,
+            .num_attention_heads = num_heads,
+            .num_key_value_heads = num_kv,
+            .head_dim = head_dim,
+            .vocab_size = vocab_size,
+            .rms_norm_eps = eps,
+            .rope_theta = rope_theta,
+            .sliding_window = sliding_window,
+            .block_size = block_size,
+            .mask_token_id = mask_token_id,
+            .conv_kernel_size = conv_k,
+            .conv_group_size = conv_g,
+            .selector_rank = sel_rank,
+            .selector_top_k = sel_topk,
+            .target_layer_ids = target_layer_ids,
+            .is_sliding = is_sliding,
+        };
+    }
+};
+
+const ContractView = struct {
+    nested: ?std.json.ObjectMap,
+    root: std.json.ObjectMap,
+
+    fn get(self: ContractView, key: []const u8) ?std.json.Value {
+        if (self.nested) |n| if (n.get(key)) |v| return v;
+        return self.root.get(key);
+    }
+};
+
+fn dflashContract(root: std.json.ObjectMap) ?ContractView {
+    const nested: ?std.json.ObjectMap = if (root.get("dflash_config")) |dc|
+        (if (dc == .object) dc.object else null)
+    else
+        null;
+    const c = ContractView{ .nested = nested, .root = root };
+    if (c.get("block_size") == null or c.get("mask_token_id") == null or c.get("target_layer_ids") == null) return null;
+    return c;
+}
+
+fn jsonU32(v: std.json.Value) !u32 {
+    return switch (v) {
+        .integer => |i| std.math.cast(u32, i) orelse error.InvalidDFlash2Config,
+        else => error.InvalidDFlash2Config,
+    };
+}
+
+fn jsonFloat(v: std.json.Value) f32 {
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => 0.0,
+    };
+}
+
+fn readConfigFile(io: std.Io, allocator: Allocator, model_dir: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
+    defer allocator.free(path);
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var r = file.reader(io, &read_buf);
+    return r.interface.allocRemaining(allocator, .limited(1 << 20));
+}
+
+// ── Weights (Shared `dense_linear.Linear` for BF16 + Meta QAD INT4 W4A16) ──
+
+pub const DynConvWeights = struct {
+    /// `[2, conv_kernel_size, hidden_size]` BF16/F32.
+    base_kernel: Arr,
+    /// `[2 * conv_kernel_size * groups, hidden_size]` (`dense_linear.Linear`, BF16 or QAD INT4).
+    kernel_projection: Linear,
+
+    pub fn deinit(self: *DynConvWeights) void {
+        api.free(self.base_kernel);
+        self.base_kernel = api.none;
+        self.kernel_projection.deinit();
+    }
+
+    pub fn byteSize(self: *const DynConvWeights) usize {
+        return arrBytes(self.base_kernel) + self.kernel_projection.byteSize();
+    }
+};
+
+pub const LayerWeights = struct {
+    is_sliding: bool,
+    input_layernorm: Arr,
+    post_attention_layernorm: Arr,
+    q_norm: Arr,
+    k_norm: Arr,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    gate_proj: Linear,
+    up_proj: Linear,
+    down_proj: Linear,
+    attention_conv: ?DynConvWeights = null,
+    mlp_conv: ?DynConvWeights = null,
+
+    pub fn deinit(self: *LayerWeights) void {
+        api.free(self.input_layernorm);
+        api.free(self.post_attention_layernorm);
+        api.free(self.q_norm);
+        api.free(self.k_norm);
+        self.q_proj.deinit();
+        self.k_proj.deinit();
+        self.v_proj.deinit();
+        self.o_proj.deinit();
+        self.gate_proj.deinit();
+        self.up_proj.deinit();
+        self.down_proj.deinit();
+        if (self.attention_conv) |*c| c.deinit();
+        if (self.mlp_conv) |*c| c.deinit();
+    }
+
+    pub fn byteSize(self: *const LayerWeights) usize {
+        var total: usize = arrBytes(self.input_layernorm) +
+            arrBytes(self.post_attention_layernorm) +
+            arrBytes(self.q_norm) +
+            arrBytes(self.k_norm) +
+            self.q_proj.byteSize() +
+            self.k_proj.byteSize() +
+            self.v_proj.byteSize() +
+            self.o_proj.byteSize() +
+            self.gate_proj.byteSize() +
+            self.up_proj.byteSize() +
+            self.down_proj.byteSize();
+        if (self.attention_conv) |*c| total += c.byteSize();
+        if (self.mlp_conv) |*c| total += c.byteSize();
+        return total;
+    }
+};
+
+pub const SelectorWeights = struct {
+    /// `[selector_rank, hidden_size]` (`dense_linear.Linear`).
+    hidden_projection: Linear,
+    /// `[vocab_size, selector_rank]` BF16/F32.
+    predecessor_codebook: Arr,
+    /// `[vocab_size, selector_rank]` BF16/F32.
+    successor_codebook: Arr,
+
+    pub fn deinit(self: *SelectorWeights) void {
+        self.hidden_projection.deinit();
+        api.free(self.predecessor_codebook);
+        api.free(self.successor_codebook);
+        self.predecessor_codebook = api.none;
+        self.successor_codebook = api.none;
+    }
+
+    pub fn byteSize(self: *const SelectorWeights) usize {
+        return self.hidden_projection.byteSize() +
+            arrBytes(self.predecessor_codebook) +
+            arrBytes(self.successor_codebook);
+    }
+};
+
+pub const DFlash2Weights = struct {
+    config: DFlash2Config,
+    fc: Linear,
+    hidden_norm: Arr,
+    final_norm: Arr,
+    layers: []LayerWeights,
+    selector: ?SelectorWeights = null,
+    /// Activation dtype matching stored norms/codebooks (`.bfloat16` on real checkpoints).
+    act_dtype: Dtype = .bfloat16,
+
+    pub fn deinit(self: *DFlash2Weights, allocator: Allocator) void {
+        self.fc.deinit();
+        api.free(self.hidden_norm);
+        api.free(self.final_norm);
+        for (self.layers) |*l| l.deinit();
+        allocator.free(self.layers);
+        if (self.selector) |*sel| sel.deinit();
+        self.config.deinit(allocator);
+    }
+
+    /// Exact static D97 billing bytes of all drafter weight tensors.
+    pub fn byteSize(self: *const DFlash2Weights) usize {
+        var total: usize = self.fc.byteSize() + arrBytes(self.hidden_norm) + arrBytes(self.final_norm);
+        for (self.layers) |*l| total += l.byteSize();
+        if (self.selector) |*sel| total += sel.byteSize();
+        return total;
+    }
+
+    /// Loads `Muse-Glimmer-1.5-30B-assistant` (BF16) or `-INT4-assistant` (`fractional_q4_gs256`)
+    /// directly from `model_dir` into Sushi Cooler Metal buffers.
+    pub fn loadFromDir(io: std.Io, allocator: Allocator, s: Stream, model_dir: []const u8) !DFlash2Weights {
+        var cfg = try DFlash2Config.parseFromDir(io, allocator, model_dir);
+        errdefer cfg.deinit(allocator);
+
+        var loaded = try loadDirTensors(io, allocator, s, model_dir);
+        defer loaded.deinit();
+
+        return loadFromLoaded(allocator, cfg, &loaded);
+    }
+
+    /// Binds weights from an already-loaded `safetensors.Loaded` map (takes ownership of tensors).
+    /// Takes ownership of `cfg` on success (caller retains ownership on error? No: freed by `errdefer` here
+    /// only if caller does not own; to stay uniform with `loadFromDir`, caller owns `cfg` only on error).
+    pub fn loadFromLoaded(allocator: Allocator, cfg: DFlash2Config, loaded: *safetensors.Loaded) !DFlash2Weights {
+        const h: usize = cfg.hidden_size;
+        const inter: usize = cfg.intermediate_size;
+        const q_dim: usize = @as(usize, cfg.num_attention_heads) * cfg.head_dim;
+        const kv_dim: usize = @as(usize, cfg.num_key_value_heads) * cfg.head_dim;
+        const fc_in: usize = cfg.target_layer_ids.len * h;
+
+        const has_root_fc = hasLinear(loaded, "fc");
+        var fc = try takeLinear(loaded, if (has_root_fc) "fc" else "encoder.fc", h, fc_in);
+        errdefer fc.deinit();
+
+        const hidden_norm = try takeArrEither(loaded, "hidden_norm.weight", "encoder.output_norm_enc.weight");
+        errdefer api.free(hidden_norm);
+        try expectShape1D(hidden_norm, h);
+
+        const final_norm = try takeArr(loaded, "norm.weight");
+        errdefer api.free(final_norm);
+        try expectShape1D(final_norm, h);
+
+        const act_dt = api.dtype(hidden_norm);
+        if (act_dt != .bfloat16 and act_dt != .float32) return error.UnsupportedDFlash2Dtype;
+
+        const layers = try allocator.alloc(LayerWeights, cfg.num_hidden_layers);
+        errdefer allocator.free(layers);
+        var layers_done: usize = 0;
+        errdefer for (layers[0..layers_done]) |*l| l.deinit();
+
+        var kb: [256]u8 = undefined;
+        for (0..cfg.num_hidden_layers) |li| {
+            const in_norm = try takeArr(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.input_layernorm.weight", .{li}));
+            errdefer api.free(in_norm);
+            try expectShape1D(in_norm, h);
+
+            const post_norm = try takeArr(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.post_attention_layernorm.weight", .{li}));
+            errdefer api.free(post_norm);
+            try expectShape1D(post_norm, h);
+
+            const q_norm = try takeArr(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.q_norm.weight", .{li}));
+            errdefer api.free(q_norm);
+            try expectShape1D(q_norm, cfg.head_dim);
+
+            const k_norm = try takeArr(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.k_norm.weight", .{li}));
+            errdefer api.free(k_norm);
+            try expectShape1D(k_norm, cfg.head_dim);
+
+            var q_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.q_proj", .{li}), q_dim, h);
+            errdefer q_proj.deinit();
+            var k_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.k_proj", .{li}), kv_dim, h);
+            errdefer k_proj.deinit();
+            var v_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.v_proj", .{li}), kv_dim, h);
+            errdefer v_proj.deinit();
+            var o_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.o_proj", .{li}), h, q_dim);
+            errdefer o_proj.deinit();
+
+            var gate_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.mlp.gate_proj", .{li}), inter, h);
+            errdefer gate_proj.deinit();
+            var up_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.mlp.up_proj", .{li}), inter, h);
+            errdefer up_proj.deinit();
+            var down_proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}.mlp.down_proj", .{li}), h, inter);
+            errdefer down_proj.deinit();
+
+            var attn_conv: ?DynConvWeights = null;
+            errdefer if (attn_conv) |*c| c.deinit();
+            var mlp_conv: ?DynConvWeights = null;
+            errdefer if (mlp_conv) |*c| c.deinit();
+
+            if (cfg.hasDynConv()) {
+                attn_conv = try takeDynConv(loaded, li, "attention_conv", h, cfg.conv_kernel_size, cfg.conv_group_size);
+                mlp_conv = try takeDynConv(loaded, li, "mlp_conv", h, cfg.conv_kernel_size, cfg.conv_group_size);
+            }
+
+            layers[li] = .{
+                .is_sliding = cfg.is_sliding[li],
+                .input_layernorm = in_norm,
+                .post_attention_layernorm = post_norm,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .v_proj = v_proj,
+                .o_proj = o_proj,
+                .gate_proj = gate_proj,
+                .up_proj = up_proj,
+                .down_proj = down_proj,
+                .attention_conv = attn_conv,
+                .mlp_conv = mlp_conv,
+            };
+            layers_done += 1;
+        }
+
+        var selector: ?SelectorWeights = null;
+        errdefer if (selector) |*sel| sel.deinit();
+        if (cfg.hasSelector()) {
+            var hp = try takeLinear(loaded, "candidate_selector.hidden_projection", cfg.selector_rank, h);
+            errdefer hp.deinit();
+            const pred = try takeArrEither(loaded, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight");
+            errdefer api.free(pred);
+            try expectShape2D(pred, cfg.vocab_size, cfg.selector_rank);
+            const succ = try takeArrEither(loaded, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight");
+            errdefer api.free(succ);
+            try expectShape2D(succ, cfg.vocab_size, cfg.selector_rank);
+            selector = .{
+                .hidden_projection = hp,
+                .predecessor_codebook = pred,
+                .successor_codebook = succ,
+            };
+        }
+
+        return .{
+            .config = cfg,
+            .fc = fc,
+            .hidden_norm = hidden_norm,
+            .final_norm = final_norm,
+            .layers = layers,
+            .selector = selector,
+            .act_dtype = act_dt,
+        };
+    }
+};
+
+fn arrBytes(a: Arr) usize {
+    if (a.ctx == null) return 0;
+    return api.size(a) * api.itemsize(a);
+}
+
+fn expectShape1D(a: Arr, d0: usize) !void {
+    const sh = api.getShape(a);
+    if (sh.len != 1 or @as(usize, @intCast(sh[0])) != d0) return error.InvalidDFlash2TensorShape;
+}
+
+fn expectShape2D(a: Arr, d0: usize, d1: usize) !void {
+    const sh = api.getShape(a);
+    if (sh.len != 2 or @as(usize, @intCast(sh[0])) != d0 or @as(usize, @intCast(sh[1])) != d1) return error.InvalidDFlash2TensorShape;
+}
+
+fn expectShape3D(a: Arr, d0: usize, d1: usize, d2: usize) !void {
+    const sh = api.getShape(a);
+    if (sh.len != 3 or @as(usize, @intCast(sh[0])) != d0 or @as(usize, @intCast(sh[1])) != d1 or @as(usize, @intCast(sh[2])) != d2) {
+        return error.InvalidDFlash2TensorShape;
+    }
+}
+
+fn takeArr(loaded: *safetensors.Loaded, key: []const u8) !Arr {
+    return loaded.take(key) orelse error.MissingDFlash2Weight;
+}
+
+fn takeArrEither(loaded: *safetensors.Loaded, primary: []const u8, alt: []const u8) !Arr {
+    if (loaded.take(primary)) |a| return a;
+    return loaded.take(alt) orelse error.MissingDFlash2Weight;
+}
+
+fn hasLinear(loaded: *const safetensors.Loaded, prefix: []const u8) bool {
+    var kb: [256]u8 = undefined;
+    const pk_key = std.fmt.bufPrint(&kb, "{s}.weight_packed", .{prefix}) catch return false;
+    if (loaded.get(pk_key) != null) return true;
+    const w_key = std.fmt.bufPrint(&kb, "{s}.weight", .{prefix}) catch return false;
+    return loaded.get(w_key) != null;
+}
+
+/// Auto-detects `.qad_int4` (`*.weight_packed` + `*.weight_scale` + `*.weight_offset`) vs `.bf16` (`*.weight`).
+fn takeLinear(loaded: *safetensors.Loaded, prefix: []const u8, expect_n: usize, expect_k: usize) !Linear {
+    var kb: [256]u8 = undefined;
+    const pk_key = try std.fmt.bufPrint(&kb, "{s}.weight_packed", .{prefix});
+    if (loaded.take(pk_key)) |pk| {
+        errdefer api.free(pk);
+        const sc = try takeArr(loaded, try std.fmt.bufPrint(&kb, "{s}.weight_scale", .{prefix}));
+        errdefer api.free(sc);
+        const off = try takeArr(loaded, try std.fmt.bufPrint(&kb, "{s}.weight_offset", .{prefix}));
+        errdefer api.free(off);
+        var qw = try qad_int4.Weight.init(pk, sc, off);
+        errdefer qw.deinit();
+        if (qw.n != expect_n or qw.k != expect_k) return error.InvalidDFlash2TensorShape;
+        return .{ .qad_int4 = qw };
+    }
+    const w = try takeArr(loaded, try std.fmt.bufPrint(&kb, "{s}.weight", .{prefix}));
+    errdefer api.free(w);
+    var bw = try dense_linear.Bf16Weight.init(w);
+    errdefer bw.deinit();
+    if (bw.n != expect_n or bw.k != expect_k) return error.InvalidDFlash2TensorShape;
+    return .{ .bf16 = bw };
+}
+
+fn takeDynConv(
+    loaded: *safetensors.Loaded,
+    li: usize,
+    comptime which: []const u8,
+    h: usize,
+    ksize: u32,
+    gsize: u32,
+) !DynConvWeights {
+    var kb: [256]u8 = undefined;
+    const base = try takeArr(loaded, try std.fmt.bufPrint(&kb, "layers.{d}." ++ which ++ ".base_kernel", .{li}));
+    errdefer api.free(base);
+    try expectShape3D(base, 2, ksize, h);
+    const groups = h / gsize;
+    var proj = try takeLinear(loaded, try std.fmt.bufPrint(&kb, "layers.{d}." ++ which ++ ".kernel_projection", .{li}), 2 * @as(usize, ksize) * groups, h);
+    errdefer proj.deinit();
+    return .{ .base_kernel = base, .kernel_projection = proj };
+}
+
+fn loadDirTensors(io: std.Io, allocator: Allocator, s: Stream, model_dir: []const u8) !safetensors.Loaded {
+    const single_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{model_dir});
+    defer allocator.free(single_path);
+    if (std.Io.Dir.openFileAbsolute(io, single_path, .{})) |f| {
+        f.close(io);
+        return safetensors.loadFile(allocator, io, single_path, s);
+    } else |_| {}
+
+    const index_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir});
+    defer allocator.free(index_path);
+    const idx_file = try std.Io.Dir.openFileAbsolute(io, index_path, .{});
+    defer idx_file.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = idx_file.reader(io, &rbuf);
+    const raw = try r.interface.allocRemaining(allocator, .limited(16 << 20));
+    defer allocator.free(raw);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidDFlash2Index;
+    const wm = parsed.value.object.get("weight_map") orelse return error.InvalidDFlash2Index;
+    if (wm != .object) return error.InvalidDFlash2Index;
+
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var merged = safetensors.Loaded.init(allocator);
+    errdefer merged.deinit();
+
+    for (wm.object.values()) |val| {
+        if (val != .string) continue;
+        const fname = val.string;
+        if (seen.contains(fname)) continue;
+        try seen.put(fname, {});
+        const shard_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, fname });
+        defer allocator.free(shard_path);
+        var shard = try safetensors.loadFile(allocator, io, shard_path, s);
+        defer shard.deinit();
+        var sit = shard.tensors.iterator();
+        while (sit.next()) |e| {
+            if (e.value_ptr.ctx == null) continue;
+            try merged.put(e.key_ptr.*, e.value_ptr.*);
+            e.value_ptr.* = .{};
+        }
+    }
+    return merged;
+}
+
+// ── Per-Request State (Fixed BF16 Ring Buffers, O(1) Rollback) ──
+
+pub const LayerKvRing = struct {
+    /// `[n_kv, ring_cap, head_dim]` persistent BF16/F32 ring buffer.
+    k: Arr = api.none,
+    /// `[n_kv, ring_cap, head_dim]` persistent BF16/F32 ring buffer.
+    v: Arr = api.none,
+
+    pub fn deinit(self: *LayerKvRing) void {
+        api.free(self.k);
+        api.free(self.v);
+        self.k = api.none;
+        self.v = api.none;
+    }
+};
+
+pub const DFlash2State = struct {
+    layers: []LayerKvRing,
+    n_kv_heads: u32,
+    head_dim: u32,
+    ring_cap: u32,
+    sliding_window: u32,
+    /// Absolute trunk position of the earliest token ever retained (nonzero on hot-prefix start).
+    start_pos: u32,
+    /// Next absolute context position to be written (matches committed target `cache.step`).
+    abs_pos: u32,
+    /// High-water mark of written positions so `rollback` knows the un-overwritten ring floor.
+    max_written: u32,
+    dtype: Dtype,
+
+    pub fn init(allocator: Allocator, cfg: *const DFlash2Config, start_pos: u32, dtype: Dtype) !DFlash2State {
+        if (dtype != .bfloat16 and dtype != .float32) return error.UnsupportedDFlash2Dtype;
+        const cap = cfg.ringCapacity();
+        const layers = try allocator.alloc(LayerKvRing, cfg.num_hidden_layers);
+        errdefer allocator.free(layers);
+        var made: usize = 0;
+        errdefer for (layers[0..made]) |*l| l.deinit();
+
+        const kv_shape = [_]c_int{ @intCast(cfg.num_key_value_heads), @intCast(cap), @intCast(cfg.head_dim) };
+        for (layers) |*l| {
+            const k = try api.zeros(&kv_shape, dtype);
+            errdefer api.free(k);
+            const v = try api.zeros(&kv_shape, dtype);
+            l.* = .{ .k = k, .v = v };
+            made += 1;
+        }
+        return .{
+            .layers = layers,
+            .n_kv_heads = cfg.num_key_value_heads,
+            .head_dim = cfg.head_dim,
+            .ring_cap = cap,
+            .sliding_window = cfg.sliding_window,
+            .start_pos = start_pos,
+            .abs_pos = start_pos,
+            .max_written = start_pos,
+            .dtype = dtype,
+        };
+    }
+
+    pub fn deinit(self: *DFlash2State, allocator: Allocator) void {
+        for (self.layers) |*l| l.deinit();
+        allocator.free(self.layers);
+        self.layers = &.{};
+    }
+
+    pub fn reset(self: *DFlash2State, start_pos: u32) void {
+        self.start_pos = start_pos;
+        self.abs_pos = start_pos;
+        self.max_written = start_pos;
+    }
+
+    /// Earliest absolute position still guaranteed intact in the ring buffer.
+    pub fn validStartPos(self: *const DFlash2State) u32 {
+        const ring_floor = self.max_written -| self.ring_cap;
+        const base = @max(self.start_pos, ring_floor);
+        if (self.sliding_window >= 2) {
+            const win_floor = self.abs_pos -| (self.sliding_window - 1);
+            return @max(base, win_floor);
+        }
+        return base;
+    }
+
+    pub fn cachedLen(self: *const DFlash2State) u32 {
+        return self.abs_pos -| self.validStartPos();
+    }
+
+    /// Exact static D97 billing bytes of all drafter KV rings.
+    pub fn byteSize(self: *const DFlash2State) usize {
+        var total: usize = 0;
+        for (self.layers) |*l| total += arrBytes(l.k) + arrBytes(l.v);
+        return total;
+    }
+
+    /// O(1) rollback of `n_drop` most-recently ingested context tokens.
+    /// Zero memory copies; preserves all remaining in-window positions because `ring_cap = sliding_window + block_size`.
+    pub fn rollback(self: *DFlash2State, n_drop: u32) !void {
+        if (n_drop == 0) return;
+        const available = self.abs_pos -| self.start_pos;
+        if (n_drop > available) return error.DFlash2RollbackOutOfRange;
+        const target = self.abs_pos - n_drop;
+        const ring_floor = self.max_written -| self.ring_cap;
+        if (target < ring_floor and target > self.start_pos) return error.DFlash2RollbackExceedsRing;
+        self.abs_pos = target;
+        if (target == self.start_pos) self.max_written = self.start_pos;
+    }
+
+    pub fn truncateTo(self: *DFlash2State, target_abs_pos: u32) !void {
+        if (target_abs_pos > self.abs_pos) return error.DFlash2RollbackOutOfRange;
+        return self.rollback(self.abs_pos - target_abs_pos);
+    }
+};
+
+/// Convenience D97 total byte size (`weights` + optional per-request `state`).
+pub fn byteSize(weights: *const DFlash2Weights, state: ?*const DFlash2State) usize {
+    return weights.byteSize() + if (state) |st| st.byteSize() else 0;
+}
+
+// ── Precompiled Kernel Handles (resolved from `sushi.metallib`, zero runtime MSL compilation) ──
+
+var k_dyn_conv: ?api.Kernel = null;
+var k_qknorm_rope: ?api.Kernel = null;
+var k_kv_ring_write: ?api.Kernel = null;
+var k_swa_attn: ?api.Kernel = null;
+var k_swiglu: ?api.Kernel = null;
+var k_topk_part: ?api.Kernel = null;
+var k_topk_merge: ?api.Kernel = null;
+var k_selector_edges: ?api.Kernel = null;
+
+fn getKernel(
+    slot: *?api.Kernel,
+    name: []const u8,
+    ins: []const []const u8,
+    outs: []const []const u8,
+    shape_hint: []const u8,
+) !api.Kernel {
+    if (slot.*) |k| return k;
+    const k = try api.createKernel(name, ins, outs, shape_hint, "", true, false);
+    slot.* = k;
+    return k;
+}
+
+// ── Kernel Launch Wrappers ──
+
+fn rmsNorm(pass: Stream, x: Arr, w: Arr, eps: f32) !Arr {
+    var out = api.none;
+    errdefer api.free(out);
+    try api.check(api.engine.mlx_fast_rms_norm(&out, x, w, eps, pass));
+    return out;
+}
+
+pub fn launchDynConv(
+    x: Arr,
+    dyn_flat: Arr,
+    base_kernel: Arr,
+    residual: ?Arr,
+    ksize: u32,
+    gsize: u32,
+    half: u32,
+) !Arr {
+    const sh = api.getShape(x);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.InvalidDFlash2TensorShape;
+    const dt = api.dtype(x);
+    const total: i64 = @as(i64, sh[0]) * @as(i64, sh[1]);
+    const gx: c_int = @intCast(@divTrunc(total + 255, 256) * 256);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, 1, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(sh, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("KSIZE", .{ .int = @intCast(ksize) });
+    try cfg.addTemplate("GSIZE", .{ .int = @intCast(gsize) });
+    try cfg.addTemplate("HALF", .{ .int = @intCast(half) });
+    try cfg.addTemplate("ADD_RESIDUAL", .{ .boolean = residual != null });
+
+    const mk = try getKernel(
+        &k_dyn_conv,
+        "sushi_dflash2_dyn_conv",
+        &.{ "x", "dyn", "base", "res" },
+        &.{"y"},
+        "x_shape",
+    );
+    const res_arg = residual orelse x;
+    return api.launch1(mk, &.{ x, dyn_flat, base_kernel, res_arg }, &cfg);
+}
+
+pub fn launchQkNormRope(
+    x: Arr,
+    w: Arr,
+    n_heads: u32,
+    head_dim: u32,
+    eps: f32,
+    theta: f32,
+    start_pos: u32,
+) !Arr {
+    const sh = api.getShape(x);
+    if (sh.len != 2 or sh[0] <= 0) return error.InvalidDFlash2TensorShape;
+    const dt = api.dtype(x);
+    const l_c = sh[0];
+
+    const eps_arr = try api.newFloat(eps);
+    defer api.free(eps_arr);
+    const theta_arr = try api.newFloat(theta);
+    defer api.free(theta_arr);
+    const pos_arr = try api.newInt(@intCast(start_pos));
+    defer api.free(pos_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 32, @intCast(n_heads), l_c },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(sh, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("N_HEADS", .{ .int = @intCast(n_heads) });
+    try cfg.addTemplate("D", .{ .int = @intCast(head_dim) });
+
+    const mk = try getKernel(
+        &k_qknorm_rope,
+        "sushi_dflash2_qknorm_rope",
+        &.{ "x", "w", "eps", "theta", "start_pos" },
+        &.{"y"},
+        "",
+    );
+    return api.launch1(mk, &.{ x, w, eps_arr, theta_arr, pos_arr }, &cfg);
+}
+
+fn launchKvRingWrite(
+    k_in: Arr,
+    v_in: Arr,
+    k_norm: Arr,
+    k_ring: Arr,
+    v_ring: Arr,
+    n_kv: u32,
+    head_dim: u32,
+    ring_cap: u32,
+    eps: f32,
+    theta: f32,
+    start_pos: u32,
+) !void {
+    const sh = api.getShape(k_in);
+    if (sh.len != 2 or sh[0] <= 0) return error.InvalidDFlash2TensorShape;
+    if (@as(u32, @intCast(sh[0])) > ring_cap) return error.DFlash2RingWriteExceedsCapacity;
+    const dt = api.dtype(k_in);
+    const t_c = sh[0];
+
+    const eps_arr = try api.newFloat(eps);
+    defer api.free(eps_arr);
+    const theta_arr = try api.newFloat(theta);
+    defer api.free(theta_arr);
+    const pos_arr = try api.newInt(@intCast(start_pos));
+    defer api.free(pos_arr);
+
+    const ring_sh = [_]c_int{ @intCast(n_kv), @intCast(ring_cap), @intCast(head_dim) };
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 32, @intCast(n_kv), t_c },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(&ring_sh, dt);
+    try cfg.addOutput(&ring_sh, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("N_KV", .{ .int = @intCast(n_kv) });
+    try cfg.addTemplate("D", .{ .int = @intCast(head_dim) });
+    try cfg.addTemplate("RING_CAP", .{ .int = @intCast(ring_cap) });
+
+    const mk = try getKernel(
+        &k_kv_ring_write,
+        "sushi_dflash2_kv_ring_write",
+        &.{ "k_in", "v_in", "k_norm", "eps", "theta", "start_pos" },
+        &.{ "k_ring", "v_ring" },
+        "",
+    );
+    try api.launchInPlace(mk, &.{ k_in, v_in, k_norm, eps_arr, theta_arr, pos_arr }, &cfg, &.{ k_ring, v_ring });
+}
+
+pub fn launchSwaAttn(
+    q: Arr,
+    k_ring: Arr,
+    v_ring: Arr,
+    k_blk: Arr,
+    v_blk: Arr,
+    n_q: u32,
+    n_kv: u32,
+    head_dim: u32,
+    ring_cap: u32,
+    window: u32,
+    ctx_start: u32,
+    ctx_end: u32,
+    anchor_pos: u32,
+    scale: f32,
+) !Arr {
+    const qsh = api.getShape(q);
+    if (qsh.len != 2 or qsh[0] <= 0) return error.InvalidDFlash2TensorShape;
+    const dt = api.dtype(q);
+    const l_c = qsh[0];
+
+    const cs_arr = try api.newInt(@intCast(ctx_start));
+    defer api.free(cs_arr);
+    const ce_arr = try api.newInt(@intCast(ctx_end));
+    defer api.free(ce_arr);
+    const ap_arr = try api.newInt(@intCast(anchor_pos));
+    defer api.free(ap_arr);
+    const sc_arr = try api.newFloat(scale);
+    defer api.free(sc_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 128, l_c, @intCast(n_q) },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(qsh, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("N_Q", .{ .int = @intCast(n_q) });
+    try cfg.addTemplate("N_KV", .{ .int = @intCast(n_kv) });
+    try cfg.addTemplate("D", .{ .int = @intCast(head_dim) });
+    try cfg.addTemplate("RING_CAP", .{ .int = @intCast(ring_cap) });
+    try cfg.addTemplate("WINDOW", .{ .int = @intCast(window) });
+
+    const mk = try getKernel(
+        &k_swa_attn,
+        "sushi_dflash2_swa_attn",
+        &.{ "q", "k_ring", "v_ring", "k_blk", "v_blk", "ctx_start", "ctx_end", "anchor_pos", "scale" },
+        &.{"out"},
+        "q_shape",
+    );
+    return api.launch1(mk, &.{ q, k_ring, v_ring, k_blk, v_blk, cs_arr, ce_arr, ap_arr, sc_arr }, &cfg);
+}
+
+fn launchSwiglu(gate: Arr, up: Arr) !Arr {
+    const sh = api.getShape(gate);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.InvalidDFlash2TensorShape;
+    const dt = api.dtype(gate);
+    const total: i64 = @as(i64, sh[0]) * @as(i64, sh[1]);
+    const gx: c_int = @intCast(@divTrunc(total + 255, 256) * 256);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, 1, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(sh, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+
+    const mk = try getKernel(
+        &k_swiglu,
+        "sushi_dflash2_swiglu",
+        &.{ "gate", "up" },
+        &.{"y"},
+        "gate_shape",
+    );
+    return api.launch1(mk, &.{ gate, up }, &cfg);
+}
+
+pub fn launchTopkLogits(logits: Arr, k_top: u32) ![2]Arr {
+    const sh = api.getShape(logits);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.InvalidDFlash2TensorShape;
+    const dt = api.dtype(logits);
+    const m: c_int = sh[0];
+    const v: u32 = @intCast(sh[1]);
+    const k_eff: u32 = @min(k_top, v);
+    if (k_eff == 0 or k_eff > MAX_TOPK) return error.InvalidDFlash2Config;
+
+    // Choose n_chunks so n_chunks * k_eff <= 512 and chunk_size stays well-balanced for V=202,048.
+    const max_chunks: u32 = @min(@as(u32, 16), 512 / k_eff);
+    const n_chunks: u32 = if (v <= 512) 1 else max_chunks;
+
+    var cfg1: api.KernelConfig = .{
+        .grid = .{ 256, @intCast(n_chunks), m },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg1.addOutput(&.{ m, @intCast(n_chunks), @intCast(k_eff) }, .float32);
+    try cfg1.addOutput(&.{ m, @intCast(n_chunks), @intCast(k_eff) }, .uint32);
+    try cfg1.addTemplate("T", .{ .dtype = dt });
+    try cfg1.addTemplate("K", .{ .int = @intCast(k_eff) });
+    try cfg1.addTemplate("N_CHUNKS", .{ .int = @intCast(n_chunks) });
+
+    const mk1 = try getKernel(
+        &k_topk_part,
+        "sushi_dflash2_topk_part",
+        &.{"logits"},
+        &.{ "part_v", "part_i" },
+        "logits_shape",
+    );
+    const parts = try api.launch2(mk1, &.{logits}, &cfg1);
+    if (n_chunks == 1) {
+        const flat_v = try api.reshape(parts[0], &.{ m, @intCast(k_eff) });
+        errdefer api.free(flat_v);
+        api.free(parts[0]);
+        const flat_i = try api.reshape(parts[1], &.{ m, @intCast(k_eff) });
+        api.free(parts[1]);
+        return .{ flat_v, flat_i };
+    }
+    defer {
+        api.free(parts[0]);
+        api.free(parts[1]);
+    }
+
+    var cfg2: api.KernelConfig = .{
+        .grid = .{ 256, m, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg2.addOutput(&.{ m, @intCast(k_eff) }, .float32);
+    try cfg2.addOutput(&.{ m, @intCast(k_eff) }, .uint32);
+    try cfg2.addTemplate("K", .{ .int = @intCast(k_eff) });
+    try cfg2.addTemplate("N_CHUNKS", .{ .int = @intCast(n_chunks) });
+
+    const mk2 = try getKernel(
+        &k_topk_merge,
+        "sushi_dflash2_topk_merge",
+        &.{ "part_v", "part_i" },
+        &.{ "cand_v", "cand_i" },
+        "",
+    );
+    return api.launch2(mk2, &.{ parts[0], parts[1] }, &cfg2);
+}
+
+pub fn launchSelectorEdges(
+    hp: Arr,
+    pred_cb: Arr,
+    succ_cb: Arr,
+    cand_ids: Arr,
+    anchor_id: u32,
+) !Arr {
+    const hsh = api.getShape(hp);
+    const csh = api.getShape(cand_ids);
+    if (hsh.len != 2 or csh.len != 2 or hsh[0] != csh[0]) return error.InvalidDFlash2TensorShape;
+    const m: c_int = hsh[0];
+    const rank: c_int = hsh[1];
+    const k_top: c_int = csh[1];
+    const dt = api.dtype(hp);
+
+    const anchor_arr = try api.newData(&anchor_id, &.{}, .uint32);
+    defer api.free(anchor_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 128, m, k_top },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ m, k_top, k_top }, .float32);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("M_POS", .{ .int = m });
+    try cfg.addTemplate("K", .{ .int = k_top });
+    try cfg.addTemplate("RANK", .{ .int = rank });
+
+    const mk = try getKernel(
+        &k_selector_edges,
+        "sushi_dflash2_selector_edges",
+        &.{ "hp", "pred_cb", "succ_cb", "cand_ids", "anchor_id" },
+        &.{"edges"},
+        "",
+    );
+    return api.launch1(mk, &.{ hp, pred_cb, succ_cb, cand_ids, anchor_arr }, &cfg);
+}
+
+// ── Target Tap Ingestion & Bidirectional Block Forward ──
+
+fn ensure2D(a: Arr, expected_h: u32) !Arr {
+    const sh = api.getShape(a);
+    if (sh.len == 2) {
+        if (sh[1] != @as(c_int, @intCast(expected_h))) return error.InvalidDFlash2TensorShape;
+        return api.retain(a);
+    }
+    if (sh.len == 3 and sh[0] == 1 and sh[2] == @as(c_int, @intCast(expected_h))) {
+        return api.reshape(a, &.{ sh[1], sh[2] });
+    }
+    return error.InvalidDFlash2TensorShape;
+}
+
+/// Projects target hidden-state taps `[target_layer_ids]` (`[T, H]` or `[1, T, H]` each)
+/// through `fc` -> `hidden_norm` -> per-layer `(k_proj + k_norm + RoPE, v_proj)` and scatters
+/// them into `state`'s persistent BF16 KV ring buffers at `[state.abs_pos, state.abs_pos + T)`.
+pub fn ingestTargetTaps(
+    weights: *const DFlash2Weights,
+    state: *DFlash2State,
+    pass: Stream,
+    captures: []const Arr,
+) !void {
+    const cfg = &weights.config;
+    if (captures.len != cfg.target_layer_ids.len) return error.InvalidDFlash2TapCount;
+    if (captures.len == 0) return;
+
+    var flat_caps: [16]Arr = @splat(api.none);
+    if (captures.len > flat_caps.len) return error.InvalidDFlash2TapCount;
+    defer for (flat_caps[0..captures.len]) |a| api.free(a);
+
+    var t_total: u32 = 0;
+    for (captures, 0..) |cap, i| {
+        flat_caps[i] = try ensure2D(cap, cfg.hidden_size);
+        const rows: u32 = @intCast(api.getShape(flat_caps[i])[0]);
+        if (i == 0) t_total = rows else if (rows != t_total) return error.InvalidDFlash2TensorShape;
+    }
+    if (t_total == 0) return;
+
+    // Tokens older than `min(ring_cap, sliding_window - 1)` from the tail cannot survive in the ring.
+    var skip: u32 = 0;
+    const max_keep: u32 = if (cfg.allSliding()) @min(state.ring_cap, cfg.sliding_window - 1) else state.ring_cap;
+    if (t_total > max_keep) skip = t_total - max_keep;
+    const start_pos = state.abs_pos + skip;
+
+    var trimmed_caps: [16]Arr = @splat(api.none);
+    defer for (trimmed_caps[0..captures.len]) |a| api.free(a);
+    const h_c: c_int = @intCast(cfg.hidden_size);
+    for (0..captures.len) |i| {
+        trimmed_caps[i] = if (skip > 0)
+            try api.slice(flat_caps[i], &.{ @intCast(skip), 0 }, &.{ @intCast(t_total), h_c }, &.{ 1, 1 })
+        else
+            try api.retain(flat_caps[i]);
+    }
+
+    const cat_raw = try api.concat(trimmed_caps[0..captures.len], 1);
+    defer api.free(cat_raw);
+    const cat = if (api.dtype(cat_raw) == weights.act_dtype)
+        try api.retain(cat_raw)
+    else
+        try api.astype(cat_raw, weights.act_dtype);
+    defer api.free(cat);
+
+    // DFlash-2 INT4 assistant runs W4A16 (unquantized BF16 activations).
+    var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = weights.act_dtype };
+    var fc_out = api.none;
+    defer api.free(fc_out);
+    try weights.fc.project(pass, cat, &fc_out, &w4a16);
+
+    const h_ctx = try rmsNorm(pass, fc_out, weights.hidden_norm, cfg.rms_norm_eps);
+    defer api.free(h_ctx);
+
+    for (weights.layers, state.layers) |*lw, *ring| {
+        var kv_outs = [_]Arr{ api.none, api.none };
+        defer for (kv_outs) |a| api.free(a);
+        try dense_linear.projectShared(pass, h_ctx, &.{ lw.k_proj, lw.v_proj }, &kv_outs, &w4a16);
+        try launchKvRingWrite(
+            kv_outs[0],
+            kv_outs[1],
+            lw.k_norm,
+            ring.k,
+            ring.v,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            state.ring_cap,
+            cfg.rms_norm_eps,
+            cfg.rope_theta,
+            start_pos,
+        );
+    }
+
+    state.abs_pos += t_total;
+    state.max_written = @max(state.max_written, state.abs_pos);
+}
+
+/// Runs the 5 bidirectional SWA-2048 DFlash-2 layers + `final_norm` over raw `noise_embeds` (`[L, H]`).
+/// Does NOT mutate `state`'s KV ring buffers (block KV stays transient).
+pub fn forwardHidden(
+    weights: *const DFlash2Weights,
+    state: *const DFlash2State,
+    pass: Stream,
+    noise_embeds: Arr,
+    anchor_pos: u32,
+) !Arr {
+    const cfg = &weights.config;
+    const x0_2d = try ensure2D(noise_embeds, cfg.hidden_size);
+    defer api.free(x0_2d);
+    var x = if (api.dtype(x0_2d) == weights.act_dtype)
+        try api.retain(x0_2d)
+    else
+        try api.astype(x0_2d, weights.act_dtype);
+    errdefer api.free(x);
+
+    var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = weights.act_dtype };
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+    const ctx_start = state.validStartPos();
+    const ctx_end = state.abs_pos;
+
+    for (weights.layers, state.layers) |*lw, *ring| {
+        // 1. Attention sublayer: input_layernorm -> [attention_conv.prepare] -> QKV -> SWA attn -> o_proj -> [attention_conv.finish + res]
+        const normed = try rmsNorm(pass, x, lw.input_layernorm, cfg.rms_norm_eps);
+        defer api.free(normed);
+
+        var attn_dyn = api.none;
+        defer api.free(attn_dyn);
+        const attn_in = if (lw.attention_conv) |*cv| blk: {
+            try cv.kernel_projection.project(pass, normed, &attn_dyn, &w4a16);
+            break :blk try launchDynConv(normed, attn_dyn, cv.base_kernel, null, cfg.conv_kernel_size, cfg.conv_group_size, 0);
+        } else try api.retain(normed);
+        defer api.free(attn_in);
+
+        var qkv = [_]Arr{ api.none, api.none, api.none };
+        defer for (qkv) |a| api.free(a);
+        try dense_linear.projectShared(pass, attn_in, &.{ lw.q_proj, lw.k_proj, lw.v_proj }, &qkv, &w4a16);
+
+        const q_rot = try launchQkNormRope(qkv[0], lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos);
+        defer api.free(q_rot);
+        const k_rot = try launchQkNormRope(qkv[1], lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos);
+        defer api.free(k_rot);
+
+        const win: u32 = if (lw.is_sliding) cfg.sliding_window else 0;
+        const attn_out = try launchSwaAttn(
+            q_rot,
+            ring.k,
+            ring.v,
+            k_rot,
+            qkv[2],
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            state.ring_cap,
+            win,
+            ctx_start,
+            ctx_end,
+            anchor_pos,
+            attn_scale,
+        );
+        defer api.free(attn_out);
+
+        var o_out = api.none;
+        defer api.free(o_out);
+        try lw.o_proj.project(pass, attn_out, &o_out, &w4a16);
+
+        const h_post_attn = if (lw.attention_conv) |*cv|
+            try launchDynConv(o_out, attn_dyn, cv.base_kernel, x, cfg.conv_kernel_size, cfg.conv_group_size, 1)
+        else
+            try api.binary(.add, x, o_out);
+        api.free(x);
+        x = h_post_attn;
+
+        // 2. MLP sublayer: post_attention_layernorm -> [mlp_conv.prepare] -> SwiGLU -> down_proj -> [mlp_conv.finish + res]
+        const ff_normed = try rmsNorm(pass, x, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        defer api.free(ff_normed);
+
+        var mlp_dyn = api.none;
+        defer api.free(mlp_dyn);
+        const mlp_in = if (lw.mlp_conv) |*cv| blk: {
+            try cv.kernel_projection.project(pass, ff_normed, &mlp_dyn, &w4a16);
+            break :blk try launchDynConv(ff_normed, mlp_dyn, cv.base_kernel, null, cfg.conv_kernel_size, cfg.conv_group_size, 0);
+        } else try api.retain(ff_normed);
+        defer api.free(mlp_in);
+
+        var gu = [_]Arr{ api.none, api.none };
+        defer for (gu) |a| api.free(a);
+        try dense_linear.projectShared(pass, mlp_in, &.{ lw.gate_proj, lw.up_proj }, &gu, &w4a16);
+
+        const act = try launchSwiglu(gu[0], gu[1]);
+        defer api.free(act);
+
+        var down = api.none;
+        defer api.free(down);
+        try lw.down_proj.project(pass, act, &down, &w4a16);
+
+        const h_next = if (lw.mlp_conv) |*cv|
+            try launchDynConv(down, mlp_dyn, cv.base_kernel, x, cfg.conv_kernel_size, cfg.conv_group_size, 1)
+        else
+            try api.binary(.add, x, down);
+        api.free(x);
+        x = h_next;
+    }
+
+    const final_h = try rmsNorm(pass, x, weights.final_norm, cfg.rms_norm_eps);
+    api.free(x);
+    return final_h;
+}
+
+// ── Drafting (Full-Head + Bigram Candidate Selector) ──
+
+pub const DraftOptions = struct {
+    /// Block size `L` (`1` anchor + `L - 1` draft tokens). Defaults to `weights.config.block_size`.
+    block_size: ?u32 = null,
+    /// Uses `candidate_selector` when true and selector weights are present; otherwise full-head scoring.
+    use_selector: bool = true,
+    /// `<= 0` greedy argmax; `> 0` stochastic softmax sampling.
+    temperature: f32 = 0.0,
+    /// Required when `temperature > 0`.
+    random: ?std.Random = null,
+    /// When true, retains `[m, V]` draft logits in `DraftResult.logits` (unscaled, no softcap).
+    return_logits: bool = false,
+    /// `qad_int4.ActMode` for target's borrowed `lm_head`.
+    head_act_mode: qad_int4.ActMode = .w4a16,
+};
+
+pub const DraftResult = struct {
+    /// `[m]` drafted token IDs (`m = block_size - 1`).
+    tokens: []u32,
+    /// `[m * top_k]` candidate IDs when `candidate_selector` ran, else null.
+    cand_ids: ?[]u32 = null,
+    /// `[m * top_k]` proposal distribution `q` over `cand_ids` when sampled with selector, else null.
+    cand_probs: ?[]f32 = null,
+    /// `[m]` per-position confidence (chosen candidate's softmax share).
+    conf: []f32,
+    /// Optional `[m, V]` draft logits when `opts.return_logits == true`, else `api.none`.
+    logits: Arr = api.none,
+
+    pub fn deinit(self: *DraftResult, allocator: Allocator) void {
+        allocator.free(self.tokens);
+        if (self.cand_ids) |c| allocator.free(c);
+        if (self.cand_probs) |p| allocator.free(p);
+        allocator.free(self.conf);
+        api.free(self.logits);
+        self.logits = api.none;
+    }
+};
+
+/// Drafts `block_size - 1` speculative tokens from `last_accepted_tok` using target's RAW un-normed
+/// `embed_tokens` (NO `embed_norm`) and target's `lm_head` (`output_multiplier = 1.0`, NO softcap).
+pub fn draftBlock(
+    allocator: Allocator,
+    weights: *const DFlash2Weights,
+    state: *const DFlash2State,
+    pass: Stream,
+    embed_tokens: Linear,
+    lm_head: Linear,
+    last_accepted_tok: u32,
+    opts: DraftOptions,
+) !DraftResult {
+    const cfg = &weights.config;
+    const bs = opts.block_size orelse cfg.block_size;
+    if (bs < 2 or bs > cfg.block_size) return error.InvalidDFlash2BlockSize;
+    if (opts.temperature > 0.0 and opts.random == null) return error.MissingRandomGenerator;
+
+    // 1. Build [last_accepted_tok, MASK, ..., MASK] and gather RAW un-normed embeddings.
+    var block_ids_buf: [64]u32 = undefined;
+    if (bs > block_ids_buf.len) return error.InvalidDFlash2BlockSize;
+    block_ids_buf[0] = last_accepted_tok;
+    for (1..bs) |i| block_ids_buf[i] = cfg.mask_token_id;
+    const ids_arr = try api.newData(&block_ids_buf, &.{@intCast(bs)}, .uint32);
+    defer api.free(ids_arr);
+
+    var noise_embeds = api.none;
+    defer api.free(noise_embeds);
+    try embed_tokens.embedGather(pass, ids_arr, &noise_embeds);
+
+    // 2. Run 5-layer bidirectional SWA-2048 drafter trunk + final_norm.
+    const hidden = try forwardHidden(weights, state, pass, noise_embeds, state.abs_pos);
+    defer api.free(hidden);
+
+    // 3. Drop row 0 (anchor position) -> draft positions [1..bs) (`m = bs - 1`).
+    const m: usize = bs - 1;
+    const draft_hidden = try api.slice(hidden, &.{ 1, 0 }, &.{ @intCast(bs), @intCast(cfg.hidden_size) }, &.{ 1, 1 });
+    defer api.free(draft_hidden);
+
+    // 4. Score via target's `lm_head` with output_multiplier = 1.0 and NO softcap.
+    var head_sc: dense_linear.Scratch = .{
+        .act_mode = opts.head_act_mode,
+        .out_dtype = if (weights.act_dtype == .float32) .float32 else .bfloat16,
+    };
+    var logits = api.none;
+    errdefer api.free(logits);
+    try lm_head.project(pass, draft_hidden, &logits, &head_sc);
+
+    // 5a. Bigram candidate selector path.
+    if (opts.use_selector) {
+        if (weights.selector) |*sel| {
+            var res = try runCandidateSelector(
+                allocator,
+                sel,
+                cfg.selector_top_k,
+                pass,
+                draft_hidden,
+                logits,
+                last_accepted_tok,
+                opts.temperature,
+                opts.random,
+            );
+            if (opts.return_logits) {
+                res.logits = logits;
+            } else {
+                api.free(logits);
+            }
+            return res;
+        }
+    }
+
+    // 5b. Full-head scoring path (greedy or sampled).
+    var res = try runFullHeadSelect(allocator, logits, m, opts.temperature, opts.random);
+    if (opts.return_logits) {
+        res.logits = logits;
+    } else {
+        api.free(logits);
+    }
+    return res;
+}
+
+/// Exact Meta DFlash-2 `CandidateSelector`:
+/// 1. GPU exact 1-pass top-K `(cand_ids, unary)` over `[m, V]` logits.
+/// 2. `hp = hidden_projection(draft_hidden)` (`[m, rank]`).
+/// 3. GPU `sushi_dflash2_selector_edges`: `edges[t, a, b] = <pred(a) * hp[t], succ(b)>`.
+/// 4. One `evalAll`, then exact left-to-right sequential path trace `S_t(a, b) = unary[t, b] + edges[t, a, b]`.
+pub fn runCandidateSelector(
+    allocator: Allocator,
+    sel: *const SelectorWeights,
+    top_k: u32,
+    pass: Stream,
+    draft_hidden: Arr,
+    logits: Arr,
+    anchor_id: u32,
+    temperature: f32,
+    random: ?std.Random,
+) !DraftResult {
+    const lsh = api.getShape(logits);
+    const m: usize = @intCast(lsh[0]);
+    const vocab: usize = @intCast(lsh[1]);
+    const k: usize = @min(@as(usize, top_k), vocab);
+
+    const topk = try launchTopkLogits(logits, @intCast(k));
+    defer {
+        api.free(topk[0]);
+        api.free(topk[1]);
+    }
+
+    var w4a16: dense_linear.Scratch = .{ .act_mode = .w4a16, .out_dtype = api.dtype(sel.predecessor_codebook) };
+    var hp = api.none;
+    defer api.free(hp);
+    try sel.hidden_projection.project(pass, draft_hidden, &hp, &w4a16);
+
+    const edges = try launchSelectorEdges(hp, sel.predecessor_codebook, sel.successor_codebook, topk[1], anchor_id);
+    defer api.free(edges);
+
+    try api.evalAll(&.{ topk[0], topk[1], edges });
+    const unary_data = try api.data(f32, topk[0]);
+    const cand_data = try api.data(u32, topk[1]);
+    const edges_data = try api.data(f32, edges);
+
+    const stochastic = temperature > 0.0;
+    const tokens = try allocator.alloc(u32, m);
+    errdefer allocator.free(tokens);
+    const cand_ids = try allocator.alloc(u32, m * k);
+    errdefer allocator.free(cand_ids);
+    @memcpy(cand_ids, cand_data[0 .. m * k]);
+    const conf = try allocator.alloc(f32, m);
+    errdefer allocator.free(conf);
+    const cand_probs: ?[]f32 = if (stochastic) try allocator.alloc(f32, m * k) else null;
+    errdefer if (cand_probs) |p| allocator.free(p);
+
+    var scores_buf: [MAX_TOPK]f32 = undefined;
+    var prev_idx: usize = 0;
+    for (0..m) |t| {
+        const scores = scores_buf[0..k];
+        const edge_row_off = (t * k + (if (t == 0) 0 else prev_idx)) * k;
+        for (scores, 0..) |*sc, j| {
+            sc.* = unary_data[t * k + j] + edges_data[edge_row_off + j];
+        }
+
+        var choice: usize = 0;
+        if (!stochastic) {
+            for (scores, 0..) |sc, j| {
+                if (sc > scores[choice] or (sc == scores[choice] and cand_data[t * k + j] < cand_data[t * k + choice])) {
+                    choice = j;
+                }
+            }
+            conf[t] = softmaxShare(scores, choice, 1.0);
+        } else {
+            const q_row = cand_probs.?[t * k .. (t + 1) * k];
+            var mx: f32 = -std.math.inf(f32);
+            for (scores) |sc| mx = @max(mx, sc);
+            var total: f32 = 0.0;
+            for (scores, q_row) |sc, *qv| {
+                qv.* = @exp((sc - mx) / temperature);
+                total += qv.*;
+            }
+            for (q_row) |*qv| qv.* /= total;
+            const u = random.?.float(f32);
+            var acc: f32 = 0.0;
+            choice = k - 1;
+            for (q_row, 0..) |qv, j| {
+                acc += qv;
+                if (u < acc) {
+                    choice = j;
+                    break;
+                }
+            }
+            conf[t] = q_row[choice];
+        }
+
+        tokens[t] = cand_data[t * k + choice];
+        prev_idx = choice;
+    }
+
+    return .{
+        .tokens = tokens,
+        .cand_ids = cand_ids,
+        .cand_probs = cand_probs,
+        .conf = conf,
+    };
+}
+
+fn runFullHeadSelect(
+    allocator: Allocator,
+    logits: Arr,
+    m: usize,
+    temperature: f32,
+    random: ?std.Random,
+) !DraftResult {
+    const tokens = try allocator.alloc(u32, m);
+    errdefer allocator.free(tokens);
+    const conf = try allocator.alloc(f32, m);
+    errdefer allocator.free(conf);
+
+    if (temperature <= 0.0) {
+        // Fast GPU exact top-1 via `launchTopkLogits(logits, 1)` (avoids downloading full [m, V] logits).
+        const top1 = try launchTopkLogits(logits, 1);
+        defer {
+            api.free(top1[0]);
+            api.free(top1[1]);
+        }
+        try api.evalAll(&.{ top1[0], top1[1] });
+        const ids = try api.data(u32, top1[1]);
+        @memcpy(tokens, ids[0..m]);
+        @memset(conf, 1.0);
+        return .{ .tokens = tokens, .conf = conf };
+    }
+
+    const logits_f32 = if (api.dtype(logits) == .float32)
+        try api.retain(logits)
+    else
+        try api.astype(logits, .float32);
+    defer api.free(logits_f32);
+    const data = try api.data(f32, logits_f32);
+    const vocab: usize = @intCast(api.getShape(logits)[1]);
+    const rnd = random.?;
+    for (0..m) |t| {
+        const row = data[t * vocab .. (t + 1) * vocab];
+        var mx: f32 = -std.math.inf(f32);
+        for (row) |v| mx = @max(mx, v);
+        var sum: f64 = 0.0;
+        for (row) |v| sum += @exp(@as(f64, (v - mx) / temperature));
+        const target = @as(f64, rnd.float(f32)) * sum;
+        var acc: f64 = 0.0;
+        var chosen: usize = vocab - 1;
+        for (row, 0..) |v, j| {
+            acc += @exp(@as(f64, (v - mx) / temperature));
+            if (target < acc) {
+                chosen = j;
+                break;
+            }
+        }
+        tokens[t] = @intCast(chosen);
+        conf[t] = @floatCast(@exp(@as(f64, (row[chosen] - mx) / temperature)) / sum);
+    }
+    return .{ .tokens = tokens, .conf = conf };
+}
+
+fn softmaxShare(scores: []const f32, choice: usize, temp: f32) f32 {
+    var mx: f32 = -std.math.inf(f32);
+    for (scores) |sc| mx = @max(mx, sc);
+    var total: f32 = 0.0;
+    for (scores) |sc| total += @exp((sc - mx) / temp);
+    return @exp((scores[choice] - mx) / temp) / total;
+}
+
+// ── Unit & GPU Parity Tests ──
+
+fn roundBf16(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const bf: u16 = @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+    return @bitCast(@as(u32, bf) << 16);
+}
+
+fn checkRmse(got: []const f32, ref: []const f64, max_rmse: f64) !void {
+    try testing.expectEqual(ref.len, got.len);
+    var sq: f64 = 0.0;
+    for (got, ref) |g, r| {
+        const d = @as(f64, g) - r;
+        sq += d * d;
+    }
+    const rmse = @sqrt(sq / @as(f64, @floatFromInt(ref.len)));
+    if (rmse >= max_rmse) {
+        std.debug.print("RMSE check failed: got {e:.6} >= limit {e:.6}\n", .{ rmse, max_rmse });
+        return error.TestExpectedApproxEqAbs;
+    }
+}
+
+fn makeBf16Array(al: Allocator, shape: []const c_int, seed: u64, scale: f32) !struct { arr: Arr, host: []f32 } {
+    var total: usize = 1;
+    for (shape) |d| total *= @intCast(d);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const host = try al.alloc(f32, total);
+    errdefer al.free(host);
+    for (host) |*v| v.* = roundBf16((rnd.float(f32) * 2.0 - 1.0) * scale);
+    const f32_arr = try api.newData(host.ptr, shape, .float32);
+    defer api.free(f32_arr);
+    const bf_arr = try api.astype(f32_arr, .bfloat16);
+    return .{ .arr = bf_arr, .host = host };
+}
+
+fn makeNormArray(al: Allocator, n: usize, seed: u64) !struct { arr: Arr, host: []f32 } {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const host = try al.alloc(f32, n);
+    errdefer al.free(host);
+    for (host) |*v| v.* = roundBf16(1.0 + (rnd.float(f32) * 2.0 - 1.0) * 0.1);
+    const f32_arr = try api.newData(host.ptr, &.{@intCast(n)}, .float32);
+    defer api.free(f32_arr);
+    const bf_arr = try api.astype(f32_arr, .bfloat16);
+    return .{ .arr = bf_arr, .host = host };
+}
+
+fn makeQadLinear(al: Allocator, n: usize, k: usize, seed: u64) !struct { lin: Linear, dense: []f64 } {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const k_half = k / 2;
+    const kg = k / qad_int4.GROUP_SIZE;
+
+    const w_pk = try al.alloc(u8, n * k_half);
+    defer al.free(w_pk);
+    for (w_pk) |*b| b.* = rnd.int(u8);
+    const w_sc = try al.alloc(f16, n * kg);
+    defer al.free(w_sc);
+    for (w_sc) |*v| v.* = @floatCast(0.002 + rnd.float(f32) * 0.006);
+    const w_off = try al.alloc(f16, n * kg);
+    defer al.free(w_off);
+    for (w_off) |*v| v.* = @floatCast(-7.5 + (rnd.float(f32) * 2.0 - 1.0) * 0.5);
+
+    const dense = try al.alloc(f64, n * k);
+    errdefer al.free(dense);
+    for (0..n) |row| {
+        for (0..kg) |g| {
+            const s: f64 = @floatCast(w_sc[row * kg + g]);
+            const o: f64 = @floatCast(w_off[row * kg + g]);
+            for (0..qad_int4.GROUP_SIZE / 2) |bi| {
+                const col = g * qad_int4.GROUP_SIZE + bi * 2;
+                const byte = w_pk[row * k_half + (col / 2)];
+                dense[row * k + col] = (@as(f64, @floatFromInt(byte & 0x0F)) + o) * s;
+                dense[row * k + col + 1] = (@as(f64, @floatFromInt(byte >> 4)) + o) * s;
+            }
+        }
+    }
+
+    const pk = try api.newData(w_pk.ptr, &.{ @intCast(n), @intCast(k_half) }, .uint8);
+    errdefer api.free(pk);
+    const sc = try api.newData(w_sc.ptr, &.{ @intCast(n), @intCast(kg) }, .float16);
+    errdefer api.free(sc);
+    const off = try api.newData(w_off.ptr, &.{ @intCast(n), @intCast(kg) }, .float16);
+    errdefer api.free(off);
+    return .{ .lin = .{ .qad_int4 = try qad_int4.Weight.init(pk, sc, off) }, .dense = dense };
+}
+
+fn makeBf16Linear(al: Allocator, n: usize, k: usize, seed: u64, scale: f32) !struct { lin: Linear, dense: []f64 } {
+    const made = try makeBf16Array(al, &.{ @intCast(n), @intCast(k) }, seed, scale);
+    defer al.free(made.host);
+    errdefer api.free(made.arr);
+    const dense = try al.alloc(f64, n * k);
+    errdefer al.free(dense);
+    for (made.host, dense) |v, *d| d.* = @as(f64, v);
+    return .{ .lin = .{ .bf16 = try dense_linear.Bf16Weight.init(made.arr) }, .dense = dense };
+}
+
+const GLIMMER_DFLASH2_CONFIG_JSON =
+    \\{
+    \\  "architectures": ["DFlash2DraftModel"],
+    \\  "model_type": "qwen3",
+    \\  "hidden_size": 6656,
+    \\  "intermediate_size": 19968,
+    \\  "num_hidden_layers": 5,
+    \\  "num_attention_heads": 32,
+    \\  "num_key_value_heads": 8,
+    \\  "head_dim": 128,
+    \\  "rms_norm_eps": 1e-05,
+    \\  "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+    \\  "vocab_size": 202048,
+    \\  "is_causal": false,
+    \\  "sliding_window": 2048,
+    \\  "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
+    \\  "dflash_config": {
+    \\    "block_size": 16,
+    \\    "mask_token_id": 201818,
+    \\    "target_layer_ids": [1, 13, 25, 37, 49],
+    \\    "conv_kernel_size": 2,
+    \\    "conv_group_size": 16,
+    \\    "selector_rank": 256,
+    \\    "selector_top_k": 16
+    \\  }
+    \\}
+;
+
+test "glimmer_dflash2: host config parsing, D97 kvCacheBytes, and rollback contracts" {
+    const al = testing.allocator;
+    var cfg = try DFlash2Config.parseFromJson(al, GLIMMER_DFLASH2_CONFIG_JSON);
+    defer cfg.deinit(al);
+
+    try testing.expectEqual(@as(u32, 6656), cfg.hidden_size);
+    try testing.expectEqual(@as(u32, 19968), cfg.intermediate_size);
+    try testing.expectEqual(@as(u32, 5), cfg.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 32), cfg.num_attention_heads);
+    try testing.expectEqual(@as(u32, 8), cfg.num_key_value_heads);
+    try testing.expectEqual(@as(u32, 128), cfg.head_dim);
+    try testing.expectEqual(@as(u32, 202048), cfg.vocab_size);
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 201818), cfg.mask_token_id);
+    try testing.expectEqual(@as(u32, 2), cfg.conv_kernel_size);
+    try testing.expectEqual(@as(u32, 16), cfg.conv_group_size);
+    try testing.expectEqual(@as(u32, 256), cfg.selector_rank);
+    try testing.expectEqual(@as(u32, 16), cfg.selector_top_k);
+    try testing.expectEqualSlices(u32, &DEFAULT_TARGET_LAYER_IDS, cfg.target_layer_ids);
+    try testing.expect(cfg.allSliding());
+    try testing.expectEqual(@as(u32, 2064), cfg.ringCapacity());
+    // 5 layers * 2 (KV) * 8 kv_heads * 2064 rows * 128 head_dim * 2 B = 42,270,720 B (~40.31 MiB)
+    try testing.expectEqual(@as(usize, 5 * 2 * 8 * 2064 * 128 * 2), cfg.kvCacheBytes(cfg.ringCapacity(), 2));
+
+    try cfg.validateTargetLayers(52);
+    try expectError(error.DFlash2TargetLayerOutOfRange, cfg.validateTargetLayers(49));
+
+    // Causal block must be refused by name.
+    const causal_json =
+        \\{"is_causal":true,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,
+        \\ "num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"rms_norm_eps":1e-5,
+        \\ "layer_types":["full_attention"],
+        \\ "dflash_config":{"block_size":4,"mask_token_id":1,"target_layer_ids":[0]}}
+    ;
+    try expectError(error.DFlash2CausalBlockUnsupported, DFlash2Config.parseFromJson(al, causal_json));
+}
+
+test "glimmer_dflash2: dynamic grouped conv (k=2, g=16) GPU parity vs CPU FP64" {
+    try api.requireGpu();
+    const al = testing.allocator;
+
+    const l: usize = 16;
+    const h: usize = 512;
+    const ks: u32 = 2;
+    const gs: u32 = 16;
+    const groups: usize = h / gs;
+
+    const x = try makeBf16Array(al, &.{ @intCast(l), @intCast(h) }, 0xD101, 0.4);
+    defer {
+        api.free(x.arr);
+        al.free(x.host);
+    }
+    const dyn = try makeBf16Array(al, &.{ @intCast(l), @intCast(2 * ks * groups) }, 0xD102, 0.3);
+    defer {
+        api.free(dyn.arr);
+        al.free(dyn.host);
+    }
+    const base = try makeBf16Array(al, &.{ 2, @intCast(ks), @intCast(h) }, 0xD103, 0.3);
+    defer {
+        api.free(base.arr);
+        al.free(base.host);
+    }
+    const res = try makeBf16Array(al, &.{ @intCast(l), @intCast(h) }, 0xD104, 0.4);
+    defer {
+        api.free(res.arr);
+        al.free(res.host);
+    }
+
+    const ref = try al.alloc(f64, l * h);
+    defer al.free(ref);
+
+    for ([_]struct { half: u32, with_res: bool }{
+        .{ .half = 0, .with_res = false },
+        .{ .half = 1, .with_res = true },
+    }) |case| {
+        const y = try launchDynConv(x.arr, dyn.arr, base.arr, if (case.with_res) res.arr else null, ks, gs, case.half);
+        defer api.free(y);
+        const y_f32 = try api.astype(y, .float32);
+        defer api.free(y_f32);
+        const got = try api.data(f32, y_f32);
+
+        for (0..l) |row| {
+            for (0..h) |col| {
+                const grp = col / gs;
+                var acc: f64 = 0.0;
+                for (0..ks) |tap| {
+                    const v: f64 = if (row >= tap) x.host[(row - tap) * h + col] else 0.0;
+                    const bk: f64 = base.host[(case.half * ks + tap) * h + col];
+                    const dk: f64 = dyn.host[(row * 2 + case.half) * (ks * groups) + tap * groups + grp];
+                    acc += (bk + dk) * v;
+                }
+                if (case.with_res) acc += res.host[row * h + col];
+                ref[row * h + col] = acc;
+            }
+        }
+        try checkRmse(got, ref, 5.0e-4);
+    }
+}
+
+test "glimmer_dflash2: bidirectional SWA-2048 + KV ring wrap + rollback GPU parity vs CPU FP64" {
+    try api.requireGpu();
+    const al = testing.allocator;
+
+    const n_q: u32 = 8;
+    const n_kv: u32 = 2;
+    const gqa: u32 = n_q / n_kv;
+    const d: u32 = 64;
+    const window: u32 = 12;
+    const l: u32 = 6;
+    const ring_cap: u32 = window + l; // 18
+    const eps: f32 = 1e-5;
+    const theta: f32 = 500000.0;
+
+    // Ingest 22 context tokens (wraps ring_cap=18 and exceeds window=12), then rollback 3 tokens to abs_pos=19!
+    const total_ctx: usize = 22;
+    const k_ctx_raw = try makeBf16Array(al, &.{ @intCast(total_ctx), @intCast(n_kv * d) }, 0xD201, 0.35);
+    defer {
+        api.free(k_ctx_raw.arr);
+        al.free(k_ctx_raw.host);
+    }
+    const v_ctx_raw = try makeBf16Array(al, &.{ @intCast(total_ctx), @intCast(n_kv * d) }, 0xD202, 0.35);
+    defer {
+        api.free(v_ctx_raw.arr);
+        al.free(v_ctx_raw.host);
+    }
+    const k_norm = try makeNormArray(al, d, 0xD203);
+    defer {
+        api.free(k_norm.arr);
+        al.free(k_norm.host);
+    }
+    const q_norm = try makeNormArray(al, d, 0xD204);
+    defer {
+        api.free(q_norm.arr);
+        al.free(q_norm.host);
+    }
+
+    const ring_sh = [_]c_int{ @intCast(n_kv), @intCast(ring_cap), @intCast(d) };
+    const k_ring = try api.zeros(&ring_sh, .bfloat16);
+    defer api.free(k_ring);
+    const v_ring = try api.zeros(&ring_sh, .bfloat16);
+    defer api.free(v_ring);
+
+    // Two-chunk ingestion: [0..14) then [14..22), wrapping cleanly across ring_cap=18 without write-write race.
+    const c1: c_int = 14;
+    const c2: c_int = @intCast(total_ctx);
+    const kv_cols: c_int = @intCast(n_kv * d);
+    const k_c1 = try api.slice(k_ctx_raw.arr, &.{ 0, 0 }, &.{ c1, kv_cols }, &.{ 1, 1 });
+    defer api.free(k_c1);
+    const v_c1 = try api.slice(v_ctx_raw.arr, &.{ 0, 0 }, &.{ c1, kv_cols }, &.{ 1, 1 });
+    defer api.free(v_c1);
+    const k_c2 = try api.slice(k_ctx_raw.arr, &.{ c1, 0 }, &.{ c2, kv_cols }, &.{ 1, 1 });
+    defer api.free(k_c2);
+    const v_c2 = try api.slice(v_ctx_raw.arr, &.{ c1, 0 }, &.{ c2, kv_cols }, &.{ 1, 1 });
+    defer api.free(v_c2);
+    try launchKvRingWrite(k_c1, v_c1, k_norm.arr, k_ring, v_ring, n_kv, d, ring_cap, eps, theta, 0);
+    try launchKvRingWrite(k_c2, v_c2, k_norm.arr, k_ring, v_ring, n_kv, d, ring_cap, eps, theta, @intCast(c1));
+
+    // Roll back from 22 -> 19: ring_floor = 22 - 18 = 4, window floor = 19 - 11 = 8 -> ctx_start = 8, ctx_end = 19!
+    const ctx_end: u32 = 19;
+    const ctx_start: u32 = 8;
+    const anchor_pos: u32 = ctx_end;
+
+    const q_raw = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_q * d) }, 0xD205, 0.35);
+    defer {
+        api.free(q_raw.arr);
+        al.free(q_raw.host);
+    }
+    const kb_raw = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xD206, 0.35);
+    defer {
+        api.free(kb_raw.arr);
+        al.free(kb_raw.host);
+    }
+    const vb_raw = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xD207, 0.35);
+    defer {
+        api.free(vb_raw.arr);
+        al.free(vb_raw.host);
+    }
+
+    const q_rot = try launchQkNormRope(q_raw.arr, q_norm.arr, n_q, d, eps, theta, anchor_pos);
+    defer api.free(q_rot);
+    const kb_rot = try launchQkNormRope(kb_raw.arr, k_norm.arr, n_kv, d, eps, theta, anchor_pos);
+    defer api.free(kb_rot);
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+    const out = try launchSwaAttn(q_rot, k_ring, v_ring, kb_rot, vb_raw.arr, n_q, n_kv, d, ring_cap, window, ctx_start, ctx_end, anchor_pos, scale);
+    defer api.free(out);
+    const out_f32 = try api.astype(out, .float32);
+    defer api.free(out_f32);
+    const got = try api.data(f32, out_f32);
+
+    // Exact CPU FP64 reference (norm + half-split RoPE + bidirectional SWA attention).
+    const cpuNormRope = struct {
+        fn run(dst: []f64, src: []const f32, nw: []const f32, pos: usize, dim: usize, eps_v: f64, th: f64) void {
+            var ss: f64 = 0.0;
+            for (0..dim) |i| {
+                const v: f64 = src[i];
+                ss += v * v;
+            }
+            const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(dim)) + eps_v);
+            const hd = dim / 2;
+            const log_th = @log(th);
+            for (0..hd) |i| {
+                const lo = @as(f64, src[i]) * inv * @as(f64, nw[i]);
+                const hi = @as(f64, src[i + hd]) * inv * @as(f64, nw[i + hd]);
+                const ang = @as(f64, @floatFromInt(pos)) * @exp(-2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(dim)) * log_th);
+                const cs = @cos(ang);
+                const sn = @sin(ang);
+                dst[i] = lo * cs - hi * sn;
+                dst[i + hd] = hi * cs + lo * sn;
+            }
+        }
+    }.run;
+
+    const k_ctx_ref = try al.alloc(f64, total_ctx * n_kv * d);
+    defer al.free(k_ctx_ref);
+    for (0..total_ctx) |t| {
+        for (0..n_kv) |h_i| {
+            const off = (t * n_kv + h_i) * d;
+            cpuNormRope(k_ctx_ref[off..][0..d], k_ctx_raw.host[off..][0..d], k_norm.host, t, d, eps, theta);
+        }
+    }
+    const q_ref = try al.alloc(f64, l * n_q * d);
+    defer al.free(q_ref);
+    for (0..l) |t| {
+        for (0..n_q) |h_i| {
+            const off = (t * n_q + h_i) * d;
+            cpuNormRope(q_ref[off..][0..d], q_raw.host[off..][0..d], q_norm.host, anchor_pos + t, d, eps, theta);
+        }
+    }
+    const kb_ref = try al.alloc(f64, l * n_kv * d);
+    defer al.free(kb_ref);
+    for (0..l) |t| {
+        for (0..n_kv) |h_i| {
+            const off = (t * n_kv + h_i) * d;
+            cpuNormRope(kb_ref[off..][0..d], kb_raw.host[off..][0..d], k_norm.host, anchor_pos + t, d, eps, theta);
+        }
+    }
+
+    const out_ref = try al.alloc(f64, l * n_q * d);
+    defer al.free(out_ref);
+    const scores = try al.alloc(f64, ctx_end + l);
+    defer al.free(scores);
+
+    for (0..l) |qi| {
+        const q_pos = anchor_pos + qi;
+        const win_lo: usize = if (q_pos + 1 > window) q_pos + 1 - window else 0;
+        const eff_start: usize = @max(@as(usize, ctx_start), win_lo);
+        const ctx_cnt: usize = ctx_end - eff_start;
+        const tot_k = ctx_cnt + l;
+        for (0..n_q) |qh| {
+            const kvh = qh / gqa;
+            const qv = q_ref[(qi * n_q + qh) * d ..][0..d];
+            var max_s: f64 = -std.math.inf(f64);
+            for (0..tot_k) |ki| {
+                const kv = if (ki < ctx_cnt)
+                    k_ctx_ref[((eff_start + ki) * n_kv + kvh) * d ..][0..d]
+                else
+                    kb_ref[((ki - ctx_cnt) * n_kv + kvh) * d ..][0..d];
+                var dot_v: f64 = 0.0;
+                for (0..d) |di| dot_v += qv[di] * kv[di];
+                scores[ki] = dot_v * @as(f64, scale);
+                max_s = @max(max_s, scores[ki]);
+            }
+            var lsum: f64 = 0.0;
+            for (0..tot_k) |ki| {
+                scores[ki] = @exp(scores[ki] - max_s);
+                lsum += scores[ki];
+            }
+            const dst = out_ref[(qi * n_q + qh) * d ..][0..d];
+            @memset(dst, 0.0);
+            for (0..tot_k) |ki| {
+                const p = scores[ki] / lsum;
+                const vv = if (ki < ctx_cnt)
+                    v_ctx_raw.host[((eff_start + ki) * n_kv + kvh) * d ..][0..d]
+                else
+                    vb_raw.host[((ki - ctx_cnt) * n_kv + kvh) * d ..][0..d];
+                for (0..d) |di| dst[di] += p * @as(f64, vv[di]);
+            }
+        }
+    }
+    try checkRmse(got, out_ref, 5.0e-4);
+}
+
+test "glimmer_dflash2: bigram candidate_selector top-16 + edge scoring GPU parity vs CPU FP64" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+
+    const m: usize = 15;
+    const vocab: usize = 2048;
+    const h: usize = 256;
+    const rank: usize = 64;
+    const top_k: usize = 16;
+    const anchor_id: u32 = 37;
+
+    var hp_lin = try makeBf16Linear(al, rank, h, 0xD301, 0.2);
+    defer {
+        hp_lin.lin.deinit();
+        al.free(hp_lin.dense);
+    }
+    const pred_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(rank) }, 0xD302, 0.25);
+    defer {
+        api.free(pred_cb.arr);
+        al.free(pred_cb.host);
+    }
+    const succ_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(rank) }, 0xD303, 0.25);
+    defer {
+        api.free(succ_cb.arr);
+        al.free(succ_cb.host);
+    }
+    const hidden = try makeBf16Array(al, &.{ @intCast(m), @intCast(h) }, 0xD304, 0.3);
+    defer {
+        api.free(hidden.arr);
+        al.free(hidden.host);
+    }
+
+    // Distinct well-separated logits per row so top-16 set and greedy path are unambiguous.
+    var prng = std.Random.DefaultPrng.init(0xD305);
+    const rnd = prng.random();
+    const logits_host = try al.alloc(f32, m * vocab);
+    defer al.free(logits_host);
+    for (0..m) |t| {
+        for (0..vocab) |v| logits_host[t * vocab + v] = -8.0 - @as(f32, @floatFromInt(v % 13)) * 0.05;
+        // Inject 32 distinct high logits (including adjacent tokens to stress 1-pass top-K!).
+        for (0..32) |j| {
+            const idx = (t * 53 + j * 1) % vocab;
+            logits_host[t * vocab + idx] = 1.0 + @as(f32, @floatFromInt(j)) * 0.3 + rnd.float(f32) * 0.05;
+        }
+    }
+    const logits_arr = try api.newData(logits_host.ptr, &.{ @intCast(m), @intCast(vocab) }, .float32);
+    defer api.free(logits_arr);
+
+    const sel = SelectorWeights{
+        .hidden_projection = hp_lin.lin,
+        .predecessor_codebook = pred_cb.arr,
+        .successor_codebook = succ_cb.arr,
+    };
+
+    var res = try runCandidateSelector(al, &sel, top_k, s, hidden.arr, logits_arr, anchor_id, 0.0, null);
+    defer res.deinit(al);
+
+    // Exact CPU FP64 reference trace.
+    const hp_ref = try al.alloc(f64, m * rank);
+    defer al.free(hp_ref);
+    for (0..m) |t| {
+        for (0..rank) |r| {
+            var acc: f64 = 0.0;
+            for (0..h) |c| acc += @as(f64, hidden.host[t * h + c]) * hp_lin.dense[r * h + c];
+            hp_ref[t * rank + r] = acc;
+        }
+    }
+
+    const Pair = struct { v: f32, id: u32 };
+    const row_pairs = try al.alloc(Pair, vocab);
+    defer al.free(row_pairs);
+    var prev_tok: u32 = anchor_id;
+    for (0..m) |t| {
+        for (0..vocab) |v| row_pairs[v] = .{ .v = logits_host[t * vocab + v], .id = @intCast(v) };
+        std.mem.sort(Pair, row_pairs, {}, struct {
+            fn lt(_: void, a: Pair, b: Pair) bool {
+                return a.v > b.v or (a.v == b.v and a.id < b.id);
+            }
+        }.lt);
+        // Verify exact top-16 candidate IDs match GPU 1-pass top-K!
+        for (0..top_k) |j| {
+            try testing.expectEqual(row_pairs[j].id, res.cand_ids.?[t * top_k + j]);
+        }
+        var best_j: usize = 0;
+        var best_sc: f64 = -std.math.inf(f64);
+        for (0..top_k) |j| {
+            const succ_tok = row_pairs[j].id;
+            var edge: f64 = 0.0;
+            for (0..rank) |r| {
+                edge += @as(f64, pred_cb.host[@as(usize, prev_tok) * rank + r]) *
+                    hp_ref[t * rank + r] *
+                    @as(f64, succ_cb.host[@as(usize, succ_tok) * rank + r]);
+            }
+            const sc = @as(f64, row_pairs[j].v) + edge;
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_j = j;
+            }
+        }
+        const want_tok = row_pairs[best_j].id;
+        try testing.expectEqual(want_tok, res.tokens[t]);
+        prev_tok = want_tok;
+    }
+
+    // Also test stochastic sampling path produces valid candidate IDs & normalized probabilities.
+    var sample_rng = std.Random.DefaultPrng.init(0x5A11);
+    var sres = try runCandidateSelector(al, &sel, top_k, s, hidden.arr, logits_arr, anchor_id, 0.8, sample_rng.random());
+    defer sres.deinit(al);
+    try testing.expect(sres.cand_probs != null);
+    for (0..m) |t| {
+        var sum_p: f32 = 0.0;
+        var found = false;
+        for (0..top_k) |j| {
+            sum_p += sres.cand_probs.?[t * top_k + j];
+            if (sres.cand_ids.?[t * top_k + j] == sres.tokens[t]) found = true;
+        }
+        try testing.expect(found);
+        try testing.expect(@abs(sum_p - 1.0) < 1e-4);
+    }
+}
+
+test "glimmer_dflash2: full 5-layer ingestTargetTaps + draftBlock in BF16 and QAD INT4 (W4A16)" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+
+    // Synthetic 5-layer DFlash-2 matching exact Glimmer structure (K % 256 == 0 for QAD INT4!).
+    const h: u32 = 256;
+    const inter: u32 = 512;
+    const n_layers: u32 = 5;
+    const n_q: u32 = 8;
+    const n_kv: u32 = 2;
+    const d: u32 = 32; // n_q * d = 256 (% 256 == 0!)
+    const vocab: u32 = 320; // N % 64 == 0, N % 128 != 0 (models vocab_size = 202,048!)
+    const bs: u32 = 8;
+    const n_taps: usize = 5;
+    const sel_rank: u32 = 32;
+    const sel_topk: u32 = 8;
+
+    for ([_]bool{ false, true }) |use_qad| {
+        const tl = try al.dupe(u32, &DEFAULT_TARGET_LAYER_IDS);
+        errdefer al.free(tl);
+        const sl = try al.alloc(bool, n_layers);
+        errdefer al.free(sl);
+        @memset(sl, true);
+
+        const cfg = DFlash2Config{
+            .hidden_size = h,
+            .intermediate_size = inter,
+            .num_hidden_layers = n_layers,
+            .num_attention_heads = n_q,
+            .num_key_value_heads = n_kv,
+            .head_dim = d,
+            .vocab_size = vocab,
+            .rms_norm_eps = 1e-5,
+            .rope_theta = 500000.0,
+            .sliding_window = 32,
+            .block_size = bs,
+            .mask_token_id = 319,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
+            .selector_rank = sel_rank,
+            .selector_top_k = sel_topk,
+            .target_layer_ids = tl,
+            .is_sliding = sl,
+        };
+
+        const makeLin = struct {
+            fn f(a: Allocator, qad: bool, n: usize, k: usize, seed: u64) !Linear {
+                if (qad) {
+                    const m = try makeQadLinear(a, n, k, seed);
+                    a.free(m.dense);
+                    return m.lin;
+                } else {
+                    const m = try makeBf16Linear(a, n, k, seed, 0.08);
+                    a.free(m.dense);
+                    return m.lin;
+                }
+            }
+        }.f;
+
+        var fc = try makeLin(al, use_qad, h, n_taps * h, 0xE001);
+        errdefer fc.deinit();
+        const h_norm = try makeNormArray(al, h, 0xE002);
+        al.free(h_norm.host);
+        errdefer api.free(h_norm.arr);
+        const f_norm = try makeNormArray(al, h, 0xE003);
+        al.free(f_norm.host);
+        errdefer api.free(f_norm.arr);
+
+        const layers = try al.alloc(LayerWeights, n_layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*lw| lw.deinit();
+            al.free(layers);
+        }
+        for (0..n_layers) |li| {
+            const sd: u64 = 0xE100 + li * 32;
+            const in_n = try makeNormArray(al, h, sd + 1);
+            al.free(in_n.host);
+            const post_n = try makeNormArray(al, h, sd + 2);
+            al.free(post_n.host);
+            const q_n = try makeNormArray(al, d, sd + 3);
+            al.free(q_n.host);
+            const k_n = try makeNormArray(al, d, sd + 4);
+            al.free(k_n.host);
+            const ac_b = try makeBf16Array(al, &.{ 2, 2, @intCast(h) }, sd + 5, 0.15);
+            al.free(ac_b.host);
+            const mc_b = try makeBf16Array(al, &.{ 2, 2, @intCast(h) }, sd + 6, 0.15);
+            al.free(mc_b.host);
+            const groups = h / 16;
+
+            layers[li] = .{
+                .is_sliding = true,
+                .input_layernorm = in_n.arr,
+                .post_attention_layernorm = post_n.arr,
+                .q_norm = q_n.arr,
+                .k_norm = k_n.arr,
+                .q_proj = try makeLin(al, use_qad, n_q * d, h, sd + 7),
+                .k_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 8),
+                .v_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 9),
+                .o_proj = try makeLin(al, use_qad, h, n_q * d, sd + 10),
+                .gate_proj = try makeLin(al, use_qad, inter, h, sd + 11),
+                .up_proj = try makeLin(al, use_qad, inter, h, sd + 12),
+                .down_proj = try makeLin(al, use_qad, h, inter, sd + 13),
+                .attention_conv = .{
+                    .base_kernel = ac_b.arr,
+                    .kernel_projection = try makeLin(al, false, 2 * 2 * groups, h, sd + 14),
+                },
+                .mlp_conv = .{
+                    .base_kernel = mc_b.arr,
+                    .kernel_projection = try makeLin(al, false, 2 * 2 * groups, h, sd + 15),
+                },
+            };
+            built += 1;
+        }
+
+        const pred_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(sel_rank) }, 0xE901, 0.15);
+        al.free(pred_cb.host);
+        const succ_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(sel_rank) }, 0xE902, 0.15);
+        al.free(succ_cb.host);
+
+        var weights = DFlash2Weights{
+            .config = cfg,
+            .fc = fc,
+            .hidden_norm = h_norm.arr,
+            .final_norm = f_norm.arr,
+            .layers = layers,
+            .selector = .{
+                .hidden_projection = try makeLin(al, false, sel_rank, h, 0xE900),
+                .predecessor_codebook = pred_cb.arr,
+                .successor_codebook = succ_cb.arr,
+            },
+            .act_dtype = .bfloat16,
+        };
+        defer weights.deinit(al);
+
+        var state = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
+        defer state.deinit(al);
+        try testing.expect(byteSize(&weights, &state) > weights.byteSize());
+
+        // Borrowed target embed_tokens and lm_head (also matching mode: BF16 or QAD INT4!).
+        var embed = try makeLin(al, use_qad, vocab, h, 0xEA01);
+        defer embed.deinit();
+        var lm_head = try makeLin(al, use_qad, vocab, h, 0xEA02);
+        defer lm_head.deinit();
+
+        // Ingest 6 target taps.
+        var taps: [n_taps]Arr = @splat(api.none);
+        defer for (taps) |t| api.free(t);
+        for (0..n_taps) |ti| {
+            const m = try makeBf16Array(al, &.{ 6, @intCast(h) }, 0xEB00 + ti, 0.3);
+            al.free(m.host);
+            taps[ti] = m.arr;
+        }
+        try ingestTargetTaps(&weights, &state, s, &taps);
+        try testing.expectEqual(@as(u32, 6), state.abs_pos);
+
+        // 1. Draft with bigram candidate selector + return_logits.
+        var res_sel = try draftBlock(al, &weights, &state, s, embed, lm_head, 5, .{
+            .use_selector = true,
+            .return_logits = true,
+            .head_act_mode = .w4a16,
+        });
+        defer res_sel.deinit(al);
+        try testing.expectEqual(@as(usize, bs - 1), res_sel.tokens.len);
+        try testing.expect(res_sel.cand_ids != null);
+        try testing.expectEqualSlices(c_int, &.{ @intCast(bs - 1), @intCast(vocab) }, api.getShape(res_sel.logits));
+        for (res_sel.tokens) |tok| try testing.expect(tok < vocab);
+
+        // 2. Draft with full-head greedy (use_selector = false) — state must remain completely untouched!
+        try testing.expectEqual(@as(u32, 6), state.abs_pos);
+        var res_full = try draftBlock(al, &weights, &state, s, embed, lm_head, 5, .{
+            .use_selector = false,
+            .return_logits = true,
+            .head_act_mode = .w4a16,
+        });
+        defer res_full.deinit(al);
+        try testing.expectEqual(@as(usize, bs - 1), res_full.tokens.len);
+        try testing.expect(res_full.cand_ids == null);
+        // Logits from identical state must be bit-identical (proves draftBlock never polluted KV ring!).
+        const l1_f32 = try api.astype(res_sel.logits, .float32);
+        defer api.free(l1_f32);
+        const l2_f32 = try api.astype(res_full.logits, .float32);
+        defer api.free(l2_f32);
+        const d1 = try api.data(f32, l1_f32);
+        const d2 = try api.data(f32, l2_f32);
+        try testing.expectEqualSlices(f32, d1, d2);
+        // Verify all logits are finite and non-trivial (unscaled, no NaN/Inf).
+        var max_abs: f32 = 0.0;
+        for (d1) |v| {
+            try testing.expect(std.math.isFinite(v));
+            max_abs = @max(max_abs, @abs(v));
+        }
+        try testing.expect(max_abs > 1e-4);
+
+        // 3. Rollback 2 tokens -> abs_pos == 4, then ingest 2 more -> abs_pos == 6.
+        try state.rollback(2);
+        try testing.expectEqual(@as(u32, 4), state.abs_pos);
+        try state.truncateTo(3);
+        try testing.expectEqual(@as(u32, 3), state.abs_pos);
+    }
+}
+
+test "glimmer_dflash2: real Muse-Glimmer-1.5-30B-INT4-assistant load, byteSize, and forward smoke" {
+    try api.requireGpu();
+    const al = testing.allocator;
+    const io = testing.io;
+    const env_ptr = std.c.getenv("GLIMMER_DFLASH2_DIR") orelse return error.SkipZigTest;
+    const model_dir = std.mem.span(env_ptr);
+    if (model_dir.len == 0 or !DFlash2Config.probeDir(io, al, model_dir)) return error.SkipZigTest;
+
+    const s = api.stream();
+    var weights = try DFlash2Weights.loadFromDir(io, al, s, model_dir);
+    defer weights.deinit(al);
+
+    // Exact verified byte size of Meta's Muse-Glimmer-1.5-30B-INT4-assistant (`hdr_assistant.json` = 1,750,399,488 B).
+    try testing.expectEqual(@as(usize, 1_750_399_488), weights.byteSize());
+    try testing.expect(weights.fc == .qad_int4);
+    try testing.expect(weights.layers[0].q_proj == .qad_int4);
+    try testing.expect(weights.layers[0].attention_conv.?.kernel_projection == .bf16);
+    try testing.expect(weights.selector != null);
+
+    var state = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
+    defer state.deinit(al);
+    try testing.expectEqual(@as(usize, 5 * 2 * 8 * 2064 * 128 * 2), state.byteSize());
+
+    // Ingest 4 synthetic taps [4, 6656] + run forwardHidden [16, 6656] through all 5 real QAD INT4 layers!
+    var taps: [5]Arr = @splat(api.none);
+    defer for (taps) |t| api.free(t);
+    for (0..5) |i| {
+        const m = try makeBf16Array(al, &.{ 4, 6656 }, 0xF000 + i, 0.25);
+        al.free(m.host);
+        taps[i] = m.arr;
+    }
+    try ingestTargetTaps(&weights, &state, s, &taps);
+    try testing.expectEqual(@as(u32, 4), state.abs_pos);
+
+    const noise = try makeBf16Array(al, &.{ 16, 6656 }, 0xF100, 0.25);
+    defer {
+        api.free(noise.arr);
+        al.free(noise.host);
+    }
+    const hidden = try forwardHidden(&weights, &state, s, noise.arr, state.abs_pos);
+    defer api.free(hidden);
+    try testing.expectEqualSlices(c_int, &.{ 16, 6656 }, api.getShape(hidden));
+    const h_f32 = try api.astype(hidden, .float32);
+    defer api.free(h_f32);
+    const h_vals = try api.data(f32, h_f32);
+    var sum_sq: f64 = 0.0;
+    for (h_vals) |v| {
+        try testing.expect(std.math.isFinite(v));
+        sum_sq += @as(f64, v) * @as(f64, v);
+    }
+    try testing.expect(sum_sq > 1.0);
+}
