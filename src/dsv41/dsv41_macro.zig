@@ -184,13 +184,15 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     if (!staticEligible(m, eng)) return base_step;
     const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     if (!visionReady(m, vision)) return base_step;
+    // DSpark drafting is allowed in both branches below: the DSpark rings (`st.ds`) are committed
+    // by the trailing `window`-row `dec_pass` in `run`, so `m.drafting(st)` is not a disqualifier.
     if (types.upper.requestOf(ctx)) |req| {
         if (req.ablation != null) return base_step;
         if (req.state) |*st| {
-            if (st.verify != null or m.drafting(st) or st.ablation != null) return base_step;
+            if (st.verify != null or st.ablation != null) return base_step;
         }
     } else if (dsv41_model.currentState(m) catch null) |st| {
-        if (st.verify != null or m.drafting(st) or st.ablation != null) return base_step;
+        if (st.verify != null or st.ablation != null) return base_step;
     }
     const cap = macroMaxRows();
     if (cap <= base_step) return base_step;
@@ -227,7 +229,17 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
 pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
-    if (m.dspark != null) return false;
+    // DSpark is compatible with macro prefill when every target layer lies in the CED decoder
+    // (`split..layers`), where `run`'s trailing `window`-row `dec_pass` captures `p.targets` and
+    // `advancePass`/`commitMain` writes the exact same trailing window rows into `st.ds` as a
+    // normal CED tail. Interior state-only sub-batches leave `st.ds` untouched, matching
+    // `dsv41_forward.extendState`'s contract. `Config.cedSplit` already enforces `targets >= split`;
+    // keep the guard explicit here so `staticEligible` holds even for a manually set `m.ced_split`.
+    if (m.dspark != null) {
+        for (m.cfg.dspark.targets[0..m.cfg.dspark.n_targets]) |tl| {
+            if (tl < split) return false;
+        }
+    }
     if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or types.weightsShared().width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or eng.warm_cache_only) return false;
@@ -268,7 +280,8 @@ pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine
     const rem = n % sub_max;
     if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return false;
     const st = (dsv41_model.currentState(m) catch null) orelse return false;
-    if (st.verify != null or m.drafting(st) or st.ablation != null) return false;
+    // `m.drafting(st)` is intentionally allowed: `dec_pass` in `run` refreshes the DSpark window rings.
+    if (st.verify != null or st.ablation != null) return false;
     return true;
 }
 
