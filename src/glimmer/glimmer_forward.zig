@@ -242,73 +242,107 @@ pub fn forwardGroupsRaw(
             defer for (qkvg) |a| api.free(a);
             try dense_linear.projectShared(s, x_in, &.{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj }, &qkvg, &sc);
 
-            // 3. Fused QK-norm (eps=1e-5) + asymmetric Q*3.87 + RoPE (SWA only; NoPE skips RoPE!).
-            const qk_rot = try attn.qknormRope(qkvg[0], qkvg[2], positions, c.rms_norm_eps, c.qk_scale_factor, theta);
-            defer {
-                api.free(qk_rot[0]);
-                api.free(qk_rot[1]);
-            }
-
-            // 4. Write KV + Attention per request group (SWA chunks write+attn <= ring_slack).
-            const attn_out: Arr = if (groups.len == 1) blk: {
+            // 3+4+5. Fused QK-norm/RoPE/KV-write + Attention with fused `* sigmoid(gate)` epilogue.
+            const attn_gated: Arr = if (groups.len == 1) blk: {
                 const g = groups[0];
                 const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
-                if (is_swa) {
-                    break :blk try attn.swaWriteAndAttention(
-                        allocator,
-                        qk_rot[0],
-                        qk_rot[1],
+                const slack: usize = @max(@as(usize, g.req.spec.ring_cap) -| @as(usize, c.sliding_window), 1);
+                const step_cap: usize = @min(slack, @max(@as(usize, g.req.spec.ring_cap), 1));
+                if (!is_swa or g.rows <= step_cap) {
+                    const q_rot = try attn.qknormRopeKvWrite(
+                        qkvg[0],
+                        qkvg[2],
                         qkvg[3],
                         positions,
                         cache_arr,
+                        c.rms_norm_eps,
+                        c.qk_scale_factor,
+                        theta,
+                        is_swa,
+                        if (is_swa) g.req.spec.ring_cap else 0,
+                        if (is_swa) .bf16 else g.req.spec.kv_mode,
+                    );
+                    defer api.free(q_rot);
+                    break :blk try attn.attentionGated(
+                        q_rot,
+                        qkvg[1],
+                        cache_arr,
                         g.req.cache.pos,
                         c.num_key_value_heads,
-                        c.sliding_window,
-                        g.req.spec.ring_cap,
+                        is_swa,
+                        if (is_swa) c.sliding_window else 0,
+                        if (is_swa) g.req.spec.ring_cap else 0,
+                        if (is_swa) .bf16 else g.req.spec.kv_mode,
                     );
                 }
-                try attn.globalWrite(qk_rot[1], qkvg[3], positions, cache_arr, g.req.spec.kv_mode);
-                break :blk try attn.attention(
+                const qk_rot = try attn.qknormRope(qkvg[0], qkvg[2], positions, c.rms_norm_eps, c.qk_scale_factor, theta);
+                defer {
+                    api.free(qk_rot[0]);
+                    api.free(qk_rot[1]);
+                }
+                break :blk try attn.swaWriteAndAttentionGated(
+                    allocator,
                     qk_rot[0],
+                    qkvg[1],
+                    qk_rot[1],
+                    qkvg[3],
+                    positions,
                     cache_arr,
                     g.req.cache.pos,
                     c.num_key_value_heads,
-                    false,
-                    0,
-                    0,
-                    g.req.spec.kv_mode,
+                    c.sliding_window,
+                    g.req.spec.ring_cap,
                 );
             } else blk: {
                 if (!is_swa or all_swa_fit_slack) {
-                    // Phase-batch all KV writes before attention so every slot's independent write
-                    // groups cleanly ahead of reads even across a 512-dispatch command-buffer boundary.
+                    // Phase-batch fused QK-norm/RoPE/KV-write into one contiguous q_rot (zero k_rot!)
+                    // ahead of all attention reads across every slot.
+                    var q_slot: attn.QSlot = .{ .total_rows = total_rows };
+                    errdefer api.free(q_slot.buf);
                     var w_off: usize = 0;
                     for (groups, 0..) |g, gi| {
                         const row_end = w_off + g.rows;
-                        const k_g = try types.rows(qk_rot[1], w_off, row_end);
-                        defer api.free(k_g);
-                        const v_g = try types.rows(qkvg[3], w_off, row_end);
-                        defer api.free(v_g);
+                        const q_in_g = try types.rows(qkvg[0], w_off, row_end);
+                        defer api.free(q_in_g);
+                        const k_in_g = try types.rows(qkvg[2], w_off, row_end);
+                        defer api.free(k_in_g);
+                        const v_in_g = try types.rows(qkvg[3], w_off, row_end);
+                        defer api.free(v_in_g);
                         const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
-                        if (is_swa) {
-                            try attn.swaWrite(k_g, v_g, p_groups[gi], cache_arr);
-                        } else {
-                            try attn.globalWrite(k_g, v_g, p_groups[gi], cache_arr, g.req.spec.kv_mode);
-                        }
+                        try attn.qknormRopeKvWriteInto(
+                            q_in_g,
+                            k_in_g,
+                            v_in_g,
+                            p_groups[gi],
+                            cache_arr,
+                            c.rms_norm_eps,
+                            c.qk_scale_factor,
+                            theta,
+                            is_swa,
+                            if (is_swa) g.req.spec.ring_cap else 0,
+                            if (is_swa) .bf16 else g.req.spec.kv_mode,
+                            &q_slot,
+                            w_off,
+                        );
                         w_off = row_end;
                     }
-                    // Write all slots directly into one contiguous [total_rows, H_q*128] tensor (zero concat!).
+                    const q_rot = q_slot.take();
+                    defer api.free(q_rot);
+                    // Write all gated slots directly into one contiguous [total_rows, H_q*128] tensor (zero concat!).
                     var out_slot: attn.OutSlot = .{ .total_rows = total_rows };
                     defer out_slot.deinit();
                     errdefer api.free(out_slot.buf);
                     var q_off: usize = 0;
                     for (groups) |g| {
                         const row_end = q_off + g.rows;
-                        const q_g = try types.rows(qk_rot[0], q_off, row_end);
+                        const q_g = try types.rows(q_rot, q_off, row_end);
                         defer api.free(q_g);
+                        const gate_g = try types.rows(qkvg[1], q_off, row_end);
+                        defer api.free(gate_g);
                         const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
-                        try attn.attentionInto(
+                        try attn.attentionIntoGated(
                             q_g,
+                            gate_g,
                             cache_arr,
                             g.req.cache.pos,
                             c.num_key_value_heads,
@@ -323,6 +357,11 @@ pub fn forwardGroupsRaw(
                     }
                     break :blk out_slot.take();
                 } else {
+                    const qk_rot = try attn.qknormRope(qkvg[0], qkvg[2], positions, c.rms_norm_eps, c.qk_scale_factor, theta);
+                    defer {
+                        api.free(qk_rot[0]);
+                        api.free(qk_rot[1]);
+                    }
                     const outs = if (groups.len <= outs_stack.len) outs_stack[0..groups.len] else try allocator.alloc(Arr, groups.len);
                     var made: usize = 0;
                     defer {
@@ -334,14 +373,17 @@ pub fn forwardGroupsRaw(
                         const row_end = row_off + g.rows;
                         const q_g = try types.rows(qk_rot[0], row_off, row_end);
                         defer api.free(q_g);
+                        const gate_g = try types.rows(qkvg[1], row_off, row_end);
+                        defer api.free(gate_g);
                         const k_g = try types.rows(qk_rot[1], row_off, row_end);
                         defer api.free(k_g);
                         const v_g = try types.rows(qkvg[3], row_off, row_end);
                         defer api.free(v_g);
                         const cache_arr = g.req.cache.swa[slot_idx];
-                        outs[gi] = try attn.swaWriteAndAttention(
+                        outs[gi] = try attn.swaWriteAndAttentionGated(
                             allocator,
                             q_g,
+                            gate_g,
                             k_g,
                             v_g,
                             p_groups[gi],
@@ -357,10 +399,6 @@ pub fn forwardGroupsRaw(
                     break :blk try api.concat(outs, 0);
                 }
             };
-            defer api.free(attn_out);
-
-            // 5. Gated attention output: attn_out * sigmoid(gate), then o_proj.
-            const attn_gated = try attn.gateMul(attn_out, qkvg[1]);
             defer api.free(attn_gated);
 
             var o_out: Arr = api.none;
@@ -381,13 +419,15 @@ pub fn forwardGroupsRaw(
                 x_ff = api.none;
             }
 
-            // 8. 2-way shared MLP Gate + Up projection (W4A8 activation quantization runs ONCE!).
-            var gu = [_]Arr{ api.none, api.none };
-            defer for (gu) |a| api.free(a);
-            try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
-
-            // 9. SwiGLU + down_proj.
-            const mlp_act = try attn.swiglu(gu[0], gu[1]);
+            // 8+9. Fused QAD Gate+Up+SwiGLU on decode/verify (M<=32), else 2-way shared projection + SwiGLU.
+            const mlp_act = if (try dense_linear.tryProjectSwiglu(s, x_ff, l.mlp_gate_proj, l.mlp_up_proj, &sc)) |fused|
+                fused
+            else blk: {
+                var gu = [_]Arr{ api.none, api.none };
+                defer for (gu) |a| api.free(a);
+                try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
+                break :blk try attn.swiglu(gu[0], gu[1]);
+            };
             defer api.free(mlp_act);
 
             var mlp_out: Arr = api.none;

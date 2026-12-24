@@ -1,20 +1,23 @@
 //! Pure MSL kernel sources and `metallib_specs` for Muse-Glimmer-1.5 DFlash-2 speculative drafter.
 //! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
 //!
-//! All 10 custom kernels are precompiled into `sushi.metallib` (zero runtime MSL compilation),
-//! stay strictly <= 5.25 KiB TG SRAM (zero Apple10 8 KiB occupancy cliff), and have zero `alloca`.
+//! All 13 custom kernels are precompiled into `sushi.metallib` (zero runtime MSL compilation),
+//! stay strictly <= 8 KiB TG SRAM on main hot paths (zero Apple10 occupancy cliff), and have zero `alloca`.
 //!
 //! Kernels:
-//! 1. `sushi_dflash2_dyn_conv`:       Dynamic grouped causal convolution (`k=2, g=16`) + optional residual add (0 B TG).
-//! 2. `sushi_dflash2_qknorm_rope`:    Fused per-head RMSNorm + half-split RoPE in `[L, H*D]` layout (0 B TG).
-//! 3. `sushi_dflash2_kv_ring_write`:  Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
-//! 4. `sushi_dflash2_swa_attn`:       Single-pass bidirectional SWA-2048 attention (2,080 B TG; non-NAX / F32 / D != 128).
-//! 5. `sushi_dflash2_swa_attn_nax`:   Metal 4 NAX `matmul2d` bidirectional SWA-2048 (`BF16, D=128, GQA<=16`, 5,248 B TG).
-//! 6. `sushi_dflash2_swa_attn_reduce`: Split-K attention merge for `swa_attn_nax` (`splits <= 32`, 0 B TG).
-//! 7. `sushi_dflash2_swiglu`:         Fused `silu(gate) * up` (0 B TG).
-//! 8. `sushi_dflash2_topk_part` /
-//!    `sushi_dflash2_topk_merge`:     Exact deterministic 1-pass top-K (`K <= 32`) over `[m, V]` logits (4,108 B TG).
-//! 9. `sushi_dflash2_selector_edges`: Fused bigram transition edge scores `<pred(a) * H(h_t), succ(b)>` (2,048 B TG).
+//! 1.  `sushi_dflash2_dyn_conv`:           Vectorized dynamic grouped causal convolution (`k=2, g=16`) + optional residual add (0 B TG).
+//! 2.  `sushi_dflash2_qknorm_rope`:        Fused per-head RMSNorm + half-split RoPE in `[L, H*D]` layout (0 B TG).
+//! 3.  `sushi_dflash2_qknorm_rope_pair`:   Fused `(Q, K)` per-head RMSNorm + half-split RoPE in one launch (0 B TG).
+//! 4.  `sushi_dflash2_kv_ring_write`:      Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
+//! 5.  `sushi_dflash2_swa_attn`:           Single-pass bidirectional SWA-2048 attention (2,080 B TG; non-NAX / F32 / D != 128).
+//! 6.  `sushi_dflash2_swa_attn_nax`:       Metal 4 NAX native-BF16 `matmul2d` bidirectional SWA-2048 (`D=128, GQA<=16`, 5,184 B TG).
+//! 7.  `sushi_dflash2_swa_attn_reduce`:    Split-K attention merge for `swa_attn_nax` (`splits <= 32`, 0 B TG).
+//! 8.  `sushi_dflash2_swiglu`:             Fused `silu(gate) * up` (0 B TG).
+//! 9.  `sushi_dflash2_topk_part` /
+//!     `sushi_dflash2_topk_merge`:         Exact deterministic 1-pass top-K (`K <= 32`) over `[m, V]` logits (4,108 B TG).
+//! 10. `sushi_dflash2_selector_edges`:     Fused bigram transition edge scores `<pred(a) * H(h_t), succ(b)>` (2,048 B TG).
+//! 11. `sushi_dflash2_bf16_skinny_mm_nax`: Metal 4 NAX native-BF16 skinny-M (`M<=32`) matmul with interleaved K-split (8 KiB TG @ KS=8).
+//! 12. `sushi_dflash2_bf16_skinny_mm`:     SIMD `uint4` skinny-M (`M<=32`) matmul (non-NAX / F32 / odd-K fallback, 1,024 B TG).
 
 const custom = @import("../tensor/metallib_custom.zig");
 
@@ -113,28 +116,47 @@ pub const DFLASH2_TOPK_HEADER: [:0]const u8 =
 pub const DYN_CONV_SOURCE: [:0]const u8 =
     \\const uint L = uint(x_shape[0]);
     \\const uint H = uint(x_shape[1]);
-    \\const uint i = thread_position_in_grid.x;
-    \\if (i >= L * H) return;
-    \\const uint row = i / H;
-    \\const uint col = i - row * H;
     \\const uint ks = uint(KSIZE);
     \\const uint gs = uint(GSIZE);
     \\const uint groups = H / gs;
-    \\const uint grp = col / gs;
     \\const uint half_idx = uint(HALF);
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\if (row >= L) return;
     \\const size_t base_half = (size_t)half_idx * ks * H;
     \\const size_t dyn_row_half = ((size_t)row * 2u + half_idx) * (ks * groups);
-    \\float acc = 0.0f;
-    \\for (uint tap = 0u; tap < ks; ++tap) {
-    \\  const float val = (row >= tap) ? float(x[(size_t)(row - tap) * H + col]) : 0.0f;
-    \\  const float bk = float(base[base_half + (size_t)tap * H + col]);
-    \\  const float dk = float(dyn[dyn_row_half + (size_t)tap * groups + grp]);
-    \\  acc = fma(bk + dk, val, acc);
+    \\const uint col0 = thread_position_in_grid.x * 4u;
+    \\if (col0 >= H) return;
+    \\if ((gs % 4u) == 0u && col0 + 3u < H) {
+    \\  const uint grp = col0 / gs;
+    \\  float4 acc = float4(0.0f);
+    \\  for (uint tap = 0u; tap < ks; ++tap) {
+    \\    const float4 val = (row >= tap) ? dflash2_ld4<T>(x + (size_t)(row - tap) * H + col0) : float4(0.0f);
+    \\    const float4 bk = dflash2_ld4<T>(base + base_half + (size_t)tap * H + col0);
+    \\    const float dk = float(dyn[dyn_row_half + (size_t)tap * groups + grp]);
+    \\    acc = fma(bk + dk, val, acc);
+    \\  }
+    \\  if (ADD_RESIDUAL) {
+    \\    acc += dflash2_ld4<T>(res + (size_t)row * H + col0);
+    \\  }
+    \\  dflash2_st4<T>(y + (size_t)row * H + col0, acc);
+    \\  return;
     \\}
-    \\if (ADD_RESIDUAL) {
-    \\  acc += float(res[(size_t)row * H + col]);
+    \\for (uint off = 0u; off < 4u; ++off) {
+    \\  const uint col = col0 + off;
+    \\  if (col >= H) break;
+    \\  const uint grp = col / gs;
+    \\  float acc = 0.0f;
+    \\  for (uint tap = 0u; tap < ks; ++tap) {
+    \\    const float val = (row >= tap) ? float(x[(size_t)(row - tap) * H + col]) : 0.0f;
+    \\    const float bk = float(base[base_half + (size_t)tap * H + col]);
+    \\    const float dk = float(dyn[dyn_row_half + (size_t)tap * groups + grp]);
+    \\    acc = fma(bk + dk, val, acc);
+    \\  }
+    \\  if (ADD_RESIDUAL) {
+    \\    acc += float(res[(size_t)row * H + col]);
+    \\  }
+    \\  y[(size_t)row * H + col] = T(acc);
     \\}
-    \\y[i] = T(acc);
 ;
 
 // ── 2. Fused Per-Head RMSNorm + Half-Split RoPE (0 B TG SRAM, zero alloca) ──
@@ -178,6 +200,59 @@ pub const QKNORM_ROPE_SOURCE: [:0]const u8 =
     \\if (a1) {
     \\  const float k_lo = x1_lo * inv_rms * float(w[p1]);
     \\  const float k_hi = x1_hi * inv_rms * float(w[p1 + half_d]);
+    \\  const float ang = pos * exp(float(p1) * inv_dim * log_theta);
+    \\  const float cs = cos(ang);
+    \\  const float sn = sin(ang);
+    \\  yr[p1] = T(fma(k_lo, cs, -k_hi * sn));
+    \\  yr[p1 + half_d] = T(fma(k_hi, cs, k_lo * sn));
+    \\}
+;
+
+// ── 2b. Fused (Q, K) Per-Head RMSNorm + Half-Split RoPE (0 B TG SRAM, zero alloca) ──
+//
+// q: [L, N_Q * D], qw: [D], q_out: [L, N_Q * D]
+// k: [L, N_KV * D], kw: [D], k_out: [L, N_KV * D]
+// Supports D <= 128, D % 2 == 0. Grid: (32, N_Q + N_KV, L), Group: (32, 1, 1).
+
+pub const QKNORM_ROPE_PAIR_SOURCE: [:0]const u8 =
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint h_all = threadgroup_position_in_grid.y;
+    \\const uint tok = threadgroup_position_in_grid.z;
+    \\const uint n_q = uint(N_Q);
+    \\const bool is_k = (h_all >= n_q);
+    \\const uint h = is_k ? (h_all - n_q) : h_all;
+    \\const uint nh = is_k ? uint(N_KV) : n_q;
+    \\const uint dim = uint(D);
+    \\const uint half_d = dim >> 1u;
+    \\const size_t off = ((size_t)tok * nh + h) * dim;
+    \\const device T* xr = (is_k ? k : q) + off;
+    \\const device T* wr = is_k ? kw : qw;
+    \\device T* yr = (is_k ? k_out : q_out) + off;
+    \\const uint p0 = lane;
+    \\const uint p1 = lane + 32u;
+    \\const bool a0 = (p0 < half_d);
+    \\const bool a1 = (p1 < half_d);
+    \\const float x0_lo = a0 ? float(xr[p0]) : 0.0f;
+    \\const float x0_hi = a0 ? float(xr[p0 + half_d]) : 0.0f;
+    \\const float x1_lo = a1 ? float(xr[p1]) : 0.0f;
+    \\const float x1_hi = a1 ? float(xr[p1 + half_d]) : 0.0f;
+    \\const float ss = simd_sum(fma(x0_lo, x0_lo, fma(x0_hi, x0_hi, fma(x1_lo, x1_lo, x1_hi * x1_hi))));
+    \\const float inv_rms = rsqrt(ss / float(dim) + eps);
+    \\const float log_theta = log(theta);
+    \\const float pos = float(start_pos + int(tok));
+    \\const float inv_dim = -2.0f / float(dim);
+    \\if (a0) {
+    \\  const float k_lo = x0_lo * inv_rms * float(wr[p0]);
+    \\  const float k_hi = x0_hi * inv_rms * float(wr[p0 + half_d]);
+    \\  const float ang = pos * exp(float(p0) * inv_dim * log_theta);
+    \\  const float cs = cos(ang);
+    \\  const float sn = sin(ang);
+    \\  yr[p0] = T(fma(k_lo, cs, -k_hi * sn));
+    \\  yr[p0 + half_d] = T(fma(k_hi, cs, k_lo * sn));
+    \\}
+    \\if (a1) {
+    \\  const float k_lo = x1_lo * inv_rms * float(wr[p1]);
+    \\  const float k_hi = x1_hi * inv_rms * float(wr[p1 + half_d]);
     \\  const float ang = pos * exp(float(p1) * inv_dim * log_theta);
     \\  const float cs = cos(ang);
     \\  const float sn = sin(ang);
@@ -383,7 +458,6 @@ pub const SWA_ATTN_SOURCE: [:0]const u8 =
 
 pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\constexpr uint BD = 128u;
-    \\constexpr float V_SHIFT = 128.0f;
     \\const uint GQA = uint(N_Q) / uint(N_KV);
     \\const uint Q_PER_TG = 16u / GQA;
     \\const uint tid = thread_position_in_threadgroup.x;
@@ -432,49 +506,31 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\const device bfloat16_t* k_blk_h = k_blk + size_t(kv_h) * BD;
     \\const device bfloat16_t* v_blk_h = v_blk + size_t(kv_h) * BD;
     \\
-    \\// Total TG SRAM: 4096 + 1024 + 64 + 64 = 5248 B (<= 8192 B, 4+ TG/slice on Apple10).
+    \\// Total TG SRAM: 4096 + 1024 + 64 = 5184 B (<= 8192 B, 4+ TG/slice on Apple10).
+    \\// Native bfloat16_t matmul2d eliminates QSAFE qmax/barrier, FP16 clamping, and V_SHIFT.
     \\alignas(16) threadgroup float qk_scratch[1024];
-    \\alignas(16) threadgroup half pv_h[512];
+    \\alignas(16) threadgroup bfloat16_t pv_h[512];
     \\threadgroup float alpha_tg[16];
-    \\threadgroup float qscale_tg[16];
-    \\
-    \\// Per-row QSAFE scaling so BF16 outliers never overflow FP16 matmul2d operands.
-    \\float qmax = 0.0f;
-    \\if (h_active) {
-    \\    const uint gh_h = h - ql_h * GQA;
-    \\    const uint q_head_h = kv_h * GQA + gh_h;
-    \\    const device bfloat16_t* row_q = q + (size_t(qi_h) * uint(N_Q) + q_head_h) * BD;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0u; i < 4u; ++i) {
-    \\        const float4 x = abs(float4(*reinterpret_cast<const device bfloat4*>(row_q + i * 32u + sub * 4u)));
-    \\        qmax = max(qmax, max(max(x.x, x.y), max(x.z, x.w)));
-    \\    }
-    \\}
-    \\for (ushort step = 4u; step > 0u; step >>= 1u) qmax = max(qmax, metal::simd_shuffle_xor(qmax, step));
-    \\const float my_qscale = max(1.0f, qmax * (1.0f / 16384.0f));
-    \\if (sub == 0u) qscale_tg[h] = 1.0f / my_qscale;
-    \\const float attn_scale = (scale * DFLASH2_LOG2E) * my_qscale;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float attn_scale = scale * DFLASH2_LOG2E;
     \\
     \\constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
     \\    16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     \\mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
-    \\auto qa = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
-    \\auto kb = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
+    \\auto qa = qk_op.template get_left_input_cooperative_tensor<bfloat16_t, bfloat16_t, float>();
+    \\auto kb = qk_op.template get_right_input_cooperative_tensor<bfloat16_t, bfloat16_t, float>();
     \\#pragma clang loop unroll(full)
     \\for (uint hi = 0u; hi < 2u; ++hi) {
     \\    const uint row16 = r + 8u * hi;
-    \\    half4 xh0 = half4(0.0h), xh1 = half4(0.0h);
+    \\    bfloat4 xh0 = as_type<bfloat4>(uint2(0u)), xh1 = as_type<bfloat4>(uint2(0u));
     \\    if (row16 < used_rows) {
     \\        const uint ql_r = row16 / GQA;
     \\        const uint gh_r = row16 - ql_r * GQA;
     \\        const uint qi_r = q_base + ql_r;
     \\        const uint qh_r = kv_h * GQA + gh_r;
-    \\        const float qs = qscale_tg[row16];
     \\        const device bfloat16_t* qr = q + (size_t(qi_r) * uint(N_Q) + qh_r) * BD + d + c * 2u;
     \\        const uint4 qraw = *reinterpret_cast<const device uint4*>(qr);
-    \\        xh0 = half4(float4(as_type<bfloat4>(qraw.xy)) * qs);
-    \\        xh1 = half4(float4(as_type<bfloat4>(qraw.zw)) * qs);
+    \\        xh0 = as_type<bfloat4>(qraw.xy);
+    \\        xh1 = as_type<bfloat4>(qraw.zw);
     \\    }
     \\    #pragma clang loop unroll(full)
     \\    for (uint j = 0u; j < 4u; ++j) {
@@ -486,8 +542,8 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
     \\    16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     \\mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
-    \\auto pa = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
-    \\auto vb = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
+    \\auto pa = pv_op.template get_left_input_cooperative_tensor<bfloat16_t, bfloat16_t, float>();
+    \\auto vb = pv_op.template get_right_input_cooperative_tensor<bfloat16_t, bfloat16_t, float>();
     \\auto acc = pv_op.template get_destination_cooperative_tensor<
     \\    metal::remove_addrspace_t<decltype(pa)>,
     \\    metal::remove_addrspace_t<decltype(vb)>, float>();
@@ -496,6 +552,10 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\
     \\const uint blk_stride = uint(N_KV) * BD;
     \\const uint base_rel = lo_rel + r;
+    \\const uint ring_cap_u = uint(RING_CAP);
+    \\uint si_base = (ctx_cnt_tg > 0 && base_rel < uint(ctx_cnt_tg))
+    \\    ? (uint(tg_eff_start + int(base_rel)) % ring_cap_u)
+    \\    : 0u;
     \\float peak = -INFINITY, z = 0.0f;
     \\
     \\for (uint b = 0u; b < seg_len; b += 32u) {
@@ -504,27 +564,39 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\        metal::remove_addrspace_t<decltype(kb)>, float>();
     \\    #pragma clang loop unroll(full)
     \\    for (uint i = 0u; i < 16u; ++i) st[i] = 0.0f;
+    \\    const bool all_ring = (lo_rel + b + 32u <= uint(ctx_cnt_tg));
     \\
+    \\    uint si0 = si_base;
     \\    #pragma clang loop unroll(full)
     \\    for (uint i = 0u; i < 4u; ++i) {
-    \\        half4 x0 = half4(0.0h), x1 = half4(0.0h);
-    \\        if (b + r + 8u * i < seg_len) {
-    \\            const uint gk = base_rel + b + 8u * i;
+    \\        bfloat4 x0 = as_type<bfloat4>(uint2(0u)), x1 = as_type<bfloat4>(uint2(0u));
+    \\        if (all_ring || b + r + 8u * i < seg_len) {
     \\            const device bfloat16_t* kp;
-    \\            if (gk < uint(ctx_cnt_tg)) {
-    \\                const uint si = uint(tg_eff_start + int(gk)) % uint(RING_CAP);
-    \\                kp = k_ring_h + size_t(si) * BD;
+    \\            if (all_ring) {
+    \\                kp = k_ring_h + size_t(si0) * BD;
     \\            } else {
-    \\                kp = k_blk_h + size_t(gk - uint(ctx_cnt_tg)) * blk_stride;
+    \\                const uint gk = base_rel + b + 8u * i;
+    \\                if (gk < uint(ctx_cnt_tg)) {
+    \\                    const uint si = uint(tg_eff_start + int(gk)) % ring_cap_u;
+    \\                    kp = k_ring_h + size_t(si) * BD;
+    \\                } else {
+    \\                    kp = k_blk_h + size_t(gk - uint(ctx_cnt_tg)) * blk_stride;
+    \\                }
     \\            }
     \\            const uint4 kraw = *reinterpret_cast<const device uint4*>(kp + d + c * 2u);
-    \\            x0 = half4(clamp(float4(as_type<bfloat4>(kraw.xy)), -65504.0f, 65504.0f));
-    \\            x1 = half4(clamp(float4(as_type<bfloat4>(kraw.zw)), -65504.0f, 65504.0f));
+    \\            x0 = as_type<bfloat4>(kraw.xy);
+    \\            x1 = as_type<bfloat4>(kraw.zw);
     \\        }
     \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            kb[i * 4u + j] = x0[j];
     \\            kb[16u + i * 4u + j] = x1[j];
+    \\        }
+    \\        if (ring_cap_u > 8u) {
+    \\            si0 += 8u;
+    \\            if (si0 >= ring_cap_u) si0 -= ring_cap_u;
+    \\        } else {
+    \\            si0 = (si0 + 8u) % ring_cap_u;
     \\        }
     \\    }
     \\    qk_op.run(qa, kb, st);
@@ -559,7 +631,7 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\    #pragma clang loop unroll(full)
     \\    for (uint j = 0u; j < 4u; ++j) {
     \\        const float pv = (score[j] > -INFINITY && metal::isfinite(next)) ? exp2(score[j] - next) : 0.0f;
-    \\        pv_h[h * 32u + j * 8u + sub] = half(pv * V_SHIFT);
+    \\        pv_h[h * 32u + j * 8u + sub] = bfloat16_t(pv);
     \\        sum += pv;
     \\    }
     \\    for (ushort step = 4u; step > 0u; step >>= 1u) sum += metal::simd_shuffle_xor(sum, step);
@@ -575,25 +647,30 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\
     \\    #pragma clang loop unroll(full)
     \\    for (uint i = 0u; i < 4u; ++i) {
-    \\        const half4 ph = *reinterpret_cast<const threadgroup half4*>(pv_h + (r + 8u * (i & 1u)) * 32u + (i >> 1u) * 16u + c);
+    \\        const bfloat4 ph = *reinterpret_cast<const threadgroup bfloat4*>(pv_h + (r + 8u * (i & 1u)) * 32u + (i >> 1u) * 16u + c);
     \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) pa[i * 4u + j] = ph[j];
     \\    }
     \\
+    \\    uint si1 = si_base;
     \\    #pragma clang loop unroll(full)
     \\    for (uint rk = 0u; rk < 4u; ++rk) {
-    \\        half4 v0 = half4(0.0h), v1 = half4(0.0h);
-    \\        if (b + r + 8u * rk < seg_len) {
-    \\            const uint gk = base_rel + b + 8u * rk;
+    \\        bfloat4 v0 = as_type<bfloat4>(uint2(0u)), v1 = as_type<bfloat4>(uint2(0u));
+    \\        if (all_ring || b + r + 8u * rk < seg_len) {
     \\            const device bfloat16_t* vp;
-    \\            if (gk < uint(ctx_cnt_tg)) {
-    \\                const uint si = uint(tg_eff_start + int(gk)) % uint(RING_CAP);
-    \\                vp = v_ring_h + size_t(si) * BD + d + c;
+    \\            if (all_ring) {
+    \\                vp = v_ring_h + size_t(si1) * BD + d + c;
     \\            } else {
-    \\                vp = v_blk_h + size_t(gk - uint(ctx_cnt_tg)) * blk_stride + d + c;
+    \\                const uint gk = base_rel + b + 8u * rk;
+    \\                if (gk < uint(ctx_cnt_tg)) {
+    \\                    const uint si = uint(tg_eff_start + int(gk)) % ring_cap_u;
+    \\                    vp = v_ring_h + size_t(si) * BD + d + c;
+    \\                } else {
+    \\                    vp = v_blk_h + size_t(gk - uint(ctx_cnt_tg)) * blk_stride + d + c;
+    \\                }
     \\            }
-    \\            v0 = half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(vp)), -65504.0f, 65504.0f));
-    \\            v1 = half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(vp + 16u)), -65504.0f, 65504.0f));
+    \\            v0 = *reinterpret_cast<const device bfloat4*>(vp);
+    \\            v1 = *reinterpret_cast<const device bfloat4*>(vp + 16u);
     \\        }
     \\        const uint base_v = (rk >> 1u) * 16u + (rk & 1u) * 4u;
     \\        #pragma clang loop unroll(full)
@@ -601,8 +678,22 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\            vb[base_v + j] = v0[j];
     \\            vb[base_v + 8u + j] = v1[j];
     \\        }
+    \\        if (ring_cap_u > 8u) {
+    \\            si1 += 8u;
+    \\            if (si1 >= ring_cap_u) si1 -= ring_cap_u;
+    \\        } else {
+    \\            si1 = (si1 + 8u) % ring_cap_u;
+    \\        }
     \\    }
     \\    pv_op.run(pa, vb, acc);
+    \\    if (all_ring) {
+    \\        if (ring_cap_u > 32u) {
+    \\            si_base += 32u;
+    \\            if (si_base >= ring_cap_u) si_base -= ring_cap_u;
+    \\        } else {
+    \\            si_base = (si_base + 32u) % ring_cap_u;
+    \\        }
+    \\    }
     \\}
     \\
     \\if (sub == 0u) {
@@ -633,7 +724,7 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\            const uint gh = row16 - ql * GQA;
     \\            const uint qi = q_base_e + ql;
     \\            const uint qh = kv_h_e * GQA + gh;
-    \\            const float denom = qk_scratch[row16] * V_SHIFT;
+    \\            const float denom = qk_scratch[row16];
     \\            const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     \\            const uint u = g * 4u;
     \\            const float4 ov = float4(acc[u], acc[u + 1u], acc[u + 2u], acc[u + 3u]) * inv;
@@ -651,7 +742,6 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\        part_ml[ml_row * 2u] = qk_scratch[16u + tid];
     \\        part_ml[ml_row * 2u + 1u] = qk_scratch[tid];
     \\    }
-    \\    constexpr float inv_vshift = 1.0f / V_SHIFT;
     \\    #pragma clang loop unroll(full)
     \\    for (uint g = 0u; g < 4u; ++g) {
     \\        const uint row16 = r + 8u * (g & 1u);
@@ -663,7 +753,7 @@ pub const SWA_ATTN_NAX_SOURCE: [:0]const u8 =
     \\            const size_t p_row = (size_t(qi) * uint(N_Q) + qh) * size_t(num_splits_e) + size_t(sp_e);
     \\            const uint u = g * 4u;
     \\            *reinterpret_cast<device float4*>(part_out + p_row * BD + d + c + 16u * (g >> 1u)) =
-    \\                float4(acc[u], acc[u + 1u], acc[u + 2u], acc[u + 3u]) * inv_vshift;
+    \\                float4(acc[u], acc[u + 1u], acc[u + 2u], acc[u + 3u]);
     \\        }
     \\    }
     \\}
@@ -883,6 +973,170 @@ pub const SELECTOR_EDGES_SOURCE: [:0]const u8 =
     \\}
 ;
 
+// ── 8. Metal 4 NAX Native-BF16 Skinny-M Matmul (interleaved K-split, zero splitk_accum pass) ──
+//
+// x: [M, K] (bfloat16)
+// w: [N, K] (bfloat16)
+// y: [M, N] (bfloat16)
+// Grid: (ceil(N / 32) * (KS * 32), ceil(M / 16), 1), Group: (KS * 32, 1, 1).
+// Compile-time KS in {8, 16}: KS=8 uses BK=32 (8 KiB TG), KS=16 uses BK=64 (16 KiB TG).
+// Supports arbitrary M >= 1 (16-row tiles), arbitrary N >= 1, K % 32 == 0.
+// On M5 Max (40 cores, 614.4 GB/s):
+//   M=16, N=1664, K=6656 (KS=8, BK=32): 41.9 us (534.6 GB/s = 87.0% peak DRAM BW, 8,192 B TG).
+//   M=15, N=256,  K=6656 (KS=16, BK=64): 12.0 us (302.3 GB/s, 16,384 B TG).
+
+pub const BF16_SKINNY_MM_NAX_SOURCE: [:0]const u8 =
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_shape[0]);
+    \\const uint n0 = threadgroup_position_in_grid.x * 32u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (n0 >= N || m0 >= M) return;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint m_lim = min(16u, M - m0);
+    \\const uint n_lim = min(32u, N - n0);
+    \\constexpr uint BK = (KS == 16) ? 64u : 32u;
+    \\
+    \\auto tx = metal::tensor<device bfloat16_t, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+    \\    const_cast<device bfloat16_t*>(x + size_t(m0) * K), metal::dextents<int32_t, 2>(int(K), int(m_lim)));
+    \\auto tw = metal::tensor<device bfloat16_t, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+    \\    const_cast<device bfloat16_t*>(w + size_t(n0) * K), metal::dextents<int32_t, 2>(int(K), int(n_lim)));
+    \\constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    \\    16, 32, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    \\auto acc = op.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    \\#pragma clang loop unroll(full)
+    \\for (uint i = 0u; i < 16u; ++i) acc[i] = 0.0f;
+    \\
+    \\const uint k_stride = uint(KS) * BK;
+    \\for (uint k = sg * BK; k < K; k += k_stride) {
+    \\    auto sx = tx.slice(int(k), 0);
+    \\    auto sw = tw.slice(int(k), 0);
+    \\    op.run(sx, sw, acc);
+    \\}
+    \\
+    \\// Tree reduction across KS SGs (KS in {8, 16}; 8 KiB / 16 KiB TG SRAM).
+    \\// Indexed as [sg_slot * 512 + g * 128 + lane * 4] for bank-conflict-free float4 loads/stores.
+    \\constexpr uint HALF_KS = uint(KS) / 2u;
+    \\alignas(16) threadgroup float red[HALF_KS * 512u];
+    \\if (sg >= HALF_KS) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint g = 0u; g < 4u; ++g) {
+    \\        *reinterpret_cast<threadgroup float4*>(red + (sg - HALF_KS) * 512u + g * 128u + lane * 4u) =
+    \\            float4(acc[g * 4u], acc[g * 4u + 1u], acc[g * 4u + 2u], acc[g * 4u + 3u]);
+    \\    }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg < HALF_KS) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint g = 0u; g < 4u; ++g) {
+    \\        const float4 v = *reinterpret_cast<const threadgroup float4*>(red + sg * 512u + g * 128u + lane * 4u);
+    \\        acc[g * 4u + 0u] += v.x;
+    \\        acc[g * 4u + 1u] += v.y;
+    \\        acc[g * 4u + 2u] += v.z;
+    \\        acc[g * 4u + 3u] += v.w;
+    \\    }
+    \\}
+    \\for (uint half_s = HALF_KS >> 1u; half_s > 0u; half_s >>= 1u) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (sg >= half_s && sg < half_s * 2u) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint g = 0u; g < 4u; ++g) {
+    \\            *reinterpret_cast<threadgroup float4*>(red + (sg - half_s) * 512u + g * 128u + lane * 4u) =
+    \\                float4(acc[g * 4u], acc[g * 4u + 1u], acc[g * 4u + 2u], acc[g * 4u + 3u]);
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (sg < half_s) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint g = 0u; g < 4u; ++g) {
+    \\            const float4 v = *reinterpret_cast<const threadgroup float4*>(red + sg * 512u + g * 128u + lane * 4u);
+    \\            acc[g * 4u + 0u] += v.x;
+    \\            acc[g * 4u + 1u] += v.y;
+    \\            acc[g * 4u + 2u] += v.z;
+    \\            acc[g * 4u + 3u] += v.w;
+    \\        }
+    \\    }
+    \\}
+    \\if (sg == 0u) {
+    \\    const uint r = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
+    \\    const uint c = (((lane >> 2u) & 2u) | (lane & 1u)) * 4u;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint g = 0u; g < 4u; ++g) {
+    \\        const uint row = m0 + r + 8u * (g & 1u);
+    \\        const uint col = n0 + c + 16u * (g >> 1u);
+    \\        if (row < M && col < N) {
+    \\            const uint u = g * 4u;
+    \\            const float4 v = float4(acc[u], acc[u + 1u], acc[u + 2u], acc[u + 3u]);
+    \\            if (col + 3u < N) {
+    \\                *reinterpret_cast<device bfloat4*>(y + size_t(row) * N + col) = bfloat4(v);
+    \\            } else {
+    \\                for (uint j = 0u; j < 4u && col + j < N; ++j) {
+    \\                    y[size_t(row) * N + col + j] = bfloat16_t(v[j]);
+    \\                }
+    \\            }
+    \\        }
+    \\    }
+    \\}
+;
+
+// ── 9. Non-NAX SIMD Skinny-M Matmul (Metal 3.2 clean, 512 B TG SRAM, zero alloca, zero spill) ──
+//
+// x: [M, K], w: [N, K], y: [M, N] (T = bfloat16 | float32).
+// Grid: (N * (KS * 32), ceil(M / 16), 1), Group: (KS * 32, 1, 1).
+// Each TG splits K across KS simdgroups (KS in {4, 8}) for 1 N-row (low register pressure, zero spill).
+
+pub const BF16_SKINNY_MM_SOURCE: [:0]const u8 =
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_shape[0]);
+    \\const uint n0 = threadgroup_position_in_grid.x;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (n0 >= N || m0 >= M) return;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint ks = uint(KS);
+    \\const uint m_lim = min(16u, M - m0);
+    \\
+    \\float acc[16];
+    \\#pragma clang loop unroll(full)
+    \\for (uint m = 0u; m < 16u; ++m) acc[m] = 0.0f;
+    \\const device T* w_row = w + size_t(n0) * K;
+    \\const device T* xm_base = x + size_t(m0) * K;
+    \\
+    \\const uint kv = K >> 2u;
+    \\const uint stride = ks * 32u;
+    \\for (uint k4 = sg * 32u + lane; k4 < kv; k4 += stride) {
+    \\    const uint k = k4 << 2u;
+    \\    const float4 wf = dflash2_ld4<T>(w_row + k);
+    \\    for (uint m = 0u; m < m_lim; ++m) {
+    \\        const float4 xf = dflash2_ld4<T>(xm_base + size_t(m) * K + k);
+    \\        acc[m] += dot(xf, wf);
+    \\    }
+    \\}
+    \\const uint k_tail = kv << 2u;
+    \\if (sg == 0u && k_tail + lane < K) {
+    \\    const uint k = k_tail + lane;
+    \\    const float wf = float(w_row[k]);
+    \\    for (uint m = 0u; m < m_lim; ++m) {
+    \\        acc[m] = fma(float(xm_base[size_t(m) * K + k]), wf, acc[m]);
+    \\    }
+    \\}
+    \\
+    \\threadgroup float red[16u * 8u];
+    \\for (uint m = 0u; m < m_lim; ++m) {
+    \\    const float s = simd_sum(acc[m]);
+    \\    if (lane == 0u) red[sg * 16u + m] = s;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane < m_lim) {
+    \\    float sum = 0.0f;
+    \\    for (uint s = 0u; s < ks; ++s) sum += red[s * 16u + lane];
+    \\    y[size_t(m0 + lane) * N + n0] = T(sum);
+    \\}
+;
+
 // ── Runtime FC Filters ──
 
 fn findIntTarg(targs: []const custom.RuntimeTarg, name: []const u8) ?i32 {
@@ -912,6 +1166,20 @@ fn qkRopeFcFilter(targs: []const custom.RuntimeTarg) bool {
     const nh = findIntTarg(targs, "N_HEADS") orelse return false;
     const d = findIntTarg(targs, "D") orelse return false;
     return nh >= 1 and d >= 2 and d <= 128 and @rem(d, 2) == 0;
+}
+
+fn qkRopePairFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const nq = findIntTarg(targs, "N_Q") orelse return false;
+    const nkv = findIntTarg(targs, "N_KV") orelse return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    return nq >= 1 and nkv >= 1 and d >= 2 and d <= 128 and @rem(d, 2) == 0;
+}
+
+const skinny_nax_ks = [_]i32{ 8, 16 };
+
+fn skinnyMmFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const ks = findIntTarg(targs, "KS") orelse return false;
+    return ks == 4 or ks == 8;
 }
 
 fn kvRingWriteFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -950,11 +1218,12 @@ fn selectorEdgesFcFilter(targs: []const custom.RuntimeTarg) bool {
     return k >= 1 and k <= 64 and r >= 1 and r <= 512;
 }
 
-// ── Precompiled Metallib Specs (10 kernels) ──
+// ── Precompiled Metallib Specs (13 kernels) ──
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
     .{
         .name = "sushi_dflash2_dyn_conv",
+        .header = if (custom.is_codegen) DFLASH2_COMMON_HEADER else "",
         .source = if (custom.is_codegen) DYN_CONV_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = .{ .param = "T" } },
@@ -1141,6 +1410,59 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "RANK", .kind = .fc_int },
         },
         .fc_filter = selectorEdgesFcFilter,
+    },
+    .{
+        .name = "sushi_dflash2_qknorm_rope_pair",
+        .source = if (custom.is_codegen) QKNORM_ROPE_PAIR_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = .{ .param = "T" } },
+            .{ .name = "k", .ty = .{ .param = "T" } },
+            .{ .name = "qw", .ty = .{ .param = "T" } },
+            .{ .name = "kw", .ty = .{ .param = "T" } },
+            .{ .name = "eps", .ty = .{ .fixed = .float32 }, .scalar = true },
+            .{ .name = "theta", .ty = .{ .fixed = .float32 }, .scalar = true },
+            .{ .name = "start_pos", .ty = .{ .fixed = .int32 }, .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "q_out", .ty = .{ .param = "T" } },
+            .{ .name = "k_out", .ty = .{ .param = "T" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_floats },
+            .{ .name = "N_Q", .kind = .fc_int },
+            .{ .name = "N_KV", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+        },
+        .fc_filter = qkRopePairFcFilter,
+    },
+    .{
+        .name = "sushi_dflash2_bf16_skinny_mm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) DFLASH2_NAX_HEADER else "",
+        .source = if (custom.is_codegen) BF16_SKINNY_MM_NAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "w", .ty = .{ .fixed = .bfloat16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .fixed = .bfloat16 } }},
+        .params = &.{
+            .{ .name = "KS", .kind = .ct_int, .ints = &skinny_nax_ks },
+        },
+    },
+    .{
+        .name = "sushi_dflash2_bf16_skinny_mm",
+        .header = if (custom.is_codegen) DFLASH2_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) BF16_SKINNY_MM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w", .ty = .{ .param = "T" } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "T" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &dflash_floats },
+            .{ .name = "KS", .kind = .fc_int, .default_int = 8 },
+        },
+        .fc_filter = skinnyMmFcFilter,
     },
 };
 

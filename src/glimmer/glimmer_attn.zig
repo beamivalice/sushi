@@ -21,6 +21,7 @@ var k_rmsnorm: ?api.Kernel = null;
 var k_post_norm_add: ?api.Kernel = null;
 var k_post_norm_add_rmsnorm: ?api.Kernel = null;
 var k_qknorm_rope: ?api.Kernel = null;
+var k_qknorm_rope_kv_write: ?api.Kernel = null;
 var k_gate_mul: ?api.Kernel = null;
 var k_swiglu: ?api.Kernel = null;
 var k_softcap: ?api.Kernel = null;
@@ -125,6 +126,113 @@ pub fn qknormRope(q_in: Arr, k_in: Arr, positions: Arr, eps: f32, q_scale: f32, 
     return api.launch2(mk, &.{ q_in, k_in, positions, p_arr }, &cfg);
 }
 
+/// Shared destination buffer for writing multiple request slots' rotated Q rows directly
+/// into one contiguous `[total_rows, H_q*128]` tensor without `k_rot` or `concat`.
+pub const QSlot = struct {
+    buf: Arr = api.none,
+    total_rows: usize = 0,
+
+    pub fn take(self: *QSlot) Arr {
+        const out = self.buf;
+        self.buf = api.none;
+        return out;
+    }
+};
+
+/// Fused QK-norm + asymmetric Q*q_scale + optional half-split RoPE + KV cache write.
+/// Eliminates the intermediate `k_rot` buffer and merges `qknormRope` + `swaWrite`/`globalWrite`.
+pub fn qknormRopeKvWrite(
+    q_in: Arr,
+    k_in: Arr,
+    v_in: Arr,
+    positions: Arr,
+    cache: Arr,
+    eps: f32,
+    q_scale: f32,
+    rope_theta: f32,
+    is_swa: bool,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+) !Arr {
+    const qsh = api.getShape(q_in);
+    if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
+    var slot: QSlot = .{ .total_rows = @intCast(qsh[0]) };
+    errdefer api.free(slot.buf);
+    try qknormRopeKvWriteInto(q_in, k_in, v_in, positions, cache, eps, q_scale, rope_theta, is_swa, ring_cap, kv_mode, &slot, 0);
+    return slot.take();
+}
+
+/// Fused QK-norm + Q*q_scale + optional RoPE + KV write, placing rotated Q rows directly into
+/// `q_slot.buf[q_row_off..q_row_off+T]` (allocating `q_slot.buf` on the first call).
+pub fn qknormRopeKvWriteInto(
+    q_in: Arr,
+    k_in: Arr,
+    v_in: Arr,
+    positions: Arr,
+    cache: Arr,
+    eps: f32,
+    q_scale: f32,
+    rope_theta: f32,
+    is_swa: bool,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+    q_slot: *QSlot,
+    q_row_off: usize,
+) !void {
+    const qsh = api.getShape(q_in);
+    const ksh = api.getShape(k_in);
+    const vsh = api.getShape(v_in);
+    const psh = api.getShape(positions);
+    const csh = api.getShape(cache);
+    if (qsh.len != 2 or ksh.len != 2 or vsh.len != 2 or csh.len != 2 or psh.len != 1) return error.TensorShape;
+    if (qsh[0] <= 0 or qsh[0] != ksh[0] or qsh[0] != vsh[0] or psh[0] != qsh[0]) return error.TensorShape;
+    if (ksh[1] <= 0 or ksh[1] != vsh[1] or @mod(qsh[1], 128) != 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    const t_len: usize = @intCast(qsh[0]);
+    if (q_slot.total_rows == 0 or q_row_off > q_slot.total_rows or t_len > q_slot.total_rows - q_row_off) return error.TensorShape;
+    const hq = @divExact(qsh[1], 128);
+    const hkv = @divExact(ksh[1], 128);
+    if (is_swa) {
+        if (ring_cap == 0 or ring_cap > @as(u32, @intCast(csh[0]))) return error.TensorShape;
+        if (csh[1] != hkv * 512) return error.TensorShape;
+    } else {
+        const exp_rb: c_int = @intCast(kv_mode.rowBytes(@intCast(hkv), 128));
+        if (csh[0] <= 0 or csh[1] != exp_rb) return error.TensorShape;
+    }
+    const do_rope = rope_theta > 0.0;
+    const log_theta: f32 = if (do_rope) @floatCast(@log(@as(f64, rope_theta))) else 0.0;
+    const params = [_]f32{ eps, q_scale, log_theta };
+    const p_arr = try api.newData(&params, &.{3}, .float32);
+    defer api.free(p_arr);
+    const meta = [_]i32{
+        if (is_swa) @intCast(ring_cap) else 0,
+        std.math.cast(i32, q_row_off) orelse return error.TensorShape,
+    };
+    const meta_arr = try api.newData(&meta, &.{2}, .int32);
+    defer api.free(meta_arr);
+
+    const q_out_shape = [2]c_int{ std.math.cast(c_int, q_slot.total_rows) orelse return error.TensorShape, qsh[1] };
+    var cfg: api.KernelConfig = .{
+        .grid = .{ (hq + hkv * 2) * 32, qsh[0], 1 },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(&q_out_shape, .bfloat16);
+    try cfg.addOutput(csh, .uint8);
+    try cfg.addTemplate("DO_ROPE", .{ .boolean = do_rope });
+    try cfg.addTemplate("IS_SWA", .{ .boolean = is_swa });
+    try cfg.addTemplate("KV_MODE", .{ .int = if (is_swa) 0 else kv_mode.kernelMode() });
+    const mk = try getKernel(
+        &k_qknorm_rope_kv_write,
+        "sushi_glimmer_qknorm_rope_kv_write",
+        &.{ "q_in", "k_in", "v_in", "positions", "params", "meta" },
+        &.{ "q_out", "cache" },
+        "q_in_shape k_in_shape",
+    );
+    if (q_slot.buf.ctx == null) {
+        q_slot.buf = try api.zerosOnGpu(&q_out_shape, .bfloat16);
+    }
+    try api.launchInPlace(mk, &.{ q_in, k_in, v_in, positions, p_arr, meta_arr }, &cfg, &.{ q_slot.buf, cache });
+}
+
 fn elemGrid4(n: usize) !struct { grid: [3]c_int, group: [3]c_int } {
     const groups4: i64 = std.math.cast(i64, (n +| 3) / 4) orelse return error.TensorShape;
     const tg: c_int = 256;
@@ -222,9 +330,8 @@ fn chooseSplits(q_len: c_int, max_k_len: i64, use_nax: bool) c_int {
     if (use_nax) {
         if (q_len > 32 or max_k_len < 512) return 1;
         if (q_len == 1) {
-            // hkv=2: 20 splits -> 40 TGs (100% of 40 M5 Max cores, covers ctx=2008 & window=2048).
-            if (max_k_len >= 4096) return 32;
-            if (max_k_len >= 1536) return 20;
+            // hkv=2: 32 splits -> 64 TGs (measured -11.5% SWA ctx=2008 & -18.4% Global I8 ctx=4983 vs 20 splits).
+            if (max_k_len >= 1536) return 32;
             if (max_k_len >= 1024) return 16;
             return 8;
         }
@@ -303,12 +410,27 @@ pub fn attention(
     ring_cap: u32,
     kv_mode: GlobalKvMode,
 ) !Arr {
+    return attentionGated(q, null, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode);
+}
+
+/// Computes attention with optional fused `* sigmoid(gate)` epilogue (eliminates `gate_mul` dispatch).
+pub fn attentionGated(
+    q: Arr,
+    gate: ?Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    is_swa: bool,
+    sliding_window: u32,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+) !Arr {
     const qsh = api.getShape(q);
     if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
     var slot: OutSlot = .{ .total_rows = @intCast(qsh[0]) };
     defer slot.deinit();
     errdefer api.free(slot.buf);
-    try attentionInto(q, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, &slot, 0);
+    try attentionIntoGated(q, gate, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, &slot, 0);
     return slot.take();
 }
 
@@ -326,9 +448,30 @@ pub fn attentionInto(
     slot: *OutSlot,
     out_row_off: usize,
 ) !void {
+    return attentionIntoGated(q, null, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off);
+}
+
+/// Computes attention with optional fused `* sigmoid(gate)` epilogue directly into `slot.buf[out_row_off..]`.
+pub fn attentionIntoGated(
+    q: Arr,
+    gate: ?Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    is_swa: bool,
+    sliding_window: u32,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+    slot: *OutSlot,
+    out_row_off: usize,
+) !void {
     const qsh = api.getShape(q);
     const csh = api.getShape(cache);
     if (qsh.len != 2 or csh.len != 2 or qsh[0] <= 0 or qsh[1] <= 0 or @mod(qsh[1], 128) != 0) return error.TensorShape;
+    if (gate) |ga| {
+        const gsh = api.getShape(ga);
+        if (gsh.len != 2 or gsh[0] != qsh[0] or gsh[1] != qsh[1]) return error.TensorShape;
+    }
     if (csh[0] <= 0 or n_kv_heads == 0) return error.TensorShape;
     const total_t: usize = @intCast(qsh[0]);
     if (slot.total_rows == 0 or out_row_off > slot.total_rows or total_t > slot.total_rows - out_row_off) return error.TensorShape;
@@ -351,7 +494,7 @@ pub fn attentionInto(
     const max_rows_per_dispatch = maxRowsPerDispatch(hq, max_k_span, use_nax);
 
     if (total_t <= max_rows_per_dispatch) {
-        try attentionChunkInto(q, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off);
+        try attentionChunkInto(q, gate, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off);
         return;
     }
 
@@ -360,7 +503,9 @@ pub fn attentionInto(
         const take = @min(total_t - off, max_rows_per_dispatch);
         const q_sub = try types.rows(q, off, off + take);
         defer api.free(q_sub);
-        try attentionChunkInto(q_sub, cache, p0 + off, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off + off);
+        const g_sub: ?Arr = if (gate) |ga| try types.rows(ga, off, off + take) else null;
+        defer if (g_sub) |gs| api.free(gs);
+        try attentionChunkInto(q_sub, g_sub, cache, p0 + off, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode, slot, out_row_off + off);
         off += take;
     }
 }
@@ -380,6 +525,23 @@ pub fn swaWriteAndAttention(
     sliding_window: u32,
     ring_cap: u32,
 ) !Arr {
+    return swaWriteAndAttentionGated(allocator, q, null, k, v, positions, cache, p0, n_kv_heads, sliding_window, ring_cap);
+}
+
+/// Same as `swaWriteAndAttention`, with optional fused `* sigmoid(gate)` epilogue per slice.
+pub fn swaWriteAndAttentionGated(
+    allocator: std.mem.Allocator,
+    q: Arr,
+    gate: ?Arr,
+    k: Arr,
+    v: Arr,
+    positions: Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    sliding_window: u32,
+    ring_cap: u32,
+) !Arr {
     const qsh = api.getShape(q);
     if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
     const total_t: usize = @intCast(qsh[0]);
@@ -387,7 +549,7 @@ pub fn swaWriteAndAttention(
     const step_cap: usize = @min(slack, @max(@as(usize, ring_cap), 1));
     if (total_t <= step_cap) {
         try swaWrite(k, v, positions, cache);
-        return attention(q, cache, p0, n_kv_heads, true, sliding_window, ring_cap, .bf16);
+        return attentionGated(q, gate, cache, p0, n_kv_heads, true, sliding_window, ring_cap, .bf16);
     }
 
     var parts: std.ArrayList(Arr) = .empty;
@@ -400,6 +562,8 @@ pub fn swaWriteAndAttention(
         const take = @min(total_t - off, step_cap);
         const q_sub = try types.rows(q, off, off + take);
         defer api.free(q_sub);
+        const g_sub: ?Arr = if (gate) |ga| try types.rows(ga, off, off + take) else null;
+        defer if (g_sub) |gs| api.free(gs);
         const k_sub = try types.rows(k, off, off + take);
         defer api.free(k_sub);
         const v_sub = try types.rows(v, off, off + take);
@@ -407,7 +571,7 @@ pub fn swaWriteAndAttention(
         const p_sub = try api.slice(positions, &.{@intCast(off)}, &.{@intCast(off + take)}, &.{1});
         defer api.free(p_sub);
         try swaWrite(k_sub, v_sub, p_sub, cache);
-        const o_sub = try attention(q_sub, cache, p0 + off, n_kv_heads, true, sliding_window, ring_cap, .bf16);
+        const o_sub = try attentionGated(q_sub, g_sub, cache, p0 + off, n_kv_heads, true, sliding_window, ring_cap, .bf16);
         errdefer api.free(o_sub);
         try parts.append(allocator, o_sub);
         off += take;
@@ -417,6 +581,7 @@ pub fn swaWriteAndAttention(
 
 fn attentionChunkInto(
     q: Arr,
+    gate: ?Arr,
     cache: Arr,
     p0: usize,
     n_kv_heads: u32,
@@ -439,6 +604,8 @@ fn attentionChunkInto(
         @as(i64, @intCast(p0)) + @as(i64, t_len);
     const splits = chooseSplits(t_len, max_k_len, use_nax);
     const split_k = splits > 1;
+    const has_gate = gate != null;
+    const gate_in = gate orelse q;
     const eff_kv_mode: i32 = if (is_swa) 0 else kv_mode.kernelMode();
     const out_shape = [2]c_int{ std.math.cast(c_int, slot.total_rows) orelse return error.TensorShape, qsh[1] };
 
@@ -469,27 +636,28 @@ fn attentionChunkInto(
     try cfg.addTemplate("KV_MODE", .{ .int = eff_kv_mode });
     try cfg.addTemplate("IS_SWA", .{ .boolean = is_swa });
     try cfg.addTemplate("SPLIT_K", .{ .boolean = split_k });
+    try cfg.addTemplate("HAS_GATE", .{ .boolean = has_gate });
 
     const mk = if (use_nax)
-        try getKernel(&k_attn_nax, "sushi_glimmer_attn_nax", &.{ "q", "cache", "meta" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape")
+        try getKernel(&k_attn_nax, "sushi_glimmer_attn_nax", &.{ "q", "cache", "meta", "gate" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape")
     else
-        try getKernel(&k_attn_simd, "sushi_glimmer_attn_simd", &.{ "q", "cache", "meta" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape");
+        try getKernel(&k_attn_simd, "sushi_glimmer_attn_simd", &.{ "q", "cache", "meta", "gate" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape");
 
     if (!split_k) {
         if (slot.buf.ctx == null) {
-            const outs = try api.launch3(mk, &.{ q, cache, meta_arr }, &cfg);
+            const outs = try api.launch3(mk, &.{ q, cache, meta_arr, gate_in }, &cfg);
             api.free(outs[1]);
             api.free(outs[2]);
             slot.buf = outs[0];
         } else {
             if (slot.dummy_p.ctx == null) slot.dummy_p = try api.zerosOnGpu(&.{1}, .float32);
             if (slot.dummy_ml.ctx == null) slot.dummy_ml = try api.zerosOnGpu(&.{1}, .float32);
-            try api.launchInPlace(mk, &.{ q, cache, meta_arr }, &cfg, &.{ slot.buf, slot.dummy_p, slot.dummy_ml });
+            try api.launchInPlace(mk, &.{ q, cache, meta_arr, gate_in }, &cfg, &.{ slot.buf, slot.dummy_p, slot.dummy_ml });
         }
         return;
     }
 
-    const outs = try api.launch3(mk, &.{ q, cache, meta_arr }, &cfg);
+    const outs = try api.launch3(mk, &.{ q, cache, meta_arr, gate_in }, &cfg);
     defer {
         api.free(outs[0]);
         api.free(outs[1]);
@@ -501,11 +669,12 @@ fn attentionChunkInto(
         .group = .{ 128, 1, 1 },
     };
     try rcfg.addOutput(&out_shape, .bfloat16);
-    const rmk = try getKernel(&k_attn_reduce, "sushi_glimmer_attn_reduce", &.{ "part_out", "part_ml", "meta" }, &.{"out_buf"}, "part_out_shape");
+    try rcfg.addTemplate("HAS_GATE", .{ .boolean = has_gate });
+    const rmk = try getKernel(&k_attn_reduce, "sushi_glimmer_attn_reduce", &.{ "part_out", "part_ml", "meta", "gate" }, &.{"out_buf"}, "part_out_shape");
     if (slot.buf.ctx == null) {
-        slot.buf = try api.launch1(rmk, &.{ outs[1], outs[2], meta_arr }, &rcfg);
+        slot.buf = try api.launch1(rmk, &.{ outs[1], outs[2], meta_arr, gate_in }, &rcfg);
     } else {
-        try api.launchInPlace(rmk, &.{ outs[1], outs[2], meta_arr }, &rcfg, &.{slot.buf});
+        try api.launchInPlace(rmk, &.{ outs[1], outs[2], meta_arr, gate_in }, &rcfg, &.{slot.buf});
     }
 }
 
@@ -765,12 +934,12 @@ test "glimmer_attn: rejects invalid softcap cap<=0/NaN and out-of-bounds global 
 }
 
 test "glimmer_attn: chooseSplits saturates M5 NAX across decode T=1, DFlash-2 verify T=2..16, and preserves M1 SIMD" {
-    // M5 NAX (hkv=2): T=1 decode hits 20 splits (40 TGs = 100% of 40 M5 Max cores) at ctx>=1536.
+    // M5 NAX (hkv=2): T=1 decode hits 32 splits (64 TGs, measured -11.5% SWA & -18.4% Global I8 vs 20 splits) at ctx>=1536.
     try testing.expectEqual(@as(c_int, 1), chooseSplits(1, 511, true));
     try testing.expectEqual(@as(c_int, 8), chooseSplits(1, 512, true));
     try testing.expectEqual(@as(c_int, 16), chooseSplits(1, 1024, true));
-    try testing.expectEqual(@as(c_int, 20), chooseSplits(1, 2008, true));
-    try testing.expectEqual(@as(c_int, 20), chooseSplits(1, 2048, true));
+    try testing.expectEqual(@as(c_int, 32), chooseSplits(1, 2008, true));
+    try testing.expectEqual(@as(c_int, 32), chooseSplits(1, 2048, true));
     try testing.expectEqual(@as(c_int, 32), chooseSplits(1, 4096, true));
 
     // Verify rounds T=2..16 keep 16/8/4 split curve.
@@ -930,4 +1099,164 @@ test "glimmer_attn: prefill chunk budget uses batch*Hq*qL*kL units (1 dispatch a
     try testing.expectEqual(@as(usize, 1567), maxRowsPerDispatch(32, 4983, false));
     try testing.expectEqual(@as(usize, 4), prefillChunkCount(4983, 0, 32, false, 0, false));
     try testing.expectEqual(@as(usize, 59), maxRowsPerDispatch(32, 131072, false));
+}
+
+test "glimmer_attn: fused qknormRopeKvWrite matches separate qknormRope + swaWrite/globalWrite across all KV modes" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const al = testing.allocator;
+
+    const t_len: usize = 5;
+    const hq: usize = 32;
+    const hkv: usize = 2;
+    const d: usize = 128;
+    const q = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hq * d) }, 0x5001, 1.0);
+    defer {
+        api.free(q.arr);
+        al.free(q.host);
+    }
+    const k = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hkv * d) }, 0x5002, 0.8);
+    defer {
+        api.free(k.arr);
+        al.free(k.host);
+    }
+    const v = try makeBf16Buf(al, &.{ @intCast(t_len), @intCast(hkv * d) }, 0x5003, 0.8);
+    defer {
+        api.free(v.arr);
+        al.free(v.host);
+    }
+
+    const pos_host = [_]i32{ 14, 15, 16, 17, 18 };
+    const pos = try api.newData(&pos_host, &.{@intCast(t_len)}, .int32);
+    defer api.free(pos);
+
+    const Case = struct { is_swa: bool, mode: GlobalKvMode, theta: f32, cap: u32 };
+    const cases = [_]Case{
+        .{ .is_swa = true, .mode = .bf16, .theta = 500000.0, .cap = 16 },
+        .{ .is_swa = false, .mode = .bf16, .theta = 0.0, .cap = 24 },
+        .{ .is_swa = false, .mode = .sym_i8_gs16, .theta = 0.0, .cap = 24 },
+        .{ .is_swa = false, .mode = .kv4_affine, .theta = 0.0, .cap = 24 },
+        .{ .is_swa = false, .mode = .sym_i8_gs16, .theta = 500000.0, .cap = 24 },
+    };
+
+    for (cases) |tc| {
+        const rb: c_int = if (tc.is_swa) @intCast(hkv * 512) else @intCast(tc.mode.rowBytes(hkv, d));
+        const ref_cache = try api.zerosOnGpu(&.{ @intCast(tc.cap), rb }, .uint8);
+        defer api.free(ref_cache);
+        const fused_cache = try api.zerosOnGpu(&.{ @intCast(tc.cap), rb }, .uint8);
+        defer api.free(fused_cache);
+
+        const qk_ref = try qknormRope(q.arr, k.arr, pos, 1e-5, 3.87, tc.theta);
+        defer {
+            api.free(qk_ref[0]);
+            api.free(qk_ref[1]);
+        }
+        if (tc.is_swa) {
+            try swaWrite(qk_ref[1], v.arr, pos, ref_cache);
+        } else {
+            try globalWrite(qk_ref[1], v.arr, pos, ref_cache, tc.mode);
+        }
+
+        const q_fused = try qknormRopeKvWrite(q.arr, k.arr, v.arr, pos, fused_cache, 1e-5, 3.87, tc.theta, tc.is_swa, tc.cap, tc.mode);
+        defer api.free(q_fused);
+
+        const qr_f32 = try api.astype(qk_ref[0], .float32);
+        defer api.free(qr_f32);
+        const qf_f32 = try api.astype(q_fused, .float32);
+        defer api.free(qf_f32);
+        try testing.expectEqualSlices(f32, try api.data(f32, qr_f32), try api.data(f32, qf_f32));
+
+        const ref_bytes = try api.data(u8, ref_cache);
+        const got_bytes = try api.data(u8, fused_cache);
+        try testing.expectEqual(ref_bytes.len, got_bytes.len);
+        try testing.expectEqualSlices(u8, ref_bytes, got_bytes);
+    }
+
+    // Multi-slot QSlot write parity
+    const g_cache = try api.zerosOnGpu(&.{ 24, @intCast(GlobalKvMode.sym_i8_gs16.rowBytes(hkv, d)) }, .uint8);
+    defer api.free(g_cache);
+    const q_ref_all = try qknormRope(q.arr, k.arr, pos, 1e-5, 3.87, 0.0);
+    defer {
+        api.free(q_ref_all[0]);
+        api.free(q_ref_all[1]);
+    }
+    const q_ref_f32 = try api.astype(q_ref_all[0], .float32);
+    defer api.free(q_ref_f32);
+
+    var q_slot: QSlot = .{ .total_rows = t_len };
+    errdefer api.free(q_slot.buf);
+    for ([_][2]usize{ .{ 0, 2 }, .{ 2, 5 } }) |rng| {
+        const qs = try types.rows(q.arr, rng[0], rng[1]);
+        defer api.free(qs);
+        const ks = try types.rows(k.arr, rng[0], rng[1]);
+        defer api.free(ks);
+        const vs = try types.rows(v.arr, rng[0], rng[1]);
+        defer api.free(vs);
+        const ps = try api.slice(pos, &.{@intCast(rng[0])}, &.{@intCast(rng[1])}, &.{1});
+        defer api.free(ps);
+        try qknormRopeKvWriteInto(qs, ks, vs, ps, g_cache, 1e-5, 3.87, 0.0, false, 0, .sym_i8_gs16, &q_slot, rng[0]);
+    }
+    const q_multi = q_slot.take();
+    defer api.free(q_multi);
+    const q_multi_f32 = try api.astype(q_multi, .float32);
+    defer api.free(q_multi_f32);
+    try testing.expectEqualSlices(f32, try api.data(f32, q_ref_f32), try api.data(f32, q_multi_f32));
+}
+
+test "glimmer_attn: fused HAS_GATE matches separate attention + gateMul (non-split + split-K, NAX + simdOnly)" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const al = testing.allocator;
+
+    const hq: usize = 32;
+    const hkv: usize = 2;
+    const d: usize = 128;
+    const k_len: usize = 600;
+    const k_buf = try makeBf16Buf(al, &.{ @intCast(k_len), @intCast(hkv * d) }, 0x6001, 0.5);
+    defer {
+        api.free(k_buf.arr);
+        al.free(k_buf.host);
+    }
+    const v_buf = try makeBf16Buf(al, &.{ @intCast(k_len), @intCast(hkv * d) }, 0x6002, 0.5);
+    defer {
+        api.free(v_buf.arr);
+        al.free(v_buf.host);
+    }
+    const q_buf = try makeBf16Buf(al, &.{ 2, @intCast(hq * d) }, 0x6003, 1.0);
+    defer {
+        api.free(q_buf.arr);
+        al.free(q_buf.host);
+    }
+    const g_buf = try makeBf16Buf(al, &.{ 2, @intCast(hq * d) }, 0x6004, 1.2);
+    defer {
+        api.free(g_buf.arr);
+        al.free(g_buf.host);
+    }
+    var pos_host: [k_len]i32 = undefined;
+    for (0..k_len) |i| pos_host[i] = @intCast(i);
+    const pos_arr = try api.newData(&pos_host, &.{@intCast(k_len)}, .int32);
+    defer api.free(pos_arr);
+
+    const g_cache = try api.zerosOnGpu(&.{ @intCast(k_len), @intCast(GlobalKvMode.bf16.rowBytes(hkv, d)) }, .uint8);
+    defer api.free(g_cache);
+    try globalWrite(k_buf.arr, v_buf.arr, pos_arr, g_cache, .bf16);
+
+    for ([_]bool{ false, true }) |force_simd| {
+        const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
+        defer if (dev_scope) |ds| ds.end();
+        for ([_]usize{ 32, k_len - 2 }) |p0| {
+            const un = try attention(q_buf.arr, g_cache, p0, hkv, false, 0, 0, .bf16);
+            defer api.free(un);
+            const ref = try gateMul(un, g_buf.arr);
+            defer api.free(ref);
+            const ref_f32 = try api.astype(ref, .float32);
+            defer api.free(ref_f32);
+
+            const fused = try attentionGated(q_buf.arr, g_buf.arr, g_cache, p0, hkv, false, 0, 0, .bf16);
+            defer api.free(fused);
+            try checkCosRmse(fused, try api.data(f32, ref_f32), 5e-3, 0.9999);
+        }
+    }
 }

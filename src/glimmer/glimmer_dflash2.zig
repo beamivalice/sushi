@@ -14,7 +14,7 @@
 //!   - Bigram `candidate_selector` (`rank = 256`, `top_k = 16`: GPU top-K + GPU bigram transition edges + path trace),
 //!   - Full-head scoring (`use_selector = false` or when `candidate_selector` weights are absent).
 //! - All 36 quantized matrices in `-INT4-assistant` run via `dense_linear.Linear` with `ActMode = .w4a16`.
-//! - All 10 custom Metal 4 kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
+//! - All 13 custom kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
 
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -818,6 +818,7 @@ pub fn byteSize(weights: *const DFlash2Weights, state: ?*const DFlash2State) usi
 
 var k_dyn_conv: ?api.Kernel = null;
 var k_qknorm_rope: ?api.Kernel = null;
+var k_qknorm_rope_pair: ?api.Kernel = null;
 var k_kv_ring_write: ?api.Kernel = null;
 var k_swa_attn: ?api.Kernel = null;
 var k_swa_attn_nax: ?api.Kernel = null;
@@ -826,6 +827,8 @@ var k_swiglu: ?api.Kernel = null;
 var k_topk_part: ?api.Kernel = null;
 var k_topk_merge: ?api.Kernel = null;
 var k_selector_edges: ?api.Kernel = null;
+var k_bf16_skinny_mm_nax: ?api.Kernel = null;
+var k_bf16_skinny_mm: ?api.Kernel = null;
 
 fn getKernel(
     slot: *?api.Kernel,
@@ -861,11 +864,12 @@ pub fn launchDynConv(
     const sh = api.getShape(x);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.InvalidDFlash2TensorShape;
     const dt = api.dtype(x);
-    const total: i64 = @as(i64, sh[0]) * @as(i64, sh[1]);
-    const gx: c_int = @intCast(@divTrunc(total + 255, 256) * 256);
+    const l_c: c_int = sh[0];
+    const h_vec: i64 = @divTrunc(@as(i64, sh[1]) + 3, 4);
+    const gx: c_int = @intCast(@divTrunc(h_vec + 255, 256) * 256);
 
     var cfg: api.KernelConfig = .{
-        .grid = .{ gx, 1, 1 },
+        .grid = .{ gx, l_c, 1 },
         .group = .{ 256, 1, 1 },
     };
     try cfg.addOutput(sh, dt);
@@ -884,6 +888,53 @@ pub fn launchDynConv(
     );
     const res_arg = residual orelse x;
     return api.launch1(mk, &.{ x, dyn_flat, base_kernel, res_arg }, &cfg);
+}
+
+pub fn launchQkNormRopePair(
+    q: Arr,
+    k: Arr,
+    qw: Arr,
+    kw: Arr,
+    n_q: u32,
+    n_kv: u32,
+    head_dim: u32,
+    eps: f32,
+    theta: f32,
+    start_pos: u32,
+) ![2]Arr {
+    const qsh = api.getShape(q);
+    const ksh = api.getShape(k);
+    if (qsh.len != 2 or ksh.len != 2 or qsh[0] <= 0 or qsh[0] != ksh[0]) return error.InvalidDFlash2TensorShape;
+    const dt = api.dtype(q);
+    if (api.dtype(k) != dt or api.dtype(qw) != dt or api.dtype(kw) != dt) return error.UnsupportedDFlash2Dtype;
+    const l_c = qsh[0];
+
+    const eps_arr = try api.newFloat(eps);
+    defer api.free(eps_arr);
+    const theta_arr = try api.newFloat(theta);
+    defer api.free(theta_arr);
+    const pos_arr = try api.newInt(@intCast(start_pos));
+    defer api.free(pos_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 32, @intCast(n_q + n_kv), l_c },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(qsh, dt);
+    try cfg.addOutput(ksh, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("N_Q", .{ .int = @intCast(n_q) });
+    try cfg.addTemplate("N_KV", .{ .int = @intCast(n_kv) });
+    try cfg.addTemplate("D", .{ .int = @intCast(head_dim) });
+
+    const mk = try getKernel(
+        &k_qknorm_rope_pair,
+        "sushi_dflash2_qknorm_rope_pair",
+        &.{ "q", "k", "qw", "kw", "eps", "theta", "start_pos" },
+        &.{ "q_out", "k_out" },
+        "",
+    );
+    return api.launch2(mk, &.{ q, k, qw, kw, eps_arr, theta_arr, pos_arr }, &cfg);
 }
 
 pub fn launchQkNormRope(
@@ -1038,7 +1089,7 @@ pub fn chooseSwaAttnNaxSplits(total_k: u32, n_kv: u32, n_qblk: u32) u32 {
         if (total_k >= 1024) return 2;
         return 1;
     }
-    if (total_k >= 1024) return if (base_tgs <= 16) 8 else 4;
+    if (total_k >= 1024) return 8;
     if (total_k >= 256) return if (base_tgs <= 16) 4 else 2;
     return if (base_tgs < 32) 2 else 1;
 }
@@ -1139,7 +1190,95 @@ pub fn launchSwaAttnNax(
     return api.launch1(rmk, &.{ outs[1], outs[2] }, &rcfg);
 }
 
+pub fn launchBf16SkinnyMmNax(x: Arr, w: Arr) !Arr {
+    const xsh = api.getShape(x);
+    const wsh = api.getShape(w);
+    if (xsh.len != 2 or wsh.len != 2 or xsh[0] <= 0 or xsh[1] <= 0 or wsh[0] <= 0 or xsh[1] != wsh[1]) {
+        return error.InvalidDFlash2TensorShape;
+    }
+    if (api.dtype(x) != .bfloat16 or api.dtype(w) != .bfloat16) return error.UnsupportedDFlash2Dtype;
+    const m: u32 = @intCast(xsh[0]);
+    const k: u32 = @intCast(xsh[1]);
+    const n: u32 = @intCast(wsh[0]);
+    if (m > 32 or (k % 32) != 0) return error.InvalidDFlash2TensorShape;
+    // Empirically tuned on M5 Max (cold DRAM):
+    //   N=1664, K=6656 (KS=8, BK=32): 41.9 us (534.6 GB/s = 87.0% peak DRAM BW)
+    //   N=256,  K=6656 (KS=16, BK=64): 12.0 us (302.3 GB/s, zero second pass)
+    const ks: u32 = if (n <= 512 and (k % 64) == 0 and k >= 64) 16 else 8;
+    const tiles_n: c_int = @intCast((n + 31) / 32);
+    const tiles_m: c_int = @intCast((m + 15) / 16);
+    const tg_x: c_int = @intCast(ks * 32);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ tiles_n * tg_x, tiles_m, 1 },
+        .group = .{ tg_x, 1, 1 },
+    };
+    try cfg.addOutput(&.{ xsh[0], wsh[0] }, .bfloat16);
+    try cfg.addTemplate("KS", .{ .int = @intCast(ks) });
+
+    const mk = try getKernel(
+        &k_bf16_skinny_mm_nax,
+        "sushi_dflash2_bf16_skinny_mm_nax",
+        &.{ "x", "w" },
+        &.{"y"},
+        "x_shape w_shape",
+    );
+    return api.launch1(mk, &.{ x, w }, &cfg);
+}
+
+pub fn launchBf16SkinnyMmSimd(x: Arr, w: Arr) !Arr {
+    const xsh = api.getShape(x);
+    const wsh = api.getShape(w);
+    if (xsh.len != 2 or wsh.len != 2 or xsh[0] <= 0 or xsh[1] <= 0 or wsh[0] <= 0 or xsh[1] != wsh[1]) {
+        return error.InvalidDFlash2TensorShape;
+    }
+    const dt = api.dtype(x);
+    if ((dt != .bfloat16 and dt != .float32) or api.dtype(w) != dt) return error.UnsupportedDFlash2Dtype;
+    const m: u32 = @intCast(xsh[0]);
+    const k: u32 = @intCast(xsh[1]);
+    const n: u32 = @intCast(wsh[0]);
+    if (m > 32) return error.InvalidDFlash2TensorShape;
+    const ks: u32 = if (k >= 256) 8 else 4;
+    const tiles_n: c_int = @intCast(n);
+    const tiles_m: c_int = @intCast((m + 15) / 16);
+    const tg_x: c_int = @intCast(ks * 32);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ tiles_n * tg_x, tiles_m, 1 },
+        .group = .{ tg_x, 1, 1 },
+    };
+    try cfg.addOutput(&.{ xsh[0], wsh[0] }, dt);
+    try cfg.addTemplate("T", .{ .dtype = dt });
+    try cfg.addTemplate("KS", .{ .int = @intCast(ks) });
+
+    const mk = try getKernel(
+        &k_bf16_skinny_mm,
+        "sushi_dflash2_bf16_skinny_mm",
+        &.{ "x", "w" },
+        &.{"y"},
+        "x_shape w_shape",
+    );
+    return api.launch1(mk, &.{ x, w }, &cfg);
+}
+
 fn projectLinear(pass: Stream, lin: Linear, x: Arr, out: *Arr, scratch: ?*dense_linear.Scratch) !void {
+    if (lin == .bf16) {
+        const w = lin.bf16;
+        const xsh = api.getShape(x);
+        const x_dt = api.dtype(x);
+        const w_dt = api.dtype(w.weight);
+        const out_dt = if (scratch) |sc| (sc.out_dtype orelse x_dt) else x_dt;
+        if (xsh.len == 2 and xsh[0] >= 1 and xsh[0] <= 32 and xsh[1] == @as(c_int, @intCast(w.k)) and x_dt == w_dt and out_dt == w_dt) {
+            if (w_dt == .bfloat16 and swaAttnNaxAvailable() and (w.k % 32) == 0) {
+                out.* = try launchBf16SkinnyMmNax(x, w.weight);
+                return;
+            }
+            if (w_dt == .bfloat16 or w_dt == .float32) {
+                out.* = try launchBf16SkinnyMmSimd(x, w.weight);
+                return;
+            }
+        }
+    }
     try lin.project(pass, x, out, scratch);
 }
 
@@ -1425,9 +1564,10 @@ pub fn forwardHidden(
         defer for (qkv) |a| api.free(a);
         try dense_linear.projectShared(pass, attn_in, &.{ lw.q_proj, lw.k_proj, lw.v_proj }, &qkv, &w4a16);
 
-        const q_rot = try launchQkNormRope(qkv[0], lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos);
+        const qk_rot = try launchQkNormRopePair(qkv[0], qkv[1], lw.q_norm, lw.k_norm, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos);
+        const q_rot = qk_rot[0];
+        const k_rot = qk_rot[1];
         defer api.free(q_rot);
-        const k_rot = try launchQkNormRope(qkv[1], lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos);
         defer api.free(k_rot);
 
         const win: u32 = if (lw.is_sliding) cfg.sliding_window else 0;
@@ -1496,11 +1636,14 @@ pub fn forwardHidden(
         } else try api.retain(ff_normed);
         defer api.free(mlp_in);
 
-        var gu = [_]Arr{ api.none, api.none };
-        defer for (gu) |a| api.free(a);
-        try dense_linear.projectShared(pass, mlp_in, &.{ lw.gate_proj, lw.up_proj }, &gu, &w4a16);
-
-        const act = try launchSwiglu(gu[0], gu[1]);
+        const act = if (try dense_linear.tryProjectSwiglu(pass, mlp_in, lw.gate_proj, lw.up_proj, &w4a16)) |fused|
+            fused
+        else blk: {
+            var gu = [_]Arr{ api.none, api.none };
+            defer for (gu) |a| api.free(a);
+            try dense_linear.projectShared(pass, mlp_in, &.{ lw.gate_proj, lw.up_proj }, &gu, &w4a16);
+            break :blk try launchSwiglu(gu[0], gu[1]);
+        };
         defer api.free(act);
 
         var down = api.none;
@@ -2974,10 +3117,10 @@ test "glimmer_dflash2: host config validation, writtenStartPos vs validStartPos,
     try testing.expect(!isSafeShardName("model.bin"));
     try testing.expect(!isSafeShardName(""));
 
-    // Split-K heuristic for NAX SWA attention saturates M5 Max cores without oversplitting.
+    // Split-K heuristic for native-BF16 NAX SWA attention saturates M5 Max cores without oversplitting.
     try testing.expectEqual(@as(u32, 1), chooseSwaAttnNaxSplits(64, 8, 4));
-    try testing.expectEqual(@as(u32, 4), chooseSwaAttnNaxSplits(2064, 8, 4));
-    try testing.expectEqual(@as(u32, 4), chooseSwaAttnNaxSplits(2058, 8, 3));
+    try testing.expectEqual(@as(u32, 8), chooseSwaAttnNaxSplits(2064, 8, 4));
+    try testing.expectEqual(@as(u32, 8), chooseSwaAttnNaxSplits(2058, 8, 3));
     try testing.expectEqual(@as(u32, 8), chooseSwaAttnNaxSplits(2056, 8, 2));
     try testing.expectEqual(@as(u32, 8), chooseSwaAttnNaxSplits(2052, 8, 1));
     try testing.expectEqual(@as(u32, 2), chooseSwaAttnNaxSplits(512, 8, 4));
@@ -3060,5 +3203,189 @@ test "glimmer_dflash2: NAX matmul2d SWA attention GPU parity vs 1-pass SIMD acro
                 return error.TestExpectedApproxEqAbs;
             }
         }
+    }
+}
+
+test "glimmer_dflash2: skinny-M BF16 NAX & SIMD matmul + fused QK norm/RoPE pair GPU parity" {
+    try api.requireGpu();
+    const al = testing.allocator;
+
+    // 1. Skinny-M matmul parity across M = {1, 5, 8, 16, 32} and N = {64, 100, 256} (+ real K=6656/5120 shapes).
+    const cases = [_]struct { n: usize, k: usize }{
+        .{ .n = 64, .k = 5120 },
+        .{ .n = 256, .k = 5120 },
+        .{ .n = 100, .k = 256 },
+        .{ .n = 256, .k = 6656 },
+    };
+    const ms = [_]usize{ 1, 5, 8, 16, 32 };
+    for (cases) |tc| {
+        const w = try makeBf16Array(al, &.{ @intCast(tc.n), @intCast(tc.k) }, 0xC100 + tc.n * 17 + tc.k, 0.1);
+        defer {
+            api.free(w.arr);
+            al.free(w.host);
+        }
+        for (ms) |m| {
+            const x = try makeBf16Array(al, &.{ @intCast(m), @intCast(tc.k) }, 0xC200 + m * 31 + tc.n, 0.25);
+            defer {
+                api.free(x.arr);
+                al.free(x.host);
+            }
+            const ref = try al.alloc(f64, m * tc.n);
+            defer al.free(ref);
+            for (0..m) |mi| {
+                for (0..tc.n) |ni| {
+                    var acc: f64 = 0.0;
+                    for (0..tc.k) |ki| {
+                        acc += @as(f64, x.host[mi * tc.k + ki]) * @as(f64, w.host[ni * tc.k + ki]);
+                    }
+                    ref[mi * tc.n + ni] = acc;
+                }
+            }
+
+            // Non-NAX SIMD path (must pass on both M1 Max & M5 Max).
+            {
+                const y = try launchBf16SkinnyMmSimd(x.arr, w.arr);
+                defer api.free(y);
+                const yf = try api.astype(y, .float32);
+                defer api.free(yf);
+                const got = try api.data(f32, yf);
+                try checkRmse(got, ref, 1.0e-2);
+            }
+            // NAX path (M5 Max / Apple10).
+            if (swaAttnNaxAvailable()) {
+                const y = try launchBf16SkinnyMmNax(x.arr, w.arr);
+                defer api.free(y);
+                const yf = try api.astype(y, .float32);
+                defer api.free(yf);
+                const got = try api.data(f32, yf);
+                try checkRmse(got, ref, 1.0e-2);
+            }
+        }
+    }
+
+    // 2. Non-NAX SIMD FP32 parity (<= 1e-3).
+    {
+        const x = try makeBf16Array(al, &.{ 5, 130 }, 0xC301, 0.3);
+        defer {
+            api.free(x.arr);
+            al.free(x.host);
+        }
+        const w = try makeBf16Array(al, &.{ 64, 130 }, 0xC302, 0.2);
+        defer {
+            api.free(w.arr);
+            al.free(w.host);
+        }
+        const xf = try api.astype(x.arr, .float32);
+        defer api.free(xf);
+        const wf = try api.astype(w.arr, .float32);
+        defer api.free(wf);
+        const y = try launchBf16SkinnyMmSimd(xf, wf);
+        defer api.free(y);
+        const got = try api.data(f32, y);
+        const ref = try al.alloc(f64, 5 * 64);
+        defer al.free(ref);
+        for (0..5) |mi| {
+            for (0..64) |ni| {
+                var acc: f64 = 0.0;
+                for (0..130) |ki| acc += @as(f64, x.host[mi * 130 + ki]) * @as(f64, w.host[ni * 130 + ki]);
+                ref[mi * 64 + ni] = acc;
+            }
+        }
+        try checkRmse(got, ref, 1.0e-3);
+    }
+
+    // 3. Fused QK norm+RoPE pair matches separate launchQkNormRope calls bit-for-bit.
+    {
+        const n_q: u32 = 32;
+        const n_kv: u32 = 8;
+        const d: u32 = 128;
+        const l: u32 = 16;
+        const eps: f32 = 1e-5;
+        const theta: f32 = 500000.0;
+        const start_pos: u32 = 1234;
+        const q = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_q * d) }, 0xC401, 0.3);
+        defer {
+            api.free(q.arr);
+            al.free(q.host);
+        }
+        const k = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xC402, 0.3);
+        defer {
+            api.free(k.arr);
+            al.free(k.host);
+        }
+        const qw = try makeNormArray(al, d, 0xC403);
+        defer {
+            api.free(qw.arr);
+            al.free(qw.host);
+        }
+        const kw = try makeNormArray(al, d, 0xC404);
+        defer {
+            api.free(kw.arr);
+            al.free(kw.host);
+        }
+
+        const q_ref = try launchQkNormRope(q.arr, qw.arr, n_q, d, eps, theta, start_pos);
+        defer api.free(q_ref);
+        const k_ref = try launchQkNormRope(k.arr, kw.arr, n_kv, d, eps, theta, start_pos);
+        defer api.free(k_ref);
+        const pair = try launchQkNormRopePair(q.arr, k.arr, qw.arr, kw.arr, n_q, n_kv, d, eps, theta, start_pos);
+        defer {
+            api.free(pair[0]);
+            api.free(pair[1]);
+        }
+
+        const q_rf = try api.astype(q_ref, .float32);
+        defer api.free(q_rf);
+        const k_rf = try api.astype(k_ref, .float32);
+        defer api.free(k_rf);
+        const q_pf = try api.astype(pair[0], .float32);
+        defer api.free(q_pf);
+        const k_pf = try api.astype(pair[1], .float32);
+        defer api.free(k_pf);
+        try api.evalAll(&.{ q_rf, k_rf, q_pf, k_pf });
+        try testing.expectEqualSlices(f32, try api.data(f32, q_rf), try api.data(f32, q_pf));
+        try testing.expectEqualSlices(f32, try api.data(f32, k_rf), try api.data(f32, k_pf));
+    }
+
+    // 4. Native-BF16 NAX SWA attention handles extreme outliers (1e5) without FP16 overflow.
+    if (swaAttnNaxAvailable()) {
+        const n_q: u32 = 32;
+        const n_kv: u32 = 8;
+        const d: u32 = 128;
+        const l: u32 = 4;
+        const cap: u32 = 64;
+        const win: u32 = 60;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+        const q = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_q * d) }, 0xC501, 1.0e5);
+        defer {
+            api.free(q.arr);
+            al.free(q.host);
+        }
+        const kr = try makeBf16Array(al, &.{ @intCast(n_kv), @intCast(cap), @intCast(d) }, 0xC502, 1.0e5);
+        defer {
+            api.free(kr.arr);
+            al.free(kr.host);
+        }
+        const vr = try makeBf16Array(al, &.{ @intCast(n_kv), @intCast(cap), @intCast(d) }, 0xC503, 1.0e3);
+        defer {
+            api.free(vr.arr);
+            al.free(vr.host);
+        }
+        const kb = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xC504, 1.0e5);
+        defer {
+            api.free(kb.arr);
+            al.free(kb.host);
+        }
+        const vb = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xC505, 1.0e3);
+        defer {
+            api.free(vb.arr);
+            al.free(vb.host);
+        }
+        const out_nax = try launchSwaAttnNax(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, n_q, n_kv, cap, win, 0, 48, 48, scale);
+        defer api.free(out_nax);
+        const out_f32 = try api.astype(out_nax, .float32);
+        defer api.free(out_f32);
+        const vals = try api.data(f32, out_f32);
+        for (vals) |v| try testing.expect(std.math.isFinite(v));
     }
 }

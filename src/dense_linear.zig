@@ -213,6 +213,39 @@ pub fn projectShared(
     }
 }
 
+/// Optional fused QAD INT4 Gate+Up+SwiGLU (`silu(x @ gate_lin^T) * (x @ up_lin^T)`).
+/// Returns `null` when fused QAD SwiGLU does not apply (BF16 weights, W4A8/prefill `M >= 32`,
+/// non-NAX `M >= 2`, or unsupported input dtype), so callers cleanly fall back to `projectShared` + `swiglu`.
+pub fn tryProjectSwiglu(
+    pass: Stream,
+    x: Arr,
+    gate_lin: Linear,
+    up_lin: Linear,
+    scratch: ?*Scratch,
+) !?Arr {
+    if (gate_lin != .qad_int4 or up_lin != .qad_int4) return null;
+    if (x.ctx == null) return error.InvalidInput;
+    const x_dt = api.dtype(x);
+    if (x_dt != .bfloat16 and x_dt != .float16) return null;
+    const mode: qad_int4.ActMode = if (scratch) |sc| sc.act_mode else .hybrid;
+    const out_dtype: ?Dtype = if (scratch) |sc| sc.out_dtype else null;
+    const sh = api.getShape(x);
+    if (sh.len < 2 or sh.len > 8) return null;
+    const k_c = sh[sh.len - 1];
+    if (k_c <= 0) return null;
+    var rows_usize: usize = 1;
+    for (sh[0 .. sh.len - 1]) |d| {
+        if (d <= 0) return null;
+        rows_usize = std.math.mul(usize, rows_usize, @intCast(d)) catch return null;
+    }
+    const rows: c_int = std.math.cast(c_int, rows_usize) orelse return null;
+    if (!qad_int4.canFuseSwiglu(mode, rows)) return null;
+    const gw = gate_lin.qad_int4;
+    const uw = up_lin.qad_int4;
+    if (gw.n != uw.n or gw.k != uw.k or gw.k != @as(usize, @intCast(k_c))) return error.InvalidDenseShape;
+    return try qad_int4.matmulSwiglu(pass, x, gw, uw, mode, out_dtype);
+}
+
 fn projectBf16(x: Arr, w: Bf16Weight, out_dtype_opt: ?Dtype) !Arr {
     if (w.weight.ctx == null or w.n == 0 or w.k == 0) return error.InvalidDenseWeight;
     if (x.ctx == null) return error.InvalidInput;
@@ -631,4 +664,81 @@ test "dense_linear: edge contracts (empty/mixed hybrid/>8 projectShared, 3D, neg
     defer q0_dup.deinit();
     try testing.expectEqual(bf.lin.rows(), bf_dup.rows());
     try testing.expectEqual(q0.lin.cols(), q0_dup.cols());
+}
+
+test "dense_linear: tryProjectSwiglu parity and clean null fallbacks" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+    const device = @import("sushi_device");
+
+    const k: usize = 256;
+    const n: usize = 192;
+    var bf = try makeSyntheticBf16Weight(al, n, k, 0x5101);
+    defer {
+        bf.lin.deinit();
+        al.free(bf.host);
+    }
+    var qg = try makeSyntheticQadLinear(al, n, k, 0x5201);
+    defer {
+        qg.lin.deinit();
+        al.free(qg.w_pk);
+        al.free(qg.w_sc);
+        al.free(qg.w_off);
+    }
+    var qu = try makeSyntheticQadLinear(al, n, k, 0x5202);
+    defer {
+        qu.lin.deinit();
+        al.free(qu.w_pk);
+        al.free(qu.w_sc);
+        al.free(qu.w_off);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x5300);
+    const rnd = prng.random();
+    const x_host = try al.alloc(f32, 33 * k);
+    defer al.free(x_host);
+    for (x_host) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * 0.5;
+    const x33_f32 = try api.newData(x_host.ptr, &.{ 33, @intCast(k) }, .float32);
+    defer api.free(x33_f32);
+    const x33_bf = try api.astype(x33_f32, .bfloat16);
+    defer api.free(x33_bf);
+
+    var sc_hyb: Scratch = .{ .act_mode = .hybrid, .out_dtype = .float32 };
+    var sc_a8: Scratch = .{ .act_mode = .w4a8, .out_dtype = .float32 };
+
+    // BF16 weights, W4A8 mode, and M > 32 return null cleanly.
+    try testing.expectEqual(@as(?Arr, null), try tryProjectSwiglu(s, x33_bf, bf.lin, qu.lin, &sc_hyb));
+    try testing.expectEqual(@as(?Arr, null), try tryProjectSwiglu(s, x33_bf, qg.lin, qu.lin, &sc_hyb));
+
+    for ([_]usize{ 1, 4, 8, 16 }) |m| {
+        const xm_f32 = try api.newData(x_host.ptr, &.{ @intCast(m), @intCast(k) }, .float32);
+        defer api.free(xm_f32);
+        const xm_bf = try api.astype(xm_f32, .bfloat16);
+        defer api.free(xm_bf);
+
+        try testing.expectEqual(@as(?Arr, null), try tryProjectSwiglu(s, xm_bf, qg.lin, qu.lin, &sc_a8));
+
+        const fused_opt = try tryProjectSwiglu(s, xm_bf, qg.lin, qu.lin, &sc_hyb);
+        try testing.expect(fused_opt != null);
+        const fused = fused_opt.?;
+        defer api.free(fused);
+
+        var gu = [_]Arr{ api.none, api.none };
+        defer for (gu) |a| api.free(a);
+        try projectShared(s, xm_bf, &.{ qg.lin, qu.lin }, &gu, &sc_hyb);
+        const gv = try api.data(f32, gu[0]);
+        const uv = try api.data(f32, gu[1]);
+        const fv = try api.data(f32, fused);
+        for (fv, gv, uv) |got_v, g_v, u_v| {
+            const ref_v: f32 = (g_v / (1.0 + @exp(-g_v))) * u_v;
+            try testing.expect(@abs(got_v - ref_v) <= 1.0e-3);
+        }
+
+        if (m >= 2) {
+            const sc_simd = device.withProfile(device.simdOnly());
+            defer sc_simd.end();
+            try testing.expectEqual(@as(?Arr, null), try tryProjectSwiglu(s, xm_bf, qg.lin, qu.lin, &sc_hyb));
+        }
+    }
 }

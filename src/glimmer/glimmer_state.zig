@@ -223,6 +223,7 @@ pub const Group = struct {
 };
 
 pub const State = struct {
+    group_sched: @import("../group_spec_policy.zig").GroupSchedState = .{},
     model: ?*ModelOpaque = null,
     weights: ?*trunk.Weights = null,
 
@@ -237,9 +238,8 @@ pub const State = struct {
     pub fn deinit(self: *State, _: std.mem.Allocator) void {
         if (self.model) |m| {
             types.callCore("modelDeinit", .{m});
-            self.model = null;
         }
-        self.weights = null;
+        self.* = .{};
     }
 };
 
