@@ -194,6 +194,7 @@ pub fn Bind(comptime Spec: type) type {
             try ensureLogits(m, p);
             const rows_max = Spec.rowsMax(m, p);
             try sample_arena.initState(Spec.token_cfg, &p.sample, Spec.vocabOf(m), getStream(m), masks, rows_max);
+            p.sample.solo_rows_max = if (comptime max_verdict_rows > 0) @min(rows_max, @as(u8, @intCast(max_verdict_rows))) else rows_max;
         }
 
         pub fn record(m: *Model, p: *Plans, masks: Masks) !void {

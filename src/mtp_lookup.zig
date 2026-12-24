@@ -253,6 +253,8 @@ pub const Index = struct {
     cursor_idle: u32 = 0,
     /// Active forward cursor window (default `CURSOR_WINDOW`; BurstEdit raises to `BURST_CURSOR_WINDOW`).
     cursor_window: usize = CURSOR_WINDOW,
+    /// History length when `initPrediction` was called so 1-2 token prediction anchors fire on generation start.
+    prediction_origin: usize = 0,
 
     const none: u32 = std.math.maxInt(u32);
 
@@ -288,6 +290,7 @@ pub const Index = struct {
         pred.view_id = PREDICTION_VIEW_ID;
         try pred.extend(pred_ids, lines);
         self.prediction = pred;
+        self.prediction_origin = self.toks.items.len;
     }
 
     /// `lines.hasNewline(id)` says which tokens carry a line break.
@@ -445,6 +448,7 @@ pub const Index = struct {
         self.cursor_proven = false;
         self.cursor_pending_prove = false;
         self.cursor_idle = 0;
+        self.cursor_window = CURSOR_WINDOW;
     }
 
     /// The tokens of the view the cursor stands in; `committed` bounds the raw history.
@@ -580,7 +584,7 @@ pub const Index = struct {
         const toks = self.toks.items;
         const k = gram.len;
         if (k == 0 or toks.len <= k) return null;
-        const limit = @min(from + window + 1, toks.len);
+        const limit = @min(from +| window +| 1, toks.len);
         var p = @max(from, k);
         while (p < limit) : (p += 1) {
             if (std.mem.eql(u32, toks[p - k .. p], gram)) return p;
@@ -640,7 +644,8 @@ pub const Index = struct {
                             .view = PREDICTION_VIEW_ID,
                             .locked_cursor = true,
                         };
-                        if (q.len() < NGRAM) {
+                        const gen_len = q.len() -| self.prediction_origin;
+                        if (gen_len > 0 and gen_len < NGRAM) {
                             return .{ .match = m, .tier = .prediction, .available = m.draft.len, .from_prediction = true };
                         }
                     }
@@ -710,10 +715,11 @@ pub const Index = struct {
         // Check consensus & disambiguate against equally-long conflicting occurrences.
         const view: *const Index = if (best.view == PREDICTION_VIEW_ID)
             (self.prediction orelse return null)
-        else if (best.view > 0)
-            &(self.shadow orelse return null).views[best.view - 1]
-        else
-            self;
+        else if (best.view > 0) blk: {
+            const sh = self.shadow orelse return null;
+            if (best.view - 1 >= sh.views.len) return null;
+            break :blk &sh.views[best.view - 1];
+        } else self;
         const gram = [_]u32{ q.at(q.len() - 4), q.at(q.len() - 3), q.at(q.len() - 2), t1 };
         var pos = view.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return null;
         var unanimous = best.draft.len;
@@ -751,10 +757,11 @@ pub const Index = struct {
         if (q.len() < NGRAM) return 0;
         const view: *const Index = if (best.view == PREDICTION_VIEW_ID)
             (self.prediction orelse return 0)
-        else if (best.view > 0)
-            &(self.shadow orelse return 0).views[best.view - 1]
-        else
-            self;
+        else if (best.view > 0) blk: {
+            const sh = self.shadow orelse return 0;
+            if (best.view - 1 >= sh.views.len) return 0;
+            break :blk &sh.views[best.view - 1];
+        } else self;
         if (best.view == PREDICTION_VIEW_ID and best.suffix >= NGRAM) return best.draft.len;
         var gram: [NGRAM]u32 = undefined;
         for (&gram, q.len() - NGRAM..) |*v, i| v.* = q.at(i);
@@ -965,7 +972,7 @@ pub const BurstController = struct {
     ) usize {
         if (cap == 0 or bm.available == 0) return 0;
         const high_trust = bm.tier == .cursor_direct or bm.from_prediction;
-        if (self.cooldown > 0 and !high_trust) {
+        if (self.cooldown > 0 and !(high_trust and self.miss_period <= 2)) {
             self.cooldown -= 1;
             return 0;
         }
@@ -974,7 +981,7 @@ pub const BurstController = struct {
 
         const base_win: usize = @intCast(self.window);
         var tier_cap: usize = switch (bm.tier) {
-            .cursor_direct, .prediction => @min(cap, @max(base_win, init_window)),
+            .cursor_direct, .prediction => @min(cap, if (self.miss_period == 1) @max(base_win, init_window) else base_win),
             .cursor_resync => if (self.streak >= 1) @min(cap, base_win) else @min(cap, @min(base_win, init_window)),
             .long_ngram => blk: {
                 if (bm.match.suffix >= COPY_SUFFIX) {
@@ -1972,6 +1979,12 @@ test "burst edit: OpenAI prediction view anchors early, wins over stale prompt, 
     for (&pred_toks, 0..) |*v, i| v.* = @intCast(500 + i);
     try idx.initPrediction(&pred_toks, TestLines{});
 
+    // Generation token 1 on a non-empty prompt immediately triggers the 1-token prediction start anchor!
+    const m0 = idx.matchBurst(500, 63, 5) orelse return error.NoMatch;
+    try testing.expect(m0.from_prediction);
+    try testing.expectEqual(BurstTier.prediction, m0.tier);
+    try testing.expectEqual(@as(u32, 501), m0.match.draft[0]);
+
     // After 2 committed tokens from prediction (500, 501) + t1=502 -> 3-gram early latch on prediction!
     try idx.extend(&.{ 500, 501 }, TestLines{});
     const m1 = idx.matchBurst(502, 63, 5) orelse return error.NoMatch;
@@ -2035,4 +2048,17 @@ test "burst edit: AIMD BurstController ramps 15 -> 31 -> 63 on resident hardware
     streamed.observe(7, 7, 63);
     streamed.observe(7, 7, 63);
     try testing.expect(streamed.propose(bm_direct, 63, 5, false, 7) > 7);
+
+    // Stale prediction thrash guard: repeated misses lower window below init_window and enforce cooldown.
+    var stale: BurstController = .{};
+    const bm_pred: BurstMatch = .{
+        .match = .{ .draft = &dummy_draft, .suffix = 4, .locked_cursor = true },
+        .tier = .prediction,
+        .available = 63,
+        .from_prediction = true,
+    };
+    stale.observe(15, 0, 63); // miss_period 1 -> 2, window 15 -> 7, cooldown 1 (bypassed once while miss_period <= 2)
+    try testing.expectEqual(@as(usize, 7), stale.propose(bm_pred, 63, 5, true, 7));
+    stale.observe(7, 0, 63); // miss_period 2 -> 4, cooldown 2 -> must now pause!
+    try testing.expectEqual(@as(usize, 0), stale.propose(bm_pred, 63, 5, true, 7));
 }

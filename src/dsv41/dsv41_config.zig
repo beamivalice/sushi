@@ -260,6 +260,17 @@ pub fn burstEditConfig() BurstEditConfig {
 pub fn verifySlack() u32 {
     return burstEditConfig().max_rows;
 }
+
+/// True when `slack` is a valid verify rollback slack: `0` (no verify slack) or `ring_slack..=max_verify_slack`.
+pub fn isValidVerifySlackCap(slack: usize) bool {
+    return slack == 0 or (slack >= ring_slack and slack <= max_verify_slack);
+}
+
+/// True when `cap` is a valid window ring row capacity for `base_window`: `base_window + slack` for a valid verify slack.
+pub fn isValidWindowCap(cap: usize, base_window: usize) bool {
+    if (cap < base_window) return false;
+    return isValidVerifySlackCap(cap - base_window);
+}
 /// The exclusive upper bound of a `swiglu_limit`: the STQ paths narrow it to `c_int`, and the largest `f32` below
 /// `maxInt(c_int)` is the last value that narrowing takes.
 pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));

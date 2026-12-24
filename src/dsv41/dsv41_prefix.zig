@@ -316,10 +316,10 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const e0 = slots[saved_base][0];
         if (!store.present(e0)) return error.Dsv41CheckpointMismatch;
         const ew = store.dim(e0, 0);
-        if (ew != base_extra_win and ew != base_extra_win + cfg_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+        if (!cfg_mod.isValidWindowCap(ew, base_extra_win)) return error.Dsv41CheckpointMismatch;
         break :blk ew;
     } else base_extra_win;
-    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) cfg_mod.ring_slack else 0);
+    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) @as(usize, cfg_mod.verifySlack()) else 0);
     for (slots[saved_base..]) |sl| {
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_src_extra_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
@@ -977,7 +977,7 @@ const Into = struct {
                 const ls = &st.layers[layer_idx];
                 const src_rows: usize = @intCast(t.shape[0]);
                 if (src_rows != ls.win.cap) {
-                    if (src_rows != c.window and src_rows != c.window + cfg_mod.ring_slack) return self.fail(error.Dsv41CheckpointMismatch);
+                    if (!cfg_mod.isValidWindowCap(src_rows, c.window)) return self.fail(error.Dsv41CheckpointMismatch);
                     if (self.remap_src_cap != 0 and self.remap_src_cap != src_rows) return self.fail(error.Dsv41CheckpointMismatch);
                     self.remap_src_cap = src_rows;
                     const buf = self.allocRingStage(&self.remap_wins[layer_idx], src_rows, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
@@ -1005,7 +1005,7 @@ const Into = struct {
             const src_rows: usize = @intCast(t.shape[0]);
             if (src_rows != ls.win.cap) {
                 const base_ew = self.m.extraRingWindow();
-                if (src_rows != base_ew and src_rows != base_ew + cfg_mod.ring_slack) return self.fail(error.Dsv41CheckpointMismatch);
+                if (!cfg_mod.isValidWindowCap(src_rows, base_ew)) return self.fail(error.Dsv41CheckpointMismatch);
                 if (self.remap_extra_src_cap != 0 and self.remap_extra_src_cap != src_rows) return self.fail(error.Dsv41CheckpointMismatch);
                 self.remap_extra_src_cap = src_rows;
                 if (self.remap_extra == null) {

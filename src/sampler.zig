@@ -1178,13 +1178,13 @@ pub fn engineDraws(rows2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_s
         return error.EngineDrawNeedsRoot;
     };
     const sh = mlx.getShape(rows2d);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.SamplerDrawUnsupported;
     const n: usize = @intCast(sh[0]);
     var keys: [sampler_draw.max_rows][2]u32 = undefined;
     if (n <= keys.len) {
         for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root, sampling.draw +% j);
         return sampler_draw.rows(rows2d, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..n], s);
     }
-    if (sh.len != 2) return error.SamplerDrawUnsupported;
     const max_chunks = (trunk.MAX_BATCH_ROWS + sampler_draw.max_rows - 1) / sampler_draw.max_rows;
     var chunks: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
     var n_chunks: usize = 0;

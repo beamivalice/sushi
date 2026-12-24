@@ -127,6 +127,9 @@ pub fn narrowCap() usize {
 pub const spec_cap: usize = @max(cfg_mod.verify_rows, exl3.kernels.DECODE_ROWS_MAX);
 
 pub const ring_slack: usize = cfg_mod.ring_slack;
+pub const max_verify_slack: usize = cfg_mod.max_verify_slack;
+pub const isValidVerifySlackCap = cfg_mod.isValidVerifySlackCap;
+pub const isValidWindowCap = cfg_mod.isValidWindowCap;
 /// Maximum rows of a single request's attention segment (`<= ring_slack` joined, `<= verify_rows` solo).
 pub const slot_row_cap: usize = @max(cfg_mod.verify_rows, cfg_mod.ring_slack);
 

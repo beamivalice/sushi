@@ -49,6 +49,9 @@ pub const State = struct {
     narrow: ArenaHost.NarrowGuard = .{},
     wide: ?core.Wide = null,
     rows_max: u8 = 0,
+    /// Maximum solo `.verdict` rows recorded in the narrow arena (`0` falls back to `rows_max`).
+    /// Solo verdicts wider than this (e.g. wide BurstEdit `17..64` rows when `joined > 16`) enter `widePhase()`.
+    solo_rows_max: u8 = 0,
     draws: u64 = 0,
 
     pub fn deinit(st: *State) void {
@@ -68,7 +71,11 @@ pub fn begin(st: *State, host: *const ArenaHost, s: mlx.mlx_stream, mix: Mix) !b
     // An arena execution is already open: a sample cannot remake its token ring in arena scratch.
     if (plan.current().mode != .off) return false;
     try remakeTokens(st, s);
-    if (mix.rows > @max(st.rows_max, 1)) {
+    const row_cap: u8 = if (mix.entry == .verdict and !mix.grouped and st.solo_rows_max > 0)
+        @min(st.rows_max, st.solo_rows_max)
+    else
+        st.rows_max;
+    if (mix.rows > @max(row_cap, 1)) {
         st.wide = core.widePhase();
         return true;
     }
@@ -469,6 +476,7 @@ pub fn recordEnvelopes(
 ) !void {
     const t0 = load_clock.now();
     try initState(cfg, st, vocab_size, s, masks, rows_max);
+    st.solo_rows_max = if (max_verdict_rows > 0) @min(rows_max, @as(u8, @intCast(max_verdict_rows))) else rows_max;
     errdefer st.deinit();
     const envs = try envelopeMixes(gpa, st, cfg.probe_grammar_off, max_verdict_rows);
     defer gpa.free(envs);

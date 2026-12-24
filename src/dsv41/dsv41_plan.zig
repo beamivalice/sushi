@@ -3846,6 +3846,7 @@ pub fn restoreFromEnvelope(
         masks,
         rows_max,
     );
+    p.sample.solo_rows_max = @min(rows_max, @as(u8, @intCast(cfg_mod.ring_slack)));
 
     cooler_pipelines.logEnvelopeRestored("[dsv41-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped dry probes");
     return p;

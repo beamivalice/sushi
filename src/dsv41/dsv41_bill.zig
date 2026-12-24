@@ -302,8 +302,9 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On a Cooler load the engine's pool is the cap itself (its free
     // buffers are inside it).
-    const decode_end = seq +| max_tokens +| dsv41_config.verify_rows;
-    const capped = @max(forwardCapWith(c, dsv41_config.verify_rows, decode_end, ablated), forwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
+    const verify_peak: u64 = if (dsv41_config.burstEditConfig().enabled) dsv41_config.verifySlack() else dsv41_config.verify_rows;
+    const decode_end = seq +| max_tokens +| verify_peak;
+    const capped = @max(forwardCapWith(c, verify_peak, decode_end, ablated), forwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
     const work = capped -| bills_policy.BILL_MARGIN_BYTES;
     const stored = held +| checkpointReserve(config, seq, chunk);
@@ -315,7 +316,7 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const c = dsv41_config.ofPtr(config) orelse return std.math.maxInt(u64);
     const chunk = bills_ledger.widestServedRung(config);
     const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
-    const verify = dsv41_config.verify_rows;
+    const verify: u64 = if (dsv41_config.burstEditConfig().enabled) dsv41_config.verifySlack() else dsv41_config.verify_rows;
     const end = @as(u64, prompt_len) +| max_tokens +| verify;
     const prefill = forwardCapWith(c, rows, prompt_len, true);
     var peak = @max(prefill, forwardCapWith(c, verify, end, true));
@@ -643,8 +644,8 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     }
     const joined = coolerJoinedMax(config);
     // Per-request `logits_fixed` stays capped at `ring_slack` (`m.logits_rows = 16`) by default, or `verifySlack()`
-    // (up to 64) when `SUSHI_DSV41_BURST_EDIT=1`.
-    const logits_rows: u64 = if (dsv41_config.burstEditConfig().enabled)
+    // (up to 64) when `has_slack` and `SUSHI_DSV41_BURST_EDIT=1` (matching `dsv41_serving.zig`).
+    const logits_rows: u64 = if (has_slack and dsv41_config.burstEditConfig().enabled)
         @max(@as(u64, dsv41_config.verify_rows), vslack)
     else
         @max(@as(u64, dsv41_config.verify_rows), @min(joined, dsv41_config.ring_slack));

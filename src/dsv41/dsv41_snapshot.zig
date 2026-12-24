@@ -219,8 +219,8 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
         const a0 = slots[0][0];
         if (!present(a0)) return error.Dsv41CheckpointMismatch;
         const w0 = dim(a0, 0);
-        if (w0 != m.cfg.window and w0 != m.cfg.window + store_mod.ring_slack) return error.Dsv41CheckpointMismatch;
-        if (saved_has_ds and w0 != m.cfg.window + store_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+        if (!store_mod.isValidWindowCap(w0, m.cfg.window)) return error.Dsv41CheckpointMismatch;
+        if (saved_has_ds and w0 <= m.cfg.window) return error.Dsv41CheckpointMismatch;
         break :blk w0;
     } else m.cfg.window;
     for (st.layers, 0..) |*ls, li| {
@@ -408,8 +408,8 @@ pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: boo
     return out.toOwnedSlice(gpa);
 }
 
-fn packedStateBytes(m: *const Model, st: *const State, pos: usize, has_ds: bool, has_slack: bool) usize {
-    const win_cap = m.cfg.window + (if (has_ds or has_slack) store_mod.ring_slack else 0);
+fn packedStateBytesWithSlack(m: *const Model, st: *const State, pos: usize, has_ds: bool, slack: usize) usize {
+    const win_cap = m.cfg.window + slack;
     const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
     var total: usize = 0;
     for (st.layers, 0..) |*ls, li| {
@@ -442,8 +442,8 @@ fn packedStateBytes(m: *const Model, st: *const State, pos: usize, has_ds: bool,
 }
 
 /// Unpacks a broadcast state buffer from `packRestoredState` into Rank > 0's `State` at `pos`.
-/// Supports cross-`dspark` transfer snapshots by detecting the source layout from `src.len` and
-/// remapping live trunk window rows across `window` <-> `window + ring_slack`.
+/// Supports cross-`dspark` and cross-slack (`0`, `16..64`) transfer snapshots by detecting the source layout
+/// from `src.len` and remapping live trunk window rows across `window + src_slack` <-> `window + dst_slack`.
 pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32, src: []const u8) !void {
     try moe_mod.pipeDrain(m.pipeCtx());
     const s = dsv41_model.stateStream(m);
@@ -455,20 +455,23 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
     const dst_has_slack = m.hasVerifySlack();
     try store_mod.emptyForRestoreWith(st, &m.cfg, m.act, dst_has_ds, dst_has_slack, @max(pos, goal), s);
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-    const SrcLayout = struct { has_ds: bool, has_slack: bool };
+    const dst_slack: usize = if (st.layers.len > 0) st.layers[0].win.cap -| m.cfg.window else 0;
+    const SrcLayout = struct { has_ds: bool, slack: usize };
     const src_layout: SrcLayout = blk: {
-        if (src.len == packedStateBytes(m, st, pos, dst_has_ds, dst_has_slack)) break :blk .{ .has_ds = dst_has_ds, .has_slack = dst_has_slack };
-        inline for ([_]SrcLayout{
-            .{ .has_ds = false, .has_slack = false },
-            .{ .has_ds = false, .has_slack = true },
-            .{ .has_ds = true, .has_slack = true },
-        }) |cand| {
-            if (src.len == packedStateBytes(m, st, pos, cand.has_ds, cand.has_slack)) break :blk cand;
+        if (src.len == packedStateBytesWithSlack(m, st, pos, dst_has_ds, dst_slack)) break :blk .{ .has_ds = dst_has_ds, .slack = dst_slack };
+        if (src.len == packedStateBytesWithSlack(m, st, pos, false, 0)) break :blk .{ .has_ds = false, .slack = 0 };
+        inline for ([_]bool{ false, true }) |cand_ds| {
+            var sl: usize = store_mod.ring_slack;
+            while (sl <= store_mod.max_verify_slack) : (sl += 1) {
+                if (src.len == packedStateBytesWithSlack(m, st, pos, cand_ds, sl)) {
+                    break :blk .{ .has_ds = cand_ds, .slack = sl };
+                }
+            }
         }
         return error.Dsv41CheckpointMismatch;
     };
     const src_has_ds = src_layout.has_ds;
-    const src_win_cap = m.cfg.window + (if (src_layout.has_ds or src_layout.has_slack) store_mod.ring_slack else 0);
+    const src_win_cap = m.cfg.window + src_layout.slack;
     const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
     const src_win_bytes = src_win_cap * win_row_bytes;
     var at: usize = 0;

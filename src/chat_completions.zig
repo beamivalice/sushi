@@ -52,7 +52,18 @@ fn continueFinalMessageRequested(req: request_fields.Checked(.chat), messages: [
     return chat_mod.continuationRequested(messages);
 }
 
+pub const MAX_PREDICTION_BYTES: usize = 256 * 1024;
+
+/// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 scalar value.
+fn utf8Floor(s: []const u8, max_bytes: usize) usize {
+    if (s.len <= max_bytes) return s.len;
+    var n = max_bytes;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
 /// Extracts the plain text from OpenAI `prediction: {"type": "content", "content": string | [{type: "text", text}]}`.
+/// Bounds output to `MAX_PREDICTION_BYTES` on a valid UTF-8 boundary before allocation.
 /// Returns `null` when absent, non-content, or empty. Never fails on unknown shapes so requests remain compatible.
 pub fn parsePredictionContent(allocator: std.mem.Allocator, val_opt: ?std.json.Value) !?[]u8 {
     const val = val_opt orelse return null;
@@ -62,19 +73,25 @@ pub fn parsePredictionContent(allocator: std.mem.Allocator, val_opt: ?std.json.V
     const content = val.object.get("content") orelse return null;
     switch (content) {
         .string => |s| {
-            if (s.len == 0) return null;
-            return try allocator.dupe(u8, s);
+            const n = utf8Floor(s, MAX_PREDICTION_BYTES);
+            if (n == 0) return null;
+            return try allocator.dupe(u8, s[0..n]);
         },
         .array => |arr| {
             var out = std.ArrayList(u8).empty;
             errdefer out.deinit(allocator);
             for (arr.items) |item| {
+                if (out.items.len >= MAX_PREDICTION_BYTES) break;
                 if (item != .object) continue;
                 const it_ty = item.object.get("type") orelse continue;
                 if (it_ty != .string or !std.mem.eql(u8, it_ty.string, "text")) continue;
                 const txt = item.object.get("text") orelse continue;
                 if (txt != .string or txt.string.len == 0) continue;
-                try out.appendSlice(allocator, txt.string);
+                const rem = MAX_PREDICTION_BYTES - out.items.len;
+                const n = utf8Floor(txt.string, rem);
+                if (n == 0) break;
+                try out.appendSlice(allocator, txt.string[0..n]);
+                if (n < txt.string.len) break;
             }
             if (out.items.len == 0) {
                 out.deinit(allocator);
@@ -199,8 +216,7 @@ pub fn handleChatCompletions(
     defer if (prediction_ids.len > 0) allocator.free(prediction_ids);
     if (prediction_text) |pt| {
         if (pt.len > 0) {
-            const cap_bytes = @min(pt.len, 256 * 1024);
-            if (tok.encode(allocator, pt[0..cap_bytes])) |enc| {
+            if (tok.encodeRequest(allocator, pt)) |enc| {
                 if (enc.len > 65536) {
                     prediction_ids = allocator.dupe(u32, enc[0..65536]) catch &.{};
                     allocator.free(enc);
@@ -2080,4 +2096,33 @@ test "chat_completions: parsePredictionContent supports OpenAI string, text-part
         try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
     }
     try std.testing.expect((try parsePredictionContent(a, null)) == null);
+
+    // Cap at MAX_PREDICTION_BYTES on a valid UTF-8 boundary (no mid-codepoint split).
+    {
+        const raw = try a.alloc(u8, MAX_PREDICTION_BYTES + 128);
+        defer a.free(raw);
+        @memset(raw, 'a');
+        // Place a 3-byte UTF-8 sequence ("€" = E2 82 AC) straddling MAX_PREDICTION_BYTES.
+        raw[MAX_PREDICTION_BYTES - 1] = 0xE2;
+        raw[MAX_PREDICTION_BYTES] = 0x82;
+        raw[MAX_PREDICTION_BYTES + 1] = 0xAC;
+        var obj = std.json.ObjectMap.init(a);
+        defer obj.deinit();
+        try obj.put("type", .{ .string = "content" });
+        try obj.put("content", .{ .string = raw });
+        const got = (try parsePredictionContent(a, .{ .object = obj })).?;
+        defer a.free(got);
+        try std.testing.expectEqual(@as(usize, MAX_PREDICTION_BYTES - 1), got.len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(got));
+    }
+    // Malformed shapes (non-object, non-string/array content, missing text) return null with zero leaks.
+    for ([_][]const u8{
+        "123",
+        "{\"type\":\"content\",\"content\":42}",
+        "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":99}]}",
+    }) |bad| {
+        const p = try std.json.parseFromSlice(std.json.Value, a, bad, .{});
+        defer p.deinit();
+        try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
+    }
 }
