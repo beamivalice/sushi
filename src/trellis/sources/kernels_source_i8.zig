@@ -658,11 +658,10 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\  const device int8_t *x1 = x + (size_t)(row_base + r1) * (size_t)IDIM + uint(origin.x);
     \\  const device int8_t *x2 = x + (size_t)(row_base + r2) * (size_t)IDIM + uint(origin.x);
     \\  const device int8_t *x3 = x + (size_t)(row_base + r3) * (size_t)IDIM + uint(origin.x);
-    \\  const size_t xsb0 = (size_t)(row_base + r0) * (size_t)KB_TOT;
-    \\  const size_t xsb1 = (size_t)(row_base + r1) * (size_t)KB_TOT;
-    \\  const size_t xsb2 = (size_t)(row_base + r2) * (size_t)KB_TOT;
-    \\  const size_t xsb3 = (size_t)(row_base + r3) * (size_t)KB_TOT;
+    \\  // Four lanes share each NAX row. Fetch one scale per lane and broadcast by fragment row.
+    \\  const size_t scale_base = (size_t)(row_base + min(lane, last_r)) * (size_t)KB_TOT;
     \\  for (uint kb = kb0; kb < kb1; kb++) {
+    \\    const float lane_scale = xs[scale_base + kb];
     \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
@@ -687,16 +686,16 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      else op_acc.run(left, right, cT);
     \\    }
     \\    // Consume each fragment with its scale to shorten their live ranges in the 32-row path.
-    \\    const float s0 = xs[xsb0 + kb];
+    \\    const float s0 = simd_shuffle(lane_scale, ushort(origin.y));
     \\    const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
     \\    acc0 = __builtin_expect(s0 < 0.0f, 0) ? acc0 + ldexp(v0 * (-s0), int4(-64)) : metal::fma(v0, float4(s0), acc0);
-    \\    const float s1 = xs[xsb1 + kb];
+    \\    const float s1 = simd_shuffle(lane_scale, ushort(origin.y + 8));
     \\    const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
     \\    acc1 = __builtin_expect(s1 < 0.0f, 0) ? acc1 + ldexp(v1 * (-s1), int4(-64)) : metal::fma(v1, float4(s1), acc1);
-    \\    const float s2 = xs[xsb2 + kb];
+    \\    const float s2 = simd_shuffle(lane_scale, ushort(origin.y + 16));
     \\    const float4 v2 = float4(cT[8], cT[9], cT[10], cT[11]);
     \\    acc2 = __builtin_expect(s2 < 0.0f, 0) ? acc2 + ldexp(v2 * (-s2), int4(-64)) : metal::fma(v2, float4(s2), acc2);
-    \\    const float s3 = uint(ROWS) > 24u ? xs[xsb3 + kb] : 0.0f;
+    \\    const float s3 = uint(ROWS) > 24u ? simd_shuffle(lane_scale, ushort(origin.y + 24)) : 0.0f;
     \\    const float4 v3 = float4(cT[12], cT[13], cT[14], cT[15]);
     \\    acc3 = __builtin_expect(s3 < 0.0f, 0) ? acc3 + ldexp(v3 * (-s3), int4(-64)) : metal::fma(v3, float4(s3), acc3);
     \\  }

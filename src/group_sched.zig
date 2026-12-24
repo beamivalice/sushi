@@ -515,6 +515,61 @@ fn allocationCost(cost: *const group_policy.GroupCost, n: usize) group_policy.Gr
     return priced;
 }
 
+// Survival is non-increasing per slot, so the largest next marginal gives the
+// best allocation at each total. Compare every total across the kernel cliff.
+pub fn allocateFreeWidths(
+    cost: *const group_policy.GroupCost,
+    n: usize,
+    cap: usize,
+    mins: []const usize,
+    maxs: []const usize,
+    probs: []const []const f32,
+    rows: []usize,
+    census: *group_policy.AllocCensus,
+) void {
+    census.* = .{};
+    const priced = allocationCost(cost, n);
+    var trial: [max_rows]usize = undefined;
+    var survival: [max_rows]f64 = @splat(1);
+    var total: usize = 0;
+    for (0..n) |i| {
+        const room = cap - total - (n - i - 1);
+        trial[i] = @max(1, @min(mins[i], maxs[i], room));
+        total += trial[i];
+        for (0..trial[i] - 1) |j| {
+            survival[i] *= if (j < probs[i].len) group_policy.unitProb(probs[i][j]) else 0;
+        }
+    }
+    var best_rate: f64 = -1;
+    var best_total: usize = 0;
+    while (true) {
+        const rate = group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_total = total;
+            @memcpy(rows[0..n], trial[0..n]);
+        }
+        if (total == cap) break;
+        var next: ?usize = null;
+        var gain: f64 = 0;
+        for (0..n) |i| {
+            const j = trial[i] - 1;
+            if (trial[i] >= maxs[i] or j >= probs[i].len) continue;
+            const q = survival[i] * group_policy.unitProb(probs[i][j]);
+            if (q > gain) {
+                next = i;
+                gain = q;
+            }
+        }
+        const i = next orelse break;
+        survival[i] = gain;
+        trial[i] += 1;
+        total += 1;
+    }
+    // Pin the winning widths when replaying the physical-cap census.
+    if (best_total == cap) allocateTemplateWidths(cost, n, cap, rows, maxs, probs, trial[0..n], census);
+}
+
 pub fn allocateTemplateWidths(
     cost: *const group_policy.GroupCost,
     n: usize,
@@ -721,6 +776,7 @@ pub fn finalizeTemplateWidths(
             } };
         }
     } else {
+        @memcpy(final_rows[0..n], desired_rows[0..n]);
         gs.resetPlainGain();
     }
     return .proceed;
@@ -2882,4 +2938,45 @@ test "group_sched: mixed copy and stage drafts keep ownership and confidence sep
     try std.testing.expectEqualSlices(f32, &.{0.8}, scope.confFor(1));
     scope.deinit();
     try std.testing.expect(freed);
+}
+
+test "group_sched: free widths preserve the piecewise allocation without template loss" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.plain_ms[8] = 100;
+    gs.cost.row_ms = 1;
+    gs.cost.wide_row_ms = 1;
+    gs.cost.cliff_rows = 16;
+    gs.cost.cliff_ms = 1;
+    const mins: [8]usize = @splat(1);
+    const probs: [8][]const f32 = @splat(&.{ 1, 1, 1, 1, 1, 1, 1 });
+    const maxs = [_]usize{ 1, 8, 2, 7, 3, 6, 1, 4 };
+    for ([_]usize{ 16, 32 }) |cap| {
+        var desired: [8]usize = undefined;
+        var census: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&gs.cost, 8, cap, &mins, &maxs, &probs, &desired, &census);
+        var perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        var rows: [8]usize = @splat(1);
+        const decision = finalizeTemplateWidths(&gs, 8, cap, false, false, &.{}, &mins, &maxs, &probs, &desired, &perm, &rows, null);
+        try std.testing.expect(decision == .proceed);
+        try std.testing.expectEqual(desired, rows);
+        var total: usize = 0;
+        for (rows, maxs, 0..) |w, limit, i| {
+            try std.testing.expect(w >= 1 and w <= limit);
+            total += w;
+            if (cap == 32) try std.testing.expectEqual(@as(u32, 0), census.refused_drafts[i]);
+        }
+        try std.testing.expectEqual(cap, total);
+    }
+}
+
+test "group_sched: free widths prioritize survival over equal shares" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.plain_ms[2] = 100;
+    gs.cost.row_ms = 1;
+    const probs = [_][]const f32{ &.{ 0.5, 0.5 }, &.{ 1, 1, 1, 1 } };
+    var rows: [2]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    allocateFreeWidths(&gs.cost, 2, 6, &.{ 1, 1 }, &.{ 3, 5 }, &probs, &rows, &census);
+    try std.testing.expectEqual([2]usize{ 1, 5 }, rows);
+    try std.testing.expectEqual(@as(u32, 2), census.refused_drafts[0]);
 }

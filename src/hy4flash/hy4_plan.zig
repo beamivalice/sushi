@@ -218,20 +218,65 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
 }
 
-/// Measures a joined-groups probe at `depth` for both default SIMD `lmHead` and (past `PROJECT_ROWS_MAX`) `lm_head_nax`.
+const VerifyProbes = struct {
+    const Shape = struct { widths: [joined_rows_max]u16, total: usize };
+    items: [10]Shape = undefined,
+    len: usize = 0,
+
+    fn add(self: *VerifyProbes, slots: usize, total: usize, limit: usize, balanced: bool) void {
+        if (total <= slots) return;
+        var shape = Shape{ .widths = @splat(1), .total = total };
+        var extra = total - slots;
+        for (shape.widths[0..slots], 0..) |*w, i| {
+            const left = slots - i;
+            const take = if (balanced) (extra + left - 1) / left else @min(extra, limit - 1);
+            w.* += @intCast(take);
+            extra -= take;
+        }
+        for (self.items[0..self.len]) |prev| {
+            if (std.mem.eql(u16, &prev.widths, &shape.widths)) return;
+        }
+        self.items[self.len] = shape;
+        self.len += 1;
+    }
+};
+
+// Balanced groups maximize multi-row slots. Packing the same total into the first
+// slots also exercises the widest per-request attention and KV append shapes.
+pub fn verifyProbes(slots: usize, cap: usize, limit: usize) VerifyProbes {
+    var out: VerifyProbes = .{};
+    if (limit < 2) return out;
+    const top = @min(cap, slots * limit);
+    const simd: usize = @intCast(trellis.project_rows.PROJECT_ROWS_MAX);
+    const bf16: usize = @intCast(trellis.project_rows.ROWS_NAX_BF16_MAX);
+    out.add(slots, @min(top, slots - 1 + limit), limit, false);
+    out.add(slots, top / slots * slots, limit, true);
+    for ([_]usize{ simd, bf16, bf16 + 1, top }) |total| {
+        if (total > top) continue;
+        out.add(slots, total, limit, true);
+        out.add(slots, total, limit, false);
+    }
+    return out;
+}
+
+/// Null depth places each request at its own deepest legal start.
 fn measureJoinedGroupProbe(
     m: *Model,
     p: *Plans,
     kv: KVQuantConfig,
     groups: []const u16,
-    sum_ti: usize,
-    depth: usize,
+    total: usize,
+    depth: ?usize,
     probes: *usize,
 ) !void {
-    try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups });
+    var depths: [joined_rows_max]usize = undefined;
+    for (groups, 0..) |w, i| depths[i] = depth orelse p.reach - w;
+    var probe = Probe{ .rows = total, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depths[0], .ns = depths[0..groups.len], .phase = .joined, .groups = groups };
+    try measureProbe(m, p, probe);
     probes.* += 1;
-    if (sum_ti > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
-        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups, .lm_head_nax = true });
+    if (total > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
+        probe.lm_head_nax = true;
+        try measureProbe(m, p, probe);
         probes.* += 1;
     }
 }
@@ -337,25 +382,22 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
             }
         }
         if (drafter != null and p.joined > 2) {
-            const bf16_cap: usize = @intCast(trellis.project_rows.ROWS_NAX_BF16_MAX);
             var probe_slots: [joined_rows_max]usize = undefined;
             const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
             for (valid_slots, 0..) |slots, si| {
-                var templates: [max_group_templates][joined_rows_max]u16 = undefined;
-                const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
-                if (n_tpl > 0) {
-                    const picks = group_policy.selectGroupProbeTemplates(templates[0..n_tpl], slots, bf16_cap);
-                    for (picks.tis[0..picks.len], picks.sums[0..picks.len]) |ti, sum_ti| {
-                        const max_w = templates[ti][0];
-                        const n_deep = reach -| max_w;
-                        try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, n_deep, &probes);
-                        const n_straddle = straddleDepth(c, reach, max_w);
-                        if (n_straddle) |ns| if (ns != n_deep) {
-                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, ns, &probes);
-                        };
-                        if (si + 1 == valid_slots.len and reach > max_w and 1 != n_deep and 1 != (n_straddle orelse 0)) {
-                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, 1, &probes);
-                        }
+                const shapes = verifyProbes(slots, p.joined, verify_max);
+                for (shapes.items[0..shapes.len]) |shape| {
+                    const groups = shape.widths[0..slots];
+                    const max_w = groups[0];
+                    const n_deep = reach - max_w;
+                    const mixed = groups[slots - 1] != max_w;
+                    try measureJoinedGroupProbe(m, p, kv, groups, shape.total, null, &probes);
+                    const n_straddle = straddleDepth(c, reach, max_w);
+                    if (n_straddle) |ns| if (mixed or ns != n_deep) {
+                        try measureJoinedGroupProbe(m, p, kv, groups, shape.total, ns, &probes);
+                    };
+                    if (si + 1 == valid_slots.len and reach > max_w and (mixed or 1 != n_deep) and 1 != (n_straddle orelse 0)) {
+                        try measureJoinedGroupProbe(m, p, kv, groups, shape.total, 1, &probes);
                     }
                 }
             }
@@ -897,7 +939,7 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
 
 pub const endJoinedGroups = Exec.endJoinedGroups;
 
-pub const envelope_arch = "hy4flash-v3";
+pub const envelope_arch = "hy4flash-v4";
 
 pub const DrafterKey = struct {
     draft: u32 = 0,

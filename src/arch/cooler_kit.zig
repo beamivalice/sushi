@@ -1116,6 +1116,7 @@ pub fn CoolerSched(comptime Spec: type) type {
     const state_mod = Spec.state_mod;
     const StateT = state_mod.State;
     const drafter_mod = Spec.drafter_mod;
+    const free_narrow_widths = @hasDecl(drafter_mod, "free_narrow_widths") and drafter_mod.free_narrow_widths;
     const max_rows: usize = group_policy.max_rows;
 
     return struct {
@@ -1376,7 +1377,7 @@ pub fn CoolerSched(comptime Spec: type) type {
 
             pub const forwardPlain = joined_fwd.forwardPlain;
 
-            pub const allocateWidths = group_sched.allocateTemplateWidths;
+            pub const allocateWidths = if (free_narrow_widths) group_sched.allocateFreeWidths else group_sched.allocateTemplateWidths;
             pub const resident_predraft = true;
 
             fn tryCopy(allocator: std.mem.Allocator, gen: *Generator, arm: drafter_round.CopyArm, max_d: usize, cap: usize, n: usize, copy_only: bool, scope: *DraftScope) !bool {
@@ -1509,7 +1510,7 @@ pub fn CoolerSched(comptime Spec: type) type {
             ) void {
                 const block_drafts = Spec.draftBlockLen(m);
                 const budget = Spec.groupBudget(block_drafts, cap, n);
-                const use_narrow = m.plans != null;
+                const use_narrow = !free_narrow_widths and m.plans != null;
                 var narrow_templates: [plan_mod.max_group_templates][max_rows]u16 = undefined;
                 const n_narrow_tpl: usize = if (use_narrow) plan_mod.groupWidthTemplates(block_drafts, cap, n, &narrow_templates) else 0;
                 var draft_ids: [max_rows][]const u32 = undefined;
@@ -1557,7 +1558,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 perm: []usize,
                 final_rows: []usize,
             ) group_sched.FinalizeWidthsDecision {
-                const use_narrow = m.plans != null;
+                const use_narrow = !free_narrow_widths and m.plans != null;
                 var narrow_templates: [plan_mod.max_group_templates][max_rows]u16 = undefined;
                 const n_narrow_tpl: usize = if (use_narrow) plan_mod.groupWidthTemplates(Spec.draftBlockLen(m), cap, n, &narrow_templates) else 0;
                 const refused_cb = if (@hasDecl(Spec, "noteGroupsRefused")) Spec.noteGroupsRefused else null;

@@ -77,6 +77,9 @@ const HeadMod = struct {
     }
 };
 
+// D97 guards joined groups by aggregate rows, independently of warm-up templates.
+pub const free_narrow_widths = true;
+
 const Spec = struct {
     pub const arch_field = "hy4flash";
     pub const state_mod = hy4_state;
@@ -219,4 +222,32 @@ test "hy4 grouped mixed batches fit planned widths at eight slots" {
         } else return error.MissingMixedTemplate;
     }
     try std.testing.expectEqual(@as(f64, 496.0 / 512.0), group_resident.moe_row_decay);
+}
+
+test "hy4 free verify probes cover feasible totals and peak widths within each kernel arm" {
+    for ([_]usize{ 8, 16, 32 }) |cap| {
+        var buf: [group_policy.max_rows]usize = undefined;
+        for (hy4_plan.joinedGroupProbeSlots(cap, &buf)) |slots| {
+            const probes = hy4_plan.verifyProbes(slots, cap, 8);
+            for (probes.items[0..probes.len]) |item| {
+                var sum: usize = 0;
+                for (item.widths[0..slots]) |w| {
+                    try std.testing.expect(w >= 1 and w <= 8);
+                    sum += w;
+                }
+                try std.testing.expectEqual(item.total, sum);
+                try std.testing.expect(sum <= cap);
+            }
+            for (slots + 1..@min(cap, slots * 8) + 1) |total| {
+                const peak = @min(8, total - slots + 1);
+                for (probes.items[0..probes.len]) |item| {
+                    if (item.total < total or item.widths[0] < peak) continue;
+                    if (total <= 8 and item.total > 8) continue;
+                    if (total <= 16 and item.total > 16) continue;
+                    if (total == 17 and item.total != 17) continue;
+                    break;
+                } else return error.MissingVerifyProbe;
+            }
+        }
+    }
 }
