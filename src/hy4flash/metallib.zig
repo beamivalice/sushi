@@ -439,6 +439,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
             .{ .name = "KT", .kind = .ct_int, .ints = &.{32} },
             .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 2, 3, 5, 9 } },
+            .{ .name = "BQ", .kind = .ct_int, .ints = &.{ 1, 2 } },
             .{ .name = "TSINK", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
     },
@@ -464,6 +465,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
             .{ .name = "KT", .kind = .ct_int, .ints = &.{32} },
             .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 2, 3, 5, 9 } },
+            .{ .name = "SINGLE", .kind = .fc_bool },
             .{ .name = "TSINK", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
     },
@@ -961,6 +963,30 @@ const base_specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{},
+    },
+    .{
+        .name = joined.copy_name,
+        .source = if (custom.is_codegen) joined.copy_source else "",
+        .inputs = &.{
+            .{ .name = "cf", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "sf", .ty = .{ .fixed = .float16 } },
+            .{ .name = "pf", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = blk: {
+            var outs: [joined.copy_outputs.len]OutputSlot = undefined;
+            for (joined.copy_outputs, 0..) |name, i| {
+                outs[i] = .{ .name = name, .ty = .{ .fixed = switch (name[0]) {
+                    'c' => .uint8,
+                    's' => .float16,
+                    'p' => .bfloat16,
+                    else => unreachable,
+                } } };
+            }
+            const result = outs;
+            break :blk &result;
+        },
+        .params = &.{.{ .name = "W", .kind = .fc_int }},
     },
     joinedSpec(true, true),
     joinedSpec(true, false),

@@ -267,7 +267,7 @@ fn buildSg(k: SgKey) !kcfg.Config {
     }
     if (k.nax) {
         const cols = if (k.kind == .q) g.latent else g.v;
-        cfg.grid = .{ cols, @divTrunc(k.rows + 31, 32), g.heads };
+        cfg.grid = .{ cols, @divTrunc(k.rows - 1, nax_msl.tile_rows) + 1, g.heads };
         cfg.group = .{ 128, 1, 1 };
     }
     return cfg;
@@ -802,7 +802,7 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
             try expectSameBytesNoEval(dst_got, dst_want);
             try expectSameBytesNoEval(prep_got, prep_want);
 
-            if (t == 61 and nax_gate.verifyQmmNaxAvailable()) {
+            if ((t == 61 or t == 128) and nax_gate.verifyQmmNaxAvailable()) {
                 nax_absorb_on = true;
                 defer nax_absorb_on = false;
                 try testing.expect(useNax(g, t));

@@ -2019,13 +2019,14 @@ pub const Model = struct {
 };
 
 fn residentKick(layer: usize, layers: usize) bool {
-    return layer == 0 or layer == 3 or layer % 16 == 15 or layer + 1 == layers;
+    // Keep the last layer and readout in the same submission via submitState.
+    return layer + 1 < layers and (layer == 0 or layer == 3 or layer % 16 == 15);
 }
 
 comptime {
     for (0..42) |l| {
         const expected = switch (l) {
-            0, 3, 15, 31, 41 => true,
+            0, 3, 15, 31 => true,
             else => false,
         };
         if (residentKick(l, 42) != expected) @compileError("unexpected resident submission boundary");

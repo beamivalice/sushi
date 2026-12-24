@@ -1,4 +1,22 @@
-pub const wave = 8;
+pub const wave: usize = 8;
+// Cooler binds twelve outputs, three planes per KV8 ring.
+pub const ring_wave: usize = 4;
+
+pub const copy_name = "sushi_hy4_joined_copy_ring";
+pub const copy_inputs = &[_][]const u8{ "cf", "sf", "pf", "meta" };
+pub const copy_outputs = &[_][]const u8{ "c0", "s0", "p0", "c1", "s1", "p1", "c2", "s2", "p2", "c3", "s3", "p3" };
+
+pub const copy_source: [:0]const u8 =
+    \\const int lane = thread_position_in_grid.x, r = thread_position_in_grid.y;
+    \\const device int *m = meta + 2 + 6*r;
+    \\const int slot = m[0], src = meta[0]+r, dst = (m[2]+m[1]-1) % W;
+    \\auto codes = slot == 0 ? c0 : slot == 1 ? c1 : slot == 2 ? c2 : c3;
+    \\auto scales = slot == 0 ? s0 : slot == 1 ? s1 : slot == 2 ? s2 : s3;
+    \\auto rope = slot == 0 ? p0 : slot == 1 ? p1 : slot == 2 ? p2 : p3;
+    \\((device uint*)codes)[dst*128+lane] = ((const device uint*)cf)[src*128+lane];
+    \\if (lane < 32) scales[dst*32+lane] = sf[src*32+lane];
+    \\if (lane < 64) rope[dst*64+lane] = pf[src*64+lane];
+;
 
 pub const header: [:0]const u8 =
     \\inline metal::vec<float, 4> hy4_kv8_unpack4(uint32_t word, half scale) {
@@ -52,23 +70,25 @@ pub fn name(comptime ring: bool, comptime kv8: bool) []const u8 {
 }
 
 pub fn inputs(comptime ring: bool, comptime kv8: bool) []const []const u8 {
-    const extra = if (ring) (if (kv8) [_][]const u8{ "cf", "sf", "pf" } else [_][]const u8{ "qp", "cf", "pf" }) else [_][]const u8{ "qp", "picks", "keep" };
+    const size = if (ring and kv8) ring_wave else wave;
+    const extra = if (ring) (if (kv8) [_][]const u8{ "qp", "cf", "sf", "pf" } else [_][]const u8{ "qp", "cf", "pf" }) else [_][]const u8{ "qp", "picks", "keep" };
     const names = [_][]const u8{ "ql", "meta", "sinks" } ++ extra;
     const planes = if (kv8) 3 else 2;
-    var slots: [wave * planes][]const u8 = undefined;
-    for (0..wave) |i| {
+    var slots: [size * planes][]const u8 = undefined;
+    for (0..size) |i| {
         const digit = "01234567"[i..][0..1];
         slots[i * planes] = "c" ++ digit;
         slots[i * planes + 1] = "p" ++ digit;
         if (kv8) slots[i * planes + 2] = "s" ++ digit;
     }
     const all = names ++ slots;
+    @import("std").debug.assert(all.len + 1 <= 31);
     return &all;
 }
 
-fn select(comptime prefix: []const u8) []const u8 {
-    var expr: []const u8 = prefix ++ "7";
-    for (0..wave - 1) |i| {
+fn select(comptime prefix: []const u8, comptime size: usize) []const u8 {
+    var expr: []const u8 = prefix ++ "01234567"[size - 1 .. size];
+    for (0..size - 1) |i| {
         const digit = "01234567"[i..][0..1];
         expr = "slot == " ++ digit ++ " ? " ++ prefix ++ digit ++ " : " ++ expr;
     }
@@ -78,6 +98,7 @@ fn select(comptime prefix: []const u8) []const u8 {
 // Eight SIMD groups partition one head. Keep both the QK product and the online
 // softmax numerator in float, then merge the eight partials with one zero-value sink.
 pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
+    const size = if (ring and kv8) ring_wave else wave;
     return
     \\const int lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     \\const int h = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
@@ -86,17 +107,10 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
     \\const int row = r + meta[0], q = row * H + h;
     \\using F = metal::vec<float,4>;
     \\
-    ++ "const auto codes = " ++ select("c") ++ ";\nconst auto rope = " ++ select("p") ++ ";\n" ++
-        (if (kv8) "const auto scales = " ++ select("s") ++ ";\n" else "") ++
-        (if (ring and kv8)
-            \\const device float *query = ql + q*576;
-            \\const device float *tail = query + 512;
-            \\
-        else
-            \\const device float *query = ql + q*512;
-            \\const device float *tail = qp + q*64;
-            \\
-        ) ++
+    ++ "const auto codes = " ++ select("c", size) ++ ";\nconst auto rope = " ++ select("p", size) ++ ";\n" ++
+        (if (kv8) "const auto scales = " ++ select("s", size) ++ ";\n" else "") ++
+        \\const device float *query = ql + q*512;
+        \\const device float *tail = qp + q*64;
         \\F x[4], acc[4];
         \\#pragma unroll
         \\for (int k=0; k<4; ++k) {
@@ -145,11 +159,16 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\  #pragma unroll
         \\  for (int k=0; k<4; ++k) acc[k] = acc[k]*old + v[k]*weight;
         \\}
-        \\threadgroup F partial[8*128];
+        \\// Each merging SIMD group keeps its own vector in registers. Group seven uses its vacant slot.
+        \\F own(0.0f);
+        \\threadgroup F partial[7*128];
         \\threadgroup float maxima[8], sums[8];
         \\if (lane == 0) { maxima[sg] = mx; sums[sg] = sum; }
         \\#pragma unroll
-        \\for (int k=0; k<4; ++k) partial[sg*128+lane*4+k] = acc[k];
+        \\for (int k=0; k<4; ++k) {
+        \\  if (sg == k) own = acc[k];
+        \\  else partial[(sg == 7 ? k : sg)*128+k*32+lane] = acc[k];
+        \\}
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\if (sg < 4) {
         \\  const float sink = float(sinks[h]);
@@ -157,11 +176,11 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\  for (int i=0; i<8; ++i) top = metal::max(top, maxima[i]);
         \\  float denom = metal::precise::exp(sink-top);
         \\  F num(0.0f);
-        \\  const int col = sg*32+lane;
+        \\  const int col = lane*4+sg;
         \\  for (int i=0; i<8; ++i) {
         \\    const float w = metal::precise::exp(maxima[i]-top);
         \\    denom += w*sums[i];
-        \\    num += w*partial[i*128+col];
+        \\    num += w*(i == sg ? own : partial[(i == 7 ? sg : i)*128+sg*32+lane]);
         \\  }
         \\  ((device F*)out)[(h*meta[1]+row)*128+col] = num/denom;
         \\}

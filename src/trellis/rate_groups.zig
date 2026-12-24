@@ -2438,6 +2438,66 @@ const GroupWindows = struct {
     }
 };
 
+const WindowSeg = struct { starts: mlx.mlx_array, nlives: mlx.mlx_array, len: c_int };
+
+/// Per-group `(starts, nlives)` slice cache shared across a layer's `gate`, `up`, and `down` GEMMs.
+/// When a single-group bank's dispatch length covers the whole buffer, returns `w.starts`/`w.nlives`
+/// directly with zero `mlx_slice` ops.
+const WindowSlices = struct {
+    starts: [max_groups]mlx.mlx_array = @splat(.{ .ctx = null }),
+    nlives: [max_groups]mlx.mlx_array = @splat(.{ .ctx = null }),
+    lens: [max_groups]c_int = @splat(0),
+
+    fn deinit(self: *WindowSlices) void {
+        for (0..max_groups) |g| {
+            freeHandle(&self.starts[g]);
+            freeHandle(&self.nlives[g]);
+        }
+    }
+
+    fn get(self: *WindowSlices, s: mlx.mlx_stream, rb: *const Ragged, w: *const GroupWindows, g: usize) !WindowSeg {
+        if (self.starts[g].ctx != null) {
+            return .{ .starts = self.starts[g], .nlives = self.nlives[g], .len = self.lens[g] };
+        }
+        const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
+        const len = w.dispatchLen(rb.experts_of[g]);
+        if (lo == 0 and len == @as(c_int, @intCast(mlx.mlx_array_size(w.starts)))) {
+            return .{ .starts = w.starts, .nlives = w.nlives, .len = len };
+        }
+        var starts = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(starts);
+        try mlx.check(mlx.mlx_slice(&starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        var nlives = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(nlives);
+        try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        self.starts[g] = starts;
+        self.nlives[g] = nlives;
+        self.lens[g] = len;
+        return .{ .starts = starts, .nlives = nlives, .len = len };
+    }
+};
+
+/// Group dispatch order sorted by descending approximate weight bytes (`experts_of[g] * rates[g][pi]`),
+/// preserving group index order on ties so the heaviest group starts immediately in single-plane mode.
+fn singlePlaneGroupOrder(rb: *const Ragged, pi: usize, out: *[max_groups]u8) []const u8 {
+    for (0..rb.count) |i| out[i] = @intCast(i);
+    // Insertion sort preserves index order on ties and handles typical count=2..3 in a few compares.
+    var i: usize = 1;
+    while (i < rb.count) : (i += 1) {
+        const g = out[i];
+        const work = @as(u64, rb.experts_of[g]) * rb.rates[g][pi];
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const prev = out[j - 1];
+            const prev_work = @as(u64, rb.experts_of[prev]) * rb.rates[prev][pi];
+            if (prev_work >= work) break;
+            out[j] = prev;
+        }
+        out[j] = g;
+    }
+    return out[0..rb.count];
+}
+
 pub const SortedWindows = struct {
     sorted: mlx.mlx_array,
     order_i: mlx.mlx_array,
@@ -2793,25 +2853,35 @@ pub fn rateGroupsInt8Serves(rb: *const Ragged, dec: exl3.Decode) bool {
 }
 
 /// One pool's GEMM plane of projection `pi`, over the pool's own window segment and bank view.
-fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int) !mlx.mlx_array {
-    return gemmPlaneOn(s, x, rb, pi, g, w, win, null);
+fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !mlx.mlx_array {
+    return gemmPlaneOn(s, x, rb, pi, g, w, segs, win, null);
 }
 
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
-fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
+fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
     const policy_dec = kernels.activeDecode();
     kernels.setDecodeParams(policy_dec.effectiveForRate(.{ .n = rb.rates[g][pi] }));
     defer kernels.setDecodeParams(policy_dec);
-    const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
-    const len = w.dispatchLen(rb.experts_of[g]);
-    var starts = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(starts);
-    try mlx.check(mlx.mlx_slice(&starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
-    var nlives = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(nlives);
-    try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+    var local_starts: mlx.mlx_array = .{ .ctx = null };
+    var local_nlives: mlx.mlx_array = .{ .ctx = null };
+    defer freeHandle(&local_starts);
+    defer freeHandle(&local_nlives);
+    const seg: WindowSeg = if (segs) |cache|
+        try cache.get(s, rb, w, g)
+    else blk: {
+        const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
+        const len = w.dispatchLen(rb.experts_of[g]);
+        if (lo == 0 and len == @as(c_int, @intCast(mlx.mlx_array_size(w.starts)))) {
+            break :blk .{ .starts = w.starts, .nlives = w.nlives, .len = len };
+        }
+        local_starts = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&local_starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        local_nlives = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&local_nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        break :blk .{ .starts = local_starts, .nlives = local_nlives, .len = len };
+    };
     const trellis = projOf(rb.views[g], pi).trellis;
-    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify, .f16_kpar = w.f16_kpar, .moe_i8_schedule = w.moe_i8_schedule };
+    const tab: kernels.WindowTable = .{ .starts = seg.starts, .nlives = seg.nlives, .nwin = seg.len, .sparse_verify = w.sparse_verify, .f16_kpar = w.f16_kpar, .moe_i8_schedule = w.moe_i8_schedule };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
     if (x == .i8 or rb.inter_lo != null or w.f16_kpar) {
         const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|
@@ -2898,27 +2968,35 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     };
 }
 
+/// Writes every group's disjoint rows into a single plane via `bindOutDisjoint` / `into`,
+/// starting with the heaviest group so its waves fill the GPU first.
+fn singlePlaneGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !mlx.mlx_array {
+    var order_buf: [max_groups]u8 = undefined;
+    const order = singlePlaneGroupOrder(rb, pi, &order_buf);
+    var plane = try gemmPlaneOn(s, x, rb, pi, order[0], w, segs, win, .{ .ctx = null });
+    errdefer _ = mlx.mlx_array_free(plane);
+    for (order[1..]) |g| {
+        const next = try gemmPlaneOn(s, x, rb, pi, g, w, segs, win, plane);
+        _ = mlx.mlx_array_free(plane);
+        plane = next;
+    }
+    return plane;
+}
+
 /// One projection's GEMM, once per group. `keep` takes a handle to each group's plane.
 /// When `keep == null`, `kernels.prefillFastOn()`, `rb.count > 1`, and `x` lives on the engine,
-/// all groups write their disjoint rows into a single plane via `gemmPlaneOn` (saving `rb.count - 1`
+/// all groups write their disjoint rows into a single plane via `singlePlaneGemm` (saving `rb.count - 1`
 /// full planes and letting downstream `mid`/`reduce` read one contiguous plane).
-fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
+fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
     var planes: GroupPlanes = .{};
     errdefer planes.deinit();
     if (keep == null and kernels.prefillFastOn() and rb.count > 1 and x.isOurs()) {
-        var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
-        errdefer _ = mlx.mlx_array_free(plane);
-        for (1..rb.count) |g| {
-            const next = try gemmPlaneOn(s, x, rb, pi, g, w, win, plane);
-            _ = mlx.mlx_array_free(plane);
-            plane = next;
-        }
-        planes.arr[0] = plane;
+        planes.arr[0] = try singlePlaneGemm(s, x, rb, pi, w, segs, win);
         planes.made = 1;
         return planes;
     }
     for (0..rb.count) |g| {
-        planes.arr[g] = try gemmPlaneOf(s, x, rb, pi, g, w, win);
+        planes.arr[g] = try gemmPlaneOf(s, x, rb, pi, g, w, segs, win);
         planes.made += 1;
         if (keep) |k| {
             k[g] = mlx.mlx_array_new();
@@ -2929,20 +3007,12 @@ fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *c
 }
 
 /// `gemmPlanes` combined into one plane. On the engine each group writes its own rows over the first group's plane, so
-/// one plane is held, never a plane a group and a combine of them (`gemmPlaneOn`); the bytes are the combine's.
-fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
+/// one plane is held, never a plane a group and a combine of them (`singlePlaneGemm`); the bytes are the combine's.
+fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
     if (keep == null and rb.count > 1 and x.isOurs()) {
-        // The first group's plane is made as the others write it, so the groups' GEMMs run side by side.
-        var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
-        errdefer _ = mlx.mlx_array_free(plane);
-        for (1..rb.count) |g| {
-            const next = try gemmPlaneOn(s, x, rb, pi, g, w, win, plane);
-            _ = mlx.mlx_array_free(plane);
-            plane = next;
-        }
-        return plane;
+        return singlePlaneGemm(s, x, rb, pi, w, segs, win);
     }
-    var planes = try gemmPlanes(s, x, rb, pi, w, win, keep);
+    var planes = try gemmPlanes(s, x, rb, pi, w, segs, win, keep);
     defer planes.deinit();
     return combinedPlane(s, &planes, sorted, rb);
 }
@@ -2970,20 +3040,20 @@ const PlaneSource = union(enum) {
     }
 
     /// The gate and up planes of every pool, uncombined. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, w: *const GroupWindows, win: c_int) !GateUp {
+    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !GateUp {
         switch (self) {
             .filled => |f| {
-                var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, win, if (f.early) |e| &e.gate else null);
+                var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, segs, win, if (f.early) |e| &e.gate else null);
                 errdefer gate.deinit();
                 xg.*.?.deinit();
                 xg.* = null;
-                const up = try gemmPlanes(s, xu.*.?, rb, 1, w, win, if (f.early) |e| &e.up else null);
+                const up = try gemmPlanes(s, xu.*.?, rb, 1, w, segs, win, if (f.early) |e| &e.up else null);
                 xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = gate, .up = up };
             },
             .staged => |st| {
-                const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
+                const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, segs, win, st);
                 xg.*.?.deinit();
                 xg.* = null;
                 xu.*.?.deinit();
@@ -2994,20 +3064,20 @@ const PlaneSource = union(enum) {
     }
 
     /// The gate and up planes, each combined into one. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
+    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, sorted: mlx.mlx_array, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
         switch (self) {
             .filled => |f| {
-                const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, win, if (f.early) |e| &e.gate else null);
+                const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, segs, win, if (f.early) |e| &e.gate else null);
                 errdefer _ = mlx.mlx_array_free(g);
                 xg.*.?.deinit();
                 xg.* = null;
-                const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, win, if (f.early) |e| &e.up else null);
+                const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, segs, win, if (f.early) |e| &e.up else null);
                 xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = g, .up = u };
             },
             .staged => |st| {
-                var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
+                var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, segs, win, st);
                 xg.*.?.deinit();
                 xg.* = null;
                 xu.*.?.deinit();
@@ -3092,7 +3162,9 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     }
     defer if (prep0) |*a| a.deinit();
     defer if (prep1) |*a| a.deinit();
-    const gu = try src.gateUpCombined(s, rb, &prep0, &prep1, sw.sorted, &sw.w, win);
+    var segs: WindowSlices = .{};
+    defer segs.deinit();
+    const gu = try src.gateUpCombined(s, rb, &prep0, &prep1, sw.sorted, &sw.w, &segs, win);
     var gu_gate: ?mlx.mlx_array = gu.gate;
     var gu_up: ?mlx.mlx_array = gu.up;
     defer if (gu_gate) |a| {
@@ -3110,7 +3182,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     _ = mlx.mlx_array_free(gu_up.?);
     gu_up = null;
     defer if (mid) |*a| a.deinit();
-    const d = try groupedGemm(s, mid.?, rb, 2, sw.sorted, &sw.w, win, null);
+    const d = try groupedGemm(s, mid.?, rb, 2, sw.sorted, &sw.w, &segs, win, null);
     mid.?.deinit();
     mid = null;
     defer _ = mlx.mlx_array_free(d);
@@ -3474,7 +3546,9 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
         _ = mlx.mlx_array_free(a);
     };
 
-    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, win);
+    var segs: WindowSlices = .{};
+    defer segs.deinit();
+    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, &segs, win);
     var planes_live = true;
     defer if (planes_live) {
         planes.gate.deinit();
@@ -3512,7 +3586,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     smid.?.deinit();
     smid = null;
     defer _ = mlx.mlx_array_free(sd);
-    var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, win, null);
+    var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, &segs, win, null);
     mid.?.deinit();
     mid = null;
     defer dp.deinit();
@@ -3574,7 +3648,7 @@ comptime {
 
 /// The gate and up planes of every pool, rate group by rate group: group `g` is read (`stages.group`), its pools'
 /// planes encoded, and the pass handed to the GPU. The planes are indexed by pool, as `gemmPlanes` returns them.
-fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, w: *const GroupWindows, win: c_int, stages: FillStages) !GateUp {
+fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, stages: FillStages) !GateUp {
     var gate: GroupPlanes = .{};
     var up: GroupPlanes = .{};
     var made: [max_groups]bool = @splat(false);
@@ -3592,11 +3666,11 @@ fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, 
         var n: usize = 0;
         for (0..rb.count) |p| {
             if (rb.origin[p] != group) continue;
-            gate.arr[p] = try gemmPlaneOf(s, xg, rb, 0, p, w, win);
+            gate.arr[p] = try gemmPlaneOf(s, xg, rb, 0, p, w, segs, win);
             errdefer if (!made[p]) {
                 _ = mlx.mlx_array_free(gate.arr[p]);
             };
-            up.arr[p] = try gemmPlaneOf(s, xu, rb, 1, p, w, win);
+            up.arr[p] = try gemmPlaneOf(s, xu, rb, 1, p, w, segs, win);
             made[p] = true;
             pick[n] = gate.arr[p];
             pick[n + 1] = up.arr[p];
@@ -3696,6 +3770,34 @@ pub fn cast(s: mlx.mlx_stream, a: mlx.mlx_array, dtype: mlx.mlx_dtype) !mlx.mlx_
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, a, dtype, s));
     return out;
+}
+
+test "exl3 rate groups: singlePlaneGroupOrder orders descending by experts*rate and ties stably" {
+    const t = std.testing;
+    var rb: Ragged = .{ .count = 3 };
+    rb.experts_of[0] = 64;
+    rb.experts_of[1] = 256;
+    rb.experts_of[2] = 192;
+    rb.rates[0] = .{ 40, 40, 40 };
+    rb.rates[1] = .{ 36, 36, 36 };
+    rb.rates[2] = .{ 32, 32, 32 };
+    var buf: [max_groups]u8 = undefined;
+    try t.expectEqualSlices(u8, &.{ 1, 2, 0 }, singlePlaneGroupOrder(&rb, 0, &buf));
+    // Equal work preserves index order stably.
+    rb.experts_of[0] = 100;
+    rb.experts_of[1] = 100;
+    rb.experts_of[2] = 100;
+    rb.rates[0] = .{ 32, 32, 32 };
+    rb.rates[1] = .{ 32, 32, 32 };
+    rb.rates[2] = .{ 32, 32, 32 };
+    try t.expectEqualSlices(u8, &.{ 0, 1, 2 }, singlePlaneGroupOrder(&rb, 0, &buf));
+    // Same expert count breaks by rate on projection `pi`.
+    rb.rates[0] = .{ 32, 32, 32 };
+    rb.rates[1] = .{ 36, 32, 40 };
+    rb.rates[2] = .{ 32, 40, 40 };
+    try t.expectEqualSlices(u8, &.{ 1, 0, 2 }, singlePlaneGroupOrder(&rb, 0, &buf));
+    try t.expectEqualSlices(u8, &.{ 2, 0, 1 }, singlePlaneGroupOrder(&rb, 1, &buf));
+    try t.expectEqualSlices(u8, &.{ 1, 2, 0 }, singlePlaneGroupOrder(&rb, 2, &buf));
 }
 
 test "exl3 rate groups: prefillReduceTo rejects out-of-range topk on non-fast path" {

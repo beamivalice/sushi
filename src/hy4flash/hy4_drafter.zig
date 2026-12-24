@@ -45,13 +45,14 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 }
 
 pub const group_resident: group_policy.CostPriors = .{
-    .base_ms = 17.5,
-    .row_ms = 1.0,
+    .base_ms = 20.0,
+    .row_ms = 0.7,
     .draft_ms = 3.2,
     .cliff_rows = 16,
-    .outlier_cap_mult = 2.0,
-    // Probability that a given expert remains untouched by another top-16 row.
-    .moe_row_decay = 496.0 / 512.0,
+    .outlier_cap_mult = 1.5,
+    .plain_row_drift = 0.08,
+    // Both allocation and template scoring charge a flat row price. Fit that same slope.
+    .moe_row_decay = 1.0,
 };
 
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
@@ -179,11 +180,19 @@ test "hy4 resident wide verify learns a cliff without repricing sixteen rows" {
     try std.testing.expect(cost.expectedMs(8, 17) > narrow + 1);
 }
 
-test "hy4 grouped resident recovers stale narrow prices after sixteen plain ticks" {
+test "hy4 grouped resident reprices stale rows after one gain probe interval" {
     var cost = group_policy.GroupCost.forLoad(@import("hy4_sched.zig").group_cost_policy, true);
-    cost.row_ms = 3;
-    for (0..15) |_| cost.observePlainWithFillOptDrift(8, 26, null, false);
-    try std.testing.expectEqual(@as(f64, 3), cost.row_ms);
-    cost.observePlainWithFillOptDrift(8, 26, null, false);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.84), cost.row_ms, 1e-9);
+    const interval = group_policy.GroupSchedState.plain_gain_probe_interval;
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    const probs: [8][]const f32 = @splat(&.{ 0.75, 0.75, 0.75 });
+    var widths: [8]usize = undefined;
+    cost.row_ms = 3.1;
+    for (0..interval - 1) |_| cost.observePlainWithFillOptDrift(8, 32, null, false);
+    try std.testing.expectEqual(@as(f64, 3.1), cost.row_ms);
+    group_policy.allocateGroupWidths(8, 32, cost.plainAt(8), cost.row_ms, &mins, &maxs, &probs, &widths);
+    try std.testing.expectEqual(mins, widths);
+    cost.observePlainWithFillOptDrift(8, 32, null, false);
+    group_policy.allocateGroupWidths(8, 32, cost.plainAt(8), cost.row_ms, &mins, &maxs, &probs, &widths);
+    for (widths) |width| try std.testing.expect(width >= 2);
 }

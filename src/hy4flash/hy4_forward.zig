@@ -2081,18 +2081,16 @@ const PrefillInput = struct {
     x: Arr,
     bf: ?Arr = null,
 
+    const min_rows = 64;
+
     fn project(self: *PrefillInput, o: *Ops, w: Arr, span: ?c_int) !Arr {
         const ws = api.getShape(w);
-        if (api.getShape(self.x)[0] >= 64 and api.dtype(w) == .bfloat16 and
-            @rem(ws[0], 64) == 0 and @rem(ws[1], 64) == 0 and api.streamIsGpu(o.s) and
+        if (router_pf_nax.layoutOk(@intCast(api.getShape(self.x)[0]), ws[1], ws[0], min_rows) and
+            api.dtype(w) == .bfloat16 and api.streamIsGpu(o.s) and
             router_pf_nax.enabled() and router_pf_nax.naxHardwareAvailable())
         {
-            const exact = api.engine.exactF32();
-            exact.end();
-            if (!exact.was) {
-                if (self.bf == null) self.bf = try o.cast(self.x, .bfloat16);
-                if (try router_pf_nax.matmulRowMajor(o.s, self.bf.?, w, 64)) |y| return o.own(y);
-            }
+            if (self.bf == null) self.bf = try o.cast(self.x, .bfloat16);
+            if (try router_pf_nax.matmulRowMajor(o.s, self.bf.?, w, min_rows)) |y| return o.own(y);
         }
         return if (span) |n| linearF32Spans(o, self.x, w, n) else linearF32(o, self.x, w);
     }
@@ -2381,4 +2379,31 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
         dsums[c] = try o.reduce(kq, -1, false, true);
     }
     return o.own(try hy4_engram_gate.delta(o.s, h, v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
+}
+
+test "hy4 prefill projections dispatch NAX inside the layer exact scope at 64 rows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    if (!router_pf_nax.naxHardwareAvailable()) return error.SkipZigTest;
+    const prev = router_pf_nax.setOverride(true);
+    defer _ = router_pf_nax.setOverride(prev);
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const w = try o.zeros(&.{ 64, 64 }, .bfloat16);
+    const hw = try o.zeros(&.{ 16, 64 }, .bfloat16);
+    const before = router_pf_nax.callCount();
+    var short = PrefillInput{ .x = try o.zeros(&.{ 63, 64 }, .float32) };
+    _ = try short.project(&o, w, null);
+    try std.testing.expectEqual(before, router_pf_nax.callCount());
+    var wide = PrefillInput{ .x = try o.zeros(&.{ 64, 64 }, .float32) };
+    _ = try wide.project(&o, w, null);
+    _ = try wide.project(&o, hw, 32);
+    try std.testing.expectEqual(before + 2, router_pf_nax.callCount());
 }

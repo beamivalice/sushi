@@ -1,5 +1,7 @@
-//! Four 32x32 simdgroups share a BF16 activation panel. Weights stay in their
+//! Four 64x32 simdgroups share a BF16 activation panel. Weights stay in their
 //! stored orientation and each simdgroup streams its own columns directly from kv_b.
+pub const tile_rows = 64;
+
 pub const header: [:0]const u8 =
     \\#include <metal_tensor>
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -23,10 +25,9 @@ const value =
     \\
 ;
 
-const setup =
+const setup = @import("std").fmt.comptimePrint("constexpr int M = {d}, BN = 128, BK = 32;\n", .{tile_rows}) ++
     \\using B = bfloat16_t;
     \\using B4 = metal::vec<B, 4>;
-    \\constexpr int M = 32, BN = 128, BK = 32;
     \\const int sg = int(simdgroup_index_in_threadgroup);
     \\const int tid = int(thread_index_in_threadgroup);
     \\const int h = int(threadgroup_position_in_grid.z);
@@ -52,7 +53,7 @@ const product =
     \\const int col = (tid & 7) * 4;
     \\for (int k = 0; k < K; k += BK) {
     \\  #pragma clang loop unroll(full)
-    \\  for (int j = 0; j < 2; ++j) {
+    \\  for (int j = 0; j < M / 16; ++j) {
     \\    const int r = (tid >> 3) + j * 16;
     \\    float4 a(0.f);
     \\    if (m0 + r < R) {

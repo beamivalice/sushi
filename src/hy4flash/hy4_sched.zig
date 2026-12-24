@@ -63,7 +63,7 @@ const SchedSpec = struct {
         .plain_row_drift = 0.02,
         .require_measured_plain = true,
         .guard_sparse_verify = true,
-        .stale_plain_rounds = 16,
+        .stale_plain_rounds = group_policy.GroupSchedState.plain_gain_probe_interval,
         .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
     };
 

@@ -813,21 +813,18 @@ const Wave = struct {
         w.offset += (slot.t - cut) * width;
     }
 
-    fn launch(w: *Wave, o: *Ops, slots: usize, count: c_int, q: Arr, qp: Arr, sinks: Arr, fresh: ?Planes, window: c_int, dst: Arr) !Arr {
+    fn launch(w: *Wave, o: *Ops, slots: usize, count: c_int, meta: Arr, q: Arr, qp: Arr, sinks: Arr, fresh: ?Planes, window: c_int, dst: Arr) !Arr {
         const kv8 = w.caches[0].scales != null;
         const ring = fresh != null;
         const shape = api.getShape(q);
-        const meta = try o.own(try api.newData(&w.meta, &.{joined_msl.Meta.words(count)}, .int32));
         var ins: [30]Arr = undefined;
         ins[0] = q;
         ins[1] = meta;
         ins[2] = sinks;
         var at: usize = 3;
         if (fresh) |f| {
-            if (!kv8) {
-                ins[at] = qp;
-                at += 1;
-            }
+            ins[at] = qp;
+            at += 1;
             ins[at] = f.c;
             at += 1;
             if (f.scales) |sc| {
@@ -851,7 +848,7 @@ const Wave = struct {
             };
             at = 6;
         }
-        for (0..joined_msl.wave) |i| {
+        for (0..if (ring and kv8) joined_msl.ring_wave else joined_msl.wave) |i| {
             const p = w.caches[@min(i, slots - 1)];
             ins[at] = p.c;
             ins[at + 1] = p.pe;
@@ -900,12 +897,10 @@ noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: 
     const qp = proj.q_pe_rows.?;
     // A one-token write only evicts a key outside its own window. It can
     // read the committed cache through the same bindings as a dense prefix.
-    const committed = keys == null and api.getShape(ql)[0] == batch.len and kv.scheme != .off and
+    const committed = batch.len < joined_msl.ring_wave and keys == null and api.getShape(ql)[0] == batch.len and kv.scheme != .off and
         hy4_latent.appendFits(self.s, 1, 512, 64, kv.group_size, kv.bits, window);
     const ring = keys == null and !committed;
-    // Pack Q only where three cache planes per slot and three fresh planes
-    // would otherwise exceed Metal's 31 bindings.
-    const q = if (ring and kv.scheme != .off) try work.concat(&.{ ql, qp }, 2) else ql;
+    const wave_size = if (ring and kv.scheme != .off) joined_msl.ring_wave else joined_msl.wave;
     const fresh = if (ring) try hy4_kv.freshRows(kv, &work, &work, proj.c, proj.k_pe) else null;
     var slots: [16]JoinedSlot = undefined;
     var total: c_int = 0;
@@ -917,10 +912,10 @@ noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: 
     var dst: Arr = none;
     errdefer api.free(dst);
     var base: usize = 0;
-    while (base < batch.len) : (base += joined_msl.wave) {
+    while (base < batch.len) : (base += wave_size) {
         var hold: Ops = .{ .s = self.s };
         defer hold.deinit();
-        const run = slots[base..@min(batch.len, base + joined_msl.wave)];
+        const run = slots[base..@min(batch.len, base + wave_size)];
         var wave: Wave = .{ .meta = .{ .offset = run[0].start, .total = total } };
         var count: usize = 0;
         for (run, 0..) |slot, i| {
@@ -941,12 +936,39 @@ noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: 
             } else try wave.prepareSparse(self, &hold, l, slot, i, rows, proj, keys.?, iq.?, hw.?);
             count += rows.len;
         }
-        const out = try wave.launch(&hold, run.len, @intCast(count), q, qp, self.layers[l].attn.sinks, if (fresh) |*f| Planes.from(f) else null, window, dst);
+        const meta = try hold.own(try api.newData(&wave.meta, &.{joined_msl.Meta.words(@intCast(count))}, .int32));
+        const out = try wave.launch(&hold, run.len, @intCast(count), meta, ql, qp, self.layers[l].attn.sinks, if (fresh) |*f| Planes.from(f) else null, window, dst);
         api.free(dst);
         dst = out;
+        // A later verify row can evict a key still visible to an earlier one.
+        if (fresh) |f| try storeWave(self, l, run, f, meta, @intCast(count), window);
     }
-    // A later verify row can evict a key still visible to an earlier one.
-    if (fresh) |f| for (slots[0..batch.len]) |slot| {
+    const result = dst;
+    dst = none;
+    // The joined value projection accepts a row-major view and consumes its transpose.
+    return o.transpose(try o.own(result), &.{ 1, 0, 2 });
+}
+
+var copy_ring_kernel: ?api.Kernel = null;
+
+fn storeWave(self: *Model, l: usize, run: []const JoinedSlot, f: hy4_kv.LayerState, meta: Arr, count: c_int, window: c_int) !void {
+    if (f.c_scales != null and for (run) |slot| {
+        if (slot.t > window or slot.req.state[l].c == null) break false;
+    } else true) {
+        if (copy_ring_kernel == null) copy_ring_kernel = try api.createKernel(joined_msl.copy_name, joined_msl.copy_inputs, joined_msl.copy_outputs, joined_msl.copy_source, "", true, false);
+        var cfg: api.KernelConfig = .{ .grid = .{ 128, count, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addTemplate("W", .{ .int = window });
+        var dsts: [joined_msl.copy_outputs.len]Arr = undefined;
+        for (0..joined_msl.ring_wave) |i| {
+            const st = &run[@min(i, run.len - 1)].req.state[l];
+            dsts[3 * i ..][0..3].* = .{ st.c.?, st.c_scales.?, st.k_pe.? };
+        }
+        for (dsts) |dst| try cfg.addOutput(api.getShape(dst), api.dtype(dst));
+        try api.launchInPlace(copy_ring_kernel.?, &.{ f.c.?, f.c_scales.?, f.k_pe.?, meta }, &cfg, &dsts);
+        for (run) |slot| slot.req.state[l].ring = slot.p0 + slot.t;
+        return;
+    }
+    for (run) |slot| {
         var row: Ops = .{ .s = self.s };
         defer row.deinit();
         const end = slot.start + slot.t;
@@ -961,9 +983,5 @@ noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: 
             }
             try hy4_kv.writeRing(self.s, self.config.window, st, &part, slot.p0, slot.t);
         }
-    };
-    const result = dst;
-    dst = none;
-    // The joined value projection accepts a row-major view and consumes its transpose.
-    return o.transpose(try o.own(result), &.{ 1, 0, 2 });
+    }
 }

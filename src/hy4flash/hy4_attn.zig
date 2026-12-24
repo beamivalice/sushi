@@ -1,8 +1,8 @@
 //! Hy4-Flash's prefill attention core in one launch a span: the absorbed query's scores over a row's keys, the sink
 //! softmax and the value sum, on the matrix units. A row's keys are a range of a key array (a sliding window, or every
 //! key below the selection threshold) or the rows it picked from the layer's store, read where they lie: no gathered or
-//! widened copy of them is made. The scores take the f32 query as three bf16 parts (f32's range and 24 bits), the value
-//! sum the softmax weights P (in [0, 1]) as two; the keys are bf16, so exact; the softmax and the sums stay f32.
+//! widened copy of them is made. Wide NAX prefill uses one pass each for Q and P, sharing range keys between adjacent
+//! queries. Short NAX spans retain three bf16 parts for Q and two for P. Softmax and accumulation stay f32.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const metal_def = @import("../metal_def.zig");
@@ -118,7 +118,28 @@ pub fn applies(s: api.Stream, q: Query, keys: Keys, sinks: Arr) bool {
 /// The launches made, a test's count of who reaches the core.
 pub var launched: u64 = 0;
 
-const Key = struct { kind: Kind, nax: bool, heads: c_int, rows: c_int, latent: c_int, rope: c_int };
+const Key = struct {
+    kind: Kind,
+    nax: bool,
+    heads: c_int,
+    rows: c_int,
+    latent: c_int,
+    rope: c_int,
+
+    fn singlePass(k: Key) bool {
+        // Hy4 scopes the whole layer to exactF32, including wide prefill. Specialize this
+        // product by span geometry so decode, verify and short tails keep their precision.
+        return k.nax and k.latent == 512 and k.rope == 64 and k.rows >= 64;
+    }
+
+    fn queryTile(k: Key) c_int {
+        return if (k.kind == .range and k.singlePass()) 2 else 1;
+    }
+
+    fn groupsY(k: Key) c_int {
+        return @divTrunc(k.rows - 1, k.queryTile()) + 1;
+    }
+};
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
@@ -130,10 +151,14 @@ fn build(k: Key) !kcfg.Config {
     try cfg.addOutput(&.{ k.heads, k.rows, k.latent }, .float32);
     // The softmax runs 16 threads a head of the block, so a narrow latent's few simdgroups are joined by idle ones.
     const threads = @max(nsg * 32, hb * 16);
-    cfg.grid = .{ blocks * threads, k.rows, 1 };
+    cfg.grid = .{ blocks * threads, k.groupsY(), 1 };
     cfg.group = .{ threads, 1, 1 };
     for ([_]struct { []const u8, c_int }{ .{ "L", k.latent }, .{ "R", k.rope }, .{ "HB", hb }, .{ "KT", tile_k }, .{ "NSG", nsg } }) |t|
         try cfg.addTemplate(t[0], .{ .int = t[1] });
+    if (k.nax) switch (k.kind) {
+        .range => try cfg.addTemplate("BQ", .{ .int = k.queryTile() }),
+        .picks => try cfg.addTemplate("SINGLE", .{ .boolean = k.singlePass() }),
+    };
     return cfg;
 }
 
@@ -1056,5 +1081,68 @@ test "splithunt3: hy4 attn NAX and SIMD must guard non-finite +Inf sink instead 
         const simd = device.withProfile(device.simdOnly());
         defer simd.end();
         try runCheck(es);
+    }
+}
+
+test "hy4 attn wide NAX prefill pairs range rows only and covers the odd tail" {
+    var k: Key = .{ .kind = .range, .nax = true, .heads = 64, .rows = 257, .latent = 512, .rope = 64 };
+    try testing.expect(k.singlePass());
+    try testing.expectEqual(129, k.groupsY());
+    k.kind = .picks;
+    try testing.expect(k.singlePass());
+    try testing.expectEqual(257, k.groupsY());
+    k.nax = false;
+    try testing.expect(!k.singlePass());
+    k.nax = true;
+    k.rows = 8;
+    try testing.expect(!k.singlePass());
+}
+
+test "hy4 attn wide NAX: sliding and picked one-hot values isolate both window edges and the sink" {
+    try api.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const t = 65;
+    const w = 32;
+    const n = t + w - 1;
+    var prng = std.Random.DefaultPrng.init(0x65ab);
+    const x = try Host.init(prng.random(), 2, 512, 64, t + 1, n, 1, false);
+    defer x.deinit();
+    for ([_][]f32{ x.ql, x.qp, x.kc, x.kp, x.sinks }) |v| @memset(v, 0);
+    for (0..n) |j| x.kc[j * 512 + j] = 1;
+    var ids: [t * (w + 1)]u32 = @splat(0xffff_ffff);
+    var keep: [ids.len]bool = @splat(false);
+    for (0..t) |i| {
+        x.ql[(i + 1) * 512 + i + w - 1] = 1;
+        for (0..w) |j| {
+            const slot = i * (w + 1) + j + 1;
+            ids[slot] = @intCast(i + j);
+            keep[slot] = true;
+        }
+    }
+    const a = try x.arrays(&o, true);
+    const rows = try o.own(try api.newData(&ids, &.{ t, w + 1 }, .uint32));
+    const mask = try o.own(try api.newData(&keep, &.{ t, w + 1 }, .bool_));
+    const dense = try o.own(try range(es, a.q, a.keys, a.sinks, std.math.ln2, w - 1, w, 1, t));
+    const sparse = try o.own(try picks(es, a.q, a.keys, rows, mask, a.sinks, std.math.ln2, 1));
+    try api.evalAll(&.{ dense, sparse });
+    // Head zero doubles the newest key. Head one is uniform. Both include a unit sink.
+    for ([_]Arr{ dense, sparse }) |result| {
+        const data = try api.data(f32, result);
+        for (0..t) |i| for (0..n) |j| {
+            const weight: f32 = if (j < i or j >= i + w) 0 else if (j == i + w - 1) 2 else 1;
+            try testing.expectApproxEqAbs(weight / (w + 2), data[i * 512 + j], 1e-6);
+            const uniform: f32 = if (j >= i and j < i + w) 1 else 0;
+            try testing.expectApproxEqAbs(uniform / (w + 1), data[(t + i) * 512 + j], 1e-6);
+        };
     }
 }
