@@ -72,14 +72,26 @@ pub fn probeDraftDir(io: std.Io, allocator: std.mem.Allocator, draft_dir: []cons
     }.get;
 
     const bs = (if (dc_obj) |o| getU32(o, "block_size") else null) orelse getU32(root, "block_size") orelse return null;
-    const tap_count: u32 = blk: {
-        const tv = (if (dc_obj) |o| o.get("target_layer_ids") else null) orelse root.get("target_layer_ids") orelse return null;
-        if (tv != .array or tv.array.items.len == 0 or tv.array.items.len > types.max_tap_layers) return null;
-        break :blk @intCast(tv.array.items.len);
-    };
-    _ = tap_count;
+    if (root.get("is_causal")) |ic| {
+        if (ic == .bool and ic.bool) return null;
+    }
+    const tv = (if (dc_obj) |o| o.get("target_layer_ids") else null) orelse root.get("target_layer_ids") orelse return null;
+    if (tv != .array or tv.array.items.len == 0 or tv.array.items.len > types.max_tap_layers) return null;
+    var prev_lid: ?u32 = null;
+    for (tv.array.items) |elem| {
+        if (elem != .integer) return null;
+        const lid = std.math.cast(u32, elem.integer) orelse return null;
+        if (prev_lid) |p| if (lid <= p) return null;
+        prev_lid = lid;
+    }
     const has_mask = (if (dc_obj) |o| o.get("mask_token_id") != null else false) or root.get("mask_token_id") != null;
-    if (bs < 2 or !has_mask) return null;
+    if (bs < 2 or bs > types.dflash2_max_block or !has_mask) return null;
+
+    const num_layers = getU32(root, "num_hidden_layers") orelse 5;
+    const num_kv_heads = getU32(root, "num_key_value_heads") orelse getU32(root, "num_attention_heads") orelse 8;
+    const head_dim = getU32(root, "head_dim") orelse 128;
+    const sliding_window = getU32(root, "sliding_window") orelse 0;
+    if (num_layers == 0 or num_kv_heads == 0 or head_dim < 4 or head_dim > 128 or head_dim % 4 != 0 or sliding_window == 1) return null;
 
     const probed = probeSafetensorsInfo(io, allocator, draft_dir) orelse return null;
     var elem_bytes: u8 = probed.elem_bytes;
@@ -90,10 +102,10 @@ pub fn probeDraftDir(io: std.Io, allocator: std.mem.Allocator, draft_dir: []cons
 
     return .{
         .enabled = true,
-        .num_layers = getU32(root, "num_hidden_layers") orelse 5,
-        .num_kv_heads = getU32(root, "num_key_value_heads") orelse getU32(root, "num_attention_heads") orelse 8,
-        .head_dim = getU32(root, "head_dim") orelse 128,
-        .sliding_window = getU32(root, "sliding_window") orelse 0,
+        .num_layers = num_layers,
+        .num_kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .sliding_window = sliding_window,
         .block_size = bs,
         .elem_bytes = elem_bytes,
         .weight_bytes = probed.weight_bytes,
@@ -105,22 +117,38 @@ const SafetensorsProbe = struct {
     elem_bytes: u8,
 };
 
+fn isSafeShardName(name: []const u8) bool {
+    if (name.len == 0 or !std.mem.endsWith(u8, name, ".safetensors")) return false;
+    if (std.mem.indexOfAny(u8, name, "/\\") != null) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    return true;
+}
+
+fn probeOneShard(io: std.Io, aa: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, total: *u64, elem_bytes: *u8) bool {
+    const file = dir.openFile(io, name, .{}) catch return false;
+    defer file.close(io);
+    const hdr = safetensors.readHeaderFile(io, aa, file) catch return false;
+    for (hdr.entries) |e| {
+        total.* +|= e.nbytes;
+        if (elem_bytes.* == 0 and (std.mem.eql(u8, e.key, "hidden_norm.weight") or std.mem.eql(u8, e.key, "encoder.output_norm_enc.weight"))) {
+            elem_bytes.* = if (e.wire_dtype == .f32) 4 else 2;
+        }
+    }
+    return true;
+}
+
 fn probeSafetensorsInfo(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?SafetensorsProbe {
     var total: u64 = 0;
-    var found_any = false;
     var elem_bytes: u8 = 0;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
-    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return null;
+    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return null;
     defer dir.close(io);
-    var it = dir.iterate();
-    while (true) {
-        const entry = (it.next(io) catch return null) orelse break;
-        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        found_any = true;
-        const file = dir.openFile(io, entry.name, .{}) catch return null;
+
+    // Mirror `glimmer_dflash2.zig:loadDirTensors` exactly: single `model.safetensors` first,
+    // else only the shards named in `model.safetensors.index.json` (never billing stray shards).
+    if (dir.openFile(io, "model.safetensors", .{})) |file| {
         defer file.close(io);
         const hdr = safetensors.readHeaderFile(io, aa, file) catch return null;
         for (hdr.entries) |e| {
@@ -129,6 +157,26 @@ fn probeSafetensorsInfo(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
                 elem_bytes = if (e.wire_dtype == .f32) 4 else 2;
             }
         }
+        return if (total > 0) .{ .weight_bytes = total, .elem_bytes = elem_bytes } else null;
+    } else |_| {}
+
+    const raw_idx = dir.readFileAlloc(io, "model.safetensors.index.json", aa, .limited(16 << 20)) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, aa, raw_idx, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const wm = parsed.value.object.get("weight_map") orelse return null;
+    if (wm != .object) return null;
+
+    var seen = std.StringHashMap(void).init(aa);
+    var found_any = false;
+    for (wm.object.values()) |val| {
+        if (val != .string) return null;
+        const fname = val.string;
+        if (!isSafeShardName(fname)) return null;
+        if (seen.contains(fname)) continue;
+        seen.put(fname, {}) catch return null;
+        found_any = true;
+        if (!probeOneShard(io, aa, dir, fname, &total, &elem_bytes)) return null;
     }
     if (!found_any or total == 0) return null;
     return .{ .weight_bytes = total, .elem_bytes = elem_bytes };
@@ -220,13 +268,21 @@ pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms 
 pub fn requestBill(config: *const ModelConfig, prompt: u64, max_tokens: u32, kv_bits: u64, chunk: u64, _: WarmPrefix) ?u64 {
     const c = Config.ofPtr(config) orelse return null;
     const seq = prompt +| @as(u64, max_tokens);
-    const fwd_rows = @min(@max(chunk, 1), @max(prompt, 1));
-    return stateBytesFor(c, kv_bits, seq) +| globalGrowthCopyBytes(c, kv_bits, seq) +| logitsBytes(c, verifyLogitsRows(c)) +| prefillScratchBytesFor(c, fwd_rows);
+    const v_rows = verifyLogitsRows(c);
+    const fwd_rows = @max(@min(@max(chunk, 1), @max(prompt, 1)), v_rows);
+    return stateBytesFor(c, kv_bits, seq) +| globalGrowthCopyBytes(c, kv_bits, seq) +| logitsBytes(c, v_rows) +| prefillScratchBytesFor(c, fwd_rows);
 }
 
-pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
+pub fn loadWarmup(config: *const ModelConfig, mtp_on: bool) ?u64 {
     const c = Config.ofPtr(config) orelse return null;
-    return stateBytesFor(c, 8, 16) +| logitsBytes(c, verifyLogitsRows(c)) +| prefillScratchBytesFor(c, 16);
+    var eff = c.*;
+    if (!mtp_on) {
+        eff.dflash2.enabled = false;
+        eff.dflash2.weight_bytes = 0;
+    }
+    const kv_mode = types.GlobalKvMode.ofModelConfig(config) orelse .sym_i8_gs16;
+    const kv_bits = kv_mode.toKvBits();
+    return stateBytesFor(&eff, kv_bits, 16) +| logitsBytes(&eff, verifyLogitsRows(&eff)) +| prefillScratchBytesFor(&eff, 16);
 }
 
 /// Byte budget one prefill forward's transient may claim before stepping the chunk down
@@ -347,4 +403,85 @@ test "glimmer_bill: prefillChunkCap returns byte budget (warm admission + KV saf
     try std.testing.expectEqual(@as(u64, 8 * gib), prefillChunkCap(&mc, 32 * gib, 16 * gib, 2 * gib, 0).?);
     // Tight KV: ceiling=20G, active=16G, kv=3G -> free=4G, share=2G, ctx_bar=0.5G -> 512 MiB.
     try std.testing.expectEqual(@as(u64, 512 << 20), prefillChunkCap(&mc, 20 * gib, 16 * gib, 3 * gib, 0).?);
+}
+
+test "glimmer_bill: probeDraftDir honors index shards, ignores stray shards, rejects causal/oversized blocks, and bills short-prompt verify + warmup kv/mtp" {
+    const io = std.testing.io;
+    const al = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const makeSt = struct {
+        fn build(hdr_json: []const u8, payload_len: usize, buf: []u8) []const u8 {
+            std.mem.writeInt(u64, buf[0..8], hdr_json.len, .little);
+            @memcpy(buf[8..][0..hdr_json.len], hdr_json);
+            @memset(buf[8 + hdr_json.len ..][0..payload_len], 0);
+            return buf[0 .. 8 + hdr_json.len + payload_len];
+        }
+    }.build;
+
+    var st1: [256]u8 = undefined;
+    var st2: [256]u8 = undefined;
+    const shard1 = makeSt("{\"hidden_norm.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]}}", 8, &st1);
+    const stray = makeSt("{\"stray.weight\":{\"dtype\":\"BF16\",\"shape\":[64],\"data_offsets\":[0,128]}}", 128, &st2);
+
+    // 1. Indexed draft dir with stray shard must bill ONLY indexed shards (8 B, not 136 B).
+    try tmp.dir.createDirPath(io, "indexed");
+    try tmp.dir.writeFile(io, .{ .sub_path = "indexed/model-00001-of-00001.safetensors", .data = shard1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "indexed/stray.safetensors", .data = stray });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "indexed/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"hidden_norm.weight\":\"model-00001-of-00001.safetensors\"}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "indexed/config.json",
+        .data = "{\"num_hidden_layers\":5,\"num_key_value_heads\":8,\"head_dim\":128,\"sliding_window\":2048,\"dflash_config\":{\"block_size\":16,\"mask_token_id\":201818,\"target_layer_ids\":[1,13,25,37,49]}}",
+    });
+    const indexed_path = try tmp.dir.realPathFileAlloc(io, "indexed", al);
+    defer al.free(indexed_path);
+    const idx_meta = probeDraftDir(io, al, indexed_path) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 8), idx_meta.weight_bytes);
+
+    // 2. Unindexed non-standard filename (which loadDirTensors cannot load) must fail closed (null).
+    try tmp.dir.createDirPath(io, "unindexed");
+    try tmp.dir.writeFile(io, .{ .sub_path = "unindexed/custom.safetensors", .data = shard1 });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "unindexed/config.json",
+        .data = "{\"num_hidden_layers\":5,\"num_key_value_heads\":8,\"head_dim\":128,\"sliding_window\":2048,\"dflash_config\":{\"block_size\":16,\"mask_token_id\":201818,\"target_layer_ids\":[1,13,25,37,49]}}",
+    });
+    const unindexed_path = try tmp.dir.realPathFileAlloc(io, "unindexed", al);
+    defer al.free(unindexed_path);
+    try std.testing.expect(probeDraftDir(io, al, unindexed_path) == null);
+
+    // 3. Causal config or block_size > 16 must fail closed (null).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "indexed/config.json",
+        .data = "{\"is_causal\":true,\"num_hidden_layers\":5,\"num_key_value_heads\":8,\"head_dim\":128,\"dflash_config\":{\"block_size\":16,\"mask_token_id\":201818,\"target_layer_ids\":[1]}}",
+    });
+    try std.testing.expect(probeDraftDir(io, al, indexed_path) == null);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "indexed/config.json",
+        .data = "{\"num_hidden_layers\":5,\"num_key_value_heads\":8,\"head_dim\":128,\"dflash_config\":{\"block_size\":32,\"mask_token_id\":201818,\"target_layer_ids\":[1]}}",
+    });
+    try std.testing.expect(probeDraftDir(io, al, indexed_path) == null);
+
+    // 4. Short prompt (< block_size) with DFlash-2 enabled must bill verifyBlock's block_size rows;
+    //    loadWarmup must honor both mtp_on=false and configured BF16 (--kv-quant 16).
+    const fixtures = @import("glimmer_fixtures.zig");
+    var c = try Config.parseJsonText(al, fixtures.config);
+    c.dflash2.enabled = true;
+    c.dflash2.block_size = 16;
+    var mc: ModelConfig = .{};
+    c.applyToModelConfig(&mc);
+    const req_short = requestBill(&mc, 4, 32, 8, 4096, .{}).?;
+    const want_short = stateBytesFor(&c, 8, 36) +| globalGrowthCopyBytes(&c, 8, 36) +| logitsBytes(&c, 16) +| prefillScratchBytesFor(&c, 16);
+    try std.testing.expectEqual(want_short, req_short);
+
+    const wu_mtp_i8 = loadWarmup(&mc, true).?;
+    const wu_nomtp_i8 = loadWarmup(&mc, false).?;
+    try std.testing.expect(wu_mtp_i8 > wu_nomtp_i8);
+    mc.overrides.kv_quant = .dense;
+    const wu_nomtp_bf16 = loadWarmup(&mc, false).?;
+    try std.testing.expect(wu_nomtp_bf16 > wu_nomtp_i8);
 }

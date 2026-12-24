@@ -48,11 +48,24 @@ pub const think_rank: u8 = 4;
 pub const think_help = "Muse-Glimmer-1.5 low|medium|high|xhigh (default xhigh);\n";
 pub const think_refusal = "Muse-Glimmer-1.5 supports low, medium, high and xhigh reasoning effort. Thinking cannot be disabled.";
 
+pub fn refusal(_: *const ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+    if (use.qwen_gdn_16) return "--qwen-gdn has no effect on muse_glimmer: it has no GatedDeltaNet layers; drop the flag";
+    if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on muse_glimmer: its DFlash-2 drafter keeps its own BF16 rings; drop the flag";
+    return null;
+}
+
 pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
+    const mtp_choice = @import("../model_settings.zig").MtpChoice.resolve(
+        @import("../runtime_state.zig").shared().configured_mtp,
+        config.overrides.mtp,
+        true,
+    );
+    if (!mtp_choice.on) return null;
     const g_cfg = @import("glimmer_config.zig");
     const c = g_cfg.Config.ofPtr(config) orelse return null;
     if (!c.dflash2.enabled and draftModelDir() == null) return null;
-    const max_d: u32 = if (c.dflash2.block_size >= 2) c.dflash2.block_size - 1 else @intCast(types.dflash2_max_drafts);
+    const raw_d: u32 = if (c.dflash2.block_size >= 2) c.dflash2.block_size - 1 else @intCast(types.dflash2_max_drafts);
+    const max_d: u32 = @min(raw_d, @as(u32, types.dflash2_max_drafts));
     return .{ .max_depth = max_d, .label = "muse_glimmer's DFlash-2 block" };
 }
 
@@ -96,4 +109,32 @@ test "glimmer_flags: admits sym_i8_gs16 (8), BF16 (16/off), and kv4 (4), refuses
     try std.testing.expectEqualStrings("/models/glimmer-assistant", draftModelDir().?);
     clearDraftModel();
     try std.testing.expect(draftModelDir() == null);
+}
+
+test "glimmer_flags: refuses unsupported qwen-gdn / mtp-head-kv-quant and honors --no-mtp & max draft clamp in mtpDepthCap" {
+    const g_cfg = @import("glimmer_config.zig");
+    const runtime_state = @import("../runtime_state.zig");
+    const saved_mtp = runtime_state.shared().configured_mtp;
+    defer runtime_state.shared().configured_mtp = saved_mtp;
+    defer clearDraftModel();
+
+    var mc: ModelConfig = .{ .model_type = "muse_glimmer" };
+    var gc: g_cfg.Config = .{};
+    gc.dflash2.enabled = true;
+    gc.dflash2.block_size = 32; // exceeds max_verify_rows (16) -> must clamp to 15 drafts
+    g_cfg.Config.set(&mc, gc);
+
+    runtime_state.shared().configured_mtp = null;
+    try std.testing.expectEqual(@as(u32, 15), mtpDepthCap(&mc).?.max_depth);
+
+    // --no-mtp disables DFlash-2 depth cap.
+    runtime_state.shared().configured_mtp = false;
+    try std.testing.expect(mtpDepthCap(&mc) == null);
+    runtime_state.shared().configured_mtp = null;
+    mc.overrides.mtp = false;
+    try std.testing.expect(mtpDepthCap(&mc) == null);
+
+    // Unsupported flags refused by name.
+    try std.testing.expect(flags.archFlagRefusal(&mc, .{ .qwen_gdn_16 = true }) != null);
+    try std.testing.expect(flags.archFlagRefusal(&mc, .{ .mtp_head_kv_quant = true }) != null);
 }

@@ -63,6 +63,43 @@ pub fn expertStream(_: *const Config) ac.ExpertStreamTraits {
 }
 
 pub const memory_bill = struct {
+    pub const OptionState = struct {
+        draft_model: ?[]const u8 = null,
+    };
+
+    pub fn parseFlag(state: *OptionState, args: []const []const u8, i: *usize) ?@import("../arch/memory_bill.zig").FlagParseResult {
+        const a = args[i.*];
+        if (!std.mem.eql(u8, a, "--draft-model")) return null;
+        if (!@import("../flag_value.zig").follows(args, i.*)) {
+            return .{ .err = .{ .code = .missing_value, .flag = a, .detail = "expected path to a Muse-Glimmer-1.5 DFlash-2 assistant directory" } };
+        }
+        i.* += 1;
+        const val = args[i.*];
+        if (val.len == 0) {
+            return .{ .err = .{ .code = .bad_value, .flag = a, .detail = "expected path to a Muse-Glimmer-1.5 DFlash-2 assistant directory" } };
+        }
+        state.draft_model = val;
+        return .consumed;
+    }
+
+    pub fn applyConfig(state: OptionState, config: *Config) void {
+        const dir = state.draft_model orelse return;
+        const c = OwnConfig.ofMut(config) orelse return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (bill.probeDraftDir(io, std.heap.c_allocator, dir)) |meta| {
+            c.dflash2 = meta;
+        }
+    }
+
+    pub fn hasMtpTensorsForConfig(config: *const Config, _: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+        const c = OwnConfig.ofPtr(config) orelse return false;
+        return c.dflash2.enabled;
+    }
+
+    pub fn disableDrafter(config: *Config) void {
+        if (OwnConfig.ofMut(config)) |c| c.dflash2 = .{};
+    }
+
     pub const catalogResidentSplit = load.catalogResidentSplit;
 };
 
@@ -72,10 +109,18 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
     return bill.kvBytesPerToken(c, kv_mode.toKvBits());
 }
 
+fn mtpEnabled(config: *const Config) bool {
+    return @import("../model_settings.zig").MtpChoice.resolve(
+        @import("../runtime_state.zig").shared().configured_mtp,
+        config.overrides.mtp,
+        true,
+    ).on;
+}
+
 pub fn drafterOn(config: *const Config) bool {
-    if (config.overrides.mtp == false) return false;
-    if (OwnConfig.ofPtr(config)) |c| if (c.dflash2.enabled) return true;
-    return flags.draftModelDir() != null;
+    if (!mtpEnabled(config)) return false;
+    if (OwnConfig.ofPtr(config)) |c| return c.dflash2.enabled;
+    return false;
 }
 
 pub fn residentExtra(config: *const Config) u64 {
@@ -91,7 +136,7 @@ pub fn shipsHead(io: std.Io, a: std.mem.Allocator, _: []const u8) bool {
 
 pub fn parseDir(config: *Config, a: std.mem.Allocator, _: []const u8) !void {
     const dir = flags.draftModelDir() orelse return;
-    if (config.overrides.mtp == false) return;
+    if (!mtpEnabled(config)) return;
     const io = std.Io.Threaded.global_single_threaded.io();
     if (bill.probeDraftDir(io, a, dir)) |meta| {
         if (OwnConfig.ofMut(config)) |c| c.dflash2 = meta;
@@ -117,13 +162,16 @@ pub fn init(io: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.We
     errdefer host.deinitHost(&shell);
     const m = try fwd_call.modelInit(a, &config, weights, s);
     errdefer fwd_call.modelDeinit(m);
-    if (config.overrides.mtp != false) {
-        if (flags.draftModelDir()) |draft_dir| {
-            try fwd_call.modelLoadDrafter(io, m, draft_dir);
-            if (OwnConfig.ofMut(&shell.config)) |c| {
-                c.dflash2 = fwd_call.modelConfig(m).dflash2;
-            }
+    const want_drafter = config.overrides.mtp != false and
+        @import("../runtime_state.zig").shared().configured_mtp != false and
+        flags.draftModelDir() != null;
+    if (want_drafter) {
+        try fwd_call.modelLoadDrafter(io, m, flags.draftModelDir().?);
+        if (OwnConfig.ofMut(&shell.config)) |c| {
+            c.dflash2 = fwd_call.modelConfig(m).dflash2;
         }
+    } else if (OwnConfig.ofMut(&shell.config)) |c| {
+        c.dflash2 = .{};
     }
     native.of(&shell).* = .{ .model = m, .weights = fwd_call.modelStorage(m) };
     host.finishCoolerBoot(&shell.config);
@@ -162,13 +210,26 @@ fn sessionBytes(config: *const Config, kv_bits: u64) ?u64 {
 
 fn slotRing(config: *const Config, _: u64) ?u64 {
     const c = OwnConfig.ofPtr(config) orelse return null;
-    return bill.stateFixedBytes(c);
+    return bill.swaRingBytes(c) +| if (drafterOn(config)) bill.dflash2RingBytes(c) else 0;
 }
 
 fn transientReserve(config: *const Config, _: u64, chunk: u64, seq: u64) ?u64 {
     const c = OwnConfig.ofPtr(config) orelse return null;
-    const fwd = @min(@max(chunk, 1), @max(seq, 1));
-    return bill.prefillScratchBytesFor(c, fwd);
+    var eff = c.*;
+    if (!drafterOn(config)) {
+        eff.dflash2.enabled = false;
+        eff.dflash2.weight_bytes = 0;
+    }
+    const v_rows = bill.verifyLogitsRows(&eff);
+    const fwd = @max(@min(@max(chunk, 1), @max(seq, 1)), v_rows);
+    return bill.prefillScratchBytesFor(&eff, fwd) +| bill.logitsBytes(&eff, v_rows);
+}
+
+fn residentLoadBytes(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config: *const Config, load_vision: bool, mtp_on: bool) !?u64 {
+    const base = (try load.residentLoadBytes(io, a, model_dir, config, load_vision, mtp_on)) orelse return null;
+    if (!mtp_on) return base;
+    const c = OwnConfig.ofPtr(config) orelse return base;
+    return base +| bill.dflash2WeightBytes(c);
 }
 
 pub const kernel_traits: traits.KernelTraits = .{};
@@ -196,7 +257,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
-    .load_resident_bytes = load.residentLoadBytes,
+    .load_resident_bytes = residentLoadBytes,
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void);
@@ -286,4 +347,40 @@ test "glimmer arch: parses release fixture, wires EOS, vision, DFlash-2 billing,
     try std.testing.expect(drafterOn(&vis_cfg));
     try std.testing.expectEqual(@as(u64, 2_400_000_000), residentExtra(&vis_cfg));
     try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024 + 42_270_720), billing_traits.slot_ring.?(&vis_cfg, 8));
+
+    // --no-mtp (configured_mtp=false) disables drafterOn, residentExtra, and DFlash-2 slot_ring;
+    // transientReserve includes verify logits; memory_bill exposes hasMtpTensorsForConfig & disableDrafter.
+    const runtime_state = @import("../runtime_state.zig");
+    const saved_mtp = runtime_state.shared().configured_mtp;
+    defer runtime_state.shared().configured_mtp = saved_mtp;
+    runtime_state.shared().configured_mtp = null;
+
+    const tr_df = billing_traits.transient_reserve.?(&vis_cfg, 8, 4, 4).?;
+    const vis_own = OwnConfig.ofPtr(&vis_cfg).?;
+    try std.testing.expectEqual(
+        bill.prefillScratchBytesFor(vis_own, 16) + bill.logitsBytes(vis_own, 16),
+        tr_df,
+    );
+
+    runtime_state.shared().configured_mtp = false;
+    try std.testing.expect(!drafterOn(&vis_cfg));
+    try std.testing.expectEqual(@as(u64, 0), residentExtra(&vis_cfg));
+    try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024), billing_traits.slot_ring.?(&vis_cfg, 8));
+
+    runtime_state.shared().configured_mtp = null;
+    try std.testing.expect(memory_bill.hasMtpTensorsForConfig(&vis_cfg, undefined));
+    memory_bill.disableDrafter(&vis_cfg);
+    try std.testing.expect(!memory_bill.hasMtpTensorsForConfig(&vis_cfg, undefined));
+    try std.testing.expect(!drafterOn(&vis_cfg));
+
+    // memory_bill.parseFlag parses `--draft-model <dir>` and refuses missing value without mutating global flag.
+    var mb_state: memory_bill.OptionState = .{};
+    var idx: usize = 0;
+    try std.testing.expectEqual(@import("../arch/memory_bill.zig").FlagParseResult.consumed, memory_bill.parseFlag(&mb_state, &.{ "--draft-model", "/tmp/draft" }, &idx).?);
+    try std.testing.expectEqual(@as(usize, 1), idx);
+    try std.testing.expectEqualStrings("/tmp/draft", mb_state.draft_model.?);
+    try std.testing.expect(flags.draftModelDir() == null);
+    idx = 0;
+    const miss = memory_bill.parseFlag(&mb_state, &.{"--draft-model"}, &idx).?;
+    try std.testing.expect(miss == .err and miss.err.code == .missing_value);
 }
