@@ -1,0 +1,132 @@
+//! Hy4.1-flash's drafter slot: DFly2.1 (`hy4_dfly`) wired into shared `drafter_round.Rounds`.
+//! Folds legacy `hy4_drafter_head.zig` directly into this file.
+//! Block geometry on Hy4.1-flash: `dfly_block_size = 8`, `num_speculative_tokens = 7`,
+//! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const drafter_rows = @import("../drafter_rows.zig");
+const spec_kind = @import("../spec_kind.zig");
+const trunk_mod = @import("../trunk.zig");
+const drafter_round = @import("../drafter_round.zig");
+const cooler_kit = @import("../arch/cooler_kit.zig");
+const hy4_config = @import("hy4_config.zig");
+const hy4_dfly = @import("hy4_dfly.zig");
+const hy4_plan = @import("hy4_plan.zig");
+const hy4_forward = @import("hy4_forward.zig");
+const hy4_model = @import("hy4_model.zig");
+const hy4_state = @import("hy4_state.zig");
+const hy4_kv = @import("hy4_kv.zig");
+const Trunk = trunk_mod.Trunk;
+const ForwardCtx = trunk_mod.ForwardCtx;
+
+/// Widest verify a round runs: anchor token plus drafts (verify_width = 8 on Hy4.1-flash, capped at 16).
+pub const max_rows: usize = 16;
+
+// ── Trunk-level drafter head surface (folded from deleted `hy4_drafter_head.zig`) ──
+
+const diag_env_name: [:0]const u8 = "SUSHI_HY4_DFLY2_ROWS";
+pub const diag_env: [:0]const u8 = diag_env_name;
+pub const max_verify_rows: u8 = 16;
+
+var diag_cache: ?drafter_rows.Diag = null;
+
+pub fn drafterDiag() drafter_rows.Diag {
+    if (diag_cache) |d| return d;
+    const d: drafter_rows.Diag = if (std.c.getenv(diag_env_name)) |r|
+        drafter_rows.parseDiag(std.mem.span(r), max_verify_rows)
+    else
+        .off;
+    diag_cache = d;
+    return d;
+}
+
+pub fn stageBlock(xfm: *const Trunk) u32 {
+    return if (xfm.arch_state.hy4flash.model) |m| m.config.dfly.draft else drafter_rows.default_block;
+}
+
+/// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    return drafter_rows.CostPriors{ .plain_ms = 12.4, .step_ms = 2.5, .draft_ms = 4.5 };
+}
+
+const HeadMod = struct {
+    pub const kinds = [_]spec_kind.Kind{.dfly2};
+    pub const head_kind: spec_kind.Kind = .dfly2;
+    pub const Head = *Trunk;
+    pub const diag_env: [:0]const u8 = diag_env_name;
+    pub const max_verify_rows: u8 = max_rows;
+    pub const drafterDiag = @import("hy4_drafter.zig").drafterDiag;
+    pub const stageBlock = @import("hy4_drafter.zig").stageBlock;
+    pub const soloCostPriors = @import("hy4_drafter.zig").soloCostPriors;
+
+    pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?*Trunk {
+        return if (xfm.arch_state.hy4flash.model != null and xfm.arch_state.hy4flash.drafter != null) xfm else null;
+    }
+};
+
+const Spec = struct {
+    pub const arch_field = "hy4flash";
+    pub const state_mod = hy4_state;
+    pub const plan_mod = hy4_plan;
+    pub const head_mod = HeadMod;
+    pub const Request = hy4_model.Request;
+    pub const Draft = hy4_dfly.Drafter.Draft;
+    pub const Verify = hy4_state.State.Verify;
+    pub const max_rows: usize = 16;
+    pub const max_batch_slots: usize = hy4_dfly.Drafter.max_batch_slots;
+    pub const max_verdict_rows: usize = 16;
+    pub const diag_env = "SUSHI_HY4_DFLY2_ROWS";
+    pub const copy_narrow: usize = @intCast(hy4_forward.verify_rows_max - 1);
+    pub const ModelMissingErr = error.Hy4ModelMissing;
+    pub const DrafterMissingErr = error.Hy4DflyMissing;
+    pub const RowsWidthErr = error.Hy4RowsWidth;
+    pub const NoRequestErr = error.Hy4NoRequest;
+    pub const CachePositionMismatchErr = error.Hy4CachePositionMismatch;
+    pub const VerifyOpenErr = error.Hy4VerifyOpen;
+    pub const VerifyNotOpenErr = error.Hy4VerifyNotOpen;
+
+    pub fn tryFastKeepRows(m: *hy4_model.Model, mk: *const hy4_kv.Mark, keep: usize) bool {
+        return m.keepRowsApplies(mk, keep);
+    }
+
+    pub fn widthExact(xfm: *Trunk) bool {
+        const m = xfm.arch_state.hy4flash.model orelse return false;
+        if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
+        if (m.quant.trunk == null or m.quant.expert == null) return false;
+        // DFly2.1: verify_width = draft + 1 (8 on Hy4.1-flash) must fit verify_rows_max.
+        if (m.config.dfly.draft + 1 > hy4_config.verify_rows_max) return false;
+        return true;
+    }
+
+    pub fn vocab(xfm: *Trunk) usize {
+        return if (xfm.arch_state.hy4flash.model) |m| m.config.vocab else 0;
+    }
+
+    pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {
+        const m = xfm.arch_state.hy4flash.model orelse return null;
+        if (!exact) return null;
+        return .{ .exact_rows = @intCast(hy4_forward.verify_rows_max), .block = m.config.dfly.draft };
+    }
+
+    pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
+        const m = xfm.arch_state.hy4flash.model orelse return null;
+        const p = m.plans orelse return null;
+        return if (p.drafter != null) @intCast(hy4_forward.verify_rows_max) else 1;
+    }
+};
+
+const Kit = cooler_kit.CoolerDrafter(Spec);
+
+pub const kinds = Kit.kinds;
+pub const head_kind = Kit.head_kind;
+pub const Head = Kit.Head;
+pub const headOf = Kit.headOf;
+pub const groupEligible = Kit.groupEligible;
+pub const draftBlock = Kit.draftBlock;
+pub const draftBatch = Kit.draftBatch;
+pub const beginGroupVerify = Kit.beginGroupVerify;
+pub const finishGroupVerify = Kit.finishGroupVerify;
+pub const rounds = Kit.rounds;
+pub const nextDrafterRound = Kit.nextDrafterRound;
+pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
