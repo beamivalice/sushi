@@ -42,16 +42,30 @@ pub fn stateFixedBytes(c: *const Config) u64 {
     return swaRingBytes(c);
 }
 
-pub fn stateBytesFor(c: *const Config, kv_bits: u64, seq: u64) u64 {
-    return swaRingBytes(c) +| globalBytesPerToken(c, kv_bits) *| seq;
+pub fn allocatedGlobalRows(seq: u64) u64 {
+    const min_rows: u64 = 256;
+    if (seq <= min_rows) return min_rows;
+    return ((seq + 255) / 256) * 256;
 }
 
-/// Peak activation scratch for `rows` tokens during forward (1 layer active at a time):
-/// - residual + norm_out: 2 * rows * hidden * 2 B
-/// - Q/gate/K/V + attn_out: rows * (2 * H_q + 2 * H_kv + H_q) * D * 2 B
-/// - MLP gate + up + swiglu: 3 * rows * inter * 2 B
-/// - QAD INT4 W4A8 act quant scratch (if used): rows * (inter + 4 * inter/256)
-/// - Attention split-K partials (16 splits): rows * H_q * 16 * (D + 2) * 4 B (for small decode rows)
+/// Peak extra bytes during one-layer-at-a-time global KV growth copy.
+pub fn globalGrowthCopyBytes(c: *const Config, kv_bits: u64, seq: u64) u64 {
+    if (c.num_full_layers == 0) return 0;
+    const mode = types.GlobalKvMode.fromBits(kv_bits);
+    const layer_row_b: u64 = mode.rowBytes(c.num_key_value_heads, c.head_dim);
+    return layer_row_b *| allocatedGlobalRows(seq);
+}
+
+pub fn stateBytesFor(c: *const Config, kv_bits: u64, seq: u64) u64 {
+    return swaRingBytes(c) +| globalBytesPerToken(c, kv_bits) *| allocatedGlobalRows(seq);
+}
+
+/// Peak activation scratch for `rows` tokens during forward (attention & MLP sublayers are
+/// scoped in separate blocks so attention temporaries free before MLP runs):
+/// - residual (`h` + `h_next`): `2 * rows * hidden * 2 B`
+/// - attention sublayer peak: `x_in` (`h`) + `qkvg` (`2*q_dim + 2*kv_dim`) + rotated `qk_rot`
+///   (`q_dim + kv_dim`) + `attn_out` (`q_dim`) + `attn_gated` (`q_dim`) + `o_out` (`h`) + split-K
+/// - MLP sublayer peak: `x_ff` (`h`) + `gate/up/swiglu` (`3*inter`) + `mlp_out` (`h`) + W4A8 act quant
 pub fn prefillScratchBytesFor(c: *const Config, rows: u64) u64 {
     const r = @max(rows, 1);
     const h: u64 = c.hidden_size;
@@ -59,9 +73,9 @@ pub fn prefillScratchBytesFor(c: *const Config, rows: u64) u64 {
     const q_dim: u64 = @as(u64, c.num_attention_heads) *| @as(u64, c.head_dim);
     const kv_dim: u64 = @as(u64, c.num_key_value_heads) *| @as(u64, c.head_dim);
 
-    const resid = 3 *| r *| h *| 2;
-    const attn_proj = r *| (3 *| q_dim +| 2 *| kv_dim) *| 2;
-    const mlp_act = 3 *| r *| inter *| 2;
+    const resid = 2 *| r *| h *| 2;
+    const attn_proj = r *| (5 *| q_dim +| 3 *| kv_dim +| 2 *| h) *| 2;
+    const mlp_act = r *| (3 *| inter +| 2 *| h) *| 2;
     const w4a8_act = r *| (inter +| 4 *| (inter / 256) +| 16);
     const split_k_rows = @min(r, 16);
     const split_k = split_k_rows *| @as(u64, c.num_attention_heads) *| 16 *| (@as(u64, c.head_dim) +| 2) *| 4;
@@ -75,7 +89,8 @@ pub fn logitsBytes(c: *const Config, rows: u64) u64 {
 
 pub fn ledgerTermsFor(c: *const Config, kv_bits: u64, chunk: u64, copy_cap: u64) Terms {
     const rate = globalBytesPerToken(c, kv_bits);
-    const fixed = swaRingBytes(c) +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, chunk);
+    // Include the 256-row global allocation floor/quantum in fixed so short requests never under-bill.
+    const fixed = swaRingBytes(c) +| rate *| 256 +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, chunk);
     return .{
         .per_token = rate,
         .fixed = fixed,
@@ -92,7 +107,7 @@ pub fn requestBill(config: *const ModelConfig, prompt: u64, max_tokens: u32, kv_
     const c = Config.ofPtr(config) orelse return null;
     const seq = prompt +| @as(u64, max_tokens);
     const fwd_rows = @min(@max(chunk, 1), @max(prompt, 1));
-    return stateBytesFor(c, kv_bits, seq) +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, fwd_rows);
+    return stateBytesFor(c, kv_bits, seq) +| globalGrowthCopyBytes(c, kv_bits, seq) +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, fwd_rows);
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {

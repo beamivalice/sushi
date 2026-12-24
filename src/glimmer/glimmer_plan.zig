@@ -5,7 +5,6 @@ const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const cfg = @import("glimmer_config.zig");
-const bill = @import("glimmer_bill.zig");
 const types = @import("glimmer_types.zig");
 
 pub const Config = cfg.Config;
@@ -44,12 +43,6 @@ pub fn coolerPipelineScope(config: *const ModelConfig) [16]u8 {
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
     return d.hex();
-}
-
-/// Exact D97 static arena bytes needed for a prefill/decode chunk width `rows`.
-pub fn plannedArenaBytes(config: *const ModelConfig, rows: u32) ?u64 {
-    const c = Config.ofPtr(config) orelse return null;
-    return bill.prefillScratchBytesFor(c, @max(@as(u64, rows), 1)) +| bill.logitsBytes(c, 1);
 }
 
 test "glimmer_plan: coolerPipelineScope separates kv_mode and geometry" {

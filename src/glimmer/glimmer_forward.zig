@@ -51,7 +51,8 @@ pub fn embedNormed(s: api.Stream, c: *const Config, w: *const GlimmerWeights, id
     const raw = try embedRaw(s, w, ids);
     defer api.free(raw);
     const normed = try attn.rmsnorm(raw, null, c.rms_norm_eps, .weightless);
-    errdefer api.free(normed);
+    var normed_owned = true;
+    errdefer if (normed_owned) api.free(normed);
 
     if (vision) |vis| {
         if (vis.patch_rows.ctx != null and vis.positions.len > 0) {
@@ -60,6 +61,7 @@ pub fn embedNormed(s: api.Stream, c: *const Config, w: *const GlimmerWeights, id
                 return error.InvalidGlimmerInput;
             }
             const out = try api.copyOwned(normed);
+            normed_owned = false;
             api.free(normed);
             errdefer api.free(out);
             const patches_bf = if (api.dtype(vis.patch_rows) == .bfloat16) try api.retain(vis.patch_rows) else try api.astype(vis.patch_rows, .bfloat16);
@@ -164,117 +166,145 @@ pub fn forwardGroupsRaw(
         const slot_idx: usize = c.layer_slot[li];
         const theta = c.layer_rope_theta[li];
 
-        // 1. Pre-attention centered RMSNorm (1 + w, eps=1e-5).
-        const x_in = try attn.rmsnorm(h, l.input_layernorm, c.rms_norm_eps, .centered);
-        defer api.free(x_in);
+        // Attention sublayer in its own scope so all Q/K/V/gate/rotated/attn/o_proj buffers
+        // free immediately before the MLP sublayer allocates.
+        {
+            // 1. Pre-attention centered RMSNorm (1 + w, eps=1e-5).
+            const x_in = try attn.rmsnorm(h, l.input_layernorm, c.rms_norm_eps, .centered);
+            defer api.free(x_in);
 
-        // 2. 4-way shared Q/Gate/K/V projection (W4A8 activation quantization runs ONCE!).
-        var qkvg = [_]Arr{ api.none, api.none, api.none, api.none };
-        defer for (qkvg) |a| api.free(a);
-        try dense_linear.projectShared(s, x_in, &.{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj }, &qkvg, &sc);
+            // 2. 4-way shared Q/Gate/K/V projection (W4A8 activation quantization runs ONCE!).
+            var qkvg = [_]Arr{ api.none, api.none, api.none, api.none };
+            defer for (qkvg) |a| api.free(a);
+            try dense_linear.projectShared(s, x_in, &.{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj }, &qkvg, &sc);
 
-        // 3. Fused QK-norm (eps=1e-5) + asymmetric Q*3.87 + RoPE (SWA only; NoPE skips RoPE!).
-        const qk_rot = try attn.qknormRope(qkvg[0], qkvg[2], positions, c.rms_norm_eps, c.qk_scale_factor, theta);
-        defer {
-            api.free(qk_rot[0]);
-            api.free(qk_rot[1]);
-        }
-
-        // 4. Write KV + Attention per request group.
-        const attn_out: Arr = if (groups.len == 1) blk: {
-            const g = groups[0];
-            const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
-            if (is_swa) {
-                try attn.swaWrite(qk_rot[1], qkvg[3], positions, cache_arr);
-            } else {
-                try attn.globalWrite(qk_rot[1], qkvg[3], positions, cache_arr, g.req.spec.kv_mode);
-            }
-            break :blk try attn.attention(
-                qk_rot[0],
-                cache_arr,
-                g.req.cache.pos,
-                c.num_key_value_heads,
-                is_swa,
-                c.sliding_window,
-                g.req.spec.ring_cap,
-                g.req.spec.kv_mode,
-            );
-        } else blk: {
-            var outs = try allocator.alloc(Arr, groups.len);
-            var made: usize = 0;
+            // 3. Fused QK-norm (eps=1e-5) + asymmetric Q*3.87 + RoPE (SWA only; NoPE skips RoPE!).
+            const qk_rot = try attn.qknormRope(qkvg[0], qkvg[2], positions, c.rms_norm_eps, c.qk_scale_factor, theta);
             defer {
-                for (outs[0..made]) |a| api.free(a);
-                allocator.free(outs);
+                api.free(qk_rot[0]);
+                api.free(qk_rot[1]);
             }
-            var row_off: usize = 0;
-            for (groups, 0..) |g, gi| {
-                const row_end = row_off + g.rows;
-                const q_g = try types.rows(qk_rot[0], row_off, row_end);
-                defer api.free(q_g);
-                const k_g = try types.rows(qk_rot[1], row_off, row_end);
-                defer api.free(k_g);
-                const v_g = try types.rows(qkvg[3], row_off, row_end);
-                defer api.free(v_g);
-                const p_g = try api.slice(positions, &.{@intCast(row_off)}, &.{@intCast(row_end)}, &.{1});
-                defer api.free(p_g);
 
+            // 4. Write KV + Attention per request group (SWA chunks write+attn <= ring_slack).
+            const attn_out: Arr = if (groups.len == 1) blk: {
+                const g = groups[0];
                 const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
                 if (is_swa) {
-                    try attn.swaWrite(k_g, v_g, p_g, cache_arr);
-                } else {
-                    try attn.globalWrite(k_g, v_g, p_g, cache_arr, g.req.spec.kv_mode);
+                    break :blk try attn.swaWriteAndAttention(
+                        allocator,
+                        qk_rot[0],
+                        qk_rot[1],
+                        qkvg[3],
+                        positions,
+                        cache_arr,
+                        g.req.cache.pos,
+                        c.num_key_value_heads,
+                        c.sliding_window,
+                        g.req.spec.ring_cap,
+                    );
                 }
-                outs[gi] = try attn.attention(
-                    q_g,
+                try attn.globalWrite(qk_rot[1], qkvg[3], positions, cache_arr, g.req.spec.kv_mode);
+                break :blk try attn.attention(
+                    qk_rot[0],
                     cache_arr,
                     g.req.cache.pos,
                     c.num_key_value_heads,
-                    is_swa,
-                    c.sliding_window,
-                    g.req.spec.ring_cap,
+                    false,
+                    0,
+                    0,
                     g.req.spec.kv_mode,
                 );
-                made += 1;
-                row_off = row_end;
-            }
-            break :blk try api.concat(outs, 0);
-        };
-        defer api.free(attn_out);
+            } else blk: {
+                var outs = try allocator.alloc(Arr, groups.len);
+                var made: usize = 0;
+                defer {
+                    for (outs[0..made]) |a| api.free(a);
+                    allocator.free(outs);
+                }
+                var row_off: usize = 0;
+                for (groups, 0..) |g, gi| {
+                    const row_end = row_off + g.rows;
+                    const q_g = try types.rows(qk_rot[0], row_off, row_end);
+                    defer api.free(q_g);
+                    const k_g = try types.rows(qk_rot[1], row_off, row_end);
+                    defer api.free(k_g);
+                    const v_g = try types.rows(qkvg[3], row_off, row_end);
+                    defer api.free(v_g);
+                    const p_g = try api.slice(positions, &.{@intCast(row_off)}, &.{@intCast(row_end)}, &.{1});
+                    defer api.free(p_g);
 
-        // 5. Gated attention output: attn_out * sigmoid(gate), then o_proj.
-        const attn_gated = try attn.gateMul(attn_out, qkvg[1]);
-        defer api.free(attn_gated);
+                    const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
+                    if (is_swa) {
+                        outs[gi] = try attn.swaWriteAndAttention(
+                            allocator,
+                            q_g,
+                            k_g,
+                            v_g,
+                            p_g,
+                            cache_arr,
+                            g.req.cache.pos,
+                            c.num_key_value_heads,
+                            c.sliding_window,
+                            g.req.spec.ring_cap,
+                        );
+                    } else {
+                        try attn.globalWrite(k_g, v_g, p_g, cache_arr, g.req.spec.kv_mode);
+                        outs[gi] = try attn.attention(
+                            q_g,
+                            cache_arr,
+                            g.req.cache.pos,
+                            c.num_key_value_heads,
+                            false,
+                            0,
+                            0,
+                            g.req.spec.kv_mode,
+                        );
+                    }
+                    made += 1;
+                    row_off = row_end;
+                }
+                break :blk try api.concat(outs, 0);
+            };
+            defer api.free(attn_out);
 
-        var o_out: Arr = api.none;
-        defer api.free(o_out);
-        try l.o_proj.project(s, attn_gated, &o_out, &sc);
+            // 5. Gated attention output: attn_out * sigmoid(gate), then o_proj.
+            const attn_gated = try attn.gateMul(attn_out, qkvg[1]);
+            defer api.free(attn_gated);
 
-        // 6. Post-attention centered RMSNorm (1 + w, eps=1e-8) BEFORE residual add.
-        const h_post_attn = try attn.postNormAdd(h, o_out, l.post_attention_layernorm, c.post_norm_eps);
-        api.free(h);
-        h = h_post_attn;
+            var o_out: Arr = api.none;
+            defer api.free(o_out);
+            try l.o_proj.project(s, attn_gated, &o_out, &sc);
 
-        // 7. Pre-feedforward centered RMSNorm (1 + w, eps=1e-5).
-        const x_ff = try attn.rmsnorm(h, l.pre_feedforward_layernorm, c.rms_norm_eps, .centered);
-        defer api.free(x_ff);
+            // 6. Post-attention centered RMSNorm (1 + w, eps=1e-8) BEFORE residual add.
+            const h_post_attn = try attn.postNormAdd(h, o_out, l.post_attention_layernorm, c.post_norm_eps);
+            api.free(h);
+            h = h_post_attn;
+        }
 
-        // 8. 2-way shared MLP Gate + Up projection (W4A8 activation quantization runs ONCE!).
-        var gu = [_]Arr{ api.none, api.none };
-        defer for (gu) |a| api.free(a);
-        try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
+        // MLP sublayer in its own scope.
+        {
+            // 7. Pre-feedforward centered RMSNorm (1 + w, eps=1e-5).
+            const x_ff = try attn.rmsnorm(h, l.pre_feedforward_layernorm, c.rms_norm_eps, .centered);
+            defer api.free(x_ff);
 
-        // 9. SwiGLU + down_proj.
-        const mlp_act = try attn.swiglu(gu[0], gu[1]);
-        defer api.free(mlp_act);
+            // 8. 2-way shared MLP Gate + Up projection (W4A8 activation quantization runs ONCE!).
+            var gu = [_]Arr{ api.none, api.none };
+            defer for (gu) |a| api.free(a);
+            try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
 
-        var mlp_out: Arr = api.none;
-        defer api.free(mlp_out);
-        try l.mlp_down_proj.project(s, mlp_act, &mlp_out, &sc);
+            // 9. SwiGLU + down_proj.
+            const mlp_act = try attn.swiglu(gu[0], gu[1]);
+            defer api.free(mlp_act);
 
-        // 10. Post-feedforward centered RMSNorm (1 + w, eps=1e-8) BEFORE residual add.
-        const h_next = try attn.postNormAdd(h, mlp_out, l.post_feedforward_layernorm, c.post_norm_eps);
-        api.free(h);
-        h = h_next;
+            var mlp_out: Arr = api.none;
+            defer api.free(mlp_out);
+            try l.mlp_down_proj.project(s, mlp_act, &mlp_out, &sc);
+
+            // 10. Post-feedforward centered RMSNorm (1 + w, eps=1e-8) BEFORE residual add.
+            const h_next = try attn.postNormAdd(h, mlp_out, l.post_feedforward_layernorm, c.post_norm_eps);
+            api.free(h);
+            h = h_next;
+        }
 
         // 11. Optional DFlash-2 tap hook (e.g. layers [1, 13, 25, 37, 49]).
         if (taps) |tp| {

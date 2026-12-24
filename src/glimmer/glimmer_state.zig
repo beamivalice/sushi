@@ -57,6 +57,9 @@ pub const Cache = struct {
     pos: usize = 0,
 
     pub fn init(spec: Spec, global_cap: usize) !Cache {
+        if (spec.swa_count > types.max_swa_layers or spec.full_count > types.max_full_layers) {
+            return error.GlimmerUnsupportedGeometry;
+        }
         var self: Cache = .{ .spec = spec, .capacity = global_cap, .pos = 0 };
         errdefer self.deinit();
         const swa_rb = spec.swaRowBytes();
@@ -146,9 +149,14 @@ pub const Request = struct {
         const have_swa = self.spec.swa_count == 0 or self.cache.swa[0].ctx != null;
         if (have_swa and (self.spec.full_count == 0 or need <= self.cache.capacity)) return;
 
-        // Round global capacity up in 256-row steps (or 2x growth) to avoid frequent reallocs.
-        var next_cap: usize = if (self.spec.full_count == 0) 0 else @max(need, @max(self.cache.capacity * 2, 256));
-        if (next_cap > self.limit) next_cap = self.limit;
+        // Initial planned reservation uses exact planned capacity (floored at 256); dynamic
+        // post-init growth steps in 256-row quanta so we never overshoot planned bills by 2x.
+        const next_cap: usize = if (self.spec.full_count == 0)
+            0
+        else if (self.cache.capacity == 0)
+            @min(@max(need, 256), self.limit)
+        else
+            @min(((need + 255) / 256) * 256, self.limit);
 
         if (!have_swa) {
             var next = try Cache.init(self.spec, next_cap);
@@ -158,21 +166,19 @@ pub const Request = struct {
             return;
         }
 
-        // SWA rings already exist; grow only global KV arrays and copy committed rows.
+        // SWA rings already exist; grow one global layer at a time so peak copy overhead is 1
+        // global layer (and any partial failure leaves every layer's rows 0..pos intact).
         const g_rb = self.spec.globalRowBytes();
         const gc: c_int = std.math.cast(c_int, next_cap) orelse return error.GlimmerContextExceeded;
-        var new_global: [types.max_full_layers]Arr = @splat(api.none);
-        errdefer for (0..self.spec.full_count) |i| api.free(new_global[i]);
-
         for (0..self.spec.full_count) |i| {
-            new_global[i] = try api.zerosOnGpu(&.{ gc, g_rb }, .uint8);
+            if (self.cache.global[i].ctx != null and api.getShape(self.cache.global[i])[0] >= gc) continue;
+            const grown = try api.zerosOnGpu(&.{ gc, g_rb }, .uint8);
+            errdefer api.free(grown);
             if (self.cache.pos > 0 and self.cache.global[i].ctx != null) {
-                try types.copyRows(new_global[i], self.cache.global[i], self.cache.pos);
+                try types.copyRows(grown, self.cache.global[i], self.cache.pos);
             }
-        }
-        for (0..self.spec.full_count) |i| {
             api.free(self.cache.global[i]);
-            self.cache.global[i] = new_global[i];
+            self.cache.global[i] = grown;
         }
         self.cache.capacity = next_cap;
     }

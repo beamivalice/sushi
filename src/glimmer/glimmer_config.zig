@@ -6,6 +6,8 @@ const ModelConfig = @import("../model.zig").ModelConfig;
 const expectError = @import("../test_expect.zig").expectError;
 
 pub const max_layers: usize = 128;
+pub const max_swa_layers: usize = 96;
+pub const max_full_layers: usize = 64;
 pub const max_eos: usize = 8;
 pub const default_chunk: u32 = 4096;
 pub const widest_chunk: u32 = 16384;
@@ -109,6 +111,9 @@ pub const Config = struct {
 
     pub fn validate(self: *const Config) !void {
         if (self.num_hidden_layers == 0 or self.num_hidden_layers > max_layers) return error.GlimmerUnsupportedGeometry;
+        if (self.num_sliding_layers > max_swa_layers) return error.GlimmerUnsupportedGeometry;
+        if (self.num_full_layers > max_full_layers) return error.GlimmerUnsupportedGeometry;
+        if (self.num_sliding_layers + self.num_full_layers != self.num_hidden_layers) return error.GlimmerUnsupportedGeometry;
         if (self.hidden_size == 0 or self.intermediate_size == 0 or self.vocab_size == 0) return error.GlimmerUnsupportedGeometry;
         if (self.head_dim != 128) return error.GlimmerUnsupportedGeometry;
         if (self.num_key_value_heads == 0 or self.num_attention_heads == 0) return error.GlimmerUnsupportedGeometry;
@@ -348,4 +353,10 @@ test "glimmer_config: rejects invalid head_dim and GQA > 16" {
         std.testing.allocator,
         "{\"model_type\":\"muse_glimmer_text\",\"num_attention_heads\":64,\"num_key_value_heads\":2,\"num_hidden_layers\":4}",
     ));
+    var bad_swa: Config = .{ .num_hidden_layers = 100 };
+    bad_swa.rebuildSlotIndex();
+    try expectError(error.GlimmerUnsupportedGeometry, bad_swa.validate());
+    var bad_full: Config = .{ .num_hidden_layers = 70, .layer_types = @splat(.full) };
+    bad_full.rebuildSlotIndex();
+    try expectError(error.GlimmerUnsupportedGeometry, bad_full.validate());
 }

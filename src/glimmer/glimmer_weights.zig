@@ -45,22 +45,6 @@ pub const LayerWeights = struct {
         self.mlp_up_proj.deinit();
         self.mlp_down_proj.deinit();
     }
-
-    pub fn byteSize(self: *const LayerWeights) u64 {
-        var total: u64 = 0;
-        for ([_]Arr{ self.input_layernorm, self.post_attention_layernorm, self.pre_feedforward_layernorm, self.post_feedforward_layernorm }) |a| {
-            if (a.ctx != null) total += @as(u64, api.size(a)) * @as(u64, api.itemsize(a));
-        }
-        total += self.q_proj.byteSize();
-        total += self.gate_proj.byteSize();
-        total += self.k_proj.byteSize();
-        total += self.v_proj.byteSize();
-        total += self.o_proj.byteSize();
-        total += self.mlp_gate_proj.byteSize();
-        total += self.mlp_up_proj.byteSize();
-        total += self.mlp_down_proj.byteSize();
-        return total;
-    }
 };
 
 pub const GlimmerWeights = struct {
@@ -163,13 +147,6 @@ pub const GlimmerWeights = struct {
         self.allocator.free(self.layers);
         self.layers = &.{};
     }
-
-    pub fn byteSize(self: *const GlimmerWeights) u64 {
-        var total: u64 = self.embed_tokens.byteSize() + self.lm_head.byteSize();
-        if (self.norm.ctx != null) total += @as(u64, api.size(self.norm)) * @as(u64, api.itemsize(self.norm));
-        for (self.layers) |*l| total += l.byteSize();
-        return total;
-    }
 };
 
 fn detectPrefix(w: *const model_weights.Weights, preferred: []const u8) []const u8 {
@@ -215,17 +192,20 @@ fn loadLinearByStem(w: *model_weights.Weights, stem: []const u8, expected_n: u32
         const sc_raw = w.get(k_sc) orelse return error.GlimmerMissingWeight;
         const off_raw = w.get(k_off) orelse return error.GlimmerMissingWeight;
         const pk = try api.retain(pk_raw);
-        errdefer api.free(pk);
+        var pk_owned = true;
+        errdefer if (pk_owned) api.free(pk);
         const sc = if (api.dtype(sc_raw) == .float16) try api.retain(sc_raw) else try api.astype(sc_raw, .float16);
-        errdefer api.free(sc);
+        var sc_owned = true;
+        errdefer if (sc_owned) api.free(sc);
         const off = if (api.dtype(off_raw) == .float16) try api.retain(off_raw) else try api.astype(off_raw, .float16);
-        errdefer api.free(off);
-        const qw = try qad_int4.Weight.init(pk, sc, off);
-        if (qw.n != expected_n or qw.k != expected_k) {
-            var tmp = qw;
-            tmp.deinit();
-            return error.GlimmerWeightShapeMismatch;
-        }
+        var off_owned = true;
+        errdefer if (off_owned) api.free(off);
+        var qw = try qad_int4.Weight.init(pk, sc, off);
+        pk_owned = false;
+        sc_owned = false;
+        off_owned = false;
+        errdefer qw.deinit();
+        if (qw.n != expected_n or qw.k != expected_k) return error.GlimmerWeightShapeMismatch;
         has_qad.* = true;
         return .{ .qad_int4 = qw };
     }
@@ -233,12 +213,11 @@ fn loadLinearByStem(w: *model_weights.Weights, stem: []const u8, expected_n: u32
     const k_w = try std.fmt.bufPrint(&k_pk_buf, "{s}.weight", .{stem});
     const w_raw = w.get(k_w) orelse return error.GlimmerMissingWeight;
     const w_arr = if (api.dtype(w_raw) == .bfloat16) try api.retain(w_raw) else try api.astype(w_raw, .bfloat16);
-    errdefer api.free(w_arr);
-    const bw = try dense_linear.Bf16Weight.init(w_arr);
-    if (bw.n != expected_n or bw.k != expected_k) {
-        var tmp = bw;
-        tmp.deinit();
-        return error.GlimmerWeightShapeMismatch;
-    }
+    var w_owned = true;
+    errdefer if (w_owned) api.free(w_arr);
+    var bw = try dense_linear.Bf16Weight.init(w_arr);
+    w_owned = false;
+    errdefer bw.deinit();
+    if (bw.n != expected_n or bw.k != expected_k) return error.GlimmerWeightShapeMismatch;
     return .{ .bf16 = bw };
 }

@@ -181,8 +181,9 @@ pub fn forwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids_arr: Arr) !Arr {
         tap_spec_val = .{ .layers = tap_ids_buf[0..cl.ids.len], .outputs = tap_outs_buf[0..cl.ids.len] };
         break :blk tap_spec_val;
     } else null;
-    errdefer if (tap_opt) |tp| {
-        for (tp.outputs) |a| api.free(a);
+    errdefer for (&tap_outs_buf) |*a| {
+        api.free(a.*);
+        a.* = api.none;
     };
 
     const logits_2d = try m.forward(r, host_ids, .{
@@ -191,23 +192,30 @@ pub fn forwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids_arr: Arr) !Arr {
         .vision = vis,
         .taps = tap_opt,
     });
+    defer api.free(logits_2d);
     ctx.cache.step = r.cache.pos;
 
     if (ctx.capture_layers) |cl| {
-        for (tap_outs_buf[0..cl.ids.len], 0..) |t_arr, i| {
+        var converted: usize = 0;
+        errdefer for (cl.out[0..converted]) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        };
+        for (0..cl.ids.len) |i| {
+            const t_arr = tap_outs_buf[i];
+            tap_outs_buf[i] = api.none;
             defer api.free(t_arr);
             if (t_arr.ctx != null) {
                 const tsh = api.getShape(t_arr);
                 cl.out[i] = try api.reshape(t_arr, &.{ 1, tsh[0], tsh[1] });
+                converted = i + 1;
             }
         }
     }
 
     if (mode == .skip_head) {
-        api.free(logits_2d);
         return api.zeros(&.{ 1, 1, 1 }, .float32);
     }
-    defer api.free(logits_2d);
     const lsh = api.getShape(logits_2d);
     return api.reshape(logits_2d, &.{ 1, lsh[0], lsh[1] });
 }

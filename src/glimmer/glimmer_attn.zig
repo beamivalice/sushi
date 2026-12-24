@@ -226,7 +226,58 @@ pub fn attention(
         const q_sub = try types.rows(q, off, off + take);
         defer api.free(q_sub);
         const o_sub = try attentionChunk(q_sub, cache, p0 + off, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode);
+        errdefer api.free(o_sub);
         try parts.append(std.heap.c_allocator, o_sub);
+        off += take;
+    }
+    return api.concat(parts.items, 0);
+}
+
+/// Safely writes K/V into an SWA ring buffer and computes SWA attention in slices of
+/// `<= ring_slack` (`ring_cap - sliding_window`), preventing long prefills/continuations from
+/// overwriting history still needed by earlier queries or racing on wrapped ring slots.
+pub fn swaWriteAndAttention(
+    allocator: std.mem.Allocator,
+    q: Arr,
+    k: Arr,
+    v: Arr,
+    positions: Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    sliding_window: u32,
+    ring_cap: u32,
+) !Arr {
+    const qsh = api.getShape(q);
+    if (qsh.len != 2 or qsh[0] <= 0) return error.TensorShape;
+    const total_t: usize = @intCast(qsh[0]);
+    const slack: usize = @max(@as(usize, ring_cap) -| @as(usize, sliding_window), 1);
+    const step_cap: usize = @min(slack, @max(@as(usize, ring_cap), 1));
+    if (total_t <= step_cap) {
+        try swaWrite(k, v, positions, cache);
+        return attention(q, cache, p0, n_kv_heads, true, sliding_window, ring_cap, .bf16);
+    }
+
+    var parts: std.ArrayList(Arr) = .empty;
+    defer {
+        for (parts.items) |a| api.free(a);
+        parts.deinit(allocator);
+    }
+    var off: usize = 0;
+    while (off < total_t) {
+        const take = @min(total_t - off, step_cap);
+        const q_sub = try types.rows(q, off, off + take);
+        defer api.free(q_sub);
+        const k_sub = try types.rows(k, off, off + take);
+        defer api.free(k_sub);
+        const v_sub = try types.rows(v, off, off + take);
+        defer api.free(v_sub);
+        const p_sub = try api.slice(positions, &.{@intCast(off)}, &.{@intCast(off + take)}, &.{1});
+        defer api.free(p_sub);
+        try swaWrite(k_sub, v_sub, p_sub, cache);
+        const o_sub = try attention(q_sub, cache, p0 + off, n_kv_heads, true, sliding_window, ring_cap, .bf16);
+        errdefer api.free(o_sub);
+        try parts.append(allocator, o_sub);
         off += take;
     }
     return api.concat(parts.items, 0);
@@ -418,11 +469,15 @@ test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym
     const hkv: usize = 2;
     const d: usize = 128;
 
-    // 1. SWA-BF16 ring wrap-around test: window=16, ring_cap=24, total_k=35 (wraps around ring!).
+    // 1. SWA-BF16 ring wrap-around & >ring_slack continuation regression test:
+    // window=16, ring_cap=24 (slack=8), prime 16 tokens then continue with a 20-token chunk (>slack & >window).
     {
-        const total_k: usize = 35;
+        const prime_k: usize = 16;
+        const cont_t: usize = 20;
+        const total_k: usize = prime_k + cont_t;
         const window: u32 = 16;
         const ring_cap: u32 = 24;
+        const slack: usize = ring_cap - window;
         const k_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x1001, 0.5);
         defer {
             api.free(k_buf.arr);
@@ -433,28 +488,49 @@ test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym
             api.free(v_buf.arr);
             al.free(v_buf.host);
         }
-        const q_buf = try makeBf16Buf(al, &.{ 5, @intCast(hq * d) }, 0x1003, 1.5);
+        const q_buf = try makeBf16Buf(al, &.{ @intCast(cont_t), @intCast(hq * d) }, 0x1003, 1.5);
         defer {
             api.free(q_buf.arr);
             al.free(q_buf.host);
         }
 
-        const swa_cache = try api.zerosOnGpu(&.{ @intCast(ring_cap), @intCast(hkv * 512) }, .uint8);
-        defer api.free(swa_cache);
-        var pos_host: [total_k]i32 = undefined;
-        for (0..total_k) |i| pos_host[i] = @intCast(i);
-        const pos_arr = try api.newData(&pos_host, &.{@intCast(total_k)}, .int32);
-        defer api.free(pos_arr);
-        try swaWrite(k_buf.arr, v_buf.arr, pos_arr, swa_cache);
-
-        const ref = try cpuRefAttn(al, q_buf.host, k_buf.host, v_buf.host, 5, total_k, total_k - 5, hq, hkv, window);
+        const ref = try cpuRefAttn(al, q_buf.host, k_buf.host, v_buf.host, cont_t, total_k, prime_k, hq, hkv, window);
         defer al.free(ref);
+
+        var pos_all: [total_k]i32 = undefined;
+        for (0..total_k) |i| pos_all[i] = @intCast(i);
+        const pos_all_arr = try api.newData(&pos_all, &.{@intCast(total_k)}, .int32);
+        defer api.free(pos_all_arr);
 
         // Native (NAX on M5) and forced simdOnly (M1-M4).
         for ([_]bool{ false, true }) |force_simd| {
             const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
             defer if (dev_scope) |ds| ds.end();
-            const got = try attention(q_buf.arr, swa_cache, total_k - 5, hkv, true, window, ring_cap, .bf16);
+
+            const swa_cache = try api.zerosOnGpu(&.{ @intCast(ring_cap), @intCast(hkv * 512) }, .uint8);
+            defer api.free(swa_cache);
+
+            // Prime first 16 tokens in <=slack chunks.
+            var p: usize = 0;
+            while (p < prime_k) : (p += slack) {
+                const take = @min(prime_k - p, slack);
+                const k_sub = try types.rows(k_buf.arr, p, p + take);
+                defer api.free(k_sub);
+                const v_sub = try types.rows(v_buf.arr, p, p + take);
+                defer api.free(v_sub);
+                const p_sub = try api.slice(pos_all_arr, &.{@intCast(p)}, &.{@intCast(p + take)}, &.{1});
+                defer api.free(p_sub);
+                try swaWrite(k_sub, v_sub, p_sub, swa_cache);
+            }
+
+            // Now run a 20-token (>slack=8) continuation across ring wrap via swaWriteAndAttention!
+            const k_cont = try types.rows(k_buf.arr, prime_k, total_k);
+            defer api.free(k_cont);
+            const v_cont = try types.rows(v_buf.arr, prime_k, total_k);
+            defer api.free(v_cont);
+            const p_cont = try api.slice(pos_all_arr, &.{@intCast(prime_k)}, &.{@intCast(total_k)}, &.{1});
+            defer api.free(p_cont);
+            const got = try swaWriteAndAttention(al, q_buf.arr, k_cont, v_cont, p_cont, swa_cache, prime_k, hkv, window, ring_cap);
             defer api.free(got);
             try checkCosRmse(got, ref, 6e-3, 0.9999);
         }
@@ -478,6 +554,11 @@ test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym
             api.free(q1_buf.arr);
             al.free(q1_buf.host);
         }
+        const q6_buf = try makeBf16Buf(al, &.{ 6, @intCast(hq * d) }, 0x2004, 1.5);
+        defer {
+            api.free(q6_buf.arr);
+            al.free(q6_buf.host);
+        }
         var pos_host: [k_len]i32 = undefined;
         for (0..k_len) |i| pos_host[i] = @intCast(i);
         const pos_arr = try api.newData(&pos_host, &.{@intCast(k_len)}, .int32);
@@ -485,6 +566,8 @@ test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym
 
         const ref1 = try cpuRefAttn(al, q1_buf.host, k_buf.host, v_buf.host, 1, k_len, k_len - 1, hq, hkv, null);
         defer al.free(ref1);
+        const ref6 = try cpuRefAttn(al, q6_buf.host, k_buf.host, v_buf.host, 6, k_len, k_len - 6, hq, hkv, null);
+        defer al.free(ref6);
 
         const cases = [_]struct { mode: GlobalKvMode, max_rmse: f64, min_cos: f64 }{
             .{ .mode = .bf16, .max_rmse = 6e-3, .min_cos = 0.9999 },
@@ -500,9 +583,13 @@ test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym
             for ([_]bool{ false, true }) |force_simd| {
                 const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
                 defer if (dev_scope) |ds| ds.end();
-                const got = try attention(q1_buf.arr, g_cache, k_len - 1, hkv, false, 0, 0, tc.mode);
-                defer api.free(got);
-                try checkCosRmse(got, ref1, tc.max_rmse, tc.min_cos);
+                const got1 = try attention(q1_buf.arr, g_cache, k_len - 1, hkv, false, 0, 0, tc.mode);
+                defer api.free(got1);
+                try checkCosRmse(got1, ref1, tc.max_rmse, tc.min_cos);
+
+                const got6 = try attention(q6_buf.arr, g_cache, k_len - 6, hkv, false, 0, 0, tc.mode);
+                defer api.free(got6);
+                try checkCosRmse(got6, ref6, tc.max_rmse, tc.min_cos);
             }
         }
     }
