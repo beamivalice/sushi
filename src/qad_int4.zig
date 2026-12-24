@@ -2408,4 +2408,39 @@ test "qad_int4: non-NAX Metal 3.2 kpar_f16 ({m8_,}n16 + shared2/3/4 + swiglu) an
             for (try api.data(f32, yw)) |v| try testing.expect(std.math.isFinite(v));
         }
     }
+
+    // 4. KG == 1 (K == 256) and odd/tiny N = {1, 7, 15, 17} across m8_n16, n16, swiglu, and db smat_w4a16.
+    {
+        const k1: usize = 256;
+        for ([_]usize{ 1, 7, 15, 17 }) |n_edge| {
+            var we = try makeSyntheticQadWeight(al, n_edge, k1, 0x8400 + n_edge);
+            defer we.deinit(al);
+            var weu = try makeSyntheticQadWeight(al, n_edge, k1, 0x8500 + n_edge);
+            defer weu.deinit(al);
+            for ([_]usize{ 2, 8, 9, 16, 17, 32, 33, 65 }) |m_edge| {
+                const act = try makeSyntheticAct(al, &.{ @intCast(m_edge), @intCast(k1) }, .bfloat16, 0x8600 + n_edge * 17 + m_edge);
+                defer {
+                    api.free(act.arr);
+                    al.free(act.host);
+                }
+                const ref = try cpuRefQadFp64(al, act.host, we, m_edge, false, false);
+                defer al.free(ref);
+                const y = try matmul(s, act.arr, we.w, .hybrid, .float32);
+                defer api.free(y);
+                const met = try evalMetrics(al, y, ref);
+                try testing.expect(met.rmse < 1.5e-3 and met.cossim >= 0.99999);
+                if (m_edge <= 32) {
+                    const ref_u = try cpuRefQadFp64(al, act.host, weu, m_edge, false, false);
+                    defer al.free(ref_u);
+                    const y_sw = try matmulSwiglu(s, act.arr, we.w, weu.w, .hybrid, .float32);
+                    defer api.free(y_sw);
+                    const got_sw = try api.data(f32, y_sw);
+                    for (got_sw, ref, ref_u) |gv, gr, ur| {
+                        const rf: f32 = @floatCast((gr / (1.0 + @exp(-gr))) * ur);
+                        try testing.expect(@abs(gv - rf) <= 2.0e-3);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -2056,4 +2056,73 @@ test "glimmer_attn: simdOnly edge GQA (1, 4, 20 > 16) parity across non-split an
             try checkCosRmse(got, ref, 6e-3, 0.9999);
         }
     }
+
+    // Also verify q_len = 24 Split-K (splits=2 on k>=1024), extreme BF16 clamping, and wide-range kv4_affine fma!
+    {
+        const k_wide: usize = 1056;
+        const t_q24: usize = 24;
+        const hq_w: usize = 32;
+        var pos_w: [k_wide]i32 = undefined;
+        for (0..k_wide) |i| pos_w[i] = @intCast(i);
+        const pos_wa = try api.newData(&pos_w, &.{@intCast(k_wide)}, .int32);
+        defer api.free(pos_wa);
+
+        const kw = try makeBf16Buf(al, &.{ @intCast(k_wide), @intCast(hkv * d) }, 0x9201, 0.5);
+        defer {
+            api.free(kw.arr);
+            al.free(kw.host);
+        }
+        const vw = try makeBf16Buf(al, &.{ @intCast(k_wide), @intCast(hkv * d) }, 0x9202, 0.5);
+        defer {
+            api.free(vw.arr);
+            al.free(vw.host);
+        }
+        const qw = try makeBf16Buf(al, &.{ @intCast(t_q24), @intCast(hq_w * d) }, 0x9203, 1.0);
+        defer {
+            api.free(qw.arr);
+            al.free(qw.host);
+        }
+        const cache_w = try api.zerosOnGpu(&.{ @intCast(k_wide), @intCast(GlobalKvMode.bf16.rowBytes(hkv, d)) }, .uint8);
+        defer api.free(cache_w);
+        try globalWrite(kw.arr, vw.arr, pos_wa, cache_w, .bf16);
+        const p0_w: usize = k_wide - t_q24;
+        const ref_w = try cpuRefAttn(al, qw.host, kw.host, vw.host, t_q24, k_wide, p0_w, hq_w, hkv, null);
+        defer al.free(ref_w);
+        const got_w = try attention(qw.arr, cache_w, p0_w, hkv, false, 0, 0, .bf16);
+        defer api.free(got_w);
+        try checkCosRmse(got_w, ref_w, 6e-3, 0.9999);
+
+        // Wide-range [-65504, +65504] kv4_affine (exercises fma(q, sc, bias) without intermediate half overflow)
+        // plus extreme BF16 Q/K/V (>65504) finiteness check.
+        const k_ext_len: usize = 16;
+        var pos_e: [k_ext_len]i32 = undefined;
+        for (0..k_ext_len) |i| pos_e[i] = @intCast(i);
+        const pos_ea = try api.newData(&pos_e, &.{@intCast(k_ext_len)}, .int32);
+        defer api.free(pos_ea);
+        const ke = try makeBf16Buf(al, &.{ @intCast(k_ext_len), @intCast(hkv * d) }, 0x9301, 1.0e5);
+        defer {
+            api.free(ke.arr);
+            al.free(ke.host);
+        }
+        const ve = try makeBf16Buf(al, &.{ @intCast(k_ext_len), @intCast(hkv * d) }, 0x9302, 1.0e5);
+        defer {
+            api.free(ve.arr);
+            al.free(ve.host);
+        }
+        const qe = try makeBf16Buf(al, &.{ 1, @intCast(hq_w * d) }, 0x9303, 1.0e5);
+        defer {
+            api.free(qe.arr);
+            al.free(qe.host);
+        }
+        for ([_]GlobalKvMode{ .bf16, .sym_i8_gs16, .kv4_affine }) |km| {
+            const ce = try api.zerosOnGpu(&.{ @intCast(k_ext_len), @intCast(km.rowBytes(hkv, d)) }, .uint8);
+            defer api.free(ce);
+            try globalWrite(ke.arr, ve.arr, pos_ea, ce, km);
+            const oe = try attention(qe.arr, ce, k_ext_len - 1, hkv, false, 0, 0, km);
+            defer api.free(oe);
+            const oef = try api.astype(oe, .float32);
+            defer api.free(oef);
+            for (try api.data(f32, oef)) |v| try testing.expect(std.math.isFinite(v));
+        }
+    }
 }

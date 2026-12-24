@@ -2315,7 +2315,7 @@ pub const EMBED_GATHER_SOURCE: [:0]const u8 =
     \\*dst = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
 ;
 
-// ── Precompiled Metallib Specs (21 total functions across 12 lean kernels) ──
+// ── Precompiled Metallib Specs (30 kernel specs) ──
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
     .{

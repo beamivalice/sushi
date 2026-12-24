@@ -14,7 +14,7 @@
 //!   - Bigram `candidate_selector` (`rank = 256`, `top_k = 16`: GPU top-K + GPU bigram transition edges + path trace),
 //!   - Full-head scoring (`use_selector = false` or when `candidate_selector` weights are absent).
 //! - All 36 quantized matrices in `-INT4-assistant` run via `dense_linear.Linear` with `ActMode = .w4a16`.
-//! - All 14 custom kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
+//! - All 13 custom kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
 
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -4353,40 +4353,46 @@ test "glimmer_dflash2: Metal 3.2 FA2 split-Q SWA attention GPU parity vs 1-pass 
         }
     }
 
-    // Extra GQA = {1, 2, 8} check with wrapped ring and tiny RING_CAP edge case (RING_CAP == 8).
-    for ([_]u32{ 1, 2, 8 }) |gqa| {
+    // Extra GQA = {1, 2, 3, 8} + L = {9, 17, 32} + tiny RING_CAP = {8, 12, 64} + extreme BF16 clamping checks.
+    const EdgeCase = struct { gqa: u32, cap: u32, l: u32, win: u32, cs: u32, ce: u32 };
+    for ([_]EdgeCase{
+        .{ .gqa = 1, .cap = 64, .l = 9, .win = 48, .cs = 40, .ce = 88 },
+        .{ .gqa = 2, .cap = 64, .l = 17, .win = 48, .cs = 40, .ce = 88 },
+        .{ .gqa = 3, .cap = 64, .l = 17, .win = 48, .cs = 40, .ce = 88 },
+        .{ .gqa = 8, .cap = 64, .l = 32, .win = 48, .cs = 40, .ce = 88 },
+        .{ .gqa = 4, .cap = 8, .l = 6, .win = 24, .cs = 10, .ce = 34 },
+        .{ .gqa = 4, .cap = 12, .l = 10, .win = 32, .cs = 20, .ce = 52 },
+    }) |ec| {
         const g_kv: u32 = 2;
-        const g_q: u32 = g_kv * gqa;
-        const g_cap: u32 = 64;
-        const l: u32 = 9;
-        const kr = try makeBf16Array(al, &.{ @intCast(g_kv), @intCast(g_cap), @intCast(d) }, 0xE900 + gqa, 0.2);
+        const g_q: u32 = g_kv * ec.gqa;
+        const kr = try makeBf16Array(al, &.{ @intCast(g_kv), @intCast(ec.cap), @intCast(d) }, 0xE900 + ec.gqa * 13 + ec.cap, 0.2);
         defer {
             api.free(kr.arr);
             al.free(kr.host);
         }
-        const vr = try makeBf16Array(al, &.{ @intCast(g_kv), @intCast(g_cap), @intCast(d) }, 0xE910 + gqa, 0.2);
+        const vr = try makeBf16Array(al, &.{ @intCast(g_kv), @intCast(ec.cap), @intCast(d) }, 0xE910 + ec.gqa * 13 + ec.cap, 0.2);
         defer {
             api.free(vr.arr);
             al.free(vr.host);
         }
-        const q = try makeBf16Array(al, &.{ @intCast(l), @intCast(g_q * d) }, 0xE920 + gqa, 0.25);
+        const q = try makeBf16Array(al, &.{ @intCast(ec.l), @intCast(g_q * d) }, 0xE920 + ec.gqa * 13 + ec.l, 0.25);
         defer {
             api.free(q.arr);
             al.free(q.host);
         }
-        const kb = try makeBf16Array(al, &.{ @intCast(l), @intCast(g_kv * d) }, 0xE930 + gqa, 0.25);
+        const kb = try makeBf16Array(al, &.{ @intCast(ec.l), @intCast(g_kv * d) }, 0xE930 + ec.gqa * 13 + ec.l, 0.25);
         defer {
             api.free(kb.arr);
             al.free(kb.host);
         }
-        const vb = try makeBf16Array(al, &.{ @intCast(l), @intCast(g_kv * d) }, 0xE940 + gqa, 0.25);
+        const vb = try makeBf16Array(al, &.{ @intCast(ec.l), @intCast(g_kv * d) }, 0xE940 + ec.gqa * 13 + ec.l, 0.25);
         defer {
             api.free(vb.arr);
             al.free(vb.host);
         }
-        const ref_arr = try launchSwaAttn(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, g_q, g_kv, d, g_cap, 48, 40, 88, 88, scale);
+        const ref_arr = try launchSwaAttn(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, g_q, g_kv, d, ec.cap, ec.win, ec.cs, ec.ce, ec.ce, scale);
         defer api.free(ref_arr);
-        const got_arr = try launchSwaAttnSimd16(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, g_q, g_kv, g_cap, 48, 40, 88, 88, scale);
+        const got_arr = try launchSwaAttnSimd16(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, g_q, g_kv, ec.cap, ec.win, ec.cs, ec.ce, ec.ce, scale);
         defer api.free(got_arr);
         const ref_f32 = try api.astype(ref_arr, .float32);
         defer api.free(ref_f32);
@@ -4402,9 +4408,43 @@ test "glimmer_dflash2: Metal 3.2 FA2 split-Q SWA attention GPU parity vs 1-pass 
         }
         const rmse = @sqrt(sq / @as(f64, @floatFromInt(ref_data.len)));
         if (rmse >= 2.0e-3) {
-            std.debug.print("SIMD16 SWA GQA={d} parity failed: rmse={e:.6}\n", .{ gqa, rmse });
+            std.debug.print("SIMD16 SWA edge gqa={d} cap={d} L={d} parity failed: rmse={e:.6}\n", .{ ec.gqa, ec.cap, ec.l, rmse });
             return error.TestExpectedApproxEqAbs;
         }
+    }
+
+    // Extreme BF16 outlier clamping in SWA_ATTN_SIMD16 (must stay finite, zero NaN/Inf).
+    {
+        const q_ext = try makeBf16Array(al, &.{ 4, @intCast(n_q * d) }, 0xEA01, 1.0e5);
+        defer {
+            api.free(q_ext.arr);
+            al.free(q_ext.host);
+        }
+        const kr_ext = try makeBf16Array(al, &.{ @intCast(n_kv), 32, @intCast(d) }, 0xEA02, 1.0e5);
+        defer {
+            api.free(kr_ext.arr);
+            al.free(kr_ext.host);
+        }
+        const vr_ext = try makeBf16Array(al, &.{ @intCast(n_kv), 32, @intCast(d) }, 0xEA03, 1.0e5);
+        defer {
+            api.free(vr_ext.arr);
+            al.free(vr_ext.host);
+        }
+        const kb_ext = try makeBf16Array(al, &.{ 4, @intCast(n_kv * d) }, 0xEA04, 1.0e5);
+        defer {
+            api.free(kb_ext.arr);
+            al.free(kb_ext.host);
+        }
+        const vb_ext = try makeBf16Array(al, &.{ 4, @intCast(n_kv * d) }, 0xEA05, 1.0e5);
+        defer {
+            api.free(vb_ext.arr);
+            al.free(vb_ext.host);
+        }
+        const out_ext = try launchSwaAttnSimd16(q_ext.arr, kr_ext.arr, vr_ext.arr, kb_ext.arr, vb_ext.arr, n_q, n_kv, 32, 32, 0, 24, 24, scale);
+        defer api.free(out_ext);
+        const out_f32 = try api.astype(out_ext, .float32);
+        defer api.free(out_f32);
+        for (try api.data(f32, out_f32)) |v| try testing.expect(std.math.isFinite(v));
     }
 }
 
@@ -4463,6 +4503,65 @@ test "glimmer_dflash2: skinny-M BF16 NAX & SIMD matmul + fused QK norm/RoPE pair
                 try checkRmse(got, ref, 1.0e-2);
             }
         }
+    }
+
+    // 1b. Non-NAX SIMD skinny-M edge cases: K=32/64/96/128/160 (pipelined preload with sg*32 >= K),
+    // odd K=36 (scalar BF16 fallback), odd N=1/7/9, M=2/16/17 (second tile m_lim=1), and extreme BF16 clamping.
+    {
+        const edge_shapes = [_]struct { m: usize, n: usize, k: usize }{
+            .{ .m = 16, .n = 8, .k = 32 },
+            .{ .m = 16, .n = 8, .k = 64 },
+            .{ .m = 16, .n = 8, .k = 96 },
+            .{ .m = 16, .n = 8, .k = 128 },
+            .{ .m = 16, .n = 8, .k = 160 },
+            .{ .m = 17, .n = 9, .k = 32 },
+            .{ .m = 2, .n = 1, .k = 64 },
+            .{ .m = 17, .n = 7, .k = 160 },
+            .{ .m = 5, .n = 9, .k = 36 },
+        };
+        for (edge_shapes, 0..) |ec, idx| {
+            const w = try makeBf16Array(al, &.{ @intCast(ec.n), @intCast(ec.k) }, 0xC600 + idx * 11, 0.2);
+            defer {
+                api.free(w.arr);
+                al.free(w.host);
+            }
+            const x = try makeBf16Array(al, &.{ @intCast(ec.m), @intCast(ec.k) }, 0xC700 + idx * 11, 0.25);
+            defer {
+                api.free(x.arr);
+                al.free(x.host);
+            }
+            const ref = try al.alloc(f64, ec.m * ec.n);
+            defer al.free(ref);
+            for (0..ec.m) |mi| {
+                for (0..ec.n) |ni| {
+                    var acc: f64 = 0.0;
+                    for (0..ec.k) |ki| acc += @as(f64, x.host[mi * ec.k + ki]) * @as(f64, w.host[ni * ec.k + ki]);
+                    ref[mi * ec.n + ni] = acc;
+                }
+            }
+            const y = try launchBf16SkinnyMmSimd(x.arr, w.arr);
+            defer api.free(y);
+            const yf = try api.astype(y, .float32);
+            defer api.free(yf);
+            try checkRmse(try api.data(f32, yf), ref, 1.0e-2);
+        }
+
+        // Extreme BF16 values (>65504) clamp cleanly without Inf/NaN.
+        const x_ext = try makeBf16Array(al, &.{ 16, 64 }, 0xC801, 1.0e5);
+        defer {
+            api.free(x_ext.arr);
+            al.free(x_ext.host);
+        }
+        const w_ext = try makeBf16Array(al, &.{ 8, 64 }, 0xC802, 1.0e-3);
+        defer {
+            api.free(w_ext.arr);
+            al.free(w_ext.host);
+        }
+        const y_ext = try launchBf16SkinnyMmSimd(x_ext.arr, w_ext.arr);
+        defer api.free(y_ext);
+        const y_ext_f = try api.astype(y_ext, .float32);
+        defer api.free(y_ext_f);
+        for (try api.data(f32, y_ext_f)) |v| try testing.expect(std.math.isFinite(v));
     }
 
     // 2. Non-NAX SIMD FP32 parity (<= 1e-3).

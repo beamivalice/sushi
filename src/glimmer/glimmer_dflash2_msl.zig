@@ -7,17 +7,17 @@
 //! Kernels:
 //! 1.  `sushi_dflash2_dyn_conv`:           Vectorized dynamic grouped causal convolution (`k=2, g=16`) + optional residual add (0 B TG).
 //! 2.  `sushi_dflash2_qknorm_rope_pair`:   Fused `(Q, K)` per-head RMSNorm + half-split RoPE in one launch (0 B TG).
-//! 4.  `sushi_dflash2_kv_ring_write`:      Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
-//! 5.  `sushi_dflash2_swa_attn`:           Single-pass bidirectional SWA-2048 attention (2,080 B TG; F32 / D != 128 / GQA > 8).
-//! 6.  `sushi_dflash2_swa_attn_nax`:       Metal 4 NAX native-BF16 `matmul2d` bidirectional SWA-2048 (`D=128, GQA<=16`, 5,184 B TG).
-//! 7.  `sushi_dflash2_swa_attn_simd16`:    Metal 3.2 FA2 split-Q `simdgroup_half8x8` bidirectional SWA-2048 (`D=128, GQA<=8`, 6,400 B TG).
-//! 8.  `sushi_dflash2_swa_attn_reduce`:    Split-K attention merge for `swa_attn_nax` & `swa_attn_simd16` (`splits <= 32`, 0 B TG).
-//! 9.  `sushi_dflash2_swiglu`:             Fused `silu(gate) * up` (0 B TG).
-//! 10. `sushi_dflash2_topk_part` /
+//! 3.  `sushi_dflash2_kv_ring_write`:      Fused `k_norm` + half-split RoPE + BF16/F32 ring scatter for `(K, V)` (0 B TG).
+//! 4.  `sushi_dflash2_swa_attn`:           Single-pass bidirectional SWA-2048 attention (2,080 B TG; F32 / D != 128 / GQA > 8).
+//! 5.  `sushi_dflash2_swa_attn_nax`:       Metal 4 NAX native-BF16 `matmul2d` bidirectional SWA-2048 (`D=128, GQA<=16`, 5,184 B TG).
+//! 6.  `sushi_dflash2_swa_attn_simd16`:    Metal 3.2 FA2 split-Q `simdgroup_half8x8` bidirectional SWA-2048 (`D=128, GQA<=8`, 6,400 B TG).
+//! 7.  `sushi_dflash2_swa_attn_reduce`:    Split-K attention merge for `swa_attn_nax` & `swa_attn_simd16` (`splits <= 32`, 0 B TG).
+//! 8.  `sushi_dflash2_swiglu`:             Fused `silu(gate) * up` (0 B TG).
+//! 9.  `sushi_dflash2_topk_part` /
 //!     `sushi_dflash2_topk_merge`:         Exact deterministic 1-pass top-K (`K <= 32`) over `[m, V]` logits (4,108 B TG).
-//! 11. `sushi_dflash2_selector_edges`:     Fused bigram transition edge scores `<pred(a) * H(h_t), succ(b)>` (2,048 B TG).
-//! 12. `sushi_dflash2_bf16_skinny_mm_nax`: Metal 4 NAX native-BF16 skinny-M (`M<=32`) matmul with interleaved K-split (8 KiB TG @ KS=8).
-//! 13. `sushi_dflash2_bf16_skinny_mm`:     Metal 3.2 `simdgroup_half8x8` K-parallel (`BM=16, BN=8, KS=4, BK=32`, 6,144 B TG) + scalar fallback (`M=1` / F32 / odd-K).
+//! 10. `sushi_dflash2_selector_edges`:     Fused bigram transition edge scores `<pred(a) * H(h_t), succ(b)>` (2,048 B TG).
+//! 11. `sushi_dflash2_bf16_skinny_mm_nax`: Metal 4 NAX native-BF16 skinny-M (`M<=32`) matmul with interleaved K-split (8 KiB TG @ KS=8).
+//! 12. `sushi_dflash2_bf16_skinny_mm`:     Metal 3.2 `simdgroup_half8x8` K-parallel (`BM=16, BN=8, KS=4, BK=32`, 6,144 B TG) + scalar fallback (`M=1` / F32 / odd-K).
 
 const custom = @import("../tensor/metallib_custom.zig");
 
@@ -1329,15 +1329,15 @@ pub const BF16_SKINNY_MM_NAX_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 9. Non-NAX Metal 3.2 `simdgroup_half8x8` + SIMD Skinny-M Matmul (6,144 B TG SRAM, zero alloca) ──
+// ── 9. Non-NAX Metal 3.2 `simdgroup_half8x8` + SIMD Skinny-M Matmul (6,144 B TG SRAM) ──
 //
 // x: [M, K], w: [N, K], y: [M, N] (T = bfloat16 | float32).
-// Fast path (`T == bfloat16`, `M >= 2`, `K % 32 == 0`):
+// Fast path (`T == bfloat16`, `KS == 4`, `M >= 2`, `K % 32 == 0`):
 //   BM=16, BN=8, KS=4, BK=32 K-parallel `simdgroup_half8x8 -> simdgroup_float8x8` with software-pipelined
 //   `uint4` loads and ZERO `threadgroup_barrier` inside the K-loop (6,144 B TG SRAM).
 //   Grid: (ceil(N / 8) * 128, ceil(M / 16), 1), Group: (128, 1, 1).
 //   On M5 Max cold DRAM (`M=16, N=1664, K=6656`): 50.3 us (446.0 GB/s vs 285.9 us / 78.4 GB/s scalar, 5.69x).
-// Fallback (`T == float32` or `M == 1` or `K % 32 != 0`):
+// Fallback (`T == float32` or `KS != 4` or `M == 1` or `K % 32 != 0`):
 //   Grid: (N * (KS * 32), ceil(M / 16), 1), Group: (KS * 32, 1, 1), KS in {4, 8}.
 
 pub const BF16_SKINNY_MM_SOURCE: [:0]const u8 =
@@ -1351,7 +1351,7 @@ pub const BF16_SKINNY_MM_SOURCE: [:0]const u8 =
     \\const uint m_lim = min(16u, M - m0);
     \\alignas(16) threadgroup half smem[4u * 24u * 32u]; // 6,144 B (reused by both paths)
     \\
-    \\if (sizeof(T) == 2 && M >= 2u && (K & 31u) == 0u) {
+    \\if (sizeof(T) == 2 && KS == 4 && M >= 2u && (K & 31u) == 0u) {
     \\    const uint n0 = threadgroup_position_in_grid.x * 8u;
     \\    if (n0 >= N) return;
     \\    const uint n_lim = min(8u, N - n0);
@@ -1464,12 +1464,12 @@ pub const BF16_SKINNY_MM_SOURCE: [:0]const u8 =
     \\        acc0.thread_elements()[1] += t0.thread_elements()[1];
     \\        acc1.thread_elements()[0] += t1.thread_elements()[0];
     \\        acc1.thread_elements()[1] += t1.thread_elements()[1];
-    \\        simdgroup_store(acc0, red, 8u);
-    \\        simdgroup_store(acc1, red + 64u, 8u);
+    \\        simdgroup_store(acc0, red + 128u, 8u);
+    \\        simdgroup_store(acc1, red + 192u, 8u);
     \\        simdgroup_barrier(mem_flags::mem_threadgroup);
     \\        for (uint i = lane; i < 128u; i += 32u) {
     \\            const uint r = i >> 3u, c = i & 7u;
-    \\            if (r < m_lim && c < n_lim) y[size_t(m0 + r) * N + n0 + c] = T(red[i]);
+    \\            if (r < m_lim && c < n_lim) y[size_t(m0 + r) * N + n0 + c] = T(red[128u + i]);
     \\        }
     \\    }
     \\    return;

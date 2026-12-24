@@ -881,7 +881,7 @@ pub const attn_simd_spec: KernelSpec = .{
     \\alignas(16) threadgroup half pv_h[16u * 32u];
     \\threadgroup float alpha_tg[16u];
     \\
-    \\// Stage Q[16][32] half per SG into qk_scratch (4,096 B <= 5,120 B), then load transposed Q^T.
+    \\// Stage Q[16][32] half per SG into qk_scratch (4,096 B == 4,096 B), then load transposed Q^T.
     \\threadgroup half* Qs = reinterpret_cast<threadgroup half*>(qk_scratch);
     \\{
     \\    const uint qr = lane >> 2u;
@@ -920,7 +920,7 @@ pub const attn_simd_spec: KernelSpec = .{
     \\    const bool all_in = (b + 31u < seg_len);
     \\    float score[4];
     \\
-    \\    // 2 halves of 16 keys using 5,120 B qk_scratch.
+    \\    // 2 halves of 16 keys using 4,096 B qk_scratch.
     \\    #pragma clang loop unroll(full)
     \\    for (uint aa = 0u; aa < 2u; ++aa) {
     \\        metal::simdgroup_matrix<float, 8, 8> s[2][2];
@@ -960,7 +960,7 @@ pub const attn_simd_spec: KernelSpec = .{
     \\                        kh = half2(kc) * ksc;
     \\                    } else {
     \\                        const uchar pb = hp[d_col >> 1u];
-    \\                        kh = clamp(half2(half(pb & 0xFu), half(pb >> 4u)) * ksb.x + ksb.y, half2(-65504.0h), half2(65504.0h));
+    \\                        kh = clamp(fma(half2(half(pb & 0xFu), half(pb >> 4u)), ksb.x, ksb.y), half2(-65504.0h), half2(65504.0h));
     \\                    }
     \\                }
     \\                metal::simdgroup_matrix<half, 8, 8> km;
@@ -1065,7 +1065,7 @@ pub const attn_simd_spec: KernelSpec = .{
     \\                    vh = half2(vc) * vsc;
     \\                } else {
     \\                    const uchar pb = hp[64u + (d_col >> 1u)];
-    \\                    vh = clamp(half2(half(pb & 0xFu), half(pb >> 4u)) * vsb.x + vsb.y, half2(-65504.0h), half2(65504.0h));
+    \\                    vh = clamp(fma(half2(half(pb & 0xFu), half(pb >> 4u)), vsb.x, vsb.y), half2(-65504.0h), half2(65504.0h));
     \\                }
     \\            }
     \\            metal::simdgroup_matrix<half, 8, 8> vm;

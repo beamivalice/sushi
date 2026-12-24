@@ -54,12 +54,21 @@ pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     return .{ .plain_ms = 30.3, .step_ms = 0.15, .draft_ms = 9.5 };
 }
 
+/// True when `SUSHI_GLIMMER_DFLASH2_ROWS` explicitly overrides verify width (`sweep` or numeric rows).
+/// Passive telemetry (`log`) and `off` keep production hardware width caps intact.
+pub fn isDiagWidthOverride(d: drafter_rows.Diag) bool {
+    return switch (d) {
+        .sweep, .rows => true,
+        .off, .log => false,
+    };
+}
+
 /// Hardware-aware solo draft cap: NAX keeps the full `BM=16` tile (`stage_cap = 15`), while
 /// Metal 3 non-NAX stays inside the `BM=8` `m8_n16` tile (`7` drafts = `8` verify rows, avoiding
 /// the +30 ms `BM=8 -> BM=16` compute cliff and cutting `lm_head` to `m8_n16`) unless an explicit
-/// `SUSHI_GLIMMER_DFLASH2_ROWS` diagnostic override is active.
-pub fn soloHardwareDraftCap(stage_cap: u32, has_g17: bool, diag_active: bool) u32 {
-    if (has_g17 or diag_active) return stage_cap;
+/// `SUSHI_GLIMMER_DFLASH2_ROWS` width override (`sweep` or numeric rows) is active.
+pub fn soloHardwareDraftCap(stage_cap: u32, has_g17: bool, diag_override: bool) u32 {
+    if (has_g17 or diag_override) return stage_cap;
     return @min(stage_cap, 7);
 }
 
@@ -123,7 +132,7 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
-        const stage_cap: u32 = soloHardwareDraftCap(topStageBlock(xfm), device.current().has(.matrix_g17), drafterDiag() != .off);
+        const stage_cap: u32 = soloHardwareDraftCap(topStageBlock(xfm), device.current().has(.matrix_g17), isDiagWidthOverride(drafterDiag()));
         const bounds = @import("../mtp_depth_bounds.zig").shared().active;
         const cap: u32 = if (bounds.max != 0) @min(stage_cap, bounds.max) else stage_cap;
         const eff_limit: u32 = adaptiveDraftLimit(cap, limit);
@@ -248,9 +257,15 @@ test "glimmer_drafter: exposes block drafter contract, 16-row verify cap, and 20
     try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, null));
     try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, 2));
     try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, null));
+    try std.testing.expect(!isDiagWidthOverride(.off));
+    try std.testing.expect(!isDiagWidthOverride(.log));
+    try std.testing.expect(isDiagWidthOverride(.sweep));
+    try std.testing.expect(isDiagWidthOverride(.{ .rows = 16 }));
     try std.testing.expectEqual(@as(u32, 15), soloHardwareDraftCap(15, true, false));
-    try std.testing.expectEqual(@as(u32, 7), soloHardwareDraftCap(15, false, false));
-    try std.testing.expectEqual(@as(u32, 15), soloHardwareDraftCap(15, false, true));
+    try std.testing.expectEqual(@as(u32, 7), soloHardwareDraftCap(15, false, isDiagWidthOverride(.off)));
+    try std.testing.expectEqual(@as(u32, 7), soloHardwareDraftCap(15, false, isDiagWidthOverride(.log)));
+    try std.testing.expectEqual(@as(u32, 15), soloHardwareDraftCap(15, false, isDiagWidthOverride(.sweep)));
+    try std.testing.expectEqual(@as(u32, 15), soloHardwareDraftCap(15, false, isDiagWidthOverride(.{ .rows = 16 })));
     try std.testing.expectEqual(@as(u32, 4), soloHardwareDraftCap(4, false, false));
 
     // TreeMeta + SoloPolicy.treeRows: resident Glimmer priors (step_ms=0.12) keep all 16 profitable tree nodes!
