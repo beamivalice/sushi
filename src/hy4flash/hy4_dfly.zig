@@ -822,7 +822,7 @@ pub const Drafter = struct {
                 h_parts[i] = try init_o.reshape(h, &.{ 1, dim });
             }
             const dfly_eps = c.dfly.rms_norm_eps;
-            const h_all = try init_o.concat(h_parts[0..n], 0);
+            const h_all = try init_o.own(try api.concat(h_parts[0..n], 0));
             const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, h_all, m.final_norm, c.eps), self.hnorm, dfly_eps);
             const f_all = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0_all, self.enorm, dfly_eps), hn }, 1), self.eh_proj);
 
@@ -872,7 +872,7 @@ pub const Drafter = struct {
                     var blocks: [PackedKeys.capacity]Arr = undefined;
                     for (blocks[0..run], 0..) |*block, k|
                         block.* = try masks.get(&sl, &o, t, width - t, keys.keep[j + k]);
-                    const mask = if (run == 1) blocks[0] else try sl.concat(blocks[0..run], 0);
+                    const mask = if (run == 1) blocks[0] else try sl.own(try api.concat(blocks[0..run], 0));
                     if (q_lat) |ql| {
                         const pe = try sl.slice(pr.q_pe_rows.?, 0, r0, r1);
                         _ = try fwd.attendDrafter(&sl, .{
@@ -1125,8 +1125,8 @@ const PackedKeys = struct {
             keys.starts[j + 1] = keys.starts[j] + api.getShape(shared.c)[0] + t;
             keys.keep[j] = if (shared.keep) |kp| try owner.own(try local.result(kp)) else null;
         }
-        keys.c = try owner.concat(cs[0 .. 2 * reqs.len], 0);
-        keys.pe = try owner.concat(pes[0 .. 2 * reqs.len], 0);
+        keys.c = try owner.own(try api.concat(cs[0 .. 2 * reqs.len], 0));
+        keys.pe = try owner.own(try api.concat(pes[0 .. 2 * reqs.len], 0));
         return keys;
     }
 };
@@ -1308,4 +1308,20 @@ test "hy4 dfly21 gpu: grouped NAX attention matches independent requests with di
     }, pe, c, kp, w, g, try o.concat(&masks, 0));
     try api.evalAll(&.{ solo, joined });
     try std.testing.expectEqualSlices(f32, try api.hostResult(f32, solo, null), try api.hostResult(f32, joined, null));
+}
+
+test "hy4 dfly21 bounded marks preserve the open prefix through exact closure" {
+    try std.testing.expect(!@import("hy4_kv.zig").saveOpen(2, 2, 4));
+    try std.testing.expect(@import("hy4_kv.zig").saveOpen(2, 3, 4));
+}
+
+test "hy4 dfly21 verify journals only keys a partial acceptance can restore" {
+    for (1..10) |group| for (0..group) |open| for (2..9) |t| {
+        var needed = false;
+        for (1..t) |keep| {
+            const end = open + keep;
+            if (end % group != 0 and end / group < (open + t) / group) needed = true;
+        }
+        try std.testing.expectEqual(needed, @import("hy4_kv.zig").needsKeyJournal(open, t, group));
+    };
 }

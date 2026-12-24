@@ -1057,8 +1057,14 @@ pub fn projectAsQ(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: 
     return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, null);
 }
 
+fn soloRopeRows(o: *Ops, q: Arr, g: AttnGeometry, pos0: c_int) !Arr {
+    const tail = try o.slice(q, 2, g.nope, g.nope + g.rope);
+    return o.own(try hy4_rope.tailRows(o.s, tail, g.rope, g.theta, pos0, 1, .float32));
+}
+
 /// `projectAsQ` writing BF16 `c` and rotated `k_pe` directly into `into` (ring or sparse store) in one launch when
 /// `hy4_front.intoApplies` serves (`stored_into == true`), skipping separate `copy_into_bf16` writes.
+/// For short KV8 writes, q may be just the packed [T,H,rope] tail paired with the unrotated q_raw.
 pub fn projectAsQInto(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
     return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, into);
 }
@@ -1074,6 +1080,11 @@ fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api
     // The latent's norm and its key's rotation in one launch, writing directly into the ring/store when provided.
     if (into) |dst| if (use_front and c_dt == .bfloat16 and hy4_front.intoApplies(o.s, ckv, w.kv_a_norm, g.latent, g.rope, dst)) {
         try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst);
+        if (dst.isKv8() and t <= verify_rows_max and g.nope == 192 and g.rope == 64 and g.latent == 512 and absorbServes(o.s, w.kv_b, g, t)) {
+            // Absorb reads f32. Widen stored verify rows before the transpose so the cast reads contiguous rows.
+            const raw = if (api.dtype(q) == .float32) q else try o.transpose(try o.reshape(try o.cast(qb_raw, .float32), &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
+            return .{ .q = try soloRopeRows(o, q, g, pos0), .q_raw = raw, .c = undefined, .k_pe = undefined, .q_resid = q_resid, .stored_into = true };
+        }
         return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = undefined, .k_pe = undefined, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null, .stored_into = true };
     };
     if (use_front and hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope)) {
@@ -1912,9 +1923,10 @@ fn singleLatent(o: *Ops, ql: Arr, qp: Arr, keys: hy4_chain.DirectKeys, keep: ?Ar
 /// A logical range (p0_mod = -1) ends at the absolute position n. Physical ranges keep the steel chain.
 pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys, keep_mask: ?Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
     if (keys.mode == .range and keys.p0_mod == -1) {
-        const q32 = try o.contiguous(try o.cast(q, .float32));
+        const split = in.q_raw != null and api.getShape(q)[2] == g.rope;
+        const q32 = if (split) q else try o.contiguous(try o.cast(q, .float32));
         const ql = try absorbQueryRows(o, in.q_raw orelse q32, w, g);
-        const qp = try o.contiguous(try o.transpose(try o.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 }));
+        const qp = if (split) q else try o.contiguous(try o.transpose(try o.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 }));
         const u = try singleLatent(o, ql, qp, keys, keep_mask, w.sinks);
         return gatedOut(o, in.gate, u, null, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
     }
@@ -2424,6 +2436,39 @@ fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
 /// projection with bias and `unified_pre_gamma`.
 pub const Engram = types.Engram;
 
+/// Own a [value, keys...] stack only for the ordinary rowF32 tile. Other layouts keep their original matrix.
+pub fn packEngram(value: Arr, keys: []const Arr) !Arr {
+    const sh = api.getShape(value);
+    if (keys.len != 4 or sh.len != 2 or api.dtype(value) != .bfloat16 or
+        sh[0] <= 0 or sh[0] >= 4096 or @rem(sh[0], 16) != 0 or
+        sh[1] <= 64 or sh[1] >= 16 * sh[0] or @rem(sh[1], 128) != 0) return api.retain(value);
+    var parts: [5]Arr = undefined;
+    parts[0] = value;
+    for (keys, parts[1..]) |key, *part| {
+        if (api.dtype(key) != .bfloat16 or !std.mem.eql(c_int, sh, api.getShape(key))) return api.retain(value);
+        part.* = key;
+    }
+    const flat = try api.concat(&parts, 0);
+    defer api.free(flat);
+    return api.reshape(flat, &.{ 5, sh[0], sh[1] });
+}
+
+fn engramValue(o: *Ops, value: Arr) !Arr {
+    const sh = api.getShape(value);
+    if (sh.len != 3) return value;
+    return o.reshape(try o.slice(value, 0, 0, 1), sh[1..]);
+}
+
+fn engramDecode(o: *Ops, x: Arr, value: Arr, d: c_int) !?Arr {
+    const sh = api.getShape(value);
+    if (sh.len != 3 or api.getShape(x)[0] != 1 or sh[1] != d) return null;
+    if (!hy4_row.applies(o.s, x, try engramValue(o, value))) return null;
+    // The individual D selects the accumulation order. N only changes the grid and output stride.
+    const flat = try o.reshape(value, &.{ sh[0] * d, sh[2] });
+    const all = try o.own(try hy4_row.rowF32(o.s, x, flat));
+    return try o.reshape(all, &.{ sh[0], d });
+}
+
 /// The f32 machine epsilon: Engram's norms (llama.cpp; transformers leaves them unset, which torch resolves from the
 /// input dtype).
 pub const engram_eps: f32 = std.math.floatEps(f32);
@@ -2445,7 +2490,7 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
     const u = try o.concat(heads[0..w.head_norms.len], 1);
     try At.input(at, .engram_in, u);
     var input = PrefillInput{ .x = u };
-    const v = try o.binary(.add, try input.project(o, w.value_w, null), try o.cast(w.value_b, .float32));
+    const v = try o.binary(.add, try input.project(o, try engramValue(o, w.value_w), null), try o.cast(w.value_b, .float32));
     const y = try o.binary(.mul, try o.binary(.mul, v, try rowRsqrt(o, v, engram_eps)), try o.cast(w.gamma, .float32));
     const inv_sqrt_d = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(d))), .float32);
     var streams: [8]Arr = undefined;
@@ -2477,13 +2522,16 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
     const u = try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps));
     try At.input(at, .engram_in, u);
     var input = PrefillInput{ .x = u };
-    const vs = try hy4_engram_gate.valueSq(o.s, try input.project(o, w.value_w, null), w.value_b);
+    const stacked = try engramDecode(o, u, w.value_w, d);
+    const value = if (stacked) |a| try o.slice(a, 0, 0, 1) else try input.project(o, try engramValue(o, w.value_w), null);
+    const vs = try hy4_engram_gate.valueSq(o.s, value, w.value_b);
     const v = try o.own(vs.v);
     const vsum = try o.reduce(try o.own(vs.sq), -1, false, true);
     var dsums: [8]Arr = undefined;
     for (0..w.key_w.len) |c| {
         const bias = try o.reshape(w.key_b[c], &.{ 1, d });
-        const k = try o.own(try hy4_norm.rows(o.s, try input.project(o, w.key_w[c], null), bias, w.norm_key[c], engram_eps, .float32));
+        const key = if (stacked) |a| try o.slice(a, 0, @intCast(c + 1), @intCast(c + 2)) else try input.project(o, w.key_w[c], null);
+        const k = try o.own(try hy4_norm.rows(o.s, key, bias, w.norm_key[c], engram_eps, .float32));
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
         const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
         dsums[c] = try o.reduce(kq, -1, false, true);
@@ -2591,4 +2639,52 @@ test "hy4 solo KV8 first decode after 146 tokens matches causal attention" {
     const want = try causalLatent(&o, try o.transpose(ql, &.{ 1, 0, 2 }), try o.transpose(qp, &.{ 1, 0, 2 }), c, pe, w, g, .{ .causal = .{ .p0 = n - 1, .window = 0 } });
     try api.evalAll(&.{ got, want });
     for (try api.data(f32, want), try api.data(f32, got)) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+}
+
+test "hy4 solo query packs strided rope tails with full rotation bytes" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const g: AttnGeometry = .{ .heads = 3, .latent = 512, .rope = 64, .nope = 192, .v = 256, .theta = 10000, .eps = 1e-6 };
+    for ([_]c_int{ 1, 4 }) |t| {
+        var o: Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        const flat = try arangeFrom(&o, -512, t * g.heads * 256);
+        const q = try o.transpose(try o.reshape(flat, &.{ t, g.heads, 256 }), &.{ 1, 0, 2 });
+        const got = try soloRopeRows(&o, q, g, 4095);
+        const full = try rope(&o, q, g.rope, g.theta, 4095);
+        const want = try o.contiguous(try o.transpose(try o.slice(full, 2, g.nope, 256), &.{ 1, 0, 2 }));
+        try api.evalAll(&.{ got, want });
+        try std.testing.expectEqualSlices(c_int, &.{ t, g.heads, g.rope }, api.getShape(got));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, want)), std.mem.sliceAsBytes(try api.data(f32, got)));
+    }
+}
+
+test "hy4 Engram stacked decode preserves all five independent f32 projection bytes past 4096 outputs" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    const d = 832;
+    const k = 256;
+    const x = try o.reshape(try o.binary(.mul, try arangeFrom(&o, -101, k), try o.scalar(0.013, .float32)), &.{ 1, k });
+    var weights: [5]Arr = undefined;
+    for (&weights, 0..) |*w, i| {
+        const start = @as(c_int, @intCast(i)) * 4096 - d * k / 2;
+        w.* = try o.reshape(try o.cast(try arangeFrom(&o, start, d * k), .bfloat16), &.{ d, k });
+    }
+    const stacked = try o.own(try packEngram(weights[0], weights[1..]));
+    const got = (try engramDecode(&o, x, stacked, d)).?;
+    var parts: [5]Arr = undefined;
+    for (weights, &parts) |w, *part| part.* = try linearF32(&o, x, w);
+    const want = try o.concat(&parts, 0);
+    try api.evalAll(&.{ got, want });
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, want)), std.mem.sliceAsBytes(try api.data(f32, got)));
 }

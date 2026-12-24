@@ -390,26 +390,9 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         try hy4_kv.appendHistory(env, sg.request.kvMut(), &.{sg.id});
         sg.request.pos += 1;
     }
-    try submitStates(self, segs, logits);
+    // Persistent writes land eagerly. Keep the pass open for the scheduler's
+    // per-request logits writes and subsequent evaluation.
     return logits;
-}
-
-fn submitStates(self: *Model, segs: []const Seg, logits: ?Arr) !void {
-    var count: usize = 0;
-    if (logits) |l| {
-        _ = try api.core_mod.ready(l);
-        count += 1;
-    }
-    var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
-    for (segs) |sg| {
-        for (sg.request.state[0..self.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
-            if (!api.isAvailable(arr)) {
-                _ = try api.core_mod.ready(arr);
-                count += 1;
-            }
-        };
-    }
-    if (count > 0) try api.core_mod.submit();
 }
 
 noinline fn attendLatentGroup(
@@ -729,26 +712,9 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
         try hy4_kv.appendHistory(env, g.request.kvMut(), g.ids);
         g.request.pos += g.ids.len;
     }
-    try submitGroupStates(self, groups, logits);
+    // Persistent writes land eagerly. Keep the pass open for the scheduler's
+    // per-request logits writes and subsequent evaluation.
     return logits;
-}
-
-fn submitGroupStates(self: *Model, groups: []const Group, logits: ?Arr) !void {
-    var count: usize = 0;
-    if (logits) |l| {
-        _ = try api.core_mod.ready(l);
-        count += 1;
-    }
-    var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
-    for (groups) |g| {
-        for (g.request.state[0..self.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
-            if (!api.isAvailable(arr)) {
-                _ = try api.core_mod.ready(arr);
-                count += 1;
-            }
-        };
-    }
-    if (count > 0) try api.core_mod.submit();
 }
 
 const JoinedSlot = struct {
@@ -831,12 +797,12 @@ const Wave = struct {
             ins[4] = switch (w.selected) {
                 0 => try o.own(try api.newData(&empty, &.{1}, .uint32)),
                 1 => w.picks[0],
-                else => try o.concat(w.picks[0..w.selected], 0),
+                else => try o.own(try api.concat(w.picks[0..w.selected], 0)),
             };
             ins[5] = switch (w.selected) {
                 0 => try o.own(try api.newData(&empty, &.{1}, .bool_)),
                 1 => w.keep[0],
-                else => try o.concat(w.keep[0..w.selected], 0),
+                else => try o.own(try api.concat(w.keep[0..w.selected], 0)),
             };
             at = 6;
         }

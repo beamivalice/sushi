@@ -1258,22 +1258,23 @@ pub const COUNTED_STORE: [:0]const u8 =
 
 /// A counted launch's count-in: every threadgroup counts itself in at its 128-wide output block's counter in the
 /// counter page `ctr`, fenced at device scope either side; all but the block's last of `ARRIVALS` return.
-/// The last-threadgroup flag aliases dead `tgm[0]` (after a threadgroup+device barrier, followed by a post-read
-/// threadgroup barrier before `COUNTED_SUM` writes `tgm`) so static threadgroup memory stays <= 8,192 B (4 TG/core).
+/// Park the flag at the end of dead prep storage. Only a full scratch block needs a barrier
+/// after reading it, since COUNTED_SUM writes just the first ROWS * 128 floats.
 const COUNTED_ENTER: [:0]const u8 =
     \\  constexpr uint BT = 128u / (TGT * TILE);
+    \\  constexpr uint flag_idx = sizeof(tgm) / sizeof(float) - 1u;
     \\  const uint blk = uint(threadgroup_position_in_grid.x) / BT;
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     \\  if (lid == 0u) {
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\    ((threadgroup uint *)tgm)[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + blk, 1u, metal::memory_order_relaxed) == ARRIVALS - 1u ? 1u : 0u;
+    \\    ((threadgroup uint *)tgm)[flag_idx] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + blk, 1u, metal::memory_order_relaxed) == ARRIVALS - 1u ? 1u : 0u;
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  const bool t_is_last = ((threadgroup uint *)tgm)[0] != 0u;
+    \\  const bool t_is_last = ((threadgroup uint *)tgm)[flag_idx] != 0u;
     \\  if (!t_is_last) return;
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (uint(ROWS) * 128u > flag_idx) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\
 ;
@@ -1486,7 +1487,7 @@ pub const ROWS_SMAT_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_SMAT_TH
 
 /// Counted NAX writes single-part results directly. For a single chunk, place prep
 /// above the reduction scratch when it fits. COUNTED_ENTER still synchronizes
-/// all readers before the last-group flag reuses tgm[0].
+/// all readers before the last-group flag reuses prep storage.
 fn countedNaxRows() [:0]const u8 {
     const staged = src_f16.metalReplaceFound(countedRows(ROWS_NAX_THRU_SOURCE), "threadgroup half *prep = (threadgroup half *)tgm;",
         \\const uint scratch_f = uint(ROWS) * KPARTS * 128u;

@@ -283,7 +283,10 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
     const pad_comp = if (e.pad_id < ctx.token_map.*.len) ctx.token_map.*[e.pad_id] else e.pad_id;
     ctx.hash.* = try engram_mod.Hash.init(geo, pad_comp);
     ctx.engram_store.* = try ctx.gpa.alloc(EngramW, e.n);
-    for (ctx.engram_store.*) |*store| store.disk = null;
+    for (ctx.engram_store.*) |*store| {
+        store.disk = null;
+        store.tensors.value_w = none;
+    }
     const cols = ctx.hash.*.?.cols();
     const n: usize = ctx.config.hc_mult;
     const cap_rows = ctx.engram_cache_rows orelse hy4_config.engramCacheRowsCap(status_mod.getTotalMemBytes());
@@ -330,10 +333,12 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
             .norm_key = store.streams[2][0..n],
             .norm_query = store.streams[3][0..n],
             .scales = store.streams[4][0..n],
-            .value_w = try get(w, p ++ "value_proj.weight", .{layer}),
+            .value_w = none,
             .value_b = try get(w, p ++ "value_proj.bias", .{layer}),
             .gamma = try get(w, p ++ "unified_pre_gamma", .{layer}),
         };
+        // The static ledger measures the retained pool stack alongside the original mapped weights.
+        store.tensors.value_w = try fwd.packEngram(try get(w, p ++ "value_proj.weight", .{layer}), store.tensors.key_w);
         ctx.layers[layer].engram = store;
     }
     var label: [96]u8 = undefined;
@@ -352,6 +357,7 @@ pub fn freeEngram(
     engram_pool.* = null;
     if (token_map.*.len > 0) gpa.free(token_map.*);
     token_map.* = &.{};
+    for (engram_store.*) |*e| api.free(e.tensors.value_w);
     for (engram_store.*) |*e| if (e.disk) |*d| {
         if (d.cache) |c| c.destroy();
         d.cache = null;

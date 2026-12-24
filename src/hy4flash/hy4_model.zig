@@ -1788,6 +1788,12 @@ pub const Model = struct {
             api.isStream(self.s) and fwd.absorbServes(self.s, L.attn.kv_b, g, t) and g.latent == 512 and g.rope == 64 and g.nope == 192 and
             (L.indexer != null or c.window == 512) and
             (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16) and std.mem.eql(c_int, api.getShape(sinks), &.{g.heads});
+        // A shorter span or unsupported sink still needs full head-major queries after a split KV8 write.
+        if (!fused and joined == null and p.q_raw != null and api.getShape(p.q)[2] == g.rope) {
+            const prefix = try attn_held.slice(p.q_raw.?, 2, 0, g.nope);
+            p.q = try attn_held.concat(&.{ prefix, try attn_held.transpose(p.q, &.{ 1, 0, 2 }) }, 2);
+            if (t > 1) p.q_raw = null;
+        }
         // Match layerKey: sliding reads the full ring, sparse reads selected rows directly from BF16 or KV8
         // once every query in the span has crossed the selection threshold.
         const win_w: c_int = @intCast(c.window);

@@ -310,12 +310,38 @@ pub fn appendRows(store: *?row_store.Store, rows: []const Arr, s: api.Stream) !v
 /// `st.pooled`, and the rows of the group still open stay in `st.open`. Pooling is per group, so this equals pooling
 /// every token key so far.
 pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.IndexerGeometry, journal: ?*?Arr) !void {
-    const all = if (st.open) |open| try o.concat(&.{ open, keys }, 0) else keys;
+    const prior = if (st.open) |open| api.getShape(open)[0] else 0;
+    // Before a closure only the incoming rows need writing. Drop the prefix
+    // view first so the fixed owner remains sole during the update.
+    const end = prior + api.getShape(keys)[0];
+    if (prior > 0 and end < g.ratio and st.open_buf != null and api.isStream(o.s)) {
+        const block = st.open_buf.?;
+        const cols = api.getShape(keys)[1];
+        if (api.dtype(block) == api.dtype(keys) and std.mem.eql(c_int, api.getShape(block), &.{ g.ratio - 1, cols })) {
+            api.free(st.open.?);
+            st.open = null;
+            if (api.engine.arenaActive() and !try api.engine.sole(block)) return error.FixedBlocksHeld;
+            const next = blk: {
+                var up = api.empty();
+                errdefer api.free(up);
+                break :blk try tensor_pages.InPlace.adopt(block, .ring).write(&up, keys, &.{ prior, 0 }, &.{ end, cols }, o.s);
+            };
+            api.free(block);
+            st.open_buf = next.array;
+            try next.landed(o.s);
+            st.open = try headRows(next.array, @intCast(end), o.s);
+            return;
+        }
+    }
+    const all = if (st.open) |open| try o.own(try api.concat(&.{ open, keys }, 0)) else keys;
     const n = api.getShape(all)[0];
     const closed = @divTrunc(n, g.ratio) * g.ratio;
     if (closed > 0) {
         // keepSparse reads the journal only when acceptance rolls back across a group boundary.
-        if (journal) |buf| try fixed_ring.writeFixed(buf, keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, o.s);
+        if (journal) |buf| {
+            if (needsKeyJournal(@intCast(prior), @intCast(n - prior), @intCast(g.ratio)))
+                try fixed_ring.writeFixed(buf, keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, o.s);
+        }
         try appendRows(&st.pooled, &.{try fwd.pool(o, try o.slice(all, 0, 0, closed), w, g)}, o.s);
     }
     // The rows of the group still open go into the layer's open block, in place: the forward keeps nothing of its own.
@@ -763,7 +789,7 @@ pub fn copySmallSpan(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_array
         if (env.layers[l].indexer != null) {
             if (st.open) |o| {
                 open[l] = @intCast(api.getShape(o)[0]);
-                // Until a group closes, poolClosed preserves its prefix in open_buf.
+                // Only a tail past the boundary overwrites the old prefix in open_buf.
                 if (span == w or saveOpen(open[l], span, env.config.indexer.group)) {
                     const b = st.open_buf orelse return error.Hy4PointMismatch;
                     try fixed_ring.writeFixed(&slots[4], b, api.getShape(b), env.s);
@@ -1094,15 +1120,14 @@ fn keepSparse(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr
         const first = pk / g * g - (mk.pos - open0);
         var o: Ops = .{ .s = env.s };
         defer o.deinit();
-        var parts: [2]Arr = undefined;
-        var np: usize = 0;
-        if (first < open0) {
-            parts[np] = try o.slice(row[4].?, 0, @intCast(first), @intCast(open0));
-            np += 1;
-        }
-        parts[np] = try o.slice(req_.key_journal[l].?, 0, @intCast(if (first > open0) first - open0 else 0), @intCast(keep));
-        np += 1;
-        const value = if (np == 1) parts[0] else try o.concat(parts[0..np], 0);
+        const suffix = try o.slice(req_.key_journal[l].?, 0, @intCast(first -| open0), @intCast(keep));
+        const value = if (first < open0) blk: {
+            // On exact closure the old prefix is still in place. Release its
+            // view before writing the reconstructed group back to the owner.
+            const prefix = try headRows(row[4] orelse st.open_buf orelse return error.Hy4PointMismatch, open0, env.s);
+            defer api.free(prefix);
+            break :blk try o.own(try api.concat(&.{ prefix, suffix }, 0));
+        } else suffix;
         try fixed_ring.writeFixed(&st.open_buf, value, &.{ @as(c_int, @intCast(g)) - 1, api.getShape(value)[1] }, env.s);
     }
     st.open = try headRows(st.open_buf.?, rows, env.s);
@@ -1114,8 +1139,13 @@ fn restoreRing(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Ar
     st.ring = @intCast(pk);
 }
 
-fn saveOpen(open: usize, span: usize, group: usize) bool {
-    return open != 0 and open + span >= group;
+pub fn saveOpen(open: usize, span: usize, group: usize) bool {
+    return open != 0 and open + span > group;
+}
+
+// keepSparse needs new keys only for a nonempty partial group before the last closure.
+pub fn needsKeyJournal(open: usize, t: usize, group: usize) bool {
+    return group > 1 and (open + t) / group * group > open + 1;
 }
 
 // Point order is codes, rope, scales. The kernel takes codes, scales, rope and wraps both rings.
