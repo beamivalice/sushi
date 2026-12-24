@@ -1,0 +1,290 @@
+//! Unified Muse-Glimmer-1.5 forward pass (ZERO duplicated loops between BF16 and Meta QAD INT4!).
+//!
+//! Uses `src/dense_linear.zig` for 100% of text projections (`projectShared` for 4-way QKVG and
+//! 2-way MLP GateUp, `Linear.project` for `o_proj`/`down_proj`/`lm_head`, and `Linear.embedGather`
+//! for raw `embed_tokens`). Exposes clean hooks for Wave 2B (`VisionInput`) and Wave 2C (`TapSpec`
+//! + `skip_softcap`).
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const dense_linear = @import("../dense_linear.zig");
+const cfg = @import("glimmer_config.zig");
+const types = @import("glimmer_types.zig");
+const state = @import("glimmer_state.zig");
+const weights_mod = @import("glimmer_weights.zig");
+const attn = @import("glimmer_attn.zig");
+
+pub const Arr = api.Arr;
+pub const Config = cfg.Config;
+pub const GlimmerWeights = weights_mod.GlimmerWeights;
+pub const Request = state.Request;
+pub const Group = state.Group;
+pub const ForwardOpts = types.ForwardOpts;
+pub const VisionInput = types.VisionInput;
+pub const TapSpec = types.TapSpec;
+
+/// Raw un-normed BF16 embedding gather (`[T, hidden]`) — preserves raw embeddings for DFlash-2!
+pub fn embedRaw(s: api.Stream, w: *const GlimmerWeights, ids: []const u32) !Arr {
+    if (ids.len == 0) return error.InvalidGlimmerInput;
+    const ids_arr = try api.newData(ids.ptr, &.{@intCast(ids.len)}, .uint32);
+    defer api.free(ids_arr);
+    var raw: Arr = api.none;
+    try w.embed_tokens.embedGather(s, ids_arr, &raw);
+    return raw;
+}
+
+/// Text embeddings with weightless `embed_norm` (`eps = 1e-5`), or Wave 2B `VisionInput` override/splice.
+pub fn embedNormed(s: api.Stream, c: *const Config, w: *const GlimmerWeights, ids: []const u32, vision: ?VisionInput) !Arr {
+    if (vision) |vis| {
+        if (vis.full_embeds.ctx != null) {
+            const sh = api.getShape(vis.full_embeds);
+            if (sh.len == 2) {
+                return if (api.dtype(vis.full_embeds) == .bfloat16) api.retain(vis.full_embeds) else api.astype(vis.full_embeds, .bfloat16);
+            }
+            if (sh.len == 3 and sh[0] == 1) {
+                const flat = try api.reshape(vis.full_embeds, &.{ sh[1], sh[2] });
+                defer api.free(flat);
+                return if (api.dtype(flat) == .bfloat16) api.retain(flat) else api.astype(flat, .bfloat16);
+            }
+            return error.InvalidGlimmerInput;
+        }
+    }
+    const raw = try embedRaw(s, w, ids);
+    defer api.free(raw);
+    const normed = try attn.rmsnorm(raw, null, c.rms_norm_eps, .weightless);
+    errdefer api.free(normed);
+
+    if (vision) |vis| {
+        if (vis.patch_rows.ctx != null and vis.positions.len > 0) {
+            const psh = api.getShape(vis.patch_rows);
+            if (psh.len != 2 or @as(usize, @intCast(psh[0])) != vis.positions.len or @as(u32, @intCast(psh[1])) != c.hidden_size) {
+                return error.InvalidGlimmerInput;
+            }
+            const out = try api.copyOwned(normed);
+            api.free(normed);
+            errdefer api.free(out);
+            const patches_bf = if (api.dtype(vis.patch_rows) == .bfloat16) try api.retain(vis.patch_rows) else try api.astype(vis.patch_rows, .bfloat16);
+            defer api.free(patches_bf);
+            for (vis.positions, 0..) |pos_idx, pi| {
+                if (pos_idx >= ids.len) return error.InvalidGlimmerInput;
+                const src_row = try types.rows(patches_bf, pi, pi + 1);
+                defer api.free(src_row);
+                const dst_row = try types.rows(out, pos_idx, pos_idx + 1);
+                defer api.free(dst_row);
+                try api.copyInto(dst_row, src_row);
+            }
+            return out;
+        }
+    }
+    return normed;
+}
+
+/// Final standard RMSNorm (`w`, NOT `1+w`, `eps = 1e-5`) + `lm_head` (`N = 202,048`) + FP32 softcap.
+pub fn lmHead(
+    s: api.Stream,
+    c: *const Config,
+    w: *const GlimmerWeights,
+    hidden: Arr,
+    skip_softcap: bool,
+) !Arr {
+    const sh = api.getShape(hidden);
+    if (sh.len != 2 or sh[0] <= 0 or @as(u32, @intCast(sh[1])) != c.hidden_size) return error.TensorShape;
+    const h_bf = if (api.dtype(hidden) == .bfloat16) try api.retain(hidden) else try api.astype(hidden, .bfloat16);
+    defer api.free(h_bf);
+
+    const h_norm = try attn.rmsnorm(h_bf, w.norm, c.rms_norm_eps, .standard);
+    defer api.free(h_norm);
+
+    var sc: dense_linear.Scratch = .{ .act_mode = .hybrid, .out_dtype = .float32 };
+    var raw_logits: Arr = api.none;
+    try w.lm_head.project(s, h_norm, &raw_logits, &sc);
+    if (skip_softcap or c.final_logit_softcapping <= 0.0) return raw_logits;
+    defer api.free(raw_logits);
+    return attn.softcap(raw_logits, c.output_multiplier, c.final_logit_softcapping);
+}
+
+fn buildGroupPositions(allocator: std.mem.Allocator, groups: []const Group, total_rows: usize) !Arr {
+    const pos_host = try allocator.alloc(i32, total_rows);
+    defer allocator.free(pos_host);
+    var row_off: usize = 0;
+    for (groups) |g| {
+        const base = g.req.cache.pos;
+        for (0..g.rows) |ti| {
+            pos_host[row_off + ti] = @intCast(base + ti);
+        }
+        row_off += g.rows;
+    }
+    return api.newData(pos_host.ptr, &.{@intCast(total_rows)}, .int32);
+}
+
+/// Runs all 52 layers on a packed batch of 1..N requests (`groups`) whose concatenated normed
+/// input embeddings are `h_in [total_rows, hidden]` BF16. Advances no `req.cache.pos` itself
+/// (caller advances after writing all layers cleanly).
+pub fn forwardGroupsRaw(
+    allocator: std.mem.Allocator,
+    s: api.Stream,
+    c: *const Config,
+    w: *const GlimmerWeights,
+    groups: []const Group,
+    h_in: Arr,
+    taps: ?TapSpec,
+) !Arr {
+    if (groups.len == 0) return error.InvalidGlimmerInput;
+    var total_rows: usize = 0;
+    for (groups) |g| {
+        if (g.rows == 0) return error.InvalidGlimmerInput;
+        total_rows += g.rows;
+    }
+    const hsh = api.getShape(h_in);
+    if (hsh.len != 2 or @as(usize, @intCast(hsh[0])) != total_rows or @as(u32, @intCast(hsh[1])) != c.hidden_size) {
+        return error.TensorShape;
+    }
+
+    if (taps) |tp| {
+        if (tp.outputs.len < tp.layers.len) return error.InvalidGlimmerInput;
+        @memset(tp.outputs[0..tp.layers.len], api.none);
+    }
+    errdefer if (taps) |tp| {
+        for (tp.outputs[0..tp.layers.len]) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        }
+    };
+
+    const positions = try buildGroupPositions(allocator, groups, total_rows);
+    defer api.free(positions);
+
+    var h = try api.retain(h_in);
+    errdefer api.free(h);
+
+    var sc: dense_linear.Scratch = .{ .act_mode = .hybrid, .out_dtype = .bfloat16 };
+
+    for (0..c.num_hidden_layers) |li| {
+        const l = &w.layers[li];
+        const is_swa = c.isSliding(li);
+        const slot_idx: usize = c.layer_slot[li];
+        const theta = c.layer_rope_theta[li];
+
+        // 1. Pre-attention centered RMSNorm (1 + w, eps=1e-5).
+        const x_in = try attn.rmsnorm(h, l.input_layernorm, c.rms_norm_eps, .centered);
+        defer api.free(x_in);
+
+        // 2. 4-way shared Q/Gate/K/V projection (W4A8 activation quantization runs ONCE!).
+        var qkvg = [_]Arr{ api.none, api.none, api.none, api.none };
+        defer for (qkvg) |a| api.free(a);
+        try dense_linear.projectShared(s, x_in, &.{ l.q_proj, l.gate_proj, l.k_proj, l.v_proj }, &qkvg, &sc);
+
+        // 3. Fused QK-norm (eps=1e-5) + asymmetric Q*3.87 + RoPE (SWA only; NoPE skips RoPE!).
+        const qk_rot = try attn.qknormRope(qkvg[0], qkvg[2], positions, c.rms_norm_eps, c.qk_scale_factor, theta);
+        defer {
+            api.free(qk_rot[0]);
+            api.free(qk_rot[1]);
+        }
+
+        // 4. Write KV + Attention per request group.
+        const attn_out: Arr = if (groups.len == 1) blk: {
+            const g = groups[0];
+            const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
+            if (is_swa) {
+                try attn.swaWrite(qk_rot[1], qkvg[3], positions, cache_arr);
+            } else {
+                try attn.globalWrite(qk_rot[1], qkvg[3], positions, cache_arr, g.req.spec.kv_mode);
+            }
+            break :blk try attn.attention(
+                qk_rot[0],
+                cache_arr,
+                g.req.cache.pos,
+                c.num_key_value_heads,
+                is_swa,
+                c.sliding_window,
+                g.req.spec.ring_cap,
+                g.req.spec.kv_mode,
+            );
+        } else blk: {
+            var outs = try allocator.alloc(Arr, groups.len);
+            var made: usize = 0;
+            defer {
+                for (outs[0..made]) |a| api.free(a);
+                allocator.free(outs);
+            }
+            var row_off: usize = 0;
+            for (groups, 0..) |g, gi| {
+                const row_end = row_off + g.rows;
+                const q_g = try types.rows(qk_rot[0], row_off, row_end);
+                defer api.free(q_g);
+                const k_g = try types.rows(qk_rot[1], row_off, row_end);
+                defer api.free(k_g);
+                const v_g = try types.rows(qkvg[3], row_off, row_end);
+                defer api.free(v_g);
+                const p_g = try api.slice(positions, &.{@intCast(row_off)}, &.{@intCast(row_end)}, &.{1});
+                defer api.free(p_g);
+
+                const cache_arr = if (is_swa) g.req.cache.swa[slot_idx] else g.req.cache.global[slot_idx];
+                if (is_swa) {
+                    try attn.swaWrite(k_g, v_g, p_g, cache_arr);
+                } else {
+                    try attn.globalWrite(k_g, v_g, p_g, cache_arr, g.req.spec.kv_mode);
+                }
+                outs[gi] = try attn.attention(
+                    q_g,
+                    cache_arr,
+                    g.req.cache.pos,
+                    c.num_key_value_heads,
+                    is_swa,
+                    c.sliding_window,
+                    g.req.spec.ring_cap,
+                    g.req.spec.kv_mode,
+                );
+                made += 1;
+                row_off = row_end;
+            }
+            break :blk try api.concat(outs, 0);
+        };
+        defer api.free(attn_out);
+
+        // 5. Gated attention output: attn_out * sigmoid(gate), then o_proj.
+        const attn_gated = try attn.gateMul(attn_out, qkvg[1]);
+        defer api.free(attn_gated);
+
+        var o_out: Arr = api.none;
+        defer api.free(o_out);
+        try l.o_proj.project(s, attn_gated, &o_out, &sc);
+
+        // 6. Post-attention centered RMSNorm (1 + w, eps=1e-8) BEFORE residual add.
+        const h_post_attn = try attn.postNormAdd(h, o_out, l.post_attention_layernorm, c.post_norm_eps);
+        api.free(h);
+        h = h_post_attn;
+
+        // 7. Pre-feedforward centered RMSNorm (1 + w, eps=1e-5).
+        const x_ff = try attn.rmsnorm(h, l.pre_feedforward_layernorm, c.rms_norm_eps, .centered);
+        defer api.free(x_ff);
+
+        // 8. 2-way shared MLP Gate + Up projection (W4A8 activation quantization runs ONCE!).
+        var gu = [_]Arr{ api.none, api.none };
+        defer for (gu) |a| api.free(a);
+        try dense_linear.projectShared(s, x_ff, &.{ l.mlp_gate_proj, l.mlp_up_proj }, &gu, &sc);
+
+        // 9. SwiGLU + down_proj.
+        const mlp_act = try attn.swiglu(gu[0], gu[1]);
+        defer api.free(mlp_act);
+
+        var mlp_out: Arr = api.none;
+        defer api.free(mlp_out);
+        try l.mlp_down_proj.project(s, mlp_act, &mlp_out, &sc);
+
+        // 10. Post-feedforward centered RMSNorm (1 + w, eps=1e-8) BEFORE residual add.
+        const h_next = try attn.postNormAdd(h, mlp_out, l.post_feedforward_layernorm, c.post_norm_eps);
+        api.free(h);
+        h = h_next;
+
+        // 11. Optional DFlash-2 tap hook (e.g. layers [1, 13, 25, 37, 49]).
+        if (taps) |tp| {
+            for (tp.layers, 0..) |target_li, ti| {
+                if (target_li == li) {
+                    tp.outputs[ti] = try api.retain(h);
+                }
+            }
+        }
+    }
+
+    return h;
+}

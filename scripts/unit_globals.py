@@ -57,6 +57,8 @@ DEFAULT_OWNERS = (
     "step5_forward",
     "mistral5",
     "mistral5_forward",
+    "glimmer",
+    "glimmer_forward",
     "bento",
     "bento_tune",
     "bento_codecs",

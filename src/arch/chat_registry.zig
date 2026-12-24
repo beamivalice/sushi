@@ -15,6 +15,7 @@ const archs = struct {
     pub const qwen4 = struct { const chat = @import("../qwen4/qwen4_chat.zig"); }; // arch:qwen4
     pub const step5 = struct { const chat = @import("../step5/step5_chat.zig"); }; // arch:step5
     pub const mistral5 = struct { const chat = @import("../mistral5/mistral5_chat.zig"); }; // arch:mistral5
+    pub const glimmer = struct { const chat = @import("../glimmer/glimmer_chat.zig"); }; // arch:glimmer
 };
 
 pub const Tag = meta.Tag;

@@ -61,5 +61,5 @@ test {
     _ = @import("text/script_ban.zig");
     _ = @import("text/json_text.zig");
     _ = @import("text/row_grammar.zig");
-    _ = @import("glimmer/glimmer_chat.zig");
+    if (comptime @hasField(@import("arch/meta.zig").Tag, "glimmer")) { _ = @import("glimmer/glimmer_chat.zig"); } // arch:glimmer
 }

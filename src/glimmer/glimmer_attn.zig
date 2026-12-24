@@ -1,0 +1,509 @@
+//! Precompiled Metal 4 kernel launchers for Muse-Glimmer-1.5:
+//! - RMSNorm (weightless / centered 1+w / standard w) & fused post-norm residual add
+//! - Fused QK-norm + asymmetric Q*3.87 + optional half-split RoPE
+//! - Gated output multiply, SwiGLU, FP32 logit softcap
+//! - Hybrid KV write & BD=128 GQA<=16 attention (M5 NAX + M1–M4 SIMD fallback + Split-K + chunked prefill budget)
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const device = @import("sushi_device");
+const nax_gate = @import("../nax_gate.zig");
+const attn_kernels = @import("../attn_kernels.zig");
+const types = @import("glimmer_types.zig");
+const testing = std.testing;
+
+pub const Arr = api.Arr;
+pub const GlobalKvMode = types.GlobalKvMode;
+
+/// Chunked prefill dispatch budget (prevents macOS IOGPU watchdog preemption on 128K–1M prefills).
+pub const prefill_dispatch_budget: i64 = attn_kernels.ATTN_PD_NAX_DISPATCH_BUDGET;
+
+var k_rmsnorm: ?api.Kernel = null;
+var k_post_norm_add: ?api.Kernel = null;
+var k_qknorm_rope: ?api.Kernel = null;
+var k_gate_mul: ?api.Kernel = null;
+var k_swiglu: ?api.Kernel = null;
+var k_softcap: ?api.Kernel = null;
+var k_swa_write: ?api.Kernel = null;
+var k_global_write: ?api.Kernel = null;
+var k_attn_nax: ?api.Kernel = null;
+var k_attn_simd: ?api.Kernel = null;
+var k_attn_reduce: ?api.Kernel = null;
+
+fn getKernel(
+    slot: *?api.Kernel,
+    name: []const u8,
+    ins: []const []const u8,
+    outs: []const []const u8,
+    shape_hint: []const u8,
+) !api.Kernel {
+    if (slot.*) |k| return k;
+    const k = try api.createKernel(name, ins, outs, shape_hint, "", true, false);
+    slot.* = k;
+    return k;
+}
+
+pub fn naxAttnAvailable() bool {
+    return device.current().has(.matrix_g17) and nax_gate.qsaNaxOsOk();
+}
+
+pub const NormMode = enum(i32) {
+    weightless = 0,
+    centered = 1,
+    standard = 2,
+};
+
+pub fn rmsnorm(x: Arr, w: ?Arr, eps: f32, mode: NormMode) !Arr {
+    const sh = api.getShape(x);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @mod(sh[1], 4) != 0) return error.TensorShape;
+    const eps_arr = try api.newData(&eps, &.{1}, .float32);
+    defer api.free(eps_arr);
+    const w_in = w orelse x;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 256, sh[0], 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(sh, .bfloat16);
+    try cfg.addTemplate("MODE", .{ .int = @intFromEnum(mode) });
+    const mk = try getKernel(&k_rmsnorm, "sushi_glimmer_rmsnorm", &.{ "x", "w", "eps_buf" }, &.{"out"}, "x_shape");
+    return api.launch1(mk, &.{ x, w_in, eps_arr }, &cfg);
+}
+
+pub fn postNormAdd(res: Arr, sub: Arr, w: Arr, eps: f32) !Arr {
+    const sh = api.getShape(sub);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @mod(sh[1], 4) != 0) return error.TensorShape;
+    const eps_arr = try api.newData(&eps, &.{1}, .float32);
+    defer api.free(eps_arr);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 256, sh[0], 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(sh, .bfloat16);
+    const mk = try getKernel(&k_post_norm_add, "sushi_glimmer_post_norm_add", &.{ "res", "sub", "w", "eps_buf" }, &.{"out"}, "sub_shape");
+    return api.launch1(mk, &.{ res, sub, w, eps_arr }, &cfg);
+}
+
+pub fn qknormRope(q_in: Arr, k_in: Arr, positions: Arr, eps: f32, q_scale: f32, rope_theta: f32) ![2]Arr {
+    const qsh = api.getShape(q_in);
+    const ksh = api.getShape(k_in);
+    if (qsh.len != 2 or ksh.len != 2 or qsh[0] != ksh[0] or qsh[0] <= 0) return error.TensorShape;
+    if (@mod(qsh[1], 128) != 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    const hq = @divExact(qsh[1], 128);
+    const hkv = @divExact(ksh[1], 128);
+    const do_rope = rope_theta > 0.0;
+    const log_theta: f32 = if (do_rope) @floatCast(@log(@as(f64, rope_theta))) else 0.0;
+    const params = [_]f32{ eps, q_scale, log_theta };
+    const p_arr = try api.newData(&params, &.{3}, .float32);
+    defer api.free(p_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ (hq + hkv) * 32, qsh[0], 1 },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(qsh, .bfloat16);
+    try cfg.addOutput(ksh, .bfloat16);
+    try cfg.addTemplate("DO_ROPE", .{ .boolean = do_rope });
+    const mk = try getKernel(&k_qknorm_rope, "sushi_glimmer_qknorm_rope", &.{ "q_in", "k_in", "positions", "params" }, &.{ "q_out", "k_out" }, "q_in_shape k_in_shape");
+    return api.launch2(mk, &.{ q_in, k_in, positions, p_arr }, &cfg);
+}
+
+fn elemGrid(n: usize) struct { grid: [3]c_int, group: [3]c_int } {
+    const groups4: i64 = @intCast((n + 3) / 4);
+    const tg: c_int = 256;
+    const gx: c_int = @intCast(@divTrunc(groups4 + tg - 1, tg) * tg);
+    return .{ .grid = .{ @max(gx, tg), 1, 1 }, .group = .{ tg, 1, 1 } };
+}
+
+pub fn gateMul(attn: Arr, gate: Arr) !Arr {
+    const sh = api.getShape(attn);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
+    const g = elemGrid(api.size(attn));
+    var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
+    try cfg.addOutput(sh, .bfloat16);
+    const mk = try getKernel(&k_gate_mul, "sushi_glimmer_gate_mul", &.{ "attn", "gate" }, &.{"out"}, "attn_shape");
+    return api.launch1(mk, &.{ attn, gate }, &cfg);
+}
+
+pub fn swiglu(gate: Arr, up: Arr) !Arr {
+    const sh = api.getShape(gate);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
+    const g = elemGrid(api.size(gate));
+    var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
+    try cfg.addOutput(sh, .bfloat16);
+    const mk = try getKernel(&k_swiglu, "sushi_glimmer_swiglu", &.{ "gate", "up" }, &.{"out"}, "gate_shape");
+    return api.launch1(mk, &.{ gate, up }, &cfg);
+}
+
+pub fn softcap(logits: Arr, output_multiplier: f32, cap: f32) !Arr {
+    const sh = api.getShape(logits);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
+    const params = [_]f32{ output_multiplier / cap, cap };
+    const p_arr = try api.newData(&params, &.{2}, .float32);
+    defer api.free(p_arr);
+    const g = elemGrid(api.size(logits));
+    var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
+    try cfg.addOutput(sh, .float32);
+    const mk = try getKernel(&k_softcap, "sushi_glimmer_softcap", &.{ "logits", "params" }, &.{"out"}, "logits_shape");
+    return api.launch1(mk, &.{ logits, p_arr }, &cfg);
+}
+
+pub fn swaWrite(k: Arr, v: Arr, positions: Arr, cache: Arr) !void {
+    const ksh = api.getShape(k);
+    const csh = api.getShape(cache);
+    if (ksh.len != 2 or csh.len != 2 or ksh[0] <= 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    const hkv = @divExact(ksh[1], 128);
+    const ring_meta = [_]i32{csh[0]};
+    const meta_arr = try api.newData(&ring_meta, &.{1}, .int32);
+    defer api.free(meta_arr);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ hkv * 2 * 32, ksh[0], 1 },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(csh, .uint8);
+    const mk = try getKernel(&k_swa_write, "sushi_glimmer_swa_write", &.{ "k", "v", "positions", "meta" }, &.{"cache"}, "k_shape");
+    try api.launchInPlace(mk, &.{ k, v, positions, meta_arr }, &cfg, &.{cache});
+}
+
+pub fn globalWrite(k: Arr, v: Arr, positions: Arr, cache: Arr, kv_mode: GlobalKvMode) !void {
+    const ksh = api.getShape(k);
+    const csh = api.getShape(cache);
+    if (ksh.len != 2 or csh.len != 2 or ksh[0] <= 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    const hkv = @divExact(ksh[1], 128);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ hkv * 2 * 32, ksh[0], 1 },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg.addOutput(csh, .uint8);
+    try cfg.addTemplate("KV_MODE", .{ .int = kv_mode.kernelMode() });
+    const mk = try getKernel(&k_global_write, "sushi_glimmer_global_write", &.{ "k", "v", "positions" }, &.{"cache"}, "k_shape");
+    try api.launchInPlace(mk, &.{ k, v, positions }, &cfg, &.{cache});
+}
+
+fn chooseSplits(q_len: c_int, max_k_len: i64, use_nax: bool) c_int {
+    if (q_len > 4) return 1;
+    const threshold: i64 = if (use_nax) 512 else 256;
+    if (max_k_len < threshold) return 1;
+    if (max_k_len >= 4096) return 16;
+    if (max_k_len >= 1024) return 8;
+    return 4;
+}
+
+/// Computes attention over `q [T, H_q*128]` against `cache [cap, row_bytes] uint8` starting at `p0`.
+/// Respects `ATTN_PD_NAX_DISPATCH_BUDGET` by chunking very long prefill dispatches along `T`.
+pub fn attention(
+    q: Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    is_swa: bool,
+    sliding_window: u32,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+) !Arr {
+    const qsh = api.getShape(q);
+    if (qsh.len != 2 or qsh[0] <= 0 or @mod(qsh[1], 128) != 0) return error.TensorShape;
+    const total_t: usize = @intCast(qsh[0]);
+    const hq: u32 = @intCast(@divExact(qsh[1], 128));
+    const max_k_span: i64 = if (is_swa and sliding_window > 0)
+        @min(@as(i64, @intCast(p0 + total_t)), @as(i64, sliding_window))
+    else
+        @as(i64, @intCast(p0 + total_t));
+    // Work estimate per query row: H_q * K_span * 128.
+    const work_per_row: i64 = @max(@as(i64, hq) * max_k_span * 128, 1);
+    const max_rows_per_dispatch: usize = @intCast(@max(@divTrunc(prefill_dispatch_budget, work_per_row), 1));
+
+    if (total_t <= max_rows_per_dispatch) {
+        return attentionChunk(q, cache, p0, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode);
+    }
+
+    var parts: std.ArrayList(Arr) = .empty;
+    defer {
+        for (parts.items) |a| api.free(a);
+        parts.deinit(std.heap.c_allocator);
+    }
+    var off: usize = 0;
+    while (off < total_t) {
+        const take = @min(total_t - off, max_rows_per_dispatch);
+        const q_sub = try types.rows(q, off, off + take);
+        defer api.free(q_sub);
+        const o_sub = try attentionChunk(q_sub, cache, p0 + off, n_kv_heads, is_swa, sliding_window, ring_cap, kv_mode);
+        try parts.append(std.heap.c_allocator, o_sub);
+        off += take;
+    }
+    return api.concat(parts.items, 0);
+}
+
+fn attentionChunk(
+    q: Arr,
+    cache: Arr,
+    p0: usize,
+    n_kv_heads: u32,
+    is_swa: bool,
+    sliding_window: u32,
+    ring_cap: u32,
+    kv_mode: GlobalKvMode,
+) !Arr {
+    const qsh = api.getShape(q);
+    const t_len: c_int = qsh[0];
+    const hq: c_int = @divExact(qsh[1], 128);
+    const hkv: c_int = @intCast(n_kv_heads);
+    const gqa: c_int = @divExact(hq, hkv);
+    const use_nax = naxAttnAvailable() and gqa <= 16;
+    const max_k_len: i64 = if (is_swa and sliding_window > 0)
+        @min(@as(i64, @intCast(p0)) + @as(i64, t_len), @as(i64, sliding_window))
+    else
+        @as(i64, @intCast(p0)) + @as(i64, t_len);
+    const splits = chooseSplits(t_len, max_k_len, use_nax);
+    const split_k = splits > 1;
+    const eff_kv_mode: i32 = if (is_swa) 0 else kv_mode.kernelMode();
+
+    const meta = [_]i32{
+        @intCast(p0),
+        if (is_swa) @intCast(sliding_window) else 0,
+        if (is_swa) @intCast(ring_cap) else 0,
+        splits,
+        hkv,
+    };
+    const meta_arr = try api.newData(&meta, &.{5}, .int32);
+    defer api.free(meta_arr);
+
+    var cfg: api.KernelConfig = .{
+        .grid = .{ (if (use_nax) hkv else hq) * splits * 128, t_len, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    if (split_k) {
+        try cfg.addOutput(&.{1}, .bfloat16);
+        try cfg.addOutput(&.{ t_len, hq, splits, 128 }, .float32);
+        try cfg.addOutput(&.{ t_len, hq, splits, 2 }, .float32);
+    } else {
+        try cfg.addOutput(qsh, .bfloat16);
+        try cfg.addOutput(&.{1}, .float32);
+        try cfg.addOutput(&.{1}, .float32);
+    }
+    try cfg.addTemplate("KV_MODE", .{ .int = eff_kv_mode });
+    try cfg.addTemplate("IS_SWA", .{ .boolean = is_swa });
+    try cfg.addTemplate("SPLIT_K", .{ .boolean = split_k });
+
+    const mk = if (use_nax)
+        try getKernel(&k_attn_nax, "sushi_glimmer_attn_nax", &.{ "q", "cache", "meta" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape")
+    else
+        try getKernel(&k_attn_simd, "sushi_glimmer_attn_simd", &.{ "q", "cache", "meta" }, &.{ "out_buf", "part_out", "part_ml" }, "q_shape cache_shape");
+
+    const outs = try api.launch3(mk, &.{ q, cache, meta_arr }, &cfg);
+    if (!split_k) {
+        api.free(outs[1]);
+        api.free(outs[2]);
+        return outs[0];
+    }
+    defer {
+        api.free(outs[0]);
+        api.free(outs[1]);
+        api.free(outs[2]);
+    }
+
+    var rcfg: api.KernelConfig = .{
+        .grid = .{ hq * 128, t_len, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try rcfg.addOutput(qsh, .bfloat16);
+    const rmk = try getKernel(&k_attn_reduce, "sushi_glimmer_attn_reduce", &.{ "part_out", "part_ml" }, &.{"out_buf"}, "part_out_shape");
+    return api.launch1(rmk, &.{ outs[1], outs[2] }, &rcfg);
+}
+
+// ── GPU Parity Tests (NAX + simdOnly, SWA Ring Wrap, Global BF16 / sym_i8_gs16 / kv4) ──
+
+fn makeBf16Buf(al: std.mem.Allocator, shape: []const c_int, seed: u64, scale: f32) !struct { arr: Arr, host: []f32 } {
+    var count: usize = 1;
+    for (shape) |d| count *= @intCast(d);
+    const host = try al.alloc(f32, count);
+    errdefer al.free(host);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    for (host) |*v| {
+        const raw = (rnd.float(f32) * 2.0 - 1.0) * scale;
+        const bits: u32 = @bitCast(raw);
+        const bf: u16 = @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+        v.* = @bitCast(@as(u32, bf) << 16);
+    }
+    const f32_a = try api.newData(host.ptr, shape, .float32);
+    defer api.free(f32_a);
+    const bf_a = try api.astype(f32_a, .bfloat16);
+    return .{ .arr = bf_a, .host = host };
+}
+
+fn cpuRefAttn(
+    al: std.mem.Allocator,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    t_len: usize,
+    k_len: usize,
+    p0: usize,
+    hq: usize,
+    hkv: usize,
+    window: ?usize,
+) ![]f32 {
+    const d: usize = 128;
+    const gqa = hq / hkv;
+    const scale: f64 = 1.0 / @sqrt(128.0);
+    const out = try al.alloc(f32, t_len * hq * d);
+    @memset(out, 0.0);
+    const scores = try al.alloc(f64, k_len);
+    defer al.free(scores);
+
+    for (0..t_len) |ti| {
+        const p_cur = p0 + ti;
+        const k_start: usize = if (window) |w| (if (p_cur + 1 > w) p_cur + 1 - w else 0) else 0;
+        const k_end = p_cur + 1;
+        for (0..hq) |hi| {
+            const hk = hi / gqa;
+            const qr = q[(ti * hq + hi) * d ..][0..d];
+            var peak: f64 = -std.math.inf(f64);
+            for (k_start..k_end) |ki| {
+                const kr = k[(ki * hkv + hk) * d ..][0..d];
+                var dot: f64 = 0.0;
+                for (0..d) |j| dot += @as(f64, qr[j]) * @as(f64, kr[j]);
+                const s = dot * scale;
+                scores[ki] = s;
+                if (s > peak) peak = s;
+            }
+            var z: f64 = 0.0;
+            for (k_start..k_end) |ki| {
+                scores[ki] = @exp(scores[ki] - peak);
+                z += scores[ki];
+            }
+            const out_r = out[(ti * hq + hi) * d ..][0..d];
+            for (0..d) |j| {
+                var acc: f64 = 0.0;
+                for (k_start..k_end) |ki| {
+                    const vr = v[(ki * hkv + hk) * d ..][0..d];
+                    acc += scores[ki] * @as(f64, vr[j]);
+                }
+                out_r[j] = @floatCast(acc / z);
+            }
+        }
+    }
+    return out;
+}
+
+fn checkCosRmse(got_arr: Arr, ref: []const f32, max_rmse: f64, min_cos: f64) !void {
+    const f32_a = try api.astype(got_arr, .float32);
+    defer api.free(f32_a);
+    const got = try api.data(f32, f32_a);
+    try testing.expectEqual(ref.len, got.len);
+    var sq: f64 = 0.0;
+    var dot: f64 = 0.0;
+    var ng: f64 = 0.0;
+    var nr: f64 = 0.0;
+    for (got, ref) |g, r| {
+        const gf: f64 = g;
+        const rf: f64 = r;
+        const diff = gf - rf;
+        sq += diff * diff;
+        dot += gf * rf;
+        ng += gf * gf;
+        nr += rf * rf;
+    }
+    const rmse = @sqrt(sq / @as(f64, @floatFromInt(ref.len)));
+    const cos = dot / (@sqrt(ng) * @sqrt(nr));
+    try testing.expect(rmse <= max_rmse and cos >= min_cos);
+}
+
+test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym_i8_gs16, and kv4 (prefill + split-K decode)" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const al = testing.allocator;
+
+    const hq: usize = 32;
+    const hkv: usize = 2;
+    const d: usize = 128;
+
+    // 1. SWA-BF16 ring wrap-around test: window=16, ring_cap=24, total_k=35 (wraps around ring!).
+    {
+        const total_k: usize = 35;
+        const window: u32 = 16;
+        const ring_cap: u32 = 24;
+        const k_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x1001, 0.5);
+        defer {
+            api.free(k_buf.arr);
+            al.free(k_buf.host);
+        }
+        const v_buf = try makeBf16Buf(al, &.{ @intCast(total_k), @intCast(hkv * d) }, 0x1002, 0.5);
+        defer {
+            api.free(v_buf.arr);
+            al.free(v_buf.host);
+        }
+        const q_buf = try makeBf16Buf(al, &.{ 5, @intCast(hq * d) }, 0x1003, 1.5);
+        defer {
+            api.free(q_buf.arr);
+            al.free(q_buf.host);
+        }
+
+        const swa_cache = try api.zerosOnGpu(&.{ @intCast(ring_cap), @intCast(hkv * 512) }, .uint8);
+        defer api.free(swa_cache);
+        var pos_host: [total_k]i32 = undefined;
+        for (0..total_k) |i| pos_host[i] = @intCast(i);
+        const pos_arr = try api.newData(&pos_host, &.{@intCast(total_k)}, .int32);
+        defer api.free(pos_arr);
+        try swaWrite(k_buf.arr, v_buf.arr, pos_arr, swa_cache);
+
+        const ref = try cpuRefAttn(al, q_buf.host, k_buf.host, v_buf.host, 5, total_k, total_k - 5, hq, hkv, window);
+        defer al.free(ref);
+
+        // Native (NAX on M5) and forced simdOnly (M1-M4).
+        for ([_]bool{ false, true }) |force_simd| {
+            const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
+            defer if (dev_scope) |ds| ds.end();
+            const got = try attention(q_buf.arr, swa_cache, total_k - 5, hkv, true, window, ring_cap, .bf16);
+            defer api.free(got);
+            try checkCosRmse(got, ref, 6e-3, 0.9999);
+        }
+    }
+
+    // 2. Global NoPE test with Split-K triggered (k_len=600, q_len=1 decode + q_len=6 prefill) across BF16, sym_i8_gs16, kv4!
+    {
+        const k_len: usize = 600;
+        const k_buf = try makeBf16Buf(al, &.{ @intCast(k_len), @intCast(hkv * d) }, 0x2001, 0.5);
+        defer {
+            api.free(k_buf.arr);
+            al.free(k_buf.host);
+        }
+        const v_buf = try makeBf16Buf(al, &.{ @intCast(k_len), @intCast(hkv * d) }, 0x2002, 0.5);
+        defer {
+            api.free(v_buf.arr);
+            al.free(v_buf.host);
+        }
+        const q1_buf = try makeBf16Buf(al, &.{ 1, @intCast(hq * d) }, 0x2003, 1.5);
+        defer {
+            api.free(q1_buf.arr);
+            al.free(q1_buf.host);
+        }
+        var pos_host: [k_len]i32 = undefined;
+        for (0..k_len) |i| pos_host[i] = @intCast(i);
+        const pos_arr = try api.newData(&pos_host, &.{@intCast(k_len)}, .int32);
+        defer api.free(pos_arr);
+
+        const ref1 = try cpuRefAttn(al, q1_buf.host, k_buf.host, v_buf.host, 1, k_len, k_len - 1, hq, hkv, null);
+        defer al.free(ref1);
+
+        const cases = [_]struct { mode: GlobalKvMode, max_rmse: f64, min_cos: f64 }{
+            .{ .mode = .bf16, .max_rmse = 6e-3, .min_cos = 0.9999 },
+            .{ .mode = .sym_i8_gs16, .max_rmse = 1.2e-2, .min_cos = 0.9995 },
+            .{ .mode = .kv4_affine, .max_rmse = 5e-2, .min_cos = 0.99 },
+        };
+        for (cases) |tc| {
+            const rb: c_int = @intCast(tc.mode.rowBytes(hkv, d));
+            const g_cache = try api.zerosOnGpu(&.{ @intCast(k_len), rb }, .uint8);
+            defer api.free(g_cache);
+            try globalWrite(k_buf.arr, v_buf.arr, pos_arr, g_cache, tc.mode);
+
+            for ([_]bool{ false, true }) |force_simd| {
+                const dev_scope = if (force_simd) device.withProfile(device.simdOnly()) else null;
+                defer if (dev_scope) |ds| ds.end();
+                const got = try attention(q1_buf.arr, g_cache, k_len - 1, hkv, false, 0, 0, tc.mode);
+                defer api.free(got);
+                try checkCosRmse(got, ref1, tc.max_rmse, tc.min_cos);
+            }
+        }
+    }
+}

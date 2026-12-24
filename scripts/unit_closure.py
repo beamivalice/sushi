@@ -74,7 +74,7 @@ COMMON_LEAVES = (
     "src/kv_offload/types.zig",
 )
 
-ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5", "glimmer")
 ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
 ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
 
@@ -695,6 +695,30 @@ MISTRAL5_UPPER_FILES = {
     "src/mistral5_unit.zig",
 }
 
+GLIMMER_FORWARD_FILES = {
+    "src/glimmer/forward_unit.zig",
+    "src/glimmer/forward_exports.zig",
+    "src/glimmer/forward_host_policy_exports.zig",
+    "src/glimmer/glimmer_weights.zig",
+    "src/glimmer/glimmer_load.zig",
+    "src/glimmer/glimmer_attn.zig",
+    "src/glimmer/glimmer_forward.zig",
+    "src/glimmer/glimmer_model.zig",
+    "src/glimmer_forward_unit.zig",
+}
+
+GLIMMER_UPPER_FILES = {
+    "src/glimmer/unit.zig",
+    "src/glimmer/arch.zig",
+    "src/glimmer/glimmer_flags.zig",
+    "src/glimmer/glimmer_chat.zig",
+    "src/glimmer/glimmer_sched.zig",
+    "src/glimmer/glimmer_prefix.zig",
+    "src/glimmer/glimmer_kld_capture.zig",
+    "src/glimmer/glimmer_contract.zig",
+    "src/glimmer_unit.zig",
+}
+
 
 def _make_arch_allow(arch, forbidden_own=()):
     other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
@@ -1203,8 +1227,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 70,
-        "target_note": "<= 70 files (zero-host MSL + trellis/sources)",
+        "max_files": 78,
+        "target_note": "<= 78 files (zero-host MSL + trellis/sources)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",
@@ -1297,6 +1321,18 @@ UNITS = {
         "allow": _make_arch_allow("mistral5", MISTRAL5_UPPER_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch forward compute unit (Wave C3b)",
+    },
+    "glimmer": {
+        "root": "src/glimmer/unit.zig",
+        "allow": _make_arch_allow("glimmer", GLIMMER_FORWARD_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch model/serving unit",
+    },
+    "glimmer_forward": {
+        "root": "src/glimmer/forward_unit.zig",
+        "allow": _make_arch_allow("glimmer", GLIMMER_UPPER_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch forward compute unit",
     },
     "bento": {
         "root": "src/bento/unit.zig",
@@ -1417,6 +1453,8 @@ UNIT_ORDER = (
     "step5_forward",
     "mistral5",
     "mistral5_forward",
+    "glimmer",
+    "glimmer_forward",
     "bento",
     "bento_tune",
     "bento_codecs",

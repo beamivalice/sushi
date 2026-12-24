@@ -1,0 +1,788 @@
+//! Pure-MSL kernel specifications for Muse-Glimmer-1.5 (`sushi.metallib`).
+//! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
+//!
+//! All 10 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
+//! (max `4,160 B` in `sushi_glimmer_attn_nax`).
+const custom = @import("../tensor/metallib_custom.zig");
+const KernelSpec = custom.KernelSpec;
+const InputSlot = custom.InputSlot;
+const OutputSlot = custom.OutputSlot;
+
+fn inp(name: []const u8, dt: custom.Dtype) InputSlot {
+    return .{ .name = name, .ty = .{ .fixed = dt } };
+}
+
+fn outp(name: []const u8, dt: custom.Dtype) OutputSlot {
+    return .{ .name = name, .ty = .{ .fixed = dt } };
+}
+
+// ── 1. Unified RMSNorm (MODE=0: weightless, MODE=1: centered 1+w, MODE=2: standard w) ──
+// 256 threads/TG, 32 B TG SRAM.
+
+pub const rmsnorm_spec: KernelSpec = .{
+    .name = "sushi_glimmer_rmsnorm",
+    .inputs = &.{ inp("x", .bfloat16), inp("w", .bfloat16), inp("eps_buf", .float32) },
+    .outputs = &.{outp("out", .bfloat16)},
+    .params = &.{.{ .name = "MODE", .kind = .fc_int, .ints = &.{ 0, 1, 2 } }},
+    .source =
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\const uint D = uint(x_shape[1]);
+    \\const device bfloat16_t* xr = x + size_t(row) * size_t(D);
+    \\device bfloat16_t* yr = out + size_t(row) * size_t(D);
+    \\threadgroup float sg_sum[8];
+    \\float acc = 0.0f;
+    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\    const float4 v = float4(*reinterpret_cast<const device bfloat4*>(xr + i));
+    \\    acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\}
+    \\const float s = simd_sum(acc);
+    \\if (lane == 0u) sg_sum[sg] = s;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                  + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
+    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\    float4 v = float4(*reinterpret_cast<const device bfloat4*>(xr + i)) * inv_rms;
+    \\    if (MODE == 1) {
+    \\        const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
+    \\        v *= (float4(1.0f) + wv);
+    \\    } else if (MODE == 2) {
+    \\        const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
+    \\        v *= wv;
+    \\    }
+    \\    *reinterpret_cast<device bfloat4*>(yr + i) = bfloat4(v);
+    \\}
+    ,
+};
+
+// ── 2. Fused Post-Norm (centered 1+w, eps=1e-8) + BF16 Residual Add (32 B TG SRAM) ──
+
+pub const post_norm_add_spec: KernelSpec = .{
+    .name = "sushi_glimmer_post_norm_add",
+    .inputs = &.{ inp("res", .bfloat16), inp("sub", .bfloat16), inp("w", .bfloat16), inp("eps_buf", .float32) },
+    .outputs = &.{outp("out", .bfloat16)},
+    .source =
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\const uint D = uint(sub_shape[1]);
+    \\const device bfloat16_t* rr = res + size_t(row) * size_t(D);
+    \\const device bfloat16_t* sr = sub + size_t(row) * size_t(D);
+    \\device bfloat16_t* yr = out + size_t(row) * size_t(D);
+    \\threadgroup float sg_sum[8];
+    \\float acc = 0.0f;
+    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\    const float4 v = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
+    \\    acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\}
+    \\const float s = simd_sum(acc);
+    \\if (lane == 0u) sg_sum[sg] = s;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                  + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
+    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\    const float4 sv = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
+    \\    const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
+    \\    const bfloat4 normed = bfloat4(sv * inv_rms * (float4(1.0f) + wv));
+    \\    const float4 rv = float4(*reinterpret_cast<const device bfloat4*>(rr + i));
+    \\    *reinterpret_cast<device bfloat4*>(yr + i) = bfloat4(rv + float4(normed));
+    \\}
+    ,
+};
+
+// ── 3. Fused QK-Norm (weightless, eps=1e-5) + Asymmetric Q*3.87 + Optional Half-Split RoPE ──
+// 32 threads/TG (1 SG per head), 0 B TG SRAM, zero cross-lane shuffles for RoPE!
+
+pub const qknorm_rope_spec: KernelSpec = .{
+    .name = "sushi_glimmer_qknorm_rope",
+    .inputs = &.{ inp("q_in", .bfloat16), inp("k_in", .bfloat16), inp("positions", .int32), inp("params", .float32) },
+    .outputs = &.{ outp("q_out", .bfloat16), outp("k_out", .bfloat16) },
+    .params = &.{.{ .name = "DO_ROPE", .kind = .fc_bool }},
+    .source =
+    \\const uint head_global = threadgroup_position_in_grid.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint lane = thread_position_in_threadgroup.x;
+    \\const uint hq = uint(q_in_shape[1]) >> 7u;
+    \\const uint hkv = uint(k_in_shape[1]) >> 7u;
+    \\const bool is_q = (head_global < hq);
+    \\const uint h = is_q ? head_global : (head_global - hq);
+    \\const size_t base = is_q
+    \\    ? (size_t(row) * size_t(hq) + size_t(h)) * 128u
+    \\    : (size_t(row) * size_t(hkv) + size_t(h)) * 128u;
+    \\const device bfloat16_t* src = (is_q ? q_in : k_in) + base;
+    \\device bfloat16_t* dst = (is_q ? q_out : k_out) + base;
+    \\const uint i0 = lane * 2u;
+    \\const float2 lo_f = float2(float(src[i0]), float(src[i0 + 1u]));
+    \\const float2 hi_f = float2(float(src[64u + i0]), float(src[64u + i0 + 1u]));
+    \\const float sq = lo_f.x * lo_f.x + lo_f.y * lo_f.y + hi_f.x * hi_f.x + hi_f.y * hi_f.y;
+    \\const float sum_sq = simd_sum(sq);
+    \\const float eps = params[0];
+    \\const float q_scale = is_q ? params[1] : 1.0f;
+    \\const float scale = (1.0f / precise::sqrt(sum_sq * (1.0f / 128.0f) + eps)) * q_scale;
+    \\// Match PyTorch BF16 rounding between QK-norm and RoPE.
+    \\float2 x = float2(bfloat2(lo_f * scale));
+    \\float2 y = float2(bfloat2(hi_f * scale));
+    \\if (DO_ROPE) {
+    \\    const float pos = float(positions[row]);
+    \\    const float log_theta = params[2];
+    \\    const float f0 = precise::exp(-log_theta * (float(2u * i0) * (1.0f / 128.0f)));
+    \\    const float f1 = precise::exp(-log_theta * (float(2u * (i0 + 1u)) * (1.0f / 128.0f)));
+    \\    const float a0 = pos * f0;
+    \\    const float a1 = pos * f1;
+    \\    const float c0 = precise::cos(a0), s0 = precise::sin(a0);
+    \\    const float c1 = precise::cos(a1), s1 = precise::sin(a1);
+    \\    const float2 rx = float2(x.x * c0 - y.x * s0, x.y * c1 - y.y * s1);
+    \\    const float2 ry = float2(y.x * c0 + x.x * s0, y.y * c1 + x.y * s1);
+    \\    x = rx;
+    \\    y = ry;
+    \\}
+    \\dst[i0] = bfloat16_t(x.x);
+    \\dst[i0 + 1u] = bfloat16_t(x.y);
+    \\dst[64u + i0] = bfloat16_t(y.x);
+    \\dst[64u + i0 + 1u] = bfloat16_t(y.y);
+    ,
+};
+
+// ── 4. Fused Attention Output Gate: attn_out * sigmoid(gate) (0 B TG SRAM) ──
+
+pub const gate_mul_spec: KernelSpec = .{
+    .name = "sushi_glimmer_gate_mul",
+    .inputs = &.{ inp("attn", .bfloat16), inp("gate", .bfloat16) },
+    .outputs = &.{outp("out", .bfloat16)},
+    .source =
+    \\const size_t idx4 = size_t(thread_position_in_grid.x) * 4u;
+    \\const size_t n = size_t(attn_shape[0]) * size_t(attn_shape[1]);
+    \\if (idx4 + 3u < n) {
+    \\    const float4 a = float4(*reinterpret_cast<const device bfloat4*>(attn + idx4));
+    \\    const float4 g = float4(*reinterpret_cast<const device bfloat4*>(gate + idx4));
+    \\    const bfloat4 sig = bfloat4(1.0f / (1.0f + precise::exp(-g)));
+    \\    *reinterpret_cast<device bfloat4*>(out + idx4) = bfloat4(a * float4(sig));
+    \\} else {
+    \\    for (size_t i = idx4; i < n; ++i) {
+    \\        const bfloat16_t sig = bfloat16_t(1.0f / (1.0f + precise::exp(-float(gate[i]))));
+    \\        out[i] = bfloat16_t(float(attn[i]) * float(sig));
+    \\    }
+    \\}
+    ,
+};
+
+// ── 5. Fused SwiGLU: silu(gate) * up (0 B TG SRAM) ──
+
+pub const swiglu_spec: KernelSpec = .{
+    .name = "sushi_glimmer_swiglu",
+    .inputs = &.{ inp("gate", .bfloat16), inp("up", .bfloat16) },
+    .outputs = &.{outp("out", .bfloat16)},
+    .source =
+    \\const size_t idx4 = size_t(thread_position_in_grid.x) * 4u;
+    \\const size_t n = size_t(gate_shape[0]) * size_t(gate_shape[1]);
+    \\if (idx4 + 3u < n) {
+    \\    const float4 g = float4(*reinterpret_cast<const device bfloat4*>(gate + idx4));
+    \\    const float4 u = float4(*reinterpret_cast<const device bfloat4*>(up + idx4));
+    \\    const bfloat4 silu = bfloat4(g / (1.0f + precise::exp(-g)));
+    \\    *reinterpret_cast<device bfloat4*>(out + idx4) = bfloat4(float4(silu) * u);
+    \\} else {
+    \\    for (size_t i = idx4; i < n; ++i) {
+    \\        const float g = float(gate[i]);
+    \\        const bfloat16_t silu = bfloat16_t(g / (1.0f + precise::exp(-g)));
+    \\        out[i] = bfloat16_t(float(silu) * float(up[i]));
+    \\    }
+    \\}
+    ,
+};
+
+// ── 6. FP32 Logit Softcap: softcap * tanh(logits * (output_multiplier / softcap)) (0 B TG SRAM) ──
+
+pub const softcap_spec: KernelSpec = .{
+    .name = "sushi_glimmer_softcap",
+    .inputs = &.{ inp("logits", .float32), inp("params", .float32) },
+    .outputs = &.{outp("out", .float32)},
+    .source =
+    \\const size_t idx4 = size_t(thread_position_in_grid.x) * 4u;
+    \\const size_t n = size_t(logits_shape[0]) * size_t(logits_shape[1]);
+    \\const float scale = params[0];
+    \\const float cap = params[1];
+    \\if (idx4 + 3u < n) {
+    \\    const float4 x = *reinterpret_cast<const device float4*>(logits + idx4);
+    \\    *reinterpret_cast<device float4*>(out + idx4) = cap * precise::tanh(x * scale);
+    \\} else {
+    \\    for (size_t i = idx4; i < n; ++i) {
+    \\        out[i] = cap * precise::tanh(logits[i] * scale);
+    \\    }
+    \\}
+    ,
+};
+
+// ── 7. SWA BF16 Ring Write: [T, H_kv*128] K,V -> [ring_cap, H_kv*512] uint8 (BF16 bytes, 0 B TG SRAM) ──
+
+pub const swa_write_spec: KernelSpec = .{
+    .name = "sushi_glimmer_swa_write",
+    .inputs = &.{ inp("k", .bfloat16), inp("v", .bfloat16), inp("positions", .int32), inp("meta", .int32) },
+    .outputs = &.{outp("cache", .uint8)},
+    .source =
+    \\const uint g = threadgroup_position_in_grid.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint lane = thread_position_in_threadgroup.x;
+    \\const uint hkv = uint(k_shape[1]) >> 7u;
+    \\const uint hk = g >> 1u;
+    \\const uint is_v = g & 1u;
+    \\const uint ring_cap = uint(meta[0]);
+    \\const size_t row_bytes = size_t(hkv) * 512u;
+    \\const uint slot = uint(positions[row]) % ring_cap;
+    \\const device bfloat16_t* src = (is_v ? v : k) + (size_t(row) * size_t(hkv) + size_t(hk)) * 128u;
+    \\device bfloat16_t* dst = reinterpret_cast<device bfloat16_t*>(cache + size_t(slot) * row_bytes)
+    \\                       + size_t(hk) * 256u + size_t(is_v) * 128u;
+    \\*reinterpret_cast<device bfloat4*>(dst + lane * 4u) = *reinterpret_cast<const device bfloat4*>(src + lane * 4u);
+    ,
+};
+
+// ── 8. Global KV Write (KV_MODE: 0=BF16 512B/h, 1=sym_i8_gs16 288B/h, 2=kv4_gs64 144B/h) ──
+// 32 threads/TG, 0 B TG SRAM.
+
+pub const global_write_spec: KernelSpec = .{
+    .name = "sushi_glimmer_global_write",
+    .inputs = &.{ inp("k", .bfloat16), inp("v", .bfloat16), inp("positions", .int32) },
+    .outputs = &.{outp("cache", .uint8)},
+    .params = &.{.{ .name = "KV_MODE", .kind = .fc_int, .ints = &.{ 0, 1, 2 } }},
+    .source =
+    \\const uint g = threadgroup_position_in_grid.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint lane = thread_position_in_threadgroup.x;
+    \\const uint hkv = uint(k_shape[1]) >> 7u;
+    \\const uint hk = g >> 1u;
+    \\const uint is_v = g & 1u;
+    \\const size_t pos = size_t(positions[row]);
+    \\const device bfloat16_t* src = (is_v ? v : k) + (size_t(row) * size_t(hkv) + size_t(hk)) * 128u;
+    \\const bfloat4 qv = *reinterpret_cast<const device bfloat4*>(src + lane * 4u);
+    \\const uint head_bytes = (KV_MODE == 0) ? 512u : ((KV_MODE == 1) ? 288u : 144u);
+    \\const size_t row_bytes = size_t(hkv) * size_t(head_bytes);
+    \\device uchar* hbase = cache + pos * row_bytes + size_t(hk) * size_t(head_bytes);
+    \\if (KV_MODE == 0) {
+    \\    device bfloat16_t* dst = reinterpret_cast<device bfloat16_t*>(hbase + size_t(is_v) * 256u);
+    \\    *reinterpret_cast<device bfloat4*>(dst + lane * 4u) = qv;
+    \\} else if (KV_MODE == 1) {
+    \\    // sym_i8_gs16: 4 contiguous lanes = 16 elems = 1 FP16 scale group.
+    \\    // Layout per head (288 B): K_q[128] | V_q[128] | K_sc[8*2] | V_sc[8*2].
+    \\    const float4 a = select(float4(0.0f), clamp(float4(qv), -65468.5f, 65468.5f), isfinite(float4(qv)));
+    \\    float peak = max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w)));
+    \\    peak = max(peak, simd_shuffle_xor(peak, ushort(1)));
+    \\    peak = max(peak, simd_shuffle_xor(peak, ushort(2)));
+    \\    const half sc_h = half(peak * (1.0f / 127.0f));
+    \\    const float sc = float(sc_h);
+    \\    if ((lane & 3u) == 0u) {
+    \\        reinterpret_cast<device half*>(hbase + 256u + size_t(is_v) * 16u)[lane >> 2u] = sc_h;
+    \\    }
+    \\    char4 out_b = char4(0);
+    \\    if (sc > 0.0f) {
+    \\        const float inv = 1.0f / sc;
+    \\        float4 q = a * inv;
+    \\        q = fma(fma(-q, float4(sc), a), float4(inv), q);
+    \\        out_b = char4(clamp(int4(rint(q)), int4(-127), int4(127)));
+    \\    }
+    \\    *reinterpret_cast<device uchar4*>(hbase + size_t(is_v) * 128u + lane * 4u) = as_type<uchar4>(out_b);
+    \\} else {
+    \\    // kv4 affine gs=64: 16 contiguous lanes = 64 elems = 1 (half scale, half bias) group.
+    \\    // Layout per head (144 B): K_q4[64] | V_q4[64] | K_sb[2*4] | V_sb[2*4].
+    \\    const float4 a = select(float4(0.0f), clamp(float4(qv), -65504.0f, 65504.0f), isfinite(float4(qv)));
+    \\    float vmin = min(min(a.x, a.y), min(a.z, a.w));
+    \\    float vmax = max(max(a.x, a.y), max(a.z, a.w));
+    \\    for (ushort st = 1u; st <= 8u; st <<= 1u) {
+    \\        vmin = min(vmin, simd_shuffle_xor(vmin, st));
+    \\        vmax = max(vmax, simd_shuffle_xor(vmax, st));
+    \\    }
+    \\    const half bias_h = half(vmin);
+    \\    const float bf = float(bias_h);
+    \\    const half sc_h = half(max(vmax - bf, 0.0f) * (1.0f / 15.0f));
+    \\    const float sf = float(sc_h);
+    \\    if ((lane & 15u) == 0u) {
+    \\        reinterpret_cast<device half2*>(hbase + 128u + size_t(is_v) * 8u)[lane >> 4u] = half2(sc_h, bias_h);
+    \\    }
+    \\    uint4 q4 = uint4(0u);
+    \\    if (sf > 0.0f) {
+    \\        const float inv = 1.0f / sf;
+    \\        q4 = uint4(clamp(int4(rint((a - float4(bf)) * inv)), int4(0), int4(15)));
+    \\    }
+    \\    const uchar b0 = uchar(q4.x | (q4.y << 4u));
+    \\    const uchar b1 = uchar(q4.z | (q4.w << 4u));
+    \\    *reinterpret_cast<device uchar2*>(hbase + size_t(is_v) * 64u + lane * 2u) = uchar2(b0, b1);
+    \\}
+    ,
+};
+
+// ── Shared Attention Unpack Helpers ──
+
+const attn_common_header =
+    \\#ifndef SUSHI_GLIMMER_ATTN_COMMON_H
+    \\#define SUSHI_GLIMMER_ATTN_COMMON_H
+    \\inline half4 glimmer_unpack_sym_i8(uint raw, half sc) {
+    \\    return clamp(half4(as_type<char4>(raw)) * sc, half4(-65504.0h), half4(65504.0h));
+    \\}
+    \\inline half4 glimmer_unpack_kv4_lo(uint raw, half sc, half bias) {
+    \\    const uchar b0 = uchar(raw & 0xFFu);
+    \\    const uchar b1 = uchar((raw >> 8u) & 0xFFu);
+    \\    const half4 q = half4(half(b0 & 0xFu), half(b0 >> 4u), half(b1 & 0xFu), half(b1 >> 4u));
+    \\    return clamp(q * sc + bias, half4(-65504.0h), half4(65504.0h));
+    \\}
+    \\inline half4 glimmer_unpack_kv4_hi(uint raw, half sc, half bias) {
+    \\    const uchar b2 = uchar((raw >> 16u) & 0xFFu);
+    \\    const uchar b3 = uchar((raw >> 24u) & 0xFFu);
+    \\    const half4 q = half4(half(b2 & 0xFu), half(b2 >> 4u), half(b3 & 0xFu), half(b3 >> 4u));
+    \\    return clamp(q * sc + bias, half4(-65504.0h), half4(65504.0h));
+    \\}
+    \\#endif
+;
+
+const attn_nax_header =
+    \\#include <metal_stdlib>
+    \\#include <metal_tensor>
+    \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+    ++ "\n" ++ attn_common_header;
+
+// ── 9. M5 NAX BD=128 GQA<=16 Attention (SWA-BF16 ring + Global BF16/sym_i8_gs16/kv4, optional Split-K) ──
+// 128 threads/TG (4 SGs x 32 dims = 128), 4,160 B TG SRAM (<= 8,192 B!).
+// meta[4]: { p0, window_size (0 for global), ring_cap (0 for global), num_splits }
+
+pub const attn_nax_spec: KernelSpec = .{
+    .name = "sushi_glimmer_attn_nax",
+    .nax = true,
+    .header = attn_nax_header,
+    .inputs = &.{ inp("q", .bfloat16), inp("cache", .uint8), inp("meta", .int32) },
+    .outputs = &.{ outp("out_buf", .bfloat16), outp("part_out", .float32), outp("part_ml", .float32) },
+    .params = &.{
+        .{ .name = "KV_MODE", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+        .{ .name = "IS_SWA", .kind = .fc_bool },
+        .{ .name = "SPLIT_K", .kind = .fc_bool },
+    },
+    .source =
+    \\constexpr uint BD = 128u;
+    \\constexpr float ATTN_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
+    \\constexpr float V_SHIFT = 128.0f;
+    \\const uint hq = uint(q_shape[1]) >> 7u;
+    \\const uint t_row = threadgroup_position_in_grid.y;
+    \\const int p0 = meta[0];
+    \\const int win = meta[1];
+    \\const uint ring_cap = uint(meta[2]);
+    \\const uint num_splits = uint(meta[3]);
+    \\const uint hkv = uint(meta[4]);
+    \\const uint gqa = hq / hkv;
+    \\const uint tg_x = threadgroup_position_in_grid.x;
+    \\const uint hk = SPLIT_K ? (tg_x / num_splits) : tg_x;
+    \\const uint sp = SPLIT_K ? (tg_x % num_splits) : 0u;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\const uint r = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
+    \\const uint c = (((lane >> 2u) & 2u) | (lane & 1u)) * 4u;
+    \\const uint d = sg * 32u;
+    \\const uint h = tid >> 3u;
+    \\const uint sub = tid & 7u;
+    \\
+    \\const int p_cur = p0 + int(t_row);
+    \\const int k_start = (IS_SWA && win > 0) ? max(0, p_cur + 1 - win) : 0;
+    \\const int k_total = p_cur + 1 - k_start;
+    \\const uint chunk = SPLIT_K ? ((uint(k_total) + num_splits - 1u) / num_splits) : uint(k_total);
+    \\const uint lo_rel = SPLIT_K ? (sp * chunk) : 0u;
+    \\const uint hi_rel = SPLIT_K ? min(uint(k_total), lo_rel + chunk) : uint(k_total);
+    \\const uint seg_len = (hi_rel > lo_rel) ? (hi_rel - lo_rel) : 0u;
+    \\
+    \\const size_t q_base = (size_t(t_row) * size_t(hq) + size_t(hk * gqa)) * BD;
+    \\const device bfloat16_t* Qp = q + q_base;
+    \\
+    \\// Total TG SRAM: 4096 + 64 = 4160 B (<= 8192 B).
+    \\alignas(16) threadgroup float scratch[1024];
+    \\threadgroup float qscale_tg[16];
+    \\
+    \\// Per-head QSAFE scaling (each 8-thread group scans 128 dims of head h).
+    \\float qmax = 0.0f;
+    \\if (h < gqa) {
+    \\    const device bfloat16_t* row_q = Qp + size_t(h) * BD;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\        const float4 x = abs(float4(*reinterpret_cast<const device bfloat4*>(row_q + i * 32u + sub * 4u)));
+    \\        qmax = max(qmax, max(max(x.x, x.y), max(x.z, x.w)));
+    \\    }
+    \\}
+    \\for (ushort step = 4u; step > 0u; step >>= 1u) qmax = max(qmax, metal::simd_shuffle_xor(qmax, step));
+    \\const float my_qscale = max(1.0f, qmax * (1.0f / 16384.0f));
+    \\if (sub == 0u) qscale_tg[h] = 1.0f / my_qscale;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+    \\    16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    \\auto qa = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
+    \\auto kb = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
+    \\#pragma clang loop unroll(full)
+    \\for (uint i = 0u; i < 4u; ++i) {
+    \\    const uint qh = r + 8u * (i & 1u);
+    \\    half4 xh = half4(0.0h);
+    \\    if (qh < gqa) {
+    \\        const device bfloat16_t* qrow = Qp + size_t(qh) * BD + d + c * 2u + 4u * (i >> 1u);
+    \\        xh = half4(float4(*reinterpret_cast<const device bfloat4*>(qrow)) * qscale_tg[qh]);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint j = 0u; j < 4u; ++j) qa[i * 4u + j] = xh[j];
+    \\}
+    \\
+    \\constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+    \\    16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    \\auto pa = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
+    \\auto vb = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
+    \\auto acc = pv_op.template get_destination_cooperative_tensor<
+    \\    metal::remove_addrspace_t<decltype(pa)>,
+    \\    metal::remove_addrspace_t<decltype(vb)>, float>();
+    \\#pragma clang loop unroll(full)
+    \\for (uint i = 0u; i < 16u; ++i) acc[i] = 0.0f;
+    \\
+    \\const size_t row_bytes = IS_SWA ? (size_t(hkv) * 512u) : size_t(cache_shape[1]);
+    \\const uint head_bytes = (IS_SWA || KV_MODE == 0) ? 512u : ((KV_MODE == 1) ? 288u : 144u);
+    \\const size_t head_off = size_t(hk) * size_t(head_bytes);
+    \\const uint k_grp_i8 = sg * 2u + (c >> 3u);
+    \\const uint k_grp_i4 = sg >> 1u;
+    \\const float attn_scale = ATTN_SCALE * my_qscale;
+    \\
+    \\float peak = -INFINITY, z = 0.0f;
+    \\
+    \\for (uint b = 0u; b < seg_len; b += 32u) {
+    \\    const uint rel = b + lane;
+    \\    const uint my_valid = (rel < seg_len) ? 1u : 0u;
+    \\    const uint abs_pos = uint(k_start) + lo_rel + rel;
+    \\    const uint my_slot = (my_valid != 0u) ? (IS_SWA ? (abs_pos % ring_cap) : abs_pos) : 0u;
+    \\
+    \\    auto st = qk_op.template get_destination_cooperative_tensor<
+    \\        metal::remove_addrspace_t<decltype(qa)>,
+    \\        metal::remove_addrspace_t<decltype(kb)>, float>();
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 16u; ++i) st[i] = 0.0f;
+    \\
+    \\    uint sl4[4];
+    \\    uint v4[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\        const ushort src_l = ushort(r + 8u * i);
+    \\        const uint vi = metal::simd_shuffle(my_valid, src_l);
+    \\        const uint si = metal::simd_shuffle(my_slot, src_l);
+    \\        v4[i] = vi;
+    \\        sl4[i] = si;
+    \\        half4 x0 = half4(0.0h), x1 = half4(0.0h);
+    \\        if (vi != 0u) {
+    \\            const device uchar* hp = cache + size_t(si) * row_bytes + head_off;
+    \\            if (IS_SWA || KV_MODE == 0) {
+    \\                const device bfloat16_t* kp = reinterpret_cast<const device bfloat16_t*>(hp) + d + c * 2u;
+    \\                x0 = half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(kp)), -65504.0f, 65504.0f));
+    \\                x1 = half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(kp + 4u)), -65504.0f, 65504.0f));
+    \\            } else if (KV_MODE == 1) {
+    \\                const half ksc = reinterpret_cast<const device half*>(hp + 256u)[k_grp_i8];
+    \\                const uint2 raw = *reinterpret_cast<const device uint2*>(hp + d + c * 2u);
+    \\                x0 = glimmer_unpack_sym_i8(raw.x, ksc);
+    \\                x1 = glimmer_unpack_sym_i8(raw.y, ksc);
+    \\            } else {
+    \\                const half2 ksb = reinterpret_cast<const device half2*>(hp + 128u)[k_grp_i4];
+    \\                const uint raw = *reinterpret_cast<const device uint*>(hp + ((d + c * 2u) >> 1u));
+    \\                x0 = glimmer_unpack_kv4_lo(raw, ksb.x, ksb.y);
+    \\                x1 = glimmer_unpack_kv4_hi(raw, ksb.x, ksb.y);
+    \\            }
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint j = 0u; j < 4u; ++j) {
+    \\            kb[i * 4u + j] = x0[j];
+    \\            kb[16u + i * 4u + j] = x1[j];
+    \\        }
+    \\    }
+    \\    qk_op.run(qa, kb, st);
+    \\
+    \\    // Reduce 4 SGs' partial QK^T across 2 halves of 16 keys using 4096 B scratch.
+    \\    float score[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint aa = 0u; aa < 2u; ++aa) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint i = 0u; i < 2u; ++i) {
+    \\            const uint u = aa * 8u + i * 4u;
+    \\            *reinterpret_cast<threadgroup float4*>(scratch + sg * 256u + (r + i * 8u) * 16u + c) =
+    \\                float4(st[u], st[u + 1u], st[u + 2u], st[u + 3u]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint k2 = 0u; k2 < 2u; ++k2) {
+    \\            const uint idx = h * 16u + sub + k2 * 8u;
+    \\            const float dot = (scratch[idx] + scratch[256u + idx]) + (scratch[512u + idx] + scratch[768u + idx]);
+    \\            const uint key_rel = b + aa * 16u + sub + k2 * 8u;
+    \\            score[aa * 2u + k2] = (key_rel < seg_len) ? (dot * attn_scale) : -INFINITY;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\
+    \\    float next = max(peak, max(max(score[0], score[1]), max(score[2], score[3])));
+    \\    for (ushort step = 4u; step > 0u; step >>= 1u) next = max(next, metal::simd_shuffle_xor(next, step));
+    \\    const float alpha = (z > 0.0f && metal::isfinite(next)) ? precise::exp(peak - next) : 0.0f;
+    \\    float sum = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint j = 0u; j < 4u; ++j) {
+    \\        const float pv = (score[j] > -INFINITY && metal::isfinite(next)) ? precise::exp(score[j] - next) : 0.0f;
+    \\        scratch[h * 32u + j * 8u + sub] = pv;
+    \\        sum += pv;
+    \\    }
+    \\    for (ushort step = 4u; step > 0u; step >>= 1u) sum += metal::simd_shuffle_xor(sum, step);
+    \\    z = z * alpha + sum;
+    \\    if (metal::isfinite(next)) peak = next;
+    \\    if (sub == 0u) scratch[512u + h] = alpha;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    const float a0 = scratch[512u + r];
+    \\    const float a1 = scratch[512u + r + 8u];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 16u; ++i) acc[i] *= ((i >> 2u) & 1u) ? a1 : a0;
+    \\
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\        const float4 pv_p = *reinterpret_cast<threadgroup float4*>(scratch + (r + 8u * (i & 1u)) * 32u + (i >> 1u) * 16u + c);
+    \\        const half4 ph = half4(pv_p * V_SHIFT);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint j = 0u; j < 4u; ++j) pa[i * 4u + j] = ph[j];
+    \\    }
+    \\
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint rk = 0u; rk < 4u; ++rk) {
+    \\        half4 v0 = half4(0.0h), v1 = half4(0.0h);
+    \\        if (v4[rk] != 0u) {
+    \\            const device uchar* hp = cache + size_t(sl4[rk]) * row_bytes + head_off;
+    \\            if (IS_SWA || KV_MODE == 0) {
+    \\                const device bfloat16_t* vp = reinterpret_cast<const device bfloat16_t*>(hp + 256u) + d + c;
+    \\                v0 = half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(vp)), -65504.0f, 65504.0f));
+    \\                v1 = half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(vp + 16u)), -65504.0f, 65504.0f));
+    \\            } else if (KV_MODE == 1) {
+    \\                const half2 vsc = *reinterpret_cast<const device half2*>(hp + 272u + sg * 4u);
+    \\                const uint raw0 = *reinterpret_cast<const device uint*>(hp + 128u + d + c);
+    \\                const uint raw1 = *reinterpret_cast<const device uint*>(hp + 128u + d + c + 16u);
+    \\                v0 = glimmer_unpack_sym_i8(raw0, vsc.x);
+    \\                v1 = glimmer_unpack_sym_i8(raw1, vsc.y);
+    \\            } else {
+    \\                const half2 vsb = reinterpret_cast<const device half2*>(hp + 136u)[k_grp_i4];
+    \\                const uint off0 = (d + c) >> 1u;
+    \\                const uint off1 = (d + c + 16u) >> 1u;
+    \\                const ushort p0_u16 = *reinterpret_cast<const device ushort*>(hp + 64u + off0);
+    \\                const ushort p1_u16 = *reinterpret_cast<const device ushort*>(hp + 64u + off1);
+    \\                v0 = glimmer_unpack_kv4_lo(uint(p0_u16), vsb.x, vsb.y);
+    \\                v1 = glimmer_unpack_kv4_lo(uint(p1_u16), vsb.x, vsb.y);
+    \\            }
+    \\        }
+    \\        const uint base_v = (rk >> 1u) * 16u + (rk & 1u) * 4u;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint j = 0u; j < 4u; ++j) {
+    \\            vb[base_v + j] = v0[j];
+    \\            vb[base_v + 8u + j] = v1[j];
+    \\        }
+    \\    }
+    \\    pv_op.run(pa, vb, acc);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\
+    \\if (sub == 0u) {
+    \\    scratch[h] = z;
+    \\    scratch[16u + h] = peak;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\if (!SPLIT_K) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 16u; ++i) {
+    \\        const uint head = r + 8u * ((i >> 2u) & 1u);
+    \\        if (head < gqa) {
+    \\            const float denom = scratch[head] * V_SHIFT;
+    \\            out_buf[q_base + size_t(head) * BD + d + c + 16u * (i >> 3u) + (i & 3u)] =
+    \\                bfloat16_t(denom > 0.0f ? (acc[i] / denom) : 0.0f);
+    \\        }
+    \\    }
+    \\} else {
+    \\    if (tid < gqa) {
+    \\        const size_t ml_row = (size_t(t_row) * size_t(hq) + size_t(hk * gqa + tid)) * size_t(num_splits) + size_t(sp);
+    \\        part_ml[ml_row * 2u] = scratch[16u + tid];
+    \\        part_ml[ml_row * 2u + 1u] = scratch[tid];
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 16u; ++i) {
+    \\        const uint head = r + 8u * ((i >> 2u) & 1u);
+    \\        if (head < gqa) {
+    \\            const size_t p_row = (size_t(t_row) * size_t(hq) + size_t(hk * gqa + head)) * size_t(num_splits) + size_t(sp);
+    \\            part_out[p_row * BD + d + c + 16u * (i >> 3u) + (i & 3u)] = acc[i] * (1.0f / V_SHIFT);
+    \\        }
+    \\    }
+    \\}
+    ,
+};
+
+// ── 10. M1–M4 SIMD Fallback BD=128 Attention (2,080 B TG SRAM <= 8,192 B!) ──
+// 128 threads/TG (4 SGs), 1 Q head per TG (or Split-K shard). Exact same KV layouts as NAX!
+
+pub const attn_simd_spec: KernelSpec = .{
+    .name = "sushi_glimmer_attn_simd",
+    .nax = false,
+    .header = attn_common_header,
+    .inputs = &.{ inp("q", .bfloat16), inp("cache", .uint8), inp("meta", .int32) },
+    .outputs = &.{ outp("out_buf", .bfloat16), outp("part_out", .float32), outp("part_ml", .float32) },
+    .params = &.{
+        .{ .name = "KV_MODE", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+        .{ .name = "IS_SWA", .kind = .fc_bool },
+        .{ .name = "SPLIT_K", .kind = .fc_bool },
+    },
+    .source =
+    \\constexpr uint BD = 128u;
+    \\constexpr float ATTN_SCALE = 0.08838834764831845f;
+    \\const uint hq = uint(q_shape[1]) >> 7u;
+    \\const uint t_row = threadgroup_position_in_grid.y;
+    \\const int p0 = meta[0];
+    \\const int win = meta[1];
+    \\const uint ring_cap = uint(meta[2]);
+    \\const uint num_splits = uint(meta[3]);
+    \\const uint hkv = uint(meta[4]);
+    \\const uint gqa = hq / hkv;
+    \\const uint tg_x = threadgroup_position_in_grid.x;
+    \\const uint head = SPLIT_K ? (tg_x / num_splits) : tg_x;
+    \\const uint sp = SPLIT_K ? (tg_x % num_splits) : 0u;
+    \\const uint hk = head / gqa;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\
+    \\const int p_cur = p0 + int(t_row);
+    \\const int k_start = (IS_SWA && win > 0) ? max(0, p_cur + 1 - win) : 0;
+    \\const int k_total = p_cur + 1 - k_start;
+    \\const uint chunk = SPLIT_K ? ((uint(k_total) + num_splits - 1u) / num_splits) : uint(k_total);
+    \\const uint lo_rel = SPLIT_K ? (sp * chunk) : 0u;
+    \\const uint hi_rel = SPLIT_K ? min(uint(k_total), lo_rel + chunk) : uint(k_total);
+    \\
+    \\const size_t q_off = (size_t(t_row) * size_t(hq) + size_t(head)) * BD;
+    \\const float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + q_off + lane * 4u));
+    \\const size_t row_bytes = IS_SWA ? (size_t(hkv) * 512u) : size_t(cache_shape[1]);
+    \\const uint head_bytes = (IS_SWA || KV_MODE == 0) ? 512u : ((KV_MODE == 1) ? 288u : 144u);
+    \\const size_t head_off = size_t(hk) * size_t(head_bytes);
+    \\const uint grp_i8 = lane >> 2u;
+    \\const uint grp_i4 = lane >> 4u;
+    \\
+    \\float4 acc = float4(0.0f);
+    \\float m = -INFINITY;
+    \\float z = 0.0f;
+    \\
+    \\for (uint rel = lo_rel + sg; rel < hi_rel; rel += 4u) {
+    \\    const uint abs_pos = uint(k_start) + rel;
+    \\    const uint slot = IS_SWA ? (abs_pos % ring_cap) : abs_pos;
+    \\    const device uchar* hp = cache + size_t(slot) * row_bytes + head_off;
+    \\    float4 kv;
+    \\    if (IS_SWA || KV_MODE == 0) {
+    \\        kv = float4(*reinterpret_cast<const device bfloat4*>(reinterpret_cast<const device bfloat16_t*>(hp) + lane * 4u));
+    \\    } else if (KV_MODE == 1) {
+    \\        const float ksc = float(reinterpret_cast<const device half*>(hp + 256u)[grp_i8]);
+    \\        const char4 kc = as_type<char4>(*reinterpret_cast<const device uint*>(hp + lane * 4u));
+    \\        kv = float4(kc) * ksc;
+    \\    } else {
+    \\        const half2 ksb = reinterpret_cast<const device half2*>(hp + 128u)[grp_i4];
+    \\        const ushort p = *reinterpret_cast<const device ushort*>(hp + lane * 2u);
+    \\        const uchar b0 = uchar(p & 0xFFu);
+    \\        const uchar b1 = uchar(p >> 8u);
+    \\        kv = float4(float(b0 & 0xFu), float(b0 >> 4u), float(b1 & 0xFu), float(b1 >> 4u)) * float(ksb.x) + float(ksb.y);
+    \\    }
+    \\    const float dotp = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+    \\    const float s = simd_sum(dotp) * ATTN_SCALE;
+    \\    const float next = max(m, s);
+    \\    const float a = (z > 0.0f) ? precise::exp(m - next) : 0.0f;
+    \\    const float b_w = precise::exp(s - next);
+    \\    float4 vv;
+    \\    if (IS_SWA || KV_MODE == 0) {
+    \\        vv = float4(*reinterpret_cast<const device bfloat4*>(reinterpret_cast<const device bfloat16_t*>(hp + 256u) + lane * 4u));
+    \\    } else if (KV_MODE == 1) {
+    \\        const float vsc = float(reinterpret_cast<const device half*>(hp + 272u)[grp_i8]);
+    \\        const char4 vc = as_type<char4>(*reinterpret_cast<const device uint*>(hp + 128u + lane * 4u));
+    \\        vv = float4(vc) * vsc;
+    \\    } else {
+    \\        const half2 vsb = reinterpret_cast<const device half2*>(hp + 136u)[grp_i4];
+    \\        const ushort p = *reinterpret_cast<const device ushort*>(hp + 64u + lane * 2u);
+    \\        const uchar b0 = uchar(p & 0xFFu);
+    \\        const uchar b1 = uchar(p >> 8u);
+    \\        vv = float4(float(b0 & 0xFu), float(b0 >> 4u), float(b1 & 0xFu), float(b1 >> 4u)) * float(vsb.x) + float(vsb.y);
+    \\    }
+    \\    acc = acc * a + vv * b_w;
+    \\    z = z * a + b_w;
+    \\    m = next;
+    \\}
+    \\
+    \\// Merge 4 SGs (2080 B TG SRAM).
+    \\threadgroup float part[4][128];
+    \\threadgroup float mz[8];
+    \\if (lane == 0u) {
+    \\    mz[sg] = m;
+    \\    mz[4u + sg] = z;
+    \\}
+    \\*reinterpret_cast<threadgroup float4*>(&part[sg][lane * 4u]) = acc;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\const float peak = max(max(mz[0], mz[1]), max(mz[2], mz[3]));
+    \\float total = 0.0f;
+    \\float w[4];
+    \\#pragma clang loop unroll(full)
+    \\for (uint i = 0u; i < 4u; ++i) {
+    \\    const float si = mz[4u + i];
+    \\    const float fac = (si > 0.0f && metal::isfinite(peak)) ? precise::exp(mz[i] - peak) : 0.0f;
+    \\    w[i] = fac;
+    \\    total += fac * si;
+    \\}
+    \\float val = w[0] * part[0][tid] + w[1] * part[1][tid] + w[2] * part[2][tid] + w[3] * part[3][tid];
+    \\if (!SPLIT_K) {
+    \\    out_buf[q_off + tid] = bfloat16_t(total > 0.0f ? (val / total) : 0.0f);
+    \\} else {
+    \\    const size_t p_row = (size_t(t_row) * size_t(hq) + size_t(head)) * size_t(num_splits) + size_t(sp);
+    \\    part_out[p_row * BD + tid] = val;
+    \\    if (tid == 0u) {
+    \\        part_ml[p_row * 2u] = peak;
+    \\        part_ml[p_row * 2u + 1u] = total;
+    \\    }
+    \\}
+    ,
+};
+
+// ── 11. Split-K Attention Reduce (0 B TG SRAM, splits <= 32) ──
+
+pub const attn_reduce_spec: KernelSpec = .{
+    .name = "sushi_glimmer_attn_reduce",
+    .inputs = &.{ inp("part_out", .float32), inp("part_ml", .float32) },
+    .outputs = &.{outp("out_buf", .bfloat16)},
+    .source =
+    \\const uint head = threadgroup_position_in_grid.x;
+    \\const uint t_row = threadgroup_position_in_grid.y;
+    \\const uint d = thread_position_in_threadgroup.x;
+    \\const uint lane = d & 31u;
+    \\const uint hq = uint(part_out_shape[1]);
+    \\const uint splits = uint(part_out_shape[2]);
+    \\const size_t row = size_t(t_row) * size_t(hq) + size_t(head);
+    \\const float2 ml = (lane < splits)
+    \\    ? reinterpret_cast<const device float2*>(part_ml)[row * size_t(splits) + size_t(lane)]
+    \\    : float2(-INFINITY, 0.0f);
+    \\const float peak = simd_max(ml.x);
+    \\const float w = (lane < splits && ml.y > 0.0f && metal::isfinite(peak)) ? precise::exp(ml.x - peak) : 0.0f;
+    \\const float total = simd_sum(w * ml.y);
+    \\float val = 0.0f;
+    \\const device float* po = part_out + row * size_t(splits) * 128u + d;
+    \\for (uint i = 0u; i < splits; ++i) {
+    \\    val += simd_broadcast(w, ushort(i)) * po[size_t(i) * 128u];
+    \\}
+    \\out_buf[row * 128u + d] = bfloat16_t(total > 0.0f ? (val / total) : 0.0f);
+    ,
+};
+
+pub const specs = [_]KernelSpec{
+    rmsnorm_spec,
+    post_norm_add_spec,
+    qknorm_rope_spec,
+    gate_mul_spec,
+    swiglu_spec,
+    softcap_spec,
+    swa_write_spec,
+    global_write_spec,
+    attn_nax_spec,
+    attn_simd_spec,
+    attn_reduce_spec,
+};

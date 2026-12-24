@@ -69,7 +69,7 @@ fn isArchUnitShim(path: []const u8) bool {
     if (std.mem.endsWith(u8, stem, "_forward")) {
         stem = stem[0 .. stem.len - "_forward".len];
     }
-    return matchArchTerm(stem) != null or std.mem.eql(u8, stem, "mistral5");
+    return matchArchTerm(stem) != null or std.mem.eql(u8, stem, "mistral5") or std.mem.eql(u8, stem, "glimmer");
 }
 
 fn isExemptFile(path: []const u8) bool {
