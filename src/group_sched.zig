@@ -561,6 +561,10 @@ pub fn allocateFreeWidths(
     var priced = allocationCost(cost, n);
     if (curve) |c| {
         priced.row_ms = VerifyCurve.narrowSlope(priced.row_ms);
+        // Before a wide fit, the cost model copies the narrow slope into both
+        // regimes. Keep that same bound across sixteen rows for large groups.
+        if (n >= 5 and n <= 8 and priced.wide_slope_samples == 0)
+            priced.wide_row_ms = VerifyCurve.narrowSlope(priced.wide_row_ms);
         if (cost.plain_ms[n] <= 0) {
             const paid = cost.sunk_draft_ms;
             priced.plain_ms[n] = c.plain_ms + if (std.math.isFinite(paid) and paid > 0) paid else 0;
@@ -3074,4 +3078,19 @@ test "group_sched: resident narrow price keeps profitable first drafts at four a
         try std.testing.expectEqualSlices(usize, maxs[0..n], rows[0..n]);
         try std.testing.expectEqual(@as(f64, 6), cost.row_ms);
     }
+}
+
+test "group_sched: resident eight-slot verify retains a profitable 65 percent tail across sixteen rows" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 3.5, .wide_row_ms = 3.5, .cliff_rows = 16, .sunk_draft_ms = 4.6 };
+    cost.plain_ms[8] = 41.2;
+    const curve: VerifyCurve = .{ .plain_ms = 31.2, .at16_ms = 37, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(3);
+    var probs: [8][]const f32 = @splat(&.{ 0.95, 0.95 });
+    probs[7] = &.{0.65};
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    allocateFreeWidths(&cost, 8, 64, &mins, &maxs, &probs, &rows, &census, curve);
+    try std.testing.expectEqual(@as(usize, 2), rows[7]);
+    try std.testing.expectEqual(@as(f64, 3.5), cost.wide_row_ms);
 }

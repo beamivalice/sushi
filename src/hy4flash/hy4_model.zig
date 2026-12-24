@@ -854,10 +854,15 @@ pub const Model = struct {
         const req_ = self.req();
         const t: c_int = @intCast(ids.len);
         const p0: c_int = @intCast(req_.pos);
+        // Short passes need one compressed id, one live flag and two hash layouts per row.
+        const words = 2 + 2 * hy4_config.max_engram * hy4_config.max_engram_primes;
+        var scratch: [hy4_config.verify_rows_max * words]u32 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&scratch));
+        const temp = if (ids.len <= hy4_config.verify_rows_max) fixed.allocator() else self.gpa;
         var pf_ids: ?[]u32 = null;
-        defer if (pf_ids) |b| self.gpa.free(b);
-        const rows = try self.engramRowsAfterWithPf(req_.history.items, ids, &pf_ids);
-        defer if (rows) |r| r.deinit(self.gpa);
+        defer if (pf_ids) |b| temp.free(b);
+        const rows = try self.engramRowsAfterWithPf(temp, req_.history.items, ids, &pf_ids);
+        defer if (rows) |r| r.deinit(temp);
         const engram_pf = if (pf_ids) |p| self.startEngramPrefetch(p, ids.len) else null;
         defer if (engram_pf) |pf| pf.finish();
         var hs = try self.embedStreamsWith(ids, image);
@@ -881,7 +886,7 @@ pub const Model = struct {
             ahead = next.next;
             api.free(hs);
             hs = next.hs;
-            if (kick and residentKick(l, self.config.layers)) try api.engine.submit();
+            if (kick and residentKick(l, self.config.layers, t)) try api.engine.submit();
         }
         if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs);
         fixed_ring.freeOne(&self.last_moe_acc);
@@ -981,10 +986,8 @@ pub const Model = struct {
             const rows = try self.gpa.alloc(f32, ids.len * c.dim);
             defer self.gpa.free(rows);
             try g.rows(self.gpa, ids, rows);
-            const e_rows = try o.own(try api.newData(rows.ptr, &.{ t, @intCast(c.dim) }, .float32));
-            // Evaluated before `rows` is freed: an array made from host data may read it when it is evaluated.
-            try api.eval(e_rows);
-            break :blk e_rows;
+            // newData copies the host slice before returning.
+            break :blk try o.own(try api.newData(rows.ptr, &.{ t, @intCast(c.dim) }, .float32));
         } else try o.cast(try o.take(self.embed, try o.own(try api.newData(ids.ptr, &.{t}, .uint32)), 0), .float32);
         const n_img: usize = if (vision) |vr| api.size(vr.rows) / c.dim else 0;
         const spliced = if (self.splicesImage(ids, vision)) blk: {
@@ -1005,10 +1008,7 @@ pub const Model = struct {
             const sel = try o.own(try api.newData(pick.ptr, &.{t}, .uint32));
             const img_all = try o.reshape(vr.rows, &.{ @intCast(n_img), @intCast(c.dim) });
             const img = try o.slice(img_all, 0, @intCast(vr.offset), @intCast(end));
-            const out = try o.take(try o.concat(&.{ e, try o.cast(img, .float32) }, 0), sel, 0);
-            // Evaluated before `pick` is freed: an array made from host data may read it when it is evaluated.
-            try api.eval(out);
-            break :blk out;
+            break :blk try o.take(try o.concat(&.{ e, try o.cast(img, .float32) }, 0), sel, 0);
         } else e;
         const hc: c_int = @intCast(c.hc_mult);
         // Copied once here: layer 0's mix, its norm and its write-back each read the streams row-contiguous.
@@ -1062,27 +1062,27 @@ pub const Model = struct {
     /// and which positions are live (not a pad id, which an image id reads as). Reads nothing of the request's own
     /// history.
     pub fn engramRowsAfter(self: *Model, history: []const u32, ids: []const u32) !?EngramRows {
-        return self.engramRowsAfterWithPf(history, ids, null);
+        return self.engramRowsAfterWithPf(self.gpa, history, ids, null);
     }
 
-    fn engramRowsAfterWithPf(self: *Model, history: []const u32, ids: []const u32, pf_ids_out: ?*?[]u32) !?EngramRows {
+    fn engramRowsAfterWithPf(self: *Model, temp: std.mem.Allocator, history: []const u32, ids: []const u32, pf_ids_out: ?*?[]u32) !?EngramRows {
         const hash = self.hash orelse return null;
         const env = self.kvEnv();
         const cols = hash.cols();
         const mods = hash.n_layers;
-        const comp = try self.gpa.alloc(u32, ids.len);
-        defer self.gpa.free(comp);
+        const comp = try temp.alloc(u32, ids.len);
+        defer temp.free(comp);
         for (ids, comp) |id, *dst| dst.* = env.historyId(id);
-        const mixed = try self.gpa.alloc(u32, ids.len * mods * cols);
+        const mixed = try temp.alloc(u32, ids.len * mods * cols);
         var keep_mixed = false;
-        defer if (!keep_mixed) self.gpa.free(mixed);
+        defer if (!keep_mixed) temp.free(mixed);
         hash.rows(history, comp, mixed);
-        const out = try self.gpa.alloc(u32, ids.len * mods * cols);
-        errdefer self.gpa.free(out);
+        const out = try temp.alloc(u32, ids.len * mods * cols);
+        errdefer temp.free(out);
         for (0..ids.len) |i| for (0..mods) |m| {
             @memcpy(out[(m * ids.len + i) * cols ..][0..cols], mixed[(i * mods + m) * cols ..][0..cols]);
         };
-        const live = try self.gpa.alloc(f32, ids.len);
+        const live = try temp.alloc(f32, ids.len);
         for (ids, live) |id, *dst| dst.* = if (env.engramId(id) == self.config.engram.pad_id) 0 else 1;
         if (pf_ids_out) |dst| {
             dst.* = mixed;
@@ -2064,9 +2064,9 @@ fn soloCacheFits(kv: kv_quant.KVQuantConfig) bool {
     return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == 16;
 }
 
-fn residentKick(layer: usize, layers: usize) bool {
+fn residentKick(layer: usize, layers: usize, rows: c_int) bool {
     // Keep the last layer and readout in the same submission via submitState.
-    return layer + 1 < layers and (layer == 3 or layer == 21);
+    return layer + 1 < layers and (layer == 3 or (rows > 1 and layer == 21));
 }
 
 comptime {
@@ -2077,7 +2077,8 @@ comptime {
             3, 21 => true,
             else => false,
         };
-        if (residentKick(l, 42) != expected) @compileError("unexpected resident submission boundary");
-        if (residentKick(l, l + 1)) @compileError("resident readout must share the final layer submission");
+        if (residentKick(l, 42, 1) != (l == 3)) @compileError("decode must submit once after layer three");
+        if (residentKick(l, 42, 2) != expected) @compileError("unexpected resident submission boundary");
+        if (residentKick(l, l + 1, 1) or residentKick(l, l + 1, 2)) @compileError("resident readout must share the final layer submission");
     }
 }

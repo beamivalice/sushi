@@ -178,6 +178,8 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
     }
     var hs = try self.embedStreams(ids_buf[0..n]);
     defer api.free(hs);
+    var bindings: WaveBindings = .{};
+    defer bindings.deinit();
     var scratch: JoinedEngram = undefined;
     const engram_joined = scratch.prepare(self, segs, n);
     const engram_pf = scratch.pf;
@@ -230,7 +232,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
                 const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
                 const u_joined = if (fusedFits(self, l, n, n, same_kv))
-                    try fusedAttention(self, &o, l, segs, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
+                    try fusedAttention(self, &o, &bindings, l, segs, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
                 else blk: {
                     var u_rows: [max_rows]Arr = @splat(none);
                     var u_made: usize = 0;
@@ -511,6 +513,8 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
     start[n] = at;
     var hs = try self.embedStreams(ids_buf[0..total]);
     defer api.free(hs);
+    var bindings: WaveBindings = .{};
+    defer bindings.deinit();
     var scratch: JoinedEngram = undefined;
     const engram_joined = scratch.prepare(self, groups, total);
     const engram_pf = scratch.pf;
@@ -566,7 +570,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
                 const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
                 const u_joined: Arr = if (fusedFits(self, l, n, total, same_kv))
-                    try fusedAttention(self, &o, l, groups, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
+                    try fusedAttention(self, &o, &bindings, l, groups, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
                 else blk_attn: {
                     if (joined_attn) {
                         var c_parts: [max_rows]Arr = @splat(none);
@@ -734,6 +738,26 @@ const Planes = struct {
     }
 };
 
+// Sliding layers share the same positions, window and wave partition for one forward.
+// Sparse picks can vary by layer, so only their unused bindings are shared.
+const WaveBindings = struct {
+    sliding: [16 / joined_msl.ring_wave]Arr = @splat(none),
+    picks: Arr = none,
+    keep: Arr = none,
+
+    fn deinit(self: *WaveBindings) void {
+        for (self.sliding) |a| api.free(a);
+        api.free(self.picks);
+        api.free(self.keep);
+    }
+
+    fn empty(dst: *Arr, dtype: api.Dtype) !Arr {
+        const zero: u32 = 0;
+        if (dst.ctx == null) dst.* = try api.newData(&zero, &.{1}, dtype);
+        return dst.*;
+    }
+};
+
 const Wave = struct {
     caches: [joined_msl.wave]Planes = undefined,
     meta: joined_msl.Meta,
@@ -771,7 +795,7 @@ const Wave = struct {
         w.offset += (slot.t - cut) * width;
     }
 
-    fn launch(w: *Wave, o: *Ops, slots: usize, count: c_int, meta: Arr, q: Arr, qp: Arr, sinks: Arr, fresh: ?Planes, window: c_int, dst: Arr) !Arr {
+    fn launch(w: *Wave, o: *Ops, bindings: *WaveBindings, slots: usize, count: c_int, meta: Arr, q: Arr, qp: Arr, sinks: Arr, fresh: ?Planes, window: c_int, dst: Arr) !Arr {
         const kv8 = w.caches[0].scales != null;
         const ring = fresh != null;
         const shape = api.getShape(q);
@@ -793,14 +817,13 @@ const Wave = struct {
             at += 1;
         } else {
             ins[3] = qp;
-            const empty: u32 = 0;
             ins[4] = switch (w.selected) {
-                0 => try o.own(try api.newData(&empty, &.{1}, .uint32)),
+                0 => try WaveBindings.empty(&bindings.picks, .uint32),
                 1 => w.picks[0],
                 else => try o.own(try api.concat(w.picks[0..w.selected], 0)),
             };
             ins[5] = switch (w.selected) {
-                0 => try o.own(try api.newData(&empty, &.{1}, .bool_)),
+                0 => try WaveBindings.empty(&bindings.keep, .bool_),
                 1 => w.keep[0],
                 else => try o.own(try api.concat(w.keep[0..w.selected], 0)),
             };
@@ -847,7 +870,7 @@ fn fusedFits(self: *Model, l: usize, n: usize, total: usize, same_kv: bool) bool
         (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16) and std.mem.eql(c_int, api.getShape(sinks), &.{g.heads});
 }
 
-noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: []const c_int, proj: fwd.ProjectedJoined, ql: Arr, keys: ?Arr, iq: ?Arr, hw: ?Arr) !Arr {
+noinline fn fusedAttention(self: *Model, o: *Ops, bindings: *WaveBindings, l: usize, batch: anytype, p0: []const c_int, proj: fwd.ProjectedJoined, ql: Arr, keys: ?Arr, iq: ?Arr, hw: ?Arr) !Arr {
     var work: Ops = .{ .s = self.s };
     defer work.deinit();
     const kv = batch[0].request.kv;
@@ -894,8 +917,13 @@ noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: 
             } else try wave.prepareSparse(self, &hold, l, slot, i, rows, proj, keys.?, iq.?, hw.?);
             count += rows.len;
         }
-        const meta = try hold.own(try api.newData(&wave.meta, &.{joined_msl.Meta.words(@intCast(count))}, .int32));
-        const out = try wave.launch(&hold, run.len, @intCast(count), meta, ql, qp, self.layers[l].attn.sinks, if (fresh) |*f| Planes.from(f) else null, window, dst);
+        const shape = [_]c_int{joined_msl.Meta.words(@intCast(count))};
+        const meta = if (keys == null) blk: {
+            const cached = &bindings.sliding[base / wave_size];
+            if (cached.ctx == null) cached.* = try api.newData(&wave.meta, &shape, .int32);
+            break :blk cached.*;
+        } else try hold.own(try api.newData(&wave.meta, &shape, .int32));
+        const out = try wave.launch(&hold, bindings, run.len, @intCast(count), meta, ql, qp, self.layers[l].attn.sinks, if (fresh) |*f| Planes.from(f) else null, window, dst);
         api.free(dst);
         dst = out;
         // A later verify row can evict a key still visible to an earlier one.

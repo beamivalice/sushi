@@ -249,17 +249,19 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\
 ;
 
-// One 1024-thread group per row. Each SIMD group contributes one candidate.
+// Each partition scans a disjoint stripe and carries the original vocabulary id.
 const ADD_ARGMAX_SOURCE: [:0]const u8 =
-    \\threadgroup float values[32];
-    \\threadgroup uint indices[32];
+    \\threadgroup float values[4];
+    \\threadgroup uint indices[4];
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint b = threadgroup_position_in_grid.y;
+    \\const uint part = threadgroup_position_in_grid.x;
+    \\const uint parts = threadgroups_per_grid.x;
     \\const size_t row = size_t(b) * uint(V);
     \\float bv = -INFINITY;
     \\uint bi = 0xFFFFFFFFu;
-    \\for (uint i = thread_index_in_threadgroup; i < uint(V); i += 1024u) {
+    \\for (uint i = part * 128u + thread_index_in_threadgroup; i < uint(V); i += parts * 128u) {
     \\  const float v = dfly21_ld(base, row + i, TL_DT) + dfly21_ld(delta, row + i, TW_DT);
     \\  if (dfly21_better(v, i, bv, bi)) {
     \\    bv = v;
@@ -274,10 +276,13 @@ const ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\if (sg == 0u) {
-    \\  const float score = values[lane];
+    \\  const float score = lane < 4 ? values[lane] : -INFINITY;
     \\  const float top = metal::simd_max(score);
-    \\  const uint id = metal::simd_min(score == top ? indices[lane] : 0xFFFFFFFFu);
-    \\  if (lane == 0u) best_id[b] = id == 0xFFFFFFFFu ? 0u : id;
+    \\  const uint id = metal::simd_min(lane < 4 && score == top ? indices[lane] : 0xFFFFFFFFu);
+    \\  if (lane == 0u) {
+    \\    part_val[b * parts + part] = top;
+    \\    part_idx[b * parts + part] = id;
+    \\  }
     \\}
     \\
 ;
@@ -404,7 +409,7 @@ const EMBED_ROWS_SOURCE: [:0]const u8 =
 pub const key_inputs = [_][*:0]const u8{
     "c0", "s0", "r0", "c1", "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
     "c4", "s4", "r4", "c5", "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
-    "fresh", "rot", "meta",
+    "fresh", "rot", "meta", "picks",
 };
 
 const key_slots = blk: {
@@ -414,6 +419,7 @@ const key_slots = blk: {
             24 => .{ .fixed = .float32 },
             25 => .{ .param = "TR" },
             26 => .{ .fixed = .int32 },
+            27 => .{ .fixed = .uint32 },
             else => .{ .fixed = switch (i % 3) {
                 0 => .uint8,
                 1 => .float16,
@@ -426,7 +432,7 @@ const key_slots = blk: {
 
 const SHORT_KEYS: [:0]const u8 =
     \\const uint x = thread_position_in_grid.x, row = thread_position_in_grid.y, b = thread_position_in_grid.z;
-    \\const uint t = uint(meta[0]), width = uint(meta[1]), prefix = uint(meta[2 + b]);
+    \\const uint t = uint(meta[0]), width = uint(meta[1]), prefix = uint(meta[4 + b]);
     \\const uint dst = b * width + row;
     \\float4 v = 0.0f;
     \\float r = 0.0f;
@@ -443,9 +449,11 @@ const SHORT_KEYS: [:0]const u8 =
     \\    case 6: codes = c6; scales = s6; ropes = r6; break;
     \\    case 7: codes = c7; scales = s7; ropes = r7; break;
     \\  }
-    \\  const char4 q = reinterpret_cast<const device char4*>(codes)[row * 128 + x];
-    \\  v = float4(q) * float(scales[row * 32 + x / 4]);
-    \\  if (x < 64) r = float(ropes[row * 64 + x]);
+    \\  const uint offset = uint(meta[12 + b]);
+    \\  const uint src = offset ? picks[offset - 1 + row] : row;
+    \\  const char4 q = reinterpret_cast<const device char4*>(codes)[src * 128 + x];
+    \\  v = float4(q) * float(scales[src * 32 + x / 4]);
+    \\  if (x < 64) r = float(ropes[src * 64 + x]);
     \\} else if (row < prefix + t) {
     \\  const uint src = b * t + row - prefix;
     \\  v = reinterpret_cast<const device float4*>(fresh)[src * 128 + x];
@@ -462,24 +470,32 @@ const SHORT_PROBS: [:0]const u8 =
     \\const uint gid = threadgroup_position_in_grid.x, lid = thread_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     \\const uint t = uint(meta[0]), width = uint(meta[1]), query = gid / 32;
-    \\const uint prefix = uint(meta[2 + query / t]), end = prefix + t;
+    \\const uint b = query / t, prefix = uint(meta[4 + b]), end = prefix + t;
+    \\const uint offset = uint(meta[12 + b]), split = uint(meta[3]);
     \\const uint last = prefix + query % t;
     \\const uint half_stride = t * 32 * width;
-    \\const uint base = gid * width + (query / t) * half_stride;
+    \\const uint base = gid * width + b * half_stride;
     \\float v[4];
     \\float mx = -metal::numeric_limits<float>::max();
+    \\#pragma clang loop unroll(full)
     \\for (uint i = 0; i < 4; ++i) {
     \\  const uint col = lid * 4 + i, idx = gid * width + col;
-    \\  v[i] = col <= last ? ((parts[base + col] + parts[base + half_stride + col]) + rope[idx]) * 0.0625f :
-    \\         (col == end ? float(sinks[gid % 32]) : -INFINITY);
+    \\  if (col <= last && (col >= prefix || !offset || keep[offset - 1 + col])) {
+    \\    const float score = width < 256 ? parts[base + col] + parts[base + half_stride + col] : parts[idx];
+    \\    v[i] = (score + rope[idx]) * 0.0625f;
+    \\  } else {
+    \\    v[i] = col == end ? float(sinks[gid % 32]) : -INFINITY;
+    \\  }
     \\  mx = mx < v[i] ? v[i] : mx;
     \\}
-    \\threadgroup float maxima[2], sums[2];
+    \\const uint groups = width / 128 + 1;
+    \\threadgroup float maxima[32], sums[32];
     \\mx = simd_max(mx);
     \\if (lane == 0) maxima[sg] = mx;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\mx = simd_max(lane < 2 ? maxima[lane] : -INFINITY);
+    \\mx = simd_max(lane < groups ? maxima[lane] : -INFINITY);
     \\float sum = 0.0f;
+    \\#pragma clang loop unroll(full)
     \\for (uint i = 0; i < 4; ++i) {
     \\  v[i] = fast::exp(v[i] - mx);
     \\  sum += v[i];
@@ -487,10 +503,16 @@ const SHORT_PROBS: [:0]const u8 =
     \\sum = simd_sum(sum);
     \\if (lane == 0) sums[sg] = sum;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const float inv = 1.0f / simd_sum(lane < 2 ? sums[lane] : 0.0f);
+    \\const float inv = 1.0f / simd_sum(lane < groups ? sums[lane] : 0.0f);
+    \\#pragma clang loop unroll(full)
     \\for (uint i = 0; i < 4; ++i) {
     \\  const uint col = lid * 4 + i;
-    \\  if (col < width) prob[gid * width + col] = col < end ? v[i] * inv : 0.0f;
+    \\  if (col < width) {
+    \\    const uint m = t * 32;
+    \\    const uint dst = split == width ? gid * width + col :
+    \\        b * m * width + ((col / split) * m + gid % m) * split + col % split;
+    \\    prob[dst] = col < end ? v[i] * inv : 0.0f;
+    \\  }
     \\}
 ;
 
@@ -513,9 +535,33 @@ const specs_array = [_]KernelSpec{
             .{ .name = "rope", .ty = .{ .fixed = .float32 } },
             .{ .name = "sinks", .ty = .{ .param = "TS" } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+            .{ .name = "keep", .ty = .{ .fixed = .bool_ } },
         },
         .outputs = &.{.{ .name = "prob", .ty = .{ .fixed = .float32 } }},
         .params = &.{.{ .name = "TS", .kind = .io_dtype, .dtypes = &f32_bf16 }},
+    },
+    .{
+        .name = "hy4_dfly21_value_sum",
+        .source = if (custom.is_codegen)
+            \\const uint m = uint(meta[0]) * 32, count = uint(meta[2]);
+            \\const uint b = thread_position_in_grid.z;
+            \\const uint idx = thread_position_in_grid.y * 512 + thread_position_in_grid.x;
+            \\if (count == 2) {
+            \\  const uint i = b * m * 512 + idx;
+            \\  out[i] = partial[i] + tail[i];
+            \\  return;
+            \\}
+            \\float sum = 0.0f;
+            \\for (uint p = 0; p < count; ++p) sum += partial[(b * count + p) * m * 512 + idx];
+            \\out[b * m * 512 + idx] = sum;
+        else
+            "",
+        .inputs = &.{
+            .{ .name = "partial", .ty = .{ .fixed = .float32 } },
+            .{ .name = "tail", .ty = .{ .fixed = .float32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
     },
     .{
         .name = "hy4_dfly21_embed_tiles",
@@ -651,7 +697,10 @@ const specs_array = [_]KernelSpec{
             .{ .name = "base", .ty = .{ .param = "TL" } },
             .{ .name = "delta", .ty = .{ .param = "TW" } },
         },
-        .outputs = &.{.{ .name = "best_id", .ty = .{ .fixed = .uint32 } }},
+        .outputs = &.{
+            .{ .name = "part_val", .ty = .{ .fixed = .float32 } },
+            .{ .name = "part_idx", .ty = .{ .fixed = .uint32 } },
+        },
         .params = &.{
             .{ .name = "TL", .kind = .fc_dtype, .dtypes = &f32_bf16 },
             .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },

@@ -138,7 +138,7 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\
     ) ++ (if (kv8) (if (ring) "  const auto sv = fresh ? sf : scales;\n" else "  const auto sv = scales;\n") ++
         \\  const half sc = sv[j*32+lane];
-        \\  const auto words = (const device uint*)cv + j*128 + lane*4;
+        \\  const auto words = ((const device uint4*)cv)[j*32+lane];
         \\
     else "") ++
         \\  F v[4];
@@ -164,11 +164,11 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\threadgroup F partial[7*128];
         \\threadgroup float maxima[8], sums[8];
         \\if (lane == 0) { maxima[sg] = mx; sums[sg] = sum; }
-        \\#pragma unroll
-        \\for (int k=0; k<4; ++k) {
-        \\  if (sg == k) own = acc[k];
-        \\  else partial[(sg == 7 ? k : sg)*128+k*32+lane] = acc[k];
-        \\}
+        \\// Literal indices let AIR scalarize acc across the conditional stores.
+        \\if (sg == 0) own = acc[0]; else partial[(sg == 7 ? 0 : sg)*128+0+lane] = acc[0];
+        \\if (sg == 1) own = acc[1]; else partial[(sg == 7 ? 1 : sg)*128+32+lane] = acc[1];
+        \\if (sg == 2) own = acc[2]; else partial[(sg == 7 ? 2 : sg)*128+64+lane] = acc[2];
+        \\if (sg == 3) own = acc[3]; else partial[(sg == 7 ? 3 : sg)*128+96+lane] = acc[3];
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\if (sg < 4) {
         \\  const float sink = float(sinks[h]);

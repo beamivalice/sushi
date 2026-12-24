@@ -35,6 +35,9 @@ pub const attn = struct {
         \\const bool soft = int(tid) < HB * 16;
         \\const float sink_val = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * LOG2E : -INFINITY;
         \\const bool sink_fin = soft && metal::isfinite(sink_val);
+        \\const device float* query = rsg ? qp : ql;
+        \\const constant int64_t* strides = rsg ? qp_strides : ql_strides;
+        \\const size_t qs0 = size_t(strides[0]), qs1 = size_t(strides[1]), qs2 = size_t(strides[2]);
         \\float m[BQ], lsum[BQ], accum[BQ][32];
         \\bfloat16_t qh[BQ][QS][16], qm[QS][16], qo[QS][16];
         \\#pragma clang loop unroll(full)
@@ -43,10 +46,8 @@ pub const attn = struct {
         \\  lsum[qi] = sink_fin ? 1.0f : 0.0f;
         \\  #pragma clang loop unroll(full)
         \\  for (int i = 0; i < 32; ++i) accum[qi][i] = 0.0f;
-        \\  const size_t qs0 = size_t(ql_strides[0]), qs1 = size_t(ql_strides[1]), qs2 = size_t(ql_strides[2]);
-        \\  const size_t ps0 = size_t(qp_strides[0]), ps1 = size_t(qp_strides[1]), ps2 = size_t(qp_strides[2]);
         \\  const size_t qrow_off = size_t(row0 + l + qi) * qs1;
-        \\  const size_t prow_off = size_t(row0 + l + qi) * ps1;
+        \\  const size_t base = qrow_off + size_t(d0) * qs2;
         \\  #pragma clang loop unroll(full)
         \\  for (int ks = 0; ks < QS; ++ks)
         \\    #pragma clang loop unroll(full)
@@ -54,10 +55,8 @@ pub const attn = struct {
         \\      const int ch = ks * 32 + (i / 8) * 16 + hy4_nax_r(lane, i % 8);
         \\      const int head = h0 + hy4_nax_c(lane, i % 8);
         \\      float v = 0.0f;
-        \\      if (head < H && work && l + qi < T) {
-        \\        if (!rsg) v = ql[size_t(head) * qs0 + qrow_off + size_t(d0 + ch) * qs2];
-        \\        else if (ch < R) v = qp[size_t(head) * ps0 + prow_off + size_t(ch) * ps2];
-        \\      }
+        \\      if (head < H && work && l + qi < T && (!rsg || ch < R))
+        \\        v = query[size_t(head) * qs0 + base + size_t(ch) * qs2];
         \\      const bfloat16_t hi = bfloat16_t(v);
         \\      qh[qi][ks][i] = hi;
         \\      if (!single_pass) {
@@ -83,21 +82,21 @@ pub const attn = struct {
         \\#define PREFETCH
     ;
 
-    /// The key rows a row picked: `rows[l, t]` where `keep[l, t]`, a tile's ids made while the tile before it is softmaxed.
+    /// The key rows a row picked: `rows[l, t]` where `keep[l, t]`, the rope group fetches the next 32 IDs while the eight latent groups run softmax at L=512.
     const picks_rows: [:0]const u8 =
         \\const int S = meta[3], total = S;
         \\threadgroup int rsrc[2][KT];
         \\const device uint* r_row = rows + size_t(l) * size_t(S);
         \\const device bool* k_row = keep + size_t(l) * size_t(S);
         \\auto pick_src = [&](int t) -> int {
-        \\  if (t >= S || N <= 0 || !k_row[t]) return -1;
+        \\  if (t >= S || N <= 0) return -1;
         \\  const uint ri = r_row[t];
-        \\  return ri < uint(N) ? int(ri) : -1;
+        \\  return k_row[t] && ri < uint(N) ? int(ri) : -1;
         \\};
         \\#define VALID(j) (TSRC(j) >= 0)
         \\#define TSRC(jj) rsrc[bb][(jj)]
         \\#define PRELUDE if (tid < KT) rsrc[0][tid] = pick_src(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\#define PREFETCH if (t0 + KT < total && tid < KT) rsrc[bb ^ 1][tid] = pick_src(t0 + KT + int(tid));
+        \\#define PREFETCH if (rsg && t0 + KT < total) rsrc[bb ^ 1][lane] = pick_src(t0 + KT + int(lane));
     ;
 
     const tile_open: [:0]const u8 =
@@ -153,8 +152,8 @@ pub const attn = struct {
         \\      }
         \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qh[qi][ks]);
         \\    }
-        \\    // Pair keys eight apart in one bank row. XOR keeps the two heads of a
-        \\    // softmax SIMD group on distinct banks while preserving float2 alignment.
+        \\    // The first 16 NAX lanes vary key bits 0 and 1 against head bits 2 and 3.
+        \\    // Encode them in bank bits 4 and 1, preserving adjacent head pairs.
         \\    threadgroup float* dst = sp + (int(sg) * KT + kt * 16) * HB + int(r0) * 32;
         \\    const int col = int(c0f) ^ hy4_score_xor(r0);
         \\    *(threadgroup float2*)(dst + col) = float2(s[0], s[1]);
@@ -167,6 +166,7 @@ pub const attn = struct {
 
     const tile_close: [:0]const u8 =
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  PREFETCH
         \\  if (soft) {
         \\    float sv[NJ], tmax = -INFINITY;
         \\    constexpr int SP_STEP = KT * HB;
@@ -192,7 +192,6 @@ pub const attn = struct {
         \\      sv[jj] = v;
         \\      tmax = metal::max(tmax, v);
         \\    }
-        \\    PREFETCH
         \\    #pragma clang loop unroll(full)
         \\    for (int off = 8; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
         \\    const float mn = metal::max(m[qi], tmax);
@@ -291,7 +290,7 @@ pub const attn = struct {
 
     /// The matrix-unit fragment layout and product of `metal_def.NAX_HEADER`.
     pub const header: [:0]const u8 = metal_def.NAX_HEADER ++
-        \\inline int hy4_score_xor(int key) { return (((key ^ (key >> 3)) & 1) << 4) | ((key & 3) << 2) | ((key & 4) >> 1); }
+        \\inline int hy4_score_xor(int key) { return (((key ^ (key >> 3)) & 1) << 4) | ((key & 1) << 3) | (key & 6); }
         \\inline short hy4_nax_r(ushort lane, int i) { return sushi_nax_r(lane, i); }
         \\inline short hy4_nax_c(ushort lane, int i) { return sushi_nax_c(lane, i); }
         \\template <int N, int KK, typename AT, typename BT>

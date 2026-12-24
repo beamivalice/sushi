@@ -126,18 +126,19 @@ pub const ROWS_CHUNK_OPEN: []const u8 =
 /// `ROWS_CHUNK_OPEN` for the NAX kernels (`ROWS_NAX_BODY`): bijective `((r & 7u) << 3u)` XOR
 /// swizzle inside each 128-half block so the K-loop's `half4` loads across rows `origin.y = 0..7`
 /// hit distinct threadgroup banks at power-of-two `CHUNK` stride (zero extra TG memory, 0 ULP).
+/// Split-relative tile indices keep the chunk bounds independent of the grid position.
 pub const ROWS_NAX_CHUNK_OPEN: []const u8 =
-    \\for (uint c0 = tk0; c0 < tk0 + KT; c0 += CT) {
-    \\  const uint c1 = min(c0 + CT, tk0 + KT);
+    \\for (uint c0 = 0u; c0 < KT; c0 += CT) {
+    \\  const uint c1 = min(c0 + CT, KT);
     \\  const uint nb = (c1 - c0) / 8u;
-    \\  const uint buf = NBUF > 1u ? (((c0 - tk0) / CT) & 1u) : 0u;
+    \\  const uint buf = NBUF > 1u ? ((c0 / CT) & 1u) : 0u;
     \\  if constexpr (NBUF == 1u) {
-    \\    if (c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (c0 != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\  for (uint item = sg; item < uint(ROWS) * nb; item += SGS) {
     \\    const uint r = item / nb;
     \\    const uint b = (item - r * nb) * 128u;
-    \\    const uint k = c0 * TILE + b;
+    \\    const uint k = (tk0 + c0) * TILE + b;
     \\
 ++ ROWS_X_PLAIN ++
     \\    const uint swz = (r & 7u) << 3u;
@@ -723,7 +724,7 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      nfrag wfk[UNR][2];
     \\      #pragma clang loop unroll(full)
     \\      for (uint u = 0u; u < uint(UNR); u++) {
-    \\        const device uint *wp = wcol + (size_t)((sub + u * KPARTS) * 2u - tk0) * OT * PACKED_W;
+    \\        const device uint *wp = wcol + (size_t)((sub + u * KPARTS) * 2u) * OT * PACKED_W;
     \\        const device uint *wp1 = wp + (size_t)OT * PACKED_W;
     \\        wfk[u][0] = rows_wfrag<N, R32, SW>(wp, lane);
     \\        wfk[u][1] = rows_wfrag<N, R32, SW>(wp1, lane);
@@ -749,10 +750,10 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      }
     \\    }
     \\  } else {
-    \\    for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
+    \\    for (uint tk = c0 + (kslice + uint(KPH) - c0 % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
     \\      #pragma clang loop unroll(full)
     \\      for (uint u = 0u; u < uint(UNR); u++) {
-    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
+    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH)) * OT * PACKED_W;
     \\        const nfrag wf0 = rows_wfrag<N, R32, SW>(wp, lane);
     \\        for (short s = 0; s < 8; s++) right[s] = wf0[s];
     \\        const nfrag wf1 = rows_wfrag<N, R32, SW>(wp + PACKED_W, lane);
