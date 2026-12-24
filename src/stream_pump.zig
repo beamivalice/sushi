@@ -52,7 +52,7 @@ pub const StreamJobParams = struct {
     top_logprobs: ?u32 = null,
 };
 
-/// Shared monotonic `prompt_progress` tracker used by `/v1/chat/completions` and `/v1/completions`.
+/// Shared monotonic `prompt_progress` tracker for the OpenAI generation streams.
 pub const ProgressTracker = struct {
     fallback: usize,
     sent: ?generation_stream.PrefillNumbers = null,
