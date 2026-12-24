@@ -144,6 +144,37 @@ pub fn residentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, patched, 0);
 }
 
+// One member can accumulate both output tiles with the same eight floats as two
+// members on one tile. Share its half4 load without widening the two-member rung.
+fn foldSingletonTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
+    const start = "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]";
+    const end = "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var rest = body;
+    while (std.mem.indexOf(u8, rest, start)) |at| {
+        try out.appendSlice(a, rest[0..at]);
+        rest = rest[at + start.len ..];
+        const stop = std.mem.indexOf(u8, rest, end) orelse return error.RateGroupSourceAnchor;
+        const rung = try replaceMatched(a, rest[0..stop], .{
+            .{ "merged[1][1u]", "merged[1][OTPT_CAP]" },
+            .{ "p2raw[2][1u]", "p2raw[2][OTPT_CAP]" },
+            .{ "o < 1u;", "o < OTPT_CAP;" },
+            .{ " + tile * PACKED_W", " + o * PACKED_W" },
+            .{ "  {\n    const uint o = tile;", "  #pragma clang loop unroll(full)\n  for (uint o = 0u; o < OTPT_CAP; o++) {\n    if (o >= uint(OTPT)) break;" },
+            .{ "acc[j][0]", "acc[j][o]" },
+        });
+        defer a.free(rung.text);
+        if (rung.hits != 0b111111) return error.RateGroupSourceAnchor;
+        try out.appendSlice(a, "{\nfloat acc[1u][OTPT_CAP][4]");
+        try out.appendSlice(a, rung.text);
+        rest = rest[stop..];
+    }
+    if (rest.len == body.len) return error.RateGroupSourceAnchor;
+    try out.appendSlice(a, rest);
+    return out.toOwnedSliceSentinel(a, 0);
+}
+
 /// Metallib-folded variant of `residentBody`: uses `OT_STRIDE`/`OT_LO` function constants that
 /// default to 0 on TP1 so Metal PSO specialization eliminates the conditional with zero overhead.
 pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules) ![:0]u8 {
@@ -157,12 +188,12 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     {
         const reduced = try replaceEvery(a, patched, " = (trellis_out(sum));\n}\n" ++ barrier, " = (trellis_out(sum));\n}");
         defer a.free(reduced);
-        const result = try a.dupeSentinel(u8, reduced, 0);
+        const result = try foldSingletonTiles(a, reduced);
         a.free(patched);
         return result;
     }
 
-    if (rules.mixed_kind == .pair_prepared or rules.mixed_kind == .pair_split or rules.mixed_kind == .down) return patched;
+    if (rules.mixed_kind == .pair_prepared or rules.mixed_kind == .pair_split) return patched;
 
     // The FC selects one live allocation at PSO specialization, as in pair_split.
     const small = try replaceMatched(a, patched, .{
@@ -2362,4 +2393,21 @@ test "folded split projection refuses an incomplete low-register epilogue" {
         defer a.free(b);
         return error.ExpectedMissingAnchor;
     } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
+}
+
+test "folded split projection refuses a missing singleton K loop" {
+    const a = std.testing.allocator;
+    const broken = "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\n#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4] = {};\ny[0] = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);";
+    if (foldResidentBody(a, broken, .mixed(.pair_prepared, 2, false, true))) |b| {
+        defer a.free(b);
+        return error.ExpectedMissingAnchor;
+    } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
+}
+
+test "folded split projection handles multiple rates and both member counts" {
+    const a = std.testing.allocator;
+    const src = try mixedGroupedSource(a, .pair_prepared, &.{.{ .gate = 32, .up = 40 }}, 2, true, false, true);
+    defer a.free(src);
+    const folded = try foldResidentBody(a, src, .mixed(.pair_prepared, 2, false, true));
+    defer a.free(folded);
 }

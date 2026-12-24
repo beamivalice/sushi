@@ -1483,7 +1483,23 @@ fn pairRows(comptime src: [:0]const u8) [:0]const u8 {
 
 pub const ROWS_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_THRU_SOURCE) ++ COUNTED_TAIL;
 pub const ROWS_SMAT_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_SMAT_THRU_SOURCE) ++ COUNTED_TAIL;
-pub const ROWS_NAX_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_NAX_THRU_SOURCE) ++ COUNTED_TAIL;
+
+/// Counted NAX writes single-part results directly. For a single chunk, place prep
+/// above the reduction scratch when it fits. COUNTED_ENTER still synchronizes
+/// all readers before the last-group flag reuses tgm[0].
+fn countedNaxRows() [:0]const u8 {
+    const staged = src_f16.metalReplaceFound(countedRows(ROWS_NAX_THRU_SOURCE), "threadgroup half *prep = (threadgroup half *)tgm;",
+        \\const uint scratch_f = uint(ROWS) * KPARTS * 128u;
+        \\const bool separate = KT <= CT && scratch_f + uint(ROWS) * uint(CHUNK) / 2u <= (PREP_F > PART_F ? PREP_F : PART_F);
+        \\threadgroup half *prep = (threadgroup half *)(tgm + (KPARTS > 1u && separate ? scratch_f : 0u));
+    );
+    return src_f16.metalReplaceFound(staged, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h",
+        \\if (FOLD || (KPARTS > 1u && !separate)) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\for (uint h
+    );
+}
+
+pub const ROWS_NAX_THRU_COUNTED_SOURCE: [:0]const u8 = countedNaxRows() ++ COUNTED_TAIL;
 pub const ROWS_THRU_COUNTED_RMS_SOURCE: [:0]const u8 = countedRows(ROWS_THRU_SOURCE) ++ COUNTED_NORM_TAIL;
 pub const ROWS_SMAT_THRU_COUNTED_RMS_SOURCE: [:0]const u8 = countedRows(ROWS_SMAT_THRU_SOURCE) ++ COUNTED_NORM_TAIL;
 pub const ROWS_NAX_THRU_COUNTED_RMS_SOURCE: [:0]const u8 = countedRows(ROWS_NAX_THRU_SOURCE) ++ COUNTED_NORM_TAIL;

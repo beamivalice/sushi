@@ -1068,25 +1068,24 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = half(0.0h); left[12u + c] = half(0.0h); }
     \\      op.run(left, right, d);
     \\    }
-    \\    // For <=8 rows only destination quarters 0 and 2 reach nax_store.
-    \\    // All seven peers fit in scratch at once. Preserve the (s, s+4) sum order.
+    \\    // SG 0 and SG 4 each finish 16 columns. Keep their own quarter in
+    \\    // registers and publish the other one, preserving the (s, s+4) sum order.
     \\    if (k8 && chunk <= 8u) {
     \\      const bool live_lane = uint(origin.y) < chunk;
-    \\      if (k != 0u && live_lane) {
-    \\        for (uint i = 0u; i < 16u; i += 8u)
-    \\          scratch[k * 64u + i * 4u + lane] = float4(d[i], d[i+1u], d[i+2u], d[i+3u]);
-    \\      }
+    \\      const uint slot = k * 64u + lane;
+    \\      if (k != 0u && live_lane) scratch[slot] = float4(d[0], d[1], d[2], d[3]);
+    \\      if (k != 4u && live_lane) scratch[slot + 32u] = float4(d[8], d[9], d[10], d[11]);
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\      if (k == 0u && live_lane) {
-    \\        for (uint i = 0u; i < 16u; i += 8u) {
-    \\          const uint off = i * 4u + lane;
-    \\          float4 v = float4(d[i], d[i+1u], d[i+2u], d[i+3u]) + scratch[256u + off];
-    \\          #pragma clang loop unroll(full)
-    \\          for (uint s = 1u; s < 4u; s++)
-    \\            v += scratch[s * 64u + off] + scratch[(s + 4u) * 64u + off];
-    \\          d[i] = v.x; d[i+1u] = v.y; d[i+2u] = v.z; d[i+3u] = v.w;
-    \\        }
-    \\        nax_store(d, y, m_base, uint(ODIM), output_base, origin, m_live);
+    \\      if ((k == 0u || k == 4u) && live_lane) {
+    \\        const uint off = k * 8u + lane;
+    \\        float4 v = k == 0u ? float4(d[0], d[1], d[2], d[3]) + scratch[256u + off]
+    \\                           : scratch[off] + float4(d[8], d[9], d[10], d[11]);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint s = 1u; s < 4u; s++)
+    \\          v += scratch[s * 64u + off] + scratch[(s + 4u) * 64u + off];
+    \\        const uint col = output_base + k * 4u + uint(origin.x);
+    \\        const size_t dst = (size_t)(m_base + uint(origin.y)) * uint(ODIM) + col;
+    \\        *(device half4 *)(y + dst) = half4(trellis_out(v.x), trellis_out(v.y), trellis_out(v.z), trellis_out(v.w));
     \\      }
     \\      if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\      break;

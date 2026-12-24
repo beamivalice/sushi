@@ -102,36 +102,37 @@ pub const attn = struct {
 
     const tile_open: [:0]const u8 =
         \\const short r0 = hy4_nax_r(lane, 0), c0f = hy4_nax_c(lane, 0);
-        \\const device bfloat16_t* kc_d0 = kc + size_t(d0);
+        \\const device bfloat16_t* key_base = rsg ? kp : kc + size_t(d0);
+        \\const size_t key_stride = size_t(rsg ? R : L);
         \\int bb = 0;
         \\PRELUDE
         \\for (int t0 = 0; t0 < total; t0 += KT, bb ^= 1) {
         \\  bfloat16_t kf[NK][QS][16];
         \\  if (work) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (int kt = 0; kt < NK; ++kt) {
-        \\    const int ra = TSRC(kt * 16 + r0), rb = TSRC(kt * 16 + r0 + 8);
         \\    #pragma clang loop unroll(full)
-        \\    for (int ks = 0; ks < QS; ++ks) {
+        \\    for (int kt = 0; kt < NK; ++kt) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int g = 0; g < 4; ++g) {
-        \\        const int src = (g & 1) ? rb : ra;
-        \\        const int ch0 = ks * 32 + (g >> 1) * 16 + c0f;
-        \\        metal::vec<bfloat16_t, 4> bv = metal::vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+        \\      for (int row = 0; row < 2; ++row) {
+        \\        // One validity check covers all four vectors of this key on full-width tiles.
+        \\        const int src = TSRC(kt * 16 + r0 + row * 8);
+        \\        using Key4 = metal::vec<bfloat16_t, 4>;
+        \\        Key4 v[4] = {};
         \\        if (src >= 0) {
-        \\          if (rsg) {
-        \\            if (ch0 < R) bv = *(const device metal::vec<bfloat16_t, 4>*)(kp + size_t(src) * size_t(R) + size_t(ch0));
-        \\          } else {
-        \\            KEY4(src, ch0)
+        \\          const device bfloat16_t* key = key_base + size_t(src) * key_stride;
+        \\          #pragma clang loop unroll(full)
+        \\          for (int b = 0; b < 4; ++b) {
+        \\            const int ch = b * 16 + c0f;
+        \\            if (R == 64 || !rsg || ch < R) v[b] = *(const device Key4*)(key + ch);
         \\          }
         \\        }
-        \\        kf[kt][ks][g * 4 + 0] = bv[0];
-        \\        kf[kt][ks][g * 4 + 1] = bv[1];
-        \\        kf[kt][ks][g * 4 + 2] = bv[2];
-        \\        kf[kt][ks][g * 4 + 3] = bv[3];
+        \\        // NAX interleaves the two rows eight keys apart within each 32-channel fragment.
+        \\        #pragma clang loop unroll(full)
+        \\        for (int b = 0; b < 4; ++b)
+        \\          #pragma clang loop unroll(full)
+        \\          for (int j = 0; j < 4; ++j)
+        \\            kf[kt][b / 2][(b & 1) * 8 + row * 4 + j] = v[b][j];
         \\      }
         \\    }
-        \\  }
         \\  }
         \\  // Each query reuses the register tile and the same score scratch. The two
         \\  // barriers per query protect sp and ph across both query and key iterations.
@@ -288,12 +289,6 @@ pub const attn = struct {
         \\}
     ;
 
-    /// A latent simdgroup's four channels of a bf16 key row.
-    const key4_bf16: [:0]const u8 =
-        \\#define KEY4(src, ch0) { \
-        \\  bv = *(const device metal::vec<bfloat16_t, 4>*)(kc_d0 + size_t(src) * size_t(L) + size_t(ch0)); }
-    ;
-
     /// The matrix-unit fragment layout and product of `metal_def.NAX_HEADER`.
     pub const header: [:0]const u8 = metal_def.NAX_HEADER ++
         \\inline int hy4_score_xor(int key) { return (((key ^ (key >> 3)) & 1) << 4) | ((key & 3) << 2) | ((key & 4) >> 1); }
@@ -304,8 +299,8 @@ pub const attn = struct {
         \\
     ;
 
-    pub const range_source: [:0]const u8 = "constexpr bool single_pass = BQ > 1;\n" ++ head ++ "\n" ++ range_rows ++ "\n" ++ key4_bf16 ++ "\n" ++ tile_open ++ "\n" ++ tile_close;
-    pub const picks_source: [:0]const u8 = "constexpr int BQ = 1; const bool single_pass = SINGLE;\n" ++ head ++ "\n" ++ picks_rows ++ "\n" ++ key4_bf16 ++ "\n" ++ tile_open ++ "\n" ++ tile_close;
+    pub const range_source: [:0]const u8 = "constexpr bool single_pass = BQ > 1;\n" ++ head ++ "\n" ++ range_rows ++ "\n" ++ tile_open ++ "\n" ++ tile_close;
+    pub const picks_source: [:0]const u8 = "constexpr int BQ = 1; const bool single_pass = SINGLE;\n" ++ head ++ "\n" ++ picks_rows ++ "\n" ++ tile_open ++ "\n" ++ tile_close;
 
     /// Non-NAX `simdgroup_float8x8` header: fragment coordinate map, bitwise BF16→F32 unpack, and IEEE f32 8x8 MMA.
     pub const simd_header: [:0]const u8 =
