@@ -32,8 +32,7 @@ const Arr = api.Arr;
 /// Windows a batch holds at most.
 pub const batch_cap: u32 = 32;
 
-/// Rows of pieces whose FFN runs together: bounds the batched experts' planes, not their speed (a test narrows it).
-var ffn_rows: usize = 16384;
+const ffn_rows = hy4_config.ffn_rows;
 
 /// The trunk inputs the sums cover, by what reads them.
 pub const Kind = enum {
@@ -111,10 +110,10 @@ pub fn carriedPerWindow(c: *const hy4_config.Config, rows: u64) u64 {
     return streams + engram;
 }
 
-/// What the FFN of up to `ffn_rows` rows of pieces holds at once: their streams after the attention and FFN inputs in
+/// What the FFN of a batch or one larger window holds at once: their streams after the attention and FFN inputs in
 /// f32, every pick's activation and output at f32 (the capture's products), and one block's four f32 SwiGLU planes.
-fn ffnBatchBytes(c: *const hy4_config.Config) u64 {
-    const rows: u64 = ffn_rows;
+fn ffnBatchBytes(c: *const hy4_config.Config, max_window: u64) u64 {
+    const rows = @max(ffn_rows, max_window);
     const picks = rows * c.top_k;
     return rows * (@as(u64, c.hc_mult) * c.dim * 4 + @as(u64, c.dim) * 4) + picks * c.moe_inter * 4 * 2 + @as(u64, fwd.batched_block) * 2 * c.moe_inter * 4 * 4;
 }
@@ -124,7 +123,7 @@ fn ffnBatchBytes(c: *const hy4_config.Config) u64 {
 pub fn reserveBytes(c: *const hy4_config.Config, rows: u64, window: u64) u64 {
     const layer_state = rows * hy4_ledger.latentRowBytes(c, 16) + rows / c.indexer.group * c.indexer.head_dim * 4 +
         @as(u64, c.window) * hy4_ledger.latentRowBytes(c, 16);
-    return window + layer_state + sumsInFlight(c) + ffnBatchBytes(c) + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
+    return window + layer_state + sumsInFlight(c) + ffnBatchBytes(c, rows) + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// Peak simultaneous bytes a dry trace holds on the live Metal pool (each non-external ask rounded up to its
@@ -197,6 +196,7 @@ pub fn checkBatch(c: *const hy4_config.Config, budget: u64, floor: u64, rows: u6
 /// Bytes the remaining windows still write: rows, routes, token ids, every layer's sums (two versions in flight), logits;
 /// `head_row_bytes` is what the head's input rows add a token (0 when they are off).
 pub fn diskBytes(c: *const hy4_config.Config, tokens: u64, windows: u64, mlp_in_itemsize: u64, head_row_bytes: u64, lean: bool) u64 {
+    if (windows == 0) return 0;
     if (lean) return tokens * (head_row_bytes + 4) + windows * @as(u64, c.vocab) * 4;
     const moe_layers: u64 = c.layers - c.dense_layers;
     const per_token = moe_layers * (@as(u64, c.moe_inter) * mlp_in_itemsize + @as(u64, c.top_k) * 6) + 4 + head_row_bytes;
@@ -393,8 +393,7 @@ fn layoutOf(c: *const hy4_config.Config, bf16: bool, mode: Mode) Layout {
         .latent = c.moe_inter,
         .experts = c.experts,
         .top_k = c.top_k,
-        .mlp_in = if (!full) null else
-            "mlp-in-LL.bf16: [tokens, latent] bf16 little-endian, the latent row lat_down(ffn_in) the routed experts read (BF16 products: its values are BF16's, stored whole), MoE layers only, tokens in window order",
+        .mlp_in = if (!full) null else "mlp-in-LL.bf16: [tokens, latent] bf16 little-endian, the latent row lat_down(ffn_in) the routed experts read (BF16 products: its values are BF16's, stored whole), MoE layers only, tokens in window order",
         .route_ids = if (full) route_ids_text else null,
         .route_weights = if (full) route_weights_text else null,
         .trunk_sums = if (full) trunk_sums_text else null,
@@ -481,7 +480,7 @@ fn capturePromptsLoop(
     var remaining: u64 = 0;
     for (inputs[next..]) |ids| remaining += ids.len;
     const needed = runner.diskBytesRemaining(remaining, prompts.len - next);
-    try lm.checkDiskSpace(ledger.calib, needed, disk_err);
+    if (needed != 0) try lm.checkDiskSpace(ledger.calib, needed, disk_err);
 
     const run_clock = expert_metrics.Clock.init();
     var run_tokens: u64 = 0;
@@ -617,6 +616,11 @@ fn finalizeCalibRun(
         .completed_prompts = records.len,
         .tokens = ledger.committed_tokens,
     });
+    for ([_][]const u8{ "baseline.json", "calib/layout.json", "progress.json" }) |leaf| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ staging, leaf });
+        defer a.free(path);
+        try calib.fullSyncPath(path);
+    }
     try cwd.renamePreserve(staging, cwd, opts.out_dir, io);
     out.print("[kld] layer-major {s} captured {d} windows into {s}\n", .{ arch_label, records.len, opts.out_dir });
 }
@@ -735,7 +739,7 @@ const Run = struct {
         }
     }
 
-    /// Layer `li` with the FFN of up to `ffn_rows` rows of pieces taken together (`Model.ffnBatch`): each piece's
+    /// Layer `li` batches whole windows up to `ffn_rows`, or one larger window alone. Each piece's
     /// attention runs on its window's state, and the routed experts read each expert's matrix once for all of them.
     fn passBatched(self: *Run, li: usize, pieces: []Piece, counts: []const usize) !void {
         const m = self.m;
@@ -749,13 +753,17 @@ const Run = struct {
         var rows: usize = 0;
         var k: usize = 0;
         for (counts) |n| {
-            for (pieces[k .. k + n], k..) |*p, i| {
+            const window = pieces[k .. k + n];
+            var window_rows: usize = 0;
+            for (window) |p| window_rows += p.t;
+            if (hy4_config.flushBeforeWindow(rows, window_rows)) try self.finishFfn(li, pieces, &fronts, first, &rows);
+            for (window, k..) |*p, i| {
                 try interruptForTest();
                 try fronts.ensureUnusedCapacity(self.a, 1);
                 fronts.appendAssumeCapacity(try m.layerFront(li, p.hs, p.rows, @intCast(p.t), @intCast(p.p0 + p.t), @intCast(p.p0)));
                 first[fronts.items.len - 1] = i;
-                rows += p.t;
             }
+            rows += window_rows;
             m.releaseLayer(li);
             k += n;
             if (rows >= ffn_rows) try self.finishFfn(li, pieces, &fronts, first, &rows);
@@ -770,12 +778,10 @@ const Run = struct {
         const xs = try self.a.alloc(Arr, 2 * n);
         defer self.a.free(xs);
         const fy = xs[n..];
-        @memset(fy, .{ .ctx = null });
-        defer for (fy) |a| if (a.ctx != null) {
-            api.free(a);
-        };
         for (fronts.items, xs[0..n]) |f, *x| x.* = f.x;
+        // ffnBatch frees partial outputs on error. Ownership transfers only on success.
         try m.ffnBatch(li, xs[0..n], fy);
+        defer for (fy) |a| api.free(a);
         for (fronts.items, fy, index[0..n]) |f, y, i| {
             const next = try m.layerBack(f, y);
             api.free(pieces[i].hs);
@@ -810,3 +816,15 @@ fn interruptForTest() !void {
     };
 }
 
+test "capture audit: oversized FFN window scales reservation and fits alone" {
+    const t = std.testing;
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const rows = ffn_rows + 1;
+    const extra = 4 * ((c.hc_mult + 1) * c.dim + 2 * c.top_k * c.moe_inter);
+    try t.expectEqual(ffnBatchBytes(&c, ffn_rows) + extra, ffnBatchBytes(&c, rows));
+    const budget = reserveBytes(&c, rows, 0) + carriedPerWindow(&c, rows);
+    try t.expectEqual(1, try batchWindows(&c, budget, 0, rows, 0));
+    try checkBatch(&c, budget, 0, rows, 0, 1);
+    try @import("../test_expect.zig").expectError(error.Hy4CaptureBudgetTooSmall, batchWindows(&c, budget - 1, 0, rows, 0));
+    try t.expectEqual(0, diskBytes(&c, 0, 0, 2, 4, false));
+}
