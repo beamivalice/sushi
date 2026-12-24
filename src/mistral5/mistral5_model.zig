@@ -598,7 +598,7 @@ fn warmMoeAndGdpPipelines(
                 const proj: idx_mod.BatchProj = .{ .kn = kn, .scores = .{ .fq = fq, .weights = iw } };
                 var picks_out = [_]?Arr{ null, null };
                 defer for (picks_out) |p| if (p) |a| api.free(a);
-                try idx_mod.selectWave(stream, &proj, 0, &.{ ic0, ic1 }, &.{ p0, p0 }, &.{ 1, 1 }, kv_meta, &picks_out);
+                try idx_mod.selectWave(stream, &proj, 0, &.{ ic0, ic1 }, &.{ p0, p0 }, &.{ 1, 1 }, kv_meta, &picks_out, .solo);
                 try api.evalAll(&.{ picks_out[0].?, picks_out[1].? });
             }
         }.run;

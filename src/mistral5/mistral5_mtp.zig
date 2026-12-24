@@ -311,7 +311,7 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
                 const b = sub_start + i;
                 const cache = &req.cache.dsaSlice()[mtp_slot];
                 const pos_u = req.cache.pos - 1 + step;
-                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, @intCast(pos_u));
+                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, @intCast(pos_u), .shared);
                 if (req.offload_rt) |raw_rt| {
                     const rt = asOffload(raw_rt);
                     if (batch_rt == null) batch_rt = rt;
@@ -353,7 +353,7 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
         defer tmp.deinit();
         const cache = &req.cache.dsaSlice()[mtp_slot];
         const pos: c_int = @intCast(req.cache.pos - 1 + step);
-        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, pos);
+        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, pos, .shared);
         defer if (picks) |ids| api.free(ids);
         var a: [3]Arr = undefined;
         for (qkv, &a) |v, *dst| dst.* = try tmp.own(try model_mod.rows(v, b, b + 1));
