@@ -36,10 +36,8 @@ pub const samplingDefaults = glimmer_config.samplingDefaults;
 
 pub const packs = struct {
     pub const product = "Muse-Glimmer-1.5";
-    pub const aliases = [_]ac.Alias{
-        .{ .name = "glimmer-1.5", .tag = "4bpw", .repo = "meta-models/Muse-Glimmer-1.5-30B-INT4", .is_default = true, .tier_gb = 24, .recommend_gb = 32, .streams_experts = false },
-        .{ .name = "glimmer-1.5", .tag = "16bpw", .repo = "meta-models/Muse-Glimmer-1.5-30B", .is_default = false, .tier_gb = 64, .recommend_gb = 96, .streams_experts = false },
-    };
+    pub const published: bool = false;
+    pub const aliases = [_]ac.Alias{};
 };
 
 pub const pack_layout: ac.PackLayout = .{ .prefix = "model.language_model" };

@@ -104,14 +104,25 @@ pub const Model = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn validateDrafterConfig(target: *const Config, draft: *const dflash2.DFlash2Config) !void {
+        try draft.validateTargetLayers(target.num_hidden_layers);
+        if (draft.hidden_size != target.hidden_size) return error.InvalidDFlash2Config;
+        if (draft.block_size < 2 or draft.block_size > types.dflash2_max_block) return error.InvalidDFlash2Config;
+        if (draft.mask_token_id >= target.vocab_size) return error.InvalidDFlash2Config;
+        if (draft.hasSelector() and target.vocab_size > draft.vocab_size) return error.DFlash2SelectorVocabMismatch;
+        if (draft.target_layer_ids.len > types.max_tap_layers) return error.InvalidDFlash2TapCount;
+    }
+
     pub fn loadDrafter(self: *Model, io: std.Io, draft_dir: []const u8) !void {
         const scope = api.enter(self.s);
         defer scope.end();
+        var pre_cfg = try dflash2.DFlash2Config.parseFromDir(io, self.allocator, draft_dir);
+        defer pre_cfg.deinit(self.allocator);
+        try validateDrafterConfig(&self.config, &pre_cfg);
+
         var loaded = try dflash2.DFlash2Weights.loadFromDir(io, self.allocator, self.s, draft_dir);
         errdefer loaded.deinit(self.allocator);
-        try loaded.config.validateTargetLayers(self.config.num_hidden_layers);
-        if (loaded.config.hidden_size != self.config.hidden_size) return error.InvalidDFlash2Config;
-        if (loaded.config.target_layer_ids.len > types.max_tap_layers) return error.InvalidDFlash2TapCount;
+        try validateDrafterConfig(&self.config, &loaded.config);
 
         const ptr = try self.allocator.create(dflash2.DFlash2Weights);
         ptr.* = loaded;
@@ -868,6 +879,35 @@ test "glimmer_model: host contracts for 0-SWA Request.initFor cache.spec and mlx
     try testing.expectEqual(@as(u16, 16), r.cache.spec.full_count);
     try testing.expectEqual(@as(usize, 0), r.cache.swaConst().len);
     try testing.expectEqual(@as(usize, 16), r.cache.globalConst().len);
+
+    // Model.validateDrafterConfig rejects oversized block_size (> dflash2_max_block), out-of-vocab mask,
+    // and selector vocab mismatch cleanly at load time.
+    const expectError = @import("../test_expect.zig").expectError;
+    const al = testing.allocator;
+    const target_c: Config = .{ .num_hidden_layers = 8, .hidden_size = 256, .vocab_size = 320 };
+    var ok_df = try dflash2.DFlash2Config.parseFromJson(al,
+        \\{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"vocab_size":320,"rms_norm_eps":1e-5,"dflash_config":{"block_size":16,"mask_token_id":319,"target_layer_ids":[1,5]}}
+    );
+    defer ok_df.deinit(al);
+    try Model.validateDrafterConfig(&target_c, &ok_df);
+
+    var big_block = try dflash2.DFlash2Config.parseFromJson(al,
+        \\{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"vocab_size":320,"rms_norm_eps":1e-5,"dflash_config":{"block_size":32,"mask_token_id":319,"target_layer_ids":[1,5]}}
+    );
+    defer big_block.deinit(al);
+    try expectError(error.InvalidDFlash2Config, Model.validateDrafterConfig(&target_c, &big_block));
+
+    var bad_mask = try dflash2.DFlash2Config.parseFromJson(al,
+        \\{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"vocab_size":1000,"rms_norm_eps":1e-5,"dflash_config":{"block_size":16,"mask_token_id":500,"target_layer_ids":[1,5]}}
+    );
+    defer bad_mask.deinit(al);
+    try expectError(error.InvalidDFlash2Config, Model.validateDrafterConfig(&target_c, &bad_mask));
+
+    var small_sel = try dflash2.DFlash2Config.parseFromJson(al,
+        \\{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"vocab_size":200,"rms_norm_eps":1e-5,"dflash_config":{"block_size":16,"mask_token_id":199,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}
+    );
+    defer small_sel.deinit(al);
+    try expectError(error.DFlash2SelectorVocabMismatch, Model.validateDrafterConfig(&target_c, &small_sel));
 }
 
 test "glimmer_model: mlx-vlm lm_head, tie_word_embeddings, un-softcapped output_multiplier, 0-SWA reserve, and group guards" {

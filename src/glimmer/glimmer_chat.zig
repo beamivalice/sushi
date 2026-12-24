@@ -1226,6 +1226,40 @@ test "glimmer: deephunt B4 live-gated recipient_token does not double-emit bare 
     // Because the bare JSON was already streamed as visible content, settleGated must NOT also emit it as tool_calls.
     try testing.expect(gs.settled.?.reply == null);
     try testing.expectEqualStrings("stop", gs.finish_reason);
+
+    // Conversely, visible `to=commentary` prose followed by an ATEM call inside `to=read_file`
+    // MUST stream the commentary AND still settle the tool call cleanly.
+    {
+        const s = reply_tags.recipient_start_mark;
+        const comm_then_tool = " to=commentary" ++ m ++ "Checking file." ++ eom ++
+            s ++ "assistant to=read_file" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">a.zig</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom;
+        var rs2 = reply_stream.ReplyStream.init(.{
+            .reading = .recipient_token,
+            .prompt_opened_think = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .dialect = .atem,
+            .live_tool_gate = true,
+        });
+        defer rs2.deinit(a);
+        var vis2 = std.ArrayList(u8).empty;
+        defer vis2.deinit(a);
+        for (try rs2.pushChunk(a, null, comm_then_tool, false)) |ev| switch (ev) {
+            .content_delta => |d| try vis2.appendSlice(a, d),
+            else => {},
+        };
+        for (try rs2.drainTail(a, null)) |ev| switch (ev) {
+            .content_delta => |d| try vis2.appendSlice(a, d),
+            else => {},
+        };
+        var gs2 = try rs2.settleGated(a, null, null, "stop", null);
+        defer gs2.deinit(a);
+        try testing.expectEqualStrings("Checking file.", vis2.items);
+        try testing.expect(gs2.settled.?.reply != null);
+        try testing.expectEqual(@as(usize, 1), gs2.settled.?.reply.?.calls.len);
+        try testing.expectEqualStrings("read_file", gs2.settled.?.reply.?.calls[0].name);
+        try testing.expectEqualStrings("tool_calls", gs2.finish_reason);
+    }
 }
 
 test "glimmer: deephunt B5 continuation prefill prose before eom/start preserved identically" {

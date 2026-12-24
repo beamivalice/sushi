@@ -152,6 +152,10 @@ pub const DFlash2Config = struct {
         if (mask_token_id >= vocab_size) return error.InvalidDFlash2Config;
         if (!std.math.isFinite(eps) or eps <= 0.0) return error.InvalidDFlash2Config;
         if (sliding_window == 1) return error.InvalidDFlash2Config;
+        if (sliding_window >= 2) {
+            const ring_cap = std.math.add(u32, sliding_window, block_size) catch return error.InvalidDFlash2Config;
+            if (ring_cap > @as(u32, @intCast(std.math.maxInt(c_int)))) return error.InvalidDFlash2Config;
+        }
         if (num_layers == 0 or num_heads == 0 or num_kv == 0 or num_heads % num_kv != 0) return error.InvalidDFlash2Config;
         if (head_dim < 4 or head_dim > 128 or head_dim % 4 != 0) return error.InvalidDFlash2Config;
 

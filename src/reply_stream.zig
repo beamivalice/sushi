@@ -336,8 +336,27 @@ pub const ReplyStream = struct {
                 var all_bare_json = tr.calls.len > 0;
                 for (tr.calls) |tc| all_bare_json = all_bare_json and tc.bare_json;
                 if (all_bare_json and think_tags.leakedToolMarkupStart(.recipient_token, settled_r.text) == null and self.recip.any_visible_emitted) {
-                    tr.deinit(allocator);
-                    settled_r.reply = null;
+                    const cut = think_tags.recipientHallucinationCut(.recipient_token, self.text_buf.items);
+                    var bare_in_visible = false;
+                    var bare_in_tool = false;
+                    if (reply_tags.hasRecipientMarkers(cut)) {
+                        var it = reply_tags.RecipientBlockIter{ .cut = cut };
+                        while (it.next()) |blk| switch (blk.kind) {
+                            .visible => if (tool_reading.bareJsonCallStart(blk.body) != null) {
+                                bare_in_visible = true;
+                            },
+                            .tool => if (tool_reading.bareJsonCallStart(blk.body) != null) {
+                                bare_in_tool = true;
+                            },
+                            else => {},
+                        };
+                    } else {
+                        bare_in_visible = tool_reading.bareJsonCallStart(cut) != null;
+                    }
+                    if (bare_in_visible and !bare_in_tool) {
+                        tr.deinit(allocator);
+                        settled_r.reply = null;
+                    }
                 }
             }
             if (settled_r.reply) |tr| {
