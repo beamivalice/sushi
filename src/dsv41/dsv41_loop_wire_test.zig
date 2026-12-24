@@ -16,7 +16,7 @@ const model_weights = @import("../model_weights.zig");
 const kv_cache = @import("../kv_cache.zig");
 const test_support = @import("../test_support.zig");
 const model_registry = @import("../model_registry.zig");
-const prefix_cache = @import("../prefix_cache.zig");
+const prefix_cache = @import("../prefix_cache_client.zig");
 const sched = @import("../arch/sched.zig");
 const exl3 = @import("sushi_trellis");
 
@@ -1024,7 +1024,7 @@ test "dsv41 loop wire: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape
     try dsv41_warm.warmKernelsFor(m, .all);
 
     const pool_was = core.poolGate();
-    const pipelines_sealed = core.pipelines;
+    const pipelines_sealed = core.testPtrs().pipelines.*;
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
 
@@ -1045,7 +1045,7 @@ test "dsv41 loop wire: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape
         try dsv41_plan.runFinishVerify(m, 1);
     }
     // Zero late pipelines compiled after warm/seal!
-    try testing.expectEqual(pipelines_sealed, core.pipelines);
+    try testing.expectEqual(pipelines_sealed, core.testPtrs().pipelines.*);
 }
 
 test "dsv41 loop wire: a non-thinking request under armed LoopCD releases its shared prefill point at write-through, so the next sealed wide chunk copies no row buffer (0 PlanEscape) (DSV41_STQ_TINY)" {
@@ -1296,8 +1296,8 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
         const lent = dsv41_model.lendOwn(m);
         defer lent.end();
 
-        const was_sealed = core.sealed;
-        defer core.sealed = was_sealed;
+        const was_sealed = core.testPtrs().sealed.*;
+        defer core.testPtrs().sealed.* = was_sealed;
 
         // Bind core LoRA onto layer `li` for direct component parity tests, always restoring to null.
         const ly = &m.layers[li];
@@ -1345,11 +1345,11 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
                 .swiglu_limit = m.cfg.swiglu_limit,
             };
             const sh_stacked = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b1 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b1 = core.testPtrs().pipelines.*;
                 const res = try dsv41_weights.sharedExpert(&sc, sl, h);
-                fused_late += core.pipelines - p_b1;
+                fused_late += core.testPtrs().pipelines.* - p_b1;
                 break :blk res;
             };
             const sh_stk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_stacked, .float32)));
@@ -1359,11 +1359,11 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             lp.core[0].ffn_in_stack = null;
             const sh_unstacked = blk: {
                 defer lp.core[0].ffn_in_stack = saved_ffn_stk;
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b1u = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b1u = core.testPtrs().pipelines.*;
                 const res = try dsv41_weights.sharedExpert(&sc, sl, h);
-                fused_late += core.pipelines - p_b1u;
+                fused_late += core.testPtrs().pipelines.* - p_b1u;
                 break :blk res;
             };
             const sh_unstk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_unstacked, .float32)));
@@ -1438,11 +1438,11 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
 
             // 2. Opt #3: attnQuery fused loraUpAddRmsNorm (stacked == unstacked BIT-EXACT, tight parity vs unfused linLora + sc.rms).
             const in_stk = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b2 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b2 = core.testPtrs().pipelines.*;
                 const res = try dsv41_mla.attnQuery(&sc, actx, ly, h, exl3.project_rows.PROJECT_ROWS_MAX);
-                fused_late += core.pipelines - p_b2;
+                fused_late += core.testPtrs().pipelines.* - p_b2;
                 break :blk res;
             };
             const q_stk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(in_stk[0], .float32)));
@@ -1454,11 +1454,11 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             lp.core[0].attn_in_stack = null;
             const in_unstk = blk: {
                 defer lp.core[0].attn_in_stack = saved_attn_stk;
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b2u = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b2u = core.testPtrs().pipelines.*;
                 const res = try dsv41_mla.attnQuery(&sc, actx, ly, h, exl3.project_rows.PROJECT_ROWS_MAX);
-                fused_late += core.pipelines - p_b2u;
+                fused_late += core.testPtrs().pipelines.* - p_b2u;
                 break :blk res;
             };
             const q_unstk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(in_unstk[0], .float32)));
@@ -1498,22 +1498,22 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             var lp_oa = poa;
             lp_oa.out_dtype = m.act;
             const oa_base = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b3a = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b3a = core.testPtrs().pipelines.*;
                 const res = if (poa.round == .trainer)
                     try ly.wo_a.stq.?.applyGroupedF32Out(&sc, obg)
                 else
                     try ly.wo_a.stq.?.applyGrouped(&sc, obg);
-                fused_late += core.pipelines - p_b3a;
+                fused_late += core.testPtrs().pipelines.* - p_b3a;
                 break :blk res;
             };
             const rm_got = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b3 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b3 = core.testPtrs().pipelines.*;
                 const res = try sc.keep(try loop_ops.loraAddRowMajor(sc.s, oa_base, obg, lp_oa));
-                fused_late += core.pipelines - p_b3;
+                fused_late += core.testPtrs().pipelines.* - p_b3;
                 break :blk res;
             };
             const oa_ref = try sc.keep(try loop_ops.loraAdd(sc.s, oa_base, obg, lp_oa));
@@ -1551,12 +1551,12 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             var lp_o = po;
             lp_o.out_dtype = m.act;
             const exp_got = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b4 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b4 = core.testPtrs().pipelines.*;
                 const wob_base = if (po.round == .trainer) try ly.wo_b.applyF32Out(&sc, rm_got) else try ly.wo_b.apply(&sc, rm_got);
                 const res = try sc.keep(try loop_ops.loraAddExpand(sc.s, wob_base, rm_got, lp_o, .{ .x = ex_x, .post = ex_post, .comb = ex_comb }));
-                fused_late += core.pipelines - p_b4;
+                fused_late += core.testPtrs().pipelines.* - p_b4;
                 break :blk res;
             };
             const exp_got_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(exp_got, .float32)));
@@ -1597,11 +1597,11 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             const rope_f = actx.ropeFor(li).freqs;
 
             const qr_got = blk_qr: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p_b5 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p_b5 = core.testPtrs().pipelines.*;
                 const res = (try dsv41_mla.qProjRopeLora(&sc, ly, in_stk[0], rope_f, pos_t, m.cfg.head_dim, m.cfg.rope_dim)).?;
-                fused_late += core.pipelines - p_b5;
+                fused_late += core.testPtrs().pipelines.* - p_b5;
                 break :blk_qr res;
             };
             const qr_got_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(qr_got, .float32)));
@@ -1714,8 +1714,8 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
     var sh_spec = sh_res;
     sh_spec.spec_on = true;
 
-    const was_sealed = core.sealed;
-    defer core.sealed = was_sealed;
+    const was_sealed = core.testPtrs().sealed.*;
+    defer core.testPtrs().sealed.* = was_sealed;
 
     var late_psos: u64 = 0;
     for ([_]usize{ 1, 2, 4 }) |L| {
@@ -1755,13 +1755,13 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
         // 2. Folded expand path under core.sealed: 0 extra CB submits, 0 late PSOs.
         const expand: ?dsv41_weights.Expand = if (expect_fold) .{ .x = x1, .post = post, .comb = comb } else null;
         const y_folded = blk: {
-            core.sealed = true;
-            defer core.sealed = false;
-            const p0 = core.pipelines;
+            core.testPtrs().sealed.* = true;
+            defer core.testPtrs().sealed.* = false;
+            const p0 = core.testPtrs().pipelines.*;
             const submits0 = dsv41_weights.shared().async_evals;
             const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, expand);
             try testing.expectEqual(submits0, dsv41_weights.shared().async_evals);
-            late_psos += core.pipelines - p0;
+            late_psos += core.testPtrs().pipelines.* - p0;
             break :blk out;
         };
         const got = try gpa.dupe(f32, try evalSlice(try sc.astype(y_folded, .float32)));
@@ -1778,16 +1778,16 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
     // 4. End-to-end sealed decode across L=1..4 exercises folded expand on adapted layers with 0 late PSOs.
     dsv41_model.resetState(m);
     const folded_before = dsv41_moe.shared().expands_folded;
-    core.sealed = true;
-    const p_e2e = core.pipelines;
+    core.testPtrs().sealed.* = true;
+    const p_e2e = core.testPtrs().pipelines.*;
     const toks = [_]u32{ 5, 11, 23, 47 };
     for ([_]usize{ 1, 2, 4 }) |L| {
         const logits = try dsv41_model.extend(m, toks[0..L], .last);
         defer _ = mlx.mlx_array_free(logits);
         _ = try evalSlice(logits);
     }
-    late_psos += core.pipelines - p_e2e;
-    core.sealed = false;
+    late_psos += core.testPtrs().pipelines.* - p_e2e;
+    core.testPtrs().sealed.* = false;
 
     try testing.expectEqual(@as(u64, 0), late_psos);
     if (dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32()) {
@@ -1805,8 +1805,8 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
 
     for ([_]dsv41_loop.Round{ .trainer, .sushi }) |round| {
         const sub = if (round == .trainer) "loop_shfold_tr" else "loop_shfold_su";
@@ -1851,8 +1851,8 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             .uclen = &.{},
         };
         const expect_fold = dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32();
-        const was_sealed = core.sealed;
-        defer core.sealed = was_sealed;
+        const was_sealed = core.testPtrs().sealed.*;
+        defer core.testPtrs().sealed.* = was_sealed;
 
         var late_psos: u64 = 0;
         const rides_before = dsv41_moe.shared().shared_rides;
@@ -1887,11 +1887,11 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             // 1. Shared-folded LoRA path under core.sealed -> increments shared_rides and compiles 0 late PSOs.
             const r0 = dsv41_moe.shared().shared_rides;
             const y_folded = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p0 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p0 = core.testPtrs().pipelines.*;
                 const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, expand);
-                late_psos += core.pipelines - p0;
+                late_psos += core.testPtrs().pipelines.* - p0;
                 break :blk out;
             };
             try testing.expectEqual(r0 + 1, dsv41_moe.shared().shared_rides);
@@ -1900,11 +1900,11 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
 
             // 2. Non-expand shared-folded LoRA + hcExpand matches expand-folded 0-ULP bit-exact and compiles 0 late PSOs.
             const y_sum_folded = blk: {
-                core.sealed = true;
-                defer core.sealed = false;
-                const p0 = core.pipelines;
+                core.testPtrs().sealed.* = true;
+                defer core.testPtrs().sealed.* = false;
+                const p0 = core.testPtrs().pipelines.*;
                 const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, null);
-                late_psos += core.pipelines - p0;
+                late_psos += core.testPtrs().pipelines.* - p0;
                 break :blk out;
             };
             const y_sum_exp = if (expect_fold) try dsv41_weights.hcExpand(&sc, m.fused, x1, y_sum_folded, post, comb) else y_sum_folded;
@@ -2238,7 +2238,7 @@ test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late 
     try dsv41_warm.warmKernelsFor(m, .all);
 
     const pool_was = core.poolGate();
-    const pipelines_sealed = core.pipelines;
+    const pipelines_sealed = core.testPtrs().pipelines.*;
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
 
@@ -2259,7 +2259,7 @@ test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late 
         try dsv41_plan.runFinishVerify(m, 1);
     }
     // Zero late Metal pipelines and zero PlanEscape under sealed pool!
-    try testing.expectEqual(pipelines_sealed, core.pipelines);
+    try testing.expectEqual(pipelines_sealed, core.testPtrs().pipelines.*);
 }
 
 test "dsv41 loop early-exit: convergedRows unit invariants and threshold=0 vs threshold=1.01 bit-exact parity (DSV41_STQ_TINY)" {
@@ -2778,7 +2778,7 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
     try testing.expectEqual(@as(u64, 0), m.loop.?.earlyExitSummary().eligible);
 
     const pool_was = core.poolGate();
-    const pipelines_sealed = core.pipelines;
+    const pipelines_sealed = core.testPtrs().pipelines.*;
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
 
@@ -2810,7 +2810,7 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
         try testing.expect(try dsv41_model.convergedRows(a32, a32, 0.99, s));
     }
     // Zero late pipelines and zero PlanEscape!
-    try testing.expectEqual(pipelines_sealed, core.pipelines);
+    try testing.expectEqual(pipelines_sealed, core.testPtrs().pipelines.*);
     try testing.expect(m.loop.?.earlyExitSummary().exited >= 2);
 }
 
@@ -3033,10 +3033,10 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
         // 2. Enable PassFixed (`use_fixed = true`): verify 0.000000 bit-exact parity, sole owners, and 0 late PSOs.
         m.pass_fixed = pf;
 
-        const was_sealed = core.sealed;
-        core.sealed = true;
-        defer core.sealed = was_sealed;
-        const p_before = core.pipelines;
+        const was_sealed = core.testPtrs().sealed.*;
+        core.testPtrs().sealed.* = true;
+        defer core.testPtrs().sealed.* = was_sealed;
+        const p_before = core.testPtrs().pipelines.*;
 
         // 2a. Solo L=1 thinking & non-thinking under use_fixed.
         {
@@ -3147,7 +3147,7 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
         try expectPassFixedSole(pf);
 
         // Zero late Metal pipeline compilations across all use_fixed zero-copy forwards!
-        try testing.expectEqual(p_before, core.pipelines);
+        try testing.expectEqual(p_before, core.testPtrs().pipelines.*);
     }
 }
 
@@ -3660,7 +3660,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
         dsv41_model.resetState(m);
 
         const pool_was = core.poolGate();
-        const pipelines_sealed = core.pipelines;
+        const pipelines_sealed = core.testPtrs().pipelines.*;
         try core.closePool(.refuse);
         defer core.closePool(pool_was) catch {};
 
@@ -3680,7 +3680,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
             _ = try evalSlice(ver_lg);
             try dsv41_plan.runFinishVerify(m, 1);
         }
-        try testing.expectEqual(pipelines_sealed, core.pipelines);
+        try testing.expectEqual(pipelines_sealed, core.testPtrs().pipelines.*);
     }
 
     // 3. SUSHI_LOOP_RING_WINDOW=12 (> cfg.window=8, < seq=20): caps Lightning Indexer & inherited topk
@@ -3819,7 +3819,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
         dsv41_model.resetState(m);
 
         const pool_was = core.poolGate();
-        const pipelines_sealed = core.pipelines;
+        const pipelines_sealed = core.testPtrs().pipelines.*;
         try core.closePool(.refuse);
         defer core.closePool(pool_was) catch {};
 
@@ -3841,7 +3841,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
             _ = try evalSlice(ver_lg);
             try dsv41_plan.runFinishVerify(m, 1);
         }
-        try testing.expectEqual(pipelines_sealed, core.pipelines);
+        try testing.expectEqual(pipelines_sealed, core.testPtrs().pipelines.*);
 
         // 5. Concurrent `.anchor` + `.coda` `Selection.takeFor` with `PassFixed` under sealed pool
         //    (`core.closePool(.refuse)`): disjoint `coda_sel_*` owners prevent CoW / PoolClosed / PlanEscape!
@@ -4244,7 +4244,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
 
         const pool_was = core.poolGate();
         const late_before = mlx.engine.latePipelines();
-        const pipelines_before = core.pipelines;
+        const pipelines_before = core.testPtrs().pipelines.*;
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         try core.closePool(.refuse);
@@ -4268,7 +4268,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
             try dsv41_plan.runFinishVerify(m, 1);
         }
         try testing.expectEqual(late_before, mlx.engine.latePipelines());
-        try testing.expectEqual(pipelines_before, core.pipelines);
+        try testing.expectEqual(pipelines_before, core.testPtrs().pipelines.*);
     }
 
     // 4. Zero-delta guard (`delta == 0` via `b == 0` with non-zero `gs`/`gm` and `delta_rms_match = true`):

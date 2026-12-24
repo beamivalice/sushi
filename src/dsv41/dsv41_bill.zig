@@ -6,8 +6,8 @@ const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_server_state = @import("../runtime_state.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const ledger = @import("../billing/ledger.zig");
 const engram = @import("../engram_store_types.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -82,6 +82,7 @@ fn offloadActive(config: *const model_mod.ModelConfig, c: *const dsv41_config.Co
 /// DS4.1 slab page geometry for the SSD offload core: 16 KiB pages of 56 compressed rows
 /// (`head_dim=512, group=16`), one window = `index_topk` unique pages per offloaded layer.
 pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeometry {
+    if (c.comp_i8) return .{};
     const n_src = kvSourceCount(c);
     if (n_src == 0 or c.index_topk == 0) return .{};
     const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return .{};
@@ -132,7 +133,7 @@ pub const kv_offload = struct {
         _ = kv_bits;
         if (ctx_tokens == 0) return 0;
         const c = dsv41_config.ofPtr(config) orelse return 0;
-        if (c.index_topk == 0) return 0;
+        if (c.comp_i8 or c.index_topk == 0) return 0;
         const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return 0;
         const rps: u64 = layout.rows_per_slab;
         if (rps == 0) return 0;
@@ -280,7 +281,7 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
-    if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config)))
+    if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config)))
         return @min(bills_server_state.shared().disk_writer_permit_bytes, one) +| (1 + @as(u64, prefix_controller.default_live_point_cap)) *| fixed;
     const held = @min(@as(u64, prefix_controller.checkpointMax(bills_server_state.shared().ssm_checkpoint_max)), seq / stride + 1) + 1;
     return held *| one;
@@ -653,7 +654,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const points = point_slots *| point_slot_bytes +| ram_cps *| cp_fixed;
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const ssd_first = prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
+    const ssd_first = bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
     const copy_cap: u64 = if (stride == 0 or !ssd_first or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.shared().disk_writer_permit_bytes;
     const active_tail: u64 = if (offloaded) @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes else 0;
     return .{

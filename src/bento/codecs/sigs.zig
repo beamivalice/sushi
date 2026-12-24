@@ -7,6 +7,7 @@ const std = @import("std");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
+const sink_mod = @import("../core/sink.zig");
 const stages_mod = @import("../core/stages.zig");
 const types = @import("types.zig");
 
@@ -14,7 +15,6 @@ const metal = types.metal;
 const ms = types.metal_search;
 const mo = types.metal_ops;
 const stq = types.stq_tensor;
-const vis = types.vision_affine;
 const aff = types.affine;
 const gptq = types.gptq;
 const tgt = types.target;
@@ -57,7 +57,7 @@ pub const Sigs = struct {
     pub const metal_ops_prefetchedIntoMapped = fn (*mo.PrefetchedMatrix, *metal_ctx.Ctx) mo.Error!mo.MappedMatrix;
     pub const metal_ops_encodeGatherF32 = fn (metal.Pass, mo.Pipelines, mo.MatrixView, metal.Buffer, usize, metal.Buffer, usize, usize) void;
     pub const metal_ops_encodeGatherBf16 = fn (metal.Pass, mo.Pipelines, mo.MatrixView, metal.Buffer, usize, metal.Buffer, usize, usize) void;
-    pub const metal_ops_encodeSwiglu = fn (metal.Pass, mo.Pipelines, metal.Buffer, usize, metal.Buffer, usize, metal.Buffer, usize, usize, usize, f32, bool) void;
+    pub const metal_ops_encodeSwiglu = fn (metal.Pass, mo.Pipelines, metal.Buffer, usize, metal.Buffer, usize, metal.Buffer, usize, usize, usize, f32) void;
     pub const metal_ops_encodeSyrkAta = fn (metal.Pass, mo.Pipelines, metal.Buffer, usize, mo.DType, metal.Buffer, usize, usize, usize, f32, f32) void;
     pub const metal_ops_encodeSyrkGroupedAta = fn (metal.Pass, mo.Pipelines, metal.Buffer, usize, mo.DType, metal.Buffer, usize, usize, usize, usize, f32, f32) void;
     pub const metal_ops_encodeSyrkIndexedBatched = fn (metal.Pass, mo.Pipelines, mo.MatrixView, metal.Buffer, usize, metal.Buffer, usize, metal.Buffer, usize, usize) void;
@@ -71,10 +71,7 @@ pub const Sigs = struct {
     // STQ Tensor
     pub const stq_tensor_parseRuleSpec = fn ([]const u8) stq.Error!stq.Rule;
     pub const stq_tensor_resolveRuleSpec = fn (stq.Rule, format.Rate, format.Decode) stq.Error!stq.ResolvedSpec;
-    pub const stq_tensor_run = fn (std.mem.Allocator, std.Io, stq.Options, ?stq.ReportFn, ?*anyopaque) anyerror!stq.Summary;
-
-    // Vision Affine
-    pub const vision_affine_run = fn (std.mem.Allocator, std.Io, vis.Options) anyerror!vis.Summary;
+    pub const stq_tensor_run = fn (std.mem.Allocator, std.Io, stq.Options, ?sink_mod.CabiSink) anyerror!stq.Summary;
 
     // Affine
     pub const affine_quantizeAffineBf16 = fn (std.mem.Allocator, []const u16, usize, usize, u32, u32) aff.Error!aff.AffineTriple;

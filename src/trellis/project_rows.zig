@@ -1,5 +1,6 @@
 //! EXL3 multi-row projection facade: public policy, types, constants, and re-exports over
 //! `project_rows_source.zig`, `project_rows_finish.zig`, `project_rows_i8.zig`, and `project_rows_dispatch.zig`.
+const build_options = @import("build_options");
 const device = @import("sushi_device");
 const types = @import("types.zig");
 const sources = @import("sushi_trellis_sources");
@@ -32,43 +33,49 @@ pub const RowsLaunch = types.RowsLaunch;
 /// Joined rows of a batch (`trunk.joinedRows`): a NAX or SMAT launch of any row total runs one of two pipelines.
 pub var dyn_rows: bool = false;
 pub fn setNaxForce(v: ?bool) void {
-    nax_force = v;
+    naxForcePtr().* = v;
 }
 pub fn setNaxGeomForce(v: ?NaxSplit) void {
-    nax_geom_force = v;
+    naxGeomForcePtr().* = v;
 }
 pub fn isDynRows() bool {
     return dyn_rows;
 }
 /// A bench arm: null follows the mode, a value forces the NAX arm on or off at every width.
-pub var nax_force: ?bool = null;
+var nax_force_local: ?bool = null;
+pub inline fn naxForcePtr() *?bool {
+    return if (comptime build_options.test_seams) &types.testFlags().nax_force else &nax_force_local;
+}
 /// A bench/test arm: null follows policy, false forces scalar SIMD (`ROWS_SOURCE`), true forces `ROWS_SMAT` when off-NAX.
 pub var smat_force: ?bool = null;
 /// A bench arm: forces the NAX (or SMAT) arm's `kph` and `nsplit` at every shape.
-pub var nax_geom_force: ?NaxSplit = null;
+var nax_geom_force_local: ?NaxSplit = null;
+pub inline fn naxGeomForcePtr() *?NaxSplit {
+    return if (comptime build_options.test_seams) &types.testFlags().nax_geom_force else &nax_geom_force_local;
+}
 
 pub fn geomRowsMax(g: RowsGeom) c_int {
     return policy.geomRowsMax(g);
 }
 
 pub fn exactRowsMax() c_int {
-    return policy.exactRowsMax(device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
+    return policy.exactRowsMax(device.current(), .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().* });
 }
 
 pub fn rowsMax(mode: Mode) c_int {
-    return policy.rowsMax(mode, device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
+    return policy.rowsMax(mode, device.current(), .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().* });
 }
 
 pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
-    return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = smat_force });
+    return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), naxForcePtr().*, naxGeomForcePtr().*, .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().*, .smat_force = smat_force });
 }
 
 pub fn rowsGeometryArm(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool, smat: bool) RowsGeom {
-    return policy.rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, device.current(), nax_geom_force);
+    return policy.rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, device.current(), naxGeomForcePtr().*);
 }
 
 pub fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
-    return policy.rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax, device.current(), nax_geom_force);
+    return policy.rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax, device.current(), naxGeomForcePtr().*);
 }
 
 // ── Re-exported MSL source constants (`project_rows_source.zig`) ─────────────────────────────────────────────

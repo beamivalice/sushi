@@ -2,12 +2,12 @@ const std = @import("std");
 const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
-const token_mask = @import("../text/token_mask.zig");
-const rp_mod = @import("../reasoning_protocol.zig");
+const token_mask = @import("../text_chat.zig").token_mask;
+const rp_mod = @import("../text_chat.zig").reasoning_protocol;
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const Trunk = trunk_mod.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -30,7 +30,7 @@ const prefill_plan = @import("../prefill_plan.zig");
 const CACHE_CLEAR_INTERVAL = prefill_plan.CACHE_CLEAR_INTERVAL;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const mtp_plan = @import("../mtp_plan.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const SpecDisableReason = mtp_plan.SpecDisableReason;
@@ -501,14 +501,14 @@ fn expectCoolerAsksNothing(dir: []const u8) !void {
 }
 
 /// The SSD tier as the scheduler arms it for a Cooler load, on a 256-token grid.
-fn coolerTier(f: *EngineFixture, at: []const u8) !@import("../prefix_cache.zig").HotPrefixCache {
+fn coolerTier(f: *EngineFixture, at: []const u8) !@import("../prefix_cache_client.zig").HotPrefixCache {
     return coolerTierOf(&f.config, at);
 }
 
 /// The SSD-first hybrid tier a Cooler load builds for `config`, at `at`.
-fn coolerTierOf(config: *const model_mod.ModelConfig, at: []const u8) !@import("../prefix_cache.zig").HotPrefixCache {
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
-    var hc = @import("../prefix_cache.zig").HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+fn coolerTierOf(config: *const model_mod.ModelConfig, at: []const u8) !@import("../prefix_cache_client.zig").HotPrefixCache {
+    const kv_disk_cache = @import("../kv_disk_client.zig");
+    var hc = @import("../prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, 0, 0);
     errdefer hc.deinit();
     hc.ssd_first = true;
     hc.hybrid = true;
@@ -669,7 +669,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 hook.stage_on_engine = false;
             }
             if (refused) |name| {
-                const scope_was = mlx.engine.active;
+                const scope_was = mlx.engine.isActive();
                 if (wideRun(a, &xfm, &prompt, chunks, 6)) |ran| {
                     var r = ran;
                     r.deinit(a);
@@ -678,10 +678,10 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 var buf: [512]u8 = undefined;
                 const said = mlx.takeError(&buf) orelse return error.NoRefusalMessage;
                 // A refused forward gives the scope back as it found it.
-                try testing.expectEqual(scope_was, mlx.engine.active);
+                try testing.expectEqual(scope_was, mlx.engine.isActive());
                 try testing.expect(std.mem.indexOf(u8, said, name) != null);
                 // A refused launch is its own failure: the kernel arm it used stays on for the process.
-                try testing.expect(!@import("sushi_trellis").kernels.gemm_nax_failed);
+                try testing.expect(!@import("sushi_trellis").kernels.gemmNaxFailedPtr().*);
                 return;
             }
             const want = &wants.items[pi];
@@ -858,14 +858,13 @@ const grammar_test_schema =
 
 /// JSON bytes cycled over the tiny vocabulary (id 0 pad), `closer` spelling the reasoning close.
 fn grammarTestBytes(a: std.mem.Allocator, vocab: usize, closer: u32, eos: u32) !token_mask.TokenBytes {
-    var arena = std.heap.ArenaAllocator.init(a);
-    errdefer arena.deinit();
-    const bytes = try arena.allocator().alloc(?[]const u8, vocab);
+    const bytes = try a.alloc(?[]const u8, vocab);
+    defer a.free(bytes);
     const chars = "{}\":,abtruefals0123456789 -";
     for (bytes, 0..) |*b, i| b.* = if (i < 2) null else chars[(i - 2) % chars.len ..][0..1];
     bytes[closer] = rp_mod.BARE_THINK_CLOSER;
     bytes[eos] = null;
-    return token_mask.TokenBytes.init(arena, bytes, eos);
+    return token_mask.TokenBytes.init(a, bytes, eos);
 }
 
 const GrammarMode = union(enum) { serial, spark: ?DrafterDiag };
@@ -951,7 +950,8 @@ fn grammarRun(
         out.payload_from = span.token_index;
         lead = span.byte_offset;
     }
-    if (out.payload_from) |from| for (out.tokens.items[@min(from, out.tokens.items.len)..]) |t| try payload.appendSlice(a, tb.bytes[t] orelse "");
+    const tb_bytes = tb.bytesSlice();
+    if (out.payload_from) |from| for (out.tokens.items[@min(from, out.tokens.items.len)..]) |t| try payload.appendSlice(a, tb_bytes[t] orelse "");
     out.payload = try a.dupe(u8, payload.items[@min(lead, payload.items.len)..]);
     payload.deinit(a);
     return out;
@@ -1642,8 +1642,8 @@ test "dsv41 generator: when not width-exact a seeded sampled request verifies at
 test "dsv41 generator: the restore point behind a thought's closer, written mid-decode, restores from an SSD file to the live state's continuation bit for bit (DSV41_TINY)" {
     try mlx.requireGpu();
     const dsv41_model = @import("dsv41_model.zig");
-    const prefix_cache = @import("../prefix_cache.zig");
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    const prefix_cache = @import("../prefix_cache_client.zig");
+    const kv_disk_cache = @import("../kv_disk_client.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const hfx = try heldTiny();
@@ -1966,7 +1966,7 @@ test "dsv41 serving: a model another model's load evicts writes its live restore
     try testing.expect(victim.handle == null);
     try testing.expect(!mlx.errorPending());
 
-    var tier = try @import("../kv_disk_cache.zig").DiskTier.init(a, io, base, "dsv41-census", 0, 128);
+    var tier = try @import("../kv_disk_client.zig").DiskTier.init(a, io, base, "dsv41-census", 0, 128);
     defer tier.deinit();
     var found = false;
     for (tier.entries.items) |*e| found = found or std.mem.indexOfScalar(u32, e.ssm_positions, point) != null;
@@ -1977,13 +1977,13 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const dsv41_model = @import("dsv41_model.zig");
-    try testing.expect(!mlx.engine.active and !mlx.engine.holding());
+    try testing.expect(!mlx.engine.isActive() and !mlx.engine.holding());
     {
         var fx: EngineFixture = undefined;
         try fx.open(dir);
         defer fx.deinit();
         const m = fx.model();
-        try testing.expect(mlx.engine.active and mlx.engine.holding());
+        try testing.expect(mlx.engine.isActive() and mlx.engine.holding());
         try testing.expect(mlx.engine.isStream(fx.xfm.s) and mlx.engine.isStream(m.s));
         var logits = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logits);
@@ -1994,11 +1994,11 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
         const was = dsv41_model.ownBegin(m);
         const again = dsv41_model.ownBegin(m);
         dsv41_model.ownEnd(m, again);
-        try testing.expect(mlx.engine.active);
+        try testing.expect(mlx.engine.isActive());
         dsv41_model.ownEnd(m, was);
-        try testing.expect(mlx.engine.active);
+        try testing.expect(mlx.engine.isActive());
         _ = mlx.mlx_array_free(try dsv41_serving.sampledDraws(sampling, logits, 2, fx.xfm.s));
-        try testing.expect(mlx.engine.active);
+        try testing.expect(mlx.engine.isActive());
 
         // The idle tick keeps the engine's queue resident.
         mlx.gpuTouch();
@@ -2009,9 +2009,9 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
             try other.open(dir);
             other.deinit();
         }
-        try testing.expect(mlx.engine.active and mlx.engine.holding());
+        try testing.expect(mlx.engine.isActive() and mlx.engine.holding());
     }
-    try testing.expect(!mlx.engine.active and !mlx.engine.holding());
+    try testing.expect(!mlx.engine.isActive() and !mlx.engine.holding());
 }
 
 test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leaves that model's scope and seal as they were (DSV41_STQ_TINY)" {
@@ -2561,7 +2561,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         fx.xfm.config.static_prefill_chunk = 0;
         const xfm = &fx.xfm;
         const m = fx.model();
-        try testing.expect(!@import("sushi_trellis").kernels.gemm_nax_failed);
+        try testing.expect(!@import("sushi_trellis").kernels.gemmNaxFailedPtr().*);
         try testing.expect(m.dspark != null);
         var phase: []const u8 = "the load";
         errdefer std.debug.print("failed at: {s}\n", .{phase});
@@ -3246,8 +3246,8 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
             var batch_picks: dsv.RoutePicks = @splat(.{ .ctx = null });
             defer for (&batch_picks) |*x| dsv41_weights.freeHandle(x);
             if (wide) {
-                dsv.route_picks_for_test = &batch_picks;
-                defer dsv.route_picks_for_test = null;
+                dsv.routePicksForTestPtr().* = &batch_picks;
+                defer dsv.routePicksForTestPtr().* = null;
                 const rows = try dsv41_serving.forwardRows(&fx.xfm, ordered[0..n]);
                 defer _ = mlx.mlx_array_free(rows);
                 var reference: std.ArrayList(u8) = .empty;
@@ -3262,8 +3262,8 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
             for (0..n) |i| {
                 var solo_picks: dsv.RoutePicks = @splat(.{ .ctx = null });
                 defer for (&solo_picks) |*x| dsv41_weights.freeHandle(x);
-                if (wide) dsv.route_picks_for_test = &solo_picks;
-                defer dsv.route_picks_for_test = null;
+                if (wide) dsv.routePicksForTestPtr().* = &solo_picks;
+                defer dsv.routePicksForTestPtr().* = null;
                 const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
                 defer _ = mlx.mlx_array_free(one);
                 var want: std.ArrayList(u8) = .empty;
@@ -3572,17 +3572,17 @@ test "dsv41 engine: a joined decode forward copies a request's rows out only at 
     };
     // Count the request-local work directly. Adjacent slice joins can be views and the HC pre stays joined.
     var inputs: [dsv41_config.max_layers]usize = @splat(0);
-    dsv41_model.layer_inputs_for_test = &inputs;
-    defer dsv41_model.layer_inputs_for_test = null;
+    dsv41_model.layerInputsForTestPtr().* = &inputs;
+    defer dsv41_model.layerInputsForTestPtr().* = null;
     const route_spec = m.route_spec;
     m.route_spec = false;
     defer m.route_spec = route_spec;
-    const hook = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = hook;
+    const hook = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = hook;
     const every = blk: {
-        dsv41_forward.split_every_layer = true;
-        defer dsv41_forward.split_every_layer = false;
+        dsv41_forward.splitEveryLayerPtr().* = true;
+        defer dsv41_forward.splitEveryLayerPtr().* = false;
         break :blk try Joined.copies(fx, &control, &next);
     };
     for (inputs[0..m.cfg.layers]) |calls| try testing.expectEqual(@as(usize, n), calls);
@@ -4671,7 +4671,7 @@ test "dsv41 serving: a live point the SSD tier dropped after it was flushed is w
         try dsv41_prefix.liveOf(&hc).keep(a, m, &cp, null);
     }
     const Tier = struct {
-        fn holds(t: *@import("../prefix_cache.zig").HotPrefixCache, pos: usize) bool {
+        fn holds(t: *@import("../prefix_cache_client.zig").HotPrefixCache, pos: usize) bool {
             for (t.disk.?.entries.items) |*e| if (std.mem.indexOfScalar(u32, e.ssm_positions, @intCast(pos)) != null) return true;
             return false;
         }
@@ -4741,7 +4741,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
     }
     const Restore = struct {
         fx: *EngineFixture,
-        hc: *@import("../prefix_cache.zig").HotPrefixCache,
+        hc: *@import("../prefix_cache_client.zig").HotPrefixCache,
         prompt: []const u32,
         fn go(q: @This()) anyerror!usize {
             try q.fx.xfm.resetCache();
@@ -4919,10 +4919,10 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
         .{ .prompt = long, .widths = &.{ 16384, 8192, 4096, 2048, 1024, 512 }, .force_f16 = false },
         .{ .prompt = long[0..600], .widths = &.{ 1024, 129, 128, 127, 33 }, .force_f16 = true },
     };
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
     for (cases) |case| {
-        exl3.kernels.int8_prefill_force = if (case.force_f16) false else was_i8;
+        exl3.kernels.int8PrefillForcePtr().* = if (case.force_f16) false else was_i8;
         var want_tokens: std.ArrayList(u32) = .empty;
         defer want_tokens.deinit(a);
         var want_logits: std.ArrayList(f32) = .empty;
@@ -5191,7 +5191,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
     defer tok.deinit();
     // The last id of the vocabulary, which no prompt token below takes.
     const opener: u32 = @intCast(config.vocab_size - 1);
-    try tok.special_tokens.put(try a.dupe(u8, "<\u{ff5c}Assistant\u{ff5c}>"), opener);
+    try tok.addTestSpecial(try a.dupe(u8, "<\u{ff5c}Assistant\u{ff5c}>"), opener);
     const greedy = SamplingParams{ .temperature = 0.0 };
     const opts: Generator.InitOptions = .{ .skip_lazy_preforward = true, .ssm_checkpoint_stride = 16, .ssm_checkpoint_max = 4 };
 
@@ -5237,7 +5237,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
 
 test "dsv41 generator: under a write-through every restore point the tier takes is gone before the next forward, and the tokens do not move (DSV41_TINY)" {
     try mlx.requireGpu();
-    const floor = @import("../kv_disk_cache.zig").MIN_PERSIST_TOKENS;
+    const floor = @import("../kv_disk_client.zig").MIN_PERSIST_TOKENS;
     const hfx = try heldTiny();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -5927,7 +5927,7 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
 test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools and reads them back gives the same logits, with nothing asked of MLX and no slab left waiting (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const es = @import("../expert_stream.zig");
+    const es = @import("../expert_stream_types.zig");
     const es_slabs = @import("../expert_stream/slabs.zig");
     const fx = try heldStq();
     const m = fx.model();
@@ -5977,7 +5977,7 @@ test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools
 test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like cold both times (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
     const fx = try heldStq();
     const m = fx.model();
@@ -6023,7 +6023,7 @@ test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like c
 test "dsv41 engine: a Cooler state rolled back in place to a point it kept continues like cold, turn after turn (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
     const fx = try heldStq();
     const m = fx.model();
@@ -6087,7 +6087,7 @@ test "dsv41 engine: the SSD namespace names the Engram token map the load runs, 
 test "dsv41 engine: a finished request's state is the next turn's deepest point, and the turn continues from it as the state itself would (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
     const fx = try heldStq();
     const m = fx.model();
@@ -6138,7 +6138,7 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
             defer tmp.cleanup();
             var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
             const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
-            hc.disk = try @import("../kv_disk_cache.zig").DiskTier.init(a, testing.io, tmp_root, "dsv41-reply-end", 0, 128);
+            hc.disk = try @import("../kv_disk_client.zig").DiskTier.init(a, testing.io, tmp_root, "dsv41-reply-end", 0, 128);
             defer if (hc.disk) |*d| {
                 d.deinit();
                 hc.disk = null;
@@ -6160,7 +6160,7 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
 test "dsv41 engine: a slot request holds the one decode state while it runs and parks it at its end; the next turn rolls back onto it from RAM, a miss serves from it reset, and the bill follows the state (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dsv41_model = @import("dsv41_model.zig");
     const thought_point = @import("dsv41_thought_point.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
@@ -6287,7 +6287,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     ctx = fx.xfm.defaultCtx();
     dsv41_state.ctxOf(&ctx).request = &r;
     ctx.cache.step = 12;
-    m.drain_fault = error.Dsv41TestDrainFault;
+    m.drain_fault = .dsv41_test_drain_fault;
     defer m.drain_fault = null;
     try expectError(error.Dsv41TestDrainFault, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     m.drain_fault = null;
@@ -6311,7 +6311,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
 test "dsv41 engine: a record of the live state picks only while the model runs that state: a miss resets it, and the old record never matches what follows (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const fx = try heldStq();
     const m = fx.model();
     var buf: [40]u32 = undefined;
@@ -6342,7 +6342,7 @@ test "dsv41 engine: a record of the live state picks only while the model runs t
 test "dsv41 engine: forwards and requests give the same bytes whatever the pool's buffers held: each one handed out, and the free ones, written over (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const fx = try heldStq();
-    defer mlx.engine.poison.byte = null;
+    defer mlx.engine.poison.bytePtr().* = null;
     const a = testing.allocator;
     var buf: [48]u32 = undefined;
     const ids = fx.prompt(&buf);
@@ -6351,8 +6351,8 @@ test "dsv41 engine: forwards and requests give the same bytes whatever the pool'
         var clean = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 1, null);
         defer clean.deinit(a);
         for ([_]u8{ 0xFF, 0x7F }) |b| {
-            mlx.engine.poison.byte = b;
-            defer mlx.engine.poison.byte = null;
+            mlx.engine.poison.bytePtr().* = b;
+            defer mlx.engine.poison.bytePtr().* = null;
             var got = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 1, b);
             defer got.deinit(a);
             try testing.expectEqualSlices(u8, clean.items, got.items);
@@ -6367,8 +6367,8 @@ test "dsv41 engine: forwards and requests give the same bytes whatever the pool'
         var clean: std.ArrayList(u32) = .empty;
         defer clean.deinit(a);
         try engineIds(fx, &tok, prompt, 6, sampling, mode, &clean);
-        mlx.engine.poison.byte = 0xFF;
-        defer mlx.engine.poison.byte = null;
+        mlx.engine.poison.bytePtr().* = 0xFF;
+        defer mlx.engine.poison.bytePtr().* = null;
         try fx.xfm.resetCache();
         _ = mlx.engine.poison.free(0xFF);
         var got: std.ArrayList(u32) = .empty;
@@ -6423,15 +6423,15 @@ test "dsv41 engine: image spans cut at their edges and inside, a chunk of image 
         .{ .spans = &.{.{ 30, 40 }}, .cuts = &.{ 39, 40 } },
     };
     const fx = try heldStq();
-    defer mlx.engine.poison.byte = null;
+    defer mlx.engine.poison.bytePtr().* = null;
     var image = try ImageStandIn.give(a, fx);
     defer image.drop();
     try dsv41_warm.warmOwnImages(fx.model());
     for (cases) |c| {
         var clean = try imageSpanBytes(a, fx, image.rows, c.spans, c.cuts, 3);
         defer clean.deinit(a);
-        mlx.engine.poison.byte = 0xFF;
-        defer mlx.engine.poison.byte = null;
+        mlx.engine.poison.bytePtr().* = 0xFF;
+        defer mlx.engine.poison.bytePtr().* = null;
         var got = try imageSpanBytes(a, fx, image.rows, c.spans, c.cuts, 3);
         defer got.deinit(a);
         try testing.expectEqualSlices(u8, clean.items, got.items);
@@ -6897,8 +6897,8 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         }
         const saved_size = tp.shared().planned_size;
         const full_inter = m.cfg.moe_inter;
-        const greedy_heads = dsv.dry_greedy_heads_for_test;
-        const previous = plans.sharded_probes_for_test;
+        const greedy_heads = dsv.dryGreedyHeadsForTestPtr().*;
+        const previous = plans.shardedProbesForTestPtr().*;
         const p = try plans.record(m, m.gpa, reach, 0, joined_rows);
         m.recorded = p;
         const wide = try plans.regionAt(m, p, 18);
@@ -6908,8 +6908,8 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             try testing.expectEqual(m.cfg.vocab, m.vocab_hi - m.vocab_lo);
             try testing.expectEqual(p.narrow, p.narrow.max(single_n));
             try testing.expectEqual(wide, wide.max(single_w));
-            try testing.expect(dsv.dry_greedy_heads_for_test > greedy_heads);
-            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
+            try testing.expect(dsv.dryGreedyHeadsForTestPtr().* > greedy_heads);
+            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.shardedProbesForTestPtr().*[@intFromEnum(phase)] > previous[@intFromEnum(phase)]);
         }
         m.recorded = null;
         m.plans = p;
@@ -6953,117 +6953,159 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 tp.shared().size = old_size;
                 tp.shared().rank = old_rank;
             }
-            // Warm all three greedy-head PSOs before pool refusal / seal, then verify 0 late compiles.
+            // Warm unrelated TP2 L=1 and L=3 trunk/head-projection PSOs with `head_plan == null` (non-greedy,
+            // no allGatherVocab) because `fx.prepare` sets `test_skip_warm = true`. None of the three greedy-head
+            // PSOs run during this warmup; `warmOwnGreedyHead` warms them next, and then `pick` (L=1), `vpick`
+            // (L=3 unmasked), and `mpick` (L=3 masked) must all compile 0 late PSOs.
+            {
+                var warm_req: dsv.Request = .{};
+                defer warm_req.deinit();
+                const saved_hp = m.head_plan;
+                const saved_lf = m.logits_fixed;
+                m.head_plan = null;
+                m.logits_fixed = .{ null, null };
+                defer {
+                    m.head_plan = saved_hp;
+                    m.logits_fixed = saved_lf;
+                }
+                const fscope = try dsv.enterForward(m, &warm_req);
+                defer fscope.endForward();
+                m.s = fx.xfm.s;
+                try dsv.reserveNew(m, reach);
+                const own = dsv.ownBegin(m);
+                defer dsv.ownEnd(m, own);
+                {
+                    const arm_step = m.arm(.step);
+                    defer arm_step.end();
+                    const w0 = try dsv.extend(m, ids[0..1], .last);
+                    defer _ = mlx.mlx_array_free(w0);
+                    try mlx.check(mlx.mlx_array_eval(w0));
+                    const w1 = try dsv.extend(m, &.{1}, .last);
+                    defer _ = mlx.mlx_array_free(w1);
+                    try mlx.check(mlx.mlx_array_eval(w1));
+                }
+                const w3 = try dsv41_forward.verify(m, &.{ ids[0], ids[1], ids[2] });
+                defer _ = mlx.mlx_array_free(w3);
+                try mlx.check(mlx.mlx_array_eval(w3));
+                try dsv41_forward.finishVerify(m, 0);
+            }
             try dsv41_warm.warmOwnGreedyHead(m);
-            const pso_after_warm = core.pipelines;
+            const pso_after_warm = core.testPtrs().pipelines.*;
             const gate = core.poolGate();
             try core.closePool(.refuse);
             defer core.closePool(gate) catch {};
-            const input = (try @import("arch.zig").forwardIds(&fx.xfm, &.{1})).?;
-            defer _ = mlx.mlx_array_free(input);
-            try mlx.check(mlx.mlx_array_eval(input));
-            // With no peer attached, the compact head reduces only the local shard.
-            var single_cache = ctx.cache.*;
-            single_cache.step = plain.position();
-            var single_ctx = ctx;
-            single_ctx.cache = &single_cache;
-            dsv41_state.ctxOf(&single_ctx).request = &plain;
-            single_ctx.argmax_only = true;
-            single_ctx.lazy_logits = false;
-            // Release this view before the two verifies reuse the request's pair of pick buffers.
             {
-                const pick = try dsv41_serving.forwardDsv41With(&fx.xfm, &single_ctx, input, m);
-                defer _ = mlx.mlx_array_free(pick);
-                try mlx.check(mlx.mlx_array_eval(pick));
-                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick));
-                try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(pick));
-            }
+                mlx.engine.seal(true);
+                defer mlx.engine.seal(false);
+                const input = (try @import("arch.zig").forwardIds(&fx.xfm, &.{1})).?;
+                defer _ = mlx.mlx_array_free(input);
+                try mlx.check(mlx.mlx_array_eval(input));
+                // With no peer attached, the compact head reduces only the local shard.
+                var single_cache = ctx.cache.*;
+                single_cache.step = plain.position();
+                var single_ctx = ctx;
+                single_ctx.cache = &single_cache;
+                dsv41_state.ctxOf(&single_ctx).request = &plain;
+                single_ctx.argmax_only = true;
+                single_ctx.lazy_logits = false;
+                // Release this view before the two verifies reuse the request's pair of pick buffers.
+                {
+                    const pick = try dsv41_serving.forwardDsv41With(&fx.xfm, &single_ctx, input, m);
+                    defer _ = mlx.mlx_array_free(pick);
+                    try mlx.check(mlx.mlx_array_eval(pick));
+                    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick));
+                    try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(pick));
+                    try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                }
 
-            // Multi-row sharded dsv41VerifyImpl with argmax_only=true: unmasked, masked, undersized-mask
-            // leader fallback, and follower error when allow_suppress cannot prepare its slice.
-            {
-                const verify_ids = [_]u32{ ids[0], ids[1], ids[2] };
-                var vcache = ctx.cache.*;
-                vcache.step = plain.position();
-                var vctx = ctx;
-                vctx.cache = &vcache;
-                dsv41_state.ctxOf(&vctx).request = &plain;
-                vctx.argmax_only = true;
-                vctx.allow_suppress = true;
-                const prev_sm = fx.xfm.suppress_mask;
-                defer fx.xfm.suppress_mask = prev_sm;
+                // Multi-row sharded dsv41VerifyImpl with argmax_only=true: unmasked, masked, undersized-mask
+                // leader fallback, and follower error when allow_suppress cannot prepare its slice.
+                {
+                    const verify_ids = [_]u32{ ids[0], ids[1], ids[2] };
+                    var vcache = ctx.cache.*;
+                    vcache.step = plain.position();
+                    var vctx = ctx;
+                    vctx.cache = &vcache;
+                    dsv41_state.ctxOf(&vctx).request = &plain;
+                    vctx.argmax_only = true;
+                    vctx.allow_suppress = true;
+                    const prev_sm = fx.xfm.suppress_mask;
+                    defer fx.xfm.suppress_mask = prev_sm;
 
-                // 1. Unmasked greedy verify returns [L] uint32 with 0 late PSOs.
-                fx.xfm.suppress_mask = null;
-                const vpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
-                defer _ = mlx.mlx_array_free(vpick);
-                try mlx.check(mlx.mlx_array_eval(vpick));
-                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(vpick));
-                try testing.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(vpick));
-                try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(vpick));
-                const unmasked_top0 = (mlx.mlx_array_data_uint32(vpick) orelse return error.TestUnexpectedResult)[0];
-                try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
-                // Rewind plain state back to `vcache.step`? No, finishVerify advanced by 1; update vcache.step!
-                vcache.step = plain.position();
+                    // 1. Unmasked greedy verify returns [L] uint32 with 0 late PSOs.
+                    fx.xfm.suppress_mask = null;
+                    const vpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
+                    defer _ = mlx.mlx_array_free(vpick);
+                    try mlx.check(mlx.mlx_array_eval(vpick));
+                    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(vpick));
+                    try testing.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(vpick));
+                    try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(vpick));
+                    try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                    const unmasked_top0 = (mlx.mlx_array_data_uint32(vpick) orelse return error.TestUnexpectedResult)[0];
+                    try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
+                    // Rewind plain state back to `vcache.step`? No, finishVerify advanced by 1; update vcache.step!
+                    vcache.step = plain.position();
 
-                // 2. Masked greedy verify suppressing `unmasked_top0` returns [L] uint32 with 0 late PSOs
-                //    and never picks the suppressed token id.
-                const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
-                defer testing.allocator.free(mask_buf);
-                @memset(mask_buf, false);
-                try testing.expect(unmasked_top0 >= m.vocab_lo and unmasked_top0 < m.vocab_hi);
-                mask_buf[unmasked_top0] = true;
-                const mask_sh = [_]c_int{@intCast(m.cfg.vocab)};
-                // Only fixture allocation may use the pool. An empty mask selects full-vocab gather,
-                // which cannot stitch two shards in this peerless test.
-                const full_mask = blk: {
-                    const owned = mlx.engine.widePhase();
-                    defer owned.end();
-                    break :blk try mlx.newData(mask_buf.ptr, &mask_sh, .bool_);
-                };
-                defer _ = mlx.mlx_array_free(full_mask);
-                fx.xfm.suppress_mask = full_mask;
-                const mpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
-                defer _ = mlx.mlx_array_free(mpick);
-                try mlx.check(mlx.mlx_array_eval(mpick));
-                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
-                try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
-                try testing.expectEqual(pso_after_warm, core.pipelines);
-                const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
-                for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
-                try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
-                vcache.step = plain.position();
+                    // 2. Masked greedy verify suppressing `unmasked_top0` returns [L] uint32 with 0 late PSOs
+                    //    and never picks the suppressed token id (`warmOwnGreedyHead` already warmed
+                    //    `dsv41_local_argmax_masked` before pool refusal).
+                    const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
+                    defer testing.allocator.free(mask_buf);
+                    @memset(mask_buf, false);
+                    try testing.expect(unmasked_top0 >= m.vocab_lo and unmasked_top0 < m.vocab_hi);
+                    mask_buf[unmasked_top0] = true;
+                    const mask_sh = [_]c_int{@intCast(m.cfg.vocab)};
+                    // Only fixture allocation may use the pool. An empty mask selects full-vocab gather,
+                    // which cannot stitch two shards in this peerless test.
+                    const full_mask = blk: {
+                        const owned = mlx.engine.widePhase();
+                        defer owned.end();
+                        break :blk try mlx.newData(mask_buf.ptr, &mask_sh, .bool_);
+                    };
+                    defer _ = mlx.mlx_array_free(full_mask);
+                    fx.xfm.suppress_mask = full_mask;
+                    const mpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
+                    defer _ = mlx.mlx_array_free(mpick);
+                    try mlx.check(mlx.mlx_array_eval(mpick));
+                    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
+                    try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
+                    try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                    const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
+                    for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
+                    try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
+                    vcache.step = plain.position();
 
-                // 3. Undersized suppress_mask on leader (prepareSuppressSlice == false): must NOT bypass
-                //    suppression; resolveGreedyHead forces greedy_head=false so ranks stay on allGatherVocab.
-                const tiny_mask_data = [_]bool{true};
-                const tiny_mask_sh = [_]c_int{1};
-                const tiny_mask = blk: {
-                    const owned = mlx.engine.widePhase();
-                    defer owned.end();
-                    break :blk try mlx.newData(&tiny_mask_data, &tiny_mask_sh, .bool_);
-                };
-                defer _ = mlx.mlx_array_free(tiny_mask);
-                fx.xfm.suppress_mask = tiny_mask;
-                const gh = try dsv41_serving.resolveGreedyHead(&fx.xfm, m, &vctx);
-                try testing.expect(!gh.greedy_head);
-                try testing.expect(!gh.use_suppress);
+                    // 3. Undersized suppress_mask on leader (prepareSuppressSlice == false): must NOT bypass
+                    //    suppression; resolveGreedyHead forces greedy_head=false so ranks stay on allGatherVocab.
+                    const tiny_mask_data = [_]bool{true};
+                    const tiny_mask_sh = [_]c_int{1};
+                    const tiny_mask = blk: {
+                        const owned = mlx.engine.widePhase();
+                        defer owned.end();
+                        break :blk try mlx.newData(&tiny_mask_data, &tiny_mask_sh, .bool_);
+                    };
+                    defer _ = mlx.mlx_array_free(tiny_mask);
+                    fx.xfm.suppress_mask = tiny_mask;
+                    const gh = try dsv41_serving.resolveGreedyHead(&fx.xfm, m, &vctx);
+                    try testing.expect(!gh.greedy_head);
+                    try testing.expect(!gh.use_suppress);
 
-                // 4. TP follower with allow_suppress=true and missing/undersized suppress_mask must fail
-                //    with Dsv41InvalidTpPayload rather than silently running unmasked.
-                tp.shared().rank = 1;
-                defer tp.shared().rank = 0;
-                fx.xfm.suppress_mask = null;
-                try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
-                fx.xfm.suppress_mask = tiny_mask;
-                try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                    // 4. TP follower with allow_suppress=true and missing/undersized suppress_mask must fail
+                    //    with Dsv41InvalidTpPayload rather than silently running unmasked.
+                    tp.shared().rank = 1;
+                    defer tp.shared().rank = 0;
+                    fx.xfm.suppress_mask = null;
+                    try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                    fx.xfm.suppress_mask = tiny_mask;
+                    try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                }
             }
             const draft_base = Peak.begin();
             const sharded_cap = bill.forwardCapWith(&m.cfg, dsv41_config.verify_rows, step + 1, true);
             var local = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
             defer local.deinit();
-            try testing.expectEqual(full_inter / 2, dsv41_serving.projection_for_test.inter);
-            try testing.expectEqual(sharded_cap, dsv41_serving.projection_for_test.cap);
+            try testing.expectEqual(full_inter / 2, dsv41_serving.projectionForTestPtr().inter);
+            try testing.expectEqual(sharded_cap, dsv41_serving.projectionForTestPtr().cap);
             try Peak.check(draft_base, sharded_cap);
         }
         const base = Peak.begin();

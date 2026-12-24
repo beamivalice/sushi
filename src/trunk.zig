@@ -1,8 +1,10 @@
 const std = @import("std");
+const split = @import("unit_split.zig");
+const trunk_kld_call = @import("trunk_kld_call.zig");
 const trunk_types = @import("trunk_types.zig");
 pub const TrunkOpaque = trunk_types.TrunkOpaque;
-const shared_cell = @import("shared_cell.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const kernel_cells = @import("kernel_cells.zig");
+const expert_stream_mod = @import("expert_stream_types.zig");
 const imatrix_capture = @import("imatrix.zig");
 const fp8_block = @import("fp8_block.zig");
 const trunk_stq = @import("trunk_stq.zig");
@@ -236,11 +238,8 @@ pub var mtp_verify_indexed_input_calls: u64 = 0;
 pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
-pub const SharedState = struct {
-    linear_tap: ?LinearTap = null,
-    mtp_head_kv_quant_flag: bool = false,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "trunk_state", .{});
+pub const SharedState = kernel_cells.TrunkState;
+pub const state_cell = kernel_cells.trunk_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -315,7 +314,9 @@ pub const TrunkCells = struct {
 
 pub var mtp_verify_shared_rows_calls: u64 = 0;
 pub var mtp_verify_shared_gate_rows_calls: u64 = 0;
-pub var head_rows_for_test: u64 = 0;
+pub inline fn headRowsForTestPtr() *u64 {
+    return &@import("test_seam_cells.zig").state().trunk_head_rows;
+}
 pub const yarnSpec = trunk_kernels.yarnSpec;
 pub const computeYarnFreqs = trunk_kernels.computeYarnFreqs;
 pub const gdnKernelSource = trunk_kernels.gdnKernelSource;
@@ -433,6 +434,7 @@ pub const Trunk = struct {
     s: mlx.mlx_stream = .{ .ctx = null },
     /// On Sushi Cooler, the engine's budget this model last installed; a turn to it installs it again.
     cooler_budget: mlx.engine.BudgetSlot = .{},
+    mtp_chain_buffers: ?@import("mtp_gate.zig").ChainBuffers = null,
     allocator: std.mem.Allocator,
 
     emb: EmbedWeights = .{},
@@ -527,6 +529,11 @@ pub const Trunk = struct {
 
     /// The generic MoE trunk's construction.
     pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config_in: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
+        if (comptime split.call_trunk_kld_extern) return trunk_kld_call.trunkInitTrunk(io, allocator, config_in, weights, s);
+        return initTrunkImpl(io, allocator, config_in, weights, s);
+    }
+
+    pub fn initTrunkImpl(io: std.Io, allocator: std.mem.Allocator, config_in: ModelConfig, weights: *Weights, s: mlx.mlx_stream) anyerror!Trunk {
         var config = config_in;
         const prefix = config.weight_prefix;
 
@@ -972,6 +979,11 @@ pub const Trunk = struct {
 
     /// The arch-neutral part of `resetCache`: KV cache and SSM entries back to empty.
     pub fn resetTrunk(self: *Trunk) !void {
+        if (comptime split.call_trunk_kld_extern) return trunk_kld_call.trunkResetTrunk(self);
+        return self.resetTrunkImpl();
+    }
+
+    pub fn resetTrunkImpl(self: *Trunk) anyerror!void {
         const prev_config = self.cache.config;
         try self.cache.reinit(self.config.num_hidden_layers, prev_config);
         if (self.ssm_entries) |entries| {
@@ -994,6 +1006,11 @@ pub const Trunk = struct {
     /// the inference thread: the accumulators' stream is bound to it, while
     /// `Scheduler.deinit` tears models down on the caller's thread.
     pub fn flushImatrix(self: *Trunk) void {
+        if (comptime split.call_trunk_kld_extern) return trunk_kld_call.trunkFlushImatrix(self);
+        return self.flushImatrixImpl();
+    }
+
+    pub fn flushImatrixImpl(self: *Trunk) void {
         const c = self.imatrix orelse return;
         self.imatrix = null;
         _ = c.flush() catch |e| log.warn("[imatrix] flush failed: {s}\n", .{@errorName(e)});
@@ -1017,8 +1034,15 @@ pub const Trunk = struct {
 
     /// The arch-neutral part of `deinit`; the arch frees its own state first (`life.deinit`).
     pub fn deinitTrunk(self: *Trunk) void {
+        if (comptime split.call_trunk_kld_extern) return trunk_kld_call.trunkDeinitTrunk(self);
+        return self.deinitTrunkImpl();
+    }
+
+    pub fn deinitTrunkImpl(self: *Trunk) void {
         // A model that goes, by whatever path, leaves no turn or cap in force on its budget slot.
         mlx.engine.forgetSlot(&self.cooler_budget);
+        if (self.mtp_chain_buffers) |b| b.deinit();
+        self.mtp_chain_buffers = null;
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
         self.releaseCells();
         self.releaseJoinedVerifyLogits();
@@ -1066,7 +1090,9 @@ pub const Trunk = struct {
     /// `--mtp-head-kv-quant` opts the qwen4 MTP head's KV into `--kv-quant`; the default
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
     /// fused-kernel floor). Set once at parse; the override is a test seam.
-    pub var mtp_head_kv_quant_override: if (@import("builtin").is_test) ?bool else void = if (@import("builtin").is_test) null else {};
+    pub inline fn mtpHeadKvQuantOverridePtr() *?bool {
+        return &@import("test_seam_cells.zig").state().trunk_mtp_head_kv_quant_override;
+    }
     pub inline fn mtpHeadKvQuantFlag() *bool {
         return &shared().mtp_head_kv_quant_flag;
     }

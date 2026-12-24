@@ -9,6 +9,7 @@ const unit_split = @import("../unit_split.zig");
 const meta = @import("meta.zig");
 const effort = @import("../effort_types.zig");
 const chat = @import("../chat_types.zig");
+const tokenizer_types = @import("../text/tokenizer_types.zig");
 
 pub const Tag = meta.Tag;
 
@@ -34,7 +35,6 @@ pub const ChatVTable = struct {
     edits_late_system_for: ?*const fn ([]const u8) bool = null,
     has_late_system_template: bool = false,
     late_system_template: ?*const fn (std.mem.Allocator, []const u8) err_name.Result(?[]const u8) = null,
-    video_template: ?*const fn (std.mem.Allocator, []const u8) err_name.Result(?[]const u8) = null,
     order_messages: ?*const fn ([]chat.Message) void = null,
     pin: ?ChatPin = null,
     pretok_style: ?meta.PretokStyle = null,
@@ -42,10 +42,11 @@ pub const ChatVTable = struct {
     pretok_split: ?*const fn (std.mem.Allocator, []const u8, *std.ArrayList([]const u8)) err_name.Result(void) = null,
     release_template: ?[]const u8 = null,
     fixture_config: ?[]const u8 = null,
+    reply_edges_survive: ?*const fn (std.mem.Allocator, *const tokenizer_types.TokenizerOpaque, []const u32, []const u32, u32, bool) bool = null,
 };
 
 comptime {
-    if (@import("builtin").is_test or !unit_split.units_enabled or shared_cell.isUnitOwner(.host)) {
+    if (@import("builtin").is_test or !unit_split.units_enabled or shared_cell.isUnitOwner(.text_chat)) {
         err_name.assertNoRawErrors(ChatVTable);
     }
 }
@@ -57,7 +58,7 @@ pub const Table = struct {
     count: usize = 0,
 };
 
-pub const table_cell = shared_cell.Shared(Table, "arch_chat_vtable_registry", .{});
+pub const table_cell = shared_cell.SharedOwned(.text_chat, Table, "arch_chat_vtable_registry", .{});
 
 extern fn sushi_arch_register_chat_all() callconv(.c) void;
 
@@ -97,13 +98,13 @@ fn registerRawC(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void {
 }
 
 comptime {
-    if (!shared_cell.in_unit) {
+    if (shared_cell.isUnitOwner(.text_chat)) {
         @export(&registerRawC, .{ .name = "sushi_arch_chat_vtable_register_raw", .visibility = .hidden });
     }
 }
 
 pub fn keepRegisterRaw() void {
-    if (!shared_cell.in_unit) {
+    if (shared_cell.isUnitOwner(.text_chat)) {
         std.mem.doNotOptimizeAway(&registerRawC);
     }
 }
@@ -166,11 +167,6 @@ pub fn build(comptime tag: Tag, comptime Chat: type) ChatVTable {
                 return .from(Chat.lateSystemTemplate(a, tpl));
             }
         }.call else null,
-        .video_template = if (@hasDecl(Chat, "videoTemplate")) &struct {
-            fn call(a: std.mem.Allocator, tpl: []const u8) err_name.Result(?[]const u8) {
-                return .from(Chat.videoTemplate(a, tpl));
-            }
-        }.call else null,
         .order_messages = if (@hasDecl(Chat, "orderMessages")) &struct {
             fn call(msgs: []chat.Message) void {
                 Chat.orderMessages(msgs);
@@ -186,6 +182,19 @@ pub fn build(comptime tag: Tag, comptime Chat: type) ChatVTable {
         }.call else null,
         .release_template = if (@hasDecl(Chat, "release_template")) Chat.release_template else null,
         .fixture_config = if (@hasDecl(Chat, "fixtures") and @hasDecl(Chat.fixtures, "config")) Chat.fixtures.config else null,
+        .reply_edges_survive = if (@hasDecl(Chat, "replyEdgesSurvive")) &struct {
+            const TokT = blk: {
+                const fn_info = @typeInfo(@TypeOf(Chat.replyEdgesSurvive)).@"fn";
+                const ptr_info = @typeInfo(fn_info.param_types[1].?).pointer;
+                if (ptr_info.size != .one or !ptr_info.attrs.@"const") {
+                    @compileError("Chat.replyEdgesSurvive param 1 must be *const Tokenizer");
+                }
+                break :blk ptr_info.child;
+            };
+            fn call(a: std.mem.Allocator, tok: *const tokenizer_types.TokenizerOpaque, full_prompt: []const u32, generated: []const u32, stop: u32, has_tools: bool) bool {
+                return Chat.replyEdgesSurvive(a, TokT.fromOpaqueConst(tok), full_prompt, generated, stop, has_tools);
+            }
+        }.call else null,
     };
 }
 

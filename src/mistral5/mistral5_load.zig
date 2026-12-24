@@ -19,10 +19,7 @@ fn open(io: std.Io, allocator: Allocator, model_dir: []const u8) !store.Source {
 }
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
-pub fn isStreamingActive(config: *const ModelConfig) bool {
-    if (Config.ofPtr(config)) |c| if (c.hybridProbe()) return false;
-    return config.expert_streaming and !config.expert_resident;
-}
+pub const isStreamingActive = @import("mistral5_types.zig").isStreamingActive;
 
 fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
     var c = Config.of(config) orelse return error.Mistral5ConfigMissing;
@@ -49,7 +46,7 @@ pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8
 const weight_bill = @import("mistral5_bill.zig");
 
 const api = @import("../tensor/api.zig");
-const es_store = @import("../expert_store.zig");
+const es_store = @import("../expert_store_types.zig");
 
 // The schema selects dense banks only when the reader omits pair1Sizes.
 const RawArenaBill = struct {
@@ -547,7 +544,7 @@ test "mistral5 PAIR1 undeclared group fails resident and streamed plans" {
     try testing.expectError(error.UnknownWeight, @import("mistral5_stream.zig").testPair1Slots(&src, dir, c.moe, 0));
     var cat = try CheckpointCatalog.open(a, testing.io, dir);
     defer cat.deinit();
-    try testing.expectError(error.UnknownWeight, @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
+    try testing.expectError(error.UnknownWeight, @import("../expert_plan_types.zig").expertBillFromCatalog(a, &cat, .{
         .layers = 1,
         .experts = 10,
         .hidden = 128,
@@ -587,10 +584,10 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
 
         const streaming_plan = try store.Plan.initWithOptions(&src, &c, false, true);
         for (streaming_plan.outputs.items) |out| try testing.expect(!store.isTrunkExpertKey(out.name));
-        const es = @import("../expert_store.zig");
+        const es = @import("../expert_store_types.zig");
         const layout_kind = try es.streamingLayoutOfCatalogRange(&cat, config.model_type, 1, 0, null);
         try testing.expectEqual(es.Layout.pair1_w12, layout_kind);
-        const bill = try @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
+        const bill = try @import("../expert_plan_types.zig").expertBillFromCatalog(a, &cat, .{
             .layers = 1,
             .experts = 10,
             .hidden = 128,
@@ -699,13 +696,13 @@ test "mistral5 calibration separates Flash trunk and MTP Fisher rows" {
 }
 
 test "mistral5 PAIR1 multi-wave sentinels and mixed catalog refusal" {
-    try @import("../expert_store.zig").testPair1Markers();
+    try @import("../expert_store_types.zig").testPair1Markers();
     try @import("mistral5_stream.zig").testPair1Waves();
 }
 
 test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident experts" {
     const budget = @import("../billing/budget.zig");
-    const es = @import("../expert_store.zig");
+    const es = @import("../expert_store_types.zig");
     const status = @import("../status.zig");
     const old = status.shared().total_mem_override;
     defer status.shared().total_mem_override = old;
@@ -745,7 +742,7 @@ test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident e
         }
         const layout = try es.streamingLayoutOfCatalogRange(&cat, mc.model_type, geom.layers, geom.first_moe_layer, geom.last_moe_layer_excl);
         try testing.expectEqual(es.Layout.pair1_w12, layout);
-        const bill = try @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, geom, layout);
+        const bill = try @import("../expert_plan_types.zig").expertBillFromCatalog(a, &cat, geom, layout);
         const g = budget.StreamingGeometry{
             .layout = layout,
             .raw_split = .{ .trunk = if (flash) 11 * gib else 4 * gib, .mtp = if (flash) 6 * gib else 2 * gib, .vision = 0 },

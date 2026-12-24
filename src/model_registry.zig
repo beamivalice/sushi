@@ -20,19 +20,19 @@ const std = @import("std");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const expert_quant = @import("expert_quant.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const chat_mod = @import("chat.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const chat_mod = @import("text_chat.zig").chat;
 const vision_mod = @import("media_types.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
-const token_mask_mod = @import("text/token_mask.zig");
-const rp_mod = @import("reasoning_protocol.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
+const token_mask_mod = @import("text_chat.zig").token_mask;
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const model_discovery = @import("model_discovery.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
 const io_util = @import("io_util.zig");
 const err_name = @import("err_name.zig");
-const generate_mod = @import("generate.zig");
+const arch_drafter = @import("arch/drafter.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
 const runtime_state = @import("runtime_state.zig");
@@ -83,7 +83,7 @@ pub const ModelConfig = model_mod.ModelConfig;
 pub const Tokenizer = tokenizer_mod.Tokenizer;
 pub const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
-const mtp_mod = @import("mtp.zig");
+const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
 const HotPrefixCache = prefix_cache_mod.HotPrefixCache;
 const TokenizeCache = tokenize_cache_mod.TokenizeCache;
 
@@ -128,9 +128,10 @@ pub const ReasoningMarker = struct {
         const a = arena.allocator();
         var open: std.ArrayList(u32) = .empty;
         var close: std.ArrayList(u32) = .empty;
-        for (tb.bytes, 0..) |maybe, id| {
+        const eos_id = tb.eosId();
+        for (tb.bytesSlice(), 0..) |maybe, id| {
             const bytes = maybe orelse continue;
-            if (tb.eos_id != null and id == tb.eos_id.?) continue;
+            if (eos_id != null and id == eos_id.?) continue;
             if (rp_mod.openerCandidateBytesMatch(marker, bytes)) try open.append(a, @intCast(id));
             if (std.mem.indexOf(u8, bytes, marker) != null) try close.append(a, @intCast(id));
         }
@@ -309,9 +310,9 @@ pub const LoadedModel = struct {
     /// The model's MTP head, when it has one: a Qwen sidecar / in-checkpoint
     /// head auto-loaded from the model dir, or an arch whose head is part of
     /// its own trunk. Null when neither is present.
-    mtp: ?generate_mod.MtpHeadRef = null,
+    mtp: ?arch_drafter.Drafter = null,
     /// Default draft depth for MTP rounds (CLI `--mtp-max-depth`).
-    mtp_depth: u32 = mtp_mod.DEFAULT_DEPTH,
+    mtp_depth: u32 = mtp_depth_bounds.DEFAULT_DEPTH,
     /// Per-model hot prefix cache — plan 05 drops the module-global hot
     /// cache. `model_id`-keyed isolation falls out of "one cache per
     /// LoadedModel" by construction.
@@ -594,8 +595,7 @@ pub const LoadedModel = struct {
         // The tokenizer stays for listing and for requests still formatting; the prompt segments it kept are a
         // resident model's working memory, and the next load builds a tokenizer of its own.
         if (self.tokenizer) |t| {
-            if (t.segment_cache) |c| c.clear();
-            if (t.prompt_tok_cache) |c| c.clear();
+            t.clearCaches();
         }
         // The prefill-chunk pin was resolved from LIVE memory at load, so it
         // can be stale-narrow (pinned while a since-evicted model was
@@ -926,12 +926,12 @@ pub const ModelRegistry = struct {
 
     /// Set by the server: why the pack folder `folder` (the one the entry's path opens at the check) cannot load now (a
     /// download or update is replacing its files), written into `buf`, or null. May run under `mutex`: it must never take it.
-    load_gate: ?*const fn (io: std.Io, buf: []u8, folder: *const FolderId) ?[]const u8 = null,
+    load_gate: ?LoadGateFn = null,
     /// Set by the server: true iff an active pack or loop-adapter download job is currently writing `folder`.
     /// Distinct from `load_gate` (which also rejects vanished/incomplete folders via `pack_state.of`).
     /// May run under `mutex`: it must never take `mutex`.
-    active_download_gate: ?*const fn (io: std.Io, folder: *const FolderId) bool = null,
-    active_download_any: ?*const fn () bool = null,
+    active_download_gate: ?ActiveDownloadGateFn = null,
+    active_download_any: ?ActiveDownloadAnyFn = null,
 
     /// Map of id → entry. Keys are borrowed from `LoadedModel.id`; entries
     /// are heap-allocated and owned by the registry. Iteration order isn't
@@ -1010,6 +1010,31 @@ pub const ModelRegistry = struct {
     /// Wyhash token of `(residency_gen, fast_id)` for the last `fallback_no_headroom` info log,
     /// so repeated polls stay silent until residency changes or a different fast model is configured.
     fast_fallback_logged_token: std.atomic.Value(u64) = .init(0),
+
+    pub const LoadGateFn = *const fn (io: *const std.Io, buf_ptr: [*]u8, buf_len: usize, folder: *const FolderId, out_len: *usize) callconv(.c) ?[*]const u8;
+    pub const ActiveDownloadGateFn = *const fn (io: *const std.Io, folder: *const FolderId) callconv(.c) bool;
+    pub const ActiveDownloadAnyFn = *const fn () callconv(.c) bool;
+
+    pub fn wrapLoadGate(comptime f: fn (std.Io, []u8, *const FolderId) ?[]const u8) LoadGateFn {
+        return struct {
+            fn call(io: *const std.Io, buf_ptr: [*]u8, buf_len: usize, folder: *const FolderId, out_len: *usize) callconv(.c) ?[*]const u8 {
+                if (f(io.*, buf_ptr[0..buf_len], folder)) |s| {
+                    out_len.* = s.len;
+                    return s.ptr;
+                }
+                out_len.* = 0;
+                return null;
+            }
+        }.call;
+    }
+
+    pub fn wrapActiveDownloadGate(comptime f: fn (std.Io, *const FolderId) bool) ActiveDownloadGateFn {
+        return struct {
+            fn call(io: *const std.Io, folder: *const FolderId) callconv(.c) bool {
+                return f(io.*, folder);
+            }
+        }.call;
+    }
 
     /// Rebinds `self.io` onto the caller compile unit's `std.Io.Threaded` vtable under `-Dunits=true`
     /// so `host.o` and `engine.o` both see their own local I/O error IDs (`FileNotFound`, `NotDir`, ...).
@@ -1431,7 +1456,8 @@ pub const ModelRegistry = struct {
 
     fn hasActiveDownloadFolder(self: *const ModelRegistry, folder: *const FolderId) bool {
         const gate = self.active_download_gate orelse return false;
-        return gate(self.localIo(), folder);
+        const local_io = self.localIo();
+        return gate(&local_io, folder);
     }
 
     fn hasActiveDownloadAt(self: *const ModelRegistry, path: []const u8) bool {
@@ -2268,8 +2294,11 @@ pub const ModelRegistry = struct {
     /// Why `entry` cannot load now (`load_gate`), or null.
     pub fn loadBlocked(self: *const ModelRegistry, buf: []u8, entry: *const LoadedModel) ?[]const u8 {
         const gate = self.load_gate orelse return null;
-        const folder = entry.folderNow(self.localIo()) catch return std.fmt.bufPrint(buf, "The folder of {s} is not a usable path", .{entry.id}) catch "The folder of this model is not a usable path";
-        return gate(self.localIo(), buf, &folder);
+        const local_io = self.localIo();
+        const folder = entry.folderNow(local_io) catch return std.fmt.bufPrint(buf, "The folder of {s} is not a usable path", .{entry.id}) catch "The folder of this model is not a usable path";
+        var out_len: usize = 0;
+        const ptr = gate(&local_io, buf.ptr, buf.len, &folder, &out_len) orelse return null;
+        return ptr[0..out_len];
     }
 
     pub fn resolveEntry(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {

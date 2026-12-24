@@ -1,13 +1,13 @@
 //! Native Sushi Cooler tensor API: zero-`mlx.zig`-import surface over `src/tensor/`
 //! (`core`, `ops`, `kernel`, `stock`, `quantized`, `gather_mm`, `sort`, `dtype_rule`, `route`)
-//! for Cooler architectures (`dsv41`, `qwen4`, `step5`, `mistral5`).
+//! for Cooler architectures (`dsv41`, `qwen4`, `mistral5`).
 //!
 //! Eliminates the `mlx.zig` impersonation seam (no `mlx_vector_string`, no heap-allocated
 //! `mlx_vector_array` wrappers, no `mlx_fast_metal_kernel_*` C FFI indirection, no global
 //! `engine.active` intercept flags) while keeping nominal handle compatibility (`Arr`, `Stream`,
 //! `Dtype`) with shared runtime boundaries (`trunk.zig`, `model_weights.zig`, `exl3/`, `kv_cache.zig`).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const dtype_rule = @import("dtype_rule.zig");
@@ -61,7 +61,7 @@ fn testNoGpuEnv() bool {
 
 /// True when Metal GPU is unavailable (or disabled in tests via `SUSHI_TEST_NO_GPU`).
 pub fn noGpuBackend() bool {
-    if (builtin.is_test and testNoGpuEnv()) return true;
+    if (build_options.test_seams and testNoGpuEnv()) return true;
     _ = metal.device() catch return true;
     return false;
 }
@@ -299,6 +299,30 @@ pub fn asyncEval(items: []const Arr) Error!void {
         _ = try core.ready(a);
     }
     try core.submit();
+}
+
+pub const DispatchGateResult = core.DispatchGateResult;
+
+pub fn beginDispatchGate(args: Arr, base_offset: usize, full: []u32, max_slots: u32) Error!bool {
+    const t = try core.ready(args);
+    return core.beginDispatchGate(t, base_offset, full, max_slots);
+}
+
+pub fn endDispatchGate() DispatchGateResult {
+    return core.endDispatchGate();
+}
+
+pub fn beginNoKick() Error!void {
+    return core.beginNoKick();
+}
+
+pub fn endNoKick() void {
+    core.endNoKick();
+}
+
+pub fn writeSharedWords(dst: Arr, word_offset: usize, src: []const u32) Error!void {
+    const t = try core.ready(dst);
+    return core.writeSharedWords(t, word_offset, src);
 }
 
 /// Host readback as typed slice over `a`'s contiguous buffer (syncs first if needed).

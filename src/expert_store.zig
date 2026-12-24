@@ -2,7 +2,7 @@ const std = @import("std");
 const kv_quant_config = @import("kv_quant_config.zig");
 const test_note = @import("test_note.zig");
 const io_mod = @import("expert_io.zig");
-const arch_config = @import("arch/config.zig");
+const arch_meta = @import("arch/meta.zig");
 const expert_geometry = @import("expert_geometry.zig");
 const expert_usage = @import("expert_usage.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -48,8 +48,8 @@ pub fn mxfp4GeomFromShapes(
     return geom;
 }
 
-fn expertSourceOf(model_type: []const u8) arch_config.ExpertSource {
-    return (arch_config.servedFactsOfType(model_type) orelse return .none).expert_source;
+fn expertSourceOf(model_type: []const u8) arch_meta.ExpertSource {
+    return arch_meta.expertSourceOfModelType(model_type);
 }
 
 pub fn isExpertStreamingArch(model_type: []const u8) bool {
@@ -59,7 +59,6 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// Routed experts are leading-index banks or individual source tensors.
 /// Both MXFP4 layouts use nine component ids with three absent bias slots; GLM's
 /// FP8 source keeps e4m3 weights and their f32 block-128 `weight_scale_inv` grids.
-/// `bf16_split` holds three separate 3D BF16 banks (`model.layers.L.moe.{gate,up,down}_proj.weight`).
 /// `mxfp4_w123` is `mxfp4_individual` under DeepSeek's names (`layers.L.ffn.experts.E.w1|w3|w2`, `.scale`),
 /// with routed experts in every layer.
 /// `mxfp4_w12` and `mxfp4_w12_ragged` are two-matrix MXFP4 routed experts (`layers.S.experts.E.w{1,2}.weight`
@@ -174,7 +173,7 @@ pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: [
 pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     const wm = WeightMap.fromCatalog(&catalog.weight_map);
-    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
+    if (!arch_meta.streamsRateGroupsOfModelType(model_type))
         try rejectTrellisRateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse
         error.ExpertStreamingUnsupportedLayout;
@@ -201,7 +200,7 @@ pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     const wm = WeightMap.fromJson(&map.object);
-    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectTrellisRateGroups(wm);
+    if (!arch_meta.streamsRateGroupsOfModelType(model_type)) try rejectTrellisRateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
 }
 
@@ -209,14 +208,6 @@ pub fn fusedTensorKey(buf: []u8, layer: u16, down: bool) ![]const u8 {
     return std.fmt.bufPrint(buf, "model.language_model.layers.{d}.mlp.experts.{s}", .{
         layer,
         if (down) "down_proj" else "gate_up_proj",
-    });
-}
-
-/// Three-bank BF16 routed expert weight key: `model.layers.{L}.moe.{gate,up,down}_proj.weight`.
-pub fn splitBf16TensorKey(buf: []u8, layer: u16, projection: Projection) ![]const u8 {
-    return std.fmt.bufPrint(buf, "model.layers.{d}.moe.{s}_proj.weight", .{
-        layer,
-        @tagName(projection),
     });
 }
 
@@ -488,10 +479,6 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
         .bf16_fused => (std.mem.startsWith(u8, key, "model.language_model.layers.") or std.mem.startsWith(u8, key, "model.layers.")) and
             (std.mem.endsWith(u8, key, ".mlp.experts.gate_up_proj") or
                 std.mem.endsWith(u8, key, ".mlp.experts.down_proj")),
-        .bf16_split => std.mem.startsWith(u8, key, "model.layers.") and
-            (std.mem.endsWith(u8, key, ".moe.gate_proj.weight") or
-                std.mem.endsWith(u8, key, ".moe.up_proj.weight") or
-                std.mem.endsWith(u8, key, ".moe.down_proj.weight")),
         .quantized_split => std.mem.startsWith(u8, key, AFFINE_PREFIX) and
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
         .trellis_k4 => (std.mem.startsWith(u8, key, "language_model.model.layers.") or
@@ -505,54 +492,6 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
         .mxfp4_w123 => parseW123Key(key) == .valid,
         .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => std.mem.startsWith(u8, key, "layers.") and std.mem.indexOf(u8, key, ".experts.") != null,
     };
-}
-
-fn splitBf16BankComplete(map: WeightMap, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
-    if (layers == 0 or moe_end > layers or first_moe_layer >= moe_end) return false;
-    var buf: [192]u8 = undefined;
-    for (first_moe_layer..moe_end) |layer_usize| {
-        const layer: u16 = @intCast(layer_usize);
-        for ([_]Projection{ .gate, .up, .down }) |projection| {
-            const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
-            if (!stringAt(map, key)) return false;
-        }
-    }
-    for (0..first_moe_layer) |layer_usize| {
-        const layer: u16 = @intCast(layer_usize);
-        for ([_]Projection{ .gate, .up, .down }) |projection| {
-            const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
-            if (map.contains(key)) return false;
-        }
-    }
-    for (moe_end..layers) |layer_usize| {
-        const layer: u16 = @intCast(layer_usize);
-        for ([_]Projection{ .gate, .up, .down }) |projection| {
-            const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
-            if (map.contains(key)) return false;
-        }
-    }
-    return true;
-}
-
-fn hasAnySplitBf16Key(map: WeightMap) bool {
-    var it = map.iterator();
-    while (it.next()) |entry| {
-        if (isRoutedExpertKey(.bf16_split, entry.key)) return true;
-    }
-    return false;
-}
-
-fn hasStrayTrellisOutsideRange(map: WeightMap, prefix: []const u8, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
-    var it = map.iterator();
-    while (it.next()) |entry| {
-        const key = entry.key;
-        if (!std.mem.startsWith(u8, key, prefix)) continue;
-        const at = std.mem.indexOf(u8, key, ".mlp.switch_mlp.") orelse continue;
-        _ = gl.Name.parse(key[at + ".mlp.switch_mlp.".len ..]) catch continue;
-        const layer = decimalU16(key[prefix.len..at]) orelse continue;
-        if (layer < first_moe_layer or (layer >= moe_end and layer < layers)) return true;
-    }
-    return false;
 }
 
 fn mxfp4BankCompleteFromFirst(map: WeightMap, layers: u16, first_moe_layer: u16) bool {
@@ -859,7 +798,7 @@ fn layoutOfWeightMapRange(model_type: []const u8, map: WeightMap, layers: u16, f
 
 /// Resolves a checkpoint's routed-expert `Layout` from its weight map for a given `ExpertSource` capability
 /// and active MoE layer span `[first_moe_layer .. last_moe_layer_excl orelse layers)`.
-pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
+pub fn layoutOfWeightMapForSource(source: arch_meta.ExpertSource, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
     if (source == .none) return null;
     const moe_end = last_moe_layer_excl orelse layers;
     if (moe_end > layers) return null;
@@ -900,16 +839,6 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
             if (!map.contains(key)) return null;
         };
         return .bf16_fused;
-    }
-    if (source == .split_bf16_banks) {
-        // An STQ pack's trellis banks under `model.layers.`, or three separate 3D BF16 banks per routed layer.
-        if (trellisBankCompleteAny(map, TRELLIS_PREFIXES[1], first_moe_layer, moe_end)) {
-            if (hasAnySplitBf16Key(map) or hasStrayTrellisOutsideRange(map, TRELLIS_PREFIXES[1], layers, first_moe_layer, moe_end)) return null;
-            return .trellis_k4;
-        }
-        if (!splitBf16BankComplete(map, layers, first_moe_layer, moe_end)) return null;
-        if (hasAnyTrellisKeyAny(map)) return null;
-        return .bf16_split;
     }
     if (source == .mxfp4_w12) {
         return detectW12Layout(map);
@@ -1159,7 +1088,7 @@ pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const
     return bytes;
 }
 
-const Pair1Layer = struct {
+pub const Pair1Layer = struct {
     sizes: [7]u64 = @splat(0),
     layout: @import("pair1_slots.zig").Layer = .{},
 };
@@ -1300,7 +1229,7 @@ pub const QuantStore = struct {
     }
 
     pub fn componentPresent(self: *const QuantStore, c: Component) bool {
-        if (self.layout == .bf16_individual or self.layout == .bf16_split) return partOf(c) == .weight;
+        if (self.layout == .bf16_individual) return partOf(c) == .weight;
         if (self.layout == .fp8_individual) return partOf(c) != .biases;
         return !isMxfp4Layout(self.layout) or partOf(c) != .biases;
     }
@@ -1465,8 +1394,6 @@ pub const QuantStore = struct {
 
         if (chosen == .bf16_individual or chosen == .fp8_individual) {
             try populateBf16IndividualStore(allocator, catalog, &files_list, &store, open_fds);
-        } else if (chosen == .bf16_split) {
-            try populateBf16SplitStore(allocator, catalog, &files_list, &store, open_fds);
         } else if (chosen == .mxfp4_individual or chosen == .mxfp4_w123) {
             try populateMxfp4IndividualStore(allocator, catalog, &files_list, &store, open_fds);
         } else {
@@ -1574,7 +1501,7 @@ pub const QuantStore = struct {
             if (!metadata_ready) return error.MissingExpertTensor;
         }
         for ([_]Projection{ .gate, .up, .down }) |p| {
-            if (chosen == .trellis_k4 or chosen == .bf16_individual or chosen == .bf16_split or chosen == .fp8_individual) continue;
+            if (chosen == .trellis_k4 or chosen == .bf16_individual or chosen == .fp8_individual) continue;
             const in_dim: u64 = if (p == .down) geometry.intermediate else geometry.hidden;
             const out_rows: u64 = if (p == .down) geometry.hidden else geometry.intermediate;
             const w = weightOf(p);
@@ -1662,7 +1589,6 @@ fn validateStoreGeometry(geometry: Geometry, chosen: Layout) !void {
     if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0 or
         moe_end > geometry.layers or geometry.first_moe_layer > moe_end)
         return error.InvalidExpertGeometry;
-    if (chosen == .bf16_split and moeLayerCount(geometry) == 0) return error.InvalidExpertGeometry;
     if (isMxfp4Layout(chosen) and
         ((geometry.first_moe_layer == 0 and chosen != .mxfp4_w123) or moeLayerCount(geometry) == 0))
         return error.Mxfp4DensePrefixMismatch;
@@ -1672,60 +1598,6 @@ fn validateStoreGeometry(geometry: Geometry, chosen: Layout) !void {
         if (d.n != geometry.drop_n or d.first_layer != geometry.first_moe_layer or d.rows.len != moeLayerCount(geometry) or geometry.drop_n >= geometry.experts)
             return error.ExpertDropListMismatch;
     } else if (geometry.drop != null) return error.ExpertDropListMismatch;
-}
-
-fn populateBf16SplitStore(
-    allocator: std.mem.Allocator,
-    catalog: *const CheckpointCatalog,
-    files: *std.ArrayList(SourceFile),
-    store: *QuantStore,
-    open_fds: bool,
-) !void {
-    const g = store.geometry;
-    const moe_end = g.moeEnd();
-    if (moe_end > g.layers or g.first_moe_layer >= moe_end) return error.InvalidExpertGeometry;
-    var key_buf: [192]u8 = undefined;
-    // Dense prefix and trailing dense layers must not carry routed banks.
-    for (0..g.layers) |layer_usize| {
-        const layer: u16 = @intCast(layer_usize);
-        if (g.isMoeLayer(layer)) continue;
-        for ([_]Projection{ .gate, .up, .down }) |projection| {
-            const key = splitBf16TensorKey(&key_buf, layer, projection) catch return error.InvalidExpertGeometry;
-            if (catalog.weight_map.get(key) != null) return error.ExpertLayerOutOfRange;
-        }
-    }
-    for (g.first_moe_layer..moe_end) |layer_usize| {
-        const layer: u16 = @intCast(layer_usize);
-        for ([_]Projection{ .gate, .up, .down }) |projection| {
-            const rows: u32 = if (projection == .down) g.hidden else g.intermediate;
-            const cols: u32 = if (projection == .down) g.intermediate else g.hidden;
-            const key = splitBf16TensorKey(&key_buf, layer, projection) catch return error.InvalidExpertGeometry;
-            const shard_name = catalog.weight_map.get(key) orelse return error.MissingExpertTensor;
-            const file = try openSource(allocator, files, catalog, shard_name, open_fds);
-            const region = try catalogTensorRegion(catalog, shard_name, key);
-            const per_expert = std.math.mul(u64, std.math.mul(u64, rows, cols) catch return error.InvalidExpertGeometry, 2) catch return error.InvalidExpertGeometry;
-            const expected_bytes = std.math.mul(u64, g.experts, per_expert) catch return error.InvalidExpertGeometry;
-            if (region.dtype != .bf16 or region.rank != 3 or
-                region.shape[0] != g.experts or region.shape[1] != rows or region.shape[2] != cols or
-                region.tensor_bytes != expected_bytes)
-                return error.InvalidExpertTensor;
-            const c = weightOf(projection);
-            const ci = @backingInt(c);
-            store.rows[ci] = rows;
-            store.cols[ci] = cols;
-            store.dtypes[ci] = .bf16;
-            store.slot_bytes[ci] = per_expert;
-            const base = std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor;
-            for (0..g.experts) |expert_usize| {
-                const expert: u16 = @intCast(expert_usize);
-                store.spans[store.sourceIndex(layer, expert, c)] = .{
-                    .file = file,
-                    .offset = std.math.add(u64, base, @as(u64, expert) * per_expert) catch return error.InvalidExpertTensor,
-                    .len = per_expert,
-                };
-            }
-        }
-    }
 }
 
 pub const tileOrderOfMap = pack.tileOrderOfMap;
@@ -2338,73 +2210,6 @@ test "streamingLayoutOfDir names the layout of a supported arch and refuses any 
     try expectError(error.InvalidSafetensorsIndex, streamingLayoutOfDir(t.allocator, t.io, "qwen4_exp", path, 1, 0));
 }
 
-/// Writes a synthetic three-bank BF16 checkpoint (`model.layers.{L}.moe.{gate,up,down}_proj.weight`)
-/// for MoE layers `[first_moe_layer .. moeEnd())`, leaving dense prefix and trailing dense layers empty.
-pub fn writeTinyBf16SplitCheckpoint(
-    allocator: std.mem.Allocator,
-    dir: std.Io.Dir,
-    geometry: Geometry,
-) ![]u8 {
-    const moe_end = geometry.moeEnd();
-    if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0 or
-        moe_end > geometry.layers or geometry.first_moe_layer >= moe_end)
-        return error.InvalidExpertGeometry;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const Plan = struct { offset: u64, len: u64, tag: usize };
-    var plans: std.ArrayList(Plan) = .empty;
-    defer plans.deinit(allocator);
-    var header: std.ArrayList(u8) = .empty;
-    defer header.deinit(allocator);
-    var index: std.ArrayList(u8) = .empty;
-    defer index.deinit(allocator);
-    try header.append(allocator, '{');
-    try index.appendSlice(allocator, "{\"weight_map\":{");
-
-    var payload_len: u64 = 0;
-    var key_buf: [192]u8 = undefined;
-    var entry_count: usize = 0;
-    for (geometry.first_moe_layer..moe_end) |layer_usize| {
-        const layer: u16 = @intCast(layer_usize);
-        for ([_]Projection{ .gate, .up, .down }) |projection| {
-            const rows: u64 = if (projection == .down) geometry.hidden else geometry.intermediate;
-            const cols: u64 = if (projection == .down) geometry.intermediate else geometry.hidden;
-            const len = std.math.mul(u64, std.math.mul(u64, geometry.experts, rows * cols) catch return error.InvalidExpertGeometry, 2) catch return error.InvalidExpertGeometry;
-            const key = try splitBf16TensorKey(&key_buf, layer, projection);
-            const sep: []const u8 = if (entry_count == 0) "" else ",";
-            const entry = try std.fmt.allocPrint(
-                allocator,
-                "{s}\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}",
-                .{ sep, key, geometry.experts, rows, cols, payload_len, payload_len + len },
-            );
-            defer allocator.free(entry);
-            try header.appendSlice(allocator, entry);
-            const mapping = try std.fmt.allocPrint(allocator, "{s}\"{s}\":\"bf16-split.safetensors\"", .{ sep, key });
-            defer allocator.free(mapping);
-            try index.appendSlice(allocator, mapping);
-            try plans.append(allocator, .{ .offset = payload_len, .len = len, .tag = layer_usize * 11 + @as(usize, @backingInt(projection)) * 3 + 1 });
-            payload_len = std.math.add(u64, payload_len, len) catch return error.InvalidExpertGeometry;
-            entry_count += 1;
-        }
-    }
-    try header.append(allocator, '}');
-    try index.appendSlice(allocator, "}}");
-
-    const payload_size: usize = std.math.cast(usize, payload_len) orelse return error.InvalidExpertGeometry;
-    const total_size = std.math.add(usize, 8 + header.items.len, payload_size) catch return error.InvalidExpertGeometry;
-    const file_bytes = try allocator.alloc(u8, total_size);
-    errdefer allocator.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
-    @memcpy(file_bytes[8..][0..header.items.len], header.items);
-    const payload = file_bytes[8 + header.items.len ..];
-    for (plans.items) |plan| {
-        const out = payload[@intCast(plan.offset)..][0..@intCast(plan.len)];
-        for (out, 0..) |*byte, j| byte.* = @truncate(j * 13 + plan.tag * 37 + 0x5B);
-    }
-    try dir.writeFile(io, .{ .sub_path = "bf16-split.safetensors", .data = file_bytes });
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
-    return file_bytes;
-}
-
 test "Geometry moeEnd, isMoeLayer, and moeLayerCount skip dense prefix and trailing dense layers" {
     const t = std.testing;
     const default_geo = Geometry{ .layers = 48, .experts = 256, .hidden = 4096, .intermediate = 2048, .first_moe_layer = 1 };
@@ -2438,104 +2243,6 @@ test "Geometry moeEnd, isMoeLayer, and moeLayerCount skip dense prefix and trail
     try t.expectEqual(@as(u16, 0), moeLayerCount(oob_geo));
 }
 
-test "bf16_split detection, trailing dense layer skipping, exact billing, and span readback" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    // 6 layers: dense prefix 0..1, MoE 2..4, trailing dense 5.
-    const geometry = Geometry{
-        .layers = 6,
-        .experts = 4,
-        .hidden = 32,
-        .intermediate = 16,
-        .first_moe_layer = 2,
-        .last_moe_layer_excl = 5,
-    };
-    const raw_file = try writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, geometry);
-    defer t.allocator.free(raw_file);
-    const index_raw = try tmp.dir.readFileAlloc(t.io, "model.safetensors.index.json", t.allocator, .limited(1 << 20));
-    defer t.allocator.free(index_raw);
-
-    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, index_raw, .{});
-    defer parsed.deinit();
-    const map = parsed.value.object.get("weight_map").?.object;
-
-    try t.expectEqual(Layout.bf16_split, layoutOfWeightMapForSource(.split_bf16_banks, WeightMap.fromJson(&map), 6, 2, 5).?);
-    // Requiring layer 5 as MoE fails because trailing dense layer 5 has no routed bank.
-    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, WeightMap.fromJson(&map), 6, 2, null) == null);
-    // Other sources never claim split_bf16_banks keys.
-    try t.expect(layoutOfWeightMapForSource(.fused_banks, WeightMap.fromJson(&map), 6, 2, 5) == null);
-
-    // Key predicate matches only routed 3D banks, never router or dense MLP keys.
-    try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.gate_proj.weight"));
-    try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.up_proj.weight"));
-    try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.down_proj.weight"));
-    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.3.moe.gate.weight"));
-    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.3.moe.router_bias"));
-    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.0.mlp.gate_proj.weight"));
-    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.3.share_expert.gate_proj.weight"));
-
-    // Stray routed bank on trailing dense layer 5 is rejected.
-    const stray_json = try std.fmt.allocPrint(t.allocator, "{s},\"model.layers.5.moe.gate_proj.weight\":\"bf16-split.safetensors\"}}}}", .{index_raw[0 .. index_raw.len - 2]});
-    defer t.allocator.free(stray_json);
-    const stray_parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, stray_json, .{});
-    defer stray_parsed.deinit();
-    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, WeightMap.fromJson(&stray_parsed.value.object.get("weight_map").?.object), 6, 2, 5) == null);
-
-    // Open QuantStore and verify exact metadata, active layer range, billing, and byte readback.
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-    var store = try QuantStore.openForLayout(t.allocator, path, geometry, .bf16_split);
-    defer store.deinit();
-
-    try t.expectEqual(Layout.bf16_split, store.layout);
-    try t.expect(!store.hasExpertLayer(0));
-    try t.expect(!store.hasExpertLayer(1));
-    try t.expect(store.hasExpertLayer(2));
-    try t.expect(store.hasExpertLayer(4));
-    try t.expect(!store.hasExpertLayer(5));
-
-    try t.expect(store.componentPresent(.gate_w));
-    try t.expect(store.componentPresent(.up_w));
-    try t.expect(store.componentPresent(.down_w));
-    try t.expect(!store.componentPresent(.gate_s));
-    try t.expect(!store.componentPresent(.gate_b));
-    try t.expect(!store.componentPresent(.up_s));
-    try t.expect(!store.componentPresent(.down_b));
-
-    const expected_proj: u64 = 16 * 32 * 2;
-    try t.expectEqual(expected_proj, store.slotBytes(.gate_w));
-    try t.expectEqual(expected_proj, store.slotBytes(.up_w));
-    try t.expectEqual(expected_proj, store.slotBytes(.down_w));
-    try t.expectEqual(@as(u64, 3 * expected_proj), store.expertBytes());
-    try t.expectEqual(@as(u32, 16), store.rowsOf(.gate_w));
-    try t.expectEqual(@as(u32, 32), store.colsOf(.gate_w));
-    try t.expectEqual(@as(u32, 32), store.rowsOf(.down_w));
-    try t.expectEqual(@as(u32, 16), store.colsOf(.down_w));
-    try t.expectEqual(io_mod.Dtype.bf16, store.dtypeOf(.gate_w));
-    try t.expectEqual(io_mod.Dtype.bf16, store.dtypeOf(.up_w));
-    try t.expectEqual(io_mod.Dtype.bf16, store.dtypeOf(.down_w));
-
-    const buf = try t.allocator.alloc(u8, @intCast(store.expertBytes()));
-    defer t.allocator.free(buf);
-    try expectError(error.ExpertLayerAbsent, store.readExpert(0, 0, buf));
-    try expectError(error.ExpertLayerAbsent, store.readExpert(5, 0, buf));
-    for ([_]u16{ 2, 3, 4 }) |layer| {
-        for (0..geometry.experts) |e_usize| {
-            const e: u16 = @intCast(e_usize);
-            try store.readExpert(layer, e, buf);
-            var at: usize = 0;
-            for ([_]Component{ .gate_w, .up_w, .down_w }) |c| {
-                const s = store.span(layer, e, c);
-                const len: usize = @intCast(s.len);
-                try t.expectEqualSlices(u8, raw_file[@intCast(s.offset)..][0..len], buf[at..][0..len]);
-                at += len;
-            }
-            try t.expectEqual(buf.len, at);
-        }
-    }
-}
-
 pub fn testPair1Markers() !void {
     const t = std.testing;
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -2552,52 +2259,4 @@ pub fn testPair1Markers() !void {
     _ = map.remove("layers.13.experts.offsets");
     try map.put(t.allocator, "layers.13.router_biases", "s");
     try t.expectEqual(null, detectW12Layout(wm));
-}
-
-test "bf16_split byte billing and trailing dense layer planning" {
-    const t = std.testing;
-    const ep = @import("expert_plan.zig");
-
-    // 92 layers: dense 0..2 and trailing dense 91 -> 88 routed layers, 36 MiB per expert.
-    const release_geo = Geometry{
-        .layers = 92,
-        .experts = 352,
-        .hidden = 4096,
-        .intermediate = 1536,
-        .first_moe_layer = 3,
-        .last_moe_layer_excl = 91,
-    };
-    const per_release = try ep.expertBytes(2 * release_geo.intermediate, release_geo.hidden, release_geo.intermediate);
-    try t.expectEqual(@as(u64, 36 * 1024 * 1024), per_release);
-    try t.expectEqual(@as(u16, 88), ep.moeLayerCount(release_geo));
-    const plan_release = try ep.cachePlanBytesForGeometry(88 * 16 * per_release, release_geo, per_release);
-    try t.expectEqual(@as(u16, 16), plan_release.slots_per_layer);
-    try t.expectEqual(@as(u64, 88 * 16 * per_release), plan_release.cache_bytes);
-    try t.expectEqual(@as(u64, 352 * per_release), plan_release.workspace_bytes);
-
-    // End-to-end catalog and directory billing on a tiny bf16_split checkpoint with dense prefix + trailing dense.
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const tiny_geo = Geometry{
-        .layers = 5,
-        .experts = 4,
-        .hidden = 32,
-        .intermediate = 16,
-        .first_moe_layer = 1,
-        .last_moe_layer_excl = 4,
-    };
-    const raw = try writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, tiny_geo);
-    defer t.allocator.free(raw);
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-
-    var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
-    defer cat.deinit();
-    const bill_cat = try ep.expertBillFromCatalog(t.allocator, &cat, tiny_geo, .bf16_split);
-    const bill_dir = try ep.expertBillFor(t.allocator, path, tiny_geo, .bf16_split);
-    const expected_bytes: u64 = 3 * 16 * 32 * 2;
-    try t.expectEqual(expected_bytes, bill_cat.expert_bytes);
-    try t.expectEqual(expected_bytes, bill_dir.expert_bytes);
-    try t.expectEqual(@as(u8, 1), bill_cat.shape.union_sets);
-    try t.expectEqual(@as(u16, 3), ep.moeLayerCount(tiny_geo));
 }

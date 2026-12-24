@@ -50,10 +50,9 @@
 //! native Zig safetensors reads land directly into Cooler Metal buffers or MLX arrays.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
-const trunk = @import("trunk.zig");
-const prefix_arch = @import("arch/prefix_aux.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const prefix_vtable = @import("arch/prefix_vtable.zig");
 const io_util = @import("io_util.zig");
 const disk_writer = @import("kv_disk_writer.zig");
 const write_stats = @import("disk_write_stats.zig");
@@ -64,7 +63,6 @@ const kv_disk_types = @import("kv_disk_types.zig");
 const kv_disk_restore = @import("kv_disk_restore.zig");
 const kv_disk_persist = @import("kv_disk_persist.zig");
 const kv_disk_index = @import("kv_disk_index.zig");
-const kv_disk_helpers_test = @import("kv_disk_cache_fixtures_test.zig");
 
 pub const MIN_DISK_ADVANTAGE_TOKENS = kv_disk_types.MIN_DISK_ADVANTAGE_TOKENS;
 pub const MIN_PERSIST_TOKENS = kv_disk_types.MIN_PERSIST_TOKENS;
@@ -134,7 +132,7 @@ pub const DiskTier = struct {
     ssd_first: bool = false,
     /// Checkpoint-retention policy for the persisted position set, mirrored from
     /// `HotPrefixCache.cp_thin`. The default is the previous behaviour (keep the highest N).
-    cp_thin: trunk.ThinPolicy = .oldest,
+    cp_thin: ssm_cache.ThinPolicy = .oldest,
     /// How many checkpoint positions one entry may keep on disk; the default is the previous cap.
     ssm_max_per_entry: usize = SSM_DISK_MAX_PER_ENTRY_LEGACY,
     /// Set by an arch whose restore points carry rows that grow with the prompt; null stores every point whole.
@@ -367,7 +365,7 @@ pub const DiskTier = struct {
     /// held, after waiting for its file to leave the writer: staged for entry `id`, the file is the
     /// restore point from then on. A checkpoint the tier did not take, or whose write failed, is not
     /// a restore point (the failure poisons the entry on the next commit) and its state is not kept.
-    pub fn settleCheckpoints(self: *DiskTier, id: ?u64, cps: []trunk.SSMCheckpoint) void {
+    pub fn settleCheckpoints(self: *DiskTier, id: ?u64, cps: []ssm_cache.SSMCheckpoint) void {
         var newest: ?usize = null;
         for (cps, 0..) |*cp, i| {
             if (!cp.isReleased()) newest = i;
@@ -518,8 +516,8 @@ pub const DiskTier = struct {
     }
 
     const index_ops = kv_disk_index.Ops(DiskTier);
-    const restore_ops = kv_disk_restore.Ops(DiskTier, prefix_arch);
-    const persist_ops = kv_disk_persist.Ops(DiskTier, prefix_arch, chunkShareEnabled);
+    const restore_ops = kv_disk_restore.Ops(DiskTier, prefix_vtable);
+    const persist_ops = kv_disk_persist.Ops(DiskTier, prefix_vtable, chunkShareEnabled);
 
     // ── Lookup & Restore (kv_disk_restore.zig) ──
     pub const bestMatch = restore_ops.bestMatch;
@@ -734,23 +732,22 @@ pub const DiskTier = struct {
     pub const KvpPins = kv_disk_index.KvpPins;
     pub const KvpError = kv_disk_index.KvpError;
 
-    pub const linkInheritedQsa = prefix_arch.disk.linkInheritedQsa;
-    pub const loadQsaHistoryFile = prefix_arch.disk.loadQsaHistoryFile;
-    pub const newestQsaCheckpoint = prefix_arch.disk.newestQsaCheckpoint;
-    pub const persistQsaHistory = prefix_arch.disk.persistQsaHistory;
-    pub const qsaHistoryRowsOf = prefix_arch.disk.qsaHistoryRowsOf;
-    pub const writeQsaHistoryFile = prefix_arch.disk.writeQsaHistoryFile;
+    pub const linkInheritedQsa = prefix_vtable.disk.linkInheritedQsa;
+    pub const loadQsaHistoryFile = prefix_vtable.disk.loadQsaHistoryFile;
+    pub const newestQsaCheckpoint = prefix_vtable.disk.newestQsaCheckpoint;
+    pub const persistQsaHistory = prefix_vtable.disk.persistQsaHistory;
+    pub const qsaHistoryRowsOf = prefix_vtable.disk.qsaHistoryRowsOf;
+    pub const writeQsaHistoryFile = prefix_vtable.disk.writeQsaHistoryFile;
 };
 
 pub const nonChunkBytes = kv_disk_types.nonChunkBytes;
 pub const clampAdd = kv_disk_types.clampAdd;
 pub const commonPrefixLen = kv_disk_types.commonPrefixLen;
 
+const kv_cells = @import("kv_cache_io_cells.zig");
 /// Test seam: false makes every commit write all its chunks instead of hard-linking a donor's.
-pub const SharedState = struct {
-    chunk_share_override: ?bool = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "kv_disk_cache_state", .{});
+pub const SharedState = kv_cells.KvDiskCacheSharedState;
+pub const state_cell = kv_cells.kv_disk_cache_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -767,17 +764,6 @@ pub fn fileSize(io: std.Io, abs_path: []const u8) ?u64 {
 }
 
 pub const readFileAlloc = kv_disk_fs.readFileAlloc;
-
-
-// ── Shared test helper re-exports (kv_disk_helpers_test.zig) ──
-pub const fillCache = kv_disk_helpers_test.fillCache;
-pub const cacheValueAt = kv_disk_helpers_test.cacheValueAt;
-pub const tmpRoot = kv_disk_helpers_test.tmpRoot;
-pub const makeArange = kv_disk_helpers_test.makeArange;
-pub const ssmArrVal = kv_disk_helpers_test.ssmArrVal;
-pub const buildHybridEntries = kv_disk_helpers_test.buildHybridEntries;
-pub const freeHybridEntries = kv_disk_helpers_test.freeHybridEntries;
-pub const chunkShareTokens = kv_disk_helpers_test.chunkShareTokens;
 
 pub var test_evict_tier: ?*DiskTier = null;
 pub var test_evict_id: ?u64 = null;

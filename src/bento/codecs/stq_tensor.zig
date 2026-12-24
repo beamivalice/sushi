@@ -818,9 +818,12 @@ pub fn quantizeMatrixIdentity(
         }
     };
 
+    const do_refit = quantize.svhRefitEnabled();
+    const recon_tiles: ?[]f32 = if (do_refit) try allocator.alloc(f32, n_tiles * encode.tile_len) else null;
+    defer if (recon_tiles) |rt| allocator.free(rt);
     const packed_out = try allocator.alloc(u16, n_tiles * rate.n);
     errdefer allocator.free(packed_out);
-    try metal_search.encodeTiles(allocator, rate, dec, tiles, packed_out, null, pin_pass);
+    try metal_search.encodeTiles(allocator, rate, dec, tiles, packed_out, recon_tiles, pin_pass);
 
     const suh = try allocator.alloc(u16, pad_in);
     errdefer allocator.free(suh);
@@ -829,6 +832,21 @@ pub fn quantizeMatrixIdentity(
     const svh = try allocator.alloc(u16, pad_out);
     errdefer allocator.free(svh);
     format.f32SliceToF16Bits(reg.svh, svh);
+
+    if (recon_tiles) |rt| {
+        const rec = try allocator.alloc(f32, pad_in * pad_out);
+        defer allocator.free(rec);
+        for (0..it) |tk| for (0..ot) |tn| {
+            const src = rt[(tk * ot + tn) * encode.tile_len ..][0..encode.tile_len];
+            for (0..16) |r| {
+                @memcpy(rec[(tk * 16 + r) * pad_out + tn * 16 ..][0..16], src[r * 16 ..][0..16]);
+            }
+        };
+        const q_base = try allocator.alloc(f32, pad_in * pad_out);
+        defer allocator.free(q_base);
+        try quantize.reconstructQBaseInto(q_base, rec, suh, pad_in, pad_out);
+        _ = try quantize.refitSvhIdentity(w_pad, q_base, pad_in, pad_out, svh);
+    }
 
     return .{ .packed_out = packed_out, .suh = suh, .svh = svh, .g = g };
 }
@@ -2645,4 +2663,29 @@ test "pair1 window rules preserve mixed policy with explicit table" {
     const down = try resolveRuleSpec(recipe.rules[1], gate.rate, gate.dec);
     try t.expectEqual(format.Window.w16, gate.dec.window.effectiveForRate(gate.rate));
     try t.expectEqual(format.Window.w18, down.dec.window.effectiveForRate(down.rate));
+}
+
+test "stq_tensor: CabiSink adapter/bridge uses callconv(.c) and round-trips report lines" {
+    const t = std.testing;
+    const sink_mod = @import("../core/sink.zig");
+    comptime {
+        const write_fn = @typeInfo(@typeInfo(@FieldType(sink_mod.CabiSink, "write")).pointer.child).@"fn";
+        try t.expectEqual(std.builtin.CallingConvention.c, write_fn.attrs.@"callconv");
+    }
+    const Rec = struct {
+        buf: [64]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[0..line.len], line);
+            self.len = line.len;
+        }
+    };
+    var rec = Rec{};
+    var adapter = sink_mod.Adapter{};
+    const cabi = adapter.bind(.{ .ctx = &rec, .write = Rec.write });
+    var bridge = sink_mod.Bridge{};
+    const local = bridge.bind(cabi).?;
+    local.write(local.ctx, "quantized 16 tensors");
+    try t.expectEqualStrings("quantized 16 tensors", rec.buf[0..rec.len]);
 }

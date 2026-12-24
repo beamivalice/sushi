@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const cells = @import("expert_io_tp_cells.zig");
 const expert_stats = @import("expert_stats.zig");
 const mlx = @import("tensor.zig");
 const tp = @import("tp.zig");
@@ -7,7 +7,7 @@ const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const bias_auto_mod = @import("expert_stream/bias_auto.zig");
 const io_mod = @import("expert_io.zig");
-pub const quant = @import("expert_quant.zig");
+pub const quant = @import("expert_store.zig");
 const plan_mod = @import("expert_plan.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_usage = @import("expert_usage.zig");
@@ -95,10 +95,8 @@ pub const Options = struct {
 
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
 /// them in use (`gpu_mem.lentBytes`). Written only by `Engine.publishLent`.
-pub const SharedState = struct {
-    _reserved: u8 = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "expert_stream_state", .{});
+pub const SharedState = cells.ExpertStreamSharedState;
+pub const state_cell = cells.expert_stream_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -815,6 +813,11 @@ pub const Engine = struct {
         return n;
     }
 
+    pub fn setIoPoolJobHookForTest(self: *Engine, hook: ?*const anyopaque) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        self.io_pool.?.job_hook = if (hook) |p| @ptrCast(@alignCast(p)) else null;
+    }
+
     pub fn noteExpertCompute(self: *Engine, layer: u16, nanoseconds: u64) void {
         if (layer < self.layers.len) self.layers[layer].stats.compute_ns += nanoseconds;
     }
@@ -1251,6 +1254,28 @@ pub const Engine = struct {
 
     pub fn warmCache(self: *Engine) !void {
         return bulk_ops.warmCache(self);
+    }
+
+    pub fn logPrefetchStats(self: *const Engine) void {
+        if (self.prefetcher) |pf| {
+            log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped, {d} stale-dropped, {d} detached, {d} fast-hit, {d} joined [{d} parked]) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), pf.jobs_stale_dropped.load(.monotonic), pf.claims_detached_encode.load(.monotonic), pf.claims_fast_hit.load(.monotonic), pf.claims_hit_inflight.load(.monotonic), pf.claims_parked_harvest.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
+        }
+    }
+
+    pub fn stopPrefetcher(self: *Engine) void {
+        if (self.prefetcher) |pf| {
+            pf.stop();
+            self.prefetcher = null;
+        }
+    }
+
+    pub fn setPrefetchCredit(self: *Engine, credit: PrefetchCredit) void {
+        if (self.prefetcher) |pf| {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            pf.mu.lockUncancelable(io);
+            pf.credit = credit;
+            pf.mu.unlock(io);
+        }
     }
 
     pub fn poolBytes(self: *const Engine, li: u16) u64 {

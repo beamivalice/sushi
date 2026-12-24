@@ -1,6 +1,6 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", step5_vl: "Step-5", mistral5: "Mistral 5" };
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", mistral5: "Mistral 5" };
 // A word the family has no level for (Qwen high/max, Qwen4 medium/max) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
@@ -398,9 +398,9 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Caps weights + expert cache independently of KV cache and prefill chunks (--weight-budget-gb). Must be ≤ Memory budget when both are set.", "weight & expert cache budget"],
     ssd_budget_gb: ["SSD weight budget (GiB, legacy alias)", "Legacy whole-GiB alias for Weight budget (GiB). Cannot be combined with weight_budget_gb; migrate to Weight budget (GiB) for decimal precision.", "--ssd-budget-gb",
       "Legacy alias for Weight budget (GiB) (--weight-budget-gb). Composes with Memory budget (GiB), but cannot be set alongside weight_budget_gb.", "weight & expert cache budget (legacy alias)"],
-    engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB). Qwen follows available RAM.", "--engram-cache-rows",
+    engram_cache_rows: ["Engram rows per table", "Auto uses 4M rows on >=256 GiB DeepSeek (2.2 GB), 1M below (0.57 GB). Qwen follows available RAM.", "--engram-cache-rows",
       "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
-    engram_resident_scales: ["Keep Engram scales in RAM", "Auto and Off read scales from SSD. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
+    engram_resident_scales: ["Keep Engram scales in RAM", "Auto keeps scales in RAM on >=256 GiB DeepSeek and reads from SSD below 256 GiB. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
       "On adds a separate scale buffer and removes inline scales from cached rows. Reload to apply.", "Engram e8m0 scales"],
     ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed. 0 turns it off.", "--ssd-prefetch",
       "Reading ahead can speed up a model that runs partly from the SSD. 0 (off) is the default.", "expert prefetch"],
@@ -416,7 +416,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
     top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
       "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max, Auto) automatically calibrates per layer from router confidence on supported models (DeepSeek, Qwen, Mistral 5); Auto walks the target mean from live decode hit rates, and switching levels reuses the cached ratios instantaneously. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],

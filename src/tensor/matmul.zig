@@ -4,7 +4,7 @@
 //! ported.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const plan_api = @import("plan/plan_api.zig");
@@ -117,15 +117,30 @@ pub fn gpu() Error!Gpu {
 /// In a test: override for `tf32_known`.
 pub var mlx_tf32_for_test: ?bool = null;
 
+pub const TestPtrs = struct {
+    tf32_known: *?bool,
+    mlx_tf32_for_test: *?bool,
+};
+
+pub fn testPtrs() TestPtrs {
+    comptime std.debug.assert(build_options.test_seams);
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(testPtrs);
+        return uc.callTyped("sushi_cooler_test_matmul_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
+    return .{ .tf32_known = &tf32_known, .mlx_tf32_for_test = &mlx_tf32_for_test };
+}
+
 pub fn cacheTf32ForTest(v: ?bool) void {
-    tf32_known = v;
+    testPtrs().tf32_known.* = v;
 }
 
 /// Reads TF32 again from `SUSHI_ENABLE_TF32` (legacy `MLX_ENABLE_TF32`).
 /// True when f32 products run on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_rereadTf32", @TypeOf(rereadTf32), .{});
-    tf32_known = if (builtin.is_test and mlx_tf32_for_test != null)
+    tf32_known = if (build_options.test_seams and mlx_tf32_for_test != null)
         mlx_tf32_for_test.?
     else
         tf32EnabledFromEnv();
@@ -1323,7 +1338,7 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
 /// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d,
 /// covering both the `M = 4..64` small-M Split-K NAX regime and the general high-`K` Split-K NAX branch of
 /// `steelPath` for any `M >= 4` (`M <= 3` uses `gemvWide` / `gemv` with zero partials on aligned transposed weights).
-/// Used by static-ledger vision arena estimators (mirrored in host math in `step5_bill`).
+/// Used by static-ledger vision arena estimators.
 pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
     if (m < 4 or n == 0 or k == 0) return 0;
     const big = @max(m, n);

@@ -5,12 +5,12 @@ const mlx = @import("tensor.zig");
 const generate_mod = @import("generate.zig");
 const spec_types = @import("spec_types.zig");
 const spec_dispatch = @import("arch/spec_dispatch.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const metrics_mod = @import("metrics.zig");
 const request_log = @import("request_log.zig");
 const spec_stats = @import("spec_stats.zig");
 const io_util = @import("io_util.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
 const restore_tape_emit = @import("restore_tape_emit.zig");
@@ -19,12 +19,14 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const degenerate = @import("degenerate.zig");
 const testing = std.testing;
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const split = @import("unit_split.zig");
+const scheduler_mod = if (split.call_scheduler_extern) struct {} else @import("module_root").scheduler_backend.scheduler;
+const billing_call = @import("billing/engine_call.zig");
 const token_sink = @import("scheduler/token_sink.zig");
 const Scheduler = scheduler_state.Scheduler;
 const Slot = scheduler_state.Slot;
-const expectOutcomes = scheduler_mod.expectOutcomes;
-const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
+const expectOutcomes = if (split.call_scheduler_extern) void else scheduler_mod.expectOutcomes;
+const publishHotCacheResidency = if (split.call_scheduler_extern) void else scheduler_mod.publishHotCacheResidency;
 const specParadigm = sched_policy.specParadigm;
 
 /// Phase A6: finalize a slot. Commits to hot prefix cache (if applicable)
@@ -554,7 +556,7 @@ pub fn finishSpecAtCleanup(slot: *Slot) void {
 }
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
-    const reason = if (comptime @import("builtin").is_test) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
+    const reason = if (comptime @import("build_options").test_seams) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
     // Hosted narrow ticks inside another model's fill wait must never run prefix commit, native-state release,
     // parked eviction, SSD disk flush, or mlx_clear_cache. Mark the slot deferred so it stops joining further
     // hosted ticks and is finalized cleanly by `cullDecodingWith` in the top-level inference loop.
@@ -585,7 +587,15 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     }
     if (slot.completion_tokens <= 2) logShortGen(slot, reason);
     if (latched == null) logStop(slot, reason);
-    scheduler_mod.finalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+    if (comptime split.call_scheduler_extern) {
+        if (comptime @import("build_options").test_seams) {
+            @import("scheduler_call.zig").testFinalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+        } else {
+            unreachable;
+        }
+    } else {
+        scheduler_mod.finalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+    }
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.
@@ -608,8 +618,12 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             // already has a complete copy to spill into.
             hc.spillIdleEntries(s);
             if (hc.hasDirtyEntries()) sch.live_unflushed.store(true, .release);
-            @import("billing/static_bill.zig").syncParked(slot.model);
-            publishHotCacheResidency(sch);
+            if (comptime split.call_model_load_billing_extern) {
+                billing_call.staticBillSyncParked(slot.model);
+            } else {
+                @import("module_root").model_load_billing_backend.static_bill.syncParked(slot.model);
+            }
+            if (comptime !split.call_scheduler_extern) publishHotCacheResidency(sch);
             logDiskUsage(slot.model);
         }
     }

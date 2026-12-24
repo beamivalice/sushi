@@ -41,7 +41,6 @@ const continuationRequested = chat.continuationRequested;
 const messagesJsonForTest = chat.messagesJsonForTest;
 const EngineCall = chat.EngineCall;
 const answerSeparator = chat.answerSeparator;
-const callOpener = chat.callOpener;
 const callDialect = chat.callDialect;
 const forcedCallText = chat.forcedCallText;
 const synthesizeToolFallbackMessages = chat.synthesizeToolFallbackMessages;
@@ -2400,7 +2399,7 @@ test "loadChatConfig: the checkpoint's own template is read, and a model type wi
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
-    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "step5_vl" }) |model_type| {
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp" }) |model_type| {
         const dir = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ root, model_type });
         defer testing.allocator.free(dir);
         try tmp.dir.createDirPath(io, model_type);
@@ -2698,7 +2697,8 @@ test "chat: Qwen's late-system edit reaches only a Qwen-typed config, never anot
 
 test "chat: the shared Qwen test config places a late system turn as a Qwen load does" {
     const a = testing.allocator;
-    var fixture = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
+    const raw_fixture = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
+    var fixture = @import("text_chat_abi.zig").bitReinterpret(ChatConfig, raw_fixture);
     defer fixture.dropCompiled();
     try testing.expect(fixture.compiled.?.late_system != null);
     const msgs = [_]Message{
@@ -3532,73 +3532,6 @@ test "every role a request may spell reads as a role a template renders" {
     for ([_][]const u8{ "", "narrator", "User", "ipython", "system\n" }) |role| try testing.expect(!isTemplateRole(canonicalRole(role)));
 }
 
-test "reasoningHeader template facts route reasoning_effort directly without affecting other template dialects" {
-    const a = testing.allocator;
-    for ([_][]const u8{
-        @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
-        @embedFile("fixtures/dsv41_chat_template.jinja"),
-        "{%- if enable_thinking %}<think>{%- endif %}",
-    }) |other| {
-        var cfg = ChatConfig{ .allocator = a, .chat_template = other, .bos_token = null, .eos_token = null, .add_bos_token = false };
-        try cfg.compile();
-        defer cfg.dropCompiled();
-        try testing.expect(!asks.reasoningHeader(cfg.facts()));
-    }
-
-    const header_tpl =
-        \\{%- if reasoning_effort is defined %}<|im_start|>system
-        \\Reasoning: {{ reasoning_effort }}
-        \\
-        \\<|im_end|>
-        \\{%- endif -%}
-        \\{%- for m in messages -%}
-        \\{%- if m.role == 'user' %}<|im_start|>user
-        \\{{ m.content }}<|im_end|>
-        \\{%- elif m.role == 'assistant' %}<|im_start|>assistant
-        \\<think>{{ m.reasoning_content or '' }}</think>{{ m.content or '' }}{% if m.tool_calls %}{% for tc in m.tool_calls %}<tool_call>
-        \\<function={{ tc.function.name }}>
-        \\{% for k, v in (tc.function.arguments | fromjson if tc.function.arguments is string else tc.function.arguments) | items %}<parameter={{ k }}>
-        \\{{ v }}
-        \\</parameter>
-        \\{% endfor %}</function>
-        \\</tool_call>{% endfor %}{% endif %}<|im_end|>
-        \\{%- endif -%}{%- endfor -%}
-        \\{%- if add_generation_prompt %}<|im_start|>assistant
-        \\<think>{%- endif -%}
-    ;
-    var cfg = ChatConfig{ .allocator = a, .chat_template = header_tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false };
-    try cfg.compile();
-    defer cfg.dropCompiled();
-    try testing.expect(asks.reasoningHeader(cfg.facts()));
-    try testing.expect(templateConsumesEffort(&cfg));
-    try testing.expect(templateSupportsThinking(&cfg));
-    try testing.expectEqualStrings("<think>", templateThinkOpener(&cfg).?);
-    try testing.expectEqual(@as(?tool_syntax.Dialect, .function_tag), try callDialect(a, &cfg));
-    const opener = (try callOpener(a, &cfg)) orelse return error.TestExpectedOpener;
-    defer a.free(opener);
-    try testing.expectEqualStrings("<tool_call>", opener);
-    var forced = (try forcedCallText(a, &cfg, "f")) orelse return error.TestExpectedForced;
-    defer forced.deinit(a);
-    try testing.expectEqualStrings("", forced.sep);
-    try testing.expectEqualStrings("<tool_call>\n<function=f>\n", forced.call);
-    const sep = (try answerSeparator(a, &cfg)) orelse return error.TestExpectedSep;
-    defer a.free(sep);
-    try testing.expectEqualStrings("", sep);
-
-    const msgs = [_]Message{.{ .role = "user", .content = "hi" }};
-    for ([_]struct { eff: ?[]const u8, want: []const u8 }{
-        .{ .eff = null, .want = "Reasoning: high\n\n" },
-        .{ .eff = "low", .want = "Reasoning: low\n\n" },
-        .{ .eff = "medium", .want = "Reasoning: medium\n\n" },
-        .{ .eff = "high", .want = "Reasoning: high\n\n" },
-    }) |c| {
-        const rendered = try renderChatTemplate(a, &msgs, &cfg, null, null, true, c.eff, false);
-        defer a.free(rendered);
-        try testing.expect(std.mem.indexOf(u8, rendered, c.want) != null);
-        try testing.expect(std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n<think>"));
-    }
-}
-
 test "renderChatTemplate: the Flash-Next template renders its own efforts and thinking-off (hermetic)" {
     // The template answers thinking-off with a CLOSED `<think>\n\n</think>\n\n`
     // and no reasoning-instructions preamble (its effort validation lives INSIDE
@@ -4119,8 +4052,6 @@ test "C12 parity: Compiled TemplateProfile matches asks.* across dialects, empty
         "{% if reasoning_effort == 'xhigh' %}<think>{% endif %}{% for m in messages %}{% if m.role == 'tool' %}{% endif %}{% endfor %}",
         // noThinkWord + preserved_thinking
         "{% if reasoning_effort == 'no_think' %}{% endif %}{% if preserved_thinking %}{% endif %}",
-        // Step-5 reasoningHeader
-        "Reasoning: {{ reasoning_effort }}<think>",
         // Conflicting think openers -> null
         "{% if enable_thinking %}<think>{% else %}<thought>{% endif %}",
     };

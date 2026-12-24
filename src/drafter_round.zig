@@ -1,4 +1,4 @@
-//! The drafter rounds, shared by every arch whose drafter drafts a block (DeepSeek's DSpark, Step-5's MTP-3): a
+//! The drafter rounds, shared by every arch whose drafter drafts a block (e.g. DeepSeek's DSpark): a
 //! block drafted from the pending token, a verify chunk `[t1, drafts]` read through the trunk, the longest prefix of
 //! drafts the trunk agrees with kept, and the model cut back to the kept rows. The arch supplies the model's side as
 //! hooks (`Rounds(A)`):
@@ -11,7 +11,7 @@
 //!   blind-zone PLD disabled).
 const std = @import("std");
 const drafter_rows = @import("drafter_rows.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const generate_mod = @import("generate.zig");
 const spec_commit = @import("spec_commit.zig");
 const spec_commit_core = @import("spec/commit.zig");
@@ -328,7 +328,7 @@ pub fn Rounds(comptime A: type) type {
         pub const drafterEligible = drafter_rows.eligible;
 
         /// Whether non-exact layouts (`fixed_rows != null`) may still gate speculation off via the cost gate
-        /// (running plain 1-row steps when fixed-width rounds lose to plain, e.g. Step-5 BF16 `bf16_split` packs).
+        /// (running plain 1-row steps when fixed-width rounds lose to plain).
         const gate_non_exact: bool = if (@hasDecl(A, "gate_non_exact")) A.gate_non_exact else false;
 
         fn plainAfter(self: *const Generator, fixed_rows: ?usize, steps: u32) bool {
@@ -382,6 +382,7 @@ pub fn Rounds(comptime A: type) type {
             st.plain += 1;
             st.rows_hist[1] += 1;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled(self)) self.verify_rows_hist.record(1, verify_ns);
             observePipelinedPlainTiming(self, verify_ns);
             if (drafterDiag() != .off) log.info("  [drafter-round] ctx={d} rows=1 accepted=0 draft_ms=0.0 verify_ms={d:.1} gate={s} conf={{}}\n", .{
                 ctx_before,
@@ -426,6 +427,11 @@ pub fn Rounds(comptime A: type) type {
                 plainAfter(self, fixed_rows, 1);
             const keep_after_next = !plainAfter(self, fixed_rows, 2) or self.step + 2 >= self.max_tokens or (think_room != null and think_room.? <= 2);
             return drafterPlainPipelineRun(self, allocator, &timer, ctx_before, !can_continue, keep_after_next);
+        }
+
+        fn verifyRowsEnabled(self: *Generator) bool {
+            const stage_env: ?[:0]const u8 = if (comptime @hasDecl(A, "meter_env")) A.meter_env else null;
+            return self.verify_rows_hist.stageEnvEnabled(stage_env);
         }
 
         pub fn meterConfig() RoundMeter.Config {
@@ -677,6 +683,7 @@ pub fn Rounds(comptime A: type) type {
             st.copy_accepted += if (copy_round) accepted else 0;
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled(self)) self.verify_rows_hist.record(rows, verify_ns);
             const epoch_moved = self.epoch_moved;
             self.epoch_moved = false;
             if (diag == .off or diag == .log) {
@@ -685,11 +692,11 @@ pub fn Rounds(comptime A: type) type {
                         return @floatCast(@as(f64, @floatFromInt(ns)) / 1e6);
                     }
                 }.of;
-                const draft_ms: f32 = if (comptime @import("builtin").is_test)
+                const draft_ms: f32 = if (comptime @import("build_options").test_seams)
                     if (self.drafter_timing) |c| (if (block != null) c.draft_ms else 0) else ms(draft_ns)
                 else
                     ms(draft_ns);
-                const verify_ms: f32 = if (comptime @import("builtin").is_test)
+                const verify_ms: f32 = if (comptime @import("build_options").test_seams)
                     if (self.drafter_timing) |c| c.verifyMs(@intCast(rows)) else ms(verify_ns)
                 else
                     ms(verify_ns);
@@ -785,6 +792,7 @@ pub fn Rounds(comptime A: type) type {
             }
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            if (verifyRowsEnabled(self)) self.verify_rows_hist.record(rows, verify_ns);
             const epoch_moved = self.epoch_moved;
             self.epoch_moved = false;
             if (diag == .off or diag == .log) {
@@ -846,7 +854,7 @@ pub fn Rounds(comptime A: type) type {
                 "a forced boundary drains"
             else if (phase != .reasoning and phase != .json_body)
                 "the reasoning protocol is at a channel header"
-            else if (c.token_bytes.bytes.len > vocab)
+            else if (c.token_bytes_len > vocab)
                 "the token table is wider than the vocabulary"
             else
                 null;
@@ -1216,7 +1224,7 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
         pub const max_verify_rows: usize = 4;
         pub const copy_narrow: usize = 4;
         pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,
@@ -1284,6 +1292,7 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
@@ -1370,7 +1379,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
         pub const max_verify_rows: u8 = 16;
         pub const copy_narrow: usize = 8;
         pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,
@@ -1410,7 +1419,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     };
     const R = Rounds(StubAdapter);
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     var gen: Generator = undefined;
@@ -1482,7 +1491,7 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
             conf: []f32,
             pub fn deinit(_: *const @This()) void {}
         };
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const max_verify_rows: u8 = 16;
         pub const diag_env: [:0]const u8 = "SUSHI_TEST_B15_COPY";
         pub const copy_narrow: usize = 8;
@@ -1518,7 +1527,7 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
     };
     const R = Rounds(StubAdapter);
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     var gen: Generator = undefined;
@@ -1584,7 +1593,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
             conf: []f32,
             pub fn deinit(_: *const @This()) void {}
         };
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const max_verify_rows: u8 = 16;
         pub const diag_env: [:0]const u8 = "SUSHI_TEST_B15_EXT_ISOLATE";
         pub const copy_narrow: usize = 10;
@@ -1640,7 +1649,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
     };
     const R = Rounds(WidePrunedAdapter);
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     xfm.s = s;
@@ -1685,6 +1694,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
     gen.drafter_masks = .empty;
     defer gen.drafter_masks.deinit(testing.allocator);
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
     gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
     gen.drafter_policy.draft_rung = 2; // rung 2 -> draftLimit() == 8 (block_len == 9)
@@ -1734,7 +1744,7 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
         pub const max_verify_rows: u8 = 8;
         pub const copy_narrow: usize = 5;
         pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,
@@ -1804,6 +1814,7 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 2 }, 5);
     gen.drafter_copy_backoff = .{};
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
@@ -1941,7 +1952,7 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
                 pub const max_verify_rows: u8 = 4;
                 pub const copy_narrow: usize = 3;
                 pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-                pub const row_grammar = @import("text/row_grammar.zig");
+                pub const row_grammar = @import("text_chat.zig").row_grammar;
                 pub const gate_non_exact: bool = gate_non_exact_on;
                 pub var draft_calls: u64 = 0;
                 pub var last_limit: ?u32 = null;
@@ -2020,6 +2031,7 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
             gen.drafter_pending = false;
             gen.drafter_round_ends_at = null;
             gen.drafter_stats = .{};
+            gen.verify_rows_hist = .{};
             gen.drafter_policy = drafter_rows.Policy.init(.{}, 3);
             gen.drafter_policy.cost = .{ .plain_ms = 5.0, .step_ms = 40.0, .draft_ms = 5.0, .prior = 40.0 };
             gen.drafter_copy_backoff = .{};
@@ -2083,7 +2095,7 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
         try testing.expectEqual(@as(u64, 0), A.verify_plain_calls);
     }
 
-    // 2. Opt-in (`gate_non_exact = true`, e.g. Step-5 BF16): clamps draftMeasured to forced - 1 = 2 while
+    // 2. Opt-in (`gate_non_exact = true`): clamps draftMeasured to forced - 1 = 2 while
     //    speculating AND gates speculation off to plain 1-row rounds (`verifyPlain`) when losing to plain.
     {
         const A = makeAdapter(true);
@@ -2122,7 +2134,7 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
             conf: []const f32,
             pub fn deinit(_: *@This()) void {}
         };
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const max_verify_rows: u8 = 16;
         pub const copy_narrow: usize = 7;
         pub const diag_env = "SUSHI_TEST_DRAFTER_ROWS";
@@ -2150,6 +2162,7 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     gen.drafter_pending = false;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{ .stage_enabled = true };
     gen.drafter_copy_backoff = .{};
     gen.drafter_policy = .{};
     gen.epoch_moved = false;
@@ -2246,6 +2259,11 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
         .{ .is_copy = false, .group_slots = 4 },
     );
     defer testing.allocator.free(plain_stage_res.tokens);
+    const grouped = gen.verify_rows_hist.bucketStats(4).?;
+    try testing.expectEqual(2, grouped.count);
+    try testing.expectEqual(35.0, grouped.mean_ms);
+    try testing.expectEqual(56.0, gen.verify_rows_hist.bucketStats(6).?.mean_ms);
+    try testing.expect(gen.verify_rows_hist.bucketStats(8) == null);
     try testing.expect(gen.drafter_copy_backoff.stage_ms_per_token != stage_ms_before_ext);
 }
 
@@ -2259,7 +2277,7 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
         var mask_rows: bool = false;
     };
     const StubGrammar = struct {
-        const rg = @import("text/row_grammar.zig");
+        const rg = @import("text_chat.zig").row_grammar;
         pub const View = rg.View;
         pub const Plan = struct { rows: usize, masked: bool };
         pub fn maskFor(_: anytype, _: []bool) !rg.Mask {
@@ -2427,6 +2445,7 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 3 }, 3);
     gen.drafter_copy_backoff = .{};
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
@@ -2552,18 +2571,17 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     gen.sampling.call_force = null;
 
     // 2i. Grammar constraint (both rows_masked == false and rows_masked == true) must disable argmax_only.
-    const rp_mod = @import("reasoning_protocol.zig");
-    const tm_mod = @import("text/token_mask.zig");
-    const jg_mod = @import("text/json_grammar.zig");
-    var dummy_gram: jg_mod.Grammar = undefined;
-    var dummy_tb: tm_mod.TokenBytes = undefined;
-    dummy_tb.bytes = &.{};
-    dummy_tb.eos_id = null;
+    const rp_mod = @import("text_chat.zig").reasoning_protocol;
+    const tm_mod = @import("text_chat.zig").token_mask;
+    const jg_mod = @import("text_chat.zig").json_grammar;
+    var dummy_gram_storage: u64 = 0;
+    var dummy_tb = try tm_mod.TokenBytes.init(testing.allocator, &.{}, null);
+    defer dummy_tb.deinit();
     var dummy_mask_buf: [16]bool = @splat(true);
     const dummy_proto: rp_mod.Protocol = .{};
     var con_dummy: Constraint = .{
-        .grammar = &dummy_gram,
-        .token_bytes = &dummy_tb,
+        .grammar = @as(*jg_mod.Grammar, @ptrCast(&dummy_gram_storage)),
+        .token_bytes = dummy_tb.ptr,
         .mask_buf = &dummy_mask_buf,
         .proto = &dummy_proto,
         .pstate = .{ .phase = .reasoning },
@@ -2592,7 +2610,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
             conf: []const f32,
             pub fn deinit(_: *const @This()) void {}
         };
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const max_verify_rows: u8 = 16;
         pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_ASSIST";
         pub const copy_narrow: usize = 8;
@@ -2636,7 +2654,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
     // In-window site near the tail: {40..44} + {51..58} (age <= 4096).
     try prompt.appendSlice(testing.allocator, &.{ 40, 41, 42, 43, 44, 51, 52, 53, 54, 55, 56, 57, 58 });
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     var gen: Generator = undefined;
@@ -2764,7 +2782,7 @@ test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past draft
             conf: []const f32,
             pub fn deinit(_: *const @This()) void {}
         };
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const max_verify_rows: u8 = 16;
         pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_BRIDGE";
         pub const copy_narrow: usize = 8;
@@ -2808,7 +2826,7 @@ test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past draft
     // In-window 4-gram {40, 41, 42, 43} followed by {51..57} (age <= 4096).
     try prompt.appendSlice(testing.allocator, &.{ 40, 41, 42, 43, 51, 52, 53, 54, 55, 56, 57 });
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     var gen: Generator = undefined;
@@ -2921,7 +2939,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
             conf: []f32,
             pub fn deinit(_: *const @This()) void {}
         };
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const max_verify_rows: u8 = 16;
         pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_ROUND";
         pub const copy_narrow: usize = 8;
@@ -2985,7 +3003,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
     try prompt.appendSlice(testing.allocator, &.{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 });
     for (0..4100) |i| try prompt.append(testing.allocator, @intCast(i % 4));
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     xfm.s = s;
@@ -2999,7 +3017,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
             xfm_p: *Trunk,
             cache_p: *@import("trunk.zig").KVCache,
             moe_p: *usize,
-            tok_p: *@import("text/tokenizer.zig").Tokenizer,
+            tok_p: *@import("text_chat.zig").tokenizer.Tokenizer,
             prompt_ids: []u32,
         ) !Generator {
             var gen: Generator = undefined;
@@ -3036,6 +3054,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
             gen.drafter_round_ends_at = null;
             gen.drafter_masks = .empty;
             gen.drafter_stats = .{};
+            gen.verify_rows_hist = .{};
             gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
             gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
             gen.spec_disabled_runtime = false;
@@ -3191,7 +3210,7 @@ test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while
         pub const max_verify_rows: u8 = 16;
         pub const copy_narrow: usize = 8;
         pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_SUSP";
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,
@@ -3236,7 +3255,7 @@ test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while
     try prompt.appendSlice(testing.allocator, &.{ 10, 11, 12, 13, 14, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 });
     for (0..4100) |i| try prompt.append(testing.allocator, @intCast(1000 + i));
 
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     var gen: Generator = undefined;
@@ -3312,7 +3331,7 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
         pub const max_verify_rows: u8 = 4;
         pub const copy_narrow: usize = 4;
         pub const diag_env = "SUSHI_TEST_DRAFTER_STOCH";
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub const Draft = struct {
             gpa: std.mem.Allocator,
             ids: []u32,
@@ -3418,6 +3437,7 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     gen.drafter_pending = false;
     gen.drafter_round_ends_at = null;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_timing = null;
@@ -3598,6 +3618,7 @@ test "splithunt repro: drafter_round roundRows bypasses serial 3-pad stop" {
     gen.stop_token = null;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
@@ -3679,6 +3700,7 @@ test "splithunt repro: drafter_round commitVerdict misses consecutive_pad reset"
     gen.stop_token = null;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
@@ -3762,6 +3784,7 @@ test "drafter_round: roundRows carried-pad cut, EOS cut, and commitGroupedVerdic
     gen.stop_token = null;
     gen.drafter_diag = .off;
     gen.drafter_stats = .{};
+    gen.verify_rows_hist = .{};
     gen.drafter_policy = .{};
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
@@ -3797,7 +3820,7 @@ test "splithunt3: sampleRejectionVerdict GPU path with bfloat16/float16 logits a
             pub fn deinit(_: *@This()) void {}
         };
         pub const copy_narrow: usize = 4;
-        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
         pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, _: ?u32, _: ?*RoundMeter) !Draft {
             return .{};
         }

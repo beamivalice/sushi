@@ -43,10 +43,10 @@ pub inline fn shared() *SharedState {
     return state_cell.get();
 }
 
-var now_for_test: ?u64 = null;
+const test_seam_cells = @import("test_seam_cells.zig");
 
 pub fn now() u64 {
-    if (@import("builtin").is_test) if (now_for_test) |t| return t;
+    if (comptime @import("build_options").test_seams) if (test_seam_cells.state().load_clock_now) |t| return t;
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
@@ -197,32 +197,32 @@ const testing = std.testing;
 test "a phase that holds others is charged what they were not: the build less the kernel warm and the expert read inside it, the load's warm less an arch's own" {
     const saved = shared().load;
     defer shared().load = saved;
-    defer now_for_test = null;
+    defer test_seam_cells.state().load_clock_now = null;
     const ms_ns = std.time.ns_per_ms;
-    now_for_test = 0;
+    test_seam_cells.state().load_clock_now = 0;
     begin();
     // The build: 100 ms, of which an arch's kernel warm took 20 (5 of them making pipelines) and a resident
     // pack's expert read 30.
     const build = outer();
-    now_for_test = 10 * ms_ns;
+    test_seam_cells.state().load_clock_now = 10 * ms_ns;
     const kernel_warm = now();
-    now_for_test = 30 * ms_ns;
+    test_seam_cells.state().load_clock_now = 30 * ms_ns;
     warmDone(kernel_warm, 5 * ms_ns, 3);
     const read = now();
-    now_for_test = 60 * ms_ns;
+    test_seam_cells.state().load_clock_now = 60 * ms_ns;
     cacheDone(read);
-    now_for_test = 100 * ms_ns;
+    test_seam_cells.state().load_clock_now = 100 * ms_ns;
     buildDone(build);
     try testing.expectEqual(@as(u64, 50 * ms_ns), shared().load.build_ns);
     // The load's warm: 400 ms and 40 ms of pipelines in all, of which the arch's own warm inside it took 150 and 25.
     const warm = outer();
-    now_for_test = 150 * ms_ns;
+    test_seam_cells.state().load_clock_now = 150 * ms_ns;
     const arch_warm = now();
-    now_for_test = 300 * ms_ns;
+    test_seam_cells.state().load_clock_now = 300 * ms_ns;
     warmDone(arch_warm, 25 * ms_ns, 7);
-    now_for_test = 500 * ms_ns;
+    test_seam_cells.state().load_clock_now = 500 * ms_ns;
     outerWarmDone(warm, 40 * ms_ns, 9);
-    now_for_test = 520 * ms_ns;
+    test_seam_cells.state().load_clock_now = 520 * ms_ns;
     end();
     try testing.expectEqual(@as(u64, (5 + 40) * ms_ns), shared().load.pipelines_ns);
     try testing.expectEqual(@as(u64, (15 + 400 - 40) * ms_ns), shared().load.warm_ns);
@@ -236,13 +236,13 @@ test "a phase that holds others is charged what they were not: the build less th
 test "outer phase accounting saturates cleanly on non-monotonic test clocks" {
     const saved = shared().load;
     defer shared().load = saved;
-    defer now_for_test = null;
+    defer test_seam_cells.state().load_clock_now = null;
     const ms_ns = std.time.ns_per_ms;
-    now_for_test = 100 * ms_ns;
+    test_seam_cells.state().load_clock_now = 100 * ms_ns;
     begin();
     const o = outer();
     // Simulate a backward clock jump and an inner warm that reports more than outer totals.
-    now_for_test = 50 * ms_ns;
+    test_seam_cells.state().load_clock_now = 50 * ms_ns;
     headersDone(100 * ms_ns);
     readDone(100 * ms_ns, 0);
     wiredDone(100 * ms_ns);
@@ -258,21 +258,21 @@ test "outer phase accounting saturates cleanly on non-monotonic test clocks" {
 test "pipelinesDone in build keeps outerWarmDone from dropping warmServed pipelines" {
     const saved = shared().load;
     defer shared().load = saved;
-    defer now_for_test = null;
+    defer test_seam_cells.state().load_clock_now = null;
     const ms_ns = std.time.ns_per_ms;
 
     // Case 1: initTrunk compiles 4 pipelines, arch warmup compiles 6, warmServed/planLoad compile 3.
-    now_for_test = 0;
+    test_seam_cells.state().load_clock_now = 0;
     begin();
     const build = outer();
-    now_for_test = 50 * ms_ns;
+    test_seam_cells.state().load_clock_now = 50 * ms_ns;
     pipelinesDone(10 * ms_ns, 4);
     buildDone(build);
 
     const warm = outer();
-    now_for_test = 150 * ms_ns;
+    test_seam_cells.state().load_clock_now = 150 * ms_ns;
     warmDone(50 * ms_ns, 20 * ms_ns, 6);
-    now_for_test = 200 * ms_ns;
+    test_seam_cells.state().load_clock_now = 200 * ms_ns;
     // Total pipelines compiled inside warmLoadWith is 6 (arch warmup) + 3 (warmServed/planLoad) = 9.
     outerWarmDone(warm, 35 * ms_ns, 9);
     end();
@@ -283,15 +283,15 @@ test "pipelinesDone in build keeps outerWarmDone from dropping warmServed pipeli
     try testing.expectEqual(@as(u64, 0), shared().load.otherNs());
 
     // Case 2: manifest skips arch warmup (0 pipelines), warmServed/planLoad still compile 3.
-    now_for_test = 0;
+    test_seam_cells.state().load_clock_now = 0;
     begin();
     const build2 = outer();
-    now_for_test = 30 * ms_ns;
+    test_seam_cells.state().load_clock_now = 30 * ms_ns;
     pipelinesDone(8 * ms_ns, 4);
     buildDone(build2);
 
     const warm2 = outer();
-    now_for_test = 80 * ms_ns;
+    test_seam_cells.state().load_clock_now = 80 * ms_ns;
     outerWarmDone(warm2, 12 * ms_ns, 3);
     end();
     try testing.expectEqual(@as(u64, 22 * ms_ns), shared().load.build_ns);
@@ -304,15 +304,15 @@ test "pipelinesDone in build keeps outerWarmDone from dropping warmServed pipeli
 test "L6 telemetry: cpuPreloadDone accounts cpu_preload_ns separately from otherNs and formats in load line" {
     const saved = shared().load;
     defer shared().load = saved;
-    defer now_for_test = null;
+    defer test_seam_cells.state().load_clock_now = null;
     const ms_ns = std.time.ns_per_ms;
 
-    now_for_test = 0;
+    test_seam_cells.state().load_clock_now = 0;
     begin();
     const t0 = now();
-    now_for_test = 45 * ms_ns;
+    test_seam_cells.state().load_clock_now = 45 * ms_ns;
     cpuPreloadDone(t0);
-    now_for_test = 100 * ms_ns;
+    test_seam_cells.state().load_clock_now = 100 * ms_ns;
     end();
 
     try testing.expectEqual(@as(u64, 45 * ms_ns), shared().load.cpu_preload_ns);

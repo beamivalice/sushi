@@ -728,7 +728,8 @@ fn emitManifestFile(io: std.Io, gpa: std.mem.Allocator, out_path: []const u8) !v
         \\    "src/tensor/metallib/sdpa_vector.metal",
         \\    "src/tensor/metallib/reduce.metal",
         \\    "src/tensor/metallib/stock_small_b.metal",
-        \\    "src/tensor/metallib/rdma_coherent.metal"
+        \\    "src/tensor/metallib/rdma_coherent.metal",
+        \\    "src/tensor/metallib/mlx/backend/metal/kernels/fence.metal"
         \\  ],
         \\  "generated_kernels": [
         \\
@@ -751,7 +752,9 @@ fn emitManifestFile(io: std.Io, gpa: std.mem.Allocator, out_path: []const u8) !v
     };
     var col: Collector = .{ .out = &out, .a = a };
     try spec.visitOps(&col, Collector.onOp);
-    try catalog.visitAll(&col, Collector.addName);
+    // Manifest describes shipping `sushi.metallib`, which excludes `test_kernels` even though
+    // `gen-metallib` is compiled with `include_test_kernels = true` to also build `sushi-ubench.metallib`.
+    try catalog.visitShipping(&col, Collector.addName);
     try out.appendSlice(a, "\n  ]\n}\n");
     try cwd.writeFile(io, .{ .sub_path = out_path, .data = out.items });
 }
@@ -806,14 +809,21 @@ pub fn main(init: std.process.Init) !void {
         }
     };
     var ctx: WorkerCtx = .{ .io = io, .gpa = init.gpa, .items = items.items };
-    const n_threads = @min(items.items.len, @min(std.Thread.getCpuCount() catch 4, 16));
+    const n_threads = @max(@as(usize, 1), @min(items.items.len, @min(std.Thread.getCpuCount() catch 4, 16)));
     var threads: [16]std.Thread = undefined;
     var spawned: usize = 0;
+    var joined = false;
+    defer if (!joined) for (threads[0..spawned]) |t| t.join();
     for (0..n_threads - 1) |i| {
-        threads[i] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx});
+        threads[i] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx}) catch |e| {
+            ctx.next.store(ctx.items.len, .release);
+            ctx.failed.store(true, .release);
+            return e;
+        };
         spawned += 1;
     }
     ctx.run();
     for (threads[0..spawned]) |t| t.join();
+    joined = true;
     if (ctx.failed.load(.acquire)) return error.EmitUnitFailed;
 }

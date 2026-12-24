@@ -5,9 +5,10 @@
 
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const trunk_mod = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const kv_quant = @import("kv_quant.zig");
-const prefix_arch = @import("arch/prefix_aux.zig");
+const prefix_arch = @import("arch/prefix_vtable.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const disk_format = @import("disk_format.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
@@ -15,10 +16,14 @@ const cache_stats = @import("cache_stats.zig");
 const log = @import("log.zig");
 const types = @import("prefix_cache_types.zig");
 
-const KVCache = trunk_mod.KVCache;
-const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
-const SSMCheckpoint = trunk_mod.SSMCheckpoint;
-const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
+const trunk_mod = struct {
+    pub const ThinPolicy = ssm_cache.ThinPolicy;
+    pub const ssmCheckpointDropIndex = ssm_cache.ssmCheckpointDropIndex;
+};
+const KVCache = kv_cache.KVCache;
+const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+const ssmCheckpointBytes = ssm_cache.ssmCheckpointBytes;
 const checkpointHasQsaPooled = prefix_arch.aux.checkpointHasQsaPooled;
 const sliceQsaHistoryOntoCheckpoint = prefix_arch.aux.sliceQsaHistoryOntoCheckpoint;
 
@@ -1294,7 +1299,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self: *HotPrefixCache,
             seq_tokens: u64,
             ctx: ?*anyopaque,
-            fits: *const fn (?*anyopaque) bool,
+            fits: *const fn (?*anyopaque) callconv(.c) bool,
             protect_restored: bool,
         ) EvictionReport {
             const protect: []const u64 = if (protect_restored and self.last_restored_entry_id != 0) &.{self.last_restored_entry_id} else &.{};
@@ -1307,7 +1312,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self: *HotPrefixCache,
             seq_tokens: u64,
             ctx: ?*anyopaque,
-            fits: *const fn (?*anyopaque) bool,
+            fits: *const fn (?*anyopaque) callconv(.c) bool,
             protect_ids: []const u64,
         ) EvictionReport {
             var report = EvictionReport{};

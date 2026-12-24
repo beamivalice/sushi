@@ -2,8 +2,8 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const model_mod = @import("model.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
 const model_discovery = @import("model_discovery.zig");
 const model_settings = @import("model_settings.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -799,7 +799,7 @@ test "ModelRegistry: peek does not refcount" {
 fn attachTestTokenizer(lm: *LoadedModel, tokens: []const struct { u32, []const u8 }) !void {
     const tok = try lm.allocator.create(Tokenizer);
     tok.* = Tokenizer.initEmpty(lm.allocator);
-    for (tokens) |t| try tok.id_to_token.put(t[0], t[1]);
+    for (tokens) |t| try tok.addTestIdToToken(t[0], t[1]);
     lm.tokenizer = tok;
 }
 
@@ -819,12 +819,12 @@ test "grammar token-byte table is per MODEL, never a process-wide singleton" {
     try attachTestTokenizer(b, &.{ .{ 0, "##" }, .{ 1, "{" } });
 
     const tb_a = try a.grammarTokenBytes(testing.allocator, io);
-    try testing.expectEqualStrings("{", tb_a.bytes[0].?);
-    try testing.expectEqualStrings("##", tb_a.bytes[1].?);
+    try testing.expectEqualStrings("{", tb_a.bytesSlice()[0].?);
+    try testing.expectEqualStrings("##", tb_a.bytesSlice()[1].?);
 
     const tb_b = try b.grammarTokenBytes(testing.allocator, io);
-    try testing.expectEqualStrings("##", tb_b.bytes[0].?);
-    try testing.expectEqualStrings("{", tb_b.bytes[1].?);
+    try testing.expectEqualStrings("##", tb_b.bytesSlice()[0].?);
+    try testing.expectEqualStrings("{", tb_b.bytesSlice()[1].?);
 
     // Cached per entry: a second call hands back the same table, not a rebuild.
     try testing.expectEqual(tb_b, try b.grammarTokenBytes(testing.allocator, io));
@@ -1782,16 +1782,16 @@ test "LoadedModel: an unload drops the kept tokenizer's segment cache, and the t
     try attachTestTokenizer(entry, &.{.{ 0, "a" }});
     const before = cache_stats.shared().process.snapshot().token_bytes;
     try entry.tokenizer.?.enableSegmentCache(64 << 20);
-    try entry.tokenizer.?.segment_cache.?.put("a segment long enough to be kept by the cache", &.{ 1, 2, 3 });
+    try entry.tokenizer.?.segmentCachePut("a segment long enough to be kept by the cache", &.{ 1, 2, 3 });
     try entry.tokenizer.?.enablePromptTokCache(4 << 20);
-    try entry.tokenizer.?.prompt_tok_cache.?.put(1, .{ .bytes = "a cached prompt long enough to be stored" }, &.{ 1, 2, 3 }, &.{}, null);
-    try testing.expect(entry.tokenizer.?.prompt_tok_cache.?.bytes() > 0);
+    try entry.tokenizer.?.promptTokCachePut(1, "a cached prompt long enough to be stored", &.{ 1, 2, 3 });
+    try testing.expect(entry.tokenizer.?.promptTokCacheBytes() > 0);
     try testing.expect(cache_stats.shared().process.snapshot().token_bytes > before);
     entry.unloadResident();
     // The tokenizer stays for listing and reload; what it remembered of prompts does not.
     try testing.expect(entry.tokenizer != null);
-    try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.segment_cache.?.bytes());
-    try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.prompt_tok_cache.?.bytes());
+    try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.segmentCacheBytes());
+    try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.promptTokCacheBytes());
     try testing.expectEqual(before, cache_stats.shared().process.snapshot().token_bytes);
 }
 
@@ -2041,7 +2041,7 @@ test "ModelRegistry: a symlinked models folder pointed elsewhere: the entry's id
     const link_root = try std.fmt.bufPrint(&lb, "{s}/models", .{real});
     const reg = try ModelRegistry.init(testing.allocator, io, try model_discovery.discoverModelsMany(io, testing.allocator, &.{link_root}), 2, 0, null);
     defer reg.deinit();
-    reg.load_gate = &markerGate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(markerGate);
     const e = reg.peek("beamster/P") orelse return error.TestExpectedResult;
     // The user points the models link at another disk (or swaps the external drive behind it).
     try tmp.dir.deleteFile(io, "models");
@@ -2549,7 +2549,7 @@ test "ModelRegistry: a folder a pull writes is never dropped for its config, and
     const root = try tmpRoot(io, tmp.dir, &rb);
     const reg = try ModelRegistry.init(testing.allocator, io, try model_discovery.discoverModelsMany(io, testing.allocator, &.{root}), 2, 0, null);
     defer reg.deinit();
-    reg.load_gate = &markerGate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(markerGate);
     const e = reg.peek("beamster/P") orelse return error.TestExpectedResult;
     // The pull rewrites the folder: its config.json is half written.
     try tmp.dir.writeFile(io, .{ .sub_path = "beamster/P/.pull-incomplete", .data = "" });
@@ -3352,8 +3352,8 @@ test "model_registry.deleteModelWithSettings: deletes inside models_dir, unlinks
     };
     GateCtx.blocked_folder = try FolderId.of(io, active_dl_path);
     defer GateCtx.blocked_folder = .unset;
-    reg.load_gate = &GateCtx.strictLoadGate;
-    reg.active_download_gate = &GateCtx.activeDownload;
+    reg.load_gate = ModelRegistry.wrapLoadGate(GateCtx.strictLoadGate);
+    reg.active_download_gate = ModelRegistry.wrapActiveDownloadGate(GateCtx.activeDownload);
 
     const e_a = try reg.registerStubWithArch("org/PackA", pack_a_path, 1234, "mistral5");
     e_a.bytes_total = 5678;
@@ -3559,8 +3559,8 @@ test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/p
             return false;
         }
     };
-    reg.load_gate = &ProdGate.loadGate;
-    reg.active_download_gate = &ProdGate.activeDownload;
+    reg.load_gate = ModelRegistry.wrapLoadGate(ProdGate.loadGate);
+    reg.active_download_gate = ModelRegistry.wrapActiveDownloadGate(ProdGate.activeDownload);
 
     reg.peek("LoadedPack").?.state = .ready;
     // Also register a synthetic stub whose path never existed on disk: prune must leave it alone.

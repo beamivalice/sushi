@@ -21,14 +21,14 @@ const streaming_budget = @import("billing/budget.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const scheduler_mod = @import("scheduler/state.zig");
-const expert_plan = @import("expert_plan.zig");
+const expert_plan = @import("expert_plan_types.zig");
 const model_settings_mod = @import("model_settings.zig");
-const cli_mod = @import("cli.zig");
+const cli_mod = @import("cli_parse.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
 const wired_pin = @import("wired_pin.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
@@ -307,7 +307,7 @@ pub fn tryParseLaunchArgs(
                     out.run_opts.edit = cli_mod.parseToolSwitch(args[i]) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--edit takes on or off, not '{s}'", .{args[i]}) };
                     };
-                    server_state.g_web_edit = out.run_opts.edit;
+                    server_state.shared().g_web_edit = out.run_opts.edit;
                 },
                 .stream => out.stream_mode = true,
                 .prompt => {
@@ -364,13 +364,13 @@ pub fn tryParseLaunchArgs(
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
                 .no_continue_after_thought => out.no_continue_after_thought = true,
-                .no_tool_autocorrect => server_state.shared().g_tool_autocorrect = false,
+                .no_tool_autocorrect => @import("text_chat.zig").reply.setToolAutocorrect(false),
                 .no_mtp_lookup => generate_mod.shared().mtp_lookup_disabled = true,
                 .metrics => out.metrics_enabled = true,
                 .no_metrics => out.metrics_enabled = false,
                 .api_key => {
                     i += 1;
-                    server_state.g_api_key = requireNonEmptyKeyOrDiag("--api-key", "the server", args[i], &diag) orelse return .{ .refused = diag };
+                    server_state.shared().g_api_key = requireNonEmptyKeyOrDiag("--api-key", "the server", args[i], &diag) orelse return .{ .refused = diag };
                 },
                 .internal_key_file => {
                     i += 1;
@@ -389,18 +389,18 @@ pub fn tryParseLaunchArgs(
                     @import("adaptive_config.zig").paths.ablation_key_file = args[i];
                 },
                 .adaptive_tp => runtime_state.shared().adaptive_tp = true,
-                .api_key_strict => server_state.g_api_key_strict = true,
+                .api_key_strict => server_state.shared().g_api_key_strict = true,
                 .api_key_env => {
                     i += 1;
-                    server_state.g_api_key = requireEnvKeyOrDiag(allocator, "--api-key-env", "the server", args[i], &diag) orelse return .{ .refused = diag };
+                    server_state.shared().g_api_key = requireEnvKeyOrDiag(allocator, "--api-key-env", "the server", args[i], &diag) orelse return .{ .refused = diag };
                 },
                 .admin_key => {
                     i += 1;
-                    server_state.g_admin_key = requireNonEmptyKeyOrDiag("--admin-key", "admin routes", args[i], &diag) orelse return .{ .refused = diag };
+                    server_state.shared().g_admin_key = requireNonEmptyKeyOrDiag("--admin-key", "admin routes", args[i], &diag) orelse return .{ .refused = diag };
                 },
                 .admin_key_env => {
                     i += 1;
-                    server_state.g_admin_key = requireEnvKeyOrDiag(allocator, "--admin-key-env", "admin routes", args[i], &diag) orelse return .{ .refused = diag };
+                    server_state.shared().g_admin_key = requireEnvKeyOrDiag(allocator, "--admin-key-env", "admin routes", args[i], &diag) orelse return .{ .refused = diag };
                 },
                 .no_mtp => out.no_mtp = true,
                 .mtp => out.mtp_on = true,
@@ -742,7 +742,7 @@ pub fn tryValidateAndFinalize(
             bills_refusal.formatTenthsGb(&mbuf, parsed.memory_budget_tenths),
         }) };
     }
-    if (apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key)) |why| {
+    if (apiKeyStrictRefusal(server_state.shared().g_api_key_strict, server_state.shared().g_api_key orelse server_state.shared().g_admin_key)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
     }
     parsed.mtp_flag = model_settings_mod.onOffFlagFrom(parsed.mtp_on, parsed.no_mtp) catch {
@@ -811,10 +811,10 @@ pub fn tryValidateAndFinalize(
 
     runtime_state.shared().loop_flag = parsed.loop;
     server_state.shared().mcp_root = parsed.mcp_root;
-    server_state.mcp_root_flag = parsed.mcp_root;
+    server_state.shared().mcp_root_flag = parsed.mcp_root;
     server_state.shared().mcp_root_locked = parsed.mcp_root != null;
     server_state.shared().fast_model_flag = parsed.fast_model_flag;
-    runtime_state.shared().ban_script_flag = parsed.ban_script_flag;
+    runtime_state.setBanScriptFlag(parsed.ban_script_flag);
     runtime_state.shared().kv_offload_flag = parsed.kv_offload_flag;
     runtime_state.shared().kv_offload_dir_flag = parsed.kv_offload_dir_flag;
     pinLaunchFlags(.{
@@ -1626,27 +1626,27 @@ test "launch flags: --api-key-strict without a key is refused by name" {
 
 test "launch flags: --admin-key sets g_admin_key and pairs with --api-key-strict" {
     const a = std.testing.allocator;
-    const prev_api = server_state.g_api_key;
-    const prev_admin = server_state.g_admin_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_api = server_state.shared().g_api_key;
+    const prev_admin = server_state.shared().g_admin_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_api;
-        server_state.g_admin_key = prev_admin;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_api;
+        server_state.shared().g_admin_key = prev_admin;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = null;
-    server_state.g_admin_key = null;
-    server_state.g_api_key_strict = false;
+    server_state.shared().g_api_key = null;
+    server_state.shared().g_admin_key = null;
+    server_state.shared().g_api_key_strict = false;
 
     const args = [_][]const u8{ "sushi", "--model", "/tmp/m", "--prompt", "hi", "--admin-key", "adm-s3cret", "--api-key-strict" };
     var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
         .ok => |p| p,
         else => return error.UnexpectedNonOk,
     };
-    try std.testing.expect(server_state.g_api_key == null);
-    try std.testing.expectEqualStrings("adm-s3cret", server_state.g_admin_key.?);
-    try std.testing.expect(server_state.g_api_key_strict);
-    try std.testing.expect(apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key) == null);
+    try std.testing.expect(server_state.shared().g_api_key == null);
+    try std.testing.expectEqualStrings("adm-s3cret", server_state.shared().g_admin_key.?);
+    try std.testing.expect(server_state.shared().g_api_key_strict);
+    try std.testing.expect(apiKeyStrictRefusal(server_state.shared().g_api_key_strict, server_state.shared().g_api_key orelse server_state.shared().g_admin_key) == null);
     try validateAndFinalize(a, std.testing.io, &parsed, .{
         .in_process = false,
         .has_run_model_dir = false,
@@ -1713,13 +1713,13 @@ test "launch flags: --fast-model parses model ID and pins server.board.fast_mode
     const saved_locks = model_settings_mod.shared().launch_locks;
     const saved_fast = server_state.shared().fast_model_flag;
     const saved_root = server_state.shared().mcp_root;
-    const saved_root_flag = server_state.mcp_root_flag;
+    const saved_root_flag = server_state.shared().mcp_root_flag;
     const saved_root_locked = server_state.shared().mcp_root_locked;
     defer {
         model_settings_mod.shared().launch_locks = saved_locks;
         server_state.shared().fast_model_flag = saved_fast;
         server_state.shared().mcp_root = saved_root;
-        server_state.mcp_root_flag = saved_root_flag;
+        server_state.shared().mcp_root_flag = saved_root_flag;
         server_state.shared().mcp_root_locked = saved_root_locked;
     }
     model_settings_mod.shared().launch_locks = .{};
@@ -1751,17 +1751,17 @@ test "launch flags: --mcp-root sets server_state.shared().mcp_root_locked/flag a
     const a = std.testing.allocator;
     const saved_locks = model_settings_mod.shared().launch_locks;
     const saved_root = server_state.shared().mcp_root;
-    const saved_root_flag = server_state.mcp_root_flag;
+    const saved_root_flag = server_state.shared().mcp_root_flag;
     const saved_root_locked = server_state.shared().mcp_root_locked;
     defer {
         model_settings_mod.shared().launch_locks = saved_locks;
         server_state.shared().mcp_root = saved_root;
-        server_state.mcp_root_flag = saved_root_flag;
+        server_state.shared().mcp_root_flag = saved_root_flag;
         server_state.shared().mcp_root_locked = saved_root_locked;
     }
     model_settings_mod.shared().launch_locks = .{};
     server_state.shared().mcp_root = null;
-    server_state.mcp_root_flag = null;
+    server_state.shared().mcp_root_flag = null;
     server_state.shared().mcp_root_locked = false;
 
     const args = [_][]const u8{ "sushi", "--serve", "--mcp-root", "/workspace/custom" };
@@ -1775,7 +1775,7 @@ test "launch flags: --mcp-root sets server_state.shared().mcp_root_locked/flag a
         .use_default_models_root = false,
     });
     try std.testing.expectEqualStrings("/workspace/custom", server_state.shared().mcp_root.?);
-    try std.testing.expectEqualStrings("/workspace/custom", server_state.mcp_root_flag.?);
+    try std.testing.expectEqualStrings("/workspace/custom", server_state.shared().mcp_root_flag.?);
     try std.testing.expect(server_state.shared().mcp_root_locked);
     try std.testing.expect(model_settings_mod.shared().launch_locks.mcp_root.set);
     try std.testing.expectEqualStrings("/workspace/custom", model_settings_mod.shared().launch_locks.mcp_root.text());
@@ -1791,10 +1791,10 @@ test "launch flags: --mcp-root sets server_state.shared().mcp_root_locked/flag a
 test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pins server.ban_script" {
     const a = std.testing.allocator;
     const saved_locks = model_settings_mod.shared().launch_locks;
-    const saved_flag = runtime_state.shared().ban_script_flag;
+    const saved_flag = runtime_state.banScriptFlag();
     defer {
         model_settings_mod.shared().launch_locks = saved_locks;
-        runtime_state.shared().ban_script_flag = saved_flag;
+        runtime_state.setBanScriptFlag(saved_flag);
     }
 
     const r_cjk = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script", "cjk" }, 1);

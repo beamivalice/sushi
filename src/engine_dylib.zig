@@ -8,9 +8,8 @@ const std = @import("std");
 const abi = @import("engine_abi.zig");
 const main = @import("main.zig");
 const cli_dispatch = @import("cli_dispatch.zig");
-const completions = @import("completions.zig");
-const stream_pump = @import("stream_pump.zig");
-const generation_stream = @import("generation_stream.zig");
+const request_admission = @import("request_admission.zig");
+const request_policy = @import("request_policy.zig");
 const scheduler_mod = @import("scheduler/state.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const server_mod = @import("server.zig");
@@ -25,6 +24,7 @@ const arch_vtable = @import("arch/vtable.zig");
 const err_name = @import("err_name.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_policy = @import("billing/policy.zig");
 const sampler = @import("sampler.zig");
 const version_mod = @import("version.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -33,12 +33,10 @@ const expectError = @import("test_expect.zig").expectError;
 pub const tensor = @import("tensor.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
-const shared_all = @import("shared_all.zig");
 const shared_cell = @import("shared_cell.zig");
 const metrics_mod = @import("metrics.zig");
+const metrics_history = @import("metrics_history.zig");
 const model_discovery = @import("model_discovery.zig");
-const effort_mod = @import("effort.zig");
-const tool_calls_mod = @import("tool_calls.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const std_options = main.std_options;
@@ -47,23 +45,46 @@ pub const host_cells = .{
     server_state.state_cell,
     server_state.refusal_tls,
     metrics_mod.state_cell,
+    metrics_history.process_cell,
     model_discovery.stub_meta_cache_cell,
-    effort_mod.state_cell,
-    tool_calls_mod.tls_cell,
+    @import("mcp_types.zig").thinking_watchdog_cell,
 };
 
 pub fn keepUnitSharedCells() void {
-    shared_all.keep();
     shared_cell.keepAll(host_cells);
     if (comptime unit_split.units_enabled) {
-        const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
-        const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
-        const keep_engine = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_engine_keep_shared" });
-        const keep_media = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_media_keep_shared" });
-        keep_sc();
-        keep_cooler();
-        keep_engine();
-        keep_media();
+        if (comptime !unit_split.isLocal(.shared_cells)) {
+            const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
+            keep_sc();
+        }
+        if (comptime !unit_split.isLocal(.text_chat)) {
+            const keep_tc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_text_chat_keep_shared" });
+            keep_tc();
+        }
+        if (comptime !unit_split.isLocal(.cooler)) {
+            const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
+            keep_cooler();
+        }
+        if (comptime !unit_split.isLocal(.trellis)) {
+            const keep_trellis = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_trellis_keep_shared" });
+            keep_trellis();
+        }
+        if (comptime !unit_split.isLocal(.kv_cache_io)) {
+            const keep_kv = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_kv_cache_io_keep_shared" });
+            keep_kv();
+        }
+        if (comptime !unit_split.isLocal(.expert_io_tp)) {
+            const keep_exp = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_expert_io_tp_keep_shared" });
+            keep_exp();
+        }
+        if (comptime !unit_split.isLocal(.scheduler)) {
+            const keep_scheduler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_scheduler_keep_shared" });
+            keep_scheduler();
+        }
+        if (comptime !unit_split.isLocal(.media)) {
+            const keep_media = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_media_keep_shared" });
+            keep_media();
+        }
     }
 }
 
@@ -462,51 +483,154 @@ fn drive(req: *Req) void {
         _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
         return;
     }
-    const job = completions.idsJob(lm, req.prompt, req.max_tokens, req.sampling, req.eos, req.no_drafts) catch |err|
-        return fail(req, err, .{ req.prompt.len, bills_ledger.getEffectiveContextLength(lm.config.?) });
+    const config = lm.config.?;
+    const effective_ctx = bills_ledger.getEffectiveContextLength(config);
+    if (req.prompt.len == 0) return fail(req, error.EmptyPrompt, .{ req.prompt.len, effective_ctx });
+    if (req.prompt.len >= effective_ctx) return fail(req, error.PromptExceedsContext, .{ req.prompt.len, effective_ctx });
+    const mtp_loaded = lm.mtp != null;
+    const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
+    const default_mtp = if (mtp_loaded and lookup_only)
+        true
+    else
+        request_admission.defaultEnableMtpForStreaming(
+            mtp_loaded,
+            config.isMoe(),
+            bills_policy.forceMtpFor(config),
+            request_admission.nativeMeasuredMoeHead(lm),
+            model.isServedArch(config.model_type),
+            config.expert_streaming and !config.stream_mtp_head,
+        );
+    const enable_mtp = request_admission.admitMtpForCtx(!req.no_drafts and mtp_loaded and default_mtp, req.prompt.len);
+    const max_tokens = request_policy.clampMaxTokens(req.max_tokens, true, req.prompt.len, effective_ctx);
+    const request_id = request_admission.takeRequestId();
     if (req.cancelled.load(.acquire)) {
         _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
         return;
     }
-    var sub = stream_pump.submitSurfaceSlot(null, job, "engine") catch |err| return fail(req, err, .{ 0, 0 });
-    defer sub.deinit(gpa, sch);
-    const ts = &sub.ts;
+    const stream_mode = request_admission.pickStreamMode(enable_mtp, request_admission.mtpCapable(lm), req.sampling);
+    if (stream_mode == .drafter) log.info("  drafter=enabled (engine, block_size={d}) req={d}\n", .{ lm.drafter_block_size, request_id });
+    if (stream_mode == .mtp) log.info("  {s}=enabled (engine, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, request_id });
+    request_admission.noteMtpRefused(enable_mtp, request_admission.mtpCapable(lm), req.sampling);
+
+    const slot = sch.submit(.{
+        .request_id = request_id,
+        .model = lm,
+        .prompt_ids = req.prompt,
+        .full_prompt = req.prompt,
+        .keep_ids = true,
+        .cached_tokens = 0,
+        .has_tools = false,
+        .enable_thinking = false,
+        .sampling = req.sampling,
+        .eos_token_ids = req.eos,
+        .max_tokens = max_tokens,
+        .timeout_ns = request_admission.getTimeoutNs(),
+        .enable_drafter = stream_mode == .drafter,
+        .drafter_block_size = lm.drafter_block_size,
+        .allow_batch_mtp = true,
+        .enable_mtp = stream_mode == .mtp,
+        .mtp = if (stream_mode == .mtp) lm.mtp else null,
+        .mtp_depth = lm.mtp_depth,
+        .return_progress = false,
+        .deferred_media = null,
+        .vision_key = 0,
+        .media_chain = &.{},
+        .session_tag = @splat(0),
+        .ablation = null,
+        .cache_key = 0,
+        .kv_quant_config = null,
+        .top_logprobs = null,
+    }) catch |err| return fail(req, err, .{ 0, 0 });
+    defer sch.complete(slot);
+
     var stopped = false;
+    var slot_cancelled = false;
+    var delivered: u32 = 0;
     while (!stopped) {
-        const slot = ts.slot orelse sub.slot;
         if (req.cancelled.load(.acquire) and !slot.cancelled.load(.acquire)) slot.cancel();
-        switch (ts.nextOrIdle(gpa, cancel_poll_ms) catch |err| {
-            const bill = slot.memory_context_refusal;
-            ts.finalize(sch);
-            return fail(req, err, if (bill) |b| .{ b.needed, b.available } else .{ 0, 0 });
-        }) {
+        const nr = slot.waitNextTimeout(cancel_poll_ms) orelse continue;
+        switch (nr) {
             .token => |t| {
-                if (!req.prefilled.load(.monotonic)) stopped = prefilled(req, sub.slot, job.prompt_ids.len);
-                if (!stopped) stopped = req.emit(.{ .kind = .tokens, .tokens = .of(&.{t}) }) == .stop;
+                stopped = deliverToken(req, slot, t, &delivered);
             },
             .done => break,
-            .idle => {},
+            .cancelled => {
+                slot_cancelled = true;
+                break;
+            },
+            .err => {
+                const bill = slot.memory_context_refusal;
+                if (slot.cancelled.load(.acquire)) sch.quiesce(slot);
+                slot_outcome.settleHeld(sch.metrics, slot);
+                return fail(req, slotFailure(slot), if (bill) |b| .{ b.needed, b.available } else .{ 0, 0 });
+            },
         }
     }
-    if (stopped) ts.finalizeStopped(sch) else ts.finalize(sch);
+    if (stopped) slot.cancelOnStop();
+    if (slot.cancelled.load(.acquire)) sch.quiesce(slot);
+    slot_outcome.settleHeld(sch.metrics, slot);
+    const prompt_tokens = slot.prompt_tokens;
+    const cached_tokens = slot_outcome.settledCachedTokens(slot);
+    const completion_tokens: u32 = if (stopped or slot_cancelled) delivered else slot.completion_tokens;
+    const finish_reason: []const u8 = if (slot_cancelled) "cancelled" else slot.finish_reason;
+    const prefill_ns = slot.prefill_ns;
+    const decode_ns = slot.decode_ns;
     var perf_buf: [160]u8 = undefined;
-    const perf = generation_stream.formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens to the host [{s}] [{s}] req={d}\n", .{ ts.prompt_tokens, ts.completion_tokens, perf, ts.finish_reason, job.request_id });
-    if (!req.prefilled.load(.monotonic) and !ts.cancelled) stopped = prefilled(req, sub.slot, job.prompt_ids.len);
+    const perf = formatPerfBracket(&perf_buf, prompt_tokens, cached_tokens, completion_tokens, prefill_ns, decode_ns);
+    log.info("  <- {d}+{d} tokens to the host [{s}] [{s}] req={d}\n", .{ prompt_tokens, completion_tokens, perf, finish_reason, request_id });
+    if (!req.prefilled.load(.monotonic) and !slot_cancelled) stopped = prefilled(req, slot, req.prompt.len);
     const stats: abi.Stats = .{
-        .rounds = sub.slot.spec_totals.rounds,
-        .drafted = sub.slot.spec_totals.drafted,
-        .accepted = sub.slot.spec_totals.accepted,
-        .prefill_ns = ts.prefill_ns,
-        .decode_ns = ts.decode_ns,
-        .spec_mode = .of(@tagName(sub.slot.spec_mode)),
+        .rounds = slot.spec_totals.rounds,
+        .drafted = slot.spec_totals.drafted,
+        .accepted = slot.spec_totals.accepted,
+        .prefill_ns = prefill_ns,
+        .decode_ns = decode_ns,
+        .spec_mode = .of(@tagName(slot.spec_mode)),
     };
     _ = req.emit(.{
         .kind = .finished,
-        .reason = if (stopped) .stop else reasonOf(ts.cancelled, ts.finish_reason),
+        .reason = if (stopped) .stop else reasonOf(slot_cancelled, finish_reason),
         .stats = &stats,
-        .finish_details = .of(ts.finish_details orelse ""),
+        .finish_details = .of(slot.finish_details orelse ""),
     });
+}
+
+fn slotFailure(slot: *scheduler_mod.Slot) anyerror {
+    server_state.slotRefusals().memory_context = slot.memory_context_refusal;
+    server_state.slotRefusals().media = slot.media_refusal;
+    server_state.slotRefusals().forward = slot.forward_refusal;
+    if (slot.shutdown_cancelled.load(.acquire)) return error.ServerShutdown;
+    if (slot.errorNameIs("MediaRefused")) return error.MediaRefused;
+    if (slot.errorNameIs("PrefillDoesNotFit")) return error.PrefillDoesNotFit;
+    if (slot.errorNameIs("TransientCapExceeded")) return error.TransientCapExceeded;
+    if (slot.errorNameIs("PrefillChunkDoesNotFit")) return error.PrefillChunkDoesNotFit;
+    if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
+    return error.GenerationFailed;
+}
+
+fn tokensPerSec(tokens: u32, ns: u64) f64 {
+    if (ns == 0) return 0.0;
+    return @as(f64, @floatFromInt(tokens)) / (@as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(std.time.ns_per_s)));
+}
+
+fn formatPerfBracket(buf: []u8, prompt_tokens: u32, cached_tokens: u32, completion_tokens: u32, prefill_ns: u64, decode_ns: u64) []const u8 {
+    const p_tps = tokensPerSec(prompt_tokens -| cached_tokens, prefill_ns);
+    const d_tps = tokensPerSec(completion_tokens, decode_ns);
+    const s = if (cached_tokens > 0)
+        std.fmt.bufPrint(buf, "prefill: {d:.1} tok/s ({d} cached / {d} total), decode: {d:.1} tok/s", .{ p_tps, cached_tokens, prompt_tokens, d_tps })
+    else
+        std.fmt.bufPrint(buf, "prefill: {d:.1} tok/s, decode: {d:.1} tok/s", .{ p_tps, d_tps });
+    return s catch buf[0..0];
+}
+
+fn deliverToken(req: *Req, slot: *const scheduler_mod.Slot, t: u32, delivered: *u32) bool {
+    var stopped = false;
+    if (!req.prefilled.load(.monotonic)) stopped = prefilled(req, slot, req.prompt.len);
+    if (!stopped) {
+        delivered.* += 1;
+        stopped = req.emit(.{ .kind = .tokens, .tokens = .of(&.{t}) }) == .stop;
+    }
+    return stopped;
 }
 
 fn prefilled(req: *Req, slot: *const scheduler_mod.Slot, prompt_len: usize) bool {
@@ -562,7 +686,7 @@ test "engine dylib: a host is routed only a guest model type that loads on Sushi
     try testing.expectEqual(registry.ofModelType("mistral5") != null, refusalOf(&m5) == null);
     const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8 };
     try testing.expect(refusalOf(&affine) != null);
-    for ([_][]const u8{ "step5_vl", "llama", "not_a_served_arch" }) |t| {
+    for ([_][]const u8{ "llama", "not_a_served_arch" }) |t| {
         const c: model.ModelConfig = .{ .model_type = t };
         try testing.expect(refusalOf(&c) != null);
     }
@@ -659,4 +783,56 @@ test "engine dylib: prefilled reports settled cached tokens even when prefill_pr
     try testing.expect(req.prefilled.load(.acquire));
     try testing.expectEqual(@as(u32, 128), cap.prompt_tokens);
     try testing.expectEqual(@as(u32, 96), cap.cached);
+}
+
+test "engine dylib: stopping on prefilled reports zero delivered tokens" {
+    const Capture = struct {
+        prefill_action: abi.Action = .stop,
+        token_action: abi.Action = .go,
+        tokens_emitted: u32 = 0,
+        fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev.kind) {
+                .prefilled => return self.prefill_action,
+                .tokens => {
+                    self.tokens_emitted += 1;
+                    return self.token_action;
+                },
+                else => return .go,
+            }
+        }
+    };
+    var prompt = [_]u32{ 1, 2, 3 };
+    var cap: Capture = .{ .prefill_action = .stop };
+    var req: Req = .{
+        .id = 8,
+        .sink = .{ .ctx = &cap, .event = &Capture.onEvent },
+        .prompt = &prompt,
+        .eos = &.{},
+        .max_tokens = 4,
+        .sampling = .{},
+        .no_drafts = false,
+    };
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
+    slot.prompt_tokens = 3;
+    var delivered: u32 = 0;
+    try testing.expect(deliverToken(&req, &slot, 42, &delivered));
+    try testing.expectEqual(@as(u32, 0), cap.tokens_emitted);
+    try testing.expectEqual(@as(u32, 0), delivered);
+
+    // When prefilled continues and the token sink stops after receiving the token, delivered == 1.
+    var cap2: Capture = .{ .prefill_action = .go, .token_action = .stop };
+    var req2: Req = .{
+        .id = 9,
+        .sink = .{ .ctx = &cap2, .event = &Capture.onEvent },
+        .prompt = &prompt,
+        .eos = &.{},
+        .max_tokens = 4,
+        .sampling = .{},
+        .no_drafts = false,
+    };
+    var delivered2: u32 = 0;
+    try testing.expect(deliverToken(&req2, &slot, 42, &delivered2));
+    try testing.expectEqual(@as(u32, 1), cap2.tokens_emitted);
+    try testing.expectEqual(@as(u32, 1), delivered2);
 }

@@ -983,10 +983,10 @@ test "linear: an absent weight binds to nothing and refuses a projection" {
 /// The shape, size and dtype queries `lin.apply` makes on `x`, run once to warm what a first call builds and once to count.
 fn applyQueries(config: *const ModelConfig, lin: *const Linear, x: mlx.mlx_array, s: mlx.mlx_stream) !u64 {
     for (0..2) |i| {
-        const before = mlx.query_count;
+        const before = mlx.queryCount();
         const y = try lin.apply(.{ .s = s, .config = config }, x);
         _ = mlx.mlx_array_free(y);
-        if (i == 1) return mlx.query_count - before;
+        if (i == 1) return mlx.queryCount() - before;
     }
     unreachable;
 }
@@ -1027,10 +1027,10 @@ test "linear: a decode projection of each kind costs its activation's queries an
     {
         var outs: [2]mlx.mlx_array = undefined;
         for (0..2) |i| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             try testing.expect(try trellis_trunk.sharedProject(s, x, stack, config.trunk_quant.?, &outs, false));
             for (outs) |a| _ = mlx.mlx_array_free(a);
-            if (i == 1) got[1] = mlx.query_count - before;
+            if (i == 1) got[1] = mlx.queryCount() - before;
         }
     }
 
@@ -1071,16 +1071,16 @@ test "linear: a decode projection of each kind costs its activation's queries an
     {
         var outs: [2]mlx.mlx_array = undefined;
         for (0..2) |i| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             try testing.expect(try trellis_trunk.sharedProject(s, x, bare, config.trunk_quant.?, &outs, false));
             for (outs) |a| _ = mlx.mlx_array_free(a);
-            if (i == 1) old[0] = mlx.query_count - before;
+            if (i == 1) old[0] = mlx.queryCount() - before;
         }
         for (0..2) |i| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             const y = try trellis_trunk.matmul(s, x, t.w, t.s, t.b, config.trunk_quant.?, false);
             _ = mlx.mlx_array_free(y);
-            if (i == 1) old[1] = mlx.query_count - before;
+            if (i == 1) old[1] = mlx.queryCount() - before;
         }
     }
     // A trellis bank costs its activation's shape (two calls) and dtype; a dense single-row weight returns early
@@ -1260,20 +1260,20 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     defer _ = mlx.mlx_array_free(direct_1a);
     const direct_1b = try lin_b.apply(ctx, x1);
     defer _ = mlx.mlx_array_free(direct_1b);
-    const q_before_direct = mlx.query_count;
+    const q_before_direct = mlx.queryCount();
     const q_1a = try lin_a.apply(ctx, x1);
     defer _ = mlx.mlx_array_free(q_1a);
     const q_1b = try lin_b.apply(ctx, x1);
     defer _ = mlx.mlx_array_free(q_1b);
-    const direct_queries = mlx.query_count - q_before_direct;
+    const direct_queries = mlx.queryCount() - q_before_direct;
 
     var decode_outs: [2]mlx.mlx_array = undefined;
-    const q_before_shared = mlx.query_count;
+    const q_before_shared = mlx.queryCount();
     try Linear.applyShared(ctx, x1, &.{ &lin_a, &lin_b }, &decode_outs);
     defer for (decode_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    const shared_queries = mlx.query_count - q_before_shared;
+    const shared_queries = mlx.queryCount() - q_before_shared;
     try testing.expect(shared_queries <= direct_queries);
     try testing.expect(try bitsEqual(s, decode_outs[0], direct_1a));
     try testing.expect(try bitsEqual(s, decode_outs[1], direct_1b));

@@ -12,7 +12,7 @@
 //!   `settings_kv_quant_ignored`: the arch's lines and refusals where it differs from the shared rule;
 //! - `serve` (`install`, `uninstall`) and `warm` (`bytes`, `total`): the MLX-side hooks `arch/serve.zig` reaches.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const model = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -130,11 +130,8 @@ pub fn bootLines(config: *const model.ModelConfig, use: LaunchFlagUse, out: *[ma
 
 pub const MtpDepthCap = config_types.MtpDepthCap;
 
-pub const RefusalBufs = struct {
-    mtp_depth: [192]u8 = undefined,
-    loop: [192]u8 = undefined,
-};
-pub const refusal_bufs_tls = shared_cell.SharedThreadLocal(RefusalBufs, "arch_flags_refusal_bufs", .{});
+pub const RefusalBufs = runtime_cells.ArchFlagsRefusalBufs;
+pub const refusal_bufs_tls = runtime_cells.arch_flags_refusal_bufs_tls;
 
 fn mtpDepthRefusal(vt: *const vtable.ArchVTable, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
     const f = vt.flags.mtp_depth_cap orelse return null;
@@ -326,6 +323,18 @@ pub fn stubSettingsFit(config: *const model.ModelConfig) model_settings.Fit {
     return settingsFitWith(config, true);
 }
 
+pub fn kvFormat(config: *const model.ModelConfig) ?[]const u8 {
+    const tag = arch_config.tagOf(config) orelse return null;
+    const format = vtable.get(tag).flags.kv_format orelse return null;
+    return format(config);
+}
+
+/// Stamp the physical layout before sizing the load. An omitted flag may differ from engine_default.
+pub fn configureKv(config: *model.ModelConfig, flag: ?kv_quant.KVQuantConfig) void {
+    const tag = arch_config.tagOf(config) orelse return;
+    if (vtable.get(tag).flags.configure_kv) |f| f(config, flag orelse config.overrides.kv_quant);
+}
+
 /// The `kv_quant` spellings this arch's cache stores when it stores fewer than all of them; empty = every width.
 fn kvQuantChoices(config: *const model.ModelConfig) []const []const u8 {
     const tag = arch_config.tagOf(config) orelse return &.{};
@@ -488,18 +497,23 @@ test "deepseek_v41 refuses the launch flags it cannot act on, and ignores a mode
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(archFlagRefusal(&dsv41, .{}) == null);
+    try testing.expect(archFlagRefusal(&dsv41, .{ .kv_quant = true }) == null);
     const all = LaunchFlagUse{ .kv_quant = true, .qwen_gdn_16 = true, .mtp_head_kv_quant = true };
     try testing.expect(archFlagRefusal(&qwen4, all) == null);
     for ([_]struct { use: LaunchFlagUse, why: []const u8 }{
-        .{ .use = .{ .kv_quant = true }, .why = "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag" },
         .{ .use = .{ .qwen_gdn_16 = true }, .why = "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag" },
         .{ .use = .{ .mtp_head_kv_quant = true }, .why = "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag" },
     }) |c| {
         try testing.expectEqualStrings(c.why, archFlagRefusal(&dsv41, c.use) orelse return error.TestExpectedRefusal);
     }
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.symI8()) == null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.affine(8)) != null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.affine(4)) != null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.affine(6)) != null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, .dense) != null);
     try testing.expect(settingsKvQuantIgnoredLine(&dsv41) == null);
-    dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.affine(8);
-    try testing.expectEqualStrings("model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)", settingsKvQuantIgnoredLine(&dsv41).?);
+    dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.symI8();
+    try testing.expect(settingsKvQuantIgnoredLine(&dsv41) == null);
     try testing.expect(settingsKvQuantIgnoredLine(&qwen4) == null);
 }
 
@@ -555,11 +569,6 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
         dsv41.overrides.ssd_prefetch = 30;
         try testing.expect(archFlagRefusal(&dsv41, use) == null);
         try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
-        for ([_][]const u8{"step5_vl"}) |arch| {
-            if (!built(arch)) continue;
-            var ok_cfg = model.ModelConfig{ .model_type = arch, .ssd_prefetch = mode };
-            try testing.expect(archFlagRefusal(&ok_cfg, .{ .ssd_prefetch = ok_cfg.ssd_prefetch != null }) == null);
-        }
         for ([_][]const u8{"qwen4_exp"}) |arch| {
             if (!built(arch)) continue;
             var cfg = model.ModelConfig{ .model_type = arch, .ssd_prefetch = mode };
@@ -576,7 +585,7 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
     const saved = model_settings.shared().expert_cache_bias_flag;
     defer model_settings.shared().expert_cache_bias_flag = saved;
     model_settings.shared().expert_cache_bias_flag = null;
-    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "qwen4_moe", "step5_vl" }) |arch| {
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "qwen4_moe" }) |arch| {
         if (!built(arch)) continue;
         var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .trellis_k4 };
         try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
@@ -604,14 +613,6 @@ test "--expert-cache-bias auto is refused without cache_bias_auto and tailored w
     const saved = model_settings.shared().expert_cache_bias_flag;
     defer model_settings.shared().expert_cache_bias_flag = saved;
     model_settings.shared().expert_cache_bias_flag = .{ .preset = .auto };
-    // `cache_bias = true, cache_bias_auto = false`: suggest picking a fixed preset.
-    for ([_][]const u8{"step5_vl"}) |arch| {
-        if (!built(arch)) continue;
-        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .trellis_k4 };
-        const why = archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal;
-        try testing.expect(std.mem.indexOf(u8, why, "no per-layer auto calibration") != null);
-        try testing.expect(std.mem.indexOf(u8, why, "pick a fixed preset") != null);
-    }
     // `cache_bias = false`: omit "pick a fixed preset".
     if (built("deepseek_v41")) {
         const cfg = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
@@ -660,7 +661,7 @@ test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 
     i = 0;
     try testing.expect(parseOption(&.{"--prefill-chunk-min"}, &i) == null);
     // Every served model takes them, its settings page offers them, and no arch refuses them.
-    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl" }) |arch| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mistral5" }) |arch| {
         if (!built(arch)) continue;
         const cfg = model.ModelConfig{ .model_type = arch };
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);

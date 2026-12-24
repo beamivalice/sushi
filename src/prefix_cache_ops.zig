@@ -3,11 +3,12 @@
 //! compile unit can run `ClearRequest` without pulling the host HTTP stack.
 const std = @import("std");
 const log = @import("log.zig");
-const disk_placement = @import("disk_placement.zig");
-const prefix_store = @import("prefix/store.zig");
+const disk_placement = @import("disk_placement_client.zig");
+const prefix_store = @import("prefix_store_client.zig");
 const prefix_cache_ops_types = @import("prefix_cache_ops_types.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const scheduler_call = @import("scheduler_call.zig");
+const billing_call = @import("billing/engine_call.zig");
 
 pub const ns_name_len = disk_placement.ns_name_len;
 pub const isNamespaceName = disk_placement.isNamespaceName;
@@ -80,7 +81,7 @@ fn scanLayer(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, out
 }
 
 pub fn scanNamespace(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, id: u64) Namespace {
-    if (comptime split.call_engine_extern) return engine_call.prefixOpsScanNamespace(allocator, io, base_abs, id);
+    if (comptime split.call_scheduler_extern) return scheduler_call.prefixOpsScanNamespace(allocator, io, base_abs, id);
     return scanNamespaceImpl(allocator, io, base_abs, id);
 }
 
@@ -96,7 +97,7 @@ pub fn scanNamespaceImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: []c
 
 /// Every namespace directory under `base_abs`, biggest first. A symlink is not a namespace.
 pub fn scan(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8) anyerror![]Namespace {
-    if (comptime split.call_engine_extern) return engine_call.prefixOpsScan(allocator, io, base_abs);
+    if (comptime split.call_scheduler_extern) return scheduler_call.prefixOpsScan(allocator, io, base_abs);
     return scanImpl(allocator, io, base_abs);
 }
 
@@ -125,7 +126,7 @@ pub const Deleted = prefix_cache_ops_types.Deleted;
 /// delete, so a tier that loads meanwhile waits for the gate and then takes a fresh root, and one another process holds
 /// is skipped.
 pub fn deleteUnused(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64) Deleted {
-    if (comptime split.call_engine_extern) return engine_call.prefixOpsDeleteUnused(allocator, io, base_abs, keep);
+    if (comptime split.call_scheduler_extern) return scheduler_call.prefixOpsDeleteUnused(allocator, io, base_abs, keep);
     return deleteUnusedImpl(allocator, io, base_abs, keep);
 }
 
@@ -133,11 +134,18 @@ pub fn deleteUnusedImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: []co
     return deleteNamespacesImpl(allocator, io, base_abs, keep, null);
 }
 
-pub var delete_gate_hook_for_test: ?*const fn (std.Io) void = null;
+pub const DeleteGateHookForTestFn = *const fn (std.Io) void;
+pub inline fn setDeleteGateHookForTest(cb: ?DeleteGateHookForTestFn) void {
+    @import("test_seam_cells.zig").state().prefix_cache_delete_gate_hook = if (cb) |f| @ptrCast(f) else null;
+}
+inline fn getDeleteGateHookForTest() ?DeleteGateHookForTestFn {
+    const raw = @import("test_seam_cells.zig").state().prefix_cache_delete_gate_hook orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
 
 /// `deleteUnused`, narrowed to the one namespace `only` when given.
 pub fn deleteNamespaces(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64, only: ?u64) Deleted {
-    if (comptime split.call_engine_extern) return engine_call.prefixOpsDeleteNamespaces(allocator, io, base_abs, keep, only);
+    if (comptime split.call_scheduler_extern) return scheduler_call.prefixOpsDeleteNamespaces(allocator, io, base_abs, keep, only);
     return deleteNamespacesImpl(allocator, io, base_abs, keep, only);
 }
 
@@ -173,7 +181,7 @@ pub fn deleteNamespacesImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: 
             continue;
         }
         const bytes = scanNamespace(allocator, io, base_abs, id).bytes;
-        if (comptime @import("builtin").is_test) if (delete_gate_hook_for_test) |hook| hook(io);
+        if (comptime @import("build_options").test_seams) if (getDeleteGateHookForTest()) |hook| hook(io);
         base.deleteTree(io, dent.name) catch |err| {
             log.warn("[prefix-cache-admin] could not delete {s}: {s}\n", .{ path, @errorName(err) });
             continue;
@@ -188,7 +196,7 @@ pub fn deleteNamespacesImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: 
 /// gate + root + liveness protocol as `deleteNamespaces`, so a tier that loads meanwhile waits and a live one is
 /// skipped. Entries (`e*/`) and everything else in the namespace stay.
 pub fn deleteUnusedKvp(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64) Deleted {
-    if (comptime split.call_engine_extern) return engine_call.prefixOpsDeleteUnusedKvp(allocator, io, base_abs, keep);
+    if (comptime split.call_scheduler_extern) return scheduler_call.prefixOpsDeleteUnusedKvp(allocator, io, base_abs, keep);
     return deleteUnusedKvpImpl(allocator, io, base_abs, keep);
 }
 
@@ -286,7 +294,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         if (req.disk_ask) |ask| if (entry.config) |c| {
             c.prefix_cache.setDiskAsk(ask);
         };
-        @import("billing/static_bill.zig").syncParked(entry);
+        if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
         req.outcome = .cleared;
         return;
@@ -305,7 +313,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         }
         req.entries_removed = @intCast(d.entryCount());
         hc.clearDisk();
-        @import("billing/static_bill.zig").syncParked(entry);
+        if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
         const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
         req.freed_bytes = before.bytes -| after.bytes;
         req.outcome = .cleared;
@@ -325,7 +333,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.entries_removed = @intCast(d.entryCount());
     hc.clearDisk();
-    @import("billing/static_bill.zig").syncParked(entry);
+    if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
     const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.freed_bytes = before.bytes -| after.bytes;
     req.outcome = .cleared;

@@ -4,10 +4,11 @@
 //! columns. Ported from mlx-serve's `dsv41_engram.zig` (MIT).
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("tensor.zig");
-const expert_io = @import("expert_io.zig");
+const expert_io = @import("expert_io_types.zig");
 const safetensors = @import("safetensors.zig");
 const status = @import("status.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -55,14 +56,14 @@ fn shardAbortVote(self: ShardExchange, gpa: std.mem.Allocator, err: anyerror) an
 }
 
 pub fn tpShardExchange() ?ShardExchange {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     if (!@hasDecl(tp, "allGatherBytes")) return null;
     if (!tp.on() or !tp.configured()) return null;
     return .{ .rank = tp.shared().rank, .size = tp.shared().size, .all_gather = gatherTpBytes };
 }
 
 fn gatherTpBytes(_: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     try tp.waitWorkerIdle();
     var gathered = try tp.allGatherBytes(gpa, local, max_peer_bytes);
     if (gathered.size != tp.shared().size) {
@@ -382,6 +383,9 @@ pub const HostPlan = engram_store.HostPlan;
 
 pub const cache_rows = engram_store.cache_rows;
 pub const expanded_cache_rows = engram_store.expanded_cache_rows;
+pub const expanded_min_mem_bytes = engram_store.expanded_min_mem_bytes;
+pub const autoDefaultsForMem = engram_store.autoDefaultsForMem;
+pub const hostPlanForTotalMem = engram_store.hostPlanForTotalMem;
 pub const large_cache_rows = engram_store.large_cache_rows;
 pub const max_cache_rows = engram_store.max_cache_rows;
 pub const assumed_model_bill_bytes = engram_store.assumed_model_bill_bytes;
@@ -537,7 +541,7 @@ pub const Hash = struct {
     /// not add up to its declared table rows.
     pub fn init(e: Geometry, pad: u32) !Hash {
         var h: Hash = .{ .n_layers = e.n, .max_ngram = e.max_ngram, .heads = e.heads, .pad = pad };
-        if (e.n > max_modules or e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads) return error.EngramGeometry;
+        if (e.n > max_modules or e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or e.compressed_vocab == 0 or e.vocab_size == 0) return error.EngramGeometry;
         const bound = (@as(u64, std.math.maxInt(i64)) / e.compressed_vocab) / 2;
         if (bound <= 1 << 32) return error.EngramGeometry;
         var p = e.vocab_size - 1;
@@ -1513,7 +1517,7 @@ pub const Table = struct {
         }
 
         fn readRange(self: *Job, start: usize, end: usize, parts: usize) !void {
-            if (comptime builtin.is_test) {
+            if (comptime build_options.test_seams) {
                 if (start == 0) first_readers_for_test = parts;
                 peak_readers_for_test = @max(peak_readers_for_test, parts);
             }
@@ -1714,8 +1718,17 @@ pub const Prefetch = struct {
         return fromNodeConst(node).ended.load(.acquire);
     }
 
-    /// Tests: total `Prefetch.startWithPool` jobs started in this process.
-    pub var starts_for_test: std.atomic.Value(u64) = .init(0);
+    /// Tests: total `Prefetch.startWithPool` jobs started in this process (shared across `engram_test.o`).
+    pub const starts_for_test_cell = if (build_options.test_seams)
+        @import("shared_cell.zig").SharedOwned(.engram, std.atomic.Value(u64), "engram_prefetch_starts_for_test", .init(0))
+    else
+        struct {
+            pub inline fn keep() void {}
+        };
+    pub inline fn startsForTest() *std.atomic.Value(u64) {
+        comptime std.debug.assert(build_options.test_seams);
+        return starts_for_test_cell.get();
+    }
 
     /// `ids` is `[len][tables.len][nc]` row ids (`Hash.rows`).
     pub const Spec = engram_types.PrefetchSpec;
@@ -1837,7 +1850,7 @@ pub const Prefetch = struct {
             .heartbeat_ns = if (pool) |p| p.heartbeat_ns else default_heartbeat_ns,
             .timeout_ns = if (pool) |p| p.timeout_ns else default_timeout_ns,
         };
-        if (comptime builtin.is_test) _ = starts_for_test.fetchAdd(1, .monotonic);
+        if (comptime build_options.test_seams) _ = startsForTest().fetchAdd(1, .monotonic);
         if (pool) |p| {
             if (priority) ReadPool.markPriority(&self.pf_node);
             if (p.submitPrefetch(&self.pf_node)) return self;
@@ -1866,7 +1879,7 @@ pub const Prefetch = struct {
         gpa.free(self.grids);
         gpa.free(self.tables);
         gpa.destroy(self);
-        if (comptime builtin.is_test) if (engram_store.test_hooks.on_prefetch_destroyed) |cb| cb();
+        if (comptime build_options.test_seams) if (engram_store.test_hooks.on_prefetch_destroyed) |cb| cb();
         if (core) |c| PoolCore.fromHandle(c).release();
     }
 
@@ -1999,7 +2012,7 @@ pub const Prefetch = struct {
     }
 
     fn emitSlowReadWarning(snap: DiagSnap) void {
-        if (comptime builtin.is_test) if (engram_store.test_hooks.on_slow_read) |cb| cb(snap);
+        if (comptime build_options.test_seams) if (engram_store.test_hooks.on_slow_read) |cb| cb(snap);
         log.warn("[engram] slow read: layer={d} offset={d} len={d} elapsed_ms={d} in_flight={d}\n", .{
             snap.layer, snap.offset, snap.len, snap.elapsed_ms, snap.in_flight,
         });
@@ -2023,7 +2036,7 @@ pub const Prefetch = struct {
         self.pf_node.pool = null;
         const core = self.pf_node.core;
 
-        if (comptime builtin.is_test) if (engram_store.test_hooks.on_timeout) |cb| cb(snap);
+        if (comptime build_options.test_seams) if (engram_store.test_hooks.on_timeout) |cb| cb(snap);
         if (pool != null and core != null) {
             if (from_finish) {
                 log.warn("[engram] prefetch finish timed out after {d} ms (layer={d}, offset={d}, len={d}) — quarantining prefetch pool\n", .{
@@ -2243,7 +2256,7 @@ threadlocal var first_readers_for_test: usize = 0;
 threadlocal var peak_readers_for_test: usize = 0;
 
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (engram_store.test_hooks.pread_fn) |hook| return hook(fd, dst, off);
     }
     expert_io.readExact(fd, dst, off) catch return false;
@@ -4042,7 +4055,7 @@ test "engram: ReadPool exact-count wakeup avoids 63-thread broadcast herd across
     }
 }
 
-test "engram: explicit row caps and resident scales are independent of host RAM" {
+test "engram: Auto defaults tier at 256 GiB while explicit row caps and resident scales override cleanly" {
     const GiB: u64 = 1 << 30;
     const dsv41_geo: Geometry = .{
         .n = 2,
@@ -4056,9 +4069,16 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
         .pad_id = 2,
         .compressed_vocab = 99_092,
     };
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
+
     const base_rc_bytes = 2 * RowCache.bytesFor(cache_rows, 256, 8);
     const full_scale_bytes: u64 = 1_539_795_806 + 2 * @sizeOf(ScaleBuf);
+    const expanded_rc_bytes = 2 * RowCache.bytesFor(expanded_cache_rows, 256, 0) + full_scale_bytes;
     try testing.expectEqual(full_scale_bytes, scaleBytes(dsv41_geo));
+
+    // Below 256 GiB: Auto scales stay off unless explicitly enabled.
+    status.shared().total_mem_override = 128 * GiB;
     for ([_]u64{ 0, cache_rows, expanded_cache_rows, large_cache_rows, max_cache_rows }) |cap| {
         const disk = hostPlanWith(dsv41_geo, 56 * GiB, .{ .cache_rows = cap });
         try testing.expect(!disk.resident_scales);
@@ -4070,6 +4090,18 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     const only_scales = hostPlanWith(dsv41_geo, 56 * GiB, .{ .resident_scales = true });
     try testing.expectEqual(cache_rows, only_scales.cache_rows_per_table);
     try testing.expectEqual(full_scale_bytes, only_scales.scale_bytes);
+
+    // At >= 256 GiB: Auto defaults to 4M + resident scales, while explicit overrides disable scales or change rows.
+    status.shared().total_mem_override = 256 * GiB;
+    for ([_]u64{ 0, cache_rows, expanded_cache_rows, large_cache_rows, max_cache_rows }) |cap| {
+        const auto_ram = hostPlanWith(dsv41_geo, 56 * GiB, .{ .cache_rows = cap });
+        try testing.expect(auto_ram.resident_scales);
+        try testing.expectEqual(2 * RowCache.bytesFor(cap, 256, 0) + full_scale_bytes, auto_ram.totalBytes());
+        const disk_off = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 64 * GiB, .{ .cache_rows = cap, .resident_scales = false });
+        try testing.expect(!disk_off.resident_scales);
+        try testing.expectEqual(2 * RowCache.bytesFor(cap, 256, 8), disk_off.totalBytes());
+    }
+
     try testing.expectEqual(@as(?bool, true), parseEnvBool("1"));
     try testing.expectEqual(@as(?bool, false), parseEnvBool("0"));
     try testing.expectEqual(@as(?u64, 8 << 20), parseEnvRows("8M"));
@@ -4080,7 +4112,7 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     try testing.expectEqual(@as(u64, 24 * GiB), headroomBytesForBudget(256 * GiB, 224 * GiB));
     try testing.expectEqual(@as(u64, 56 * GiB), headroomBytesForBudget(256 * GiB, 0));
 
-    // Tiny table (rows <= cache_rows): never allocates redundant resident scales automatically.
+    // Tiny table (rows <= cache_rows): never allocates redundant resident scales automatically even on >= 256 GiB.
     const tiny_geo: Geometry = .{
         .n = 2,
         .layers = .{ 1, 2, 0, 0 },
@@ -4097,11 +4129,13 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     try testing.expect(!p_tiny.resident_scales);
     try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
 
-    const saved_total = status.shared().total_mem_override;
-    defer status.shared().total_mem_override = saved_total;
-    for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
-        status.shared().total_mem_override = ram * GiB;
+    for ([_]u64{ 64 * GiB, 96 * GiB, 128 * GiB, 192 * GiB, 256 * GiB - 1 }) |ram| {
+        status.shared().total_mem_override = ram;
         try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
+    }
+    for ([_]u64{ 256 * GiB, 384 * GiB, 512 * GiB }) |ram| {
+        status.shared().total_mem_override = ram;
+        try testing.expectEqual(expanded_rc_bytes, cacheBytes(dsv41_geo));
     }
 }
 
@@ -5536,4 +5570,19 @@ test "engram: startLayerMajor drains all spans of table 0 before table 1 and mat
         try testing.expectEqualSlices(u8, ref1.w, got[1][k].w);
         try testing.expectEqualSlices(u8, ref1.s, got[1][k].s);
     }
+}
+
+test "engram: engram_types.Table.rowBytes/tableBytes match engram.Table and Hash.init rejects zero vocab" {
+    const impl: Table = .{ .fd = -1, .rows = 1024, .head_dim = 128, .w_off = 0, .s_off = 0, .sdim = 4, .w_row = 128 };
+    const facade: engram_types.Table = .{ .fd = -1, .rows = 1024, .head_dim = 128, .w_off = 0, .s_off = 0, .sdim = 4, .w_row = 128 };
+    try testing.expectEqual(impl.rowBytes(), facade.rowBytes());
+    try testing.expectEqual(impl.tableBytes(), facade.tableBytes());
+
+    var zero_comp = Geometry{ .n = 1, .max_ngram = 3, .heads = 2, .vocab_size = 1000, .compressed_vocab = 0 };
+    zero_comp.rows[0] = 10;
+    try expectError(error.EngramGeometry, Hash.init(zero_comp, 0));
+
+    var zero_vocab = Geometry{ .n = 1, .max_ngram = 3, .heads = 2, .vocab_size = 0, .compressed_vocab = 1000 };
+    zero_vocab.rows[0] = 10;
+    try expectError(error.EngramGeometry, Hash.init(zero_vocab, 0));
 }

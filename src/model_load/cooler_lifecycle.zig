@@ -7,12 +7,13 @@ const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
-const chat_mod = @import("../chat.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const chat_mod = @import("../text_chat.zig").chat;
 const vision_mod = @import("../media_types.zig");
-const generate_mod = @import("../generate.zig");
+const arch_drafter = @import("../arch/drafter.zig");
 const spec_kind = @import("../spec_kind.zig");
-const mtp_policy = @import("../mtp_policy.zig");
+const split = @import("../unit_split.zig");
+const scheduler_call = @import("../scheduler_load_call.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
@@ -359,14 +360,20 @@ pub const LoadTransaction = struct {
         if (self.weights_ptr) |w| entry.weights = w;
         if (self.xfm_ptr) |xfm_ptr| {
             entry.handle = arch_handle.adopt(xfm_ptr);
-            entry.mtp = generate_mod.MtpHeadRef.fromModel(xfm_ptr, args.mtp_enabled, self.aux_head);
-            entry.mtp_depth = mtp_policy.resolveMtpDepthCapForSurface(args.mtp_depth, args.mtp_cost_surface);
-            xfm_ptr.spec.mtp_depth_free = mtp_policy.mtpDepthCapFree(args.mtp_depth);
+            entry.mtp = arch_drafter.Drafter.fromModel(xfm_ptr, args.mtp_enabled, self.aux_head);
+            entry.mtp_depth = if (comptime split.call_scheduler_extern)
+                scheduler_call.mtpPolicyResolveDepthCap(args.mtp_depth, args.mtp_cost_surface)
+            else
+                @import("module_root").scheduler_backend.mtp_policy.resolveMtpDepthCapForSurface(args.mtp_depth, args.mtp_cost_surface);
+            xfm_ptr.spec.mtp_depth_free = if (comptime split.call_scheduler_extern)
+                scheduler_call.mtpPolicyDepthCapFree(args.mtp_depth)
+            else
+                @import("module_root").scheduler_backend.mtp_policy.mtpDepthCapFree(args.mtp_depth);
             if (self.aux_head) |h| if (arch_load.headDepthCap(self.config, h)) |cap| {
                 entry.mtp_depth = @min(entry.mtp_depth, cap);
                 xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, cap);
             };
-            const verify_drafts = mtp_policy.mtpVerifyDraftsMax(self.config);
+            const verify_drafts: u32 = if (arch_handle.verifyRowsMax(self.config)) |rows| @intCast(rows - 1) else depth_bounds.MAX_DEPTH;
             entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
             xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
             if (entry.mtp != null and !arch_config.fact(self.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
@@ -529,20 +536,7 @@ fn testStubCpuState(allocator: std.mem.Allocator, config_value: ModelConfig) !Te
 
     const tok = try allocator.create(Tokenizer);
     errdefer allocator.destroy(tok);
-    var byte_map: [256]u21 = undefined;
-    for (0..256) |b| byte_map[b] = @intCast(b);
-    tok.* = .{
-        .vocab = std.StringHashMap(u32).init(allocator),
-        .id_to_token = std.AutoHashMap(u32, []const u8).init(allocator),
-        .merge_ranks = @TypeOf(tok.merge_ranks).init(allocator),
-        .allocator = allocator,
-        .special_tokens = std.StringHashMap(u32).init(allocator),
-        .byte_to_unicode = byte_map,
-        .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
-        .bos_id = null,
-        .eos_id = null,
-        .parsed_json = null,
-    };
+    tok.* = Tokenizer.initEmpty(allocator);
     errdefer tok.deinit();
 
     const cc = try allocator.create(ChatConfig);
@@ -586,7 +580,7 @@ test "cooler abortFailedLoad preserves resident manifest before await and clears
 
     // Second Cooler load fails BEFORE pipelines.await() (manifest_settled = false):
     // abortFailedLoad must NOT clobber resident model A's writtenKey/settledScope.
-    const cfg: ModelConfig = .{ .model_type = "step5_vl" };
+    const cfg: ModelConfig = .{ .model_type = "mistral5" };
     var early_plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     early_plan.deinit();
     arch_cooler.abortFailedLoad(&cfg, false);
@@ -643,7 +637,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 1a0. Early CPU-side refusal BEFORE armCoolerAbort
     {
-        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
+        var cfg: ModelConfig = .{ .model_type = "mistral5" };
         defer cfg.deinit(a);
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
@@ -667,7 +661,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 1a. Failed Cooler load AFTER armCoolerAbort and BEFORE settlePipelines
     {
-        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
+        var cfg: ModelConfig = .{ .model_type = "mistral5" };
         defer cfg.deinit(a);
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
@@ -703,7 +697,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 2. Failed load AFTER settlePipelines
     {
-        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
+        var cfg: ModelConfig = .{ .model_type = "mistral5" };
         defer cfg.deinit(a);
         var txn = LoadTransaction.init(a, &cfg, true);
         txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = @splat('c'), .build = @splat('3') }, 0);
@@ -721,7 +715,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
         defer reg.deinit();
         const entry = try reg.registerStub("txn-test", "/tmp/txn-test", 1);
-        const cpu = try testStubCpuState(a, .{ .model_type = "step5_vl" });
+        const cpu = try testStubCpuState(a, .{ .model_type = "mistral5" });
         const key_c: manifest.Key = .{ .scope = @splat('d'), .build = @splat('4') };
 
         var trace: LoadTransaction.RollbackTrace = .{};

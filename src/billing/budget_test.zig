@@ -782,7 +782,6 @@ test "a 64 GB Mac with no budget flag loads the pack resident where it fits, els
 test "only a model with serve defaults takes a RAM-tier default, and the load lines name the arm" {
     const t = testing;
     try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "qwen4_exp" }));
-    try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "step5_vl" }));
     var buf: [160]u8 = undefined;
     const GiB: u64 = 1 << 30;
     try t.expectEqualStrings("[expert-stream] ssd budget: resident (RAM default)", budgetOriginLine(&buf, .{ .bytes = 130 * GiB, .origin = .ram_default, .setting_ignored = false }, true));
@@ -1027,7 +1026,7 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        262144, 4026630144, 7962001408, 6174113792, 1, 0,
+        262144, 4227956736, 8176119808, 6375440384, 1, 0,
         262144, 623771044,  623771044,  2771254692, 1, 0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1166,7 +1165,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     try testing.expectEqual(pack_mtp.split.trunk - rerank_bill, pack_no_mtp.split.trunk);
 
     // Other streamed archs without buildDraftRerank must bill 0 for streamedRerankCoarseBill.
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "mistral5" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5" }) |mt| {
         var other = ModelConfig{ .model_type = mt, .vocab_size = 248_320, .hidden_size = 2560, .stream_mtp_head = true };
         try testing.expectEqual(@as(u64, 0), bills_policy.streamedRerankCoarseBill(geom.raw_split, &other));
     }

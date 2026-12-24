@@ -6,7 +6,7 @@ const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const model_mod = @import("../model.zig");
 const io_util = @import("../io_util.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -16,7 +16,7 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ForwardCtx = trunk.ForwardCtx;
-const kv_disk_cache_mod = @import("../kv_disk_cache.zig");
+const kv_disk_cache_mod = @import("../kv_disk_client.zig");
 const KVCache = trunk.KVCache;
 const testing = std.testing;
 const expectError = @import("../test_expect.zig").expectError;
@@ -240,7 +240,7 @@ test "reservedPrefillTokens: the KV capacity reservation is qwen4_exp-only; ever
     try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk, 0) > seq);
 
     // Every other arch: zero, which leaves `KVCache.heldRows` the policy alone.
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5", "not_a_served_arch" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt, .max_position_embeddings = 262_144 };
         try t.expectEqual(@as(u64, 0), reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0));
     }
@@ -377,9 +377,9 @@ test "qwen4: the spec warm-up runs a prefill-shaped forward through the grouped 
     if (qwen4_state.ofConst(xfm).mtp == null) return error.SkipZigTest;
     // A rate-group pack prefills through its grouped chains, a uniform one through the grouped GEMM.
     const api = @import("sushi_trellis");
-    const before = api.rate_groups.prefill_chains + api.kernels.prefill_calls;
+    const before = api.rate_groups.prefillChainsPtr().* + api.kernels.prefillCallsPtr().*;
     try @import("qwen4_load.zig").warmVerify(&xfm.config, xfm, 1, @import("../kv_quant.zig").KVQuantConfig.engine_default);
-    try testing.expect(api.rate_groups.prefill_chains + api.kernels.prefill_calls > before);
+    try testing.expect(api.rate_groups.prefillChainsPtr().* + api.kernels.prefillCallsPtr().* > before);
 }
 
 test "Generator rounds preserve acceptance and next-round stashes at N=4" {
@@ -389,16 +389,16 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const bounds_before = depth_bounds.shared().active;
     const planner = group_planner.shared().enabled_override;
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const prev_routed_nax_off = trellis_kernels.routed_nax_off_override;
+    const prev_routed_nax_off = trellis_kernels.routedNaxOffOverridePtr().*;
     defer {
-        trellis_kernels.routed_nax_off_override = prev_routed_nax_off;
+        trellis_kernels.routedNaxOffOverridePtr().* = prev_routed_nax_off;
         mtp_round.shared().mtp_predraft_enabled = predraft;
         depth_bounds.shared().active = bounds_before;
         group_planner.shared().enabled_override = planner;
     }
     // Keep EXL3 routed MoE on its serial-order decode arm when `N=4, depth=4` reaches 20 rows (> 16)
     // so grouped verify matches solo `5`-row verify byte-for-byte.
-    trellis_kernels.routed_nax_off_override = true;
+    trellis_kernels.routedNaxOffOverridePtr().* = true;
     // Observe the completed-round stash before any successor consumes it.
     mtp_round.shared().mtp_predraft_enabled = false;
     group_planner.shared().enabled_override = true;
@@ -406,7 +406,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const verify_moe_mod = @import("../verify_moe.zig");
     const coarse_before = verify_moe_mod.mtp_coarse_pair_dispatches;
-    const verify_kernel_before = verify_moe_mod.mtp_verify_kernel_calls;
+    const verify_kernel_before = verify_moe_mod.shared().mtp_verify_kernel_calls;
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
     var tok = Tokenizer.initEmpty(a);
@@ -533,9 +533,9 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
         const affine_trunk = config.trunk_quant == null;
         const affine_experts = config.expert_layout == .quantized_split;
         try testing.expectEqual(coarse_3b_head, verify_moe_mod.mtp_coarse_pair_dispatches > coarse_before);
-        try testing.expectEqual(affine_trunk, verify_moe_mod.mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
-        try testing.expect(verify_moe_mod.mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
-        try testing.expectEqual(affine_experts, verify_moe_mod.mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
+        try testing.expectEqual(affine_trunk, verify_moe_mod.shared().mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
+        try testing.expect(verify_moe_mod.shared().mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
+        try testing.expectEqual(affine_experts, verify_moe_mod.shared().mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
     }
 }
 
@@ -1060,9 +1060,9 @@ test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at 
         .spec_cost_solo = false,
     };
     // The wide arm lost after the load, as a failed first launch leaves it: the load's own clamp read the wider cap.
-    const previous = sushi_trellis.kernels.gemm_nax_failed;
-    defer sushi_trellis.kernels.gemm_nax_failed = previous;
-    sushi_trellis.kernels.gemm_nax_failed = true;
+    const previous = sushi_trellis.kernels.gemmNaxFailedPtr().*;
+    defer sushi_trellis.kernels.gemmNaxFailedPtr().* = previous;
+    sushi_trellis.kernels.gemmNaxFailedPtr().* = true;
     const rows: u32 = @intCast(sushi_trellis.project_rows.exactRowsMax());
     try testing.expect(rows < mtp_mod.MAX_DEPTH + 1);
     const plan = mtp_policy.mtpRoundPlan(&gen);

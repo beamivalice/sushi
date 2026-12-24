@@ -8,7 +8,7 @@ const std = @import("std");
 const io_mod = @import("../expert_io.zig");
 const io_util = @import("../io_util.zig");
 const err_name = @import("../err_name.zig");
-const quant = @import("../expert_quant.zig");
+const quant = @import("../expert_store.zig");
 const expert_drop = @import("../expert_drop.zig");
 const prefetch_plan = @import("../prefetch_plan.zig");
 const cache_mod = @import("cache.zig");
@@ -871,7 +871,7 @@ pub const Prefetcher = struct {
     pub fn claimForSpec(self: *Prefetcher, layer: u16, occurrences: []const u16, map: []const i32) void {
         if (self.live.load(.acquire) == 0) {
             // An on-time Phase-2 landing this forward means the prefetch supplied the layer: the claim is
-            // coverage (hit), not "no work" — the common case on archs that never park (Hy4-Flash, Step-5).
+            // coverage (hit), not "no work" — the common case on archs that never park.
             if (self.consumeLanded(layer, occurrences)) {
                 if (layer < self.layer_claimed.len and !self.layer_claimed[layer]) {
                     self.layer_claimed[layer] = true;
@@ -958,7 +958,7 @@ pub const Prefetcher = struct {
     pub fn claimForRoute(self: *Prefetcher, layer: u16, occurrences: []const u16) void {
         if (self.live.load(.acquire) == 0) {
             // An on-time Phase-2 landing this forward means the prefetch supplied the layer: the claim is
-            // coverage (hit), not "no work" — the common case on archs that never park (Hy4-Flash, Step-5).
+            // coverage (hit), not "no work" — the common case on archs that never park.
             if (self.consumeLanded(layer, occurrences)) {
                 if (layer < self.layer_claimed.len and !self.layer_claimed[layer]) {
                     self.layer_claimed[layer] = true;

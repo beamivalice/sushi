@@ -8,7 +8,7 @@ const vtable = @import("vtable.zig");
 const arch_config = @import("config.zig");
 const types = @import("../kv_offload/types.zig");
 const api = @import("../tensor/api.zig");
-const kv_offload_mod = @import("../kv_offload/mod.zig");
+const kv_offload_mod = @import("../kv_offload_client.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const timeline = @import("../timeline_trace.zig");
 const io_util = @import("../io_util.zig");
@@ -963,7 +963,7 @@ pub fn hydrateBoundaryBuf(
     layer_ord: u8,
     page_id: u32,
 ) !?[]u8 {
-    const tmp = try gpa.alloc(u8, manager.st.page_bytes);
+    const tmp = try gpa.alloc(u8, manager.pageBytes());
     const h = manager.hydrateBoundary(req_slot, layer_ord, page_id, tmp) catch |e| {
         gpa.free(tmp);
         return e;
@@ -984,7 +984,7 @@ pub fn allocTailFromBuf(
     buf: []const u8,
 ) !SlabId {
     const slab = try manager.allocTail(req_slot, layer_ord, page_id);
-    @memcpy(manager.pool.slabBytes(slab), buf);
+    @memcpy(manager.poolPtr().slabBytes(slab), buf);
     return slab;
 }
 
@@ -1042,8 +1042,8 @@ pub fn flushKvpReadBatch(
     req_crcs: []const u32,
 ) !void {
     if (reqs.len == 0) return;
-    if (manager.engine.preadBatch(reqs, .p0) != .ok) return error.IoFailed;
-    if (manager.st.verify_reads) {
+    if (manager.preadBatch(reqs, .p0) != .ok) return error.IoFailed;
+    if (manager.verifyReads()) {
         for (reqs) |req| {
             if (kv_offload_mod.store.crc32c(req.dst) != req_crcs[req.tag]) return error.BadChecksum;
         }
@@ -1137,7 +1137,7 @@ pub fn openAndValidateKvpBase(
 ) !KvpBaseValidation(max_layers) {
     const base = try kv_offload_mod.store.Store.openBaseAtDir(gpa, kvp_dir, entry_id);
     errdefer base.close();
-    if (base.page_bytes != page_bytes or base.layers != n_layers) return error.InvalidGeometry;
+    if (base.pageBytes() != page_bytes or base.layersCount() != n_layers) return error.InvalidGeometry;
 
     var out: KvpBaseValidation(max_layers) = .{ .base = base };
     for (0..@as(usize, n_layers)) |ord| {
@@ -1182,7 +1182,7 @@ pub fn kvpReadDirectPages(
             const loc = base.locate(@intCast(ord), pg).?;
             const slab = try manager.allocTail(req_slot, ord8, pg);
             try on_page_fn(ctx, ord8, pg, slab, pg + keep_unsealed_tails >= np);
-            reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = manager.pool.slabBytes(slab), .tag = @intCast(n_req) };
+            reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = manager.poolPtr().slabBytes(slab), .tag = @intCast(n_req) };
             req_crcs[n_req] = loc.crc;
             n_req += 1;
             if (n_req == read_batch_cap) {
@@ -1295,7 +1295,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
         ) !u64 {
             const seq = rt.next_seq + 1;
             if (win_slot) |ws| {
-                try rt.manager.ring.commit(ws, seq, unpin_seq_override orelse (seq + 1));
+                try rt.manager.ringPtr().commit(ws, seq, unpin_seq_override orelse (seq + 1));
             }
             advanceSeq(rt, seq);
             var job = job_in;
@@ -1391,7 +1391,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             if (comptime @hasDecl(Rt, "hasExtraInflight")) {
                 if (rt.hasExtraInflight()) return true;
             }
-            return rt.manager.ring.heldPins() > 0;
+            return rt.manager.ringPtr().heldPins() > 0;
         }
 
         pub fn drainCallback(raw: *anyopaque) void {
@@ -1424,7 +1424,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             rt.ev_gpu_step.setSignaledValue(base_seq);
             rt.ev_cpu_ready.setSignaledValue(base_seq);
             rt.worker_errors.store(0, .release);
-            rt.manager.ring.reset(base_seq);
+            rt.manager.ringPtr().reset(base_seq);
             rt.listener.resetAbort();
             rt.poisoned.store(false, .release);
             rt.q.done_seq = base_seq;
@@ -1460,9 +1460,9 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     rt.slot_req_gen[i] = gen;
                     rt.manager.beginRequest(slot, gen, null) catch |e| {
                         rt.slot_free[i] = true;
-                        if (!@import("builtin").is_test) {
+                        if (!@import("build_options").test_seams) {
                             @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
-                                slot, gen, rt.manager.opts.dir orelse "<none>", @errorName(e),
+                                slot, gen, rt.manager.dir() orelse "<none>", @errorName(e),
                             });
                         }
                         return e;
@@ -1819,7 +1819,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                 rt.q.waitDone(seq, &rt.poisoned);
             }
             if (comptime @hasDecl(Rt, "onFlushEpochDone")) rt.onFlushEpochDone();
-            if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, rt.manager.pool.traceSnap());
+            if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, rt.manager.poolPtr().traceSnap());
             if (rt.poisoned.load(.acquire)) return error.Poisoned;
             if (rt.worker_errors.load(.acquire) != 0) return cfg.worker_err;
         }
@@ -1867,7 +1867,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                 return;
             }
 
-            rt.manager.ring.observeGpuStep(job.seq);
+            rt.manager.ringPtr().observeGpuStep(job.seq);
             rt.seals.drainReady(rt.manager, job.seq);
             if (job.drain_only) return;
 
@@ -1890,7 +1890,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                 const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
                 timeline.recordKvResolve(tl_t0, dur, layer_id, false, fres.hits, fres.misses, tl_sig_ts);
                 if (job.layer_ord + 1 == rt.n_layers) {
-                    timeline.recordKvPoolSnapshot(layer_id, rt.manager.pool.traceSnap());
+                    timeline.recordKvPoolSnapshot(layer_id, rt.manager.poolPtr().traceSnap());
                 }
             }
             _ = rt.ctr.jobs_resolved.fetchAdd(1, .acq_rel);
@@ -1900,7 +1900,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             // Phase-1 host-predictive prefetch (yields immediately while expert reads are active).
             if (rt.gov.expert_active.load(.acquire) > 0) {
                 _ = rt.ctr.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
-                if (tl_on) timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(job.layer_ord), 0, 0, rt.manager.st.devLabel(), "expert_active");
+                if (tl_on) timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(job.layer_ord), 0, 0, rt.manager.devLabel(), "expert_active");
                 return;
             }
             const next_ord = rt.prefetchNextLayer(job) orelse return;
@@ -2035,7 +2035,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             if (api.core_mod.dryOn() or rt.direct_lut_enabled) return;
             if (req_slot >= rt.max_slots or rt.slot_free[req_slot]) return;
             const active = activeSlotCount(rt);
-            var warmer = kv_offload_mod.warmup.Warmer.init(&rt.manager.pool, active);
+            var warmer = kv_offload_mod.warmup.Warmer.init(rt.manager.poolPtr(), active);
             if (warmer.budget == 0) return;
             const gen = rt.slot_req_gen[req_slot];
             var touched: u32 = 0;
@@ -2088,11 +2088,11 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     slab_opt = fetched[0];
                 }
                 const slab = slab_opt.?;
-                const src = rt.manager.pool.slabBytes(slab);
+                const src = rt.manager.poolPtr().slabBytes(slab);
                 const row0: usize = @as(usize, page) * rps;
                 const rows_here: usize = @min(rps, n_rows - row0);
                 copy_fn(copy_ctx, src, row0, rows_here);
-                if (!pinned_tail) rt.manager.pool.unpinSlab(slab);
+                if (!pinned_tail) rt.manager.poolPtr().unpinSlab(slab);
             }
         }
 
@@ -2127,7 +2127,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     break :blk try rt.manager.allocTail(req_slot, layer_ord, page);
                 };
                 errdefer rt.manager.releaseTail(slab);
-                const dst_bytes = rt.manager.pool.slabBytes(slab);
+                const dst_bytes = rt.manager.poolPtr().slabBytes(slab);
                 @memset(dst_bytes, 0);
                 const row0: usize = @as(usize, page) * rps;
                 const rows_here: usize = @min(rps, n_rows - row0);
@@ -2194,9 +2194,9 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     fn readPage(ctx: Ctx, ord8: u8, pg: u32, dst_slice: []u8) anyerror!void {
                         const ls = layerState(ctx.rt, ctx.req_slot, ord8);
                         if (ctx.rt.direct_lut_enabled and pg < ctx.rt.max_pages and lutPtr(ctx.rt, ctx.req_slot, ord8, pg).* >= 0) {
-                            @memcpy(dst_slice, ctx.rt.manager.pool.slabBytes(@intCast(lutPtr(ctx.rt, ctx.req_slot, ord8, pg).*)));
+                            @memcpy(dst_slice, ctx.rt.manager.poolPtr().slabBytes(@intCast(lutPtr(ctx.rt, ctx.req_slot, ord8, pg).*)));
                         } else if (ls.tails.find(pg)) |idx| {
-                            @memcpy(dst_slice, ctx.rt.manager.pool.slabBytes(ls.tails.frames[idx].slab));
+                            @memcpy(dst_slice, ctx.rt.manager.poolPtr().slabBytes(ls.tails.frames[idx].slab));
                         } else {
                             const h = try ctx.rt.manager.hydrateBoundary(ctx.req_slot, ord8, pg, dst_slice);
                             if (h == .absent) return error.PageNotOnDisk;
@@ -2530,7 +2530,7 @@ test "arch/kv_offload: flushKvpReadBatch tracks CRC by req.tag across in-place p
             .page_bytes = page_bytes,
             .layers = 1,
             .max_pages = 2,
-            .gov = mgr.gov,
+            .gov = mgr.governor(),
             .verify_reads = true,
         });
         defer snap_store.close();
@@ -2594,14 +2594,14 @@ test "arch/kv_offload: flushKvpReadBatch tracks CRC by req.tag across in-place p
 
         // Mark slot closing so manager.truncateLayer returns error.SlotInactive while tail slabs stay valid.
         const free_before = mgr.stats().free_slabs;
-        mgr.slots[0].closing = true;
+        mgr.setSlotClosingForTest(0, true);
         var rt: FakeRt = .{
             .manager = mgr,
             .slabs = .{ .page_lut_ext = &fake_lut },
             .layers = layers,
         };
         try expectError(error.SlotInactive, Engine.clearLayerState(&rt, 0, 0, true, true));
-        mgr.slots[0].closing = false;
+        mgr.setSlotClosingForTest(0, false);
         _ = try mgr.endRequest(0, null);
         try testing.expectEqual(free_before + 2, mgr.stats().free_slabs);
         for (lut_backing) |v| try testing.expectEqual(@as(i32, -1), v);

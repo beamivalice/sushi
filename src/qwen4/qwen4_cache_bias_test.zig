@@ -10,8 +10,7 @@ const arch_sched = @import("../arch/sched.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const contract = @import("../cooler_contract_test.zig");
 const expert_plan = @import("../expert_plan.zig");
-const expert_stream = @import("../expert_stream.zig");
-const expert_cache = @import("../expert_stream/cache.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
 const qwen4_state = @import("qwen4_state.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -44,7 +43,7 @@ fn bytesHash(arr: mlx.mlx_array, s: mlx.mlx_stream) !u64 {
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(wide).?[0..n]));
 }
 
-fn resetGroupCache(c: *expert_cache.GroupCache) void {
+fn resetGroupCache(c: anytype) void {
     @memset(c.expert_to_slot, -1);
     @memset(c.slot_to_expert, std.math.maxInt(u16));
     @memset(c.ages, 0);
@@ -58,7 +57,17 @@ fn resetEngineCaches(engine: *expert_stream.Engine) void {
         resetGroupCache(&layer.cache);
         if (layer.grouped) |gl| for (gl.caches[0..gl.caches_made]) |*c| resetGroupCache(c);
         if (!layer.spec_fixed) {
-            layer.freeSpecMaps();
+            for ([_]*mlx.mlx_array{
+                &layer.spec_slots,
+                &layer.spec_slots_idle,
+                &layer.spec_raw,
+                &layer.spec_raw_idle,
+                &layer.spec_pen,
+                &layer.spec_pen_idle,
+            }) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
+                a.* = .{ .ctx = null };
+            }
         } else {
             layer.spec_dirty = true;
         }
@@ -211,8 +220,8 @@ test "qwen4 plan: cached plan envelope matches cold probe bit-for-bit and runs f
             defer cooler_pipelines.shared().root_hook = null;
             defer cooler_pipelines.forget();
             defer reg.resetForTest();
-            cooler_pipelines.plan_envelope_for_test = true;
-            defer cooler_pipelines.plan_envelope_for_test = false;
+            cooler_pipelines.planEnvelopeForTestPtr().* = true;
+            defer cooler_pipelines.planEnvelopeForTestPtr().* = false;
 
             var ld: contract.Load = undefined;
             try ld.prepare(Q, dir, true);

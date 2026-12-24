@@ -98,7 +98,7 @@ test "leftByTest catches and resets leaked warm-skipped loads and dry_makes, and
 
 test "leftByTest resets every leaked global flag even when the report buffer overflows" {
     const holds_before = route.test_hooks.holdsPtr().*;
-    const active_before = route.active;
+    const active_before = route.test_hooks.activePtr().*;
     const depth_before = route.test_hooks.depthPtr().*;
     const sealed_before = core.sealed;
     const own_before = route.own_weights;
@@ -107,7 +107,7 @@ test "leftByTest resets every leaked global flag even when the report buffer ove
     const dry_before = core.dry_makes;
     defer {
         route.test_hooks.holdsPtr().* = holds_before;
-        route.active = active_before;
+        route.test_hooks.activePtr().* = active_before;
         route.test_hooks.depthPtr().* = depth_before;
         core.sealed = sealed_before;
         route.own_weights = own_before;
@@ -142,13 +142,13 @@ test "leftByTest resets every leaked global flag even when the report buffer ove
 
     // Phase 2: holds == 0 with active forward scope + sealed + dry_makes + late pipeline also overflows 16 bytes.
     route.test_hooks.holdsPtr().* = 0;
-    route.active = true;
+    route.test_hooks.activePtr().* = true;
     core.sealed = true;
     core.dry_makes = true;
     core.noteLate("sushi_k_overflow_2");
     w = std.Io.Writer.fixed(&tiny);
     try std.testing.expect(route.leftByTest(&w, 0, 0));
-    try std.testing.expect(!route.active);
+    try std.testing.expect(!route.isActive());
     try std.testing.expect(!core.sealed);
     try std.testing.expect(!core.dry_makes);
     try std.testing.expect(core.takeLateUnallowed() == null);
@@ -379,8 +379,8 @@ test "a refusal on the engine gives its own reason, never one an earlier call le
     const was = route.enabled;
     route.enabled = true;
     defer route.enabled = was;
-    route.active = true;
-    defer route.active = false;
+    route.test_hooks.activePtr().* = true;
+    defer route.test_hooks.activePtr().* = false;
     var msg: [512]u8 = undefined;
     _ = mlx.takeError(&msg);
     const ws = ramp(f32, 4 * 64, 1, 0);
@@ -419,8 +419,8 @@ test "a custom kernel the engine cannot compile fails by the kernel's own name" 
     const xs = ramp(f32, 4, 1, 0);
     const x = hostArray(f32, &xs, &.{4}, .float32);
     defer _ = mlx.mlx_array_free(x);
-    route.active = true;
-    defer route.active = false;
+    route.test_hooks.activePtr().* = true;
+    defer route.test_hooks.activePtr().* = false;
     const inputs = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
     defer _ = mlx.mlx_vector_array_free(inputs);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -582,8 +582,8 @@ test "configs made and freed in turn launch the pipeline of their own template v
     const inputs = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
     defer _ = mlx.mlx_vector_array_free(inputs);
     for ([_]c_int{ 5, 9, 9, 5 }) |value| {
-        route.active = true;
-        defer route.active = false;
+        route.test_hooks.activePtr().* = true;
+        defer route.test_hooks.activePtr().* = false;
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{4}, 1, .float32));
@@ -629,8 +629,8 @@ test "an op the engine lacks, and a threadgroup past the pipeline's limit, are r
     defer _ = mlx.mlx_vector_string_free(ov);
     const k = mlx.mlx_fast_metal_kernel_new("sushi_test_add", iv, ov, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
-    route.active = true;
-    defer route.active = false;
+    route.test_hooks.activePtr().* = true;
+    defer route.test_hooks.activePtr().* = false;
     const inputs = mlx.mlx_vector_array_new_data(&[_]A{a}, 1);
     defer _ = mlx.mlx_vector_array_free(inputs);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -1836,8 +1836,8 @@ test "engine: a forward scope open across the last hold's end leaves the engine'
     const scope = route.enter(route.stream());
     @import("../arch/handle.zig").engineHoldEnd();
     scope.end();
-    defer route.active = false;
-    try std.testing.expect(!route.active);
+    defer route.test_hooks.activePtr().* = false;
+    try std.testing.expect(!route.isActive());
 }
 
 test "engine: a Cooler model's turn after another's runs under its own cap, never under buffers the other's open pass still binds" {
@@ -2103,11 +2103,11 @@ test "matmul: SUSHI_ENABLE_TF32 reads canonical with MLX_ENABLE_TF32 fallback, c
     } else {
         _ = env.unsetenv("MLX_ENABLE_TF32");
     };
-    const saved_known = matmul.tf32_known;
-    const saved_test = matmul.mlx_tf32_for_test;
+    const saved_known = matmul.testPtrs().tf32_known.*;
+    const saved_test = matmul.testPtrs().mlx_tf32_for_test.*;
     defer {
         matmul.cacheTf32ForTest(saved_known);
-        matmul.mlx_tf32_for_test = saved_test;
+        matmul.testPtrs().mlx_tf32_for_test.* = saved_test;
     }
 
     // Both unset -> default on.
@@ -2147,7 +2147,7 @@ test "matmul: SUSHI_ENABLE_TF32 reads canonical with MLX_ENABLE_TF32 fallback, c
     // When both unset, sets SUSHI_ENABLE_TF32=0 and clears tf32 state.
     _ = env.unsetenv("SUSHI_ENABLE_TF32");
     _ = env.unsetenv("MLX_ENABLE_TF32");
-    matmul.mlx_tf32_for_test = null;
+    matmul.testPtrs().mlx_tf32_for_test.* = null;
     matmul.cacheTf32ForTest(true);
     try matmul.enforceExactF32ForKld();
     try t.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));

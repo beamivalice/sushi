@@ -79,7 +79,7 @@ pub inline fn qmatmulShared(self: *const Trunk, x: mlx.mlx_array, linears: []con
 /// `argmax_only` (the Generator's request-level gate, via ForwardCtx) permits
 /// the arch's shortlist readout (`arch_state.headShortlist`); false = the full head.
 pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array, argmax_only: bool) !mlx.mlx_array {
-    if (comptime @import("builtin").is_test) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
+    if (comptime @import("build_options").test_seams) trunk.headRowsForTestPtr().* +%= trunk_kernels.rowsOf(x);
     if (self.head.s.ctx == null) {
         // Load built the view; a hand-built trunk has none and transposes per call.
         var own: mlx.mlx_array = .{ .ctx = null };
@@ -746,6 +746,15 @@ pub fn forwardWithCaptureAll(
 }
 
 pub const VerifyLaps = struct {
+    pub const Row = struct {
+        build_ns: u64 = 0,
+        overhead_ns: u64 = 0,
+
+        pub fn total(self: Row) u64 {
+            return self.build_ns + self.overhead_ns;
+        }
+    };
+
     build_ns: u64 = 0,
     ple_ns: u64 = 0,
     ple_sync_ns: u64 = 0,
@@ -850,7 +859,7 @@ pub fn forwardRowAxisVerify(
     out_logits: []mlx.mlx_array,
     out_last: []mlx.mlx_array,
     out_all: []mlx.mlx_array,
-    row_ns: ?[]u64,
+    row_ns: ?[]VerifyLaps.Row,
     rollback_out: ?[]VerifyRollback,
 ) !void {
     std.debug.assert(token_rows.len == ctxs.len);
@@ -861,7 +870,7 @@ pub fn forwardRowAxisVerify(
     }
     verify_moe.shared().group_rows = token_rows.len;
     defer verify_moe.shared().group_rows = 1;
-    if (row_ns) |ns| @memset(ns[0..token_rows.len], 0);
+    if (row_ns) |ns| @memset(ns[0..token_rows.len], .{});
     self.spec.verify_laps = .{};
     self.releaseJoinedVerifyLogits();
     var rollback: [MAX_BATCH_ROWS]VerifyRollback = undefined;
@@ -875,7 +884,7 @@ pub fn forwardRowAxisVerify(
             var snapshot_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
             rollback[i] = try VerifyRollback.capture(self, ctx);
             n_rollback += 1;
-            if (row_ns) |ns| ns[i] = snapshot_lap.read();
+            if (row_ns) |ns| ns[i].overhead_ns = snapshot_lap.read();
         }
     }
     var lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -917,7 +926,7 @@ pub fn forwardRowAxisVerify(
         const group_ns = lap.read();
         self.spec.verify_laps.build_ns += group_ns;
         if (row_ns) |ns| {
-            for (ns[0..token_rows.len]) |*value| value.* += group_ns;
+            for (ns[0..token_rows.len]) |*value| value.build_ns = group_ns;
         }
         lap.reset();
     } else {
@@ -945,7 +954,7 @@ pub fn forwardRowAxisVerify(
             const row_build_ns = lap.read();
             self.spec.verify_laps.build_ns += row_build_ns;
             lap.reset();
-            if (row_ns) |ns| ns[i] += row_build_ns;
+            if (row_ns) |ns| ns[i].build_ns = row_build_ns;
         }
     }
     // Fills the deferred PLE leaves and advances every row's n-gram history: after EVERY
@@ -953,7 +962,7 @@ pub fn forwardRowAxisVerify(
     try arch_state_mod.flushDeferredGroup(self, ctxs[0..token_rows.len]);
     const ple_ns = lap.read();
     self.spec.verify_laps.ple_ns = ple_ns;
-    if (row_ns) |ns| ns[0] += ple_ns;
+    if (row_ns) |ns| ns[0].overhead_ns += ple_ns;
     if (rollback_out) |out| {
         @memcpy(out[0..n_rollback], rollback[0..n_rollback]);
         n_rollback = 0;
@@ -1101,7 +1110,7 @@ pub fn buildBatchedDecodeMask(
 pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: trunk_kernels.SingleVerifyFeature, grouped: bool, batch: c_int, width: c_int) bool {
     if (!arch_state_mod.rowVerify(&self.arch_state)) return false;
     if (grouped) return true;
-    if (@import("builtin").is_test and !trunk.single_verify_test_features[@backingInt(feature)]) return false;
+    if (@import("build_options").test_seams and !trunk.single_verify_test_features[@backingInt(feature)]) return false;
     // Capture marks speculative verification. A short prefill tail has the
     // same shape but must keep the ordinary forward path and shared expert.
     return self.spec_capture_ssm and batch == 1 and width >= 2 and width <= trunk_kernels.SINGLE_VERIFY_ROWS_MAX;
@@ -1271,8 +1280,8 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_
         },
         .trellis => {
             if (n >= 2 and !@import("sushi_trellis").trunk.gemmRows(n, self.wideRows())) {
-                if (comptime @import("builtin").is_test) {
-                    if (lm_head) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
+                if (comptime @import("build_options").test_seams) {
+                    if (lm_head) trunk.headRowsForTestPtr().* +%= trunk_kernels.rowsOf(x);
                 }
                 const joined_was = @import("sushi_trellis").trunk.joinedRows(true);
                 defer _ = @import("sushi_trellis").trunk.joinedRows(joined_was);

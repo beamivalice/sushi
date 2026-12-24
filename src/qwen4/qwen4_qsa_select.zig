@@ -5,6 +5,7 @@ const trunk_mod = @import("../trunk.zig");
 const arch_msl = @import("msl.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const rep_stage = @import("../rep_stage.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
 const std = @import("std");
 const mlx = @import("../tensor.zig");
@@ -253,7 +254,11 @@ pub fn qsaSelectTopBlocks(
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, sel_cfgs[0], s));
+    {
+        const rep = rep_stage.enter(.qsa_select);
+        defer rep.end();
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, sel_cfgs[0], s));
+    }
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -410,7 +415,11 @@ pub fn qsaSelectTopBlocksSplit(
     defer _ = mlx.mlx_vector_array_free(local_in_vec);
     var local_out_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(local_out_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&local_out_vec, local_kernel, local_in_vec, cfgs[0], s));
+    {
+        const rep = rep_stage.enter(.qsa_select);
+        defer rep.end();
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&local_out_vec, local_kernel, local_in_vec, cfgs[0], s));
+    }
     if (mlx.mlx_vector_array_size(local_out_vec) != 1) return error.MetalKernelBadOutputCount;
     var local_ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(local_ids);
@@ -421,7 +430,11 @@ pub fn qsaSelectTopBlocksSplit(
     defer _ = mlx.mlx_vector_array_free(merge_in_vec);
     var merge_out_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(merge_out_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&merge_out_vec, merge_kernel, merge_in_vec, cfgs[1], s));
+    {
+        const rep = rep_stage.enter(.qsa_select);
+        defer rep.end();
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&merge_out_vec, merge_kernel, merge_in_vec, cfgs[1], s));
+    }
     if (mlx.mlx_vector_array_size(merge_out_vec) != 1) return error.MetalKernelBadOutputCount;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -4136,10 +4149,10 @@ test "qsa score simd: Cooler sealed path compiles 0 late pipelines off-NAX" {
         built += 1;
     }
 
-    const was_sealed = core.sealed;
-    core.sealed = true;
+    const was_sealed = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = true;
     defer {
-        core.sealed = was_sealed;
+        core.testPtrs().sealed.* = was_sealed;
         mlx.engine.late_names.clear();
     }
     const late0 = mlx.engine.latePipelines();

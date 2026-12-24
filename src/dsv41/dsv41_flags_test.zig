@@ -90,7 +90,7 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     try std.testing.expectEqual(dsv41_loop.CdRef.first, mt.effectiveCdRef(.{ .enabled = true, .cd_ref = .first, .cd_ref_given = true }));
 
     // Non-DeepSeek models emit zero `[dsv41] loop:` lines; non-loop arches also refuse every --loop* flag by name.
-    for ([_][]const u8{ "qwen4_exp", "step5_vl", "mistral5" }) |other| {
+    for ([_][]const u8{ "qwen4_exp", "mistral5" }) |other| {
         if (meta.ofModelType(other) == null) continue;
         const cfg = model.ModelConfig{ .model_type = other };
         try std.testing.expect(dsv41_flags.loopBootLine(&cfg, .{ .loop = .{ .enabled = true } }, mt, &line_buf) == null);
@@ -126,4 +126,83 @@ test "dsv41 probeLoop skips out-of-range cores and unrepresentable extra layers"
     cfg.loop.spec.depth = 3;
     probeLoop(io, &cfg, dir, true);
     try std.testing.expect(!cfg.loop.planned_active);
+}
+
+test "dsv41 kv pack kernels are in the shipped catalog" {
+    const custom = @import("../tensor/metallib_custom.zig");
+    const specs = @import("metallib.zig").specs;
+    const group = custom.RuntimeTarg{ .name = "G", .value = .{ .int = 16 } };
+    const packed_inputs = [_]custom.RuntimeInput{ .{ .name = "codes", .dtype = .uint8 }, .{ .name = "scales", .dtype = .float16 }, .{ .name = "topk", .dtype = .int32 } };
+    var resolved: custom.Resolved = .{};
+    for ([_]custom.Dtype{ .bfloat16, .float32 }) |dt| {
+        const args = [_]custom.RuntimeTarg{ group, .{ .name = "T", .value = .{ .dtype = dt } } };
+        try std.testing.expect(custom.resolveSpecs(specs, "dsv41_pack_sym_i8", &.{.{ .name = "x", .dtype = dt }}, &.{ .uint8, .float16 }, &.{group}, &resolved));
+        try std.testing.expect(custom.resolveSpecs(specs, "dsv41_unpack_sym_i8", packed_inputs[0..2], &.{dt}, &args, &resolved));
+        try std.testing.expect(custom.resolveSpecs(specs, "dsv41_unpack_picks_sym_i8", &packed_inputs, &.{ dt, .int32 }, &args, &resolved));
+    }
+}
+
+test "dsv41 kv settings offer only explicit 8" {
+    const fit = flags.settingsFit(&.{ .model_type = "deepseek_v41" });
+    const settings = @import("../model_settings.zig");
+    try std.testing.expect(settings.applies("kv_quant", fit));
+    try std.testing.expectEqual(@as(usize, 1), fit.kv_choices.len);
+    try std.testing.expectEqualStrings("8", fit.kv_choices[0]);
+}
+
+test "dsv41 kv preflight prices only an explicit 8" {
+    const cfg = @import("dsv41_config.zig");
+    const settings = @import("../model_load/settings.zig");
+    const state = @import("../runtime_state.zig").shared();
+    const saved = state.configured_kv_quant;
+    defer state.configured_kv_quant = saved;
+    var ds = model.ModelConfig{ .model_type = "deepseek_v41" };
+    var own = cfg.Config{ .head_dim = 512, .layers = 1, .kv_sources = 1, .index_sources = 1, .index_head_dim = 128 };
+    own.ratios[0] = 2;
+    ds.setOwnConfig(own);
+    const c = cfg.ofPtr(&ds).?;
+    state.configured_kv_quant = null;
+    settings.applyModelSettings(&ds, .{});
+    try std.testing.expectEqual(@as(u64, 288), c.compRowBytesFor());
+    settings.applyModelSettings(&ds, .{ .kv_quant = .engine_default });
+    try std.testing.expectEqual(@as(u64, 576), c.compRowBytesFor());
+    const policy = @import("../billing/policy.zig");
+    try std.testing.expect(policy.kvCacheForLaunch(&ds, null).config.isQuant());
+    try std.testing.expectEqual(@as(u64, 322), c.stateBytesPerToken());
+    const pool = @import("../tensor/pool_class.zig").poolBytes;
+    const end = 8192;
+    var caps: [cfg.max_layers]u32 = @splat(0);
+    const rows = c.storeRows(0, end);
+    const held = pool(rows * 512) + pool(rows * 64) + pool(rows * 64) + pool(rows * 4);
+    try std.testing.expectEqual(held, c.stateReservedBytes(true, end));
+    try std.testing.expectEqual(held, c.growRowStores(&caps, 0, 2, end));
+    try std.testing.expectEqual(rows, caps[0]);
+    try std.testing.expectEqual(@as(u64, 0), c.growRowStores(&caps, 2, 2, end));
+    const kept = cfg.reservedRows(end / 2);
+    try std.testing.expectEqual(pool(kept * 512) + pool(kept * 64) * 2 + pool(kept * 4), c.keptStoreBytes(end));
+    state.configured_kv_quant = .engine_default;
+    settings.applyModelSettings(&ds, .{});
+    try std.testing.expectEqual(@as(u64, 576), c.compRowBytesFor());
+    state.configured_kv_quant = null;
+    settings.applyModelSettings(&ds, .{});
+    try std.testing.expectEqual(@as(u64, 288), c.compRowBytesFor());
+    try std.testing.expect(!policy.kvCacheForLaunch(&ds, null).config.isQuant());
+    const opts = @import("../kld_abi.zig").Options;
+    settings.applyKldSettings(&ds, .{ .kv_quant = .engine_default }, opts{});
+    try std.testing.expect(flags.kvFormat(&ds) == null);
+    settings.applyKldSettings(&ds, .{}, opts{ .kv_quant_given = true, .kv_quant_config = .engine_default });
+    try std.testing.expectEqualStrings(if (c.comp_i8_keep_fp4_qat) "sym_i8_gs16-qat" else "sym_i8_gs16", flags.kvFormat(&ds).?);
+    settings.applyModelSettings(&ds, .{});
+    ds.kv_offload_active = true;
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .kv_quant = true }) != null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{}) == null);
+    ds.kv_offload_active = false;
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .kv_offload = true, .kv_quant = true }) != null);
+    // `dsv41_bill.pageGeometryFor` refuses offload geometry whenever `comp_i8` is set.
+    const dsv41_bill = @import("dsv41_bill.zig");
+    var i8_cfg = own;
+    i8_cfg.index_topk = 64;
+    try std.testing.expect(dsv41_bill.pageGeometryFor(&i8_cfg).offloaded_layers > 0);
+    i8_cfg.comp_i8 = true;
+    try std.testing.expectEqual(@as(u16, 0), dsv41_bill.pageGeometryFor(&i8_cfg).offloaded_layers);
 }

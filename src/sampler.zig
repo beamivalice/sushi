@@ -2,8 +2,8 @@ const std = @import("std");
 const sched_policy = @import("sched_policy.zig");
 const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const script_ban = @import("text/script_ban.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const script_ban = @import("text_chat.zig").script_ban;
 const log = @import("log.zig");
 const mtp_mod = @import("mtp.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -120,7 +120,7 @@ pub fn installSuppressMaskWith(
         _ = mlx.mlx_array_free(old);
         xfm.suppress_mask = null;
     }
-    const ids = tok.reserved_ids;
+    const ids = tok.reservedIds();
     const logits_dim: usize = xfm.config.vocab_size;
     // Padding rows past the tokenizer's last defined id.
     const defined_vocab: usize = tok.definedVocabSize();
@@ -158,7 +158,7 @@ pub fn installSuppressMaskWith(
     xfm.suppress_mask = built.mask;
     if (ids.len > 0 or pad_rows > 0) {
         var line_buf: [320]u8 = undefined;
-        log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+        log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flaggedSpecials(), pad_rows, defined_vocab, logits_dim)});
     }
     if (ban_script.active()) {
         if (built.rolled_back) {

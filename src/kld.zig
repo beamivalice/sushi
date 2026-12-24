@@ -5,16 +5,15 @@ const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
-const chat_mod = @import("chat.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
-const expert_plan = @import("expert_plan.zig");
-const load_settings = @import("model_load/settings.zig");
-const load_streaming = @import("model_load/streaming.zig");
-const load_weights = @import("model_load/weights.zig");
-const streaming_budget = @import("billing/budget.zig");
-const bills_machine = @import("billing/machine.zig");
+const expert_plan = @import("expert_plan_types.zig");
+const split = @import("unit_split.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
+const mlb_kld_call = @import("mlb_kld_call.zig");
+const checkpoint_catalog = @import("checkpoint_catalog.zig");
 const model_settings_mod = @import("model_settings.zig");
 const arch_flags = @import("arch/flags.zig");
 const prefix_arch = @import("arch/prefix.zig");
@@ -31,6 +30,11 @@ const wired_pin = @import("wired_pin.zig");
 const expectError = @import("test_expect.zig").expectError;
 const kld_types = @import("kld_types.zig");
 const testing = std.testing;
+
+fn kldMlbBackend() type {
+    const root = @import("module_root");
+    return if (@hasDecl(root, "kld_mlb_backend")) root.kld_mlb_backend else root.model_load_billing_backend;
+}
 
 pub const Command = kld_types.Command;
 pub const Options = kld_types.Options;
@@ -190,21 +194,41 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .qwen_gdn => o.qwen_gdn_f32 = model_mod.parseQwenGdn(v) orelse return error.BadFlagValue,
                 .drop_expert => o.drop_expert = @import("expert_usage.zig").parseCount(v) orelse return error.BadFlagValue,
                 .memory_budget_gb => {
-                    o.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
-                    o.memory_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
+                    const parsed = if (comptime split.call_model_load_billing_extern)
+                        mlb_kld_call.kldParseBudgetFlag(.memory_budget_gb, v) catch return error.BadFlagValue
+                    else blk: {
+                        const sb = kldMlbBackend().billing_budget;
+                        const t = sb.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
+                        break :blk mlb_kld_call.KldBudgetParseResult{ .tenths = t, .bytes = sb.memoryBudgetTenthsToBytes(t) };
+                    };
+                    o.memory_budget_tenths = parsed.tenths;
+                    o.memory_budget_bytes = parsed.bytes;
                 },
                 .weight_budget_gb => {
-                    o.weight_budget_tenths = streaming_budget.parseWeightBudgetGbTenths(v) catch return error.BadFlagValue;
-                    o.weight_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.weight_budget_tenths);
+                    const parsed = if (comptime split.call_model_load_billing_extern)
+                        mlb_kld_call.kldParseBudgetFlag(.weight_budget_gb, v) catch return error.BadFlagValue
+                    else blk: {
+                        const sb = kldMlbBackend().billing_budget;
+                        const t = sb.parseWeightBudgetGbTenths(v) catch return error.BadFlagValue;
+                        break :blk mlb_kld_call.KldBudgetParseResult{ .tenths = t, .bytes = sb.memoryBudgetTenthsToBytes(t) };
+                    };
+                    o.weight_budget_tenths = parsed.tenths;
+                    o.weight_budget_bytes = parsed.bytes;
                 },
-                .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
+                .ssd_budget_gb => o.ssd_budget_bytes = if (comptime split.call_model_load_billing_extern)
+                    (mlb_kld_call.kldParseBudgetFlag(.ssd_budget_gb, v) catch return error.BadFlagValue).bytes
+                else
+                    kldMlbBackend().billing_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .engram_cache_rows => o.engram.rows = @import("flag_value.zig").EngramRows.parse(v) orelse return error.BadFlagValue,
                 .engram_resident_scales => o.engram.scales = @import("flag_value.zig").EngramScales.parse(v) orelse return error.BadFlagValue,
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetchMode(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
                 .wired => o.wired_mode = wired_pin.parseMode(v) orelse return error.BadFlagValue,
-                .wired_margin_gib => o.wired_margin_bytes = bills_machine.parseWiredMarginGib(v) catch return error.BadFlagValue,
+                .wired_margin_gib => o.wired_margin_bytes = if (comptime split.call_model_load_billing_extern)
+                    (mlb_kld_call.kldParseBudgetFlag(.wired_margin_gib, v) catch return error.BadFlagValue).bytes
+                else
+                    kldMlbBackend().billing_machine.parseWiredMarginGib(v) catch return error.BadFlagValue,
                 .batch_windows => o.batch_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .imatrix_windows => o.imatrix_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .pause_file => o.pause_file = v,
@@ -218,11 +242,17 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             return error.UnknownFlag;
         }
     }
-    streaming_budget.checkBudgetFlagConflict(o.weight_budget_bytes, o.ssd_budget_bytes) catch return error.ConflictingBudgetFlags;
+    const ssd_tenths: u32 = if (comptime split.call_model_load_billing_extern)
+        mlb_kld_call.kldCheckBudgetConflict(o.weight_budget_bytes, o.ssd_budget_bytes) catch return error.ConflictingBudgetFlags
+    else blk: {
+        const sb = kldMlbBackend().billing_budget;
+        sb.checkBudgetFlagConflict(o.weight_budget_bytes, o.ssd_budget_bytes) catch return error.ConflictingBudgetFlags;
+        break :blk if (o.ssd_budget_bytes > 0) sb.bytesToMemoryBudgetTenthsCeil(o.ssd_budget_bytes) else 0;
+    };
     const eff_w_tenths: u32 = if (o.weight_budget_tenths > 0)
         o.weight_budget_tenths
     else if (o.ssd_budget_bytes > 0)
-        streaming_budget.bytesToMemoryBudgetTenthsCeil(o.ssd_budget_bytes)
+        ssd_tenths
     else
         0;
     if (o.memory_budget_tenths > 0 and eff_w_tenths > o.memory_budget_tenths) return error.WeightBudgetExceedsMemoryBudget;
@@ -288,12 +318,12 @@ pub const USAGE =
     \\                        Pass only one of --weight-budget-gb or --ssd-budget-gb.
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
-    \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
+    \\                        DeepSeek auto uses 4M rows and RAM scales (~3.76 GB) on >=256 GiB, 1M and disk (~0.57 GB) below.
     \\  --ssd-prefetch <n|auto>  streamed-expert prefetch read cap: percent (0..100, default 0) or `auto` (starts at 65, adapts 10..100); 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5 and Step-5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), and Mistral 5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
     \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
@@ -326,6 +356,7 @@ pub const USAGE =
 pub fn kvCacheFormat(cfg: trunk.KVQuantConfig) []const u8 {
     return switch (cfg.scheme) {
         .off => "bf16",
+        .sym_i8 => "sym_i8",
         .affine => switch (cfg.bits) {
             4 => "affine4",
             6 => "affine6",
@@ -408,19 +439,19 @@ fn applyKldModelSettings(io: std.Io, allocator: std.mem.Allocator, config: *mode
     const saved_loop_flag = server_state.shared().loop_flag;
     defer server_state.shared().loop_flag = saved_loop_flag;
     server_state.shared().loop_flag = opts.loop;
-    load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+    kldMlbBackend().load_settings.applyKldSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir), opts);
 }
 
 /// Resolves streaming budget for a `kld` load. When `opts.ignore_model_settings_budget` is set (layer-major
 /// capture pinned to the two-slot floor), clears saved model-settings budget keys so they never leak in or conflict.
-pub fn resolveKldBudget(config: *model_mod.ModelConfig, opts: Options) !streaming_budget.CheckedBudget {
+pub fn resolveKldBudget(config: *model_mod.ModelConfig, opts: Options) !kldMlbBackend().billing_budget.CheckedBudget {
     if (opts.ignore_model_settings_budget) {
         config.overrides.memory_budget_tenths = 0;
         config.overrides.weight_budget_tenths = 0;
         config.overrides.ssd_budget_gb = 0;
         config.overrides.budget_settings_conflict = false;
     }
-    return streaming_budget.resolveBudgetCheckedDual(
+    return kldMlbBackend().billing_budget.resolveBudgetCheckedDual(
         config,
         opts.memory_budget_tenths,
         opts.weight_budget_tenths,
@@ -430,7 +461,15 @@ pub fn resolveKldBudget(config: *model_mod.ModelConfig, opts: Options) !streamin
     );
 }
 
-pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Loaded {
+pub fn loadModelRaw(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerror!*anyopaque {
+    return @ptrCast(try loadModel(io, allocator, opts));
+}
+
+pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerror!*Loaded {
+    if (comptime split.call_trunk_kld_extern and !split.is_bento) {
+        const raw = try trunk_kld_abi.callHashed("kld_loadModel", @TypeOf(loadModelRaw), .{ io, allocator, opts });
+        return @ptrCast(@alignCast(raw));
+    }
     const self = try allocator.create(Loaded);
     errdefer allocator.destroy(self);
     model_mod.shared().qwen_gdn_f32 = opts.qwen_gdn_f32;
@@ -456,49 +495,78 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         log.err("{s}\n", .{why});
         return error.LaunchFlagUnsupported;
     }
-    applyKldModelSettings(io, allocator, &self.config, opts);
-    if (opts.test_skip_warm) self.config.test_skip_warm = true;
-    // `kld` runs on the Sushi Cooler engine (`qwen4_cooler`/`dsv41` `coolerGap` is null there), exactly like `serve`,
-    // so `arch_flags.supportsLoop` is true on a loop-capable arch and `applyModelSettings`'s
-    // `settings_resolve.resolveLoop` resolved `--loop`/`--no-loop`/`--loop-depth`/`--loopcd-*` against
-    // model-settings.json under the default-off invariant (CLI > model-settings.json > off). `stampLoopAvailability`
-    // then probes `<model-dir>/loop/` and its resident bytes so `loadTrunkCore` (`qwen4_loop.loadForConfig`, dsv41
-    // `kld.afterLoad`) can activate the adapter, mirroring `cli_serve.zig`/`model_lifecycle.zig`.
-    load_settings.stampLoopAvailability(io, &self.config, opts.model_dir);
-    var launch_buf: [384]u8 = undefined;
-    if (load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
-        log.err("{s}\n", .{r.line});
-        return r.err;
-    }
-    if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
-    self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
-
-    const checked_budget = try resolveKldBudget(&self.config, opts);
+    const is_streamed: bool = if (comptime split.call_model_load_billing_extern) blk: {
+        const s = try mlb_kld_call.kldPrepareConfig(io, allocator, &self.config, &opts);
+        if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
+        break :blk s;
+    } else blk: {
+        const mlb = kldMlbBackend();
+        applyKldModelSettings(io, allocator, &self.config, opts);
+        if (opts.test_skip_warm) self.config.test_skip_warm = true;
+        mlb.load_settings.stampLoopAvailability(io, &self.config, opts.model_dir);
+        var launch_buf: [384]u8 = undefined;
+        if (mlb.load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
+            log.err("{s}\n", .{r.line});
+            return r.err;
+        }
+        if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
+        self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
+        const checked_budget = try resolveKldBudget(&self.config, opts);
+        break :blk checked_budget.streamed;
+    };
     // Layer-major capture buys only the two-slot floor, so the checked budget is weights_only. The CLI
     // --memory-budget-gb tier still sizes the host Engram caches, so stamp it for the plan and the trunk load.
     if (opts.engram_memory_budget_tenths > 0) self.config.expert_memory_budget_tenths = opts.engram_memory_budget_tenths;
     try offline.beforeLoad(&self.config, opts);
     errdefer offline.afterUnload(&self.config);
-    var cat_scope: load_settings.LoadCatalogScope = .{};
-    cat_scope.enter(io, allocator, opts.model_dir, &self.config, null);
-    defer cat_scope.deinit();
+    var cat_owned: ?checkpoint_catalog.CheckpointCatalog = checkpoint_catalog.CheckpointCatalog.openWithOptions(
+        allocator,
+        io,
+        opts.model_dir,
+        .{
+            .scan_subdirs = self.config.pack_revision != null,
+            .tolerate_bad_index = self.config.expert_layout != .trellis_k4,
+        },
+    ) catch null;
+    defer if (cat_owned) |*c| c.deinit();
+    const cat_ptr: ?*const checkpoint_catalog.CheckpointCatalog = if (cat_owned) |*c| c else null;
+    const cat_scope_opt: ?checkpoint_catalog.CheckpointCatalog.Scope = if (cat_ptr) |c| c.enter() else null;
+    defer if (cat_scope_opt) |sc| sc.end();
 
     if (opts.resident_calibration) self.config.stream_mtp_head = opts.mtp orelse false;
-    if (checked_budget.streamed) {
-        var settle: bills_machine.SettleBudget = .{};
-        const rs = try load_streaming.resolveStreamingBudgetPlan(io, allocator, .{
-            .profile = if (opts.resident_calibration) .offline else .kld,
-            .model_dir = opts.model_dir,
-            .config = &self.config,
-            .catalog = cat_scope.active,
-            .budget = checked_budget.budget,
-            .mtp_flag = opts.mtp,
-            .settle_budget = &settle,
-        });
-        if (opts.resident_calibration and !self.config.expert_resident) return error.CaptureNeedsResidentExperts;
+    if (is_streamed) {
+        const rs_summary: mlb_kld_call.KldStreamingSummary = if (comptime split.call_model_load_billing_extern)
+            try mlb_kld_call.kldResolveStreaming(io, allocator, &self.config, cat_ptr, &opts)
+        else blk: {
+            const mlb = kldMlbBackend();
+            const budget = try mlb.billing_budget.resolveBudgetDual(
+                opts.memory_budget_tenths,
+                opts.weight_budget_tenths,
+                opts.ssd_budget_bytes,
+                self.config.overrides.memory_budget_tenths,
+                self.config.overrides.weight_budget_tenths,
+                self.config.overrides.ssd_budget_gb,
+                self.config.supportsExpertStreaming(),
+            );
+            var settle: mlb.billing_machine.SettleBudget = .{};
+            const rs = try mlb.load_streaming.resolveStreamingBudgetPlan(io, allocator, .{
+                .profile = if (opts.resident_calibration) .offline else .kld,
+                .model_dir = opts.model_dir,
+                .config = &self.config,
+                .catalog = cat_ptr,
+                .budget = budget,
+                .mtp_flag = opts.mtp,
+                .settle_budget = &settle,
+            });
+            if (opts.resident_calibration and !self.config.expert_resident) return error.CaptureNeedsResidentExperts;
+            break :blk .{
+                .cache_bytes = rs.plan.cache.cache_bytes,
+                .slots_per_layer = rs.plan.cache.slots_per_layer,
+            };
+        };
         log.info("[kld] expert streaming: cache {d:.2} GB, {d} slots/layer\n", .{
-            @as(f64, @floatFromInt(rs.plan.cache.cache_bytes)) / 1e9,
-            rs.plan.cache.slots_per_layer,
+            @as(f64, @floatFromInt(rs_summary.cache_bytes)) / 1e9,
+            rs_summary.slots_per_layer,
         });
     }
 
@@ -509,24 +577,33 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     self.chat_config = try chat_mod.loadChatConfig(io, allocator, opts.model_dir, self.config.model_type);
     errdefer self.chat_config.deinit();
 
-    try load_weights.loadTrunkCore(io, allocator, .{
-        .profile = .kld,
-        .model_dir = opts.model_dir,
-        .config = &self.config,
-        .catalog = cat_scope.active,
-        .out_weights = &self.weights,
-        .out_xfm = &self.xfm,
-    });
+    if (comptime split.call_model_load_billing_extern) {
+        try mlb_kld_call.kldLoadTrunkAndSetup(io, allocator, opts.model_dir, &self.config, cat_ptr, opts.kv_quant_config, &self.weights, &self.xfm);
+    } else {
+        const mlb = kldMlbBackend();
+        try mlb.load_weights.loadTrunkCore(io, allocator, .{
+            .profile = .kld,
+            .model_dir = opts.model_dir,
+            .config = &self.config,
+            .catalog = cat_ptr,
+            .out_weights = &self.weights,
+            .out_xfm = &self.xfm,
+        });
+        errdefer {
+            self.xfm.deinit();
+            self.weights.deinit();
+        }
+        try mlb.load_weights.applyRuntimeSetup(.{
+            .profile = .kld,
+            .config = &self.config,
+            .xfm = &self.xfm,
+            .kv_quant = opts.kv_quant_config,
+        });
+    }
     errdefer {
         self.xfm.deinit();
         self.weights.deinit();
     }
-    try load_weights.applyRuntimeSetup(.{
-        .profile = .kld,
-        .config = &self.config,
-        .xfm = &self.xfm,
-        .kv_quant = opts.kv_quant_config,
-    });
     try offline.afterLoad(&self.xfm, self.config, opts.kv_quant_config);
     // `loadTrunkCore` activated the adapter (`qwen4_loop.loadForConfig` / dsv41 `kld.afterLoad` stamp
     // `config.loop.active`, `depth`, `cd_omega`, `cd_ref`), so say what the scored forwards will really run.
@@ -804,7 +881,7 @@ pub fn runCaptureSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         .label = opts.label,
         .model = opts.model_dir,
         .run = opts.label,
-        .kv_cache_format = kvCacheFormat(opts.kv_quant_config),
+        .kv_cache_format = arch_flags.kvFormat(&l.config) orelse kvCacheFormat(opts.kv_quant_config),
         .inference_profile = "greedy",
         .prompt_set = opts.prompts,
         .ssd_budget_gb = capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes),
@@ -1139,7 +1216,7 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         try w.writeAll(",\n  \"fixture\": ");
         try fixture_mod.writeJsonString(w, opts.fixture);
         try w.writeAll(",\n  \"kv_cache_format\": ");
-        try fixture_mod.writeJsonString(w, kvCacheFormat(opts.kv_quant_config));
+        try fixture_mod.writeJsonString(w, arch_flags.kvFormat(&l.config) orelse kvCacheFormat(opts.kv_quant_config));
         try w.print(",\n  \"expert_pick_tolerance\": {d}", .{opts.pick_tolerance});
         try w.print(",\n  \"expert_cache_bias\": {d}", .{l.config.effectiveExpertCacheBias()});
         try writeRopeField(w, "teacher_rope", base.rope);
@@ -1462,7 +1539,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         out.print("{s}", .{USAGE});
         return;
     }
-    if (opts.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
+    if (opts.ssd_budget_bytes > 0) log.warnYellow("warning: --ssd-budget-gb is an alias for --weight-budget-gb; prefer --weight-budget-gb");
     if (loopComboRefusal(opts.loop)) |why| {
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
@@ -1501,8 +1578,17 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     expert_plan.shared().pick_tolerance = opts.pick_tolerance;
     if (opts.cache_bias) |b| @import("model_settings.zig").shared().expert_cache_bias_flag = b;
     if (opts.wired_margin_bytes) |b| server_state.shared().wired_margin_flag_bytes = b;
-    var margin_buf: [@import("billing/machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
-    if (@import("billing/machine.zig").wiredMarginRefusal(&margin_buf, @import("billing/machine.zig").ceilingNow())) |why| {
+    var margin_buf: [512]u8 = undefined;
+    const margin_refusal: ?[]const u8 = if (comptime split.call_model_load_billing_extern)
+        mlb_kld_call.kldWiredMarginRefusal(&margin_buf)
+    else blk: {
+        var tmp: [kldMlbBackend().billing_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+        const why = kldMlbBackend().billing_machine.wiredMarginRefusal(&tmp, kldMlbBackend().billing_machine.ceilingNow()) orelse break :blk null;
+        const n = @min(why.len, margin_buf.len);
+        @memcpy(margin_buf[0..n], why[0..n]);
+        break :blk margin_buf[0..n];
+    };
+    if (margin_refusal) |why| {
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
     }
@@ -1585,6 +1671,7 @@ test "kld: --loop-sweep and --no-logits parsing, refusals, and single-load optio
 }
 
 test "kld: --help states the wired margin range its parser takes" {
+    const bills_machine = kldMlbBackend().billing_machine;
     const lo = model_settings_mod.wired_margin_gib_min;
     const hi = model_settings_mod.wired_margin_gib_max;
     try testing.expect(std.mem.indexOf(u8, USAGE, std.fmt.comptimePrint("integers {d}..{d})", .{ lo, hi })) != null);
@@ -1809,6 +1896,10 @@ test "kld records the budget that shaped the load, never the raw flag" {
 }
 
 test "kld: a streamed load with no flag and no setting takes serve's RAM default on every tier" {
+    const mlb = kldMlbBackend();
+    const streaming_budget = mlb.billing_budget;
+    const bills_machine = mlb.billing_machine;
+    const load_streaming = mlb.load_streaming;
     const fixture = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const io = testing.io;
     var cfg = try model_parse.parseConfig(io, testing.allocator, fixture);
@@ -1902,15 +1993,15 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
     } else {
         _ = unsetenv("MLX_ENABLE_TF32");
     };
-    const saved_tf32 = matmul.tf32_known;
-    const saved_test_tf32 = matmul.mlx_tf32_for_test;
+    const saved_tf32 = matmul.testPtrs().tf32_known.*;
+    const saved_test_tf32 = matmul.testPtrs().mlx_tf32_for_test.*;
     defer {
-        matmul.mlx_tf32_for_test = saved_test_tf32;
+        matmul.testPtrs().mlx_tf32_for_test.* = saved_test_tf32;
         matmul.cacheTf32ForTest(saved_tf32);
     }
     _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
-    matmul.mlx_tf32_for_test = false;
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2163,9 +2254,9 @@ test "kld loopComboRefusal: the same incompatible combinations serve's load refu
 }
 
 test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where the arch has no early exit" {
-    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl", .num_hidden_layers = 8 };
-    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&step5, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
-    try testing.expect(arch_flags.archFlagRefusal(&step5, .{ .loop = .{} }) == null);
+    const m5 = model_mod.ModelConfig{ .model_type = "mistral5", .num_hidden_layers = 8 };
+    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&m5, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
+    try testing.expect(arch_flags.archFlagRefusal(&m5, .{ .loop = .{} }) == null);
     const dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
     try testing.expect(arch_flags.archFlagRefusal(&dsv, .{ .loop = .{ .enabled = true, .loop_flag_given = true, .exit_cos = 0.99, .exit_cos_given = true } }) == null);
 }
@@ -2173,7 +2264,7 @@ test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where 
 test "kld loadModel: --loop on an arch without looped decoding is refused before any weight opens, and the global never leaks" {
     const t = std.testing;
     const reg = @import("module_root").arch_registry_test;
-    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("step5") else struct {};
+    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("mistral5") else struct {};
     if (!@hasDecl(fx, "config")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
@@ -2215,6 +2306,7 @@ test "kld: Engram flags share launch values" {
 }
 
 test "kld resolveKldBudget with ignore_model_settings_budget isolates layer-major capture from saved model-settings" {
+    const streaming_budget = kldMlbBackend().billing_budget;
     if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;

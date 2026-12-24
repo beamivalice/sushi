@@ -2,13 +2,13 @@
 //! and constrained-pending helpers. Re-exported from `src/spec/commit.zig`.
 const std = @import("std");
 const commit = @import("spec/commit.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const mtp_lookup = @import("mtp_lookup.zig");
 const round_cost = @import("round_cost.zig");
-const rp_mod = @import("reasoning_protocol.zig");
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const sampler = @import("sampler.zig");
 const sched_policy = @import("sched_policy.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 
 const Constraint = decode_constraints.Constraint;
 const Tokenizer = tokenizer_mod.Tokenizer;

@@ -20,9 +20,9 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](e
 | Layer | Path | Allowed internal imports | Contents |
 |---|---|---|---|
 | Layer 0 | `src/bento/core/` | `core` | `metal_ctx`, `safetensors`, `safetensors_dir`, `shard`, `pack`, `source`, `calib`, `fisher`, `pool`, `stages`, `convert_threads`, `trunk_from`, `test_expect` |
-| Layer 1 | `src/bento/codecs/` | `core`, `codecs` | `encode_common`, `encode`, `pair_search`, `pair_kernel`, `spec1_kernel`, `metal_search`, `metal_ops`, `quantize`, `gpu_factor`, `target`, `affine`, `gptq`, `vision_affine`, `stq_tensor`, `fast_dense`, leaf `mxfp8` (`sushi_mxfp8`) |
+| Layer 1 | `src/bento/codecs/` | `core`, `codecs` | `encode_common`, `encode`, `pair_search`, `pair_kernel`, `spec1_kernel`, `metal_search`, `metal_ops`, `quantize`, `gpu_factor`, `target`, `affine`, `gptq`, `stq_tensor`, `fast_dense`, leaf `mxfp8` (`sushi_mxfp8`) |
 | Layer 2 | `src/bento/pipeline/` | `core`, `codecs`, `pipeline` | `convert`, `hessians`, `rate_plan`, `cooler_ops`, `stq_driver` |
-| Layer 3 | `src/bento/arch/` | `core`, `codecs`, `pipeline`, same arch family | `qwen4*`, `dsv41*`, `hy4`, `step5`, `mistral5_*` (zero cross-arch edges) |
+| Layer 3 | `src/bento/arch/` | `core`, `codecs`, `pipeline`, same arch family | `qwen4*`, `dsv41*`, `mistral5_*` (zero cross-arch edges) |
 | Parallel | `src/bento/tune/` | `core`, `tune` | `tune_*.zig` (`tune_nax_test.zig` split out to keep `tune_nax -> tune_ops` acyclic); compiled as standalone `bento_tune.o` via `src/bento/tune_unit.zig` (`sushi_bento_tune_run` C-ABI seam) |
 | Top-level | `src/bento/` | all | `root.zig`, `cli.zig`, `ubench.zig`, `tune_unit.zig` (`tune_unit.zig` transitive closure stays within `core/` + `tune/`) |
 
@@ -86,34 +86,50 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 `svh`:
 - Block-RMS input scales, optional output scales (e.g. Fisher), SplitMix64 sign vectors (`signs(seed, name, len)`,
   deterministic by tensor name including expert index), and the 128-point Hadamard transform produce the inner matrix.
-- The Hessian is rotated into the Hadamard basis in f64, damped by `0.025 * mean(diag)`, and factored via a 16-row
-  block LDL (blocked Cholesky in Zig; trailing update tiled 2×4 preserving exact lane order). Host f64 loops join
-  products with `@mulAdd`. `--factor-precision 32` runs the block-LDL on direct Metal in f32 (`gpu_factor.zig`: 3 fixed
-  `MTLMathModeSafe` pipelines `ldl_full`, `ldl_panel`, `ldl_syrk` with retry + f64 fallback).
+- The Hessian is rotated into the Hadamard basis in f64, symmetrized and damped by `0.025 * mean(diag)` in f64, and
+  factored via a 16-row block LDL in f64 (`cblas_dtrsm` on macOS, portable `invertLowerBlock` fallback) with a
+  `cond_sqrt = max(diag(B)) / min(diag(B)) <= 1e7` retry guard that doubles `sigma_reg` on ill-conditioning before
+  narrowing strictly block-lower `L` to f32 (`SUSHI_BENTO_GSCALE_V2=0` restores legacy f32 damping and unguarded
+  retries). Each 16×16 diagonal Cholesky block `B_b` (`n * 16` f32) is retained for post-LDLQ `svh` refit. Host f64
+  loops join products with `@mulAdd`. `--factor-precision 32` runs the block-LDL on direct Metal in f32
+  (`gpu_factor.zig`: 3 fixed `MTLMathModeSafe` pipelines `ldl_full`, `ldl_panel`, `ldl_syrk` exporting `B_b` with
+  `cond_sqrt <= 1e7` host check, retry, and f64 fallback).
 - Reverse LDLQ feeds each 16-row group's quantization error back through the factor (`prepareBatch` on CPU threads,
   `finishBatch` on GPU, `Search.submit`/`collect` overlapping CPU prep with GPU search; blocked 128-row feedback
   matches row-at-a-time `@mulAdd` bit-for-bit).
-- One global scale per tensor is found by batched golden-section search (initial pair + 7 refinements, folded into
-  `suh`: `inner *= g`, `suh /= g`).
+- Each tensor samples distinct wrapped diagonal tiles, then the highest and lowest RMS tiles remaining
+  (up to `min(128, max(8, diag_len * 3 / 16))` per side). Opposite flat-index tie breaks keep both sets disjoint.
+  The ten coarse scales from 0.1 to 1.9 use every third sample. Five fine scales at offsets up to ±0.15
+  (step 0.075, floor 0.01) use all samples. A fitted parabolic vertex gets a separate full-sample probe and
+  must match or beat the discrete minimum. The scale folds into `suh` (`inner *= g`, `suh /= g`).
+  `SUSHI_BENTO_GSCALE_V2=0` restores legacy golden section over [0.5, 1.5] and legacy factorization independently of refit.
+- After LDLQ, `svh` refit accepts a signed FP16 scale within 0.25–4 times its initial value only when the
+  computed weighted squared error does not increase. Zero scales stay zero. Identity encoding uses public
+  weights directly. CPU and batched LDLQ use the **damped** rotated Hessian represented by the stored f32
+  factors. Applying `B^T (I + L)^T` to both operands accounts for the metric, with the reconstruction corrected
+  for the stored FP16 `suh`. For a diagonal shift λ in the rotated basis, the equivalent public Hessian is
+  `H + λ diag(1 / suh²)` before factor rounding, assuming no dead-diagonal repair. `refitSvhWithH` is the
+  explicit-H reference. Batch unpack reuses each product row after its final feedback read.
+  `SUSHI_BENTO_SVH_REFIT=0` disables refit independently of scale search.
 
 ## Sources, affine/dense quantization, and writers
 
 - **Sources (`core/source.zig`, `core/safetensors_dir.zig`):** identifies supported architectures (`Arch`: `qwen4_exp`,
-  `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`, `step5_vl`, `mistral5`) and streams BF16, FP8 e4m3 (128×128
+  `deepseek_v41`, `mistral5`) and streams BF16, FP8 e4m3 (128×128
   block scales), and MXFP4 into f32 one tensor/expert at a time; `core/safetensors_dir.zig` provides indexed safetensors
   directory reads shared by Mistral 5 packing and tuning.
-- **Affine, FAST6/8 & MXFP8 quantization (`codecs/affine.zig`, `codecs/gptq.zig`, `codecs/vision_affine.zig`,
+- **Affine, FAST6/8 & MXFP8 quantization (`codecs/affine.zig`, `codecs/gptq.zig`,
   `codecs/fast_dense.zig`, `codecs/mxfp8.zig`):** pure-Zig SIMD affine quantization/dequant (`bits ∈ {2,3,4,5,6,8}`,
   `group_size ∈ {32,64,128}`), bit-for-bit identical to MLX's CPU `mlx_quantize(..., "affine")` with zero MLX
-  dependency, used by trunk RTN, `bento vision` (Hy4-Flash / Step-5 affine-8 vision), and GPTQ helpers.
+  dependency, used by trunk RTN and GPTQ helpers.
   `codecs/fast_dense.zig` holds reusable FAST8 / FAST6-G1 quantization primitives; leaf `codecs/mxfp8.zig`
   (`sushi_mxfp8`, standalone `test-host-mxfp8`) shares BF16→FP8 E4M3/UE8M0 rounding between the Mistral 5 loader and
   packer.
 - **Shard writers (`core/shard.zig`, `core/pack.zig`, `codecs/stq_tensor.zig`, `arch/*.zig`, `tune/tune_*.zig`):**
   `shard.writeLayer` writes a layer's 9 tensors (`trellis`/`suh`/`svh` for gate/up/down) to `layer-{L}.safetensors` or
   `mtp-{L}.safetensors` via temp file + `link` (refusing overwrite with `ShardExists`, leaving no truncated shards on
-  crash). Architecture drivers (`arch/qwen4.zig`, `arch/qwen4_trunk_stq.zig`, `arch/dsv41.zig`, `arch/hy4.zig`,
-  `arch/step5.zig`, `arch/mistral5_lossless_pack.zig`, `arch/mistral5_stq_pack.zig`), generic tensor STQ
+  crash). Architecture drivers (`arch/qwen4.zig`, `arch/qwen4_trunk_stq.zig`, `arch/dsv41.zig`,
+  `arch/mistral5_lossless_pack.zig`, `arch/mistral5_stq_pack.zig`), generic tensor STQ
   (`codecs/stq_tensor.zig`), adapter folding (`arch/dsv41_loop_fold.zig`, `arch/qwen4_loop_fold.zig`,
   `arch/dsv41_dspark_fold.zig`), and E2E KL tuning (`tune/tune_*.zig`, linked as `bento_tune.o`) build on the same core.
 

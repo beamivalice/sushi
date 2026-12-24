@@ -13,49 +13,21 @@ const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const io_util = @import("io_util.zig");
 const json_text = @import("text/json_text.zig");
+const abi = @import("text_chat_abi.zig");
 
 /// The first call, as the client was sent it before the end.
-pub const Opened = struct { id: []u8, name: []u8 };
+pub const Opened = abi.ProgressOpened;
 
 /// What a due keepalive sends.
-pub const Beat = enum {
-    /// The call's opening: its id and name, `arguments` empty.
-    open,
-    /// Nothing added to the arguments of the call that was opened.
-    tick,
-};
+pub const Beat = abi.ProgressBeat;
 
 /// What a due keepalive sends, carrying the call's markup start offset when opening.
-pub const BeatAt = union(enum) {
-    /// The call's opening, with the byte offset where its markup starts in `text`.
-    open: usize,
-    /// Nothing added to the arguments of the call that was opened.
-    tick,
-
-    pub fn beat(self: BeatAt) Beat {
-        return switch (self) {
-            .open => .open,
-            .tick => .tick,
-        };
-    }
-};
+pub const BeatAt = abi.ProgressBeatAt;
 
 /// What the end owes a call of the reply.
-pub const Owed = enum {
-    /// The call that was opened: its arguments are left, as one fragment.
-    arguments,
-    /// A call the client has not seen.
-    whole,
-};
+pub const Owed = abi.ProgressOwed;
 
-pub const Policy = struct {
-    /// The surface sends a thought that closed before the call ahead of it. Reasoning that follows a call's opening would
-    /// reach the client after it, and a surface whose blocks are sequential could not send it at all, so with this false
-    /// no call goes out while the text holds a thought; a call inside a thought that never closed never goes out.
-    closed_thought_first: bool = false,
-    /// The prefix of the id the client is sent (`call`, `toolu`).
-    id_prefix: []const u8 = "call",
-};
+pub const Policy = abi.ProgressPolicy;
 
 pub const Progress = struct {
     opened: ?Opened = null,

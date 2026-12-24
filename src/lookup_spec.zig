@@ -17,7 +17,7 @@
 //! - `SUSHI_EV_ZMSC=0`: disable confidence-gated causal tail-clamping on streamed verify rounds (default on).
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const log = @import("log.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 
@@ -36,22 +36,7 @@ pub fn requested() bool {
     return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "off") and !std.ascii.eqlIgnoreCase(s, "false");
 }
 
-pub const Params = struct {
-    /// Minimum suffix agreement tokens for 4-gram suffix matches.
-    min_match: u32 = 4,
-    /// Maximum verify rows per round (`t1` plus drafts).
-    width_cap: u32 = 8,
-    /// Maximum drafts per round (`<= width_cap - 1`).
-    max_draft: u32 = 7,
-    /// Minimum relative tok/ms gain over plain decode required to draft.
-    margin: f32 = 0.02,
-    /// Cross-request output corpus token capacity (`0` = off by default; opt-in via `SUSHI_LOOKUP_GLOBAL_TOKENS`).
-    global_tokens: usize = 0,
-    /// Rounds between `[lookup-spec]` progress log lines.
-    log_every: u32 = 256,
-    /// Enables multi-order 3-gram/2-gram consensus fallback when 4-gram lookup misses.
-    hsa_spec: bool = true,
-};
+pub const Params = runtime_cells.LookupParams;
 
 fn parseEnvNum(comptime T: type, raw_opt: ?[]const u8, default: T) T {
     const raw = raw_opt orelse return default;
@@ -127,108 +112,10 @@ const sentinel: u32 = std.math.maxInt(u32);
 const none: u32 = std.math.maxInt(u32);
 
 /// Opt-in cross-request 4-gram index; allocates zero bytes while `global_tokens == 0`.
-const GlobalIndex = struct {
-    toks: std.ArrayList(u32) = .empty,
-    prev: std.ArrayList(u32) = .empty,
-    next: mtp_lookup.Table = .{},
-
-    const alloc = std.heap.page_allocator;
-
-    fn sameGram(toks: []const u32, p: usize, a: u32, b: u32, c: u32, d: u32) bool {
-        return p >= NGRAM and p <= toks.len and toks[p - NGRAM] == a and toks[p - NGRAM + 1] == b and
-            toks[p - NGRAM + 2] == c and toks[p - NGRAM + 3] == d;
-    }
-
-    fn lookup(self: *const GlobalIndex, a: u32, b: u32, c: u32, d: u32) ?u32 {
-        if (self.next.keys.len == 0) return null;
-        const h = mtp_lookup.Table.hash4(a, b, c, d);
-        var i = self.next.probeStart(h);
-        while (true) : (i = self.next.nextSlot(i)) {
-            const k = self.next.keys[i];
-            if (k == 0) return null;
-            if (k != h) continue;
-            const p = self.next.vals[i];
-            if (sameGram(self.toks.items, p, a, b, c, d)) return p;
-        }
-    }
-
-    fn append(self: *GlobalIndex, ids: []const u32) !void {
-        const new_total = self.toks.items.len + ids.len;
-        try self.toks.ensureUnusedCapacity(alloc, ids.len);
-        try self.prev.ensureTotalCapacity(alloc, new_total);
-        try self.next.ensureUnusedCapacity(alloc, ids.len);
-        for (ids) |id| {
-            self.toks.appendAssumeCapacity(id);
-            const n = self.toks.items.len;
-            self.prev.items.len = n;
-            self.prev.items[n - 1] = none;
-            if (n <= NGRAM or id == sentinel) continue;
-            const toks = self.toks.items;
-            const a = toks[n - 1 - NGRAM];
-            const b = toks[n - NGRAM];
-            const c = toks[n - NGRAM + 1];
-            const d = toks[n - NGRAM + 2];
-            if (a == sentinel or b == sentinel or c == sentinel or d == sentinel) continue;
-            const h = mtp_lookup.Table.hash4(a, b, c, d);
-            const pos = n - 1;
-            var slot = self.next.probeStart(h);
-            while (true) : (slot = self.next.nextSlot(slot)) {
-                const k = self.next.keys[slot];
-                if (k == h) {
-                    const old = self.next.vals[slot];
-                    if (sameGram(toks, old, a, b, c, d)) {
-                        self.prev.items[pos] = old;
-                        self.next.vals[slot] = @intCast(pos);
-                        break;
-                    }
-                } else if (k == 0) {
-                    self.next.keys[slot] = h;
-                    self.next.vals[slot] = @intCast(pos);
-                    self.next.len += 1;
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Drops older halves until `toks.len + incoming <= cap`, rebuilding the hash table over retained tokens.
-    fn trimToFit(self: *GlobalIndex, incoming: usize, cap: usize) !void {
-        while (self.toks.items.len + incoming > cap) {
-            const n = self.toks.items.len;
-            if (n == 0) return;
-            const need_drop = self.toks.items.len + incoming - cap;
-            const drop = @max(n / 2, @min(n, need_drop));
-            if (drop >= n) {
-                self.toks.items.len = 0;
-                self.prev.items.len = 0;
-                self.next.clearRetainingCapacity();
-                return;
-            }
-            const kept = try alloc.dupe(u32, self.toks.items[drop..n]);
-            defer alloc.free(kept);
-            self.toks.items.len = 0;
-            self.prev.items.len = 0;
-            self.next.clearRetainingCapacity();
-            try self.append(kept);
-        }
-    }
-
-    fn deinit(self: *GlobalIndex) void {
-        self.toks.deinit(alloc);
-        self.prev.deinit(alloc);
-        self.next.deinit(alloc);
-        self.* = .{};
-    }
-};
+const GlobalIndex = runtime_cells.LookupGlobalIndex;
 
 /// Lazily heap-allocated 2-way associative 3-gram consensus table (allocated only when `global_tokens > 0`).
-const TriEntry = struct {
-    key_hi: u64 = 0,
-    tok1: u32 = sentinel,
-    tok2: u32 = sentinel,
-    cnt1: u16 = 0,
-    cnt2: u16 = 0,
-};
+const TriEntry = runtime_cells.LookupTriEntry;
 const TRI_SETS: usize = 65536;
 
 fn hash3(a: u32, b: u32, c: u32) u64 {
@@ -258,33 +145,9 @@ pub const History = struct {
 
 pub const GlobalMatch = struct { len: usize, suffix: u32 };
 
-const Tally = struct {
-    rounds: u64 = 0,
-    drafted_rounds: u64 = 0,
-    global_rounds: u64 = 0,
-    drafted: u64 = 0,
-    accepted: u64 = 0,
-    tokens: u64 = 0,
-    ms: f64 = 0,
-    rows_hist: [max_rows + 1]u32 = @splat(0),
-};
+const Tally = runtime_cells.LookupTally;
 
-pub const Shared = struct {
-    /// Optional test override for `SUSHI_LOOKUP_SPEC`.
-    requested_override: ?bool = null,
-    params_inited: std.atomic.Value(bool) = .init(false),
-    params_val: Params = .{},
-    lock: std.atomic.Mutex = .unlocked,
-    hit: [2][NB]f32 = initCounts(true),
-    tot: [2][NB]f32 = initCounts(false),
-    ms: [max_rows + 1]f32 = @splat(0),
-    window: Tally = .{},
-    total: Tally = .{},
-    index: GlobalIndex = .{},
-    /// Lazily allocated on first `publishRequest` when `global_tokens > 0`; null (0 bytes) by default.
-    tri: ?[][2]TriEntry = null,
-    index_failed: bool = false,
-};
+pub const Shared = runtime_cells.LookupSpecShared;
 
 fn initCounts(comptime hits: bool) [2][NB]f32 {
     var out: [2][NB]f32 = undefined;
@@ -294,7 +157,7 @@ fn initCounts(comptime hits: bool) [2][NB]f32 {
     return out;
 }
 
-pub const state_cell = shared_cell.Shared(Shared, "lookup_spec_state", .{});
+pub const state_cell = runtime_cells.lookup_spec_state_cell;
 pub inline fn sharedState() *Shared {
     return state_cell.get();
 }

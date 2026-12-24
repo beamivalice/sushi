@@ -11,7 +11,7 @@ const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const log = @import("../log.zig");
 const mrope = @import("../mrope.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -718,6 +718,17 @@ fn execDryProbeBody(
             }
         },
         .glue_ops => {
+            if (xfm.mtp_chain_buffers) |b| {
+                const api = @import("../tensor/api.zig");
+                const confs = try api.zeros(&.{mtp_mod.MAX_DEPTH}, .float32);
+                defer api.free(confs);
+                // Dry writes poison their destination for real use. Keep the live banks read-only.
+                const cond = try api.zeros(&.{@intCast(api.size(b.full))}, .uint32);
+                defer api.free(cond);
+                const count = try api.zeros(&.{1}, .uint32);
+                defer api.free(count);
+                try @import("../mtp_gate.zig").encodeChainGate(confs, b.full, cond, count, mtp_mod.MAX_DEPTH - 1, mtp_mod.MAX_DEPTH, @intCast(api.size(b.full)), 0);
+            }
             const vocab: c_int = @intCast(cfg.vocab_size);
             const m_drafts: usize = @min(probe.rows, mtp_mod.MAX_DEPTH);
             var v_logits = mlx.mlx_array_new();
@@ -1160,7 +1171,7 @@ const DryWarmSession = struct {
 
 fn dryWarmEligible(xfm: *Trunk) ?*Plans {
     const p = qwen4_state.ofConst(xfm).plans orelse qwen4_state.ofConst(xfm).recorded orelse return null;
-    if (core.isSealed() or @import("../tp.zig").on()) return null;
+    if (core.isSealed() or @import("../tp_types.zig").on()) return null;
     if (xfm.moe_layers == null) return null;
     return p;
 }
@@ -2910,6 +2921,7 @@ pub const EnvelopeKeyInput = struct {
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
     qsa_nax_enabled: bool = true,
+    qsa_nax_sym_i8_enabled: bool = true,
     int8_nax_flags: u8 = 0,
     qsa_score_sheet_budget: u64 = 0,
     qsa_score_fused_configured: bool = true,
@@ -3048,6 +3060,7 @@ pub fn envelopeKeyForOffload(
         .qsa_gather_flags = @as(u8, @intFromBool(qwen4_forward.qsaBatchedGatherOn(1))) |
             (@as(u8, @intFromBool(qwen4_forward.qsaBatchedGatherOn(2))) << 1),
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
+        .qsa_nax_sym_i8_enabled = qwen4_qsa_gather.qsaNaxSymI8Enabled(),
         .int8_nax_flags = int8NaxFlags(),
         .qsa_score_sheet_budget = qwen4_forward.qsaScoreSheetBudget(),
         .qsa_score_fused_configured = qwen4_forward.qsaScoreFusedConfigured(),
@@ -3163,11 +3176,15 @@ test "qwen4 plan: envelopeKey normalizes joined, ids_cap, and logits_rows" {
     zero.ids_cap = 0;
     zero.logits_rows = 0;
     try t.expectEqualSlices(u8, &envelopeKey(neg), &envelopeKey(zero));
+
+    var sym_off = base;
+    sym_off.qsa_nax_sym_i8_enabled = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(sym_off)));
 }
 
 test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
     const t = std.testing;
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const saved_tol = expert_plan.shared().pick_tolerance;
     defer expert_plan.shared().pick_tolerance = saved_tol;
     expert_plan.shared().pick_tolerance = 0;
@@ -3442,24 +3459,24 @@ test "qwen4 plan: coveringWarmWideWidths deduplicates QSA/GEMM/beside/cliff widt
 test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline unplanned and sealed trunks cleanly" {
     const t = std.testing;
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
-    const dry_before = core.dry_makes;
+    const dry_before = core.testPtrs().dry_makes.*;
 
     // 1. Unplanned trunk declines cleanly and leaves core.dry_makes untouched.
     try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 0));
     try t.expectEqual(false, try warmTrunkDry(&xfm, KVQuantConfig.engine_default));
     try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
-    try t.expectEqual(dry_before, core.dry_makes);
+    try t.expectEqual(dry_before, core.testPtrs().dry_makes.*);
 
     // 2. Cooler config with plans but sealed engine declines cleanly.
     var dummy_plan: Plans = .{ .gpa = t.allocator, .reach = 512, .kv = KVQuantConfig.engine_default };
     qwen4_state.of(&xfm).plans = &dummy_plan;
-    const sealed_before = core.sealed;
-    core.sealed = true;
-    defer core.sealed = sealed_before;
+    const sealed_before = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = true;
+    defer core.testPtrs().sealed.* = sealed_before;
     try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 256));
     try t.expectEqual(false, try warmTrunkDry(&xfm, KVQuantConfig.engine_default));
     try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
-    try t.expectEqual(dry_before, core.dry_makes);
+    try t.expectEqual(dry_before, core.testPtrs().dry_makes.*);
 }
 
 test "qwen4 plan: isAffine8Linear distinguishes 8-bit affine from 4-bit and 2-bit packs even when unsolved" {
@@ -3820,12 +3837,12 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
             const pool_was = core.poolGate();
             try core.closePool(.refuse);
             defer core.closePool(pool_was) catch {};
-            const ref0 = core.pool_refusals;
+            const ref0 = core.testPtrs().pool_refusals.*;
 
             const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_arr);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
-            try t.expectEqual(ref0, core.pool_refusals);
+            try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
         }
     }
 }

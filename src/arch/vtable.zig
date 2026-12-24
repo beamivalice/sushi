@@ -22,6 +22,8 @@ const handles = @import("handles.zig");
 const config_types = @import("config_types.zig");
 const sched_abi = @import("sched_abi.zig");
 const traits = @import("traits.zig");
+const vtable_cell = @import("vtable_cell.zig");
+const prefix_vtable = @import("prefix_vtable.zig");
 
 const ablation = @import("../ablation.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
@@ -37,7 +39,6 @@ const kv_offload_types = @import("../kv_offload/types.zig");
 const kv_quant_config = @import("../kv_quant_config.zig");
 const loop_spec = @import("../loop_spec.zig");
 const mlx = @import("../tensor.zig");
-const mlx_pages = @import("../tensor_pages.zig");
 const model = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const model_weights_types = @import("../model_weights_types.zig");
@@ -49,7 +50,6 @@ const spec_cost = @import("../spec/cost_model.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_leaf = @import("../spec/types.zig");
 const spec_types = @import("../spec_types.zig");
-const ssm_cache = @import("../ssm_cache.zig");
 const tokenizer_types = @import("../text/tokenizer_types.zig");
 const tp_slice = @import("../tp/slice_plan.zig");
 const trunk_types = @import("../trunk_types.zig");
@@ -123,6 +123,8 @@ pub const FlagsVTable = struct {
     engram_kind: ?*const fn (*const ModelConfig) config_types.EngramKind = null,
     refusal: ?*const fn (*const ModelConfig, config_types.LaunchFlagUse) ?[]const u8 = null,
     mtp_depth_cap: ?*const fn (*const ModelConfig) ?config_types.MtpDepthCap = null,
+    kv_format: ?*const fn (*const ModelConfig) ?[]const u8 = null,
+    configure_kv: ?*const fn (*ModelConfig, ?KVQuantConfig) void = null,
     kv_quant_choices: []const []const u8 = &.{},
     settings_kv_quant_ignored: ?[]const u8 = null,
     mtp_off_line: ?[]const u8 = null,
@@ -176,58 +178,9 @@ pub const StateVTable = struct {
     stamp_request: ?*const fn (*anyopaque, ?ablation.Active, [32]u8) void = null,
 };
 
-pub const QsaKeyAppendPlan = struct {
-    new_cap: usize,
-    write_at: usize,
-    new_rows: usize,
-};
-
-pub const PrefixAuxVTable = struct {
-    ssm_hooks: ?*const ssm_cache.AuxHooks = null,
-    verify_qsa_capture: *const fn (std.mem.Allocator, *const ssm_cache.SSMCacheEntry, *ssm_cache.SSMCacheEntrySnapshot, mlx.mlx_stream) err_name.Result(handles.VerifyQsaSavedBox),
-    verify_qsa_restore: *const fn (*ssm_cache.SSMCacheEntry, *handles.VerifyQsaSavedBox, mlx.mlx_stream) void,
-    verify_qsa_deinit: *const fn (*handles.VerifyQsaSavedBox) void,
-    clear_qsa_reservation: *const fn (*ssm_cache.SSMCacheEntry) void,
-    kept_pooled_blocks: *const fn (c_int, c_int) c_int,
-    truncate_pooled: *const fn (*mlx.mlx_array, c_int, c_int, mlx.mlx_stream, bool) err_name.Result(void),
-    seed_cap_buf: *const fn (mlx.mlx_stream, mlx.mlx_array, usize, usize) err_name.Result(mlx_pages.InPlace),
-    cap_buf_append: *const fn (mlx.mlx_stream, *mlx_pages.InPlace, *mlx.mlx_array, *c_int, mlx.mlx_array, usize, trunk_types.Hold, usize) err_name.Result(void),
-    qsa_history_rows: *const fn (*const ssm_cache.SSMCacheEntry) c_int,
-    qsa_raw_key_bytes: *const fn (*const ssm_cache.SSMCacheEntry) u64,
-    ssm_aux_is_qsa_history: *const fn (*const ssm_cache.SSMCacheEntry) bool,
-    ssm_free_qsa_state: *const fn (*ssm_cache.SSMCacheEntry) void,
-    qsa_key_append_plan: *const fn (usize, usize, usize, trunk_types.Hold, usize) QsaKeyAppendPlan,
-    qsa_pooled_capacity: *const fn (?[]const ssm_cache.SSMCacheEntry) usize,
-    qsa_leftover_at: *const fn (mlx.mlx_array, c_int, c_int, c_int, mlx.mlx_stream) err_name.Result(mlx.mlx_array),
-    qsa_reslice_to_keep: *const fn (*ssm_cache.SSMCacheEntry, c_int, mlx.mlx_stream) err_name.Result(bool),
-    apply_qsa_history_at: *const fn ([]ssm_cache.SSMCacheEntry, *const ssm_cache.SSMCheckpoint, usize, mlx.mlx_stream, bool) err_name.Result(void),
-    attach_qsa_history_to_latest: *const fn ([]ssm_cache.SSMCheckpoint, []const ssm_cache.SSMCacheEntry, mlx.mlx_stream) err_name.Result(void),
-    handoff_qsa_history_to_latest: *const fn ([]ssm_cache.SSMCheckpoint, []const ssm_cache.SSMCacheEntry, mlx.mlx_stream) err_name.Result(void),
-    lend_qsa_history_to_latest: *const fn ([]ssm_cache.SSMCheckpoint, []const ssm_cache.SSMCacheEntry, mlx.mlx_stream) err_name.Result(void),
-    commit_qsa_history_to_latest: *const fn ([]ssm_cache.SSMCheckpoint, []const ssm_cache.SSMCacheEntry, mlx.mlx_stream) err_name.Result(void),
-    slice_qsa_history_onto_checkpoint: *const fn (*ssm_cache.SSMCheckpoint, *const ssm_cache.SSMCheckpoint, usize, mlx.mlx_stream) err_name.Result(void),
-    keep_only_latest_qsa_history: *const fn ([]ssm_cache.SSMCheckpoint) void,
-    drop_qsa_history: *const fn (*ssm_cache.SSMCheckpoint) void,
-    reserve_qsa_history_with_head: *const fn (?[]ssm_cache.SSMCacheEntry, ?*ssm_cache.SSMCacheEntry, trunk_types.Hold) void,
-    grow_qsa_history_ahead: *const fn (?[]ssm_cache.SSMCacheEntry, usize, mlx.mlx_stream) err_name.Result(void),
-    checkpoint_has_qsa_pooled: *const fn (*const ssm_cache.SSMCheckpoint) bool,
-    checkpoint_list_has_qsa_pooled: *const fn ([]const ssm_cache.SSMCheckpoint) bool,
-    checkpoint_qsa_covers_pos: *const fn (*const ssm_cache.SSMCheckpoint, *const ssm_cache.SSMCheckpoint, usize) bool,
-    entries_have_qsa_history: *const fn ([]const ssm_cache.SSMCacheEntry) bool,
-    qsa_restore_satisfies_forward: *const fn ([]const ssm_cache.SSMCacheEntry, usize) bool,
-    snapshot_has_qsa_history: *const fn (*const ssm_cache.SSMCacheEntrySnapshot) bool,
-    snapshot_has_loop_extra_kv: *const fn (*const ssm_cache.SSMCacheEntrySnapshot) bool,
-    sliced_loop_extra_kv_bytes: *const fn (*const ssm_cache.SSMCacheEntrySnapshot, usize, usize) u64,
-};
-
-pub const PrefixDiskVTable = struct {
-    qsa_history_rows_of: *const fn (*const trunk_types.SSMCheckpoint) c_int,
-    newest_qsa_checkpoint: *const fn ([]const trunk_types.SSMCheckpoint) ?*const trunk_types.SSMCheckpoint,
-    write_qsa_history_file: *const fn (*kv_disk_types.DiskTierOpaque, []const u8, *const trunk_types.SSMCheckpoint, mlx.mlx_stream) err_name.Result(u64),
-    load_qsa_history_file: *const fn (*kv_disk_types.DiskTierOpaque, u64, usize) err_name.Result(trunk_types.SSMCheckpoint),
-    persist_qsa_history: *const fn (*kv_disk_types.DiskTierOpaque, []const u8, ?[]const trunk_types.SSMCheckpoint, bool, u32, u64, bool, u32, mlx.mlx_stream, kv_disk_types.SegPrev) err_name.Result(kv_disk_types.QsaHistoryResult),
-    link_inherited_qsa: *const fn (*kv_disk_types.DiskTierOpaque, kv_disk_types.ChunkDonor, u64) bool,
-};
+pub const QsaKeyAppendPlan = prefix_vtable.QsaKeyAppendPlan;
+pub const PrefixAuxVTable = prefix_vtable.PrefixAuxVTable;
+pub const PrefixDiskVTable = prefix_vtable.PrefixDiskVTable;
 
 pub const PrefixVTable = struct {
     owns_state: bool = false,
@@ -476,11 +429,28 @@ pub const max_flag_commands: usize = 16;
 pub const max_mtp_markers: usize = 32;
 pub const max_loop_catalog: usize = 64;
 
+pub fn prefixEntryOf(vt: *const ArchVTable) prefix_vtable.PrefixEntry {
+    return .{
+        .tag = vt.tag,
+        .adopt_spec_head = vt.prefix.adopt_spec_head,
+        .reset = vt.prefix.reset,
+        .live_variant = vt.prefix.live_variant,
+        .check_lent = vt.prefix.check_lent,
+        .handover = vt.prefix.handover,
+        .rollback_live = vt.prefix.rollback_live,
+        .plan_disk_restore = vt.prefix.plan_disk_restore,
+        .restore_disk = vt.prefix.restore_disk,
+        .restore_entry = vt.prefix.restore_entry,
+        .live_record = vt.prefix.live_record,
+        .aux = vt.prefix.aux,
+        .disk = vt.prefix.disk,
+    };
+}
+
 pub const Table = struct {
-    /// 0 = uninitialized, 1 = registering, 2 = ready.
-    init_state: std.atomic.Value(u8) = .init(0),
     entries: [meta.enabled.len]?*const ArchVTable = @splat(null),
     ordered: [meta.enabled.len]*const ArchVTable = undefined,
+    prefix_entries: [meta.enabled.len]prefix_vtable.PrefixEntry = undefined,
     count: usize = 0,
     aliases: [max_aliases]config_types.Alias = undefined,
     aliases_len: usize = 0,
@@ -492,166 +462,151 @@ pub const Table = struct {
     prefix_disk: ?*const PrefixDiskVTable = null,
 };
 
-/// Process-wide shared arch vtable registry cell (owned by link root under `-Dunits`).
-pub const table_cell = shared_cell.Shared(Table, "arch_vtable_registry", .{});
+/// Process-wide shared arch vtable registry cell (owned by `shared_cells.o` under `-Dunits`).
+pub const table_cell = vtable_cell.arch_table_ptr_cell;
 
 /// Link-root provider symbol exported by `src/arch/registry.zig` (`exportRoot` / `exportAlways`).
 extern fn sushi_arch_register_all() callconv(.c) void;
 
+fn ensurePrefixRegistered(tbl: *const Table) void {
+    var pe_ptrs: [meta.enabled.len]*const prefix_vtable.PrefixEntry = undefined;
+    for (0..tbl.count) |i| pe_ptrs[i] = &tbl.prefix_entries[i];
+    prefix_vtable.registerAll(pe_ptrs[0..tbl.count]);
+}
+
 /// Registers the full slice of enabled architecture vtables into the process-wide table.
 /// Idempotent and thread-safe when invoked through `ensureRegistered()`.
 pub fn registerAll(vts: []const *const ArchVTable) void {
-    const tbl = table_cell.get();
-    while (true) {
-        const cur = tbl.init_state.load(.acquire);
-        if (cur == 2) return;
-        if (cur == 0) {
-            if (tbl.init_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
-                tbl.entries = @splat(null);
-                tbl.count = 0;
-                tbl.aliases_len = 0;
-                tbl.mtp_markers_len = 0;
-                tbl.loop_catalog_len = 0;
-                tbl.prefix_aux = null;
-                tbl.prefix_disk = null;
+    const slot = table_cell.get();
+    if (slot.load(.acquire)) |existing| {
+        ensurePrefixRegistered(@ptrCast(@alignCast(existing)));
+        return;
+    }
 
-                for (vts) |vt| {
-                    const idx: usize = @intFromEnum(vt.tag);
-                    tbl.entries[idx] = vt;
-                    if (tbl.prefix_aux == null and vt.prefix.aux != null) tbl.prefix_aux = vt.prefix.aux;
-                    if (tbl.prefix_disk == null and vt.prefix.disk != null) tbl.prefix_disk = vt.prefix.disk;
+    const tbl = std.heap.c_allocator.create(Table) catch @panic("OOM");
+    tbl.* = .{};
+
+    for (vts) |vt| {
+        const idx: usize = @intFromEnum(vt.tag);
+        tbl.entries[idx] = vt;
+        if (tbl.prefix_aux == null and vt.prefix.aux != null) tbl.prefix_aux = vt.prefix.aux;
+        if (tbl.prefix_disk == null and vt.prefix.disk != null) tbl.prefix_disk = vt.prefix.disk;
+    }
+
+    // Build deterministic enum-order slice + aggregated tables.
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        if (tbl.entries[@intFromEnum(t)]) |vt| {
+            tbl.ordered[tbl.count] = vt;
+            tbl.prefix_entries[tbl.count] = prefixEntryOf(vt);
+            tbl.count += 1;
+            for (vt.config.facts.mtp_head_markers) |m| {
+                if (m.len != 0 and tbl.mtp_markers_len < max_mtp_markers) {
+                    tbl.mtp_markers[tbl.mtp_markers_len] = m;
+                    tbl.mtp_markers_len += 1;
                 }
-
-                // Build deterministic enum-order slice + aggregated tables.
-                inline for (comptime std.meta.tags(Tag)) |t| {
-                    if (tbl.entries[@intFromEnum(t)]) |vt| {
-                        tbl.ordered[tbl.count] = vt;
-                        tbl.count += 1;
-                        for (vt.config.facts.mtp_head_markers) |m| {
-                            if (m.len != 0 and tbl.mtp_markers_len < max_mtp_markers) {
-                                tbl.mtp_markers[tbl.mtp_markers_len] = m;
-                                tbl.mtp_markers_len += 1;
-                            }
-                        }
-                        for (vt.loop_catalog) |entry| {
-                            if (tbl.loop_catalog_len < max_loop_catalog) {
-                                tbl.loop_catalog[tbl.loop_catalog_len] = entry;
-                                tbl.loop_catalog_len += 1;
-                            }
-                        }
-                    }
+            }
+            for (vt.loop_catalog) |entry| {
+                if (tbl.loop_catalog_len < max_loop_catalog) {
+                    tbl.loop_catalog[tbl.loop_catalog_len] = entry;
+                    tbl.loop_catalog_len += 1;
                 }
-
-                // Aliases follow `meta.gate_order` to preserve `sushi list` / `--help` ordering.
-                inline for (comptime meta.gate_order) |t| {
-                    if (tbl.entries[@intFromEnum(t)]) |vt| {
-                        for (vt.config.aliases) |al| {
-                            if (tbl.aliases_len < max_aliases) {
-                                tbl.aliases[tbl.aliases_len] = al;
-                                tbl.aliases_len += 1;
-                            }
-                        }
-                    }
-                }
-
-                tbl.init_state.store(2, .release);
-                return;
             }
         }
-        std.atomic.spinLoopHint();
     }
-}
 
-fn registerRawC(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void {
-    var buf: [meta.enabled.len]*const ArchVTable = undefined;
-    const n = @min(len, buf.len);
-    for (0..n) |i| {
-        buf[i] = @ptrCast(@alignCast(ptrs[i]));
+    // Aliases follow `meta.gate_order` to preserve `sushi list` / `--help` ordering.
+    inline for (comptime meta.gate_order) |t| {
+        if (tbl.entries[@intFromEnum(t)]) |vt| {
+            for (vt.config.aliases) |al| {
+                if (tbl.aliases_len < max_aliases) {
+                    tbl.aliases[tbl.aliases_len] = al;
+                    tbl.aliases_len += 1;
+                }
+            }
+        }
     }
-    registerAll(buf[0..n]);
-}
 
-comptime {
-    if (!shared_cell.in_unit) {
-        @export(&registerRawC, .{ .name = "sushi_arch_vtable_register_raw", .visibility = .hidden });
+    if (slot.cmpxchgStrong(null, @ptrCast(tbl), .acq_rel, .acquire)) |existing| {
+        std.heap.c_allocator.destroy(tbl);
+        ensurePrefixRegistered(@ptrCast(@alignCast(existing)));
+        return;
     }
+    ensurePrefixRegistered(tbl);
 }
 
 pub fn keepRegisterRaw() void {
-    if (!shared_cell.in_unit) {
-        std.mem.doNotOptimizeAway(&registerRawC);
-    }
+    vtable_cell.keepRegisterRaw();
+}
+
+inline fn tablePtr() *const Table {
+    if (table_cell.get().load(.acquire)) |p| return @ptrCast(@alignCast(p));
+    return ensureRegisteredSlow();
 }
 
 /// Ensures the link-root arch vtable table has been populated at least once.
 pub inline fn ensureRegistered() void {
-    const tbl = table_cell.get();
-    if (tbl.init_state.load(.acquire) == 2) return;
-    ensureRegisteredSlow(tbl);
+    _ = tablePtr();
 }
 
-fn ensureRegisteredSlow(tbl: *Table) void {
-    while (true) {
-        const cur = tbl.init_state.load(.acquire);
-        if (cur == 2) return;
-        if (cur == 0) {
-            sushi_arch_register_all();
-            return;
-        }
-        std.atomic.spinLoopHint();
+fn ensureRegisteredSlow() *const Table {
+    const slot = table_cell.get();
+    if (slot.load(.acquire)) |p| return @ptrCast(@alignCast(p));
+    const raw = vtable_cell.arch_raw_cell.get();
+    if (raw.state.load(.acquire) != 2) {
+        sushi_arch_register_all();
+        if (slot.load(.acquire)) |p| return @ptrCast(@alignCast(p));
     }
+    if (raw.state.load(.acquire) == 2) {
+        var buf: [meta.enabled.len]*const ArchVTable = undefined;
+        const n = @min(raw.len, buf.len);
+        for (0..n) |i| buf[i] = @ptrCast(@alignCast(raw.ptrs[i]));
+        registerAll(buf[0..n]);
+    }
+    return @ptrCast(@alignCast(slot.load(.acquire).?));
 }
 
 /// Returns the registered `ArchVTable` for `tag`.
 pub fn get(tag: Tag) *const ArchVTable {
-    ensureRegistered();
-    return table_cell.get().entries[@intFromEnum(tag)] orelse @panic("unregistered arch vtable");
+    return tablePtr().entries[@intFromEnum(tag)] orelse @panic("unregistered arch vtable");
 }
 
 /// Returns the registered `ArchVTable` for `tag`, or null if not registered.
 pub fn getOpt(tag: Tag) ?*const ArchVTable {
-    ensureRegistered();
-    return table_cell.get().entries[@intFromEnum(tag)];
+    return tablePtr().entries[@intFromEnum(tag)];
 }
 
 /// Returns every registered `ArchVTable` in `meta.Tag` order.
 pub fn all() []const *const ArchVTable {
-    ensureRegistered();
-    const tbl = table_cell.get();
+    const tbl = tablePtr();
     return tbl.ordered[0..tbl.count];
 }
 
 /// Returns all registered pack aliases in `meta.gate_order`.
 pub fn allAliases() []const config_types.Alias {
-    ensureRegistered();
-    const tbl = table_cell.get();
+    const tbl = tablePtr();
     return tbl.aliases[0..tbl.aliases_len];
 }
 
 /// Returns all registered MTP head index markers.
 pub fn allMtpHeadMarkers() []const []const u8 {
-    ensureRegistered();
-    const tbl = table_cell.get();
+    const tbl = tablePtr();
     return tbl.mtp_markers[0..tbl.mtp_markers_len];
 }
 
 /// Returns all registered official loop adapter catalog entries.
 pub fn allLoopCatalog() []const loop_spec.CatalogEntry {
-    ensureRegistered();
-    const tbl = table_cell.get();
+    const tbl = tablePtr();
     return tbl.loop_catalog[0..tbl.loop_catalog_len];
 }
 
 /// Returns the registered prefix `aux` vtable (QSA history), or null if no enabled arch provides one.
 pub fn prefixAux() ?*const PrefixAuxVTable {
-    ensureRegistered();
-    return table_cell.get().prefix_aux;
+    return tablePtr().prefix_aux;
 }
 
 /// Returns the registered prefix `disk` vtable (QSA SSD sidecar), or null if no enabled arch provides one.
 pub fn prefixDisk() ?*const PrefixDiskVTable {
-    ensureRegistered();
-    return table_cell.get().prefix_disk;
+    return tablePtr().prefix_disk;
 }
 
 /// Looks up an arch vtable by `model_type` (served or config twin).

@@ -1,14 +1,14 @@
 // Weight loading, safetensors reading, tensor memory mapping, and shard index filtering extracted from model.zig.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
 const load_clock = @import("load_clock.zig");
 const expert_quant = @import("expert_quant.zig");
-const expert_io = @import("expert_io.zig");
+const expert_io = @import("expert_io_types.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -16,6 +16,9 @@ const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const arch_config = @import("arch/config.zig");
 const arch_vtable = @import("arch/vtable.zig");
 const model = @import("model.zig");
+const unit_split = @import("unit_split.zig");
+const trunk_kld_call = @import("trunk_kld_call.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const ModelConfig = model.ModelConfig;
 
 /// Holds all loaded weights as mlx arrays, keyed by name.
@@ -40,6 +43,11 @@ pub const Weights = struct {
     }
 
     pub fn deinit(self: *Weights) void {
+        if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsDeinit(self);
+        return self.deinitImpl();
+    }
+
+    pub fn deinitImpl(self: *Weights) void {
         var it = self.map.iterator();
         while (it.next()) |entry| {
             _ = mlx.mlx_array_free(entry.value_ptr.*);
@@ -145,6 +153,11 @@ fn hasWeightsUnder(weights: *const Weights, prefix: []const u8) bool {
 /// specific spelling first: a `model.language_model.*` checkpoint also
 /// satisfies the bare "model" probe.
 pub fn resolveWeightPrefix(config: *ModelConfig, weights: *const Weights) void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsResolvePrefix(config, weights);
+    return resolveWeightPrefixImpl(config, weights);
+}
+
+pub fn resolveWeightPrefixImpl(config: *ModelConfig, weights: *const Weights) void {
     const candidates = [_][]const u8{ NESTED_PREFIX, VL_NESTED_PREFIX, FLAT_PREFIX };
     var known = false;
     for (candidates) |p| {
@@ -410,12 +423,22 @@ fn classifyWeightKeyMode(
 
 /// A pack's resident tensor payloads computed purely in memory from `catalog`.
 pub fn residentWeightBytesFromCatalog(catalog: *const CheckpointCatalog, vision: bool, mtp_on: bool, engine: bool) !ResidentSplit {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsResidentWeightBytesFromCatalog(catalog, vision, mtp_on, engine);
+    return residentWeightBytesFromCatalogImpl(catalog, vision, mtp_on, engine);
+}
+
+pub fn residentWeightBytesFromCatalogImpl(catalog: *const CheckpointCatalog, vision: bool, mtp_on: bool, engine: bool) anyerror!ResidentSplit {
     const split = try indexedResidentSplitFromCatalog(catalog, null, mtp_on, engine);
     return .{ .trunk = split.trunk +| (if (vision) split.vision else 0), .mtp = split.mtp, .stq_head = split.stq_head };
 }
 
 /// A pack's resident tensor payloads from its shard headers, with the loader's vision filter and optional native head.
 pub fn residentWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool, mtp_on: bool, engine: bool) !ResidentSplit {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsResidentWeightBytes(io, allocator, model_dir, vision, mtp_on, engine);
+    return residentWeightBytesImpl(io, allocator, model_dir, vision, mtp_on, engine);
+}
+
+pub fn residentWeightBytesImpl(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool, mtp_on: bool, engine: bool) anyerror!ResidentSplit {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return residentWeightBytesFromCatalog(cat, vision, mtp_on, engine);
     }
@@ -431,6 +454,11 @@ pub fn residentWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
 
 /// What a streamed load keeps resident under `config.expert_layout`, computed from `catalog`.
 pub fn streamingResidentSplitFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig) !ResidentSplit {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsStreamingResidentSplitFromCatalog(io, allocator, catalog, config);
+    return streamingResidentSplitFromCatalogImpl(io, allocator, catalog, config);
+}
+
+pub fn streamingResidentSplitFromCatalogImpl(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig) anyerror!ResidentSplit {
     const scope = catalog.enter();
     defer scope.end();
     if (try arch_config.streamedResidentSplit(io, allocator, catalog.dir_path, config)) |split| return split;
@@ -452,6 +480,11 @@ pub fn streamingResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_di
 /// `engine`: the load runs on the engine of our own, where a tower's requantized codes are pool tensors of their size
 /// class and its other tensors page-rounded mappings. Pure in-memory over `catalog`.
 pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) !ResidentSplit {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsIndexedResidentSplitFromCatalog(catalog, streaming, mtp_on, engine);
+    return indexedResidentSplitFromCatalogImpl(catalog, streaming, mtp_on, engine);
+}
+
+pub fn indexedResidentSplitFromCatalogImpl(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) anyerror!ResidentSplit {
     if (!catalog.has_index) return error.InvalidSafetensorsIndex;
     if (!catalog.uses_index) return error.NoWeightFiles;
     var total: u64 = 0;
@@ -510,6 +543,17 @@ pub fn loadWeightsForConfigWithCatalog(
     config: *const ModelConfig,
     load_vision: bool,
 ) !Weights {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsLoadForConfigWithCatalog(io, allocator, catalog, config, load_vision);
+    return loadWeightsForConfigWithCatalogImpl(io, allocator, catalog, config, load_vision);
+}
+
+pub fn loadWeightsForConfigWithCatalogImpl(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+    load_vision: bool,
+) anyerror!Weights {
     try model.archGate(config);
     const cat_scope = catalog.enter();
     defer cat_scope.end();
@@ -538,6 +582,17 @@ pub fn loadWeightsForConfig(
     config: *const ModelConfig,
     load_vision: bool,
 ) !Weights {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsLoadForConfig(io, allocator, model_dir, config, load_vision);
+    return loadWeightsForConfigImpl(io, allocator, model_dir, config, load_vision);
+}
+
+pub fn loadWeightsForConfigImpl(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    config: *const ModelConfig,
+    load_vision: bool,
+) anyerror!Weights {
     try model.archGate(config);
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return loadWeightsForConfigWithCatalog(io, allocator, cat, config, load_vision);
@@ -592,6 +647,11 @@ pub fn loadWeightsStreaming(io: std.Io, allocator: std.mem.Allocator, model_dir:
 /// sidecar files that live beside the trunk shards (e.g. a root-level
 /// `mtp.safetensors`), where a directory scan would sweep in the trunk.
 pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8) !Weights {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("weights_loadSingleFile", @TypeOf(loadWeightsSingleFileImpl), .{ allocator, abs_path });
+    return loadWeightsSingleFileImpl(allocator, abs_path);
+}
+
+pub fn loadWeightsSingleFileImpl(allocator: std.mem.Allocator, abs_path: []const u8) anyerror!Weights {
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
@@ -840,17 +900,7 @@ pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool
 /// declined normalization is nameable from the log instead of silently
 /// reading as "this checkpoint just isn't f16". Atomic so concurrent/parallel
 /// shard loads never race on increments or flush.
-const WeightGlobals = struct {
-    narrowed_1d: std.atomic.Value(usize) = .init(0),
-    span_mu: std.c.pthread_mutex_t = .{},
-    spans: std.ArrayList(Span) = .empty,
-    bg_pin_mu: std.c.pthread_mutex_t = .{},
-    bg_pin_thread: ?std.Thread = null,
-    bg_pin_running: bool = false,
-    bg_pin_rescan: bool = false,
-    bg_pin_stop: std.atomic.Value(bool) = .init(false),
-};
-pub const state_cell = shared_cell.Shared(WeightGlobals, "model_weights_state", .{});
+pub const state_cell = runtime_cells.model_weights_state_cell;
 
 pub fn narrowed1dCount() usize {
     return state_cell.get().narrowed_1d.load(.acquire);
@@ -869,6 +919,17 @@ pub fn loadSafetensorsFile(
     s: mlx.mlx_stream,
     load_vision: bool,
 ) !void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("weights_loadSafetensorsFile", @TypeOf(loadSafetensorsFileImpl), .{ allocator, weights, path, s, load_vision });
+    return loadSafetensorsFileImpl(allocator, weights, path, s, load_vision);
+}
+
+pub fn loadSafetensorsFileImpl(
+    allocator: std.mem.Allocator,
+    weights: *Weights,
+    path: [*:0]const u8,
+    s: mlx.mlx_stream,
+    load_vision: bool,
+) anyerror!void {
     var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
     defer io_pool.deinit();
     return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);
@@ -987,7 +1048,10 @@ pub const MappedRegion = struct {
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
 /// Kept sorted by `lo` so `ownsPointer` and `unmapRegion` are O(log S) over ~4–64 slabs.
-const Span = struct { lo: usize, hi: usize, region: *MappedRegion };
+const Span = runtime_cells.WeightSpanRaw;
+inline fn spanRegion(sp: Span) *MappedRegion {
+    return @ptrCast(@alignCast(sp.region));
+}
 /// `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `unmapRegion` / `/props` callers sleep
 /// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between regions.
 fn lockSpans() void {
@@ -1020,7 +1084,7 @@ fn trackRegion(region: *MappedRegion) !void {
         lockSpans();
         defer unlockSpans();
         const idx = spanLowerBound(st.spans.items, lo);
-        try st.spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
+        try st.spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = @ptrCast(region) });
     }
     _ = model.shared().owned_bytes.fetchAdd(region.len, .monotonic);
 }
@@ -1033,9 +1097,10 @@ fn pinPendingSpans(check_stop: bool) void {
         const start = spanLowerBound(st.spans.items, next_lo);
         var found: ?Span = null;
         for (st.spans.items[start..]) |sp| {
-            if (sp.region.wants_pin and sp.region.pin_state == .none and !sp.region.pin_busy and !sp.region.unmap_pending) {
-                sp.region.wants_pin = false;
-                sp.region.pin_busy = true;
+            const reg = spanRegion(sp);
+            if (reg.wants_pin and reg.pin_state == .none and !reg.pin_busy and !reg.unmap_pending) {
+                reg.wants_pin = false;
+                reg.pin_busy = true;
                 found = sp;
                 break;
             }
@@ -1044,8 +1109,9 @@ fn pinPendingSpans(check_stop: bool) void {
             unlockSpans();
             return;
         };
-        const ptr = sp.region.ptr;
-        const len = sp.region.len;
+        const reg = spanRegion(sp);
+        const ptr = reg.ptr;
+        const len = reg.len;
         const advance_hi = sp.hi;
         unlockSpans();
 
@@ -1054,12 +1120,12 @@ fn pinPendingSpans(check_stop: bool) void {
         const pin_res = wired_pin.pin(ptr, len);
 
         lockSpans();
-        sp.region.pin_state = pin_res;
-        sp.region.pin_busy = false;
-        const destroy_now = sp.region.unmap_pending;
+        reg.pin_state = pin_res;
+        reg.pin_busy = false;
+        const destroy_now = reg.unmap_pending;
         unlockSpans();
 
-        if (destroy_now) destroyRegion(sp.region);
+        if (destroy_now) destroyRegion(reg);
         if (advance_hi <= next_lo) return;
         next_lo = advance_hi;
     }
@@ -1117,6 +1183,11 @@ pub fn scheduleAsyncPin() void {
 /// Joins the background pin worker (if any) and finishes pinning any remaining deferred regions
 /// synchronously (called by `settleWiredPin` before retrying failed pins and checking `--wired on`).
 pub fn joinAndPinPending() void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsJoinAndPinPending();
+    return joinAndPinPendingImpl();
+}
+
+pub fn joinAndPinPendingImpl() void {
     const st = state_cell.get();
     _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
     const th = st.bg_pin_thread;
@@ -1129,6 +1200,11 @@ pub fn joinAndPinPending() void {
 /// Cancels any in-flight background pin sweep and joins the worker thread (used on load error
 /// teardown before unmapping weights so no worker races with shutdown or wastes `mlock` work).
 pub fn cancelAndJoinAsyncPin() void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsCancelAndJoinAsyncPin();
+    return cancelAndJoinAsyncPinImpl();
+}
+
+pub fn cancelAndJoinAsyncPinImpl() void {
     const st = state_cell.get();
     st.bg_pin_stop.store(true, .release);
     _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
@@ -1143,6 +1219,11 @@ pub fn cancelAndJoinAsyncPin() void {
 /// Unlocks between regions using a monotonic `next_lo` cursor so concurrent `unmapRegion` callbacks
 /// (which free dropped load-time weights and release wire quota) can interleave without starving or UAF.
 pub fn retryUnpinned() void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsRetryUnpinned();
+    return retryUnpinnedImpl();
+}
+
+pub fn retryUnpinnedImpl() void {
     if (wired_pin.unpinnedBytes() == 0) return;
     const st = state_cell.get();
     var next_lo: usize = 0;
@@ -1151,7 +1232,8 @@ pub fn retryUnpinned() void {
         const start = spanLowerBound(st.spans.items, next_lo);
         var found: ?Span = null;
         for (st.spans.items[start..]) |sp| {
-            if (sp.region.pin_state == .failed and !sp.region.pin_busy) {
+            const reg = spanRegion(sp);
+            if (reg.pin_state == .failed and !reg.pin_busy) {
                 found = sp;
                 break;
             }
@@ -1160,8 +1242,9 @@ pub fn retryUnpinned() void {
             unlockSpans();
             return;
         };
+        const reg = spanRegion(sp);
         const advance_hi = sp.hi;
-        _ = wired_pin.retryPin(sp.region.ptr, sp.region.len, &sp.region.pin_state);
+        _ = wired_pin.retryPin(reg.ptr, reg.len, &reg.pin_state);
         unlockSpans();
         if (advance_hi <= next_lo or wired_pin.unpinnedBytes() == 0) return;
         next_lo = advance_hi;
@@ -1171,6 +1254,11 @@ pub fn retryUnpinned() void {
 /// Does `ptr` lie inside a live owned region? A test helper and the load log's audit.
 /// Every byte sushi maps and MLX sees without a copy: weight regions plus the expert slab pools.
 pub fn ownedBytesTotal() u64 {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsOwnedBytesTotal();
+    return ownedBytesTotalImpl();
+}
+
+pub fn ownedBytesTotalImpl() u64 {
     return model.shared().owned_bytes.load(.monotonic) + expert_io.shared().slab_bytes.load(.monotonic);
 }
 

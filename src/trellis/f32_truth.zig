@@ -1,12 +1,14 @@
 //! Test helpers for the f32-truth bars: a bank decoded once to a dense f32 twin on the host, a clamped SwiGLU expert
 //! and a routed sum in f64 against which the grouped chains are scored by relative RMS.
 const std = @import("std");
-const mlx = @import("tensor_host").tensor;
+const host = @import("tensor_host");
+const mlx = host.tensor;
 const host_side = @import("host_side.zig");
-const kernels = @import("expert_trellis_kernels.zig");
+const use_extern = host.unit_split.call_trellis_extern;
+const kernels = if (use_extern) @import("call.zig").kernels else @import("expert_trellis_kernels.zig");
 const exl3 = @import("sushi_trellis_sources").format;
-const rate_groups = @import("rate_groups.zig");
-const linear = @import("linear.zig");
+const rate_groups = if (use_extern) @import("call.zig").rate_groups else @import("rate_groups.zig");
+const linear = if (use_extern) @import("call.zig").linear else @import("linear.zig");
 const root = @import("types.zig");
 
 pub const LIMIT: c_int = 10;

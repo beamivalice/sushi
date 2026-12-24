@@ -82,7 +82,7 @@ Neutrals are warm in light mode and cool in dark mode (`src/webui/styles.css`):
     - `error` (red wash): `W > M` conflict bar showing Memory budget (`--c2`) plus a red `+over` overflow segment (`--err`).
   - Guards: `tests/test_webui_models.cjs`, `tests/test_webui_admin_ui.cjs`.
 - **Prompt cache (`GROUP_OF` `"Prompt cache"`)**: `prefix_cache_disk_gb` (whole GiB, `0` = off, empty inherits server default; live-resizes active SSD tiers) and `prefix_cache_mem_gb` (0.1 GiB steps, `0` = off, empty inherits server default), locked when `--prefix-cache-disk` / `--prefix-cache-mem` is set.
-- **Engram controls (Advanced → Memory & SSD Streaming)**: shown for eligible tables ([Engram settings](usage.md#engram-settings)), displaying planned decimal GB per segment. DeepSeek Auto shows 0.57 GB for 1M rows (0 GB separate scales; **On (1.5 GB)** enables resident scales); Hy4 Auto shows 0.84 GB for 1M rows (0 GB below 48 GiB).
+- **Engram controls (Advanced → Memory & SSD Streaming)**: shown for eligible tables ([Engram settings](usage.md#engram-settings)), displaying planned decimal GB per segment. DeepSeek Auto shows 2.2 GB for 4M rows + 1.5 GB resident scales on `>= 256 GiB` (0.57 GB for 1M rows + 0 GB disk scales below `256 GiB`); Hy4 Auto shows 0.84 GB for 1M rows (0 GB below 48 GiB).
 - **Context vs `max_kv_tokens`**: a model save that would leave `ctx_size > max_kv_tokens` clamps `ctx_size` and notifies via toast (`adminContextWithinBudget`); when `--ctx-size` locks context, a lower `max_kv_tokens` is refused inline before POST.
 - **Looped reasoning (experimental)**: shown only when `loop.supported` is true (loop-eligible Cooler architectures; hidden on unsupported packs):
   - Missing `/loop` adapter (`supported && !baked_available && !active`): inline download panel naming official repo/size/version with **Download loop adapter** (`POST /v1/models/loop/download`), live progress/SHA-256 verification, and disabled notice for read-only HF cache packs (`download_blocked_reason: "hf_cache"`).
@@ -99,7 +99,7 @@ Settings (`#viewSettings`) groups cards under five `.sec-h` headings:
 - **Advanced** (`#secAdvanced`, `.adv` — Advanced mode only): `#banScriptCard` (`server.ban_script`), `#kvOffloadCard` (`server.kv_offload`, `server.kv_offload_dir`).
 
 **Thinking effort card (`#effortCard`)**:
-- `.seg` tab per built family (`EFFORT_FAMILY_LABEL`: **Qwen** `qwen4_exp`, **Qwen4** `qwen4_moe`, **DeepSeek** `deepseek_v41`, **GLM** `glm5_next`, **Hy4 Flash** `hy_v4_flash`, **Step-5** `step5_vl`, **Mistral 5** `mistral5`), keyboard-navigable with arrows/Home/End.
+- `.seg` tab per built family (`EFFORT_FAMILY_LABEL`: **Qwen** `qwen4_exp`, **Qwen4** `qwen4_moe`, **DeepSeek** `deepseek_v41`, **Mistral 5** `mistral5`), keyboard-navigable with arrows/Home/End.
 - Six-row `.tbl` (`off`, `low`, `medium`, `high`, `xhigh`, `max`) with Offered checkbox, Sends control (word select or 1–100 box with 50/75/100 chips on DeepSeek), Cap box (`none` clears), and Default radio. Shipped defaults render in `--text-3` labeled `"default"`. Fold rows display `"same as <target>"`.
 - Preview line beneath the table shows resolved request behavior and exact template output (`effortTemplateText`). Drafts clear only after refreshed settings land. Under `--think`, the Default column is locked to the flag's word and keeps that word offered (`tests/test_webui_effort_table.cjs`).
 

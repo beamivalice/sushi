@@ -1,6 +1,5 @@
 const std = @import("std");
 const cfg = @import("mistral5_config.zig");
-const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 
@@ -13,10 +12,10 @@ pub fn isPair1(c: *const Config) bool {
 /// The draft sign bits and row means live in separate pool buffers for the model lifetime.
 pub fn draftTableBytes(c: *const Config) u64 {
     if (c.mtp == null) return 0;
-    const draft = @import("mistral5_shortlist.zig");
+    const types = @import("mistral5_types.zig");
     const bf16_head = if (c.pack) |pack| pack.output_codec == .bf16 else true;
-    if (bf16_head and !draft.bf16Coarse()) return 0;
-    if (!draft.coarseGeometry(c.vocab_size, c.dim)) return 0;
+    if (bf16_head and !types.shortlistBf16Coarse()) return 0;
+    if (!types.shortlistCoarseGeometry(c.vocab_size, c.dim)) return 0;
     const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
     const rows: u64 = c.vocab_size;
     return poolBytes(rows * c.dim / 8) + poolBytes(rows * 2);
@@ -37,7 +36,7 @@ pub fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import(
         // expert_h entry charges the expanded ragged bank and its tables.
         const field = k[at + ".experts.".len ..];
         if (isPair1(c) and (std.mem.eql(u8, field, "pair1_meta") or std.mem.startsWith(u8, field, "g"))) return entry.nbytes;
-        return @import("../expert_store.zig").mxfp4RaggedResidentBytes(catalog, entry);
+        return @import("../expert_store_types.zig").mxfp4RaggedResidentBytes(catalog, entry);
     };
     if (isWidenedKey(k) and entry.wire_dtype == .bf16) return entry.nbytes * 2;
     if (c.fp8_trunk) {
@@ -55,7 +54,7 @@ pub fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import(
 
 const ModelConfig = @import("../model.zig").ModelConfig;
 pub const Terms = @import("../billing/ledger.zig").RequestTerms;
-pub const max_verify_rows: u64 = @import("mistral5_drafter.zig").Hooks.max_verify_rows;
+pub const max_verify_rows: u64 = @import("mistral5_types.zig").mtp_max_rows;
 const kv_offload_types = @import("../kv_offload/types.zig");
 const slab_layout = @import("mistral5_slab_layout.zig");
 
@@ -86,7 +85,7 @@ pub fn pageIndexBytesPerToken(c: *const Config, mtp_on: bool) u64 {
     return std.math.divCeil(u64, off_l *| @sizeOf(u32), rps) catch unreachable;
 }
 
-/// Strictly MLX-free host-tier `PageGeometry` for Mistral 5 (16 KiB slabs holding 31 FP8 rows
+/// Strictly MLX-free host-tier `PageGeometry` for Mistral 5 (16 KiB slabs holding 28 sym_i8_gs16 rows
 /// or 16 BF16 rows, `max_unique_pages_per_window = dsa.topk` = 2048).
 pub fn pageGeometryFor(c: *const Config, mtp_on: bool) kv_offload_types.PageGeometry {
     const off_l = offloadedLayerCount(c, mtp_on);
@@ -119,7 +118,7 @@ pub fn offloadAdmittedConcurrency(c: *const Config, mtp_on: bool, pool_bytes: u6
 }
 
 /// Exact worst-case `.kvp` spill bytes for one Mistral 5 slot at `ctx_tokens` (handles heterogeneous
-/// FP8 trunk + BF16 MTP packing densities accurately).
+/// INT8 trunk + BF16 MTP packing densities accurately).
 pub fn spillBytesPerRequestFor(c: *const Config, mtp_on: bool, ctx_tokens: u64) u64 {
     if (ctx_tokens == 0 or pageGeometryFor(c, mtp_on).offloaded_layers == 0) return 0;
     const trunk_layout = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache);
@@ -149,16 +148,21 @@ pub const kv_offload = struct {
     }
 };
 
-/// FP8 rows carry one f32 scale per 128 elements, independently for K, V and the index key.
+/// FP8 indexer rows carry one f32 scale per 128 elements.
 fn rowBytes(width: u64) u64 {
     return width +| ((width +| 127) / 128) *| 4;
 }
 
-/// K+V payload per token for one sparse MQA layer: FP8 (528 B) or BF16 (1024 B) at head_dim=256.
+/// Quantized DSA KV rows use sym_i8_gs16: 1 int8 per element + 1 f16 scale per 16 elements.
+fn kvQuantRowBytes(width: u64) u64 {
+    return width +| ((width +| 15) / 16) *| 2;
+}
+
+/// K+V payload per token for one sparse MQA layer: sym_i8_gs16 (576 B) or BF16 (1024 B) at head_dim=256.
 pub fn kvEntryBytes(c: *const Config, fp8_kv: bool) u64 {
     const n_kv: u64 = c.n_kv_heads;
     return if (fp8_kv)
-        2 *| n_kv *| rowBytes(c.head_dim)
+        2 *| n_kv *| kvQuantRowBytes(c.head_dim)
     else
         2 *| n_kv *| @as(u64, c.head_dim) *| 2;
 }
@@ -230,12 +234,16 @@ pub fn ledgerTermsFor(c: *const Config, kv_bits: u64, joined: u64, copy_cap: u64
 pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u64, mtp_on: bool) Terms {
     const active = mtp_on and c.mtp != null;
     const rows: u64 = if (active) max_verify_rows else 1;
+    const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
+    // Two grid banks, state, ids, confidences and one parameter buffer per step in the open pass.
+    const steps = max_verify_rows - 1;
+    const gate = if (active) 2 * poolBytes((steps - 1) * @import("../mtp_gate.zig").max_gate_slots * 12) + (3 + steps) * poolBytes(24) else 0;
     const rate = stateBytesPerToken(c, kv_bits) +| if (active) drafterBytesPerToken(c) else 0;
     const hidden = @as(u64, c.dim) *| @sizeOf(f32);
     const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
     return .{
         .per_token = rate,
-        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback,
+        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback +| gate,
         .copy_cap = copy_cap,
     };
 }
@@ -268,15 +276,15 @@ fn pair1ScratchFor(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const metadata = rows *| per_route;
     const up = 4 * h;
     const plane = 4 * l;
-    const pair = @import("mistral5_pair1_moe.zig");
+    const types = @import("mistral5_types.zig");
     const nax = @import("sushi_device").current().has(.matrix_g17);
     // Decode runs up to decodeTokensG17(h) on NAX (16 for <=4096 hidden e.g. Nano, 4 for Flash)
     // and decode_tokens otherwise. Short tails can peak at either split boundary.
-    const decode_limit: u64 = if (nax) @intCast(pair.decodeTokensG17(h)) else pair.decode_tokens;
+    const decode_limit: u64 = if (nax) @intCast(types.pair1DecodeTokensG17(h)) else types.pair1_decode_tokens;
     const decode = @min(chunk, decode_limit);
     const live = @max(up * ranks, plane); // staged hidden rows during W2 or mixed output during finish
     var peak = metadata +| chunk *| (live + plane * ranks);
-    inline for (pair.decode_splits) |split| {
+    inline for (types.pair1_decode_splits) |split| {
         if (h >= split.min_k) {
             const tokens = @min(decode, split.max_rows / ranks);
             peak = @max(peak, tokens *| (live + ranks * (per_route + split.parts * plane)));
@@ -290,7 +298,7 @@ fn pair1ScratchFor(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const overlap = @max(mid * ranks, plane); // compact input during W2 or mixed output during finish
     const down = chunk *| (plane * ranks + overlap);
     // A short final chunk can need both planes even when the full chunk does not.
-    const split_tokens = if (h >= 256) @min(chunk, pair.single_int8_rows / ranks) else 0;
+    const split_tokens = if (h >= 256) @min(chunk, types.pair1_single_int8_rows / ranks) else 0;
     const split = split_tokens *| (2 * plane * ranks + overlap);
     return @max(peak, metadata +| @max(stage, down, split));
 }
@@ -303,7 +311,7 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     return @max(full, pair1ScratchFor(chunk, ranks, 4096, l));
 }
 
-fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
+pub fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     if (chunk == 0) return 0;
     const streams = chunk *| c.wide_res.num_streams *| c.dim *| @sizeOf(f32);
     const emb = chunk *| c.dim *| 6;
@@ -416,25 +424,25 @@ const fixtures = @import("mistral5_fixtures.zig");
 test "mistral5 Nano GDP history and DSA token cost" {
     var c = try Config.parseParamsJson(std.testing.allocator, fixtures.config);
     defer c.deinit(std.testing.allocator);
-    try std.testing.expectEqual(5280, kvBytesPerToken(&c));
+    try std.testing.expectEqual(5664, kvBytesPerToken(&c));
     try std.testing.expectEqual(31653888, gdpStateBytes(&c));
-    try std.testing.expectEqual(31653888 + 5280 * 1048576, stateBytes(&c, 8, 1048576));
+    try std.testing.expectEqual(31653888 + 5664 * 1048576, stateBytes(&c, 8, 1048576));
     try std.testing.expectEqual(std.math.maxInt(u64), stateBytes(&c, 8, std.math.maxInt(u64)));
 }
 
 test "mistral5 Flash-422B GDP history, DSA token cost, and MTP BF16 KV billing" {
     var c = try Config.parseParamsJson(std.testing.allocator, fixtures.flash_config);
     defer c.deinit(std.testing.allocator);
-    try std.testing.expectEqual(660, kvRowBytes(&c, 8));
-    try std.testing.expectEqual(12 * 660, kvBytesPerToken(&c));
+    try std.testing.expectEqual(708, kvRowBytes(&c, 8));
+    try std.testing.expectEqual(12 * 708, kvBytesPerToken(&c));
     try std.testing.expectEqual(40 * (40 * 64 * 128 + 3 * (40 * 128 + 3 * (40 * 128 + 40 * 64))) * 4, gdpStateBytes(&c));
     try std.testing.expectEqual(65945600, gdpStateBytes(&c));
     try std.testing.expectEqual(1024 + 132, drafterBytesPerToken(&c));
     const base = ledgerTermsFor(&c, 8, 1, 0);
     const spec = ledgerTermsForWithMtp(&c, 8, 32, 4096, true);
-    try std.testing.expectEqual(7920, base.per_token);
-    try std.testing.expectEqual(7920 + 1156, spec.per_token);
-    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 9076, spec.at(7));
+    try std.testing.expectEqual(8496, base.per_token);
+    try std.testing.expectEqual(8496 + 1156, spec.per_token);
+    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 9652, spec.at(7));
 }
 
 test "mistral5 one shared draft layer and fixed GDP history" {
@@ -442,7 +450,7 @@ test "mistral5 one shared draft layer and fixed GDP history" {
     defer c.deinit(std.testing.allocator);
     try std.testing.expectEqual(1156, drafterBytesPerToken(&c));
     c.mtp.?.dsa.fp8_kv_cache = true;
-    try std.testing.expectEqual(660, drafterBytesPerToken(&c));
+    try std.testing.expectEqual(708, drafterBytesPerToken(&c));
     c.mtp = null;
     try std.testing.expectEqual(0, drafterBytesPerToken(&c));
     c.gdp.conv_kernel_size = 1;
@@ -461,12 +469,12 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     defer c.deinit(std.testing.allocator);
     const base = ledgerTermsFor(&c, 8, 1, 0);
     const spec = ledgerTermsForWithMtp(&c, 8, 32, 4096, true);
-    try std.testing.expectEqual(5280, base.per_token);
-    try std.testing.expectEqual(6436, spec.per_token);
-    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6436, spec.at(7));
+    try std.testing.expectEqual(5664, base.per_token);
+    try std.testing.expectEqual(6820, spec.per_token);
+    try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6820, spec.at(7));
     const hidden = @as(u64, c.dim) * @sizeOf(f32);
     const rollback = gdpVerifyBytes(&c, max_verify_rows) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
-    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback, spec.fixed);
+    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback + (2 * 32768 + (3 + 7) * 16384), spec.fixed);
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
 }
@@ -611,34 +619,6 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
         // Flash-422B non-NAX also bills FP32 routed hidden (4670 MiB scratch at 8192 rows).
         try t.expectEqual(@as(u64, 4670) * mb, prefillScratchBytes(&raw_flash, 8192));
     }
-}
-
-test "M5 PAIR1 Flash bank prefix and byte counts cover the last expert" {
-    const t = std.testing;
-    const pair = @import("mistral5_pair1_moe.zig");
-    const tiles = 7168 * 1536 / 256;
-    for ([_]u32{ 52, 64 }, [_]u32{ 44, 64 }) |up, down| {
-        var layout = pair.Layout{ .width = 1536 };
-        try layout.append(512, 7168, up, down);
-        const tag = layout.entries[511].prefix(511);
-        try t.expectEqual(511, tag[0] & 511);
-        try t.expectEqual(7168, ((tag[0] >> 9) & 63) * 128);
-        try t.expectEqual(511 * 7168, (tag[0] >> 15) * 128);
-        try t.expectEqual(512 * 7168, layout.signs);
-        for (tag[1..], [_]u32{ up, down }, [_]u32{ layout.up_words, layout.down_words }) |packed_word, n, words| {
-            try t.expectEqual(n, ((packed_word & 31) + 1) * 2);
-            try t.expectEqual(511 * tiles * (n / 2), packed_word & ~@as(u32, 31));
-            try t.expectEqual(512 * tiles * (n / 2), words);
-            try t.expect(words * 2 <= std.math.maxInt(i32));
-        }
-        try t.expect(@as(u64, layout.up_words) * 4 > std.math.maxInt(i32));
-    }
-    var bank = pair.Layout{ .width = 1536 };
-    for (0..21) |i| {
-        const n: u32 = @intCast(24 + i * 2);
-        try bank.append(1, 128, n, 88 - n);
-    }
-    for ([_]u32{ 22, 43, 66 }) |n| try expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
 }
 
 test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {
@@ -871,148 +851,4 @@ test "mistral5 PAIR1 NAX decode scratch covers ragged max_h=4096 when configured
     try std.testing.expect(pair1Scratch(chunk, top_k, h, l) >= ragged_4way_peak);
     try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, h, l));
     try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, 4096, l));
-}
-
-test "mistral5 coolerPipelineScope separates expert_cache_slots, float specialization constants, and SUSHI_M5_NAX_MIN_ROWS" {
-    const t = std.testing;
-    const scope = @import("arch.zig").coolerPipelineScope;
-    var config: ModelConfig = .{
-        .model_type = "mistral5",
-        .stream_mtp_head = true,
-        .expert_streaming = true,
-        .expert_resident = false,
-        .expert_cache_slots = 64,
-    };
-    Config.set(&config, try Config.parseParamsJson(t.allocator, fixtures.config));
-    const c = Config.ofMut(&config).?;
-    defer c.deinit(t.allocator);
-
-    const streamed = scope(&config);
-    config.expert_cache_slots = 128;
-    try t.expect(!std.mem.eql(u8, &streamed, &scope(&config)));
-    config.expert_cache_slots = 0;
-    const implicit = scope(&config);
-    config.expert_cache_slots = 2;
-    try t.expectEqual(implicit, scope(&config));
-
-    config.expert_resident = true;
-    config.expert_cache_slots = 64;
-    const resident = scope(&config);
-    config.expert_cache_slots = 128;
-    try t.expectEqual(resident, scope(&config));
-
-    for ([_]*f32{ &c.norm_eps, &c.wide_res.max_forget, &c.moe.routed_scale, &c.dsa.norm_eps, &c.mtp.?.dsa.norm_eps }) |field| {
-        const original = field.*;
-        defer field.* = original;
-        field.* = @bitCast(@as(u32, @bitCast(original)) ^ 1);
-        try t.expect(!std.mem.eql(u8, &resident, &scope(&config)));
-    }
-
-    const env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    for ([_][*:0]const u8{
-        "SUSHI_M5_NAX_MIN_ROWS",
-        "SUSHI_M5_P1_UP_NSG",
-        "SUSHI_M5_P1_DOWN_NSG",
-        "SUSHI_M5_P1_SPLITK",
-        "SUSHI_TRELLIS_M16_F16",
-        "SUSHI_TRELLIS_PAIR_NSG",
-        "SUSHI_TRELLIS_DOWN_NSG",
-        "SUSHI_TRELLIS_PAIR_NSPLIT",
-    }) |key| {
-        const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-        defer if (saved) |v| t.allocator.free(v);
-        defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
-        try t.expectEqual(0, env.setenv(key, "1", 1));
-        const v1 = scope(&config);
-        try t.expectEqual(0, env.setenv(key, "16", 1));
-        try t.expect(!std.mem.eql(u8, &v1, &scope(&config)));
-    }
-}
-
-test "mistral5 MTP-only attention config bills nonzero spill and enables kvp_required" {
-    const t = std.testing;
-    const a = t.allocator;
-    var params = try std.json.parseFromSlice(std.json.Value, a, fixtures.config, .{});
-    defer params.deinit();
-    params.value.object.getPtr("n_layers").?.* = .{ .integer = 2 };
-    params.value.object.getPtr("hybrid_layer_pattern").?.* = .{ .string = "ME" };
-    params.value.object.getPtr("dsa").?.object.getPtr("sharing").?.* = .null;
-    const json = try std.json.Stringify.valueAlloc(a, params.value, .{});
-    defer a.free(json);
-    var c = try Config.parseParamsJson(a, json);
-    defer c.deinit(a);
-    try t.expectEqual(0, c.num_dsa_blocks);
-    try t.expectEqual(1, c.mtp.?.n_layers);
-    try t.expectEqual(0, spillBytesPerRequestFor(&c, false, 17));
-    try t.expectEqual(kv_offload_types.kvp_header_bytes + 2 * slab_layout.SlabLayout.default_page_bytes, spillBytesPerRequestFor(&c, true, 17));
-
-    try expectOffloadedPoints(c, 1, 0);
-}
-
-test "mistral5 offloaded disk estimates keep the lagging MTP index in each point across spans" {
-    const a = std.testing.allocator;
-    var c = try Config.parseParamsJson(a, fixtures.config);
-    defer c.deinit(a);
-    try expectOffloadedPoints(c, 32, 8);
-}
-
-fn expectOffloadedPoints(c: Config, gdp: usize, dsa: usize) !void {
-    const t = std.testing;
-    const a = t.allocator;
-    const prefix = @import("mistral5_prefix.zig");
-    const span = prefix.checkpoint_stride;
-    const width: usize = @import("mistral5_state.zig").index_width;
-    var config: ModelConfig = .{ .stream_mtp_head = true, .kv_offload_active = true };
-    Config.set(&config, c);
-    var tier: @import("../kv_disk_cache.zig").DiskTier = undefined;
-    tier.allocator = a;
-    tier.grown = null;
-    defer if (tier.grown) |g| a.free(g.divs);
-    try prefix.setDiskGrownSpec(a, &config, &tier);
-    try t.expect(tier.kvp_required);
-    const g = tier.grown.?;
-    try t.expectEqual(dsa * width, g.row_bytes);
-    try t.expectEqual(gdp + dsa, g.divs.len);
-    for (g.divs[0..gdp]) |div| try t.expectEqual(0, div);
-    for (g.divs[gdp..]) |div| try t.expectEqual(1, div);
-
-    // Use the checkpoint byte count to exercise the disk estimator without allocating tensors.
-    for ([_]usize{ span, 2 * span, 3 * span + 7 }) |pos| {
-        const head = (pos - 1) * width;
-        const cp: @import("../trunk.zig").SSMCheckpoint = .{ .pos = pos, .layers = &.{}, .released_bytes = pos * dsa * width + head };
-        const tail = (pos % span) * dsa * width;
-        try t.expectEqual(@import("../kv_disk_types.zig").FILE_OVERHEAD_BYTES + head + tail, tier.pointFileBytes(&cp));
-    }
-}
-
-test "mistral5 requestBill excludes max_tokens from prefill width and prefillScratchBytes is monotonic across NAX cliff" {
-    const t = std.testing;
-    const nax = @import("sushi_device").forceMatrix(true);
-    defer nax.end();
-    var config: ModelConfig = .{};
-    Config.set(&config, try Config.parseParamsJson(t.allocator, fixtures.flash_config));
-    const c = Config.ofMut(&config).?;
-    defer c.deinit(t.allocator);
-    c.pack = .{ .expert_format = .mxfp4 };
-    for ([_]bool{ false, true }) |multi_wave| {
-        var previous: u64 = 0;
-        for (1..65) |rows| {
-            const scratch = prefillScratchBytesFor(c, rows, multi_wave);
-            try t.expect(scratch >= previous);
-            previous = scratch;
-        }
-    }
-    const terms = ledgerTermsForWithMtp(c, 8, 1, 0, false);
-    try t.expectEqual(terms.at(52) + prefillScratchBytesFor(c, 51, false), requestBill(&config, 51, 1, 8, 64, .{}).?);
-
-    c.pack = null;
-    c.moe.top_k = 16;
-    const fp32_peak = prefillScratchBytesFor(c, 15, false);
-    for ([_]bool{ false, true }) |multi_wave| {
-        try t.expect(prefillScratchBytesFor(c, 16, multi_wave) >= prefillScratchBytesFor(c, 15, multi_wave));
-    }
-    try t.expectEqual(ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + fp32_peak, requestBill(&config, 15, 1, 8, 64, .{}).?);
 }

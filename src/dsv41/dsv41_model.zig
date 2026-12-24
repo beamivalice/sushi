@@ -13,7 +13,7 @@ const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const cfg_mod = @import("dsv41_config.zig");
 pub const cfg_mod_max_engram = cfg_mod.max_engram;
 const sc_mod = @import("dsv41_scope.zig");
@@ -29,7 +29,7 @@ pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
@@ -82,7 +82,7 @@ pub fn fusedOn(sc: *const Scope, m: *const Model) bool {
 }
 
 fn tapInput(m: *const Model, layer: usize, kind: TapKind, x: A) !void {
-    if (m.tap) |t| try t.input(t.ctx, layer, kind, x);
+    if (m.tap) |t| try t.callInput(layer, kind, x);
 }
 
 pub const Loop = types.Loop;
@@ -350,9 +350,16 @@ pub fn newState(m: *const Model) !State {
         for (layers, 0..) |*l, li| {
             l.* = .{ .win = try Ring.init(c.window + slack, c.head_dim, m.act, s) };
             made += 1;
-            // With the round trips on, the rows are FP4 values and are kept in that format.
+            // With the round trips on, the rows are FP4 values and are kept in that format;
+            // `--kv-quant 8` stores compressed KV as `sym_i8` (f16 scales per `comp_i8_group`).
             const packed_kv = m.qat_on and m.pack_kv;
-            if (m.isKvSource(li)) l.comp = .{ .width = c.head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_e4m3, .group = 16 } else null };
+            const comp_pack: ?store_mod.Rows.Pack = if (m.cfg.comp_i8)
+                .{ .mode = .sym_i8, .group = m.cfg.comp_i8_group }
+            else if (packed_kv)
+                .{ .mode = .fp4_e4m3, .group = 16 }
+            else
+                null;
+            if (m.isKvSource(li)) l.comp = .{ .width = c.head_dim, .dtype = m.act, .pack = comp_pack };
             if (c.isOwner(li)) l.idx_k = .{ .width = c.index_head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_ue8m0, .group = 32 } else null };
         }
         break :blk layers;
@@ -448,7 +455,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const K = ly.top_k;
     const mctx = m.moeCtx();
     const seg_max_rows: usize = 8;
-    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").shared().pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
+    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan_types.zig").shared().pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
     const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and !moe_mod.needsRowBias(ly, sh.bos.kind) and rows <= seg_max_rows and
         c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.shared().width_probe == null and prof(m, rows) == null and
@@ -479,8 +486,8 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
-    if (builtin.is_test) {
-        if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
+    if (comptime build_options.test_seams) {
+        if (w_mod.shared().route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
     }
     if (m.route_stats) |stats| {
         if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.current().mode != .dry)
@@ -852,7 +859,7 @@ pub const Pass = types.Pass;
 pub const VisionRows = types.VisionRows;
 
 /// The residual streams before layer 0 (the embedding in every hyper-connection copy) and the first pre-mix weights.
-pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !struct { A, A } {
+pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !types.StartStreams {
     const c = &m.cfg;
     const token_rows = if (active) |a| try projection.project(sc, emb, a) else emb;
     const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(token_rows, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));
@@ -2319,10 +2326,10 @@ pub const Selection = struct {
 pub const tp_microbatch_min_rows: usize = 2048;
 
 /// Test seams for synthetic small-config GPU parity testing without real RDMA or L=2048.
-pub const force_tp_microbatch_for_test = &types.force_tp_microbatch_for_test;
-pub const tp_microbatch_min_rows_for_test = &types.tp_microbatch_min_rows_for_test;
+pub const forceTpMicrobatchForTestPtr = types.forceTpMicrobatchForTestPtr;
+pub const tpMicrobatchMinRowsForTestPtr = types.tpMicrobatchMinRowsForTestPtr;
 /// Simulates row-sharded index picks and Engram across this many ranks in one process (`mla.SpRows.sim`).
-pub const tp_sp_sim_for_test = &types.tp_sp_sim_for_test;
+pub const tpSpSimForTestPtr = types.tpSpSimForTestPtr;
 
 /// Pure parser for `SUSHI_DSV41_TP_MICROBATCH` (default ON; `0`/`off`/`false` disables).
 pub const tpMicrobatchEnabledWith = types.tpMicrobatchEnabledWith;
@@ -2374,9 +2381,9 @@ fn lcmUsize(a: usize, b: usize) usize {
 /// and that both halves stay strictly above `NARROW_ROWS` (`16`).
 pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
     if (!tpMicrobatchEnabled()) return null;
-    const forced = if (comptime builtin.is_test) types.force_tp_microbatch_for_test else false;
+    const forced = if (comptime build_options.test_seams) types.forceTpMicrobatchForTestPtr().* else false;
     if (!tp.on() and !forced) return null;
-    const min_rows: usize = if (comptime builtin.is_test) (types.tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
+    const min_rows: usize = if (comptime build_options.test_seams) (types.tpMicrobatchMinRowsForTestPtr().* orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
     if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
@@ -2730,7 +2737,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
     for (0..end_layer) |li| {
         mb_a.sh.visit = li;
         mb_b.sh.visit = li;
-        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(gpa, li);
+        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(gpa, li);
         const eng: ?MicroEngram = if (c.engram.layerAt(li)) |ei| .{ .ei = ei, .table = try loadMicrobatchEngram(m, p, ei), .nc = m.hash.?.cols() } else null;
         const dspark_slot: ?usize = if (m.drafting(p.st)) blk: {
             for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) break :blk t;
@@ -3057,7 +3064,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
             p.sh.spec_on = false;
             p.sh.spec_ride_cb = false;
             p.sh.visit = visitOf(m, p.loop_q, li);
-            if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+            if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
             _ = try buildLayer(m, p, li);
             return;
         }
@@ -3070,7 +3077,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
         p.sh.spec_on = false;
         p.sh.spec_ride_cb = false;
         p.sh.visit = visitOf(m, p.loop_q, li);
-        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
         _ = try buildLayer(m, p, li);
 
         var prior = p.spec_ring.popFront().?;
@@ -3127,7 +3134,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
         p.sh.spec_on = false;
         p.sh.spec_ride_cb = false;
         p.sh.visit = visitOf(m, p.loop_q, li);
-        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
         _ = try buildLayer(m, p, li);
         return;
     }
@@ -3143,7 +3150,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
             p.sh.spec_on = false;
             p.sh.spec_ride_cb = false;
             p.sh.visit = visitOf(m, p.loop_q, li);
-            if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+            if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
             _ = try buildLayer(m, p, li);
             return;
         }
@@ -3167,7 +3174,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
     p.sh.spec_on = true;
     p.sh.spec_ride_cb = ride_cb;
     p.sh.visit = visitOf(m, p.loop_q, li);
-    if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+    if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
     const built = try buildLayer(m, p, li);
     p.sh.spec_ride_cb = false;
 
@@ -3194,15 +3201,21 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
 }
 
 // Retain the actual picks until the head completes without changing dispatch through a tap.
-pub const RoutePicks = [cfg_mod.max_layers]A;
-pub var route_picks_for_test: ?*RoutePicks = null;
+pub const RoutePicks = types.RoutePicks;
+pub inline fn routePicksForTestPtr() *?*RoutePicks {
+    comptime std.debug.assert(build_options.test_seams);
+    return &w_mod.shared().route_picks_for_test;
+}
 
-pub var layer_inputs_for_test: ?*[cfg_mod.max_layers]usize = null;
+pub inline fn layerInputsForTestPtr() *?*[cfg_mod.max_layers]usize {
+    comptime std.debug.assert(build_options.test_seams);
+    return &w_mod.shared().layer_inputs_for_test;
+}
 
 /// What a request's own rows take before layer `li`'s block: its Engram write and the DSpark targets its state keeps.
 pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList(A), wait: bool) !void {
-    if (@import("builtin").is_test) {
-        if (layer_inputs_for_test) |counts| counts[li] += 1;
+    if (comptime build_options.test_seams) {
+        if (w_mod.shared().layer_inputs_for_test) |counts| counts[li] += 1;
     }
     const gpa = m.gpa;
     const L = p.ids.len;
@@ -3459,7 +3472,7 @@ fn finishPassHead(m: *Model, p: *Pass, want: Want, queued: A) !A {
     if (m.tap) |t| {
         var tsc = m.scope();
         defer tsc.deinit();
-        try t.input(t.ctx, c.layers, .head_in, try tsc.rms(try w_mod.hcCollapse(&tsc, p.x, p.cpre), m.norm, c.eps));
+        try t.callInput(c.layers, .head_in, try tsc.rms(try w_mod.hcCollapse(&tsc, p.x, p.cpre), m.norm, c.eps));
     }
     if (res.ctx == null) res = try headLogits(m, p, want);
     if (w_mod.shared().width_probe) |t| try t.put("logits", .{}, res);
@@ -3487,7 +3500,10 @@ pub fn waitHead(m: *Model, logits: A, rows: usize) !void {
     w_mod.reportReads(rows);
 }
 
-pub var dry_greedy_heads_for_test: usize = 0;
+pub inline fn dryGreedyHeadsForTestPtr() *usize {
+    comptime std.debug.assert(build_options.test_seams);
+    return &w_mod.shared().dry_greedy_heads_for_test;
+}
 /// Set by `dsv41_plan.recordSweepAt`: `headLogits` runs after all 40 layers on `want == .last` (1 row),
 /// independent of chunk start `p0`. `wideNeed`'s `p0_hi` probe covers both greedy and non-greedy branches.
 pub const dry_skip_greedy_choose_tls = types.dry_skip_greedy_choose_tls;
@@ -3504,7 +3520,9 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
         (if (m.adaptive_tp) (!(dry_skip_greedy_choose_tls.get().* and plan_api.current().mode == .dry) and plan_api.choose(@src(), bool, greedy)) else greedy and plan_api.current().mode != .dry))
     {
-        if (@import("builtin").is_test and plan_api.current().mode == .dry) dry_greedy_heads_for_test += 1;
+        if (comptime build_options.test_seams) if (plan_api.current().mode == .dry) {
+            w_mod.shared().dry_greedy_heads_for_test += 1;
+        };
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);

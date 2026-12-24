@@ -10,9 +10,9 @@
 const std = @import("std");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
-const chat_mod = @import("chat.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
-const expert_plan = @import("expert_plan.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const expert_plan = @import("expert_plan_types.zig");
 const generation_stream = @import("generation_stream.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
@@ -26,10 +26,10 @@ const request_fields = @import("request_fields.zig");
 const request_media = @import("media_types.zig");
 const request_model = @import("request_model.zig");
 const request_policy = @import("request_policy.zig");
-const rp_mod = @import("reasoning_protocol.zig");
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const sampler = @import("sampler.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const tool_calls_mod = @import("tool_calls.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
 const trunk = @import("trunk.zig");
 const vision_queue = @import("media_types.zig");
 
@@ -519,9 +519,9 @@ pub fn admitAndArm(
                 out.schema_constraint.constraint.row_masks = request_admission.rowMaskedDrafter(params.lm);
                 out.sampling.constraint = &out.schema_constraint.constraint;
                 if (deferred) {
-                    log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, out.schema_constraint.mask_buf.len });
+                    log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytesSlice().len, out.schema_constraint.mask_buf.len });
                 } else {
-                    log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, out.schema_constraint.mask_buf.len });
+                    log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytesSlice().len, out.schema_constraint.mask_buf.len });
                 }
             } else |err| {
                 log.warn("[grammar] schema parse failed ({s}); falling back to prompt-only enforcement\n", .{@errorName(err)});

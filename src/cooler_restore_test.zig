@@ -238,7 +238,7 @@ pub const PartialShare = struct {
 };
 
 /// A hot cache at rest: no entry is checked out, and the cache bills the sum of its entries' bills.
-pub fn takeoverAtRest(hc: *const @import("prefix_cache.zig").HotPrefixCache) bool {
+pub fn takeoverAtRest(hc: *const @import("prefix_cache_client.zig").HotPrefixCache) bool {
     var sum: u64 = 0;
     for (hc.entries.items) |*e| {
         if (e.checkout != null) return false;
@@ -264,7 +264,7 @@ test "cooler contract: a served Qwen takeover turn refused at each pool site it 
             defer c.deinit();
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (!q.plain_turn3) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (!q.plain_turn3) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             if (recording) rec.paused = false;
             if (at) |pt| {
                 // As the inference loop runs a failing request: failPrefill or failTick, then the cleanup drain.
@@ -363,7 +363,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
             try sv.initTiers(&ld, dir, 1 << 30);
             defer sv.deinit();
             sv.sch.queue_cap = 3;
-            const refused0 = route.refusals;
+            const refused0 = route.refusalCount();
             var f: u32 = 0;
             var first = try heldPrompt(a, ids, 1500, 0);
             defer first.deinit(a);
@@ -412,7 +412,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
                 std.debug.print("cooler contract: a served request failed ({s})\n", .{e});
                 return error.RequestFailed;
             };
-            try testing.expectEqual(@as(u64, 0), route.refusals - refused0);
+            try testing.expectEqual(@as(u64, 0), route.refusalCount() - refused0);
         }
     }.run);
 }
@@ -469,9 +469,9 @@ pub fn replyEndTurn(ld: *Load, dir: []const u8, reqs: []const Group.Req, from: u
     try sv.init(ld, dir);
     defer sv.deinit();
     // The reply's edges read as text the template keeps, and its stop as the template's end of turn.
-    try sv.tok.id_to_token.put(said.items[0], "a");
-    try sv.tok.id_to_token.put(said.items[at - 1], "b");
-    try sv.tok.special_tokens.put(try a.dupe(u8, "<|im_end|>"), eos[0]);
+    try sv.tok.addTestIdToToken(said.items[0], "a");
+    try sv.tok.addTestIdToToken(said.items[at - 1], "b");
+    try sv.tok.addTestSpecial(try a.dupe(u8, "<|im_end|>"), eos[0]);
     var ending: [8]Group.Req = @splat(reqs[0]);
     @memcpy(ending[0..reqs.len], reqs);
     ending[0].eos = &eos;

@@ -16,7 +16,7 @@
 //! MLX-free and arch-free; zero heap allocation after `create`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 pub const types = @import("types.zig");
 pub const pool = @import("pool.zig");
 pub const store = @import("store.zig");
@@ -62,27 +62,9 @@ pub const Options = struct {
     offloaded_layers: u16 = 0,
 };
 
-pub const Error = error{
-    NoStore,
-    PoolTooSmall,
-    SlotInactive,
-    SlotBusy,
-    InvalidSlot,
-    PageNotOnDisk,
-    ReadFailed,
-    FillTimeout,
-    TooManyMisses,
-    OutOfMemory,
-} || store.Error || pool.Error || window.Error;
-
-pub const FetchResult = struct {
-    hits: u32 = 0,
-    misses: u32 = 0,
-    /// Background batch refused by the governor: nothing was read, nothing is pinned.
-    busy: bool = false,
-};
-
-pub const Hydrated = enum { pool, disk, absent };
+pub const Error = types.ManagerError;
+pub const FetchResult = types.FetchResult;
+pub const Hydrated = types.Hydrated;
 
 const SlotState = struct {
     active: bool = false,
@@ -105,7 +87,7 @@ pub const Manager = struct {
     slots: []SlotState,
     // Under mu, invalidates background plans located before a rollback of this slot and layer.
     layer_trunc_epoch: []u64,
-    test_before_bg_dispatch: if (builtin.is_test) ?*const fn (*Manager) Error!void else void = if (builtin.is_test) null else {},
+    test_before_bg_dispatch: if (build_options.test_seams) ?*const fn (*Manager) Error!void else void = if (build_options.test_seams) null else {},
     mu: std.Io.Mutex = .init,
     flush_cv: std.Io.Condition = .init,
     flush_inflight: u32 = 0,
@@ -135,7 +117,7 @@ pub const Manager = struct {
     /// live, which clamps expert reads' coalesce window.
     pub fn create(gpa: std.mem.Allocator, opts: Options) Error!*Manager {
         if (!opts.geometry.valid() or opts.geometry.offloaded_layers == 0 or opts.max_slots == 0 or opts.max_pages == 0) return error.InvalidSlot;
-        const dir = opts.dir orelse return error.NoStore;
+        const root_dir = opts.dir orelse return error.NoStore;
         const required = opts.geometry.requiredSlabs(opts.max_slots, opts.lru_headroom_slabs);
         if (opts.n_slabs < required) return error.PoolTooSmall;
         const gov = opts.gov orelse governor_mod.global();
@@ -143,14 +125,14 @@ pub const Manager = struct {
 
         const self = try gpa.create(Manager);
         errdefer gpa.destroy(self);
-        const dir_owned = try gpa.dupe(u8, dir);
+        const dir_owned = try gpa.dupe(u8, root_dir);
         errdefer gpa.free(dir_owned);
         var owned_opts = opts;
         owned_opts.dir = dir_owned;
         var p = if (opts.backing) |b| try pool.Pool.initExternal(gpa, b, opts.geometry.page_bytes) else try pool.Pool.init(gpa, .{ .n_slabs = opts.n_slabs, .page_bytes = opts.geometry.page_bytes });
         errdefer p.deinit();
         p.setOffloadedLayers(if (opts.offloaded_layers != 0) opts.offloaded_layers else opts.geometry.offloaded_layers);
-        var st = try store.Store.open(gpa, dir, .{
+        var st = try store.Store.open(gpa, root_dir, .{
             .page_bytes = opts.geometry.page_bytes,
             .layers = opts.geometry.offloaded_layers,
             .max_pages = opts.max_pages,
@@ -240,7 +222,7 @@ pub const Manager = struct {
 
     // ---------------------------------------------------------------- requests
 
-    pub const Base = struct { entry_id: u64, prefix_pages: u32 };
+    pub const Base = types.ManagerBase;
 
     /// Starts request `req_gen` in `req_slot`, optionally restored from sealed entry `base.entry_id` (its first
     /// `prefix_pages` pages are read in place, never copied).
@@ -673,7 +655,7 @@ pub const Manager = struct {
                 .plan = plan_buf[0..n_located],
                 .runs = run_buf[0..n_runs],
             };
-            if (builtin.is_test) {
+            if (build_options.test_seams) {
                 if (self.test_before_bg_dispatch) |hook| try hook(self);
             }
             self.engine.runBgParts(n_runs, &bg_ctx, BgParallelCtx.runPart);
@@ -977,6 +959,19 @@ pub const Manager = struct {
         return .disk;
     }
 
+    pub fn replaceSealedPageWithTail(self: *Manager, req_slot: u8, req_gen: u32, layer_ord: u8, pg: u32, slab: SlabId) Error!void {
+        const io_ = io();
+        self.flush_mu.lockUncancelable(io_);
+        defer self.flush_mu.unlock(io_);
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        if (self.slots[req_slot].delta) |d| {
+            try d.lowerBaseLimit(layer_ord, pg);
+        }
+        _ = self.pool.invalidateFromPageLayer(req_slot, req_gen, layer_ord, pg);
+        self.retagTail(slab, pg);
+    }
+
     // ---------------------------------------------------------------- flush
 
     fn flushThunk(ctx: *anyopaque) io_engine.FlushStatus {
@@ -1147,6 +1142,40 @@ pub const Manager = struct {
     /// The static plan for `geometry` in `ram_bytes` of pool for `max_c` requests.
     pub fn plan(geometry: PageGeometry, ram_bytes: u64, max_c: u32, lru_headroom_slabs: u32) HostPlan {
         return HostPlan.compute(geometry, ram_bytes, max_c, lru_headroom_slabs);
+    }
+
+    pub inline fn poolPtr(self: *Manager) *pool.Pool {
+        return &self.pool;
+    }
+    pub inline fn ringPtr(self: *Manager) *window.Ring {
+        return &self.ring;
+    }
+    pub inline fn governor(self: *const Manager) *governor_mod.Governor {
+        return self.gov;
+    }
+    pub inline fn dir(self: *const Manager) ?[]const u8 {
+        return self.opts.dir;
+    }
+    pub inline fn pageBytes(self: *const Manager) u32 {
+        return self.st.page_bytes;
+    }
+    pub inline fn maxPages(self: *const Manager) u32 {
+        return self.st.max_pages;
+    }
+    pub inline fn verifyReads(self: *const Manager) bool {
+        return self.st.verify_reads;
+    }
+    pub inline fn devLabel(self: *const Manager) []const u8 {
+        return self.st.devLabel();
+    }
+    pub inline fn engineReads(self: *const Manager) u64 {
+        return self.engine.reads.load(.monotonic);
+    }
+    pub inline fn preadBatch(self: *Manager, reqs: []io_engine.ReadReq, prio: io_engine.Prio) io_engine.BatchResult {
+        return self.engine.preadBatch(reqs, prio);
+    }
+    pub inline fn setSlotClosingForTest(self: *Manager, slot: u8, v: bool) void {
+        self.slots[slot].closing = v;
     }
 };
 

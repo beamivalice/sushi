@@ -13,6 +13,9 @@ pub const OpaqueBox = opaque_box.OpaqueBox;
 /// Type-erased handle to `arch/media.Tower` across trait and vtable boundaries.
 pub const MediaTowerOpaque = opaque {};
 
+/// Type-erased handle to `trunk.Trunk` across vtable and unit boundaries.
+pub const TrunkOpaque = opaque {};
+
 /// Fixed-capacity inline value storage for an architecture's `OwnConfig` inside `ModelConfig`.
 /// Value-copyable with zero heap allocation and compile-time size/alignment verification.
 pub const OwnConfigBox = OpaqueBox(8192, 16);
@@ -32,7 +35,11 @@ pub const StateBox = struct {
     }
 
     pub fn ensure(self: *StateBox, comptime tag: Tag, comptime T: type) *T {
-        if (!self.box.isSet()) self.tag = tag;
+        if (!self.box.isSet()) {
+            self.tag = tag;
+        } else if (self.tag) |cur| {
+            if (cur != tag) @panic("StateBox.ensure: arch tag mismatch");
+        }
         return self.box.ensure(T);
     }
 
@@ -64,11 +71,16 @@ pub const CtxBox = struct {
     }
 
     pub fn ensure(self: *CtxBox, comptime tag: Tag, comptime T: type) *T {
-        if (!self.box.isSet()) self.tag = tag;
+        if (!self.box.isSet()) {
+            self.tag = tag;
+        } else if (self.tag) |cur| {
+            if (cur != tag) @panic("CtxBox.ensure: arch tag mismatch");
+        }
         return self.box.ensure(T);
     }
 
     pub fn set(self: *CtxBox, comptime tag: Tag, val: anytype) void {
+        if (self.tag != tag) self.request_ptr = null;
         self.tag = tag;
         self.box.set(val);
     }
@@ -200,22 +212,25 @@ pub const PrefixState = struct {
 pub const PrefixCacheState = struct {
     tag: ?Tag = null,
     ptr: ?*anyopaque = null,
+    type_hash: u64 = 0,
     deinit_fn: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
 
     pub fn get(self: *const PrefixCacheState, comptime tag: Tag, comptime T: type) ?*const T {
-        if (self.tag != tag) return null;
+        const expected = comptime opaque_box.typeIdentityHash(T);
+        if (self.tag != tag or self.type_hash != expected) return null;
         const p = self.ptr orelse return null;
         return @ptrCast(@alignCast(p));
     }
 
     pub fn getMut(self: *PrefixCacheState, comptime tag: Tag, comptime T: type) ?*T {
-        if (self.tag != tag) return null;
+        const expected = comptime opaque_box.typeIdentityHash(T);
+        if (self.tag != tag or self.type_hash != expected) return null;
         const p = self.ptr orelse return null;
         return @ptrCast(@alignCast(p));
     }
 
     /// Lazily allocates and default-initializes `T` on the heap if empty.
-    /// If already initialized for a different architecture tag, tears down the previous state first.
+    /// If already initialized for a different architecture tag or concrete type, tears down the previous state first.
     pub fn ensure(self: *PrefixCacheState, comptime tag: Tag, comptime T: type, allocator: std.mem.Allocator) !*T {
         if (self.getMut(tag, T)) |p| return p;
         const p = try allocator.create(T);
@@ -230,6 +245,7 @@ pub const PrefixCacheState = struct {
         };
         self.tag = tag;
         self.ptr = p;
+        self.type_hash = comptime opaque_box.typeIdentityHash(T);
         self.deinit_fn = &Ops.destroy;
         return p;
     }
@@ -303,4 +319,49 @@ test "PrefixCacheState.ensure cleans up previous tag allocation without leaking"
     try std.testing.expectEqual(@as(?Tag, tag_b), state.tag);
     try std.testing.expect(state.get(tag_a, Tracked) == null);
     try std.testing.expect(state.get(tag_b, Tracked) != null);
+}
+
+test "PrefixCacheState guards against same-tag type confusion and CtxBox.set clears stale request_ptr on tag switch" {
+    const tags = comptime std.meta.tags(Tag);
+    const tag_a = tags[0];
+
+    const TypeA = struct {
+        val: u64 = 11,
+        deinits: ?*usize = null,
+        pub fn deinit(self: *@This(), _: std.mem.Allocator) void {
+            if (self.deinits) |d| d.* += 1;
+        }
+    };
+    const TypeB = struct {
+        other: i32 = -7,
+        pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
+    };
+
+    const alloc = std.testing.allocator;
+    var state: PrefixCacheState = .{};
+    defer state.deinit(alloc);
+
+    var a_deinits: usize = 0;
+    const a = try state.ensure(tag_a, TypeA, alloc);
+    a.deinits = &a_deinits;
+
+    // Reading the same tag with a different concrete type must return null (no UB cast).
+    try std.testing.expect(state.get(tag_a, TypeB) == null);
+    try std.testing.expect(state.getMut(tag_a, TypeB) == null);
+
+    // Calling ensure with a different type under the same tag must tear down TypeA first.
+    const b = try state.ensure(tag_a, TypeB, alloc);
+    try std.testing.expectEqual(@as(usize, 1), a_deinits);
+    try std.testing.expectEqual(@as(i32, -7), b.other);
+    try std.testing.expect(state.get(tag_a, TypeA) == null);
+
+    if (comptime tags.len >= 2) {
+        const tag_b = tags[1];
+        var dummy_req: u64 = 0x1234;
+        var ctx_box: CtxBox = .{ .tag = tag_a, .request_ptr = @ptrCast(&dummy_req) };
+        ctx_box.set(tag_a, TypeA{});
+        try std.testing.expect(ctx_box.request_ptr != null);
+        ctx_box.set(tag_b, TypeB{});
+        try std.testing.expectEqual(@as(?*anyopaque, null), ctx_box.request_ptr);
+    }
 }

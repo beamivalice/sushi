@@ -99,10 +99,10 @@ pub fn qsaScoreFusedOffGuard() struct {
 /// The incidents these bills reproduce ran an engine that rebuilt the whole kv8 cache per layer.
 pub fn qsaWholeRebuildGuard() struct {
     pub fn deinit(_: @This()) void {
-        qwen4_qsa_state.qsa_attn_kernel_override = null;
+        qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
     }
 } {
-    qwen4_qsa_state.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     return .{};
 }
 
@@ -119,18 +119,18 @@ test "diskBytesPerToken: the serialized geometry, whatever the QSA execution swi
     // Plus its share of the recurrent state kept on every grid point.
     const points = (q.ssmCheckpointBytes() + kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     try t.expect(points > 0);
-    try t.expectEqual(@as(u64, 13_824) + points, diskBytesPerToken(&q, 8));
+    try t.expectEqual(@as(u64, 14_592) + points, diskBytesPerToken(&q, 8));
     const head = mtpHeadKvBytesPerToken(&q) + q.qsaHistoryBytesPerToken() / q.attnCacheLayerCount();
     try t.expect(head > 0);
     launch_state.shared().configured_mtp = true;
-    try t.expectEqual(@as(u64, 13_824) + points + head, diskBytesPerToken(&q, 8));
+    try t.expectEqual(@as(u64, 14_592) + points + head, diskBytesPerToken(&q, 8));
     try t.expect(diskBytesPerToken(&q, 16) > diskBytesPerToken(&q, 8));
     // The score bank is execution state, never in an entry.
     for ([_]?bool{ true, false }) |fused| {
         qwen4_qsa_select.qsa_score_fused_override = fused;
         for ([_]bool{ false, true }) |mtp| {
             launch_state.shared().configured_mtp = mtp;
-            try t.expectEqual(@as(u64, 13_824) + points + (if (mtp) head else 0), diskBytesPerToken(&q, 8));
+            try t.expectEqual(@as(u64, 14_592) + points + (if (mtp) head else 0), diskBytesPerToken(&q, 8));
         }
     }
     qwen4_qsa_select.qsa_score_fused_override = false;
@@ -462,8 +462,8 @@ test "the clamp bills the context that will be SERVED, not the placeholder" {
     const real = planHotCache(&cfg, kv_bits, static_ceiling, active, 1_048_576, 0, ask, 4096);
 
     try t.expect(placeholder.budget > 45_000 * MiB); // reproduces the live 48,673
-    // 13,056 KV + 5,376 state (one history copy + the f32 score bank).
-    try t.expectEqual(@as(u64, 1_048_576) * (13_056 + 2_304) + cfg.qsaRingBytes(), real.ctx_kv);
+    // 13,824 KV + 2,304 state (one history copy + the f32 score bank).
+    try t.expectEqual(@as(u64, 1_048_576) * (13_824 + 2_304) + cfg.qsaRingBytes(), real.ctx_kv);
 
     // Both budgets are their headroom, so the whole difference is the session each billed.
     try t.expectEqual(placeholder.budget - real.budget, real.ctx_kv - placeholder.ctx_kv);
@@ -570,13 +570,13 @@ test "the per-token widths the request chooser is built on" {
     const t = std.testing;
     const cfg = fixtures.qwen4RequestTestConfig();
     try t.expectEqual(@as(u32, 12), cfg.attnCacheLayerCount());
-    try t.expectEqual(@as(u64, 13_056), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
+    try t.expectEqual(@as(u64, 13_824), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
     qwen4_qsa_select.qsa_score_fused_override = false;
     defer qwen4_qsa_select.qsa_score_fused_override = null;
     try t.expectEqual(@as(u64, 768), cfg.qsaHistoryBytesPerToken());
     try t.expectEqual(@as(u64, 1_536), cfg.qsaScoreBankBytesPerToken());
     try t.expectEqual(@as(u64, 2_304), statePerTokenBilled(&cfg));
-    try t.expectEqual(@as(u64, 15_360 * (1 << 20)), (13_056 + 2_304) * @as(u64, 1_048_576));
+    try t.expectEqual(@as(u64, 16_128 * (1 << 20)), (13_824 + 2_304) * @as(u64, 1_048_576));
 }
 
 test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the same trunk without qwen4_exp keeps" {
@@ -604,8 +604,8 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the sam
     // Only the arch that gathers bills the sheet; the same config unclaimed bills the dense mask.
     var gathering = q4;
     gathering.model_type = "qwen4_exp";
-    qwen4_qsa_gather.qsa_gather_override = true;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
     var matrix = @import("sushi_trellis").device.forceMatrix(false);
     defer {
@@ -1158,7 +1158,7 @@ test "the live 364k session's admission numbers reproduce, to the megabyte" {
     // priced on Sushi Cooler (exact pooled cache + fixed margin, 16/16 uplift).
     const turn_a_mb = prefillNeededAtChunk(&cfg, 364_509, 421_923, kv_bits, 2048, .{}) / mb;
     const turn_b_mb = prefillNeededAtChunk(&cfg, 368_208, 418_224, kv_bits, 512, .{}) / mb;
-    try t.expectEqual(@as(u64, 17_762), turn_a_mb);
+    try t.expectEqual(@as(u64, 18_374), turn_a_mb);
     try t.expect(turn_b_mb < turn_a_mb);
     try t.expect(turn_b_mb > 16_000);
 }
@@ -1180,11 +1180,11 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     // A short prompt never rebuilds more than it stores.
     try t.expectEqual(@as(u64, 1000) * layer_bytes, kvDequantScratchBytes(&cfg, 1000, 16));
     // Either kill switch brings the whole-cache rebuild (the generic term) back.
-    qwen4_qsa_state.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = false;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
-    qwen4_qsa_state.qsa_attn_kernel_override = null;
-    qwen4_qsa_gather.qsa_gather_override = false;
-    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_state.shared().qsa_attn_kernel_override = null;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = false;
+    defer qwen4_qsa_gather.qsaGatherOverridePtr().* = null;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
 }
 
@@ -1355,7 +1355,7 @@ test "the load-time session bill is billed at the boot's --kv-quant, not bf16" {
     qwen4_qsa_select.qsa_score_fused_override = false;
     defer qwen4_qsa_select.qsa_score_fused_override = null;
     try t.expectEqual(@as(u64, 2_304), statePerTokenBilled(&cfg));
-    try t.expectEqual(@as(u64, 13_056), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
+    try t.expectEqual(@as(u64, 13_824), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
     try t.expectEqual(@as(u64, 24_576), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 16));
 
     // An explicit `--ctx-size`, so the two numbers differ in the width and nothing else.
@@ -1373,7 +1373,7 @@ test "the load-time session bill is billed at the boot's --kv-quant, not bf16" {
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
     try t.expectEqual(@as(u64, 8), defaultKvBits(&cfg));
     try t.expectEqual(
-        (13_056 + 2_304) * 786_432 + cfg.qsaRingBytes(),
+        (13_824 + 2_304) * 786_432 + cfg.qsaRingBytes(),
         ssdFirstSessionKvBytes(&cfg, defaultKvBits(&cfg), ceiling, active, chunk),
     );
 
@@ -1480,7 +1480,7 @@ test "a warm append is billed the rows it ALLOCATES, not the rows it already hol
     try t.expectEqual(bills_policy.pooledCacheBytes(&cfg, reserved *| kv_per_tok) -| matched *| kv_per_tok, g.reserved_kv_bytes +| (seq - matched) *| kv_per_tok);
     // ...plus one eval window of old buffers: qwen4_exp caches 12 of 48 layers, one per window.
     try t.expectEqual(@as(u32, 1), attnLayersPerEvalWindow(&cfg, trunk.Trunk.MOE_EVAL_EVERY_N_LAYERS));
-    try t.expectEqual(@as(u64, 465), g.grow_coexist_bytes / mb);
+    try t.expectEqual(@as(u64, 492), g.grow_coexist_bytes / mb);
     // The bill at the narrowest and a wider width: wider chunk bills strictly more than narrow chunk.
     const narrow_mb = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, grows) / mb;
     const wide_mb = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 2048, grows) / mb;
@@ -1562,9 +1562,9 @@ test "the tail-merge gate reads the ARCH, not the installed hook (serve installs
     // builds the slot state the way `serve` does and asserts the two answers differ.
     const t = std.testing;
     const admission: @import("../scheduler/services.zig").AdmissionHooks = .{
-        .adapt = &adaptivePrefillWidthNow,
-        .widen_ok = &adaptivePrefillWidenStillFits,
-        .adaptive_enabled = &adaptivePrefillChunkEnabled,
+        .adapt = @import("../scheduler/services.zig").AdmissionHooks.wrapAdapt(adaptivePrefillWidthNow),
+        .widen_ok = @import("../scheduler/services.zig").AdmissionHooks.wrapWidenOk(adaptivePrefillWidenStillFits),
+        .adaptive_enabled = @import("../scheduler/services.zig").AdmissionHooks.wrapAdaptiveEnabled(adaptivePrefillChunkEnabled),
     };
 
     const hook_installed = admission.adapt != null;
@@ -1616,10 +1616,10 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
     const mb: u64 = 1024 * 1024;
     const available: u64 = 19_032 * mb;
 
-    // 13,056 B of 8-bit KV and 5,376 B of state per token (one history copy + the score bank).
+    // 13,824 B of 8-bit KV and 2,304 B of state per token (one history copy + the score bank).
     // The credit prices KV only: the history is privatised on restore.
     const kv_per_tok = kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits);
-    try t.expectEqual(@as(u64, 13_056), kv_per_tok);
+    try t.expectEqual(@as(u64, 13_824), kv_per_tok);
     try t.expectEqual(@as(u64, 768), cfg.qsaHistoryBytesPerToken());
     try t.expectEqual(@as(u64, 2_304), statePerTokenBilled(&cfg));
 
@@ -1789,9 +1789,9 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     const saved_force = launch_state.shared().server_config.default_force_mtp;
     defer launch_state.shared().server_config.default_force_mtp = saved_force;
     launch_state.shared().server_config.default_force_mtp = false;
-    const saved_ov = trunk.Trunk.mtp_head_kv_quant_override;
-    defer trunk.Trunk.mtp_head_kv_quant_override = saved_ov;
-    trunk.Trunk.mtp_head_kv_quant_override = false;
+    const saved_ov = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_ov;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
     const saved_boot = launch_state.shared().configured_kv_quant;
     defer launch_state.shared().configured_kv_quant = saved_boot;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
@@ -1803,9 +1803,9 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     const max_tokens: u64 = 8192;
     const kv_bits: u64 = 8;
     try t.expectEqual(@as(u64, 2048), mtpHeadKvBytesPerToken(&cfg));
-    trunk.Trunk.mtp_head_kv_quant_override = true;
-    try t.expectEqual(@as(u64, 1088), mtpHeadKvBytesPerToken(&cfg));
-    trunk.Trunk.mtp_head_kv_quant_override = false;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
+    try t.expectEqual(@as(u64, 1152), mtpHeadKvBytesPerToken(&cfg));
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
     const off = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, .{});
     try t.expectEqual(@as(u64, 0), off.mtp_head_kv_bytes);
     const on = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, .{ .mtp_on = true });
@@ -1831,9 +1831,9 @@ test "prefillRequestTerms: MTP head KV bills the boot scheme, not a request kv_q
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
     const t = std.testing;
-    const saved_ov = trunk.Trunk.mtp_head_kv_quant_override;
-    defer trunk.Trunk.mtp_head_kv_quant_override = saved_ov;
-    trunk.Trunk.mtp_head_kv_quant_override = true;
+    const saved_ov = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_ov;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
     const saved_boot = launch_state.shared().configured_kv_quant;
     defer launch_state.shared().configured_kv_quant = saved_boot;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
@@ -1846,11 +1846,11 @@ test "prefillRequestTerms: MTP head KV bills the boot scheme, not a request kv_q
     const n: u64 = cfg.attnCacheLayerCount();
     const request_head = kvBytesPerTokenAtBits(cfg.kvBytesPerToken() / n, request_bits);
     try t.expectEqual(@as(u64, 576), request_head);
-    try t.expectEqual(@as(u64, 1088), mtpHeadKvBytesPerToken(&cfg));
+    try t.expectEqual(@as(u64, 1152), mtpHeadKvBytesPerToken(&cfg));
     const on = prefillRequestTerms(&cfg, seq, max_tokens, request_bits, chunk, .{ .mtp_on = true });
     // The head's cache grows on Cooler's pool classes at the boot scheme's bits (8), not the request override (4).
     const reserved = bills_policy.cacheCapacityTokens(&cfg, seq, max_tokens, chunk, getEffectiveContextLength(&cfg), 0, 8);
-    try t.expect(on.mtp_head_kv_bytes >= reserved * 1088);
+    try t.expect(on.mtp_head_kv_bytes >= reserved * 1152);
     try t.expect(on.mtp_head_kv_bytes > reserved * request_head);
 }
 
@@ -2022,15 +2022,15 @@ test "an arch without QSA bills its requests and transients free of the QSA kern
     if (!archBuilt("qwen4") or !archBuilt("dsv41")) return error.SkipZigTest;
     const t = std.testing;
     var dsv: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120, .num_attention_heads = 64, .pinned_context = 262_144, .pinned_prefill_chunk = 2048 };
-    const saved_gather = qwen4_qsa_gather.qsa_gather_override;
+    const saved_gather = qwen4_qsa_gather.qsaGatherOverridePtr().*;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
     defer {
-        qwen4_qsa_gather.qsa_gather_override = saved_gather;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = saved_gather;
         qwen4_qsa_select.qsa_score_fused_override = saved_fused;
     }
     var first: ?[2]u64 = null;
     for ([_]bool{ true, false }) |gather| for ([_]bool{ true, false }) |fused| {
-        qwen4_qsa_gather.qsa_gather_override = gather;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = gather;
         qwen4_qsa_select.qsa_score_fused_override = fused;
         const got = [2]u64{ prefillTransientReserve(&dsv, 8, 4096), prefillNeededAtChunk(&dsv, 70_000, 4096, 8, 4096, .{}) };
         if (first) |want| try t.expectEqualSlices(u64, &want, &got) else first = got;
@@ -2310,10 +2310,10 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     const h: u64 = cfg.hidden_size;
     const i: u64 = cfg.moe_intermediate_size;
     const exl3 = @import("sushi_trellis");
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    defer exl3.kernels.int8_prefill_force = was_i8;
-    const was_moe = exl3.kernels.int8_moe_force;
-    defer exl3.kernels.int8_moe_force = was_moe;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = exl3.kernels.int8MoeForcePtr().*;
+    defer exl3.kernels.int8MoeForcePtr().* = was_moe;
     // On Cooler a resident bank writes one combined down plane (fits inside `fitted`); a streamed bank writes `pools + 1` planes.
     cfg.expert_streaming = true;
     const pools: u64 = @min(2 * cfg.expert_rate_groups, exl3.group_layout.max_groups);
@@ -2322,21 +2322,21 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     {
         const nax = exl3.device.forceMatrix(true);
         defer nax.end();
-        exl3.kernels.int8_prefill_force = true;
-        exl3.kernels.int8_moe_force = false;
+        exl3.kernels.int8PrefillForcePtr().* = true;
+        exl3.kernels.int8MoeForcePtr().* = false;
         try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
-        exl3.kernels.int8_moe_force = true;
+        exl3.kernels.int8MoeForcePtr().* = true;
         try t.expectEqual(held_i8, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     }
     {
         const no_nax = exl3.device.forceMatrix(false);
         defer no_nax.end();
-        exl3.kernels.int8_prefill_force = true;
-        exl3.kernels.int8_moe_force = true;
+        exl3.kernels.int8PrefillForcePtr().* = true;
+        exl3.kernels.int8MoeForcePtr().* = true;
         try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     }
-    exl3.kernels.int8_prefill_force = false;
-    exl3.kernels.int8_moe_force = false;
+    exl3.kernels.int8PrefillForcePtr().* = false;
+    exl3.kernels.int8MoeForcePtr().* = false;
     try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     // Resident Cooler bank writes one combined down plane, staying inside the fitted gather-sort expansion.
     cfg.expert_streaming = false;
@@ -2696,7 +2696,7 @@ test "Flash-Next on Cooler: the advertised context is admitted when asked under 
 
 /// The load preflight's context terms (`model_load/settings.preflightServing`) with the serving bill the server installs.
 fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills_machine.SushiAvailable) model_load_settings.PreflightServing {
-    return model_load_settings.preflightServing(cfg, weights, false, a, &bills.loadServingBill);
+    return model_load_settings.preflightServing(cfg, weights, false, a, @import("../arch/sched_abi.zig").wrapLoadServingBill(bills.loadServingBill));
 }
 
 /// Whether a request of `prompt` + `reply` tokens is admitted at `available`, at the width admission picks.
@@ -3463,7 +3463,6 @@ test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SS
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const qb = @import("qwen4_bill.zig");
-    const prefix_cache_mod = @import("../prefix_cache.zig");
 
     var cfg = coolerFlashNext();
     cfg.prefix_cache.stamped = true;
@@ -3473,7 +3472,7 @@ test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SS
     };
     try t.expect(bills_policy.diskTierOn(&cfg));
     try t.expect(bills_policy.ramTierOn(&cfg));
-    try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, true));
 
     const terms = qb.ledgerTerms(&cfg, 8, 4096).?;
     try t.expectEqual(launch_state.shared().disk_writer_permit_bytes, terms.copy_cap);
@@ -4364,8 +4363,8 @@ test "qwen4 billing regression: MTP head follows explicit KV bits in both ledger
     const saved_boot = launch_state.shared().configured_kv_quant;
     defer launch_state.shared().configured_kv_quant = saved_boot;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
-    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
-    defer trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+    const saved_head = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_head;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
     cfg.overrides.mtp = true;
@@ -4377,9 +4376,9 @@ test "qwen4 billing regression: MTP head follows explicit KV bits in both ledger
 
     inline for (.{ qb.ledgerTermsWithCore, qb.ledgerTermsOffloaded }, .{ step + verify, staging }) |terms, rows| {
         for ([_]u64{ 4, 16 }) |bits| {
-            trunk.Trunk.mtp_head_kv_quant_override = false;
+            trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
             const baseline = terms(&cfg, bits, 4096, null, null).?.fixed;
-            trunk.Trunk.mtp_head_kv_quant_override = true;
+            trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
             const actual = terms(&cfg, bits, 4096, null, null).?.fixed;
             const saved = rows * (dense - bills_policy.kvBytesPerTokenAtBits(dense, bits));
             const extra_pages: u64 = if (bits < 16) 4 else 0;
@@ -4490,4 +4489,115 @@ test "QW-20 qwen4 billing regression: pleCheckpointBytes bills +184320 B/cp with
         retainedSsmCheckpointBytes(&no_ple, seq, 0, chunk) + expected_n * 184_320,
         retainedSsmCheckpointBytes(&cfg, seq, 0, chunk),
     );
+}
+
+test "qwen4 cross-unit seam: OffloadVTable uses err_name.Result / C-ABI and qwen4_offload carries no dead trunk_reg" {
+    const err_name = @import("../err_name.zig");
+    const qwen4_offload = @import("qwen4_offload.zig");
+    const t = std.testing;
+
+    // 1. OffloadVTable.truncate must marshal errors via err_name.Result(void), never raw Zig error_union across units.
+    const TruncFn = @typeInfo(@FieldType(qwen4_qsa_state.OffloadVTable, "truncate")).pointer.child;
+    const TruncRet = @typeInfo(TruncFn).@"fn".return_type.?;
+    try t.expect(err_name.isResultType(TruncRet));
+
+    // 2. OffloadVTable.release crosses engine.o / qwen4.o / qwen4_forward.o and must use C calling convention.
+    const RelFn = @typeInfo(@FieldType(qwen4_qsa_state.OffloadVTable, "release")).pointer.child;
+    try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(RelFn).@"fn".attrs.@"callconv");
+
+    // Behavioral round-trip: QsaEntryAccel.truncateOffload unwraps Known & unmapped errors via err_name.Result(void),
+    // and QsaEntryAccel.freeBuffers invokes C-ABI release and clears the binding.
+    const MockOffload = struct {
+        mode: enum { ok, invalid_slot, unmapped } = .ok,
+        last_keep: usize = 0,
+        released: usize = 0,
+        released_slot: u8 = 0,
+        released_ord: u8 = 0,
+
+        fn truncate(raw: *anyopaque, _: u8, _: u8, keep_pos: usize) err_name.Result(void) {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_keep = keep_pos;
+            return switch (self.mode) {
+                .ok => .of({}),
+                .invalid_slot => .fail(error.InvalidSlot),
+                .unmapped => .fail(error.CustomOffloadTrap),
+            };
+        }
+        fn release(raw: *anyopaque, req_slot: u8, layer_ord: u8) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.released += 1;
+            self.released_slot = req_slot;
+            self.released_ord = layer_ord;
+        }
+    };
+    const vt: qwen4_qsa_state.OffloadVTable = .{
+        .truncate = MockOffload.truncate,
+        .release = MockOffload.release,
+    };
+    var mock: MockOffload = .{};
+    var acc: qwen4_qsa_state.QsaEntryAccel = .{};
+    acc.bindOffload(&mock, &vt, 3, 7);
+
+    try acc.truncateOffload(128);
+    try t.expectEqual(@as(usize, 128), mock.last_keep);
+
+    mock.mode = .invalid_slot;
+    try expectError(error.InvalidSlot, acc.truncateOffload(64));
+
+    mock.mode = .unmapped;
+    try expectError(error.EngineFailed, acc.truncateOffload(32));
+    try t.expectEqualStrings("CustomOffloadTrap", err_name.last());
+
+    acc.freeBuffers();
+    try t.expectEqual(@as(usize, 1), mock.released);
+    try t.expectEqual(@as(u8, 3), mock.released_slot);
+    try t.expectEqual(@as(u8, 7), mock.released_ord);
+    try t.expect(!acc.offload_bound);
+
+    // 3. Dead split-brain module-level trunk_reg registry must not exist on qwen4_offload.
+    try t.expect(!@hasDecl(qwen4_offload, "registerForTrunk"));
+    try t.expect(!@hasDecl(qwen4_offload, "runtimeForTrunk"));
+    try t.expect(!@hasDecl(qwen4_offload, "unregisterForTrunk"));
+}
+
+test "qwen4 router_pf_nax switch invalidates warm pipelines" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const cfg = coolerFlashNext();
+    const scope = @import("arch.zig").coolerPipelineScope;
+    const t = std.testing;
+    const name: [*:0]const u8 = "SUSHI_ROUTER_PF_NAX";
+    const prev = if (std.c.getenv(name)) |p| try t.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer if (prev) |p| t.allocator.free(p);
+    defer _ = if (prev) |p| env.setenv(name, p, 1) else env.unsetenv(name);
+    try t.expectEqual(0, env.setenv(name, "0", 1));
+    const off = scope(&cfg);
+    try t.expectEqual(0, env.setenv(name, "1", 1));
+    try t.expect(!std.mem.eql(u8, &off, &scope(&cfg)));
+}
+
+test "router_pf_nax rejects bad K alignment and signed tile overflow" {
+    const rpf = @import("../router_pf_nax.zig");
+    const t = std.testing;
+    try t.expect(rpf.layoutOk(77, 136, 70, rpf.MIN_ROWS));
+    try t.expect(rpf.layoutOk(1, 8, 1, 1));
+    try t.expect(!rpf.layoutOk(64, 2048, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 124, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(std.math.maxInt(c_int), 2048, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, std.math.maxInt(c_int) - 7, 256, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 2048, std.math.maxInt(c_int), rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 1 << 27, 64, rpf.MIN_ROWS));
+    try t.expect(!rpf.layoutOk(65, 64, 1 << 27, rpf.MIN_ROWS));
+}
+
+test "router_pf_nax keeps softmax normalization in logits precision before the expert cast" {
+    const score = @import("../trunk_moe.zig").routingScoreDtype;
+    const dt = @import("../tensor.zig").mlx_dtype;
+    for ([_]dt{ .bfloat16, .float16 }) |activation| {
+        try std.testing.expectEqual(dt.float32, score(false, .float32));
+        try std.testing.expectEqual(activation, score(false, activation));
+        try std.testing.expectEqual(dt.float32, score(true, activation));
+    }
 }

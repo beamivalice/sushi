@@ -4,8 +4,7 @@ const trunk = @import("../trunk.zig");
 const verify_qmm = @import("../verify_qmm.zig");
 const std = @import("std");
 const qwen4_mod = @import("qwen4_exp.zig");
-const expert_plan = @import("../expert_plan.zig");
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_stream_mod = @import("../expert_stream_types.zig");
 const mlx = @import("../tensor.zig");
 const mrope = @import("../mrope.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -645,12 +644,12 @@ fn qwen4LayerIdentityCase(xfm: *Trunk, layers: u32, capture_layers: bool, captur
         defer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
     }
-    qwen4_common.qwen4_trace = &st;
-    defer qwen4_common.qwen4_trace = null;
+    qwen4_common.shared().qwen4_trace = &st;
+    defer qwen4_common.shared().qwen4_trace = null;
     const sr = try serial.forward(xfm, &.{history[prefix + @as(usize, @intCast(row_index))]});
     defer _ = mlx.mlx_array_free(sr);
     try mlx.check(mlx.mlx_array_eval(sr));
-    qwen4_common.qwen4_trace = &vt;
+    qwen4_common.shared().qwen4_trace = &vt;
     verify.ctx.capture_ssm_seq = true;
     verify.ctx.lazy_ids = capture_hidden;
     var hidden = mlx.mlx_array_new();
@@ -1005,9 +1004,9 @@ test "verify vocabulary projections preserve solo logits across request widths (
         const wide = try attn256RandBf16(prng.random(), &.{ 1, 25, k }, s);
         defer _ = mlx.mlx_array_free(wide);
         try testing.expect((try verifyLmHeadProjection(s, wide, w, sc, bi, &.{ 5, 5, 5, 5, 5 })) == null);
-        const old = verify_qmm.vqmm_mixed_plain_test_force;
-        verify_qmm.vqmm_mixed_plain_test_force = true;
-        defer verify_qmm.vqmm_mixed_plain_test_force = old;
+        const old = verify_qmm.vqmmMixedPlainTestForcePtr().*;
+        verify_qmm.vqmmMixedPlainTestForcePtr().* = true;
+        defer verify_qmm.vqmmMixedPlainTestForcePtr().* = old;
         try testing.expect((try verifyLmHeadProjection(s, x, w, sc, bi, &.{ 4, 4 })) == null);
     }
 }
@@ -1119,8 +1118,8 @@ test "qwen4 fixture vision: tower parity, pre-tile splice + M-RoPE prefill/decod
         qwen4_state.ctxOf(&ctx).mrope_delta = ri.delta;
         var trace: qwen4_common.Qwen4Trace = .{};
         defer trace.deinit();
-        qwen4_common.qwen4_trace = &trace;
-        defer qwen4_common.qwen4_trace = null;
+        qwen4_common.shared().qwen4_trace = &trace;
+        defer qwen4_common.shared().qwen4_trace = null;
         const logits = try xfm.forwardWith(&ctx, ids);
         defer _ = mlx.mlx_array_free(logits);
         // The reference's own cos/sin table [T, rope_dims] vs our chunk build.
@@ -1559,7 +1558,7 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
         }
     }
 
-    const joined0 = qwen4_common.trellis_rows_joined;
+    const joined0 = qwen4_common.shared().trellis_rows_joined;
     const shared0 = trunk.mtp_verify_shared_rows_calls;
     // Slots 0 and 1 run together, 2 joins, 0 leaves as 3 joins, 2 is cancelled, 0 comes back.
     const active = [_][]const usize{
@@ -1614,7 +1613,7 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
     if (old_path) return;
     // A trellis trunk's projections and shared expert ran once over the joined rows, not once a row.
     if (config.trunk_quant != null) {
-        try testing.expect(qwen4_common.trellis_rows_joined > joined0);
+        try testing.expect(qwen4_common.shared().trellis_rows_joined > joined0);
         try testing.expect(trunk.mtp_verify_shared_rows_calls > shared0);
     }
 
@@ -2421,9 +2420,9 @@ test "qwen4 MTP head: quantized KV rollback + re-append matches dense draft ids 
     xfm.bindOwnRows(test_request_end);
     if (qwen4_state.ofConst(xfm).mtp == null) return error.SkipZigTest;
 
-    const saved = Trunk.mtp_head_kv_quant_override;
-    defer Trunk.mtp_head_kv_quant_override = saved;
-    Trunk.mtp_head_kv_quant_override = true;
+    const saved = Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer Trunk.mtpHeadKvQuantOverridePtr().* = saved;
+    Trunk.mtpHeadKvQuantOverridePtr().* = true;
 
     const hcH: usize = @as(usize, config.hc_count) * @as(usize, config.hidden_size);
     const dt = mlx.mlx_array_dtype(qwen4_state.ofConst(xfm).mtp.?.pre_norm_hidden);
@@ -2579,9 +2578,9 @@ test "qwen4MtpForward: every error path of the MTP head forward releases its str
     try qwen4_mtp.qwen4MtpReset(xfm);
     try run.go();
     try qwen4_mtp.qwen4MtpReset(xfm);
-    mlx.fault.sites = .{ .lasts = false };
-    defer mlx.fault.sites = .{};
-    const points = try mlx.sweepPoints(allocator, &mlx.fault.sites, run, Run.go);
+    mlx.fault.sitesPtr().* = .{ .lasts = false };
+    defer mlx.fault.sitesPtr().* = .{};
+    const points = try mlx.sweepPoints(allocator, mlx.fault.sitesPtr(), run, Run.go);
     defer allocator.free(points);
 
     var errs: usize = 0;
@@ -2615,9 +2614,9 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const s = mlx.gpuStream();
     // Keep wide verify (>16 rows) on EXL3's serial-order decode arm so 9+9=18 matches solo byte-for-byte.
     const exl3_k = @import("sushi_trellis").kernels;
-    const prev_routed_off = exl3_k.routed_nax_off_override;
-    exl3_k.routed_nax_off_override = true;
-    defer exl3_k.routed_nax_off_override = prev_routed_off;
+    const prev_routed_off = exl3_k.routedNaxOffOverridePtr().*;
+    exl3_k.routedNaxOffOverridePtr().* = true;
+    defer exl3_k.routedNaxOffOverridePtr().* = prev_routed_off;
 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -2631,7 +2630,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const reduce_before = trunk.mtp_verify_expert_reduce_calls;
     const expert_before = trunk.mtp_verify_expert_pairs_calls;
     const rows_before = trunk.mtp_verify_expert_rows_calls;
-    const attn_before = qwen4_common.mtp_verify_attn_rows_calls;
+    const attn_before = qwen4_common.shared().mtp_verify_attn_rows_calls;
     const lmhead_before = qwen4_common.mtp_verify_lmhead_rows_calls;
     const gdn_before = qwen4_common.mtp_verify_gdn_rows_calls;
     const shared_gate_before = trunk.mtp_verify_shared_gate_rows_calls;
@@ -2707,7 +2706,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
         try testing.expect(trunk.mtp_verify_expert_rows_calls > rows_before);
         try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn_before);
         try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > shared_gate_before);
-        try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn_before);
+        try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn_before);
         try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lmhead_before);
     }
     try testing.expect(qwen4_common.mtp_verify_moe_group_last_ops > 0);
@@ -2847,9 +2846,9 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
     const s = mlx.gpuStream();
     // Keep N=4 * S=5 = 20 rows on EXL3's serial-order decode arm so group verify matches solo byte-for-byte before & after rollback.
     const exl3_k = @import("sushi_trellis").kernels;
-    const prev_routed_off = exl3_k.routed_nax_off_override;
-    exl3_k.routed_nax_off_override = true;
-    defer exl3_k.routed_nax_off_override = prev_routed_off;
+    const prev_routed_off = exl3_k.routedNaxOffOverridePtr().*;
+    exl3_k.routedNaxOffOverridePtr().* = true;
+    defer exl3_k.routedNaxOffOverridePtr().* = prev_routed_off;
 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -3054,11 +3053,11 @@ test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group,
             var want = try tokens(C, dir, prompt);
             defer want.deinit(testing.allocator);
             attn_kernels.forgetQsaGrants();
-            mlx.engine.kernel.grant_cap = 384;
-            mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+            mlx.engine.kernel.testPtrs().grant_cap.* = 384;
+            mlx.engine.kernel.testPtrs().grant_cap_name.* = "sushi_attn_qsa256_qsplit";
             defer {
-                mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
-                mlx.engine.kernel.grant_cap_name = "";
+                mlx.engine.kernel.testPtrs().grant_cap.* = std.math.maxInt(usize);
+                mlx.engine.kernel.testPtrs().grant_cap_name.* = "";
             }
             var got = try tokens(C, dir, prompt);
             defer got.deinit(testing.allocator);
@@ -3140,7 +3139,7 @@ test "qwen4 plan: aliasEngineForServing gates tail aliasing to streamed loads un
     try testing.expect(qwen4_plan.aliasEngineForServing(null) == null);
 
     var eng: expert_stream_mod.Engine = undefined;
-    eng.plan = std.mem.zeroes(expert_plan.CachePlan);
+    eng.plan = std.mem.zeroes(@import("../expert_plan_types.zig").CachePlan);
     eng.plan.resident = false;
     try testing.expectEqual(@as(?*expert_stream_mod.Engine, &eng), qwen4_plan.aliasEngineForServing(&eng));
 
@@ -3298,7 +3297,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
 
             // 1. Joined decode at 17, 23, 31 (64-expert joined-MoE cliff), and 32 concurrent slots on sealed Cooler plans.
             for ([_]usize{ 17, 23, 31, 32 }) |n| {
-                const trellis0 = qwen4_common.trellis_rows_joined;
+                const trellis0 = qwen4_common.shared().trellis_rows_joined;
                 var hidden_out: ?[]mlx.mlx_array = null;
                 const lgs = try qwen4_forward.forwardQwen4DecodeRows(ld.xfm, toks[0..n], ctxs[0..n], &hidden_out);
                 defer {
@@ -3319,7 +3318,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
                     try mlx.check(mlx.mlx_eval(ev));
                 }
                 try testing.expectEqual(n, lgs.len);
-                if (expect_trellis) try testing.expect(qwen4_common.trellis_rows_joined > trellis0);
+                if (expect_trellis) try testing.expect(qwen4_common.shared().trellis_rows_joined > trellis0);
             }
 
             // 2. Joined verify at >16 total rows (`verify_slots * verify_seq`).
@@ -3331,9 +3330,9 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
                 const out_all = try a.alloc(mlx.mlx_array, verify_slots);
                 defer a.free(out_all);
                 const grp0 = qwen4_common.mtp_verify_moe_group_graphs;
-                const trellis_v0 = qwen4_common.trellis_rows_joined;
+                const trellis_v0 = qwen4_common.shared().trellis_rows_joined;
                 const lm0 = qwen4_common.mtp_verify_lmhead_rows_calls;
-                const attn0 = qwen4_common.mtp_verify_attn_rows_calls;
+                const attn0 = qwen4_common.shared().mtp_verify_attn_rows_calls;
                 const gdn0 = qwen4_common.mtp_verify_gdn_rows_calls;
                 try ld.xfm.forwardRowAxisVerify(tok_rows, ctxs[0..verify_slots], out_lgs, out_last, out_all, null, null);
                 defer {
@@ -3359,13 +3358,13 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
                 }
                 try testing.expectEqual(grp0 + 1, qwen4_common.mtp_verify_moe_group_graphs);
                 if (expect_trellis) {
-                    try testing.expect(qwen4_common.trellis_rows_joined > trellis_v0);
-                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn0);
+                    try testing.expect(qwen4_common.shared().trellis_rows_joined > trellis_v0);
+                    try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn0);
                     try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm0);
                     if (ld.config.hidden_size == 2560) try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn0);
                 } else if (qwen4_test_support.joinedRowsTrunk(ld.xfm)) {
                     try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm0);
-                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn0);
+                    try testing.expect(qwen4_common.shared().mtp_verify_attn_rows_calls > attn0);
                     try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn0);
                 }
             }
@@ -3465,8 +3464,8 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
                 return error.TestExpectedError;
             } else |err| {
                 try testing.expect(err == error.WideFull or err == error.TensorError);
-                try testing.expect(core.refused_wide != null and core.refused_wide.?.narrow);
-                try testing.expect(core.refused_wide.?.asked > core.refused_wide.?.room);
+                try testing.expect(core.testPtrs().refused_wide.* != null and core.testPtrs().refused_wide.*.?.narrow);
+                try testing.expect(core.testPtrs().refused_wide.*.?.asked > core.testPtrs().refused_wide.*.?.room);
                 var said: [512]u8 = undefined;
                 const msg = mlx.takeError(&said) orelse "";
                 try testing.expect(std.mem.indexOf(u8, msg, "WideFull: a narrow execution's") != null);
@@ -3551,7 +3550,7 @@ test "qwen4 BF16 loads resident by default with PLE on SSD, matches streamed BF1
             const logits_f32 = try qwen4ReadF32(alloc, last_logits, xfm.s);
             errdefer alloc.free(logits_f32);
 
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(alloc);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(alloc);
             defer tok.deinit();
             var gen = try @import("../prefill_job.zig").init(io_arg, alloc, &xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{});
             defer gen.deinit(alloc);
@@ -3691,6 +3690,44 @@ test "qwen4 cooler: batched MTP head (s_max=1 fused mixer + unpadded per-slot SD
                 const lg = try xfm.forwardWith(&cap_slot.ctx, p_arr);
                 defer _ = mlx.mlx_array_free(lg);
                 try mlx.check(mlx.mlx_array_eval(cap_stream));
+            }
+
+            // Use the same sealed load and captured hidden for both boundary decisions.
+            {
+                const round = @import("../mtp_round.zig");
+                const gen_mod = @import("../generate.zig");
+                const api = @import("../tensor/api.zig");
+                const first = try api.slice(cap_stream, &.{ 0, 0, 0 }, &.{ 1, 1, mlx.getShape(cap_stream)[2] }, &.{ 1, 1, 1 });
+                defer api.free(first);
+                var reference: i32 = undefined;
+                for (0..3) |trial| {
+                    var g = gen_mod.Generator.initForTest(xfm, cap_slot.ctx, &.{}, testing.io);
+                    g.sampling = .{ .temperature = 0 };
+                    g.last_hidden = first;
+                    g.has_last_hidden = true;
+                    g.mtp = gen_mod.MtpHeadRef.ofName("qwen4", xfm);
+                    g.mtp_cache = try g.mtp.?.makeCache(a);
+                    defer g.mtp_cache.?.deinit();
+                    try g.mtp_cache.?.reserve(.{ .reserve = 4, .end = 4 }, s);
+                    const tau: f32 = if (trial == 1) 1 else -std.math.inf(f32);
+                    var chain = try round.mtpChainInit(&g, a, .{ .m_lo = 1, .m_hi = 2, .tau_ln = tau }, ids[0]);
+                    defer chain.deinit(a);
+                    try round.mtpChainBuild(&g, &chain, 0, 1);
+                    const draw = g.sampling.draw;
+                    if (trial == 0) {
+                        try round.mtpChainBuild(&g, &chain, 1, 2);
+                        reference = (try api.data(i32, chain.draft_arrs[1]))[0];
+                    } else {
+                        const res = (try round.extendChunkIndirect(&g, a, &chain, 1, 2, tau, s)) orelse return error.TestUnexpectedNull;
+                        try testing.expectEqual(trial == 2, res.extended);
+                        try testing.expectEqual(trial, chain.n_drafted);
+                        try testing.expectEqual(trial, g.mtp_cache.?.step());
+                        if (trial == 1) {
+                            try testing.expectEqual(draw, g.sampling.draw);
+                            try testing.expect(chain.draft_arrs[1].ctx == null);
+                        } else try testing.expectEqual(reference, (try api.data(i32, chain.draft_arrs[1]))[0]);
+                    }
+                }
             }
 
             var solo: [N]qwen4_mtp.Qwen4MtpState = undefined;
@@ -3943,7 +3980,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_arr);
     defer _ = mlx.mlx_array_free(out);
@@ -3953,7 +3990,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     try t.expectEqual(@as(c_int, 1), sh[0]);
     try t.expectEqual(@as(c_int, 1), sh[1]);
     try t.expectEqual(@as(c_int, @intCast(xfm.config.vocab_size)), sh[2]);
-    try t.expectEqual(ref0, core.pool_refusals);
+    try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }
 
 test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without PlanEscape (QWEN4_STQ_TINY)" {
@@ -3999,7 +4036,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     {
         var cap_in = mlx.mlx_array_new();
@@ -4026,7 +4063,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         try mlx.check(mlx.mlx_array_eval(cap_out[0]));
         try t.expectEqualSlices(c_int, &.{ 1, 1, hc_hidden }, mlx.getShape(cap_in));
         try t.expectEqualSlices(c_int, &.{ 1, 1, hidden }, mlx.getShape(cap_out[0]));
-        try t.expectEqual(ref0, core.pool_refusals);
+        try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
     }
 
     {
@@ -4054,7 +4091,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         try mlx.check(mlx.mlx_array_eval(cap_out[0]));
         try t.expectEqualSlices(c_int, &.{ 1, 5, hc_hidden }, mlx.getShape(cap_in));
         try t.expectEqualSlices(c_int, &.{ 1, 5, hc_hidden }, mlx.getShape(cap_out[0]));
-        try t.expectEqual(ref0, core.pool_refusals);
+        try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
     }
 
     {
@@ -4077,7 +4114,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         defer _ = mlx.mlx_array_free(tok20);
         try expectError(error.Qwen4FixedBlocksHeld, qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok20));
         try t.expect(cap_in.ctx == null);
-        try t.expectEqual(ref0, core.pool_refusals);
+        try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
     }
 }
 
@@ -4184,7 +4221,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     var ids_buf: [64]i32 = undefined;
     for (&ids_buf, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % 128);
@@ -4199,7 +4236,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     };
     defer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_eval(out));
-    try t.expectEqual(ref0, core.pool_refusals);
+    try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 
     sl.ctx.vision_embeddings = null;
     sl.ctx.skip_lm_head = false;
@@ -4209,5 +4246,5 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     const suffix_out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, suffix_arr);
     defer _ = mlx.mlx_array_free(suffix_out);
     try mlx.check(mlx.mlx_array_eval(suffix_out));
-    try t.expectEqual(ref0, core.pool_refusals);
+    try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }

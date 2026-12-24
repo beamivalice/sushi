@@ -1,8 +1,8 @@
 //! Pure MLX-free host-tier expert streaming cache plan, byte/bill math, budget ledger,
 //! cache profile allotment, warm ranking, and pick-tolerance / cache-bias helpers.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
-pub const quant = @import("expert_quant.zig");
+const cells = @import("expert_io_tp_cells.zig");
+pub const quant = @import("expert_store.zig");
 const expert_usage = @import("expert_usage.zig");
 const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = @import("checkpoint_catalog.zig").CheckpointCatalog;
@@ -105,7 +105,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
             const b = try quant.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
             return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
         },
-        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
+        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
             var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
             defer store.deinit();
             return .{ .expert_bytes = store.expertBytes(), .shape = store.shape() };
@@ -126,7 +126,7 @@ pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geomet
             defer cat.deinit();
             return expertBillFromCatalog(allocator, &cat, geometry, layout);
         },
-        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
+        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);
             }
@@ -440,10 +440,8 @@ pub fn cacheSplitLine(buf: []u8, profiled: bool, min_slots: u32, max_slots: u32)
 
 pub const MAX_PICK_TOLERANCE: f32 = 0.6;
 
-pub const SharedState = struct {
-    pick_tolerance: f32 = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "expert_plan_state", .{});
+pub const SharedState = cells.ExpertPlanSharedState;
+pub const state_cell = cells.expert_plan_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -454,8 +452,9 @@ pub fn parsePickTolerance(raw: []const u8) error{InvalidPickTolerance}!f32 {
     return value;
 }
 
-pub const MAX_CACHE_BIAS: f32 = @import("model_settings.zig").expert_cache_bias_max;
-pub const ExpertCacheBias = @import("model_settings.zig").ExpertCacheBias;
+const expert_cache_bias = @import("expert_cache_bias.zig");
+pub const MAX_CACHE_BIAS: f32 = expert_cache_bias.expert_cache_bias_max;
+pub const ExpertCacheBias = expert_cache_bias.ExpertCacheBias;
 
 pub fn parseCacheBias(raw: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
     return ExpertCacheBias.parse(raw);

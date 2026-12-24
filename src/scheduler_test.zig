@@ -9,14 +9,14 @@ const sched_policy = @import("sched_policy.zig");
 const mlx = @import("tensor.zig");
 const mlx_pages = @import("tensor_pages.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const generate_mod = @import("generate.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const prefill_job = @import("prefill_job.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
-const chat_mod = @import("chat.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const metrics_mod = @import("metrics.zig");
 const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -28,6 +28,7 @@ const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const sched = @import("arch/sched.zig");
 const slot_admission = @import("slot_admission.zig");
 const slot_outcome = @import("slot_outcome.zig");
+const services_mod = @import("scheduler/services.zig");
 const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("media_types.zig");
 const scheduler = @import("scheduler.zig");
@@ -242,7 +243,7 @@ test "a cancelled prefill with no Generator commits its forwarded prefix, pad-on
         slot.cache_key = 0;
         slot.cache = try KVCache.init(testing.allocator, 2);
         defer slot.cache.deinit();
-        try prefix_cache_mod.testFillCache(&slot.cache, s, 2, 600);
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&slot.cache, s, 2, 600);
         commitSlotIfApplicable(&sch, &slot);
         try testing.expectEqual(before + @intFromBool(c.committed), model.prefix_cache.?.entries.items.len);
         if (c.committed) try testing.expectEqual(c.forwarded, model.prefix_cache.?.entries.items[before].tokens.len);
@@ -683,7 +684,7 @@ test "a per-request kv_quant override (16, \"16\", 8, 6, 4) reaches the submitte
     for ([_]Case{
         .{ .body = .{ .integer = 16 }, .want = trunk.KVQuantConfig.dense },
         .{ .body = .{ .string = "16" }, .want = trunk.KVQuantConfig.dense },
-        .{ .body = .{ .integer = 8 }, .want = trunk.KVQuantConfig.affine(8) },
+        .{ .body = .{ .integer = 8 }, .want = trunk.KVQuantConfig.symI8() },
         .{ .body = .{ .integer = 6 }, .want = trunk.KVQuantConfig.affine(6) },
         .{ .body = .{ .string = "6" }, .want = trunk.KVQuantConfig.affine(6) },
         .{ .body = .{ .integer = 4 }, .want = trunk.KVQuantConfig.affine(4) },
@@ -842,9 +843,9 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf)]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
     const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
     const prompt = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', merged, 'd', 'o', 'n', 'e', 257, 256, 'n', 'e', 'x', 't' };
 
@@ -939,9 +940,9 @@ test "admission respells a #640 media slot against a text-only record, shifts me
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf)]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
 
     const img_tok: u32 = 500;
     const vis_start: u32 = 501;
@@ -1087,9 +1088,9 @@ test "admission respells a Turn 3 multi-image slot across image 1 against a Turn
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf)]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
 
     const img_tok: u32 = 500;
     const vis_start: u32 = 501;
@@ -1821,6 +1822,89 @@ test "prefillPhases aborts immediately on cancel in encode, plan, and retried re
     try expectError(error.Cancelled, sp.phases(&host, &sv));
 }
 
+test "prefillPhases initializes MediaEncode before begin() when entering encode" {
+    const allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    model.vision_encoder = null;
+    var sch = submitTestScheduler(allocator, 2);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(allocator);
+
+    const dm = try allocator.create(vision_queue.DeferredMedia);
+    dm.* = .{
+        .allocator = allocator,
+        .images = try allocator.dupe(chat_mod.ImageData, &.{.{ .pixels = "\x01", .width = 1, .height = 1 }}),
+        .videos = try allocator.alloc(chat_mod.VideoData, 0),
+        .blocks = try allocator.dupe(vision_queue.MediaBlock, &.{.{ .kind = .image, .rows = 1 }}),
+    };
+    const slot = try sch.submit(.{
+        .model = &model,
+        .prompt_ids = &.{ 1, 2 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+        .deferred_media = dm,
+    });
+    defer {
+        closePrefill(slot);
+        sch.complete(slot);
+        sch.deinitCleanupQueueForTest();
+    }
+    _ = sch.pending.orderedRemove(0);
+    const host = sched_hooks.prefillHost(&sch);
+    const sv = sched_hooks.slotPrefillView(slot);
+    const sp = try SlotPrefill.of(&host, &sv);
+
+    // Without `sp.media = .{}`, entering `.encode` calls `MediaEncode.begin()` on an undefined
+    // handle: `SIGSEGV` reproduces in `ReleaseFast` inside `sushi_media_mediaEncode_end`, while
+    // the `prefill_driver` sentinel test catches the regression deterministically in `Debug`.
+    sp.phase = .encode;
+    try expectError(error.MediaRefused, sp.phases(&host, &sv));
+    const refusal = slot.media_refusal orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, refusal.text(), "VisionEncoderNotLoaded") != null);
+    sp.reset(&sv, host.hooks);
+    try testing.expect(sp.media == null);
+}
+
+test "MediaEncode.begin releases live handle when called twice on initialized wrapper" {
+    const allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    const ctx: vision_queue.EncodeContext = .{
+        .allocator = allocator,
+        .io = testing.io,
+    };
+    const target: vision_queue.EncodeTarget = .{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = null,
+    };
+    const images = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 1, .height = 1 }};
+    const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 1 }};
+    const dm: vision_queue.DeferredMedia = .{
+        .allocator = allocator,
+        .images = &images,
+        .videos = &.{},
+        .blocks = &blocks,
+    };
+
+    var media: vision_queue.MediaEncode = .{};
+    defer media.end();
+    try media.begin(ctx, target, &dm, 0, .{});
+    try testing.expect(media.handle != null);
+    // Calling begin() a second time on the live wrapper must end the first handle without leaking
+    // its heap struct or pix/vids/order slices under testing.allocator.
+    try media.begin(ctx, target, &dm, 0, .{});
+    try testing.expect(media.handle != null);
+    media.end();
+    try testing.expect(media.handle == null);
+}
+
 test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode share on mid-prefill cancel" {
     const allocator = testing.allocator;
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
@@ -2538,9 +2622,9 @@ test "an unload ended before the inference thread takes it leaves its model read
     var sch = submitTestScheduler(testing.allocator, 1);
     defer sch.admin.deinit(testing.allocator);
     sch.registry = reg;
-    const drain_was = Scheduler.unload_drain_ms;
-    Scheduler.unload_drain_ms = 1000;
-    defer Scheduler.unload_drain_ms = drain_was;
+    const drain_was = Scheduler.unloadDrainMsPtr().*;
+    Scheduler.unloadDrainMsPtr().* = 1000;
+    defer Scheduler.unloadDrainMsPtr().* = drain_was;
 
     // Refused at the queue: the shutdown was asked and the registry not yet told, or the queue could not grow.
     reg.mutex.lockUncancelable(reg.io);
@@ -2628,7 +2712,7 @@ test "a cold load ended before the inference thread takes it returns its model a
     Gate.reg_ = reg;
     Gate.sch_ = &sch;
     Gate.failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    reg.load_gate = Gate.check;
+    reg.load_gate = ModelRegistry.wrapLoadGate(Gate.check);
 
     // Refused at the queue: the shutdown was asked, or the queue could not grow.
     var shutdown_flag = std.atomic.Value(bool).init(false);
@@ -2690,7 +2774,7 @@ test "ensureLoaded: a load whose files fail to read stores the failure only on a
         }
     };
     Meanwhile.r = reg;
-    reg.load_gate = Meanwhile.gate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(Meanwhile.gate);
     for ([_]model_registry_mod.LoadState{ .ready, .loading }) |state| {
         Meanwhile.to = state;
         try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
@@ -2844,6 +2928,7 @@ const FailNextLoad = struct {
         const req = s.admin.items.orderedRemove(0).load_model;
         s.queue_mu.unlock(s.io);
         req.done_mu.lockUncancelable(s.io);
+        req.failed_name.set(@import("err_name.zig").format(self.err));
         req.outcome = .{ .failed = self.err };
         req.done = true;
         req.done_cond.broadcast(s.io);
@@ -2902,8 +2987,8 @@ test "a setting saved after a cold load read its settings and before it claims t
         defer infer.end();
         var save = Save{ .registry = reg, .target = target, .server_wide = row.server_wide };
         Save.current = &save;
-        Preload.on_started_for_test = Save.afterSettings;
-        defer Preload.on_started_for_test = null;
+        Preload.setOnStartedForTest(Save.afterSettings);
+        defer Preload.setOnStartedForTest(null);
         var report: LoadReport = .{};
         try expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
         try testing.expect(save.before_claim);
@@ -2994,7 +3079,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
         }
     };
     Gate.r = reg;
-    reg.load_gate = Gate.check;
+    reg.load_gate = ModelRegistry.wrapLoadGate(Gate.check);
     try expectError(error.PackDownloading, sch.ensureLoadedFresh("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
     try testing.expectEqualStrings("TrellisShardStampMismatch", target.error_name.?);
@@ -3065,8 +3150,8 @@ test "a files-read failure is not stored on a model another request loaded and u
     defer sch.admin.deinit(testing.allocator);
     var churn = Churn{ .registry = reg, .target = target };
     Churn.current = &churn;
-    Preload.on_started_for_test = Churn.duringRead;
-    defer Preload.on_started_for_test = null;
+    Preload.setOnStartedForTest(Churn.duringRead);
+    defer Preload.setOnStartedForTest(null);
     try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
     try testing.expect(churn.began);
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
@@ -3420,8 +3505,8 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
-    prefix_cache_mod.restore_move_override = true;
-    defer prefix_cache_mod.restore_move_override = null;
+    prefix_cache_mod.shared().restore_move_override = true;
+    defer prefix_cache_mod.shared().restore_move_override = null;
 
     var xfm = testTrunk("");
     xfm.config.num_hidden_layers = 1;
@@ -3440,7 +3525,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     {
         var seed = try KVCache.init(allocator, 1);
         defer seed.deinit();
-        try prefix_cache_mod.testFillCache(&seed, s, 1, toks.len);
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&seed, s, 1, toks.len);
         for (seed.entries) |*e| {
             if (e.keys.array.ctx != null) _ = mlx.mlx_array_eval(e.keys.array);
             if (e.values.array.ctx != null) _ = mlx.mlx_array_eval(e.values.array);
@@ -3540,7 +3625,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     _ = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null);
     slot_a.restored_entry = id_e;
     try testing.expect(slot_a.cache.hasSharedView());
-    try prefix_cache_mod.testFillCache(&slot_a.cache, s, 1, 1);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&slot_a.cache, s, 1, 1);
     try testing.expect(!slot_a.cache.hasSharedView());
     sp_b.reset(&sv_b, &sched_hooks.prefill_hooks);
     try testing.expectEqual(PrefillStep.done, try sp_b.restore(&host_b, &sv_b));
@@ -3589,7 +3674,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
 
         fn commit(_: *Scheduler, _: *Slot) void {
             calls += 1;
-            active = mlx.engine.active;
+            active = mlx.engine.isActive();
         }
     };
 
@@ -3597,7 +3682,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     defer @import("test_support.zig").restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // Build Cooler-side slot caches under the held Cooler scope.
     const slot_term = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
@@ -3618,7 +3703,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     }
 
     for ([_]*Slot{ slot_term, slot_cull, slot_fail, slot_retry }) |sl| {
-        try prefix_cache_mod.testFillCache(&sl.cache, s, 1, 4);
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&sl.cache, s, 1, 4);
         sl.cache.entries[0].shared_view = true;
     }
     const sp_retry = try slotPrefillOf(&sch, slot_retry);
@@ -3631,23 +3716,23 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     try testing.expect(postPrefillTerminalWith(&sch, slot_term, Hook.commit));
     try testing.expectEqual(@as(usize, 1), Hook.calls);
     try testing.expect(Hook.active);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // 2. cullDecodingWith: commit callback and releaseNativeState stay in Cooler's turn.
     Hook.reset();
     cullDecodingWith(&sch, Hook.commit);
     try testing.expectEqual(@as(usize, 1), Hook.calls);
     try testing.expect(Hook.active);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // 3. failPrefill: releaseNativeState frees Cooler shared views inside Cooler's turn.
     failPrefill(slot_fail, error.OutOfMemory);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 
     // 4. QSA-gap retry: cache.truncate / resetTables / resetForRetry stay in Cooler's turn.
     const sv_retry = sched_hooks.slotPrefillView(slot_retry);
     sp_retry.retryQsaHistoryGap(&sv_retry, &sched_hooks.prefill_hooks);
-    try testing.expect(mlx.engine.active);
+    try testing.expect(mlx.engine.isActive());
 }
 
 test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_cps.fork on the slot" {
@@ -3676,7 +3761,7 @@ test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_
         sch.deinitCleanupQueueForTest();
     }
 
-    try prefix_cache_mod.testFillCache(&slot.cache, s, 1, 8);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&slot.cache, s, 1, 8);
     const host = sched_hooks.prefillHost(&sch);
     const sv = sched_hooks.slotPrefillView(slot);
     const sp = try SlotPrefill.of(&host, &sv);
@@ -4490,8 +4575,8 @@ test "complete queues FIFO without allocating under FailingAllocator and never r
     Probe.inference_id = std.Thread.getCurrentId();
     Probe.frees = 0;
     Probe.off_thread_frees = 0;
-    vision_queue.slot_vision_free_test_hook = Probe.free;
-    defer vision_queue.slot_vision_free_test_hook = null;
+    vision_queue.setSlotVisionFreeTestHook(Probe.free);
+    defer vision_queue.setSlotVisionFreeTestHook(null);
 
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
@@ -4710,13 +4795,13 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
     try testing.expect(sch_b.services.shutdown_flag == null);
 
     sch_a.services = .{
-        .admission = .{ .fits = &Probes.fitsTrue },
-        .activity = .{ .note_activity = &Probes.noteA },
+        .admission = .{ .fits = services_mod.AdmissionHooks.wrapFits(Probes.fitsTrue) },
+        .activity = .{ .note_activity = services_mod.ActivityHooks.wrapNoteActivity(Probes.noteA) },
         .shutdown_flag = &shutdown_a,
     };
     sch_b.services = .{
-        .admission = .{ .fits = &Probes.fitsFalse },
-        .activity = .{ .note_activity = &Probes.noteB },
+        .admission = .{ .fits = services_mod.AdmissionHooks.wrapFits(Probes.fitsFalse) },
+        .activity = .{ .note_activity = services_mod.ActivityHooks.wrapNoteActivity(Probes.noteB) },
         .shutdown_flag = &shutdown_b,
     };
 
@@ -4724,8 +4809,10 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
     sch_b.setCancelAfterChunksForTest(2);
 
     var cfg: model_mod.ModelConfig = .{};
-    try testing.expect(sch_a.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try testing.expect(!sch_b.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    const dense = trunk.KVQuantConfig.dense;
+    const empty_cp: services_mod.CheckpointPlan = .{};
+    try testing.expect(sch_a.services.admission.fits.?(&cfg, 0, 8, &dense, false, 0, 0, false, false, &empty_cp));
+    try testing.expect(!sch_b.services.admission.fits.?(&cfg, 0, 8, &dense, false, 0, 0, false, false, &empty_cp));
     try testing.expect(!sch_a.services.shutdownRequested());
     try testing.expect(sch_b.services.shutdownRequested());
 
@@ -4755,8 +4842,8 @@ test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the se
 
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.storage = .{
-        .disk_ask = &bills_policy.diskAskFor,
-        .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
+        .disk_ask = services_mod.StorageHooks.wrapDiskAsk(bills_policy.diskAskFor),
+        .effective_ssm_stride = services_mod.StorageHooks.wrapEffectiveSsmStride(bills_policy.effectiveSsmCheckpointStride),
     };
     var cfg: model_mod.ModelConfig = .{};
 
@@ -5218,7 +5305,7 @@ const SlotExitStubSlot = struct {
     cache_key: u64 = 0,
     media_start: ?usize = null,
     has_tools: bool = false,
-    restored_disk: ?@import("kv_disk_cache.zig").RestoredRows = null,
+    restored_disk: ?@import("kv_disk_client.zig").RestoredRows = null,
     restored_entry: u64 = 0,
     restored_whole: bool = false,
     was_pad_only: bool = true,
@@ -5687,7 +5774,7 @@ test "slot_exit: postPrefillTerminalWith, deferred_finish_error cleanup, and can
         .was_pad_only = true,
     };
     defer pslot.cache.deinit();
-    try prefix_cache_mod.testFillCache(&pslot.cache, s, 2, 512);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&pslot.cache, s, 2, 512);
     const pv = pslot.view();
     slot_exit.finalizeSlotOnce(sch.host(), &pv, .{ .commit = true, .release = true, .release_reason = "cancelled" }, null);
     try testing.expect(pslot.prefix_committed);
@@ -5781,7 +5868,7 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
     var ring_cps: prefix_cache_mod.SlotRingCps = .{};
     defer ring_cps.deinit();
     var prefill_progress: slot_mod.PrefillProgress = .{};
-    var restored_disk: ?@import("kv_disk_cache.zig").RestoredRows = null;
+    var restored_disk: ?@import("kv_disk_client.zig").RestoredRows = null;
     var restored_entry: u64 = lr.entry_id;
     var restored_whole: bool = lr.whole_entry;
     var cached_tokens: u32 = @intCast(lr.matched);
@@ -6263,9 +6350,9 @@ test "a failed decode tick drains its refusal and leaves the model unloadable on
     sch.release(entry);
     try testing.expectEqual(@as(u32, 0), entry.refcount.load(.acquire));
 
-    const drain_was = Scheduler.unload_drain_ms;
-    Scheduler.unload_drain_ms = 0;
-    defer Scheduler.unload_drain_ms = drain_was;
+    const drain_was = Scheduler.unloadDrainMsPtr().*;
+    Scheduler.unloadDrainMsPtr().* = 0;
+    defer Scheduler.unloadDrainMsPtr().* = drain_was;
     var finish = FinishNextUnload{ .sch = &sch };
     const th = try std.Thread.spawn(.{}, FinishNextUnload.run, .{&finish});
     sch.unloadModel("m") catch |e| {
@@ -6355,7 +6442,7 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     const DummyBuf = struct { array: DummyArr = .{} };
     const DummyStore = struct { n: usize = 0, cap: usize = 0, bufs: [2]DummyBuf = @splat(.{}) };
 
-    // 1. Step-5 shaped request (union LayerState .sliding/.dsa + mtp_state.layers + 9-slot mark/point_fixed).
+    // 1. Union-layer request (union LayerState .sliding/.dsa + mtp_state.layers + 9-slot mark/point_fixed).
     const MockSliding = struct {
         k_bf16: ?DummyArr = null,
         v_bf16: ?DummyArr = null,
@@ -6375,15 +6462,15 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         pending_k_buf: ?DummyArr = null,
         pending_z_buf: ?DummyArr = null,
     };
-    const MockStep5Layer = union(enum) { sliding: MockSliding, dsa: MockDsa };
+    const MockUnionLayer = union(enum) { sliding: MockSliding, dsa: MockDsa };
     const MockMtpState = struct {
         num_layers: usize = 0,
-        layers: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .sliding = .{} } },
+        layers: [2]MockUnionLayer = .{ .{ .sliding = .{} }, .{ .sliding = .{} } },
         tail_h: [2]?DummyArr = .{ null, null },
         mark_tail_h: [2]?DummyArr = .{ null, null },
         mark_kv: [2][6]?DummyArr = @splat(@splat(null)),
     };
-    const MockStep5Req = struct {
+    const MockUnionReq = struct {
         reach: usize = 0,
         pos: usize = 0,
         epoch: u64 = 1,
@@ -6393,7 +6480,7 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         marked: bool = false,
         seat: ?u8 = null,
         kv: trunk.KVQuantConfig = .dense,
-        state: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .dsa = .{} } },
+        state: [2]MockUnionLayer = .{ .{ .sliding = .{} }, .{ .dsa = .{} } },
         logits_fixed: [2]?DummyArr = .{ null, null },
         last_hidden: ?DummyArr = null,
         hidden_fixed: ?DummyArr = null,
@@ -6408,64 +6495,64 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     const arr_a: DummyArr = .{ .ctx = &dummy_a };
     const arr_b: DummyArr = .{ .ctx = &dummy_b };
 
-    var s5: MockStep5Req = .{};
+    var u_req: MockUnionReq = .{};
     // Unreserved (`reach == 0`) -> null.
-    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &u_req));
 
     // Steady-state decode: advancing `pos`, `version`, and `marked` within `reach` keeps stamp identical!
-    s5.reach = 1024;
-    s5.pos = 128;
-    const base_s5 = pointRequestStamp(1, &s5) orelse return error.TestUnexpectedResult;
-    s5.pos = 512;
-    s5.version += 17;
-    s5.marked = true;
-    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
-    s5.pos = 1024;
-    s5.version += 1;
-    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
+    u_req.reach = 1024;
+    u_req.pos = 128;
+    const base_u = pointRequestStamp(1, &u_req) orelse return error.TestUnexpectedResult;
+    u_req.pos = 512;
+    u_req.version += 17;
+    u_req.marked = true;
+    try testing.expectEqual(@as(?u64, base_u), pointRequestStamp(1, &u_req));
+    u_req.pos = 1024;
+    u_req.version += 1;
+    try testing.expectEqual(@as(?u64, base_u), pointRequestStamp(1, &u_req));
     // Past reach -> null (forces live recompute).
-    s5.pos = 1025;
-    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
-    s5.pos = 512;
+    u_req.pos = 1025;
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &u_req));
+    u_req.pos = 512;
 
-    // Every billed buffer in Step-5 invalidates the stamp:
-    try testing.expect(pointRequestStamp(2, &s5).? != base_s5);
-    s5.state[0].sliding.v_bf16 = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[0].sliding.v_bf16 = null;
-    s5.state[1].dsa.kv_bf16 = .{ .n = 1, .cap = 1024, .bufs = .{ .{ .array = arr_a }, .{} } };
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[1].dsa.kv_bf16 = null;
-    s5.state[1].dsa.summary_init = true;
-    s5.state[1].dsa.summary = .{ .n = 1, .cap = 128, .bufs = .{ .{ .array = arr_a }, .{} } };
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[1].dsa.summary_init = false;
-    s5.state[1].dsa.pending_z_buf = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.state[1].dsa.pending_z_buf = null;
+    // Every billed buffer invalidates the stamp:
+    try testing.expect(pointRequestStamp(2, &u_req).? != base_u);
+    u_req.state[0].sliding.v_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[0].sliding.v_bf16 = null;
+    u_req.state[1].dsa.kv_bf16 = .{ .n = 1, .cap = 1024, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[1].dsa.kv_bf16 = null;
+    u_req.state[1].dsa.summary_init = true;
+    u_req.state[1].dsa.summary = .{ .n = 1, .cap = 128, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[1].dsa.summary_init = false;
+    u_req.state[1].dsa.pending_z_buf = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.state[1].dsa.pending_z_buf = null;
     // Non-[0][0] mark_fixed and point_fixed slots (e.g. DSA slots[7]/slots[8]).
-    s5.mark_fixed[1][8] = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.mark_fixed[1][8] = null;
-    s5.point_fixed[1][1][7] = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
-    s5.point_fixed[1][1][7] = null;
+    u_req.mark_fixed[1][8] = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.mark_fixed[1][8] = null;
+    u_req.point_fixed[1][1][7] = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != base_u);
+    u_req.point_fixed[1][1][7] = null;
     // MTP layer state, mark_kv, and tail_h.
-    s5.mtp_state.num_layers = 1;
-    const mtp_base = pointRequestStamp(1, &s5).?;
-    try testing.expect(mtp_base != base_s5);
-    s5.mtp_state.layers[0].sliding.k_bf16 = arr_a;
-    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
-    s5.mtp_state.layers[0].sliding.k_bf16 = null;
-    s5.mtp_state.mark_kv[0][5] = arr_b;
-    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
-    s5.mtp_state.mark_kv[0][5] = null;
-    s5.mtp_state.num_layers = 0;
-    s5.logits_fixed[1] = arr_a;
-    const s_log_a = pointRequestStamp(1, &s5).?;
-    try testing.expect(s_log_a != base_s5);
-    s5.logits_fixed[1] = arr_b;
-    try testing.expect(pointRequestStamp(1, &s5).? != s_log_a);
+    u_req.mtp_state.num_layers = 1;
+    const mtp_base = pointRequestStamp(1, &u_req).?;
+    try testing.expect(mtp_base != base_u);
+    u_req.mtp_state.layers[0].sliding.k_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &u_req).? != mtp_base);
+    u_req.mtp_state.layers[0].sliding.k_bf16 = null;
+    u_req.mtp_state.mark_kv[0][5] = arr_b;
+    try testing.expect(pointRequestStamp(1, &u_req).? != mtp_base);
+    u_req.mtp_state.mark_kv[0][5] = null;
+    u_req.mtp_state.num_layers = 0;
+    u_req.logits_fixed[1] = arr_a;
+    const u_log_a = pointRequestStamp(1, &u_req).?;
+    try testing.expect(u_log_a != base_u);
+    u_req.logits_fixed[1] = arr_b;
+    try testing.expect(pointRequestStamp(1, &u_req).? != u_log_a);
 
     // 2. Pooled-indexer shaped request (struct LayerState + point_hidden + picks_fixed[l][1] + last_picks).
     const MockPicks = struct { rows: DummyArr, keep: DummyArr };
@@ -6609,7 +6696,7 @@ test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on f
     const Hook = struct {
         var calls: std.atomic.Value(u32) = .init(0);
         var saw_shutdown_false: std.atomic.Value(bool) = .init(false);
-        fn run() void {
+        fn run() callconv(.c) void {
             _ = calls.fetchAdd(1, .acq_rel);
             if (!runtime_state.shared().shutdown_requested.load(.acquire)) {
                 saw_shutdown_false.store(true, .release);

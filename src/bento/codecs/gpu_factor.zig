@@ -136,6 +136,7 @@ const ldl_msl_source: [:0]const u8 =
     \\    device float* w [[buffer(2)]],
     \\    device uint* good_out [[buffer(3)]],
     \\    constant FullParams& p [[buffer(4)]],
+    \\    device float* d_out [[buffer(5)]],
     \\    uint tid [[thread_position_in_threadgroup]],
     \\    uint mat_u [[threadgroup_position_in_grid]])
     \\{
@@ -146,6 +147,7 @@ const ldl_msl_source: [:0]const u8 =
     \\    const device float* ab = a + mat * (size_t)N * (size_t)N;
     \\    device float* wb = w + mat * (size_t)N * (size_t)N;
     \\    device float* lb = l + mat * (size_t)N * (size_t)N;
+    \\    device float* db = d_out + mat * (size_t)N * 16;
     \\    threadgroup float4 top[16 * (KC / 4)];
     \\    threadgroup float tile[256];
     \\    threadgroup float inv[256];
@@ -200,6 +202,7 @@ const ldl_msl_source: [:0]const u8 =
     \\                threadgroup_barrier(mem_flags::mem_threadgroup);
     \\                if (tid == 0u && !chol_inverse16(tile, inv)) atomic_store_explicit(&good_tg, 0u, memory_order_relaxed);
     \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                if (tid < 256u) db[(size_t)c0 * 16 + tid] = (cc <= rr) ? tile[tid] : 0.0f;
     \\            }
     \\            if (r_a < N) {
     \\                if (!finish_row(ab + (size_t)r_a * (size_t)N + c0, acc_a, inv, wb + (size_t)r_a * (size_t)N + c0, lb + (size_t)r_a * (size_t)N + c0)) local_ok = false;
@@ -221,6 +224,7 @@ const ldl_msl_source: [:0]const u8 =
     \\    device float* w [[buffer(2)]],
     \\    device uint* good_out [[buffer(3)]],
     \\    constant PanelParams& p [[buffer(4)]],
+    \\    device float* d_out [[buffer(5)]],
     \\    uint tid [[thread_position_in_threadgroup]],
     \\    uint mat_u [[threadgroup_position_in_grid]])
     \\{
@@ -233,6 +237,7 @@ const ldl_msl_source: [:0]const u8 =
     \\    const device float* ab = a + mat * (size_t)N * (size_t)N;
     \\    device float* lb = l + mat * (size_t)N * (size_t)N;
     \\    device float* wb = w + mat * (size_t)N * (size_t)NB;
+    \\    device float* db = d_out + mat * (size_t)N * 16 + (size_t)J0 * 16;
     \\    threadgroup float4 top[16 * (NB / 4)];
     \\    threadgroup float tile[256];
     \\    threadgroup float inv[256];
@@ -289,6 +294,7 @@ const ldl_msl_source: [:0]const u8 =
     \\                threadgroup_barrier(mem_flags::mem_threadgroup);
     \\                if (tid == 0u && !chol_inverse16(tile, inv)) atomic_store_explicit(&good_tg, 0u, memory_order_relaxed);
     \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                if (tid < 256u) db[(size_t)c0 * 16 + tid] = (cc <= rr) ? tile[tid] : 0.0f;
     \\            }
     \\            if (r_a < M) {
     \\                if (!finish_row(ab + (size_t)(J0 + r_a) * (size_t)N + (size_t)(J0 + c0), acc_a, inv, wb + (size_t)r_a * (size_t)NB + c0, lb + (size_t)(J0 + r_a) * (size_t)N + (size_t)(J0 + c0))) local_ok = false;
@@ -386,11 +392,11 @@ const Pipelines = struct {
 };
 
 fn getPipelines(ctx: *metal_ctx.Ctx) Error!Pipelines {
-    try ctx.compileEntries("gpu_factor_v1", ldl_msl_source, &.{ "ldl_full", "ldl_panel", "ldl_syrk" }, true);
+    try ctx.compileEntries("gpu_factor_v2", ldl_msl_source, &.{ "ldl_full", "ldl_panel", "ldl_syrk" }, true);
     return .{
-        .full = ctx.getCached("gpu_factor_v1:ldl_full") orelse return error.MetalCompile,
-        .panel = ctx.getCached("gpu_factor_v1:ldl_panel") orelse return error.MetalCompile,
-        .syrk = ctx.getCached("gpu_factor_v1:ldl_syrk") orelse return error.MetalCompile,
+        .full = ctx.getCached("gpu_factor_v2:ldl_full") orelse return error.MetalCompile,
+        .panel = ctx.getCached("gpu_factor_v2:ldl_panel") orelse return error.MetalCompile,
+        .syrk = ctx.getCached("gpu_factor_v2:ldl_syrk") orelse return error.MetalCompile,
     };
 }
 
@@ -419,7 +425,15 @@ fn parallelCopyToUnified(dst_all: []f32, damped: []const []const f32, means: []c
                 const idx = self.batch[slot];
                 const dst = self.dst_all[slot * self.nn ..][0..self.nn];
                 @memcpy(dst, self.damped[idx]);
-                if (self.attempt > 0) {
+                if (quantize.gScaleV2Enabled()) {
+                    const shift = quantize.retryShift(self.means[idx], self.attempt);
+                    for (0..self.n) |i| {
+                        dst[i * self.n + i] = @floatCast(@as(f64, dst[i * self.n + i]) + shift);
+                        for (0..i) |j| {
+                            dst[i * self.n + j] = @floatCast(0.5 * (@as(f64, dst[i * self.n + j]) + dst[j * self.n + i]));
+                        }
+                    }
+                } else if (self.attempt > 0) {
                     const bump = quantize.retryBump(self.means[idx]);
                     for (0..self.n) |i| for (0..self.attempt) |_| {
                         dst[i * self.n + i] += bump;
@@ -443,18 +457,30 @@ fn parallelCopyToUnified(dst_all: []f32, damped: []const []const f32, means: []c
     for (threads[0..spawned]) |th| th.join();
 }
 
-fn parallelCopyOut(allocator: std.mem.Allocator, ls: [][]f32, l_ptr: [*]const f32, batch: []const usize, good: [*]const u32, n: usize) Error!void {
+fn parallelCopyOut(allocator: std.mem.Allocator, ls: [][]f32, diag_bs: ?[][]f32, l_ptr: [*]const f32, d_ptr: [*]const f32, batch: []const usize, good: [*]u32, n: usize) Error!void {
     const nn = n * n;
+    const nd = n * block;
     for (batch, 0..) |idx, slot| {
         if (good[slot] == 0) continue;
+        if (quantize.gScaleV2Enabled()) {
+            const db_slice = d_ptr[slot * nd ..][0..nd];
+            if (!(quantize.blockDiagCondSqrt(db_slice, n) <= quantize.max_cholesky_cond_sqrt)) {
+                good[slot] = 0;
+                continue;
+            }
+        }
         ls[idx] = try allocator.alloc(f32, nn);
+        if (diag_bs) |dbs| dbs[idx] = try allocator.alloc(f32, nd);
     }
     const Ctx = struct {
         ls: [][]f32,
+        diag_bs: ?[][]f32,
         l_ptr: [*]const f32,
+        d_ptr: [*]const f32,
         batch: []const usize,
         good: [*]const u32,
         nn: usize,
+        nd: usize,
         next: std.atomic.Value(usize) = .init(0),
         fn run(self: *@This()) void {
             while (true) {
@@ -463,10 +489,11 @@ fn parallelCopyOut(allocator: std.mem.Allocator, ls: [][]f32, l_ptr: [*]const f3
                 if (self.good[slot] == 0) continue;
                 const idx = self.batch[slot];
                 @memcpy(self.ls[idx], self.l_ptr[slot * self.nn ..][0..self.nn]);
+                if (self.diag_bs) |dbs| @memcpy(dbs[idx], self.d_ptr[slot * self.nd ..][0..self.nd]);
             }
         }
     };
-    var ctx = Ctx{ .ls = ls, .l_ptr = l_ptr, .batch = batch, .good = good, .nn = nn };
+    var ctx = Ctx{ .ls = ls, .diag_bs = diag_bs, .l_ptr = l_ptr, .d_ptr = d_ptr, .batch = batch, .good = good, .nn = nn, .nd = nd };
     const n_workers = @min(batch.len, 8);
     if (n_workers <= 1 or nn < 256 * 256) {
         ctx.run();
@@ -493,14 +520,40 @@ pub fn factorBatch(
     stats: *Stats,
     ls: [][]f32,
 ) Error!void {
+    return factorBatchWithDiag(allocator, damped, means, n, opts, stats, ls, null);
+}
+
+pub fn factorBatchWithDiag(
+    allocator: std.mem.Allocator,
+    damped: []const []const f32,
+    means: []const f64,
+    n: usize,
+    opts: Options,
+    stats: *Stats,
+    ls: [][]f32,
+    diag_bs: ?[][]f32,
+) Error!void {
     if (n == 0 or n % block != 0) return error.GeometryUnsupported;
     if (damped.len != means.len or damped.len != ls.len) return error.ShapeMismatch;
-    for (damped) |h| if (h.len != n * n) return error.ShapeMismatch;
+    if (diag_bs) |dbs| if (dbs.len != damped.len) return error.ShapeMismatch;
+    const nn = std.math.mul(usize, n, n) catch return error.ShapeMismatch;
+    for (damped) |h| if (h.len != nn) return error.ShapeMismatch;
     for (ls) |*l| l.* = &.{};
-    errdefer for (ls) |*l| {
-        allocator.free(l.*);
-        l.* = &.{};
-    };
+    if (diag_bs) |dbs| {
+        for (dbs) |*db| db.* = &.{};
+    }
+    errdefer {
+        for (ls) |*l| {
+            allocator.free(l.*);
+            l.* = &.{};
+        }
+        if (diag_bs) |dbs| {
+            for (dbs) |*db| {
+                allocator.free(db.*);
+                db.* = &.{};
+            }
+        }
+    }
     if (damped.len == 0) return;
 
     const t0 = stages_mod.nowNs();
@@ -515,6 +568,7 @@ pub fn factorBatch(
     const max_batch = @min(damped.len, per_chunk);
     const mat_bytes = max_batch * n * n * @sizeOf(f32);
     const w_bytes = if (blocked) max_batch * n * nb_block * @sizeOf(f32) else mat_bytes;
+    const d_bytes = max_batch * n * block * @sizeOf(f32);
     const good_bytes = max_batch * @sizeOf(u32);
 
     const a_entry = try ctx.acquirePooled(mat_bytes);
@@ -523,11 +577,14 @@ pub fn factorBatch(
     defer ctx.releasePooled(l_entry);
     const w_entry = try ctx.acquirePooled(w_bytes);
     defer ctx.releasePooled(w_entry);
+    const d_entry = try ctx.acquirePooled(d_bytes);
+    defer ctx.releasePooled(d_entry);
     const good_entry = try ctx.acquirePooled(good_bytes);
     defer ctx.releasePooled(good_entry);
 
     const a_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, a_entry.buf.bytes()[0..mat_bytes]));
     const l_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l_entry.buf.bytes()[0..mat_bytes]));
+    const d_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, d_entry.buf.bytes()[0..d_bytes]));
     const good_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, good_entry.buf.bytes()[0..good_bytes]));
 
     const pending = try allocator.alloc(usize, damped.len);
@@ -562,6 +619,7 @@ pub fn factorBatch(
                         .nb = nb_block,
                         .threads = threads,
                     }, 4);
+                    pass.buffer(d_entry.buf, 0, 5);
                     pass.dispatchGroups(.{ .x = count }, .{ .x = threads });
 
                     if (jb + 1 < steps) {
@@ -591,11 +649,12 @@ pub fn factorBatch(
                     .n = @intCast(n),
                     .threads = threads,
                 }, 4);
+                pass.buffer(d_entry.buf, 0, 5);
                 pass.dispatchGroups(.{ .x = count }, .{ .x = threads });
             }
             try pass.commit().wait();
 
-            try parallelCopyOut(allocator, ls, l_f32.ptr, batch, good_u32.ptr, n);
+            try parallelCopyOut(allocator, ls, diag_bs, l_f32.ptr, d_f32.ptr, batch, good_u32.ptr, n);
             for (batch, 0..) |idx, slot| {
                 if (good_u32[slot] == 0) {
                     pending[failed] = idx;
@@ -613,10 +672,13 @@ pub fn factorBatch(
             }
             const copy = try allocator.dupe(f32, damped[idx]);
             defer allocator.free(copy);
-            ls[idx] = quantize.ldlFactorDamped(allocator, copy, n, means[idx]) catch |e| switch (e) {
+            const db_opt: ?[]f32 = if (diag_bs != null) try allocator.alloc(f32, n * block) else null;
+            errdefer if (db_opt) |db| allocator.free(db);
+            ls[idx] = quantize.ldlFactorDampedWithDiagOn(null, allocator, copy, n, means[idx], db_opt) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.HessianNotPositiveDefinite,
             };
+            if (diag_bs) |dbs| dbs[idx] = db_opt.?;
             stats.fallbacks += 1;
         }
     }
@@ -878,7 +940,7 @@ test "gpu_factor: a failed float32 pivot is retried with the CPU path's bump and
     defer bank.deinit();
     var stats = Stats{};
     try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
-    try t.expectEqual(@as(usize, 2), stats.retries);
+    try t.expectEqual(@as(usize, if (quantize.gScaleV2Enabled()) 3 else 2), stats.retries);
     try t.expectEqual(@as(usize, 0), stats.fallbacks);
     for (bank.raw, bank.ls) |raw, got| {
         const want = try quantize.ldlFactor(t.allocator, raw, n);
@@ -898,7 +960,8 @@ test "gpu_factor: past the GPU retries a matrix falls back to the float64 factor
     try factorBatch(t.allocator, bank.view(), bank.means, n, .{ .gpu_retries = 1 }, &stats, bank.ls);
     try t.expectEqual(@as(usize, 1), stats.retries);
     try t.expectEqual(@as(usize, 1), stats.fallbacks);
-    const want = try quantize.ldlFactor(t.allocator, bank.raw[1], n);
+    // The fallback receives the already rounded FP32 damped matrix.
+    const want = try quantize.ldlFactorDamped(t.allocator, bank.damped[1], n, bank.means[1]);
     defer t.allocator.free(want);
     try t.expectEqualSlices(f32, want, bank.ls[1]);
 }
@@ -979,4 +1042,15 @@ test "gpu_factor: a Flash-Next sized bank stays within the float32 bound of the 
         try t.expect(c.frob_rel < bound_frob_large);
         try t.expect(c.max_abs < bound_max_large * c.max_ref);
     }
+}
+
+test "metal_search_cpu: P1P2 GPU retry input follows doubled damping without accumulating prior attempts" {
+    const saved = quantize.g_scale_v2_override;
+    defer quantize.g_scale_v2_override = saved;
+    quantize.g_scale_v2_override = true;
+    const damped = [_]f32{ 1.025, 0.1, 0.1, 1.025 };
+    var dst: [4]f32 = undefined;
+    parallelCopyToUnified(&dst, &.{&damped}, &.{1.025}, &.{0}, 2, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.1), dst[0], 1e-6);
+    try std.testing.expectEqual(damped[2], dst[2]);
 }

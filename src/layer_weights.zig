@@ -2300,9 +2300,9 @@ test "Cooler indexed switch bank drops each copied group and pins the fourth lay
     const enabled = mlx.engine.enabled;
     defer test_support.restoreEngine(enabled);
     mlx.engine.enabled = true;
-    const own = mlx.engine.own_weights;
-    mlx.engine.own_weights = true;
-    defer mlx.engine.own_weights = own;
+    const own = mlx.engine.ownWeights();
+    mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(own);
     const stream = mlx.engine.stream();
     const scope = mlx.engine.enter(stream);
     defer scope.end();

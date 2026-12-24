@@ -4,18 +4,18 @@ const arch_load = @import("arch/handle.zig");
 const http = @import("http.zig");
 const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const generate_mod = @import("generate.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const spec_types = @import("spec_types.zig");
 const spec_dispatch = @import("arch/spec_dispatch.zig");
-const chat_mod = @import("chat.zig");
-const reply_tags = @import("reply_tags.zig");
-const think_tags = @import("think_tags.zig");
-const stop_seq_mod = @import("stop_sequences.zig");
-const expert_plan = @import("expert_plan.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const reply_tags = @import("text_chat.zig").reply_tags;
+const think_tags = @import("text_chat.zig").think_tags;
+const stop_seq_mod = @import("text_chat.zig").stop_sequences;
+const expert_plan = @import("expert_plan_types.zig");
 const log = @import("log.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const scheduler_mod = @import("scheduler/state.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const streaming_budget = @import("billing/budget.zig");
@@ -35,9 +35,9 @@ const Conn = http_conn.Conn;
 const io_util = @import("io_util.zig");
 const err_name = @import("err_name.zig");
 const sampler = @import("sampler.zig");
-const tool_calls_mod = @import("tool_calls.zig");
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
 const nowMsMonotonic = io_util.nowMsMonotonic;
-const reply_mod = @import("reply.zig");
+const reply_mod = @import("text_chat.zig").reply;
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");
 const arch_packs = @import("arch/config.zig");
@@ -2018,8 +2018,8 @@ fn expectSettledAfterEarlyStop(published: u32) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    try tok.id_to_token.put(1, "S");
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tok.addTestIdToToken(1, "S");
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = io;
     sch.queue_mu = .init;
@@ -2226,7 +2226,7 @@ test "nonStreamingViaScheduler clears cached_tokens when cancelled mid-prefill b
     lm.mtp_depth = 0;
     lm.prefix_cache = null;
     var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -2316,11 +2316,11 @@ test "a non-stream early stop inside a speculative block settles the whole block
 fn expectNonStreamStopsAt(stop: []const u8, pieces: []const []const u8, stop_token: usize) !void {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     var ids: [16]u32 = undefined;
     for (pieces, 0..) |p, i| {
         ids[i] = @intCast(i + 1);
-        try tok.id_to_token.put(ids[i], p);
+        try tok.addTestIdToToken(ids[i], p);
     }
     var slot = FakeSlot{ .tokens = ids[0..pieces.len] };
     const stops = [_][]const u8{stop};
@@ -2343,9 +2343,9 @@ test "a non-stream generation ends on the token that completes a stop" {
 test "a non-stream generation without a stop in its text runs to the end" {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    try tok.id_to_token.put(1, "E");
-    try tok.id_to_token.put(2, "N");
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tok.addTestIdToToken(1, "E");
+    try tok.addTestIdToToken(2, "N");
     var slot = FakeSlot{ .tokens = &.{ 1, 2, 1 } };
     const stops = [_][]const u8{"END"};
     var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null };
@@ -2362,8 +2362,8 @@ test "EarlyStop and reply.settle agree on a stop spanning a structural token lea
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const call_id = tok.special_tokens.get("<tool_call>").?;
-    const close_id = tok.special_tokens.get("</think>").?;
+    const call_id = tok.specialTokenId("<tool_call>").?;
+    const close_id = tok.specialTokenId("</think>").?;
     const ids = [_]u32{ 'p', close_id, 'h', 'i', '\n', call_id, 'x' };
     var slot = FakeSlot{ .tokens = &ids };
     const stops = [_][]const u8{"\n<tool_call>"};
@@ -2415,9 +2415,8 @@ test "reasoning usage counts the tokens the model generated, where the tokenizer
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     // One merged token `ab` the encoder prefers; the model wrote `a` and `b` apart.
-    try tok.vocab.put("ab", 300);
-    try tok.id_to_token.put(300, "ab");
-    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    try tok.addTestToken(300, "ab");
+    try tok.addTestMerge("a", "b", 0);
     const reading = reply_tags.readingOf(&tok);
     const generated = [_]u32{ 256, 'a', 'b', 'c', 257, 'a', 'b' };
     const by_text = try tok.encode(a, "abc");
@@ -2438,17 +2437,14 @@ test "reasoningTokens avoids think tag and visible content collisions and multi-
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
-    try tok.vocab.put("ab", 300);
-    try tok.id_to_token.put(300, "ab");
-    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
-    try tok.vocab.put("cd", 301);
-    try tok.id_to_token.put(301, "cd");
-    try tok.merge_ranks.put(.{ .left = "c", .right = "d" }, 1);
-    try tok.vocab.put("ok", 302);
-    try tok.id_to_token.put(302, "ok");
-    try tok.merge_ranks.put(.{ .left = "o", .right = "k" }, 2);
-    const open_id = tok.special_tokens.get("<think>").?;
-    const close_id = tok.special_tokens.get("</think>").?;
+    try tok.addTestToken(300, "ab");
+    try tok.addTestMerge("a", "b", 0);
+    try tok.addTestToken(301, "cd");
+    try tok.addTestMerge("c", "d", 1);
+    try tok.addTestToken(302, "ok");
+    try tok.addTestMerge("o", "k", 2);
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
     const reading = reply_tags.readingOf(&tok);
 
     // (a) Thought "think" inside <think>think</think>ok split into 5 tokens -> 5 (not 1 inside <think>).
@@ -2462,18 +2458,11 @@ test "reasoningTokens avoids think tag and visible content collisions and multi-
 test "reasoning usage tokenization ignores SSE boundaries" {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmpty(a);
-    defer tok.vocab.deinit();
-    defer tok.id_to_token.deinit();
-    defer tok.merge_ranks.deinit();
-    defer tok.special_tokens.deinit();
-    defer tok.unicode_to_byte.deinit();
-    try tok.vocab.put("a", 1);
-    try tok.vocab.put("b", 2);
-    try tok.vocab.put("ab", 3);
-    try tok.id_to_token.put(1, "a");
-    try tok.id_to_token.put(2, "b");
-    try tok.id_to_token.put(3, "ab");
-    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tok.addTestToken(1, "a");
+    try tok.addTestToken(2, "b");
+    try tok.addTestToken(3, "ab");
+    try tok.addTestMerge("a", "b", 0);
     var delivered = std.ArrayList(u8).empty;
     defer delivered.deinit(a);
     try delivered.appendSlice(a, "a");
@@ -2496,9 +2485,9 @@ test "formatReasoningDetails strips structural tag leads before counting tokens"
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const open_id = tok.special_tokens.get("<think>").?;
-    const close_id = tok.special_tokens.get("</think>").?;
-    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+    const call_id = tok.specialTokenId("<tool_call>").?;
     const reading = reply_tags.readingOf(&tok);
     const generated = [_]u32{ open_id, 'a', 'b', call_id, close_id };
     const with_lead = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
@@ -2894,10 +2883,8 @@ test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never de
     const eos = [_]u32{eos_id};
     const think_open_id: u32 = 300;
     const think_close_id: u32 = 301;
-    try tok.vocab.put("<think>", think_open_id);
-    try tok.id_to_token.put(think_open_id, "<think>");
-    try tok.vocab.put("</think>", think_close_id);
-    try tok.id_to_token.put(think_close_id, "</think>");
+    try tok.addTestToken(think_open_id, "<think>");
+    try tok.addTestToken(think_close_id, "</think>");
 
     const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };

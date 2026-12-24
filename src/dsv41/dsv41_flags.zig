@@ -17,9 +17,12 @@ const log = @import("../log.zig");
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
     const c = dsv41_config.ofPtr(config) orelse return .{};
     const store = @import("../engram_store_types.zig");
+    const status = @import("../status.zig");
     const headroom = dsv41_bill.engramHeadroomBytes(config);
     const plan = store.hostPlanWith(c.engram, headroom, .{});
-    return .{ .rows = c.engram.rows, .width = c.engram.head_dim, .sdim = c.engram.head_dim / 32, .scale_bytes = store.scaleBytes(c.engram), .auto_rows = plan.cache_rows_per_table, .can_keep_scales = plan.resident_scales };
+    const scale_bytes = store.scaleBytes(c.engram);
+    const auto_scales = scale_bytes != 0 and store.autoDefaultsForMem(status.getTotalMemBytes()).resident_scales;
+    return .{ .rows = c.engram.rows, .width = c.engram.head_dim, .sdim = c.engram.head_dim / 32, .scale_bytes = scale_bytes, .auto_rows = plan.cache_rows_per_table, .can_keep_scales = auto_scales };
 }
 
 pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
@@ -36,7 +39,24 @@ pub const default_loop_cd_omega: f32 = dsv41_loop.default_cd_omega;
 
 pub const help = [_]flags.HelpChunk{};
 
-pub const settings_kv_quant_ignored = "model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)";
+pub const kv_quant_choices = [_][]const u8{"8"};
+
+pub fn kvQuantRequestRefusal(kv: @import("../kv_quant_config.zig").KVQuantConfig) ?[]const u8 {
+    if (dsv41_config.Config.acceptsKvQuant(kv)) return null;
+    return "deepseek_v41 only supports --kv-quant 8 (sym_i8_gs16 compressed KV) or omitting --kv-quant (stock NVFP4); drop or change the flag";
+}
+
+pub fn kvFormat(config: *const model.ModelConfig) ?[]const u8 {
+    const c = dsv41_config.ofPtr(config) orelse return null;
+    return c.kvFormat();
+}
+
+pub fn configureKv(config: *model.ModelConfig, explicit: ?@import("../kv_quant_config.zig").KVQuantConfig) void {
+    const c = dsv41_config.ofMut(config) orelse return;
+    c.comp_i8 = if (explicit) |kv| kvQuantRequestRefusal(kv) == null else false;
+    c.comp_i8_group = dsv41_config.default_sym_i8_group;
+    c.comp_i8_keep_fp4_qat = c.comp_i8 and @import("../io_util.zig").diagEnvOn("SUSHI_DSV41_I8_KEEP_FP4_QAT");
+}
 
 pub const serve = struct {
     /// The borrow pool sizes itself against the engine's headroom and the MLX pool cap.
@@ -64,6 +84,10 @@ pub const serve = struct {
     pub fn loadLines(config: *const model.ModelConfig, ctx: arch_serve.LoadLog) void {
         const c = dsv41_config.ofPtr(config) orelse return;
         log.info("[dsv41] {d} bytes/token of compressed state\n", .{config.kvBytesPerToken()});
+        if (c.comp_i8) {
+            const qat_tag: []const u8 = if (c.comp_i8_keep_fp4_qat) "fp4_qat kept" else "fp4_qat skipped";
+            log.info("[dsv41] compressed KV: sym_i8_gs{d} ({d} B/row, {s})\n", .{ c.comp_i8_group, c.compRowBytesFor(), qat_tag });
+        }
         if (config.drafterOn()) {
             log.info("[spec] DeepSeek-V4.1-Flash decodes with DSpark ({d} stages, block {d}, resident; {s}{s})\n", .{ c.n_mtp, c.dspark.block, ctx.mtp_source, if (c.widthExactLayout()) "" else "; fixed width: this layout is not width-exact" });
             if (depth_bounds.shared().active.explicit()) {
@@ -187,7 +211,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
 
 /// A launch flag with nothing to act on here; null when every flag given applies.
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
-    if (use.kv_quant) return "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag";
+    if ((config.kv_offload_active or use.kv_offload) and (use.kv_quant or config.overrides.kv_quant != null))
+        return "deepseek_v41 compressed int8 KV is incompatible with SSD KV offload";
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
     if (dsv41_loop.refusal(use.loop, null, if (dsv41_config.ofPtr(config)) |c| c.layers else 0)) |why| return why;

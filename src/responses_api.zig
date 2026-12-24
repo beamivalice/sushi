@@ -4,15 +4,15 @@ const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const generate_mod = @import("generate.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
-const chat_mod = @import("chat.zig");
-const reply_tags = @import("reply_tags.zig");
-const tool_syntax = @import("tool_syntax.zig");
-const think_tags = @import("think_tags.zig");
-const tool_calls_mod = @import("tool_calls.zig");
-const rp_mod = @import("reasoning_protocol.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const chat_mod = @import("text_chat.zig").chat;
+const reply_tags = @import("text_chat.zig").reply_tags;
+const tool_syntax = @import("text_chat.zig").tool_syntax;
+const think_tags = @import("text_chat.zig").think_tags;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
@@ -27,15 +27,16 @@ const bills = @import("billing/root.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
-const reply_stream = @import("reply_stream.zig");
+const reply_stream = @import("text_chat.zig").reply_stream;
 const stream_pump = @import("stream_pump.zig");
+const reply_pump = @import("reply_pump.zig");
 const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
 const err_name = @import("err_name.zig");
 const trunk = @import("trunk.zig");
-const reply_mod = @import("reply.zig");
-const tool_progress = @import("tool_progress.zig");
+const reply_mod = @import("text_chat.zig").reply;
+const tool_progress = @import("text_chat.zig").tool_progress;
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
 const runtime_state = @import("runtime_state.zig");
@@ -874,7 +875,7 @@ fn sendResponsesStreamStart(
     try http_conn.sendResponsesEvent(allocator, stream, seq_num, "response.in_progress", ip_payload);
 }
 
-const ResponsesReplyContext = stream_pump.SurfaceReplyContext;
+const ResponsesReplyContext = reply_pump.SurfaceReplyContext;
 
 /// Execute generation for `/v1/responses` (streaming deltas through `ReplyStream` + `ResponsesSink`,
 /// or non-streaming via scheduler). Returns `null` when a streaming client disconnected mid-decode.
@@ -917,7 +918,7 @@ fn runResponsesGeneration(
     };
 
     if (cfg.is_stream) {
-        var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+        var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
             .keepalive_style = .sse_comment,
             .capture_token_ids = true,
             .capture_raw_text = true,
@@ -934,13 +935,13 @@ fn runResponsesGeneration(
             return null;
         }
 
-        const raw_text_owned = try rs_opt.*.?.raw_text.toOwnedSlice(allocator);
+        const raw_text_owned = try allocator.dupe(u8, rs_opt.*.?.rawText());
         errdefer allocator.free(raw_text_owned);
         const token_ids_owned = try pr.generated_ids.toOwnedSlice(allocator);
         return pr.toGenerationResult(
             raw_text_owned,
             token_ids_owned,
-            if (rs_opt.*.?.delivery) |d| d.payload_byte else null,
+            rs_opt.*.?.deliveryPayloadByte(),
         );
     }
 
@@ -1007,7 +1008,7 @@ fn finishResponsesTurn(
         if (routed) |*d| d else null,
         armed.surface_budget,
         sink,
-        if (rs_opt.*) |*rs| rs.delivered_reasoning.items else null,
+        if (rs_opt.*) |*rs| rs.deliveredReasoning() else null,
         think_split.reasoning_content,
         &reasoning_capped,
     );
@@ -1049,7 +1050,7 @@ fn finishResponsesTurn(
 
     var nonstream_tool_stream: tool_progress.Progress = .{};
     defer nonstream_tool_stream.deinit(allocator);
-    const active_tool_stream: *tool_progress.Progress = if (rs_opt.*) |*rs| &rs.tool_stream else &nonstream_tool_stream;
+    const active_tool_stream: *tool_progress.Progress = if (rs_opt.*) |*rs| rs.toolStream() else &nonstream_tool_stream;
     try emitResponsesOutputItemsWithEvals(
         allocator,
         stream,
@@ -2470,7 +2471,7 @@ test "a call opened early on a keepalive names its namespace" {
     const flat = try responses_mod.buildToolsJson(a, parsed.value.array);
     defer a.free(flat);
     var seq: u64 = 0;
-    var rs = reply_stream.ReplyStream.init(.{
+    var rs = try reply_stream.ReplyStream.init(a, .{
         .reading = .text,
         .prompt_opened_think = false,
         .has_tools = true,
@@ -2631,14 +2632,12 @@ test "responsesReasoningTokenCount counts generated tokens rather than re-encodi
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
-    try tok.vocab.put("ab", 300);
-    try tok.id_to_token.put(300, "ab");
-    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
-    try tok.vocab.put("cd", 301);
-    try tok.id_to_token.put(301, "cd");
-    try tok.merge_ranks.put(.{ .left = "c", .right = "d" }, 1);
-    const open_id = tok.special_tokens.get("<think>").?;
-    const close_id = tok.special_tokens.get("</think>").?;
+    try tok.addTestToken(300, "ab");
+    try tok.addTestMerge("a", "b", 0);
+    try tok.addTestToken(301, "cd");
+    try tok.addTestMerge("c", "d", 1);
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
     const reading = reply_tags.readingOf(&tok);
     // Model wrote 'a' and 'b' apart (2 tokens), while tok.encode("ab") merges them into 1.
     try testing.expectEqual(@as(u32, 2), responsesReasoningTokenCount(a, &tok, reading, false, &.{ open_id, 'a', 'b', close_id, 'x' }, "ab"));
@@ -2671,9 +2670,9 @@ test "storeResponse strips structural tag leads from stored history" {
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const open_id = tok.special_tokens.get("<think>").?;
-    const close_id = tok.special_tokens.get("</think>").?;
-    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+    const call_id = tok.specialTokenId("<tool_call>").?;
     const reading = reply_tags.readingOf(&tok);
     const generated = [_]u32{ open_id, 'a', 'b', call_id, close_id };
     const rtext = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
@@ -2853,7 +2852,7 @@ fn responsesCallBuffers(call_head: []const u8) !void {
         \\[{"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]
     ;
     var seq: u64 = 0;
-    var rs = reply_stream.ReplyStream.init(.{
+    var rs = try reply_stream.ReplyStream.init(a, .{
         .reading = .text,
         .prompt_opened_think = false,
         .has_tools = true,
@@ -2867,7 +2866,7 @@ fn responsesCallBuffers(call_head: []const u8) !void {
         .allocator = a,
         .stream = &wire.conn,
         .seq = &seq,
-        .surface_budget = rs.cfg.surface_budget,
+        .surface_budget = rs.cfg().surface_budget,
     };
     defer sink.deinit();
     var since: i64 = 0;
@@ -2901,7 +2900,7 @@ fn responsesCallBuffers(call_head: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, raw, "output_item.done"));
 
     // The end completes that item: its arguments in one delta, then the done events, and no second `added`.
-    try emitResponsesFunctionCallRest(a, &wire.conn, &seq, sink.call_item_index, .{ .id = sink.call_item_id.?, .call_id = rs.tool_stream.opened.?.id, .name = "write_file", .arguments = "{\"path\":\"report.md\"}" });
+    try emitResponsesFunctionCallRest(a, &wire.conn, &seq, sink.call_item_index, .{ .id = sink.call_item_id.?, .call_id = rs.toolStreamConst().opened.?.id, .name = "write_file", .arguments = "{\"path\":\"report.md\"}" });
     const rest = wire.read(&buf);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rest, "response.output_item.added"));
     try std.testing.expect(std.mem.indexOf(u8, rest, "\"output_index\":2,\"delta\":\"{\\\"path\\\":\\\"report.md\\\"}\"") != null);
@@ -3570,7 +3569,7 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = true,
@@ -3587,7 +3586,7 @@ test "responses surface_budget enforces stream and non-stream parity without dec
             .allocator = a,
             .stream = &wire.conn,
             .seq = &seq_num,
-            .surface_budget = rs.cfg.surface_budget,
+            .surface_budget = rs.cfg().surface_budget,
         };
         defer sink.deinit();
         try sink.emitEvents(try rs.pushChunk(a, &tok, "<think>abcd</think>\nOk <tool_call>\n<function=write_file>\n<parameter=path>\n", false));
@@ -3610,7 +3609,7 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         // Finish the call and settle post-loop: closes rs_, msg_, and completes fc_ at output_index=2.
         try sink.emitEvents(try rs.pushChunk(a, &tok, "a.txt\n</parameter>\n</function>\n</tool_call>", false));
         var ended = try reply_mod.settle(a, .{
-            .text = rs.raw_text.items,
+            .text = rs.rawText(),
             .source = .{ .gated = null },
             .finish_reason = "stop",
             .finish_details = null,
@@ -3633,7 +3632,7 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         const split = think_tags.splitThinkBlock(.text, ended.text, true, false);
         var reasoning_capped: ?[]const u8 = null;
         defer if (reasoning_capped) |rc| a.free(rc);
-        const rt = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, rs.cfg.surface_budget, &sink, rs.delivered_reasoning.items, split.reasoning_content, &reasoning_capped);
+        const rt = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, rs.cfg().surface_budget, &sink, rs.deliveredReasoning(), split.reasoning_content, &reasoning_capped);
         const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, reply_calls, ended.text, split.content);
         const msg_item = try resolvedStreamMessageText(a, &wire.conn, &seq_num, true, &sink, raw_msg);
         var out_buf = std.ArrayList(u8).empty;
@@ -3643,8 +3642,8 @@ test "responses surface_budget enforces stream and non-stream parity without dec
             for (emitted_tcs.items) |tc| a.free(tc.id);
             emitted_tcs.deinit(a);
         }
-        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, rt, msg_item, reply_calls);
-        try testing.expectEqual(tool_progress.Owed.arguments, rs.tool_stream.owed(0));
+        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, rs.toolStream(), &out_buf, &emitted_tcs, rt, msg_item, reply_calls);
+        try testing.expectEqual(tool_progress.Owed.arguments, rs.toolStreamConst().owed(0));
         try testing.expectEqual(@as(usize, 1), emitted_tcs.items.len);
         const rest = wire.read(&buf);
         const rest_sum = try collectResponsesSseSummary(a, rest);
@@ -3873,10 +3872,9 @@ test "responses stream preserves delivered reasoning on UTF-8 truncation and BPE
     const open_id = tok.specialTokenId("<think>").?;
     const close_id = tok.specialTokenId("</think>").?;
     const euro_id: u32 = 300;
-    try tok.id_to_token.put(euro_id, "\u{20ac}");
-    try tok.vocab.put("ab", 301);
-    try tok.id_to_token.put(301, "ab");
-    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    try tok.addTestIdToToken(euro_id, "\u{20ac}");
+    try tok.addTestToken(301, "ab");
+    try tok.addTestMerge("a", "b", 0);
 
     var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
     var chat_cfg = chat_mod.ChatConfig{
@@ -4148,7 +4146,7 @@ test "responses live_tool_gate: prose -> buffered think -> tool call orders [msg
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     const buf_tok_id: u32 = 300;
-    try tok.id_to_token.put(buf_tok_id, "there<think>plan</think><tool_call>");
+    try tok.addTestIdToToken(buf_tok_id, "there<think>plan</think><tool_call>");
 
     var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
     var chat_cfg = chat_mod.ChatConfig{
@@ -4308,7 +4306,7 @@ test "responses live_tool_gate: pre-call preamble flushes on tool_beat(.open) wi
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = false,
@@ -4351,7 +4349,7 @@ test "responses live_tool_gate: pre-call preamble flushes on tool_beat(.open) wi
         try testing.expect(sure_pos < fc_pos);
 
         // Post-loop settlement closes msg_ at 0 without duplicating deltas and completes fc_ at 1.
-        var ended = try reply_mod.settle(a, .{ .text = rs.raw_text.items, .source = .{ .gated = null }, .finish_reason = "stop", .finish_details = null }, .{
+        var ended = try reply_mod.settle(a, .{ .text = rs.rawText(), .source = .{ .gated = null }, .finish_reason = "stop", .finish_details = null }, .{
             .reading = .text,
             .stops = &.{},
             .normalize = true,
@@ -4375,7 +4373,7 @@ test "responses live_tool_gate: pre-call preamble flushes on tool_beat(.open) wi
             for (emitted_tcs.items) |tc| a.free(tc.id);
             emitted_tcs.deinit(a);
         }
-        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, null, msg_item, reply_calls);
+        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, rs.toolStream(), &out_buf, &emitted_tcs, null, msg_item, reply_calls);
 
         const tail = wire.read(&buf);
         const tail_sum = try collectResponsesSseSummary(a, tail);
@@ -4397,7 +4395,7 @@ test "responses live_tool_gate: pre-call preamble flushes on tool_beat(.open) wi
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = false,
@@ -4453,7 +4451,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = false,
@@ -4481,7 +4479,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             .{ .name = "lookup", .arguments = "[1]" },
             .{ .name = "lookup", .arguments = "{\"id\":2}" },
         };
-        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.raw_text.items, "Ok");
+        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.rawText(), "Ok");
         const msg_item = try resolvedStreamMessageText(a, &wire.conn, &seq_num, true, &sink, raw_msg);
         var out_buf = std.ArrayList(u8).empty;
         defer out_buf.deinit(a);
@@ -4490,7 +4488,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             for (emitted_tcs.items) |tc| a.free(tc.id);
             emitted_tcs.deinit(a);
         }
-        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, null, msg_item, &reply_calls);
+        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, rs.toolStream(), &out_buf, &emitted_tcs, null, msg_item, &reply_calls);
 
         try testing.expectEqual(@as(usize, 1), emitted_tcs.items.len);
         try testing.expectEqualStrings("lookup", emitted_tcs.items[0].name);
@@ -4513,7 +4511,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = false,
@@ -4539,7 +4537,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             .{ .name = "undeclared_fn", .arguments = "{}" },
             .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\"}" },
         };
-        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.raw_text.items, "Ok");
+        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.rawText(), "Ok");
         const msg_item = try resolvedStreamMessageText(a, &wire.conn, &seq_num, true, &sink, raw_msg);
         var out_buf = std.ArrayList(u8).empty;
         defer out_buf.deinit(a);
@@ -4548,9 +4546,9 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             for (emitted_tcs.items) |tc| a.free(tc.id);
             emitted_tcs.deinit(a);
         }
-        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, null, msg_item, &reply_calls);
+        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, rs.toolStream(), &out_buf, &emitted_tcs, null, msg_item, &reply_calls);
 
-        try testing.expect(rs.tool_stream.cut() != null);
+        try testing.expect(rs.toolStreamConst().cut() != null);
         try testing.expectEqual(@as(usize, 1), emitted_tcs.items.len);
         try testing.expectEqualStrings("write_file", emitted_tcs.items[0].name);
         const tail = wire.read(&buf);
@@ -4571,7 +4569,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = false,
@@ -4596,7 +4594,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         const reply_calls = [_]tool_syntax.ParsedToolCall{
             .{ .name = "lookup", .arguments = "[1]" },
         };
-        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.raw_text.items, "");
+        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.rawText(), "");
         const msg_item = try resolvedStreamMessageText(a, &wire.conn, &seq_num, true, &sink, raw_msg);
         var out_buf = std.ArrayList(u8).empty;
         defer out_buf.deinit(a);
@@ -4605,7 +4603,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             for (emitted_tcs.items) |tc| a.free(tc.id);
             emitted_tcs.deinit(a);
         }
-        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, null, msg_item, &reply_calls);
+        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, rs.toolStream(), &out_buf, &emitted_tcs, null, msg_item, &reply_calls);
 
         const tail = wire.read(&buf);
         try testing.expect(std.mem.indexOf(u8, tail, "\"type\":\"response.output_item.added\",\"output_index\":0") == null);
@@ -4624,7 +4622,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         try wire.init();
         defer wire.deinit();
         var seq_num: u64 = 0;
-        var rs = reply_stream.ReplyStream.init(.{
+        var rs = try reply_stream.ReplyStream.init(a, .{
             .reading = .text,
             .prompt_opened_think = false,
             .enable_thinking = false,
@@ -4644,7 +4642,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         try testing.expectEqual(@as(u32, 0), sink.call_item_index);
         try sink.emitEvents(try rs.pushChunk(a, null, "]}</tool_call><think>late</think><tool_call>{\"name\":\"lookup\",\"arguments\":{\"id\":2}}</tool_call>", false));
 
-        var ended = try reply_mod.settle(a, .{ .text = rs.raw_text.items, .source = .{ .gated = null }, .finish_reason = "stop", .finish_details = null }, .{
+        var ended = try reply_mod.settle(a, .{ .text = rs.rawText(), .source = .{ .gated = null }, .finish_reason = "stop", .finish_details = null }, .{
             .reading = .text,
             .stops = &.{},
             .normalize = true,
@@ -4666,7 +4664,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         }
         try expectError(
             error.OpenedCallMoved,
-            emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, split.reasoning_content, null, reply_calls),
+            emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, rs.toolStream(), &out_buf, &emitted_tcs, split.reasoning_content, null, reply_calls),
         );
     }
 }
@@ -5516,9 +5514,9 @@ test "Responses WebSocket admits each turn independently and keeps answering aft
 test "WS /v1/responses exits immediately with code=null and zero follow-up writes on start, mid-stream, finish, and error-turn WriteFailed" {
     const t = std.testing;
     const a = t.allocator;
-    const prev_limit = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 25;
-    defer http_conn.send_limit_ms = prev_limit;
+    const prev_limit = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 25;
+    defer http_conn.sendLimitMsPtr().* = prev_limit;
 
     // 0. wsEndOf maps error.WriteFailed directly to code=null (no close frame attempt).
     var reason_buf: [123]u8 = undefined;
@@ -5686,7 +5684,7 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
 
         try t.expectEqual(false, watch.fired.load(.acquire));
         try t.expectEqual(@as(?u16, null), end.code);
-        try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+        try t.expectEqualStrings("SendTimedOut", conn.write_state.errorName() orelse "");
         if (scenario == .mid_stream_timeout) try t.expectEqual(true, driver.observed_cancel.load(.acquire));
 
         var wire_buf = std.ArrayList(u8).empty;

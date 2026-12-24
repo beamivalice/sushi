@@ -6,6 +6,7 @@ const json_grammar = @import("json_grammar.zig");
 const json_schema = @import("json_schema.zig");
 const token_mask = @import("token_mask.zig");
 const rp_mod = @import("../reasoning_protocol.zig");
+const abi = @import("../text_chat_abi.zig");
 
 /// Grammar-constrained sampling state. The caller owns `grammar`, `token_bytes`,
 /// and `mask_buf`; the generator only reads them. `mask_buf.len` must equal
@@ -53,9 +54,7 @@ pub fn payloadRouted(constraint: ?*const Constraint) bool {
 /// A forced recovery must leave room for the whole remaining transition AND
 /// at least one constrained answer token. At the ordinary completion cap the
 /// caller keeps the existing length-stop behavior — no reserve is created.
-pub fn forcedBoundaryCanContinue(completion_tokens: u32, max_tokens: u32, transition_tokens: usize) bool {
-    return @as(u64, completion_tokens) +| @as(u64, transition_tokens) +| 1 <= max_tokens;
-}
+pub const forcedBoundaryCanContinue = abi.forcedBoundaryCanContinue;
 
 /// RAII bundle for grammar-constrained sampling. Owns the parsed schema,
 /// grammar state machine, and per-step mask buffer. The embedded `Constraint`
@@ -135,141 +134,9 @@ pub const SchemaConstraint = struct {
 /// For `required` the name follows as one of `names`, the model choosing among
 /// the ids that continue one. Handler-owned like `ThinkBound`; every successor
 /// decision consults `decide`, which reads the published tokens incrementally.
-pub const CallForce = struct {
-    /// Separator ids, then the call's; `call_at` indexes the call, which alone
-    /// is committed when whitespace already follows the closer.
-    forced: []const u32,
-    call_at: usize,
-    closer_id: ?u32,
-    /// Committed at token 0 in `.open`, where the template leaves the think
-    /// opener to the model.
-    opener: [1]u32 = .{0},
-    phase: Phase,
-    /// The token before the next position: the last prompt id until one is published.
-    last: u32,
-    /// Each declared function's name and closing delimiter as ids; empty when
-    /// `forced` already names the function.
-    names: []const []const u32 = &.{},
-    /// The storage `names` slice into, when allocated.
-    names_flat: []const u32 = &.{},
-    /// Scratch for a branch's choices, at least `names.len` long.
-    choice_buf: []u32 = &.{},
-    name_from: ?usize = null,
-    cursor: usize = 0,
-    queue: []const u32 = &.{},
+pub const CallForce = abi.CallForce;
 
-    pub const Phase = enum { open, thinking, answer, name, done };
-    pub const Decision = union(enum) { sample, force: u32, choose: []const u32 };
-
-    pub fn pending(self: *const CallForce) bool {
-        return self.phase != .done or self.queue.len > 0;
-    }
-
-    /// What the next position must be.
-    pub fn decide(self: *CallForce, published: []const u32) Decision {
-        while (self.cursor < published.len) : (self.cursor += 1) {
-            const id = published[self.cursor];
-            if (self.phase == .thinking and self.closer_id != null and id == self.closer_id.?) self.phase = .answer;
-            self.last = id;
-        }
-        if (self.queue.len == 0) switch (self.phase) {
-            .open => {
-                self.queue = &self.opener;
-                self.phase = .thinking;
-            },
-            .answer => {
-                const after_closer = self.closer_id != null and self.last == self.closer_id.?;
-                self.queue = if (after_closer) self.forced else self.forced[self.call_at..];
-                self.phase = if (self.names.len > 0) .name else .done;
-            },
-            .name => return self.nextNameToken(published),
-            .thinking, .done => return .sample,
-        };
-        if (self.queue.len == 0) return if (self.phase == .name) self.nextNameToken(published) else .sample;
-        const id = self.queue[0];
-        self.queue = self.queue[1..];
-        return .{ .force = id };
-    }
-
-    fn nextNameToken(self: *CallForce, published: []const u32) Decision {
-        const from = self.name_from orelse published.len;
-        self.name_from = from;
-        const typed = published[from..];
-        var n: usize = 0;
-        var complete = false;
-        for (self.names) |name| {
-            if (name.len < typed.len or !std.mem.eql(u32, name[0..typed.len], typed)) continue;
-            if (name.len == typed.len) {
-                complete = true;
-                break;
-            }
-            if (std.mem.indexOfScalar(u32, self.choice_buf[0..n], name[typed.len]) == null) {
-                self.choice_buf[n] = name[typed.len];
-                n += 1;
-            }
-        }
-        if (!complete and n == 1) return .{ .force = self.choice_buf[0] };
-        if (!complete and n > 1) return .{ .choose = self.choice_buf[0..n] };
-        self.phase = .done;
-        return .sample;
-    }
-
-    /// Frees what `server.armCallForce` allocated.
-    pub fn deinit(self: *CallForce, allocator: std.mem.Allocator) void {
-        allocator.free(self.forced);
-        allocator.free(self.names_flat);
-        allocator.free(self.names);
-        allocator.free(self.choice_buf);
-    }
-};
-
-/// A thinking budget enforced while decoding: once `budget` tokens have been
-/// generated inside the think block, `forced` (an early-stop sentence, the
-/// pack's atomic closer, a separator) is committed through the model and the
-/// answer follows. Markers are single token ids, so only packs whose think
-/// tags are atomic tokens can be bound; `observe` walks the generated ids
-/// incrementally and `due` asks whether the tail is an open block at budget.
-pub const ThinkBound = struct {
-    budget: u32,
-    opener_id: ?u32,
-    closer_id: u32,
-    forced: []const u32,
-    in_think: bool,
-    count: u32 = 0,
-    cursor: usize = 0,
-    fired: bool = false,
-
-    pub fn observe(self: *ThinkBound, ids: []const u32) void {
-        while (self.cursor < ids.len) : (self.cursor += 1) {
-            const id = ids[self.cursor];
-            if (id == self.closer_id) {
-                self.in_think = false;
-            } else if (self.opener_id != null and id == self.opener_id.?) {
-                self.in_think = true;
-                self.count = 0;
-            } else if (self.in_think) {
-                self.count += 1;
-            }
-        }
-    }
-
-    pub fn due(self: *const ThinkBound) bool {
-        return !self.fired and self.in_think and self.count >= self.budget;
-    }
-
-    /// Pure side-effect-free check of whether `due()` would hold after observing `ids` (used by hosted eligibility).
-    pub fn wouldBeDue(self: *const ThinkBound, ids: []const u32) bool {
-        var copy = self.*;
-        copy.observe(ids);
-        return copy.due();
-    }
-
-    /// Thought tokens left before the bound is due; null once it cannot fire. `observe` first.
-    pub fn room(self: *const ThinkBound) ?u32 {
-        if (self.fired or !self.in_think) return null;
-        return self.budget -| self.count;
-    }
-};
+pub const ThinkBound = abi.ThinkBound;
 
 const testing = std.testing;
 

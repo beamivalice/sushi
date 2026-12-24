@@ -5,7 +5,7 @@ const bills = @import("root.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
 const bills_machine = @import("machine.zig");
-const chat_mod = @import("../chat.zig");
+const chat_mod = @import("../text_chat.zig").chat;
 const launch_state = @import("../runtime_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
@@ -158,14 +158,14 @@ test "GPU memory readings count a mapping the engine wraps as active, and a pass
     Region.span = .{ @intFromPtr(mapped), len };
     try core.sync();
     if (core.stats().mapped_bytes != 0) return error.SkipZigTest;
-    const idle = metal.touches;
+    const idle = metal.touchesCount();
     core.touch();
-    try testing.expectEqual(idle, metal.touches);
+    try testing.expectEqual(idle, metal.touchesCount());
     const before = gpu_mem.activeBytes();
     const t = try core.wrapMapped(@ptrCast(mapped), .uint8, &.{@intCast(len)}, &Region.span, Region.release);
     try testing.expectEqual(before + len, gpu_mem.activeBytes());
     core.touch();
-    try testing.expectEqual(idle + 1, metal.touches);
+    try testing.expectEqual(idle + 1, metal.touchesCount());
     core.release(t);
     try core.sync();
     try testing.expectEqual(before, gpu_mem.activeBytes());
@@ -996,7 +996,7 @@ test "static bill: HotPrefixCache RAM entries are billed as parked and evicted o
     const static_bill = @import("static_bill.zig");
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
@@ -1085,8 +1085,8 @@ test "static bill: the SSD tier's held points are the load's host line, never `.
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
-    const pc = @import("../prefix_cache.zig");
+    const kv_disk_cache = @import("../kv_disk_client.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
@@ -1166,7 +1166,7 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
@@ -1252,7 +1252,7 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const status = @import("../status.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
@@ -1374,7 +1374,7 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dsv41_bill = @import("../dsv41/dsv41_bill.zig");
     const dsv41_config = @import("../dsv41/dsv41_config.zig");
     const control_plane = @import("../scheduler/control_plane.zig");
@@ -1384,17 +1384,17 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
 
     const saved_cp_max = server_state.shared().ssm_checkpoint_max;
     const saved_cp_stride = server_state.shared().ssm_checkpoint_stride;
-    const saved_wt = pc.disk_write_through_override;
+    const saved_wt = pc.shared().disk_write_through_override;
     const saved_alarms = static_bill.over_park_alarms_for_test;
     defer {
         server_state.shared().ssm_checkpoint_max = saved_cp_max;
         server_state.shared().ssm_checkpoint_stride = saved_cp_stride;
-        pc.disk_write_through_override = saved_wt;
+        pc.shared().disk_write_through_override = saved_wt;
         static_bill.over_park_alarms_for_test = saved_alarms;
         _ = forward_refusal.take();
     }
     server_state.shared().ssm_checkpoint_stride = 4096;
-    pc.disk_write_through_override = false;
+    pc.shared().disk_write_through_override = false;
 
     const Scenario = struct { disk_on: bool, cp_max: u32 };
     const scenarios = [_]Scenario{

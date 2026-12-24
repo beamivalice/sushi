@@ -5,11 +5,11 @@
 //! into the same projection kernels as the resident banks.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const bias_auto_mod = @import("../expert_stream/bias_auto.zig");
-const cache_mod = @import("../expert_stream/cache.zig");
-const expert_plan = @import("../expert_plan.zig");
+const bias_auto_mod = @import("../expert_stream_types.zig").bias_auto;
+const cache_mod = @import("../expert_stream_types.zig");
+const expert_plan = @import("../expert_plan_types.zig");
 const expert_usage = @import("../expert_usage.zig");
-const expert_io = @import("../expert_io.zig");
+const expert_io = @import("../expert_io_types.zig");
 const expert_stats = @import("../expert_stats.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");

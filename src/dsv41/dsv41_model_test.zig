@@ -1475,8 +1475,9 @@ test "dsv41 Engram: each table keeps a row cache of exactly the bytes the load b
     }
     try testing.expect(held > 0);
     const store = @import("../engram_store_types.zig");
+    const status = @import("../status.zig");
     const plan = store.hostPlanWith(m.cfg.engram, 0, .{});
-    try testing.expectEqual(store.cache_rows, plan.cache_rows_per_table);
+    try testing.expectEqual(store.autoDefaultsForMem(status.getTotalMemBytes()).cache_rows, plan.cache_rows_per_table);
     try testing.expectEqual(@as(u64, 0), plan.scale_bytes);
     try testing.expectEqual(plan.totalBytes(), held);
 }
@@ -1671,6 +1672,28 @@ fn maxRelErr(got: []const f32, want: []const f32) f64 {
     return worst / peak;
 }
 
+/// Exact 1-ULP step of a finite BF16 value widened to f32.
+fn bf16Ulp(v: f32) f32 {
+    const a = @abs(v);
+    const bits: u32 = @bitCast(a);
+    return @as(f32, @bitCast(bits + 0x10000)) - a;
+}
+
+/// Only P rounds to half in NVFP4 `unpack_f16` NAX (`MODE == 2`): normalized error is bounded by
+/// half a half-ULP times `peak(|V|)` plus `attn_nax_bar`, plus 1 BF16 ULP when outputs round to BF16.
+fn expectNvfp4Pv(got: []const f32, ref: []const f32, window: []const f32, comp: []const f32, bf16_out: bool) !void {
+    var peak: f32 = 0;
+    for (window) |v| peak = @max(peak, @abs(v));
+    for (comp) |v| peak = @max(peak, @abs(v));
+    const pv_bound = peak * @as(f32, @floatCast(1.0 / 2048.0 + kernels.attn_nax_bar));
+    try testing.expectEqual(ref.len, got.len);
+    for (got, ref) |g, r| {
+        try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+        const tol = if (bf16_out) pv_bound + bf16Ulp(@max(@abs(g), @abs(r))) else pv_bound;
+        try testing.expectApproxEqAbs(r, g, tol);
+    }
+}
+
 /// How far the fused kernel's error, relative to the peak, may sit above the composed core's, in f32 ulps: the
 /// two accumulate the same sums in another order.
 const NO_WORSE_F32_ULPS = 128;
@@ -1751,7 +1774,8 @@ test "dsv41 packed picks: the fused kernel reading the picked rows packed gives 
         defer rows.deinit();
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
         var heads_a: [2][2]?A = .{ .{ null, null }, .{ null, null } };
-        var batch: [4]A = undefined;
+        var gathered_nax_a: ?A = null;
+        var batch: [7]A = undefined;
         var nb: usize = 0;
         for ([_]bool{ false, true }, 0..) |nax, ni| {
             if (nax and !kernels.attnNaxFits(c.H, c.hd)) continue;
@@ -1763,13 +1787,41 @@ test "dsv41 packed picks: the fused kernel reading the picked rows packed gives 
                 batch[nb] = h;
                 nb += 1;
             }
+            if (nax) {
+                const n_ids = c.L * c.K;
+                const flat_idx = try sc.reshape(try sc.maximum(d.topk, try sc.i(0)), &.{ci(n_ids)});
+                const g_codes = try sc.take(rows.buf.array, flat_idx, 0);
+                const g_scales = try sc.take(rows.sbuf.array, flat_idx, 0);
+                const seq = try sc.reshape(try sc.arange(0, n_ids), &.{ ci(c.L), ci(c.K) });
+                const g_ids = try sc.where(try sc.ge(d.topk, try sc.i(0)), seq, d.topk);
+                const gh = try sc.astype(try kernels.attnFusedPacked(&sc, d.sink, d.q, d.keys, c.wp, c.window, g_codes, g_scales, .fp4_e4m3, 16, g_ids, scale, .bfloat16, null, true), .float32);
+                gathered_nax_a = gh;
+                batch[nb] = gh;
+                nb += 1;
+            }
         }
+        const keys_f32_a = try sc.astype(d.keys, .float32);
+        const vals_f32_a = try sc.astype(try rows.rows(&sc, c.nc), .float32);
+        batch[nb] = keys_f32_a;
+        nb += 1;
+        batch[nb] = vals_f32_a;
+        nb += 1;
         try evalBatch(batch[0..nb]);
+        const keys_f32 = try sc_mod.hostF32(keys_f32_a);
+        const vals_f32 = try sc_mod.hostF32(vals_f32_a);
         for ([_]bool{ false, true }, 0..) |nax, ni| {
             const h0 = heads_a[ni][0] orelse continue;
             const h1 = heads_a[ni][1].?;
             errdefer std.debug.print("case {d} nax {}\n", .{ ci_, nax });
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try sc_mod.hostF32(h0)), std.mem.sliceAsBytes(try sc_mod.hostF32(h1)));
+            if (!nax) {
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try sc_mod.hostF32(h0)), std.mem.sliceAsBytes(try sc_mod.hostF32(h1)));
+            } else {
+                // Packed NAX (`unpack_f16`) runs 1-pass half P vs unpacked 2-pass bfloat NAX:
+                // indexed vs gathered packed NVFP4 stays byte-identical, and packed vs unpacked stays within half-P + 1 BF16 ULP.
+                const packed_f = try sc_mod.hostF32(h1);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(packed_f), std.mem.sliceAsBytes(try sc_mod.hostF32(gathered_nax_a.?)));
+                try expectNvfp4Pv(packed_f, try sc_mod.hostF32(h0), keys_f32, vals_f32, true);
+            }
         }
     }
 }
@@ -3021,7 +3073,7 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
             if (kind != .q_lora) return error.UnexpectedTap;
             const dst: *A = @ptrCast(@alignCast(ctx));
             dst.* = w_mod.handle(value);
-            return error.QueryCaptured;
+            return error.Captured;
         }
         fn unexpected(_: *anyopaque, _: usize, _: A, _: A) !void {
             return error.UnexpectedTap;
@@ -3041,8 +3093,8 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
     var verified: [8]A = undefined;
     for (&verified, 9..) |*result, width| {
         var capture = none;
-        m.tap = .{ .ctx = &capture, .input = Capture.query, .routes = Capture.unexpected, .expert_act = Capture.unexpected };
-        try expectError(error.QueryCaptured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
+        m.tap = dsv41_model.Tap.init(&capture, Capture.query, Capture.unexpected, Capture.unexpected);
+        try expectError(error.Captured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
         result.* = try sc.keep(capture);
     }
     m.tap = null;
@@ -3124,9 +3176,9 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     mla.shared().attn_full_span_override = false;
     defer mla.shared().attn_full_span_override = saved_full_span;
     try core.sync();
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
     core.resetKernelProfile();
     defer core.resetKernelProfile();
     _ = try attention(&sc, m.attnCtx(), &st, 0, h, 0, &sh, 16, null);
@@ -3165,9 +3217,9 @@ test "dsv41 grouped prefill heads reach the projection without a span join" {
         var sh = try Shared.init(testing.allocator, 3);
         defer sh.deinit(testing.allocator);
         try core.sync();
-        const old_prof = core.kernel_prof_hook;
-        core.kernel_prof_hook = true;
-        defer core.kernel_prof_hook = old_prof;
+        const old_prof = core.testPtrs().kernel_prof_hook.*;
+        core.testPtrs().kernel_prof_hook.* = true;
+        defer core.testPtrs().kernel_prof_hook.* = old_prof;
         core.resetKernelProfile();
         defer core.resetKernelProfile();
         out.* = try attention(&sc, m.attnCtx(), &st, 0, h, 0, &sh, span, null);
@@ -3196,27 +3248,39 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     defer _ = mlx.mlx_stream_free(cpu);
     var cs = Scope.plain(testing.allocator, cpu);
     defer cs.deinit();
-    const c = AttnCase{ .L = 17, .wp = 5, .K = 65, .nc = 53 };
-    const d = try attnCaseData(&sc, c, 0xa540);
-    var ids: [c.L * c.K]i32 = undefined;
-    for (&ids, 0..) |*id, i| {
-        const k = i % c.K;
-        id.* = if ((k >= 9 and k < 46) or k % 7 == 0) -1 else @intCast((11 * i + 5) % c.nc);
-    }
-    const topk = try sc.ints(&ids, &.{ c.L, c.K });
-    var rows = try packedStore(&sc, d.comp);
-    defer rows.deinit();
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
-    const values = try rows.rows(&sc, c.nc);
-    const truth = blk: {
-        const exact = mlx.engine.exactF32();
-        defer exact.end();
-        break :blk try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+    const cases = [_]struct { K: usize, mask_lo: usize, mask_hi: usize, seed: u64 }{
+        .{ .K = 65, .mask_lo = 9, .mask_hi = 46, .seed = 0xa540 },
+        .{ .K = 97, .mask_lo = 32, .mask_hi = 64, .seed = 0xa541 },
     };
-    const actual = try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, try packedPicks(&sc, &rows, topk, true), scale, .float32, null, true);
-    const err = maxRelErr(try sc_mod.hostF32(actual), truth);
-    errdefer std.debug.print("relative error {e}\n", .{err});
-    try testing.expect(err < kernels.attn_nax_bar);
+    for (cases) |tc| {
+        const c = AttnCase{ .L = 17, .wp = 5, .K = tc.K, .nc = 53 };
+        const d = try attnCaseData(&sc, c, tc.seed);
+        const ids = try sc.a.alloc(i32, c.L * c.K);
+        defer sc.a.free(ids);
+        for (ids, 0..) |*id, i| {
+            const k = i % c.K;
+            id.* = if ((k >= tc.mask_lo and k < tc.mask_hi) or k % 7 == 0) -1 else @intCast((11 * i + 5) % c.nc);
+        }
+        const topk = try sc.ints(ids, &.{ ci(c.L), ci(c.K) });
+        var rows = try packedStore(&sc, d.comp);
+        defer rows.deinit();
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
+        const values = try rows.rows(&sc, c.nc);
+        const truth = blk: {
+            const exact = mlx.engine.exactF32();
+            defer exact.end();
+            break :blk try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+        };
+        const actual = try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, try packedPicks(&sc, &rows, topk, true), scale, .float32, null, true);
+        const actual_f32 = try sc_mod.hostF32(actual);
+        const keys_f32 = try sc_mod.hostF32(try sc.astype(d.keys, .float32));
+        const vals_f32 = try sc_mod.hostF32(try sc.astype(values, .float32));
+        const err = maxRelErr(actual_f32, truth);
+        errdefer std.debug.print("K={d} relative error {e}\n", .{ tc.K, err });
+        // Packed NAX (`unpack_f16`, MODE == 2) rounds P to half (<= peak(|V|)/2048 + attn_nax_bar).
+        try expectNvfp4Pv(actual_f32, truth, keys_f32, vals_f32, false);
+        try testing.expect(err < 1e-3);
+    }
 }
 
 test "dsv41 Shared caches unpacked compressed picks per span and invalidates cleanly" {
@@ -3458,8 +3522,8 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
     try dec.requireTable();
     defer exl3.kernels.setDecodeParams(.mul1);
     defer {
-        exl3.project_rows.nax_force = null;
-        exl3.project_rows.nax_geom_force = null;
+        exl3.project_rows.naxForcePtr().* = null;
+        exl3.project_rows.naxGeomForcePtr().* = null;
     }
 
     var sc = Scope.plain(alloc, s);
@@ -3530,8 +3594,8 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
 
     for (arms, 0..) |arm, arm_idx| {
         if (arm.nax_only and !mlx.engine.matrixUnits()) continue;
-        exl3.project_rows.nax_force = arm.nax_force;
-        exl3.project_rows.nax_geom_force = arm.geom_force;
+        exl3.project_rows.naxForcePtr().* = arm.nax_force;
+        exl3.project_rows.naxGeomForcePtr().* = arm.geom_force;
         for (arm.rows_list) |L| {
             const g = exl3.project_rows.columnRowsGeometry(tp4_in, tp4_out, L, 80, rows_mode);
             try testing.expectEqual(arm.expect_nax, g.nax);
@@ -3569,8 +3633,8 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
     }
 
     // L=17 exceeds ROWS_NAX_BF16_MAX (16); column-sliced linearRope must return null (falls back cleanly to linearWith + ropeTail).
-    exl3.project_rows.nax_force = null;
-    exl3.project_rows.nax_geom_force = null;
+    exl3.project_rows.naxForcePtr().* = null;
+    exl3.project_rows.naxGeomForcePtr().* = null;
     var pos17_vals: [17]i32 = undefined;
     for (0..17) |i| pos17_vals[i] = @intCast(300 + i);
     const pos17 = try sc.ints(&pos17_vals, &.{17});
@@ -3977,7 +4041,7 @@ test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState 
     // When pipeDrain fails, abortVerifyReq must fall back cleanly to resetState without UB or leaks.
     try beginVerifyReq(m, &req, 2);
     req.state.?.n = 5;
-    m.drain_fault = error.OutOfMemory;
+    m.drain_fault = .out_of_memory;
     defer m.drain_fault = null;
     abortVerifyReq(m, &req);
     try testing.expect(req.state == null);
@@ -4087,7 +4151,7 @@ test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and fa
     var req0: Request = .{ .model = m };
     defer req0.deinit();
     req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
-    m.drain_fault = error.OutOfMemory;
+    m.drain_fault = .out_of_memory;
     defer m.drain_fault = null;
     req0.dropState();
     m.drain_fault = null;
@@ -4410,9 +4474,9 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
     try testing.expect(!tp.isFollower());
     try testing.expect(m.vocabSharded());
 
-    const prev_dry_makes = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = prev_dry_makes;
+    const prev_dry_makes = core.testPtrs().dry_makes.*;
+    core.testPtrs().dry_makes.* = true;
+    defer core.testPtrs().dry_makes.* = prev_dry_makes;
 
     var driver: plan.Driver = .{ .gpa = testing.allocator };
     defer driver.deinit();
@@ -4897,7 +4961,7 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn layerResident(_: *anyopaque, _: usize) bool {
+        fn layerResident(_: *anyopaque, _: usize) callconv(.c) bool {
             return false;
         }
     };

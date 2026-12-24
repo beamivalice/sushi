@@ -2,13 +2,15 @@
 //! selection, debug body logging, and error envelopes. Connection I/O and
 //! response writers live in `http_conn.zig`, and JSON escaping lives in
 //! `json_text.zig`; no request is interpreted here.
+const default_port_mod = @import("default_port.zig");
 const json_text = @import("text/json_text.zig");
 const instr = @import("metrics.zig");
 const log = @import("log.zig");
-const server_state = @import("server_state.zig");
 const std = @import("std");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
+
+pub const default_host: []const u8 = "127.0.0.1";
 
 /// Thin re-export for callers outside the HTTP surface (e.g. `prefix_cache_admin.zig`).
 pub const jsonEscape = json_text.jsonEscape;
@@ -33,7 +35,7 @@ pub const BindConfig = struct {
 /// `settings_port` is the settings file's `server.port` or the built-in default: `--port` wins over both.
 pub fn resolveBind(host_flag: ?[]const u8, port_flag: ?u16, settings_port: u16) BindConfig {
     return .{
-        .host = host_flag orelse server_state.default_host,
+        .host = host_flag orelse default_host,
         .port = port_flag orelse settings_port,
     };
 }
@@ -71,6 +73,10 @@ pub fn startupRefusal(err: anyerror, host: []const u8, port: u16, buf: []u8) ?[]
 pub fn chatPageUrl(buf: []u8, host: []const u8, port: u16) []const u8 {
     const shown = if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host;
     return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ shown, port }) catch "http://127.0.0.1/";
+}
+
+pub fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "localhost") or std.mem.startsWith(u8, host, "127.");
 }
 
 pub fn originMatches(origin: []const u8, host: []const u8, port: u16) bool {
@@ -466,20 +472,20 @@ test "debug body log bounds BINARY but never truncates text (multipart PNG class
 test "resolveBind: the port is the flag's, else the settings file's, else 12345" {
     try std.testing.expectEqual(@as(u16, 8080), resolveBind(null, null, 8080).port);
     try std.testing.expectEqual(@as(u16, 23817), resolveBind(null, 23817, 8080).port);
-    try std.testing.expectEqual(server_state.default_port, resolveBind(null, null, server_state.default_port).port);
+    try std.testing.expectEqual(default_port_mod.port, resolveBind(null, null, default_port_mod.port).port);
 }
 
 test "resolveBind: no flags bind 127.0.0.1:12345" {
-    const d = resolveBind(null, null, server_state.default_port);
+    const d = resolveBind(null, null, default_port_mod.port);
     try std.testing.expectEqualStrings("127.0.0.1", d.host);
     try std.testing.expectEqual(@as(u16, 12345), d.port);
-    const e = resolveBind("0.0.0.0", 23817, server_state.default_port);
+    const e = resolveBind("0.0.0.0", 23817, default_port_mod.port);
     try std.testing.expectEqualStrings("0.0.0.0", e.host);
     try std.testing.expectEqual(@as(u16, 23817), e.port);
-    const p = resolveBind(null, 23817, server_state.default_port);
+    const p = resolveBind(null, 23817, default_port_mod.port);
     try std.testing.expectEqualStrings("127.0.0.1", p.host);
     try std.testing.expectEqual(@as(u16, 23817), p.port);
-    const h = resolveBind("192.168.7.9", null, server_state.default_port);
+    const h = resolveBind("192.168.7.9", null, default_port_mod.port);
     try std.testing.expectEqualStrings("192.168.7.9", h.host);
     try std.testing.expectEqual(@as(u16, 12345), h.port);
 }

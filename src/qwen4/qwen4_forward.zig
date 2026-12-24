@@ -3,7 +3,7 @@
 //! `qwen4_attn`, `qwen4_moe`, `qwen4_mtp`, `qwen4_hc`, `qwen4_gdn`, `qwen4_qsa*`).
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const sushi_trellis = @import("sushi_trellis");
 const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -18,7 +18,7 @@ const plan_api = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const api = @import("../tensor/api.zig");
 const qwen4_common = @import("qwen4_common.zig");
-const qwen4_attn = @import("qwen4_attn.zig");
+const qwen4_attn = @import("qwen4_attn_call.zig");
 const qwen4_offload = @import("qwen4_offload.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
@@ -29,8 +29,8 @@ const qwen4_plan = @import("qwen4_plan_exec.zig");
 const qwen4_store = @import("qwen4_store.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
-const qwen4_qsa = @import("qwen4_qsa.zig");
-const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+const qwen4_qsa = qwen4_attn;
+const qwen4_qsa_select = qwen4_attn;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const loop_spec = @import("../loop_spec.zig");
 
@@ -72,9 +72,9 @@ const verifyLmHeadProjection = qwen4_common.verifyLmHeadProjection;
 
 const attnDecodeRows = qwen4_attn.attnDecodeRows;
 const attnVerifyRows = qwen4_attn.attnVerifyRows;
-const gatedDeltaNet = qwen4_attn.gatedDeltaNet;
-const gdnDecodeRows = qwen4_attn.gdnDecodeRows;
-const gdnVerifyRows = qwen4_attn.gdnVerifyRows;
+const gatedDeltaNet = qwen4_gdn.gatedDeltaNet;
+const gdnDecodeRows = qwen4_gdn.gdnDecodeRows;
+const gdnVerifyRows = qwen4_gdn.gdnVerifyRows;
 const qwen4AttnWith = qwen4_attn.qwen4AttnWith;
 
 const DeferredQwenMoe = qwen4_moe.DeferredQwenMoe;
@@ -492,10 +492,11 @@ fn verifyRowsJoinedMixed(
     } = .{};
     defer projections.deinit();
 
-    if (trellis and !try qwen4_attn.projectJoinedStack(self, kind, joined, w, &projections)) return null;
+    const loop_active = if (qwen4_state.ofConst(self).loop) |lp| lp.isActive() else false;
+    if (trellis and !try qwen4_common.projectJoinedStackWith(self, kind, joined, w, &projections, loop_active)) return null;
     if (kind == .gdn and w.ab != .absent) {
         const ab_opt: ?mlx.mlx_array = switch (w.ab) {
-            .trellis => try qwen4_attn.projectJoinedTrellis(self, joined, &w.ab),
+            .trellis => try qwen4_common.projectJoinedTrellisWith(self, joined, &w.ab, loop_active),
             .affine => |a| try decodeRowsProjection(self.s, joined, a.w, a.s, a.b, ones[0..total_u]),
             else => null,
         };
@@ -511,7 +512,7 @@ fn verifyRowsJoinedMixed(
     }) |name| {
         if (@field(projections, name).ctx == null) {
             @field(projections, name) = switch (@field(w, name)) {
-                .trellis => try qwen4_attn.projectJoinedTrellis(self, joined, &@field(w, name)),
+                .trellis => try qwen4_common.projectJoinedTrellisWith(self, joined, &@field(w, name), loop_active),
                 .affine => |a| (try decodeRowsProjection(self.s, joined, a.w, a.s, a.b, ones[0..total_u])) orelse return null,
                 else => return null,
             };
@@ -571,7 +572,7 @@ fn verifyRowsJoinedMixed(
     const joined_flat = try concatAxis1(self.s, flat[0..inputs.len]);
     defer _ = mlx.mlx_array_free(joined_flat);
     var projected: ?mlx.mlx_array = switch (out.*) {
-        .trellis => try qwen4_attn.projectJoinedTrellis(self, joined_flat, out),
+        .trellis => try qwen4_common.projectJoinedTrellisWith(self, joined_flat, out, loop_active),
         .affine => |a| try decodeRowsProjection(self.s, joined_flat, a.w, a.s, a.b, ones[0..total_u]),
         else => null,
     };
@@ -606,11 +607,11 @@ fn verifyRowsJoinedMixed(
         built += 1;
         offset += widths[i];
     }
-    if (trellis) qwen4_common.trellis_rows_joined +%= 1;
+    if (trellis) qwen4_common.shared().trellis_rows_joined +%= 1;
     switch (kind) {
         .attention => {
-            qwen4_common.mtp_verify_attn_rows_calls +%= 1;
-            if (projected != null) qwen4_common.mtp_verify_attn_output_calls +%= 1;
+            qwen4_common.shared().mtp_verify_attn_rows_calls +%= 1;
+            if (projected != null) qwen4_common.shared().mtp_verify_attn_output_calls +%= 1;
         },
         .gdn => {
             qwen4_common.mtp_verify_gdn_rows_calls +%= 1;
@@ -633,7 +634,7 @@ pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, 
     {
         return false;
     }
-    if (qwen4_common.qwen4_trace != null or diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) return false;
+    if (qwen4_common.shared().qwen4_trace != null or diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) return false;
     // The grouped verify reads resident expert banks; a streamed trunk has none.
     if (self.expert_stream != null) return false;
     const si = qwen4Standin();
@@ -960,7 +961,7 @@ pub fn forwardQwen4VerifyRows(
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             const joined_logits_opt: ?mlx.mlx_array = if (self.head.linear == .trellis and self.head.s.ctx != null) blk: {
                 if (sushi_trellis.trunk.gemmRows(@intCast(lmhead_total), self.wideRows())) break :blk null;
-                if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= @intCast(lmhead_total);
+                if (comptime build_options.test_seams) trunk_mod.headRowsForTestPtr().* +%= @intCast(lmhead_total);
                 const joined_was = sushi_trellis.trunk.joinedRows(true);
                 defer _ = sushi_trellis.trunk.joinedRows(joined_was);
                 break :blk try self.qmatmulJoinedTrellis(joined, &self.head.linear);
@@ -1260,7 +1261,7 @@ pub fn forwardQwen4DecodeRows(
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             if (self.head.linear == .trellis and self.head.s.ctx != null) {
                 if (!sushi_trellis.trunk.gemmRows(@intCast(n), self.wideRows())) {
-                    if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= n;
+                    if (comptime build_options.test_seams) trunk_mod.headRowsForTestPtr().* +%= n;
                     const joined_was = sushi_trellis.trunk.joinedRows(true);
                     defer _ = sushi_trellis.trunk.joinedRows(joined_was);
                     joined_logits = try self.qmatmulJoinedTrellis(joined, &self.head.linear);
@@ -1425,7 +1426,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const ladder = if (ctx.batch_slots != null) qwen4_state.ofConst(self).decode_async_ladder else self.decode_async_ladder;
 
         const defer_moe = loop_rt == null and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
-            !prof.timing and !prof.ops and !dt.on and !dumping and qwen4_common.qwen4_trace == null and ctx.capture_layers == null and
+            !prof.timing and !prof.ops and !dt.on and !dumping and qwen4_common.shared().qwen4_trace == null and ctx.capture_layers == null and
             @as(u16, @bitCast(qwen4Standin())) == 0 and !decodeProfileEnabled() and
             !diagEnvOnCached(&qwen4_common.expert_defer_sync_env, "SUSHI_EXPERT_DEFER_SYNC");
         var deferred: ?DeferredQwenMoe = null;
@@ -1491,7 +1492,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 break :blk_la lt;
             } else null;
             {
-                const pq_ok = !si.hc and trunk_mod.shared().linear_tap == null and qwen4_common.qwen4_trace == null;
+                const pq_ok = !si.hc and trunk_mod.shared().linear_tap == null and qwen4_common.shared().qwen4_trace == null;
                 const attn_plan: linear_mod.PreQuantPlan = if (pq_ok) switch (lw.attn) {
                     .linear => |*la| if (!si.gdn) qwen4_gdn.gdnInputPreQuantPlan(self, la, batch, seq_len, mlx.mlx_array_dtype(h)) else .none,
                     .full => |*fa| if (!si.attn) qwen4_attn.attnInputPreQuantPlan(self, fa, batch, seq_len, mlx.mlx_array_dtype(h)) else .none,
@@ -1528,11 +1529,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     };
                     defer _ = mlx.mlx_array_free(attn_out);
                     try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
-                    if (vi.pass == 0 and layer_idx == 3) if (qwen4_common.qwen4_trace) |tr| {
+                    if (vi.pass == 0 and layer_idx == 3) if (qwen4_common.shared().qwen4_trace) |tr| {
                         Qwen4Trace.set(&tr.attn3_input, pre.mixed);
                         Qwen4Trace.set(&tr.attn3_out, attn_out);
                     };
-                    if (vi.pass == 0 and layer_idx == 0) if (qwen4_common.qwen4_trace) |tr| {
+                    if (vi.pass == 0 and layer_idx == 0) if (qwen4_common.shared().qwen4_trace) |tr| {
                         Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
                         Qwen4Trace.set(&tr.inj_attn, pre.inj);
                         Qwen4Trace.set(&tr.attn_out, attn_out);
@@ -1547,7 +1548,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             }
 
             const dense_plan: linear_mod.PreQuantPlan = if (!si.hc and !si.mlp and lw.mlp == .dense and deferred == null and
-                trunk_mod.shared().linear_tap == null and qwen4_common.qwen4_trace == null and batch > 0 and seq_len > 0)
+                trunk_mod.shared().linear_tap == null and qwen4_common.shared().qwen4_trace == null and batch > 0 and seq_len > 0)
                 linear_mod.Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &lw.mlp.dense.gate, &lw.mlp.dense.up }, @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)), @intCast(cfg.hidden_size), mlx.mlx_array_dtype(h))
             else
                 .none;
@@ -1612,7 +1613,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     }
                 }
                 try prof.lap(mlp_out, .mlp);
-                if (vi.pass == 0 and layer_idx == 0) if (qwen4_common.qwen4_trace) |tr| {
+                if (vi.pass == 0 and layer_idx == 0) if (qwen4_common.shared().qwen4_trace) |tr| {
                     Qwen4Trace.set(&tr.mixed_mlp, pre2.mixed);
                     Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
                     Qwen4Trace.set(&tr.mlp_out, mlp_out);
@@ -1701,7 +1702,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
         var logits: mlx.mlx_array = blk_head: {
             if (!ctx.skip_lm_head and self.head.s.ctx != null and !ctx.argmax_only and
-                trunk_mod.shared().linear_tap == null and qwen4_common.qwen4_trace == null and batch > 0 and head_seq_len > 0)
+                trunk_mod.shared().linear_tap == null and qwen4_common.shared().qwen4_trace == null and batch > 0 and head_seq_len > 0)
             {
                 const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(head_seq_len));
                 const hidden: c_int = @intCast(cfg.hidden_size);
@@ -1713,7 +1714,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                         defer mix_pq.deinit();
                         _ = mlx.mlx_array_free(h);
                         h = .{ .ctx = null };
-                        if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= rows;
+                        if (comptime build_options.test_seams) trunk_mod.headRowsForTestPtr().* +%= rows;
                         const mixed_shape = [_]c_int{ batch, head_seq_len, hidden };
                         break :blk_head (try self.head.linear.applyPreQuant(lctx, mix_pq.qa.?, &mixed_shape)) orelse return error.PreQuantApplyFailed;
                     }

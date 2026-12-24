@@ -6,13 +6,28 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const shared_cell = @import("shared_cell.zig");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const xxh3 = @import("xxh3.zig");
 const prefix_vfs = @import("prefix/store.zig");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
-const trunk = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const prefix_aux_types = @import("arch/prefix_aux_types.zig");
+const trunk = struct {
+    pub const KVCache = kv_cache.KVCache;
+    pub const KVCacheEntry = kv_cache.KVCacheEntry;
+    pub const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+    pub const newEmptyKVEntry = kv_cache.newEmptyKVEntry;
+    pub const resetKVEntry = kv_cache.resetKVEntry;
+    pub const SSMCacheEntry = ssm_cache.SSMCacheEntry;
+    pub const SSMCacheEntrySnapshot = ssm_cache.SSMCacheEntrySnapshot;
+    pub const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+    pub const restoreSsmCheckpointWith = ssm_cache.restoreSsmCheckpointWith;
+    pub const ssmSnapshotDeinit = ssm_cache.ssmSnapshotDeinit;
+    pub const QsaHeadMarkSet = prefix_aux_types.QsaHeadMarkSet;
+};
 const mlx_pages = @import("tensor_pages.zig");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
@@ -22,6 +37,7 @@ const safetensors = @import("safetensors.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const types = @import("kv_disk_types.zig");
 const kv_disk_index = @import("kv_disk_index.zig");
+const err_name = @import("err_name.zig");
 
 const mod = @This();
 
@@ -32,7 +48,6 @@ const Match = types.Match;
 const HybridMatch = types.HybridMatch;
 const RingMatch = types.RingMatch;
 const SpecMeta = types.SpecMeta;
-const Growth = types.Growth;
 const specGrowth = types.specGrowth;
 const commonPrefixLen = types.commonPrefixLen;
 
@@ -41,13 +56,13 @@ const commonPrefixLen = types.commonPrefixLen;
 /// it over.
 pub const PointSink = struct {
     ctx: *anyopaque,
-    dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8,
+    dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) err_name.Result(?[]u8),
     /// Optional sink for unsegmented `.aux` tensors (e.g. Mistral 5 MTP handover `l0.aux`).
-    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 = null,
+    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: vt.Named) err_name.Result(?[]u8) = null,
     /// Optional alternate snapshot layer count accepted from the point file (e.g. DSV4.1 with vs without DSpark stages).
     alt_n_layers: ?usize = null,
     /// Optional metadata callback invoked once the point file's `layers` header is validated.
-    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) anyerror!void = null,
+    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) err_name.Result(void) = null,
 };
 
 /// A read's stream, and the handles a read makes without one (maps, vectors) on that stream's side until `end`. Every
@@ -99,7 +114,7 @@ pub const PointRead = struct {
             return error.DiskCacheSsmLayerMismatch;
         }
         r.file_layers = recorded;
-        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded);
+        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded).unwrap();
         const k = metaValue(pairs, "grown") orelse "0";
         r.grown = std.fmt.parseInt(u32, k, 10) catch return error.DiskCacheCorruptSsm;
     }
@@ -115,7 +130,7 @@ pub const PointRead = struct {
         if (std.mem.eql(u8, name, "aux")) {
             if (r.segment > 0) return error.DiskCacheCorruptSsm;
             const cb = r.sink.aux_dest orelse return error.DiskCacheCorruptSsm;
-            return cb(r.sink.ctx, li, t);
+            return cb(r.sink.ctx, li, t).unwrap();
         }
         const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
         // A growing array's rows past the segments sit in the point's own file (`encodePoint`); a fixed one is whole.
@@ -132,7 +147,7 @@ pub const PointRead = struct {
             const span_off = std.math.mul(usize, @as(usize, grown), r.span) catch return error.DiskCacheCorruptSsm;
             break :blk span_off / div;
         } else 0;
-        return r.sink.dest(r.sink.ctx, li, field, row, t);
+        return r.sink.dest(r.sink.ctx, li, field, row, t).unwrap();
     }
 };
 
@@ -148,6 +163,108 @@ pub const LoadedSpecSnap = struct {
 };
 
 /// False for a sidecar whose stamp is absent (written before stamps) or names other rows.
+fn kvKinds(quant: kv_quant.KVQuantConfig) []const []const u8 {
+    return switch (quant.scheme) {
+        .off => &.{ "k", "v" },
+        .sym_i8 => &.{ "k", "v", "ks", "vs" },
+        .affine => &.{ "k", "v", "ks", "kb", "vs", "vb" },
+    };
+}
+
+fn kvSlotPtrs(en: *trunk.KVCacheEntry, quant: kv_quant.KVQuantConfig) [6]*mlx_pages.InPlace {
+    return if (quant.scheme == .sym_i8)
+        .{ &en.keys, &en.values, &en.keys_scales, &en.values_scales, &en.keys_biases, &en.values_biases }
+    else
+        .{ &en.keys, &en.values, &en.keys_scales, &en.keys_biases, &en.values_scales, &en.values_biases };
+}
+
+const KvLayerCheck = struct {
+    k_dim: ?c_int = null,
+    v_dim: ?c_int = null,
+    k_sc_dt: ?mlx.mlx_dtype = null,
+    v_sc_dt: ?mlx.mlx_dtype = null,
+    row_marker: bool = false,
+};
+
+fn isRowMarkerTensor(allow_row_markers: bool, li: usize, shape0: c_int, shape1: c_int, width: c_int, dtype: mlx.mlx_dtype) bool {
+    return allow_row_markers and li == 0 and dtype == .uint8 and shape0 == 1 and shape1 == 1 and width == 1;
+}
+
+/// Validates a KV chunk tensor's dtype and width, allowing the legacy DSv4.1 layer-0 `[1, 1, n, 1]` `.uint8`
+/// row-marker sentinel (`dsv41_prefix.markRows`) strictly when `allow_row_markers` is set (checkpoint-only
+/// restores `restoreCheckpointInto*`/`endPoint` with SSM checkpoints), uniformly across all layer-0 `kinds`,
+/// with zero `li > 0` layers and zero extra/orphan tensors.
+fn validateKvChunkTensorLayout(
+    quant: kv_quant.KVQuantConfig,
+    allow_row_markers: bool,
+    li: usize,
+    ki: usize,
+    shape0: c_int,
+    shape1: c_int,
+    dtype: mlx.mlx_dtype,
+    width: c_int,
+    chk: *KvLayerCheck,
+    marker_only_layer0: *bool,
+) bool {
+    if (width <= 0) return false;
+    if (li > 0 and marker_only_layer0.*) return false;
+    if (ki == 0 and isRowMarkerTensor(allow_row_markers, li, shape0, shape1, width, dtype)) {
+        chk.row_marker = true;
+        marker_only_layer0.* = true;
+        return true;
+    }
+    if (chk.row_marker) {
+        return isRowMarkerTensor(allow_row_markers, li, shape0, shape1, width, dtype);
+    }
+    return validateKvTensorLayout(quant, ki, dtype, width, chk);
+}
+
+/// Validates a restored KV tensor's dtype and last-axis width against `quant`.
+/// Tracks unpacked head dimensions and affine scale dtypes per layer so scales/biases match.
+fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, dtype: mlx.mlx_dtype, width: c_int, chk: *KvLayerCheck) bool {
+    if (width <= 0) return false;
+    switch (quant.scheme) {
+        .off => return dtype == .bfloat16 or dtype == .float16 or dtype == .float32,
+        .sym_i8 => {
+            if (!std.meta.eql(quant, kv_quant.KVQuantConfig.symI8())) return false;
+            if (ki < 2) {
+                if (dtype != .uint32 or width > @divTrunc(std.math.maxInt(c_int), 32)) return false;
+                const d = kv_quant.unpackedDim(width, 8);
+                if (!quant.validWidth(d) or kv_quant.packedWords(d, 8) != width) return false;
+                if (ki == 0) chk.k_dim = d else chk.v_dim = d;
+                return true;
+            }
+            if (dtype != .float16) return false;
+            const d = (if (ki == 2) chk.k_dim else chk.v_dim) orelse return false;
+            return @rem(d, @as(c_int, @intCast(quant.group_size))) == 0 and
+                width == @divExact(d, @as(c_int, @intCast(quant.group_size)));
+        },
+        .affine => {
+            if (!kv_quant.KVQuantConfig.supportedBits(quant.bits) or quant.group_size == 0) return false;
+            if (ki < 2) {
+                if (dtype != .uint32 or width > @divTrunc(std.math.maxInt(c_int), 32)) return false;
+                const d = kv_quant.unpackedDim(width, quant.bits);
+                if (!quant.validWidth(d) or kv_quant.packedWords(d, quant.bits) != width) return false;
+                if (ki == 0) chk.k_dim = d else chk.v_dim = d;
+                return true;
+            }
+            if (dtype != .bfloat16 and dtype != .float16 and dtype != .float32) return false;
+            if (ki == 2) {
+                chk.k_sc_dt = dtype;
+            } else if (ki == 3) {
+                if (chk.k_sc_dt == null or chk.k_sc_dt.? != dtype) return false;
+            } else if (ki == 4) {
+                chk.v_sc_dt = dtype;
+            } else if (ki == 5) {
+                if (chk.v_sc_dt == null or chk.v_sc_dt.? != dtype) return false;
+            }
+            const d = (if (ki < 4) chk.k_dim else chk.v_dim) orelse return false;
+            return @rem(d, @as(c_int, @intCast(quant.group_size))) == 0 and
+                width == @divExact(d, @as(c_int, @intCast(quant.group_size)));
+        },
+    }
+}
+
 pub fn specStampMatches(loaded: *const safetensors.Loaded, prefix: []const u8, sm: SpecMeta) bool {
     var key: [8]u8 = undefined;
     var want: [48]u8 = undefined;
@@ -326,20 +443,26 @@ pub fn loadRingFileFromFs(
     errdefer cp.deinit();
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
-    const kinds: []const []const u8 = if (quant.scheme == .off) &.{ "k", "v" } else &.{ "k", "v", "ks", "kb", "vs", "vb" };
+    const kinds = kvKinds(quant);
     var key_buf: [32]u8 = undefined;
     for (entries, 0..) |*en, li| {
-        const slots = [_]*mlx_pages.InPlace{ &en.keys, &en.values, &en.keys_scales, &en.keys_biases, &en.values_scales, &en.values_biases };
+        const slots = kvSlotPtrs(en, quant);
+        var chk: KvLayerCheck = .{};
         for (kinds, 0..) |kind, ki| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
             const arr = loaded.take(key) orelse {
                 if (ki == 0) break; // not a ringed layer
                 return error.DiskCacheCorruptRing;
             };
+            const shape = mlx.getShape(arr);
+            if (shape.len != 4 or shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0 or shape[2] > pos or
+                !validateKvTensorLayout(quant, ki, mlx.mlx_array_dtype(arr), shape[3], &chk))
+            {
+                _ = mlx.mlx_array_free(arr);
+                return error.DiskCacheCorruptRing;
+            }
             slots[ki].deinit();
             slots[ki].* = mlx_pages.InPlace.adopt(arr, .ring);
-            const shape = mlx.getShape(arr);
-            if (shape.len != 4 or shape[2] <= 0 or shape[2] > pos) return error.DiskCacheCorruptRing;
             const rows: usize = @intCast(shape[2]);
             if (ki == 0) {
                 en.initialized = true;
@@ -390,6 +513,8 @@ fn applyKvChunkToBuffers(
     need: u64,
     limit: u32,
     n_layers: usize,
+    quant: kv_quant.KVQuantConfig,
+    allow_row_markers: bool,
     kinds: []const []const u8,
     dsts: []mlx_pages.InPlace,
     present: []bool,
@@ -399,13 +524,21 @@ fn applyKvChunkToBuffers(
     defer _ = mlx.mlx_vector_array_free(chunk_arrays);
 
     var key_buf: [32]u8 = undefined;
+    var marker_only_layer0 = false;
     for (0..n_layers) |li| {
         const rows_held: c_int = if (chunk_i == 0) @intCast(try restoredRowsFromChunk(loaded, li, kinds, limit, s)) else 0;
+        var chk: KvLayerCheck = .{};
         for (kinds, 0..) |kind, ki| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
             var arr = loaded.take(key) orelse {
-                // A layer holds KV in every chunk or in none.
-                if (ki == 0 and !present[li]) break;
+                // A layer holds KV in every chunk or in none; reject orphan kinds (e.g. l1.v/l1.ks without l1.k).
+                if (ki == 0 and !present[li]) {
+                    for (kinds[1..]) |other_kind| {
+                        const okey = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, other_kind });
+                        if (loaded.get(okey) != null) return error.DiskCacheCorruptChunk;
+                    }
+                    break;
+                }
                 return error.DiskCacheCorruptChunk;
             };
             defer if (arr.ctx != null) {
@@ -420,6 +553,7 @@ fn applyKvChunkToBuffers(
             // Slice down to the committed range; never trust the file.
             const shape = mlx.getShape(arr);
             if (shape.len != 4 or shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0 or shape[3] <= 0) return error.DiskCacheCorruptChunk;
+            if (!validateKvChunkTensorLayout(quant, allow_row_markers, li, ki, shape[0], shape[1], mlx.mlx_array_dtype(arr), shape[3], &chk, &marker_only_layer0)) return error.DiskCacheCorruptChunk;
             const have: u64 = @intCast(shape[2]);
             if (have < need) return error.DiskCacheCorruptChunk;
             if (have > need) {
@@ -459,6 +593,8 @@ fn applyKvChunkToBuffers(
             _ = mlx.mlx_vector_array_append_value(chunk_arrays, updated);
         }
     }
+    // Marker-only chunks must carry ONLY layer-0's marker tensors (reject any extra/orphan keys even past n_layers).
+    if (marker_only_layer0 and loaded.count() != 0) return error.DiskCacheCorruptChunk;
     // A CHECKED eval: lazy Load reads the file here, so a corrupt chunk surfaces its MLX
     // error before install and the caller falls back to cold prefill.
     try mlx.check(mlx.mlx_eval(chunk_arrays));
@@ -473,7 +609,7 @@ fn installRestoredKv(cache: *KVCache, dsts: []mlx_pages.InPlace, present: []cons
     for (cache.entries, 0..) |*dst, li| {
         trunk.resetKVEntry(dst);
         if (!present[li]) continue;
-        const slots = [_]*mlx_pages.InPlace{ &dst.keys, &dst.values, &dst.keys_scales, &dst.keys_biases, &dst.values_scales, &dst.values_biases };
+        const slots = kvSlotPtrs(dst, cache.config);
         for (slots[0..kinds_len], dsts[li * kinds_len ..][0..kinds_len]) |slot, *filled| {
             slot.deinit();
             slot.* = filled.*;
@@ -491,20 +627,10 @@ const MAX_PARALLEL_RESTORE_WORKERS: usize = 8;
 const VFS_AXIS_SHIFT: u5 = 24;
 const VFS_MAX_TENSORS_MASK: u32 = (1 << 24) - 1;
 
-/// Test-visible observability counters for parallel direct-pread DiskTier restores.
-pub const ParallelRestoreStats = struct {
-    waves: std.atomic.Value(u64) = .init(0),
-    nocache_fds: std.atomic.Value(u64) = .init(0),
-    readahead_off_fds: std.atomic.Value(u64) = .init(0),
-    symlink_rejections: std.atomic.Value(u64) = .init(0),
-    emfile_fallbacks: std.atomic.Value(u64) = .init(0),
-};
-pub const SharedState = struct {
-    parallel_restore_stats: ParallelRestoreStats = .{},
-    test_force_sequential: std.atomic.Value(bool) = .init(false),
-    test_force_emfile: std.atomic.Value(bool) = .init(false),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "kv_disk_restore_state", .{});
+const kv_cells = @import("kv_cache_io_cells.zig");
+pub const ParallelRestoreStats = kv_cells.ParallelRestoreStats;
+pub const SharedState = kv_cells.KvDiskRestoreSharedState;
+pub const state_cell = kv_cells.kv_disk_restore_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -944,13 +1070,15 @@ fn tryParallelRestoreKv(
     limit: u32,
     allow_empty_chunks: bool,
     n_layers: usize,
+    quant: kv_quant.KVQuantConfig,
+    allow_row_markers: bool,
     kinds: []const []const u8,
     dsts: []mlx_pages.InPlace,
     present: []bool,
     failed_chunk: *?u32,
     s: mlx.mlx_stream,
 ) !ParallelRestoreOutcome {
-    const gated = if (comptime builtin.is_test) vfs.gate != null else false;
+    const gated = if (comptime build_options.test_seams) vfs.gate != null else false;
     if (n_chunks < 2 or shared().test_force_sequential.load(.acquire) or gated) return .fallback_sequential;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1050,12 +1178,20 @@ fn tryParallelRestoreKv(
         pins[ci_usize].by_key = by_key;
 
         // Validate layer presence, 4D shapes, dtypes, bounds, and block layouts across all chunks.
+        var marker_only_layer0 = false;
         for (0..n_layers) |li| {
+            var chk: KvLayerCheck = .{};
             for (kinds, 0..) |kind, ki| {
                 const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
                 const ti_opt = by_key.get(key);
                 if (ti_opt == null) {
-                    if (ki == 0 and !present[li]) break;
+                    if (ki == 0 and !present[li]) {
+                        for (kinds[1..]) |other_kind| {
+                            const okey = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, other_kind });
+                            if (by_key.get(okey) != null) return error.DiskCacheCorruptChunk;
+                        }
+                        break;
+                    }
                     return error.DiskCacheCorruptChunk;
                 }
                 if (ki == 0) {
@@ -1065,6 +1201,9 @@ fn tryParallelRestoreKv(
                 const ti = ti_opt.?;
                 const pe = &parsed.entries[ti];
                 if (pe.shape.len != 4 or pe.shape[0] <= 0 or pe.shape[1] <= 0 or pe.shape[2] <= 0 or pe.shape[3] <= 0) {
+                    return error.DiskCacheCorruptChunk;
+                }
+                if (!validateKvChunkTensorLayout(quant, allow_row_markers, li, ki, pe.shape[0], pe.shape[1], pe.dtype, pe.shape[3], &chk, &marker_only_layer0)) {
                     return error.DiskCacheCorruptChunk;
                 }
                 if (pe.shape[0] != 1) return .fallback_sequential;
@@ -1116,6 +1255,8 @@ fn tryParallelRestoreKv(
                 }
             }
         }
+        // Marker-only chunks must carry ONLY layer-0's marker tensors (reject any extra/orphan keys even past n_layers).
+        if (marker_only_layer0 and parsed.entries.len != kinds.len) return error.DiskCacheCorruptChunk;
         if (ci == 0 and !allow_empty_chunks and n_layers > 0) {
             const any_present = for (present) |p| {
                 if (p) break true;
@@ -1388,7 +1529,7 @@ pub fn joinSegmentsFromFs(
     id: u64,
     letter: u8,
     n: usize,
-    growthOf: *const fn ([]const u8, u32) ?Growth,
+    growthOf: types.GrowthAbiFn,
     ratio: u32,
     cpu: mlx.mlx_stream,
 ) ?safetensors.Loaded {
@@ -1414,7 +1555,7 @@ pub fn joinSegmentsFromFs(
         while (tit.next()) |e| {
             const k = e.key_ptr.*;
             const val = e.value_ptr.*;
-            if (val.ctx == null or growthOf(k, ratio) != null) continue;
+            if (val.ctx == null or types.callGrowth(growthOf, k, ratio) != null) continue;
             out.putRetained(k, val) catch return null;
         }
     }
@@ -1423,12 +1564,12 @@ pub fn joinSegmentsFromFs(
         var tail_it = tail.tensors.iterator();
         while (tail_it.next()) |te| {
             if (te.value_ptr.ctx == null) continue;
-            if (growthOf(te.key_ptr.*, ratio) != null and segs[0].get(te.key_ptr.*) == null) return null;
+            if (types.callGrowth(growthOf, te.key_ptr.*, ratio) != null and segs[0].get(te.key_ptr.*) == null) return null;
         }
         var tit = segs[0].tensors.iterator();
         while (tit.next()) |e| {
             const k = e.key_ptr.*;
-            const g = growthOf(k, ratio) orelse continue;
+            const g = types.callGrowth(growthOf, k, ratio) orelse continue;
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             for (segs) |*m| {
@@ -1483,7 +1624,7 @@ pub fn loadSpecSnapFromFs(
     defer loaded.deinit();
     if (e.spec_segs.len > 0) {
         const ratio: u32 = if (meta.head) |h| @intCast(@max(h.ratio, 1)) else 1;
-        const joined = joinSegmentsFromFs(allocator, fs, root, &loaded, e.id, 'p', e.spec_segs.len, specGrowth, ratio, cpu) orelse {
+        const joined = joinSegmentsFromFs(allocator, fs, root, &loaded, e.id, 'p', e.spec_segs.len, types.wrapGrowth(specGrowth), ratio, cpu) orelse {
             log.info("  [disk-cache] spec sidecar declined (a segment is unreadable)\n", .{});
             return null;
         };
@@ -1496,10 +1637,7 @@ pub fn loadSpecSnapFromFs(
         log.info("  [disk-cache] spec sidecar declined (stamp mismatch)\n", .{});
         return null;
     }
-    const kinds: []const []const u8 = if (meta.quant.scheme == .off)
-        &.{ "k", "v" }
-    else
-        &.{ "k", "v", "ks", "kb", "vs", "vb" };
+    const kinds = kvKinds(meta.quant);
 
     const entries = allocator.alloc(trunk.KVCacheEntry, expected_layers) catch return null;
     for (entries) |*en| en.* = trunk.newEmptyKVEntry();
@@ -1512,6 +1650,7 @@ pub fn loadSpecSnapFromFs(
     var ok = true;
     var key_buf: [32]u8 = undefined;
     outer: for (entries, 0..) |*en, li| {
+        var chk: KvLayerCheck = .{};
         for (kinds, 0..) |kind, ki| {
             const key = std.fmt.bufPrint(&key_buf, "{s}{d}.{s}", .{ prefix, li, kind }) catch {
                 ok = false;
@@ -1523,39 +1662,17 @@ pub fn loadSpecSnapFromFs(
                 break :outer;
             };
             const sh = mlx.getShape(arr);
-            if (sh.len != 4 or sh[2] < step_i) {
+            if (sh.len != 4 or sh[0] <= 0 or sh[1] <= 0 or sh[2] < step_i or sh[3] <= 0 or
+                !validateKvTensorLayout(meta.quant, ki, mlx.mlx_array_dtype(arr), sh[3], &chk))
+            {
                 _ = mlx.mlx_array_free(arr);
                 ok = false;
                 break :outer;
             }
             // transfer the +1 handed by _get, replacing the empty handle
-            switch (ki) {
-                0 => {
-                    _ = mlx.mlx_array_free(en.keys.array);
-                    en.keys = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                1 => {
-                    _ = mlx.mlx_array_free(en.values.array);
-                    en.values = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                2 => {
-                    _ = mlx.mlx_array_free(en.keys_scales.array);
-                    en.keys_scales = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                3 => {
-                    _ = mlx.mlx_array_free(en.keys_biases.array);
-                    en.keys_biases = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                4 => {
-                    _ = mlx.mlx_array_free(en.values_scales.array);
-                    en.values_scales = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                5 => {
-                    _ = mlx.mlx_array_free(en.values_biases.array);
-                    en.values_biases = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                else => unreachable,
-            }
+            const slots = kvSlotPtrs(en, meta.quant);
+            slots[ki].deinit();
+            slots[ki].* = mlx_pages.InPlace.adopt(arr, .paged);
         }
         en.offset = meta.step;
         en.initialized = true;
@@ -1576,9 +1693,11 @@ pub fn loadSpecSnapFromFs(
             _ = mlx.mlx_vector_array_append_value(vec, en.values.array);
             if (meta.quant.scheme != .off) {
                 _ = mlx.mlx_vector_array_append_value(vec, en.keys_scales.array);
-                _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases.array);
                 _ = mlx.mlx_vector_array_append_value(vec, en.values_scales.array);
-                _ = mlx.mlx_vector_array_append_value(vec, en.values_biases.array);
+                if (meta.quant.hasBiases()) {
+                    _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases.array);
+                    _ = mlx.mlx_vector_array_append_value(vec, en.values_biases.array);
+                }
             }
             count += 1;
         }
@@ -1736,7 +1855,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             const all_ringed = for (cp.entries) |*src| {
                 if (!src.initialized) break false;
             } else true;
-            try restoreKvIntoImpl(self, cache, e, len, all_ringed, s);
+            try restoreKvIntoImpl(self, cache, e, len, all_ringed, false, s);
             for (cache.entries, cp.entries) |*dst, *src| {
                 if (src.initialized and dst.initialized) return error.DiskCacheCorruptRing;
             }
@@ -1850,13 +1969,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                     } else |_| return error.DiskCacheQsaHistoryGap;
                 }
             }
-            if (disk_placement.test_qsa_overlay_mismatch) {
+            if (disk_placement.shared().test_qsa_overlay_mismatch) {
                 if (qsa_overlay) |*q| q.deinit(self.allocator);
                 qsa_overlay = .{ .pos = 0, .layers = try self.allocator.alloc(trunk.SSMCacheEntrySnapshot, 0) };
             }
             try restoreKvInto(self, cache, e, cp_pos, s);
             errdefer cache.truncate(0, s) catch {};
-            try trunk.restoreSsmCheckpoint(ssm_entries, &cp, s);
+            try trunk.restoreSsmCheckpointWith(ssm_entries, &cp, s, prefix_arch.aux.ssmHooks());
             errdefer {
                 for (ssm_entries) |*ent| {
                     _ = mlx.mlx_array_free(ent.conv_state);
@@ -1902,7 +2021,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer cp.deinit(self.allocator);
             try restoreKvInto(self, cache, e, cp_pos, s);
             errdefer cache.truncate(0, s) catch {};
-            try trunk.restoreSsmCheckpoint(ssm_entries, &cp, s);
+            try trunk.restoreSsmCheckpointWith(ssm_entries, &cp, s, prefix_arch.aux.ssmHooks());
             e.last_used = index.bump(self);
             e.meta_dirty = true;
             return cp_pos;
@@ -1945,7 +2064,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
             var cp = try loadSsmFileWithAlt(self, e.id, cp_pos, n_layers, alt_n_layers);
             errdefer cp.deinit(self.allocator);
-            try restoreKvInto(self, cache, e, cp_pos, s);
+            try restoreKvIntoImpl(self, cache, e, cp_pos, false, true, s);
             e.last_used = index.bump(self);
             e.meta_dirty = true;
             return cp;
@@ -1969,6 +2088,18 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
 
             pub fn bytesLeft(job: *const PointJob) u64 {
                 return job.reader.left;
+            }
+
+            pub fn bytesTotal(job: *const PointJob) u64 {
+                return job.bytes;
+            }
+
+            pub fn pointPos(job: *const PointJob) u32 {
+                return job.pos;
+            }
+
+            pub fn entryId(job: *const PointJob) u64 {
+                return job.id;
             }
 
             pub fn deinit(job: *PointJob) void {
@@ -2016,7 +2147,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 if (en.id == job.id) break en;
             } else return error.DiskCacheNoCheckpoint;
             if (e.poisoned or job.pos > e.kv_len or std.mem.indexOfScalar(u32, e.ssm_positions, job.pos) == null) return error.DiskCacheNoCheckpoint;
-            try restoreKvInto(self, cache, e, job.pos, s);
+            try restoreKvIntoImpl(self, cache, e, job.pos, false, true, s);
             e.last_used = index.bump(self);
             e.meta_dirty = true;
         }
@@ -2060,10 +2191,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         /// Shared chunk-loading body: rebuild positions [0, limit) of entry `e`
         /// into `cache`.
         pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, s: mlx.mlx_stream) !void {
-            return restoreKvIntoImpl(self, cache, e, limit, false, s);
+            return restoreKvIntoImpl(self, cache, e, limit, false, false, s);
         }
 
-        fn restoreKvIntoImpl(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, allow_empty_chunks: bool, s: mlx.mlx_stream) !void {
+        fn restoreKvIntoImpl(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, allow_empty_chunks: bool, allow_row_markers: bool, s: mlx.mlx_stream) !void {
             const quant = e.quant;
             if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
             if (limit == 0 or limit > e.kv_len or self.chunk_tokens == 0) return error.DiskCacheEmptyEntry;
@@ -2092,10 +2223,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer rd.end();
             const cpu = rd.s;
 
-            const kinds: []const []const u8 = if (quant.scheme == .off)
-                &.{ "k", "v" }
-            else
-                &.{ "k", "v", "ks", "kb", "vs", "vb" };
+            const kinds = kvKinds(quant);
 
             const n_layers = cache.entries.len;
             const dsts = try self.allocator.alloc(mlx_pages.InPlace, n_layers * kinds.len);
@@ -2108,6 +2236,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer self.allocator.free(present);
             @memset(present, false);
 
+            const row_markers_allowed = allow_row_markers and e.ssm_positions.len > 0;
             // Two-phase parallel header-prescan direct-pread wave for multi-chunk restores (`O_NOFOLLOW`, `F_NOCACHE=1`,
             // `F_RDAHEAD=0`, peak 1 open FD in Phase 1, up to `min(n_chunks, 8)` workers in Phase 2). Falls back cleanly
             // to sequential `self.fs.loadTensors` for single-chunk restores, unsupported layouts, or exhausted FDs.
@@ -2125,6 +2254,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                     limit,
                     allow_empty_chunks,
                     n_layers,
+                    quant,
+                    row_markers_allowed,
                     kinds,
                     dsts,
                     present,
@@ -2154,7 +2285,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 defer self.allocator.free(path);
                 var loaded = try self.fs.loadTensors(path, cpu);
                 defer loaded.deinit();
-                try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, kinds, dsts, present, s);
+                try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, quant, row_markers_allowed, kinds, dsts, present, s);
                 if (chunk_i == 0 and !allow_empty_chunks and n_layers > 0) {
                     const any_present = for (present) |p| {
                         if (p) break true;
@@ -2232,7 +2363,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             id: u64,
             letter: u8,
             n: usize,
-            growthOf: *const fn ([]const u8, u32) ?Growth,
+            growthOf: types.GrowthAbiFn,
             ratio: u32,
             cpu: mlx.mlx_stream,
         ) ?safetensors.Loaded {

@@ -129,7 +129,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
         else
             dsv41_loop.resolveEarlyExitCos(config.loop.spec) > 0;
-        if (!@import("../tp.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
+        if (!@import("../tp_types.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
         const rw = dsv41_loop.ringWindow();
         if (rw != 0) d.addInt("loop ring window", rw);
     }
@@ -151,7 +151,7 @@ const rewriteLate = shared.rewriteLate;
 const begin = shared.begin;
 const Case = shared.Case;
 const trunk_mod = @import("../trunk.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const dsv41_state = @import("dsv41_state.zig");
 const test_support = @import("../test_support.zig");
 const dsv41_serving = @import("dsv41_serving.zig");

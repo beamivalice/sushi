@@ -7,9 +7,9 @@ const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
-const chat_mod = @import("../chat.zig");
+const chat_mod = @import("../text_chat.zig").chat;
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const disk_placement = @import("../disk_placement.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
@@ -17,10 +17,10 @@ const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const sched_policy = @import("../sched_policy.zig");
 const services_mod = @import("services.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const trunk = @import("../trunk.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -366,8 +366,9 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
     var picked: ReadyModelList = .{};
     defer picked.deinit();
     {
-        target.residency.registry.mutex.lockUncancelable(target.residency.io);
-        defer target.residency.registry.mutex.unlock(target.residency.io);
+        const io = io_util.local(target.residency.io);
+        target.residency.registry.mutex.lockUncancelable(io);
+        defer target.residency.registry.mutex.unlock(io);
         picked.captureLocked(target.residency.registry, isReadyModel);
     }
     for ([_]bool{ false, true }) |current_pass| {
@@ -399,9 +400,10 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
 
 /// Republishes RAM hot-cache gauges, SSD tier stats, and (when `--metrics` is active) cached session rows.
 pub fn publishHotCacheResidency(target: ResidencyTarget) void {
-    cache_stats.shared().process.setHotBytes(publishModelGaugesWith(target.io, target.registry, target.parked_beside_live));
-    publishDiskStats(target.io, target.registry, target.storage, target.tiers_declined);
-    if (target.metrics != null) publishCachedSessionsWith(target.io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count, target.append_seated_sessions);
+    const io = io_util.local(target.io);
+    cache_stats.shared().process.setHotBytes(publishModelGaugesWith(io, target.registry, target.parked_beside_live));
+    publishDiskStats(io, target.registry, target.storage, target.tiers_declined);
+    if (target.metrics != null) publishCachedSessionsWith(io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count, target.append_seated_sessions);
 }
 
 /// Every model's `hot_gauge` from its own cache, none for a model that is not ready; returns ready models' sum.
@@ -598,7 +600,7 @@ pub fn rearmDeclinedTiers(
     if (!rearmCheckDue(rearm, tiers_declined)) return;
     const forced = rearm.forced.swap(false, .acq_rel);
     const registry = revise_target.residency.registry;
-    const io = revise_target.residency.io;
+    const io = io_util.local(revise_target.residency.io);
     var found: ReadyModelList = .{};
     defer found.deinit();
     {
@@ -630,7 +632,7 @@ pub const SharedState = struct {
     gpu_warm_secs: u32 = 60,
     gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS,
 };
-pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "control_plane_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "control_plane_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -651,7 +653,7 @@ pub fn gpuWarmTick(_: std.Io, _: *ModelRegistry) void {
     mlx.gpuTouch();
 }
 
-/// Writes the live restore points of one resident model that keeps any (DeepSeek/Step-5/Mistral-5), and flushes any
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Mistral-5), and flushes any
 /// dirty lazy-persisted RAM prefix entries to SSD (idle timeout, model unload, graceful shutdown). Inference thread.
 pub fn flushLiveState(
     entry: *LoadedModel,
@@ -722,8 +724,8 @@ test "control_plane: a cold load takes the SSD ask and checkpoint stride the set
         }
     };
     const storage: services_mod.StorageHooks = .{
-        .disk_ask = &State.ask,
-        .effective_ssm_stride = &State.stride,
+        .disk_ask = services_mod.StorageHooks.wrapDiskAsk(State.ask),
+        .effective_ssm_stride = services_mod.StorageHooks.wrapEffectiveSsmStride(State.stride),
     };
     var cfg: model_mod.ModelConfig = .{};
 
@@ -1109,7 +1111,7 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
         },
     };
     var cfg_seat: model_mod.ModelConfig = .{
-        .model_type = "step5_vl",
+        .model_type = "deepseek_v41",
         .prefix_cache = .{
             .stamped = true,
             .plan = .{
@@ -1388,9 +1390,9 @@ test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident model
 
 test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails or skips on idle flush" {
     const cpu = mlx.gpuStream();
-    const saved_wt = prefix_cache_mod.disk_write_through_override;
-    defer prefix_cache_mod.disk_write_through_override = saved_wt;
-    prefix_cache_mod.disk_write_through_override = false;
+    const saved_wt = prefix_cache_mod.shared().disk_write_through_override;
+    defer prefix_cache_mod.shared().disk_write_through_override = saved_wt;
+    prefix_cache_mod.shared().disk_write_through_override = false;
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1412,7 +1414,7 @@ test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails 
         entry.config = null;
     }
     const hc = &entry.prefix_cache.?;
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    const kv_disk_cache = @import("../kv_disk_client.zig");
     hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "fp-cp-unflushed", 0, 128);
     hc.lazy_disk_persist = true;
 
@@ -1420,7 +1422,7 @@ test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails 
     for (&toks, 0..) |*t, i| t.* = @intCast(7500 + i);
     var kv = try trunk.KVCache.init(testing.allocator, 2);
     defer kv.deinit();
-    try prefix_cache_mod.testFillCache(&kv, cpu, 2, toks.len);
+    try @import("../prefix_cache_helpers_test.zig").testFillCache(&kv, cpu, 2, toks.len);
     _ = try hc.commit(&kv, &toks, false);
     try testing.expect(hc.hasDirtyEntries());
 

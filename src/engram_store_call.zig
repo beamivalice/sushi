@@ -38,19 +38,19 @@ pub const Sigs = struct {
     pub const poolCore_shutdownAndJoin = fn (*st.PoolCore) void;
     pub const poolCore_detachAndShutdown = fn (*st.PoolCore) void;
     pub const poolCore_cancelOrWaitPrefetch = fn (*st.PoolCore, *st.PrefetchNode, u64) bool;
-    pub const poolCore_runTasks = fn (*st.PoolCore, *anyopaque, st.TaskFn, ?st.StopFn, usize, bool, ?*std.atomic.Value(u64)) bool;
+    pub const poolCore_runTasks = fn (*st.PoolCore, *anyopaque, st.CabiTaskFn, ?st.CabiStopFn, usize, bool, ?*std.atomic.Value(u64)) bool;
 
     pub const readPool_create = fn (std.mem.Allocator) anyerror!*st.ReadPool;
     pub const readPool_destroy = fn (*st.ReadPool) void;
     pub const readPool_quarantine = fn (*st.ReadPool, *st.PoolCore) void;
     pub const readPool_submitPrefetch = fn (*st.ReadPool, *st.PrefetchNode) bool;
-    pub const readPool_runTasksIfActive = fn (*st.ReadPool, *anyopaque, st.TaskFn, ?st.StopFn, usize, bool, ?*std.atomic.Value(u64)) ?bool;
-    pub const readPool_runTasks = fn (*st.ReadPool, *anyopaque, st.TaskFn, ?st.StopFn, usize, bool, ?*std.atomic.Value(u64)) bool;
+    pub const readPool_runTasksIfActive = fn (*st.ReadPool, *anyopaque, st.CabiTaskFn, ?st.CabiStopFn, usize, bool, ?*std.atomic.Value(u64)) ?bool;
+    pub const readPool_runTasks = fn (*st.ReadPool, *anyopaque, st.CabiTaskFn, ?st.CabiStopFn, usize, bool, ?*std.atomic.Value(u64)) bool;
 
     pub const batchPool_create = fn (std.mem.Allocator) anyerror!*st.BatchPool;
     pub const batchPool_destroy = fn (*st.BatchPool) void;
-    pub const batchPool_runNarrow = fn (*st.BatchPool, *const anyopaque, st.BatchPool.ReadSiteFn, usize, ?*st.RowCache, []const i64) bool;
-    pub const batchPool_runWide = fn (*st.BatchPool, std.mem.Allocator, *const anyopaque, st.BatchPool.ReadSiteFn, ?*st.RowCache, usize, []const i64, *anyopaque, st.BatchPool.EmitRowFn) anyerror!bool;
+    pub const batchPool_runNarrow = fn (*st.BatchPool, *const anyopaque, st.BatchPool.CabiReadSiteFn, usize, ?*st.RowCache, []const i64) bool;
+    pub const batchPool_runWide = fn (*st.BatchPool, std.mem.Allocator, *const anyopaque, st.BatchPool.CabiReadSiteFn, ?*st.RowCache, usize, []const i64, *anyopaque, st.BatchPool.CabiEmitRowFn) anyerror!bool;
 
     pub const envOverrides = fn () st.EnvOverrides;
     pub const defaultHeadroomBytes = fn () u64;
@@ -158,7 +158,9 @@ pub fn poolCoreCancelOrWaitPrefetch(self: *st.PoolCore, node: *st.PrefetchNode, 
     return call("poolCore_cancelOrWaitPrefetch", .{ self, node, timeout_ns });
 }
 pub fn poolCoreRunTasks(self: *st.PoolCore, ctx: *anyopaque, run_part: st.TaskFn, is_stopped: ?st.StopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) bool {
-    return call("poolCore_runTasks", .{ self, ctx, run_part, is_stopped, parts, caller_participates, condvar_waits });
+    var adapter = st.TaskAdapter{ .ctx = ctx, .run_part = run_part, .is_stopped = is_stopped };
+    const stop_cb: ?st.CabiStopFn = if (is_stopped != null) st.TaskAdapter.isStoppedCabi else null;
+    return call("poolCore_runTasks", .{ self, @ptrCast(&adapter), st.TaskAdapter.runPartCabi, stop_cb, parts, caller_participates, condvar_waits });
 }
 
 pub fn readPoolCreate(gpa: std.mem.Allocator) anyerror!*st.ReadPool {
@@ -174,10 +176,14 @@ pub fn readPoolSubmitPrefetch(self: *st.ReadPool, node: *st.PrefetchNode) bool {
     return call("readPool_submitPrefetch", .{ self, node });
 }
 pub fn readPoolRunTasksIfActive(self: *st.ReadPool, ctx: *anyopaque, run_part: st.TaskFn, is_stopped: ?st.StopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) ?bool {
-    return call("readPool_runTasksIfActive", .{ self, ctx, run_part, is_stopped, parts, caller_participates, condvar_waits });
+    var adapter = st.TaskAdapter{ .ctx = ctx, .run_part = run_part, .is_stopped = is_stopped };
+    const stop_cb: ?st.CabiStopFn = if (is_stopped != null) st.TaskAdapter.isStoppedCabi else null;
+    return call("readPool_runTasksIfActive", .{ self, @ptrCast(&adapter), st.TaskAdapter.runPartCabi, stop_cb, parts, caller_participates, condvar_waits });
 }
 pub fn readPoolRunTasks(self: *st.ReadPool, ctx: *anyopaque, run_part: st.TaskFn, is_stopped: ?st.StopFn, parts: usize, caller_participates: bool, condvar_waits: ?*std.atomic.Value(u64)) bool {
-    return call("readPool_runTasks", .{ self, ctx, run_part, is_stopped, parts, caller_participates, condvar_waits });
+    var adapter = st.TaskAdapter{ .ctx = ctx, .run_part = run_part, .is_stopped = is_stopped };
+    const stop_cb: ?st.CabiStopFn = if (is_stopped != null) st.TaskAdapter.isStoppedCabi else null;
+    return call("readPool_runTasks", .{ self, @ptrCast(&adapter), st.TaskAdapter.runPartCabi, stop_cb, parts, caller_participates, condvar_waits });
 }
 
 pub fn batchPoolCreate(gpa: std.mem.Allocator) anyerror!*st.BatchPool {
@@ -187,10 +193,13 @@ pub fn batchPoolDestroy(self: *st.BatchPool) void {
     return call("batchPool_destroy", .{self});
 }
 pub fn batchPoolRunNarrow(self: *st.BatchPool, ctx: *const anyopaque, read_site: st.BatchPool.ReadSiteFn, regions: usize, cache: ?*st.RowCache, rows: []const i64) bool {
-    return call("batchPool_runNarrow", .{ self, ctx, read_site, regions, cache, rows });
+    const adapter = st.BatchPool.ReadSiteAdapter{ .ctx = ctx, .read_site = read_site };
+    return call("batchPool_runNarrow", .{ self, @ptrCast(&adapter), st.BatchPool.ReadSiteAdapter.callCabi, regions, cache, rows });
 }
 pub fn batchPoolRunWide(self: *st.BatchPool, allocator: std.mem.Allocator, ctx: *const anyopaque, read_site: st.BatchPool.ReadSiteFn, cache: ?*st.RowCache, row_bytes: usize, rows: []const i64, emit_ctx: *anyopaque, emit_row: st.BatchPool.EmitRowFn) anyerror!bool {
-    return call("batchPool_runWide", .{ self, allocator, ctx, read_site, cache, row_bytes, rows, emit_ctx, emit_row });
+    const read_adapter = st.BatchPool.ReadSiteAdapter{ .ctx = ctx, .read_site = read_site };
+    var emit_adapter = st.BatchPool.EmitRowAdapter{ .ctx = emit_ctx, .emit_row = emit_row };
+    return call("batchPool_runWide", .{ self, allocator, @ptrCast(&read_adapter), st.BatchPool.ReadSiteAdapter.callCabi, cache, row_bytes, rows, @ptrCast(&emit_adapter), st.BatchPool.EmitRowAdapter.callCabi });
 }
 
 pub fn envOverrides() st.EnvOverrides {

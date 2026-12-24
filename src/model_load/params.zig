@@ -4,12 +4,12 @@
 const std = @import("std");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
-const chat_mod = @import("../chat.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const chat_mod = @import("../text_chat.zig").chat;
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const trunk = @import("../trunk.zig");
 const metrics_mod = @import("../metrics.zig");
-const disk_placement = @import("../disk_placement.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const streaming_budget_mod = @import("../billing/budget.zig");
 const services_mod = @import("../scheduler/services.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
@@ -100,20 +100,7 @@ fn stubCpuState(allocator: std.mem.Allocator, config_value: ModelConfig) !CpuSta
 
     const tok = try allocator.create(Tokenizer);
     errdefer allocator.destroy(tok);
-    var byte_map: [256]u21 = undefined;
-    for (0..256) |b| byte_map[b] = @intCast(b);
-    tok.* = .{
-        .vocab = std.StringHashMap(u32).init(allocator),
-        .id_to_token = std.AutoHashMap(u32, []const u8).init(allocator),
-        .merge_ranks = @TypeOf(tok.merge_ranks).init(allocator),
-        .allocator = allocator,
-        .special_tokens = std.StringHashMap(u32).init(allocator),
-        .byte_to_unicode = byte_map,
-        .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
-        .bos_id = null,
-        .eos_id = null,
-        .parsed_json = null,
-    };
+    tok.* = Tokenizer.initEmpty(allocator);
     errdefer tok.deinit();
 
     const cc = try allocator.create(ChatConfig);

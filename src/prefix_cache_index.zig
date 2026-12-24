@@ -6,29 +6,31 @@
 
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const trunk_mod = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const restore_dump = @import("restore_dump.zig");
-const prefix_arch = @import("arch/prefix_aux.zig");
+const prefix_vtable = @import("arch/prefix_vtable.zig");
 const arch_handles = @import("arch/handles.zig");
-const arch_traits = @import("arch/traits.zig");
-const arch_vtable = @import("arch/vtable.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 
-const KVCache = trunk_mod.KVCache;
-const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
-const SSMCacheEntry = trunk_mod.SSMCacheEntry;
-const SSMCheckpoint = trunk_mod.SSMCheckpoint;
-const restoreSsmCheckpoint = trunk_mod.restoreSsmCheckpoint;
-const applyQsaHistoryAt = prefix_arch.aux.applyQsaHistoryAt;
-const checkpointHasQsaPooled = prefix_arch.aux.checkpointHasQsaPooled;
-const entriesHaveQsaHistory = prefix_arch.aux.entriesHaveQsaHistory;
-const qsaRestoreSatisfiesForward = prefix_arch.aux.qsaRestoreSatisfiesForward;
+const KVCache = kv_cache.KVCache;
+const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+const SSMCacheEntry = ssm_cache.SSMCacheEntry;
+const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+fn restoreSsmCheckpoint(ssm_entries: []SSMCacheEntry, cp: *const SSMCheckpoint, s: mlx.mlx_stream) !void {
+    return ssm_cache.restoreSsmCheckpointWith(ssm_entries, cp, s, prefix_vtable.aux.ssmHooks());
+}
+const applyQsaHistoryAt = prefix_vtable.aux.applyQsaHistoryAt;
+const checkpointHasQsaPooled = prefix_vtable.aux.checkpointHasQsaPooled;
+const entriesHaveQsaHistory = prefix_vtable.aux.entriesHaveQsaHistory;
+const qsaRestoreSatisfiesForward = prefix_vtable.aux.qsaRestoreSatisfiesForward;
+const prefix_arch = prefix_vtable;
 
 const Entry = types.Entry;
 const Recurrent = types.Recurrent;
@@ -59,14 +61,14 @@ fn resetRecurrent(rec: Recurrent) void {
     switch (rec) {
         .none => {},
         .ssm => |entries| resetSsmEntries(entries),
-        .arch => |state| arch_vtable.get(state.tag).prefix.reset.?(state.ptr),
+        .arch => |state| prefix_vtable.get(state.tag).reset.?(state.ptr),
     }
 }
 
-fn liveRecordOf(cs: *const arch_handles.PrefixCacheState, i: usize) ?arch_traits.LiveRecord {
+fn liveRecordOf(cs: *const arch_handles.PrefixCacheState, i: usize) ?prefix_vtable.LiveRecord {
     const tag = cs.tag orelse return null;
     const ptr = cs.ptr orelse return null;
-    const f = arch_vtable.get(tag).prefix.live_record orelse return null;
+    const f = prefix_vtable.get(tag).live_record orelse return null;
     return f(ptr, i);
 }
 
@@ -79,14 +81,15 @@ fn liveRecordOf(cs: *const arch_handles.PrefixCacheState, i: usize) ?arch_traits
 pub fn restoreSpecSnap(snap_opt: ?*const SpecSnap, target: ?SpecTarget, matched: usize, s: mlx.mlx_stream, what: []const u8) ?usize {
     const t = target orelse return null;
     const snap = snap_opt orelse return null;
-    const plan = specAdoptPlan(snap.base_pos, snap.snapshot.step, matched, t.head != null, snap.head_aux != null);
+    const plan = specAdoptPlan(snap.base_pos, snap.snapshot.step, matched, t.head_ptr != null, snap.head_aux != null);
     if (plan == .skip) {
         log.info("  [hot-cache] {s} not adopted: want {d} tokens from base {d}, snap holds {d} (matched {d})\n", .{ what, matched -| snap.base_pos, snap.base_pos, snap.snapshot.step, matched });
         return null;
     }
     // An in-checkpoint head adopts its KV and aux halves together or not at all.
-    if (t.head) |xfm| {
-        if (arch_vtable.get(xfm.arch).prefix.adopt_spec_head) |f| return f(xfm.toOpaque(), plan, snap.toOpaqueConst(), t.base_pos);
+    if (t.head_ptr) |head_ptr| {
+        const arch = t.head_arch orelse return null;
+        if (prefix_vtable.get(arch).adopt_spec_head) |f| return f(head_ptr, plan, snap.toOpaqueConst(), t.base_pos);
         return null;
     }
     const want = plan.kv_only;
@@ -294,21 +297,8 @@ pub fn poisonUnreadable(d: *kv_disk_cache.DiskTier, idx: usize, err: anyerror, r
 /// from (`servedSpan`) whose tokens are a prefix of it. Its tokens are inside the request's own reservation, so the pool
 /// must not count them a second time; it must also never be evicted for that request. An entry the lookup would reject
 /// or cut short earns no credit: its tokens stay in the pool's count.
-pub const RestoreMatch = struct { id: u64 = 0, tokens: u64 = 0 };
-
-/// Output of `HotPrefixCache.respelledPromptWithMedia`: the spliced prompt token sequence along with
-/// relocated media coordinates (`media_chain` is non-null iff the input `media.chain.len > 0`).
-/// Caller owns `tokens` and `media_chain` (when non-null).
-pub const RespelledPrompt = struct {
-    tokens: []u32,
-    media_chain: ?[]prefix_policy.MediaSpan = null,
-    media_start: ?usize = null,
-
-    pub fn deinit(self: RespelledPrompt, a: std.mem.Allocator) void {
-        a.free(self.tokens);
-        if (self.media_chain) |c| a.free(c);
-    }
-};
+pub const RestoreMatch = types.RestoreMatch;
+pub const RespelledPrompt = types.RespelledPrompt;
 
 const RespellCaps = struct { p_cap: usize, r_cap: usize };
 
@@ -536,11 +526,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self.last_restored_held = false;
             self.last_restored_live = false;
             if (rec == .arch) {
-                if (arch_vtable.get(rec.arch.tag).prefix.check_lent) |f| try f(rec.arch.ptr).unwrap();
+                if (prefix_vtable.get(rec.arch.tag).check_lent) |f| try f(rec.arch.ptr).unwrap();
             }
             if (skip) {
                 if (rec == .arch) {
-                    if (arch_vtable.get(rec.arch.tag).prefix.handover) |f| f(self.toOpaque(), rec.arch.ptr, s);
+                    if (prefix_vtable.get(rec.arch.tag).handover) |f| f(self.toOpaque(), rec.arch.ptr, s);
                 }
                 try target_cache.truncate(0, s);
                 resetRecurrent(rec);
@@ -556,11 +546,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // pixels.
             const media_rule: MediaRule = .{ .vision_key = vision_key, .media_start = media_start, .chain = media_chain };
             const media_limits = media_rule.limits();
-            if (rec == .arch and (if (arch_vtable.get(rec.arch.tag).prefix.live_variant) |f| f(rec.arch.ptr) else false)) {
-                if (arch_vtable.get(rec.arch.tag).prefix.rollback_live) |f| {
+            if (rec == .arch and (if (prefix_vtable.get(rec.arch.tag).live_variant) |f| f(rec.arch.ptr) else false)) {
+                if (prefix_vtable.get(rec.arch.tag).rollback_live) |f| {
                     if (f(self.toOpaque(), rec.arch.ptr, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, null)) |res| return res;
                 }
-                if (arch_vtable.get(rec.arch.tag).prefix.handover) |f| f(self.toOpaque(), rec.arch.ptr, s);
+                if (prefix_vtable.get(rec.arch.tag).handover) |f| f(self.toOpaque(), rec.arch.ptr, s);
                 try target_cache.truncate(0, s);
                 resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
@@ -580,7 +570,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             );
 
             if (rec == .arch) {
-                if (arch_vtable.get(rec.arch.tag).prefix.rollback_live) |f| {
+                if (prefix_vtable.get(rec.arch.tag).rollback_live) |f| {
                     if (f(self.toOpaque(), rec.arch.ptr, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, match)) |res| return res;
                 }
             }
@@ -597,7 +587,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
                         break :blk cp.pos;
                     } else 0;
-                    const pv = arch_vtable.get(rec.arch.tag).prefix;
+                    const pv = prefix_vtable.get(rec.arch.tag);
                     const disk_res = if (disk_arm == .stepped and pv.plan_disk_restore != null)
                         pv.plan_disk_restore.?(self.toOpaque(), d.toOpaque(), rec.arch.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits)
                     else
@@ -822,7 +812,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var dump = restore_dump.RestoreDumpMeta{ .kind = "restore", .pos = 0 };
             var effective_matched: usize = restore_cap;
             if (rec == .arch) {
-                effective_matched = try arch_vtable.get(rec.arch.tag).prefix.restore_entry.?(self.toOpaque(), rec.arch.ptr, e.toOpaque(), restore_cap, prompt_ids).unwrap();
+                effective_matched = try prefix_vtable.get(rec.arch.tag).restore_entry.?(self.toOpaque(), rec.arch.ptr, e.toOpaque(), restore_cap, prompt_ids).unwrap();
                 if (effective_matched == 0) resetRecurrent(rec);
             } else if (rec.ssmEntries()) |entries| {
                 if (e.ssm_checkpoints) |cps| {

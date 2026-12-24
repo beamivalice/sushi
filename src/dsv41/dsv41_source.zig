@@ -6,7 +6,7 @@ const std = @import("std");
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const expert_io = @import("../expert_io.zig");
+const expert_io = @import("../expert_io_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const exl3 = @import("sushi_trellis");
 const weights_where = @import("../weights_where.zig");
@@ -656,9 +656,9 @@ test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed
 
 test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors out of resident WeightArena slabs so drop unmaps 100%" {
     try mlx.requireGpu();
-    const was_own = mlx.engine.own_weights;
-    mlx.engine.own_weights = true;
-    defer mlx.engine.own_weights = was_own;
+    const was_own = mlx.engine.ownWeights();
+    mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(was_own);
     mlx.engine.close();
 
     var tmp = testing.tmpDir(.{});

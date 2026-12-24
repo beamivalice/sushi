@@ -12,20 +12,24 @@
 //! - `beginNarrow()` runs on this load's dedicated per-model narrow arena (`beginNarrowOn`), releasing any held tail
 //!   alias lease first when not suspended, and returns an RAII `NarrowGuard` that aborts on early exit.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
 const pool_class = @import("../pool_class.zig");
-const expert_stream = @import("../../expert_stream.zig");
+const expert_stream = @import("../../expert_stream_types.zig");
 const plan_api = @import("plan_api.zig");
 const region = @import("plan_region.zig");
 
 pub const BorrowMode = enum { all_from_borrow, within_wide };
 pub const WideLease = enum { lease, unaliased };
 
+const test_seam_cells = @import("../../test_seam_cells.zig");
+
 /// Test hook: allow serving `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route paths without artificially forcing SSD streaming.
-pub var force_alias_for_test: bool = false;
+pub inline fn forceAliasForTestPtr() *bool {
+    return &test_seam_cells.state().arena_force_alias;
+}
 
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
 /// A resident load holds every routed expert in RAM ("routes read no SSD") and already fits the full wide arena
@@ -39,7 +43,7 @@ pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Eng
 pub fn aliasEngineForServingWith(comptime AliasEngine: type, engine: ?*AliasEngine, extra_force: bool) ?*AliasEngine {
     const eng = engine orelse return null;
     if (!eng.plan.resident) return eng;
-    if (comptime builtin.is_test) if (force_alias_for_test or extra_force) return eng;
+    if (comptime build_options.test_seams) if (test_seam_cells.state().arena_force_alias or extra_force) return eng;
     return null;
 }
 

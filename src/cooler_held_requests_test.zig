@@ -24,7 +24,7 @@ const Generator = @import("generate.zig").Generator;
 const mtp_round = @import("mtp_round.zig");
 const prefill_job = @import("prefill_job.zig");
 const expectError = @import("test_expect.zig").expectError;
-const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
+const Tokenizer = @import("text_chat.zig").tokenizer.Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const ContractOf = contract.ContractOf;
 const qwenTinyServed = contract.qwenTinyServed;
@@ -289,13 +289,12 @@ test "cooler contract: a prompt token id outside the model's vocabulary is refus
 test "cooler contract held loads: a held load on the ledger holds its whole budget, so the next held load of any fixture opens once it is unloaded" {
     const D = ContractOf("dsv41");
     const Q = ContractOf("qwen4");
-    const S = ContractOf("step5");
-    if (comptime !@hasDecl(D, "prompt") or !@hasDecl(Q, "prompt") or !@hasDecl(S, "prompt")) return error.SkipZigTest;
+    if (comptime !@hasDecl(D, "prompt") or !@hasDecl(Q, "prompt")) return error.SkipZigTest;
     try mlx.requireGpu();
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
-    const envs = [_][:0]const u8{ "DSV41_STQ_TINY", "STEP5_BF16_TINY", "QWEN4_STQ_TINY" };
+    const envs = [_][:0]const u8{ "DSV41_STQ_TINY", "QWEN4_STQ_TINY" };
     var dirs: [envs.len][]const u8 = undefined;
     for (envs, &dirs) |env, *dir| {
         if (!contract.fixtureChosen(contract.selection(), env)) return error.SkipZigTest;
@@ -315,8 +314,7 @@ test "cooler contract held loads: a held load on the ledger holds its whole budg
         }
     };
     try Open.serves(D, dirs[0]);
-    try Open.serves(S, dirs[1]);
-    try Open.serves(Q, dirs[2]);
+    try Open.serves(Q, dirs[1]);
 }
 
 test "cooler contract: a Cooler image request refused at any pool buffer site a text request lacks frees what it made, the embedding its rows splice into too" {
@@ -1123,7 +1121,7 @@ fn expectModelsUnbound(xfm: anytype) !void {
             const StateT = M.State;
             if (comptime @typeInfo(StateT) == .@"struct" and @hasField(StateT, "model")) {
                 if (xfm.arch_state.get(StateT)) |st| {
-                    if (st.model) |m| if (comptime @hasField(@TypeOf(m.*), "bound")) {
+                    if (st.model) |m| if (comptime @typeInfo(@typeInfo(@TypeOf(m)).pointer.child) == .@"struct" and @hasField(@TypeOf(m.*), "bound")) {
                         try testing.expect(m.bound == null);
                     };
                 }
@@ -1216,7 +1214,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                 if (arm == 2 and !stepped) break;
                 passes = 0;
                 sv.releaseParked();
-                if (arm == 2) @import("kv_disk_fs.zig").testClearVerified(&hc.disk.?.fs);
+                if (arm == 2) hc.disk.?.fs.testClearVerified();
                 const beside = try sch.submit(.{ .model = sv.entry, .prompt_ids = &other, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 200 });
                 slots[2 * arm] = beside;
                 try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
@@ -1256,7 +1254,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                         rot_id = key.id;
                         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
                         const rpath = try std.fmt.bufPrint(&pbuf, "{s}/e{d}/s{d:0>7}.safetensors", .{ d.root, key.id, key.pos });
-                        try @import("kv_disk_fs.zig").testFlipLastTensorByte(&d.fs, rpath);
+                        try d.fs.testFlipLastTensorByte(rpath);
                         rotted = true;
                     }
                     const asks = @import("tensor/core.zig").stats().asks;
@@ -1548,7 +1546,7 @@ test "cooler contract: a prefill whose first token reads no tail logits (a gramm
             const ld = try heldLoad(C, dir);
             const a = testing.allocator;
             const prefill_plan = @import("prefill_plan.zig");
-            const decode_constraints = @import("text/decode_constraints.zig");
+            const decode_constraints = @import("text_chat.zig").decode_constraints;
             // The scheduler's exits: no first decode forward is queued behind the tail.
             const options: Generator.InitOptions = .{ .pinned_prefill_chunk = 512, .skip_lazy_preforward = true };
             const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, options.pinned_prefill_chunk);
@@ -2069,7 +2067,7 @@ const BoundRun = struct {
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         defer arch_sched.endRequest(&ld.config);
-        var bound = @import("text/decode_constraints.zig").ThinkBound{ .budget = budget, .opener_id = null, .closer_id = forced[forced.len - 2], .forced = forced, .in_think = true };
+        var bound = @import("text_chat.zig").decode_constraints.ThinkBound{ .budget = budget, .opener_id = null, .closer_id = forced[forced.len - 2], .forced = forced, .in_think = true };
         var tok = Tokenizer.initEmpty(a);
         defer tok.deinit();
         try ld.xfm.resetCache();
@@ -2240,7 +2238,7 @@ fn joinedAfterPrefill(sv: *Served, prompts: []const []const u32, mtp: []const bo
 /// `n` ids of real text: Pride and Prejudice (public domain, the bench's corpus) through the fixture's own tokenizer.
 fn realTextIds(a: std.mem.Allocator, dir: []const u8, n: usize) ![]u32 {
     const prose = @embedFile("fixtures/prose_pride_and_prejudice.txt");
-    var tok = try @import("text/tokenizer.zig").loadTokenizer(io, a, dir);
+    var tok = try @import("text_chat.zig").tokenizer.loadTokenizer(io, a, dir);
     defer tok.deinit();
     const text = try tok.encode(a, prose[0..@min(prose.len, n * 8)]);
     defer a.free(text);

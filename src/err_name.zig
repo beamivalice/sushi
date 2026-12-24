@@ -66,6 +66,7 @@ pub const Known = error{
     WeightBudgetExceedsMemoryBudget,
     KvOffloadSlabTooSmall,
     KvOffloadDirInvalid,
+    KvOffloadSymI8Unsupported,
     PackRevisionMixed,
     ExpertSlabImportCopied,
     TrellisGroupMissing,
@@ -96,9 +97,46 @@ pub const Known = error{
     TrellisCodebookTableUndecodable,
     ModelBillPastBudget,
     WarmChunkDoesNotFit,
+    BadPackedGateUpShape,
+    EngineWeightWrap,
+    OwnedImportCopied,
+    EnvelopeArch,
+    MissingPack,
+    InvalidExpertGeometry,
+    WarmJoinedRowsTooMany,
+    WarmOverBill,
+    WarmRowsNotReady,
+    SimulatedLoadFailure,
+    // Checkpoint catalog, imatrix, and KLD fixture errors
+    AmbiguousSafetensorsIndex,
+    InvalidPackModelPath,
+    BadTokenList,
+    ChosenTokenOutOfRange,
+    EmptyFixturePrompt,
+    KldShapeMismatch,
+    LogitsCreateFailed,
+    LogitsRowWidthChanged,
+    LogitsWriteFailed,
+    TeacherLogitsMissing,
+    TeacherLogitsSizeMismatch,
+    TeacherLogitsStatFailed,
+    TokenListUnreadable,
+    ImatrixBadGeometry,
+    ImatrixBadShape,
+    ImatrixLayerOutOfRange,
+    ImatrixNoRows,
+    ImatrixNothingCaptured,
+    ImatrixStateCorrupt,
+    ImatrixStateGeometry,
+    ImatrixWriteFailed,
+    TensorArrayDataNull,
     // Chat template & media errors
     ImageUndecodable,
     MediaLayoutUnsupported,
+    MediaShort,
+    MediaWrap,
+    PlanDataSteers,
+    InPlaceBufferOffPageGrid,
     NoPatchGridEncoder,
     UnexpectedQuantizeOutput,
     InvalidResampleCoefficients,
@@ -325,6 +363,10 @@ pub const Known = error{
     KldLogitsUnreadable,
     KldPathTooLong,
     NonFiniteKld,
+    InvalidWiredMargin,
+    InvalidSsdBudgetGb,
+    InvalidMemoryBudgetGb,
+    InvalidWeightBudgetGb,
     Qwen4KldNeedsTf32Off,
     Qwen4KldTf32AlreadyRead,
     Qwen4KldEnvironmentFailed,
@@ -394,8 +436,10 @@ pub const Known = error{
     InvalidRopeScalingFactor,
     InvalidFusedConvShape,
     UnsupportedDsv41Config,
-    UnsupportedStep5Config,
-    Step5KvWidthUnsupported,
+    // Mistral-5 cross-unit forward/offload/calib errors (Wave C3b)
+    NoSlots,
+    SlotGenerationExhausted,
+    TileDecodeFailed,
     UnsupportedQsaCompressRatio,
     YarnRopeNeedsOriginalMaxPos,
     TrellisTileOrderUnsupported,
@@ -785,6 +829,886 @@ pub const Known = error{
     UnsupportedGdnBlockT,
     WarmCacheTooShort,
     WarmPackedGatherDeclined,
+    // Text, tokenizer, template, JSON schema/grammar, reasoning protocol, and tool-call errors (Wave B2b-2a)
+    BufferUnderrun,
+    ChatTemplateInvalid,
+    DuplicateField,
+    DuplicateSpecial,
+    DuplicateToken,
+    FileTooBig,
+    GrammarRejected,
+    IncrementalGateDiverged,
+    Invalid,
+    InvalidBase,
+    InvalidCharacter,
+    InvalidJson,
+    InvalidNumber,
+    InvalidPattern,
+    InvalidProtocolPayload,
+    InvalidProtocolTransition,
+    InvalidRank,
+    InvalidSchema,
+    InvalidSpecial,
+    InvalidTokenId,
+    InvalidTokenizerConfig,
+    InvalidTokenizerJson,
+    KeyTooLarge,
+    LengthMismatch,
+    MissingByte,
+    RegexTooDeep,
+    StreamTooLong,
+    SymbolOverflow,
+    SyntaxError,
+    TemplateNotCompiled,
+    TemplateRaised,
+    TemplateRuntime,
+    TemplateSyntax,
+    ThinkTokensMissing,
+    TokenWithoutText,
+    TooDeep,
+    UnexpectedEndOfInput,
+    UnexpectedToken,
+    UnknownPack,
+    UnsupportedConstruct,
+    UnsupportedPhase,
+    UnsupportedTekkenConfig,
+    // Host split (host_http / host_cli_ops / mcp) cross-unit errors (Wave C2a)
+    AmbiguousChannel,
+    AmbiguousConfigFiles,
+    BadCompletion,
+    BadHttpResponse,
+    BadModelsJson,
+    BenchGpuThrottled,
+    BenchHttpStatus,
+    BenchInvalidSamples,
+    BenchNoScheduler,
+    BenchProseTooShort,
+    BindFailed,
+    Canceled,
+    CdRefused,
+    CommandQueueFull,
+    ConfigChanged,
+    ConnectionClosed,
+    ConnectionRefused,
+    ConnectionTimedOut,
+    CpuCountersUnavailable,
+    CwdNotDirectory,
+    CwdOutsideWorkspace,
+    DownloadBlocked,
+    DownloadCorrupt,
+    DownloadFailed,
+    DuplicateWorkerId,
+    DuplicateWorkerName,
+    EmptyMessage,
+    FetchFailed,
+    GitNoCommits,
+    GpuClockUnavailable,
+    Help,
+    HelpRequested,
+    HfCacheReadOnly,
+    InvalidAccessMode,
+    InvalidAgentName,
+    InvalidArgument,
+    InvalidCategory,
+    InvalidCompactThreshold,
+    InvalidConfigDirectory,
+    InvalidConnections,
+    InvalidDeliveryMode,
+    InvalidFiles,
+    InvalidManifest,
+    InvalidMaxTurns,
+    InvalidModelInfo,
+    InvalidName,
+    InvalidNotifyFlag,
+    InvalidPiSettings,
+    InvalidQueryParam,
+    InvalidRequest,
+    InvalidRequestHeader,
+    InvalidSampling,
+    InvalidSamplingParam,
+    InvalidTarget,
+    InvalidTree,
+    InvalidTtl,
+    InvalidTurnBudget,
+    InvalidType,
+    InvalidUrl,
+    InvalidWorkerId,
+    InvalidWorkerName,
+    InvalidWorkerState,
+    LineTooLong,
+    ListenFailed,
+    LockNotAcquired,
+    MessageTooLarge,
+    MissingConnectionsValue,
+    ModelPathChanged,
+    NameExhausted,
+    NameTaken,
+    NoChannel,
+    NoGroup,
+    NoHome,
+    NoSubscription,
+    NoTimings,
+    NotAGitRepository,
+    NotBeamster,
+    NotRegularFile,
+    PipeFailed,
+    PromptGenerationFailed,
+    PromptStreamIncomplete,
+    PullCancelled,
+    PullFailed,
+    RenameFailed,
+    RepackArchitectureUnsupported,
+    RepackBadArgs,
+    RepackInterrupted,
+    RepackIoFailed,
+    RepackNoShardMatch,
+    RepackNoSpace,
+    RepackNotAPack,
+    RepackNotDownloaded,
+    RepackPackInUse,
+    RepackPackLocked,
+    RepackShardInvalid,
+    RepackShardIsLink,
+    RepackShardMissing,
+    RepackStampBadId,
+    RepackStampConflict,
+    RepackStampMissing,
+    RepackUnknownShard,
+    RepackVerifyFailed,
+    ReplHttpStatus,
+    ReplNoModel,
+    ReplServerNotReady,
+    ReplThinkUnsupported,
+    RequestFailed,
+    RequestRefused,
+    ReservedName,
+    ResponseTooLarge,
+    SessionFull,
+    SetEnvFailed,
+    SetenvFailed,
+    ShuttingDown,
+    SocketFailed,
+    SocknameFailed,
+    SpawnFailed,
+    SseLineTooLong,
+    SwapFailed,
+    SymLinkLoop,
+    ThinkingRefused,
+    TooManyWorkers,
+    TruncatedResponse,
+    UnexpectedArgument,
+    UnknownAgent,
+    UnknownHostName,
+    UnknownModel,
+    UnknownUnit,
+    Unreachable,
+    UnsupportedHost,
+    UnsupportedReasoningEffort,
+    UnsupportedUrlScheme,
+    UpdateFailed,
+    Usage,
+    WaitFailed,
+    WorkerNotFound,
+    WorkerNotPaused,
+    WorkerNotRunning,
+    WorkerStillActive,
+    WorktreeCreateFailed,
+    WorktreeExists,
+    WorktreeRequiresFullAccess,
+    // Trellis, Cooler, prefix/VFS/disk-restore, and offline KLD capture cross-unit errors
+    ArangeLengthUndefined,
+    ArangeOutOfRange,
+    ArangeStepZero,
+    ArangeTooLong,
+    BadTrellisDtype,
+    BadTrellisGroup,
+    BadTrellisShape,
+    BlockTooLarge,
+    CalibCaptureOpenFailed,
+    CalibCaptureRowsMissing,
+    CalibCaptureWriteFailed,
+    CaptureNeedsResidentExperts,
+    DiskCacheCorruptChunk,
+    DiskCacheCorruptRing,
+    F16Unreadable,
+    GemmScopeOpen,
+    HeaderMalformed,
+    InputOutput,
+    InvalidExpertTensor,
+    InvalidPath,
+    InvalidTrellisClamp,
+    KldEnvironmentFailed,
+    KldNeedsTf32Off,
+    KldTf32AlreadyRead,
+    NonStqCodebook,
+    NonStqConfigObject,
+    NotAppended,
+    NotFilled,
+    NotHashed,
+    SampleTokenBlocksHeld,
+    SymlinkRejected,
+    TokenOutOfRange,
+    TrellisGemmLaunchFailed,
+    TrellisKernelProofDry,
+    TrellisSharedNeedsDecodeRows,
+    TrellisTopkUnsupported,
+    UnknownTicket,
+    VfsBroken,
+    VfsCorrupt,
+    // KV cache I/O, disk prefix cache, VFS, and KV offload errors (`kv_cache_io.o`)
+    BadDiskCacheDir,
+    BadMagic,
+    BadModelDir,
+    BadPageBytes,
+    BadPathName,
+    BadVersion,
+    ChainTooDeep,
+    ChunkShareLinkFailed,
+    CommitSeqNotMonotonic,
+    DirInvalid,
+    DiskCacheBadMetadata,
+    DiskCacheBadShape,
+    DiskCacheBadTensorName,
+    DiskCacheConfigMismatch,
+    DiskCacheEmptyEntry,
+    DiskCacheRootBusy,
+    DiskCacheSsmLayerMismatch,
+    DiskCacheTokenMismatch,
+    DiskCacheUnreadable,
+    FileExists,
+    HeldPointOverCap,
+    InvalidCacheDirectory,
+    InvalidSize,
+    IoFailed,
+    KvpBaseMissing,
+    KvpEntryNotFound,
+    KvpSizeMismatch,
+    NoArrayData,
+    NoStore,
+    NotResident,
+    PageMissing,
+    PointAlreadyListed,
+    PointNotLanded,
+    PoolTooSmall,
+    ProtectedEvictedByPrefetch,
+    RestoreBusy,
+    RestoreIncomplete,
+    SafetensorsCorrupt,
+    SlotBusy,
+    SlotInactive,
+    SpecSidecarInvalidated,
+    TooManyKvpReaders,
+    TooManyPins,
+    UnpinNotCommitted,
+    UnreachableKey,
+    VolumeSpaceProbeFailed,
+    WindowStillEncoding,
+    WouldBlock,
+    WriteTicketAborted,
+    // Expert I/O, store, plan, streaming, and TP errors (`expert_io_tp.o`)
+    AliasCacheBankFailed,
+    DropExpertTooMany,
+    DropRouterTooWide,
+    ExpertBindingMissing,
+    ExpertCacheTooSmall,
+    ExpertDropListMismatch,
+    ExpertDropListMissing,
+    ExpertDropUnsupported,
+    ExpertDropped,
+    ExpertDryBorrowed,
+    ExpertDryNoWorkspace,
+    ExpertDryUnsupported,
+    ExpertGroupOutOfRange,
+    ExpertLayerAbsent,
+    ExpertLayerAliased,
+    ExpertLayerNotGrouped,
+    ExpertLayerOutOfRange,
+    ExpertPenaltyWidth,
+    ExpertSpecMapAlloc,
+    ExpertTensorOutOfBounds,
+    ExpertUsageMalformed,
+    ExpertUsageMissing,
+    ExpertUsageShape,
+    ExpertUsageVersion,
+    ImportFailed,
+    ImportShapeMismatch,
+    InvalidCacheBias,
+    InvalidCacheCapacity,
+    InvalidCoalesceBound,
+    InvalidExpertModelPath,
+    InvalidExpertRead,
+    InvalidExpertSlab,
+    InvalidFillPool,
+    InvalidFillSpan,
+    InvalidFp8Scale,
+    InvalidFp8Value,
+    InvalidImportShape,
+    InvalidPickTolerance,
+    InvalidSafetensorsTensor,
+    InvalidVisitSchedule,
+    MissingExpertShard,
+    MissingExpertSlab,
+    MissingExpertTensor,
+    MissingFillPool,
+    MissingSafetensorsTensor,
+    MixedExpertBankGeometry,
+    Mxfp4BiasUnsupported,
+    Mxfp4DensePrefixMismatch,
+    PrefetchTooWide,
+    ProfileRenameFailed,
+    ProfileWriteFailed,
+    ResidentExpertMissing,
+    RouteWiderThanCache,
+    SlabEmpty,
+    SlabEpochMismatch,
+    SlabFilling,
+    SlabLeaseUnknown,
+    SlabLeased,
+    SlabNotFilling,
+    SlabNotLeased,
+    SlabNotReady,
+    SlabPublished,
+    SlabRefillTimeout,
+    SlabRetired,
+    StagedFillEnded,
+    StagedFillIncomplete,
+    TooManyExpertShards,
+    TrellisTileOrderNeedsTileMajor,
+    UnexpectedJob,
+    UnsupportedExpertQuant,
+    UnsupportedImportDtype,
+    // trellis.o cross-unit errors
+    ExpandNotServed,
+    ResidentBytesOverflow,
+    RowMajorNotServed,
+    TileMismatch,
+    TrellisRaggedPrefillExperts,
+    TrellisSplitBankIsPrefillOnly,
+    TrellisTileMajorNeedsFunnel,
+    // bento_codecs.o, bento_tune.o, and bento_<arch>.o cross-unit errors
+    AcceptFailed,
+    BadRatePalette,
+    BadSafetensorsIndex,
+    BadTensorLength,
+    BankShape,
+    BaseDsparkShapeMismatch,
+    BaseDsparkTensorMissing,
+    BaseTrunkShapeMismatch,
+    BaseTrunkTensorMissing,
+    BatchTooLarge,
+    BoundaryDtype,
+    BoundaryFileShape,
+    BoundaryFileShort,
+    BoundaryRowsMismatch,
+    CalibIdsInvalid,
+    CaptureManifestInvalid,
+    CaptureRouteOutOfRange,
+    CaptureRowsAmbiguous,
+    CaptureSumMissing,
+    CaptureSumShape,
+    CaptureTapNotArmed,
+    CaptureWindowsInvalid,
+    CloneFailed,
+    CodePatchRefused,
+    CodebookTableMismatch,
+    CodebookUnsupported,
+    ConnectFailed,
+    CoolerBadShape,
+    CoolerDataNull,
+    CoolerOpFailed,
+    CoolerUnsupportedDtype,
+    CotangentUnderflow,
+    DpTimeout,
+    DsparkAdapterDtype,
+    DsparkAdapterEmpty,
+    DsparkAdapterFormat,
+    DsparkAdapterMalformed,
+    DsparkAdapterMissing,
+    DsparkAdapterNonFinite,
+    DsparkAdapterScale,
+    DsparkAdapterShape,
+    DsparkBlockSizeUnsupported,
+    DsparkExtrasDtype,
+    DsparkExtrasIncomplete,
+    DsparkExtrasNonFinite,
+    DsparkExtrasShape,
+    DsparkMarkovDtype,
+    DsparkMarkovIncomplete,
+    DsparkMarkovNonFinite,
+    DsparkMarkovShape,
+    Dsv41ExpertsArePair1,
+    DtypeMismatch,
+    DuplicateListOverflow,
+    DuplicatePatch,
+    EigenSwaDisabled,
+    EmbedDtype,
+    EmbeddingMissing,
+    EmptyTensor,
+    EmptyTuneStep,
+    EmptyTuneWindow,
+    EncodeFailed,
+    ExpertSawNoRows,
+    FileTooShort,
+    FixtureTensorMissing,
+    FloorCap,
+    FoldGramMalformed,
+    FoldGramNonFinite,
+    FoldGramShapeMismatch,
+    FoldNonFinite,
+    FoldRateUnsupported,
+    FoldSignOrZeroCorrupt,
+    FrameMismatch,
+    GeometryUnsupported,
+    GptqNotPositiveDefinite,
+    GptqShape,
+    GpuOptimizerUnavailable,
+    GradientMismatch,
+    GroupClosed,
+    HeadOffGrid,
+    HessianBadShape,
+    HessianExpertOutOfRange,
+    HessianNotPositiveDefinite,
+    HessianShapeMismatch,
+    HiddenScratchCorrupt,
+    HiddenShapeMismatch,
+    HiddenUnreadable,
+    IncompleteHessian,
+    InconsistentExpertGroups,
+    IndexMissing,
+    IndexShapeMismatch,
+    IndexedTensorMissing,
+    InputDirEmpty,
+    InputNotFound,
+    Interrupted,
+    InvalidBatch,
+    InvalidBudget,
+    InvalidCapture,
+    InvalidCodec,
+    InvalidCoverage,
+    InvalidCoverageShape,
+    InvalidCoverageTau,
+    InvalidDpArgs,
+    InvalidExpert,
+    InvalidFloorFrac,
+    InvalidGroupMask,
+    InvalidHandshake,
+    InvalidHessian,
+    InvalidKld,
+    InvalidLayer,
+    InvalidLayerRange,
+    InvalidLayout,
+    InvalidMetadata,
+    InvalidMetrics,
+    InvalidMode,
+    InvalidPatch,
+    InvalidProbeWindow,
+    InvalidRate,
+    InvalidRateTarget,
+    InvalidResumeEpoch,
+    InvalidRouter,
+    InvalidSplit,
+    InvalidState,
+    InvalidToken,
+    InvalidTuneCheckpoint,
+    InvalidTuneOutput,
+    InvalidTunePolicy,
+    InvalidValidationLoss,
+    InvalidValidationSplit,
+    InvalidWindow,
+    KldCompareFailed,
+    LayerOutOfRange,
+    MemoryLeakDetected,
+    MisalignedBuffer,
+    MisalignedTensor,
+    MissingAdapter,
+    MissingCodes,
+    MissingExpertQuant,
+    MissingIn,
+    MissingM5Capture,
+    MissingM5Prompts,
+    MissingProbeInputs,
+    MissingStq,
+    MissingStqTensor,
+    MissingTeacherHead,
+    MissingTensor,
+    MissingTrunkQuant,
+    MissingTunePlan,
+    MissingTuneSource,
+    MissingTuneWork,
+    NoAdaptedLayers,
+    NoCommittedMoeLayers,
+    NoEigenSwaCheckpoint,
+    NoEmaUpdates,
+    NoImprovedCheckpoint,
+    NoScoredCheckpoint,
+    NonFiniteAffineGrid,
+    NonFiniteLoss,
+    NonFiniteParameter,
+    NonFiniteRouteWeight,
+    NonfiniteTrainingLoss,
+    OpsBadShape,
+    OpsFileMissing,
+    OpsFileShort,
+    OpsMmapFailed,
+    OutputExists,
+    OverBudget,
+    OverlappingPacks,
+    PackOrderTrellis,
+    PackShardMissing,
+    Pair1DrafterRateUnsupported,
+    Pair1RateUnsupported,
+    Pair1WindowNot16,
+    PauseCheckpointFailed,
+    PinPassUnsupported,
+    PrefixMismatch,
+    PublishFailed,
+    RateGroupsInvalid,
+    RatePlanTooManyGroups,
+    RatePlanUnstamped,
+    RateUnsupported,
+    ReceiveFailed,
+    ResumeBoundaryMissing,
+    ResumeMismatch,
+    RouterShape,
+    RouterWithoutExperts,
+    SameInOutPath,
+    SendFailed,
+    ShardExists,
+    ShortRead,
+    SliceConfigInvalid,
+    SliceNgramShapeMismatch,
+    SliceShapeMismatch,
+    SocketOption,
+    SourceChanged,
+    SourceExpertsMissing,
+    SourceHasNoExperts,
+    SourceOpenFailed,
+    SourceReadFailed,
+    StageTapOutOfOrder,
+    StageWriteFailed,
+    SwigluLimitNotWhole,
+    SyncFailed,
+    TargetGateUpNotRounded,
+    TargetNeedsThreeBanks,
+    TargetNotPositiveDefinite,
+    TargetSolveFailed,
+    TensorMismatch,
+    TensorMissing,
+    TooManyStages,
+    TooManyTuneSteps,
+    TrunkBankNotRounded,
+    TrunkBaseAlreadyStq,
+    TrunkBaseShardMissing,
+    TrunkBaseUnsupported,
+    TrunkCodebookNeedsStq,
+    TrunkCodebookTableUnsupported,
+    TrunkCodebookUnsupported,
+    TrunkFromMissing,
+    TrunkFromRateGrouped,
+    TrunkGramEmpty,
+    TrunkHeadMissing,
+    TrunkKNeedsStq,
+    TrunkLinearMissing,
+    TrunkNotReady,
+    TrunkNotStq,
+    TrunkRouterInvalid,
+    TrunkShapeUnsupported,
+    TrunkShardMixed,
+    TrunkSourceShape,
+    TrunkTapRows,
+    TuneHiddenDimMismatch,
+    TunePaused,
+    TuneStepNotApplied,
+    TuneWorkMismatch,
+    UnexpectedEndOfFile,
+    Unfinished,
+    UnknownDtype,
+    UnsafeClone,
+    UnsupportedCodebook,
+    UnsupportedOperation,
+    UnsupportedPackEntry,
+    UnsupportedTuneArchitecture,
+    ValueMismatch,
+    WikitextChecksumMismatch,
+    WikitextEntryMissing,
+    WikitextFetchFailed,
+    WikitextUnsupportedCompression,
+    WindowExceedsMemoryBudget,
+    WindowTooNarrow,
+    WindowUnsupported,
+    ZipBadFileOffset,
+    // scheduler.o cross-unit errors
+    AblationStrength,
+    BadOffer,
+    BatchGroupTooWide,
+    Busy,
+    CacheMiss,
+    EmptyShortlist,
+    EngineDrawNeedsRoot,
+    GroupOrOtherAccess,
+    InvalidDecodeShare,
+    InvalidLogitsShape,
+    InvalidQuantParams,
+    KeyReused,
+    LogitsUnreadable,
+    MalformedVisionSequence,
+    MetalKernelNeedsGpuStream,
+    MinAboveMax,
+    MissingImageGrid,
+    MissingPendingLogits,
+    MissingVideoGrid,
+    MtpDepthRange,
+    MtpGroupModelMismatch,
+    MtpHiddenStale,
+    MtpRerankBatchLengthMismatch,
+    MtpRerankBatchTooWide,
+    MtpRerankInputShape,
+    MtpRollbackUnavailable,
+    MtpVerifyBlockShape,
+    NoValidProtocolToken,
+    NotADepth,
+    NotOwner,
+    NotRegular,
+    NullData,
+    PrefilledSpanMismatch,
+    ProfilesUnreadable,
+    PromptTokenOutOfVocab,
+    QpReset,
+    RebindFailed,
+    SamplerDrawGroupRefused,
+    SamplerDrawUnsupported,
+    TimedOut,
+    TooLong,
+    TooShort,
+    UnresolvedPendingToken,
+    Unsupported,
+    UnsupportedDraftHeadShape,
+    UnsupportedSamplerRank,
+    UnsupportedTop32Shape,
+    VersionMismatch,
+    ZeroDirection,
+    // model_load_billing.o cross-unit errors
+    AboveMax,
+    BelowMin,
+    ChecksumMismatch,
+    ConfigOverridesMustBeObject,
+    DeleteFailed,
+    DirNotEmpty,
+    DownloadInProgress,
+    DuplicateId,
+    Empty,
+    FlagConflict,
+    FolderRegistered,
+    GeometryMismatch,
+    InvalidAlias,
+    InvalidChar,
+    InvalidCharacters,
+    InvalidFolderPath,
+    InvalidGenerationConfig,
+    InvalidPackRevision,
+    InvalidSafetensors,
+    InvalidSetting,
+    InvalidSettingsPath,
+    LoopManifestMissing,
+    MissingFile,
+    MissingIndexedSafetensorsTensor,
+    MissingPackRequiredTensor,
+    MissingPackShard,
+    NoIndex,
+    NoTokenizer,
+    NotAbsolute,
+    OutsideModelsDir,
+    PackLayerOutOfRange,
+    PackSourceFileMissing,
+    PackSourceRead,
+    PackTensorDtypeMismatch,
+    PathTooLong,
+    PathTraversal,
+    Reserved,
+    SafetensorsShapeOverflow,
+    StaticBillLoadDoesNotWarm,
+    UnknownSetting,
+    UnsupportedMimoV2Config,
+    UnsupportedPackTensorDtype,
+    UnsupportedQuantBits,
+    UnsupportedReasoningMarker,
+    YarnNativeWindowUnknown,
+    YarnWindowTooLarge,
+    // trunk_kld.o cross-unit errors
+    Affine8SerialProjectionUnsupported,
+    AmbiguousQkvTensorParallelism,
+    BatchedMaskTooWide,
+    DiskCacheBadDtype,
+    DuplicateTensor,
+    ExpertIdsUnreadable,
+    ExpertLogitsUnreadable,
+    ExpertSlabUnaligned,
+    F32Unreadable,
+    FolderStopped,
+    Fp8ActivationDtype,
+    Fp8OutputCount,
+    Fp8ScaleGridMismatch,
+    Fp8ScalesNotF32,
+    Fp8ShapeMismatch,
+    Fp8WeightNotU8,
+    HiddenCaptureBadGeometry,
+    HiddenCaptureBadShape,
+    HiddenCaptureBadSpoolEnv,
+    HiddenCaptureBoundaryCount,
+    HiddenCaptureEmpty,
+    HiddenCaptureMissingBoundary,
+    HiddenCaptureNotBf16,
+    HiddenCaptureNotPrivateFile,
+    HiddenCaptureOpenFailed,
+    HiddenCaptureShorterThanCommitted,
+    HiddenCaptureSpoolUnsupported,
+    HiddenCaptureSyncFailed,
+    HiddenCaptureUnreadable,
+    HiddenCaptureWindowExists,
+    HiddenCaptureWriteFailed,
+    InvalidAffine,
+    InvalidKvSliceShape,
+    InvalidQkvGeometry,
+    KernelDeclined,
+    LayerMajorLogWriteFailed,
+    LayerMajorSyncFailed,
+    LinearUnbound,
+    MtpProjectionShape,
+    Mxfp8MultiIneligible,
+    NgramTableBits,
+    NgramTableHeader,
+    NgramTableRegion,
+    NgramTableTruncated,
+    NonFiniteOutput,
+    NotANumber,
+    NotExactBf16,
+    OwnedSourceLayout,
+    ProjectBlockMultiIneligible,
+    QmvRowNotIdentical,
+    RowStorePartsMismatch,
+    RowStoreReserveBelowRows,
+    RowStoreTruncatePastRows,
+    SplitKDeclined,
+    StreamedExpertShapeMismatch,
+    TailGuardMismatch,
+    TrunkStqLayout,
+    UnsupportedActivation,
+    UnsupportedHcGeometry,
+    UnsupportedIndexGeometry,
+    UnsupportedShape,
+    UnsupportedSwigluDtype,
+    // cooler.o, host, and server_api cross-unit errors
+    ConnectionsOutliveShutdown,
+    EffortRefused,
+    EnvelopeChecksum,
+    EnvelopeCorrupt,
+    EnvelopeKey,
+    EnvelopeMagic,
+    EnvelopeTruncated,
+    EnvelopeVersion,
+    InputItemWrongShape,
+    InputWrongShape,
+    InvalidHost,
+    InvalidListing,
+    InvalidLogPath,
+    InvalidPlan,
+    ManifestChecksum,
+    ManifestCorrupt,
+    ManifestKey,
+    ManifestMagic,
+    ManifestMissing,
+    ManifestTruncated,
+    ManifestVersion,
+    ModelDirNotAbsolute,
+    OpenFailed,
+    OpenLogFileFailed,
+    OsBuildUnknown,
+    PackNotInstalled,
+    PlanDeviceUnknown,
+    ServeEndedBeforeLoad,
+    SlotOutOfRange,
+    UnsafeNextLink,
+    // Per-arch unit cross-unit errors
+    CalibrationDiskFull,
+    CaptureMismatch,
+    Dsv41CaptureBudgetTooSmall,
+    Dsv41CaptureLeanNeedsHeadRows,
+    Dsv41CaptureNeedsLosslessStreaming,
+    Dsv41CaptureOpenFailed,
+    Dsv41CaptureOutOfOrder,
+    Dsv41CaptureOutputExists,
+    Dsv41CaptureRamDefaultTooSmall,
+    Dsv41CaptureRowCountMismatch,
+    Dsv41CaptureRowsMissing,
+    Dsv41CaptureSourceChanged,
+    Dsv41CaptureWriteFailed,
+    Dsv41CheckpointPlaceholder,
+    Dsv41ContextExceeded,
+    Dsv41HasNoQwenGdnState,
+    Dsv41HiddenCaptureUnsupported,
+    Dsv41ImatrixCaptureUnsupported,
+    Dsv41ImatrixWindowsUnsupported,
+    Dsv41LayerMajorNeedsOneRow,
+    Dsv41LayerMajorResumeMismatch,
+    Dsv41LayerMajorStagingUnknown,
+    Dsv41ModelMissing,
+    Dsv41RowsStreamed,
+    Dsv41SampleProbeMix,
+    Dsv41SlabLayoutUnsupported,
+    Dsv41SumsCorrupt,
+    Dsv41ZeroNormLogits,
+    EngineNotEnabled,
+    GlmLayerMajorDiskTooSmall,
+    GlmLayerMajorImatrixStateMissing,
+    GlmLayerMajorLogCorrupt,
+    GlmLayerMajorLogUnreadable,
+    GlmLayerMajorWindowChanged,
+    ImatrixMismatch,
+    ImatrixMissing,
+    InvalidCalibrationOptions,
+    InvalidDsv41Logits,
+    InvalidDsv41Prompt,
+    InvalidFisherJson,
+    InvalidPatchGrid,
+    InvalidVisionWeights,
+    LoopCdConfig,
+    LoopChecksum,
+    LoopDtype,
+    LoopHeaderMalformed,
+    LoopKeyMissing,
+    LoopKeyUnexpected,
+    LoopMixer,
+    LoopNonFinite,
+    LoopPayload,
+    LoopSHatMode,
+    LoopShape,
+    LoopTensorCount,
+    LoopWeightsMissing,
+    MarkFailed,
+    MissingFixtureTensor,
+    MissingIndexedDsv41Weight,
+    MissingTokenIds,
+    Mistral5OffloadWorkerError,
+    Mistral5TailOverflow,
+    NgramReadFailed,
+    NoArgmax,
+    NonFiniteFisher,
+    NonfiniteDsv41Logits,
+    PlanReadbackSteers,
+    QsaBatchedGatherLen,
+    QsaTickDeclined,
+    QsaVerifyDeclined,
+    Qwen4GlueUnsupportedDtype,
+    Qwen4LoopTpUnsupported,
+    Qwen4PlanDataSteers,
+    Qwen4PleNotInstalled,
+    Qwen4SampleTokensHeld,
+    Qwen4SlabLayoutUnsupported,
+    ShortCapture,
+    SumsMismatch,
+    SumsMissing,
+    SumsUnexpected,
+    TestInterrupted,
     // Catch-all for unmapped cross-unit errors (original name preserved in `last()`).
     EngineFailed,
 };
@@ -930,7 +1854,7 @@ fn strIdentity(s: []const u8) []const u8 {
 /// never materialize the ~575-entry string-slice table in `.rodata`.
 fn sortedKnownNames() [known_count][]const u8 {
     comptime {
-        @setEvalBranchQuota(500_000);
+        @setEvalBranchQuota(2_000_000);
         const raw = @typeInfo(Known).error_set.error_names.?;
         var arr: [known_count][]const u8 = undefined;
         for (raw, 0..) |ename, i| {
@@ -944,7 +1868,7 @@ fn sortedKnownNames() [known_count][]const u8 {
 /// Deterministic 64-bit FNV-1a hash of canonical `sortedKnownNames()` so any cross-unit skew
 /// between `sushi_err_name_known_idx_*` producer and consumer fails at link time.
 const known_table_hash: u64 = blk: {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(2_000_000);
     var h: u64 = 0xcbf29ce484222325;
     for (sortedKnownNames()) |ename| {
         for (ename) |b| {
@@ -972,7 +1896,7 @@ const known_lookup_symbol: [:0]const u8 = "sushi_err_name_known_idx_" ++ hex16(k
 /// Per-unit mapping from canonical sorted `Known` index (`0..known_count - 1`) to this
 /// compile unit's local `Known` error ID (`[known_count]u16` in `.rodata`, zero executable code).
 const known_values: [known_count]Known = blk: {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(2_000_000);
     var vals: [known_count]Known = undefined;
     for (sortedKnownNames(), 0..) |ename, i| {
         vals[i] = @field(Known, ename);
@@ -1098,16 +2022,25 @@ pub fn tryToErrorSet(comptime E: type, name: []const u8) ?E {
 
 /// Reverse-maps `name` into the caller's error set `E` (plus `error.EngineFailed`).
 /// If `name` does not match any error in `E`, stores `name` in `last_tls` and returns `error.EngineFailed`.
+/// If `name` is literally `"EngineFailed"`, clears any stale `last_tls` so `format()` reports `"EngineFailed"`.
 pub fn toErrorSet(comptime E: type, name: []const u8) (E || error{EngineFailed}) {
-    if (tryToErrorSet(E, name)) |e| return e;
+    if (tryToErrorSet(E, name)) |e| {
+        if (e == error.EngineFailed) clearLast();
+        return e;
+    }
     setLast(name);
     return error.EngineFailed;
 }
 
 /// Reverse-maps `name` into `Known`. Unknown names record into `last()` and return `error.EngineFailed`.
+/// Literal `"EngineFailed"` clears any stale `last_tls` so `format()` reports `"EngineFailed"`.
 pub fn toError(name: []const u8) Known {
     const idx = lookupKnownIndex(name);
-    if (idx < known_values.len) return known_values[idx];
+    if (idx < known_values.len) {
+        const e = known_values[idx];
+        if (e == error.EngineFailed) clearLast();
+        return e;
+    }
     setLast(name);
     return error.EngineFailed;
 }
@@ -1126,6 +2059,32 @@ pub fn checkSet(comptime E: type, name: ?[]const u8) (E || error{EngineFailed})!
 pub inline fn checkOut(comptime E: type, ok: bool, err_name_val: []const u8) (E || error{EngineFailed})!void {
     if (!ok) return toErrorSet(E, err_name_val);
 }
+
+/// Cross-unit C-ABI error-safe void return value for `callconv(.c)` callbacks.
+pub const CResult = extern struct {
+    ok: bool = true,
+    err_ptr: [*]const u8 = "",
+    err_len: usize = 0,
+
+    pub inline fn success() CResult {
+        return .{ .ok = true };
+    }
+
+    pub inline fn fail(err: anyerror) CResult {
+        const name = format(err);
+        return .{ .ok = false, .err_ptr = name.ptr, .err_len = name.len };
+    }
+
+    pub inline fn from(res: anyerror!void) CResult {
+        res catch |err| return fail(err);
+        return success();
+    }
+
+    pub inline fn unwrap(self: CResult) Known!void {
+        if (self.ok) return;
+        return toError(self.err_ptr[0..self.err_len]);
+    }
+};
 
 /// Cross-unit error-safe return value for vtable function pointers (`ArchVTable`, `ChatVTable`,
 /// `ssm_cache.ReplayVTable`, `ssm_cache.AuxHooks`). Marshals errors by `@errorName` slice instead
@@ -1166,7 +2125,12 @@ pub fn Result(comptime T: type) type {
         pub inline fn unwrapExact(self: @This(), comptime E: type) E!T {
             if (self.ok) return self.value;
             const name = self.err_ptr[0..self.err_len];
-            if (tryToErrorSet(E, name)) |e| return e;
+            if (tryToErrorSet(E, name)) |e| {
+                if (comptime setHasEngineFailed(E)) {
+                    if (e == @field(E, "EngineFailed")) clearLast();
+                }
+                return e;
+            }
             if (comptime setHasEngineFailed(E)) {
                 setLast(name);
                 return @field(E, "EngineFailed");
@@ -1235,53 +2199,65 @@ const VisitedTypes = struct {
     }
 };
 
-/// Comptime verifier that a cross-unit vtable or callback struct type (and its nested sub-tables,
-/// function pointers, parameters, return types, pointers, optionals, arrays, structs, and unions)
-/// contains ZERO raw `anyerror` or error-union values.
-pub fn assertNoRawErrors(comptime T: type) void {
-    comptime {
+/// Returns the first raw Zig error path reachable inside `T`, or `null` when `T` is clean.
+pub fn firstRawErrorPath(comptime T: type) ?[]const u8 {
+    return comptime blk: {
         @setEvalBranchQuota(10_000_000);
         var visited: VisitedTypes = .{};
-        checkNoRawErrors(T, @typeName(T), &visited);
+        break :blk findRawErrorPath(T, @typeName(T), &visited);
+    };
+}
+
+/// Comptime verifier that a cross-unit vtable or callback struct type (and its nested sub-tables,
+/// function pointers, parameters, return types, pointers, optionals, arrays, vectors, `Result`
+/// payloads, structs, and unions) contains ZERO raw `anyerror` or error-union values.
+pub fn assertNoRawErrors(comptime T: type) void {
+    comptime {
+        if (firstRawErrorPath(T)) |msg| {
+            @compileError(msg);
+        }
     }
 }
 
-fn checkNoRawErrors(comptime T: type, comptime path: []const u8, comptime visited: *VisitedTypes) void {
+fn findRawErrorPath(comptime T: type, comptime path: []const u8, comptime visited: *VisitedTypes) ?[]const u8 {
     // `std.Io` carries a vtable whose methods return Zig error unions; it is rebound per-unit via `io_util.local`.
-    if (T == std.Io or T == std.Io.VTable or T == std.mem.Allocator) return;
+    if (T == std.Io or T == std.Io.VTable or T == std.mem.Allocator) return null;
     switch (@typeInfo(T)) {
-        .error_set, .error_union => @compileError("cross-unit vtable leaks raw Zig error at " ++ path ++ ": " ++ @typeName(T)),
-        .optional => |o| checkNoRawErrors(o.child, path ++ ".?", visited),
-        .array => |a| checkNoRawErrors(a.child, path ++ "[]", visited),
+        .error_set, .error_union => return "cross-unit vtable leaks raw Zig error at " ++ path ++ ": " ++ @typeName(T),
+        .optional => |o| return findRawErrorPath(o.child, path ++ ".?", visited),
+        .array => |a| return findRawErrorPath(a.child, path ++ "[]", visited),
+        .vector => |v| return findRawErrorPath(v.child, path ++ "[vec]", visited),
         .pointer => |p| {
-            if (@typeInfo(p.child) == .@"opaque") return;
-            checkNoRawErrors(p.child, path ++ ".*", visited);
+            if (@typeInfo(p.child) == .@"opaque") return null;
+            return findRawErrorPath(p.child, path ++ ".*", visited);
         },
         .@"fn" => |f| {
-            if (!visited.insert(T)) return;
+            if (!visited.insert(T)) return null;
             if (f.return_type) |rt| {
-                checkNoRawErrors(rt, path ++ ".<ret>", visited);
+                if (findRawErrorPath(rt, path ++ ".<ret>", visited)) |m| return m;
             }
             for (f.param_types, 0..) |pt_opt, idx| {
                 if (pt_opt) |pt| {
-                    checkNoRawErrors(pt, std.fmt.comptimePrint("{s}.<arg{d}>", .{ path, idx }), visited);
+                    if (findRawErrorPath(pt, std.fmt.comptimePrint("{s}.<arg{d}>", .{ path, idx }), visited)) |m| return m;
                 }
             }
+            return null;
         },
         .@"struct" => |s| {
-            if (isResultType(T)) return;
-            if (!visited.insert(T)) return;
+            if (!visited.insert(T)) return null;
             for (s.field_names, s.field_types) |fname, ftype| {
-                checkNoRawErrors(ftype, path ++ "." ++ fname, visited);
+                if (findRawErrorPath(ftype, path ++ "." ++ fname, visited)) |m| return m;
             }
+            return null;
         },
         .@"union" => |u| {
-            if (!visited.insert(T)) return;
+            if (!visited.insert(T)) return null;
             for (u.field_names, u.field_types) |fname, ftype| {
-                checkNoRawErrors(ftype, path ++ "." ++ fname, visited);
+                if (findRawErrorPath(ftype, path ++ "." ++ fname, visited)) |m| return m;
             }
+            return null;
         },
-        else => {},
+        else => return null,
     }
 }
 
@@ -1414,4 +2390,132 @@ test "err_name: last_tls owns its bytes across heap free, source overwrite, over
     try std.testing.expectEqual(@as(usize, 128), last().len);
     setLast("");
     try std.testing.expectEqualStrings("", last());
+}
+
+test "err_name: literal EngineFailed clears stale last_tls across toError, toErrorSet, and Result.unwrapExact" {
+    const LocalWithEf = error{ AlphaFailure, EngineFailed };
+
+    // toError("EngineFailed") must clear stale last_tls so format() does not report an old unmapped name.
+    clearLast();
+    try std.testing.expectEqual(error.EngineFailed, toError("StaleOldUnmappedFault"));
+    try std.testing.expectEqualStrings("StaleOldUnmappedFault", last());
+    try std.testing.expectEqual(error.EngineFailed, toError("EngineFailed"));
+    try std.testing.expectEqualStrings("", last());
+    try std.testing.expectEqualStrings("EngineFailed", format(error.EngineFailed));
+
+    // toErrorSet(LocalWithEf, "EngineFailed") must also clear stale last_tls.
+    try std.testing.expectEqual(error.EngineFailed, toError("StaleOldUnmappedFault2"));
+    try std.testing.expectEqual(error.EngineFailed, toErrorSet(LocalWithEf, "EngineFailed"));
+    try std.testing.expectEqualStrings("", last());
+    try std.testing.expectEqualStrings("EngineFailed", format(error.EngineFailed));
+
+    // Result.unwrapExact(LocalWithEf) with literal "EngineFailed" must also clear stale last_tls.
+    try std.testing.expectEqual(error.EngineFailed, toError("StaleOldUnmappedFault3"));
+    const r: Result(void) = .{ .ok = false, .err_ptr = "EngineFailed", .err_len = "EngineFailed".len };
+    try expectError(error.EngineFailed, r.unwrapExact(LocalWithEf));
+    try std.testing.expectEqualStrings("", last());
+}
+
+test "err_name: firstRawErrorPath catches raw errors inside Result payloads, vectors, nested structs, unions, optionals, and fn-ptr slices" {
+    const BadPayload = struct { err: ?anyerror = null };
+    const BadUnion = union(enum) { ok: u32, fail: error{Boom} };
+    const BadFnSlice = struct { cbs: []const *const fn () anyerror!void };
+    const BadResultErrUnion = struct { f: *const fn () Result(anyerror!u32) };
+    const BadResultErrSet = struct { f: *const fn () Result(error{Boom}) };
+    const BadResultNested = struct { f: *const fn () Result(BadPayload) };
+    const BadResultFnPtr = struct { f: *const fn () Result(*const fn () anyerror!void) };
+    const BadVector = struct { v: @Vector(2, *const fn () anyerror!void) };
+    const CleanVTable = struct {
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        ok_fn: *const fn (u32) Result(?[]const u8),
+        ok_union: union(enum) { a: u32, b: Result(u64) },
+    };
+
+    try std.testing.expect(comptime firstRawErrorPath(CleanVTable) == null);
+    try std.testing.expect(comptime firstRawErrorPath(BadPayload) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadUnion) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadFnSlice) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultErrUnion) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultErrSet) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultNested) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultFnPtr) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadVector) != null);
+}
+
+test "err_name: Known covers cross-unit errors across trellis, bento, scheduler, model_load_billing, trunk_kld, cooler, and archs" {
+    const samples = [_]anyerror{
+        // trellis.o
+        error.ExpandNotServed,
+        error.ResidentBytesOverflow,
+        error.RowMajorNotServed,
+        error.TileMismatch,
+        error.TrellisRaggedPrefillExperts,
+        error.TrellisSplitBankIsPrefillOnly,
+        error.TrellisTileMajorNeedsFunnel,
+        // bento_codecs.o / bento_tune.o / bento_<arch>.o
+        error.CodebookTableMismatch,
+        error.CodebookUnsupported,
+        error.EmptyTensor,
+        error.GeometryUnsupported,
+        error.HessianNotPositiveDefinite,
+        error.Pair1RateUnsupported,
+        error.RateUnsupported,
+        error.TargetNotPositiveDefinite,
+        error.TunePaused,
+        error.NonFiniteLoss,
+        error.DsparkAdapterMissing,
+        // scheduler.o
+        error.AblationStrength,
+        error.BatchGroupTooWide,
+        error.EmptyShortlist,
+        error.MalformedVisionSequence,
+        error.MtpDepthRange,
+        error.NoValidProtocolToken,
+        error.PromptTokenOutOfVocab,
+        error.RebindFailed,
+        error.SamplerDrawUnsupported,
+        error.TensorArrayDataNull,
+        // model_load_billing.o
+        error.AmbiguousSafetensorsIndex,
+        error.ConfigOverridesMustBeObject,
+        error.DownloadInProgress,
+        error.DuplicateId,
+        error.FolderRegistered,
+        error.InvalidSetting,
+        error.LoopManifestMissing,
+        error.OutsideModelsDir,
+        error.OverBudget,
+        error.StaticBillLoadDoesNotWarm,
+        error.UnknownSetting,
+        error.UnsupportedQuantBits,
+        error.YarnNativeWindowUnknown,
+        // trunk_kld.o
+        error.BatchedMaskTooWide,
+        error.HiddenCaptureBadGeometry,
+        error.ImatrixNothingCaptured,
+        error.KldShapeMismatch,
+        error.LinearUnbound,
+        error.NgramTableTruncated,
+        error.TrunkStqLayout,
+        error.UnsupportedShape,
+        // cooler.o / host / server_api
+        error.EnvelopeChecksum,
+        error.ManifestMissing,
+        error.ModelDirNotAbsolute,
+        error.PackNotInstalled,
+        error.ServeEndedBeforeLoad,
+        error.SlotOutOfRange,
+        // per-arch units
+        error.Dsv41SlabLayoutUnsupported,
+        error.LoopWeightsMissing,
+        error.Mistral5OffloadWorkerError,
+        error.QsaTickDeclined,
+        error.Qwen4SlabLayoutUnsupported,
+    };
+    for (samples) |e| {
+        const mapped = toError(@errorName(e));
+        try std.testing.expect(mapped != error.EngineFailed);
+        try std.testing.expectEqual(e, mapped);
+    }
 }

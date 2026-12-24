@@ -5,10 +5,10 @@
 const std = @import("std");
 const http = @import("http.zig");
 const log = @import("log.zig");
-const disk_placement = @import("disk_placement.zig");
-const prefix_store = @import("prefix/store.zig");
+const disk_placement = @import("disk_placement_client.zig");
+const prefix_store = @import("prefix_store_client.zig");
 const model_registry_mod = @import("model_registry.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const prefix_cache_ops = @import("prefix_cache_ops.zig");
 const http_conn = @import("http_conn.zig");
 const server_state = @import("server_state.zig");
@@ -390,7 +390,7 @@ test "prefix cache admin: scan: sizes, entries and newest mtime per namespace; a
 test "prefix cache admin: scan lists a namespace's entries, bytes and newest manifest alike on plain files and on the content-addressed layer, and leaves a live layer as it was" {
     try @import("tensor.zig").requireGpu();
     const io = testing.io;
-    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
     const KVCache = @import("kv_cache.zig").KVCache;
     const s = @import("tensor.zig").gpuStream();
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -399,7 +399,7 @@ test "prefix cache admin: scan lists a namespace's entries, bytes and newest man
     const base = try tmpRoot(&tmp, io, &buf);
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    try @import("kv_disk_cache_fixtures_test.zig").fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
 
     const name = "00000000000000b2";
     var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, name, 0, 128);
@@ -608,7 +608,7 @@ test "prefix cache admin: renderList: a loaded model's namespace carries its tie
 test "prefix cache admin: clearDisk: the index, the files and the budget agree, and the tier takes a new write afterwards" {
     try @import("tensor.zig").requireGpu();
     const io = testing.io;
-    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
     const KVCache = @import("kv_cache.zig").KVCache;
     const s = @import("tensor.zig").gpuStream();
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -624,7 +624,7 @@ test "prefix cache admin: clearDisk: the index, the files and the budget agree, 
 
     var cache = try KVCache.init(testing.allocator, 1);
     defer cache.deinit();
-    try prefix_cache_mod.testFillCache(&cache, s, 1, 600);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&cache, s, 1, 600);
     _ = try hc.commit(&cache, &tokens, false);
     hc.flushPendingDisk(s);
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -650,7 +650,7 @@ test "prefix cache admin: clearDisk: the index, the files and the budget agree, 
 
 test "a stale clear never deletes the root a tier opens while the clear holds its namespace" {
     const io = testing.io;
-    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
@@ -670,8 +670,8 @@ test "a stale clear never deletes the root a tier opens while the clear holds it
     };
     Gate.gate_held.reset();
     Gate.opener_ready.reset();
-    prefix_cache_ops.delete_gate_hook_for_test = Gate.hook;
-    defer prefix_cache_ops.delete_gate_hook_for_test = null;
+    prefix_cache_ops.setDeleteGateHookForTest(Gate.hook);
+    defer prefix_cache_ops.setDeleteGateHookForTest(null);
 
     const Opener = struct {
         root: []const u8,
@@ -706,7 +706,7 @@ test "a stale clear never deletes the root a tier opens while the clear holds it
 test "prefix_cache_admin: a clear drops the tier's held restore points, which are the load's host line and never on the static bill's parked line" {
     const io = testing.io;
     const a = testing.allocator;
-    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
     const ledger = @import("billing/ledger.zig");
     const static_bill = @import("billing/static_bill.zig");
 
@@ -756,10 +756,10 @@ test "prefix_cache_admin: a clear waits for every reader of a page sidecar, the 
     try @import("tensor.zig").requireGpu();
     const io = testing.io;
     const a = testing.allocator;
-    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
     const KVCache = @import("kv_cache.zig").KVCache;
     const ledger = @import("billing/ledger.zig");
-    const kv_store = @import("kv_offload/store.zig");
+    const kv_store = @import("kv_offload_client.zig").store;
     const governor = @import("ssd_io_governor.zig");
     const s = @import("tensor.zig").gpuStream();
 
@@ -792,7 +792,7 @@ test "prefix_cache_admin: a clear waits for every reader of a page sidecar, the 
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var cache = try KVCache.init(a, 1);
     defer cache.deinit();
-    try prefix_cache_mod.testFillCache(&cache, s, 1, 600);
+    try @import("prefix_cache_helpers_test.zig").testFillCache(&cache, s, 1, 600);
     _ = try hc.commit(&cache, &tokens, false);
     hc.flushPendingDisk(s);
     try testing.expectEqual(@as(usize, 1), d.entryCount());

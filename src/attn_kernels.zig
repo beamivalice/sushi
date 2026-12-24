@@ -5,7 +5,7 @@ const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const mlx_util = @import("tensor_util.zig");
 pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const mlx = @import("tensor.zig");
 const side_cache = @import("sushi_trellis").side_cache;
 const kv_quant = @import("kv_quant.zig");
@@ -204,11 +204,8 @@ fn attnPdNaxProbeCase(s: mlx.mlx_stream, banded: bool, had_error: bool) bool {
 }
 
 /// Test seam: `fused256_override = false` forces the composed path on both arms (the parity oracle).
-pub const SharedState = struct {
-    fused256_override: ?bool = null,
-    sliding_prefill_fused_override: ?bool = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "attn_kernels_state", .{});
+pub const SharedState = kernel_cells.AttnKernelsState;
+pub const state_cell = kernel_cells.attn_kernels_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -385,8 +382,10 @@ pub fn fusedSdpaPrefillKv(
         .v_q = view.v_triple_q,
         .v_scales = view.v_triple_scales,
         .v_biases = view.v_triple_biases,
+        .scheme = view.scheme,
         .bits = view.bits,
         .group_size = view.group_size,
+        .dense_dtype = view.dense_dtype,
     }, sinks);
 }
 
@@ -687,6 +686,7 @@ pub const QsaAttnCfgKey = struct {
     bits: u8,
     gs: u32,
     quant: bool,
+    sym_i8: bool = false,
     /// False = no block list: every row attends its whole causal range.
     sparse: bool,
     nsg: c_int,
@@ -696,11 +696,19 @@ pub const QsaAttnCfgKey = struct {
     bk: c_int,
     ratio: c_int,
     dtype: mlx.mlx_dtype,
+
+    pub fn quantMode(self: QsaAttnCfgKey) c_int {
+        return if (!self.quant) 0 else if (self.sym_i8) 2 else 1;
+    }
+
+    pub fn scaleDtype(self: QsaAttnCfgKey) mlx.mlx_dtype {
+        return if (self.quant and self.sym_i8) .float16 else self.dtype;
+    }
 };
 pub var qsa_attn_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
 
 /// What a split pass's pipeline is specialized on, less `NSGT`: Metal grants each variant its own most threads a group.
-const QsaPipe = struct { cooler: bool, slots: bool = false, nsg: c_int, bk: c_int, ratio: c_int, bits: u8, gs: u32, quant: bool, sparse: bool, dk: c_int, dv: c_int, dtype: mlx.mlx_dtype };
+const QsaPipe = struct { cooler: bool, slots: bool = false, nsg: c_int, bk: c_int, ratio: c_int, bits: u8, gs: u32, quant: bool, sym_i8: bool = false, sparse: bool, dk: c_int, dv: c_int, dtype: mlx.mlx_dtype };
 /// A variant's settled width: asked `asked` simdgroups a group, `nsgt` ran.
 const QsaGrant = struct { pipe: QsaPipe, asked: c_int, nsgt: c_int };
 var qsa_grants: [64]?QsaGrant = @splat(null);
@@ -721,7 +729,7 @@ pub fn grantedNsgt(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
 
 fn grantedNsgtImpl(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, slots: bool) !c_int {
     if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
-    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .slots = slots, .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = key.sparse, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .slots = slots, .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sym_i8 = key.sym_i8, .sparse = key.sparse, .dk = dk, .dv = key.dv, .dtype = key.dtype };
     var slot: *?QsaGrant = &qsa_grants[0];
     for (&qsa_grants) |*g| {
         const v = g.* orelse {
@@ -791,14 +799,15 @@ fn probeSplitKSlotsImpl(comptime quant: bool, s: mlx.mlx_stream, key: QsaAttnCfg
     try makeZero(&owned[0], &.{ 2, hq, 1, dk }, key.dtype, s);
     try makeZero(&owned[1], &.{1}, .float32, s);
     try makeZero(&owned[2], &.{ 2, 1, 1 }, .int32, s);
+    const aux_dt = key.scaleDtype();
     if (quant) {
         try makeZero(&owned[3], &.{ 1, 1, kv, kcols }, .uint32, s);
-        try makeZero(&owned[5], &.{ 1, 1, kv, k_aux }, key.dtype, s);
+        try makeZero(&owned[5], &.{ 1, 1, kv, k_aux }, aux_dt, s);
         try makeZero(&owned[6], &.{ 1, 1, kv, vcols }, .uint32, s);
-        try makeZero(&owned[8], &.{ 1, 1, kv, v_aux }, key.dtype, s);
+        try makeZero(&owned[8], &.{ 1, 1, kv, v_aux }, aux_dt, s);
     }
-    try makeZero(&owned[4], &.{ 1, 1, kv, k_aux }, key.dtype, s);
-    try makeZero(&owned[7], &.{ 1, 1, kv, v_aux }, key.dtype, s);
+    try makeZero(&owned[4], &.{ 1, 1, kv, k_aux }, aux_dt, s);
+    try makeZero(&owned[7], &.{ 1, 1, kv, v_aux }, aux_dt, s);
 
     const limit = if (quant) QSA_ATTN_SLOTS_MAX else QSA_BF16_SLOTS_MAX;
     var meta: [5 + 2 * limit]i32 = @splat(0);
@@ -834,7 +843,7 @@ fn probeSplitKSlotsImpl(comptime quant: bool, s: mlx.mlx_stream, key: QsaAttnCfg
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", slotsSparseArg(s, key.sparse)));
@@ -884,10 +893,11 @@ fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !b
     try makeZero(&owned[3], &.{ 1, 1, kv, kcols }, if (key.quant) .uint32 else key.dtype, s);
     try makeZero(&owned[6], &.{ 1, 1, kv, vcols }, if (key.quant) .uint32 else key.dtype, s);
     if (key.quant) {
-        try makeZero(&owned[4], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
-        try makeZero(&owned[5], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
-        try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
-        try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
+        const aux_dt = key.scaleDtype();
+        try makeZero(&owned[4], &.{ 1, 1, kv, @divTrunc(dk, gs) }, aux_dt, s);
+        try makeZero(&owned[5], &.{ 1, 1, kv, @divTrunc(dk, gs) }, aux_dt, s);
+        try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, aux_dt, s);
+        try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, aux_dt, s);
     }
     const inputs_arr = [9]mlx.mlx_array{
         owned[0], owned[1],                              owned[2],
@@ -910,7 +920,7 @@ fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !b
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
@@ -1001,55 +1011,53 @@ pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_a
 
 const ScalarRef = struct { arr: mlx.mlx_array, owned: bool };
 
-var attn_f32_scalars: side_cache.SideCache(u32, 8) = .{};
-var attn_i32_scalars: side_cache.SideCache(i32, 16) = .{};
-var attn_dummy_bools: side_cache.SideCache(void, 1) = .{};
-
-// Solo reads rank-three block shape/stride metadata even with no block loads.
-var dummy_blocks: side_cache.SideCache(void, 1) = .{};
-
+// Process-wide SideCache cells owned by `trellis.o` (shared across `qwen4_attn.o`, `qwen4_forward.o`, etc.).
 fn getDummyBlocks(s: mlx.mlx_stream) !ScalarRef {
+    const cache = side_cache.attn_dummy_blocks_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (dummy_blocks.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const arr = try mlx.newData(&[_]i32{0}, &.{ 1, 1, 1 }, .int32);
     if (mlx.engine.planActive()) return .{ .arr = arr, .owned = true };
-    return .{ .arr = try dummy_blocks.put(side, {}, arr), .owned = false };
+    return .{ .arr = try cache.put(side, {}, arr), .owned = false };
 }
 
 fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
+    const cache = side_cache.attn_f32_scalars_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(v);
-    if (attn_f32_scalars.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]f32{v};
     const scope = mlx.engine.enter(s);
     defer scope.end();
     if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
-    return .{ .arr = try attn_f32_scalars.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
+    return .{ .arr = try cache.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
 }
 
 fn getAttnI32Scalar(s: mlx.mlx_stream, v: i32) !ScalarRef {
+    const cache = side_cache.attn_i32_scalars_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (attn_i32_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]i32{v};
     const scope = mlx.engine.enter(s);
     defer scope.end();
     if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
-    return .{ .arr = try attn_i32_scalars.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
+    return .{ .arr = try cache.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
 }
 
 fn getAttnDummyBool4(s: mlx.mlx_stream) !ScalarRef {
+    const cache = side_cache.attn_dummy_bools_cell.get();
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (attn_dummy_bools.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
+    if (cache.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const data = [_]bool{false};
     const shape = [_]c_int{ 1, 1, 1, 1 };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
-    return .{ .arr = try attn_dummy_bools.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
+    return .{ .arr = try cache.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
 }
 
 const AttnPdCfgKey = struct {
@@ -1134,7 +1142,7 @@ fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
@@ -1256,7 +1264,7 @@ fn splitKAttnBatchedDispatchImpl(
             } else if (j % 3 != 0) {
                 const dim = if (j < 3) qs[3] else key.dv;
                 if (sh[0] != 1 or sh[1] != key.h_kv or sh[2] != kq_shape[2] or sh[3] != @divExact(dim, @as(c_int, @intCast(key.gs)))) return null;
-                if (mlx.mlx_array_dtype(a) != key.dtype) return null;
+                if (mlx.mlx_array_dtype(a) != key.scaleDtype()) return null;
             } else if (mlx.mlx_array_dtype(a) != .uint32) return null;
             // A lazy view reports contiguous strides until evaluated; only an available
             // array's real strides can be judged (the solo arm's discipline). When available,
@@ -1336,7 +1344,7 @@ fn splitKAttnBatchedDispatchImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", slots_key.sparse_arg));
@@ -1460,7 +1468,7 @@ fn probeSplitKSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", key.quantMode()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
 
@@ -1483,7 +1491,7 @@ fn probeSplitKSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int
 
 pub fn grantedNsgtSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
     if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
-    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = true, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sym_i8 = key.sym_i8, .sparse = true, .dk = dk, .dv = key.dv, .dtype = key.dtype };
     var slot: *?QsaGrant = &qsa_slab_grants[0];
     for (&qsa_slab_grants) |*g| {
         const v = g.* orelse {
@@ -1613,7 +1621,7 @@ fn splitKAttnSlabDispatchImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", k.ratio));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(k.bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(k.gs)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(k.quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", k.quantMode()));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", k.dv));
 
@@ -1675,11 +1683,13 @@ pub const PackedKv = struct {
     v_q: mlx.mlx_array,
     v_scales: mlx.mlx_array,
     v_biases: mlx.mlx_array,
+    scheme: kv_quant.Scheme = .affine,
     bits: u8,
     group_size: u32,
+    dense_dtype: mlx.mlx_dtype = .bfloat16,
 };
 
-/// One dispatch's keys or values: slice the packed triple along the token axis
+/// One dispatch's keys or values: slice the packed buffers along the token axis
 /// and dequantize the slice. The slice is a VIEW and mlx's quantized ops want
 /// their own rows, so it is materialized first (a few MB of packed bytes).
 fn dequantKvSlice(
@@ -1689,14 +1699,18 @@ fn dequantKvSlice(
     biases: mlx.mlx_array,
     k0: c_int,
     k1: c_int,
+    scheme: kv_quant.Scheme,
     group_size: u32,
     bits: u8,
+    dense_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
     var parts: [3]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
     defer for (&parts) |*a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
     };
-    for ([_]mlx.mlx_array{ q, scales, biases }, 0..) |src, i| {
+    const count: usize = if (scheme == .sym_i8) 2 else 3;
+    const srcs = [3]mlx.mlx_array{ q, scales, biases };
+    for (srcs[0..count], 0..) |src, i| {
         const sh = mlx.getShape(src);
         if (sh.len != 4) return error.InvalidKvSliceShape;
         var view = mlx.mlx_array_new();
@@ -1715,6 +1729,7 @@ fn dequantKvSlice(
         parts[i] = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_contiguous(&parts[i], view, false, s));
     }
+    if (scheme == .sym_i8) return kv_quant.dequantizeSymI8(s, parts[0], parts[1], group_size, dense_dtype);
     return kv_quant.dequantizeAffine(s, parts[0], parts[1], parts[2], group_size, bits);
 }
 
@@ -1871,8 +1886,8 @@ fn attnPdDispatch(
             if (v_slice.ctx != null) _ = mlx.mlx_array_free(v_slice);
         }
         if (packed_kv) |pk| {
-            k_slice = try dequantKvSlice(s, pk.k_q, pk.k_scales, pk.k_biases, k0, k1, pk.group_size, pk.bits);
-            v_slice = try dequantKvSlice(s, pk.v_q, pk.v_scales, pk.v_biases, k0, k1, pk.group_size, pk.bits);
+            k_slice = try dequantKvSlice(s, pk.k_q, pk.k_scales, pk.k_biases, k0, k1, pk.scheme, pk.group_size, pk.bits, pk.dense_dtype);
+            v_slice = try dequantKvSlice(s, pk.v_q, pk.v_scales, pk.v_biases, k0, k1, pk.scheme, pk.group_size, pk.bits, pk.dense_dtype);
         }
         const phase_val: i32 = (if (has_carry) @as(i32, 1) else 0) | (if (final) @as(i32, 2) else 0);
         const phase_ref = try getAttnI32Scalar(s, phase_val);
@@ -2897,8 +2912,8 @@ test "split-K attention on Sushi Cooler: where the GPU grants the split pass few
     forgetQsaGrants();
     defer forgetQsaGrants();
     defer {
-        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
-        mlx.engine.kernel.grant_cap_name = "";
+        mlx.engine.kernel.testPtrs().grant_cap.* = std.math.maxInt(usize);
+        mlx.engine.kernel.testPtrs().grant_cap_name.* = "";
     }
     var prng = std.Random.DefaultPrng.init(0x5917_C0DE);
     const rnd = prng.random();
@@ -2919,8 +2934,8 @@ test "split-K attention on Sushi Cooler: where the GPU grants the split pass few
     defer _ = mlx.mlx_array_free(want);
     try mlx.check(mlx.mlx_array_eval(want));
 
-    mlx.engine.kernel.grant_cap = 384;
-    mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+    mlx.engine.kernel.testPtrs().grant_cap.* = 384;
+    mlx.engine.kernel.testPtrs().grant_cap_name.* = "sushi_attn_qsa256_qsplit";
     const got = (try splitKAttnDispatch(s, q, blocks, .{ k, k, k, v, v, v }, 1.0 / 16.0, key)) orelse return error.SplitKDeclined;
     defer _ = mlx.mlx_array_free(got);
     try mlx.check(mlx.mlx_array_eval(got));
@@ -3175,8 +3190,8 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     mlx.engine.enable();
     defer @import("tensor_helpers_test.zig").restoreEngine(was_enabled);
 
-    try testing.expect(!mlx.engine.active);
-    attn_dummy_bools.drop(1);
+    try testing.expect(!mlx.engine.isActive());
+    side_cache.attn_dummy_bools_cell.get().drop(1);
 
     var driver: plan_api.Driver = .{ .gpa = testing.allocator };
     defer driver.deinit();
@@ -3192,8 +3207,8 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     };
     try testing.expect(f_ref.owned);
     try testing.expect(mlx.engine.isOurs(f_ref.arr));
-    try testing.expect(!mlx.engine.active);
-    try testing.expect(attn_f32_scalars.get(1, @bitCast(f_val)) == null);
+    try testing.expect(!mlx.engine.isActive());
+    try testing.expect(side_cache.attn_f32_scalars_cell.get().get(1, @bitCast(f_val)) == null);
 
     const i_val: i32 = 987654;
     const i_ref = try getAttnI32Scalar(s, i_val);
@@ -3202,8 +3217,8 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     };
     try testing.expect(i_ref.owned);
     try testing.expect(mlx.engine.isOurs(i_ref.arr));
-    try testing.expect(!mlx.engine.active);
-    try testing.expect(attn_i32_scalars.get(1, i_val) == null);
+    try testing.expect(!mlx.engine.isActive());
+    try testing.expect(side_cache.attn_i32_scalars_cell.get().get(1, i_val) == null);
 
     const b_ref = try getAttnDummyBool4(s);
     defer if (b_ref.owned) {
@@ -3211,8 +3226,8 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     };
     try testing.expect(b_ref.owned);
     try testing.expect(mlx.engine.isOurs(b_ref.arr));
-    try testing.expect(!mlx.engine.active);
-    try testing.expect(attn_dummy_bools.get(1, {}) == null);
+    try testing.expect(!mlx.engine.isActive());
+    try testing.expect(side_cache.attn_dummy_bools_cell.get().get(1, {}) == null);
 }
 
 test "dense quantized split-K slots match solo bits and dequantized causal SDPA" {

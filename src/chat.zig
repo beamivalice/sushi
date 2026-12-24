@@ -1,7 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("shared_cell.zig");
 const chat_types = @import("chat_types.zig");
+const abi = @import("text_chat_abi.zig");
 const effort_mod = @import("effort.zig");
 const arch_chat = @import("arch/chat.zig");
 const template_engine = @import("template/template.zig");
@@ -116,44 +118,8 @@ pub const MAX_REQUEST_IMAGES: usize = 1024;
 pub const MediaPart = chat_types.MediaPart;
 pub const PlacedMedia = chat_types.PlacedMedia;
 
-pub const JoinedText = struct { text: []const u8, owned: bool };
-
-/// The one rule every surface joins a message's text parts (and its reasoning parts) by: an empty part drops, the
-/// rest join with '\n'. One part borrows its bytes (`owned=false`); 2+ allocate (`owned=true`, the caller frees).
-///
-/// Multiple text parts are real traffic: opencode plan mode appends its "Plan Mode - System Reminder" as a SECOND text
-/// part on the user message, and last-wins here dropped the user's actual prompt (issue #195).
-pub const TextJoin = struct {
-    single: []const u8 = "",
-    buf: std.ArrayList(u8) = .empty,
-    n: usize = 0,
-
-    pub fn add(self: *TextJoin, allocator: std.mem.Allocator, text: []const u8) !void {
-        if (text.len == 0) return;
-        self.n += 1;
-        if (self.n == 1) {
-            self.single = text;
-            return;
-        }
-        if (self.n == 2) try self.buf.appendSlice(allocator, self.single);
-        try self.buf.append(allocator, '\n');
-        try self.buf.appendSlice(allocator, text);
-    }
-
-    /// The joined length so far: where a media part between text parts renders.
-    pub fn len(self: *const TextJoin) usize {
-        return if (self.n <= 1) self.single.len else self.buf.items.len;
-    }
-
-    pub fn finish(self: *TextJoin, allocator: std.mem.Allocator) !JoinedText {
-        if (self.n <= 1) return .{ .text = self.single, .owned = false };
-        return .{ .text = try self.buf.toOwnedSlice(allocator), .owned = true };
-    }
-
-    pub fn deinit(self: *TextJoin, allocator: std.mem.Allocator) void {
-        self.buf.deinit(allocator);
-    }
-};
+pub const JoinedText = abi.JoinedText;
+pub const TextJoin = abi.TextJoin;
 
 pub const Message = chat_types.Message;
 
@@ -220,6 +186,7 @@ pub const ChatConfig = struct {
             return error.ChatTemplateInvalid;
         }
         self.compiled = c;
+        errdefer self.dropCompiled();
         c.turns_arena = std.heap.ArenaAllocator.init(self.allocator);
         c.turns = try assistantTurnRenders(c.turns_arena.?.allocator(), self);
         c.dialect = try probeCallDialect(self.allocator, self);
@@ -384,7 +351,6 @@ const TemplateProfile = struct {
         effort_off_ladder,
         effort_ladder,
         no_think_word,
-        reasoning_header,
         model_settings_effort,
         default,
     };
@@ -412,8 +378,6 @@ const TemplateProfile = struct {
             .effort_ladder
         else if (asks.noThinkWord(f))
             .no_think_word
-        else if (asks.reasoningHeader(f))
-            .reasoning_header
         else if (f.reads("reasoning_effort") and f.emits("[MODEL_SETTINGS]"))
             .model_settings_effort
         else
@@ -438,7 +402,6 @@ const empty_profile: TemplateProfile = .{};
 pub const Compiled = struct {
     main: Tpl,
     source: []const u8,
-    main_text: ?[]const u8,
     late_system: ?Tpl,
     late_text: ?[]const u8,
     profile: TemplateProfile = .{},
@@ -455,13 +418,10 @@ pub const Compiled = struct {
         c.turns_arena = null;
         c.dialect = null;
         c.source = text;
-        c.main_text = if (model_type) |m| try arch_chat.videoTemplate(m, allocator, text) else null;
-        errdefer if (c.main_text) |t| allocator.free(t);
-        const effective_text = c.main_text orelse text;
-        c.main = try Tpl.init(allocator, effective_text, at_load);
+        c.main = try Tpl.init(allocator, text, at_load);
         errdefer c.main.deinit();
         c.profile = TemplateProfile.fromFacts(c.facts());
-        c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, effective_text) else null;
+        c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, text) else null;
         errdefer if (c.late_text) |t| allocator.free(t);
         c.late_system = if (c.late_text) |t| try Tpl.init(allocator, t, at_load) else null;
         return c;
@@ -475,7 +435,6 @@ pub const Compiled = struct {
     fn deinit(self: *Compiled, allocator: std.mem.Allocator) void {
         if (self.turns_arena) |*a| a.deinit();
         self.main.deinit();
-        if (self.main_text) |t| allocator.free(t);
         if (self.late_system) |*l| l.deinit();
         if (self.late_text) |t| allocator.free(t);
         allocator.destroy(self);
@@ -540,13 +499,6 @@ pub const asks = struct {
     /// GLM's effort words: it reads `effective_reasoning_effort` and opens with `[gMASK]<sop>`.
     pub fn effortWords(f: *const Facts) bool {
         return f.reads("effective_reasoning_effort") and f.emits("[gMASK]<sop>");
-    }
-    /// Direct effort-header words (Step-5): reads `reasoning_effort` and emits `"Reasoning: "` without
-    /// `thinking_mode`, `effective_reasoning_effort`, `'xhigh'` or `'no_think'`.
-    pub fn reasoningHeader(f: *const Facts) bool {
-        return f.reads("reasoning_effort") and f.emits("Reasoning: ") and
-            !f.reads("thinking_mode") and !f.reads("effective_reasoning_effort") and
-            !f.hasLiteral("xhigh") and !f.hasLiteral("no_think");
     }
     /// It reads `enable_thinking`.
     pub fn enableThinking(f: *const Facts) bool {
@@ -778,7 +730,7 @@ pub fn formatChat(
 pub const SharedState = struct {
     template_fallbacks: std.atomic.Value(u64) = .init(0),
 };
-pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "chat_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.text_chat, SharedState, "chat_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -1223,7 +1175,7 @@ fn renderProbeFresh(allocator: std.mem.Allocator, tpl: *const Tpl, probe: Probe,
 }
 
 /// Tests only: the JSON writer of a template's context (`chat_json_test.zig`), never compiled into the served binary.
-const test_json = if (builtin.is_test) @import("chat_json_test.zig") else struct {};
+const test_json = if (build_options.test_seams) @import("chat_json_test.zig") else struct {};
 
 const ContextTexts = struct { messages: []const u8, tools: ?[]const u8, extra: []const u8 };
 
@@ -1315,7 +1267,7 @@ fn renderEngine(allocator: std.mem.Allocator, tmpl: *const Tpl, context: *const 
     var usage: template_engine.Usage = .{};
     var ctx = context.*;
     if (tmpl.tree == .ok) ctx.facts = &tmpl.tree.ok.facts;
-    const in: template_engine.Inputs = .{ .context = ctx.context(), .add_generation_prompt = add_generation_prompt, .usage = if (builtin.is_test) &usage else null };
+    const in: template_engine.Inputs = .{ .context = ctx.context(), .add_generation_prompt = add_generation_prompt, .usage = if (build_options.test_seams) &usage else null };
     const rendered: ?Spans = switch (tmpl.tree) {
         .bad => |b| blk: {
             failure.* = b;
@@ -1329,7 +1281,7 @@ fn renderEngine(allocator: std.mem.Allocator, tmpl: *const Tpl, context: *const 
             },
         },
     };
-    if (builtin.is_test) if (engine_spy) |spy| {
+    if (build_options.test_seams) if (engine_spy) |spy| {
         var json = std.heap.ArenaAllocator.init(allocator);
         defer json.deinit();
         const texts = contextTexts(json.allocator(), &ctx) catch |e| switch (e) {
@@ -1403,24 +1355,7 @@ fn assistantTurnRenders(arena: std.mem.Allocator, chat_config: *const ChatConfig
 
 /// What a forced tool_choice commits once the thought is closed, spelled the
 /// way the template renders a call after a closed think block.
-pub const ForcedCall = struct {
-    /// Whitespace between the think closer and the call.
-    sep: []u8,
-    /// The call up to the model's first free choice: through the function name
-    /// and its closing delimiter when one is named and one delimiter closes it,
-    /// else up to the name.
-    call: []u8,
-    /// What may close a name: the delimiter and the whitespace after it, or,
-    /// where the template follows the name with a tag, each tag it may write.
-    name_tails: []const []const u8,
-
-    pub fn deinit(self: *ForcedCall, allocator: std.mem.Allocator) void {
-        allocator.free(self.sep);
-        allocator.free(self.call);
-        for (self.name_tails) |t| allocator.free(t);
-        allocator.free(self.name_tails);
-    }
-};
+pub const ForcedCall = abi.ForcedCall;
 
 /// Read the forced call from the template's own rendering of an assistant tool
 /// call. Null when the template renders no think closer before the call to
@@ -2224,8 +2159,8 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
         // no_think|high|max templates: the arm's word as the effort table sends it (xhigh and max send max).
         .no_think_word => .{ .word = if (enable_thinking) effort orelse "high" else "no_think" },
-        // Both templates take the effort word directly and have no thinking-off switch.
-        .reasoning_header, .model_settings_effort => .{ .word = effort orelse "high" },
+        // Takes the effort word directly and has no thinking-off switch.
+        .model_settings_effort => .{ .word = effort orelse "high" },
         .default => .{ .word = if (enable_thinking) "high" else "no_think" },
     };
     return .{
@@ -2262,7 +2197,7 @@ pub const RefusalTls = struct {
     task_buf: [192]u8 = undefined,
     task_len: usize = 0,
 };
-pub const refusal_tls = shared_cell.SharedThreadLocalOwned(.engine, RefusalTls, "chat_refusal_tls", .{});
+pub const refusal_tls = shared_cell.SharedThreadLocalOwned(.text_chat, RefusalTls, "chat_refusal_tls", .{});
 inline fn refusalTls() *RefusalTls {
     return refusal_tls.get();
 }
@@ -2401,7 +2336,7 @@ fn fallbackFormatChat(
 
 const self_mod = @This();
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub const Tpl = self_mod.Tpl;
     pub const Probe = self_mod.Probe;
     pub const ProbeMemo = self_mod.ProbeMemo;

@@ -167,7 +167,7 @@ const Reader = struct {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix });
         return self.weights.get(name) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Reader.field: {s}\n", .{name});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Reader.field: {s}\n", .{name});
             return error.MissingWeight;
         };
     }
@@ -216,7 +216,7 @@ const Reader = struct {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
         const arr = self.weights.get(name) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Reader.get: {s}\n", .{name});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Reader.get: {s}\n", .{name});
             return error.MissingWeight;
         };
         if (api.dtype(arr) != kind.dtype() or !std.mem.eql(c_int, api.getShape(arr), shape)) return error.InvalidWeight;
@@ -763,4 +763,67 @@ test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
         try expectError(error.MissingWeight, usesPair1(reader, "layers.3.", full));
         try expectError(error.MissingWeight, usesPair1(reader, "layers.4.", hybrid));
     }
+}
+
+
+test "mistral5 Pixtral vision codec bills every projection and scale" {
+    const Counter = struct {
+        bytes: u64 = 0,
+        matrices: usize = 0,
+        scales: usize = 0,
+        expected: [2]c_int = undefined,
+
+        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, kind: Kind) !void {
+            var size: u64 = if (kind == .i8) 1 else 2;
+            for (shape) |x| size *= @intCast(x);
+            self.bytes += size;
+            switch (kind) {
+                .i8 => {
+                    try std.testing.expectEqual(2, shape.len);
+                    self.expected = .{ @divExact(shape[1], 128), shape[0] };
+                    self.matrices += 1;
+                },
+                .f16 => {
+                    try std.testing.expect(std.mem.endsWith(u8, name, ".scales"));
+                    try std.testing.expectEqualSlices(c_int, &self.expected, shape);
+                    self.scales += 1;
+                },
+                .bf16 => {},
+                else => return error.InvalidVisionWeight,
+            }
+        }
+    };
+    for ([_][]const u8{ @import("mistral5_fixtures.zig").config, @import("mistral5_fixtures.zig").flash_config }, [_]u64{ 3339231232, 3394281472 }, [_]u64{ 1697013760, 1724968960 }) |json, bf, fast| {
+        var c = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, json);
+        defer c.deinit(std.testing.allocator);
+        for ([_]cfg.OutputCodec{ .bf16, .fast8 }) |codec| {
+            c.pack = .{ .vision_codec = codec };
+            var counter: Counter = .{};
+            try describeVision(&c, &counter);
+            try std.testing.expectEqual(if (codec == .fast8) fast else bf, counter.bytes);
+            try std.testing.expectEqual(@as(usize, if (codec == .fast8) 213 else 0), counter.matrices);
+            try std.testing.expectEqual(counter.matrices, counter.scales);
+        }
+    }
+}
+
+test "mistral5 PAIR1 rejects unsupported clamp and router width before loading" {
+    const a = std.testing.allocator;
+    const fixture = @import("mistral5_fixtures.zig").config;
+    const json =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1"},
+    ++ fixture[1..];
+    inline for (.{ "clamp_scale\": 16.0", "num_experts_per_tok\": 10" }, .{ "clamp_scale\": 8.0", "num_experts_per_tok\": 17" }) |from, to| {
+        const bad = try std.mem.replaceOwned(u8, a, json, from, to);
+        defer a.free(bad);
+        try expectError(error.InvalidMistral5Pack, @import("mistral5_config.zig").Config.parseParamsJson(a, bad));
+    }
+}
+
+test "M5 hybrid probe marker requires STQ metadata" {
+    const fixture = @import("mistral5_fixtures.zig").config;
+    const json =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_lossless_v1","pack_version":1,"expert_format":"mxfp4","hybrid_probe":true},
+    ++ fixture[1..];
+    try expectError(error.InvalidMistral5Pack, @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, json));
 }

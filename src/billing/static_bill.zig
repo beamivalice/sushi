@@ -12,7 +12,7 @@ const bills_refusal = @import("refusal.zig");
 const streaming_budget = @import("budget.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const model_mod = @import("../model.zig");
-const expert_io = @import("../expert_io.zig");
+const expert_io = @import("../expert_io_types.zig");
 const kv_offload_types = @import("../kv_offload/types.zig");
 const sched = @import("../arch/sched_parked.zig");
 const log = @import("../log.zig");
@@ -24,7 +24,7 @@ const arch_media = @import("../arch/media.zig");
 const services_mod = @import("../scheduler/services.zig");
 const model_registry = @import("../model_registry.zig");
 const kv_quant = @import("../kv_quant.zig");
-const pc = @import("../prefix_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
 const arch_flags = @import("../arch/flags.zig");
 const billing_types = @import("types.zig");
 const split = @import("../unit_split.zig");
@@ -199,7 +199,7 @@ pub fn close(config: *ModelConfig) void {
 pub const SealContext = billing_types.SealContext;
 
 pub fn sealContext(config: *const ModelConfig, room: u64, terms: ledger.RequestTerms) SealContext {
-    if (comptime split.call_engine_extern) return engine_call.staticBillSealContext(config, room, terms);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillSealContext(config, room, terms);
     return sealContextImpl(config, room, terms);
 }
 
@@ -283,7 +283,7 @@ pub fn sealFloorBytes(
     terms: ledger.RequestTerms,
     served_ctx: u32,
 ) u64 {
-    if (comptime split.call_engine_extern) return engine_call.staticBillSealFloorBytes(config, budget, model_bill_bytes, terms, served_ctx);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillSealFloorBytes(config, budget, model_bill_bytes, terms, served_ctx);
     return sealFloorBytesImpl(config, budget, model_bill_bytes, terms, served_ctx);
 }
 
@@ -321,7 +321,7 @@ pub fn contextRefusalLine(buf: []u8, r: ContextRefusal) []const u8 {
 /// is refused by that width, and by the arch's own words too when its cache cannot store the width at all. Any other load
 /// is refused only by its arch. The text is written into `buf`.
 pub fn kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConfig) anyerror!?[]const u8 {
-    if (comptime split.call_engine_extern) return engine_call.staticBillKvRefusal(buf, config, kv);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillKvRefusal(buf, config, kv);
     return kvRefusalImpl(buf, config, kv);
 }
 
@@ -329,7 +329,7 @@ pub fn kvRefusalImpl(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuant
     const arch_says = arch_flags.kvQuantRequestRefusal(config, kv);
     if (config.static_ledger == null) return arch_says;
     const own = bills_policy.configuredKvQuantFor(config);
-    if (kv.scheme == own.scheme and (kv.scheme == .off or kv.bits == own.bits)) return arch_says;
+    if (kv.scheme == own.scheme and (kv.scheme == .off or (kv.bits == own.bits and kv.group_size == own.group_size))) return arch_says;
     return try std.fmt.bufPrint(buf, "This model serves only kv_quant {s}, the width it was loaded with (--kv-quant): a request may not name another.{s}{s}", .{ own.wireName(), if (arch_says != null) " " else "", arch_says orelse "" });
 }
 
@@ -356,7 +356,7 @@ pub const Check = billing_types.StaticCheck;
 /// Off-ledger media encode fit check (`request_media.towerFitFault` against `visionEncodeAvailable`),
 /// returning the refusal when an oversized image/video would fail mid-stream in `vision_queue`.
 pub fn offLedgerMediaFault(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
-    if (comptime split.call_engine_extern) return engine_call.staticBillOffLedgerMediaFault(config, media);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillOffLedgerMediaFault(config, media);
     return offLedgerMediaFaultImpl(config, media);
 }
 
@@ -367,7 +367,7 @@ pub fn offLedgerMediaFaultImpl(config: *const ModelConfig, media: *const vision_
 }
 
 pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
-    if (comptime split.call_engine_extern) return engine_call.staticBillCheck(config, prompt_len, max_tokens, media);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillCheck(config, prompt_len, max_tokens, media);
     return checkImpl(config, prompt_len, max_tokens, media);
 }
 
@@ -412,6 +412,17 @@ pub fn protectedParkedBytes(entry: *const model_registry.LoadedModel, protect_id
 /// admits it in once evictable parked state is released, excluding parked hot-cache entries currently protected by live
 /// slots (`protect_ids`). Null for a load off the ledger.
 pub fn holdBillProtecting(
+    config: *const ModelConfig,
+    model: ?*const model_registry.LoadedModel,
+    prompt_len: usize,
+    max_tokens: u32,
+    media: ?*const vision_queue.DeferredMedia,
+    protect_ids: []const u64,
+) ?services_mod.MemoryBill {
+    return holdBillProtectingImpl(config, model, prompt_len, max_tokens, media, protect_ids);
+}
+
+pub fn holdBillProtectingImpl(
     config: *const ModelConfig,
     model: ?*const model_registry.LoadedModel,
     prompt_len: usize,
@@ -553,7 +564,7 @@ pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids:
 
 /// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
 pub fn syncParked(entry: *model_registry.LoadedModel) void {
-    if (comptime split.call_engine_extern) return engine_call.staticBillSyncParked(entry);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillSyncParked(entry);
     return syncParkedImpl(entry);
 }
 
@@ -649,7 +660,7 @@ pub fn requestEnded(slot: anytype) void {
         @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
     const held = arch_parked +| hotCacheParkedBytes(slot.model);
     if (held > r.state() +| was) {
-        if (@import("builtin").is_test) over_park_alarms_for_test += 1;
+        if (@import("build_options").test_seams) over_park_alarms_for_test += 1;
         log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
     }
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
@@ -660,7 +671,7 @@ pub fn requestEnded(slot: anytype) void {
 
 /// `/props` `memory.ledger` of a load on the ledger; null for any other.
 pub fn propsJson(allocator: std.mem.Allocator, config: *const ModelConfig) anyerror!?[]u8 {
-    if (comptime split.call_engine_extern) return engine_call.staticBillPropsJson(allocator, config);
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillPropsJson(allocator, config);
     return propsJsonImpl(allocator, config);
 }
 

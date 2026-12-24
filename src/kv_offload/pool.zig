@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const types = @import("types.zig");
 const timeline = @import("../timeline_trace.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -29,7 +30,7 @@ pub const PageKey = types.PageKey;
 pub const SlabId = types.SlabId;
 pub const invalid_slab = types.invalid_slab;
 
-pub const State = enum(u8) { free, pinned_tail, filling, resident, soft_pinned };
+pub const State = types.PoolState;
 pub const Tier = enum(u8) { none, spec_quarantine, probation, protected };
 
 const nil: u32 = std.math.maxInt(u32);
@@ -79,7 +80,7 @@ const OwnerHead = struct {
 };
 const owner_slots: usize = 1 << 16; // u8 req_slot x u8 layer
 
-pub const Error = error{ PoolExhausted, InvalidGeometry, OutOfMemory };
+pub const Error = types.PoolError;
 
 pub const Acquired = struct {
     slab: SlabId,
@@ -114,21 +115,7 @@ pub const Counters = struct {
     spec_unaccepted_write_bytes: u64 = 0,
 };
 
-pub const Census = struct {
-    free: u32 = 0,
-    pinned_tail: u32 = 0,
-    filling: u32 = 0,
-    resident: u32 = 0,
-    soft_pinned: u32 = 0,
-    dirty: u32 = 0,
-    pinned: u32 = 0,
-    stale: u32 = 0,
-    prot_n: u32 = 0,
-    prob_n: u32 = 0,
-    spec_n: u32 = 0,
-    prot_cap: u32 = 0,
-    scan_mode: bool = false,
-};
+pub const Census = types.PoolCensus;
 
 pub const Pool = struct {
     gpa: std.mem.Allocator,
@@ -1380,6 +1367,10 @@ pub const Pool = struct {
         return self.n_slabs - self.free_n;
     }
 
+    pub inline fn nSlabs(self: *const Pool) u32 {
+        return self.n_slabs;
+    }
+
     // ---------------------------------------------------------------- invalidation
 
     /// Unhashes a slab that must no longer be found. Free if unpinned, else stale at `prob_tail`.
@@ -1562,7 +1553,7 @@ pub const Pool = struct {
 
     /// Checks every structural invariant (tests and debug builds): hash/LRU/free/dirty agree with slab state.
     pub fn verify(self: *Pool) !void {
-        if (!builtin.is_test and builtin.mode == .ReleaseFast) return;
+        if (!build_options.test_seams and builtin.mode == .fast) return;
         self.lock();
         defer self.unlock();
         var hashed: u32 = 0;

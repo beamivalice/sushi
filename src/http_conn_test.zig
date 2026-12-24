@@ -1805,9 +1805,9 @@ test "read: RFC 9112 framing statuses: chunked not last is a 400, Transfer-Encod
 
 test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and close does not wait out a second send limit" {
     const t = std.testing;
-    const prev_limit = sut.send_limit_ms;
-    sut.send_limit_ms = 2000;
-    defer sut.send_limit_ms = prev_limit;
+    const prev_limit = sut.sendLimitMsPtr().*;
+    sut.sendLimitMsPtr().* = 2000;
+    defer sut.sendLimitMsPtr().* = prev_limit;
     const prev_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
         runtime_state.shared().shutdown_requested.store(prev_shutdown, .release);
@@ -1871,9 +1871,9 @@ test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and
 
 test "Conn.close does not wait out a second send limit after a write fails" {
     const t = std.testing;
-    const prev_limit = sut.send_limit_ms;
-    sut.send_limit_ms = 300;
-    defer sut.send_limit_ms = prev_limit;
+    const prev_limit = sut.sendLimitMsPtr().*;
+    sut.sendLimitMsPtr().* = 300;
+    defer sut.sendLimitMsPtr().* = prev_limit;
     const prev_linger = Conn.linger_ms;
     Conn.linger_ms = 10;
     defer Conn.linger_ms = prev_linger;
@@ -2274,9 +2274,9 @@ test "Conn.close closes immediately for silent/stalled sockets and errored strea
     // (b) Active SSE stream (`sse_headers_sent == true, length_framed == false`) with a real write failure
     //     (`write_state.err == error.SendTimedOut`) or `peer_gone == true` closes immediately while peer stays open.
     for ([_]bool{ false, true }) |via_peer_gone| {
-        const prev_limit = sut.send_limit_ms;
-        sut.send_limit_ms = 50;
-        defer sut.send_limit_ms = prev_limit;
+        const prev_limit = sut.sendLimitMsPtr().*;
+        sut.sendLimitMsPtr().* = 50;
+        defer sut.sendLimitMsPtr().* = prev_limit;
         const prev_linger = Conn.linger_ms;
         Conn.linger_ms = 5_000;
         defer Conn.linger_ms = prev_linger;
@@ -2368,9 +2368,9 @@ test "noteRequestLine: early errors (431, 400, 503) on /v1/internal/* and /v1/ca
 
 test "SocketWriter.drain short-circuits immediately when w.err is latched without writing or stalling" {
     const t = std.testing;
-    const prev_limit = sut.send_limit_ms;
-    sut.send_limit_ms = 30;
-    defer sut.send_limit_ms = prev_limit;
+    const prev_limit = sut.sendLimitMsPtr().*;
+    sut.sendLimitMsPtr().* = 30;
+    defer sut.sendLimitMsPtr().* = prev_limit;
 
     var sv: [2]std.posix.fd_t = undefined;
     try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
@@ -2402,7 +2402,7 @@ test "SocketWriter.drain short-circuits immediately when w.err is latched withou
 
     // Even with a large send limit and a writable socket, follow-up writes must fail immediately
     // with zero bytes written and preserve the original latched error.
-    sut.send_limit_ms = 5_000;
+    sut.sendLimitMsPtr().* = 5_000;
     const t0 = nowMsMonotonic(t.io);
     try expectError(error.WriteFailed, conn.writeAll("SHOULD_NOT_APPEAR"));
     const elapsed_ms = nowMsMonotonic(t.io) - t0;

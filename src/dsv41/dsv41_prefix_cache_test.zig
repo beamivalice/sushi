@@ -124,8 +124,8 @@ test "HotPrefixCache: shouldUse admits deepseek_v41 only with checkpoints (its s
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     var cfg = model_mod.ModelConfig{};
     cfg.model_type = "deepseek_v41";
-    try testing.expect(!pc.HotPrefixCache.shouldUse(&cfg, false));
-    try testing.expect(pc.HotPrefixCache.shouldUse(&cfg, true));
+    try testing.expect(!prefix_arch.shouldUse(&cfg, false));
+    try testing.expect(prefix_arch.shouldUse(&cfg, true));
 }
 
 test "DeepSeek hot cache: an image prompt restores whole for its own images and only up to the image for others (DSV41_TINY)" {
@@ -3052,4 +3052,63 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try testing.expect(hc.ram_enabled);
         try testing.expect(f.config.prefix_cache.ram_active);
     }
+}
+
+test "dsv41 comp_i8 disables effective offload in bill, grown spec, namespace, and checkpoint capture" {
+    const dsv41_bill = @import("dsv41_bill.zig");
+    const cfg_mod = @import("dsv41_config.zig");
+    const io = std.testing.io;
+    const a = testing.allocator;
+
+    var own = cfg_mod.Config{ .head_dim = 512, .layers = 2, .kv_sources = 1, .index_sources = 1, .index_head_dim = 128, .index_topk = 64 };
+    own.ratios[0] = 2;
+    own.comp_i8 = true;
+    var mc = model_mod.ModelConfig{ .model_type = "deepseek_v41", .kv_offload_active = true };
+    mc.setOwnConfig(own);
+
+    // 1. spillBytesPerRequest must be 0 when comp_i8 disables offload geometry.
+    try testing.expectEqual(@as(u64, 0), dsv41_bill.kv_offload.spillBytesPerRequest(&mc, 8, 4096));
+
+    // 2. setDiskGrownSpecWithExtra must keep kvp_required == false and non-zero ls.comp divisor.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var disk = try kv_disk_cache.DiskTier.init(a, io, base, "dsv41-comp-i8-no-offload", 0, 128);
+    defer disk.deinit();
+    try dsv41_prefix.setDiskGrownSpecWithExtra(a, &mc, &disk, 0);
+    try testing.expect(!disk.kvp_required);
+    try testing.expect(disk.grown.?.divs[4 * 0 + 2] != 0);
+
+    // 3. diskLayoutKeyWithLoop must omit -kvoff2 when comp_i8 disables offload, and
+    // 4. captureCheckpoint(..., to_ssd=false) must keep ls.comp.
+    if (comptime !prefix_arch.has("dsv41")) return;
+    try mlx.requireGpu();
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    net.m.cfg.comp_i8 = true;
+    net.m.kv_offload = null;
+    mc.setOwnConfig(net.m.cfg);
+    var xfm: trunk_mod.Trunk = .{ .config = mc, .allocator = a, .cache = undefined };
+    const dsv41_state = @import("dsv41_state.zig");
+    dsv41_state.of(&xfm).model = net.m;
+    const key = (try dsv41_prefix.diskLayoutKeyWithLoop(a, &mc, "", &xfm, .{})).?;
+    defer a.free(key);
+    try testing.expect(std.mem.indexOf(u8, key, "-kvoff2") == null);
+
+    var ctx: trunk_mod.ForwardCtx = undefined;
+    ctx.arch_ctx = .{};
+    dsv41_state.ctxOf(&ctx).request = null;
+    const cp_opt = try dsv41_prefix.captureCheckpoint(a, &xfm, &ctx, 0, false);
+    try testing.expect(cp_opt != null);
+    var cp = cp_opt.?;
+    defer cp.deinit(a);
+    // Non-offloaded capture retains ls.comp on KV-source layers (layer 0 -> slot 2).
+    const full_cp = try dsv41_prefix.capture(a, net.m, 0);
+    defer {
+        var fcp = full_cp;
+        fcp.deinit(a);
+    }
+    try testing.expectEqual(full_cp.layers[2].conv_state.ctx != null, cp.layers[2].conv_state.ctx != null);
 }

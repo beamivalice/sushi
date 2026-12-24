@@ -108,7 +108,7 @@ pub fn routedSumTapped(sc: *Scope, cfg: *const Config, act: mlx.mlx_dtype, x: A,
     const gate = try gatherQmm(sc, xe, banks.gate, uidx); // [L, k, 1, inter]
     const up = try gatherQmm(sc, xe, banks.up, uidx);
     const a = try sc.astype(try sc.mul(try clampedSwiglu(sc, gate, up, cfg.swiglu_limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), act);
-    if (probe) |p| try p.tap.expert_act(p.tap.ctx, p.li, try sc.reshape(a, &.{ ci(L * k), ci(cfg.moe_inter) }), try sc.reshape(try sc.astype(p.ids, .int32), &.{ ci(L * k), 1 }));
+    if (probe) |p| try p.tap.callExpertAct(p.li, try sc.reshape(a, &.{ ci(L * k), ci(cfg.moe_inter) }), try sc.reshape(try sc.astype(p.ids, .int32), &.{ ci(L * k), 1 }));
     const dn = try gatherQmm(sc, a, banks.down, uidx); // [L, k, 1, d]
     return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
 }
@@ -291,7 +291,7 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
             }
             break :act_blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
         } else try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
-        if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
+        if (sl.tap) |t| try t.callInput(sl.li, .shared_act, act);
         return ly.shared[2].apply(sc, act);
     }
     const l = ll.?;
@@ -369,7 +369,7 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         }
         break :blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
     };
-    if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
+    if (sl.tap) |t| try t.callInput(sl.li, .shared_act, act);
     return linLora(sc, &ly.shared[2], act, l.sh[2]);
 }
 
@@ -751,28 +751,15 @@ pub fn hcMixes(sc: *Scope, c: *const Config, x: A, hc: *const Hc) !qat_mod.Split
     return qat_mod.hcSplit(sc, mixes, hc.scale, hc.base, c.hc_iters, c.hc_eps);
 }
 
-/// A stage's coefficients: the split, or the mixes `z` of a narrow stage, which splits them in the next stage's kernel
-/// and in `split` only for a reader of the arrays.
-pub const HcMix = struct {
-    sp: ?qat_mod.Split = null,
-    z: A = none,
+pub const HcMix = types.HcMix;
 
-    pub fn splitOnce(self: *HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
-        self.sp = try self.split(sc, c);
-        return self.sp.?;
-    }
+pub fn hcMixSplitZ(sc: *Scope, z: A, c: *const Config) !qat_mod.Split {
+    const s = try kernels.hcSplitZ(sc, z, c.hc_mult, c.hc_iters, try kernels.hcEps(sc, c.eps, c.hc_eps));
+    return .{ .pre = s.pre, .post = s.post, .comb = s.comb };
+}
 
-    pub fn split(self: HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
-        if (self.sp) |s| return s;
-        const s = try kernels.hcSplitZ(sc, self.z, c.hc_mult, c.hc_iters, try kernels.hcEps(sc, c.eps, c.hc_eps));
-        return .{ .pre = s.pre, .post = s.post, .comb = s.comb };
-    }
-};
-
-pub const HcPre = struct { mix: HcMix, h: A, x1: A };
-
-/// The stream `hcExpand(x, y, prev.post, prev.comb)`, collapsed by `prev.pre`.
-pub const HcPrev = struct { y: A, prev: HcMix };
+pub const HcPre = types.HcPre;
+pub const HcPrev = types.HcPrev;
 
 /// The coefficients of the stream `x` (of `hcExpand(x, ex.y, previous post, previous comb)` with `ex`, returned as
 /// `x1`) and its collapse by the previous pre (`cpre` without `ex`), rms-normed by `norm_w`: one stage kernel at a few

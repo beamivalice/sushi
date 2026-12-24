@@ -14,12 +14,12 @@ const chat_vtable = @import("chat_vtable.zig");
 const vtable = @import("vtable.zig");
 const vtable_builder = @import("vtable_builder.zig");
 const loop_spec = @import("../loop_spec.zig");
+const unit_split = @import("../unit_split.zig");
 
 const archs = struct {
-    pub const dsv41 = struct { const name = "dsv41"; pub const mod = @import("../dsv41/arch.zig"); pub const forward_exports = @import("../dsv41/forward_exports.zig"); pub const host_policy_exports = @import("../dsv41/forward_host_policy_exports.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); const ubench = @import("../dsv41/ubench.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
-    pub const qwen4 = struct { const name = "qwen4"; pub const mod = @import("../qwen4/arch.zig"); pub const forward_exports = @import("../qwen4/forward_exports.zig"); pub const host_policy_exports = @import("../qwen4/forward_host_policy_exports.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); const ubench = @import("../qwen4/ubench_qwen4.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
-    pub const step5 = struct { const name = "step5"; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); const ubench = @import("../step5/ubench.zig"); pub const config = @import("../step5/step5_config.zig"); pub const census = @import("../step5/step5_census.zig"); }; // arch:step5
-    pub const mistral5 = struct { const name = "mistral5"; const mod = @import("../mistral5/arch.zig"); const chat = @import("../mistral5/mistral5_chat.zig"); pub const config = @import("../mistral5/mistral5_config.zig"); }; // arch:mistral5
+    pub const dsv41 = struct { const name = "dsv41"; pub const mod = @import("../dsv41/arch.zig"); pub const forward_exports = @import("../dsv41/forward_exports.zig"); pub const kld_aux_exports = @import("../dsv41/kld_aux_exports.zig"); pub const host_policy_exports = @import("../dsv41/forward_host_policy_exports.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); pub const ubench = @import("../dsv41/ubench.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
+    pub const qwen4 = struct { const name = "qwen4"; pub const mod = @import("../qwen4/arch.zig"); pub const forward_exports = @import("../qwen4/forward_exports.zig"); pub const attn_exports = @import("../qwen4/attn_exports.zig"); pub const host_policy_exports = @import("../qwen4/forward_host_policy_exports.zig"); pub const attn_host_policy_exports = @import("../qwen4/attn_host_policy_exports.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); pub const ubench = @import("../qwen4/ubench_qwen4.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
+    pub const mistral5 = struct { const name = "mistral5"; pub const mod = @import("../mistral5/arch.zig"); pub const forward_exports = @import("../mistral5/forward_exports.zig"); pub const host_policy_exports = @import("../mistral5/forward_host_policy_exports.zig"); const chat = @import("../mistral5/mistral5_chat.zig"); pub const config = @import("../mistral5/mistral5_config.zig"); }; // arch:mistral5
 };
 
 pub const registered_names = meta.registered_names;
@@ -115,6 +115,7 @@ fn exportArchHostPolicyAll() void {
         for (std.meta.tags(Tag)) |t| {
             const A = @field(archs, @tagName(t));
             if (@hasDecl(A, "host_policy_exports")) A.host_policy_exports.exportAll();
+            if (@hasDecl(A, "attn_host_policy_exports")) A.attn_host_policy_exports.exportAll();
         }
     }
 }
@@ -124,6 +125,8 @@ fn exportArchForwardAll() void {
         for (std.meta.tags(Tag)) |t| {
             const A = @field(archs, @tagName(t));
             if (@hasDecl(A, "forward_exports")) A.forward_exports.exportAll();
+            if (@hasDecl(A, "attn_exports")) A.attn_exports.exportAll();
+            if (@hasDecl(A, "kld_aux_exports")) A.kld_aux_exports.exportAll();
         }
     }
 }
@@ -159,13 +162,109 @@ fn registerHostAllC() callconv(.c) void {
     registerHostAll();
 }
 
+extern fn sushi_arch_chat_vtable_register_raw(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void;
+
+fn registerChatAllExternC() callconv(.c) void {
+    var ptrs: [meta.enabled.len]*const anyopaque = undefined;
+    var n: usize = 0;
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        const getter = @extern(*const fn () callconv(.c) *const anyopaque, .{
+            .name = "sushi_arch_chat_vtable_" ++ @tagName(t),
+        });
+        ptrs[n] = getter();
+        n += 1;
+    }
+    sushi_arch_chat_vtable_register_raw(&ptrs, n);
+}
+
+fn registerHostOnlyAllC() callconv(.c) void {
+    const all_vtables = comptime blk: {
+        const tags = std.meta.tags(Tag);
+        var out: [tags.len]*const vtable.ArchVTable = undefined;
+        for (tags, &out) |t, *dst| {
+            dst.* = hostVtableFor(t);
+        }
+        break :blk out;
+    };
+    registerChatAllExternC();
+    vtable.registerAll(&all_vtables);
+}
+
 /// Exports CPU-only host `ArchVTable`s (no GPU forward/plan/drafter/offline codegen)
 /// for MLX-free host test roots (`test-host-bills`, `test-host-core`).
+/// When `text_chat_test.o` is linked (`unit_split.call_text_chat_extern`), chat vtables resolve
+/// from `text_chat_test.o` instead of compiling `<arch>_chat.zig` locally.
 pub fn exportHostAlways() void {
     comptime {
         exportArchHostPolicyAll();
-        @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
-        @export(&registerHostAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        if (unit_split.call_text_chat_extern) {
+            @export(&registerChatAllExternC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+            @export(&registerHostOnlyAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+            @export(&registerHostOnlyAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
+        } else {
+            @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+            @export(&registerHostAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+            @export(&registerHostAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
+        }
+    }
+}
+
+fn archUnitOf(comptime tag: Tag) unit_split.Unit {
+    return @field(unit_split.Unit, @tagName(tag));
+}
+
+fn registerMixedTestAllC() callconv(.c) void {
+    var vtables: [meta.enabled.len]*const vtable.ArchVTable = undefined;
+    var n: usize = 0;
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        if (comptime unit_split.isLocal(archUnitOf(t))) {
+            vtables[n] = vtableFor(t);
+        } else {
+            const getter = @extern(*const fn () callconv(.c) *const anyopaque, .{
+                .name = "sushi_arch_vtable_" ++ @tagName(t),
+            });
+            vtables[n] = @ptrCast(@alignCast(getter()));
+        }
+        n += 1;
+    }
+    if (comptime unit_split.call_text_chat_extern) {
+        registerChatAllExternC();
+    } else {
+        registerChatAll();
+    }
+    vtable.registerAll(vtables[0..n]);
+}
+
+/// Exports `sushi_arch_register_all`, `sushi_arch_register_chat_all`, and
+/// `sushi_arch_register_prefix_all` for `-Dunits=true` test binaries with selective local
+/// architectures (`test-deepseek`, `test-qwen`, `test-mistral5`): local
+/// architectures build their `ArchVTable` and forward exports directly, while non-local
+/// architectures resolve `sushi_arch_vtable_<arch>` from their precompiled `*_test.o` units,
+/// and chat vtables resolve from `text_chat_test.o` when linked.
+pub fn exportForTestUnits() void {
+    comptime {
+        for (std.meta.tags(Tag)) |t| {
+            const A = @field(archs, @tagName(t));
+            const fwd_name = @tagName(t) ++ "_forward";
+            if (@hasDecl(A, "forward_exports") and @hasField(unit_split.Unit, fwd_name) and unit_split.isLocal(@field(unit_split.Unit, fwd_name))) {
+                A.forward_exports.exportAll();
+            }
+            const attn_name = @tagName(t) ++ "_attn";
+            if (@hasDecl(A, "attn_exports") and @hasField(unit_split.Unit, attn_name) and unit_split.isLocal(@field(unit_split.Unit, attn_name))) {
+                A.attn_exports.exportAll();
+            }
+            const kld_aux_name = @tagName(t) ++ "_kld_aux";
+            if (@hasDecl(A, "kld_aux_exports") and @hasField(unit_split.Unit, kld_aux_name) and unit_split.isLocal(@field(unit_split.Unit, kld_aux_name))) {
+                A.kld_aux_exports.exportAll();
+            }
+        }
+        if (unit_split.call_text_chat_extern) {
+            @export(&registerChatAllExternC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+        } else {
+            @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+        }
+        @export(&registerMixedTestAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        @export(&registerMixedTestAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
     }
 }
 
@@ -194,15 +293,17 @@ pub fn exportRoot(comptime Owner: type) void {
             exportArchForwardAll();
             @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
             @export(&registerAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+            @export(&registerAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
         }
     }
 }
 
-/// Unconditionally exports `sushi_arch_register_all` and `sushi_arch_register_chat_all`.
+/// Unconditionally exports `sushi_arch_register_all`, `sushi_arch_register_chat_all`, and `sushi_arch_register_prefix_all`.
 pub fn exportAlways() void {
     comptime {
         exportArchForwardAll();
         @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
         @export(&registerAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        @export(&registerAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
     }
 }

@@ -6,9 +6,9 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
-const tp = @import("tp.zig");
-const bias_auto_mod = @import("expert_stream/bias_auto.zig");
-const expert_plan = @import("expert_plan.zig");
+const tp = @import("tp_types.zig");
+const bias_auto_mod = @import("expert_stream_types.zig").bias_auto;
+const expert_plan = @import("expert_plan_types.zig");
 const settings_schema = @import("settings_schema.zig");
 const json_text = @import("text/json_text.zig");
 const JsonWriter = json_text.JsonWriter;
@@ -16,7 +16,7 @@ const sched_policy = @import("sched_policy.zig");
 const scheduler = @import("scheduler/state.zig");
 const default_port = @import("default_port.zig");
 const model_registry_mod = @import("model_registry.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const http_conn = @import("http_conn.zig");
 const bills_policy = @import("billing/policy.zig");
 const server_state = @import("server_state.zig");
@@ -26,8 +26,8 @@ const arch_handle = @import("arch/handle.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const static_bill = @import("billing/static_bill.zig");
 const prefix_arch = @import("arch/prefix.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
-const kv_disk_cache = @import("kv_disk_cache.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
+const kv_disk_cache = @import("kv_disk_client.zig");
 const trunk_mod = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -37,10 +37,10 @@ const arch_config = @import("arch/config.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load/settings.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const mlb_call = @import("model_load_billing_call.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
-const chat = @import("chat.zig");
+const chat = @import("text_chat.zig").chat;
 const kv_quant_mod = @import("kv_quant.zig");
 const effort_mod = @import("effort.zig");
 const bills_machine = @import("billing/machine.zig");
@@ -48,9 +48,9 @@ const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
 const loop_catalog = @import("loop_catalog.zig");
-const host_call = @import("host_call.zig");
+const host_call = @import("host_http_call.zig");
 const status_mod = @import("status.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -424,15 +424,26 @@ fn writeGpuLimit(jw: *JsonWriter, view: ServerView) !void {
     try jw.endObject();
 }
 
+/// True iff `f`'s architecture chat vtable is registered at runtime (guards `-Dunits=true -Darchs=<subset>`
+/// where `server_api.o` compiles with all archs in `effort_mod.families` while the link root registers a subset).
+fn familyRegistered(f: effort_mod.Family) bool {
+    return effort_mod.isRegistered(f);
+}
+
 /// The effort tables as the page edits them: per family the built-in row, the stored fields and the served row, the
 /// default word and the `--think` that pins it. Read from the served tables, so a save shows at once.
 fn writeEffort(jw: *JsonWriter, view: ServerView) !void {
+    return writeEffortWith(jw, view, familyRegistered);
+}
+
+fn writeEffortWith(jw: *JsonWriter, view: ServerView, is_registered: *const fn (effort_mod.Family) bool) !void {
     try jw.beginObjectField("effort");
     try jw.fieldStr("applies", "applies at once");
     try jw.beginArrayField("families");
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     for (effort_mod.families) |f| {
+        if (!is_registered(f)) continue;
         const edits = effort_mod.publishedEdits(f);
         const b = effort_mod.builtin(f);
         const t = effort_mod.merge(f, edits);
@@ -1025,7 +1036,19 @@ fn effortSections(
     next: *[effort_mod.family_count]effort_mod.Edits,
     sections: *std.ArrayList(model_settings.SectionEdits),
 ) !?[]const u8 {
+    return effortSectionsWith(arena, file, plans, next, sections, familyRegistered);
+}
+
+fn effortSectionsWith(
+    arena: std.mem.Allocator,
+    file: *const model_settings.Settings,
+    plans: [effort_mod.family_count]EffortPlan,
+    next: *[effort_mod.family_count]effort_mod.Edits,
+    sections: *std.ArrayList(model_settings.SectionEdits),
+    is_registered: *const fn (effort_mod.Family) bool,
+) !?[]const u8 {
     for (effort_mod.families) |f| {
+        if (!is_registered(f)) continue;
         const p = plans[@backingInt(f)];
         const n = &next[@backingInt(f)];
         n.* = model_settings.effortEdits(file, f, false);
@@ -1045,6 +1068,7 @@ fn effortSections(
         n.* = effort_mod.normalize(f, n.*);
     }
     for (effort_mod.families) |f| {
+        if (!is_registered(f)) continue;
         if (!plans[@backingInt(f)].named) continue;
         const n = next[@backingInt(f)];
         const edits = try arena.alloc(Edit, effort_mod.table_words.len + 1);
@@ -1127,10 +1151,10 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
         row.hidden_size = sm_buf.hidden_size;
         break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
     } else row.fit.arch;
-    row.fit.mtp_head = if (comptime split.call_engine_extern)
-        engine_call.modelLoadPackShipsMtpHead(io, allocator, arch, row.path)
+    row.fit.mtp_head = if (comptime split.call_model_load_billing_extern)
+        mlb_call.modelLoadPackShipsMtpHead(io, allocator, arch, row.path)
     else
-        @import("module_root").engine_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
+        @import("module_root").model_load_billing_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
     if (row.fit.supports_loop) {
         const baked = loop_catalog.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {
@@ -1668,6 +1692,7 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         }
     }
     for (effort_mod.families) |f| {
+        if (!familyRegistered(f)) continue;
         if (!plan.effort[@backingInt(f)].named) continue;
         effort_mod.publish(f, next[@backingInt(f)]);
         log.info("[effort] {s}: table saved, serving from the next request\n", .{@tagName(f)});
@@ -2240,21 +2265,15 @@ pub fn applyModelEditsOnEntryWithResolver(
             if (eng_opt) |eng| {
                 if (!eng.plan.resident) {
                     if (new_pct == 0) {
-                        if (eng.prefetcher) |pf| {
-                            pf.stop();
-                            eng.prefetcher = null;
-                        }
-                    } else if (eng.prefetcher) |pf| {
+                        eng.stopPrefetcher();
+                    } else if (eng.prefetcher != null) {
                         const lead: u8 = if (entry.handle) |h| arch_handle.prefetchLeadRows(h) else 0;
                         if (lead == 0) continue;
                         eng.prefetchQuiesce();
                         const probe_rate = eng.probeReadRate() catch continue;
                         if (probe_rate.max_bps <= 0) continue;
-                        const new_credit = @import("expert_stream.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
-                        const io = std.Io.Threaded.global_single_threaded.io();
-                        pf.mu.lockUncancelable(io);
-                        pf.credit = new_credit;
-                        pf.mu.unlock(io);
+                        const new_credit = @import("expert_stream_types.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
+                        eng.setPrefetchCredit(new_credit);
                     } else {
                         // Turning `0 -> >0` requires arch-side router bias init and Cooler plan lead-row matching.
                         continue;
@@ -2290,7 +2309,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     if (ram_ask.enabled) {
                         const was_off = !hc.ram_enabled;
                         const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
-                        if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
+                        if (was_off and (!idle or !prefix_arch.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
                         var ssd_idle_mem: u64 = 0;
                         const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), true, mem_resolver, &ssd_idle_mem);
                         hc.ram_enabled = true;
@@ -2324,7 +2343,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 } else if (ram_ask.enabled) {
                     const was_off = !hc.ram_enabled;
                     const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
-                    if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
+                    if (was_off and (!idle or !prefix_arch.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
                     var ssd_idle_mem: u64 = 0;
                     const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), false, mem_resolver, &ssd_idle_mem);
                     hc.ram_enabled = true;
@@ -2351,7 +2370,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     hc.max_entries = 0;
                     hc.lazy_disk_persist = false;
                     if (hc.disk) |*d| {
-                        if (prefix_cache_mod.ssdFirstActive(c, true, false)) {
+                        if (prefix_arch.ssdFirstActive(c, true, false)) {
                             hc.ssd_first = true;
                             d.ssd_first = true;
                         }
@@ -2364,7 +2383,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 static_bill.syncParked(entry);
             } else if (ram_ask.enabled) {
                 const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, 0) > 0;
-                if (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null)) continue;
+                if (!idle or !prefix_arch.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                 const ram_backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
                 const seats_ram = ram_backing == .seats;
                 const traits = prefix_arch.traits(c, !seats_ram);
@@ -2412,7 +2431,10 @@ pub fn applyModelEditsOnEntryWithResolver(
             const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
             if (!livePrefixFitsLedger(c, null, off_ask)) continue;
             if (entry.prefix_cache) |*hc| {
-                if (hc.ssd_first) continue;
+                if (hc.ssd_first or hc.pending_restore != null) continue;
+                if (hc.disk) |*d| {
+                    if (d.kvp_required or d.kvpAnyPinned()) continue;
+                }
                 if (hc.detachDisk()) |d| {
                     out.detached_disk = d;
                 }
@@ -2423,6 +2445,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             c.prefix_cache.setModelDiskGb(0);
             c.prefix_cache.setDiskDeclined(false);
             c.overrides.prefix_cache_disk_gb = 0;
+            static_bill.syncParked(entry);
             if (xfm) |x| {
                 if (&x.config != c) {
                     x.config.prefix_cache.setDiskAsk(off_ask);
@@ -3565,9 +3588,8 @@ test "settings api: max_concurrent and max_kv_tokens are offered with their defa
     const fit = arch_flags.settingsFit(&dsv41);
     try testing.expect(refusalMessage(arena_state.allocator(), fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 2 } }}) == null);
     try testing.expect(refusalMessage(arena_state.allocator(), fit, null, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 4096 } }}) == null);
-    // An exclusive-decode config (e.g. non-resident Step-5 with 0 expert slots) is fixed at 1 with its reason.
-    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl" };
-    const sfit = arch_flags.settingsFit(&step5);
+    // An exclusive-decode config is fixed at 1 with its reason.
+    const sfit: model_settings.Fit = .{ .arch = "exclusive_arch", .streams_experts = false, .has_vision = false, .exclusive_decode = true, .max_concurrent_cap = 1 };
     try testing.expectEqual(@as(u32, 1), model_settings.limit("max_concurrent", sfit).max);
     const why = refusalMessage(arena_state.allocator(), sfit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 2 } }}).?;
     try testing.expect(std.mem.indexOf(u8, why, "one request at a time") != null);
@@ -3796,7 +3818,7 @@ test "settings api: an effort save names a family and its rows, and a value its 
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const ok = parseRequest(a,
-        \\{"effort":{"qwen4_exp":{"default":"low","high":{"offered":true,"sends":"medium","cap":64},"max":null},"step5_vl":null}}
+        \\{"effort":{"qwen4_exp":{"default":"low","high":{"offered":true,"sends":"medium","cap":64},"max":null},"mistral5":null}}
     ).ok;
     const q = ok.effort[@backingInt(effort_mod.Family.qwen4_exp)];
     try testing.expect(q.named and !q.reset);
@@ -3804,14 +3826,14 @@ test "settings api: an effort save names a family and its rows, and a value its 
     try testing.expectEqualDeep(effort_mod.RowEdit{ .offered = true, .sends = .{ .word = .medium }, .cap = @as(?i32, 64) }, q.rows[effort_mod.rowIndex(.high).?].?.?);
     try testing.expect(q.rows[effort_mod.rowIndex(.max).?].? == null);
     try testing.expect(q.rows[effort_mod.rowIndex(.low).?] == null);
-    try testing.expect(ok.effort[@backingInt(effort_mod.Family.step5_vl)].reset);
+    try testing.expect(ok.effort[@backingInt(effort_mod.Family.mistral5)].reset);
     try testing.expect(!ok.effort[@backingInt(effort_mod.Family.deepseek_v41)].named);
     try expectRejected("{\"effort\":{\"unknown_family\":{\"default\":\"on\"}}}", 400, "unknown_setting");
     try expectRejected("{\"effort\":{\"other_family\":{\"low\":{\"cap\":64}}}}", 400, "unknown_setting");
     try expectRejected("{\"effort\":{\"qwen4_exp\":{\"ultra\":{}}}}", 400, "invalid_setting");
     try expectRejected("{\"effort\":{\"qwen4_exp\":{\"high\":{\"sends\":\"high\"}}}}", 400, "invalid_setting");
     try expectRejected("{\"effort\":{\"deepseek_v41\":{\"medium\":{\"sends\":0}}}}", 400, "invalid_setting");
-    try expectRejected("{\"effort\":{\"step5_vl\":{\"low\":{\"cap\":-1}}}}", 400, "invalid_setting");
+    try expectRejected("{\"effort\":{\"mistral5\":{\"low\":{\"cap\":-1}}}}", 400, "invalid_setting");
     try expectRejected("{\"effort\":[]}", 400, "invalid_request_error");
     switch (parseRequest(a, "{\"effort\":{\"qwen4_exp\":{\"high\":{\"sends\":\"high\"}}}}")) {
         .ok => return error.TestExpectedRejection,
@@ -3852,12 +3874,50 @@ test "settings api: GET carries each family's table, built-in and served value p
     try testing.expectEqualStrings("xhigh", high.get("fold_to").?.string);
     try testing.expectEqual(@as(i64, 2048), effortRow(qwen, "low").get("builtin").?.object.get("cap").?.integer);
     try testing.expect(effortRow(qwen, "off").get("builtin").?.object.get("sends").? == .null);
-    const step5 = effortFamily(parsed.value, "step5_vl");
-    try testing.expect(!step5.get("off_offerable").?.bool);
-    try testing.expectEqualStrings("xhigh", step5.get("default").?.object.get("value").?.string);
+    const m5 = effortFamily(parsed.value, "mistral5");
+    try testing.expect(!m5.get("off_offerable").?.bool);
+    try testing.expectEqualStrings("high", m5.get("default").?.object.get("value").?.string);
     const plain = try renderJson(&file, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 0 });
     defer plain.deinit();
     try testing.expect(!effortFamily(plain.value, "qwen4_exp").get("default").?.object.get("locked").?.bool);
+}
+
+test "settings api: subset-arch effort filter skips unregistered families in writeEffortWith and effortSectionsWith" {
+    if (!effort_mod.all_built) return;
+    const onlyMistral5 = struct {
+        fn check(f: effort_mod.Family) bool {
+            return f == .mistral5;
+        }
+    }.check;
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var jw: JsonWriter = .{ .w = &out.writer };
+    try jw.beginObject();
+    try writeEffortWith(&jw, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 0 }, onlyMistral5);
+    try jw.endObject();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const fams = parsed.value.object.get("effort").?.object.get("families").?.array.items;
+    try testing.expectEqual(@as(usize, 1), fams.len);
+    try testing.expectEqualStrings("mistral5", fams[0].object.get("family").?.string);
+
+    var file = try model_settings.parse(testing.allocator, "{}");
+    defer file.deinit();
+    var plans: [effort_mod.family_count]EffortPlan = @splat(.{});
+    plans[@backingInt(effort_mod.Family.mistral5)].named = true;
+    plans[@backingInt(effort_mod.Family.mistral5)].default = .low;
+    // Mark a non-registered family named too; subset filter must skip it cleanly without touching its spec.
+    plans[@backingInt(effort_mod.Family.deepseek_v41)].named = true;
+    var next: [effort_mod.family_count]effort_mod.Edits = @splat(.{});
+    var sections: std.ArrayList(model_settings.SectionEdits) = .empty;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const refusal = try effortSectionsWith(arena.allocator(), &file, plans, &next, &sections, onlyMistral5);
+    try testing.expectEqual(@as(?[]const u8, null), refusal);
+    try testing.expectEqual(@as(usize, 1), sections.items.len);
+    try testing.expectEqualStrings("effort:mistral5", sections.items[0].section);
 }
 
 test "settings api: an effort save lands on the table it names whichever families are built" {
@@ -3953,8 +4013,8 @@ test "settings api: an effort save cannot unoffer the word --think serves, which
     try testing.expect(effort_mod.thinkFlagArm("qwen4_exp") != null);
     // A word --think never resolved on a family is no reason to refuse that family's save.
     effort_mod.shared().think_effort_flag = .off;
-    const step5 = parseRequest(a, "{\"effort\":{\"step5_vl\":{\"low\":{\"cap\":64}}}}").ok;
-    try testing.expect(try applyEffort(a, io, path, step5.effort) == null);
+    const m5 = parseRequest(a, "{\"effort\":{\"mistral5\":{\"low\":{\"cap\":64}}}}").ok;
+    try testing.expect(try applyEffort(a, io, path, m5.effort) == null);
     // Without --think the row may go.
     effort_mod.shared().think_effort_flag = null;
     try testing.expect(try applyEffort(a, io, path, unoffer.effort) == null);
@@ -4006,12 +4066,12 @@ test "settings api: a start reads the file's tables, skipping each bad field wit
     if (!effort_mod.all_built) return;
     defer for (effort_mod.families) |f| effort_mod.publish(f, .{});
     var file = try model_settings.parse(testing.allocator,
-        \\{"effort:step5_vl":{"low":{"cap":64,"sends":"minimal"},"off":{"offered":true}},"effort:deepseek_v41":{"default":"medium","medium":{"offered":false}}}
+        \\{"effort:mistral5":{"low":{"cap":64,"sends":"minimal"},"off":{"offered":true}},"effort:deepseek_v41":{"default":"medium","medium":{"offered":false}}}
     );
     defer file.deinit();
     model_settings.publishEffortTables(&file);
-    try testing.expectEqualDeep(effort_mod.Row{ .offered = true, .sends = .{ .word = .low }, .cap = 64 }, effort_mod.table(.step5_vl).row(.low));
-    try testing.expect(!effort_mod.table(.step5_vl).row(.off).offered);
+    try testing.expectEqualDeep(effort_mod.Row{ .offered = true, .sends = .{ .word = .low }, .cap = 64 }, effort_mod.table(.mistral5).row(.low));
+    try testing.expect(!effort_mod.table(.mistral5).row(.off).offered);
     // An unoffered default drops the file's default first.
     try testing.expectEqual(effort_mod.Effort.high, effort_mod.table(.deepseek_v41).default);
     try testing.expect(!effort_mod.table(.deepseek_v41).row(.medium).offered);
@@ -4024,7 +4084,7 @@ test "settings api: yarn_factor is offered where the arch reads YaRN, carries th
     var locks: model_settings.LaunchLocks = .{};
     const rows = [_]ModelRow{
         .{ .id = "qwen", .path = "/m/a", .state = "unloaded", .bytes = 5, .rope = .{ .native = 262144, .window = 262144 }, .fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true } },
-        .{ .id = "step", .path = "/m/b", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false } },
+        .{ .id = "mistral", .path = "/m/b", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = false, .reads_yarn = false } },
     };
     const view: ServerView = .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
     {
@@ -4055,7 +4115,7 @@ test "settings api: yarn_factor is offered where the arch reads YaRN, carries th
 }
 
 test "settings api: a save of yarn_factor for an arch that does not read YaRN is refused with the reason" {
-    const other: model_settings.Fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false };
+    const other: model_settings.Fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = false, .reads_yarn = false };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const text = refusalMessage(arena.allocator(), other, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "4" } }}).?;
@@ -4698,10 +4758,8 @@ test "settings api: unloaded stubFit uses static hardware concurrency cap instea
     const arena = arena_state.allocator();
     const sched = @import("arch/sched.zig");
     const hw_cap: u32 = @intCast(sched.hwJoinedRowsMax());
-    const want_slot_cap: u32 = @intCast(@min(sched.hwJoinedRowsMax(), 16));
 
     for ([_]struct { arch: []const u8, cap: u32 }{
-        .{ .arch = "step5_vl", .cap = want_slot_cap },
         .{ .arch = "deepseek_v41", .cap = hw_cap },
         .{ .arch = "qwen4_exp", .cap = hw_cap },
     }) |tc| {
@@ -5292,7 +5350,7 @@ test "settings api: loop download metadata and version fields serialize only whe
 
     const rows = [_]ModelRow{
         .{ .id = "supported-model", .path = "/m/sup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "deepseek_v41", .streams_experts = true, .has_vision = false, .supports_loop = true, .loop_available = true }, .loop = dl_loop },
-        .{ .id = "unsupported-model", .path = "/m/unsup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false }, .loop = .{} },
+        .{ .id = "unsupported-model", .path = "/m/unsup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = false }, .loop = .{} },
     };
     const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
     defer a.free(body);
@@ -5400,11 +5458,11 @@ test "settings api: writeLimits reports accurate why for max_concurrent and pref
     const tiny_pcm = m_tiny_lims.get("prefill_chunk_min").?.object;
     try testing.expectEqual(@as(i64, 256), tiny_pcm.get("max").?.integer);
 
-    // Narrowed `expert_cache_bias` (`cache_bias = true, cache_bias_auto = false`, e.g. Step-5 / Hy4-Flash)
+    // Narrowed `expert_cache_bias` (`cache_bias = true, cache_bias_auto = false`)
     // drops `auto` and reports the cache-bias adaptive explanation rather than KV-quant widths.
     const bias_rows = [_]ModelRow{
-        .{ .id = "step5", .path = "/m/s5", .state = "ready", .bytes = 10, .fit = .{
-            .arch = "step5_vl",
+        .{ .id = "fixed_bias", .path = "/m/fb", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "fixed_bias_arch",
             .cache_bias = true,
             .cache_bias_auto = false,
             .streams_experts = true,
@@ -5911,14 +5969,14 @@ test "settings api: ban_script renders default off, choices, flag lock, saves to
     const a = testing.allocator;
     const saved_locks = model_settings.shared().launch_locks;
     const saved_file = server_state.banScriptFile();
-    const saved_flag = runtime_state.shared().ban_script_flag;
+    const saved_flag = runtime_state.banScriptFlag();
     defer {
         model_settings.shared().launch_locks = saved_locks;
         server_state.setBanScriptFile(saved_file);
-        runtime_state.shared().ban_script_flag = saved_flag;
+        runtime_state.setBanScriptFlag(saved_flag);
     }
     model_settings.shared().launch_locks = .{};
-    runtime_state.shared().ban_script_flag = null;
+    runtime_state.setBanScriptFlag(null);
     server_state.setBanScriptFile(null);
 
     const view: ServerView = .{ .default_models_dir = "/h/.sushi/models", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
@@ -5989,7 +6047,7 @@ test "settings api: ban_script renders default off, choices, flag lock, saves to
     // When --ban-script pins the launch lock, save() persists to file without triggering forget_all
     // and returns the flag-lock message while activeBanScript() keeps the flag value.
     model_settings.shared().launch_locks.ban_script.pin("cjk", .{});
-    runtime_state.shared().ban_script_flag = .cjk;
+    runtime_state.setBanScriptFlag(.cjk);
     host = .{ .io = testing.io, .path = path };
     const out3 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":\"off\"}}").ok, "", null);
     try testing.expect(out3 == .saved);
@@ -6171,7 +6229,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     defer model_settings.shared().expert_cache_bias_flag = saved_flag;
     model_settings.shared().expert_cache_bias_flag = null;
 
-    const expert_stream = @import("expert_stream.zig");
+    const expert_stream = @import("expert_stream_types.zig");
     var eng: expert_stream.Engine = .{
         .allocator = a,
         .geometry = .{ .layers = 4, .experts = 8, .hidden = 64, .intermediate = 64 },
@@ -6352,8 +6410,8 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             xfm.config = cfg;
             eng.layers = &.{};
         }
-        var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
-            .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
+        var layers = [_]@import("expert_stream_types.zig").LayerState{.{
+            .cache = @import("expert_stream_types.zig").GroupCache.empty(a),
             .active = true,
             .borrowed = false,
             .spec_fixed = true,
@@ -6392,12 +6450,12 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         // `warming` suppresses `finishForward` feeding; 64 real decode forwards rescale `cache_bias_per_layer`
         // in place; `resetBiasAdaptive()` restores `target`, `cache_bias`, and `cache_bias_per_layer` to start.
         {
-            var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
-                .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
+            var layers = [_]@import("expert_stream_types.zig").LayerState{.{
+                .cache = @import("expert_stream_types.zig").GroupCache.empty(a),
             }};
             eng.layers = &layers;
             defer eng.layers = &.{};
-            eng.forward_clock = @import("expert_stream/metrics.zig").Clock.init();
+            eng.forward_clock = @import("expert_stream_types.zig").Clock.init();
             const prof_ptr = eng.cache_bias_per_layer.?.ptr;
 
             eng.setWarming(true);
@@ -6437,9 +6495,9 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         {
             _ = eng.bias_adaptive.?.feed(1, 2);
             try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
-            var layer_cache = try @import("expert_stream/cache.zig").GroupCache.init(a, 1, 8);
+            var layer_cache = try @import("expert_stream_types.zig").GroupCache.init(a, 1, 8);
             defer layer_cache.deinit();
-            var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+            var layers = [_]@import("expert_stream_types.zig").LayerState{.{
                 .cache = layer_cache,
                 .active = true,
                 .borrowed = false,
@@ -6920,4 +6978,62 @@ test "settings api: Hugging Face cache snapshot settings persist across revision
     var cleared = model_settings.load(a, io, path);
     defer cleared.deinit();
     try testing.expectEqual(@as(usize, 0), cleared.parsed.?.value.object.count());
+}
+
+test "settings api: live prefix_cache_disk_gb=0 refuses to detach kvp_required or pinned disk tier" {
+    const a = testing.allocator;
+    const empty_locks: model_settings.LaunchLocks = .{};
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "dsv41",
+        .max_concurrent = 2,
+    };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.setDiskAsk(.{ .mode = .cap, .bytes = 2 << 30, .source = .model_key });
+
+    var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("kvp-live-detach", "/tmp/kvp-live-detach", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 0, 0);
+    defer {
+        if (entry.prefix_cache) |*hc| {
+            hc.disk = null;
+            hc.deinit();
+        }
+        entry.prefix_cache = null;
+        entry.config = null;
+    }
+
+    var fake_disk_kvp: kv_disk_cache.DiskTier = undefined;
+    fake_disk_kvp.ssd_first = false;
+    fake_disk_kvp.kvp_required = true;
+    fake_disk_kvp.kvp_pins = .{};
+    fake_disk_kvp.writer = null;
+    entry.prefix_cache.?.ssd_first = false;
+    entry.prefix_cache.?.ram_enabled = false;
+    entry.prefix_cache.?.disk = fake_disk_kvp;
+
+    const r = applyModelEditsOnEntry(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_disk_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+    );
+    try testing.expectEqual(@as(usize, 0), r.applied);
+    try testing.expect(r.detached_disk == null);
+    try testing.expect(entry.prefix_cache.?.disk != null);
+
+    // Also refuse when kvp_required is false but a kvp entry is actively pinned.
+    entry.prefix_cache.?.disk.?.kvp_required = false;
+    try entry.prefix_cache.?.disk.?.kvp_pins.pin(42);
+    const r_pinned = applyModelEditsOnEntry(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_disk_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+    );
+    try testing.expectEqual(@as(usize, 0), r_pinned.applied);
+    try testing.expect(r_pinned.detached_disk == null);
+    try testing.expect(entry.prefix_cache.?.disk != null);
 }

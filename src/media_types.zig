@@ -10,13 +10,13 @@
 //! `sushi_media_*` symbols into `media.o`. Under `-Dunits=false`, tests, and inside `media.o`,
 //! they call `@import("module_root").media_backend.*` directly with zero overhead.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("tensor.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const arch_media = @import("arch/media.zig");
 const arch_handle = @import("arch/handle.zig");
 const split = @import("unit_split.zig");
@@ -70,47 +70,122 @@ pub inline fn bitReinterpret(comptime Dst: type, src: anytype) Dst {
     return out;
 }
 
-/// Verifies at comptime that two struct types have identical size, alignment, field names,
-/// field offsets, and layout-compatible field types (exact match or same-width/alignment pointer).
-pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
-    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
-        @compileError("media ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    const ai = @typeInfo(A).@"struct";
-    const bi = @typeInfo(B).@"struct";
-    if (ai.field_names.len != bi.field_names.len) {
-        @compileError("media ABI field count mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    inline for (ai.field_names, ai.field_types, bi.field_names, bi.field_types) |a_name, a_type, b_name, b_type| {
-        if (!std.mem.eql(u8, a_name, b_name)) {
-            @compileError("media ABI field name mismatch: " ++ a_name ++ " vs " ++ b_name);
-        }
-        if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) {
-            @compileError("media ABI field offset mismatch for " ++ a_name);
-        }
-        if (a_type != b_type) {
-            if (@typeInfo(a_type) == .@"struct" and @typeInfo(b_type) == .@"struct") {
-                assertIdenticalLayout(a_type, b_type);
-            } else if (!isCompatiblePtrType(a_type, b_type)) {
-                @compileError("media ABI field type mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
-            }
-        }
-    }
+fn sentinelsMatch(comptime Child: type, comptime a_ptr: ?*const anyopaque, comptime b_ptr: ?*const anyopaque) bool {
+    if (a_ptr == null and b_ptr == null) return true;
+    if (a_ptr == null or b_ptr == null) return false;
+    const a_val: Child = @as(*const Child, @ptrCast(@alignCast(a_ptr.?))).*;
+    const b_val: Child = @as(*const Child, @ptrCast(@alignCast(b_ptr.?))).*;
+    return std.meta.eql(a_val, b_val);
 }
 
-fn isCompatiblePtrType(comptime A: type, comptime B: type) bool {
+/// Comptime structural ABI compatibility predicate for mirrored Media cross-unit types.
+pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
+    if (A == B) return true;
+    const ta = @typeInfo(A);
+    const tb = @typeInfo(B);
+    if (@intFromEnum(ta) != @intFromEnum(tb)) return false;
+    if (ta == .@"fn") {
+        const af = ta.@"fn";
+        const bf = tb.@"fn";
+        if (!std.meta.eql(af.attrs, bf.attrs) or af.param_types.len != bf.param_types.len) return false;
+        inline for (af.param_types, bf.param_types) |pa, pb| {
+            if ((pa == null) != (pb == null)) return false;
+            if (pa != null and !isCompatibleType(pa.?, pb.?)) return false;
+        }
+        if ((af.return_type == null) != (bf.return_type == null)) return false;
+        return af.return_type == null or isCompatibleType(af.return_type.?, bf.return_type.?);
+    }
     if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
-    return switch (@typeInfo(A)) {
-        .pointer => |pa| switch (@typeInfo(B)) {
-            .pointer => |pb| pa.size == pb.size and pa.size == .one,
-            else => false,
+    return switch (ta) {
+        .@"struct" => hasIdenticalLayout(A, B),
+        .array => |aa| blk: {
+            const ba = tb.array;
+            if (aa.len != ba.len) break :blk false;
+            if (!isCompatibleType(aa.child, ba.child)) break :blk false;
+            if ((aa.sentinel_ptr == null) != (ba.sentinel_ptr == null)) break :blk false;
+            if (aa.sentinel_ptr != null and aa.child != ba.child) break :blk false;
+            break :blk sentinelsMatch(aa.child, aa.sentinel_ptr, ba.sentinel_ptr);
         },
-        .optional => |oa| switch (@typeInfo(B)) {
-            .optional => |ob| isCompatiblePtrType(oa.child, ob.child),
-            else => false,
+        .optional => |ao| isCompatibleType(ao.child, tb.optional.child),
+        .pointer => |ap| blk: {
+            const bp = tb.pointer;
+            if (ap.size != bp.size or !std.meta.eql(ap.attrs, bp.attrs)) break :blk false;
+            if ((ap.sentinel_ptr == null) != (bp.sentinel_ptr == null)) break :blk false;
+            if (ap.sentinel_ptr != null) {
+                if (ap.child != bp.child) break :blk false;
+                break :blk sentinelsMatch(ap.child, ap.sentinel_ptr, bp.sentinel_ptr);
+            }
+            if (isCompatibleType(ap.child, bp.child)) break :blk true;
+            if (ap.size == .one) {
+                const ca = @typeInfo(ap.child);
+                const cb = @typeInfo(bp.child);
+                const opaque_struct_pair = (ca == .@"opaque" and (cb == .@"struct" or cb == .@"opaque")) or
+                    (cb == .@"opaque" and ca == .@"struct");
+                if (opaque_struct_pair) break :blk true;
+            }
+            break :blk false;
         },
         else => false,
     };
+}
+
+pub fn hasIdenticalLayout(comptime A: type, comptime B: type) bool {
+    if (@typeInfo(A) != .@"struct" or @typeInfo(B) != .@"struct") return false;
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
+    const ai = @typeInfo(A).@"struct";
+    const bi = @typeInfo(B).@"struct";
+    if (ai.layout != bi.layout or ai.is_tuple != bi.is_tuple) return false;
+    if (ai.layout == .@"packed" and (@bitSizeOf(A) != @bitSizeOf(B) or ai.backing_integer != bi.backing_integer)) return false;
+    if (ai.field_names.len != bi.field_names.len) return false;
+    inline for (ai.field_names, ai.field_types, ai.field_attrs, bi.field_names, bi.field_types, bi.field_attrs) |a_name, a_type, a_attr, b_name, b_type, b_attr| {
+        if (!std.mem.eql(u8, a_name, b_name)) return false;
+        if (a_attr.@"comptime" != b_attr.@"comptime") return false;
+        if (!a_attr.@"comptime") {
+            const a_align = a_attr.@"align" orelse @alignOf(a_type);
+            const b_align = b_attr.@"align" orelse @alignOf(b_type);
+            if (a_align != b_align) return false;
+            if (ai.layout == .@"packed") {
+                if (@bitSizeOf(a_type) != @bitSizeOf(b_type)) return false;
+                if (@bitOffsetOf(A, a_name) != @bitOffsetOf(B, b_name)) return false;
+            } else {
+                if (@sizeOf(a_type) != @sizeOf(b_type) or @alignOf(a_type) != @alignOf(b_type)) return false;
+                if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) return false;
+            }
+        }
+        if (!isCompatibleType(a_type, b_type)) return false;
+    }
+    return true;
+}
+
+/// Verifies at comptime that two struct types have identical ABI layout.
+pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
+    if (!hasIdenticalLayout(A, B)) {
+        @compileError("media ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+}
+
+pub fn verifyCompatibilityPredicates() void {
+    const AutoA = struct { a: u32, b: u32 };
+    const AutoB = struct { a: u32, b: u32 };
+    const ExternA = extern struct { a: u32, b: u32 };
+    const TupleA = struct { u32, u32 };
+    const NamedTuple = struct { @"0": u32, @"1": u32 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
+    const Align4 = struct { a: u32 align(4), b: u32 };
+    const Align8 = struct { a: u32 align(8), b: u32 };
+    const OpaqueHandle = opaque {};
+
+    std.debug.assert(isCompatibleType(AutoA, AutoB));
+    std.debug.assert(hasIdenticalLayout(AutoA, AutoB));
+    std.debug.assert(isCompatibleType(*OpaqueHandle, *AutoA));
+    std.debug.assert(!isCompatibleType(*u8, *const u8));
+    std.debug.assert(!isCompatibleType([*:0]const u8, [*]const u8));
+    std.debug.assert(!isCompatibleType([4:0]u8, [4:1]u8));
+    std.debug.assert(!isCompatibleType(AutoA, ExternA));
+    std.debug.assert(!isCompatibleType(TupleA, NamedTuple));
+    std.debug.assert(!hasIdenticalLayout(PackedU16, PackedI16));
+    std.debug.assert(!isCompatibleType(Align4, Align8));
 }
 
 /// Where a request body keeps the message a media fault belongs to (`messages[3]`, `input[1]`).
@@ -405,12 +480,16 @@ pub const EncodeSteps = struct {
 pub const EncodeStep = enum { more, done };
 
 /// Tests-only override for `freeVisionArray` (dead-code eliminated in non-test builds).
-pub var slot_vision_free_test_hook: ?*const fn (mlx.mlx_array) void = null;
+pub fn setSlotVisionFreeTestHook(hook: ?*const fn (mlx.mlx_array) void) void {
+    comptime std.debug.assert(build_options.test_seams);
+    @import("test_seam_cells.zig").state().slot_vision_free_hook = if (hook) |f| @ptrCast(f) else null;
+}
 
 /// Inference thread only (the sole mlx caller), like every other free of a slot's arrays.
 pub fn freeVisionArray(ve: mlx.mlx_array) void {
-    if (comptime builtin.is_test) {
-        if (slot_vision_free_test_hook) |hook| {
+    if (comptime build_options.test_seams) {
+        if (@import("test_seam_cells.zig").state().slot_vision_free_hook) |raw| {
+            const hook: *const fn (mlx.mlx_array) void = @ptrCast(@alignCast(raw));
             hook(ve);
             return;
         }
@@ -504,10 +583,12 @@ pub const MediaEncodeHandle = opaque {};
 pub const MediaEncode = struct {
     handle: ?*MediaEncodeHandle = null,
 
+    /// Starts encoding into `self`. `self` must already be initialized (e.g. `.{}`):
+    /// `self.end()` runs first so re-using a live wrapper releases its previous handle.
     pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!void {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);
-        self.handle = null;
+        self.end();
         if (comptime split.call_media_extern) {
             self.handle = try media_call.mediaEncodeBegin(ctx.allocator, ctx.io, ctx.vision, target, d, consumed_rows, steps);
             return;
@@ -631,7 +712,16 @@ pub const test_png_red = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQV
 pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQVR42mNgYPiPAw0pCQCpcD/B/MtF/AAAAABJRU5ErkJggg==";
 
 pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
-    if (comptime !builtin.is_test) @compileError("testOpenAiWire is test-only");
-    const res = try localMedia().request_media.testOpenAiWire(body);
-    return .{ .parsed = res.parsed, .wire = bitReinterpret(WireMessages, res.wire) };
+    if (comptime !build_options.test_seams) @compileError("testOpenAiWire is test-only");
+    const fx = @import("request_media_fixtures_test.zig");
+    if (!@import("arch/media.zig").servesMode(fx.wire_vp.mode)) return error.SkipZigTest;
+    const parsed = try @import("request_parse.zig").parseSpelled(std.testing.allocator, body);
+    errdefer parsed.deinit();
+    var wire = WireMessages.init(std.testing.allocator);
+    errdefer wire.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return error.InvalidMessages;
+    const msgs = root.get("messages") orelse return error.InvalidMessages;
+    if (msgs != .array) return error.InvalidMessages;
+    try readOpenAiMessages(&wire, msgs.array.items, fx.wire_vp);
+    return .{ .parsed = parsed, .wire = wire };
 }

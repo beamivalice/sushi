@@ -6,17 +6,17 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [dsv41-arch](dsv41-arch.md
 
 ## Engram host RAM
 
-Auto uses **1M rows per table with scales on SSD** at every RAM size and memory budget (~**0.57 GB** across both tables, including inline scales of cached rows; separate scale buffer = 0 GB). Admission (`dsv41_bill.engramHostPlanForConfig`) and loading (`src/engram_store.zig`) use the same caps.
+Auto uses **1M rows per table with scales on SSD** below `256 GiB` host RAM (~**0.57 GB** across both tables, including inline scales; separate scale buffer = 0 GB) and **4M rows per table with RAM-resident packed scales** on `>= 256 GiB` hosts (~**3.76 GB** across both tables: 2.22 GB rows + 1.54 GB scales). Admission (`dsv41_bill.engramHostPlanForConfig`) and loading (`src/engram_store.zig`) use the same caps.
 
 | Rows per table | Scale storage | Host RAM across both tables |
 |---|---|---:|
 | Off | SSD | 0 GB |
-| 1M (Auto) | SSD (Auto) | 0.57 GB |
+| 1M (Auto `< 256 GiB`) | SSD (Auto `< 256 GiB`) | 0.57 GB |
 | 1M | RAM | 2.09 GB |
 | 4M | SSD | 2.29 GB |
-| 4M | RAM | 3.76 GB |
+| 4M (Auto `>= 256 GiB`) | RAM (Auto `>= 256 GiB`) | 3.76 GB |
 
-Use `--engram-resident-scales on` (or `engram_resident_scales: true` in `model-settings.json`) to hold losslessly compressed scales in RAM (~1.54 GB across both tables, omitting inline scales from cached rows). Only explicit overrides (`--engram-cache-rows` / `engram_cache_rows`) raise row caches above 1M, up to 8M or 16M rows (~5.98 or ~10.42 GB with resident scales).
+Use `--engram-resident-scales on|off` (or `engram_resident_scales` in `model-settings.json`) to override losslessly compressed RAM scales (~1.54 GB across both tables, omitting inline scales from cached rows), and `--engram-cache-rows` / `engram_cache_rows` to pick any row cap up to 8M or 16M rows (~5.98 or ~10.42 GB with resident scales).
 
 **Scale sidecar compression (`ScaleBuf` in `src/engram_store.zig`):** The two release tables hold 384,006,168 and 384,016,682 rows of 8 E8M0 scale bytes. Each table keeps its 4 most frequent bytes in a 2-bit LUT (or 16-value 4-bit LUT when it fits the same bill), packing 8 bytes into 2 bytes per row, plus 1 exception-flag bit per 64 rows (`ceil(R/512)` bytes) and sorted `(u32 row_id, [8]u8)` exception records reserved at 1 per 4,096 rows:
 
@@ -37,10 +37,10 @@ DeepSeek-V4.1 defaults to **Sushi Cooler** (`static_ledger != null`), billed thr
   - Resident trunk: ~4.6–6.1 GB (1.75–2.7 bpw STQ, including 0.37 GB affine embedding and bf16 routers; ~11–12 GB on native FP8).
   - Resident DSpark (`dsv41_source.dsparkBytes`): ~7.9 GB on native MXFP4 stages (~4.8 GB on STQ packs; 0 with `--no-mtp`).
   - Vision tower (`dsv41_source.visionBytes`): 0.50 GB affine 8-bit g128 (0.97 GB with `--vision-bf16`; 0 with `--no-vision`).
-  - Engram host RAM (`arch.residentExtra`): 0.57 GB default (1M rows, SSD scales).
+  - Engram host RAM (`arch.residentExtra`): 0.57 GB default below 256 GiB (1M rows, SSD scales); 3.76 GB default on `>= 256 GiB` (4M rows, resident packed scales).
   - Streamed expert scratch (omitted when fully resident): union workspace (one widest layer's 384 experts: ~3.70 GB at 1.75 bpw, ~5.37 GB at 2.7 bpw, ~7.2 GB native FP4), bounce + selected (~0.60 GB), kept scales (~0.68 GB host RAM on STQ Cooler).
   - Expert cache: remaining budget split across the 40 layers. Without `expert_cache_profile.json`, every layer gets equal bytes split across rate-group pools; with a profile ([pack-format](pack-format.md#expert-cache-profile)), decode-hot layers (0, 1, 19, 23) receive more slots and steadier layers (16, 25) fewer at identical total bytes.
-- **Per-request state:** `890 B/token` (~0.93 GB at 1M tokens) plus fixed window rings (`128 × 512 × 2 B` × 40 layers), open pooling groups, DSpark stage windows + `ring_slack`, and (when `--loop` is active) `loopExtraRingBytesWith`. Reported in `/props` (`memory.kv_cache_bytes` and `memory.ledger`) and `/metrics` (`state_bytes`).
+- **Per-request state:** `890 B/token` by default or `1610 B/token` with `--kv-quant 8` (2.5 compressed rows per token grow from 288 to 576 bytes each, with unchanged index keys), plus fixed window rings (`128 × 512 × 2 B` × 40 layers), open pooling groups, DSpark stage windows + `ring_slack`, and (when `--loop` is active) `loopExtraRingBytesWith`. Reported in `/props` (`memory.kv_cache_bytes` and `memory.ledger`) and `/metrics` (`state_bytes`).
 
 ### Automatic RAM-tier defaults (`src/billing/budget.zig`)
 
@@ -62,13 +62,13 @@ Default `vm.global_user_wire_limit` on 128 GB Macs (~116.82 GB) throttles GPU pr
 ## The 1M KV reserve & KV offload
 
 - **Auto context:** Boots at `1,000,000` tokens (`defaultContext`) whenever `safeAutoContext` (93% of memory-admitted context, searching to ~1.08M) reaches it, capped by `max_position_embeddings` (1,048,576). Omitting `max_tokens` defaults to `256,000` with `8,192` reserved up front in admission.
-- **Why 1M fits cheaply:** Streamed tiled index top-k (`indexStream`, 32,768-key tiles) keeps wide attention peak flat in context (44–81 MB instead of ~948 MB whole scores), stores pre-allocate to request end without mid-request growth (`bindRequest`), and SSD-first prefix write-through eliminates multi-copy RAM checkpoints.
+- **Why 1M fits cheaply:** Streamed tiled index top-k (`indexStream`, 65,536-key tiles) keeps wide attention peak flat in context (44–113 MB instead of ~948 MB whole scores), stores pre-allocate to request end without mid-request growth (`bindRequest`), and SSD-first prefix write-through eliminates multi-copy RAM checkpoints.
 - **SSD KV offload (`dsv41_offload.zig`, `dsv41_bill.kv_offload`):** Offloads compressed rows (`ls.comp`) of the 4 `isKvSource` layers into 16 KiB `dsv41_slab_layout` pages (`SlabLayout.init` uses 64-bit sizing up to `max_page_bytes = 1 GiB`; `offload_pinned_tail_slabs = 3`, `offload_max_pinned_windows = 2`), sizing pool capacity and admitted concurrency via `offloadRequiredPoolBytes` / `offloadAdmittedConcurrency` and spilling excess pages to SSD seamlessly under `kv_offload.Manager`.
 
 ## The prefill region's band & D97 dry planning (`dsv41_plan.zig`)
 
 Wide prefill chunks execute with `ArenaHost.beginWideBand` at `plan.region.wide_band_limit` (**64 MiB**):
-- Allocations `<= 64 MiB` (including span indexer temporaries peaking at 32 MiB) take first fit from the top of the region; larger long-lived prefill blocks (`>= 96 MiB`) take first fit from offset 0 (`plan_region.Split`). The two bands never share bytes inside a chunk, so total region size is the sum of their peaks (`plan_region.needSplit`).
+- Allocations `<= 64 MiB` (including span indexer temporaries peaking at 64 MiB) take first fit from the top of the region; larger long-lived prefill blocks (`>= 96 MiB`) take first fit from offset 0 (`plan_region.Split`). The two bands never share bytes inside a chunk, so total region size is the sum of their peaks (`plan_region.needSplit`).
 - **Cold dry-planning fast paths:** `DryStateCache` allocates dry states/fixed buffers once per TP mode and reseeds across probes via `reseedDryState`; `core.holdDryStorePool` / `releaseDryStorePool` recycles dry `Store` structs; `core.zig` fast-paths `dry_on` in bind/dispatch; `plan_region.Walk` tracks placements in a flat `[]Place` slice (`Fit.untake` is allocation-free); `tp.zig` skips redundant `@memset` on OS-zeroed dry scratch; `effectiveHoistMaxNc` adds per-spec/SPAN FP4 hoist cutoffs in `sweepMode` and `sweepRange`; and threadlocal `dry_skip_greedy_choose` skips redundant `headLogits` forks during `recordSweepAt` (`vocab > 1024`).
 - **Ablated narrow D97 arena (`envelope_arch = "dsv41-halves-v4"`):** `Probe.ablated` + `DryProbeAblation` (which always clears `st.ablation` / `reqs[i].ablation` before freeing direction slices) cover ablated solo, joined, draft, verify, finish, and `draftBatch` forwards inside the D97 arena (`0 PlanEscape`, `0` pool asks, `0` late pipelines with `warmDirection` and `dsv41_abl_proj` in `makeWarmPipelines`).
 - `regionAt` sweeps every aligned chunk start below reach (plain and CED independently) via structural boundaries, affine trace interpolation, and live-verified streaming periodicity (`sweepRegion`) so cold dry probes stay O(1) in context length while covering worst-case band fragmentation; cached plan envelopes skip the sweep on subsequent loads. `SUSHI_DSV41_REGION_SWEEP=1` logs sweep deltas.

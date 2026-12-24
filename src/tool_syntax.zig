@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const reply_tags = @import("reply_tags.zig");
+const abi = @import("text_chat_abi.zig");
 const tagLenAt = reply_tags.callTagLenAt;
 
 const V16 = @Vector(16, u8);
@@ -16,16 +17,7 @@ inline fn maskOf16(v: @Vector(16, bool)) u16 {
 }
 
 /// A tool-call family a chat template teaches (`chat.callDialect`).
-pub const Dialect = enum {
-    /// `<tool_call><function=NAME><parameter=KEY>V</parameter>` (Qwen, MiMo).
-    function_tag,
-    /// `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>` (GLM).
-    arg_key,
-    /// `<｜DSML｜ invoke name="NAME"><｜DSML｜ parameter name="K">V</｜DSML｜ parameter>` (DeepSeek).
-    dsml,
-    /// `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (Mistral 5 / Tekken v15).
-    mistral,
-};
+pub const Dialect = abi.Dialect;
 
 pub const MISTRAL_CALL_OPEN = "[TOOL_CALLS]";
 pub const MISTRAL_CALL_ID = "[CALL_ID]";
@@ -84,21 +76,7 @@ pub fn mistralCallEnd(text: []const u8, at: usize) ?usize {
     return span.end;
 }
 
-pub const ParsedToolCall = struct {
-    name: []const u8,
-    arguments: []const u8, // JSON string
-    /// True when the call was HEURISTICALLY inferred from bare JSON in the
-    /// output (no tag syntax — the model never said "this is a tool call").
-    /// The request chokepoint validates inferred names against the declared
-    /// tools schema: a truncated DATA object like {"name": "George
-    /// Washington", "num": 1, …} must never become a tool call (live pi
-    /// capture 2026-07-13). Explicit tag-format calls keep flowing even with
-    /// unknown names — "tool not found" is feedback the model corrects from.
-    inferred: bool = false,
-    /// True ONLY when the call came from untagged bare JSON (`appendBareJsonCalls`),
-    /// distinct from cross-dialect tagged calls that also set `inferred`.
-    bare_json: bool = false,
-};
+pub const ParsedToolCall = abi.ParsedToolCall;
 
 pub fn freeParsedCalls(calls: []ParsedToolCall) void {
     for (calls) |tc| {

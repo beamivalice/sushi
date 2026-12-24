@@ -106,7 +106,7 @@ test "HotPrefixCache: findBestMatch returns longest shared prefix" {
 }
 
 test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's merged tokens is respelled as the entry that holds the reply, and then matches it to the reply's end" {
-    const tokenizer_mod = @import("text/tokenizer.zig");
+    const tokenizer_mod = @import("text_chat.zig").tokenizer;
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -118,10 +118,10 @@ test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's me
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+        const n = try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf);
         try name.appendSlice(arena, buf[0..n]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
     try testing.expect(!tok.isAddedId(merged) and tok.isAddedId(256));
 
     // The entry holds turn 1 as it was forwarded: the prompt, then the reply as generated (`.`, `\n`, `\n`).
@@ -180,7 +180,7 @@ test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's me
 }
 
 test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk quant, checkout, media ceiling) and recordsStamp tracks eligibility flips" {
-    const tokenizer_mod = @import("text/tokenizer.zig");
+    const tokenizer_mod = @import("text_chat.zig").tokenizer;
     const prefix_arch = @import("arch/prefix.zig");
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -192,10 +192,10 @@ test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk qua
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+        const n = try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf);
         try name.appendSlice(arena, buf[0..n]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
 
     const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
     const prompt = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', merged, 'd', 'o', 'n', 'e', 257, 256, 'n', 'e', 'x', 't' };
@@ -2319,8 +2319,8 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
     const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
-            return null;
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
+            return .of(null);
         }
     };
     const PendingJob = struct {
@@ -2488,7 +2488,7 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
 }
 
 test "HotPrefixCache: #640 respelledPromptWithMedia continues a respelled text record, crosses image 1 with post-image drift, and stops at image 2" {
-    const tokenizer_mod = @import("text/tokenizer.zig");
+    const tokenizer_mod = @import("text_chat.zig").tokenizer;
     const prefix_policy = @import("prefix_policy.zig");
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -2505,10 +2505,10 @@ test "HotPrefixCache: #640 respelledPromptWithMedia continues a respelled text r
     var merged_name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+        const n = try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf);
         try merged_name.appendSlice(arena, buf[0..n]);
     }
-    try tok.id_to_token.put(MERGED, merged_name.items);
+    try tok.addTestIdToToken(MERGED, merged_name.items);
     const dense = kv_quant.KVQuantConfig.dense;
 
     // (1) #640: Turn 1 text-only record with split '.', '\n', '\n'; Turn 2 appends a tool-result image.
@@ -2635,10 +2635,10 @@ test "HotPrefixCache: #640 respelledPromptWithMedia continues a respelled text r
         var pp_name: std.ArrayList(u8) = .empty;
         for ("PP") |b| {
             var buf: [4]u8 = undefined;
-            const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+            const n = try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf);
             try pp_name.appendSlice(arena, buf[0..n]);
         }
-        try tok.id_to_token.put(MERGED_PP, pp_name.items);
+        try tok.addTestIdToToken(MERGED_PP, pp_name.items);
 
         var cache = HotPrefixCache.init(a, 4);
         defer cache.deinit();

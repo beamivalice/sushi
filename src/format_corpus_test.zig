@@ -3854,12 +3854,9 @@ test "format corpus: tool traffic renders through every served template, never t
         \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
     ;
     const Case = struct { name: []const u8, tpl: ?[]const u8, media: bool = true };
-    const step5_fx = @import("arch/chat_registry.zig").Fixtures("step5");
-    const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .media = false },
-        .{ .name = "step5", .tpl = step5_tpl },
     };
     const one = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\",\"nested\":{\"a\":[1,{\"b\":true}]}}" }};
     const two = [_]chat.ToolCall{
@@ -3929,12 +3926,9 @@ test "format corpus: a history call whose arguments are not an object still rend
     // A template iterates `tool_call.arguments|items`; a non-object value raises, and the raise is a
     // SILENT fallback that drops the call from the prompt.
     const allocator = testing.allocator;
-    const step5_fx = @import("arch/chat_registry.zig").Fixtures("step5");
-    const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
-        .{ .name = "step5", .tpl = step5_tpl },
     };
     const bad_args = [_][]const u8{ "", "null", "[]", "[1,2]", "5", "\"text\"", "not json", "{\"a\":" };
     const before = chat.shared().template_fallbacks.load(.monotonic);
@@ -3959,12 +3953,9 @@ test "format corpus: a history call whose arguments are not an object still rend
 
 test "format corpus: a history call whose arguments repeat a key renders the last value, as json.loads reads it" {
     const allocator = testing.allocator;
-    const step5_fx = @import("arch/chat_registry.zig").Fixtures("step5");
-    const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
-        .{ .name = "step5", .tpl = step5_tpl },
     };
     const before = chat.shared().template_fallbacks.load(.monotonic);
     for (templates) |t| {

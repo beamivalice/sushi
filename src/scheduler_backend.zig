@@ -1,0 +1,12 @@
+//! Direct local scheduler backend used inside `scheduler.o`, monolithic (`-Dunits=false`),
+//! and test builds. Never attached to non-scheduler `.o` units under `-Dunits=true`.
+pub const scheduler = @import("scheduler.zig");
+pub const offline_runner = @import("offline_runner.zig");
+pub const prefix_cache_ops = @import("prefix_cache_ops.zig");
+pub const adaptive_serving = @import("adaptive_serving.zig");
+pub const cooler_warm = @import("cooler_warm.zig");
+pub const sampler = @import("sampler.zig");
+pub const round_cost = @import("round_cost.zig");
+pub const mtp_policy = @import("mtp_policy.zig");
+pub const slot_admission = @import("slot_admission.zig");
+pub const tp = @import("tp_types.zig");

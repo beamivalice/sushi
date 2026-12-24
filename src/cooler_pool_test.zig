@@ -13,7 +13,7 @@ const prefill_plan = @import("prefill_plan.zig");
 const Generator = @import("generate.zig").Generator;
 const mtp_round = @import("mtp_round.zig");
 const prefill_job = @import("prefill_job.zig");
-const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
+const Tokenizer = @import("text_chat.zig").tokenizer.Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
@@ -233,7 +233,7 @@ fn headPrefillWithinStorage(comptime Q: type, dir: []const u8) !void {
 /// A box whose free memory is `base` plus what the decoder pools gave back, less a resident pack's union workspace (as
 /// `dsv41_stream.BorrowProbe`); it counts the pools released and read back between its reads.
 const LeaseProbe = struct {
-    var engine: ?*@import("expert_stream.zig").Engine = null;
+    var engine: ?*@import("expert_stream_types.zig").Engine = null;
     var base: u64 = 0;
     var seen: usize = 0;
     var released: usize = 0;
@@ -482,7 +482,7 @@ const LentLease = struct {
     ld: Load,
     sv: Served,
     avail_was: ?u64,
-    engine: *@import("expert_stream.zig").Engine,
+    engine: *@import("expert_stream_types.zig").Engine,
 
     fn open(self: *LentLease, dir: []const u8, cooler: bool) !void {
         const D = ContractOf("dsv41");
@@ -524,7 +524,7 @@ fn admissionReading() i64 {
 /// One step of a pool's lease on the two last decoder layers, run from the state it starts in, and what every exit of
 /// it must leave: the lent total the pools left unmapped, admission no higher than at rest.
 const LentSweep = struct {
-    engine: *@import("expert_stream.zig").Engine,
+    engine: *@import("expert_stream_types.zig").Engine,
     config: *const model_mod.ModelConfig,
     /// The last layer, whose steps are swept, and the one before, released beside it.
     layer: [2]u16,
@@ -623,9 +623,9 @@ const LentSweep = struct {
     fn sweepSites(self: *LentSweep, comptime F: type, name: []const u8) !void {
         const a = testing.allocator;
         try self.start();
-        F.sites = .{ .lasts = false };
-        defer F.sites = .{};
-        const ks = try mlx.sweepPoints(a, &F.sites, self, run);
+        F.sitesPtr().* = .{ .lasts = false };
+        defer F.sitesPtr().* = .{};
+        const ks = try mlx.sweepPoints(a, F.sitesPtr(), self, run);
         defer a.free(ks);
         try self.check("nothing", 0);
         for (ks) |k| {
@@ -903,7 +903,7 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
     borrow.headroom_fn = &LeaseProbe.headroom;
     defer borrow.headroom_fn = null;
     const Released = struct {
-        fn count(e: *const @import("expert_stream.zig").Engine) usize {
+        fn count(e: *const @import("expert_stream_types.zig").Engine) usize {
             var n: usize = 0;
             for (e.borrow_from..e.layers.len) |li| n += @intFromBool(e.isBorrowed(@intCast(li)));
             return n;
@@ -972,7 +972,7 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
 /// A box with room for every forward. At a request's first read, after its first forward installed its cap, it records
 /// the room that cap leaves, the need it was installed for, and whether a stranded layer was healed by then.
 const HealProbe = struct {
-    var engine: ?*@import("expert_stream.zig").Engine = null;
+    var engine: ?*@import("expert_stream_types.zig").Engine = null;
     var read: bool = false;
     var room: u64 = 0;
     var need: u64 = 0;
@@ -2050,7 +2050,7 @@ test "cooler contract: a request that stops far short of its reserved reply comm
             const a = testing.allocator;
             const ld = try contract.heldLoad(Q, dir);
             const KV = @import("kv_cache.zig").KVCache;
-            const prefix_cache = @import("prefix_cache.zig");
+            const prefix_cache = @import("prefix_cache_client.zig");
             const prompt = try a.alloc(u32, 1000);
             defer a.free(prompt);
             for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
@@ -2274,7 +2274,8 @@ test "cooler contract: a speculative request's growth commit, less its resident 
 /// one token long, and its cache must be bound at the request's end like any other.
 fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
+    const was_enabled = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(cooler);
     mlx.engine.enabled = cooler;
     defer test_support.restoreEngine(was_enabled);
     const a = testing.allocator;
@@ -2333,10 +2334,10 @@ test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, h
             const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
             const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
             const scheduler = Served.scheduler;
-            const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+            const saved_head = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
             const saved_depth = mtp_depth_bounds.shared().active;
             defer {
-                trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+                trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_head;
                 mtp_depth_bounds.shared().active = saved_depth;
             }
             mtp_depth_bounds.shared().active = .{ .min = 2, .max = 2 };
@@ -2349,7 +2350,7 @@ test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, h
             contract.unloadHeldDir(dir);
 
             for ([_]bool{ false, true }) |head_quant| {
-                trunk.Trunk.mtp_head_kv_quant_override = head_quant;
+                trunk.Trunk.mtpHeadKvQuantOverridePtr().* = head_quant;
                 var ld: Load = undefined;
                 try ld.openLight(Q, dir, true);
                 defer ld.close();

@@ -5,18 +5,18 @@ const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
-pub const model_types = chat.model_types;
+pub const model_types = @import("../arch/meta.zig").archs.dsv41.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 pub const Model = *Trunk;
 pub const State = dsv41_state.State;
@@ -156,6 +156,9 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
         c.spill_pools = lc.spill_pools;
         c.dspark.block = lc.dspark.block;
         c.non_bos_mask = lc.non_bos_mask;
+        c.comp_i8 = lc.comp_i8;
+        c.comp_i8_group = lc.comp_i8_group;
+        c.comp_i8_keep_fp4_qat = lc.comp_i8_keep_fp4_qat;
     }
 }
 pub const parseConfig = config_file.parseFamily;
@@ -244,9 +247,13 @@ pub fn residentExtra(config: *const Config) u64 {
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
 
-pub const chat = @import("dsv41_chat.zig"); // slot:chat (S2g)
-
-pub const kld = @import("kld_capture.zig");
+pub const kld = struct {
+    pub const refuse = dsv41_plan.kldRefuse;
+    pub const beforeLoad = dsv41_plan.kldBeforeLoad;
+    pub const setLoopArm = dsv41_plan.kldSetLoopArm;
+    pub const accepts = dsv41_plan.kldAccepts;
+    pub const tryRun = dsv41_plan.kldTryRun;
+};
 
 /// The arch's microbenches, which `sushi-ubench` lists; nothing else reads them.
 
@@ -306,7 +313,7 @@ pub fn archWarmMarker(
     scope: [16]u8,
     config: *const Config,
     m: *const @import("dsv41_types.zig").Model,
-    engine: ?*const @import("../expert_stream.zig").Engine,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
     stq: ?*const @import("dsv41_types.zig").StqStreamOpaque,
     width: usize,
 ) [16]u8 {
@@ -499,7 +506,7 @@ pub fn planBuild(xfm: Model) !void {
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
-    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("builtin").is_test and dsv41_plan.force_alias_for_test))
+    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("build_options").test_seams and dsv41_plan.forceAliasForTestPtr().*))
         dsv41_plan.aliasEngineForServing(xfm.expert_stream)
     else
         null;
@@ -668,7 +675,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     }
 }
 
-test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {
+test "dsv41 arch: residentExtra tiers Auto Engram at 256 GiB and stays stable across --memory-budget-gb" {
     const status = @import("../status.zig");
     const engram_store = @import("../engram_store_types.zig");
     const gib: u64 = 1 << 30;
@@ -678,25 +685,31 @@ test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memor
     const saved_total = status.shared().total_mem_override;
     defer status.shared().total_mem_override = saved_total;
 
-    // 128 GiB Mac: 0 headroom -> 1M RowCache + disk scales (~545 MiB).
-    status.shared().total_mem_override = 128 * gib;
-    const plan_128 = engram_store.hostPlanWith(own.engram, 0, .{});
-    try std.testing.expectEqual(engram_store.cache_rows, plan_128.cache_rows_per_table);
-    try std.testing.expect(!plan_128.resident_scales);
-    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    // Below 256 GiB (128 GiB and exact boundary 256 GiB - 1): 1M RowCache + disk scales (~545 MiB).
+    for ([_]u64{ 128 * gib, 256 * gib - 1 }) |ram| {
+        status.shared().total_mem_override = ram;
+        const plan_low = engram_store.hostPlanWith(own.engram, 0, .{});
+        try std.testing.expectEqual(engram_store.cache_rows, plan_low.cache_rows_per_table);
+        try std.testing.expect(!plan_low.resident_scales);
+        try std.testing.expectEqual(plan_low.totalBytes(), residentExtra(&cfg));
+    }
 
+    // At/above 256 GiB: 4M RowCache + resident e8m0 scales (~3.76 GB), stable across --memory-budget-gb.
     status.shared().total_mem_override = 256 * gib;
+    const plan_high = engram_store.hostPlanWith(own.engram, 0, .{});
+    try std.testing.expectEqual(engram_store.expanded_cache_rows, plan_high.cache_rows_per_table);
+    try std.testing.expect(plan_high.resident_scales);
     for ([_]u32{ 0, 2400, 1140 }) |budget| {
         cfg.expert_memory_budget_tenths = budget;
-        try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+        try std.testing.expectEqual(plan_high.totalBytes(), residentExtra(&cfg));
     }
     try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
     status.shared().total_mem_override = 512 * gib;
     cfg.expert_memory_budget_tenths = 0;
-    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    try std.testing.expectEqual(plan_high.totalBytes(), residentExtra(&cfg));
     cfg.overrides.memory_budget_tenths = 1920;
     try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
-    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    try std.testing.expectEqual(plan_high.totalBytes(), residentExtra(&cfg));
 }
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
@@ -1007,7 +1020,7 @@ test "dsv41 arch: reconfigLoopParams rolls back schedule install and clear durin
 fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     const t = std.testing;
     const dsv41_model = @import("dsv41_forward_call.zig");
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
     xfm.cache = try @import("../kv_cache.zig").KVCache.init(t.allocator, 0);
     defer xfm.cache.deinit();
@@ -1127,16 +1140,16 @@ test "a TP follower adopts media and provisions existing and fresh request block
     m.cfg = .{ .vocab = 128, .dim = 2, .image_token_id = 3 };
     m.gpa = t.allocator;
     m.adaptive_tp = true;
-    var mounted: @import("dsv41_plan.zig").Plans = .{ .gpa = t.allocator, .reach = 20 };
+    var mounted: dsv41_plan.Plans = .{ .gpa = t.allocator, .reach = 20 };
     m.plans = &mounted;
     defer mounted.deinit();
     var layers: [1]dsv41_weights.Layer = undefined;
     layers[0].gate_bias_vl = .{ .ctx = null };
     m.layers = &layers;
-    try t.expectEqual(@as(usize, 0), @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20));
+    try t.expectEqual(@as(usize, 0), dsv41_plan.followerMediaCapacity(&m, &mounted, 20));
     layers[0].gate_bias_vl = try mlx.newData(&[_]f32{0}, &.{1}, .float32);
     defer _ = mlx.mlx_array_free(layers[0].gate_bias_vl);
-    const capacity = @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20);
+    const capacity = dsv41_plan.followerMediaCapacity(&m, &mounted, 20);
     try t.expectEqual(@as(usize, 20 * 2 * 8), capacity);
     try mounted.wide_cache.put(t.allocator, 20, .{});
     var shell: Trunk = undefined;
@@ -1329,23 +1342,11 @@ pub fn exportUpperHooks() void {
         const unit_call = @import("../unit_call.zig");
         const borrow = @import("dsv41_borrow.zig");
         const UpperHooks = struct {
-            pub fn ensureSpecFixed(m: *types.Model) anyerror!void {
-                return dsv41_plan.ensureSpecFixed(m);
-            }
-            pub fn makeGroupPipelines(m: *types.Model, gpa: std.mem.Allocator) anyerror!bool {
-                return dsv41_plan.makeGroupPipelines(m, gpa);
-            }
-            pub fn enterWarm(rows: u64, seq: u64, c: *const config_file.Config) void {
-                borrow.enterWarm(rows, seq, c);
-            }
-            pub fn enterWarmRows(seqs: []const u64, c: *const config_file.Config) void {
-                borrow.enterWarmRows(seqs, c);
-            }
-            pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const config_file.Config) void {
-                borrow.enterWarmGroupRows(rows, seqs, c);
-            }
             pub fn modelOf(t: *const Trunk) ?*types.Model {
                 return dsv41_state.modelOf(t);
+            }
+            pub fn expertsOf(t: *const Trunk) ?*types.StreamOpaque {
+                return dsv41_state.expertsOf(t);
             }
             pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*types.Request {
                 return dsv41_state.requestOf(ctx);
@@ -1356,6 +1357,24 @@ pub fn exportUpperHooks() void {
             pub fn forwardDsv41With(xfm: *Trunk, ctx: *trunk.ForwardCtx, tokens: mlx.mlx_array, m: *types.Model) anyerror!mlx.mlx_array {
                 return serving.forwardDsv41With(xfm, ctx, tokens, m);
             }
+            pub fn visionBilled() bool {
+                return borrow.visionBilled();
+            }
+            pub fn enterVision(bytes: u64, cfg: *const Config) void {
+                borrow.enterVision(bytes, cfg);
+            }
+            pub fn leaveVision(cfg: *const Config) void {
+                borrow.leaveVision(cfg);
+            }
+            pub fn poolRamCapPtr() *u64 {
+                return &borrow.pool_ram_cap;
+            }
+            pub fn coolerRows(cfg: *const Config) usize {
+                return bill.coolerRows(cfg).rows;
+            }
+            pub fn engramHostBytes(cfg: *const Config) u64 {
+                return bill.engramHostPlanForConfig(cfg).totalBytes();
+            }
         };
         unit_call.verifySigs(types.UpperHookSigs, UpperHooks);
         unit_call.exportAll("sushi_dsv41_upper_", UpperHooks);
@@ -1363,5 +1382,5 @@ pub fn exportUpperHooks() void {
 }
 
 comptime {
-    if (!@import("build_options").host_tier) exportUpperHooks();
+    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.dsv41)) exportUpperHooks();
 }

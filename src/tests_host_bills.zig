@@ -2,39 +2,42 @@
 // Run with: zig build test-host (or zig build test -Dtest-step=test-host-bills)
 
 // src/exl3 reaches these through its host root.
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
 pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engine_backend = @import("engine_backend.zig");
+pub const scheduler_backend = @import("scheduler_backend.zig");
+pub const model_load_billing_backend = @import("model_load_billing_backend.zig");
+pub const trunk_kld_backend = @import("trunk_kld_backend.zig");
+pub const text_chat_backend = if (unit_split.call_text_chat_extern) struct {} else @import("text_chat_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
+pub const kv_cache_io_backend = @import("kv_cache_io_backend.zig");
+pub const expert_io_tp_backend = @import("expert_io_tp_backend.zig");
 pub const media_backend = @import("media_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
-pub const tokenizer = @import("text/tokenizer.zig");
+pub const tokenizer = @import("text_chat.zig").tokenizer;
 pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
 pub const model_handle = @import("model_handle.zig");
 
-const registry = @import("arch/registry.zig");
+const unit_split_host_marker = {};
 
 comptime {
+    _ = unit_split_host_marker;
     @import("engine_digest_root.zig").exportAlways("");
-    @import("metallib_resolve_root.zig").exportAlways();
+    if (unit_split.call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportAlways();
+    if (unit_split.units_enabled) @import("test_units_host.zig").exportCpuTestHost();
     @import("arch/registry.zig").exportHostAlways();
     _ = @import("test_note.zig");
 }
 
-fn refHostTests(comptime files: anytype) void {
-    inline for (files) |file| _ = file;
-}
-
 test {
     _ = @import("trellis_bn64_test.zig");
-    // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
-    // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
-    if (comptime @hasField(registry.Tag, "dsv41")) refHostTests(@import("dsv41/arch_tests.zig").host_tests); // arch:dsv41
-    if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
-    if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
-    if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
     _ = @import("bento/arch/mistral5_lossless_pack.zig");
     _ = @import("bento/arch/mistral5_stq_plan.zig");
     _ = @import("bento/codecs/fast_dense.zig");
@@ -66,6 +69,7 @@ test {
     _ = @import("engram_store.zig");
     _ = @import("pipeline_manifest.zig");
     _ = @import("expert_usage.zig");
+    _ = @import("mtp_gate_test.zig");
     _ = @import("mtp_acceptance.zig");
     _ = @import("mtp_depth_bounds.zig");
     _ = @import("mtp_group_cost.zig");

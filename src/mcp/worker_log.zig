@@ -8,7 +8,7 @@
 //!   where `<log_dir>` is `$SUSHI_WORKER_LOG_DIR` if set, else `$HOME/.sushi/logs/workers`).
 //!   Memory ring stores `text` up to 8 KiB (UTF-8 safe); disk JSONL stores full detail up to 64 KiB.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const posix = std.posix;
 const io_util = @import("../io_util.zig");
 const json_text = @import("../text/json_text.zig");
@@ -447,7 +447,7 @@ pub const WorkerLog = struct {
         const env_dir: ?[]const u8 = if (std.c.getenv("SUSHI_WORKER_LOG_DIR")) |p| std.mem.span(p) else null;
         const home_dir: ?[]const u8 = if (std.c.getenv("HOME")) |p| std.mem.span(p) else null;
         // Avoid polluting `~/.sushi/logs/workers` during unit tests unless `$SUSHI_WORKER_LOG_DIR` or `dir_override` is set.
-        const log_dir_opt = resolveLogDir(allocator, dir_override, env_dir, home_dir, !builtin.is_test) catch null;
+        const log_dir_opt = resolveLogDir(allocator, dir_override, env_dir, home_dir, !build_options.test_seams) catch null;
         defer if (log_dir_opt) |d| allocator.free(d);
 
         if (log_dir_opt) |log_dir| {

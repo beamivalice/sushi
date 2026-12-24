@@ -18,31 +18,25 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const types = @import("types.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const store = @import("store.zig");
 const io_util = @import("../io_util.zig");
 const timeline = @import("../timeline_trace.zig");
 
 pub const max_workers: usize = 16;
-pub const default_workers: usize = 16;
+pub const default_workers = types.default_workers;
 pub const bg_max_workers: usize = 4;
 pub const max_coalesce_iovecs: usize = 16;
 pub const max_coalesce_bytes: usize = 256 * 1024;
 /// Maximum single-page gap bridged with a thread-local discard iovec inside one `preadv` syscall.
 pub const max_gap_bridge_bytes: usize = 16 * 1024;
 
-pub const ReadReq = struct {
-    fd: c_int,
-    offset: u64,
-    dst: []u8,
-    /// Caller bookkeeping that survives the in-place offset sort (e.g. the slab the read lands in).
-    tag: u32 = 0,
-};
-
-pub const Prio = enum { p0, bg };
-pub const BatchResult = enum { ok, io_error, busy };
-
-pub const FlushStatus = enum { idle, more, blocked };
+pub const ReadReq = types.ReadReq;
+pub const Prio = types.Prio;
+pub const BatchResult = types.BatchResult;
+pub const FlushStatus = types.FlushStatus;
 pub const FlushFn = *const fn (ctx: *anyopaque) FlushStatus;
 pub const BgPartFn = *const fn (ctx: *anyopaque, part: usize) void;
 
@@ -366,7 +360,7 @@ pub const IoEngine = struct {
         const lo = part * n / ctx.parts;
         const hi = (part + 1) * n / ctx.parts;
         const slice = ctx.reqs[lo..hi];
-        const allow_bridge = !(if (comptime builtin.is_test) ctx.engine.test_hook != null else false);
+        const allow_bridge = !(if (comptime build_options.test_seams) ctx.engine.test_hook != null else false);
         const tl_on = ctx.trace_enabled;
         var part_iovecs: u64 = 0;
         var part_gap_bytes: u64 = 0;
@@ -511,7 +505,7 @@ pub const IoEngine = struct {
         for (run) |r| total_bytes += r.dst.len;
         _ = self.reads.fetchAdd(run.len, .monotonic);
         _ = self.read_bytes.fetchAdd(total_bytes, .monotonic);
-        if (comptime builtin.is_test) {
+        if (comptime build_options.test_seams) {
             if (self.test_hook) |h| {
                 var ok = true;
                 for (run) |r| {

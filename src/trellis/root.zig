@@ -4,6 +4,9 @@
 //! `tensor_host` import whose root exposes `pub const tensor`, `log` and `io_util`.
 const std = @import("std");
 const tensor_host = @import("tensor_host");
+pub const unit_split = if (@hasDecl(tensor_host, "unit_split")) tensor_host.unit_split else struct {
+    pub const units_enabled: bool = false;
+};
 const types = @import("types.zig");
 const mlx = tensor_host.tensor;
 const host_side = @import("host_side.zig");

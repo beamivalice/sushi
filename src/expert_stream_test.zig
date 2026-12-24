@@ -2709,121 +2709,6 @@ test "expert stream GroupCache.resolveInto skips union_slots and remapped when !
     }
 }
 
-test "expert stream bf16_split skips dense prefix and trailing dense layer, imports three slabs, and reads back exact bytes" {
-    const t = std.testing;
-    try mlx.requireGpu();
-    const expert_store_mod = @import("expert_store.zig");
-
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    // 5 layers: dense prefix layer 0, MoE layers 1..3, trailing dense layer 4.
-    const geometry = Geometry{
-        .layers = 5,
-        .experts = 4,
-        .hidden = 32,
-        .intermediate = 16,
-        .first_moe_layer = 1,
-        .last_moe_layer_excl = 4,
-    };
-    const raw = try expert_store_mod.writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, geometry);
-    defer t.allocator.free(raw);
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-    const per_expert = try plan_mod.expertBytesFor(t.allocator, path, geometry, .bf16_split);
-    try t.expectEqual(@as(u64, 3 * 16 * 32 * 2), per_expert);
-
-    // 2 slots per active MoE layer (3 active layers -> 6 slots total + 1 union workspace).
-    var engine = try Engine.initWithOptions(t.allocator, path, geometry, 3 * 2 * per_expert, mlx.gpuStream(), .{
-        .io_workers = 1,
-        .bounce_size = 1 << 20,
-        .layout = .bf16_split,
-    });
-    defer engine.deinit();
-
-    // 3 active layers * 3 slabs + 1 union set * 3 slabs = 12 slab imports; layers 0 and 4 have no slabs.
-    try t.expectEqual(@as(u64, 12), engine.slab_imports);
-    try t.expect(!engine.layers[0].active);
-    try t.expectEqual(@as(usize, 0), engine.layers[0].slabs.len);
-    try t.expect(!engine.layers[4].active);
-    try t.expectEqual(@as(usize, 0), engine.layers[4].slabs.len);
-    for ([_]u16{ 1, 2, 3 }) |l| {
-        try t.expect(engine.layers[l].active);
-        try t.expectEqual(@as(usize, quant.component_count), engine.layers[l].slabs.len);
-    }
-    try expectError(error.ExpertLayerAbsent, engine.prepareHost(0, &.{0}));
-    try expectError(error.ExpertLayerAbsent, engine.prepareHost(4, &.{0}));
-    try expectError(error.ExpertLayerAbsent, engine.prepareDry(0, &.{0}, false));
-    try expectError(error.ExpertLayerAbsent, engine.prepareDry(4, &.{0}, false));
-
-    // Cache-resident route on layer 2: exact 3 present BF16 operands, scales/biases null, bytes identical to shard.
-    {
-        var prepared = try engine.prepareHost(2, &.{ 1, 3 });
-        defer prepared.deinit();
-        try t.expect(prepared.quantized);
-        try t.expect(!prepared.workspace);
-        for (0..quant.component_count) |ci| {
-            const c: quant.Component = @fromBackingInt(@intCast(ci));
-            const operand = prepared.quantOperand(c);
-            if (quant.partOf(c) == .weight) {
-                try t.expect(operand.ctx != null);
-                try t.expect(engine.layers[2].slabs[ci].present);
-                for ([_]usize{ 0, 1 }) |idx| {
-                    const eid: u16 = if (idx == 0) 1 else 3;
-                    const slot = prepared.remapped[idx];
-                    const span_v = engine.store.spanAt(2, eid, ci);
-                    try t.expectEqualSlices(u8, raw[@intCast(span_v.offset)..][0..@intCast(span_v.len)], engine.cacheSlotBytesAt(2, slot, ci));
-                }
-            } else {
-                try t.expect(operand.ctx == null);
-                try t.expect(!engine.layers[2].slabs[ci].present);
-            }
-        }
-    }
-
-    // Overflow route (3 distinct experts > 2 cache slots) uses union workspace cleanly and preserves bytes.
-    {
-        var wide = try engine.prepareHost(3, &.{ 0, 2, 3 });
-        defer wide.deinit();
-        try t.expect(wide.quantized);
-        try t.expect(wide.workspace);
-        for ([_]quant.Component{ .gate_w, .up_w, .down_w }) |c| {
-            const ci = @backingInt(c);
-            try t.expect(wide.quantOperand(c).ctx != null);
-            const shape = mlx.getShape(wide.quantOperand(c));
-            try t.expectEqual(@as(usize, 3), shape.len);
-            try t.expectEqual(@as(c_int, 4), shape[0]);
-            for ([_]u16{ 0, 2, 3 }, 0..) |eid, idx| {
-                const slot = wide.remapped[idx];
-                const span_v = engine.store.spanAt(3, eid, ci);
-                const got = engine.union_slabs[ci].slotBytes(slot);
-                try t.expectEqualSlices(u8, raw[@intCast(span_v.offset)..][0..@intCast(span_v.len)], got);
-            }
-        }
-    }
-
-    // Dry planning works for both cache and workspace modes with zero SSD fills.
-    const fills_before = engine.fill_experts_total;
-    {
-        var dry_cache = try engine.prepareDry(1, &.{ 0, 2 }, false);
-        defer dry_cache.deinit();
-        try t.expect(dry_cache.quantized);
-        try t.expect(!dry_cache.workspace);
-        try t.expect(dry_cache.quantOperand(.gate_w).ctx != null);
-        try t.expect(dry_cache.quantOperand(.up_w).ctx != null);
-        try t.expect(dry_cache.quantOperand(.down_w).ctx != null);
-        try t.expect(dry_cache.quantOperand(.gate_s).ctx == null);
-    }
-    {
-        var dry_ws = try engine.prepareDry(1, &.{ 0, 1, 2 }, true);
-        defer dry_ws.deinit();
-        try t.expect(dry_ws.quantized);
-        try t.expect(dry_ws.workspace);
-        try t.expect(dry_ws.quantOperand(.down_w).ctx != null);
-    }
-    try t.expectEqual(fills_before, engine.fill_experts_total);
-}
-
 test "expert stream: visit schedule isolates per-visit speculative picks and prefetches repeated layers without thrashing" {
     const t = std.testing;
     var pools: OneSlotPools = undefined;
@@ -4210,4 +4095,136 @@ test "expert stream: finishForward rescales adaptive profile in place, warming g
     try t.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
     try t.expectApproxEqAbs(@as(f32, 0.35), eng.layerBias(0), 1e-6);
     try t.expectApproxEqAbs(@as(f32, 1.05), eng.layerBias(1), 1e-6);
+}
+
+test "real qwen expert store spans and source bytes are exact" {
+    const t = std.testing;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try @import("test_models.zig").packPath(&path_buf, "Qwen/Qwen3.8-Flash-Next");
+    var dir = std.Io.Dir.openDirAbsolute(t.io, path, .{}) catch return error.SkipZigTest;
+    dir.close(t.io);
+    var store = try ExpertStore.open(t.allocator, path, .{ .layers = 48, .experts = 512, .hidden = 2560, .intermediate = 640 });
+    defer store.deinit();
+    const gate_first = store.span(2, 0, .gate_up);
+    const gate_last = store.span(2, 511, .gate_up);
+    const down_first = store.span(2, 0, .down);
+    const down_last = store.span(2, 511, .down);
+    try t.expectEqual(@as(u64, 6_553_600), gate_first.len);
+    try t.expectEqual(@as(u64, 3_276_800), down_first.len);
+    try t.expectEqual(@as(u64, 511 * 6_553_600), gate_last.offset - gate_first.offset);
+    try t.expectEqual(@as(u64, 511 * 3_276_800), down_last.offset - down_first.offset);
+    const combined = try t.allocator.alloc(u8, 9_830_400);
+    defer t.allocator.free(combined);
+    const direct = try t.allocator.alloc(u8, 9_830_400);
+    defer t.allocator.free(direct);
+    try store.readExpert(2, 17, combined);
+    const gate = store.span(2, 17, .gate_up);
+    const down = store.span(2, 17, .down);
+    try io_mod.readExact(store.fdAt(gate.file), direct[0..@intCast(gate.len)], gate.offset);
+    try io_mod.readExact(store.fdAt(down.file), direct[@intCast(gate.len)..], down.offset);
+    try t.expectEqualSlices(u8, direct, combined);
+}
+
+test "expert stream MXFP4 header spans and fills preserve native bytes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try fixtures.writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
+    defer t.allocator.free(raw);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(t.io, &path_buf);
+    const geometry = Geometry{
+        .layers = 2,
+        .experts = 2,
+        .hidden = 32,
+        .intermediate = 32,
+        .first_moe_layer = 1,
+    };
+    var store = try ExpertStore.openLayout(t.allocator, path_buf[0..path_len], geometry, .mxfp4_split);
+    defer store.deinit();
+
+    try t.expectEqual(quant.Layout.mxfp4_split, store.layout());
+    try t.expect(!store.hasExpertLayer(0));
+    try t.expect(store.hasExpertLayer(1));
+    try t.expectEqual(@as(usize, quant.component_count), store.componentCount());
+    for (0..quant.component_count) |ci| {
+        const c: quant.Component = @fromBackingInt(@intCast(ci));
+        try t.expectEqual(@as(u64, 0), store.spanAt(0, 0, ci).len);
+        if (quant.partOf(c) == .biases) {
+            try t.expect(!store.componentPresent(ci));
+            try t.expectEqual(@as(u64, 0), store.slabSpec(ci).slot_bytes);
+            try t.expectEqual(@as(u8, 0), store.slabSpec(ci).elem_bytes);
+        } else if (quant.partOf(c) == .scales) {
+            try t.expectEqual(mlx.mlx_dtype.uint8, store.slabSpec(ci).dtype);
+            try t.expectEqual(@as(u8, 1), store.slabSpec(ci).elem_bytes);
+        }
+    }
+
+    var destination = try t.allocator.alloc(u8, @intCast(store.perExpertBytes()));
+    defer t.allocator.free(destination);
+    var fills: std.ArrayList(io_mod.FillSpan) = .empty;
+    defer fills.deinit(t.allocator);
+    var at: usize = 0;
+    for (0..quant.component_count) |ci| {
+        if (!store.componentPresent(ci)) continue;
+        const source = store.spanAt(1, 1, ci);
+        const len: usize = @intCast(source.len);
+        try fills.append(t.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = destination[at..][0..len].ptr });
+        at += len;
+    }
+    try t.expectEqual(destination.len, at);
+
+    const fds = try t.allocator.alloc(std.c.fd_t, store.fileCount());
+    defer t.allocator.free(fds);
+    for (fds, 0..) |*fd, i| fd.* = store.fdAt(i);
+    var fill_plan = try io_mod.FillPlan.init(t.allocator, fills.items, 64 * 1024 * 1024, 1, false);
+    defer fill_plan.deinit();
+    const pool = try io_mod.FillPool.create(t.allocator, .{ .workers = 1 });
+    defer pool.destroy();
+    try pool.run(fds, &fill_plan);
+
+    at = 0;
+    for (0..quant.component_count) |ci| {
+        if (!store.componentPresent(ci)) continue;
+        const source = store.spanAt(1, 1, ci);
+        const len: usize = @intCast(source.len);
+        try t.expectEqualSlices(u8, raw[@intCast(source.offset)..][0..len], destination[at..][0..len]);
+        at += len;
+    }
+}
+
+test "expert stream drop mask follows wide prefill and decode logits dtype" {
+    try mlx.requireGpu();
+    const drop = @import("expert_drop.zig");
+    var bits = [_][drop.words]u64{@splat(0)};
+    bits[0][0] = 2;
+    const set = drop.DropSet{ .allocator = std.testing.allocator, .n = 1, .first_layer = 0, .rows = &bits, .source = &.{} };
+    var engine: Engine = undefined;
+    engine.geometry = .{ .layers = 1, .experts = 2, .hidden = 2, .intermediate = 1, .drop = &set };
+    engine.allocator = std.testing.allocator;
+    engine.s = mlx.gpuStream();
+    engine.drop_masks = &.{};
+    defer {
+        for (engine.drop_masks) |m| if (m.ctx != null) {
+            _ = mlx.mlx_array_free(m);
+        };
+        engine.allocator.free(engine.drop_masks);
+    }
+    const f32_first = (try engine.dropMask(0, .float32)).?;
+    const bf16_first = (try engine.dropMask(0, .bfloat16)).?;
+    const f32_second = (try engine.dropMask(0, .float32)).?;
+    const bf16_second = (try engine.dropMask(0, .bfloat16)).?;
+    try std.testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(f32_first));
+    try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(bf16_first));
+    try std.testing.expectEqual(f32_first.ctx, f32_second.ctx);
+    try std.testing.expectEqual(bf16_first.ctx, bf16_second.ctx);
+
+    // Under an active D97 plan, cached slots hit and an uncached dtype reuses a cached mask without PlanEscape.
+    const plan_api = @import("tensor/plan/plan_api.zig");
+    const saved = plan_api.current().*;
+    defer plan_api.current().* = saved;
+    plan_api.current().* = .{ .mode = .wide };
+    try std.testing.expectEqual(f32_first.ctx, (try engine.dropMask(0, .float32)).?.ctx);
+    try std.testing.expect((try engine.dropMask(0, .float16)) != null);
 }

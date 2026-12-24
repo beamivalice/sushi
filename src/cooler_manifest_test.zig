@@ -140,12 +140,12 @@ fn warmEnteredOnLoaded(cooler: *Load, drafter: ?@import("generate.zig").MtpHeadR
     var pipelines = cooler_lifecycle.beginPipelines(io, cooler.a, &cooler.config);
     defer if (pipelines) |*p| p.deinit();
     @import("arch/handle.zig").warmBegins(cooler.xfm);
-    const before = cooler_warm.runs_for_test;
+    const before = cooler_warm.runsForTestPtr().*;
     mlx.fault.arm(1);
     const r = cooler_warm.warmServed(io, cooler.a, cooler.xfm, drafter);
     const fired = mlx.fault.didFire();
     mlx.fault.disarm();
-    const runs = cooler_warm.runs_for_test - before;
+    const runs = cooler_warm.runsForTestPtr().* - before;
     if (r) |_| {} else |e| {
         var msg: [512]u8 = undefined;
         _ = mlx.takeError(&msg);
@@ -193,12 +193,12 @@ fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEnter
     @import("arch/handle.zig").warmBegins(cooler.xfm);
 
     const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, verify_cap != null, null);
-    const before = cooler_warm.runs_for_test;
+    const before = cooler_warm.runsForTestPtr().*;
     mlx.fault.arm(1);
     const r = cooler_warm.warmServed(io, cooler.a, cooler.xfm, drafter);
     const fired = mlx.fault.didFire();
     mlx.fault.disarm();
-    const runs = cooler_warm.runs_for_test - before;
+    const runs = cooler_warm.runsForTestPtr().* - before;
     if (r) |_| {} else |e| {
         var msg: [512]u8 = undefined;
         _ = mlx.takeError(&msg);
@@ -233,7 +233,7 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
             // Capture the clean default-shape manifest before any request runs (so `SeedCache` can never capture a
             // late-rewritten manifest or the synthetic late op below), then record its warmed tokens.
             if (SeedCache.find(dir, .{}) == null) {
-                const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
+                const asked = if (cooler_warm.longestForTestPtr().*) |l| l.asked else null;
                 try SeedCache.capture(dir, .{}, tmp.dir, asked, null);
                 var sv: Served = undefined;
                 try sv.init(&cooler, dir);
@@ -275,7 +275,7 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
 /// When `out_key` is non-null, captures `writtenKey()` before `cooler.close()` clears `published`.
 fn warmRunsOpts(comptime C: type, dir: []const u8, opts: WarmOpts, out_key: ?*?@import("pipeline_manifest.zig").Key) !u32 {
     const cooler_warm = @import("cooler_warm.zig");
-    const before = cooler_warm.runs_for_test;
+    const before = cooler_warm.runsForTestPtr().*;
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
     opts.apply(&cooler.config);
@@ -286,7 +286,7 @@ fn warmRunsOpts(comptime C: type, dir: []const u8, opts: WarmOpts, out_key: ?*?@
     try cooler.loadServed(dir);
     defer cooler.close();
     if (out_key) |k| k.* = @import("arch/cooler_pipelines.zig").writtenKey();
-    return cooler_warm.runs_for_test - before;
+    return cooler_warm.runsForTestPtr().* - before;
 }
 
 /// The served warms that ran their requests in one served load of `dir`, the warm's chunk pinned to `chunk` (0: not
@@ -337,7 +337,7 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
                 break :blk 1;
             } else blk: {
                 const r = try warmRuns(C, dir, 0);
-                if ((cooler_warm.longest_for_test orelse return error.TestNoWarmReading).asked == 0) return;
+                if ((cooler_warm.longestForTestPtr().* orelse return error.TestNoWarmReading).asked == 0) return;
                 break :blk r;
             };
             // Another checkpoint stride is a warm this manifest never held on every arch (a static bill fixes its own
@@ -347,18 +347,18 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
                 const stride_was = state.shared().ssm_checkpoint_stride;
                 defer state.shared().ssm_checkpoint_stride = stride_was;
                 state.shared().ssm_checkpoint_stride = stride_was + 1;
-                cooler_warm.bill_for_test = 0;
-                defer cooler_warm.bill_for_test = null;
+                cooler_warm.billForTestPtr().* = 0;
+                defer cooler_warm.billForTestPtr().* = null;
                 try expectError(error.WarmOverBill, warmRuns(C, dir, 2048));
             }
             var msg: [512]u8 = undefined;
             _ = mlx.takeError(&msg);
             // The next load of A's shape finds the manifest and skips the warm, and its own write lands.
-            const before = cooler_warm.runs_for_test;
+            const before = cooler_warm.runsForTestPtr().*;
             var cooler: Load = undefined;
             try cooler.open(C, dir, true);
             defer cooler.close();
-            const again = cooler_warm.runs_for_test - before;
+            const again = cooler_warm.runsForTestPtr().* - before;
             errdefer std.debug.print("served warms that ran: first={d} again={d}\n", .{ first, again });
             try testing.expectEqual(@as(u32, 1), first);
             try testing.expectEqual(@as(u32, 0), again);
@@ -518,8 +518,8 @@ test "cooler contract: a served-warm marker one pack's warm recorded is not writ
     if (try isLedgerArch(C, two.packs.b)) {
         try testing.expectEqual(@as(u32, 1), (try warmEnteredOpts(C, two.packs.b, two_packs_opts)).runs);
     } else {
-        cooler_warm.bill_for_test = 1 << 20;
-        defer cooler_warm.bill_for_test = null;
+        cooler_warm.billForTestPtr().* = 1 << 20;
+        defer cooler_warm.billForTestPtr().* = null;
         try expectError(error.WarmOverBill, warmRunsOpts(C, two.packs.b, two_packs_opts, null));
         var msg: [512]u8 = undefined;
         _ = mlx.takeError(&msg);
@@ -550,8 +550,8 @@ test "cooler contract: two packs whose served warms have one shape and one bill 
     if (try isLedgerArch(C, two.packs.b)) {
         try testing.expectEqual(@as(u32, 1), (try warmEnteredOpts(C, two.packs.b, two_packs_opts)).runs);
     } else {
-        cooler_warm.bill_for_test = 1 << 20;
-        defer cooler_warm.bill_for_test = null;
+        cooler_warm.billForTestPtr().* = 1 << 20;
+        defer cooler_warm.billForTestPtr().* = null;
         try expectError(error.WarmOverBill, warmRunsOpts(C, two.packs.b, two_packs_opts, null));
         var msg: [512]u8 = undefined;
         _ = mlx.takeError(&msg);
@@ -659,11 +659,11 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
             shared.shared().root_hook = copy.dir;
             reg.resetForTest();
             setMtpSettings(null);
-            const before = cooler_warm.runs_for_test;
+            const before = cooler_warm.runsForTestPtr().*;
             var cooler: Load = undefined;
             try cooler.open(Q, dir, true);
             defer cooler.close();
-            const control_runs = cooler_warm.runs_for_test - before;
+            const control_runs = cooler_warm.runsForTestPtr().* - before;
             const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, cooler.mtpOn(), null);
             const control_drafts = drafter != null;
             var control_late: u64 = 0;
@@ -733,12 +733,12 @@ test "cooler contract: a Cooler load whose manifest holds a served warm of anoth
                 opts.apply(&cooler.config);
                 try cooler.loadServed(dir);
             } else {
-                const before = cooler_warm.runs_for_test;
+                const before = cooler_warm.runsForTestPtr().*;
                 try cooler.prepare(Q, dir, true);
                 opts.apply(&cooler.config);
                 try cooler.loadServed(dir);
-                runs[0] = cooler_warm.runs_for_test - before;
-                const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
+                runs[0] = cooler_warm.runsForTestPtr().* - before;
+                const asked = if (cooler_warm.longestForTestPtr().*) |l| l.asked else null;
                 try SeedCache.capture(dir, opts, tmp.dir, asked, null);
             }
             defer cooler.close();
@@ -791,10 +791,10 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 }
             } else {
                 var cooler: Load = undefined;
-                const before = cooler_warm.runs_for_test;
+                const before = cooler_warm.runsForTestPtr().*;
                 try cooler.open(C, dir, true);
                 defer cooler.close();
-                try testing.expectEqual(@as(u32, 1), cooler_warm.runs_for_test - before);
+                try testing.expectEqual(@as(u32, 1), cooler_warm.runsForTestPtr().* - before);
                 var sv: Served = undefined;
                 try sv.init(&cooler, dir);
                 defer sv.deinit();
@@ -804,10 +804,10 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
             // The reload runs as a fresh process: it knows only the manifest's file and nothing the first made.
             mlx.engine.pipeline_registry.resetForTest();
             var cooler: Load = undefined;
-            const before = cooler_warm.runs_for_test;
+            const before = cooler_warm.runsForTestPtr().*;
             try cooler.open(C, dir, true);
             defer cooler.close();
-            try testing.expectEqual(@as(u32, 0), cooler_warm.runs_for_test - before);
+            try testing.expectEqual(@as(u32, 0), cooler_warm.runsForTestPtr().* - before);
             {
                 const late = mlx.engine.latePipelines();
                 var sv: Served = undefined;

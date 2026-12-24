@@ -530,8 +530,8 @@ pub const Writer = struct {
     fn waitForRoomLocked(self: *Writer, n: usize) void {
         if (!self.overPermitLocked(n)) return;
         const sw = io_util.Stopwatch.init(self.io);
-        if (comptime @import("builtin").is_test) _ = self.room_waiting_for_test.fetchAdd(1, .acq_rel);
-        defer if (comptime @import("builtin").is_test) {
+        if (comptime @import("build_options").test_seams) _ = self.room_waiting_for_test.fetchAdd(1, .acq_rel);
+        defer if (comptime @import("build_options").test_seams) {
             _ = self.room_waiting_for_test.fetchSub(1, .acq_rel);
         };
         while (self.running and self.overPermitLocked(n)) self.done.waitUncancelable(self.io, &self.mutex);
@@ -821,6 +821,10 @@ pub const Writer = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.write_errors;
+    }
+
+    pub fn permitBytesPtr(self: *Writer) *u64 {
+        return &self.permit_bytes;
     }
 
     pub fn filesWritten(self: *Writer) u64 {

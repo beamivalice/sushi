@@ -6,10 +6,10 @@ Zig keys compilation cache invalidation on every source file reachable through
 stay within its allowed import closure so single-unit edits recompile only that
 unit instead of pulling the monolithic graph.
 
-Enforced units (22):
-  shared_cells, sushibar, gen-metallib, cooler, trellis, engram, media,
-  qwen4_forward, qwen4, dsv41_forward, dsv41, step5, mistral5,
-  bento_core, bento_codecs, bento_qwen4, bento_dsv41, bento_step5,
+Enforced units (23):
+  shared_cells, sushibar, gen-metallib, cooler, trellis, text_chat, engram, media,
+  qwen4_forward, qwen4, dsv41_forward, dsv41, mistral5,
+  bento_core, bento_codecs, bento_qwen4, bento_dsv41,
   bento_mistral5, bento_cli, engine, server_api, host (+ metallib_resolve)
 
 Usage:
@@ -43,6 +43,7 @@ NAMED_MODULES = {
 COMMON_LEAVES = (
     "src/io_util.zig",
     "src/shared_cell.zig",
+    "src/test_seam_cells.zig",
     "src/err_name.zig",
     "src/device.zig",
     "src/chip.zig",
@@ -63,13 +64,17 @@ COMMON_LEAVES = (
     "src/metallib_path.zig",
     "src/unit_split.zig",
     "src/unit_call.zig",
+    "src/trunk_kld_abi.zig",
     "src/cli_error.zig",
     "src/http_head.zig",
     "src/test_expect.zig",
     "src/tensor/types.zig",
+    "src/tensor_types.zig",
+    "src/metal_types.zig",
+    "src/kv_offload/types.zig",
 )
 
-ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "mistral5")
 ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
 ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
 
@@ -125,6 +130,16 @@ def _allow_shared_cells(path):
         "src/ssd_io_governor.zig",
         "src/status.zig",
         "src/forward_refusal.zig",
+        "src/arch/vtable_cell.zig",
+        "src/arch/meta.zig",
+        "src/runtime_cells.zig",
+        "src/kernel_cells.zig",
+        "src/kv_quant_config.zig",
+        "src/prefix_policy.zig",
+        "src/loop_spec.zig",
+        "src/flag_value.zig",
+        "src/expert_cache_bias.zig",
+        "src/mtp_lookup.zig",
     )
 
 
@@ -164,15 +179,30 @@ def _allow_gen_metallib(path):
     return False
 
 
+def _allow_metallib_resolve(path):
+    if _allow_gen_metallib(path):
+        return True
+    return path in (
+        "src/metallib_resolve_unit.zig",
+        "src/metallib_resolve_root.zig",
+    )
+
+
 def _allow_cooler(path):
     if path in COMMON_LEAVES:
         return True
     if path in (
         "src/metal.zig",
+        "src/metal_def.zig",
+        "src/kernels/msl/metal_def.zig",
+        "src/kernels/msl/loop_ops.zig",
         "src/timeline_trace.zig",
         "src/tensor.zig",
+        "src/tensor_pages.zig",
+        "src/tensor_util.zig",
         "src/cooler_unit.zig",
         "src/cooler_call.zig",
+        "src/cooler_cells.zig",
         "src/kv_offload/types.zig",
         "src/pipeline_manifest.zig",
         "src/cooler_pipelines.zig",
@@ -223,17 +253,206 @@ MEDIA_IMPL_FILES = (
     "src/media_unit.zig",
 )
 
-SERVER_API_IMPL_FILES = (
-    "src/settings_api.zig",
+TEXT_CHAT_IMPL_FILES = (
+    "src/chat.zig",
+    "src/reply.zig",
+    "src/reply_stream.zig",
+    "src/reply_tags.zig",
+    "src/think_tags.zig",
+    "src/tool_syntax.zig",
+    "src/tool_calls.zig",
+    "src/tool_schema.zig",
+    "src/tool_reading.zig",
+    "src/tool_progress.zig",
+    "src/stop_sequences.zig",
+    "src/reasoning_protocol.zig",
+    "src/arch/chat_registry.zig",
+    "src/text_chat_exports.zig",
+    "src/text_chat_backend.zig",
+    "src/text_chat_unit.zig",
+)
+
+TEXT_CHAT_SHARED_TEXT_LEAVES = (
+    "src/text/tokenizer_types.zig",
+    "src/text/tag_lead.zig",
+    "src/text/json_text.zig",
+    "src/text/utf8_seq.zig",
+)
+
+
+def _is_text_chat_impl(path):
+    if path in TEXT_CHAT_IMPL_FILES:
+        return True
+    if path.startswith("src/template/") and path != "src/template/origin.zig":
+        return True
+    if path.startswith("src/tool_calls/"):
+        return True
+    if path.startswith("src/text/") and path not in TEXT_CHAT_SHARED_TEXT_LEAVES:
+        return True
+    if re.match(r"^src/[^/]+/[^/]+_chat\.zig$", path):
+        return True
+    return False
+
+
+def _allow_text_chat(path):
+    if path in COMMON_LEAVES:
+        return True
+    if _is_text_chat_impl(path):
+        return True
+    if path in (
+        "src/text_chat.zig",
+        "src/text_chat_abi.zig",
+        "src/text_chat_call.zig",
+        "src/chat_types.zig",
+        "src/chat_json_test.zig",
+        "src/effort.zig",
+        "src/effort_types.zig",
+        "src/cache_stats.zig",
+        "src/prefix_policy.zig",
+        "src/template/origin.zig",
+        "src/arch/meta.zig",
+        "src/arch/chat.zig",
+        "src/arch/chat_vtable.zig",
+    ) or path in TEXT_CHAT_SHARED_TEXT_LEAVES or re.match(r"^src/[^/]+/[^/]+_fixtures\.zig$", path):
+        return True
+    # Pure-CPU invariant: forbid GPU, Metal, Cooler, Trellis, MLX, scheduler, server, model, bento, engram, media.
+    return False
+
+KV_CACHE_IO_IMPL_FILES = (
+    "src/kv_disk_cache.zig",
+    "src/kv_disk_persist.zig",
+    "src/kv_disk_restore.zig",
+    "src/kv_disk_index.zig",
+    "src/kv_disk_fs.zig",
+    "src/kv_disk_writer.zig",
+    "src/prefix/store.zig",
+    "src/prefix_vfs.zig",
+    "src/prefix_vfs_tensors.zig",
+    "src/disk_placement.zig",
+    "src/prefix_cache.zig",
+    "src/prefix_cache_commit.zig",
+    "src/prefix_cache_evict.zig",
+    "src/prefix_cache_index.zig",
+    "src/restore_dump.zig",
+    "src/kv_offload/mod.zig",
+    "src/kv_offload/pool.zig",
+    "src/kv_offload/store.zig",
+    "src/kv_offload/io_engine.zig",
+    "src/kv_offload/window.zig",
+    "src/kv_offload/warmup.zig",
+    "src/kv_cache_io_exports.zig",
+    "src/kv_cache_io_backend.zig",
+    "src/kv_cache_io_unit.zig",
+)
+
+EXPERT_IO_TP_IMPL_FILES = (
+    "src/expert_io.zig",
+    "src/expert_store.zig",
+    "src/expert_plan.zig",
+    "src/expert_stream.zig",
+    "src/expert_stream/bias_auto.zig",
+    "src/expert_stream/borrow.zig",
+    "src/expert_stream/bulk.zig",
+    "src/expert_stream/cache.zig",
+    "src/expert_stream/decode_overlap.zig",
+    "src/expert_stream/metrics.zig",
+    "src/expert_stream/prefetch.zig",
+    "src/expert_stream/prefetch_ctl.zig",
+    "src/expert_stream/prepare.zig",
+    "src/expert_stream/slabs.zig",
+    "src/expert_stream/spec.zig",
+    "src/expert_stream/store.zig",
+    "src/expert_stream/txn.zig",
+    "src/tp.zig",
+    "src/tp/rpc.zig",
+    "src/tp/jaccl.zig",
+    "src/tp/jaccl/common.zig",
+    "src/tp/jaccl/mesh.zig",
+    "src/tp/jaccl/mesh_fixed.zig",
+    "src/tp/jaccl/reduce.zig",
+    "src/tp/jaccl/ring.zig",
+    "src/tp/jaccl/side_channel.zig",
+    "src/tp/jaccl/transport.zig",
+    "src/tp/jaccl/wide.zig",
+    "src/tp/jaccl/wide_pool.zig",
+    "src/expert_io_tp_exports.zig",
+    "src/expert_io_tp_backend.zig",
+    "src/expert_io_tp_unit.zig",
+)
+
+SERVER_API_INFER_IMPL_FILES = (
     "src/responses_api.zig",
-    "src/models_api.zig",
     "src/chat_completions.zig",
+    "src/completions.zig",
     "src/anthropic.zig",
     "src/gemini_api.zig",
+    "src/generation_stream.zig",
+    "src/stream_pump.zig",
+    "src/reply_pump.zig",
+    "src/request_ingress.zig",
+    "src/server_api_infer_exports.zig",
+    "src/server_api_infer_backend.zig",
+    "src/server_api_infer_unit.zig",
+)
+
+SERVER_API_ADMIN_IMPL_FILES = (
+    "src/settings_api.zig",
+    "src/models_api.zig",
     "src/webui.zig",
-    "src/server_api_exports.zig",
-    "src/server_api_backend.zig",
-    "src/server_api_unit.zig",
+    "src/prefix_cache_admin.zig",
+    "src/server_admin_handlers.zig",
+    "src/server_api_admin_exports.zig",
+    "src/server_api_admin_backend.zig",
+    "src/server_api_admin_unit.zig",
+)
+
+SERVER_API_IMPL_FILES = SERVER_API_INFER_IMPL_FILES + SERVER_API_ADMIN_IMPL_FILES
+
+HOST_NET_TLS_IMPL_FILES = (
+    "src/update.zig",
+    "src/pack_update.zig",
+    "src/loop_download.zig",
+    "src/http_client_bridge.zig",
+    "src/host_net_tls_exports.zig",
+    "src/host_net_tls_backend.zig",
+    "src/host_net_tls_unit.zig",
+)
+
+HOST_CLI_OPS_IMPL_FILES = (
+    "src/cli.zig",
+    "src/repl_tools.zig",
+    "src/repl_input.zig",
+    "src/web_tools.zig",
+    "src/downloads.zig",
+    "src/bench.zig",
+    "src/bench_box.zig",
+    "src/energy.zig",
+    "src/gpu_clock.zig",
+    "src/launch.zig",
+    "src/zcode_launch.zig",
+    "src/opencode_persist.zig",
+    "src/repack.zig",
+    "src/repack_stamp.zig",
+    "src/cli_ops_exports.zig",
+    "src/cli_ops_backend.zig",
+    "src/host_cli_ops_unit.zig",
+)
+
+MCP_IMPL_FILES = (
+    "src/mcp_exports.zig",
+    "src/mcp_backend.zig",
+    "src/mcp_unit.zig",
+)
+
+HOST_HTTP_IMPL_FILES = (
+    "src/main.zig",
+    "src/engine_dylib.zig",
+    "src/cli_dispatch.zig",
+    "src/cli_flags.zig",
+    "src/cli_serve.zig",
+    "src/cli_offline.zig",
+    "src/server.zig",
+    "src/host_http_unit.zig",
 )
 
 SERVER_API_FORBIDDEN_HOST_PREFIXES = (
@@ -243,19 +462,24 @@ SERVER_API_FORBIDDEN_HOST_PREFIXES = (
     "src/server.zig",
     "src/cli",
     "src/main",
-    "src/completions.zig",
     "src/launch.zig",
     "src/update.zig",
     "src/pack_update.zig",
     "src/loop_download.zig",
+    "src/http_client_bridge.zig",
     "src/downloads.zig",
     "src/repl_",
     "src/workspace_fs.zig",
     "src/web_tools.zig",
     "src/zcode_launch.zig",
-    "src/host_exports.zig",
-    "src/host_backend.zig",
-    "src/host_unit.zig",
+    "src/host_net_tls_exports.zig",
+    "src/host_net_tls_backend.zig",
+    "src/host_net_tls_unit.zig",
+    "src/host_http_unit.zig",
+    "src/host_cli_ops_unit.zig",
+    "src/mcp_exports.zig",
+    "src/mcp_backend.zig",
+    "src/mcp_unit.zig",
 )
 
 SERVER_API_FORBIDDEN_ENGINE_FILES = (
@@ -278,13 +502,24 @@ def _is_webp_impl(path):
     return path.startswith("src/webp/")
 
 
+QWEN4_ATTN_FILES = {
+    "src/qwen4/attn_unit.zig",
+    "src/qwen4/attn_exports.zig",
+    "src/qwen4/attn_host_policy_exports.zig",
+    "src/qwen4/qwen4_attn.zig",
+    "src/qwen4/qwen4_attn_kernels.zig",
+    "src/qwen4/qwen4_qsa.zig",
+    "src/qwen4/qwen4_qsa_attn.zig",
+    "src/qwen4/qwen4_qsa_gather.zig",
+    "src/qwen4/qwen4_qsa_select.zig",
+    "src/qwen4_attn_unit.zig",
+}
+
 QWEN4_FORWARD_FILES = {
     "src/qwen4/forward_unit.zig",
     "src/qwen4/forward_exports.zig",
     "src/qwen4/forward_host_policy_exports.zig",
     "src/qwen4/qwen4_forward.zig",
-    "src/qwen4/qwen4_attn.zig",
-    "src/qwen4/qwen4_attn_kernels.zig",
     "src/qwen4/qwen4_moe.zig",
     "src/qwen4/qwen4_mtp.zig",
     "src/qwen4/qwen4_mtp_batch.zig",
@@ -292,10 +527,6 @@ QWEN4_FORWARD_FILES = {
     "src/qwen4/qwen4_hc_pick.zig",
     "src/qwen4/qwen4_gdn.zig",
     "src/qwen4/gdn_decode.zig",
-    "src/qwen4/qwen4_qsa.zig",
-    "src/qwen4/qwen4_qsa_attn.zig",
-    "src/qwen4/qwen4_qsa_gather.zig",
-    "src/qwen4/qwen4_qsa_select.zig",
     "src/qwen4_forward_unit.zig",
 }
 
@@ -321,6 +552,17 @@ QWEN4_UPPER_FILES = {
     "src/qwen4_unit.zig",
 }
 
+DSV41_KLD_AUX_FILES = {
+    "src/dsv41/kld_aux_unit.zig",
+    "src/dsv41/kld_aux_exports.zig",
+    "src/dsv41/kld_capture.zig",
+    "src/dsv41/dsv41_plan.zig",
+    "src/dsv41/dsv41_encode_plan.zig",
+    "src/dsv41/dsv41_macro.zig",
+    "src/dsv41/dsv41_snapshot.zig",
+    "src/dsv41_kld_aux_unit.zig",
+}
+
 DSV41_FORWARD_FILES = {
     "src/dsv41/forward_unit.zig",
     "src/dsv41/forward_exports.zig",
@@ -334,12 +576,9 @@ DSV41_FORWARD_FILES = {
     "src/dsv41/dsv41_model.zig",
     "src/dsv41/dsv41_forward.zig",
     "src/dsv41/dsv41_mode.zig",
-    "src/dsv41/dsv41_snapshot.zig",
     "src/dsv41/dsv41_projection.zig",
     "src/dsv41/dsv41_stream.zig",
-    "src/dsv41/dsv41_macro.zig",
     "src/dsv41/dsv41_packed_prefill.zig",
-    "src/dsv41/dsv41_warm.zig",
     "src/dsv41/dsv41_model_test.zig",
     "src/dsv41_forward_unit.zig",
 }
@@ -354,12 +593,10 @@ DSV41_UPPER_FILES = {
     "src/dsv41/dsv41_contract.zig",
     "src/dsv41/dsv41_drafter.zig",
     "src/dsv41/dsv41_dspark.zig",
-    "src/dsv41/dsv41_encode_plan.zig",
     "src/dsv41/dsv41_flags.zig",
     "src/dsv41/dsv41_load.zig",
     "src/dsv41/dsv41_media.zig",
     "src/dsv41/dsv41_pipelines.zig",
-    "src/dsv41/dsv41_plan.zig",
     "src/dsv41/dsv41_prefix.zig",
     "src/dsv41/dsv41_sample_plan.zig",
     "src/dsv41/dsv41_sched.zig",
@@ -367,9 +604,51 @@ DSV41_UPPER_FILES = {
     "src/dsv41/dsv41_state.zig",
     "src/dsv41/dsv41_thought_point.zig",
     "src/dsv41/dsv41_transfer.zig",
-    "src/dsv41/dsv41_vision.zig",
-    "src/dsv41/kld_capture.zig",
+    "src/dsv41/dsv41_warm.zig",
     "src/dsv41_unit.zig",
+}
+
+MISTRAL5_FORWARD_FILES = {
+    "src/mistral5/forward_unit.zig",
+    "src/mistral5/forward_exports.zig",
+    "src/mistral5/forward_host_policy_exports.zig",
+    "src/mistral5/mistral5_mlp.zig",
+    "src/mistral5/mistral5_mxfp4_nax.zig",
+    "src/mistral5/mistral5_pair1_msl.zig",
+    "src/mistral5/mistral5_pair1_moe.zig",
+    "src/mistral5/mistral5_lossless_kernels.zig",
+    "src/mistral5/mistral5_wide_res.zig",
+    "src/mistral5/mistral5_gdp_prefill.zig",
+    "src/mistral5/mistral5_gdp.zig",
+    "src/mistral5/mistral5_gdp_trace.zig",
+    "src/mistral5/mistral5_moe.zig",
+    "src/mistral5/mistral5_weights.zig",
+    "src/mistral5/mistral5_store.zig",
+    "src/mistral5/mistral5_stream.zig",
+    "src/mistral5/mistral5_attn.zig",
+    "src/mistral5/mistral5_index.zig",
+    "src/mistral5/mistral5_forward.zig",
+    "src/mistral5/mistral5_shortlist.zig",
+    "src/mistral5/mistral5_mtp.zig",
+    "src/mistral5/mistral5_vision.zig",
+    "src/mistral5/mistral5_offload.zig",
+    "src/mistral5/mistral5_model.zig",
+    "src/mistral5/mistral5_load.zig",
+    "src/mistral5/mistral5_calib_capture.zig",
+    "src/mistral5_forward_unit.zig",
+}
+
+MISTRAL5_UPPER_FILES = {
+    "src/mistral5/unit.zig",
+    "src/mistral5/arch.zig",
+    "src/mistral5/mistral5_flags.zig",
+    "src/mistral5/mistral5_chat.zig",
+    "src/mistral5/mistral5_media.zig",
+    "src/mistral5/mistral5_drafter.zig",
+    "src/mistral5/mistral5_sched.zig",
+    "src/mistral5/mistral5_prefix.zig",
+    "src/mistral5/mistral5_contract.zig",
+    "src/mistral5_unit.zig",
 }
 
 
@@ -384,7 +663,7 @@ def _make_arch_allow(arch, forbidden_own=()):
             return False
         if path == "src/arch/registry.zig":
             return False
-        if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_webp_impl(path):
+        if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or _is_text_chat_impl(path) or _is_webp_impl(path):
             return False
         if path.startswith(other_arches) or path.startswith(other_kernels):
             return False
@@ -397,7 +676,7 @@ def _make_arch_allow(arch, forbidden_own=()):
     return _allow
 
 
-BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "step5", "mistral5")
+BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5")
 BENTO_ARCH_CLI_ALLOW = {
     "src/bento/arch/qwen4_types.zig",
     "src/bento/arch/qwen4_sigs.zig",
@@ -405,9 +684,6 @@ BENTO_ARCH_CLI_ALLOW = {
     "src/bento/arch/dsv41_types.zig",
     "src/bento/arch/dsv41_sigs.zig",
     "src/bento/arch/dsv41_call.zig",
-    "src/bento/arch/step5_types.zig",
-    "src/bento/arch/step5_sigs.zig",
-    "src/bento/arch/step5_call.zig",
     "src/bento/arch/mistral5_types.zig",
     "src/bento/arch/mistral5_sigs.zig",
     "src/bento/arch/mistral5_call.zig",
@@ -418,11 +694,13 @@ BENTO_ARCH_CLI_ALLOW = {
 def _allow_bento(path):
     if path in COMMON_LEAVES:
         return True
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
     if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    if path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES:
         return False
     # Trainer implementation lives in `bento_tune.o` (CLI only parses `tune_types` + `tune_dp` flag validation).
     if path.startswith("src/bento/tune/") and path not in (
@@ -438,7 +716,6 @@ def _allow_bento(path):
         "src/bento/codecs_unit.zig",
         "src/bento/arch_qwen4_unit.zig",
         "src/bento/arch_dsv41_unit.zig",
-        "src/bento/arch_step5_unit.zig",
         "src/bento/arch_mistral5_unit.zig",
     ):
         return False
@@ -448,11 +725,13 @@ def _allow_bento(path):
 def _allow_bento_tune(path):
     if path in COMMON_LEAVES:
         return True
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
     if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    if path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES:
         return False
     # `bento_tune.o` may only depend on `src/bento/core/` + `src/bento/tune/` inside `src/bento/`.
     if path.startswith(("src/bento/codecs/", "src/bento/pipeline/", "src/bento/arch/")):
@@ -463,11 +742,13 @@ def _allow_bento_tune(path):
 def _allow_bento_codecs(path):
     if path in COMMON_LEAVES:
         return True
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
     if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    if path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES:
         return False
     # `bento_codecs.o` may only depend on `src/bento/core/` + `src/bento/codecs/` inside `src/bento/`.
     if path.startswith(("src/bento/pipeline/", "src/bento/arch/", "src/bento/tune/")) or path in (
@@ -476,7 +757,6 @@ def _allow_bento_codecs(path):
         "src/bento/tune_unit.zig",
         "src/bento/arch_qwen4_unit.zig",
         "src/bento/arch_dsv41_unit.zig",
-        "src/bento/arch_step5_unit.zig",
         "src/bento/arch_mistral5_unit.zig",
     ):
         return False
@@ -494,11 +774,13 @@ def _make_bento_arch_allow(arch):
     def _allow(path):
         if path in COMMON_LEAVES:
             return True
-        if path == "src/arch/registry.zig":
+        if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
             return False
         if _matches_any(path, HOST_ONLY_PREFIXES):
             return False
         if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+            return False
+        if path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or _is_text_chat_impl(path):
             return False
         if path.startswith("src/bento/tune/") or path in other_unit_roots:
             return False
@@ -511,12 +793,48 @@ def _make_bento_arch_allow(arch):
     return _allow
 
 
+def _allow_kv_cache_io(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or path in SCHEDULER_IMPL_FILES or path in MLB_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES or _is_text_chat_impl(path) or _is_webp_impl(path):
+        return False
+    if path in ("src/arch/registry.zig", "src/arch/vtable.zig", "src/arch/prefix_aux.zig", "src/model.zig", "src/trunk.zig", "src/runtime_state.zig"):
+        return False
+    if path.startswith(("src/trellis/", "src/text/", "src/template/", "src/tool_calls/", "src/bento/")):
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
+def _allow_expert_io_tp(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or path in SCHEDULER_IMPL_FILES or path in MLB_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES or _is_text_chat_impl(path) or _is_webp_impl(path):
+        return False
+    if path in ("src/arch/registry.zig", "src/arch/vtable.zig", "src/arch/config.zig", "src/model.zig", "src/model_settings.zig", "src/trunk.zig"):
+        return False
+    if path.startswith(("src/text/", "src/template/", "src/tool_calls/", "src/bento/")):
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
 def _allow_engram(path):
     if path in COMMON_LEAVES:
         return True
-    if path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -530,9 +848,9 @@ def _allow_engram(path):
 def _allow_media(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES:
+    if path in ENGRAM_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or _is_text_chat_impl(path):
         return False
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -543,10 +861,20 @@ def _allow_media(path):
     return True
 
 
-def _allow_server_api(path):
+def _allow_server_api_infer(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if (
+        path in ENGRAM_IMPL_FILES
+        or path in MEDIA_IMPL_FILES
+        or path in KV_CACHE_IO_IMPL_FILES
+        or path in EXPERT_IO_TP_IMPL_FILES
+        or path in SERVER_API_ADMIN_IMPL_FILES
+        or path in HOST_NET_TLS_IMPL_FILES
+        or _is_text_chat_impl(path)
+        or path == "src/vision_common.zig"
+        or _is_webp_impl(path)
+    ):
         return False
     if path == "src/arch/registry.zig":
         return False
@@ -559,10 +887,99 @@ def _allow_server_api(path):
     return True
 
 
-def _allow_engine(path):
+def _allow_server_api_admin(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if (
+        path in ENGRAM_IMPL_FILES
+        or path in MEDIA_IMPL_FILES
+        or path in KV_CACHE_IO_IMPL_FILES
+        or path in EXPERT_IO_TP_IMPL_FILES
+        or path in SERVER_API_INFER_IMPL_FILES
+        or path in HOST_NET_TLS_IMPL_FILES
+        or _is_text_chat_impl(path)
+        or path == "src/vision_common.zig"
+        or _is_webp_impl(path)
+    ):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, SERVER_API_FORBIDDEN_HOST_PREFIXES):
+        return False
+    if path in SERVER_API_FORBIDDEN_ENGINE_FILES:
+        return False
+    return True
+
+
+SCHEDULER_IMPL_FILES = (
+    "src/scheduler.zig",
+    "src/scheduler/inference_loop.zig",
+    "src/scheduler/decode_tick.zig",
+    "src/scheduler/queue_ops.zig",
+    "src/scheduler/test_harness.zig",
+    "src/prefix_cache_ops.zig",
+    "src/slot_admission.zig",
+    "src/mtp_tick.zig",
+    "src/sleep_inhibit.zig",
+    "src/adaptive_serving.zig",
+    "src/cache_rdma.zig",
+    "src/offline_runner.zig",
+    "src/cooler_warm.zig",
+    "src/scheduler_unit.zig",
+    "src/scheduler_exports.zig",
+    "src/scheduler_backend.zig",
+)
+
+TRUNK_KLD_FORBIDDEN_SCHED_FILES = (
+    "src/prefill_job.zig",
+    "src/slot_outcome.zig",
+    "src/mtp_round.zig",
+    "src/mtp_policy.zig",
+    "src/mtp_acceptance.zig",
+    "src/restore_tape_emit.zig",
+)
+
+MLB_IMPL_FILES = (
+    "src/model_load.zig",
+    "src/model_load/settings.zig",
+    "src/model_load/streaming.zig",
+    "src/model_load/weights.zig",
+    "src/model_load/prefix_attach.zig",
+    "src/model_load/cooler_lifecycle.zig",
+    "src/model_load/warmup.zig",
+    "src/scheduler/model_lifecycle.zig",
+    "src/billing/root.zig",
+    "src/billing/static_bill.zig",
+    "src/billing/warm.zig",
+    "src/memory_bill.zig",
+    "src/arch/memory_bill.zig",
+    "src/model_load_billing_unit.zig",
+    "src/model_load_billing_exports.zig",
+    "src/model_load_billing_backend.zig",
+)
+
+TRUNK_KLD_IMPL_FILES = (
+    "src/kld.zig",
+    "src/kld_fixture.zig",
+    "src/kld_calib.zig",
+    "src/kld_layer_major.zig",
+    "src/kld_capture_util.zig",
+    "src/trunk_kld_unit.zig",
+    "src/trunk_kld_exports.zig",
+    "src/trunk_kld_backend.zig",
+)
+
+
+def _allow_scheduler(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path in MLB_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES:
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -571,14 +988,150 @@ def _allow_engine(path):
     return True
 
 
-def _allow_host(path):
+def _allow_model_load_billing(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path in SCHEDULER_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES:
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
-    if path.startswith(("src/tensor/", "src/trellis/", "src/bento/")):
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    return True
+
+
+def _allow_trunk_kld(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in KV_CACHE_IO_IMPL_FILES or path in EXPERT_IO_TP_IMPL_FILES or path in SERVER_API_IMPL_FILES or path in HOST_NET_TLS_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path in SCHEDULER_IMPL_FILES or path in TRUNK_KLD_FORBIDDEN_SCHED_FILES or path in MLB_IMPL_FILES:
+        return False
+    if path in ("src/model_registry.zig", "src/model_discovery.zig") or path.startswith("src/scheduler/"):
+        return False
+    if path.startswith("src/billing/") and path != "src/billing/ledger.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    return True
+
+
+def _allow_host_http(path):
+    if path in COMMON_LEAVES:
+        return True
+    if (
+        path in ENGRAM_IMPL_FILES
+        or path in MEDIA_IMPL_FILES
+        or path in KV_CACHE_IO_IMPL_FILES
+        or path in EXPERT_IO_TP_IMPL_FILES
+        or path in SERVER_API_IMPL_FILES
+        or path in HOST_NET_TLS_IMPL_FILES
+        or path in HOST_CLI_OPS_IMPL_FILES
+        or path in MCP_IMPL_FILES
+        or path.startswith("src/mcp/")
+        or _is_text_chat_impl(path)
+        or path == "src/vision_common.zig"
+        or _is_webp_impl(path)
+    ):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if path.startswith("src/bento/"):
+        return False
+    return True
+
+
+def _allow_host_net_tls(path):
+    if path in COMMON_LEAVES:
+        return True
+    if (
+        path in ENGRAM_IMPL_FILES
+        or path in MEDIA_IMPL_FILES
+        or path in KV_CACHE_IO_IMPL_FILES
+        or path in EXPERT_IO_TP_IMPL_FILES
+        or path in SERVER_API_IMPL_FILES
+        or path in HOST_HTTP_IMPL_FILES
+        or path in HOST_CLI_OPS_IMPL_FILES
+        or path in MCP_IMPL_FILES
+        or path.startswith("src/mcp/")
+        or path in SERVER_API_FORBIDDEN_ENGINE_FILES
+        or _is_text_chat_impl(path)
+        or path == "src/vision_common.zig"
+        or _is_webp_impl(path)
+    ):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if path.startswith("src/bento/"):
+        return False
+    return True
+
+
+def _allow_host_cli_ops(path):
+    if path in COMMON_LEAVES:
+        return True
+    if (
+        path in ENGRAM_IMPL_FILES
+        or path in MEDIA_IMPL_FILES
+        or path in KV_CACHE_IO_IMPL_FILES
+        or path in EXPERT_IO_TP_IMPL_FILES
+        or path in SERVER_API_IMPL_FILES
+        or path in HOST_HTTP_IMPL_FILES
+        or path in HOST_NET_TLS_IMPL_FILES
+        or path in MCP_IMPL_FILES
+        or path.startswith("src/mcp/")
+        or path in SERVER_API_FORBIDDEN_ENGINE_FILES
+        or _is_text_chat_impl(path)
+        or path == "src/vision_common.zig"
+        or _is_webp_impl(path)
+    ):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if path.startswith("src/bento/"):
+        return False
+    return True
+
+
+def _allow_mcp(path):
+    if path in COMMON_LEAVES:
+        return True
+    if (
+        path in ENGRAM_IMPL_FILES
+        or path in MEDIA_IMPL_FILES
+        or path in KV_CACHE_IO_IMPL_FILES
+        or path in EXPERT_IO_TP_IMPL_FILES
+        or path in SERVER_API_IMPL_FILES
+        or path in HOST_HTTP_IMPL_FILES
+        or path in HOST_NET_TLS_IMPL_FILES
+        or path in HOST_CLI_OPS_IMPL_FILES
+        or path in SERVER_API_FORBIDDEN_ENGINE_FILES
+        or _is_text_chat_impl(path)
+        or path == "src/vision_common.zig"
+        or _is_webp_impl(path)
+    ):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if path.startswith(("src/tensor/", "src/trellis/", "src/bento/", "src/tp/", "src/kv_offload/", "src/billing/", "src/scheduler/")):
+        return False
+    if path in ("src/metal.zig", "src/tensor.zig", "src/model.zig", "src/model_registry.zig", "src/model_handle.zig", "src/scheduler.zig"):
         return False
     return True
 
@@ -587,9 +1140,9 @@ UNITS = {
     "shared_cells": {
         "root": "src/shared_cells_unit.zig",
         "allow": _allow_shared_cells,
-        "max_files": 20,
+        "max_files": 35,
         "max_scc": 1,
-        "target_note": "<= 20 files (leaf Shared cells + err_name lookup)",
+        "target_note": "<= 35 files (leaf Shared cells + err_name lookup, 0 tensor/model/arch)",
     },
     "sushibar": {
         "root": "src/sushibar_main.zig",
@@ -604,6 +1157,12 @@ UNITS = {
         "max_files": 70,
         "target_note": "<= 70 files (zero-host MSL + trellis/sources)",
     },
+    "metallib_resolve": {
+        "root": "src/metallib_resolve_unit.zig",
+        "allow": _allow_metallib_resolve,
+        "max_files": 85,
+        "target_note": "<= 85 files (zero-host metallib resolver unit)",
+    },
     "cooler": {
         "root": "src/cooler_unit.zig",
         "allow": _allow_cooler,
@@ -615,41 +1174,68 @@ UNITS = {
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "trellis/ + cooler ABI (Wave 2B)",
     },
+    "text_chat": {
+        "root": "src/text_chat_unit.zig",
+        "allow": _allow_text_chat,
+        "target_note": "pure-CPU text, template, tokenizer, grammar, tool-call, and chat unit (Wave B2b-2a)",
+    },
+    "kv_cache_io": {
+        "root": "src/kv_cache_io_unit.zig",
+        "allow": _allow_kv_cache_io,
+        "target_note": "isolated KV/prefix/SSD/offload unit (Wave B2b-2b)",
+    },
+    "expert_io_tp": {
+        "root": "src/expert_io_tp_unit.zig",
+        "allow": _allow_expert_io_tp,
+        "target_note": "isolated expert I/O, streaming, planning & JACCL TP unit (Wave B2b-2b)",
+    },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
-        "allow": _make_arch_allow("qwen4", QWEN4_FORWARD_FILES),
+        "allow": _make_arch_allow("qwen4", QWEN4_FORWARD_FILES | QWEN4_ATTN_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch model/serving unit (Wave C1a)",
+        "target_note": "isolated arch model/serving unit (Wave C1a/C3c)",
     },
     "qwen4_forward": {
         "root": "src/qwen4/forward_unit.zig",
-        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES),
+        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES | QWEN4_ATTN_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch forward compute unit (Wave C1a)",
+        "target_note": "isolated arch trunk/GDN/HC/MTP/MoE compute unit (Wave C3c)",
+    },
+    "qwen4_attn": {
+        "root": "src/qwen4/attn_unit.zig",
+        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES | QWEN4_FORWARD_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch attention + QSA compute unit (Wave C3c)",
     },
     "dsv41": {
         "root": "src/dsv41/unit.zig",
-        "allow": _make_arch_allow("dsv41", DSV41_FORWARD_FILES),
+        "allow": _make_arch_allow("dsv41", DSV41_FORWARD_FILES | DSV41_KLD_AUX_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch model/serving unit (Wave C1a)",
+        "target_note": "isolated arch model/serving unit (Wave C1a/C3c)",
     },
     "dsv41_forward": {
         "root": "src/dsv41/forward_unit.zig",
-        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES),
+        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES | DSV41_KLD_AUX_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch forward compute unit (Wave C1a)",
+        "target_note": "isolated arch forward compute unit (Wave C1a/C3c)",
     },
-    "step5": {
-        "root": "src/step5/unit.zig",
-        "allow": _make_arch_allow("step5"),
+    "dsv41_kld_aux": {
+        "root": "src/dsv41/kld_aux_unit.zig",
+        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES | DSV41_FORWARD_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch unit (Wave 2C)",
+        "target_note": "isolated arch KLD capture + plan + macro/snapshot unit (Wave C3c)",
     },
     "mistral5": {
         "root": "src/mistral5/unit.zig",
-        "allow": _make_arch_allow("mistral5"),
+        "allow": _make_arch_allow("mistral5", MISTRAL5_FORWARD_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch unit (Wave 2C)",
+        "target_note": "isolated arch model/serving unit (Wave C3b)",
+    },
+    "mistral5_forward": {
+        "root": "src/mistral5/forward_unit.zig",
+        "allow": _make_arch_allow("mistral5", MISTRAL5_UPPER_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch forward compute unit (Wave C3b)",
     },
     "bento": {
         "root": "src/bento/unit.zig",
@@ -681,12 +1267,6 @@ UNITS = {
         "tensor_host": "src/bento_unit_host_dsv41.zig",
         "target_note": "isolated bento DeepSeek-V4.1 converter unit",
     },
-    "bento_step5": {
-        "root": "src/bento/arch_step5_unit.zig",
-        "allow": _make_bento_arch_allow("step5"),
-        "tensor_host": "src/bento_unit_host_step5.zig",
-        "target_note": "isolated bento Step-5 converter unit",
-    },
     "bento_mistral5": {
         "root": "src/bento/arch_mistral5_unit.zig",
         "allow": _make_bento_arch_allow("mistral5"),
@@ -703,20 +1283,50 @@ UNITS = {
         "allow": _allow_media,
         "target_note": "isolated media + vision + vision_queue unit (Wave 3B)",
     },
-    "server_api": {
-        "root": "src/server_api_unit.zig",
-        "allow": _allow_server_api,
-        "target_note": "isolated HTTP/WebUI API handlers unit (Wave 3C)",
+    "server_api_infer": {
+        "root": "src/server_api_infer_unit.zig",
+        "allow": _allow_server_api_infer,
+        "target_note": "isolated HTTP inference API handlers unit (Wave C3a)",
     },
-    "engine": {
-        "root": "src/engine_unit.zig",
-        "allow": _allow_engine,
-        "target_note": "arch-agnostic engine unit (Wave 3)",
+    "server_api_admin": {
+        "root": "src/server_api_admin_unit.zig",
+        "allow": _allow_server_api_admin,
+        "target_note": "isolated HTTP admin/WebUI/diagnostic API handlers unit (Wave C3a)",
     },
-    "host": {
-        "root": "src/host_unit.zig",
-        "allow": _allow_host,
-        "target_note": "host/HTTP/CLI/MCP unit (Wave 3)",
+    "scheduler": {
+        "root": "src/scheduler_unit.zig",
+        "allow": _allow_scheduler,
+        "target_note": "scheduler, generate, sampler, MTP/spec, adaptive, offline runner unit (Wave C2b)",
+    },
+    "model_load_billing": {
+        "root": "src/model_load_billing_unit.zig",
+        "allow": _allow_model_load_billing,
+        "target_note": "model_load, model_lifecycle, billing, memory_bill unit (Wave C2b)",
+    },
+    "trunk_kld": {
+        "root": "src/trunk_kld_unit.zig",
+        "allow": _allow_trunk_kld,
+        "target_note": "trunk, model_weights, safetensors, imatrix, KLD unit (Wave C2b)",
+    },
+    "host_http": {
+        "root": "src/host_http_unit.zig",
+        "allow": _allow_host_http,
+        "target_note": "host HTTP/server/dispatch unit — zero TLS (Wave C3a)",
+    },
+    "host_net_tls": {
+        "root": "src/host_net_tls_unit.zig",
+        "allow": _allow_host_net_tls,
+        "target_note": "sole outbound HTTP/TLS, updater, and loop-download unit (Wave C3a)",
+    },
+    "host_cli_ops": {
+        "root": "src/host_cli_ops_unit.zig",
+        "allow": _allow_host_cli_ops,
+        "target_note": "host CLI/REPL/bench/downloads/launch/repack unit (Wave C2a)",
+    },
+    "mcp": {
+        "root": "src/mcp_unit.zig",
+        "allow": _allow_mcp,
+        "target_note": "pure-CPU MCP stdio/HTTP/board/worker unit (Wave C2a)",
     },
 }
 
@@ -724,56 +1334,134 @@ UNIT_ORDER = (
     "shared_cells",
     "sushibar",
     "gen-metallib",
+    "metallib_resolve",
     "cooler",
     "trellis",
+    "text_chat",
+    "kv_cache_io",
+    "expert_io_tp",
     "qwen4",
     "qwen4_forward",
+    "qwen4_attn",
     "dsv41",
     "dsv41_forward",
-    "step5",
+    "dsv41_kld_aux",
     "mistral5",
+    "mistral5_forward",
     "bento",
     "bento_tune",
     "bento_codecs",
     "bento_qwen4",
     "bento_dsv41",
-    "bento_step5",
     "bento_mistral5",
     "engram",
     "media",
-    "server_api",
-    "engine",
-    "host",
+    "server_api_infer",
+    "server_api_admin",
+    "scheduler",
+    "model_load_billing",
+    "trunk_kld",
+    "host_http",
+    "host_net_tls",
+    "host_cli_ops",
+    "mcp",
 )
 
 
 def strip_line_comments(src):
-    """Strip Zig `//` comments while preserving line count and avoiding `\\\\` strings."""
+    """Strip Zig `//` comments and `\\\\` multiline strings while preserving line count and tracking char/string literals."""
     out = []
     for line in src.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("\\\\") or stripped.startswith("//"):
             out.append("")
             continue
-        # Remove trailing // comments outside double-quoted string literals.
         in_str = False
+        in_char = False
         esc = False
         cut = len(line)
         for i, ch in enumerate(line):
             if esc:
                 esc = False
                 continue
-            if ch == "\\" and in_str:
+            if ch == "\\" and (in_str or in_char):
                 esc = True
                 continue
-            if ch == '"':
-                in_str = not in_str
+            if in_char:
+                if ch == "'":
+                    in_char = False
                 continue
-            if not in_str and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            if in_str:
+                if ch == '"':
+                    in_str = False
+                continue
+            if ch == "'":
+                in_char = True
+                continue
+            if ch == '"':
+                in_str = True
+                continue
+            if ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
                 cut = i
                 break
         out.append(line[:cut])
     return "\n".join(out)
+
+
+def extract_imports_from_source(src):
+    """Extract `(spec, line_no)` pairs for real `@import("...")` expressions outside comments and string/char literals."""
+    cleaned = strip_line_comments(src)
+    specs = []
+    n = len(cleaned)
+    i = 0
+    line = 1
+    in_str = False
+    in_char = False
+    esc = False
+    while i < n:
+        ch = cleaned[i]
+        if ch == "\n":
+            line += 1
+            in_str = False
+            in_char = False
+            esc = False
+            i += 1
+            continue
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and (in_str or in_char):
+            esc = True
+            i += 1
+            continue
+        if in_char:
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
+        if in_str:
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "'":
+            in_char = True
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "@" and cleaned.startswith("@import", i):
+            m = IMP_RE.match(cleaned, i)
+            if m:
+                specs.append((m.group(1), line))
+                line += cleaned.count("\n", i, m.end())
+                i = m.end()
+                continue
+        i += 1
+    return specs
 
 
 _raw_imports_cache = {}
@@ -787,10 +1475,7 @@ def _raw_file_imports(path):
     except OSError:
         _raw_imports_cache[path] = []
         return []
-    cleaned = strip_line_comments(raw)
-    specs = []
-    for m in IMP_RE.finditer(cleaned):
-        specs.append((m.group(1), cleaned.count("\n", 0, m.start()) + 1))
+    specs = extract_imports_from_source(raw)
     _raw_imports_cache[path] = specs
     return specs
 
@@ -937,7 +1622,7 @@ def _bento_layer(path):
         return ("top", None)
     sub, base = rel.split("/", 1)
     if sub == "arch":
-        for fam in ("qwen4", "dsv41", "step5", "mistral5"):
+        for fam in ("qwen4", "dsv41", "mistral5"):
             if base == f"{fam}.zig" or base.startswith(f"{fam}_"):
                 return ("arch", fam)
         return ("arch", base)
@@ -975,6 +1660,34 @@ def check_bento_dag():
     return bento_files, sccs, violations
 
 
+def run_self_test():
+    # 1. Char literal '"' before // comment must not leave comment unstripped.
+    assert extract_imports_from_source('const q = \'"\'; // @import("qwen4/arch.zig")\n') == []
+    # 2. Char literal '"' before real @import must keep real @import.
+    assert extract_imports_from_source('const q = \'"\'; const x = @import("qwen4/arch.zig"); // trailing\n') == [("qwen4/arch.zig", 1)]
+    # 3. String literal mentioning @import("...") must not create phantom edges.
+    assert extract_imports_from_source('const msg = "bad @import(\\"qwen4/arch.zig\\") and \'@import(\\"x.zig\\")\'";\n') == []
+    # 4. Multiline @import(\n "foo.zig" \n) is extracted with correct line number.
+    assert extract_imports_from_source('const a = 1;\nconst x = @import(\n    "foo.zig"\n);\n') == [("foo.zig", 2)]
+    # 5. Boundary predicates block text_chat_impl in bento_<arch> and arch/registry.zig in engine/host_http units.
+    for u in ("bento_qwen4", "bento_dsv41", "bento_mistral5"):
+        assert not UNITS[u]["allow"]("src/chat.zig"), f"{u} must forbid src/chat.zig"
+    for u in ("scheduler", "model_load_billing", "trunk_kld", "host_http"):
+        assert not UNITS[u]["allow"]("src/arch/registry.zig"), f"{u} must forbid src/arch/registry.zig"
+    assert "metallib_resolve" in UNITS and "metallib_resolve" in UNIT_ORDER
+    # 6. Missing unit root must fail both --strict and --enforce (never silent exit 0).
+    import contextlib, io
+    orig = UNITS["metallib_resolve"]["root"]
+    try:
+        UNITS["metallib_resolve"]["root"] = "src/__definitely_missing_unit_root__.zig"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert main(["unit_closure.py", "--strict", "metallib_resolve"]) == 1
+            assert main(["unit_closure.py", "--summary", "--enforce", "metallib_resolve", "metallib_resolve"]) == 1
+    finally:
+        UNITS["metallib_resolve"]["root"] = orig
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
@@ -982,11 +1695,15 @@ def main(argv):
     mode.add_argument("--strict", action="store_true", help="Fail (exit 1) if any selected unit has forbidden cross-unit edges")
     mode.add_argument("--summary", action="store_true", help="Print one summary line per unit (exits 0)")
     mode.add_argument("--bento-dag", action="store_true", help="Fail (exit 1) if src/bento/**/*.zig has any cycle, upward layer edge, or cross-arch import")
+    mode.add_argument("--self-test", action="store_true", help="Run built-in closure guard regression tests and exit")
     parser.add_argument("--except", dest="except_units", default="", help="Comma-separated unit names to skip")
     parser.add_argument("--enforce", dest="enforce_units", default="", help="Comma-separated unit names strictly enforced even in --report/--summary mode (0 leaks, max_files, max_scc)")
     parser.add_argument("--max-leaks", type=int, default=8, help="Max sample leak edges printed per unit in --report (default: 8)")
     parser.add_argument("units", nargs="*", help=f"Units to inspect (default: all: {', '.join(UNIT_ORDER)})")
     args = parser.parse_args(argv[1:])
+
+    if args.self_test:
+        return run_self_test()
 
     skipped = {u.strip() for u in args.except_units.split(",") if u.strip()}
     enforced = {u.strip() for u in args.enforce_units.split(",") if u.strip()}
@@ -1049,8 +1766,13 @@ def main(argv):
         name = res["name"]
         cfg = UNITS[name]
         if res["missing"]:
+            bad_units += 1
+            if name in enforced:
+                enforce_failures.append((name, [f"missing unit root: {res['root']}"], []))
             if is_summary or is_report:
                 print(f"{name:<14} {res['root']:<28} {'MISS':>6} {'-':>6} {'-':>6}")
+            elif is_strict:
+                print(f"[{name}] missing unit root: {res['root']}")
             continue
 
         n_reach = len(res["reachable"])

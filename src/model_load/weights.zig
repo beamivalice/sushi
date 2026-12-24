@@ -6,18 +6,18 @@ const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
-const chat_mod = @import("../chat.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const chat_mod = @import("../text_chat.zig").chat;
 const vision_mod = @import("../media_types.zig");
-const round_cost_mod = @import("../round_cost.zig");
 const chip_mod = @import("../chip.zig");
-const sampler = @import("../sampler.zig");
+const split = @import("../unit_split.zig");
+const scheduler_call = @import("../scheduler_load_call.zig");
 const server_state = @import("../runtime_state.zig");
 const setting_source = @import("../setting_source.zig");
-const segment_cache_mod = @import("../text/segment_cache.zig");
-const prompt_tok_cache_mod = @import("../text/prompt_tok_cache.zig");
-const expert_plan = @import("../expert_plan.zig");
-const expert_io = @import("../expert_io.zig");
+const segment_cache_mod = @import("../text_chat.zig").segment_cache;
+const prompt_tok_cache_mod = @import("../text_chat.zig").prompt_tok_cache;
+const expert_plan = @import("../expert_plan_types.zig");
+const expert_io = @import("../expert_io_types.zig");
 const tensor_core = @import("../tensor/core.zig");
 const bills_machine = @import("../billing/machine.zig");
 const status = @import("../status.zig");
@@ -224,11 +224,15 @@ pub fn loadTrunkCore(io: std.Io, allocator: std.mem.Allocator, args: TrunkCoreAr
 /// onto `config`/`tok`/`xfm`. Shared by serve and offline single-prompt loads.
 pub fn bindTokenizerRuntime(config: *ModelConfig, tok: *Tokenizer, chat_config: *const ChatConfig, xfm: *Trunk) !void {
     config.mergeTokenizerStops(tok);
-    try tok.bindTemplate(chat_config.printedFacts(), config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
+    try tok.bindChatConfig(chat_config, config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
     try tok.enableSegmentCache(segment_cache_mod.default_budget);
     try tok.enablePromptTokCache(prompt_tok_cache_mod.DEFAULT_MAX_TOTAL_BYTES);
     const ban = server_state.activeBanScript();
-    sampler.installSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.samplerInstallSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
+    } else {
+        @import("module_root").scheduler_backend.sampler.installSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
+    }
 }
 
 pub const RuntimeSetupArgs = struct {
@@ -303,6 +307,11 @@ pub fn restoreRoundCostTable(
     model_dir: []const u8,
     xfm: *Trunk,
 ) void {
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.roundCostRestoreTable(allocator, io, config, model_dir, xfm);
+        return;
+    }
+    const round_cost_mod = @import("module_root").scheduler_backend.round_cost;
     var quant_buf: [32]u8 = undefined;
     const quant = std.fmt.bufPrint(&quant_buf, "q{d}g{d}", .{
         config.quant_bits,

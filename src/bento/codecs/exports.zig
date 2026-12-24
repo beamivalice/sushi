@@ -7,6 +7,7 @@ const host = @import("tensor_host");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
+const sink_mod = @import("../core/sink.zig");
 const stages_mod = @import("../core/stages.zig");
 const types = @import("types.zig");
 const sigs = @import("sigs.zig");
@@ -14,7 +15,6 @@ const sigs = @import("sigs.zig");
 const metal_search = @import("metal_search.zig");
 const metal_ops = @import("metal_ops.zig");
 const stq_tensor = @import("stq_tensor.zig");
-const vision_affine = @import("vision_affine.zig");
 const pair_search = @import("pair_search.zig");
 const affine = @import("affine.zig");
 const gptq = @import("gptq.zig");
@@ -25,7 +25,6 @@ const metal = types.metal;
 const ms = types.metal_search;
 const mo = types.metal_ops;
 const stq = types.stq_tensor;
-const vis = types.vision_affine;
 const aff = types.affine;
 const gptq_t = types.gptq;
 const tgt = types.target;
@@ -217,8 +216,8 @@ pub const fns = struct {
         metal_ops.encodeGatherBf16(pass, pipes, src, idx_buf, idx_offset, dst_buf, dst_offset, m);
     }
 
-    pub fn metal_ops_encodeSwiglu(pass: metal.Pass, pipes: mo.Pipelines, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, limit: f32, post_silu_clamp: bool) void {
-        metal_ops.encodeSwiglu(pass, pipes, g_buf, g_offset, u_buf, u_offset, out_buf, out_offset, rows, cols, limit, post_silu_clamp);
+    pub fn metal_ops_encodeSwiglu(pass: metal.Pass, pipes: mo.Pipelines, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, limit: f32) void {
+        metal_ops.encodeSwiglu(pass, pipes, g_buf, g_offset, u_buf, u_offset, out_buf, out_offset, rows, cols, limit);
     }
 
     pub fn metal_ops_encodeSyrkAta(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, a_dtype: mo.DType, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, scale: f32, beta: f32) void {
@@ -267,14 +266,12 @@ pub const fns = struct {
         return stq_tensor.resolveRuleSpec(rule, base_rate, base_dec);
     }
 
-    pub fn stq_tensor_run(allocator: std.mem.Allocator, io: std.Io, opts: stq.Options, report: ?stq.ReportFn, report_ctx: ?*anyopaque) anyerror!stq.Summary {
-        return stq_tensor.run(allocator, io, opts, report, report_ctx);
-    }
-
-    // ── Vision Affine ────────────────────────────────────────────────────────────────────────────────
-
-    pub fn vision_affine_run(a: std.mem.Allocator, io: std.Io, opts: vis.Options) anyerror!vis.Summary {
-        return vision_affine.run(a, io, opts);
+    pub fn stq_tensor_run(allocator: std.mem.Allocator, io: std.Io, opts: stq.Options, cabi_sink: ?sink_mod.CabiSink) anyerror!stq.Summary {
+        var bridge = sink_mod.Bridge{};
+        const local_sink = bridge.bind(cabi_sink);
+        const report: ?stq.ReportFn = if (local_sink) |s| s.write else null;
+        const report_ctx: ?*anyopaque = if (local_sink) |s| s.ctx else null;
+        return stq_tensor.run(allocator, host.io_util.local(io), opts, report, report_ctx);
     }
 
     // ── Affine ───────────────────────────────────────────────────────────────────────────────────────
@@ -327,6 +324,15 @@ pub const fns = struct {
 };
 
 pub fn exportAll() void {
+    comptime {
+        host.unit_call.err_name.assertNoRawErrors(ms.CabiSide);
+        host.unit_call.err_name.assertNoRawErrors(sink_mod.CabiSink);
+        for (std.meta.declarations(fns)) |decl_name| {
+            if (!@hasDecl(sigs.Sigs, decl_name)) {
+                @compileError("bento/codecs/exports: fns." ++ decl_name ++ " missing from codecs/sigs.Sigs");
+            }
+        }
+    }
     host.unit_call.verifySigs(sigs.Sigs, fns);
     host.unit_call.exportAll("sushi_bento_codecs_", fns);
 }

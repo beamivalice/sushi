@@ -2,10 +2,10 @@
 //! from their shards into slabs and gathered as MLX `mxfp4`, one layer at a time.
 const std = @import("std");
 const mlx = @import("../tensor.zig");
-const expert_plan = @import("../expert_plan.zig");
-const stream = @import("../expert_stream.zig");
-const expert_cache = @import("../expert_stream/cache.zig");
-const expert_metrics = @import("../expert_stream/metrics.zig");
+const expert_plan = @import("../expert_plan_types.zig");
+const stream = @import("../expert_stream_types.zig");
+const expert_cache = @import("../expert_stream_types.zig");
+const expert_metrics = @import("../expert_stream_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const model = @import("dsv41_model.zig");
 const w_mod = @import("dsv41_weights.zig");
@@ -61,6 +61,11 @@ pub const Stream = struct {
     pub fn unpin(self: *Stream) void {
         if (self.pinned) |*p| p.prepared.deinit();
         self.pinned = null;
+    }
+
+    pub fn deinit(self: *Stream) void {
+        self.release();
+        self.unpin();
     }
 
     pub fn hook(self: *Stream) w_mod.Experts.Hook {
@@ -753,12 +758,12 @@ pub const StqStream = struct {
         return moe_mod.isTightResidency(self.engine.plan.slots_per_layer, self.engine.geometry.experts);
     }
 
-    fn allResident(ctx: *anyopaque) bool {
+    fn allResident(ctx: *anyopaque) callconv(.c) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.allResident();
     }
 
-    fn layerResident(ctx: *anyopaque, layer: usize) bool {
+    fn layerResident(ctx: *anyopaque, layer: usize) callconv(.c) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.layerResident(@intCast(layer));
     }
@@ -825,9 +830,9 @@ pub const StqStream = struct {
             const use_ws = may_ws and plan_api.choose(@src(), bool, false);
             break :blk try self.engine.prepareDry(@intCast(layer), host, use_ws);
         } else blk: {
-            if (self.engine.prefetcher) |pf| {
+            if (self.engine.prefetcher != null) {
                 self.settles +%= 1;
-                if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped, {d} stale-dropped, {d} detached, {d} fast-hit, {d} joined [{d} parked]) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), pf.jobs_stale_dropped.load(.monotonic), pf.claims_detached_encode.load(.monotonic), pf.claims_fast_hit.load(.monotonic), pf.claims_hit_inflight.load(.monotonic), pf.claims_parked_harvest.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
+                if (self.settles % 4096 == 0) self.engine.logPrefetchStats();
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
             if (self.engine.tryConfirmSpecHit(@intCast(layer), host, map)) return null;

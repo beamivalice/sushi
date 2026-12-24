@@ -6,7 +6,7 @@ const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
-const expert_io = @import("expert_io.zig");
+const expert_io = @import("expert_io_types.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const arch_config = @import("arch/config.zig");
@@ -1117,10 +1117,6 @@ test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, 
     try t.expect(qwen4.longCtxGated());
     try t.expect(qwen4.ssdFirstCapable());
 
-    var step5 = ModelConfig{ .model_type = "step5_vl" };
-    try t.expect(!step5.longCtxGated());
-    if (registry.ofModelType("step5_vl") != null) try t.expect(step5.ssdFirstCapable());
-
     for ([_][]const u8{ "deepseek_v41", "not_a_served_arch" }) |mt| {
         var cfg = ModelConfig{ .model_type = mt };
         try t.expect(!cfg.longCtxGated());
@@ -1341,21 +1337,6 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
             parseConfigFromJson(t.allocator, fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":262144,\"factor\":\"4\"}")),
         );
     }
-    if (comptime @hasField(registry.Tag, "step5")) {
-        // Step-5 admits array `rope_theta`, never string/bool/object.
-        for ([_][]const u8{
-            "{\"model_type\":\"step5_vl\",\"text_config\":{\"rope_theta\":\"10000\"}}",
-            "{\"model_type\":\"step5_vl\",\"text_config\":{\"rope_theta\":true}}",
-            "{\"model_type\":\"step5\",\"rope_theta\":{}}",
-        }) |doc| {
-            try expectError(error.InvalidConfigField, parseConfigFromJson(t.allocator, doc));
-        }
-        const s5_doc = registry.Mod(.step5).step5_config.tiny_oracle_config;
-        var s5 = try parseConfigFromJson(t.allocator, s5_doc);
-        defer s5.deinit(t.allocator);
-        try t.expectEqual(@as(u32, 4), s5.expertLayerCount());
-        try t.expectEqual(@as(?u16, 7), s5.expertGeometry().last_moe_layer_excl);
-    }
 }
 
 test "parseConfigFromJson: an optional field set to null keeps its default; sliding_window null still disables" {
@@ -1495,11 +1476,11 @@ test "the GDN state checkpoint bills four bytes per element at f32 and two at bf
     try t.expectEqual(@as(u64, 36 * (48 * 128 * 128 * 2 + conv)), c.ssmCheckpointBytes());
 }
 
-test "thinking policy launch defaults are model-specific and preserve Step-5 high" {
-    try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
+test "thinking policy launch defaults are model-specific and preserve Mistral 5 high" {
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "mistral5" });
     const saved = effort_mod.shared().think_effort_flag;
     defer effort_mod.shared().think_effort_flag = saved;
-    const s5 = ModelConfig{ .model_type = "step5_vl" };
+    const m5 = ModelConfig{ .model_type = "mistral5" };
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     effort_mod.shared().think_effort_flag = null;
@@ -1510,15 +1491,15 @@ test "thinking policy launch defaults are model-specific and preserve Step-5 hig
     effort_mod.shared().think_effort_flag = .off;
     try testing.expect(!qwen.defaultEnableThinking());
     try testing.expect(!dsv.defaultEnableThinking());
-    try testing.expect(s5.defaultEnableThinking());
+    try testing.expect(m5.defaultEnableThinking());
 }
 
 test "thinking policy: --think binds the models that take it, the rest keep their own default" {
-    try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "mistral5" });
     const saved = effort_mod.shared().think_effort_flag;
     defer effort_mod.shared().think_effort_flag = saved;
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
-    const s5 = ModelConfig{ .model_type = "step5_vl" };
+    const m5 = ModelConfig{ .model_type = "mistral5" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     effort_mod.shared().think_effort_flag = .on;
     // Qwen has no `on` arm, so the flag does not bind it and it keeps its own default.
@@ -1530,8 +1511,8 @@ test "thinking policy: --think binds the models that take it, the rest keep thei
     effort_mod.shared().think_effort_flag = .off;
     try testing.expect(!qwen.defaultEnableThinking());
     try testing.expect(!dsv.defaultEnableThinking());
-    try testing.expect(s5.defaultEnableThinking());
-    try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("step5_vl").?, .off));
+    try testing.expect(m5.defaultEnableThinking());
+    try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("mistral5").?, .off));
     try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("qwen4_exp").?, .minimal));
     // A model loaded on demand never fails its load over the flag.
     effort_mod.shared().think_effort_flag = .on;
@@ -1751,7 +1732,7 @@ test "only an architecture with serve defaults carries its own default context a
     // A checkpoint whose window is shorter caps the default.
     const short = ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 262_144, .serve_defaults = defaults };
     try testing.expectEqual(@as(u32, 262_144), short.defaultContext());
-    for ([_][]const u8{ "qwen4_exp", "step5_vl", "" }) |arch| {
+    for ([_][]const u8{ "qwen4_exp", "mistral5", "" }) |arch| {
         const other = ModelConfig{ .model_type = arch, .max_position_embeddings = 1_048_576 };
         try testing.expectEqual(@as(u32, 0), other.defaultContext());
         try testing.expectEqual(@as(u32, 0), other.defaultMaxTokens());
@@ -1849,11 +1830,11 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     try mlx.requireGpu();
     const a = testing.allocator;
     const was_enabled = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_enabled);
     }
     const s = mlx.engine.stream();
@@ -2146,66 +2127,6 @@ test "a pair-major pack is refused by name by an architecture that reads only th
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         try expectError(error.TrellisTileOrderUnsupported, parseConfig(io, testing.allocator, buf[0..n]));
-    }
-}
-
-test "step5 parseConfig refuses pack-order and mismatched tile orders and accepts pair_major" {
-    if (comptime !@hasField(registry.Tag, "step5")) return error.SkipZigTest;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const base = registry.Mod(.step5).step5_config.tiny_oracle_config;
-    const prefix = base[0 .. base.len - 1];
-
-    // 1. Pack-order expert_quant + pack-order `.trellis` index -> TrellisTileOrderUnsupported (reads_pack_order = false).
-    // 2. Pair-major expert_quant + pack-order `.trellis` index -> TrellisTileOrderMismatch.
-    // 3. Pair-major expert_quant + pair-major `.trellis_pm` index -> succeeds with `.trellis_k4` + `.pair_major`.
-    const Case = struct {
-        eq: []const u8,
-        leaf: []const u8,
-        want_err: ?anyerror,
-    };
-    const cases = [_]Case{
-        .{
-            .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pack\"}",
-            .leaf = "trellis",
-            .want_err = error.TrellisTileOrderUnsupported,
-        },
-        .{
-            .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\"}",
-            .leaf = "trellis",
-            .want_err = error.TrellisTileOrderMismatch,
-        },
-        .{
-            .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\"}",
-            .leaf = "trellis_pm",
-            .want_err = null,
-        },
-    };
-    for (cases) |c| {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const cfg_doc = try std.mem.concat(testing.allocator, u8, &.{ prefix, c.eq, "}" });
-        defer testing.allocator.free(cfg_doc);
-        var index: std.ArrayList(u8) = .empty;
-        defer index.deinit(testing.allocator);
-        try index.appendSlice(testing.allocator, "{\"weight_map\":{");
-        var first = true;
-        for (3..7) |layer| for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ c.leaf, "suh", "svh" }) |leaf| {
-            try index.print(testing.allocator, "{s}\"model.layers.{d}.mlp.switch_mlp.{s}_proj.g0.{s}\":\"model.safetensors\"", .{ if (first) "" else ",", layer, proj, leaf });
-            first = false;
-        };
-        try index.appendSlice(testing.allocator, "}}");
-        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
-        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_doc });
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const n = try tmp.dir.realPath(io, &buf);
-        if (c.want_err) |e| {
-            try expectError(e, parseConfig(io, testing.allocator, buf[0..n]));
-        } else {
-            var got = try parseConfig(io, testing.allocator, buf[0..n]);
-            defer got.deinit(testing.allocator);
-            try testing.expectEqual(@import("expert_quant.zig").Layout.trellis_k4, got.expert_layout);
-            try testing.expectEqual(@as(@TypeOf(got.expert_tile_order), .pair_major), got.expert_tile_order);
-        }
     }
 }
 
@@ -2505,13 +2426,6 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 2.00), qw.expertCacheBias());
     }
-    if (registry.ofModelType("step5_vl") != null) {
-        const s5: ModelConfig = .{ .model_type = "step5_vl", .expert_layout = .bf16_split };
-        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
-        try t.expectEqual(@as(f32, 0.15), s5.effectiveExpertCacheBias());
-        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .max };
-        try t.expectEqual(@as(f32, 1.00), s5.effectiveExpertCacheBias());
-    }
     // Every active preset (`low|medium|high|max`) on auto-calibrating arches (`dsv41` STQ, `qwen4`, `mistral5`)
     // produces a strictly negative tagged layout key (`-bias`) mathematically disjoint from every legal raw float
     // in `[0, 2]` (including both `M` and `nextAfter(M, +inf)`); legacy `"auto"` aliases to `.medium`;
@@ -2577,8 +2491,8 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         model_settings_mod.shared().expert_cache_bias_flag = .{ .raw = 0.15 };
         const raw_k = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
         defer t.allocator.free(raw_k);
-        // v2 namespace isolates upgraded Mistral 5 loads from legacy v1 entries that mixed exact and biased runs.
-        try t.expect(std.mem.startsWith(u8, raw_k, "mistral5-gdp-dsa-v2-"));
+        // Biased keys also need the INT8 KV namespace.
+        try t.expect(std.mem.startsWith(u8, raw_k, "mistral5-gdp-dsa-v3-"));
         try t.expect(std.mem.indexOf(u8, raw_k, "v1") == null);
         var auto_keys: [4][]u8 = undefined;
         var built: usize = 0;
@@ -2783,11 +2697,11 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
     try mlx.requireGpu();
     const alloc = t.allocator;
     const was_en = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_en);
     }
     const s = mlx.engine.stream();
@@ -3049,11 +2963,11 @@ test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of sh
     //    region even while a permanent tensor loaded from the same shard stays resident in WeightArena.
     try mlx.requireGpu();
     const was_en = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_en);
     }
     const s = mlx.engine.stream();

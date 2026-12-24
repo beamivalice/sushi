@@ -105,10 +105,7 @@ pub const SharedProjKind = enum { qmatmul, mtp_rows, verify_rows };
 
 /// The encoder's view of the projections a forward runs: `record(ctx, w, x)` before each `x @ w` that goes
 /// through `Trunk.qmatmul`, with `w` the loaded weight handle. Null outside the encoder.
-pub const LinearTap = struct {
-    ctx: *anyopaque,
-    record: *const fn (ctx: *anyopaque, w: mlx.mlx_array, x: mlx.mlx_array) void,
-};
+pub const LinearTap = @import("kernel_cells.zig").LinearTap;
 
 pub fn sharedGateRowsEligibleFor(widths: []const c_int, max_rows: c_int) bool {
     if (widths.len < 2 or widths.len > max_rows) return false;

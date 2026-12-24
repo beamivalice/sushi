@@ -4,7 +4,8 @@
 //! The app edits the file; the server owns applying it. A malformed file is
 //! logged and treated as empty: a settings typo must never stop a load.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
+const expert_cache_bias = @import("expert_cache_bias.zig");
 const io_util = @import("io_util.zig");
 const kv_quant = @import("kv_quant_config.zig");
 const log = @import("log.zig");
@@ -14,7 +15,7 @@ const setting_source = @import("setting_source.zig");
 const settings_schema = @import("settings_schema.zig");
 const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -42,140 +43,14 @@ pub const board_max_turns_min = settings_schema.board_max_turns_min;
 pub const board_max_turns_max = settings_schema.board_max_turns_max;
 pub const board_access_choices = settings_schema.board_access_choices;
 pub const default_board_access = settings_schema.default_board_access;
-pub const SsdPrefetchMode = union(enum) { pct: u8, auto };
-
-/// Cross-model `--expert-cache-bias` preset names; each arch maps them to native router score units.
-pub const CacheBiasPreset = enum {
-    off,
-    low,
-    medium,
-    high,
-    max,
-    /// Starts at `medium` and adapts the target mean from observed decode-width cache hit rates.
-    auto,
-
-    pub const choices = settings_schema.cache_bias_choices;
-
-    pub fn parse(raw: []const u8) ?CacheBiasPreset {
-        if (std.mem.eql(u8, raw, "off")) return .off;
-        if (std.mem.eql(u8, raw, "low")) return .low;
-        if (std.mem.eql(u8, raw, "medium")) return .medium;
-        if (std.mem.eql(u8, raw, "high")) return .high;
-        if (std.mem.eql(u8, raw, "max")) return .max;
-        if (std.mem.eql(u8, raw, "auto")) return .auto;
-        return null;
-    }
-
-    pub fn wireName(self: CacheBiasPreset) []const u8 {
-        return @tagName(self);
-    }
-};
-
-/// Native router-unit penalties for each named cache-bias preset on one architecture.
-pub const CacheBiasScale = struct {
-    low: f32,
-    medium: f32,
-    high: f32,
-    max: f32,
-
-    pub fn resolve(self: CacheBiasScale, preset: CacheBiasPreset) f32 {
-        return switch (preset) {
-            .off => 0,
-            .low => self.low,
-            .medium => self.medium,
-            .high => self.high,
-            .max => self.max,
-            // `auto` starts at the medium target and walks it from live outcomes.
-            .auto => self.medium,
-        };
-    }
-};
-
-/// A user-configured `--expert-cache-bias` / `expert_cache_bias`: either a named cross-model preset
-/// (`off|low|medium|high|max|auto`) or an explicit raw router penalty
-/// (`0..2`, stored as f64 to avoid f32->f64 JSON drift).
-pub const ExpertCacheBias = union(enum) {
-    preset: CacheBiasPreset,
-    raw: f64,
-
-    pub const off: ExpertCacheBias = .{ .preset = .off };
-
-    pub fn isActive(self: ExpertCacheBias) bool {
-        return switch (self) {
-            .preset => |p| p != .off,
-            .raw => |r| r > 0,
-        };
-    }
-
-    pub fn resolve(self: ExpertCacheBias, scale: ?CacheBiasScale) f32 {
-        return switch (self) {
-            .preset => |p| if (p == .off) 0 else if (scale) |s| s.resolve(p) else 0,
-            .raw => |r| if (r > 0) @floatCast(r) else 0,
-        };
-    }
-
-    pub fn parse(raw_str: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
-        if (CacheBiasPreset.parse(raw_str)) |p| return .{ .preset = p };
-        const value = std.fmt.parseFloat(f64, raw_str) catch return error.InvalidCacheBias;
-        if (!std.math.isFinite(value) or value < 0 or value > expert_cache_bias_max) return error.InvalidCacheBias;
-        if (value == 0) return .off;
-        return .{ .raw = value };
-    }
-
-    pub fn fromJsonValue(v: std.json.Value) ?ExpertCacheBias {
-        return switch (v) {
-            .string => |s| if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
-            .integer => |i| blk: {
-                const f: f64 = @floatFromInt(i);
-                if (f < 0 or f > expert_cache_bias_max) break :blk null;
-                break :blk if (i == 0) .off else .{ .raw = f };
-            },
-            .float => |f| if (std.math.isFinite(f) and f >= 0 and f <= expert_cache_bias_max)
-                (if (f == 0) .off else .{ .raw = f })
-            else
-                null,
-            else => null,
-        };
-    }
-
-    pub fn toJsonValue(self: ExpertCacheBias) std.json.Value {
-        return switch (self) {
-            .preset => |p| .{ .string = p.wireName() },
-            .raw => |r| if (r <= 0)
-                .{ .string = "off" }
-            else if (@floor(r) == r and r <= expert_cache_bias_max)
-                .{ .integer = @intFromFloat(r) }
-            else
-                .{ .float = r },
-        };
-    }
-
-    pub fn formatLabel(self: ExpertCacheBias, buf: []u8) []const u8 {
-        return switch (self) {
-            .preset => |p| p.wireName(),
-            .raw => |r| std.fmt.bufPrint(buf, "{d}", .{r}) catch "0",
-        };
-    }
-
-    pub fn presetName(self: ExpertCacheBias) ?[]const u8 {
-        return switch (self) {
-            .preset => |p| p.wireName(),
-            .raw => null,
-        };
-    }
-};
+pub const SsdPrefetchMode = runtime_cells.SsdPrefetchMode;
+pub const CacheBiasPreset = expert_cache_bias.CacheBiasPreset;
+pub const CacheBiasScale = expert_cache_bias.CacheBiasScale;
+pub const ExpertCacheBias = expert_cache_bias.ExpertCacheBias;
 
 /// `--expert-cache-bias <level|n>`; null = not given. It outranks a model's `expert_cache_bias`.
-pub const SharedState = struct {
-    expert_cache_bias_flag: ?ExpertCacheBias = null,
-    /// `--preserve-thinking on|off`; null = not given.
-    preserve_thinking_flag: ?bool = null,
-    /// `--vision` (true) / `--no-vision` (false); null = neither given.
-    vision_flag: ?bool = null,
-    write_mu: std.Io.Mutex = .init,
-    launch_locks: LaunchLocks = .{},
-};
-pub const state_cell = shared_cell.Shared(SharedState, "model_settings_state", .{});
+pub const SharedState = runtime_cells.ModelSettingsState;
+pub const state_cell = runtime_cells.model_settings_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -906,7 +781,7 @@ pub const Fit = struct {
     head_streams: bool = true,
     /// The pack's experts are STQ, the only stream with an expert prefetcher.
     stq_experts: bool = true,
-    /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`). It keeps no KV cache either.
+    /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`).
     prefetch: bool = false,
     engram_geometry: @import("engram_store_types.zig").CacheGeometry = .{},
     has_engram: bool = false,
@@ -1006,7 +881,7 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
     }
     if (eql(u8, key, "vision")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
-    if (eql(u8, key, "kv_quant")) return if (special) "This model keeps no KV cache to quantize." else null;
+    if (eql(u8, key, "kv_quant")) return if (special and fit.kv_choices.len == 0) "This model keeps no KV cache to quantize." else null;
     if (eql(u8, key, "mtp")) {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";
         if (!fit.mtp_head) return "This pack ships no MTP head.";
@@ -1693,6 +1568,7 @@ pub fn modelObject(self: *const Settings, model_path: []const u8) ?std.json.Obje
 /// The family's effort table as the file holds it, checked as a load checks it: a bad field or a default left
 /// unoffered is skipped, each with a log line when `log_problems`.
 pub fn effortEdits(file: *const Settings, f: effort.Family, log_problems: bool) effort.Edits {
+    if (!effort.isRegistered(f)) return .{};
     const p = file.parsed orelse return .{};
     if (p.value != .object) return .{};
     var buf: [64]u8 = undefined;
@@ -1706,6 +1582,7 @@ pub fn effortEdits(file: *const Settings, f: effort.Family, log_problems: bool) 
 /// Publishes every family's table from the file: what a start serves until a settings save replaces it.
 pub fn publishEffortTables(file: *const Settings) void {
     for (effort.families) |f| {
+        if (!effort.isRegistered(f)) continue;
         const e = effortEdits(file, f, true);
         effort.publish(f, e);
         if (!std.meta.eql(e, effort.Edits{})) log.info("[effort] {s}: table from model-settings.json\n", .{@tagName(f)});
@@ -1727,22 +1604,7 @@ pub fn loadEffortTables(alloc: std.mem.Allocator, io: std.Io) void {
 }
 
 /// A launch flag that pins a key: set by `main.zig` once the arguments are parsed, read by the settings API.
-pub const Lock = struct {
-    set: bool = false,
-    buf: [std.fs.max_path_bytes]u8 = undefined,
-    len: u16 = 0,
-
-    pub fn pin(self: *Lock, comptime fmt: []const u8, args: anytype) void {
-        self.set = true;
-        var w: std.Io.Writer = .fixed(&self.buf);
-        w.print(fmt, args) catch {};
-        self.len = @intCast(w.end);
-    }
-
-    pub fn text(self: *const Lock) []const u8 {
-        return self.buf[0..self.len];
-    }
-};
+pub const Lock = runtime_cells.LaunchLock;
 
 /// A byte count in the launch flag's own size syntax (`512MB`), so it reads back as typed.
 pub fn sizeText(buf: []u8, bytes: u64) []const u8 {
@@ -1752,35 +1614,14 @@ pub fn sizeText(buf: []u8, bytes: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}B", .{bytes}) catch "";
 }
 
-pub const LaunchLocks = struct {
-    models: [model_keys.len]Lock = @splat(.{}),
-    models_dir: Lock = .{},
-    prefix_cache_disk_gb: Lock = .{},
-    prefix_cache_mem_gb: Lock = .{},
-    update_check: Lock = .{},
-    pack_update_check: Lock = .{},
-    skip_mem_preflight: Lock = .{},
-    port: Lock = .{},
-    mcp_port: Lock = .{},
-    wired_margin_gib: Lock = .{},
-    continue_after_thought: Lock = .{},
-    max_concurrent: Lock = .{},
-    hf_cache: Lock = .{},
-    ban_script: Lock = .{},
-    kv_offload: Lock = .{},
-    kv_offload_dir: Lock = .{},
-    fast_model: Lock = .{},
-    mcp_root: Lock = .{},
+pub const LaunchLocks = runtime_cells.ModelSettingsLaunchLocks;
 
-    pub fn model(self: *const LaunchLocks, name: []const u8) ?*const Lock {
-        for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
-        return null;
+comptime {
+    std.debug.assert(model_keys.len == runtime_cells.model_settings_model_key_names.len);
+    for (model_keys, runtime_cells.model_settings_model_key_names) |k, name| {
+        std.debug.assert(std.mem.eql(u8, k.name, name));
     }
-
-    pub fn modelMut(self: *LaunchLocks, comptime name: []const u8) *Lock {
-        return &self.models[comptime settings_schema.modelKeyIndex(name)];
-    }
-};
+}
 
 test "model_settings: the editor accepts exactly the values the loader applies" {
     const t = std.testing;
@@ -1973,7 +1814,7 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
 test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose experts stream" {
     const t = std.testing;
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .cache_bias = true, .streams_experts = true, .has_vision = true };
-    try t.expect(applies("expert_cache_bias", .{ .arch = "step5_vl", .cache_bias = true, .streams_experts = true, .has_vision = true }));
+    try t.expect(applies("expert_cache_bias", .{ .arch = "mistral5", .cache_bias = true, .streams_experts = true, .has_vision = true }));
     try t.expect(applies("expert_cache_bias", dsv));
     var bf16_qwen = Fit{ .arch = "qwen4_moe", .cache_bias = true, .stq_experts = false, .streams_experts = true, .has_vision = true };
     try t.expect(applies("expert_cache_bias", bf16_qwen));
@@ -1987,18 +1828,18 @@ test "model_settings: expert_cache_bias shows only for a pack whose router favou
     const plain: Fit = .{ .arch = "plain_moe", .streams_experts = true, .has_vision = false };
     try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", plain).?);
 
-    // `auto` is rejected on models with `cache_bias = true, cache_bias_auto = false` (Step-5)
+    // `auto` is rejected on models with `cache_bias = true, cache_bias_auto = false`
     // and accepted on models with `cache_bias_auto = true`.
-    const step5_fit: Fit = .{ .arch = "step5_vl", .cache_bias = true, .cache_bias_auto = false, .streams_experts = true, .has_vision = true };
+    const fixed_bias_fit: Fit = .{ .arch = "fixed_bias_arch", .cache_bias = true, .cache_bias_auto = false, .streams_experts = true, .has_vision = true };
     const dsv_auto: Fit = .{ .arch = "deepseek_v41", .cache_bias = true, .cache_bias_auto = true, .streams_experts = true, .has_vision = true };
-    try t.expect(!choiceAllowed("expert_cache_bias", "auto", step5_fit));
-    try t.expect(choiceAllowed("expert_cache_bias", "medium", step5_fit));
+    try t.expect(!choiceAllowed("expert_cache_bias", "auto", fixed_bias_fit));
+    try t.expect(choiceAllowed("expert_cache_bias", "medium", fixed_bias_fit));
     try t.expect(choiceAllowed("expert_cache_bias", "auto", dsv_auto));
     var ref_buf: [192]u8 = undefined;
-    const ref_step5 = refuseEdits(step5_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
-    try t.expectEqualStrings("expert_cache_bias", ref_step5.key);
-    try t.expectEqualStrings("This model's cache bias has no adaptive controller.", ref_step5.why);
-    try t.expect(refuseEdits(step5_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &ref_buf) == null);
+    const ref_fixed = refuseEdits(fixed_bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
+    try t.expectEqualStrings("expert_cache_bias", ref_fixed.key);
+    try t.expectEqualStrings("This model's cache bias has no adaptive controller.", ref_fixed.why);
+    try t.expect(refuseEdits(fixed_bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &ref_buf) == null);
     try t.expect(refuseEdits(dsv_auto, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf) == null);
 }
 
@@ -2409,7 +2250,7 @@ test "model_settings: yarn_factor is 1 (or off/native), 2, or 4 in either spelli
     try expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
 
     const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true };
-    const other: Fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false };
+    const other: Fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = false, .reads_yarn = false };
     try t.expect(applies("yarn_factor", qwen));
     try t.expect(!applies("yarn_factor", other));
     try t.expect(limit("yarn_factor", other).disabled);

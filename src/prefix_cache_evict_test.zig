@@ -834,7 +834,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     try testing.expect(hc.last_restored_entry_id != 0);
 
     const Never = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             _ = ctx;
             return false;
         }
@@ -910,7 +910,7 @@ test "a trivial share of a whole session is a LIEN, and the admission pass gets 
 
     // ...so the admission pass reclaims it, and reclaims real bytes.
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -953,7 +953,7 @@ test "a PROPORTIONATE share still restores, and is still protected" {
     try t.expect(hc.last_restored_entry_id != 0);
 
     const Never = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             _ = ctx;
             return false;
         }
@@ -1037,7 +1037,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
 
     // The admission pass takes the decoy first, then the entry that delivered nothing.
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -1171,7 +1171,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
 
     // ...and the admission pass gets real bytes back for it.
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -1226,7 +1226,7 @@ test "the admission pass weighs an eviction after the GPU work still reading the
     src_live = false;
 
     const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
+        fn call(ctx: ?*anyopaque) callconv(.c) bool {
             const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
             return cache.entryCount() == 0;
         }
@@ -1517,8 +1517,8 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
 
     // Arm A: the move.
     {
-        pc.restore_move_override = true;
-        defer pc.restore_move_override = null;
+        pc.shared().restore_move_override = true;
+        defer pc.shared().restore_move_override = null;
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
         hc.ssd_first = true;
         defer hc.deinit();
@@ -1553,8 +1553,8 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
 
     // Arm B: the refcount share, same bytes by a different buffer.
     {
-        pc.restore_move_override = false;
-        defer pc.restore_move_override = null;
+        pc.shared().restore_move_override = false;
+        defer pc.shared().restore_move_override = null;
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
         hc.ssd_first = true;
         defer hc.deinit();
@@ -1613,8 +1613,8 @@ test "restore by move ON DEMAND: a share that does not fit is taken over, off SS
     // The admission pass converts a restored share, whole or partial, into a checkout; a second call declines.
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1655,8 +1655,8 @@ test "restore by move: a prompt that is exactly the entry, a full reuse, is take
     // Continuing a cut reply resends the entry's tokens: the slot re-forwards the last one from below the share.
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     for ([_]bool{ true, false }) |ssd_first| {
@@ -1681,8 +1681,8 @@ test "restore by move: a partial take refused before it donates leaves no cut, s
     // The refused take's keep stayed on the entry and cut the next, whole, take's record to the old share.
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1711,8 +1711,8 @@ test "restore by move: a partial take refused before it donates leaves no cut, s
 test "restore by move: a partial-prefix hit keeps the refcount-share" {
     // A prompt that diverges from the entry makes no replace promise: its commit lands as a new entry.
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [600]u32 = undefined;
@@ -1738,8 +1738,8 @@ test "restore by move: a refusal BEFORE the append hands the entry back INTACT" 
     // `finishSlot` dropped the checked-out entry. The checkout is a promise, not a transfer:
     // a slot that ends before the donate hands the entry back as it was.
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1786,8 +1786,8 @@ test "restore by move: a refusal BEFORE the append hands the entry back INTACT" 
 test "restore by move: a slot that ends without committing DROPS its checked-out entry" {
     // The bytes die with the slot; `finishSlot` releases unconditionally. `testing.allocator` is the free-once bar.
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1822,8 +1822,8 @@ test "restore by move: a slot that ends without committing DROPS its checked-out
 test "restore by move ON DEMAND: a partial share taken over keeps the shared prefix, and the turn's commit replaces it" {
     // A long conversation's next turn re-renders the last reply's tail, so its prompt shares only part of the entry (#109).
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1846,6 +1846,7 @@ test "restore by move ON DEMAND: a partial share taken over keeps the shared pre
     try testing.expectEqual(@as(usize, 500), hc.entries.items[0].tokens.len);
     try testWriteCacheLayer(&slot, s, 0, 500, 108);
 
+    hc.commit_slot = 42;
     _ = try hc.commit(&slot, &prompt, false);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const e = &hc.entries.items[0];
@@ -1860,8 +1861,8 @@ test "restore by move ON DEMAND: a partial share taken over keeps the shared pre
 test "restore by move: a donation frees the record's MTP history, which nothing reads once the slot owns the entry" {
     // The slot restored its own from it; the turn's commit brings a new one or the slot's release drops the record.
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1899,8 +1900,8 @@ test "restore by move: a donation frees the record's MTP history, which nothing 
 test "restore by move: a commit RECLAIMS the checked-out entry with the grown buffers" {
     // The happy path: the replace arm installs the grown snapshot and clears the mark.
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1918,6 +1919,7 @@ test "restore by move: a commit RECLAIMS the checked-out entry with the grown bu
     try testing.expect(hc.entries.items[0].checkout != null);
     try testWriteCacheLayer(&slot, s, 0, 600, 8);
 
+    hc.commit_slot = 42;
     _ = try hc.commit(&slot, &prompt, false);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const e = &hc.entries.items[0];
@@ -1937,8 +1939,8 @@ test "restore by move: a commit RECLAIMS the checked-out entry with the grown bu
 test "restore by move: a checked-out entry is invisible to a second slot, to eviction and to the published residency" {
     // Its snapshot is empty: invisible to a second slot, to eviction and to the guard.
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
@@ -1977,7 +1979,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
 
     // Eviction cannot take it.
     const Never = struct {
-        fn fits(_: ?*anyopaque) bool {
+        fn fits(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
     };
@@ -2228,7 +2230,7 @@ test "HotPrefixCache: entries evicted to admit a prefill are hot-tier evictions"
     defer cache.deinit();
     try appendCounterStubs(&cache);
     const Never = struct {
-        fn call(_: ?*anyopaque) bool {
+        fn call(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
     };
@@ -2328,8 +2330,8 @@ test "a donated checkout names the bytes its slot now holds; a share names none"
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
     var prompt: [608]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast(i + 7);
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     hc.ssd_first = true;
     defer hc.deinit();
@@ -2695,8 +2697,8 @@ test "HotPrefixCache: releaseSessions skips live protect_ids and filters own by 
 test "interleaved prefills: a second restore bumping last_used does not break evictLruToAdmit, checkoutRestored, or dropLastRestored" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
@@ -2738,7 +2740,7 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
     // Prefiller 1 restores its saved record and runs eviction: A must stay protected despite its bumped last_used!
     hc.setLastRestored(saved1);
     const Never = struct {
-        fn call(_: ?*anyopaque) bool {
+        fn call(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
     };
@@ -2789,8 +2791,8 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
 test "interleaved prefills: dropLastRestored skips an entry checked out by another slot" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
@@ -2827,8 +2829,8 @@ test "interleaved prefills: dropLastRestored skips an entry checked out by anoth
 test "interleaved prefills: replacing or trimming an entry invalidates stale Restored checkout and drop" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
@@ -3052,9 +3054,9 @@ test "R2P-05: retainNewEntry does not shed incoming checkpoints before declineIn
     try mlx.requireGpu();
     const io = testing.io;
     const s = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

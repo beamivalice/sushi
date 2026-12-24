@@ -2,19 +2,18 @@
 # sushi-test: tier=lib
 # Sourced by tests/lib/boot.sh and tests/run.sh: the model keys and the flag set of each shared boot.
 
-# model key (qwen4, dsv41, step5, mistral5) from a key or a config.json model_type; fails on anything else
+# model key (qwen4, dsv41, mistral5) from a key or a config.json model_type; fails on anything else
 sushi_model_key() {
     case "${1:-}" in
         qwen4 | qwen4_exp) echo qwen4 ;;
         dsv41 | deepseek_v41) echo dsv41 ;;
-        step5 | step5_vl) echo step5 ;;
         mistral5 | mistral_large5) echo mistral5 ;;
         *) return 1 ;;
     esac
 }
 
 # Flags of a profile for a model, one line. A streamed DeepSeek never batches, so it serves one slot.
-# Only qwen4 carries an MTP head to pin; Step-5's slots are held to its load's row fit.
+# Only qwen4 carries an MTP head to pin.
 sushi_profile_flags() {
     local profile="${1:?sushi_profile_flags <api|exact|ram|knobs> <model>}" model
     model=$(sushi_model_key "${2:-}") || { echo "sushi_profile_flags: unknown model '${2:-}'" >&2; return 1; }

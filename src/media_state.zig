@@ -7,7 +7,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 
 /// Most image decodes that run at once, and so most decoded images the host holds for one request.
 pub const decode_workers: usize = 8;
@@ -67,10 +67,10 @@ pub const MediaFault = struct {
 
 pub const MediaRefusal = MediaFault;
 
-pub const VisionEncodeAvailableFn = *const fn (config: *const model_mod.ModelConfig) u64;
-pub const VisionImageDecodeFn = *const fn (allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat_mod.ImageData;
-pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) u64;
-pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize, available: u64) ?MediaRefusal;
+pub const VisionEncodeAvailableFn = *const fn (config: *const model_mod.ModelConfig) callconv(.c) u64;
+pub const VisionImageDecodeFn = *const fn (allocator: *const std.mem.Allocator, encoded_ptr: [*]const u8, encoded_len: usize, config: *const model_mod.ModelConfig, out: *chat_mod.ImageData) callconv(.c) bool;
+pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, images_ptr: [*]const chat_mod.ImageData, images_len: usize, videos_ptr: [*]const chat_mod.VideoData, videos_len: usize, rows: usize) callconv(.c) u64;
+pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images_ptr: [*]const chat_mod.ImageData, images_len: usize, videos_ptr: [*]const chat_mod.VideoData, videos_len: usize, rows: usize, available: u64, out: *MediaRefusal) callconv(.c) bool;
 
 /// Multimodal image decode and vision encode budget/fit hooks.
 pub const VisionHooks = struct {
@@ -86,6 +86,62 @@ pub const VisionHooks = struct {
             .encode_bill = self.encode_bill orelse defaults.encode_bill,
             .fit_fault = self.fit_fault orelse defaults.fit_fault,
         };
+    }
+
+    pub fn wrapEncodeAvailable(comptime f: fn (*const model_mod.ModelConfig) u64) VisionEncodeAvailableFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig) callconv(.c) u64 {
+                return f(config);
+            }
+        }.call;
+    }
+
+    pub fn wrapImageDecode(comptime f: fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat_mod.ImageData) VisionImageDecodeFn {
+        return struct {
+            fn call(allocator: *const std.mem.Allocator, encoded_ptr: [*]const u8, encoded_len: usize, config: *const model_mod.ModelConfig, out: *chat_mod.ImageData) callconv(.c) bool {
+                if (f(allocator.*, encoded_ptr[0..encoded_len], config)) |img| {
+                    out.* = img;
+                    return true;
+                }
+                return false;
+            }
+        }.call;
+    }
+
+    pub fn wrapEncodeBill(comptime f: fn (*const model_mod.ModelConfig, []const chat_mod.ImageData, []const chat_mod.VideoData, usize) u64) VisionEncodeBillFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, images_ptr: [*]const chat_mod.ImageData, images_len: usize, videos_ptr: [*]const chat_mod.VideoData, videos_len: usize, rows: usize) callconv(.c) u64 {
+                return f(config, images_ptr[0..images_len], videos_ptr[0..videos_len], rows);
+            }
+        }.call;
+    }
+
+    pub fn wrapFitFault(comptime f: fn (*const model_mod.ModelConfig, []const chat_mod.ImageData, []const chat_mod.VideoData, usize, u64) ?MediaRefusal) VisionFitFaultFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, images_ptr: [*]const chat_mod.ImageData, images_len: usize, videos_ptr: [*]const chat_mod.VideoData, videos_len: usize, rows: usize, available: u64, out: *MediaRefusal) callconv(.c) bool {
+                if (f(config, images_ptr[0..images_len], videos_ptr[0..videos_len], rows, available)) |fault| {
+                    out.* = fault;
+                    return true;
+                }
+                return false;
+            }
+        }.call;
+    }
+
+    pub inline fn callImageDecode(f: VisionImageDecodeFn, allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat_mod.ImageData {
+        var out: chat_mod.ImageData = undefined;
+        if (!f(&allocator, encoded.ptr, encoded.len, config, &out)) return null;
+        return out;
+    }
+
+    pub inline fn callEncodeBill(f: VisionEncodeBillFn, config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) u64 {
+        return f(config, images.ptr, images.len, videos.ptr, videos.len, rows);
+    }
+
+    pub inline fn callFitFault(f: VisionFitFaultFn, config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize, available: u64) ?MediaRefusal {
+        var out: MediaRefusal = undefined;
+        if (!f(config, images.ptr, images.len, videos.ptr, videos.len, rows, available, &out)) return null;
+        return out;
     }
 };
 

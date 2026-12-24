@@ -9,7 +9,7 @@ const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
 const spec_types = @import("spec_types.zig");
 const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
@@ -29,7 +29,7 @@ const streaming_budget = @import("billing/budget.zig");
 const model_settings = @import("model_settings.zig");
 const loop_spec = @import("loop_spec.zig");
 const loop_catalog = @import("loop_catalog.zig");
-const host_call = @import("host_call.zig");
+const host_call = @import("host_http_call.zig");
 const metrics = @import("status.zig");
 const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
@@ -47,7 +47,7 @@ const testing = std.testing;
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");
 const json_text = @import("text/json_text.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
 const request_admission = @import("request_admission.zig");
@@ -449,7 +449,7 @@ const ModelRowSnapshot = union(enum) {
     /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
     /// Caller holds `registry.mutex`.
     fn capture(arena: std.mem.Allocator, entry: *LoadedModel) !ModelRowSnapshot {
-        const tp = @import("tp.zig");
+        const tp = @import("tp_types.zig");
         const tp_lost = tp.isLost() and !tp.leaving();
         if (!tp_lost and entry.state == .ready and entry.config != null and entry.chat_config != null) {
             const config = entry.config.?;
@@ -1025,13 +1025,13 @@ fn estimateForPreview(
             });
             const conc = @max(cfg.max_concurrent, 1);
             const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.shared().global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
-            const is_streamed_preview = @import("expert_plan.zig").expertStreamingEngaged(supports_streaming, cfg.expertStreamingRequired(), budget.bytes);
+            const is_streamed_preview = @import("expert_plan_types.zig").expertStreamingEngaged(supports_streaming, cfg.expertStreamingRequired(), budget.bytes);
             cfg.stream_mtp_head = if (mtp_choice.on) blk_mtp: {
                 const ships = arch_serve.shipsHead(io, allocator, cfg, path) orelse sm.has_mtp;
                 if (!ships) break :blk_mtp false;
                 if (is_streamed_preview) {
                     const geometry = cfg.expertGeometry();
-                    const layout = @import("expert_plan.zig").quant.streamingLayoutOfDirRange(allocator, io, cfg.model_type, path, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch break :blk_mtp false;
+                    const layout = @import("expert_plan_types.zig").quant.streamingLayoutOfDirRange(allocator, io, cfg.model_type, path, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch break :blk_mtp false;
                     if (!@import("model_load/settings.zig").headLayoutSupported(cfg, layout)) break :blk_mtp false;
                 }
                 break :blk_mtp true;
@@ -1787,7 +1787,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(settings_json);
     const update_json = try host_call.updatePropsJson(allocator);
     defer allocator.free(update_json);
-    const fallbacks_json = try templateFallbacksPropsJson(allocator, chat_mod.shared().template_fallbacks.load(.monotonic));
+    const fallbacks_json = try templateFallbacksPropsJson(allocator, chat_mod.templateFallbacks());
     defer allocator.free(fallbacks_json);
     const revision_json = try packRevisionJson(allocator, config);
     defer allocator.free(revision_json);
@@ -2785,20 +2785,11 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
         const ds_pack = try Helper.makePack("ds-pack", tmp.dir, "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
         try t.expect(estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
     }
-
-    if (comptime @hasField(arch_reg.Tag, "step5")) {
-        // 6. step5_vl: always on_ledger = true, including with empty arch_hint fallback.
-        case_name = "step5-default";
-        const s5_pack = try Helper.makePack("s5-pack", tmp.dir, "{\"model_type\":\"step5_vl\",\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":256}}", null, &pbuf);
-        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "step5_vl", true).on_ledger);
-        case_name = "step5-empty-hint";
-        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "", true).on_ledger);
-    }
 }
 
 test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
-    if (comptime !@hasField(@import("arch/meta.zig").Tag, "step5")) {
-        test_note.notePartSkipped("step5: not in this build (-Darchs)");
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "dsv41")) {
+        test_note.notePartSkipped("dsv41: not in this build (-Darchs)");
         return error.SkipZigTest;
     }
     try test_note.needArchs(&.{"qwen4"});
@@ -2806,14 +2797,14 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try tmp.dir.createDirPath(t.io, "step5");
+    try tmp.dir.createDirPath(t.io, "dsv41");
     try tmp.dir.writeFile(t.io, .{
-        .sub_path = "step5/config.json",
+        .sub_path = "dsv41/config.json",
         .data =
-        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\{"model_type":"deepseek_v41","vision_config":{},
         \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
-        \\  "max_position_embeddings":2048,"moe_num_experts":8,"moe_top_k":2,"moe_intermediate_size":128
-        \\}}
+        \\  "max_position_embeddings":2048,"n_routed_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128
+        \\}
         ,
     });
     try tmp.dir.createDirPath(t.io, "qwen4");
@@ -2829,17 +2820,17 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
 
     const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root_abs);
-    const step5_path = try std.fmt.allocPrint(t.allocator, "{s}/step5", .{root_abs});
-    defer t.allocator.free(step5_path);
+    const dsv41_path = try std.fmt.allocPrint(t.allocator, "{s}/dsv41", .{root_abs});
+    defer t.allocator.free(dsv41_path);
     const qwen4_path = try std.fmt.allocPrint(t.allocator, "{s}/qwen4", .{root_abs});
     defer t.allocator.free(qwen4_path);
 
-    var step5_entry: LoadedModel = .{
+    var dsv41_entry: LoadedModel = .{
         .allocator = t.allocator,
-        .id = "step5-bf16",
-        .path = step5_path,
+        .id = "dsv41-bf16",
+        .path = dsv41_path,
         .bytes_on_disk = 1 << 30,
-        .arch_hint = .static("step5_vl"),
+        .arch_hint = .static("deepseek_v41"),
         .streaming_index_complete = true,
         .config = null,
         .weights = null,
@@ -2856,13 +2847,13 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
         .state = .unloaded,
         .error_name = null,
     };
-    const step5_row = try renderModelEntry(t.allocator, t.io, &step5_entry);
-    defer t.allocator.free(step5_row);
-    try t.expect(std.mem.indexOf(u8, step5_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, step5_row, "\"vision\"") != null);
-    try t.expect(std.mem.indexOf(u8, step5_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+    const dsv41_row = try renderModelEntry(t.allocator, t.io, &dsv41_entry);
+    defer t.allocator.free(dsv41_row);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
 
-    var qwen4_entry = step5_entry;
+    var qwen4_entry = dsv41_entry;
     qwen4_entry.id = "qwen4-bf16";
     qwen4_entry.path = qwen4_path;
     qwen4_entry.arch_hint = .static("qwen4_exp");
@@ -3166,7 +3157,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     }
 
     // 3. Non-loop arch never claims `baked_available` or `exit_supported` even when a `loop/loop.json` folder sits in its dir.
-    const unsup = stubLoopProps(io, "step5_vl", path);
+    const unsup = stubLoopProps(io, "mistral5", path);
     try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
     // 4. Pure affine Qwen3.8 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
@@ -3562,7 +3553,7 @@ test "issue #1155: /v1/models, /v1/models/{id}, and /props expose the aliased se
 
 test "renderModelEntry reports state error TpLost instead of ready when tp.isLost() is true" {
     const t = std.testing;
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     const prev_hook = tp.swapOnLostHook(null);
     defer tp.setOnLostHook(prev_hook);
     defer tp.deinit();

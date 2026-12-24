@@ -3,6 +3,8 @@
 const std = @import("std");
 const trace = @import("plan_trace.zig");
 const shared_cell = @import("../../shared_cell.zig");
+const split = @import("../../unit_split.zig");
+const cooler_call = @import("../../cooler_call.zig");
 
 pub const Site = u64;
 pub const Recorder = trace.Recorder;
@@ -79,8 +81,8 @@ pub fn arenaActive() bool {
     return m == .narrow or m == .wide;
 }
 
-/// Decision for writing into a persistent fixed-ring owner slot (`fixed_ring.writeFixed` / `storeFixed` /
-/// `step5_store.writeFixedAt`): while executing inside a transient D97 arena on a Cooler stream, a fixed ring
+/// Decision for writing into a persistent fixed-ring owner slot (`fixed_ring.writeFixed` / `storeFixed`):
+/// while executing inside a transient D97 arena on a Cooler stream, a fixed ring
 /// owner MUST neither allocate/reallocate onto the transient arena nor silently CoW a non-sole block onto it
 /// (both would outlive `endNarrow`/`endWide`, trigger `error.PlanEscape`, and leave the slot permanently poisoned
 /// with `store.escaped = true`).
@@ -138,6 +140,7 @@ pub const Driver = struct {
     };
 
     pub fn deinit(d: *Driver) void {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("plan_Driver_deinit", @TypeOf(deinit), .{d});
         for (d.sites.values()) |s| d.gpa.free(s.context);
         d.sites.deinit(d.gpa);
         d.forced.deinit(d.gpa);
@@ -147,6 +150,7 @@ pub const Driver = struct {
 
     /// Value taken at `site` in this pass, out of `values` (at most 64).
     pub fn pick(d: *Driver, site: Site, values: usize) u32 {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("plan_Driver_pick", @TypeOf(pick), .{ d, site, values });
         std.debug.assert(values >= 1 and values <= 64);
         for (d.trail.items) |c| if (c.site == site) return c.value;
         const value = d.forced.get(site) orelse 0;
@@ -167,6 +171,7 @@ pub const Driver = struct {
 
     /// Advances to the next unexplored arm, or returns false once all reachable arms ran.
     pub fn next(d: *Driver) error{OutOfMemory}!bool {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("plan_Driver_next", @TypeOf(next), .{d});
         if (d.failed) return error.OutOfMemory;
         d.trail.clearRetainingCapacity();
         d.forced.clearRetainingCapacity();

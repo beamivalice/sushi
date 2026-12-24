@@ -12,7 +12,7 @@ const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const http_conn = @import("../http_conn.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const slot_admission = @import("../slot_admission.zig");
@@ -291,14 +291,14 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     defer bills_machine.staticCeilingOverride().* = orig_ceiling;
     bills_machine.staticCeilingOverride().* = 109_395 * (1 << 20);
 
-    try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
-    try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, false, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, true));
     var dense = model_mod.ModelConfig{};
     dense.model_type = "not_a_served_arch";
-    try t.expect(!prefix_cache_mod.ssdFirstActive(&dense, true, true));
-    try t.expect(prefix_cache_mod.ssdFirstActive(&dense, true, false));
+    try t.expect(!bills_policy.ssdFirstActive(&dense, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&dense, true, false));
     prefix_cache_mod.shared().ssd_first_override = false;
-    try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, true, true));
     prefix_cache_mod.shared().ssd_first_override = true;
 
     // The SSD arm floors at one session's KV, the RAM arm is a residual bounded by the ask.
@@ -378,7 +378,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     defer affine_int8.shared().override = saved_nax;
 
     const needed = bills_ledger.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
-    try t.expectEqual(@as(u64, 14_926), needed / mb);
+    try t.expectEqual(@as(u64, 15_538), needed / mb);
     try t.expect(needed > bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, null) -| footprint);
     const lifted = bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, declared_floor);
     try t.expectEqual(@as(u64, 31_254), (lifted -| footprint) / mb);
@@ -388,7 +388,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
         affine_int8.shared().override = true;
         const nax_needed = bills_ledger.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
         try t.expectEqual(needed + bills_policy.affineInt8ScratchBytes(&cfg, 512), nax_needed);
-        try t.expectEqual(@as(u64, 14_930), nax_needed / mb);
+        try t.expectEqual(@as(u64, 15_542), nax_needed / mb);
         try t.expect(nax_needed <= lifted -| footprint);
     }
 
@@ -673,7 +673,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Every arm includes one 7_281_856 B PLE cache for qwen4-stq-cut: 66_816 × (100 B row + 8 B key/age),
     // a 65_536 B doorkeeper and the 192 B RowCache owner. The M1 has no NAX and uses FP16.
-    const fp16_bill: u64 = 5_074_564_064;
+    const fp16_bill: u64 = 5_074_932_488;
     // On resident Cooler, `rateGroupedPrefillBytesPerRow` fits inside `fitted` (`qwen4_bill_test`), so INT8 MoE does not lower the bill.
     const int8_moe_bill: u64 = fp16_bill;
     {
@@ -696,15 +696,15 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     {
         const nax = sushi_trellis.device.forceMatrix(true);
         defer nax.end();
-        const was_i8 = sushi_trellis.kernels.int8_prefill_force;
-        defer sushi_trellis.kernels.int8_prefill_force = was_i8;
-        const was_moe = sushi_trellis.kernels.int8_moe_force;
-        defer sushi_trellis.kernels.int8_moe_force = was_moe;
-        sushi_trellis.kernels.int8_prefill_force = true;
-        sushi_trellis.kernels.int8_moe_force = false;
+        const was_i8 = sushi_trellis.kernels.int8PrefillForcePtr().*;
+        defer sushi_trellis.kernels.int8PrefillForcePtr().* = was_i8;
+        const was_moe = sushi_trellis.kernels.int8MoeForcePtr().*;
+        defer sushi_trellis.kernels.int8MoeForcePtr().* = was_moe;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = true;
+        sushi_trellis.kernels.int8MoeForcePtr().* = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
-        sushi_trellis.kernels.int8_moe_force = true;
+        sushi_trellis.kernels.int8MoeForcePtr().* = true;
         try t.expectEqual(int8_moe_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
@@ -715,7 +715,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
             try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
             affine_int8.shared().override = false;
         }
-        sushi_trellis.kernels.int8_prefill_force = false;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
     }

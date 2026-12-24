@@ -18,8 +18,7 @@ const qwen4_qsa_select = qwen4_fwd;
 const qwen4_gdn = qwen4_fwd;
 const ledger = @import("../billing/ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const kv_offload_types = @import("../kv_offload/types.zig");
 const slab_layout = @import("qwen4_slab_layout.zig");
@@ -177,7 +176,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const per_cp = config.ssmCheckpointBytes() +| config.pleCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
+    const disk_on = stride > 0 and bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
     const copy_cap: u64 = if (disk_on) bills_server_state.shared().disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
     // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
@@ -194,7 +193,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     else
         2;
     const unlimited_stride: u64 = if (unlimited_cp)
-        @min(stride, @max(@as(u64, base), @as(u64, @import("../prefix_cache_commit.zig").unlimited_cp_stride_floor)))
+        @min(stride, @max(@as(u64, base), @as(u64, @import("../prefix_policy.zig").unlimited_cp_stride_floor)))
     else
         stride;
     const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, unlimited_stride) else 0;
@@ -613,7 +612,7 @@ pub fn ledgerTermsOffloaded(
     const per_cp = config.ssmCheckpointBytes() +| config.pleCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
+    const disk_on = stride > 0 and bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
     const copy_cap: u64 = if (disk_on) bills_server_state.shared().disk_writer_permit_bytes else 0;
     const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.shared().ssm_checkpoint_max == 0;
     const cp_max: u64 = if (per_cp == 0 or stride == 0)
@@ -625,7 +624,7 @@ pub fn ledgerTermsOffloaded(
     else
         2;
     const unlimited_stride: u64 = if (unlimited_cp)
-        @min(stride, @max(@as(u64, base), @as(u64, @import("../prefix_cache_commit.zig").unlimited_cp_stride_floor)))
+        @min(stride, @max(@as(u64, base), @as(u64, @import("../prefix_policy.zig").unlimited_cp_stride_floor)))
     else
         stride;
     const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, unlimited_stride) else 0;

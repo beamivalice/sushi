@@ -377,7 +377,7 @@ fn formationLive(deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void
 /// thread, and never for a formation that is already cancelled or out of time.
 pub const Listening = struct {
     ctx: *anyopaque,
-    ready: *const fn (ctx: *anyopaque) void,
+    ready: *const fn (ctx: *anyopaque) callconv(.c) void,
 };
 
 pub const ConnectOptions = struct {

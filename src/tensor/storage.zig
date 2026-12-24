@@ -4,7 +4,7 @@
 //! `kernel.zig`, `matmul.zig`, `stock.zig`, `pool.zig`, `arena.zig`, `pass.zig`, or architecture folders.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const types = @import("types.zig");
 const plan_trace = @import("plan/plan_trace.zig");
@@ -381,7 +381,7 @@ pub const Stats = struct {
     wide_last_high: u64 = 0,
 };
 
-pub const gpa = if (builtin.is_test) test_host_alloc.allocator() else std.heap.c_allocator;
+pub const gpa = if (build_options.test_seams) test_host_alloc.allocator() else std.heap.c_allocator;
 
 pub const test_host_alloc = struct {
     /// TEST-ONLY: fail host allocations on the calling thread to exercise OOM fallback paths without racing MLX's completion thread.

@@ -7,14 +7,13 @@ OpenAI/Anthropic/Gemini HTTP, no serve-time Python; a detached fork of `ddalcu/m
 (`libsushi_engine.dylib`). **Sushi Cooler** (`src/tensor/`, precompiled `sushi.metallib`) is the sole Metal engine
 (zero MLX).
 
-Four architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serve may route the model type here):
+Three architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serve may route the model type here):
 
 | arch | `model_type` | engine | speculative | status |
 |---|---|---|---|---|
 | `qwen4` | `qwen4_exp`, `qwen4_moe` | Cooler | MTP | shipped, guest |
 | `dsv41` | `deepseek_v41` | Cooler | DSpark | shipped, guest |
 | `mistral5` | `mistral5`, `mistral_large5` | Cooler | MTP | shipped (NemoChonk, 1.11.0+), guest |
-| `step5` | `step5_vl` | Cooler | MTP-3 | experimental, no published pack |
 
 - **sushi** is public code: every change ships with its license, NOTICE and docs story.
 - **sashimi** is the PRIVATE quant-creation stack. This repo keeps only the CONSUMER contract (`docs/pack-format.md`,
@@ -70,7 +69,7 @@ branch (isolated worktree) -> PR -> DeepReview or FastTrack -> fix -> squash-mer
 
 This file holds rules and the map. Knowledge, measurements and lessons live in `docs/<category>-<topic>.md`; read the
 doc for the area before changing it, and update it in the same landing. A doc about ONE architecture takes its prefix
-(`qwen4-`, `dsv41-`, `mistral5-`, `step5-`); `engine-`, `server-` and the rest are shared.
+(`qwen4-`, `dsv41-`, `mistral5-`); `engine-`, `server-` and the rest are shared.
 
 | doc | what it holds |
 |---|---|
@@ -93,7 +92,6 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/dsv41-64gb-mac.md](docs/dsv41-64gb-mac.md) | DeepSeek-V4.1 STQ 2.7bpw on 48/64/96 GB Macs (Samuel Reed's guide) |
 | [docs/dsv41-parity.md](docs/dsv41-parity.md) | DeepSeek-V4.1 feature matrix against Qwen, open gaps |
 | [docs/mistral5-arch.md](docs/mistral5-arch.md) | Mistral 5 (NemoChonk): GDP/DSA attention, MXFP4/FAST6/PAIR1 experts, MTP, vision, bill |
-| [docs/step5-arch.md](docs/step5-arch.md) | Step-5 (experimental): Cooler forward, DSA sparse attention, MTP-3, bill, capture |
 | [docs/engine-own-forward.md](docs/engine-own-forward.md) | Sushi Cooler: Metal queue/arenas, dry pipelines, warm reload, metallib |
 | [docs/engine-kernels.md](docs/engine-kernels.md) | decode/MoE/prefill/verify kernels, NAX/MPP pitfalls, proving and timing a kernel |
 | [docs/metallib-trim-plan.md](docs/metallib-trim-plan.md) | `sushi.metallib` layout rules and completed trim record |
@@ -102,12 +100,12 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | static bill status note (points to bill_redesign) |
 | [docs/stage3prompt.md](docs/stage3prompt.md) | static arena stage 3 status note (points to bill_redesign) |
 | [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer LRU, slab I/O, imatrix capture |
-| [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark, MTP-3), verify invariant |
+| [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark), verify invariant |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, SSD tier, checkouts, spec state |
 | [docs/engine-trellis-experts.md](docs/engine-trellis-experts.md) | Trellis/STQ rate/codebook/window, prefill GEMM, decode chain, parity bars |
 | [docs/engine-trellis-encoder.md](docs/engine-trellis-encoder.md) | Trellis/STQ encoder core: trellis search, LDLQ, signs, shard writer |
-| [docs/encoder.md](docs/encoder.md) | `bento pack`/`vision`/`fold`/`tune`: flags, pack contents, calibration, stamps |
+| [docs/encoder.md](docs/encoder.md) | `bento pack`/`fold`/`tune`: flags, pack contents, calibration, stamps |
 | [docs/pack-format.md](docs/pack-format.md) | what a pack owes the engine: tensors, `expert_quant`, stamp, window, loader rules |
 | [docs/quality-kld.md](docs/quality-kld.md) | `sushi kld`, teacher fixtures, the 16x512 reading, lossless teacher rule |
 | [docs/server-http-apis.md](docs/server-http-apis.md) | API contracts, streaming, sampling, reasoning budget, constrained JSON |
@@ -142,10 +140,12 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` → `.zig-toolchain/`), Sushi Cooler (`src/te
   `-Dstrip` defaults true on ReleaseFast/ReleaseSmall (`-Dstrip=false` for DWARF). `zig build test` does NOT refresh
   `zig-out/bin/sushi`: rebuild before live A/Bs.
 - `zig build` installs `sushi`, `sushibar`, `bento` (`src/bento/{core,codecs,pipeline,arch,tune}/`, 5-layer DAG checked
-  by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on, compiling 19
-  parallel `.o` units (`host`, `server_api`, `engine`, `engram`, `media`, `cooler`, `trellis`, 4 per-arch, 7 `bento*`,
-  `metallib_resolve`). Narrower steps: `units`, `bento`, `sushi-metallib`, `engine-dylib`, `ubench`, `arch-slice
-  -Dslice-arch=<arch>`; `-Darchs=<a,b>` builds a subset.
+  by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on, compiling 32
+  parallel `.o` units (`shared_cells`, `host_http`, `host_net_tls`, `host_cli_ops`, `mcp`, `server_api_infer`,
+  `server_api_admin`, `scheduler`, `model_load_billing`, `trunk_kld`, `text_chat`, `engram`, `media`, `kv_cache_io`,
+  `expert_io_tp`, `cooler`, `trellis`, 8 per-arch, 6 `bento*`, `metallib_resolve`) and 26 shared `*_test.o` units for
+  `test-build`. Narrower steps: `units`, `units-budget`, `units-check`, `test-units-check`, `unit-closure`, `bento`,
+  `sushi-metallib`, `engine-dylib`, `ubench`, `arch-slice -Dslice-arch=<arch>`; `-Darchs=<a,b>` builds a subset.
 - `sushi.metallib` precompiles every Cooler kernel (stock, ops/chains, Trellis/shared/arch); Cooler never compiles Metal
   source at runtime. Dry pipeline discovery (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`) loads
   pipelines beside weight I/O and reloads plan envelopes ([engine-own-forward](docs/engine-own-forward.md)).

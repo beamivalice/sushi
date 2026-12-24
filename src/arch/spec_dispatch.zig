@@ -30,7 +30,7 @@ fn vtUsesDrafterRounds(vt: *const vtable.ArchVTable) bool {
     return hk.blockDrafter() or vt.drafter.uses_drafter_rounds;
 }
 
-/// One `drafter_round.Rounds` step (DSpark / Step-5 MTP-3), dispatched via `ArchVTable`.
+/// One `drafter_round.Rounds` step (DSpark), dispatched via `ArchVTable`.
 pub fn nextDrafterRound(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
     const f = vtable.get(gen.xfm.arch).spec_rounds.next_drafter_round orelse return error.SpecDecodeUnsupported;
     return f(gen.toOpaque(), allocator).unwrap();
@@ -169,7 +169,7 @@ test "spec_dispatch: every registered arch's spec_round_traits matches its spec_
 }
 
 test "spec_dispatch: thinkBoundForcesPlain honors think_bound disable for block drafters" {
-    const decode_constraints = @import("../text/decode_constraints.zig");
+    const decode_constraints = @import("../text_chat.zig").decode_constraints;
     var forced = [_]u32{7};
     var tb = decode_constraints.ThinkBound{
         .budget = 4,

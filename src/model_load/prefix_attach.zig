@@ -4,12 +4,12 @@ const settings = @import("settings.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const trunk = @import("../trunk.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_config = @import("../arch/config.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
-const disk_placement = @import("../disk_placement.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const bills_policy = @import("../billing/policy.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const static_bill = @import("../billing/static_bill.zig");
@@ -96,7 +96,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     const has_ssm_layers = config.full_attention_interval > 0;
     const disk_ok = !has_ssm_layers or enable_ssm_cps;
     const cache_applies = plan_any and
-        prefix_cache_mod.HotPrefixCache.shouldUse(config, enable_ssm_cps);
+        prefix_arch.shouldUse(config, enable_ssm_cps);
     // The SSD tier comes up BEFORE anything is sized for it: whether this model has one decides its
     // RAM semantics (SSD-first or not), its bills and its checkpoint capture. A tier that was wanted
     // and did not come up (no room, an unreadable fingerprint, a failed init) is recorded on the config,
@@ -158,7 +158,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     if (disk_tier) |*tier| {
         tier.cp_thin = traits.disk_cp_thin;
         tier.ssm_max_per_entry = traits.disk_ssm_max_per_entry;
-        if (prefix_cache_mod.ssdFirstActive(config, true, snapshots_ram)) {
+        if (prefix_arch.ssdFirstActive(config, true, snapshots_ram)) {
             tier.hold_stride = settings.ssdHoldStride(config, effective_stride);
         }
         // Now that `grown` (`setDiskGrownSpec`) and `hold_stride` are configured: on cold load, defer
@@ -187,7 +187,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             } else {
                 if (snapshots_ram) {
                     // On an SSD-first arch `--prefix-cache-mem` is the idle allowance beside the live session.
-                    const ram_bytes = if (prefix_cache_mod.ssdFirstActive(config, disk_prefix_cache, snapshots_ram)) ssd_idle_mem else clamped_prefix_mem;
+                    const ram_bytes = if (prefix_arch.ssdFirstActive(config, disk_prefix_cache, snapshots_ram)) ssd_idle_mem else clamped_prefix_mem;
                     log.info("Allocating {d:.1} GB RAM for the prefix cache ({s})\n", .{ @as(f64, @floatFromInt(ram_bytes)) / (1024.0 * 1024.0 * 1024.0), ram_ask.sourceName() });
                     if (!config.prefix_cache.hasResolvedRamBytes()) config.prefix_cache.setResolvedRamBytes(ram_bytes);
                     config.prefix_cache.setRamActive(true);
@@ -250,7 +250,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             d.qsa_history_required = entry.prefix_cache.?.qsa_history_required;
         }
         // SSD-first: arch + env switch + a live disk tier (attached above); without one qwen4_exp takes the RAM arm.
-        entry.prefix_cache.?.ssd_first = prefix_cache_mod.ssdFirstActive(
+        entry.prefix_cache.?.ssd_first = prefix_arch.ssdFirstActive(
             config,
             entry.prefix_cache.?.disk != null,
             snapshots_ram,
@@ -419,7 +419,7 @@ test "attachPrefixCache: SSD-only builds a tier-only cache with the tier's polic
     try testing.expect(!hc.ram_enabled);
     try testing.expectEqual(@as(u64, 1 << 30), disk.max_bytes);
     try testing.expectEqual(@as(u64, 1 << 30), disk.operator_cap);
-    try testing.expectEqual(prefix_cache_mod.ssdFirstActive(&f.config, true, false), hc.ssd_first);
+    try testing.expectEqual(prefix_arch.ssdFirstActive(&f.config, true, false), hc.ssd_first);
     try testing.expectEqual(hc.ssd_first, disk.ssd_first);
     try testing.expect(disk.writer != null);
     try testing.expectEqual(server_state.shared().disk_writer_permit_bytes, disk.writer_permit_bytes);
@@ -732,7 +732,7 @@ test "rearmDiskTier: a RAM cache the load built keeps its object and entries whe
     try testing.expectEqual(before, &f.entry.prefix_cache.?);
     try testing.expect(before.ram_enabled);
     try testing.expect(before.disk != null);
-    try testing.expectEqual(prefix_cache_mod.ssdFirstActive(&f.config, true, true), before.ssd_first);
+    try testing.expectEqual(prefix_arch.ssdFirstActive(&f.config, true, true), before.ssd_first);
 }
 
 test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existing RAM cache" {
@@ -755,8 +755,8 @@ test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existi
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
-        f.config.model_type = "step5_vl";
+    if (@import("../arch/meta.zig").ofModelType("deepseek_v41") != null) {
+        f.config.model_type = "deepseek_v41";
     }
     f.config.prefix_cache.plan = .{
         .disk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default },
@@ -865,9 +865,9 @@ test "rearmDiskTier: per-model prefix_cache_disk_gb arms a declined auto tier on
 }
 
 test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disables for SSD-only and write-through override" {
-    const saved_wt = prefix_cache_mod.disk_write_through_override;
-    defer prefix_cache_mod.disk_write_through_override = saved_wt;
-    prefix_cache_mod.disk_write_through_override = false;
+    const saved_wt = prefix_cache_mod.shared().disk_write_through_override;
+    defer prefix_cache_mod.shared().disk_write_through_override = saved_wt;
+    prefix_cache_mod.shared().disk_write_through_override = false;
 
     // 1. RAM + SSD, non-SSD-first -> lazy_disk_persist enabled.
     {
@@ -898,7 +898,7 @@ test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disab
 
     // 3. Explicit write-through override (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`) -> lazy_disk_persist disabled.
     {
-        prefix_cache_mod.disk_write_through_override = true;
+        prefix_cache_mod.shared().disk_write_through_override = true;
         var f: AttachFixture = undefined;
         try f.init();
         defer f.deinit();
@@ -914,15 +914,15 @@ test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disab
 
 test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arming lazy_disk_persist" {
     const mlx = @import("../tensor.zig");
-    const saved_wt = prefix_cache_mod.disk_write_through_override;
+    const saved_wt = prefix_cache_mod.shared().disk_write_through_override;
     const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        prefix_cache_mod.disk_write_through_override = saved_wt;
+        prefix_cache_mod.shared().disk_write_through_override = saved_wt;
         server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    prefix_cache_mod.disk_write_through_override = false;
+    prefix_cache_mod.shared().disk_write_through_override = false;
     server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
@@ -941,7 +941,7 @@ test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arm
     for (&toks, 0..) |*t, i| t.* = @intCast(6000 + i);
     var kv = try trunk.KVCache.init(testing.allocator, 2);
     defer kv.deinit();
-    try prefix_cache_mod.testFillCache(&kv, cpu, 2, toks.len);
+    try @import("../prefix_cache_helpers_test.zig").testFillCache(&kv, cpu, 2, toks.len);
     _ = try hc.commit(&kv, &toks, false);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
 
@@ -1030,7 +1030,7 @@ test "prefix attach: load mode defers startup enforceBudget and runs background 
     {
         const d = &f.entry.prefix_cache.?.disk.?;
         const id = try d.claimEntryId();
-        var ep = try @import("../kv_disk_index.zig").EntryPath.init(d.root, id);
+        var ep = try @import("../kv_disk_types.zig").EntryPath.init(d.root, id);
         var tok_bytes: [16 * 4]u8 = @splat(0);
         try d.fs.writeInPlace(try ep.file("tokens.bin"), &tok_bytes, .meta);
         try d.fs.writeInPlace(try ep.chunk(0), "abcdefgh", .kv);
@@ -1058,15 +1058,15 @@ test "prefix attach: load mode defers startup enforceBudget and runs background 
 test "rearmDiskTier: media identity distinguishes foreign vision disk entries from text-only and same-vision RAM entries" {
     const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
-    const saved_wt = prefix_cache_mod.disk_write_through_override;
+    const saved_wt = prefix_cache_mod.shared().disk_write_through_override;
     const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        prefix_cache_mod.disk_write_through_override = saved_wt;
+        prefix_cache_mod.shared().disk_write_through_override = saved_wt;
         server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    prefix_cache_mod.disk_write_through_override = false;
+    prefix_cache_mod.shared().disk_write_through_override = false;
     server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
@@ -1083,7 +1083,7 @@ test "rearmDiskTier: media identity distinguishes foreign vision disk entries fr
     }
     var kv = try trunk.KVCache.init(testing.allocator, 2);
     defer kv.deinit();
-    try prefix_cache_mod.testFillCache(&kv, s_gpu, 2, 512);
+    try @import("../prefix_cache_helpers_test.zig").testFillCache(&kv, s_gpu, 2, 512);
 
     // Seed the fingerprint's SSD tier with a vision entry for `toks_a` and a text-only entry for `toks_b`.
     f.setPlan(true, 1 << 30, 1 << 30);

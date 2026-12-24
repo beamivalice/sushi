@@ -16,7 +16,19 @@ fn expectError(expected: anyerror, actual: anytype) !void {
     }
 }
 const err_name = @import("err_name.zig");
-const shared_cell = @import("shared_cell.zig");
+
+fn inlineSlotTypeTag(comptime T: type) u64 {
+    const raw = @typeName(T);
+    const tail = if (std.mem.lastIndexOfScalar(u8, raw, '.')) |dot| raw[dot + 1 ..] else raw;
+    var h: u64 = 0xcbf29ce484222325;
+    for (tail) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    h ^= @as(u64, @sizeOf(T)) << 16 | @as(u64, @alignOf(T));
+    h *%= 0x100000001b3;
+    return if (h == 0) 1 else h;
+}
 
 /// Inline type-erased storage carried on `SSMCacheEntry` so architecture-owned
 /// state (GDN replay records, QSA history accelerators) lives without heap
@@ -26,19 +38,22 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
         const Self = @This();
         storage: [capacity]u8 align(alignment) = @splat(0),
         vtable: ?*const VTable = null,
+        type_tag: u64 = 0,
 
         pub fn init(self: *Self, comptime T: type, vt: *const VTable) *T {
             comptime {
                 std.debug.assert(@sizeOf(T) <= capacity);
                 std.debug.assert(@alignOf(T) <= alignment);
             }
+            const tag = comptime inlineSlotTypeTag(T);
             if (self.vtable == null) {
                 const ptr: *T = @ptrCast(@alignCast(&self.storage));
                 ptr.* = .{};
                 self.vtable = vt;
+                self.type_tag = tag;
                 return ptr;
             }
-            std.debug.assert(self.vtable == vt);
+            std.debug.assert(self.vtable == vt or self.type_tag == tag);
             return @ptrCast(@alignCast(&self.storage));
         }
 
@@ -48,7 +63,7 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
                 std.debug.assert(@alignOf(T) <= alignment);
             }
             if (self.vtable == null) return null;
-            std.debug.assert(self.vtable == vt);
+            std.debug.assert(self.vtable == vt or self.type_tag == comptime inlineSlotTypeTag(T));
             return @ptrCast(@alignCast(&self.storage));
         }
 
@@ -58,12 +73,13 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
                 std.debug.assert(@alignOf(T) <= alignment);
             }
             if (self.vtable == null) return null;
-            std.debug.assert(self.vtable == vt);
+            std.debug.assert(self.vtable == vt or self.type_tag == comptime inlineSlotTypeTag(T));
             return @ptrCast(@alignCast(&self.storage));
         }
 
         pub fn clear(self: *Self) void {
             self.vtable = null;
+            self.type_tag = 0;
             @memset(&self.storage, 0);
         }
     };
@@ -1020,7 +1036,7 @@ pub const SsmMergeKind = packed struct {
     ple: bool = false,
 };
 
-pub const member_gen_cell = shared_cell.Shared(std.atomic.Value(u64), "ssm_cache_member_gen", .init(1));
+pub const member_gen_cell = prefix_policy.ssm_cache_member_gen_cell;
 
 pub fn nextSsmMemberGen() u64 {
     return member_gen_cell.get().fetchAdd(1, .monotonic);
@@ -2039,15 +2055,15 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
     // Measure the MLX call count of a clean grouped ssmSnapshot; its final call is ssmEvalHandles's mlx_eval.
     var rec: std.ArrayList(u64) = .empty;
     defer rec.deinit(testing.allocator);
-    mlx.fault.sites.list = &rec;
-    mlx.fault.sites.gpa = testing.allocator;
-    mlx.fault.sites.paused = false;
+    mlx.fault.sitesPtr().list = &rec;
+    mlx.fault.sitesPtr().gpa = testing.allocator;
+    mlx.fault.sitesPtr().paused = false;
     defer {
-        mlx.fault.sites.list = null;
-        mlx.fault.sites.paused = false;
+        mlx.fault.sitesPtr().list = null;
+        mlx.fault.sitesPtr().paused = false;
     }
     var clean_snap = ssmSnapshot(&src, cpu);
-    mlx.fault.sites.list = null;
+    mlx.fault.sitesPtr().list = null;
     defer ssmSnapshotDeinit(&clean_snap);
     try testing.expect(!clean_snap.grouped_stale_fallback);
     try mlx.check(mlx.mlx_array_eval(clean_snap.conv_state));

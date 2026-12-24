@@ -4,7 +4,7 @@ const dsv41_model = @import("dsv41_forward_call.zig");
 const dsv41_weights = @import("dsv41_types.zig");
 const dsv41_forward = @import("dsv41_forward_call.zig");
 const dsv41_snapshot = @import("dsv41_forward_call.zig");
-const dsv41_warm = @import("dsv41_forward_call.zig");
+const dsv41_warm = @import("dsv41_warm.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_stream = @import("dsv41_forward_call.zig");
@@ -19,8 +19,8 @@ const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const dsv41_flags = @import("dsv41_flags.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
-const expert_stream_mod = @import("../expert_stream.zig");
-const expert_metrics = @import("../expert_stream/metrics.zig");
+const expert_stream_mod = @import("../expert_stream_types.zig");
+const expert_metrics = @import("../expert_stream_types.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_trellis_kernels = sushi_trellis.kernels;
 const expert_quant_mod = @import("../expert_quant.zig");
@@ -34,7 +34,7 @@ const sampler_draw = @import("../sampler_draw.zig");
 const seen_penalty = @import("../seen_penalty.zig");
 const spec_types = @import("../spec_types.zig");
 const io_util_mod = @import("../io_util.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
@@ -103,7 +103,7 @@ fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig
         const d = try allocator.create(expert_usage.Drop);
         errdefer allocator.destroy(d);
         d.* = if (cat) |c|
-            try @import("../expert_store.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
+            try @import("../expert_store_types.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
         else
             try expert_stream_mod.quant.loadDrop(allocator, dir, config.expertGeometry(), config.expert_layout, config.expertDropRequest());
         break :blk d;
@@ -153,7 +153,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     }
     const model_stream = mlx.engine.stream();
     const made_at_init = mlx.engine.pipelinesMade();
-    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
+    const skip_warm = if (comptime @import("build_options").test_seams) config.test_skip_warm else false;
     var shell = try Trunk.initHost(allocator, config, model_stream);
     errdefer shell.deinitTrunk();
     const ds = dsv41_state.of(&shell);
@@ -199,6 +199,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // The pools a route makes follow the plan this load runs under, whatever the config said before it.
     var own_cfg = dsv41_config.of(&config).?;
     own_cfg.spill_pools = !engine.plan.resident;
+    if (own_cfg.comp_i8 and config.kv_offload_active) return error.LaunchFlagUnsupported;
     const tp_plan = try config.tpSlicePlan();
     if (tp_plan) |pl| {
         const ar = try pl.attnRange();
@@ -361,7 +362,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                 const io_ = std.Io.Threaded.global_single_threaded.io();
                 var override_buf: [std.fs.max_path_bytes]u8 = undefined;
                 var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const dir: []const u8 = @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
+                const dir: []const u8 = @import("../disk_placement_client.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
                 @import("../io_util.zig").makeDirPath(io_, dir) catch {};
                 const rt = dsv41_offload.Runtime.create(allocator, .{
                     .cfg = mdl.cfg,
@@ -372,7 +373,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                     .dir = dir,
                     .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.ring_slack))),
                     .gov = governor_mod.global(),
-                }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
+                }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
                 mdl.kv_offload = rt;
                 shell.config.kv_offload_active = true;
                 shell.config.kv_offload_slab_bytes = @as(u64, n_slabs) * @as(u64, geom.page_bytes);
@@ -409,7 +410,7 @@ pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStr
 
 /// `warmAll` with the widest wide chunk it runs.
 pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, scope: dsv41_warm.WarmScope, width: usize) !void {
-    if (@import("builtin").is_test) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
+    if (comptime @import("build_options").test_seams) @import("../test_seam_cells.zig").state().cooler_warm_arch_runs += 1;
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
     if (!on_ledger) dsv41_borrow.warm_budget = true;
     defer if (!on_ledger) dsv41_borrow.endWarm();
@@ -525,40 +526,7 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     const plans = plan_list.items;
     const plan_api = @import("../tensor/plan/plan_api.zig");
     if (plan_api.dryWarmEligibleNow(true, m.plans != null, tp.on())) {
-        const p = m.plans.?;
-        try p.releaseAliasLease();
-        {
-            const dry = plan_api.DryMakesGuard.begin();
-            defer dry.end();
-            var session = try dsv41_plan.DrySession.init(m, m.gpa, p.reach);
-            defer session.deinit();
-            const WideKey = struct { rows: usize, n: usize, ced_skip: bool };
-            var seen: std.AutoHashMapUnmanaged(WideKey, void) = .empty;
-            defer seen.deinit(m.gpa);
-            for (plans) |plan| {
-                const chunks = if (plan[1] == 0) plan[0..1] else plan[0..2];
-                if (!planFits(chunks, eff_width)) continue;
-                var pos: usize = 0;
-                for (chunks, 0..) |w, i| {
-                    const ahead_min = if (i + 1 < chunks.len) chunks[i + 1] else 0;
-                    const ced_skip = m.ced_split != null and tailUnread(m.cfg.window, w, ahead_min, false);
-                    const n_at = @min(pos, p.reach -| w);
-                    const key: WideKey = .{ .rows = w, .n = n_at, .ced_skip = ced_skip };
-                    const gop = try seen.getOrPut(m.gpa, key);
-                    if (!gop.found_existing) {
-                        try session.runProbe(.{
-                            .phase = .wide,
-                            .rows = w,
-                            .n = n_at,
-                            .want = .last,
-                            .ced_skip = ced_skip,
-                            .route_spec = m.route_spec,
-                        }, .spread);
-                    }
-                    pos += w;
-                }
-            }
-        }
+        try dsv41_plan.dryWarmWidePlans(m, m.plans.?, plans, eff_width);
         try self.resetCache();
         return;
     }
@@ -800,7 +768,10 @@ pub fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
 
 // Plain plans have a resident arena. An ablated pass uses an eager pool
 // alongside it, including on followers and on loads without an expert stream.
-pub var projection_for_test: struct { cap: u64 = 0, inter: u32 = 0 } = .{};
+pub inline fn projectionForTestPtr() *@import("dsv41_types.zig").ProjectionForTest {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &@import("dsv41_types.zig").weightsShared().projection_for_test;
+}
 
 const ProjectionBudget = struct {
     const core = @import("../tensor/core.zig");
@@ -820,7 +791,7 @@ const ProjectionBudget = struct {
         const guard: ProjectionBudget = .{ .previous = core.uncapped() };
         errdefer guard.end();
         try core.budget(bytes);
-        if (@import("builtin").is_test) projection_for_test = .{ .cap = bytes, .inter = inter };
+        if (comptime @import("build_options").test_seams) @import("dsv41_types.zig").weightsShared().projection_for_test = .{ .cap = bytes, .inter = inter };
         return guard;
     }
 
@@ -1214,7 +1185,7 @@ pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head
     defer dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(1);
     defer mlx.engine.phase(0);
-    try @import("dsv41_plan.zig").runJoined(m, segs, eff_lazy, out_views);
+    try dsv41_plan.runJoined(m, segs, eff_lazy, out_views);
 }
 
 fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool) !mlx.mlx_array {
@@ -1290,7 +1261,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
     if (dsv41_forward.needsFullMarkovHead(m, false)) try dsv41_forward.ensureFullMarkovHead(m);
-    if (planned) return @import("dsv41_plan.zig").runDraftBatch(m, reqs, t1s, widths, out_drafts);
+    if (planned) return dsv41_plan.runDraftBatch(m, reqs, t1s, widths, out_drafts);
     try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
 }
 
@@ -1418,7 +1389,7 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
     defer dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(4);
     defer mlx.engine.phase(0);
-    if (planned) return @import("dsv41_plan.zig").runFinishVerifyJoined(m, reqs, accepteds);
+    if (planned) return dsv41_plan.runFinishVerifyJoined(m, reqs, accepteds);
     try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
 }
 
@@ -1464,7 +1435,7 @@ fn dsv41DraftMeasuredHeads(
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
     if (dsv41_forward.needsFullMarkovHead(m, heads_wanted == .full)) try dsv41_forward.ensureFullMarkovHead(m);
-    if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, heads_wanted, limit, meter);
+    if (m.plans != null) return dsv41_plan.runDraft(m, t1, heads_wanted, limit, meter);
     return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
 }
 
@@ -1502,7 +1473,7 @@ pub fn dsv41DraftMeasuredSampled(
     defer mlx.engine.phase(0);
     if (dsv41_forward.needsFullMarkovHead(m, true)) try dsv41_forward.ensureFullMarkovHead(m);
     const dsamp: dsv41_forward.DraftSample = .{ .sampling = sampling, .draw_root = draw_root, .draw_base = draw_base };
-    if (m.plans != null) return @import("dsv41_plan.zig").runDraftSampled(m, t1, limit, dsamp, meter);
+    if (m.plans != null) return dsv41_plan.runDraftSampled(m, t1, limit, dsamp, meter);
     return dsv41_forward.draftMeasuredSampled(m, t1, limit, dsamp, meter);
 }
 
@@ -1553,7 +1524,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     _ = dsv41_model.ownBegin(m);
     mlx.engine.phase(3);
     defer mlx.engine.phase(0);
-    const verified = if (m.plans != null) @import("dsv41_plan.zig").runVerify(m, ids) else dsv41_forward.verify(m, ids);
+    const verified = if (m.plans != null) dsv41_plan.runVerify(m, ids) else dsv41_forward.verify(m, ids);
     dsv41_model.ownEnd(m, self.s);
     const all = try verified;
     defer _ = mlx.mlx_array_free(all);
@@ -1599,14 +1570,14 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
         mlx.engine.phase(4);
         defer mlx.engine.phase(0);
         if (m.plans != null)
-            try @import("dsv41_plan.zig").runFinishVerify(m, accepted)
+            try dsv41_plan.runFinishVerify(m, accepted)
         else
             try dsv41_forward.finishVerify(m, accepted);
     }
     ctx.cache.step = (try dsv41_model.ensureState(m)).n;
 }
 
-const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 const dsv41_macro = @import("dsv41_forward_call.zig");
 
 fn reqIdOf(req: ?*dsv41_model.Request) u64 {
@@ -1650,7 +1621,7 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
 const ablation = @import("../ablation.zig");
 
 fn activeFromStep(m: *const dsv41_model.Model, flags: u32, bits: u32, idx: u32) !?ablation.Active {
-    if (flags & @import("../tp/rpc.zig").Header.flag_ablate == 0) return null;
+    if (flags & @import("../tp/rpc_types.zig").Header.flag_ablate == 0) return null;
     return ablation.tpStepActive(m.profile_registry orelse return error.AblationProfileUnknown, flags, bits, idx);
 }
 
@@ -2416,13 +2387,13 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     try t.expect(!dsv41_model.tpMicrobatchEnabledWith("off"));
     try t.expect(!dsv41_model.tpMicrobatchEnabledWith("FALSE"));
 
-    const saved_force = dsv41_model.force_tp_microbatch_for_test.*;
-    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test.*;
-    const saved_sp = dsv41_model.tp_sp_sim_for_test.*;
+    const saved_force = dsv41_model.forceTpMicrobatchForTestPtr().*;
+    const saved_min = dsv41_model.tpMicrobatchMinRowsForTestPtr().*;
+    const saved_sp = dsv41_model.tpSpSimForTestPtr().*;
     defer {
-        dsv41_model.force_tp_microbatch_for_test.* = saved_force;
-        dsv41_model.tp_microbatch_min_rows_for_test.* = saved_min;
-        dsv41_model.tp_sp_sim_for_test.* = saved_sp;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = saved_force;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = saved_min;
+        dsv41_model.tpSpSimForTestPtr().* = saved_sp;
     }
 
     var m: dsv41_model.Model = undefined;
@@ -2436,12 +2407,12 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     m.borrowable_pools = false;
 
     // TP1 without test force returns null.
-    dsv41_model.force_tp_microbatch_for_test.* = false;
-    dsv41_model.tp_microbatch_min_rows_for_test.* = null;
+    dsv41_model.forceTpMicrobatchForTestPtr().* = false;
+    dsv41_model.tpMicrobatchMinRowsForTestPtr().* = null;
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
 
     // TP active (via test seam): aligns to 16, ratio=2, and SPAN=256 when L >= 512.
-    dsv41_model.force_tp_microbatch_for_test.* = true;
+    dsv41_model.forceTpMicrobatchForTestPtr().* = true;
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 16, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1024, dsv41_weights.SPAN, 20));
@@ -2453,9 +2424,9 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
 
     // Non-power-of-2 TP shard sizes also align `half` so sharded Engram/indexer splits stay exact.
     {
-        const prev_sim = dsv41_model.tp_sp_sim_for_test.*;
-        defer dsv41_model.tp_sp_sim_for_test.* = prev_sim;
-        dsv41_model.tp_sp_sim_for_test.* = 3;
+        const prev_sim = dsv41_model.tpSpSimForTestPtr().*;
+        defer dsv41_model.tpSpSimForTestPtr().* = prev_sim;
+        dsv41_model.tpSpSimForTestPtr().* = 3;
         const h3 = dsv41_model.microbatchSplit(&m, 2064, dsv41_weights.SPAN, 20) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(usize, 0), h3 % 3);
         try t.expectEqual(@as(usize, 0), h3 % 16);
@@ -2477,7 +2448,7 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
                 unreachable;
             }
             fn release(_: *anyopaque) void {}
-            fn allResident(ctx: *anyopaque) bool {
+            fn allResident(ctx: *anyopaque) callconv(.c) bool {
                 return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
             }
         };
@@ -2658,13 +2629,13 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         }
     };
 
-    const saved_force = dsv41_model.force_tp_microbatch_for_test.*;
-    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test.*;
-    const saved_sp = dsv41_model.tp_sp_sim_for_test.*;
+    const saved_force = dsv41_model.forceTpMicrobatchForTestPtr().*;
+    const saved_min = dsv41_model.tpMicrobatchMinRowsForTestPtr().*;
+    const saved_sp = dsv41_model.tpSpSimForTestPtr().*;
     defer {
-        dsv41_model.force_tp_microbatch_for_test.* = saved_force;
-        dsv41_model.tp_microbatch_min_rows_for_test.* = saved_min;
-        dsv41_model.tp_sp_sim_for_test.* = saved_sp;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = saved_force;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = saved_min;
+        dsv41_model.tpSpSimForTestPtr().* = saved_sp;
     }
 
     // Chunk 1 runs encoder-only `extendState` (48 tokens), chunk 2 runs full `extendSpan` (64 tokens)
@@ -2699,9 +2670,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
     const Arm = struct { mb: bool, span: usize = 16, sp: ?usize = null, ablation: ?@import("../ablation.zig").Active = null };
     const runTwoChunks = struct {
         fn run(mod: *dsv41_model.Model, a: std.mem.Allocator, c1: []const u32, c2: []const u32, arm: Arm) !Snapshot {
-            dsv41_model.force_tp_microbatch_for_test.* = arm.mb;
-            dsv41_model.tp_microbatch_min_rows_for_test.* = if (arm.mb) 48 else null;
-            dsv41_model.tp_sp_sim_for_test.* = arm.sp;
+            dsv41_model.forceTpMicrobatchForTestPtr().* = arm.mb;
+            dsv41_model.tpMicrobatchMinRowsForTestPtr().* = if (arm.mb) 48 else null;
+            dsv41_model.tpSpSimForTestPtr().* = arm.sp;
             dsv41_model.resetState(mod);
             (try dsv41_model.ensureState(mod)).ablation = arm.ablation;
             try dsv41_forward.extendState(mod, c1, arm.span, null, &.{});
@@ -2798,9 +2769,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
     // Exercise Cooler engine (`defer_expand = true`, cross-layer `microAttnWithPend`) with poison,
     // odd/unaligned `L - half` (`L = 50`, `L = 65` where `half = 32` and `L - half = 18 / 33`!), and fault-injection unwinds.
     {
-        const was_poison = mlx.engine.poison.byte;
-        mlx.engine.poison.byte = 0xFF;
-        defer mlx.engine.poison.byte = was_poison;
+        const was_poison = mlx.engine.poison.bytePtr().*;
+        mlx.engine.poison.bytePtr().* = 0xFF;
+        defer mlx.engine.poison.bytePtr().* = was_poison;
         const es = mlx.engine.stream();
         const host = mlx.engine.enter(es);
         defer host.end();
@@ -2817,9 +2788,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         var ids_odd2: [65]u32 = undefined;
         for (&ids_odd2, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % cfg.vocab);
         try t.expectEqual(@as(?usize, 32), blk: {
-            dsv41_model.force_tp_microbatch_for_test.* = true;
-            dsv41_model.tp_microbatch_min_rows_for_test.* = 48;
-            dsv41_model.tp_sp_sim_for_test.* = null;
+            dsv41_model.forceTpMicrobatchForTestPtr().* = true;
+            dsv41_model.tpMicrobatchMinRowsForTestPtr().* = 48;
+            dsv41_model.tpSpSimForTestPtr().* = null;
             break :blk dsv41_model.microbatchSplit(m, ids_odd2.len, 16, 2);
         });
 
@@ -2830,9 +2801,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         try expectSame(ref_eng, got_eng, 5e-3);
 
         // Fault injection mid-encoder during `runEncoderMicrobatch` with `defer_expand = true` (unwinding live pend_a/pend_b/fa/fb).
-        dsv41_model.force_tp_microbatch_for_test.* = true;
-        dsv41_model.tp_microbatch_min_rows_for_test.* = 48;
-        dsv41_model.tp_sp_sim_for_test.* = null;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = true;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = 48;
+        dsv41_model.tpSpSimForTestPtr().* = null;
         var faults_hit: usize = 0;
         for ([_]u64{ 1, 5, 15, 30, 60, 100, 150 }) |k| {
             dsv41_model.resetState(m);
@@ -3107,7 +3078,7 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
 
     // Seal after trunk/embed/head warmed: masked greedy verify (which has NOT run yet) must compile 0
     // new PSOs because warmOwnGreedyHead already warmed dsv41_local_argmax_masked!
-    const pso_before_masked = core.pipelines;
+    const pso_before_masked = core.testPtrs().pipelines.*;
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);
 
@@ -3126,7 +3097,7 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
         try mlx.check(mlx.mlx_array_eval(picks));
         try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
         try t.expectEqual(@as(usize, 3), mlx.mlx_array_size(picks));
-        try t.expectEqual(pso_before_masked, core.pipelines);
+        try t.expectEqual(pso_before_masked, core.testPtrs().pipelines.*);
         const got = mlx.mlx_array_data_uint32(picks) orelse return error.TestUnexpectedResult;
         try t.expectEqualSlices(u32, &.{ 23, 41, 100 }, got[0..3]);
         try dsv41FinishImpl(&xfm, &ctx, 0);
@@ -3693,7 +3664,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     tp.shared().rank = 0;
     tp.setPlannedSize(2);
     tp.shared().loopback_all_gather_for_test = true;
-    dsv41_forward.markov_head_gathers_for_test.* = 0;
+    dsv41_forward.markovHeadGathersForTestPtr().* = 0;
 
     // 1. Leader first draft gathers and caches full_markov_head once in bf16; 2nd draft + draftBatch reuse cache.
     var d1: dsv41_forward.Draft = undefined;
@@ -3702,7 +3673,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         const scope = try dsv41_model.enterForward(m, &req0);
         defer scope.endForward();
         d1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
-        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markovHeadGathersForTestPtr().*);
         try t.expect(m.full_markov_head_cached);
         const cached = m.full_markov_head orelse return error.TestUnexpectedResult;
         try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(cached));
@@ -3723,7 +3694,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         try t.expectEqualSlices(f32, want_half, got_mh[local_vocab * rank_sz .. vocab * rank_sz]);
 
         d2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
-        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markovHeadGathersForTestPtr().*);
     }
     defer d1.deinit();
     defer d2.deinit();
@@ -3734,7 +3705,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     var drafts: [2]dsv41_forward.Draft = undefined;
     try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
     for (&drafts) |*d| d.deinit();
-    try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
+    try t.expectEqual(@as(usize, 1), dsv41_forward.markovHeadGathersForTestPtr().*);
 
     // 2. Follower gathers once, latches full_markov_head_cached without retaining tensor, and skips subsequent gathers.
     m.freeFullMarkovHead();
@@ -3745,21 +3716,21 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         defer scope.endForward();
         var f1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
         defer f1.deinit();
-        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markovHeadGathersForTestPtr().*);
         try t.expect(m.full_markov_head_cached);
         try t.expect(m.full_markov_head == null);
 
         var f2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
         defer f2.deinit();
-        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markovHeadGathersForTestPtr().*);
     }
 
     // 3. Dry-plan recording never captures a transient dry buffer into full_markov_head.
     m.freeFullMarkovHead();
     tp.shared().rank = 0;
-    const prev_dry_makes = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = prev_dry_makes;
+    const prev_dry_makes = core.testPtrs().dry_makes.*;
+    core.testPtrs().dry_makes.* = true;
+    defer core.testPtrs().dry_makes.* = prev_dry_makes;
     var driver: plan.Driver = .{ .gpa = t.allocator };
     defer driver.deinit();
     var rec = plan.Recorder.begin(t.allocator);

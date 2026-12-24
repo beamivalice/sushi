@@ -1,6 +1,7 @@
 //! Streaming expert geometry inspection, RAM-default & total-memory budget solving, preflight
 //! memory settling, and resident/assistant cold-load billing.
 const std = @import("std");
+const io_util = @import("../io_util.zig");
 const settings = @import("settings.zig");
 const test_note = @import("../test_note.zig");
 const server_state = @import("../runtime_state.zig");
@@ -8,10 +9,10 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
-const disk_placement = @import("../disk_placement.zig");
-const mtp_mod = @import("../mtp.zig");
-const expert_plan = @import("../expert_plan.zig");
-const expert_store_mod = @import("../expert_store.zig");
+const disk_placement = @import("../disk_placement_client.zig");
+const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
+const expert_plan = @import("../expert_plan_types.zig");
+const expert_store_mod = @import("../expert_store_types.zig");
 const expert_usage = @import("../expert_usage.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const bills_policy = @import("../billing/policy.zig");
@@ -73,7 +74,7 @@ pub const PreflightReader = struct {
         return got.bytes;
     }
     pub fn sleep(r: *PreflightReader, ms: u64) void {
-        std.Io.sleep(r.io, .fromMilliseconds(@intCast(ms)), .real) catch {};
+        std.Io.sleep(io_util.local(r.io), .fromMilliseconds(@intCast(ms)), .real) catch {};
     }
     pub fn freeRamBinds(r: *PreflightReader) bool {
         return r.last.?.bound() == .free_ram;
@@ -399,7 +400,7 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
 
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
     const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, true);
-    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
+    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_depth_bounds.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
 pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
@@ -409,13 +410,13 @@ pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_di
     const catalog = load_clock.beginCatalog();
     defer catalog.end();
     const split = try model_weights.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, true);
-    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
+    return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_depth_bounds.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
 /// The serving bill a cold load reserves.
 fn coldServingBillBytes(config: *const ModelConfig, bill_fn: ?services_mod.LoadServingBillFn) u64 {
     const bill = bill_fn orelse return 0;
-    return if (bill(config, std.math.maxInt(u64))) |b| b.needed else 0;
+    return if (@import("../arch/sched_abi.zig").callLoadServingBill(bill, config, std.math.maxInt(u64))) |b| b.needed else 0;
 }
 
 /// What a resident cold load reserves in the registry: the requirement its load preflight

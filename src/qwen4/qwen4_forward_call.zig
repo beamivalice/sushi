@@ -21,6 +21,7 @@ const unit_call = @import("../unit_call.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const attn_call = @import("qwen4_attn_call.zig");
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -51,19 +52,6 @@ pub const Qwen4MtpBatchRow = qwen4_state.Qwen4MtpBatchRow;
 pub const HostPolicySigs = struct {
     pub const gdnVerifyFoldFor = fn (c_int) bool;
     pub const specStateSlotsFor = fn (*const ModelConfig) u64;
-    pub const qsaDenseRebuildRows = fn (u32, u32, u64) ?u64;
-    pub const qsaGatherEnabled = fn () bool;
-    pub const qsaBatchedGatherOn = fn (c_int) bool;
-    pub const qsaBatchedGatherFloor = fn (c_int, bool) c_int;
-    pub const qsaNaxEnabled = fn () bool;
-    pub const qsaScoreFusedActiveFor = fn (c_int, c_int, c_int) bool;
-    pub const qsaScoreFusedConfigured = fn () bool;
-    pub const qsaScoreSheetBudget = fn () u64;
-    pub const qsaScorePeakBlocks = fn (u64, u64, u64, bool, *[4]u64) []const u64;
-    pub const qsaPrefillTransientBytesEngineFor = fn (u64, u64, u64, u64, u64, u64) u64;
-    pub const warmQsaEnvCaches = fn () void;
-    pub const qsaScoreFusedOverridePtr = fn () *?bool;
-    pub const qsaScoreSheetMbOverridePtr = fn () *?u64;
 };
 
 /// Coarse-grained GPU forward, MTP, HC, GDN, and QSA entrypoints (zero per-layer trampolines).
@@ -114,14 +102,6 @@ pub const Sigs = struct {
     // qwen4_gdn + gdn_decode
     pub const prepareSharedConstants = fn (*Trunk) anyerror!void;
     pub const prepareFoldAndReplay = fn (GdnGeometry, c_int, mlx.mlx_dtype, mlx.mlx_dtype, mlx.mlx_dtype, bool, mlx.mlx_array, mlx.mlx_array, mlx.mlx_array, mlx.mlx_stream) anyerror!void;
-
-    // qwen4_qsa*
-    pub const warmPackedGather = fn (*Trunk) anyerror!void;
-    pub const settleQsaAttnWidth = fn (mlx.mlx_stream, *const ModelConfig, KVQuantConfig) anyerror!void;
-    pub const settleQsaAttnSlabWidth = fn (mlx.mlx_stream, *const ModelConfig, KVQuantConfig) anyerror!void;
-    pub const qsaNaxArm = fn (mlx.mlx_stream) anyerror!void;
-    pub const qsaScoreFusedArm = fn (mlx.mlx_stream) anyerror!void;
-    pub const makeSelectAhead = fn (mlx.mlx_stream, c_int) anyerror!void;
 };
 
 inline fn callPolicy(comptime name: []const u8, args: std.meta.ArgsTuple(@field(HostPolicySigs, name))) @typeInfo(@field(HostPolicySigs, name)).@"fn".return_type.? {
@@ -139,45 +119,20 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
 pub fn specStateSlotsFor(cfg: *const ModelConfig) u64 {
     return callPolicy("specStateSlotsFor", .{cfg});
 }
-pub fn qsaDenseRebuildRows(budget: u32, ratio: u32, fwd: u64) ?u64 {
-    return callPolicy("qsaDenseRebuildRows", .{ budget, ratio, fwd });
-}
-pub fn qsaGatherEnabled() bool {
-    return callPolicy("qsaGatherEnabled", .{});
-}
-pub fn qsaBatchedGatherOn(seq_len: c_int) bool {
-    return callPolicy("qsaBatchedGatherOn", .{seq_len});
-}
-pub fn qsaBatchedGatherFloor(seq_len: c_int, quantized: bool) c_int {
-    return callPolicy("qsaBatchedGatherFloor", .{ seq_len, quantized });
-}
-pub fn qsaNaxEnabled() bool {
-    return callPolicy("qsaNaxEnabled", .{});
-}
-pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
-    return callPolicy("qsaScoreFusedActiveFor", .{ batch, n_idx, idx_hd });
-}
-pub fn qsaScoreFusedConfigured() bool {
-    return callPolicy("qsaScoreFusedConfigured", .{});
-}
-pub fn qsaScoreSheetBudget() u64 {
-    return callPolicy("qsaScoreSheetBudget", .{});
-}
-pub fn qsaScorePeakBlocks(n_idx: u64, rows: u64, nb_max: u64, fused: bool, buf: *[4]u64) []const u64 {
-    return callPolicy("qsaScorePeakBlocks", .{ n_idx, rows, nb_max, fused, buf });
-}
-pub fn qsaPrefillTransientBytesEngineFor(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
-    return callPolicy("qsaPrefillTransientBytesEngineFor", .{ n_idx, fwd, kv, ratio, idx_hd, budget });
-}
-pub fn warmQsaEnvCaches() void {
-    return callPolicy("warmQsaEnvCaches", .{});
-}
-pub fn qsaScoreFusedOverridePtr() *?bool {
-    return callPolicy("qsaScoreFusedOverridePtr", .{});
-}
-pub fn qsaScoreSheetMbOverridePtr() *?u64 {
-    return callPolicy("qsaScoreSheetMbOverridePtr", .{});
-}
+pub const qsaDenseRebuildRows = attn_call.qsaDenseRebuildRows;
+pub const qsaGatherEnabled = attn_call.qsaGatherEnabled;
+pub const qsaBatchedGatherOn = attn_call.qsaBatchedGatherOn;
+pub const qsaBatchedGatherFloor = attn_call.qsaBatchedGatherFloor;
+pub const qsaNaxEnabled = attn_call.qsaNaxEnabled;
+pub const qsaNaxSymI8Enabled = attn_call.qsaNaxSymI8Enabled;
+pub const qsaScoreFusedActiveFor = attn_call.qsaScoreFusedActiveFor;
+pub const qsaScoreFusedConfigured = attn_call.qsaScoreFusedConfigured;
+pub const qsaScoreSheetBudget = attn_call.qsaScoreSheetBudget;
+pub const qsaScorePeakBlocks = attn_call.qsaScorePeakBlocks;
+pub const qsaPrefillTransientBytesEngineFor = attn_call.qsaPrefillTransientBytesEngineFor;
+pub const warmQsaEnvCaches = attn_call.warmQsaEnvCaches;
+pub const qsaScoreFusedOverridePtr = attn_call.qsaScoreFusedOverridePtr;
+pub const qsaScoreSheetMbOverridePtr = attn_call.qsaScoreSheetMbOverridePtr;
 
 // ── GPU forward entrypoints ──
 pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) anyerror!mlx.mlx_array {
@@ -301,21 +256,9 @@ pub fn prepareSharedConstants(self: *Trunk) anyerror!void {
 pub fn prepareFoldAndReplay(g: GdnGeometry, max_seq: c_int, state_dtype: mlx.mlx_dtype, gate_dtype: mlx.mlx_dtype, a_log_dtype: mlx.mlx_dtype, swish: bool, q_scale: mlx.mlx_array, k_scale: mlx.mlx_array, eps: mlx.mlx_array, s: mlx.mlx_stream) anyerror!void {
     return call("prepareFoldAndReplay", .{ g, max_seq, state_dtype, gate_dtype, a_log_dtype, swish, q_scale, k_scale, eps, s });
 }
-pub fn warmPackedGather(xfm: *Trunk) anyerror!void {
-    return call("warmPackedGather", .{xfm});
-}
-pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const ModelConfig, kv: KVQuantConfig) anyerror!void {
-    return call("settleQsaAttnWidth", .{ s, cfg, kv });
-}
-pub fn settleQsaAttnSlabWidth(s: mlx.mlx_stream, cfg: *const ModelConfig, kv: KVQuantConfig) anyerror!void {
-    return call("settleQsaAttnSlabWidth", .{ s, cfg, kv });
-}
-pub fn qsaNaxArm(s: mlx.mlx_stream) anyerror!void {
-    return call("qsaNaxArm", .{s});
-}
-pub fn qsaScoreFusedArm(s: mlx.mlx_stream) anyerror!void {
-    return call("qsaScoreFusedArm", .{s});
-}
-pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
-    return call("makeSelectAhead", .{ s, kb });
-}
+pub const warmPackedGather = attn_call.warmPackedGather;
+pub const settleQsaAttnWidth = attn_call.settleQsaAttnWidth;
+pub const settleQsaAttnSlabWidth = attn_call.settleQsaAttnSlabWidth;
+pub const qsaNaxArm = attn_call.qsaNaxArm;
+pub const qsaScoreFusedArm = attn_call.qsaScoreFusedArm;
+pub const makeSelectAhead = attn_call.makeSelectAhead;

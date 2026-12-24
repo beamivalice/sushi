@@ -16,8 +16,8 @@ const bills_refusal = @import("billing/refusal.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const streaming_budget = @import("billing/budget.zig");
 const ledger = @import("billing/ledger.zig");
-const expert_store = @import("expert_store.zig");
-const expert_plan = @import("expert_plan.zig");
+const expert_store = @import("expert_store_types.zig");
+const expert_plan = @import("expert_plan_types.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_usage = @import("expert_usage.zig");
 const arch_config = @import("arch/config.zig");
@@ -27,7 +27,7 @@ const arch_media = @import("arch/media.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const kv_quant = @import("kv_quant.zig");
 const model_settings = @import("model_settings.zig");
 const settings_schema = @import("settings_schema.zig");
@@ -710,6 +710,7 @@ fn applyBillOptions(
     server_state.shared().server_config.max_context_size = opts.ctx_size;
     server_state.shared().max_concurrent_flag = opts.max_concurrent;
     server_state.shared().configured_kv_quant = opts.kv_quant_flag;
+    arch_flags.configureKv(config, opts.kv_quant_flag);
     server_state.shared().configured_mtp = opts.mtp_flag;
     settings_resolve.shared().launch.prefill_chunk_max = opts.prefill_chunk_max;
     settings_resolve.shared().launch.prefill_chunk_min = opts.prefill_chunk_min;
@@ -1407,7 +1408,7 @@ pub fn compute(
 
     var config = try model_parse.parseConfig(io, allocator, abs_dir);
     defer config.deinit(allocator);
-    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag != null, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop).withKvOffload(.{
+    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop).withKvOffload(.{
         .mode = opts.kv_offload_mode,
         .dir = opts.kv_offload_dir,
     });
@@ -1503,11 +1504,13 @@ pub fn compute(
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
     const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (budget_choice.weight_cap_bytes > 0) budget_choice.weight_cap_bytes else effective_budget;
-    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
+    if (arch_flags.archFlagRefusal(&config, bill_env.flag_use) == null) {
+        bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
+    }
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);
-    const kv_name: []const u8 = if (arch_config.fact(&config, "own_kv_state")) "own" else kv_cfg.wireName();
+    const kv_name = arch_flags.kvFormat(&config) orelse if (arch_config.fact(&config, "own_kv_state")) "own" else kv_cfg.wireName();
 
     var model_type_owned: ?[]u8 = try allocator.dupe(u8, config.model_type);
     errdefer if (model_type_owned) |s| allocator.free(s);

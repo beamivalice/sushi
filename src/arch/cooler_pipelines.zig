@@ -3,8 +3,8 @@
 //! pipeline the warm did not. An arch names its scope (`coolerPipelineScope`: the pack and what selects its kernels).
 //! Every case is one `[pipelines]` line.
 const std = @import("std");
-const builtin = @import("builtin");
-const shared_cell = @import("../shared_cell.zig");
+const build_options = @import("build_options");
+const cooler_cells = @import("../cooler_cells.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
@@ -40,6 +40,7 @@ const recipe_env = [_]RecipeEnv{
     .{ .canonical = "SUSHI_TRELLIS_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SMAT_MIN_ROWS" },
     .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
     .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
+    .{ .canonical = "SUSHI_ROUTER_PF_NAX" },
     .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
     .{ .canonical = "METAL_XRAY_PICK_CACHE" },
 };
@@ -72,7 +73,7 @@ pub fn addCommonWarmScope(
     scope: [16]u8,
     joined: usize,
     kv: ?kv_quant.KVQuantConfig,
-    engine: ?*const @import("../expert_stream.zig").Engine,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
     config: *const ModelConfig,
 ) void {
     d.add(scope_label, &scope);
@@ -149,7 +150,7 @@ pub fn engineDigestFor(arch_name: ?[]const u8) []const u8 {
 /// Independent of Mach-O `LC_UUID` so non-engine or other-arch rebuilds preserve `.same` hits.
 pub fn buildKeyForArch(io: std.Io, arch_name: ?[]const u8) ![16]u8 {
     const digest = engineDigestFor(arch_name);
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         for (cached_build_keys) |slot| {
@@ -161,7 +162,7 @@ pub fn buildKeyForArch(io: std.Io, arch_name: ?[]const u8) ![16]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     try manifest.addBuild(&d, io, digest, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         for (cached_build_keys) |slot| {
@@ -184,7 +185,7 @@ pub fn buildKey(_: std.mem.Allocator, io: std.Io) ![16]u8 {
 /// Build digest for `MTLBinaryArchive` (`metallib` SHA-256 + GPU arch + OS build, NO host `LC_UUID`),
 /// so rebuilding `sushi` with an unchanged `sushi.metallib` hits the precompiled binary archive at 100%.
 pub fn archiveBuildKey(io: std.Io) ![16]u8 {
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         if (cached_archive_key) |k| return k;
@@ -194,7 +195,7 @@ pub fn archiveBuildKey(io: std.Io) ![16]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     try manifest.addArchiveBuild(&d, io, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         cached_archive_key = key;
@@ -209,9 +210,17 @@ pub const SharedState = struct {
     root_hook: ?std.Io.Dir = null,
     state: LoadPipelines = .{},
 };
-pub const state_cell = shared_cell.Shared(SharedState, "arch_cooler_pipelines_state", .{});
-pub inline fn shared() *SharedState {
-    return state_cell.get();
+pub const state_cell = cooler_cells.arch_cooler_pipelines_state_ptr_cell;
+pub fn shared() *SharedState {
+    const slot = state_cell.get();
+    if (slot.load(.acquire)) |p| return @ptrCast(@alignCast(p));
+    const st = std.heap.c_allocator.create(SharedState) catch @panic("OOM");
+    st.* = .{};
+    if (slot.cmpxchgStrong(null, @ptrCast(st), .acq_rel, .acquire)) |existing| {
+        std.heap.c_allocator.destroy(st);
+        return @ptrCast(@alignCast(existing.?));
+    }
+    return st;
 }
 
 /// The root directory the process was given (`manifest.setRootFromHome`), made if it is missing. `reason` names why
@@ -847,16 +856,16 @@ pub const LoadPipelines = struct {
     }
 
     /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
-    /// not set, and outside `builtin.is_test` unless explicitly opted in).
+    /// not set, and outside `build_options.test_seams` unless explicitly opted in).
     pub fn planEnvelopeReadAllowed(self: *const LoadPipelines) bool {
-        if (comptime builtin.is_test) if (!plan_envelope_for_test) return false;
+        if (comptime build_options.test_seams) if (!planEnvelopeForTestPtr().*) return false;
         if (verifyPlanEnabled()) return false;
         const act = self.active orelse return false;
         return act.root != null and act.trusted_warm;
     }
 
     fn planEnvelopeWriteAllowed(self: *const LoadPipelines) bool {
-        if (comptime builtin.is_test) if (!plan_envelope_for_test) return false;
+        if (comptime build_options.test_seams) if (!planEnvelopeForTestPtr().*) return false;
         const act = self.active orelse return false;
         return act.root != null;
     }
@@ -1018,16 +1027,22 @@ fn reopenRoot(io: std.Io) ?OpenedRoot {
     return .{ .dir = dir, .owned = shared().root_hook == null };
 }
 
-/// TEST-ONLY: in `builtin.is_test` builds, cached plan envelopes stay disabled by default so dry-probe and
+const test_seam_cells = @import("../test_seam_cells.zig");
+
+/// TEST-ONLY: in `build_options.test_seams` builds, cached plan envelopes stay disabled by default so dry-probe and
 /// fault-injection tests never silently skip probes. Tests exercising envelope caching opt in explicitly.
-pub var plan_envelope_for_test: bool = false;
+pub inline fn planEnvelopeForTestPtr() *bool {
+    return &test_seam_cells.state().cooler_plan_envelope;
+}
 
 /// TEST-ONLY: forces the `SUSHI_VERIFY_PLAN=1` bypass guard on in unit tests without mutating process env.
-pub var verify_plan_for_test: bool = false;
+pub inline fn verifyPlanForTestPtr() *bool {
+    return &test_seam_cells.state().cooler_verify_plan;
+}
 
 /// True when `SUSHI_VERIFY_PLAN=1` is set (forces full dry probes, never reading cached envelopes).
 pub fn verifyPlanEnabled() bool {
-    if (comptime builtin.is_test) if (verify_plan_for_test) return true;
+    if (comptime build_options.test_seams) if (verifyPlanForTestPtr().*) return true;
     return io_util.diagEnvOn("SUSHI_VERIFY_PLAN");
 }
 
@@ -1054,7 +1069,7 @@ pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manif
     const act = st.active orelse return null;
     if (!act.missing_manifest) return loadPlanEnvelope(a, arch, ek);
     if (act.plan_identity == null) return null;
-    if (verifyPlanEnabled() or (builtin.is_test and !plan_envelope_for_test)) return null;
+    if (verifyPlanEnabled() or ((comptime build_options.test_seams) and !planEnvelopeForTestPtr().*)) return null;
     // planBuild atomically publishes the envelope before warm forwards publish the
     // manifest. A retry can recover it by full host digest without trusting any PSOs.
     if (st.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
@@ -1062,7 +1077,7 @@ pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manif
 }
 
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
-/// not set, and outside `builtin.is_test` unless explicitly opted in).
+/// not set, and outside `build_options.test_seams` unless explicitly opted in).
 pub fn planEnvelopeReadAllowed() bool {
     return shared().state.planEnvelopeReadAllowed();
 }
@@ -1161,7 +1176,7 @@ pub const EnvelopeStreaming = struct {
     /// (`!plan.resident and layerResident(li)`). Always 0 on full-resident or all-streamed loads so their keys stay unchanged.
     resident_layer_hash: u64 = 0,
 
-    pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream.zig").Engine) EnvelopeStreaming {
+    pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream_types.zig").Engine) EnvelopeStreaming {
         var res_hash: u64 = 0;
         if (engine) |e| if (!e.plan.resident) {
             var h: u64 = 0xcbf29ce484222325;
@@ -1181,7 +1196,7 @@ pub const EnvelopeStreaming = struct {
             .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
             .drop_n = if (engine) |e| e.geometry.drop_n else 0,
             .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
-            .pick_tolerance_on = @import("../expert_plan.zig").shared().pick_tolerance > 0,
+            .pick_tolerance_on = @import("../expert_plan_types.zig").shared().pick_tolerance > 0,
             .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
             .resident_layer_hash = res_hash,
         };
@@ -1544,7 +1559,7 @@ test "pipelines: failed store write does not publish writtenKey, and empty same 
 
     // 1. Cold load whose `write` fails (`registry.lost > 0`) must NOT remember `last` / publish `writtenKey()`.
     registry.resetForTest();
-    registry.lost = 1;
+    registry.setLostForTest(1);
     {
         var p = begin(t.allocator, t.io, tmp.dir, "", key, 0);
         defer p.deinit();
@@ -1603,14 +1618,14 @@ test "pipelines: plan survives interrupted warm with no matching manifest" {
         .plan_identity = current,
         .missing_manifest = true,
     };
-    plan_envelope_for_test = true;
-    defer plan_envelope_for_test = false;
+    planEnvelopeForTestPtr().* = true;
+    defer planEnvelopeForTestPtr().* = false;
     try t.expect(loadHostPlan(t.allocator, "test_arch", @as([32]u8, @splat(2))) == null);
     try t.expect(loadHostPlan(t.allocator, "wrong_arch", digest) == null);
-    verify_plan_for_test = true;
-    defer verify_plan_for_test = false;
+    verifyPlanForTestPtr().* = true;
+    defer verifyPlanForTestPtr().* = false;
     try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
-    verify_plan_for_test = false;
+    verifyPlanForTestPtr().* = false;
     var hit = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
     defer hit.deinit(t.allocator);
     try t.expectEqual(8192, hit.narrow.scratch);
@@ -1634,8 +1649,8 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
     defer manifest.clearRootForTest();
     defer forget();
     defer registry.resetForTest();
-    defer plan_envelope_for_test = false;
-    defer verify_plan_for_test = false;
+    defer planEnvelopeForTestPtr().* = false;
+    defer verifyPlanForTestPtr().* = false;
 
     const scope: [16]u8 = @splat('f');
     const r1: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
@@ -1652,7 +1667,7 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
 
     // 1. Cold load: read is disallowed even with opt-in, while write stores the envelope beside manifest.bin.
     registry.resetForTest();
-    plan_envelope_for_test = true;
+    planEnvelopeForTestPtr().* = true;
     var key: manifest.Key = undefined;
     {
         var p = beginScope(t.allocator, t.io, scope);
@@ -1675,11 +1690,11 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
         try t.expectEqual(Case.same, p.case);
         try t.expect(p.settle());
 
-        plan_envelope_for_test = false;
+        planEnvelopeForTestPtr().* = false;
         try t.expect(!planEnvelopeReadAllowed());
         try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
 
-        plan_envelope_for_test = true;
+        planEnvelopeForTestPtr().* = true;
         try t.expect(planEnvelopeReadAllowed());
         var loaded = loadPlanEnvelope(t.allocator, "test_arch", env_key) orelse return error.ExpectedEnvelopeHit;
         defer loaded.deinit(t.allocator);
@@ -1689,10 +1704,10 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
         try t.expectEqual(wide[0], loaded.wide[0]);
 
         // SUSHI_VERIFY_PLAN bypass forces a miss.
-        verify_plan_for_test = true;
+        verifyPlanForTestPtr().* = true;
         try t.expect(!planEnvelopeReadAllowed());
         try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
-        verify_plan_for_test = false;
+        verifyPlanForTestPtr().* = false;
 
         // Corrupt sidecar on disk cleanly returns null (silent fallback).
         var root_dir = try std.Io.Dir.cwd().openDir(t.io, manifest.configuredRoot().?, .{});
@@ -1962,7 +1977,7 @@ test "pipelines: failed, off-root, or write-error second load never contaminates
     }
     try t.expectEqual(key_a, lp.writtenKey().?);
     try manifest.setWrittenForTest(t.io, tmp.dir, key_a, @intCast(sentinel_sec));
-    registry.lost = 1;
+    registry.setLostForTest(1);
     {
         var plan_fail = lp.begin(t.allocator, t.io, tmp.dir, "", key_b, 0);
         defer plan_fail.deinit();
@@ -2222,15 +2237,15 @@ test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommon
 test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
     const t = std.testing;
     const kernels = @import("sushi_trellis").kernels;
-    const prev = kernels.routed_nax_off_override;
-    defer kernels.routed_nax_off_override = prev;
+    const prev = kernels.routedNaxOffOverridePtr().*;
+    defer kernels.routedNaxOffOverridePtr().* = prev;
 
-    kernels.routed_nax_off_override = false;
+    kernels.routedNaxOffOverridePtr().* = false;
     var d_on: manifest.Digest = .{};
     addRecipeEnv(&d_on);
     const h_on = d_on.hex();
 
-    kernels.routed_nax_off_override = true;
+    kernels.routedNaxOffOverridePtr().* = true;
     var d_off: manifest.Digest = .{};
     addRecipeEnv(&d_off);
     try t.expect(!std.mem.eql(u8, &h_on, &d_off.hex()));

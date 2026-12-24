@@ -22,21 +22,22 @@ const SpecSnap = pc.SpecSnap;
 const HotPrefixCache = pc.HotPrefixCache;
 const LookupResult = pc.LookupResult;
 const SpecAdopt = pc.SpecAdopt;
-const conv_shape_pc = pc.conv_shape_pc;
-const mediaTurnTokens = pc.mediaTurnTokens;
-const pcArange = pc.pcArange;
-const pcArrEqual = pc.pcArrEqual;
-const pcBuildHybrid = pc.pcBuildHybrid;
-const pcEmptySsm = pc.pcEmptySsm;
-const pcFreeHybrid = pc.pcFreeHybrid;
-const pcFreeQsaHybrid = pc.pcFreeQsaHybrid;
-const pcQsaExpectViewEqual = pc.pcQsaExpectViewEqual;
-const pcQsaSliceAxis1 = pc.pcQsaSliceAxis1;
-const pcRowBytes = pc.pcRowBytes;
-const pcSsmVal = pc.pcSsmVal;
+const util = @import("../prefix_cache_helpers_test.zig");
+const conv_shape_pc = util.conv_shape_pc;
+const mediaTurnTokens = util.mediaTurnTokens;
+const pcArange = util.pcArange;
+const pcArrEqual = util.pcArrEqual;
+const pcBuildHybrid = util.pcBuildHybrid;
+const pcEmptySsm = util.pcEmptySsm;
+const pcFreeHybrid = util.pcFreeHybrid;
+const pcFreeQsaHybrid = util.pcFreeQsaHybrid;
+const pcQsaExpectViewEqual = util.pcQsaExpectViewEqual;
+const pcQsaSliceAxis1 = util.pcQsaSliceAxis1;
+const pcRowBytes = util.pcRowBytes;
+const pcSsmVal = util.pcSsmVal;
 const specAdoptPlan = pc.specAdoptPlan;
-const testFillCache = pc.testFillCache;
-const testWriteCacheLayer = pc.testWriteCacheLayer;
+const testFillCache = util.testFillCache;
+const testWriteCacheLayer = util.testWriteCacheLayer;
 
 /// Fill a head-shaped cache: one layer at `layer` (the qwen4_exp MTP head's layer is never 0),
 /// driven through `Trunk.qwen4MtpAdvance` as `qwen4MtpForward` drives it.
@@ -387,7 +388,7 @@ test "HotPrefixCache: restore dump writes named tensors and is a no-op when unse
     var live = pcBuildQsaHybrid(s, 8, 100.0);
     defer pcFreeQsaHybrid(&live);
 
-    restore_dump.dump_restore_override = null;
+    restore_dump.shared().dump_restore_override = null;
     try testing.expectEqual(@as(?u64, null), restore_dump.dumpRestoreIfEnabled(&cache, &live, s, .{
         .kind = "restore",
         .pos = 8,
@@ -399,8 +400,8 @@ test "HotPrefixCache: restore dump writes named tensors and is a no-op when unse
     var buf: [512]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &buf);
     const dir = buf[0..root_len];
-    restore_dump.dump_restore_override = dir;
-    defer restore_dump.dump_restore_override = null;
+    restore_dump.shared().dump_restore_override = dir;
+    defer restore_dump.shared().dump_restore_override = null;
     const n = restore_dump.dumpRestoreIfEnabled(&cache, &live, s, .{
         .kind = "restore",
         .pos = 8,
@@ -1567,8 +1568,8 @@ test "HotPrefixCache: a verbatim re-send restores at prompt_len-1" {
 test "HotPrefixCache: a hybrid full-prefix extend checks out under SSD-first" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var toks: [10]u32 = undefined;
     for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
     var prompt: [12]u32 = undefined;
@@ -1613,11 +1614,11 @@ test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its ca
         /// the bank onto the second, refused at the `at`-th checked call. A sweep records the donation's calls alone.
         fn donate(self: @This(), at: ?u64) !void {
             const s = mlx.gpuStream();
-            const rec = &mlx.fault.sites;
+            const rec = mlx.fault.sitesPtr();
             const recording = rec.list != null;
             if (recording) rec.paused = true;
-            pc.restore_move_override = true;
-            defer pc.restore_move_override = null;
+            pc.shared().restore_move_override = true;
+            defer pc.shared().restore_move_override = null;
             var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
             const a = failing.allocator();
             var toks: [1024]u32 = undefined;
@@ -1665,9 +1666,9 @@ test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its ca
         }
     };
     try (Take{ .fail_copy = true }).donate(null);
-    mlx.fault.sites = .{ .lasts = false };
-    defer mlx.fault.sites = .{};
-    const points = try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, Take{}, Take.go);
+    mlx.fault.sitesPtr().* = .{ .lasts = false };
+    defer mlx.fault.sitesPtr().* = .{};
+    const points = try mlx.sweepPoints(testing.allocator, mlx.fault.sitesPtr(), Take{}, Take.go);
     defer testing.allocator.free(points);
     try testing.expect(points.len > 0);
     for (points) |k| {
@@ -2122,15 +2123,15 @@ test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
     defer rec.deinit(testing.allocator);
     var probe_dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
     defer probe_dst.deinit(testing.allocator);
-    mlx.fault.sites.list = &rec;
-    mlx.fault.sites.gpa = testing.allocator;
-    mlx.fault.sites.paused = false;
+    mlx.fault.sitesPtr().list = &rec;
+    mlx.fault.sitesPtr().gpa = testing.allocator;
+    mlx.fault.sitesPtr().paused = false;
     defer {
-        mlx.fault.sites.list = null;
-        mlx.fault.sites.paused = false;
+        mlx.fault.sitesPtr().list = null;
+        mlx.fault.sitesPtr().paused = false;
     }
     try sliceQsaHistoryOntoCheckpoint(&probe_dst, &src[0], 17, s);
-    mlx.fault.sites.list = null;
+    mlx.fault.sitesPtr().list = null;
     const eval_call: u64 = rec.items.len;
     try testing.expect(eval_call > 0);
 

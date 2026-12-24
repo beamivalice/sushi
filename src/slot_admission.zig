@@ -13,7 +13,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
 const mtp_policy = @import("mtp_policy.zig");
 const services_mod = @import("scheduler/services.zig");
 const Scheduler = scheduler_state.Scheduler;
@@ -21,10 +21,12 @@ const Slot = scheduler_state.Slot;
 const submitTestScheduler = scheduler_state.submitTestScheduler;
 const sched = @import("arch/sched.zig");
 const sched_policy = @import("sched_policy.zig");
-const static_bill = @import("billing/static_bill.zig");
+const split = @import("unit_split.zig");
+const mlb_call = @import("model_load_billing_call.zig");
+const billing_ledger = @import("billing/ledger.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
-const prefix_cache_index = @import("prefix_cache_index.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
+const prefix_cache_index = @import("prefix_cache_types.zig");
 const RestoreKey = prefix_cache_index.RestoreKey;
 const RestoreMatch = prefix_cache_index.RestoreMatch;
 
@@ -44,9 +46,12 @@ pub fn postEvictionPrefillChunk(admitted: u32, reasked: u32) PostEvictionWidth {
 /// The growth a request commits once the eviction pass re-asked its width: the cache it reserves at the width it runs
 /// (`bills.admissionCommitBytes`), re-priced where the re-ask moved the width or the request restores a cache (the admitted
 /// commit priced a cold one: a restore's decode regrow starts from the capacity it holds).
-pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: @import("billing/policy.zig").WarmPrefix) u64 {
+pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: billing_ledger.WarmPrefix) u64 {
     if (!decision.widened and !decision.moved and warm.matched_tokens == 0) return admitted_commit;
-    return @import("billing/ledger_plan.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    if (comptime split.call_model_load_billing_extern) {
+        return mlb_call.billingAdmissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    }
+    return @import("module_root").model_load_billing_backend.billing_ledger_plan.admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
 }
 
 /// A GLM request whose prefix-cache checkpoints do not fit even with the hot cache evicted keeps
@@ -142,7 +147,7 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     if (!c.longCtxGated()) return @intCast(cache.step);
     const raw: u32 = @intCast(cache.kvLenForBatching());
     const gather_on = arch_kernels.batchedGatherOn(c, seq_len);
-    const min_kv: u32 = @intCast(arch_kernels.batchedGatherFloor(c, seq_len, cache.config.scheme == .affine));
+    const min_kv: u32 = @intCast(arch_kernels.batchedGatherFloor(c, seq_len, cache.config.isQuant()));
     return c.batchedEffectiveKvLen(raw, gather_on, min_kv);
 }
 
@@ -1051,17 +1056,27 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
-        const policy = @import("billing/policy.zig");
-        const pricing = policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
-        defer policy.setPricingAblation(pricing);
+        const pricing = if (comptime split.call_model_load_billing_extern)
+            mlb_call.billingPriceAblation(@import("arch/handle.zig").requestAblated(&s.request))
+        else
+            @import("module_root").model_load_billing_backend.billing_policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
+        defer if (comptime split.call_model_load_billing_extern)
+            mlb_call.billingSetPricingAblation(pricing)
+        else
+            @import("module_root").model_load_billing_backend.billing_policy.setPricingAblation(pricing);
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {
             var protect: EntryIdSet = .{};
             defer protect.deinit(sch.allocator);
             protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch {};
-            bills[i] = static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
+            bills[i] = if (comptime split.call_model_load_billing_extern)
+                mlb_call.staticBillHoldBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items())
+            else
+                @import("module_root").model_load_billing_backend.static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
         } else if (numbers_fn) |f| {
-            bills[i] = f(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp);
+            var bill: MemoryBill = undefined;
+            f(cfg, s.full_prompt.len, s.max_tokens, &s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp, &bill);
+            bills[i] = bill;
         }
         if (bills[i] != null) {
             live[i] = liveCompanyForDomain(sch, cfg.static_ledger);
@@ -1175,7 +1190,7 @@ test "the pad-waste cap reads the arch's TRUE attention KV length, not cache.ste
     try testing.expectEqualSlices(u32, &[_]u32{ 1_000, 1_000, 60_000 }, &kv_lens);
 
     // Every other hybrid keeps `cache.step` (the cap stays dead there, pending a multi-stream measurement).
-    for ([_][]const u8{ "step5_vl", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{"not_a_served_arch"}) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt };
         for (caches[0..]) |*c| try testing.expectEqual(@as(u32, 0), batchKvLenOf(c, &cfg));
     }
@@ -1327,7 +1342,7 @@ test "a staggered admission waits for the growth an earlier request was admitted
     a.admission.growth_commit = 0;
     var b = a;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};
@@ -1410,7 +1425,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
     var c = a;
     c.request_id = 42;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};
@@ -1520,7 +1535,7 @@ test "the streamed queue notice is one SSE comment line with the same numbers" {
     );
 }
 
-fn admissionTestEntry(allocator: std.mem.Allocator, tokens: []const u32, used: u64) !@import("prefix_cache.zig").Entry {
+fn admissionTestEntry(allocator: std.mem.Allocator, tokens: []const u32, used: u64) !@import("prefix_cache_client.zig").Entry {
     return .{
         .tokens = try allocator.dupe(u32, tokens),
         .has_tools = false,
@@ -1538,7 +1553,7 @@ fn admissionTestModel(cfg: *ModelConfig, ram: bool, model: *model_registry_mod.L
     model.config = cfg;
     model.handle = null;
     model.mtp = null;
-    model.prefix_cache = if (ram) @import("prefix_cache.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache.zig").unlimited_entries, 0) else null;
+    model.prefix_cache = if (ram) @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0) else null;
 }
 
 test "a request a cap holds says which cap in its queue line, and one only behind its model's earlier request says nothing" {
@@ -1664,7 +1679,7 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
         if (i == 1) prompt[0] = 2;
     }
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -1704,12 +1719,12 @@ fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: 
     return s;
 }
 
-fn kvCapModel(cfg: *ModelConfig, model: *model_registry_mod.LoadedModel) *@import("prefix_cache.zig").HotPrefixCache {
+fn kvCapModel(cfg: *ModelConfig, model: *model_registry_mod.LoadedModel) *@import("prefix_cache_client.zig").HotPrefixCache {
     cfg.max_concurrent = 0;
     model.config = cfg;
     model.handle = null;
     model.mtp = null;
-    model.prefix_cache = @import("prefix_cache.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache.zig").unlimited_entries, 0);
+    model.prefix_cache = @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0);
     return &model.prefix_cache.?;
 }
 
@@ -1966,7 +1981,7 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     var cand_other = kvCapSlot(&model_other, &prompt, 0, 0);
 
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2234,7 +2249,7 @@ test "admitsWithinMemoryPerBill and memoryAdmitCount partition live_company, out
     };
 
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2294,7 +2309,10 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
         .checkout = null,
     });
     try l.reserve(.state, 4 * gb, null);
-    static_bill.syncParked(&lm);
+    if (comptime split.call_model_load_billing_extern)
+        @import("billing/engine_call.zig").staticBillSyncParked(&lm)
+    else
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(&lm);
 
     const StubBill = struct {
         fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
@@ -2302,7 +2320,7 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
         }
     };
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2416,7 +2434,7 @@ test "R5B-01: memoryAdmitCount and admitWithinCaps do not let a blocked model st
         }
     };
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2470,15 +2488,15 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
     const io = testing.io;
     const mlx = @import("tensor.zig");
     const gpu_mem = @import("gpu_mem.zig");
-    const kv_disk_cache = @import("kv_disk_cache.zig");
-    const prefix_cache = @import("prefix_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
     const mb: u64 = 1 << 20;
 
     try mlx.requireGpu();
     const cpu = mlx.gpuStream();
-    const saved_wt = prefix_cache.disk_write_through_override;
-    defer prefix_cache.disk_write_through_override = saved_wt;
-    prefix_cache.disk_write_through_override = false;
+    const saved_wt = prefix_cache.shared().disk_write_through_override;
+    defer prefix_cache.shared().disk_write_through_override = saved_wt;
+    prefix_cache.shared().disk_write_through_override = false;
     const saved_override = gpu_mem.shared().active_bytes_override;
     defer gpu_mem.shared().active_bytes_override = saved_override;
     gpu_mem.shared().active_bytes_override = null;
@@ -2539,7 +2557,7 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
     Probe.ceiling = baseline_active + victim_delta;
 
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(Probe.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -2566,16 +2584,16 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
     const a = testing.allocator;
     const io = testing.io;
     const mlx = @import("tensor.zig");
-    const kv_disk_cache = @import("kv_disk_cache.zig");
-    const prefix_cache = @import("prefix_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
     const ledger_mod = @import("billing/ledger.zig");
     const gb: u64 = 1 << 30;
     const mb: u64 = 1 << 20;
 
     const cpu = mlx.gpuStream();
-    const saved_wt = prefix_cache.disk_write_through_override;
-    defer prefix_cache.disk_write_through_override = saved_wt;
-    prefix_cache.disk_write_through_override = false;
+    const saved_wt = prefix_cache.shared().disk_write_through_override;
+    defer prefix_cache.shared().disk_write_through_override = saved_wt;
+    prefix_cache.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2611,7 +2629,10 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
         _ = try hc.commit(&kv, &entry_toks, false);
     }
     try testing.expect(hc.entries.items[0].disk_dirty);
-    static_bill.syncParked(&model);
+    if (comptime split.call_model_load_billing_extern)
+        @import("billing/engine_call.zig").staticBillSyncParked(&model)
+    else
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(&model);
     try testing.expect(l.of(.parked) > 0);
 
     const StubBill = struct {
@@ -2620,7 +2641,7 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
         }
     };
     var sch = submitTestScheduler(a, 8);
-    sch.services.admission.numbers = StubBill.numbers;
+    sch.services.admission.numbers = services_mod.AdmissionHooks.wrapNumbers(StubBill.numbers);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);

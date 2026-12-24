@@ -2,9 +2,9 @@
 //! Every call takes an absolute path under the tier root and routes it through `Store`.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const prefix_vfs = @import("prefix/store.zig");
@@ -17,7 +17,7 @@ const expectError = @import("test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 const Vfs = prefix_vfs.Store;
 
-pub const delete_failures_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_disk_fs_delete_failures", .init(0));
+pub const delete_failures_cell = @import("kv_cache_io_cells.zig").kv_disk_fs_delete_failures_cell;
 
 /// Number of VFS `unlink` / `deleteTree` failures (excluding `FileNotFound`).
 pub fn deleteFailures() u64 {
@@ -58,7 +58,7 @@ pub const Fs = struct {
 
     pub fn open(allocator: Allocator, io: std.Io, root: []const u8) !Fs {
         const vfs = try Vfs.open(allocator, io, root, .{});
-        if (builtin.is_test) testing_layers.append(std.heap.page_allocator, .{ .root = root, .vfs = vfs }) catch {};
+        if (build_options.test_seams) testing_layers.append(std.heap.page_allocator, .{ .root = root, .vfs = vfs }) catch {};
         return .{ .allocator = allocator, .io = io, .root = root, .vfs = vfs };
     }
 
@@ -73,7 +73,7 @@ pub const Fs = struct {
 
     pub fn close(self: *Fs) void {
         if (self.borrowed) return;
-        if (builtin.is_test) {
+        if (build_options.test_seams) {
             for (testing_layers.items, 0..) |l, i| if (l.vfs == self.vfs) {
                 _ = testing_layers.swapRemove(i);
                 break;
@@ -252,6 +252,14 @@ pub const Fs = struct {
         const before = self.begin();
         defer self.counted(before, .meta);
         try self.vfs.writeAt(r, truncate, off, bytes, len);
+    }
+
+    pub fn testClearVerified(self: *const Fs) void {
+        self.vfs.testClearVerified();
+    }
+
+    pub fn testFlipLastTensorByte(self: *const Fs, path: []const u8) !void {
+        return @import("kv_disk_fs.zig").testFlipLastTensorByte(self, path);
     }
 
     /// Atomically publishes `bytes` to `final` (no POSIX tmp+rename needed on the flat CAS store).

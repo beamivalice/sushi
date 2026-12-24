@@ -2,6 +2,7 @@
 //! and `GET /metrics.json?since=<unix ms>` returns the samples after that time. A page that was in the background
 //! (and so did not poll) fills its charts from here, and plots each point at the server's own timestamp.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
 /// The sampler's cadence: the token gauges move once per tick, so a faster ring would repeat values.
 pub const interval_ms: u32 = 2000;
@@ -84,7 +85,11 @@ pub fn Ring(comptime cap: usize) type {
     };
 }
 
-pub var process: Ring(capacity) = .{};
+pub const process_cell = shared_cell.SharedOwned(.host, Ring(capacity), "metrics_history_process", .{});
+
+pub inline fn process() *Ring(capacity) {
+    return process_cell.get();
+}
 
 /// `since=<unix ms>` of a request path, or null when absent or not a number.
 pub fn sinceParam(raw_path: []const u8) ?i64 {

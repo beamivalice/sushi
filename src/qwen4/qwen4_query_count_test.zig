@@ -22,9 +22,9 @@ const pinned = [_]Pinned{
 };
 
 fn tick(xfm: *Trunk, slot: *Qwen4TestSlot, token: i32) !u64 {
-    const before = mlx.query_count;
+    const before = mlx.queryCount();
     const logits = try slot.forward(xfm, &.{token});
-    const used = mlx.query_count - before;
+    const used = mlx.queryCount() - before;
     defer _ = mlx.mlx_array_free(logits);
     try mlx.check(mlx.mlx_array_eval(logits));
     return used;

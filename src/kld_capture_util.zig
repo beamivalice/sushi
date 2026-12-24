@@ -376,10 +376,9 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
         try t.expect(!envOptInValue(v));
     }
 
-    // Test fromEnvAndOpts across both arch env-var pairs.
+    // Test fromEnvAndOpts across arch env-var pairs.
     const pairs = [_]struct { head: [*:0]const u8, lean: [*:0]const u8 }{
         .{ .head = "SUSHI_DSV41_HEAD_ROWS", .lean = "SUSHI_DSV41_CAPTURE_LEAN" },
-        .{ .head = "SUSHI_STEP5_HEAD_ROWS", .lean = "SUSHI_STEP5_CAPTURE_LEAN" },
     };
     const a = t.allocator;
     for (pairs) |pair| {

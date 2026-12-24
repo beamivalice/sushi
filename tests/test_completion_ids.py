@@ -77,7 +77,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     # Arches whose template refuses thinking off (400) think briefly instead.
     thinking = ({"reasoning_effort": "low", "reasoning_budget_tokens": 16}
-                if os.environ.get("SUSHI_ARCH") in ("step5_vl", "mistral5") else {"enable_thinking": False})
+                if os.environ.get("SUSHI_ARCH") == "mistral5" else {"enable_thinking": False})
     common = dict({"model": args.model, "temperature": 0, "max_tokens": 32,
                    "enable_mtp": False, "enable_pld": False}, **thinking)
     chat = dict(common, messages=[{"role": "user", "content": f"{nonce} Explain sorting carefully with examples."}])

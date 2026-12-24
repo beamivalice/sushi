@@ -91,17 +91,17 @@ test "a resident qwen4_exp decodes rows of one forward without padding; a stream
 }
 
 test "a 137k stream beside two fresh sub-agents stays one group on the gather bill" {
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    const prev_g = qwen4_qsa_gather.qsa_gather_override;
-    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    const prev_g = qwen4_qsa_gather.qsaGatherOverridePtr().*;
+    const prev_d = qwen4_qsa_gather.qsaDecodeGatherOverridePtr().*;
     defer {
-        qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-        qwen4_qsa_gather.qsa_gather_override = prev_g;
-        qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
+        qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = prev_g;
+        qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = prev_d;
     }
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
     var q4 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .indexer_budget = 2048, .indexer_compress_ratio = 4 };
     const lens = [_]usize{ 10, 12, 137_000 };
     var caches: [3]KVCache = undefined;
@@ -127,9 +127,9 @@ test "a 137k stream beside two fresh sub-agents stays one group on the gather bi
 }
 
 test "batchKvLenOf bills qwen4 selected length when the gather arm is on" {
-    const prev = qwen4_qsa_gather.qsa_batched_gather_override;
-    defer qwen4_qsa_gather.qsa_batched_gather_override = prev;
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    const prev = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    defer qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
     var q4 = model_mod.ModelConfig{
         .model_type = "qwen4_exp",
         .indexer_budget = 2048,
@@ -140,31 +140,31 @@ test "batchKvLenOf bills qwen4 selected length when the gather arm is on" {
     cache.entries[3].initialized = true;
     cache.entries[3].offset = 162_000;
     try testing.expectEqual(@as(u32, 2052), batchKvLenOf(&cache, &q4));
-    qwen4_qsa_gather.qsa_batched_gather_override = false;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = false;
     try testing.expectEqual(@as(u32, 162_000), batchKvLenOf(&cache, &q4));
     var unserved = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
     cache.step = 162_000;
     cache.entries[0].initialized = true;
     cache.entries[0].offset = 162_000;
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
     try testing.expectEqual(@as(u32, 162_000), batchKvLenOf(&cache, &unserved));
 }
 
 test "batchKvLenOf bills raw when the gather switch for that width is off" {
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    const prev_g = qwen4_qsa_gather.qsa_gather_override;
-    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
-    const prev_v = qwen4_qsa_attn.qsa_verify_gather_override;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    const prev_g = qwen4_qsa_gather.qsaGatherOverridePtr().*;
+    const prev_d = qwen4_qsa_gather.qsaDecodeGatherOverridePtr().*;
+    const prev_v = qwen4_qsa_attn.qsaVerifyGatherOverridePtr().*;
     defer {
-        qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-        qwen4_qsa_gather.qsa_gather_override = prev_g;
-        qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
-        qwen4_qsa_attn.qsa_verify_gather_override = prev_v;
+        qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = prev_g;
+        qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = prev_d;
+        qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = prev_v;
     }
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    qwen4_qsa_attn.qsa_verify_gather_override = true;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = true;
     var q4 = model_mod.ModelConfig{
         .model_type = "qwen4_exp",
         .indexer_budget = 2048,
@@ -176,33 +176,33 @@ test "batchKvLenOf bills raw when the gather switch for that width is off" {
     cache.entries[3].offset = 162_000;
     try testing.expectEqual(@as(u32, 2052), batchKvLenOfWith(&cache, &q4, 1));
     try testing.expectEqual(@as(u32, 2052), batchKvLenOfWith(&cache, &q4, 4));
-    qwen4_qsa_gather.qsa_batched_gather_override = false;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = false;
     try testing.expectEqual(@as(u32, 162_000), batchKvLenOfWith(&cache, &q4, 1));
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = false;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = false;
     try testing.expectEqual(@as(u32, 162_000), batchKvLenOfWith(&cache, &q4, 1));
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_gather.qsa_decode_gather_override = false;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = false;
     try testing.expectEqual(@as(u32, 162_000), batchKvLenOfWith(&cache, &q4, 1));
     try testing.expectEqual(@as(u32, 2052), batchKvLenOfWith(&cache, &q4, 4));
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
-    qwen4_qsa_attn.qsa_verify_gather_override = false;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
+    qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = false;
     try testing.expectEqual(@as(u32, 2052), batchKvLenOfWith(&cache, &q4, 1));
     try testing.expectEqual(@as(u32, 162_000), batchKvLenOfWith(&cache, &q4, 4));
 }
 
 test "a 300k slot beside a 1k slot groups on the sparse bill" {
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    const prev_g = qwen4_qsa_gather.qsa_gather_override;
-    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    const prev_g = qwen4_qsa_gather.qsaGatherOverridePtr().*;
+    const prev_d = qwen4_qsa_gather.qsaDecodeGatherOverridePtr().*;
     defer {
-        qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-        qwen4_qsa_gather.qsa_gather_override = prev_g;
-        qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
+        qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = prev_g;
+        qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = prev_d;
     }
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaDecodeGatherOverridePtr().* = true;
     var q4 = model_mod.ModelConfig{
         .model_type = "qwen4_exp",
         .indexer_budget = 2048,
@@ -230,21 +230,21 @@ test "a 300k slot beside a 1k slot groups on the sparse bill" {
 }
 
 test "S>=2 pad-waste floor is max of gather and verify mins" {
-    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
-    const prev_g = qwen4_qsa_gather.qsa_gather_override;
-    const prev_v = qwen4_qsa_attn.qsa_verify_gather_override;
+    const prev_b = qwen4_qsa_gather.qsaBatchedGatherOverridePtr().*;
+    const prev_g = qwen4_qsa_gather.qsaGatherOverridePtr().*;
+    const prev_v = qwen4_qsa_attn.qsaVerifyGatherOverridePtr().*;
     const prev_gm = qwen4_qsa_gather.qsa_gather_min_kv_override;
     const prev_vm = qwen4_qsa_attn.qsa_verify_gather_min_kv_override;
     defer {
-        qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
-        qwen4_qsa_gather.qsa_gather_override = prev_g;
-        qwen4_qsa_attn.qsa_verify_gather_override = prev_v;
+        qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = prev_b;
+        qwen4_qsa_gather.qsaGatherOverridePtr().* = prev_g;
+        qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = prev_v;
         qwen4_qsa_gather.qsa_gather_min_kv_override = prev_gm;
         qwen4_qsa_attn.qsa_verify_gather_min_kv_override = prev_vm;
     }
-    qwen4_qsa_gather.qsa_batched_gather_override = true;
-    qwen4_qsa_gather.qsa_gather_override = true;
-    qwen4_qsa_attn.qsa_verify_gather_override = true;
+    qwen4_qsa_gather.qsaBatchedGatherOverridePtr().* = true;
+    qwen4_qsa_gather.qsaGatherOverridePtr().* = true;
+    qwen4_qsa_attn.qsaVerifyGatherOverridePtr().* = true;
     qwen4_qsa_gather.qsa_gather_min_kv_override = 20_000;
     qwen4_qsa_attn.qsa_verify_gather_min_kv_override = 16_384;
     var q4 = model_mod.ModelConfig{
@@ -379,7 +379,7 @@ test "admission combines Qwen and peer-model reservations in either order" {
     var b = a;
     b.model = &peer;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.services.admission.numbers = Probe.numbers;
+    sch.services.admission.numbers = @import("../scheduler/services.zig").AdmissionHooks.wrapNumbers(Probe.numbers);
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};

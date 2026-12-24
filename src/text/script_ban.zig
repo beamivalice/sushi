@@ -3,29 +3,11 @@
 //! without altering input tokenization. Pure MLX-free host leaf (Rank 1 in `src/text/`).
 const std = @import("std");
 const utf8_seq = @import("utf8_seq.zig");
+const tokenizer_types = @import("tokenizer_types.zig");
 
 /// Configurable output script suppression mode (`off` = disabled, `cjk` = CJK ideographs, Kana,
 /// Bopomofo, CJK punctuation/radicals/compatibility forms, and fullwidth ASCII/CJK punctuation).
-pub const Script = enum(u8) {
-    off = 0,
-    cjk = 1,
-
-    pub const choices = [_][]const u8{ "off", "cjk" };
-
-    pub fn parse(raw: []const u8) ?Script {
-        if (std.mem.eql(u8, raw, "off")) return .off;
-        if (std.mem.eql(u8, raw, "cjk")) return .cjk;
-        return null;
-    }
-
-    pub fn wireName(self: Script) []const u8 {
-        return @tagName(self);
-    }
-
-    pub fn active(self: Script) bool {
-        return self != .off;
-    }
-};
+pub const Script = tokenizer_types.Script;
 
 /// True when decoded token bytes belong to `script` (including incomplete split-BPE byte fragments).
 pub fn matches(script: Script, bytes: []const u8) bool {

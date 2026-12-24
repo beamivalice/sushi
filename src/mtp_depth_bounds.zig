@@ -1,18 +1,37 @@
 //! `--mtp-min-depth` / `--mtp-max-depth`: the range every MTP draft-depth decision stays inside.
 //! Re-exports canonical types and pure helpers from `src/spec/types.zig` alongside the process-wide `active` bounds.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const spec_types = @import("spec/types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 pub const default_max_depth = spec_types.default_max_depth;
-pub const Bounds = spec_types.Bounds;
+pub const Bounds = runtime_cells.MtpDepthBounds;
+
+/// Default draft depth (tokens drafted per round).
+pub const DEFAULT_DEPTH: u32 = 3;
+pub const MAX_DEPTH: u32 = default_max_depth;
+
+/// Group size every coarse head is packed at.
+pub const RERANK_COARSE_GROUP: u32 = 64;
+
+pub fn rerankCoarseBits() u32 {
+    const p = std.c.getenv("SUSHI_MTP_DRAFT_HEAD_BITS");
+    return draftHeadBitsFrom(if (p) |v| std.mem.span(v) else null, 3);
+}
+
+/// SUSHI_MTP_DRAFT_HEAD_BITS as read against a head family's unset default.
+pub fn draftHeadBitsFrom(raw: ?[]const u8, default: u32) u32 {
+    const v = std.fmt.parseInt(u32, raw orelse return default, 10) catch return 0;
+    return switch (v) {
+        2, 3, 4, 6, 8 => v,
+        else => 0,
+    };
+}
 
 /// Process-wide, set once from the launch flags before a model loads.
-pub const SharedState = struct {
-    active: Bounds = .{},
-};
-pub const state_cell = shared_cell.Shared(SharedState, "mtp_depth_bounds_state", .{});
+pub const SharedState = runtime_cells.MtpDepthBoundsState;
+pub const state_cell = runtime_cells.mtp_depth_bounds_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

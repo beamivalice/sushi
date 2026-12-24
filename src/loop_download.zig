@@ -8,7 +8,7 @@
 //! `pack_update_check` / `--no-update-check` for automatic upstream checks, and cleans up `.loop-download-tmp`
 //! on any failure while leaving any existing `<model_dir>/loop` untouched.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_flags = @import("arch/flags.zig");
 const download_progress = @import("download_progress.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -348,22 +348,20 @@ const RemoteManifest = struct {
 
 /// Fetches ONLY the lightweight `< 2 KB` remote manifest JSON + `X-Repo-Commit` header from Hugging Face.
 fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, entry: *const loop_spec.CatalogEntry) !RemoteManifest {
-    const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
-    const seq = hf_header_seq.fetchAdd(1, .monotonic);
-    const body_path = try std.fmt.allocPrint(allocator, "{s}/sushi-loop-chk-{d}-{d}.json", .{ tmp_dir, std.c.getpid(), seq });
-    defer allocator.free(body_path);
-    const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-loop-chk-{d}-{d}.hdr", .{ tmp_dir, std.c.getpid(), seq });
-    defer allocator.free(hdr_path);
-
-    var body_file = try std.Io.Dir.cwd().createFile(io, body_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    const tmp_dir = tmpDir();
+    var body_tmp = try createUniqueTempFile(allocator, io, tmp_dir, "sushi-loop-chk", ".json");
     var body_open = true;
     defer {
-        if (body_open) body_file.close(io);
-        std.Io.Dir.cwd().deleteFile(io, body_path) catch {};
+        if (body_open) body_tmp.file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, body_tmp.path) catch {};
+        allocator.free(body_tmp.path);
     }
-    var hdr_file = try std.Io.Dir.cwd().createFile(io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    hdr_file.close(io);
-    defer std.Io.Dir.cwd().deleteFile(io, hdr_path) catch {};
+    var hdr_tmp = try createUniqueTempFile(allocator, io, tmp_dir, "sushi-loop-chk", ".hdr");
+    hdr_tmp.file.close(io);
+    defer {
+        std.Io.Dir.cwd().deleteFile(io, hdr_tmp.path) catch {};
+        allocator.free(hdr_tmp.path);
+    }
 
     var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
     defer auth.deinit(allocator, io);
@@ -378,7 +376,7 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
         "--connect-timeout", "3",
         "--max-time",        "8",
         "--max-filesize",    "262144",
-        "-D",                hdr_path,
+        "-D",                hdr_tmp.path,
     });
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
     try argv.append(allocator, url);
@@ -392,20 +390,22 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
-        .stdout = .{ .file = body_file },
+        .stdout = .{ .file = body_tmp.file },
         .stderr = .ignore,
     }) catch return error.FetchFailed;
-    body_file.close(io);
+    body_tmp.file.close(io);
     body_open = false;
     const pid = child.id.?;
-    {
+    const stop_now = blk: {
         lock();
         defer unlock();
-        if (stopping) {
-            child.kill(io);
-            return error.ShuttingDown;
-        }
+        if (stopping) break :blk true;
         manifest_pids[catalog_idx] = pid;
+        break :blk false;
+    };
+    if (stop_now) {
+        child.kill(io);
+        return error.ShuttingDown;
     }
     waitExitedUnreaped(pid, &manifest_cancels[catalog_idx]);
     {
@@ -419,9 +419,9 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
         else => return error.FetchFailed,
     }
 
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, body_path, allocator, .limited(max_remote_manifest_bytes)) catch return error.FetchFailed;
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, body_tmp.path, allocator, .limited(max_remote_manifest_bytes)) catch return error.FetchFailed;
     defer allocator.free(raw);
-    const hdrs = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(64 * 1024)) catch "";
+    const hdrs = std.Io.Dir.cwd().readFileAlloc(io, hdr_tmp.path, allocator, .limited(64 * 1024)) catch "";
     defer if (hdrs.len > 0) allocator.free(hdrs);
 
     var id = loop_spec.manifestIdentityFromJson(allocator, entry.format, raw, null, null, entry) orelse return error.InvalidManifest;
@@ -646,7 +646,7 @@ fn matchesWeightProbeCached(
     catalog_idx: usize,
     probe: loop_spec.WeightProbe,
 ) bool {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (test_weight_probe_override) |v| return v;
     }
     const fid = FolderId.of(io, model_path) catch null;
@@ -786,12 +786,17 @@ const HfAuth = struct {
     arg: ?[]u8 = null,
 
     fn initProcess(allocator: Allocator, io: std.Io) !HfAuth {
-        const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+        const tmp_dir = tmpDir();
         const token = (try pack_update.resolveHfToken(allocator, io, pack_update.HfEnv.fromProcess())) orelse return .{};
         defer allocator.free(token);
         const line = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\n", .{token});
         defer allocator.free(line);
-        const arg = try std.fmt.allocPrint(allocator, "@{s}/sushi-loop-hf-{d}-{d}.hdr", .{ tmp_dir, std.c.getpid(), hf_header_seq.fetchAdd(1, .monotonic) });
+        var rand_bytes: [8]u8 = undefined;
+        io.random(&rand_bytes);
+        const nonce = std.mem.readInt(u64, &rand_bytes, .little);
+        const arg = try std.fmt.allocPrint(allocator, "@{s}/sushi-loop-hf-{d}-{x:0>16}-{d}.hdr", .{
+            tmp_dir, std.c.getpid(), nonce, hf_header_seq.fetchAdd(1, .monotonic),
+        });
         errdefer allocator.free(arg);
         const file = try std.Io.Dir.cwd().createFile(io, arg[1..], .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(io);
@@ -830,25 +835,171 @@ const DownloadedFile = struct {
     repo_commit: ?[]u8 = null,
 };
 
+const max_http_headers_bytes: usize = 1024 * 1024;
+const max_curl_err_bytes: usize = 256;
+
+fn tmpDir() []const u8 {
+    if (std.c.getenv("TMPDIR")) |t| {
+        const trimmed = std.mem.trimEnd(u8, std.mem.span(t), "/");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return "/tmp";
+}
+
+const TempFile = struct {
+    path: []u8,
+    file: std.Io.File,
+};
+
+fn createUniqueTempFile(
+    allocator: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    prefix: []const u8,
+    ext: []const u8,
+) !TempFile {
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const nonce = std.mem.readInt(u64, &rand_bytes, .little);
+    const seq = hf_header_seq.fetchAdd(1, .monotonic);
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}-{d}-{x:0>16}-{d}{s}", .{
+        dir, prefix, std.c.getpid(), nonce, seq, ext,
+    });
+    errdefer allocator.free(path);
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    return .{ .path = path, .file = file };
+}
+
+const FailDetail = struct {
+    buf: [160]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *FailDetail, comptime fmt: []const u8, args: anytype) void {
+        var tmp: [512]u8 = undefined;
+        const s = std.fmt.bufPrint(&tmp, fmt, args) catch {
+            self.len = 0;
+            return;
+        };
+        const n = @min(self.buf.len, s.len);
+        @memcpy(self.buf[0..n], s[0..n]);
+        self.len = n;
+    }
+
+    fn slice(self: *const FailDetail) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Normalizes untrusted curl stderr bytes to single-line printable ASCII (`0x20..0x7e`) so
+/// truncation can never split multi-byte UTF-8 or inject C0/C1 control sequences into logs or JSON.
+fn sanitizeErrSnippet(raw: []const u8, out: []u8) []const u8 {
+    var n: usize = 0;
+    var last_space = false;
+    for (raw) |c| {
+        if (n >= out.len) break;
+        if (c <= 0x20 or c >= 0x7f) {
+            if (!last_space and n > 0) {
+                out[n] = ' ';
+                n += 1;
+                last_space = true;
+            }
+            continue;
+        }
+        out[n] = c;
+        n += 1;
+        last_space = false;
+    }
+    return std.mem.trimEnd(u8, out[0..n], " ");
+}
+
+fn readFileHead(io: std.Io, path: []const u8, buf: []u8) []const u8 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "";
+    defer f.close(io);
+    const n = f.readPositionalAll(io, buf, 0) catch return "";
+    return buf[0..n];
+}
+
+fn parseHttpCode3(s: []const u8) ?u16 {
+    if (s.len != 3) return null;
+    if (!std.ascii.isDigit(s[0]) or !std.ascii.isDigit(s[1]) or !std.ascii.isDigit(s[2])) return null;
+    const code: u16 = @as(u16, s[0] - '0') * 100 + @as(u16, s[1] - '0') * 10 + @as(u16, s[2] - '0');
+    return if (code >= 100 and code <= 599) code else null;
+}
+
 /// Returns the final HTTP status code from a curl `-D` header dump (handles redirect chains), or null.
 fn parseLastHttpStatus(hdrs: []const u8) ?u16 {
     var last: ?u16 = null;
     var lines = std.mem.splitScalar(u8, hdrs, '\n');
     while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (!std.mem.startsWith(u8, line, "HTTP/")) continue;
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        if (!std.ascii.startsWithIgnoreCase(line, "HTTP/")) continue;
         const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
-        const rest = std.mem.trimStart(u8, line[sp + 1 ..], " ");
+        const rest = std.mem.trimStart(u8, line[sp + 1 ..], " \t");
         if (rest.len < 3) continue;
-        if (std.fmt.parseInt(u16, rest[0..3], 10)) |code| last = code else |_| {}
+        if (rest.len > 3 and rest[3] != ' ' and rest[3] != '\t') continue;
+        if (parseHttpCode3(rest[0..3])) |code| last = code;
     }
     return last;
 }
 
-fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8, dest_path: []const u8, capture_commit: bool, allow_not_found: bool) !DownloadedFile {
+/// Parses curl's `-w "%{http_code}"` stdout token, returning null on empty/invalid/`000`.
+fn parseCurlStatus(raw: []const u8) ?u16 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return parseHttpCode3(t);
+}
+
+fn resolveHttpStatus(curl_code_raw: []const u8, hdrs: []const u8) ?u16 {
+    return parseCurlStatus(curl_code_raw) orelse parseLastHttpStatus(hdrs);
+}
+
+fn setHttpFailDetail(detail: ?*FailDetail, status: u16) void {
+    if (detail) |d| {
+        if (status == 401 or status == 403) {
+            d.set("HTTP {d}; check HF_TOKEN", .{status});
+        } else {
+            d.set("HTTP {d}", .{status});
+        }
+    }
+}
+
+fn downloadOneFile(
+    allocator: Allocator,
+    io: std.Io,
+    job: *Job,
+    staged_dir: []const u8,
+    url: []const u8,
+    dest_path: []const u8,
+    capture_commit: bool,
+    allow_not_found: bool,
+    detail: ?*FailDetail,
+) !DownloadedFile {
     const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
     defer allocator.free(part_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
+
+    // Stage curl's transient status/stderr/header files inside the private `.loop-download-tmp`
+    // directory rather than shared `/tmp` so broken `$TMPDIR` or PID reuse can never break downloads.
+    var status_tmp = createUniqueTempFile(allocator, io, staged_dir, ".curl-st", ".txt") catch |err| {
+        if (detail) |d| d.set("create status temp file: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
+    var status_open = true;
+    defer {
+        if (status_open) status_tmp.file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, status_tmp.path) catch {};
+        allocator.free(status_tmp.path);
+    }
+
+    var err_tmp = createUniqueTempFile(allocator, io, staged_dir, ".curl-err", ".txt") catch |err| {
+        if (detail) |d| d.set("create stderr temp file: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
+    var err_open = true;
+    defer {
+        if (err_open) err_tmp.file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, err_tmp.path) catch {};
+        allocator.free(err_tmp.path);
+    }
 
     var hdr_path: ?[]u8 = null;
     defer if (hdr_path) |hp| {
@@ -856,27 +1007,33 @@ fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8,
         allocator.free(hp);
     };
     if (capture_commit or allow_not_found) {
-        const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
-        const hp = try std.fmt.allocPrint(allocator, "{s}/sushi-loop-dl-{d}-{d}.hdr", .{ tmp_dir, std.c.getpid(), hf_header_seq.fetchAdd(1, .monotonic) });
-        errdefer allocator.free(hp);
-        var hf = try std.Io.Dir.cwd().createFile(io, hp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        hf.close(io);
-        hdr_path = hp;
+        var hdr_tmp = createUniqueTempFile(allocator, io, staged_dir, ".curl-hdr", ".hdr") catch |err| {
+            if (detail) |d| d.set("create header temp file: {s}", .{@errorName(err)});
+            return error.DownloadFailed;
+        };
+        hdr_tmp.file.close(io);
+        hdr_path = hdr_tmp.path;
     }
 
-    var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
+    var auth = HfAuth.initProcess(allocator, io) catch |err| {
+        if (detail) |d| d.set("HF auth: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
     defer auth.deinit(allocator, io);
 
+    // Omit `-f`: on HTTP/2 404, `-f` aborts the stream mid-flight with CURLE_RECV_ERROR (56) and
+    // forces reliance on `-D` header flushing. `--retry 3` still retries 408/429/5xx without `-f`.
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
-        "curl",              "-fL",
+        "curl",              "-L",
         "--retry",           "3",
         "--retry-delay",     "2",
         "--connect-timeout", "5",
         "--speed-limit",     "1024",
         "--speed-time",      "60",
         "--create-dirs",     "-sS",
+        "-w",                "%{http_code}",
     });
     if (hdr_path) |hp| try argv.appendSlice(allocator, &.{ "-D", hp });
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
@@ -885,19 +1042,28 @@ fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8,
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return error.DownloadFailed;
+        .stdout = .{ .file = status_tmp.file },
+        .stderr = .{ .file = err_tmp.file },
+    }) catch |err| {
+        if (detail) |d| d.set("spawn curl: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
+    status_tmp.file.close(io);
+    status_open = false;
+    err_tmp.file.close(io);
+    err_open = false;
 
     const pid = child.id.?;
-    {
+    const already_cancelled = blk: {
         lock();
         defer unlock();
-        if (job.cancel.load(.monotonic)) {
-            child.kill(io);
-            return error.Cancelled;
-        }
+        if (job.cancel.load(.monotonic)) break :blk true;
         job.pid = pid;
+        break :blk false;
+    };
+    if (already_cancelled) {
+        child.kill(io);
+        return error.Cancelled;
     }
     waitExitedUnreaped(pid, &job.cancel);
     {
@@ -905,36 +1071,88 @@ fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8,
         defer unlock();
         job.pid = null;
     }
-    const term = child.wait(io) catch return error.DownloadFailed;
+    const term = child.wait(io) catch |err| {
+        if (detail) |d| d.set("wait curl: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
+    if (job.cancel.load(.monotonic)) return error.Cancelled;
+
+    var status_buf: [64]u8 = undefined;
+    const status_raw = readFileHead(io, status_tmp.path, &status_buf);
+    var hdrs_owned: ?[]u8 = null;
+    defer if (hdrs_owned) |h| allocator.free(h);
+    const readHdrs = struct {
+        fn get(alloc: Allocator, io_in: std.Io, hp_opt: ?[]u8, slot: *?[]u8) []const u8 {
+            if (slot.*) |h| return h;
+            const hp = hp_opt orelse return "";
+            const h = std.Io.Dir.cwd().readFileAlloc(io_in, hp, alloc, .limited(max_http_headers_bytes)) catch return "";
+            slot.* = h;
+            return h;
+        }
+    }.get;
+
+    const http_status = parseCurlStatus(status_raw) orelse
+        parseLastHttpStatus(readHdrs(allocator, io, hdr_path, &hdrs_owned));
+
     switch (term) {
-        .exited => |code| if (code != 0) {
-            if (job.cancel.load(.monotonic)) return error.Cancelled;
-            if (allow_not_found) {
-                if (hdr_path) |hp| {
-                    if (std.Io.Dir.cwd().readFileAlloc(io, hp, allocator, .limited(64 * 1024))) |hdrs| {
-                        defer allocator.free(hdrs);
-                        if (parseLastHttpStatus(hdrs) == 404) return error.NotFound;
-                    } else |_| {}
+        .exited => |code| {
+            if (code != 0) {
+                if (http_status) |st_code| {
+                    if (allow_not_found and st_code == 404) return error.NotFound;
+                    // On non-zero curl exit, only 4xx/5xx is an HTTP error; 1xx/2xx/3xx (e.g.
+                    // truncated 200 transfer or 302 redirect whose target failed to connect)
+                    // must surface the curl exit code and stderr instead.
+                    if (st_code >= 400) {
+                        setHttpFailDetail(detail, st_code);
+                        return error.DownloadFailed;
+                    }
                 }
+                if (detail) |d| {
+                    var err_buf: [max_curl_err_bytes]u8 = undefined;
+                    var clean_buf: [96]u8 = undefined;
+                    const err_raw = readFileHead(io, err_tmp.path, &err_buf);
+                    const cleaned = sanitizeErrSnippet(err_raw, &clean_buf);
+                    if (cleaned.len > 0) {
+                        d.set("curl exit {d}: {s}", .{ code, cleaned });
+                    } else {
+                        d.set("curl exit {d}", .{code});
+                    }
+                }
+                return error.DownloadFailed;
             }
+            const st_code = http_status orelse {
+                if (detail) |d| d.set("missing HTTP status", .{});
+                return error.DownloadFailed;
+            };
+            if (allow_not_found and st_code == 404) return error.NotFound;
+            if (st_code != 200) {
+                setHttpFailDetail(detail, st_code);
+                return error.DownloadFailed;
+            }
+        },
+        else => {
+            if (detail) |d| d.set("curl terminated by signal", .{});
             return error.DownloadFailed;
         },
-        else => return if (job.cancel.load(.monotonic)) error.Cancelled else error.DownloadFailed,
     }
     if (job.cancel.load(.monotonic)) return error.Cancelled;
 
-    const st = std.Io.Dir.cwd().statFile(io, part_path, .{}) catch return error.DownloadFailed;
-    std.Io.Dir.renameAbsolute(part_path, dest_path, io) catch return error.DownloadFailed;
+    const st = std.Io.Dir.cwd().statFile(io, part_path, .{}) catch |err| {
+        if (detail) |d| d.set("stat downloaded file: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
+    std.Io.Dir.renameAbsolute(part_path, dest_path, io) catch |err| {
+        if (detail) |d| d.set("rename downloaded file: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
 
     var commit: ?[]u8 = null;
-    if (capture_commit) if (hdr_path) |hp| {
-        if (std.Io.Dir.cwd().readFileAlloc(io, hp, allocator, .limited(64 * 1024))) |hdrs| {
-            defer allocator.free(hdrs);
-            if (loop_spec.parseRepoCommitHeader(hdrs)) |c| {
-                commit = allocator.dupe(u8, c) catch null;
-            }
-        } else |_| {}
-    };
+    if (capture_commit) {
+        const hdrs = readHdrs(allocator, io, hdr_path, &hdrs_owned);
+        if (loop_spec.parseRepoCommitHeader(hdrs)) |c| {
+            commit = allocator.dupe(u8, c) catch null;
+        }
+    }
     return .{ .size = st.size, .repo_commit = commit };
 }
 
@@ -1004,7 +1222,8 @@ fn workerRun(io: std.Io, job: *Job) void {
         defer gpa.free(dest_path);
 
         const capture_commit = revision == null and std.mem.eql(u8, f.remote_path, job.entry.manifest_remote_path);
-        const dl = downloadOneFile(gpa, io, job, url, dest_path, capture_commit, f.optional) catch |err| {
+        var fail_detail: FailDetail = .{};
+        const dl = downloadOneFile(gpa, io, job, staged_dir, url, dest_path, capture_commit, f.optional, &fail_detail) catch |err| {
             if (err == error.NotFound and f.optional) {
                 log.debug("[loop-download] {s}: optional file {s} absent (HTTP 404), skipping\n", .{ job.model_id, f.remote_path });
                 lock();
@@ -1015,8 +1234,12 @@ fn workerRun(io: std.Io, job: *Job) void {
             if (err == error.Cancelled) {
                 failJob(job, "loop adapter download was cancelled");
             } else {
-                var msg_buf: [256]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "failed to download {s} from {s} (check network or HF_TOKEN)", .{ f.remote_path, job.entry.repo }) catch "download failed";
+                var msg_buf: [320]u8 = undefined;
+                const reason = fail_detail.slice();
+                const msg = if (reason.len > 0)
+                    std.fmt.bufPrint(&msg_buf, "failed to download {s} from {s} ({s})", .{ f.remote_path, job.entry.repo, reason }) catch "download failed"
+                else
+                    std.fmt.bufPrint(&msg_buf, "failed to download {s} from {s} ({s}; check network or HF_TOKEN)", .{ f.remote_path, job.entry.repo, @errorName(err) }) catch "download failed";
                 log.warn("[loop-download] {s}: {s}\n", .{ job.model_id, msg });
                 failJob(job, msg);
             }
@@ -1352,7 +1575,7 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
     const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
-    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.shared().g_api_key != null or server_state.shared().g_admin_key != null)) {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key or --admin-key", 403);
     }
 
@@ -1449,7 +1672,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
-    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.shared().g_api_key != null or server_state.shared().g_admin_key != null)) {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Checking for loop adapter updates from another machine needs the server started with --api-key or --admin-key", 403);
     }
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -1507,7 +1730,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
 
 /// Test-only helper: waits for all background loop download workers and upstream checks to settle and resets state.
 pub fn resetForTest() void {
-    if (comptime !builtin.is_test) @compileError("test only");
+    if (comptime !build_options.test_seams) @compileError("test only");
     while (true) {
         lock();
         var any_running = false;
@@ -2016,4 +2239,358 @@ test "loop_download: weightProbeSignature tracks mapped shard replacement when f
     const sig2 = weightProbeSignature(a, io, dir, probe);
     try testing.expectEqual(@as(u64, 10), sig2.size);
     try testing.expect(sig1.size != sig2.size);
+}
+
+test "loop_download: parseLastHttpStatus, resolveHttpStatus, sanitizeErrSnippet, and FailDetail handle HTTP/2/3, redirects, malformed codes, C1/UTF-8, and overflow" {
+    try testing.expectEqual(@as(?u16, 404), parseLastHttpStatus("HTTP/2 404 \r\ncontent-length: 15\r\n\r\n"));
+    try testing.expectEqual(@as(?u16, 404), parseLastHttpStatus("http/2 404 \r\ncontent-length: 15\r\n\r\n"));
+    try testing.expectEqual(@as(?u16, 404), parseLastHttpStatus("HTTP/3 404\ncontent-length: 15\n\n"));
+    try testing.expectEqual(@as(?u16, 404), parseLastHttpStatus("HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/2 404\r\n\r\n"));
+    try testing.expectEqual(@as(?u16, 200), parseLastHttpStatus("HTTP/2 307 \r\n\r\nHTTP/2 200 \r\n"));
+    try testing.expectEqual(@as(?u16, null), parseLastHttpStatus(""));
+    try testing.expectEqual(@as(?u16, null), parseLastHttpStatus("not-http 404\r\n"));
+    try testing.expectEqual(@as(?u16, null), parseLastHttpStatus("HTTP/2 4040\r\n"));
+    try testing.expectEqual(@as(?u16, null), parseLastHttpStatus("HTTP/2 +44\r\n"));
+    try testing.expectEqual(@as(?u16, null), parseLastHttpStatus("HTTP/2 099\r\n"));
+    try testing.expectEqual(@as(?u16, null), parseLastHttpStatus("HTTP/2 600\r\n"));
+
+    try testing.expectEqual(@as(?u16, 404), parseCurlStatus("404\n"));
+    try testing.expectEqual(@as(?u16, null), parseCurlStatus("000"));
+    try testing.expectEqual(@as(?u16, null), parseCurlStatus("+44"));
+    try testing.expectEqual(@as(?u16, null), parseCurlStatus("099"));
+    try testing.expectEqual(@as(?u16, null), parseCurlStatus("600"));
+    try testing.expectEqual(@as(?u16, null), parseCurlStatus(""));
+    try testing.expectEqual(@as(?u16, 404), resolveHttpStatus("404", ""));
+    try testing.expectEqual(@as(?u16, 404), resolveHttpStatus("000", "HTTP/2 404 \r\n\r\n"));
+    try testing.expectEqual(@as(?u16, 200), resolveHttpStatus("200", "HTTP/2 404 \r\n\r\n"));
+
+    var sbuf: [32]u8 = undefined;
+    try testing.expectEqualStrings("curl: (6) bad host", sanitizeErrSnippet("  curl: (6)\nbad\thost\r\n  ", &sbuf));
+    // C1 CSI (0x9b), ESC (0x1b), and non-ASCII UTF-8 bytes never corrupt UTF-8 or inject control chars.
+    var abuf: [16]u8 = undefined;
+    const cleaned = sanitizeErrSnippet("err\x1b[31m\x9b\xc3\xa9  ok", &abuf);
+    try testing.expect(std.unicode.utf8ValidateSlice(cleaned));
+    try testing.expectEqualStrings("err [31m ok", cleaned);
+
+    // FailDetail truncates cleanly on >160-byte messages instead of dropping to empty.
+    var fd: FailDetail = .{};
+    const long_msg: [200]u8 = @splat('a');
+    fd.set("prefix: {s}", .{&long_msg});
+    try testing.expectEqual(@as(usize, 160), fd.slice().len);
+    try testing.expect(std.mem.startsWith(u8, fd.slice(), "prefix: aaa"));
+
+    // tmpDir() falls back to "/tmp" when TMPDIR is "/" or empty, and strips trailing slashes.
+    const old_tmp: ?[:0]u8 = if (std.c.getenv("TMPDIR")) |e| try testing.allocator.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (old_tmp) |z| {
+            _ = setenv("TMPDIR", z.ptr, 1);
+            testing.allocator.free(z);
+        } else {
+            _ = unsetenv("TMPDIR");
+        }
+    }
+    _ = setenv("TMPDIR", "/", 1);
+    try testing.expectEqualStrings("/tmp", tmpDir());
+    _ = setenv("TMPDIR", "/var/tmp///", 1);
+    try testing.expectEqualStrings("/var/tmp", tmpDir());
+}
+
+test "loop_download: optional folded_trunk 404 skips cleanly (including redirect/truncated/large headers) and failure paths clean up and report accurate status" {
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    const a = testing.allocator;
+    const io = testing.io;
+
+    const hdr = "{}";
+    const body = "weights-opt-test";
+    const st_valid = try a.alloc(u8, 8 + hdr.len + body.len);
+    defer a.free(st_valid);
+    std.mem.writeInt(u64, st_valid[0..8], hdr.len, .little);
+    @memcpy(st_valid[8 .. 8 + hdr.len], hdr);
+    @memcpy(st_valid[8 + hdr.len ..], body);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st_valid, &digest, .{});
+    const sha_valid = std.fmt.bytesToHex(digest, .lower);
+    const manifest = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":3,"core_start":12,"core_end":28,"hc_count":4,"hidden_size":2048,"mixer_layers":[15],"mixer_source":"core_exit","s_hat_mode":"rms_match","coda_lora_layers":0,"dtype":"bfloat16","tensor_count":1,"version":"v1-opt"}}
+    , .{&sha_valid});
+    defer a.free(manifest);
+
+    // Mode 0: optional folded_trunk returns HTTP 404 (15-byte Entry not found) -> install succeeds without folded_trunk or .part/.curl-* files.
+    // Mode 1: optional folded_trunk returns HTTP 404 with truncated body (forces curl exit 18) -> still skips cleanly.
+    // Mode 2: optional folded_trunk returns HTTP 404 after >64 KiB of header padding -> still skips cleanly.
+    // Mode 3: optional folded_trunk returns HTTP 403 -> fails loudly with "HTTP 403" surfaced in error_msg.
+    // Mode 4: required loop_adapter_mlx.safetensors returns HTTP 404 -> fails loudly with "HTTP 404" surfaced in error_msg.
+    // Mode 5: optional folded_trunk redirects 302 -> 404 -> skips cleanly with zero leftover files.
+    // Mode 6: required weights returns HTTP 200 with truncated body (curl exit 18) -> NEVER succeeds, surfaces "curl exit 18".
+    // Mode 7: required weights returns HTTP 302 redirecting to unreachable port -> surfaces "curl exit" (NOT "HTTP 302").
+    // Mode 8: required weights returns HTTP 206 Partial Content on non-Range GET -> fails with "HTTP 206".
+    // Mode 9: required weights stalls -> stop() cancels cleanly, reaps curl, removes staging dir, reports cancelled.
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        mode: std.atomic.Value(u8) = .init(0),
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        stalled: std.atomic.Value(bool) = .init(false),
+        manifest: []const u8,
+        st: []const u8,
+
+        fn serve(self: *@This()) void {
+            var pad: [70 * 1024]u8 = @splat('x');
+            _ = &pad;
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                const mode = self.mode.load(.acquire);
+                const is_json = std.mem.indexOf(u8, req, "loop_adapter_mlx.json") != null;
+                const is_opt = std.mem.indexOf(u8, req, "folded_trunk.safetensors") != null;
+                const is_missing_target = std.mem.indexOf(u8, req, "/missing-opt") != null;
+                var wbuf: [4096]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                var hbuf: [512]u8 = undefined;
+
+                if (is_json) {
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nX-Repo-Commit: 1574631bdf25566d969a65292cc41234da4228c8\r\nConnection: close\r\n\r\n", .{self.manifest.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(self.manifest) catch continue;
+                } else if (is_missing_target) {
+                    const err_body = "Entry not found";
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 404 Not Found\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(err_body) catch continue;
+                } else if (is_opt and mode == 0) {
+                    const err_body = "Entry not found";
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nX-Error-Code: EntryNotFound\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(err_body) catch continue;
+                } else if (is_opt and mode == 1) {
+                    writer.interface.writeAll("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf") catch continue;
+                } else if (is_opt and mode == 2) {
+                    const err_body = "Entry not found";
+                    writer.interface.writeAll("HTTP/1.1 404 Not Found\r\nX-Pad: ") catch continue;
+                    writer.interface.writeAll(&pad) catch continue;
+                    const h = std.fmt.bufPrint(&hbuf, "\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(err_body) catch continue;
+                } else if (is_opt and mode == 3) {
+                    const err_body = "Forbidden";
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 403 Forbidden\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(err_body) catch continue;
+                } else if (!is_opt and mode == 4) {
+                    const err_body = "Entry not found";
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 404 Not Found\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(err_body) catch continue;
+                } else if (is_opt and mode == 5) {
+                    writer.interface.writeAll("HTTP/1.1 302 Found\r\nLocation: /missing-opt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                } else if (!is_opt and mode == 6) {
+                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\ntruncated") catch continue;
+                } else if (!is_opt and mode == 7) {
+                    writer.interface.writeAll("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/unreachable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                } else if (!is_opt and mode == 8) {
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.st.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(self.st) catch continue;
+                } else if (!is_opt and mode == 9) {
+                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\npart") catch continue;
+                    writer.interface.flush() catch continue;
+                    self.stalled.store(true, .release);
+                    while (!self.stop_srv.load(.acquire) and self.mode.load(.acquire) == 9) {
+                        var ts = std.c.timespec{ .sec = 0, .nsec = 20_000_000 };
+                        _ = std.c.nanosleep(&ts, null);
+                    }
+                    continue;
+                } else {
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.st.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(self.st) catch continue;
+                }
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const listener = try http_conn.startListener("127.0.0.1", 0);
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io, .manifest = manifest, .st = st_valid };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const old_ep: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (old_ep) |z| {
+            _ = setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else {
+            _ = unsetenv("SUSHI_HF_ENDPOINT");
+        }
+    }
+    var ep_buf: [64:0]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}", .{port});
+    ep_buf[ep.len] = 0;
+    _ = setenv("SUSHI_HF_ENDPOINT", ep_buf[0..ep.len :0].ptr, 1);
+
+    const waitJobDone = struct {
+        fn wait() void {
+            while (true) {
+                lock();
+                var any_running = false;
+                for (jobs.items) |j| if (j.running) {
+                    any_running = true;
+                    break;
+                };
+                unlock();
+                if (!any_running) return;
+                var ts = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    }.wait;
+
+    inline for (.{ 0, 1, 2, 5 }) |mode| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(mode, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.statFile(io, "loop/folded_trunk.safetensors", .{}));
+        try expectError(error.FileNotFound, tmp.dir.statFile(io, "loop/folded_trunk.safetensors.part", .{}));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        // Ensure zero transient `.curl-*` temp files leak into the installed `/loop` dir.
+        var loop_dir = try tmp.dir.openDir(io, "loop", .{ .iterate = true });
+        defer loop_dir.close(io);
+        var it = loop_dir.iterate();
+        while (try it.next(io)) |e| {
+            try testing.expect(!std.mem.startsWith(u8, e.name, ".curl-"));
+            try testing.expect(!std.mem.endsWith(u8, e.name, ".part"));
+        }
+    }
+
+    // Mode 3: non-404 HTTP 403 on optional file must fail and report "HTTP 403".
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(3, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "HTTP 403") != null);
+    }
+
+    // Mode 4: HTTP 404 on required file must fail and report "HTTP 404".
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(4, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "HTTP 404") != null);
+    }
+
+    // Mode 6: HTTP 200 with truncated transfer (curl exit 18) must NEVER succeed and must clean staging.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(6, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "curl exit 18") != null);
+    }
+
+    // Mode 7: HTTP 302 redirecting to unreachable CDN must surface curl exit error, NOT "HTTP 302".
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(7, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "curl exit") != null);
+        try testing.expect(std.mem.indexOf(u8, st.error_msg.?, "HTTP 302") == null);
+    }
+
+    // Mode 8: HTTP 206 Partial Content on non-Range GET must fail with "HTTP 206".
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(8, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "HTTP 206") != null);
+    }
+
+    // Mode 9: Cancellation mid-transfer reaps curl and cleans up staging + temp files.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.stalled.store(false, .release);
+        stub.mode.store(9, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-opt", model_dir, entry, false));
+        while (!stub.stalled.load(.acquire)) {
+            var ts = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        stop();
+        waitJobDone();
+        stub.mode.store(0, .release);
+        start();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "cancelled") != null);
+    }
 }

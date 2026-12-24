@@ -8,9 +8,11 @@ const meta = @import("meta.zig");
 
 extern fn sushi_arch_vtable_register_raw(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void;
 extern fn sushi_arch_chat_vtable_register_raw(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void;
+extern fn sushi_arch_prefix_vtable_register_raw(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void;
 
-/// Exports `sushi_arch_register_all` and `sushi_arch_register_chat_all` for the architectures
-/// selected in `wanted` (empty slice = all registered architectures).
+/// Exports `sushi_arch_register_all`, `sushi_arch_register_chat_all`, and
+/// `sushi_arch_register_prefix_all` for the architectures selected in `wanted`
+/// (empty slice = all registered architectures).
 /// Only references `extern` symbols for selected architectures so unlinked `.o` units are never required.
 pub fn exportFor(comptime wanted: []const []const u8) void {
     const Impl = struct {
@@ -43,9 +45,25 @@ pub fn exportFor(comptime wanted: []const []const u8) void {
             }
             sushi_arch_chat_vtable_register_raw(&ptrs, n);
         }
+
+        fn registerPrefixAllC() callconv(.c) void {
+            var ptrs: [meta.registered_names.len]*const anyopaque = undefined;
+            var n: usize = 0;
+            inline for (meta.registered_names) |name| {
+                if (comptime meta.selected(wanted, name)) {
+                    const getter = @extern(*const fn () callconv(.c) *const anyopaque, .{
+                        .name = "sushi_arch_prefix_vtable_" ++ name,
+                    });
+                    ptrs[n] = getter();
+                    n += 1;
+                }
+            }
+            sushi_arch_prefix_vtable_register_raw(&ptrs, n);
+        }
     };
     comptime {
         @export(&Impl.registerAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
         @export(&Impl.registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+        @export(&Impl.registerPrefixAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
     }
 }

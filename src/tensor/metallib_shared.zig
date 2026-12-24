@@ -6,6 +6,7 @@ const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const fast8_dense = @import("../kernels/fast8_dense_msl.zig");
 const fast6_dense = @import("../kernels/fast6_dense_msl.zig");
+const qad_int4 = @import("../kernels/qad_int4_msl.zig");
 const matmul = @import("../kernels/msl/matmul.zig");
 const hc = @import("../kernels/msl/hc.zig");
 const sparse = @import("../kernels/msl/sparse.zig");
@@ -944,6 +945,55 @@ const static_specs = [_]KernelSpec{
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
         },
     },
+    .{
+        .name = "sushi_kv_sym_i8_append",
+        .source = if (custom.is_codegen) kv_quant.APPEND_SYM_I8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "src_k", .ty = par("T") },
+            .{ .name = "src_v", .ty = par("T") },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "k_q", .ty = fix(.uint32) },
+            .{ .name = "k_sc", .ty = fix(.float16) },
+            .{ .name = "v_q", .ty = fix(.uint32) },
+            .{ .name = "v_sc", .ty = fix(.float16) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 16, 32, 64, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_kv_sym_i8_quantize",
+        .source = if (custom.is_codegen) kv_quant.QUANTIZE_SYM_I8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "q_out", .ty = fix(.uint32) },
+            .{ .name = "sc_out", .ty = fix(.float16) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 16, 32, 64, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_kv_sym_i8_dequantize",
+        .source = if (custom.is_codegen) kv_quant.DEQUANTIZE_SYM_I8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = fix(.uint32) },
+            .{ .name = "sc", .ty = fix(.float16) },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 16, 32, 64, 128 } },
+        },
+    },
 
     // ── src/attn_kernels.zig (4 kernels, 1 NAX) ──
     .{
@@ -1049,10 +1099,46 @@ const static_specs = [_]KernelSpec{
         .fc_filter = qsaQsplitFcFilter,
     },
     .{
+        .name = "sushi_attn_qsa256_qsplit",
+        .disambig = "s",
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_Q_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "kq", .ty = fix(.uint32) },
+            .{ .name = "ksc", .ty = fix(.float16) },
+            .{ .name = "kbi", .ty = fix(.float16) },
+            .{ .name = "vq", .ty = fix(.uint32) },
+            .{ .name = "vsc", .ty = fix(.float16) },
+            .{ .name = "vbi", .ty = fix(.float16) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{8} },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .ct_int, .ints = &.{2} },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = qsaQsplitFcFilter,
+    },
+    .{
         // Slot-batched (2..4 slots, equal width qL >= 1) variant of the split pass: one launch serves
         // every slot (grid x = q_row, grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity & qL).
         // Quantized triples only; dense batched decode keeps the solo dispatch above.
         .name = "sushi_attn_qsa256_qsplit_slots",
+        .disambig = "q",
         .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
         .source = if (custom.is_codegen) attn.QSA_ATTN_SLOTS_SOURCE else "",
         .inputs = &.{
@@ -1098,6 +1184,61 @@ const static_specs = [_]KernelSpec{
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int },
             .{ .name = "QUANT", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
+        },
+        .fc_filter = qsaQsplitFcFilter,
+    },
+    .{
+        // Slot-batched (2..4 slots, equal width qL >= 1) sym_i8 variant (fp16 scales, zero bias reads).
+        .name = "sushi_attn_qsa256_qsplit_slots",
+        .disambig = "s",
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_SLOTS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "kq0", .ty = fix(.uint32) },
+            .{ .name = "ksc0", .ty = fix(.float16) },
+            .{ .name = "kbi0", .ty = fix(.float16) },
+            .{ .name = "vq0", .ty = fix(.uint32) },
+            .{ .name = "vsc0", .ty = fix(.float16) },
+            .{ .name = "vbi0", .ty = fix(.float16) },
+            .{ .name = "kq1", .ty = fix(.uint32) },
+            .{ .name = "ksc1", .ty = fix(.float16) },
+            .{ .name = "kbi1", .ty = fix(.float16) },
+            .{ .name = "vq1", .ty = fix(.uint32) },
+            .{ .name = "vsc1", .ty = fix(.float16) },
+            .{ .name = "vbi1", .ty = fix(.float16) },
+            .{ .name = "kq2", .ty = fix(.uint32) },
+            .{ .name = "ksc2", .ty = fix(.float16) },
+            .{ .name = "kbi2", .ty = fix(.float16) },
+            .{ .name = "vq2", .ty = fix(.uint32) },
+            .{ .name = "vsc2", .ty = fix(.float16) },
+            .{ .name = "vbi2", .ty = fix(.float16) },
+            .{ .name = "kq3", .ty = fix(.uint32) },
+            .{ .name = "ksc3", .ty = fix(.float16) },
+            .{ .name = "kbi3", .ty = fix(.float16) },
+            .{ .name = "vq3", .ty = fix(.uint32) },
+            .{ .name = "vsc3", .ty = fix(.float16) },
+            .{ .name = "vbi3", .ty = fix(.float16) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{8} },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .ct_int, .ints = &.{2} },
             .{ .name = "DK", .kind = .fc_int },
             .{ .name = "DV", .kind = .fc_int },
             .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
@@ -1160,6 +1301,22 @@ const static_specs = [_]KernelSpec{
         },
         .outputs = &.{.{ .name = "out", .ty = par("T") }},
         .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }},
+    },
+
+    // ── src/router_pf_nax.zig (1 NAX kernel) ──
+    .{
+        .name = "sushi_router_pf_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/router_pf_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/router_pf_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "w", .ty = par("T") },
+        },
+        .outputs = &.{.{ .name = "logits", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+        },
     },
 
     // ── src/moe_router.zig (2 fc_dtype kernels) ──
@@ -1695,6 +1852,35 @@ const static_specs = [_]KernelSpec{
             .{ .name = "cand_idx", .ty = fix(.uint32) },
         },
         .outputs = &.{.{ .name = "token_ids", .ty = fix(.uint32) }},
+    },
+    .{
+        .name = "sushi_mtp_indirect_gate_step",
+        .source = if (custom.is_codegen) mtp.INDIRECT_GATE_STEP_SRC else "",
+        .inputs = &.{
+            .{ .name = "tok_in", .ty = fix(.uint32) },
+            .{ .name = "conf_in", .ty = fix(.float32) },
+            .{ .name = "full", .ty = fix(.uint32) },
+            .{ .name = "params", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "state", .ty = fix(.uint32) },
+            .{ .name = "tokens_out", .ty = fix(.uint32) },
+            .{ .name = "confs_out", .ty = fix(.float32) },
+            .{ .name = "cond", .ty = fix(.uint32) },
+        },
+    },
+    .{
+        .name = "sushi_mtp_indirect_gate_chain",
+        .source = if (custom.is_codegen) mtp.INDIRECT_GATE_CHAIN_SRC else "",
+        .inputs = &.{
+            .{ .name = "confs", .ty = fix(.float32) },
+            .{ .name = "full", .ty = fix(.uint32) },
+            .{ .name = "params", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "count_out", .ty = fix(.uint32) },
+            .{ .name = "cond", .ty = fix(.uint32) },
+        },
     },
 
     // ── src/mtp_dense_rows.zig (2 kernels) ──
@@ -2409,10 +2595,12 @@ const static_specs = [_]KernelSpec{
 };
 
 pub const specs: []const KernelSpec = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs ++
-    fast8_dense.metallib_specs ++ fast6_dense.metallib_specs;
+    fast8_dense.metallib_specs ++ fast6_dense.metallib_specs ++ qad_int4.metallib_specs;
 
-/// Engine / Metal / Route contract self-test kernels (5 tiny contract-specific self-tests; excluded from
+/// Engine / Metal / Route contract self-test and ubench link kernels (excluded from
 /// shipping `sushi.metallib` and stitched only into test/ubench metallibs when `include_test_kernels = true`).
+const link_dep_dtypes = floats ++ i32_u32;
+
 pub const test_specs: []const KernelSpec = &.{
     .{
         .name = "sushi_test_add",
@@ -2488,6 +2676,30 @@ pub const test_specs: []const KernelSpec = &.{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
+    // `trellis_ubench/bench_util.zig`'s chain link helper: copies `a` and waits on `d`, so
+    // dependent bench chains run on the zero-MLX Cooler engine (test/ubench metallibs only).
+    // Sentinel `64768.0f` (253 * 256) is exact in bf16/f16/f32/i32/u32 so LLVM cannot fold
+    // the `d[0]` load away on narrow float or integer dep buffers; `(LEN > 1)` guards `LEN == 1`.
+    .{
+        .name = "sushi_trellis_bench_link",
+        .source = if (custom.is_codegen)
+            \\const uint i = thread_position_in_grid.x;
+            \\if (LEN <= 0 || i >= uint(LEN)) return;
+            \\out[i] = a[i];
+            \\if (i == 0u && float(d[0]) == 64768.0f) out[0] = (LEN > 1) ? a[1] : -a[0];
+        else
+            "",
+        .inputs = &.{
+            .{ .name = "a", .ty = par("AT") },
+            .{ .name = "d", .ty = par("DT") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("AT") }},
+        .params = &.{
+            .{ .name = "AT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "DT", .kind = .io_dtype, .dtypes = &link_dep_dtypes },
+            .{ .name = "LEN", .kind = .fc_int },
+        },
+    },
 };
 
 test "FAST8 resolves native f32 head and gathered bf16 embeddings" {
@@ -2529,4 +2741,126 @@ test "FAST6-G1 resolves quantization, both GEMVs, NAX, fallback and row operatio
     for ([_]i32{ 64, 128 }) |bm| try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_tgnax", &inputs, &.{.bfloat16}, &.{ t, .{ .name = "BM_TILE", .value = ci(bm) } }, &out));
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_dequant_rows", &.{ w, sc, .{ .name = "r0", .dtype = .int32, .scalar = true } }, &.{.bfloat16}, &.{}, &out));
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_score_shortlist", &.{ x, w, sc, .{ .name = "ids", .dtype = .uint32 } }, &.{.bfloat16}, &.{ t, .{ .name = "IT", .value = cd(.uint32) } }, &out));
+}
+
+test "shared sushi_router_pf_nax resolves bf16 and f16 to f32 logits" {
+    var out: custom.Resolved = undefined;
+    for (f16s) |dt| {
+        try std.testing.expect(custom.resolveSpecs(
+            specs,
+            "sushi_router_pf_nax",
+            &.{ .{ .name = "x", .dtype = dt }, .{ .name = "w", .dtype = dt } },
+            &.{.float32},
+            &.{.{ .name = "T", .value = cd(dt) }},
+            &out,
+        ));
+    }
+}
+
+test "QSA split-K sym_i8 (QUANT=2) resolves solo and slots with fp16 scales" {
+    var out: custom.Resolved = undefined;
+    const q = custom.RuntimeInput{ .name = "q", .dtype = .bfloat16 };
+    const scl = custom.RuntimeInput{ .name = "scl", .dtype = .float32 };
+    const blks = custom.RuntimeInput{ .name = "blocks", .dtype = .int32 };
+    const u32_in = custom.RuntimeInput{ .name = "kq", .dtype = .uint32 };
+    const f16_in = custom.RuntimeInput{ .name = "ksc", .dtype = .float16 };
+    const solo_ins = [_]custom.RuntimeInput{
+        q,
+        scl,
+        blks,
+        u32_in,
+        f16_in,
+        .{ .name = "kbi", .dtype = .float16 },
+        .{ .name = "vq", .dtype = .uint32 },
+        .{ .name = "vsc", .dtype = .float16 },
+        .{ .name = "vbi", .dtype = .float16 },
+    };
+    const targs = [_]custom.RuntimeTarg{
+        .{ .name = "T", .value = cd(.bfloat16) },
+        .{ .name = "NSG", .value = ci(2) },
+        .{ .name = "NSGT", .value = ci(4) },
+        .{ .name = "BK", .value = ci(16) },
+        .{ .name = "RATIO", .value = ci(4) },
+        .{ .name = "BITS", .value = ci(8) },
+        .{ .name = "GS", .value = ci(16) },
+        .{ .name = "QUANT", .value = ci(2) },
+        .{ .name = "DK", .value = ci(256) },
+        .{ .name = "DV", .value = ci(256) },
+        .{ .name = "SPARSE", .value = ci(1) },
+    };
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_attn_qsa256_qsplit", &solo_ins, &.{ .float32, .float32 }, &targs, &out));
+    const slots_ins = [_]custom.RuntimeInput{
+        q,                                      scl,                                    blks,
+        .{ .name = "kq0", .dtype = .uint32 },   .{ .name = "ksc0", .dtype = .float16 }, .{ .name = "kbi0", .dtype = .float16 },
+        .{ .name = "vq0", .dtype = .uint32 },   .{ .name = "vsc0", .dtype = .float16 }, .{ .name = "vbi0", .dtype = .float16 },
+        .{ .name = "kq1", .dtype = .uint32 },   .{ .name = "ksc1", .dtype = .float16 }, .{ .name = "kbi1", .dtype = .float16 },
+        .{ .name = "vq1", .dtype = .uint32 },   .{ .name = "vsc1", .dtype = .float16 }, .{ .name = "vbi1", .dtype = .float16 },
+        .{ .name = "kq2", .dtype = .uint32 },   .{ .name = "ksc2", .dtype = .float16 }, .{ .name = "kbi2", .dtype = .float16 },
+        .{ .name = "vq2", .dtype = .uint32 },   .{ .name = "vsc2", .dtype = .float16 }, .{ .name = "vbi2", .dtype = .float16 },
+        .{ .name = "kq3", .dtype = .uint32 },   .{ .name = "ksc3", .dtype = .float16 }, .{ .name = "kbi3", .dtype = .float16 },
+        .{ .name = "vq3", .dtype = .uint32 },   .{ .name = "vsc3", .dtype = .float16 }, .{ .name = "vbi3", .dtype = .float16 },
+        .{ .name = "meta", .dtype = .int32 },
+    };
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_attn_qsa256_qsplit_slots", &slots_ins, &.{ .float32, .float32 }, &targs, &out));
+}
+
+test "QAD INT4 resolves all 11 kernels across bf16/f16/f32 and u32/i32 embed ids" {
+    var out: custom.Resolved = undefined;
+    const x_bf = custom.RuntimeInput{ .name = "x", .dtype = .bfloat16 };
+    const x_f16 = custom.RuntimeInput{ .name = "x", .dtype = .float16 };
+    const xq = custom.RuntimeInput{ .name = "xq", .dtype = .int8 };
+    const xs = custom.RuntimeInput{ .name = "xs", .dtype = .float16 };
+    const xsum = custom.RuntimeInput{ .name = "xsum", .dtype = .float32 };
+    const wpk = custom.RuntimeInput{ .name = "w_pk", .dtype = .uint8 };
+    const wsc = custom.RuntimeInput{ .name = "w_sc", .dtype = .float16 };
+    const woff = custom.RuntimeInput{ .name = "w_off", .dtype = .float16 };
+    const m = custom.RuntimeInput{ .name = "M_size", .dtype = .int32, .scalar = true };
+    const t_bf = custom.RuntimeTarg{ .name = "T", .value = cd(.bfloat16) };
+    const t_f16 = custom.RuntimeTarg{ .name = "T", .value = cd(.float16) };
+
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_quant_a8_per_tok", &.{x_bf}, &.{ .int8, .float16, .float32 }, &.{t_bf}, &out));
+    for ([_][]const u8{
+        "sushi_qad_gemv_m1_nr2",
+        "sushi_qad_gemv_m1_splitk",
+        "sushi_qad_nax_kpar_f16_bn16",
+        "sushi_qad_nax_kpar_f16_bn32",
+        "sushi_qad_prefill_w4a16_f16_128x64",
+        "sushi_qad_smat_w4a16",
+    }) |name| {
+        for (floats) |odt| {
+            try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x_bf, wpk, wsc, woff }, &.{odt}, &.{t_bf}, &out));
+            try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x_f16, wpk, wsc, woff }, &.{odt}, &.{t_f16}, &out));
+        }
+    }
+    for (floats) |odt| {
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_gemv_w4a8_m1_nr4", &.{ xq, xs, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_nax_kpar_i8_bn32", &.{ xq, xs, xsum, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_prefill_w4a8_64x64_16x64", &.{ xq, xs, xsum, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
+    }
+    for (i32_u32) |idt| {
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_embed_gather", &.{ wpk, wsc, woff, .{ .name = "ids", .dtype = idt } }, &.{.bfloat16}, &.{.{ .name = "IT", .value = cd(idt) }}, &out));
+    }
+}
+
+test "trellis bench link resolves across input and output dtypes" {
+    var out: custom.Resolved = undefined;
+    const a_bf = custom.RuntimeInput{ .name = "a", .dtype = .bfloat16 };
+    const a_f32 = custom.RuntimeInput{ .name = "a", .dtype = .float32 };
+    const a_u32 = custom.RuntimeInput{ .name = "a", .dtype = .uint32 };
+    const d_bf = custom.RuntimeInput{ .name = "d", .dtype = .bfloat16 };
+    const d_f16 = custom.RuntimeInput{ .name = "d", .dtype = .float16 };
+    const d_u32 = custom.RuntimeInput{ .name = "d", .dtype = .uint32 };
+    const d_i32 = custom.RuntimeInput{ .name = "d", .dtype = .int32 };
+    const len = custom.RuntimeTarg{ .name = "LEN", .value = ci(4096) };
+    const len1 = custom.RuntimeTarg{ .name = "LEN", .value = ci(1) };
+    try std.testing.expect(!custom.resolveSpecs(specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_f16 }, &.{.float32}, &.{len}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_u32 }, &.{.float32}, &.{len1}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_i32 }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_u32, d_bf }, &.{.uint32}, &.{len}, &out));
 }

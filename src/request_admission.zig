@@ -6,7 +6,7 @@ const arch_handle = @import("arch/handle.zig");
 const bills = @import("billing/root.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_refusal = @import("billing/refusal.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const generate_mod = @import("generate.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
@@ -109,7 +109,7 @@ pub fn headDrafterName(lm: *const LoadedModel) []const u8 {
     return if (lm.mtp) |head| @tagName(head.kind()) else "mtp";
 }
 
-/// A block drafter (DSpark) or Step-5 MTP-3 drafter verifies each row under that row's grammar mask.
+/// A block drafter (e.g. DSpark) verifies each row under that row's grammar mask.
 pub fn rowMaskedDrafter(lm: *LoadedModel) bool {
     return if (lm.mtp) |head| head.usesDrafterRounds() else false;
 }
@@ -172,6 +172,12 @@ const IdleUnloadFit = struct {
 
 /// `model` is the requested model (null in a test with none), whose hot cache alone is credited and which stays loaded.
 /// `media` is the request's deferred images, which a load on the ledger bills with the request.
+/// Refusal for a request's explicit `kv_quant` override, or null when the request inherits the load's own admitted mode.
+pub fn kvOverrideRefusal(buf: []u8, config: *const model_mod.ModelConfig, kv_override: ?trunk.KVQuantConfig) !?[]const u8 {
+    const kv = kv_override orelse return null;
+    return static_bill.kvRefusal(buf, config, kv);
+}
+
 pub fn checkAttentionMemory(
     allocator: std.mem.Allocator,
     stream: *http_conn.Conn,
@@ -189,7 +195,7 @@ pub fn checkAttentionMemory(
     defer bills_policy.setPricingAblation(pricing);
     const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
     var kv_buf: [384]u8 = undefined;
-    if (try static_bill.kvRefusal(&kv_buf, config, kv)) |msg| {
+    if (try kvOverrideRefusal(&kv_buf, config, kv_override)) |msg| {
         if (is_anthropic) {
             try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
         } else {
@@ -569,8 +575,8 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
     const t = std.testing;
     const Case = struct { own: trunk.KVQuantConfig, asked: trunk.KVQuantConfig, serves: []const u8 };
     const cases = [_]Case{
-        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.dense, .serves = "serves only kv_quant 8" },
-        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.affine(4), .serves = "serves only kv_quant 8" },
+        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.dense, .serves = "serves only kv_quant affine8" },
+        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.affine(4), .serves = "serves only kv_quant affine8" },
         .{ .own = trunk.KVQuantConfig.dense, .asked = trunk.KVQuantConfig.affine(8), .serves = "serves only kv_quant off" },
     };
     for (cases) |c| {
@@ -594,7 +600,7 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
 }
 
 test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error frame" {
-    if (!fixtures.archBuilt("step5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mistral5")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Frames = struct {
         out: std.ArrayList(u8) = .empty,
@@ -608,7 +614,7 @@ test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error f
     var bridge: http_conn.WsBridge = .{ .impl = &frames, .sendTextFn = &Frames.record };
     var conn: http_conn.Conn = undefined;
     conn.ws_mode = &bridge;
-    const cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl" };
+    const cfg: model_mod.ModelConfig = .{ .model_type = "mistral5" };
     try std.testing.expect(!try checkAttentionMemory(a, &conn, &.{ 1, 2, 3 }, 8, &cfg, null, false, .{ .scheme = .affine, .bits = 2, .group_size = 64 }, false, false, null));
     try std.testing.expect(std.mem.startsWith(u8, frames.out.items, "{\"type\":\"error\",\"status\":400,"));
 }
@@ -620,7 +626,7 @@ test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP
     const gpu_mem = @import("gpu_mem.zig");
     const bills_machine = @import("billing/machine.zig");
     const status = @import("status.zig");
-    const chat_mod = @import("chat.zig");
+    const chat_mod = @import("text_chat.zig").chat;
 
     const saved_active = gpu_mem.shared().active_bytes_override;
     const saved_cache = gpu_mem.shared().cache_bytes_override;
@@ -741,4 +747,22 @@ test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread a
     defer wire.deinit();
     const prompt = [_]u32{ 1, 2, 3, 4 };
     try t.expect(try checkAttentionMemory(a, &wire.conn, &prompt, 16, &cfg, null, false, null, false, false, null));
+}
+
+test "request admission: kvOverrideRefusal accepts null override and checks explicit overrides against ledger" {
+    const t = std.testing;
+    const ledger = @import("billing/ledger.zig");
+    const launch_state = @import("runtime_state.zig");
+    const saved_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = saved_kv;
+    launch_state.shared().configured_kv_quant = null;
+
+    var l: ledger.Ledger = .{};
+    var cfg = model_mod.ModelConfig{ .model_type = "not_a_served_arch", .static_ledger = &l };
+    var buf: [384]u8 = undefined;
+
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, null) == null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, bills_policy.configuredKvQuantFor(&cfg)) == null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, .dense) != null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, trunk.KVQuantConfig.affine(4)) != null);
 }

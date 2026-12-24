@@ -4,11 +4,11 @@ const std = @import("std");
 const workspace_fs = @import("../workspace_fs.zig");
 const worker_log = @import("worker_log.zig");
 
-const runtime_state = @import("../runtime_state.zig");
+const mcp_types = @import("../mcp_types.zig");
 
-/// Process-wide Board setting sampled once per native worker turn (backed by `runtime_state.state_cell`).
+/// Process-wide Board setting sampled once per native worker turn (backed by `mcp_types.thinking_watchdog_cell`).
 pub inline fn thinkingWatchdogChars() *std.atomic.Value(usize) {
-    return &runtime_state.shared().thinking_watchdog_chars;
+    return mcp_types.thinking_watchdog_cell.get();
 }
 
 pub const MAX_RECENT_EVENTS: usize = 64;
@@ -75,28 +75,7 @@ pub const truncateUtf8 = workspace_fs.truncateUtf8;
 /// - `read_only`: strictly permits ONLY `read_file`, `grep`, `board_post`, `board_read`
 ///   (blocks `edit_file` and `bash` at both schema-emission and dispatch time).
 /// - `full_access`: permits all allowlisted tools including `edit_file` and `bash`.
-pub const AccessMode = enum {
-    read_only,
-    full_access,
-
-    pub fn name(self: AccessMode) []const u8 {
-        return switch (self) {
-            .read_only => "read_only",
-            .full_access => "full_access",
-        };
-    }
-
-    pub fn parse(s: []const u8) ?AccessMode {
-        const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        if (std.mem.eql(u8, trimmed, "read_only") or std.mem.eql(u8, trimmed, "ro")) return .read_only;
-        if (std.mem.eql(u8, trimmed, "full_access") or std.mem.eql(u8, trimmed, "rw")) return .full_access;
-        return null;
-    }
-
-    pub fn allowsWriteTools(self: AccessMode) bool {
-        return self == .full_access;
-    }
-};
+pub const AccessMode = @import("../mcp_types.zig").AccessMode;
 
 pub const WorkerState = enum {
     running,

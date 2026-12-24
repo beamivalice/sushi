@@ -1,13 +1,14 @@
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const media_state = @import("../media_state.zig");
 const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const generate_mod = @import("../generate.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const spec_kind = @import("../spec_kind.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const trunk = @import("../trunk.zig");
 
 /// Prefill chunk width chosen after the eviction-to-admit pass re-asks live memory.
@@ -50,25 +51,29 @@ pub const AdmissionFitsFn = *const fn (
     config: *const model_mod.ModelConfig,
     prompt_len: usize,
     max_tokens: u32,
-    kv_cfg: trunk.KVQuantConfig,
+    kv_cfg: *const trunk.KVQuantConfig,
     unchunked_prefill: bool,
     warm_matched: u64,
     warm_capacity: u64,
     warm_will_donate: bool,
     enable_mtp: bool,
-    checkpoints: CheckpointPlan,
-) bool;
+    checkpoints: *const CheckpointPlan,
+) callconv(.c) bool;
 
 pub const AdmissionNumbersFn = *const fn (
     config: *const model_mod.ModelConfig,
     prompt_len: usize,
     max_tokens: u32,
-    kv_cfg: trunk.KVQuantConfig,
+    kv_cfg: *const trunk.KVQuantConfig,
     unchunked_prefill: bool,
     enable_mtp: bool,
-) MemoryBill;
+    out: *MemoryBill,
+) callconv(.c) void;
 
 pub const RequestChunkFn = @import("../arch/sched_types.zig").RequestChunkFn;
+pub const wrapRequestChunk = @import("../arch/sched_abi.zig").wrapRequestChunk;
+pub const wrapLoadServingBill = @import("../arch/sched_abi.zig").wrapLoadServingBill;
+pub const callLoadServingBill = @import("../arch/sched_abi.zig").callLoadServingBill;
 
 pub const AdaptWidthFn = *const fn (
     config: *const model_mod.ModelConfig,
@@ -78,33 +83,35 @@ pub const AdaptWidthFn = *const fn (
     cap: u32,
     st: *mtp_plan.AdaptiveWidthState,
     staged_host: u64,
-) u32;
+) callconv(.c) u32;
 
-pub const AdaptiveEnabledFn = *const fn (config: *const model_mod.ModelConfig) bool;
+pub const AdaptiveEnabledFn = *const fn (config: *const model_mod.ModelConfig) callconv(.c) bool;
 
 pub const WidenOkFn = *const fn (
     config: *const model_mod.ModelConfig,
     kv_bits: u64,
     pos: usize,
     want: u32,
-    loop_end: ?usize,
-    room: trunk.Room,
+    has_loop_end: bool,
+    loop_end: usize,
+    room: *const trunk.Room,
     staged_host: u64,
-) bool;
+) callconv(.c) bool;
 
 pub const RefusedLogFn = *const fn (
     config: *const model_mod.ModelConfig,
     model: ?*model_registry.LoadedModel,
     prompt_len: usize,
     max_tokens: u32,
-    kv_cfg: trunk.KVQuantConfig,
+    kv_cfg: *const trunk.KVQuantConfig,
     unchunked_prefill: bool,
     warm_matched: u64,
     warm_capacity: u64,
     warm_will_donate: bool,
     enable_mtp: bool,
-    checkpoints: CheckpointPlan,
-) ?model_registry.MemoryContextRefusal;
+    checkpoints: *const CheckpointPlan,
+    out: *model_registry.MemoryContextRefusal,
+) callconv(.c) bool;
 
 pub const VisionEncodeAvailableFn = media_state.VisionEncodeAvailableFn;
 pub const VisionImageDecodeFn = media_state.VisionImageDecodeFn;
@@ -112,20 +119,26 @@ pub const VisionEncodeBillFn = media_state.VisionEncodeBillFn;
 pub const VisionFitFaultFn = media_state.VisionFitFaultFn;
 
 pub const LoadServingBillFn = @import("../arch/sched_types.zig").LoadServingBillFn;
-pub const DiskAskFn = *const fn (config: *const model_mod.ModelConfig) DiskAsk;
-pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, ram_enabled: bool, disk_bytes: u64) u32;
+pub const DiskAskFn = *const fn (config: *const model_mod.ModelConfig, out: *DiskAsk) callconv(.c) void;
+pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, ram_enabled: bool, disk_bytes: u64) callconv(.c) u32;
 
 pub const LoopCloseBoundFn = *const fn (
-    allocator: std.mem.Allocator,
+    allocator: *const std.mem.Allocator,
     lm: *model_registry.LoadedModel,
     tok: *const tokenizer_mod.Tokenizer,
-    prompt_ids: []const u32,
+    prompt_ptr: [*]const u32,
+    prompt_len: usize,
     enable_thinking: bool,
-) ?decode_constraints.ThinkBound;
+    out: *decode_constraints.ThinkBound,
+) callconv(.c) bool;
 
-pub const NoteActivityFn = *const fn () void;
-pub const ResumeAfterForcedFn = *const fn (gen: *generate_mod.Generator, allocator: std.mem.Allocator) anyerror!spec_kind.ResumeOutcome;
-pub const ObservePlainTickFn = *const fn (gen: *generate_mod.Generator) void;
+pub const NoteActivityFn = *const fn () callconv(.c) void;
+pub const ResumeAfterForcedFn = *const fn (
+    gen: *generate_mod.Generator,
+    allocator: *const std.mem.Allocator,
+    out: *spec_kind.ResumeOutcome,
+) callconv(.c) err_name.CResult;
+pub const ObservePlainTickFn = *const fn (gen: *generate_mod.Generator) callconv(.c) void;
 
 /// Prefill admission, chunk sizing, and refusal hooks supplied to Scheduler.
 pub const AdmissionHooks = struct {
@@ -148,6 +161,58 @@ pub const AdmissionHooks = struct {
             .refused_log = self.refused_log orelse defaults.refused_log,
         };
     }
+
+    pub fn wrapFits(comptime f: fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool, CheckpointPlan) bool) AdmissionFitsFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: *const trunk.KVQuantConfig, unchunked_prefill: bool, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool, checkpoints: *const CheckpointPlan) callconv(.c) bool {
+                return f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, warm_matched, warm_capacity, warm_will_donate, enable_mtp, checkpoints.*);
+            }
+        }.call;
+    }
+
+    pub fn wrapNumbers(comptime f: fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, bool) MemoryBill) AdmissionNumbersFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: *const trunk.KVQuantConfig, unchunked_prefill: bool, enable_mtp: bool, out: *MemoryBill) callconv(.c) void {
+                out.* = f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, enable_mtp);
+            }
+        }.call;
+    }
+
+    pub fn wrapAdapt(comptime f: fn (*const model_mod.ModelConfig, u64, usize, u32, u32, *mtp_plan.AdaptiveWidthState, u64) u32) AdaptWidthFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, kv_bits: u64, pos: usize, current: u32, cap: u32, st: *mtp_plan.AdaptiveWidthState, staged_host: u64) callconv(.c) u32 {
+                return f(config, kv_bits, pos, current, cap, st, staged_host);
+            }
+        }.call;
+    }
+
+    pub fn wrapAdaptiveEnabled(comptime f: fn (*const model_mod.ModelConfig) bool) AdaptiveEnabledFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig) callconv(.c) bool {
+                return f(config);
+            }
+        }.call;
+    }
+
+    pub fn wrapWidenOk(comptime f: fn (*const model_mod.ModelConfig, u64, usize, u32, ?usize, trunk.Room, u64) bool) WidenOkFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, kv_bits: u64, pos: usize, want: u32, has_loop_end: bool, loop_end: usize, room: *const trunk.Room, staged_host: u64) callconv(.c) bool {
+                return f(config, kv_bits, pos, want, if (has_loop_end) loop_end else null, room.*, staged_host);
+            }
+        }.call;
+    }
+
+    pub fn wrapRefusedLog(comptime f: fn (*const model_mod.ModelConfig, ?*model_registry.LoadedModel, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool, CheckpointPlan) ?model_registry.MemoryContextRefusal) RefusedLogFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, model: ?*model_registry.LoadedModel, prompt_len: usize, max_tokens: u32, kv_cfg: *const trunk.KVQuantConfig, unchunked_prefill: bool, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool, checkpoints: *const CheckpointPlan, out: *model_registry.MemoryContextRefusal) callconv(.c) bool {
+                if (f(config, model, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, warm_matched, warm_capacity, warm_will_donate, enable_mtp, checkpoints.*)) |r| {
+                    out.* = r;
+                    return true;
+                }
+                return false;
+            }
+        }.call;
+    }
 };
 
 /// Multimodal image decode and vision encode budget/fit hooks.
@@ -167,8 +232,28 @@ pub const StorageHooks = struct {
         };
     }
 
+    pub fn wrapDiskAsk(comptime f: fn (*const model_mod.ModelConfig) DiskAsk) DiskAskFn {
+        return struct {
+            fn call(config: *const model_mod.ModelConfig, out: *DiskAsk) callconv(.c) void {
+                out.* = f(config);
+            }
+        }.call;
+    }
+
+    pub fn wrapEffectiveSsmStride(comptime f: fn (u32, bool, u64) u32) EffectiveSsmStrideFn {
+        return struct {
+            fn call(raw_stride: u32, ram_enabled: bool, disk_bytes: u64) callconv(.c) u32 {
+                return f(raw_stride, ram_enabled, disk_bytes);
+            }
+        }.call;
+    }
+
     pub fn currentDiskAskFor(self: StorageHooks, config: *const model_mod.ModelConfig) DiskAsk {
-        if (self.disk_ask) |f| return f(config);
+        if (self.disk_ask) |f| {
+            var out: DiskAsk = undefined;
+            f(config, &out);
+            return out;
+        }
         return config.prefix_cache.diskAsk();
     }
 
@@ -188,6 +273,18 @@ pub const ThinkingHooks = struct {
         };
     }
 
+    pub fn wrapLoopCloseBound(comptime f: fn (std.mem.Allocator, *model_registry.LoadedModel, *const tokenizer_mod.Tokenizer, []const u32, bool) ?decode_constraints.ThinkBound) LoopCloseBoundFn {
+        return struct {
+            fn call(allocator: *const std.mem.Allocator, lm: *model_registry.LoadedModel, tok: *const tokenizer_mod.Tokenizer, prompt_ptr: [*]const u32, prompt_len: usize, enable_thinking: bool, out: *decode_constraints.ThinkBound) callconv(.c) bool {
+                if (f(allocator.*, lm, tok, prompt_ptr[0..prompt_len], enable_thinking)) |b| {
+                    out.* = b;
+                    return true;
+                }
+                return false;
+            }
+        }.call;
+    }
+
     pub fn closeBound(
         self: ThinkingHooks,
         alloc: std.mem.Allocator,
@@ -196,7 +293,11 @@ pub const ThinkingHooks = struct {
         prompt: []const u32,
         enable_thinking: bool,
     ) ?decode_constraints.ThinkBound {
-        if (self.loop_close_bound) |f| return f(alloc, model, tok, prompt, enable_thinking);
+        if (self.loop_close_bound) |f| {
+            var out: decode_constraints.ThinkBound = undefined;
+            if (!f(&alloc, model, tok, prompt.ptr, prompt.len, enable_thinking, &out)) return null;
+            return out;
+        }
         return null;
     }
 };
@@ -209,6 +310,14 @@ pub const ActivityHooks = struct {
         return .{
             .note_activity = self.note_activity orelse defaults.note_activity,
         };
+    }
+
+    pub fn wrapNoteActivity(comptime f: fn () void) NoteActivityFn {
+        return struct {
+            fn call() callconv(.c) void {
+                f();
+            }
+        }.call;
     }
 
     pub fn noteActivity(self: ActivityHooks) void {
@@ -229,8 +338,30 @@ pub const SpecHooks = struct {
         };
     }
 
+    pub fn wrapResumeAfterForced(comptime f: fn (*generate_mod.Generator, std.mem.Allocator) anyerror!spec_kind.ResumeOutcome) ResumeAfterForcedFn {
+        return struct {
+            fn call(gen: *generate_mod.Generator, allocator: *const std.mem.Allocator, out: *spec_kind.ResumeOutcome) callconv(.c) err_name.CResult {
+                const res = f(gen, allocator.*) catch |err| return err_name.CResult.fail(err);
+                out.* = res;
+                return err_name.CResult.success();
+            }
+        }.call;
+    }
+
+    pub fn wrapObservePlainTick(comptime f: fn (*generate_mod.Generator) void) ObservePlainTickFn {
+        return struct {
+            fn call(gen: *generate_mod.Generator) callconv(.c) void {
+                f(gen);
+            }
+        }.call;
+    }
+
     pub fn resumeAfterForced(self: SpecHooks, gen: *generate_mod.Generator, allocator: std.mem.Allocator) !spec_kind.ResumeOutcome {
-        if (self.resume_after_forced) |f| return f(gen, allocator);
+        if (self.resume_after_forced) |f| {
+            var out: spec_kind.ResumeOutcome = undefined;
+            try f(gen, &allocator, &out).unwrap();
+            return out;
+        }
         return .refused;
     }
 
@@ -367,30 +498,34 @@ test "services withDefaults preserves overrides and backfills nulls" {
 
     const defaults: Services = .{
         .admission = .{
-            .fits = &DefaultHooks.fitsDefault,
-            .numbers = &DefaultHooks.numbersDefault,
+            .fits = AdmissionHooks.wrapFits(DefaultHooks.fitsDefault),
+            .numbers = AdmissionHooks.wrapNumbers(DefaultHooks.numbersDefault),
         },
         .storage = .{
-            .disk_ask = &DefaultHooks.ask,
-            .effective_ssm_stride = &DefaultHooks.stride,
+            .disk_ask = StorageHooks.wrapDiskAsk(DefaultHooks.ask),
+            .effective_ssm_stride = StorageHooks.wrapEffectiveSsmStride(DefaultHooks.stride),
         },
         .activity = .{
-            .note_activity = &DefaultHooks.note,
+            .note_activity = ActivityHooks.wrapNoteActivity(DefaultHooks.note),
         },
         .shutdown_flag = &default_shutdown,
     };
     const override: Services = .{
         .admission = .{
-            .fits = &OverrideHooks.fitsOverride,
-            .request_chunk = &OverrideHooks.chunkOverride,
+            .fits = AdmissionHooks.wrapFits(OverrideHooks.fitsOverride),
+            .request_chunk = wrapRequestChunk(OverrideHooks.chunkOverride),
         },
     };
     const merged = override.withDefaults(defaults);
 
     var cfg: model_mod.ModelConfig = .{};
-    try std.testing.expect(!merged.admission.fits.?(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try std.testing.expectEqual(@as(u32, 512), merged.admission.request_chunk.?(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, 0, 0, false, false));
-    try std.testing.expectEqual(@as(u64, 100), merged.admission.numbers.?(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, false).needed);
+    const dense = trunk.KVQuantConfig.dense;
+    const empty_cp: CheckpointPlan = .{};
+    try std.testing.expect(!merged.admission.fits.?(&cfg, 1, 64, &dense, false, 0, 0, false, false, &empty_cp));
+    try std.testing.expectEqual(@as(u32, 512), merged.admission.request_chunk.?(&cfg, 1, 64, &dense, false, 0, 0, false, false));
+    var bill: MemoryBill = undefined;
+    merged.admission.numbers.?(&cfg, 1, 64, &dense, false, false, &bill);
+    try std.testing.expectEqual(@as(u64, 100), bill.needed);
     try std.testing.expect(merged.shutdownRequested());
     default_shutdown.store(false, .release);
     try std.testing.expect(!merged.shutdownRequested());
@@ -461,21 +596,23 @@ test "distinct Services instances dispatch independently without cross-talk" {
     var shutdown_b = std.atomic.Value(bool).init(true);
 
     const a_services: Services = .{
-        .admission = .{ .fits = &HooksA.fits },
-        .storage = .{ .disk_ask = &HooksA.ask },
-        .activity = .{ .note_activity = &HooksA.note },
+        .admission = .{ .fits = AdmissionHooks.wrapFits(HooksA.fits) },
+        .storage = .{ .disk_ask = StorageHooks.wrapDiskAsk(HooksA.ask) },
+        .activity = .{ .note_activity = ActivityHooks.wrapNoteActivity(HooksA.note) },
         .shutdown_flag = &shutdown_a,
     };
     const b_services: Services = .{
-        .admission = .{ .fits = &HooksB.fits },
-        .storage = .{ .disk_ask = &HooksB.ask },
-        .activity = .{ .note_activity = &HooksB.note },
+        .admission = .{ .fits = AdmissionHooks.wrapFits(HooksB.fits) },
+        .storage = .{ .disk_ask = StorageHooks.wrapDiskAsk(HooksB.ask) },
+        .activity = .{ .note_activity = ActivityHooks.wrapNoteActivity(HooksB.note) },
         .shutdown_flag = &shutdown_b,
     };
 
     var cfg: model_mod.ModelConfig = .{};
-    try std.testing.expect(a_services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try std.testing.expect(!b_services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    const dense = trunk.KVQuantConfig.dense;
+    const empty_cp: CheckpointPlan = .{};
+    try std.testing.expect(a_services.admission.fits.?(&cfg, 0, 8, &dense, false, 0, 0, false, false, &empty_cp));
+    try std.testing.expect(!b_services.admission.fits.?(&cfg, 0, 8, &dense, false, 0, 0, false, false, &empty_cp));
     try std.testing.expect(!a_services.shutdownRequested());
     try std.testing.expect(b_services.shutdownRequested());
 

@@ -4,7 +4,7 @@
 //! `shared_all.zig`, `arch/vtable.zig`, `arch/media.zig`, `model_weights.zig`, `memory_bill.zig`,
 //! and `cli_flags.zig` never compile or cache-watch `src/vision_common.zig` (~61 KB).
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 
 /// Qwen3VLImageProcessor fallbacks (processing_qwen3_vl.py:96-98). Checkpoint
@@ -117,10 +117,8 @@ pub const MAX_TEMPORAL_PATCH = 8;
 pub const QUANT_BITS: u32 = 8;
 
 /// `--vision-bf16`: a tower stored bf16 stays bf16 at load instead of becoming affine 8-bit codes.
-pub const SharedState = struct {
-    vision_bf16: bool = false,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "vision_common_state", .{});
+pub const SharedState = runtime_cells.VisionCommonState;
+pub const state_cell = runtime_cells.vision_common_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

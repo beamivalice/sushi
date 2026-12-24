@@ -103,7 +103,7 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
     };
     defer {
         matmul.cacheTf32ForTest(null);
-        matmul.mlx_tf32_for_test = null;
+        matmul.testPtrs().mlx_tf32_for_test.* = null;
     }
 
     var config = model.ModelConfig{ .model_type = "qwen4_exp" };
@@ -122,7 +122,7 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
     _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
     matmul.cacheTf32ForTest(true);
-    matmul.mlx_tf32_for_test = false;
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
     try offline.beforeLoad(&config, .{ .command = .capture });
     try std.testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
     try std.testing.expect(!(try matmul.gpu()).tf32);
@@ -160,7 +160,7 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
         _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
-        matmul.mlx_tf32_for_test = true;
+        matmul.testPtrs().mlx_tf32_for_test.* = true;
         try expectError(error.Qwen4KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
     }
 }

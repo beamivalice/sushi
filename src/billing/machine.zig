@@ -1,7 +1,7 @@
 //! Machine limits, declared wired ceiling, GPU floor, raw/fit memory readings,
 //! promised active bytes, available bytes, and settle waits (MLX-free, host tier).
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const device = @import("sushi_device");
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
@@ -77,14 +77,8 @@ pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
 /// startup before MLX holds a model (`measureGpuFloor`), and lowered at a load with no model
 /// resident (`refreshIdleGpuFloor`). A command buffer fails once MLX's peak
 /// passes the wired limit less this floor; above it the counter is elastic.
-pub const SharedState = struct {
-    transfer_bytes: std.atomic.Value(u64) = .init(0),
-    wired_limit_bytes_cached: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    wired_limit_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    bill_margin_override: ?u64 = null,
-    static_ceiling_override: ?u64 = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "billing_machine_state", .{});
+pub const SharedState = runtime_cells.BillingMachineState;
+pub const state_cell = runtime_cells.billing_machine_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

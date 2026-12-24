@@ -2,7 +2,7 @@
 //! policy (MLX-free, host tier). Rank 3 leaf in the bills DAG: imports only `machine.zig`
 //! and `refusal.zig` (never `ledger_plan.zig`, `budget.zig`, or `root.zig`).
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_traits = @import("../arch/traits.zig");
 const arch_vtable = @import("../arch/vtable.zig");
@@ -14,10 +14,10 @@ const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
 const prefix_policy = @import("../prefix_policy.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
-const expert_plan = @import("../expert_plan.zig");
-const mtp_mod = @import("../mtp.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
+const expert_plan = @import("../expert_plan_types.zig");
+const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -72,9 +72,9 @@ pub fn kvCacheFor(config: *const model_mod.ModelConfig) trunk.KvCacheChoice {
     return kvCacheForLaunch(config, launch_state.shared().configured_kv_quant);
 }
 
-/// `kvCacheFor` under a given launch choice. deepseek_v41 keeps its own compressed state; `--kv-quant` has nothing to quantize.
+/// `kvCacheFor` under a given launch choice. An arch with its own storage opts in only on an explicit choice.
 pub fn kvCacheForLaunch(config: *const model_mod.ModelConfig, flag: ?trunk.KVQuantConfig) trunk.KvCacheChoice {
-    if (arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
+    if (flag == null and config.overrides.kv_quant == null and arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
     return trunk.KvCacheChoice.resolve(flag, config.overrides.kv_quant);
 }
 
@@ -139,12 +139,23 @@ pub fn resolvedPrefixCacheMemFor(config: *const model_mod.ModelConfig) u64 {
     return ask.bytes;
 }
 
+/// SSD-first predicate for a `ModelConfig`: arch capability / KV-offload / no-RAM + runtime override + disk tier.
+pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_enabled: bool) bool {
+    return prefix_cache_mod.ssdFirstActive(config.ssdFirstCapable(), config.kv_offload_active, has_disk, ram_enabled);
+}
+
+/// Whether `HotPrefixCache` may be armed for `config` given `enable_ssm_checkpoints`.
+pub fn shouldUseHotPrefix(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool) bool {
+    const cp_req = if (billingOf(config).checkpoints_required) |f| f(config) else false;
+    return prefix_cache_mod.HotPrefixCache.shouldUse(cp_req, config.full_attention_interval > 0, enable_ssm_checkpoints);
+}
+
 /// Resolved idle RAM allowance (`HotPrefixCache.ssd_idle_mem`) for a static-ledger load: under
 /// SSD-first, the requested `--prefix-cache-mem` stands as the idle allowance handed to
 /// `spillIdleEntries` and the startup `Allocating` line; off SSD-first (disk off/declined or a
 /// RAM-first arch) it is 0.
 pub fn staticLedgerSsdIdleMem(config: *const model_mod.ModelConfig, requested: u64) u64 {
-    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config) or requested > 0)) return 0;
+    if (!ssdFirstActive(config, diskTierOn(config), ramTierOn(config) or requested > 0)) return 0;
     return requested;
 }
 
@@ -163,7 +174,7 @@ pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
 /// points through, or the launch keeps no SSD-first tier.
 pub fn heldPointsBudget(config: *const model_mod.ModelConfig) u64 {
     if (!billingOf(config).holds_off_grid_points or launchCheckpointStride(config) == 0) return 0;
-    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
+    if (!ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
     return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
 }
 
@@ -427,7 +438,7 @@ pub const CTX_SIZING_CACHE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// is off or the model's hot cache never loads.
 pub fn legacyPrefixCacheAsk(config: *const model_mod.ModelConfig) u64 {
     if (!ramTierOn(config)) return 0;
-    if (!prefix_cache_mod.HotPrefixCache.shouldUse(config, launchCheckpointStride(config) > 0)) return 0;
+    if (!shouldUseHotPrefix(config, launchCheckpointStride(config) > 0)) return 0;
     return ramAskBytesFor(config); // legacy_ask_read
 }
 
@@ -557,16 +568,37 @@ pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
 /// a composed path that really does materialize [heads, chunk, seq].
 /// KV bytes for ONE token at the width the cache actually STORES. `dense` is
 /// `ModelConfig.kvBytesPerToken()` — the arch's own caching-layer count and its
-/// own K and V widths, at fp16. A quantized cache stores `kv_bits` per element
-/// plus the group scale/bias pair, which is the `+1` in `(2·bits + 1)/32`
-/// (~0.5 bit/elem at group 64 with bf16 params).
+/// own K and V widths, at fp16. `kv_bits == 8` stores symmetric INT8 at `gs=16`
+/// with FP16 scales (`9/16 * dense`, 576 B/tok at `D=256`); affine `kv4`/`kv6`
+/// store `kv_bits` per element plus a group-64 scale/bias pair (`(2·bits + 1)/32`).
 ///
 /// Both the auto-context sizer and the prefill admission guard bill through
 /// here. The sizer used to bill fp16 unconditionally, so a `--kv-quant 4`
 /// server reported — and served — under a third of the context it can hold.
 pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
     if (kv_bits >= 16) return dense;
+    if (kv_bits == 8) return @intCast((@as(u128, dense) * 9) / 16);
     return @intCast((@as(u128, dense) * (2 * kv_bits + 1)) / 32);
+}
+
+/// Exact KV bytes per token for a full `KVQuantConfig`: distinguishes `sym_i8`
+/// (`(gs + 2) / (2 * gs)` = `9/16` at gs=16) from affine (`(bits * gs + 32) / (16 * gs)` =
+/// `17/32` for affine(8) gs=64).
+pub fn kvBytesPerTokenForConfig(dense: u64, cfg: trunk.KVQuantConfig) u64 {
+    return switch (cfg.scheme) {
+        .off => dense,
+        .sym_i8 => blk: {
+            if (cfg.bits >= 16) return dense;
+            const gs: u128 = @max(cfg.group_size, 1);
+            break :blk @intCast(@min((@as(u128, dense) * (gs + 2)) / (2 * gs), std.math.maxInt(u64)));
+        },
+        .affine => blk: {
+            if (cfg.bits >= 16) return dense;
+            const gs: u128 = @max(cfg.group_size, 1);
+            const bits: u128 = cfg.bits;
+            break :blk @intCast(@min((@as(u128, dense) * (bits * gs + 32)) / (16 * gs), std.math.maxInt(u64)));
+        },
+    };
 }
 
 /// Context-INDEPENDENT bytes one live slot holds beside its per-token KV: the
@@ -654,7 +686,7 @@ pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_
 
 /// The expert fill peak a streamed load and its requests bill. Flash-Next's streamed prefill peaked no higher than
 /// its resident one, the union workspace and bounce already inside the budget (engine-expert-streaming.md#budget).
-/// Architectures with `fills_slabs_in_place` (DeepSeek, Step-5) fill preallocated slabs in place: their fill stages
+/// Architectures with `fills_slabs_in_place` (DeepSeek, Mistral 5) fill preallocated slabs in place: their fill stages
 /// nothing beyond the workspace and bounce the budget holds.
 pub fn billedFillPeakBytes(config: *const model_mod.ModelConfig, prefill_peak_bytes: u64) u64 {
     return if (config.longCtxGated() or arch_config.fact(config, "fills_slabs_in_place")) 0 else prefill_peak_bytes;
@@ -709,7 +741,7 @@ pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model
 /// and keeps its MTP head resident (`config.stream_mtp_head`); 0 for every other arch or when MTP is off.
 pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig) u64 {
     if (!arch_config.hasDraftRerank(config) or !config.stream_mtp_head) return 0;
-    return rerankCoarseBill(split, config, true, mtp_mod.rerankCoarseBits());
+    return rerankCoarseBill(split, config, true, mtp_depth_bounds.rerankCoarseBits());
 }
 
 /// What a load's warmup allocates above its billed weights: the measured peak over the billed bytes at
@@ -883,7 +915,7 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
-pub const pricing_ablation_tls = shared_cell.SharedThreadLocal(bool, "billing_policy_pricing_ablation", false);
+pub const pricing_ablation_tls = runtime_cells.billing_policy_pricing_ablation_tls;
 
 pub fn isPricingAblation() bool {
     return pricing_ablation_tls.get().*;
@@ -917,7 +949,7 @@ pub fn headBilled(config: *const model_mod.ModelConfig, warm: WarmPrefix) bool {
 /// Rows a speculative round writes past the reply's last row: the drafts of its widest verify.
 /// The trunk's cache, its history and the head's grow to them.
 pub fn speculativeRowsPastEnd(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
-    if (headBilled(config, warm)) return mtp_mod.MAX_DEPTH;
+    if (headBilled(config, warm)) return mtp_depth_bounds.MAX_DEPTH;
     return 0;
 }
 
@@ -960,11 +992,12 @@ pub fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     };
 }
 
-/// The bytes one row takes in each buffer of attention layer `li`'s cache, at `kv_bits`: K and V (codes), then the BF16
-/// scales and biases of each group of 64 (`kvBytesPerTokenAtBits`).
+/// The bytes one row takes in each buffer of attention layer `li`'s cache, at `kv_bits`: K and V (codes), then the
+/// metadata planes (FP16 scales for GS16, BF16 scales and biases for GS64) (`kvBytesPerTokenAtBits`).
 pub fn layerBufferRowBytes(config: *const model_mod.ModelConfig, li: u32, kv_bits: u64) [4]u64 {
     const k: u64 = @as(u64, config.layerKVHeads(li)) * config.layerHeadDim(li) * 2;
     const v: u64 = @as(u64, config.layerKVHeads(li)) * config.layerVHeadDim(li) * 2;
+    if (kv_bits == 8) return .{ k / 2, v / 2, k / 16, v / 16 };
     return if (kv_bits >= 16) .{ k, v, 0, 0 } else .{ k * kv_bits / 16, v * kv_bits / 16, k / 64, v / 64 };
 }
 

@@ -1,14 +1,15 @@
-//! NoPE MQA on a contiguous byte cache: [capacity,528] FP8+scales (trunk) or
+//! NoPE MQA on a contiguous byte cache: [capacity,576] sym_i8_gs16+f16 scales (trunk) or
 //! [capacity,1024] BF16 (MTP when fp8_kv_cache=false). Long decode merges FP32 split numerators
 //! before the single BF16 output rounding.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
+const rep_stage = @import("../rep_stage.zig");
 
 const idx = @import("mistral5_index.zig");
-pub const fp8_row_bytes: c_int = 528;
-pub const bf16_row_bytes: c_int = 1024;
+pub const fp8_row_bytes: c_int = layout.SlabLayout.fp8_row_bytes;
+pub const bf16_row_bytes: c_int = layout.SlabLayout.bf16_row_bytes;
 
 const msl = @import("msl.zig").attn;
 pub const store_source = msl.store_source;
@@ -22,7 +23,7 @@ pub const store_batch_source = msl.store_batch_source;
 pub const attention_batch_source = msl.attention_batch_source;
 pub const specs = msl.specs;
 
-/// Auto-detects head count (16 Nano / 32 Flash) from `q` and FP8 (528 B) vs BF16 (1024 B) from `cache`.
+/// Auto-detects head count (16 Nano / 32 Flash) from `q` and sym_i8_gs16 (576 B) vs BF16 (1024 B) from `cache`.
 pub fn attention(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A) !A {
     return attentionImpl(q, k, v, cache, p0, picks, api.none);
 }
@@ -249,6 +250,8 @@ fn dispatchCausal(
     const spec_base = if (slab) 6 else 1;
     if (p0 >= 255 or !usesSplit(t, n_heads, p0)) {
         const inputs = if (slab) [_]A{ q, cache, page_lut, ids orelse meta, meta } else [_]A{ q, cache, ids orelse meta, meta };
+        const rep = rep_stage.enter(.dsa_attend);
+        defer rep.end();
         return dispatchAttention(spec_base, &inputs, t, n_heads, fp8, p0, dst);
     }
 
@@ -373,12 +376,12 @@ pub fn warmSlabPipelines(s: api.Stream, n_heads: u32, has_fp8: bool, has_bf16: b
     for ([_]bool{ true, false }) |fp8| {
         if ((fp8 and !has_fp8) or (!fp8 and !has_bf16)) continue;
         // 1. Write kernel.
-        try writeKvSlab(k1, k1, slab_pool, &phys0, 0, if (fp8) 31 else 16, 1, fp8);
+        try writeKvSlab(k1, k1, slab_pool, &phys0, 0, @intCast(layout.SlabLayout.init(fp8).rows_per_slab), 1, fp8);
         // 2. Single-pass MQA (`t=1, p0=0`).
         const y_single = try attentionSlab(q1, slab_pool, page_lut, null, 0, 0, 0, 1, 1, fp8, api.none);
         defer api.free(y_single);
         try api.evalAll(&.{y_single});
-        // 3. Split MQA + reduce (`t=1, p0=256`, plus `t=3` and `t=6` head-grouping variants for FP8).
+        // 3. Split MQA + reduce (`t=1, p0=256`, plus `t=3` and `t=6` head-grouping variants for INT8).
         if (@rem(h, 16) == 0) {
             const y_split = try attentionSlab(q1, slab_pool, page_lut, null, 256, 0, 0, 1, 1, fp8, api.none);
             defer api.free(y_split);
@@ -406,19 +409,10 @@ pub fn forward(x: A, w: Weights, cache: A, p0: c_int, picks: ?A) !A {
     return mlp.linear(y, w.wo);
 }
 
-pub const Row = extern struct { data: [512]u8, scales: [4]f32 };
+const layout = @import("mistral5_slab_layout.zig");
+pub const Row = layout.Row;
+pub const packRef = layout.packRef;
 pub const Bf16Row = struct { k: [256]f32, v: [256]f32 };
-
-pub fn packRef(k: *const [256]f32, v: *const [256]f32) Row {
-    var row: Row = undefined;
-    for (0..4) |g| {
-        const x = if (g < 2) k else v;
-        const block = idx.quantRef(x[(g % 2) * 128 ..][0..128], 0);
-        @memcpy(row.data[g * 128 ..][0..128], &block.data);
-        row.scales[g] = block.scale;
-    }
-    return row;
-}
 
 pub fn packBf16Ref(k: *const [256]f32, v: *const [256]f32) Bf16Row {
     var row: Bf16Row = undefined;
@@ -427,7 +421,7 @@ pub fn packBf16Ref(k: *const [256]f32, v: *const [256]f32) Bf16Row {
     return row;
 }
 
-/// Single head FP8 KV, explicit subset when picks are supplied.
+/// Single head INT8 KV, explicit subset when picks are supplied.
 pub fn attendRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: ?[]const i32) [256]f32 {
     return partialRef(q, cache, visible, picks, 0, 1).finish();
 }
@@ -470,7 +464,7 @@ fn partialRefImpl(comptime RowT: type, q: *const [256]f32, cache: []const RowT, 
         const row = &cache[j];
         var s: f32 = 0;
         for (q, 0..) |a, i| {
-            const kv = if (RowT == Row) idx.decode(row.data[i]) * row.scales[i / 128] else row.k[i];
+            const kv = if (RowT == Row) @as(f32, @floatFromInt(row.k[i])) * @as(f32, row.k_scales[i / 16]) else row.k[i];
             s += mlp.bf(a) * kv;
         }
         s /= 16;
@@ -478,7 +472,7 @@ fn partialRefImpl(comptime RowT: type, q: *const [256]f32, cache: []const RowT, 
         const a = if (z > 0) @exp(m - next) else 0;
         const b = @exp(s - next);
         for (&y, 0..) |*r, i| {
-            const vv = if (RowT == Row) idx.decode(row.data[256 + i]) * row.scales[2 + i / 128] else row.v[i];
+            const vv = if (RowT == Row) @as(f32, @floatFromInt(row.v[i])) * @as(f32, row.v_scales[i / 16]) else row.v[i];
             r.* = r.* * a + b * vv;
         }
         z = z * a + b;
@@ -496,15 +490,23 @@ pub fn attendBf16Ref(q: *const [256]f32, cache: []const Bf16Row, visible: usize,
     return partialRefImpl(Bf16Row, q, cache, visible, picks, 0, 1).finish();
 }
 
-test "mistral5 NoPE FP8 and BF16 row scales, causal mask and sparse gather" {
+test "mistral5 NoPE sym_i8_gs16 and BF16 row scales, causal mask and sparse gather" {
     var k: [256]f32 = @splat(0);
     var v: [256]f32 = @splat(0);
-    k[128] = 448;
+    k[128] = 127;
+    k[16] = 1e-6; // underflows f16(peak / 127) to 0 -> must emit zero scale and zero codes (no NaN/Inf).
     v[0] = 2;
     const a = packRef(&k, &v);
     const a_bf = packBf16Ref(&k, &v);
-    try std.testing.expectEqual(528, @sizeOf(Row));
-    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 1.0 / 128.0, 0 }, &a.scales);
+    try std.testing.expectEqual(576, @sizeOf(Row));
+    try std.testing.expectEqual(@as(f16, 0), a.k_scales[0]);
+    try std.testing.expectEqual(@as(f16, 0), a.k_scales[1]);
+    for (a.k[16..32]) |q| try std.testing.expectEqual(@as(i8, 0), q);
+    try std.testing.expectEqual(@as(f16, 1), a.k_scales[8]);
+    try std.testing.expectEqual(@as(i8, 127), a.k[128]);
+    try std.testing.expectEqual(@as(f16, 0), a.v_scales[1]);
+    try std.testing.expectEqual(@as(f16, @floatCast(@as(f32, 2.0 / 127.0))), a.v_scales[0]);
+    k[16] = 0;
     k[0] = 16;
     v[0] = 6;
     const rows = [_]Row{ a, packRef(&k, &v) };
@@ -610,7 +612,7 @@ test "mistral5 split MQA matches attendRef after BF16 rounding" {
     }
 }
 
-test "mistral5_attn direct row writes match concatenated FP8 and BF16 attention" {
+test "mistral5_attn direct row writes match concatenated INT8 and BF16 attention" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -761,7 +763,7 @@ test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense a
 
     const n_heads: c_int = 16;
     const alloc = std.testing.allocator;
-    const rps: usize = 31;
+    const rps: usize = layout.SlabLayout.fp8_rows_per_slab;
 
     for ([_]struct { visible: usize, sparse: bool }{
         .{ .visible = 300, .sparse = false },
@@ -791,15 +793,15 @@ test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense a
             r.* = packRef(&k, &v);
             var dr = &decoded_rows[row_i];
             for (0..256) |i| {
-                dr.k[i] = idx.decode(r.data[i]) * r.scales[i / 128];
-                dr.v[i] = idx.decode(r.data[256 + i]) * r.scales[2 + i / 128];
+                dr.k[i] = @as(f32, @floatFromInt(r.k[i])) * @as(f32, r.k_scales[i / 16]);
+                dr.v[i] = @as(f32, @floatFromInt(r.v[i])) * @as(f32, r.v_scales[i / 16]);
             }
             const pg = row_i / rps;
             const sub = row_i % rps;
             const slab_id = n_slabs - 1 - pg; // reverse-order slabs to verify page LUT resolution
             page_lut[pg] = @intCast(slab_id);
-            const dst_off = slab_id * 16384 + sub * 528;
-            @memcpy(slab_bytes[dst_off .. dst_off + 528], std.mem.asBytes(r));
+            const dst_off = slab_id * 16384 + sub * 576;
+            @memcpy(slab_bytes[dst_off .. dst_off + 576], std.mem.asBytes(r));
         }
 
         const cache_t = try api.newData(std.mem.sliceAsBytes(cache_rows).ptr, &.{ @intCast(visible), fp8_row_bytes }, .uint8);
@@ -1033,7 +1035,8 @@ test "mistral5_attn: bit-identical causal rows across p0=254 t=1..4 boundary (de
     @memcpy(cache_bytes[0..fp8_row_bytes], std.mem.asBytes(&first));
     const cache = try api.newData(&cache_bytes, &.{ 258, fp8_row_bytes }, .uint8);
     defer api.free(cache);
-    const pages = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    var pages: [layout.SlabLayout.init(true).pagesForRows(258)]i32 = undefined;
+    for (&pages, 0..) |*page, i| page.* = @intCast(i);
     var pool_bytes: [pages.len * 16384]u8 = @splat(0);
     @memcpy(pool_bytes[0..fp8_row_bytes], std.mem.asBytes(&first));
     const pool = try api.newData(&pool_bytes, &.{ pages.len, 16384 }, .uint8);
@@ -1111,7 +1114,8 @@ test "mistral5_attn: bit-identical causal rows across p0=254 t=1..4 boundary (de
     for (&packed_ids, 0..) |*list, i| {
         for (0..255 + i) |j| {
             const logical = 254 + i - j;
-            list[j] = @intCast((logical / 31) * 32 + logical % 31);
+            const addr = layout.SlabLayout.init(true).logicalToPageSub(@intCast(logical));
+            list[j] = layout.SlabLayout.packPhysRow(addr.page_id, addr.sub_row);
         }
     }
     const ids = try api.newData(&packed_ids, &.{ 4, idx.topk }, .int32);

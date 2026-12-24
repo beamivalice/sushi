@@ -2170,7 +2170,7 @@ const TestTakenPort = struct {
 const TestListenCount = struct {
     n: std.atomic.Value(u32) = .init(0),
 
-    fn ready(ctx: *anyopaque) void {
+    fn ready(ctx: *anyopaque) callconv(.c) void {
         const self: *TestListenCount = @ptrCast(@alignCast(ctx));
         _ = self.n.fetchAdd(1, .acq_rel);
     }
@@ -2282,7 +2282,7 @@ test "jaccl: rank 0 reports its listener before any follower connects, and a fai
         err: ?anyerror = null,
         done: std.atomic.Value(bool) = .init(false),
 
-        pub fn ready(ctx: *anyopaque) void {
+        pub fn ready(ctx: *anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.listening.fetchAdd(1, .acq_rel);
         }

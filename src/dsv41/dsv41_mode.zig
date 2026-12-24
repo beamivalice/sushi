@@ -282,7 +282,7 @@ pub fn rebindTpMode(m: *model.Model, rank: u32, size: u32) !void {
 pub const LocalWidth = @import("dsv41_types.zig").LocalWidth;
 
 pub fn endLocalFullWidth(m: *model.Model, prior: usize, prior_local: bool) void {
-    _ = @import("../tp.zig").setLocalForward(prior_local);
+    _ = @import("../tp_types.zig").setLocalForward(prior_local);
     const modes: *Modes = @ptrCast(@alignCast(m.adaptive_modes.?.ctx));
     switchTo(m, modes, prior) catch @panic("lost resident bank during local draft");
     modes.local_depth -= 1;
@@ -293,7 +293,7 @@ pub fn pushLocalFullWidth(m: *model.Model) !LocalWidth {
     const prior = modes.active;
     try switchTo(m, modes, 0);
     modes.local_depth += 1;
-    return .{ .m = m, .prior = prior, .prior_local = @import("../tp.zig").setLocalForward(true) };
+    return .{ .m = m, .prior = prior, .prior_local = @import("../tp_types.zig").setLocalForward(true) };
 }
 
 pub fn releaseModes(m: *model.Model) void {
@@ -324,7 +324,8 @@ fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool, in
         try warmTrunkRows(m, q, grouped, warm_rope, in_dt, @intCast(rows), .verify, &sc, &ev_vec, &queued_bytes);
     try warmTrunkRows(m, q, grouped, false, in_dt, 64, .prefill, &sc, &ev_vec, &queued_bytes);
     const gemm = exl3.trunk_gemm;
-    if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, 1 << 26))
+    const trunk_decoded_max_weights = @import("dsv41_config.zig").trunk_decoded_max_weights;
+    if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, trunk_decoded_max_weights))
         try warmTrunkRows(m, q, grouped, false, in_dt, gemm.DECODED_MIN_ROWS, .prefill, &sc, &ev_vec, &queued_bytes);
     if (queued_bytes > 0) try mlx.check(mlx.mlx_eval(ev_vec));
 }
@@ -362,7 +363,7 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
         }
     }
     if (grouped and rows > 1) {
-        if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 })) |rm| {
+        if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = @import("dsv41_config.zig").trunk_decoded_max_weights })) |rm| {
             _ = try sc.keep(rm);
             try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, rm));
         }

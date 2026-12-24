@@ -152,20 +152,23 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = gen_opt,
     });
-    const trellis_sources_gen_mod = b.createModule(.{
-        .root_source_file = b.path("src/trellis/sources/root.zig"),
-        .target = host,
-        .optimize = gen_opt,
-        .imports = &.{
-            .{ .name = "sushi_device", .module = gen_device_mod },
-            .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
-        },
-    });
     const gen_options = b.addOptions();
     gen_options.addOption([]const []const u8, "archs", built_archs);
     gen_options.addOption(bool, "host_tier", true);
     gen_options.addOption(bool, "metallib_codegen", true);
     gen_options.addOption(bool, "include_test_kernels", true);
+    gen_options.addOption(bool, "test_seams", false);
+    const gen_options_mod = gen_options.createModule();
+    const trellis_sources_gen_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis/sources/root.zig"),
+        .target = host,
+        .optimize = gen_opt,
+        .imports = &.{
+            .{ .name = "build_options", .module = gen_options_mod },
+            .{ .name = "sushi_device", .module = gen_device_mod },
+            .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
+        },
+    });
     const gen_exe = b.addExecutable(.{
         .name = "gen-metallib",
         .root_module = b.createModule(.{
@@ -173,7 +176,7 @@ pub fn addSushiMetallib(
             .target = host,
             .optimize = gen_opt,
             .imports = &.{
-                .{ .name = "build_options", .module = gen_options.createModule() },
+                .{ .name = "build_options", .module = gen_options_mod },
                 .{ .name = "sushi_trellis_sources", .module = trellis_sources_gen_mod },
                 .{ .name = "sushi_device", .module = gen_device_mod },
             },
@@ -223,7 +226,7 @@ pub fn addSushiMetallib(
 
     // Defer static stock shaders behind `gen_runs[.light]` so their 17 short `xcrun metal` jobs (0.05s–5s)
     // do not flood Wave 1 worker slots and starve heavy 60–80s `.o` compile units (`host`, `dsv41`,
-    // `bento`, `step5`, `engine`). They still finish in ~5s alongside the generated shaders, well
+    // `bento`, `engine`). They still finish in ~5s alongside the generated shaders, well
     // before `metallib stitch` runs.
     for (sushi_units) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
@@ -295,6 +298,7 @@ pub fn addLiteMetallib(
     const shared_units = [_][]const u8{
         "ops_all",
         "shared_simd",
+        "shared_nax",
         "trellis_simd",
         "trellis_fz_simd_p0of2",
         "trellis_fz_simd_p1of2",
@@ -311,6 +315,9 @@ pub fn addLiteMetallib(
     }
     if (lite_arch == .qwen4) {
         units.append(b.allocator, "shared_simd") catch @panic("OOM");
+        units.append(b.allocator, "shared_nax") catch @panic("OOM");
+    } else if (lite_arch == .dsv41) {
+        units.append(b.allocator, "shared_nax") catch @panic("OOM");
     }
     const arch_list: []const []const u8 = switch (lite_arch) {
         .all => &.{ "dsv41", "qwen4" },

@@ -382,6 +382,21 @@ pub const KV_UNPACK_HEADER =
     \\  else if (bits == 8) sushi_kv_unpack8<T, 8>(wq, c8, sj, bj, ev);
     \\}
     \\
+    \\template <typename T>
+    \\inline void sushi_kv_unpack8_sym_i8(const device uint32_t* wq, int c8, float sj, thread T* ev) {
+    \\  const packed_uint2 w = *((const device packed_uint2*)(wq + c8 * 2));
+    \\  const char4 lo = as_type<char4>(w[0]);
+    \\  const char4 hi = as_type<char4>(w[1]);
+    \\  ev[0] = T(float(lo[0]) * sj);
+    \\  ev[1] = T(float(lo[1]) * sj);
+    \\  ev[2] = T(float(lo[2]) * sj);
+    \\  ev[3] = T(float(lo[3]) * sj);
+    \\  ev[4] = T(float(hi[0]) * sj);
+    \\  ev[5] = T(float(hi[1]) * sj);
+    \\  ev[6] = T(float(hi[2]) * sj);
+    \\  ev[7] = T(float(hi[3]) * sj);
+    \\}
+    \\
     \\// Sixteen 6-bit values from three words (96 bits), as the matmul2d kernels load them.
     \\template <typename T>
     \\inline void sushi_kv_store16_b6(uint w0, uint w1, uint w2, float sj, float bj, threadgroup T* dst) {
@@ -548,7 +563,12 @@ pub const QSA_ATTN_BODY =
     \\      const int vi = t0 + r;
     \\      const int bi = vi / RATIO;
     \\      const int pos = vi < sel_len ? blocks[block_base + bi] * RATIO + (vi - bi * RATIO) : tail_start + vi - sel_len;
-    \\      if (QUANT) {
+    \\      if (QUANT == 2) {
+    \\        const long wrow = kq_base + (long)pos * kqS[2];
+    \\        const int g = cb / GS;
+    \\        const float sj = float(ksc[ksc_base + (long)pos * kscS[2] + (long)g]);
+    \\        sushi_kv_unpack8_sym_i8<T>((const device uint32_t*)(kq + wrow), c8, sj, ev);
+    \\      } else if (QUANT == 1) {
     \\      const long wrow = kq_base + (long)pos * kqS[2];
     \\      const int g = cb / GS;
     \\      const float sj = float(ksc[ksc_base + (long)pos * kscS[2] + (long)g]);
@@ -617,7 +637,12 @@ pub const QSA_ATTN_BODY =
     \\      const int vi = t0 + r;
     \\      const int bi = vi / RATIO;
     \\      const int pos = vi < sel_len ? blocks[block_base + bi] * RATIO + (vi - bi * RATIO) : tail_start + vi - sel_len;
-    \\      if (QUANT) {
+    \\      if (QUANT == 2) {
+    \\        const long wrow = vq_base + (long)pos * vqS[2];
+    \\        const int g = cb / GS;
+    \\        const float sj = float(vsc[vsc_base + (long)pos * vscS[2] + (long)g]);
+    \\        sushi_kv_unpack8_sym_i8<T>((const device uint32_t*)(vq + wrow), c8, sj, ev);
+    \\      } else if (QUANT == 1) {
     \\      const long wrow = vq_base + (long)pos * vqS[2];
     \\      const int g = cb / GS;
     \\      const float sj = float(vsc[vsc_base + (long)pos * vscS[2] + (long)g]);
@@ -957,7 +982,12 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
     \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
     \\        const ulong ridx = ulong(hk * RATIO + in_blk);
-    \\        if (QUANT) {
+    \\        if (QUANT == 2) {
+    \\          const device uint32_t* wq = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * k_q_row_bytes);
+    \\          const device half* ksc_p = (const device half*)(slab + bbase + ulong(off_ks) + ridx * k_s_row_bytes);
+    \\          const int g = cb / GS;
+    \\          sushi_kv_unpack8_sym_i8<T>(wq, c8, float(ksc_p[g]), ev);
+    \\        } else if (QUANT == 1) {
     \\          const device uint32_t* wq = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * k_q_row_bytes);
     \\          const device T* ksc_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * k_s_row_bytes);
     \\          const device T* kbi_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * k_s_row_bytes);
@@ -1031,7 +1061,12 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
     \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
     \\        const ulong ridx = ulong(hk * RATIO + in_blk);
-    \\        if (QUANT) {
+    \\        if (QUANT == 2) {
+    \\          const device uint32_t* wq = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * v_q_row_bytes);
+    \\          const device half* vsc_p = (const device half*)(slab + bbase + ulong(off_vs) + ridx * v_s_row_bytes);
+    \\          const int g = cb / GS;
+    \\          sushi_kv_unpack8_sym_i8<T>(wq, c8, float(vsc_p[g]), ev);
+    \\        } else if (QUANT == 1) {
     \\          const device uint32_t* wq = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * v_q_row_bytes);
     \\          const device T* vsc_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * v_s_row_bytes);
     \\          const device T* vbi_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * v_s_row_bytes);

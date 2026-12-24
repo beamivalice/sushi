@@ -3,6 +3,7 @@ const arch_msl = @import("msl.zig");
 const QsaCfgCache = trunk_mod.QsaCfgCache;
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const rep_stage = @import("../rep_stage.zig");
 const model = @import("../model.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -3909,7 +3910,11 @@ fn runGdnRecurrence(
         const gdn_kernel = try getGdnKernelSeq(vector_gate);
         var outputs_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outputs_vec);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+        {
+            const rep = rep_stage.enter(.gdn);
+            defer rep.end();
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+        }
         if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
         try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
 
@@ -3959,7 +3964,12 @@ fn runGdnRecurrence(
             if (direct_ssm) |ds| {
                 try mlx.check(mlx.engine.freshArray(&y_bthd, &y_shape, .bfloat16));
                 const dsts = [_]mlx.mlx_array{ y_bthd, ds.owner };
-                if (mlx.kernelApplyInPlace(gdn_kernel, inputs_vec, config, self.s, &dsts)) |rc| {
+                const in_place_rc = blk: {
+                    const rep_gdn = rep_stage.enter(.gdn);
+                    defer rep_gdn.end();
+                    break :blk mlx.kernelApplyInPlace(gdn_kernel, inputs_vec, config, self.s, &dsts);
+                };
+                if (in_place_rc) |rc| {
                     try mlx.check(rc);
                     var next_ssm = try gdn_decode.viewFixed(ds.owner, &state_shape_out, self.s);
                     defer if (next_ssm.ctx != null) {
@@ -3973,7 +3983,11 @@ fn runGdnRecurrence(
                 }
             }
             if (!used_in_place) {
-                try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+                {
+                    const rep = rep_stage.enter(.gdn);
+                    defer rep.end();
+                    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+                }
                 if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
                 try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
 
@@ -4328,6 +4342,163 @@ pub fn gatedDeltaNetProjectedSubBatched(
         offset += widths[i];
         i += 1;
     }
+}
+
+pub fn gatedDeltaNet(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+) !mlx.mlx_array {
+    return gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+}
+
+fn verifyGdnRowsJoined(
+    self: *Trunk,
+    comptime decode: bool,
+    inputs: []const mlx.mlx_array,
+    entries: []const *SSMCacheEntry,
+    generations: []const u64,
+    layer: usize,
+    w: *const LinearAttnWeights,
+) !?[]mlx.mlx_array {
+    const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
+    const max_rows = qwen4_common.joinedMaxRows(self.s);
+    if (inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows))) return null;
+    var trellis = false;
+    inline for (.{ "qkv", "z", "a", "b" }) |name| switch (@field(w, name)) {
+        .affine => {},
+        .trellis => trellis = true,
+        else => return null,
+    };
+    var widths: [MAX_BATCH_ROWS]c_int = undefined;
+    var total: c_int = 0;
+    for (inputs, 0..) |input, i| {
+        const shape = mlx.getShape(input);
+        if (shape.len != 3 or shape[0] != 1 or shape[2] != @as(c_int, @intCast(self.config.hidden_size)) or shape[1] < (if (decode) 1 else 2) or shape[1] > 6) return null;
+        widths[i] = shape[1];
+        total += shape[1];
+    }
+    if (total > max_rows) return null;
+    if (trellis and sushi_trellis.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
+    const joined_was = sushi_trellis.trunk.joinedRows(trellis);
+    defer _ = sushi_trellis.trunk.joinedRows(joined_was);
+    const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var joined = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
+    var projections: GdnVerifyInputs = .{};
+    defer projections.deinit();
+    const loop_active = if (qwen4_state.ofConst(self).loop) |lp| lp.isActive() else false;
+    if (trellis and !try qwen4_common.projectJoinedStackWith(self, .gdn, joined, w, &projections, loop_active)) return null;
+    if (w.ab != .absent) {
+        const ab_opt: ?mlx.mlx_array = if (w.ab == .trellis)
+            try qwen4_common.projectJoinedTrellisWith(self, joined, &w.ab, loop_active)
+        else
+            try qwen4_common.projectRows(self.s, decode, .gdn, joined, &w.ab, widths[0..inputs.len]);
+        if (ab_opt) |ab| {
+            projections.a = ab;
+            projections.b = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&projections.b, ab));
+        }
+    }
+    inline for (.{ "qkv", "z", "a", "b" }) |name| {
+        if (@field(projections, name).ctx == null) @field(projections, name) = if (@field(w, name) == .trellis)
+            try qwen4_common.projectJoinedTrellisWith(self, joined, &@field(w, name), loop_active)
+        else
+            try qwen4_common.projectRows(self.s, decode, .gdn, joined, &@field(w, name), widths[0..inputs.len]) orelse return null;
+    }
+    if (qwen4_state.ofConst(self).active_lora) |lora| {
+        if (lora.hasGdnIn()) {
+            const hv: c_int = @intCast(self.config.linear_num_value_heads);
+            if (w.ab != .absent and mlx.getShape(projections.a)[2] == 2 * hv and (lora.gdn_a.present() or lora.gdn_b.present())) {
+                const ash = mlx.getShape(projections.a);
+                var a_only = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(a_only);
+                try mlx.check(mlx.mlx_slice(&a_only, projections.a, &.{ 0, 0, 0 }, 3, &.{ ash[0], ash[1], hv }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                var b_only = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(b_only);
+                try mlx.check(mlx.mlx_slice(&b_only, projections.a, &.{ 0, 0, hv }, 3, &.{ ash[0], ash[1], 2 * hv }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                _ = mlx.mlx_array_free(projections.a);
+                _ = mlx.mlx_array_free(projections.b);
+                projections.a = a_only;
+                projections.b = b_only;
+            }
+            const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.gdn_in_a_t);
+            defer _ = mlx.mlx_array_free(mid);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.qkv, mid, lora.gdn_qkv);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.z, mid, lora.gdn_z);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.a, mid, lora.gdn_a);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.b, mid, lora.gdn_b);
+        }
+    }
+    var flat: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
+    defer for (flat[0..inputs.len]) |value| {
+        if (value.ctx != null) _ = mlx.mlx_array_free(value);
+    };
+    try gatedDeltaNetProjectedSubBatched(self, inputs, w, entries, generations, widths[0..inputs.len], layer, &projections, !decode, flat[0..inputs.len]);
+    const out: *const Linear = &w.out;
+    const flat_vec = mlx.mlx_vector_array_new_data(&flat, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(flat_vec);
+    var joined_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined_flat);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined_flat, flat_vec, 1, self.s));
+    var projected = if (out.* == .trellis) try qwen4_common.projectJoinedTrellisWith(self, joined_flat, out, loop_active) else try qwen4_common.projectRows(self.s, decode, .gdn, joined_flat, out, widths[0..inputs.len]);
+    defer if (projected) |value| {
+        _ = mlx.mlx_array_free(value);
+    };
+    const out_lora: ?qwen4_common.LoraGpuPair = if (qwen4_state.ofConst(self).active_lora) |l| if (l.gdn_out.present()) l.gdn_out else null else null;
+    if (projected != null) if (out_lora) |pair| {
+        try qwen4_common.applyStandaloneLoraInto(self.s, &projected.?, joined_flat, pair);
+    };
+    const result = try self.allocator.alloc(mlx.mlx_array, inputs.len);
+    var built: usize = 0;
+    errdefer {
+        for (result[0..built]) |value| _ = mlx.mlx_array_free(value);
+        self.allocator.free(result);
+    }
+    var offset: c_int = 0;
+    for (inputs, 0..) |_, i| {
+        if (projected) |value| {
+            result[i] = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(result[i]);
+            try mlx.check(mlx.mlx_slice(&result[i], value, &.{ 0, offset, 0 }, 3, &.{ 1, offset + widths[i], mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        } else {
+            var y = try self.qmatmul(flat[i], out);
+            errdefer _ = mlx.mlx_array_free(y);
+            if (out_lora) |pair| try qwen4_common.applyStandaloneLoraInto(self.s, &y, flat[i], pair);
+            result[i] = y;
+        }
+        built += 1;
+        offset += widths[i];
+    }
+    if (trellis) qwen4_common.shared().trellis_rows_joined +%= 1;
+    if (!decode) {
+        qwen4_common.mtp_verify_gdn_rows_calls +%= 1;
+        if (projected != null) qwen4_common.mtp_verify_gdn_output_calls +%= 1;
+    }
+    const Once = struct {
+        const mode = decode;
+        var logged = false;
+    };
+    if (!Once.logged) {
+        Once.logged = true;
+        log.info("[batched] GDN" ++ (if (decode) " decode-row projections engaged (slots={d})\n" else " verify projections engaged (slots={d})\n"), .{inputs.len});
+    }
+    return result;
+}
+
+pub fn gdnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights) !?[]mlx.mlx_array {
+    return verifyGdnRowsJoined(self, true, inputs, entries, generations, layer, la);
+}
+
+pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights) !?[]mlx.mlx_array {
+    return verifyGdnRowsJoined(self, false, inputs, entries, generations, layer, la);
 }
 
 /// Prepends cached conv state, applies depthwise conv1d, updates cache.
@@ -4821,7 +4992,7 @@ test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     defer matrix.end();
     gdn_blocked_override = true;
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |model_type| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5", "not_a_served_arch" }) |model_type| {
         try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(model_type, 64, 128, 128, 2, 4, false, 2).route);
     }
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
@@ -5958,9 +6129,9 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
     }
 
     // Subtest A: 4 decode steps ping-pong conv_fixed/ssm_fixed with ZERO copy_into dispatches.
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
     try mlx.check(mlx.mlx_synchronize(s));
     core.resetKernelProfile();
 
@@ -6436,9 +6607,9 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         _ = mlx.mlx_array_free(yw);
     }
 
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
 
     // 3 consecutive verify rounds (accepted = 0, 2, 3 = verify_len-1) with sentinel-poisoned spec_ab_fixed.
     const sent_val = try mlx.newFloat(-7.5);

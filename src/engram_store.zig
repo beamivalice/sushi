@@ -8,13 +8,14 @@
 //! - Shared exact-count `ReadPool` / `PoolCore` (`part_cv.signal` + `wake_budget`, zero busy-spin, lazy worker
 //!   spawn, quarantine recovery, batched `InFlightDiag`, and uniform `SUSHI_ENGRAM_THREADS` concurrency cap),
 //!   plus `BatchPool` for sorted/deduped narrow & wide small-row gathers.
-//! - Host planning (1M rows/table by default, opt-in resident scales) and RAM-tiered
+//! - Host planning (1M rows/table + disk scales below 256 GiB, 4M + resident scales at/above 256 GiB) and RAM-tiered
 //!   single-table `RowCache` sizing (`CacheTier`, `effectiveRamBytes`, `tieredCacheCapRows`, `singleTableRowCacheBytes`).
 //!
 //! Strictly MLX-free and architecture-agnostic so host billing, table loaders, and every model family
 //! share one implementation.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const store_types = @import("engram_store_types.zig");
@@ -185,11 +186,15 @@ pub const ScaleBuf = struct {
     }
 };
 
-/// Auto keeps 1M rows per table with inline scales. Larger caches are opt-in.
+/// Auto keeps 1M rows per table with inline scales below `expanded_min_mem_bytes` (256 GiB),
+/// and 4M rows per table with RAM-resident packed e8m0 scales on >= 256 GiB hosts.
 pub const cache_rows = store_types.cache_rows;
 pub const expanded_cache_rows = store_types.expanded_cache_rows;
 pub const large_cache_rows = store_types.large_cache_rows;
 pub const max_cache_rows = store_types.max_cache_rows;
+pub const expanded_min_mem_bytes = store_types.expanded_min_mem_bytes;
+pub const autoDefaultsForMem = store_types.autoDefaultsForMem;
+pub const hostPlanForTotalMem = store_types.hostPlanForTotalMem;
 /// Reserve the model footprint when checking headroom for whole-table mapping.
 pub const assumed_model_bill_bytes = store_types.assumed_model_bill_bytes;
 /// Per-field pins shared by admission and loading. Null selects Auto.
@@ -219,8 +224,8 @@ pub fn envOverrides() EnvOverrides {
     if (std.c.getenv("SUSHI_ENGRAM_CACHE_ROWS")) |p| {
         out.cache_rows = parseEnvRows(std.mem.sliceTo(p, 0));
     }
-    if (comptime builtin.is_test) {
-        if (cache_rows_override) |v| out.cache_rows = v;
+    if (comptime build_options.test_seams) {
+        if (cache_rows_override orelse store_types.cacheRowsOverride().*) |v| out.cache_rows = v;
     }
     return out;
 }
@@ -1618,7 +1623,7 @@ pub const PoolCore = struct {
             const gpa = self.gpa;
             const was_quarantined = self.quarantined.load(.acquire);
             gpa.destroy(self);
-            if (comptime builtin.is_test) if (test_hooks.on_core_destroyed) |cb| cb(was_quarantined);
+            if (comptime build_options.test_seams) if (test_hooks.on_core_destroyed) |cb| cb(was_quarantined);
         }
     }
 
@@ -1731,7 +1736,7 @@ pub const PoolCore = struct {
             if (std.Thread.spawn(.{}, pfWorkerMain, .{self})) |th| {
                 self.pf_threads[self.n_pf_workers] = th;
                 self.n_pf_workers += 1;
-                if (comptime builtin.is_test) _ = self.pf_started_for_test.fetchAdd(1, .monotonic);
+                if (comptime build_options.test_seams) _ = self.pf_started_for_test.fetchAdd(1, .monotonic);
             } else |_| {
                 self.release();
             }
@@ -1968,7 +1973,7 @@ pub const PoolCore = struct {
             const b = self.batch.?;
             b.wake_budget -= 1;
             b.active_workers += 1;
-            if (comptime builtin.is_test) _ = self.workers_entered_for_test.fetchAdd(1, .monotonic);
+            if (comptime build_options.test_seams) _ = self.workers_entered_for_test.fetchAdd(1, .monotonic);
             self.part_mu.unlock(io);
 
             while (!b.stopped()) {
@@ -2038,7 +2043,7 @@ pub const ReadPool = struct {
             }
         }
         if (to_detach) |old| {
-            if (comptime builtin.is_test) if (test_hooks.on_quarantine) |cb| cb();
+            if (comptime build_options.test_seams) if (test_hooks.on_quarantine) |cb| cb();
             old.detachAndShutdown();
         }
     }
@@ -2065,7 +2070,7 @@ pub const ReadPool = struct {
                 break :blk c;
             };
             defer core.release();
-            if (comptime builtin.is_test) if (test_hooks.on_before_submit_prefetch) |cb| cb(self, core);
+            if (comptime build_options.test_seams) if (test_hooks.on_before_submit_prefetch) |cb| cb(self, core);
             node.pool = self.asHandle();
             switch (core.submitPrefetch(node)) {
                 .submitted => return true,
@@ -2581,8 +2586,8 @@ pub fn parseParThreads(raw: []const u8) ?usize {
 
 /// Active thread cap for multi-part Engram / PLE reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `64`).
 pub fn maxParThreads() usize {
-    if (comptime builtin.is_test) {
-        if (par_threads_override) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
+    if (comptime build_options.test_seams) {
+        if (par_threads_override orelse store_types.parThreadsOverride().*) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
     }
     const cached = cached_par_threads.load(.monotonic);
     if (cached != 0) return cached;
@@ -2652,8 +2657,8 @@ pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bo
 
 /// The guard with the process override (`SUSHI_ENGRAM_WARM` / test seam) applied.
 pub fn pageCacheEligible(free_bytes: u64, table_bytes: u64) bool {
-    const override = if (comptime builtin.is_test) engram_warm_override else envEngramWarmOverride();
-    if (comptime builtin.is_test) {
+    const override = if (comptime build_options.test_seams) engram_warm_override else envEngramWarmOverride();
+    if (comptime build_options.test_seams) {
         return pageCacheEligibleWithEnv(free_bytes, table_bytes, override orelse envEngramWarmOverride());
     }
     return pageCacheEligibleWithEnv(free_bytes, table_bytes, override);
@@ -2753,8 +2758,9 @@ pub fn runMapGather(pool: ?*ReadPool, gather: *MapGather) bool {
 
 /// Sets or clears `F_NOCACHE` on `fd` on Darwin (notifying `test_hooks.on_fcntl_nocache` in test builds).
 pub fn setFdNoCache(fd: c_int, enable: bool) void {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (test_hooks.on_fcntl_nocache) |cb| cb(fd, enable);
+        if (store_types.testHooks().on_fcntl_nocache) |cb| cb(fd, enable);
     }
     if (comptime builtin.os.tag.isDarwin()) {
         _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, if (enable) 1 else 0));
@@ -4671,25 +4677,49 @@ test "engram_store wide mixed lookup preserves serial ages, repeated hits and or
     }
 }
 
-test "engram_store Auto uses 1M rows and disk scales at any headroom" {
+test "engram_store Auto tiers by 256 GiB host RAM (1M+disk below, 4M+RAM at/above) and honors overrides" {
     const t = std.testing;
     var label: [96]u8 = undefined;
     try t.expectEqualStrings("off (0 MB)", cacheLabel(&label, 0, 0));
     const e = Geometry{ .n = 2, .rows = .{ 384_006_168, 384_016_682, 0, 0 }, .head_dim = 256 };
     const gib: u64 = 1 << 30;
-    const headroom = headroomBytesForBudget(256 * gib, 0);
-    const billed = hostPlanWith(e, headroom, .{});
-    try t.expectEqual(@as(u64, 1 << 20), billed.cache_rows_per_table);
-    try t.expect(!billed.resident_scales);
-    try t.expectEqual(@as(u64, 0), billed.scale_bytes);
-    try t.expectEqual(2 * RowCache.bytesFor(1 << 20, 256, 8), billed.totalBytes());
-    const only_scales = hostPlanWith(e, headroom, .{ .cache_rows = 0, .resident_scales = true });
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
+
+    // Below 256 GiB (exact boundary 256 GiB - 1): 1M rows + disk scales across any headroom.
+    status.shared().total_mem_override = 256 * gib - 1;
+    const headroom_low = headroomBytesForBudget(128 * gib, 0);
+    const billed_low = hostPlanWith(e, headroom_low, .{});
+    try t.expectEqual(cache_rows, billed_low.cache_rows_per_table);
+    try t.expect(!billed_low.resident_scales);
+    try t.expectEqual(@as(u64, 0), billed_low.scale_bytes);
+    try t.expectEqual(2 * RowCache.bytesFor(cache_rows, 256, 8), billed_low.totalBytes());
+    const only_scales = hostPlanWith(e, headroom_low, .{ .cache_rows = 0, .resident_scales = true });
     try t.expectEqual(@as(u64, 1_539_795_806 + 2 * @sizeOf(ScaleBuf)), only_scales.totalBytes());
     try t.expectEqual(@as(u64, 0), only_scales.row_cache_bytes);
     for ([_]u64{ 0, 11, 12, 23, 24, 40, 312 }) |free| {
-        try t.expectEqualDeep(billed, hostPlanWith(e, free * gib, .{}));
-        try t.expectEqualDeep(billed, hostPlanForLoadWith(e, headroom, free * gib, .{}));
+        try t.expectEqualDeep(billed_low, hostPlanWith(e, free * gib, .{}));
+        try t.expectEqualDeep(billed_low, hostPlanForLoadWith(e, headroom_low, free * gib, .{}));
     }
+
+    // At/above 256 GiB: 4M rows + resident e8m0 scales across any headroom, while explicit overrides win.
+    status.shared().total_mem_override = 256 * gib;
+    const headroom_high = headroomBytesForBudget(256 * gib, 0);
+    const billed_high = hostPlanWith(e, headroom_high, .{});
+    try t.expectEqual(expanded_cache_rows, billed_high.cache_rows_per_table);
+    try t.expect(billed_high.resident_scales);
+    try t.expectEqual(scaleBytes(e), billed_high.scale_bytes);
+    try t.expectEqual(2 * RowCache.bytesFor(expanded_cache_rows, 256, 0) + scaleBytes(e), billed_high.totalBytes());
+    for ([_]u64{ 0, 11, 12, 23, 24, 40, 312 }) |free| {
+        try t.expectEqualDeep(billed_high, hostPlanWith(e, free * gib, .{}));
+        try t.expectEqualDeep(billed_high, hostPlanForLoadWith(e, headroom_high, free * gib, .{}));
+    }
+    const off_scales = hostPlanWith(e, headroom_high, .{ .resident_scales = false });
+    try t.expectEqual(expanded_cache_rows, off_scales.cache_rows_per_table);
+    try t.expect(!off_scales.resident_scales);
+    try t.expectEqual(2 * RowCache.bytesFor(expanded_cache_rows, 256, 8), off_scales.totalBytes());
+    const pinned_1m = hostPlanWith(e, headroom_high, .{ .cache_rows = cache_rows, .resident_scales = false });
+    try t.expectEqualDeep(billed_low, pinned_1m);
 }
 
 test "engram_store packed scales are lossless across byte codes, rare rows and budget fallback" {
@@ -4754,4 +4784,72 @@ test "engram_store cache bills cover heap owners as well as their slices" {
     const rc = try RowCache.create(t.allocator, 8, 256, 0);
     defer rc.destroy();
     try t.expectEqual(@sizeOf(RowCache) + rc.keys.len * 8 + rc.w.len + rc.filter.len * 8, RowCache.bytesFor(8, 256, 0));
+}
+
+test "engram_store_types: ABI layout predicates and C-ABI Task/BatchPool bridges preserve callconv(.c) and semantics" {
+    const t = std.testing;
+    comptime store_types.verifyCompatibilityPredicates();
+    comptime {
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.CabiTaskFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.CabiStopFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.BatchPool.CabiReadSiteFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.BatchPool.CabiEmitRowFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.Type.ContainerLayout.@"extern", @typeInfo(store_types.BatchPool.RowRead).@"struct".layout);
+    }
+
+    // Round-trip TaskAdapter -> CabiTaskFn/CabiStopFn -> TaskBridge -> PoolCore.runTasks.
+    const TaskCtx = struct {
+        sum: std.atomic.Value(usize) = .init(0),
+        stopped: bool = false,
+        fn run(raw: *anyopaque, part_idx: usize, _: usize, _: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.sum.fetchAdd(part_idx + 1, .monotonic);
+            return true;
+        }
+        fn stop(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.stopped;
+        }
+    };
+    var task_ctx = TaskCtx{};
+    var task_adapter = store_types.TaskAdapter{ .ctx = &task_ctx, .run_part = TaskCtx.run, .is_stopped = TaskCtx.stop };
+    var task_bridge = store_types.TaskBridge{
+        .ctx = @ptrCast(&task_adapter),
+        .run_part = store_types.TaskAdapter.runPartCabi,
+        .is_stopped = store_types.TaskAdapter.isStoppedCabi,
+    };
+    const pool = try ReadPool.create(t.allocator);
+    defer pool.destroy();
+    try t.expect(pool.runTasks(@ptrCast(&task_bridge), store_types.TaskBridge.runPartLocal, store_types.TaskBridge.isStoppedLocal, 6, true, null));
+    try t.expectEqual(@as(usize, 21), task_ctx.sum.load(.acquire));
+
+    task_ctx.stopped = true;
+    try t.expect(!pool.runTasks(@ptrCast(&task_bridge), store_types.TaskBridge.runPartLocal, store_types.TaskBridge.isStoppedLocal, 4, true, null));
+
+    // Round-trip ReadSiteAdapter/EmitRowAdapter -> Cabi -> Bridge -> BatchPool.runWide.
+    const WideCtx = struct {
+        out: [4][4]u8 = @splat(@splat(0)),
+        fn readSite(_: *const anyopaque, row_id: i64, _: usize, buf: []u8) bool {
+            if (row_id < 0) return false;
+            @memset(buf, @intCast(@as(u64, @intCast(row_id)) + 10));
+            return true;
+        }
+        fn emit(raw: *anyopaque, payload: []const u8, refs: []const BatchPool.RowRead) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (refs) |r| @memcpy(&self.out[r.dst], payload[0..4]);
+        }
+    };
+    var wide_ctx = WideCtx{};
+    const dummy: u8 = 0;
+    const read_adapter = store_types.BatchPool.ReadSiteAdapter{ .ctx = &dummy, .read_site = WideCtx.readSite };
+    const read_bridge = store_types.BatchPool.ReadSiteBridge{ .ctx = @ptrCast(&read_adapter), .read_site = store_types.BatchPool.ReadSiteAdapter.callCabi };
+    var emit_adapter = store_types.BatchPool.EmitRowAdapter{ .ctx = &wide_ctx, .emit_row = WideCtx.emit };
+    var emit_bridge = store_types.BatchPool.EmitRowBridge{ .ctx = @ptrCast(&emit_adapter), .emit_row = store_types.BatchPool.EmitRowAdapter.callCabi };
+    const bp = try BatchPool.create(t.allocator);
+    defer bp.destroy();
+    try t.expect(try bp.runWide(t.allocator, @ptrCast(&read_bridge), store_types.BatchPool.ReadSiteBridge.callLocal, null, 4, &.{ 3, 1, 3, 0 }, @ptrCast(&emit_bridge), store_types.BatchPool.EmitRowBridge.callLocal));
+    try t.expectEqualSlices(u8, &.{ 13, 13, 13, 13 }, &wide_ctx.out[0]);
+    try t.expectEqualSlices(u8, &.{ 11, 11, 11, 11 }, &wide_ctx.out[1]);
+    try t.expectEqualSlices(u8, &.{ 13, 13, 13, 13 }, &wide_ctx.out[2]);
+    try t.expectEqualSlices(u8, &.{ 10, 10, 10, 10 }, &wide_ctx.out[3]);
 }

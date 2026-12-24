@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const fill_marks = @import("../fill_marks.zig");
@@ -507,21 +508,21 @@ pub const LateTracker = struct {
     names_len: usize = 0,
 
     pub fn allowLate(self: *LateTracker, why: []const u8) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.allowed = why;
     }
 
     pub fn warmSkipped(self: *LateTracker) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.warm_skipped += 1;
     }
 
     pub fn warmSkippedEnd(self: *LateTracker) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         std.debug.assert(self.warm_skipped > 0);
@@ -529,14 +530,14 @@ pub const LateTracker = struct {
     }
 
     pub fn warmSkippedLoads(self: *LateTracker) usize {
-        if (comptime !builtin.is_test) return 0;
+        if (comptime !build_options.test_seams) return 0;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.warm_skipped;
     }
 
     pub fn takeLeakedWarmSkipped(self: *LateTracker, kept: usize) usize {
-        if (comptime !builtin.is_test) return 0;
+        if (comptime !build_options.test_seams) return 0;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.warm_skipped <= kept) return 0;
@@ -546,14 +547,14 @@ pub const LateTracker = struct {
     }
 
     pub fn setWarmSkippedForTest(self: *LateTracker, n: usize) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.warm_skipped = n;
     }
 
     pub fn noteLate(self: *LateTracker, name: []const u8) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.addNameLocked(name);
@@ -566,7 +567,7 @@ pub const LateTracker = struct {
     }
 
     pub fn takeLateUnallowed(self: *LateTracker) ?LateUnallowed {
-        if (comptime !builtin.is_test) return null;
+        if (comptime !build_options.test_seams) return null;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         defer self.unallowed = 0;
@@ -586,7 +587,7 @@ pub const LateTracker = struct {
     }
 
     pub fn copyNames(self: *LateTracker, out: []u8) []const u8 {
-        if (comptime !builtin.is_test) return "";
+        if (comptime !build_options.test_seams) return "";
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const n = @min(self.names_len, out.len);
@@ -601,7 +602,7 @@ pub const LateTracker = struct {
     }
 
     pub fn clearNames(self: *LateTracker) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.names_len = 0;
@@ -632,10 +633,10 @@ pub const ExecEnv = struct {
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
-pub var test_pass_events: if (builtin.is_test) ?*std.ArrayList(TestPassEvent) else void = if (builtin.is_test) null else {};
+pub var test_pass_events: if (build_options.test_seams) ?*std.ArrayList(TestPassEvent) else void = if (build_options.test_seams) null else {};
 
 fn noteTestEvent(ev: TestPassEvent) void {
-    if (comptime builtin.is_test) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
+    if (comptime build_options.test_seams) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
 }
 
 /// Small per-dispatch set of distinct `*Store` pointers backed by a fixed inline buffer
@@ -816,7 +817,8 @@ pub const PassFlags = packed struct(u8) {
     kernel_prof_on: bool = false,
     recording_on: bool = false,
     doubling_on: bool = false,
-    _pad: u4 = 0,
+    rep_on: bool = false,
+    _pad: u3 = 0,
 };
 
 pub const Scheduler = struct {
@@ -830,6 +832,8 @@ pub const Scheduler = struct {
     pass: ?metal.Pass = null,
     /// Pass-scoped flags latched once per `core.pass()` so hot `bind`/`dispatch` calls avoid re-reading globals.
     pass_flags: PassFlags = .{},
+    repeat_n: u32 = 1,
+
     /// True only when an RDMA transport is configured (or RDMA fences were recorded), skipping per-bind RDMA checks on single-node.
     rdma_active: bool = false,
     /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`.
@@ -897,6 +901,8 @@ pub const Scheduler = struct {
     ext_event_seq: u64 = 0,
     /// Metal 3 Two-Encoder Same-CB intra-pass fence separating Encoder 1 from Encoder 2.
     pass_mid_fence: ?metal.Fence = null,
+    /// When non-zero, `openPass` suppresses auto-kicks so multi-step gated dispatches stay in one CB.
+    no_kick_depth: u32 = 0,
 
     pub fn setExternalEventAbort(self: *Scheduler, cfg: ?ExternalEventAbort) void {
         self.ext_abort = cfg;
@@ -1084,7 +1090,7 @@ pub const Scheduler = struct {
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
         self.rdma_active = env.rdma_cfg != null;
         if (self.pass) |open| {
-            if (self.next_in.count() == 0 and self.next_out.count() == 0) {
+            if (self.next_in.count() == 0 and self.next_out.count() == 0 and self.no_kick_depth == 0 and self.rec.gate == null) {
                 if (kernel_prof_on and self.pass_dispatches > 0) {
                     self.pass = null;
                     try self.commitPass(open, env);
@@ -1100,7 +1106,7 @@ pub const Scheduler = struct {
                     self.pass = null;
                     try self.commitPass(open, env);
                     env.stats.freed_kicks += 1;
-                } else if (self.pass_dispatches >= (if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches)) {
+                } else if (self.pass_dispatches + self.repeat_n > (if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches)) {
                     self.pass = null;
                     try self.commitPass(open, env);
                     env.stats.bound_kicks += 1;
@@ -1231,8 +1237,9 @@ pub const Scheduler = struct {
             dry_rec.clear();
             return;
         }
-        stats.dispatches += 1;
-        self.pass_dispatches += 1;
+        const rep = self.effectiveRepeat();
+        stats.dispatches += rep;
+        self.pass_dispatches += rep;
         if (kernel_prof_on) {
             if (self.pass_kernels.n == 0) {
                 const trace = std.debug.captureCurrentStackTrace(.{}, &self.pass_kernels.site);
@@ -1241,6 +1248,17 @@ pub const Scheduler = struct {
             self.pass_kernels.add(profiler.pipelineName(metal.bound_pipeline));
         }
         if (recording_on) self.noteDispatch(recording_gen);
+        if (self.rec.gate) |g| {
+            if (g.store) |raw_store| {
+                const gate_store: *Store = @ptrCast(@alignCast(raw_store));
+                gate_store.seq = self.seq;
+                if (gate_store.bind_seq != self.seq) {
+                    gate_store.bind_seq = self.seq;
+                    self.pass_binds.append(gpa, gate_store) catch @panic("engine: out of memory tracking a pass");
+                }
+                _ = self.next_in.add(gpa, gate_store) catch @panic("engine: out of memory tracking a pass");
+            }
+        }
         self.rec.next_level = 2 * self.dispatchLevel();
         self.next_in.clearRetainingCapacity();
         self.next_out.clearRetainingCapacity();
@@ -1301,7 +1319,10 @@ pub const Scheduler = struct {
             const after = if (sets.inSet(store, in_stores)) l.write else l.whole;
             lev = @max(lev, @max(after, l.read));
         }
-        lev += 1;
+        const first = lev + 1;
+        // Two replay sublevels fit per dependency level. Keep every store
+        // live through the last copy, including reused arena regions.
+        lev = first + self.effectiveRepeat() / 2;
         self.pass_level_hi = @max(self.pass_level_hi, lev);
         for (in_stores) |store| {
             if (sets.outSet(store, out_stores)) continue;
@@ -1312,7 +1333,16 @@ pub const Scheduler = struct {
             if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
             levSetWrite(store, self.seq, lev, sets.inSet(store, in_stores));
         }
-        return lev;
+        return first;
+    }
+
+    inline fn effectiveRepeat(self: *const Scheduler) u32 {
+        return if (self.rec.gate == null) self.repeat_n else 1;
+    }
+
+    pub fn setRepeat(self: *Scheduler, n: u32) void {
+        self.pass_flags.rep_on = n > 1;
+        self.repeat_n = n;
     }
 
     /// A doubled dispatch runs after its first run and before the next level.
@@ -1349,6 +1379,9 @@ pub const Scheduler = struct {
         // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
         // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
         self.resetDiscardedPassBinds();
+        self.rec.gate = null;
+        self.rec.grids = .idle;
+        self.no_kick_depth = 0;
         self.pass_kernels = .{};
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
@@ -1814,10 +1847,6 @@ pub const Scheduler = struct {
 
     fn drainRetired(self: *Scheduler, env: ExecEnv) void {
         if (env.retired.items.len == 0) return;
-        var kept: usize = 0;
-        var batch: [64]storage.MappedStorage.PendingUnmap = undefined;
-        var batch_len: usize = 0;
-        var released_any = false;
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
             release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
@@ -1829,34 +1858,37 @@ pub const Scheduler = struct {
             }
         };
         const remover: WriterRemover = .{ .writers = &self.writers, .release_tail_borrow_fn = env.release_tail_borrow_fn };
-        const rdma_done = RdmaState.doneCached(env.rdma_cfg);
-        for (env.retired.items) |store| {
-            const pending = store.rdma.get().last();
-            if (store.seq > self.done or (pending > 0 and pending > rdma_done)) {
-                env.retired.items[kept] = store;
-                kept += 1;
-                continue;
-            }
-            const detached = storage.MappedStorage.detachAlias(env.mapped_counters, env.stats, store, remover);
-            if (detached.released_buffer) released_any = true;
-            if (detached.unmap) |u| {
-                if (batch_len == batch.len) {
-                    if (released_any) {
-                        metal.commitResident();
-                        released_any = false;
-                    }
-                    for (batch[0..batch_len]) |p| p.release(p.payload);
-                    batch_len = 0;
+        while (env.retired.items.len > 0) {
+            var kept: usize = 0;
+            var batch: [64]storage.MappedStorage.PendingUnmap = undefined;
+            var batch_len: usize = 0;
+            var released_any = false;
+            var detached_any = false;
+            const rdma_done = RdmaState.doneCached(env.rdma_cfg);
+            for (env.retired.items) |store| {
+                const pending = store.rdma.get().last();
+                if (batch_len == batch.len or store.seq > self.done or (pending > 0 and pending > rdma_done)) {
+                    env.retired.items[kept] = store;
+                    kept += 1;
+                    continue;
                 }
-                batch[batch_len] = u;
-                batch_len += 1;
+                const detached = storage.MappedStorage.detachAlias(env.mapped_counters, env.stats, store, remover);
+                detached_any = true;
+                if (detached.released_buffer) released_any = true;
+                if (detached.unmap) |u| {
+                    batch[batch_len] = u;
+                    batch_len += 1;
+                }
             }
+            // Compact BEFORE committing residency removals or calling host unmap callbacks so
+            // re-entrant appends or nested `drainRetired` calls see a consistent queue.
+            env.retired.shrinkRetainingCapacity(kept);
+            // Commit residency removals BEFORE invoking host unmap callbacks so `IOGPUMetalResidencySet`
+            // drops every `NoCopy` `MTLBuffer` strong reference before its pages are unmapped.
+            if (released_any) metal.commitResident();
+            if (!detached_any) break;
+            for (batch[0..batch_len]) |p| p.release(p.payload);
         }
-        env.retired.shrinkRetainingCapacity(kept);
-        // Commit residency removals BEFORE invoking host unmap callbacks so `IOGPUMetalResidencySet`
-        // drops every `NoCopy` `MTLBuffer` strong reference before its pages are unmapped.
-        if (released_any) metal.commitResident();
-        for (batch[0..batch_len]) |p| p.release(p.payload);
     }
 
     pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
@@ -2542,6 +2574,15 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     try t.expectEqual(@as(usize, 0), sched.next_out.count());
     try t.expectEqual(@as(u64, 2), stats.dispatches);
 
+    // An indirect read alone orders this dispatch above the gate writer.
+    var gate: metal.Recorder.DispatchGate = .{ .args = stores[19].buffer, .base_offset = 0, .full = &.{}, .max_slots = 0, .store = &stores[19] };
+    sched.rec.gate = &gate;
+    sched.no_kick_depth = 1;
+    sched.rec.grids = .pending;
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+    sched.rec.gate = null;
+
     // Dispatch 3: back on inline fast path after spill + clear.
     sched.bind(p, &tensors[18], 0, false, false, null);
     sched.bindOut(p, &tensors[0], 1, false, false, null);
@@ -2551,6 +2592,9 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
     // RAW on stores[18] (lev 2) and WAR on stores[0] (read at lev 2) => lev 3 => next_level = 6.
     try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+    sched.rec.gate = &gate;
+    sched.discardOpenPass(p, null);
+    try t.expect(sched.rec.gate == null and sched.rec.grids == .idle and sched.no_kick_depth == 0);
 }
 
 test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardOpenPass rollback, and disjoint-to-whole upgrade" {
@@ -3255,4 +3299,151 @@ test "waitUpto timeout safety: computeDoneAdvance never advances done past uncom
     const cleared = Scheduler.computeDoneAdvance(still_wedged.done, null, 6, 5, false, null);
     try t.expectEqual(@as(u64, 5), cleared.done);
     try t.expectEqual(@as(?u64, null), cleared.timeout_cap);
+}
+
+test "pass Scheduler: repeat protects inputs and outputs through last replay" {
+    var sched: Scheduler = .{};
+    var src = makeTestStore(0, .held);
+    var dst = makeTestStore(1, .held);
+    sched.setRepeat(64);
+    sched.rec.next_level = 2 * sched.dispatchLevelOf(&.{&src}, &.{&dst});
+    for (1..64) |_| sched.doubledLevel();
+    sched.setRepeat(1);
+    const next = 2 * sched.dispatchLevelOf(&.{ &dst, &src }, &.{&src});
+    try std.testing.expect(next > sched.rec.next_level);
+}
+
+test "pass Scheduler: repeat charges physical dispatches to pass limits and telemetry" {
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var dry: metal.Recorder = .{};
+    sched.setRepeat(64);
+    sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
+    try std.testing.expectEqual(64, sched.pass_dispatches);
+    sched.setRepeat(1);
+    sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
+    try std.testing.expectEqual(65, stats.dispatches);
+}
+
+test "pass Scheduler: drainRetired preserves live stores appended by re-entrant MappedRelease during >64 batch flush" {
+    const t = std.testing;
+    const Hook = struct {
+        var retired_ptr: *std.ArrayList(*Store) = undefined;
+        var live_store: *Store = undefined;
+        var injected: bool = false;
+        var unmap_calls: usize = 0;
+
+        fn onUnmap(payload: ?*anyopaque) callconv(.c) void {
+            unmap_calls += 1;
+            if (payload != null and !injected) {
+                injected = true;
+                // Re-entrant release drops another mapped store still bound by a newer GPU pass (`seq > done`).
+                retired_ptr.appendAssumeCapacity(live_store);
+            }
+        }
+    };
+    Hook.injected = false;
+    Hook.unmap_calls = 0;
+
+    var counters: storage.MappedCounters = .{};
+    var stats: Stats = .{};
+    var sched: Scheduler = .{ .done = 5, .seq = 10 };
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    try retired.ensureTotalCapacity(gpa, 128);
+    var dummy_byte: u8 = 0;
+    const live_st = try gpa.create(Store);
+    live_st.* = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = @ptrCast(&dummy_byte),
+        .len = 4096,
+        .seq = 9,
+        .origin = .{ .mapped = .{ .payload = null, .release = &Hook.onUnmap } },
+    };
+    defer {
+        var found_live = false;
+        for (retired.items) |st| {
+            if (st == live_st) found_live = true;
+            gpa.destroy(st);
+        }
+        if (!found_live) gpa.destroy(live_st);
+        retired.deinit(gpa);
+        sched.writers.deinit(gpa);
+    }
+
+    Hook.retired_ptr = &retired;
+    Hook.live_store = live_st;
+
+    const prev_hook = metal.setCommitResidentHookForTest(null);
+    defer _ = metal.setCommitResidentHookForTest(prev_hook);
+
+    var fake_dev: metal.Device = .{ .raw = null, .queue = null };
+    const env: ExecEnv = .{
+        .dev = &fake_dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &counters,
+    };
+
+    stats.mapped_bytes = 66 * 4096;
+    for (0..65) |i| {
+        const st = try gpa.create(Store);
+        st.* = .{
+            .buffer = .{ .raw = null },
+            .at = 0,
+            .ptr = @ptrCast(&dummy_byte),
+            .len = 4096,
+            .seq = 3,
+            .origin = .{ .mapped = .{
+                .payload = if (i == 0) @ptrCast(&dummy_byte) else null,
+                .release = &Hook.onUnmap,
+            } },
+        };
+        retired.appendAssumeCapacity(st);
+    }
+
+    sched.drainRetired(env);
+
+    try t.expect(Hook.injected);
+    try t.expectEqual(@as(usize, 65), Hook.unmap_calls);
+    try t.expectEqual(@as(usize, 1), retired.items.len);
+    try t.expectEqual(live_st, retired.items[0]);
+}
+
+test "pass Scheduler: active dispatch gate suppresses repeat dispatch accounting and level reservation" {
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var dry: metal.Recorder = .{};
+    var gate_store = makeTestStore(0, .held);
+    var src = makeTestStore(1, .held);
+    var dst = makeTestStore(2, .held);
+    var full: [3]u32 = @splat(0);
+    var gate: metal.Recorder.DispatchGate = .{
+        .args = gate_store.buffer,
+        .base_offset = 0,
+        .full = &full,
+        .max_slots = 1,
+        .store = &gate_store,
+    };
+    sched.rec.gate = &gate;
+    sched.setRepeat(4);
+    sched.beforeDispatch(&stats, false, &dry, null, false, 0, false, &profiler);
+    try std.testing.expectEqual(@as(u64, 1), stats.dispatches);
+    try std.testing.expectEqual(@as(u32, 1), sched.pass_dispatches);
+    try std.testing.expectEqual(@as(u32, 1), sched.pass_level_hi);
+    try std.testing.expectEqual(@as(u32, 1), sched.dispatchLevelOf(&.{&src}, &.{&dst}));
+    try std.testing.expectEqual(@as(u32, 1), sched.pass_level_hi);
 }

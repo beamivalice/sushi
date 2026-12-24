@@ -3,6 +3,8 @@
 //! host-tier test or a plugin's parity harness reads and scores a fixture without loading a model.
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const unit_split = @import("unit_split.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
@@ -503,6 +505,11 @@ const MAX_PROMPT_BYTES = 8 * 1024 * 1024;
 const MAX_JSONL_BYTES = 256 * 1024 * 1024;
 
 pub fn loadPrompts(allocator: std.mem.Allocator, io: std.Io, path: []const u8, limit: u32) !PromptList {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("kld_fixture_loadPrompts", @TypeOf(loadPromptsImpl), .{ allocator, io, path, limit });
+    return loadPromptsImpl(allocator, io, path, limit);
+}
+
+pub fn loadPromptsImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, limit: u32) anyerror!PromptList {
     var list = PromptList{ .allocator = allocator };
     var items: std.ArrayList(Prompt) = .empty;
     errdefer {
@@ -893,6 +900,17 @@ pub fn writeBaseline(
     meta: BaselineMeta,
     records: []const PromptRecord,
 ) !void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("kld_fixture_writeBaseline", @TypeOf(writeBaselineImpl), .{ allocator, io, out_root, meta, records });
+    return writeBaselineImpl(allocator, io, out_root, meta, records);
+}
+
+pub fn writeBaselineImpl(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out_root: []const u8,
+    meta: BaselineMeta,
+    records: []const PromptRecord,
+) anyerror!void {
     _ = allocator;
     try io_util.makeDirPath(io, out_root);
     var dir = try std.Io.Dir.cwd().openDir(io, out_root, .{});

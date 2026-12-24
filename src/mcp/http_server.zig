@@ -13,6 +13,7 @@
 const std = @import("std");
 pub const posix = std.posix;
 const fast_model = @import("../fast_model.zig");
+const mcp_types = @import("../mcp_types.zig");
 const http = @import("../http.zig");
 const http_head = @import("../http_head.zig");
 const json_text = @import("../text/json_text.zig");
@@ -25,7 +26,7 @@ const worker_pool = @import("worker_pool.zig");
 const worker_types = @import("worker_types.zig");
 
 /// Default suggested port when the user enables the HTTP MCP server (distinct from `sushi serve`'s 12345).
-pub const DEFAULT_ENABLED_PORT: u16 = 12346;
+pub const DEFAULT_ENABLED_PORT = mcp_types.DEFAULT_ENABLED_PORT;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -33,70 +34,12 @@ pub const MAX_BOARD_POST_BYTES: usize = 64 * 1024;
 pub const WEBUI_MAX_WAIT_MS: u64 = mcp_board.DEFAULT_WAIT_MS;
 pub const MAX_CONCURRENT_HTTP_CALLS: usize = 64;
 
-/// Live board spawn defaults read from `server.board.*` (or fallback defaults in standalone tests).
-pub const BoardSpawnDefaults = struct {
-    compact_threshold_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT,
-    max_turns: u64 = worker_types.MAX_TURNS_PER_BURST,
-    access_mode: worker_types.AccessMode = .read_only,
-};
-
-/// Result of checking loaded model residency for `POST /api/board/workers/spawn`.
-pub const LoadedModelQuery = union(enum) {
-    ok: struct {
-        id: []const u8,
-        max_context_tokens: ?u64 = null,
-    },
-    no_model_loaded,
-    model_not_loaded,
-};
-
-/// Optional host-server callbacks wired by `server.zig` once `ModelRegistry` is live (and cleared before
-/// `ModelRegistry` teardown). Keeps `src/mcp/*` 100% MLX-free and host-testable.
-pub const ServerHooks = struct {
-    ctx: ?*anyopaque = null,
-    resolve_fast_model: ?*const fn (ctx: ?*anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 = null,
-    fast_model_status: ?*const fn (ctx: ?*anyopaque, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution = null,
-    resolve_loaded_model: ?*const fn (ctx: ?*anyopaque, requested: ?[]const u8, out_id_buf: []u8) LoadedModelQuery = null,
-    board_defaults: ?*const fn (ctx: ?*anyopaque) BoardSpawnDefaults = null,
-};
-
-pub const ResolvedKeys = struct {
-    auth_key: ?[]const u8,
-    upstream_api_key: ?[]const u8,
-};
-
-/// Resolves inbound MCP control-plane auth and upstream inference API keys from
-/// `sushi serve`'s `--api-key` and `--admin-key` flags:
-/// - Inbound `/mcp` and `/board/*` require `admin_key` when set, else `api_key`, else open
-///   (matching `http_conn.requestAuthorized` for `.admin = true` routes).
-/// - Upstream `/v1/*` requests and spawned worker `SUSHI_API_KEY` receive only `api_key`,
-///   so `--admin-key` is never leaked into worker `bash` child environments.
-pub fn resolveServeKeys(api_key: ?[]const u8, admin_key: ?[]const u8) ResolvedKeys {
-    const clean_api: ?[]const u8 = if (api_key) |k| (if (k.len > 0) k else null) else null;
-    const clean_admin: ?[]const u8 = if (admin_key) |k| (if (k.len > 0) k else null) else null;
-    return .{
-        .auth_key = clean_admin orelse clean_api,
-        .upstream_api_key = clean_api,
-    };
-}
-
-pub const Config = struct {
-    /// Port to bind on `127.0.0.1`. Pass `0` in tests to pick an ephemeral OS port.
-    listen_port: u16 = DEFAULT_ENABLED_PORT,
-    /// Upstream Sushi HTTP server URL (e.g. `http://127.0.0.1:12345`).
-    sushi_url: []const u8,
-    /// Optional Bearer token required on every inbound `/mcp` and `/board/*` request.
-    auth_key: ?[]const u8 = null,
-    /// Optional Bearer token forwarded to `sushi_url` (`/v1/*`) and worker `SUSHI_API_KEY`.
-    /// Must never carry `--admin-key` so admin credentials are not exposed to worker `bash` shells.
-    upstream_api_key: ?[]const u8 = null,
-    /// Optional workspace root (`--mcp-root`). When null, filesystem (`chat.files`) and `fleet`/`agent_*` tools stay disabled.
-    mcp_root: ?[]const u8 = null,
-    /// When true (`--mcp-legacy-tools`), advertise legacy 14-tool names in `tools/list` instead of the lean 2-tool (`board` + `fleet`) surface.
-    legacy_tools: bool = false,
-    /// Optional server-side registry/settings hooks (or attached later via `setServerHooks`).
-    server_hooks: ServerHooks = .{},
-};
+pub const BoardSpawnDefaults = mcp_types.BoardSpawnDefaults;
+pub const LoadedModelQuery = mcp_types.LoadedModelQuery;
+pub const ServerHooks = mcp_types.ServerHooks;
+pub const ResolvedKeys = mcp_types.ResolvedKeys;
+pub const resolveServeKeys = mcp_types.resolveServeKeys;
+pub const Config = mcp_types.Config;
 
 pub const HttpMcpServer = struct {
     allocator: std.mem.Allocator,
@@ -213,6 +156,7 @@ pub const HttpMcpServer = struct {
                 null,
             ),
         };
+        errdefer self.ext_workers.deinit();
         errdefer self.ctx.deinit();
 
         // Attach in-process board hooks and fast-model compaction resolver for native Sushi workers.
@@ -246,14 +190,23 @@ pub const HttpMcpServer = struct {
         self.hooks_mu.lockUncancelable(self.io);
         defer self.hooks_mu.unlock(self.io);
         const f = self.server_hooks.resolve_fast_model orelse return null;
-        return f(self.server_hooks.ctx, primary_model, out_buf);
+        var out_len: usize = 0;
+        if (!f(self.server_hooks.ctx, primary_model.ptr, primary_model.len, out_buf.ptr, out_buf.len, &out_len)) return null;
+        if (out_len > out_buf.len) return null;
+        return out_buf[0..out_len];
     }
 
     fn snapshotFastModelStatus(self: *HttpMcpServer, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution {
         self.hooks_mu.lockUncancelable(self.io);
         defer self.hooks_mu.unlock(self.io);
         if (self.server_hooks.fast_model_status) |f| {
-            return f(self.server_hooks.ctx, cfg_buf, active_buf);
+            var abi: mcp_types.FastModelStatusAbi = .{};
+            f(self.server_hooks.ctx, cfg_buf.ptr, cfg_buf.len, active_buf.ptr, active_buf.len, &abi);
+            return .{
+                .configured = if (abi.has_configured and abi.configured_len <= cfg_buf.len) cfg_buf[0..abi.configured_len] else null,
+                .active = if (abi.has_active and abi.active_len <= active_buf.len) active_buf[0..abi.active_len] else null,
+                .mode = std.enums.fromInt(fast_model.FastModelMode, abi.mode) orelse .default_primary,
+            };
         }
         return .{ .configured = null, .active = null, .mode = .default_primary };
     }
@@ -262,7 +215,13 @@ pub const HttpMcpServer = struct {
         self.hooks_mu.lockUncancelable(self.io);
         defer self.hooks_mu.unlock(self.io);
         if (self.server_hooks.board_defaults) |f| {
-            return f(self.server_hooks.ctx);
+            var abi: mcp_types.BoardSpawnDefaultsAbi = .{};
+            f(self.server_hooks.ctx, &abi);
+            return .{
+                .compact_threshold_pct = abi.compact_threshold_pct,
+                .max_turns = abi.max_turns,
+                .access_mode = std.enums.fromInt(mcp_types.AccessMode, abi.access_mode) orelse .read_only,
+            };
         }
         return .{};
     }
@@ -378,16 +337,7 @@ pub const HttpMcpServer = struct {
         }
     }
 
-    pub const BoardHttpResponse = struct {
-        status_code: u16,
-        status_line: []const u8,
-        body: []const u8,
-        owned: bool = false,
-
-        pub fn deinit(self: BoardHttpResponse, allocator: std.mem.Allocator) void {
-            if (self.owned) allocator.free(self.body);
-        }
-    };
+    pub const BoardHttpResponse = mcp_types.BoardHttpResponse;
 
     pub fn boardError(
         allocator: std.mem.Allocator,
@@ -581,7 +531,18 @@ pub const HttpMcpServer = struct {
             self.hooks_mu.lockUncancelable(self.io);
             defer self.hooks_mu.unlock(self.io);
             if (self.server_hooks.resolve_loaded_model) |f| {
-                return f(self.server_hooks.ctx, requested, out_id_buf);
+                var abi: mcp_types.LoadedModelQueryAbi = .{};
+                const req_ptr: ?[*]const u8 = if (requested) |r| r.ptr else null;
+                const req_len: usize = if (requested) |r| r.len else 0;
+                f(self.server_hooks.ctx, req_ptr, req_len, out_id_buf.ptr, out_id_buf.len, &abi);
+                return switch (abi.tag) {
+                    0 => if (abi.id_len <= out_id_buf.len) .{ .ok = .{
+                        .id = out_id_buf[0..abi.id_len],
+                        .max_context_tokens = if (abi.has_max_context_tokens) abi.max_context_tokens else null,
+                    } } else .model_not_loaded,
+                    2 => .model_not_loaded,
+                    else => .no_model_loaded,
+                };
             }
         }
         // 2. Fallback: query `/v1/models` on `self.ctx.url` and verify `"loaded": true`.

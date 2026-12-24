@@ -353,6 +353,12 @@ pub const Config = struct {
     /// The wide forward's arms the shape sum bills (`dsv41_wide_bytes`): what the parse predicts for this GPU until
     /// the load records its own (`dsv41_model.setFused`). Null only for a config no parse made.
     wide_arms: ?WideArms = null,
+    /// Optional stored `sym_i8` compressed KV cache (`--kv-quant 8`). Default false = stock NVFP4 (`288 B/row`).
+    comp_i8: bool = false,
+    /// Scale group size for `comp_i8` (default 16 -> `576 B/row` at D=512: 512 B i8 + 64 B f16 scales).
+    comp_i8_group: u32 = default_sym_i8_group,
+    /// Eval toggle (`SUSHI_DSV41_I8_KEEP_FP4_QAT=1`): retain `.fp4_e4m3` rounding on `comp` KV before storing `sym_i8`.
+    comp_i8_keep_fp4_qat: bool = false,
 
     pub fn loopExtraLayers(self: *const Config) u32 {
         return if (self.wide_arms) |wa| wa.loop_extra_layers else 0;
@@ -436,15 +442,35 @@ pub const Config = struct {
         return default_ced_cp_stride;
     }
 
+    /// Wire format label for opt-in `sym_i8` compressed KV, or null for stock NVFP4.
+    pub fn kvFormat(self: *const Config) ?[]const u8 {
+        if (!self.comp_i8) return null;
+        return if (self.comp_i8_keep_fp4_qat) "sym_i8_gs16-qat" else "sym_i8_gs16";
+    }
+
+    /// True iff `kv` is the sole explicit `--kv-quant` layout DeepSeek-V4.1 accepts (`sym_i8` gs=16).
+    pub fn acceptsKvQuant(kv: @import("../kv_quant_config.zig").KVQuantConfig) bool {
+        return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == default_sym_i8_group;
+    }
+
+    /// Compressed KV row bytes for this config (`288 B` NVFP4 default; `576 B` `sym_i8_gs16` at D=512).
+    pub fn compRowBytesFor(self: *const Config) u64 {
+        return if (self.comp_i8) compI8RowBytes(self.head_dim, self.comp_i8_group) else compRowBytes(self.head_dim);
+    }
+
+    fn compStoreBytesFor(self: *const Config, rows: u64) u64 {
+        return if (self.comp_i8) packedI8StoreBytes(rows, self.head_dim, self.comp_i8_group) else packedStoreBytes(rows, self.head_dim, 16);
+    }
+
     /// Bytes ONE token adds to a request's state: the compressed KV rows of each KV source (FP4 with an E4M3 scale per
-    /// 16) and the index keys of each owner (MXFP4), at their `ratio`-to-1 compression, stored as the round trips
-    /// left them. A request's stores are made at its last row (`stateReservedBytes`), so they never grow.
+    /// 16 by default, or `sym_i8` with f16 scales per `comp_i8_group` under `--kv-quant 8`) and the index keys of each
+    /// owner (MXFP4), at their `ratio`-to-1 compression.
     pub fn stateBytesPerToken(self: *const Config) u64 {
         var raw: u64 = 0;
         for (0..self.layers) |l| {
             const r: u64 = @max(self.ratios[l], 1);
             var layer_row: u64 = 0;
-            if (self.isKvSource(l)) layer_row +|= compRowBytes(self.head_dim);
+            if (self.isKvSource(l)) layer_row +|= self.compRowBytesFor();
             if (self.isOwner(l)) layer_row +|= indexRowBytes(self.index_head_dim);
             raw +|= std.math.divCeil(u64, layer_row, r) catch unreachable;
         }
@@ -501,7 +527,7 @@ pub const Config = struct {
         for (0..self.layers) |l| {
             if (!self.isKvSource(l)) continue;
             const rows = self.storeRows(l, end);
-            bytes += packedStoreBytes(rows, self.head_dim, 16);
+            bytes += self.compStoreBytesFor(rows);
             if (self.isOwner(l)) bytes += packedStoreBytes(rows, self.index_head_dim, 32);
         }
         return bytes;
@@ -514,7 +540,7 @@ pub const Config = struct {
         for (0..self.layers) |l| {
             if (!self.isKvSource(l)) continue;
             const rows = n / @max(self.ratios[l], 1);
-            bytes += if (rows == 0) 0 else packedStoreBytes(reservedRows(rows), self.head_dim, 16);
+            bytes += if (rows == 0) 0 else self.compStoreBytesFor(reservedRows(rows));
             if (self.isOwner(l) and rows > 0) bytes += packedStoreBytes(reservedRows(rows), self.index_head_dim, 32);
         }
         return bytes;
@@ -533,7 +559,7 @@ pub const Config = struct {
             if (used + n <= caps[l]) continue;
             const grown = grownRows(caps[l], used, n, if (end) |e| self.storeRows(l, e) else 0);
             caps[l] = @intCast(grown);
-            bytes += packedStoreBytes(grown, self.head_dim, 16);
+            bytes += self.compStoreBytesFor(grown);
             if (self.isOwner(l)) bytes += packedStoreBytes(grown, self.index_head_dim, 32);
         }
         return bytes;
@@ -578,15 +604,26 @@ pub const Config = struct {
 };
 
 pub const act_bytes: u64 = 2;
+pub const default_sym_i8_group: u32 = 16;
 
 /// A compressed KV row: FP4 codes and one E4M3 scale per 16.
 fn compRowBytes(width: u64) u64 {
     return width / 2 + width / 16;
 }
 
+/// A symmetric int8 compressed KV row: int8 codes and one f16 scale per `group`.
+fn compI8RowBytes(width: u64, group: u64) u64 {
+    return width + (width / group) * 2;
+}
+
 /// A packed store of `rows` rows of `width` values: its codes and its scales, each a pool buffer.
 fn packedStoreBytes(rows: u64, width: u64, group: u64) u64 {
     return pool_class.poolBytes(@intCast(rows * (width / 2))) + pool_class.poolBytes(@intCast(rows * (width / group)));
+}
+
+/// A symmetric int8 store of `rows` rows of `width` values: u8 codes and f16 scales, each a pool buffer.
+fn packedI8StoreBytes(rows: u64, width: u64, group: u64) u64 {
+    return pool_class.poolBytes(@intCast(rows * width)) + pool_class.poolBytes(@intCast(rows * (width / group) * 2));
 }
 
 /// An index key: FP4 codes and one E8M0 scale per 32.
@@ -614,6 +651,8 @@ pub const widest_chunk: u32 = 16384;
 /// Default wide rung for unpinned high-memory static-bill loads (`dsv41_bill.ledgerWideChunkMax`).
 pub const default_wide_chunk: u32 = 8192;
 pub const default_chunk: u32 = 2048;
+/// Maximum weight elements for decoded dense FP16 trunk GEMM (`2 * trunk_decoded_max_weights` for 1-byte INT8).
+pub const trunk_decoded_max_weights: u64 = @import("dsv41_wide_bytes.zig").trunk_decoded_max_weights;
 
 /// Default interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`cedSplit() != null`).
 /// Lifting interior checkpoints from 8,192 to 32,768 lets interior 8,192-row chunks run encoder-only
@@ -682,12 +721,14 @@ pub fn drafterOn(config: anytype) bool {
 
 var stochastic_draft_env: ?bool = null;
 /// Test hook: overrides `stochasticDraftEnabled()` when non-null.
-pub var stochastic_draft_for_test: ?bool = null;
+pub inline fn stochasticDraftForTestPtr() *?bool {
+    return &@import("../test_seam_cells.zig").state().stochastic_draft_override;
+}
 
 /// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
 pub fn stochasticDraftEnabled() bool {
-    if (comptime @import("builtin").is_test) {
-        if (stochastic_draft_for_test) |v| return v;
+    if (comptime @import("build_options").test_seams) {
+        if (stochasticDraftForTestPtr().*) |v| return v;
     }
     if (stochastic_draft_env) |v| return v;
     const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {
@@ -1086,6 +1127,15 @@ test "dsv41 bills: a token costs its compressed rows" {
     try testing.expectEqual(@as(u64, 890), c.stateBytesPerToken());
     // 40 bf16 window rings of 128 rows and the open pooling group of the three 2:1 sources.
     try testing.expectEqual(@as(u64, 40 * 128 * 512 * 2 + 3 * 512 * 4 * 2), c.stateFixedBytes(false));
+    // Optional `--kv-quant 8` (`sym_i8_gs16`): 576 B/row (+288 B/row * 2.5 rows/tok = +720 B/tok -> 1610 B/tok).
+    var c_i8 = c;
+    c_i8.comp_i8 = true;
+    c_i8.comp_i8_group = default_sym_i8_group;
+    try testing.expectEqual(@as(u64, 288), c.compRowBytesFor());
+    try testing.expectEqual(@as(u64, 576), c_i8.compRowBytesFor());
+    try testing.expectEqual(@as(u64, 1610), c_i8.stateBytesPerToken());
+    try testing.expect(c_i8.stateReservedBytes(true, 1024) > c.stateReservedBytes(true, 1024));
+    try testing.expect(c_i8.keptStoreBytes(1024) > c.keptStoreBytes(1024));
 }
 
 test "dsv41 forward cap: a wide forward's row term is the shape sum of its widest layer's tensors, for the tiny fixture's geometry and the release's" {
@@ -1094,10 +1144,10 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
     const rel_stq = try releaseStqForTest();
     const rel = try parseText(release_config);
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const was_i8 = trellis_kernels.int8_prefill_force;
-    defer trellis_kernels.int8_prefill_force = was_i8;
-    const was_moe = trellis_kernels.int8_moe_force;
-    defer trellis_kernels.int8_moe_force = was_moe;
+    const was_i8 = trellis_kernels.int8PrefillForcePtr().*;
+    defer trellis_kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = trellis_kernels.int8MoeForcePtr().*;
+    defer trellis_kernels.int8MoeForcePtr().* = was_moe;
     const Case = struct { c: *const Config, rows: u64, shapes: u64, i8_shapes: u64 };
     // At `parseText`'s arms, the served kernels'. The tiny: layer 2 (Engram, KV source and index owner) at its routed chain over six pools; its trace at three
     // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
@@ -1117,8 +1167,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const nax = exl3_dev.forceMatrix(true);
             defer nax.end();
-            trellis_kernels.int8_prefill_force = true;
-            trellis_kernels.int8_moe_force = true;
+            trellis_kernels.int8PrefillForcePtr().* = true;
+            trellis_kernels.int8MoeForcePtr().* = true;
             const got_i8 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
             try testing.expectEqual(k.i8_shapes, got_i8);
@@ -1126,8 +1176,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            trellis_kernels.int8_prefill_force = true;
-            trellis_kernels.int8_moe_force = true;
+            trellis_kernels.int8PrefillForcePtr().* = true;
+            trellis_kernels.int8MoeForcePtr().* = true;
             const got_nonax = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
             try testing.expectEqual(k.shapes, got_nonax);
@@ -1135,8 +1185,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            trellis_kernels.int8_prefill_force = false;
-            trellis_kernels.int8_moe_force = false;
+            trellis_kernels.int8PrefillForcePtr().* = false;
+            trellis_kernels.int8MoeForcePtr().* = false;
             const got_f16 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
             try testing.expectEqual(k.shapes, got_f16);
@@ -1149,10 +1199,10 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     tiny.rate_groups = 3;
     var rel_stq = try releaseStqForTest();
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const was_i8 = trellis_kernels.int8_prefill_force;
-    defer trellis_kernels.int8_prefill_force = was_i8;
-    const was_moe = trellis_kernels.int8_moe_force;
-    defer trellis_kernels.int8_moe_force = was_moe;
+    const was_i8 = trellis_kernels.int8PrefillForcePtr().*;
+    defer trellis_kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = trellis_kernels.int8MoeForcePtr().*;
+    defer trellis_kernels.int8MoeForcePtr().* = was_moe;
     const Case = struct { c: *Config, rows: u64, shapes: u64, i8_shapes: u64, attn_wins_streamed: bool = false };
     const cases = [_]Case{
         .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_841_600, .attn_wins_streamed = true },
@@ -1167,8 +1217,8 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     for ([_]bool{ true, false }) |i8_on| {
         const nax = exl3_dev.forceMatrix(i8_on);
         defer nax.end();
-        trellis_kernels.int8_prefill_force = i8_on;
-        trellis_kernels.int8_moe_force = i8_on;
+        trellis_kernels.int8PrefillForcePtr().* = i8_on;
+        trellis_kernels.int8MoeForcePtr().* = i8_on;
         for (cases) |k| {
             k.c.spill_pools = true;
             const streamed = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
@@ -1241,35 +1291,8 @@ test "dsv41 forward cap: grows with the rows, a decode block's with the context,
     try testing.expect(c.chunkCap(2048, m) < 7_200_000_000);
 }
 
-/// The V4.1-Flash release's `config.json`.
-pub const release_config =
-    \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "dtype": "bfloat16",
-    \\ "bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2, "image_token_id": 129264,
-    \\ "quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"},
-    \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 129280, "hidden_size": 5120,
-    \\  "moe_intermediate_size": 2304, "num_hidden_layers": 40, "num_attention_heads": 64,
-    \\  "num_key_value_heads": 1, "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280,
-    \\  "o_lora_rank": 1024, "o_groups": 8, "hidden_act": "silu", "swiglu_limit": 10.0,
-    \\  "rms_norm_eps": 1e-20, "attention_bias": false, "tie_word_embeddings": false,
-    \\  "max_position_embeddings": 1048576, "rope_theta": 10000,
-    \\  "rope_scaling": {"rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 65536},
-    \\  "n_routed_experts": 384, "n_shared_experts": 1, "num_experts_per_tok": 6,
-    \\  "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc", "norm_topk_prob": true,
-    \\  "routed_scaling_factor": 1.5, "sliding_window": 128,
-    \\  "compress_ratios": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
-    \\  "compress_rope_theta": 160000, "kv_source_layer_ids": [2, 8, 14, 20],
-    \\  "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36], "index_n_heads": 32, "index_head_dim": 128,
-    \\  "index_topk": 512, "candidate_source_layer_id": 20, "candidate_topk_blocks": 2048, "candidate_block_size": 8,
-    \\  "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": [1, 14],
-    \\  "engram_num_embeddings": [384006168, 384016682], "engram_max_ngram_size": 4, "engram_vocab_size": 16000000,
-    \\  "engram_n_heads": 8, "engram_head_dim": 256, "engram_pad_token_id": 2, "engram_compressed_vocab_size": 99092,
-    \\  "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
-    \\  "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
-    \\  "dspark_num_experts_per_tok": 3},
-    \\ "vision_config": {"model_type": "deepseek_v41_vision", "num_hidden_layers": 32, "hidden_size": 1024,
-    \\  "num_attention_heads": 16, "intermediate_size": 2816, "patch_size": 14, "rope_theta": 10000, "downsample_ratio": 3,
-    \\  "max_image_tokens": 1024, "min_pixels": 295936, "max_wh_ratio": null}}
-;
+/// The V4.1-Flash release's `config.json` (owned in leaf `dsv41_fixtures.zig` so `chat_registry` stays pure-CPU).
+pub const release_config = @import("dsv41_fixtures.zig").config;
 
 /// The release as its STQ pack serves it (`DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw`): trellis experts and trunk, and
 /// five rate groups at its widest layer.
@@ -1279,7 +1302,8 @@ pub fn releaseStqForTest() !Config {
         \\{"expert_quant": {"format": "stq", "k": 2.5, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"},
         \\ "trunk_quant": {"format": "stq", "k": 6, "codebook": "spec1", "window": 15, "codebook_table": "spec1-w15", "codebook_digest": "37f72431"}}
     ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, quant, .{});
+    const a = if (@import("builtin").is_test) testing.allocator else std.heap.c_allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, quant, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.TestUnexpectedResult;
     const blocks = parsed.value.object;
@@ -1313,7 +1337,8 @@ const stq_tiny_config =
 
 /// Test fixtures elsewhere (the server's bills) parse the release config through it.
 pub fn parseText(json: []const u8) !Config {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    const a = if (@import("builtin").is_test) testing.allocator else std.heap.c_allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
     var c = try parse(root.get("text_config").?.object, root);

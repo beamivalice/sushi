@@ -3,11 +3,16 @@
 //! Links zero `libmlxc`, zero `libmlx`, and zero `libc++`.
 //! Supports both monolithic `-Dunits=false` and shared-object `-Dunits=true` (linking thin
 //! `bento_main` + `bento.o` + shared `{cooler, exl3, qwen4, dsv41}.o`).
+pub const sushi_unit = .link;
+
 const std = @import("std");
 const host = @import("bento_host");
 pub const unit_split = if (@hasDecl(host, "unit_split")) host.unit_split else struct {
     pub const units_enabled: bool = false;
 };
+pub const text_chat_backend = if (@hasDecl(host, "text_chat_backend")) host.text_chat_backend else struct {};
+pub const kv_cache_io_backend = if (@hasDecl(host, "kv_cache_io_backend")) host.kv_cache_io_backend else struct {};
+pub const expert_io_tp_backend = if (@hasDecl(host, "expert_io_tp_backend")) host.expert_io_tp_backend else struct {};
 const bento_cli = if (@hasDecl(host, "bento_cli")) host.bento_cli else @import("sushi_bento").cli;
 const device = @import("sushi_device");
 const version_options = @import("version_options");
@@ -22,7 +27,6 @@ comptime {
     host.version_abi.exportProvider(version_options);
     if (@hasDecl(host, "metallib_resolve_root")) host.metallib_resolve_root.exportAlways();
     host.arch_registry_root.exportAlways();
-    _ = host.shared_all;
 }
 
 fn writeStdout(io: std.Io, text: []const u8) void {
@@ -52,12 +56,19 @@ fn printVersion(io: std.Io) void {
 }
 
 pub fn main(init: std.process.Init) void {
-    host.shared_all.keep();
     if (comptime unit_split.units_enabled) {
         const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
+        const keep_tc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_text_chat_keep_shared" });
         const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
+        const keep_trellis = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_trellis_keep_shared" });
+        const keep_kv = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_kv_cache_io_keep_shared" });
+        const keep_exp = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_expert_io_tp_keep_shared" });
         keep_sc();
+        keep_tc();
         keep_cooler();
+        keep_trellis();
+        keep_kv();
+        keep_exp();
     }
     defer host.timeline.flush();
     runCli(init) catch |err| {

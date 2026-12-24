@@ -1014,21 +1014,21 @@ test "Cooler joined router (dense & affine8) and shared gate tail match serial b
             try mlx.check(mlx.mlx_slice(slot, x, &.{ 0, start, 0 }, 3, &.{ 1, start + c.width, k }, 3, &.{ 1, 1, 1 }, 3, es));
         }
 
-        const dr0_b = mtp_dense_rows.calls[0];
+        const dr0_b = mtp_dense_rows.callsPtr().*[0];
         const router_d = (try trunk_moe.moeJoinedRouter(&t, x, @intCast(rows), &mw_dense)) orelse return error.JoinedRouterDeclined;
         defer _ = mlx.mlx_array_free(router_d);
-        try testing.expect(mtp_dense_rows.calls[0] > dr0_b);
+        try testing.expect(mtp_dense_rows.callsPtr().*[0] > dr0_b);
 
-        const qmv_b = mtp_qmv.rows_arm_calls[0];
+        const qmv_b = mtp_qmv.rowsArmCallsPtr().*[0];
         const router_a = (try trunk_moe.moeJoinedRouter(&t, x, @intCast(rows), &mw_aff)) orelse return error.JoinedAffRouterDeclined;
         defer _ = mlx.mlx_array_free(router_a);
-        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_b);
+        try testing.expect(mtp_qmv.rowsArmCallsPtr().*[0] > qmv_b);
 
-        const dr1_b = mtp_dense_rows.calls[1];
+        const dr1_b = mtp_dense_rows.callsPtr().*[1];
         const sg_b = trunk.mtp_verify_shared_gate_rows_calls;
         const tail = (try trunk_moe.moeAddSharedGateRows(&t, x, x, slots[0..c.n_slots], x, widths[0..c.n_slots], &mw_dense)) orelse return error.JoinedGateDeclined;
         defer _ = mlx.mlx_array_free(tail);
-        try testing.expect(mtp_dense_rows.calls[1] > dr1_b);
+        try testing.expect(mtp_dense_rows.callsPtr().*[1] > dr1_b);
         try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > sg_b);
 
         try mlx.check(mlx.mlx_array_eval(router_d));

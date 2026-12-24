@@ -12,16 +12,17 @@ const scheduler_mod = @import("../scheduler.zig");
 const slot_admission = @import("../slot_admission.zig");
 const slot_outcome = @import("../slot_outcome.zig");
 const vision_queue = @import("../media_types.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_handle = @import("../arch/handle.zig");
-const bills_ledger = @import("../billing/ledger_plan.zig");
+const split = @import("../unit_split.zig");
+const billing_call = @import("../billing/engine_call.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const trunk = @import("../trunk.zig");
 
 const ModelConfig = model_mod.ModelConfig;
@@ -92,14 +93,9 @@ pub const GaugeState = @import("state.zig").GaugeState;
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
 const SubmitParams = scheduler_mod.SubmitParams;
-const AdminCmd = scheduler_mod.AdminCmd;
 
 /// What one inference pass takes under `queue_mu` for teardown and admin commands.
-pub const TeardownTake = struct {
-    cleanup_n: usize,
-    abandoned: ?*Slot,
-    admin: ?AdminCmd,
-};
+pub const TeardownTake = scheduler_mod.state_mod.TeardownTake;
 
 /// Submit a new request. Builds a Slot, queues it, returns the handle.
 /// Blocks if the queue is full (i.e. `in_flight >= queue_cap`). When
@@ -125,10 +121,10 @@ pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
     // The stable id the log lines and the `/metrics.json` session rows carry, stamped before the slot becomes
     // visible to the inference thread; immutable from here.
     slot.request_id = params.request_id orelse self.takeRequestId();
-    if (comptime builtin.is_test) self.submitted_for_test += 1;
+    if (comptime build_options.test_seams) self.submitted_for_test += 1;
 
     try self.pending.append(self.allocator, slot);
-    if (comptime builtin.is_test) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+    if (comptime build_options.test_seams) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
         self.end_turn_for_test = null;
         slot.max_tokens = @min(slot.max_tokens, e.after);
         slot.end_turn_at_cap_for_test = true;
@@ -161,7 +157,7 @@ pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitP
     try self.prefilling.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
     cont.request_id = params.request_id orelse self.takeRequestId();
     try self.pending.append(self.allocator, cont);
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         self.submitted_for_test += 1;
         if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
             self.end_turn_for_test = null;
@@ -572,7 +568,10 @@ fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64)
     // request never asks for more than it was admitted with.
     var next_max_tokens = slot.max_tokens;
     if (res.tokens.len > slot.full_prompt.len) {
-        var limit: u64 = if (cfg) |c| bills_ledger.getEffectiveContextLength(c) else std.math.maxInt(u64);
+        var limit: u64 = if (cfg) |c| (if (comptime split.call_model_load_billing_extern)
+            billing_call.billingGetEffectiveContextLength(c)
+        else
+            @import("module_root").model_load_billing_backend.billing_ledger_plan.getEffectiveContextLength(c)) else std.math.maxInt(u64);
         if (cfg) |c| if (c.max_kv_tokens > 0) {
             limit = @min(limit, c.max_kv_tokens);
         };

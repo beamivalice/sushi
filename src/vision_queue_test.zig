@@ -1,17 +1,17 @@
 //! Scheduler-coupled unit tests for `vision_queue.zig` (kept out of `vision_queue.zig`
 //! so `media.o` stays completely free of `scheduler/*`, `model_registry.zig`, and `billing/*`).
 const std = @import("std");
-const test_note = @import("test_note.zig");
 const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
 const mt = @import("media_types.zig");
+const media_state = @import("media_state.zig");
 const vq = @import("vision_queue.zig");
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const scheduler_mod = @import("scheduler.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const testing = std.testing;
@@ -59,8 +59,8 @@ test "a cleanup allocation failure never frees MLX on the connection thread" {
     Probe.inference_id = std.Thread.getCurrentId();
     Probe.frees = 0;
     Probe.off_thread_frees = 0;
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     const allocator = failing.allocator();
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
@@ -105,8 +105,8 @@ test "an image request keeps its drafter: verify carries the M-RoPE positions, t
     const Probe = struct {
         fn free(_: mlx.mlx_array) void {}
     };
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -155,8 +155,8 @@ test "a submit that fails once its slot is built hands the slot to the inference
         }
     };
     Probe.inference_id = std.Thread.getCurrentId();
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -204,7 +204,6 @@ test "a submit that fails once its slot is built hands the slot to the inference
 }
 
 test "a submit that fails before its slot exists hands the vision array to the inference thread" {
-    try test_note.needArchs(&.{"step5"});
     const Probe = struct {
         var inference_id: std.Thread.Id = undefined;
         var frees: usize = 0;
@@ -263,8 +262,8 @@ test "a submit that fails before its slot exists hands the vision array to the i
         }
     };
     Probe.inference_id = std.Thread.getCurrentId();
-    mt.slot_vision_free_test_hook = Probe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(Probe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
 
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
@@ -272,10 +271,6 @@ test "a submit that fails before its slot exists hands the vision array to the i
 
     model.config = null;
     try Probe.expectHandedOver(testing.allocator, &model, .dense, error.ModelNotReady);
-
-    var step5_cfg = ModelConfig{ .num_hidden_layers = 0, .model_type = "step5_vl" };
-    model.config = &step5_cfg;
-    try Probe.expectHandedOver(testing.allocator, &model, .{ .scheme = .affine, .bits = 2, .group_size = 64 }, error.Step5KvWidthUnsupported);
 
     // Every allocation Slot.init makes is a point where it can fail.
     model.config = &cfg;
@@ -325,7 +320,7 @@ test "a queued vision encode is refused when its bill no longer fits, and an ear
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
     defer vq.vision_block_test_hook = null;
 
     // Headroom shrank after the connection thread's check: the tower never runs.
@@ -433,8 +428,8 @@ test "a restored prefix lets the encode skip its images, and the rest match a fu
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
-    sch.services.vision.encode_bill = Probe.bill;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.encode_bill = media_state.VisionHooks.wrapEncodeBill(Probe.bill);
     defer vq.vision_block_test_hook = null;
 
     const images = [_]chat_mod.ImageData{
@@ -510,7 +505,7 @@ test "an encoder on the engine's stream joins its tower's spans there, with no M
     var refusal: ?MediaRefusal = null;
     const joined = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal);
     defer _ = mlx.mlx_array_free(joined.embeddings.?);
-    try testing.expect(mlx.engine.isOurs(joined.embeddings.?) and !mlx.engine.active);
+    try testing.expect(mlx.engine.isOurs(joined.embeddings.?) and !mlx.engine.isActive());
     try testing.expectEqualSlices(c_int, &.{ 1, 2, 4 }, mlx.getShape(joined.embeddings.?));
 }
 
@@ -561,8 +556,8 @@ test "undecoded images are decoded a window at a time, freed after their tower c
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
-    sch.services.vision.image_decode = Probe.decode;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decode);
     defer vq.vision_block_test_hook = null;
 
     const n = 20;
@@ -636,9 +631,9 @@ test "an encode refused for headroom after the restore names the bill of what it
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
-    sch.services.vision.encode_bill = Probe.bill;
-    sch.services.vision.fit_fault = Probe.fault;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.encode_bill = media_state.VisionHooks.wrapEncodeBill(Probe.bill);
+    sch.services.vision.fit_fault = media_state.VisionHooks.wrapFitFault(Probe.fault);
     defer vq.vision_block_test_hook = null;
     const images = [_]chat_mod.ImageData{ .{ .pixels = "\x01", .width = 4, .height = 1 }, .{ .pixels = "\x02", .width = 2, .height = 1 } };
     const blocks = [_]MediaBlock{ .{ .kind = .image, .rows = 4 }, .{ .kind = .image, .rows = 2 } };
@@ -811,11 +806,11 @@ test "a media encode runs one image or frame group a step, and a cancel between 
     model.vision_encoder = &encoder;
     vq.vision_block_test_hook = StepProbe.tower;
     vq.video_group_test_hook = StepProbe.group;
-    mt.slot_vision_free_test_hook = StepProbe.free;
+    mt.setSlotVisionFreeTestHook(StepProbe.free);
     defer {
         vq.vision_block_test_hook = null;
         vq.video_group_test_hook = null;
-        mt.slot_vision_free_test_hook = null;
+        mt.setSlotVisionFreeTestHook(null);
     }
     // Three frame groups of a 1x2 grid, one f32 a patch: each group's first pixel is 10, 20, 30.
     const frames = [_]f32{ 10, 11, 20, 21, 30, 31 };
@@ -885,7 +880,7 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vq.vision_block_test_hook = Probe.tower;
-    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
     defer vq.vision_block_test_hook = null;
 
     var cancel = std.atomic.Value(bool).init(true);
@@ -912,8 +907,8 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
         }
     };
     FreeProbe.count = &media_freed;
-    mt.slot_vision_free_test_hook = FreeProbe.free;
-    defer mt.slot_vision_free_test_hook = null;
+    mt.setSlotVisionFreeTestHook(FreeProbe.free);
+    defer mt.setSlotVisionFreeTestHook(null);
     run.media = .{ .ctx = @ptrFromInt(1) };
 
     try testing.expectEqual(EncodeRun.Step.done, run.step());

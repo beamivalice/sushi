@@ -2,7 +2,7 @@ const mlx_util = @import("tensor_util.zig");
 const msl = @import("kernels/msl/verify_moe.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const test_support = @import("tensor_helpers_test.zig");
@@ -35,7 +35,6 @@ const msvQmvRows = moe_gqmv.msvQmvRows;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 
 pub var mtp_coarse_pair_dispatches: u64 = 0;
-pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
 
 const bf16Trunc = test_support.bf16Trunc;
 const evalToF32 = test_support.evalToF32;
@@ -53,11 +52,8 @@ pub fn prefillDqGemmTakes(rows: usize, bits: u32) bool {
 }
 
 /// Test seam: forces the route on/off without the environment.
-pub const SharedState = struct {
-    prefill_dq_gemm_override: ?bool = null,
-    group_rows: usize = 1,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "verify_moe_state", .{});
+pub const SharedState = kernel_cells.VerifyMoeState;
+pub const state_cell = kernel_cells.verify_moe_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -67,7 +63,9 @@ pub fn prefillDqGemmEnabled() bool {
 }
 
 /// Test seam: engagement is counted, never inferred from output equality.
-pub var prefill_dq_gemm_engaged: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {};
+pub inline fn prefillDqGemmEngagedPtr() *u64 {
+    return &@import("test_seam_cells.zig").state().verify_moe_prefill_dq_gemm_engaged;
+}
 
 // Preserve MLX's affine qmv K reduction while sharing each packed word across a pair.
 pub const VERIFY_EXPERT_REUSE_SOURCE = msl.VERIFY_EXPERT_REUSE_SOURCE;
@@ -361,7 +359,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
     }
     if (total != xs[1] or total > 64) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
-    mtp_verify_kernel_calls[0] +%= 1;
+    shared().mtp_verify_kernel_calls[0] +%= 1;
     return value;
 }
 
@@ -532,7 +530,7 @@ fn prefillDqGemmWithRows(x: mlx.mlx_array, rows: usize, w: mlx.mlx_array, sc: ml
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_matmul(&out, x, dq_t, s));
-    if (comptime @import("builtin").is_test) prefill_dq_gemm_engaged += 1;
+    if (comptime @import("build_options").test_seams) prefillDqGemmEngagedPtr().* += 1;
     return out;
 }
 
@@ -738,9 +736,9 @@ test "verify shared projection preserves solo qmv values across request widths" 
         const wide = try attn256RandBf16(prng.random(), &.{ 1, 65, k }, s);
         defer _ = mlx.mlx_array_free(wide);
         try testing.expect((try verifySharedProjection(s, wide, w, sc, bi, &@as([13]c_int, @splat(5)))) == null);
-        const old = verify_qmm.vqmm_mixed_plain_test_force;
-        verify_qmm.vqmm_mixed_plain_test_force = true;
-        defer verify_qmm.vqmm_mixed_plain_test_force = old;
+        const old = verify_qmm.vqmmMixedPlainTestForcePtr().*;
+        verify_qmm.vqmmMixedPlainTestForcePtr().* = true;
+        defer verify_qmm.vqmmMixedPlainTestForcePtr().* = old;
         try testing.expect((try verifySharedProjection(s, x, w, sc, bi, &.{ 4, 4 })) == null);
     }
 }
@@ -800,9 +798,9 @@ test "verify GDN projections preserve solo qmv values across request widths" {
         const wide = try attn256RandBf16(prng.random(), &.{ 1, 65, k }, s);
         defer _ = mlx.mlx_array_free(wide);
         try testing.expect((try verifyJoinedProjection(s, wide, w, sc, bi, &@as([13]c_int, @splat(5)), .gdn)) == null);
-        const old = verify_qmm.vqmm_mixed_plain_test_force;
-        verify_qmm.vqmm_mixed_plain_test_force = true;
-        defer verify_qmm.vqmm_mixed_plain_test_force = old;
+        const old = verify_qmm.vqmmMixedPlainTestForcePtr().*;
+        verify_qmm.vqmmMixedPlainTestForcePtr().* = true;
+        defer verify_qmm.vqmmMixedPlainTestForcePtr().* = old;
         try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, &.{ 4, 4 }, .gdn)) == null);
     }
 }
@@ -862,9 +860,9 @@ test "verify attention projections preserve solo qmv values across request width
         const wide = try attn256RandBf16(prng.random(), &.{ 1, 65, k }, s);
         defer _ = mlx.mlx_array_free(wide);
         try testing.expect((try verifyJoinedProjection(s, wide, w, sc, bi, &@as([13]c_int, @splat(5)), .attention)) == null);
-        const old = verify_qmm.vqmm_mixed_plain_test_force;
-        verify_qmm.vqmm_mixed_plain_test_force = true;
-        defer verify_qmm.vqmm_mixed_plain_test_force = old;
+        const old = verify_qmm.vqmmMixedPlainTestForcePtr().*;
+        verify_qmm.vqmmMixedPlainTestForcePtr().* = true;
+        defer verify_qmm.vqmmMixedPlainTestForcePtr().* = old;
         try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, &.{ 4, 4 }, .attention)) == null);
     }
 }
@@ -1005,10 +1003,10 @@ test "qmatmulBits: prefill-width affine calls take the dequant+GEMM route (engag
     // Routed (default on): engagement must be COUNTED.
     shared().prefill_dq_gemm_override = true;
     defer shared().prefill_dq_gemm_override = null;
-    const before = prefill_dq_gemm_engaged;
+    const before = prefillDqGemmEngagedPtr().*;
     const routed = try qmatmulBits(x, wq, wsc, wbi, 4, 64, .affine, s);
     defer _ = mlx.mlx_array_free(routed);
-    try testing.expectEqual(before + 1, prefill_dq_gemm_engaged);
+    try testing.expectEqual(before + 1, prefillDqGemmEngagedPtr().*);
     const routed_f = try evalToF32(al, routed, on, s);
     defer al.free(routed_f);
 
@@ -1034,11 +1032,11 @@ test "qmatmulBits: prefill-width affine calls take the dequant+GEMM route (engag
         try mlx.check(mlx.mlx_slice(&x8_32, x32, &s8, 3, &e8, 3, &st8, 3, s));
         try mlx.check(mlx.mlx_astype(&x8, x8_32, .bfloat16, s));
     }
-    const small_before = prefill_dq_gemm_engaged;
+    const small_before = prefillDqGemmEngagedPtr().*;
     const small = try qmatmulBits(x8, wq, wsc, wbi, 4, 64, .affine, s);
     defer _ = mlx.mlx_array_free(small);
     try mlx.check(mlx.mlx_array_eval(small));
-    try testing.expectEqual(small_before, prefill_dq_gemm_engaged);
+    try testing.expectEqual(small_before, prefillDqGemmEngagedPtr().*);
 }
 
 test "qmatmulBits: INT8 NAX affine prefill bypasses dequant+GEMM on M5" {
@@ -1088,12 +1086,12 @@ test "qmatmulBits: INT8 NAX affine prefill bypasses dequant+GEMM on M5" {
             try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
 
             const int8_before = affine_int8_nax.shared().engaged;
-            const dq_before = prefill_dq_gemm_engaged;
+            const dq_before = prefillDqGemmEngagedPtr().*;
             const out = try qmatmulBits(x, wq, wsc, wbi, bits, gs, .affine, s);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
             try testing.expectEqual(int8_before + 1, affine_int8_nax.shared().engaged);
-            try testing.expectEqual(dq_before, prefill_dq_gemm_engaged);
+            try testing.expectEqual(dq_before, prefillDqGemmEngagedPtr().*);
         }
     }
 }
@@ -1515,14 +1513,14 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
             const weight = if (bits == 8) w else dense;
             const scale = if (bits == 8) sc else mlx.mlx_array{};
             const bias = if (bits == 8) bi else mlx.mlx_array{};
-            const qmv_before = mtp_qmv.rows_arm_calls[0];
-            const dr_before = mtp_dense_rows.calls[0];
+            const qmv_before = mtp_qmv.rowsArmCallsPtr().*[0];
+            const dr_before = mtp_dense_rows.callsPtr().*[0];
             const together = try qmatmulBits(x, weight, scale, bias, bits, 64, .affine, s);
             defer _ = mlx.mlx_array_free(together);
             if (bits == 8) {
-                try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_before);
+                try testing.expect(mtp_qmv.rowsArmCallsPtr().*[0] > qmv_before);
             } else {
-                try testing.expect(mtp_dense_rows.calls[0] > dr_before);
+                try testing.expect(mtp_dense_rows.callsPtr().*[0] > dr_before);
             }
             const serial = try serialRows(s, x, weight, scale, bias, bits, 64, rows);
             defer _ = mlx.mlx_array_free(serial);
@@ -1533,10 +1531,10 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
         var widths: [64]c_int = @splat(1);
         const x3 = try mlx.newData(&data, &.{ 1, @intCast(rows), k }, .bfloat16);
         defer _ = mlx.mlx_array_free(x3);
-        const qmv_before = mtp_qmv.rows_arm_calls[0];
+        const qmv_before = mtp_qmv.rowsArmCallsPtr().*[0];
         const decoded = (try decodeRowsProjection(s, x3, w, sc, bi, widths[0..rows])) orelse return error.DecodeRowsDeclined;
         defer _ = mlx.mlx_array_free(decoded);
-        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_before);
+        try testing.expect(mtp_qmv.rowsArmCallsPtr().*[0] > qmv_before);
         const serial3_4d = try serialRows(s, x, w, sc, bi, 8, 64, rows);
         defer _ = mlx.mlx_array_free(serial3_4d);
         var serial3 = mlx.mlx_array_new();
@@ -1588,10 +1586,10 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
             const total: usize = c.slots * @as(usize, @intCast(c.width));
             const gx = try mlx.newData(gxh.ptr, &.{ 1, @intCast(total), gk }, .bfloat16);
             defer _ = mlx.mlx_array_free(gx);
-            const calls_before = mtp_verify_kernel_calls[0];
+            const calls_before = shared().mtp_verify_kernel_calls[0];
             const joined = (try verifyJoinedProjection(s, gx, gw, gsc, gbi, wts[0..c.slots], .gdn)) orelse return error.VerifyJoinedDeclined;
             defer _ = mlx.mlx_array_free(joined);
-            try testing.expect(mtp_verify_kernel_calls[0] > calls_before);
+            try testing.expect(shared().mtp_verify_kernel_calls[0] > calls_before);
             const gx4 = try mlx.newData(gxh.ptr, &.{ 1, 1, @intCast(total), gk }, .bfloat16);
             defer _ = mlx.mlx_array_free(gx4);
             const serial_g4 = try serialRows(s, gx4, gw, gsc, gbi, 8, 64, total);
@@ -1722,11 +1720,11 @@ test "verify_moe: uncovered and narrow standalone prefillAffine falls back clean
 
         shared().prefill_dq_gemm_override = true;
         const int8_before = affine_int8_nax.shared().engaged;
-        const dq_before = prefill_dq_gemm_engaged;
+        const dq_before = prefillDqGemmEngagedPtr().*;
         const routed = try qmatmulBits(x, wq, wsc, wbi, c.bits, c.gs, .affine, s);
         defer _ = mlx.mlx_array_free(routed);
         try testing.expectEqual(int8_before, affine_int8_nax.shared().engaged);
-        try testing.expectEqual(dq_before + 1, prefill_dq_gemm_engaged);
+        try testing.expectEqual(dq_before + 1, prefillDqGemmEngagedPtr().*);
         const routed_f = try evalToF32(al, routed, on, s);
         defer al.free(routed_f);
 

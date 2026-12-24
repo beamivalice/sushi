@@ -1,6 +1,7 @@
 // Config parsing, JSON overrides, YaRN overlay, and processor/generation defaults extracted from model.zig.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const rope_facts = @import("rope_facts.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -16,8 +17,9 @@ const QuantMode = model.QuantMode;
 /// The config.json bytes of `model_dir` parsed under the per-model settings: the YaRN factor saved for it shapes the
 /// parse here, so a load and the discovery stub (the advertised context) cannot read different RoPEs.
 pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, content: []const u8) !ModelConfig {
+    const local_io = io_util.local(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    var settings = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&buf));
+    var settings = model_settings_mod.load(allocator, local_io, model_settings_mod.defaultPath(&buf));
     defer settings.deinit();
     const saved = settings.lookup(model_dir);
     var config = try parseConfigFromJsonFor(allocator, content, saved.yarn_factor);
@@ -30,23 +32,24 @@ pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []co
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {
+    const local_io = io_util.local(io);
     const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
     defer allocator.free(path);
 
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| blk: {
+    const file = std.Io.Dir.openFileAbsolute(local_io, path, .{}) catch |err| blk: {
         if (err != error.FileNotFound) return err;
         const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
         defer allocator.free(params_path);
-        break :blk try std.Io.Dir.openFileAbsolute(io, params_path, .{});
+        break :blk try std.Io.Dir.openFileAbsolute(local_io, params_path, .{});
     };
-    defer file.close(io);
+    defer file.close(local_io);
 
     var read_buf: [4096]u8 = undefined;
-    var reader_state = file.reader(io, &read_buf);
+    var reader_state = file.reader(local_io, &read_buf);
     const content = try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
     defer allocator.free(content);
 
-    var config = try parseConfigText(io, allocator, model_dir, content);
+    var config = try parseConfigText(local_io, allocator, model_dir, content);
     errdefer config.deinit(allocator);
     config.overrides.memory_budget_tenths = 0;
     config.overrides.weight_budget_tenths = 0;
@@ -59,7 +62,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
         const geo = try config.checkedExpertGeometry();
-        if (expert_quant.layoutOfDirRange(allocator, io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
+        if (expert_quant.layoutOfDirRange(allocator, local_io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
             config.expert_layout = layout;
             if (layout == .mxfp4_individual) {
                 config.quant_mode = .mxfp4;
@@ -81,17 +84,17 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
                 // An arch reads the orders its facts name; the index must name the order the config does.
                 const facts = arch_config.facts(&config) orelse arch_config.Facts{};
                 if (spec.tile_order == .pair_major and !facts.reads_pair_major) return error.TrellisTileOrderUnsupported;
-                if (try expert_quant.tileOrderOfDir(allocator, io, model_dir) != spec.tile_order) return error.TrellisTileOrderMismatch;
+                if (try expert_quant.tileOrderOfDir(allocator, local_io, model_dir) != spec.tile_order) return error.TrellisTileOrderMismatch;
                 if (spec.tile_order == .pack and !facts.reads_pack_order) {
-                    if (!@import("builtin").is_test) log.err("[load] {s} stores its routed experts in the pack order, which {s} does not read: run `sushi repack {s}`\n", .{ model_dir, config.model_type, model_dir });
+                    if (!@import("build_options").test_seams) log.err("[load] {s} stores its routed experts in the pack order, which {s} does not read: run `sushi repack {s}`\n", .{ model_dir, config.model_type, model_dir });
                     return error.TrellisTileOrderUnsupported;
                 }
-                config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, io, model_dir);
+                config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, local_io, model_dir);
                 var k_buf: [8]u8 = undefined;
                 log.info("[expert-trellis] engaged K={s} codebook={s} window={s}\n", .{ spec.rate.kText(&k_buf), @tagName(spec.codebook), spec.window.text() });
             }
             arch_config.adoptLayout(&config);
-        } else if (expert_quant.hasGroupedTrellisIndex(allocator, io, model_dir)) {
+        } else if (expert_quant.hasGroupedTrellisIndex(allocator, local_io, model_dir)) {
             return error.ExpertLayoutUnsupported;
         }
     }
@@ -100,10 +103,10 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // any failure (missing file, bad JSON) leaves the fields null.
     const gen_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{model_dir});
     defer allocator.free(gen_path);
-    if (std.Io.Dir.openFileAbsolute(io, gen_path, .{})) |gen_file| {
-        defer gen_file.close(io);
+    if (std.Io.Dir.openFileAbsolute(local_io, gen_path, .{})) |gen_file| {
+        defer gen_file.close(local_io);
         var gen_buf: [4096]u8 = undefined;
-        var gen_reader = gen_file.reader(io, &gen_buf);
+        var gen_reader = gen_file.reader(local_io, &gen_buf);
         if (gen_reader.interface.allocRemaining(allocator, .limited(1024 * 1024))) |gen_content| {
             defer allocator.free(gen_content);
             const gd = try parseGenerationDefaultsFromJson(gen_content);
@@ -131,10 +134,10 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         for (processor_files) |name| {
             const processor_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, name });
             defer allocator.free(processor_path);
-            if (std.Io.Dir.openFileAbsolute(io, processor_path, .{})) |processor_file| {
-                defer processor_file.close(io);
+            if (std.Io.Dir.openFileAbsolute(local_io, processor_path, .{})) |processor_file| {
+                defer processor_file.close(local_io);
                 var processor_buf: [4096]u8 = undefined;
-                var processor_reader = processor_file.reader(io, &processor_buf);
+                var processor_reader = processor_file.reader(local_io, &processor_buf);
                 if (processor_reader.interface.allocRemaining(allocator, .limited(1024 * 1024))) |processor_content| {
                     defer allocator.free(processor_content);
                     const parsed_defaults = parseVisionProcessorDefaultsFromJson(processor_content);
@@ -436,13 +439,11 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     const root = try cfgObject(parsed.value);
     var config = ModelConfig{};
 
-    // Detect model_type from top-level (or infer Mistral 5 consolidated params.json when absent)
+    // Detect model_type from top-level (or infer via registered arch rules when params.json omits it)
     const model_type: []const u8 = if (cfgField(root, "model_type")) |v|
         try cfgString(v)
-    else if (root.get("hybrid_layer_pattern") != null and root.get("gdp") != null)
-        "mistral5"
     else
-        "";
+        arch_config.inferModelType(root) orelse "";
 
     // Determine which object to read config from: text_config (nested) or root (flat)
     config.pack_revision = try pack_revision_mod.fromConfig(allocator, root);

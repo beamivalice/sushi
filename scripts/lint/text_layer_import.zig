@@ -147,6 +147,16 @@ fn isForbiddenRuntimeOrUpper(resolved: []const u8, allow_arch_chat: bool) bool {
     return false;
 }
 
+const allowed_pure_modules = [_][]const u8{ "std", "builtin" };
+const allowed_host_modules = [_][]const u8{ "std", "builtin", "build_options" };
+
+fn isAllowedNamedModule(kind: Kind, target: []const u8) bool {
+    return switch (kind) {
+        .std_only, .segment_cache, .text_only => inList(&allowed_pure_modules, target),
+        .host_tokenizer, .host_general => inList(&allowed_host_modules, target),
+    };
+}
+
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     if (!std.mem.startsWith(u8, report.file, "src/text/")) return;
 
@@ -166,7 +176,12 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             try report.add(tree, imp.token, key, "forbidden non-literal @import(...): src/text/ modules must use static literal imports", .{});
             continue;
         };
-        if (!std.mem.endsWith(u8, target, ".zig")) continue;
+        if (!std.mem.endsWith(u8, target, ".zig")) {
+            if (!isAllowedNamedModule(self_layer.kind, target)) {
+                try report.add(tree, imp.token, key, "forbidden named module @import(\"{s}\"): {s} may not import runtime/GPU/external modules", .{ target, report.file });
+            }
+            continue;
+        }
 
         const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
 

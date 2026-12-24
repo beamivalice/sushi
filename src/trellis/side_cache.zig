@@ -7,8 +7,8 @@ const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const expectError = @import("sushi_trellis_sources").test_expect.expectError;
 
-const Node = struct {
-    drop: ?*const fn (*Node, u1) void = null,
+const Node = extern struct {
+    drop: ?*const fn (*Node, u8) callconv(.c) void = null,
     next: ?*Node = null,
     enrolled: bool = false,
 };
@@ -20,7 +20,11 @@ fn enrolledHead() *?*Node {
 /// Frees side `side`'s arrays in every cache that ever kept one.
 pub fn dropAll(side: u1) void {
     var at = enrolledHead().*;
-    while (at) |node| : (at = node.next) if (node.drop) |d| d(node, side);
+    while (at) |node| {
+        const next = node.next;
+        if (node.drop) |d| d(node, side);
+        at = next;
+    }
 }
 
 fn unenroll(node: *Node) void {
@@ -36,6 +40,9 @@ fn unenroll(node: *Node) void {
 /// Up to `n` arrays a side, by `K`; when a side is full the least recently used goes. A handle from the cache is the
 /// cache's: valid until its side drops or `n` other keys are put after it, never freed by the caller.
 pub fn SideCache(comptime K: type, comptime n: usize) type {
+    comptime {
+        if (n == 0) @compileError("SideCache capacity n must be > 0");
+    }
     return struct {
         const Self = @This();
         const Slot = struct { key: K, arr: mlx.mlx_array, tick: u64 };
@@ -74,7 +81,7 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
             const side_slots = &self.slots[side];
             const len = &self.len[side];
             for (side_slots[0..len.*]) |*s| if (std.meta.eql(s.key, key)) {
-                _ = mlx.mlx_array_free(s.arr);
+                if (s.arr.ctx != kept.ctx) _ = mlx.mlx_array_free(s.arr);
                 s.* = .{ .key = key, .arr = kept, .tick = self.tick };
                 return kept;
             };
@@ -105,9 +112,9 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
             unenroll(&self.node);
         }
 
-        fn dropNode(node: *Node, side: u1) void {
+        fn dropNode(node: *Node, side: u8) callconv(.c) void {
             const self: *Self = @fieldParentPtr("node", node);
-            self.drop(side);
+            self.drop(@intCast(side));
         }
     };
 }
@@ -118,10 +125,32 @@ pub const ints_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(c_int, 256
 /// BF16 sigmoid LUT cache for `src/hc_prefill.zig` (process-wide cell owned by `trellis.o`).
 pub const hc_sigmoid_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_hc_sigmoid", .{});
 
+/// SwiGLU sigmoid LUT cache for `src/affine_int8_nax.zig` (process-wide cell owned by `trellis.o`).
+pub const swiglu_sig_tables_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(mlx.mlx_dtype, 2), "affine_int8_nax_swiglu_sig_tables", .{});
+
+/// Attention kernel scalar & dummy-input caches for `src/attn_kernels.zig` (process-wide cells owned by `trellis.o`).
+pub const attn_f32_scalars_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(u32, 8), "trellis_side_cache_attn_f32", .{});
+pub const attn_i32_scalars_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(i32, 16), "trellis_side_cache_attn_i32", .{});
+pub const attn_dummy_bools_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_attn_dummy_bools", .{});
+pub const attn_dummy_blocks_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_attn_dummy_blocks", .{});
+
+fn intWith(
+    cache: *SideCache(c_int, 256),
+    side: u1,
+    v: c_int,
+    refuse_fill: bool,
+    make_int: *const fn (c_int) mlx.mlx_array,
+) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {
+    if (cache.get(side, v)) |arr| return arr;
+    // Refuse before allocating a Cooler scalar so a dry/arena miss never pollutes the D97 plan
+    // recorder, advances an active arena bump cursor, or latches a host-write refusal.
+    if (refuse_fill) return error.CacheFillDry;
+    return cache.put(side, v, make_int(v));
+}
+
 /// A 0-d int32 scalar of `v` on `side`, the cache's.
 pub fn int(side: u1, v: c_int) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {
-    const cache = ints_cell.get();
-    return cache.get(side, v) orelse cache.put(side, v, mlx.mlx_array_new_int(v));
+    return intWith(ints_cell.get(), side, v, host_side.dry() or host_side.arenaActive(), mlx.mlx_array_new_int);
 }
 
 const testing = std.testing;
@@ -210,4 +239,64 @@ test "exl3 host_side.making() returns 1 outside engine.enter() under zero-MLX so
     try testing.expect(arr.ctx != null);
     dropAll(1);
     try testing.expect(c.get(1, 7) == null);
+}
+
+test "SideCache.put self-replacement keeps handle live and Node uses cross-unit extern C ABI" {
+    comptime {
+        try testing.expectEqual(std.builtin.Type.ContainerLayout.@"extern", @typeInfo(Node).@"struct".layout);
+        const drop_ptr = @typeInfo(@FieldType(Node, "drop")).optional.child;
+        const drop_fn = @typeInfo(@typeInfo(drop_ptr).pointer.child).@"fn";
+        try testing.expectEqual(std.builtin.CallingConvention.c, drop_fn.attrs.@"callconv");
+    }
+    var c: SideCache(u8, 2) = .{};
+    defer c.deinit();
+    const first = try c.put(1, 5, mlx.mlx_array_new_int(77));
+    const same = try c.put(1, 5, first);
+    try testing.expectEqual(first.ctx, same.ctx);
+    try testing.expectEqual(first.ctx, c.get(1, 5).?.ctx);
+    var out_val: c_int = 0;
+    try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_item_int32(&out_val, same));
+    try testing.expectEqual(@as(c_int, 77), out_val);
+}
+
+test "side_cache.intWith refuses dry/arena miss before allocating scalar, while serving warm hits" {
+    const Counter = struct {
+        var calls: usize = 0;
+        fn make(v: c_int) mlx.mlx_array {
+            calls += 1;
+            return mlx.mlx_array_new_int(v);
+        }
+    };
+    Counter.calls = 0;
+    var c: SideCache(c_int, 256) = .{};
+    defer c.deinit();
+
+    // Cache miss under dry/arena-active mode must fail before invoking the array allocator.
+    try expectError(error.CacheFillDry, intWith(&c, 1, 99, true, Counter.make));
+    try testing.expectEqual(@as(usize, 0), Counter.calls);
+
+    // Warm fill outside dry/arena allocates once; subsequent hits under dry/arena serve cached handle.
+    const warm = try intWith(&c, 1, 99, false, Counter.make);
+    try testing.expectEqual(@as(usize, 1), Counter.calls);
+    const hit = try intWith(&c, 1, 99, true, Counter.make);
+    try testing.expectEqual(warm.ctx, hit.ctx);
+    try testing.expectEqual(@as(usize, 1), Counter.calls);
+}
+
+test "isCompatibleType and hasIdenticalLayout catch sentinels, struct layout, tuple, packed backing, and alignment mismatches" {
+    const types = @import("types.zig");
+    comptime types.verifyCompatibilityPredicates();
+
+    const AutoA = struct { a: u32, b: u32 };
+    const ExternA = extern struct { a: u32, b: u32 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
+    const Align4 = struct { a: u32 align(4), b: u32 };
+    const Align8 = struct { a: u32 align(8), b: u32 };
+
+    try testing.expect(!types.isCompatibleType([*:0]const u8, [*]const u8));
+    try testing.expect(!types.isCompatibleType([4:0]u8, [4:1]u8));
+    try testing.expect(!types.isCompatibleType(AutoA, ExternA));
+    try testing.expect(!types.hasIdenticalLayout(PackedU16, PackedI16));
+    try testing.expect(!types.isCompatibleType(Align4, Align8));
 }

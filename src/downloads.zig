@@ -9,17 +9,17 @@ const test_note = @import("test_note.zig");
 const http = @import("http.zig");
 const cli = @import("cli.zig");
 const dp = @import("download_progress.zig");
-const pack_update = @import("pack_update.zig");
+const pack_update_types = @import("pack_update_types.zig");
+const host_http_call = @import("host_http_call.zig");
 const pack_state = @import("pack_state.zig");
 const hf_pull = @import("hf_pull.zig");
 const pull_chunks = @import("pull_chunks.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const model_settings = @import("model_settings.zig");
 const status = @import("status.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const http_conn = @import("http_conn.zig");
-const loop_download = @import("loop_download.zig");
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -148,7 +148,7 @@ fn unlock() void {
 
 // ── The catalog ─────────────────────────────────────────────────────────
 
-const Entry = struct { repo: []const u8, size: ?u64, files: []hf_pull.RepoFile = &.{}, update: ?pack_update.Available = null };
+const Entry = struct { repo: []const u8, size: ?u64, files: []hf_pull.RepoFile = &.{}, update: ?pack_update_types.Available = null };
 
 const CatalogState = enum { loading, ready, offline };
 
@@ -186,7 +186,7 @@ fn buildCatalog(arena: Allocator, io: std.Io, rs: []const []const u8, updates: b
             .offline => {},
         }
         if (!offline and updates) if (installedPath(arena, io, rs, repo)) |path| {
-            switch (pack_update.checkPack(arena, io, cli.knownPacks(), path)) {
+            switch (host_http_call.packUpdateCheckPack(arena, io, cli.knownPacks(), path)) {
                 .available => |u| e.update = u,
                 else => {},
             }
@@ -234,7 +234,7 @@ fn refreshThread(io: std.Io, updates: bool) void {
 /// Holds `mu`.
 fn refreshIfStaleLocked(io: std.Io, force: bool) void {
     if (cat_busy) return;
-    const auto = pack_update.autoChecksOn();
+    const auto = host_http_call.packUpdateAutoChecksOn();
     const age = io_util.nowMsMonotonic(io) - cat_at_ms;
     const stale = cat_at_ms == 0 or force or (auto and age > (if (cat_state == .offline) offline_retry_ms else fresh_ms));
     if (!stale) return;
@@ -568,7 +568,7 @@ fn finishJob(io: std.Io, job: *Job, ok: bool) void {
 
 /// A finished pull leaves the pack at the published revision: its `/v1/models` row stops naming an update.
 fn packPulled(io: std.Io, dest: []const u8) void {
-    pack_update.record(io, dest, .current);
+    host_http_call.packUpdateRecord(io, dest, .current);
 }
 
 /// Queues `repo` into the pack folder `dest` and starts the download thread when it is idle. False when it is
@@ -658,7 +658,7 @@ pub const PackView = struct {
     installed: ?[]const u8 = null,
     /// Bytes on disk of a pack folder that is there but not complete; null while that pack downloads.
     partial_bytes: ?u64 = null,
-    update: ?pack_update.Available = null,
+    update: ?pack_update_types.Available = null,
 };
 
 /// `'path'` for a shell, a `'` written as `'\''`.
@@ -818,7 +818,7 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
             for (cat_entries, entries) |e, *c| c.* = .{
                 .repo = try arena.dupe(u8, e.repo),
                 .size = e.size,
-                .update = if (e.update) |u| @as(?pack_update.Available, .{ .local = try arena.dupe(u8, u.local), .latest = try arena.dupe(u8, u.latest), .command = "" }) else null,
+                .update = if (e.update) |u| @as(?pack_update_types.Available, .{ .local = try arena.dupe(u8, u.local), .latest = try arena.dupe(u8, u.latest), .command = "" }) else null,
             };
         } else {
             entries = try arena.alloc(Entry, cli.aliases().len);
@@ -843,7 +843,7 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
     try w.print("{{\"ram_bytes\":{d},\"ram_gb\":{d},\"update_check\":{},\"connections\":{d},\"connections_min\":{d},\"connections_max\":{d},\"dest\":", .{
         ram,
         ram_gb,
-        pack_update.autoChecksOn(),
+        host_http_call.packUpdateAutoChecksOn(),
         conns,
         dp.min_connections,
         dp.max_connections,
@@ -880,12 +880,12 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
 pub fn handleGet(allocator: Allocator, stream: *http_conn.Conn, raw_path: []const u8) !void {
     const background = std.mem.indexOf(u8, raw_path, "background=1") != null;
     const force_refresh = std.mem.indexOf(u8, raw_path, "refresh=1") != null;
-    if (!background or pack_update.autoChecksOn()) {
+    if (!background or host_http_call.packUpdateAutoChecksOn()) {
         lock();
         defer unlock();
         refreshIfStaleLocked(stream.io, force_refresh);
     }
-    if (force_refresh) loop_download.refreshUpstreamAll(stream.io);
+    if (force_refresh) host_http_call.loopDownloadRefreshUpstreamAll(stream.io);
     const body = try render(allocator, stream.io);
     defer allocator.free(body);
     try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", body);
@@ -1111,13 +1111,13 @@ test "downloads: an update is refused for a model in memory, also while it loads
 
 test "downloads: a finished pull drops the update claim from the pack row" {
     const dest = "/packs/Updated-Sushi-3bpw";
-    pack_update.record(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "org/x" } });
-    defer pack_update.record(testing.io, dest, .current);
-    const before = try pack_update.rowFragment(testing.io, testing.allocator, dest);
+    host_http_call.packUpdateRecord(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "org/x" } });
+    defer host_http_call.packUpdateRecord(testing.io, dest, .current);
+    const before = try host_http_call.packUpdateRowFragment(testing.io, testing.allocator, dest);
     defer testing.allocator.free(before);
     try testing.expect(before.len > 0);
     packPulled(testing.io, dest);
-    const after = try pack_update.rowFragment(testing.io, testing.allocator, dest);
+    const after = try host_http_call.packUpdateRowFragment(testing.io, testing.allocator, dest);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings("", after);
 }
@@ -1300,7 +1300,7 @@ const FolderFixture = struct {
         model_settings.shared().launch_locks.models_dir.pin("{s}", .{self.root});
         const found = try md.discoverModelsMany(io, testing.allocator, &.{self.root});
         self.reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, found, 2, 0, null);
-        self.reg.load_gate = &loadGate;
+        self.reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
         self.prev_reg = server_state.shared().global_registry;
         server_state.shared().global_registry = self.reg;
     }
@@ -1458,7 +1458,7 @@ test "downloads: a loaded pack folder renamed in case only still refuses an upda
     s.prev = server_state.shared().global_registry;
     server_state.shared().global_registry = s.reg;
     defer s.deinit();
-    s.reg.load_gate = &loadGate;
+    s.reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
     const e = s.reg.peek("beamster/Pack") orelse return error.PackNotDiscovered;
     e.state = .ready;
     defer e.state = .unloaded;
@@ -1508,7 +1508,7 @@ test "downloads: a symlinked models folder pointed at a stopped pull's copy: the
     s.prev = server_state.shared().global_registry;
     server_state.shared().global_registry = s.reg;
     defer s.deinit();
-    s.reg.load_gate = &loadGate;
+    s.reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
     const e = s.reg.peek("beamster/P") orelse return error.PackNotDiscovered;
     try s.tmp.dir.deleteFile(io, "models");
     try s.tmp.dir.symLink(io, "diskB", "models", .{ .is_directory = true });
@@ -1537,8 +1537,8 @@ test "downloads: a pull reports done only once its pack is registered, so the on
     const prev = server_state.shared().global_registry;
     server_state.shared().global_registry = reg;
     defer server_state.shared().global_registry = prev;
-    pack_update.record(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "beamster/Fresh" } });
-    defer pack_update.record(testing.io, dest, .current);
+    host_http_call.packUpdateRecord(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "beamster/Fresh" } });
+    defer host_http_call.packUpdateRecord(testing.io, dest, .current);
     const job = try Job.create(testing.allocator, "beamster/Fresh", dest, true);
     defer job.destroy();
     job.phase = .verifying;
@@ -1553,7 +1553,7 @@ test "downloads: a pull reports done only once its pack is registered, so the on
     }.run, .{job});
     var spins: usize = 0;
     while (true) : (spins += 1) {
-        const row = try pack_update.rowFragment(testing.io, testing.allocator, dest);
+        const row = try host_http_call.packUpdateRowFragment(testing.io, testing.allocator, dest);
         defer testing.allocator.free(row);
         if (row.len == 0) break;
         if (spins == 50_000_000) {
@@ -1678,7 +1678,7 @@ test "downloads: a pull whose files finished as the server stops ends done and r
     const job = try Job.create(testing.allocator, "beamster/Finished", dest, true);
     defer job.destroy();
     job.phase = .verifying;
-    pack_update.record(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "beamster/Finished" } });
+    host_http_call.packUpdateRecord(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "beamster/Finished" } });
     lock();
     try jobs.append(gpa, job);
     unlock();
@@ -1695,7 +1695,7 @@ test "downloads: a pull whose files finished as the server stops ends done and r
     stop();
     finishJob(testing.io, job, true);
     try testing.expectEqual(Phase.done, job.phase);
-    const row = try pack_update.rowFragment(testing.io, testing.allocator, dest);
+    const row = try host_http_call.packUpdateRowFragment(testing.io, testing.allocator, dest);
     defer testing.allocator.free(row);
     try testing.expectEqualStrings("", row);
     try testing.expect(!registryBusy());
@@ -1812,7 +1812,7 @@ test "downloads: the boot's startup load refuses a folder a stopped pull left" {
     const root = rb[0..try tmp.dir.realPath(io, &rb)];
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
-    reg.load_gate = &loadGate;
+    reg.load_gate = ModelRegistry.wrapLoadGate(loadGate);
     // `--model <folder>` registers its folder whatever discovery lists.
     const pack = try std.fmt.allocPrint(testing.allocator, "{s}/beamster/Legacy", .{root});
     defer testing.allocator.free(pack);

@@ -6,7 +6,7 @@
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const arch_msl = @import("msl.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const cfg_mod = @import("dsv41_config.zig");
@@ -15,12 +15,13 @@ const kernels = @import("dsv41_kernels.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const exl3 = @import("sushi_trellis");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const tp = @import("../tp.zig");
-const prefetch_mod = @import("../expert_stream/prefetch.zig");
+const tp = @import("../tp_types.zig");
+const prefetch_mod = @import("../expert_stream_types.zig");
 const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
+const rep_stage = @import("../rep_stage.zig");
 const types = @import("dsv41_types.zig");
 const projection = @import("dsv41_projection.zig");
 const catalog = @import("../metallib_resolve_abi.zig");
@@ -46,24 +47,8 @@ fn catalogDtypeIdx(dt: catalog.Dtype) usize {
     };
 }
 
-var gate_nax_ready_cache: std.atomic.Value(u8) = .init(0);
 var engram_abl_ready_cache: [3][3]std.atomic.Value(u8) = @splat(@splat(.init(0)));
 var engram_pack_ready_cache: [3][3][2]std.atomic.Value(u8) = @splat(@splat(@splat(.init(0))));
-
-fn gateNaxMetallibReady() bool {
-    const cached = gate_nax_ready_cache.load(.acquire);
-    if (cached != 0) return cached == 2;
-    var r: catalog.Resolved = undefined;
-    const ok = catalog.resolve(
-        "dsv41_gate_logits_nax",
-        &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
-        &.{.float32},
-        &.{},
-        &r,
-    );
-    gate_nax_ready_cache.store(if (ok) 2 else 1, .release);
-    return ok;
-}
 
 fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
     const odt = catalogDtype(x_dt) orelse return false;
@@ -259,7 +244,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
         const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
-        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and gateNaxMetallibReady();
+        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and @import("../router_pf_nax.zig").metallibReady(.bfloat16);
         const logits = if (rows <= gate_rows and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
         else if (use_gate_nax)
@@ -389,7 +374,7 @@ fn traceRoutes(ctx: MoeCtx, li: usize, logits: A, r: kernels.Routes) !void {
 }
 
 fn tapRoutes(sc: *Scope, ctx: MoeCtx, li: usize, r: kernels.Routes) !void {
-    if (ctx.tap) |t| try t.routes(t.ctx, li, try sc.astype(r.idx, .int32), try sc.astype(r.wts, .float32));
+    if (ctx.tap) |t| try t.callRoutes(li, try sc.astype(r.idx, .int32), try sc.astype(r.wts, .float32));
 }
 
 /// The layer's banks for the picks `idx`: its stacked experts, or the slabs the expert stream leased (the caller
@@ -531,7 +516,7 @@ fn moeWide(sc: *Scope, ctx: MoeCtx, li: usize, h: A, r: kernels.Routes, sy: A) !
     const act = try kernels.moeAct(sc, g, u, w_sorted, c.swiglu_limit);
     if (ctx.tap) |t| {
         const global = try sc.take(try sc.reshape(try sc.astype(r.idx, .uint32), &.{ci(n)}), order, 0);
-        try t.expert_act(t.ctx, li, try sc.reshape(act, &.{ ci(n), ci(c.moe_inter) }), try sc.reshape(try sc.astype(global, .int32), &.{ ci(n), 1 }));
+        try t.callExpertAct(li, try sc.reshape(act, &.{ ci(n), ci(c.moe_inter) }), try sc.reshape(try sc.astype(global, .int32), &.{ ci(n), 1 }));
     }
     const dn = try gatherSorted(sc, act, lease.banks.down, sidx);
     const out = try kernels.moeCombine(sc, try sc.reshape(dn, &.{ ci(n), ci(dim(h, 1)) }), inv, sy, k);
@@ -640,6 +625,8 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
 fn prefillWithShared(sc: *Scope, sl: SharedLayer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes) !?A {
     const se = w_mod.sharedBank(sl.ly) orelse return null;
     const out_dt: mlx.mlx_dtype = if (sl.act == .bfloat16) .bfloat16 else .float32;
+    const rep = rep_stage.enter(.routed);
+    defer rep.end();
     const y = try exl3.rate_groups.moePrefillSharedFusedEarlyTo(sc.s, x, rb, flat, scores, k, limit, se, early, out_dt) orelse return null;
     return try sc.keep(y);
 }
@@ -838,7 +825,7 @@ pub fn pipeSubmit(pc: PipeCtx, ev: []const A, x: A) !void {
 /// Waits for every pipelined layer and for the rest queued on the stream. A failed wait still empties the ring.
 /// Returns at once with nothing in flight, so decode and verify passes pay no stream sync for it.
 pub fn pipeDrain(pc: PipeCtx) !void {
-    if (comptime builtin.is_test) if (pc.drain_fault.*) |e| return e;
+    if (comptime build_options.test_seams) if (pc.drain_fault.*) |f| return f.toError();
     if (pc.pipe.n == 0) return;
     var first: ?anyerror = null;
     while (pc.pipe.pop()) |x| w_mod.waitFree(x) catch |e| {
@@ -1395,7 +1382,7 @@ pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
     if (ctx.engram_shard) |sp| if (sp.rows_local) return error.EngramShard;
     const reshaped = try sc.reshape(rows, &.{ ci(L), -1 });
     const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
-    if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
+    if (ctx.tap) |t| try t.callInput(e.layer, .engram_in, wkv_in);
     EngramDiag.begin();
     EngramDiag.fence("inputs x", L, x);
     EngramDiag.fence("inputs rows", L, wkv_in);

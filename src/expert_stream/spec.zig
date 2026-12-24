@@ -10,7 +10,7 @@ const fill_marks = @import("../fill_marks.zig");
 const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
-const quant = @import("../expert_quant.zig");
+const quant = @import("../expert_store.zig");
 const plan_mod = @import("../expert_plan.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
@@ -215,6 +215,14 @@ pub fn SpecFor(comptime Engine: type) type {
                 try target.refreshSpec(self.allocator, self.s, self.layerBias(li));
                 _ = layer;
             }
+            if (self.geometry.drop) |d| if (self.geometry.experts > 0) {
+                for (0..d.rows.len) |r| {
+                    const li: u16 = d.first_layer + @as(u16, @intCast(r));
+                    for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
+                        _ = try dropMask(self, li, dt);
+                    }
+                }
+            };
         }
 
         /// The layer `specRoute` maps: an active layer of a quantized store, not rate-grouped, its slabs all there.
@@ -415,18 +423,40 @@ pub fn SpecFor(comptime Engine: type) type {
             return .{ .map = layer.resident_map, .bank = &layer.grouped.?.cache_ragged };
         }
 
+        const drop_mask_slots: usize = 3;
+
+        pub fn dropMaskSlot(dtype: mlx.mlx_dtype) ?usize {
+            return switch (dtype) {
+                .float32 => 0,
+                .bfloat16 => 1,
+                .float16 => 2,
+                else => null,
+            };
+        }
+
         /// `0` for a kept expert and `-inf` for a dropped one, in the router logits' `dtype`, for a router that picks by
         /// softmax and renormalizes over its picks: added to the logits, the kept picks and their weights stay the
-        /// unmasked ones. Null where layer `layer` drops nothing (no drop, or a layer the list does not cover).
+        /// unmasked ones. Caches one row per `(layer, dtype)` so wide prefill (`float32`) and decode (`bfloat16`/`float16`)
+        /// never reallocate, sync-thrash, or escape a D97 arena. Null where layer `layer` drops nothing.
         pub fn dropMask(self: *Engine, layer: u16, dtype: mlx.mlx_dtype) !?mlx.mlx_array {
             const d = self.geometry.drop orelse return null;
             if (layer < d.first_layer or layer - d.first_layer >= d.rows.len) return null;
+            const slot = dropMaskSlot(dtype) orelse return error.TensorDtype;
             const row = layer - d.first_layer;
             if (self.drop_masks.len == 0) {
-                self.drop_masks = try self.allocator.alloc(mlx.mlx_array, d.rows.len);
+                if (mlx.engine.planActive()) return error.PlanEscape;
+                self.drop_masks = try self.allocator.alloc(mlx.mlx_array, d.rows.len * drop_mask_slots);
                 @memset(self.drop_masks, .{ .ctx = null });
             }
-            if (self.drop_masks[row].ctx == null) {
+            const base = row * drop_mask_slots;
+            const idx = base + slot;
+            if (self.drop_masks[idx].ctx == null) {
+                if (mlx.engine.planActive()) {
+                    for (self.drop_masks[base .. base + drop_mask_slots]) |alt| {
+                        if (alt.ctx != null) return alt;
+                    }
+                    return error.PlanEscape;
+                }
                 const experts = self.geometry.experts;
                 var mask: [expert_usage.max_experts]f32 = undefined;
                 for (mask[0..experts], 0..) |*v, e| v.* = if (d.isDropped(layer, e)) -std.math.inf(f32) else 0;
@@ -436,9 +466,9 @@ pub fn SpecFor(comptime Engine: type) type {
                 errdefer _ = mlx.mlx_array_free(typed);
                 try mlx.check(mlx.mlx_astype(&typed, f, dtype, self.s));
                 try mlx.check(mlx.mlx_array_eval(typed));
-                self.drop_masks[row] = typed;
+                self.drop_masks[idx] = typed;
             }
-            return self.drop_masks[row];
+            return self.drop_masks[idx];
         }
 
         /// Whether `--drop-expert` left this layer's expert unloaded: it has no slot and no bytes are ever read for it.

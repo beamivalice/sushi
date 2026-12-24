@@ -12,49 +12,15 @@ const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const log = @import("log.zig");
+const abi = @import("text_chat_abi.zig");
 
-pub const ToolBeat = struct {
-    beat: tool_progress.Beat,
-    opened: tool_progress.Opened,
-};
+pub const ToolBeat = abi.StreamToolBeat;
 
-pub const Event = union(enum) {
-    reasoning_delta: []const u8,
-    reasoning_close,
-    budget_exhausted,
-    content_delta: []const u8,
-    tool_beat: ToolBeat,
-};
+pub const Event = abi.StreamEvent;
 
-pub const Config = struct {
-    reading: reply_tags.Reading,
-    prompt_opened_think: bool,
-    enable_thinking: bool = false,
-    surface_budget: i32 = -1,
-    constrained_proto: ?*const rp_mod.Protocol = null,
-    has_tools: bool = false,
-    live_tool_gate: bool = true,
-    tools_json: ?[]const u8 = null,
-    allow_parallel_tools: bool = true,
-    dialect: ?tool_syntax.Dialect = null,
-    tool_progress_policy: tool_progress.Policy = .{},
-    stop_sequences: []const []const u8 = &.{},
-    capture_raw_text: bool = false,
-    capture_delivered_reasoning: bool = false,
-};
+pub const Config = abi.StreamConfig;
 
-pub const GatedSettlement = struct {
-    settled: ?reply_mod.Settled = null,
-    finish_reason: []const u8,
-    /// Borrowed view into the owning `ReplyStream`'s internal event buffers (`events.items` / `event_bytes.items`);
-    /// valid until the next mutating `ReplyStream` call (`pushChunk`, `onKeepalive`, `drainTail`, `settleGated`) or
-    /// `ReplyStream.deinit`. `GatedSettlement.deinit` only frees `settled`.
-    events: []const Event,
-
-    pub fn deinit(self: *GatedSettlement, allocator: std.mem.Allocator) void {
-        if (self.settled) |s| s.deinit(allocator);
-    }
-};
+pub const GatedSettlement = abi.GatedSettlement;
 
 const Span = struct { off: usize, len: usize };
 
@@ -2780,4 +2746,28 @@ test "bracket call token: stream holds every split of the call token and release
     var scan: think_tags.ToolHoldScan = .{ .reading = .call_token };
     for (1..marked.len + 1) |end| try testing.expect(think_tags.streamShouldBufferForToolsScan(marked[0..end], &scan));
     try testing.expect(!think_tags.streamShouldBufferForTools(.call_token, "say [TOOL_CALLS]"));
+}
+
+test "text_chat seam: disabled cache puts no-op safely and ReplyStream frees box with creating allocator" {
+    const tc = @import("text_chat.zig");
+    const a = testing.allocator;
+
+    // Putting into disabled segment/prompt caches must not panic on null unwrap.
+    var tok = tc.tokenizer.Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    try tok.segmentCachePut("hello", &.{ 1, 2 });
+    try tok.promptTokCachePut(42, "hello", &.{ 1, 2 });
+    try testing.expectEqual(@as(usize, 0), tok.segmentCacheBytes());
+    try testing.expectEqual(@as(usize, 0), tok.promptTokCacheBytes());
+
+    // ReplyStream created with allocator A and deinitialized with allocator B must not mismatch-free the box.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var stream = try tc.reply_stream.ReplyStream.init(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .capture_raw_text = true,
+    });
+    _ = try stream.pushChunk(arena.allocator(), null, "hi", false);
+    stream.deinit(arena.allocator());
 }

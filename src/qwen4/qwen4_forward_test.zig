@@ -11,7 +11,7 @@ const trunk_mod = @import("../trunk.zig");
 const layer_weights = @import("../layer_weights.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
 const expert_plan = @import("../expert_plan.zig");
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_stream_mod = @import("../expert_stream_types.zig");
 const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const expert_quant_mod = @import("../expert_quant.zig");
 const imatrix_capture = @import("../imatrix.zig");
@@ -725,9 +725,9 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     xfm.cells = .{};
     xfm.spec = .{};
     xfm.spec_capture_ssm = false;
-    const prev_st = qwen4_common.qwen4_standin_override;
-    qwen4_common.qwen4_standin_override = .{ .moe_shared = true };
-    defer qwen4_common.qwen4_standin_override = prev_st;
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    qwen4_common.shared().qwen4_standin_override = .{ .moe_shared = true };
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
     const tr = mlx.mlx_array_new_data(stacked_t.ptr, &[_]c_int{ @intCast(E), 8, 8, 64 }, 4, .uint16);
     defer _ = mlx.mlx_array_free(tr);
     const suh = mlx.mlx_array_new_data(stacked_suh.ptr, &[_]c_int{ @intCast(E), @intCast(dim) }, 2, .float16);
@@ -823,9 +823,9 @@ test "exl3 MoE prefill chunks return live mlx bytes to baseline" {
     defer arena.deinit();
     var h = try TrellisMoeHarness.init(arena.allocator(), s, expert_trellis_kernels.DECODE_ROWS_MAX * 2, 53);
     defer h.deinit();
-    const prev_st = qwen4_common.qwen4_standin_override;
-    qwen4_common.qwen4_standin_override = .{};
-    defer qwen4_common.qwen4_standin_override = prev_st;
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    qwen4_common.shared().qwen4_standin_override = .{};
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
     const chunk = struct {
         fn run(hh: *TrellisMoeHarness) !void {
             const y = try hh.xfm.moeMLP(hh.x, &hh.mw);
@@ -858,9 +858,9 @@ test "exl3 MoE taps the layer's input rows and routing for a calibration capture
     const rows: usize = 6;
     var h = try TrellisMoeHarness.init(arena.allocator(), s, rows, 61);
     defer h.deinit();
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
     const col = try imatrix_capture.Collector.init(t.allocator, s, "/dev/null", 1, TrellisMoeHarness.E, @import("qwen4_kld.zig").imatrix_naming);
     defer col.deinit();
     col.armRows(0);
@@ -902,12 +902,12 @@ test "exl3 MoE answers the shared-expert standin with the routed sum" {
     defer arena.deinit();
     var h = try TrellisMoeHarness.init(arena.allocator(), s, expert_trellis_kernels.DECODE_ROWS_MAX * 2, 59);
     defer h.deinit();
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
     const routed = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, true, null, null);
     defer _ = mlx.mlx_array_free(routed);
-    qwen4_common.qwen4_standin_override = .{ .moe_shared = true };
+    qwen4_common.shared().qwen4_standin_override = .{ .moe_shared = true };
     const got = try h.xfm.moeMLP(h.x, &h.mw);
     defer _ = mlx.mlx_array_free(got);
     var c_r = mlx.mlx_array_new();
@@ -933,9 +933,9 @@ test "exl3 loop LoRA MoE: a router + shared-expert LoRA wide prefill keeps the p
     // once read as joined verify rows: every one of a 4096-row chunk's rows took the one-row decode kernel.
     const t = std.testing;
     try mlx.requireGpu();
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1004,9 +1004,9 @@ test "exl3 resident decode folds the shared-expert gate tail into the finish red
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
     for ([_]u64{ 71, 72, 73 }) |seed| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -1043,9 +1043,9 @@ test "exl3 MoE given its route folds the shared-expert gate tail as when it rout
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
     for ([_]usize{ 1, 7 }) |rows| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -1163,9 +1163,9 @@ test "qwen4 elementwise tails run as one engine kernel each and give MLX's bytes
 test "exl3 MoE on the engine past one row adds the shared expert's gated tail as one kernel, with MLX's bytes" {
     const t = std.testing;
     try mlx.requireGpu();
-    const prev_st = qwen4_common.qwen4_standin_override;
-    defer qwen4_common.qwen4_standin_override = prev_st;
-    qwen4_common.qwen4_standin_override = .{};
+    const prev_st = qwen4_common.shared().qwen4_standin_override;
+    defer qwen4_common.shared().qwen4_standin_override = prev_st;
+    qwen4_common.shared().qwen4_standin_override = .{};
     const gpu = mlx.gpuStream();
     for ([_]usize{ 7, 64 }) |rows| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1238,8 +1238,8 @@ test "qwen4 PLE spec capture follows the verify flag, streamed or not" {
 test "moe decode dispatch: rows vs sorted vs gatherQmv" {
     moe_gqmv.moe_rows_fused_override = true;
     defer moe_gqmv.moe_rows_fused_override = null;
-    qwen4_common.qwen4_standin_override = .{};
-    defer qwen4_common.qwen4_standin_override = null;
+    qwen4_common.shared().qwen4_standin_override = .{};
+    defer qwen4_common.shared().qwen4_standin_override = null;
     const K: c_int = 10;
     var b: c_int = 2;
     while (b <= 8) : (b += 1) {
@@ -1252,11 +1252,11 @@ test "moe decode dispatch: rows vs sorted vs gatherQmv" {
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(8, 3, K));
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(1, 17, K));
     try std.testing.expectEqual(MoeDecodeDispatchArm.gather_qmv, moeDecodeDispatchArm(1, 1, K));
-    qwen4_common.qwen4_standin_override = .{ .moe_gateup = true };
+    qwen4_common.shared().qwen4_standin_override = .{ .moe_gateup = true };
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 1, K));
-    qwen4_common.qwen4_standin_override = .{ .moe_down = true };
+    qwen4_common.shared().qwen4_standin_override = .{ .moe_down = true };
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 1, K));
-    qwen4_common.qwen4_standin_override = .{};
+    qwen4_common.shared().qwen4_standin_override = .{};
 }
 
 test "ropeAtPositions YaRN: cos/sin carry mscale on the rotated slice" {
@@ -2144,9 +2144,9 @@ test "sdpa force_fused: hd-256 causal blocks the gate admits match the unforced 
 
 test "qwen4 MTP head KV stays dense under the engine-default trunk scheme unless opted in" {
     const t = std.testing;
-    const saved = Trunk.mtp_head_kv_quant_override;
-    defer Trunk.mtp_head_kv_quant_override = saved;
-    Trunk.mtp_head_kv_quant_override = false;
+    const saved = Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer Trunk.mtpHeadKvQuantOverridePtr().* = saved;
+    Trunk.mtpHeadKvQuantOverridePtr().* = false;
     var xfm = testTrunk("qwen4_exp");
     xfm.config.num_hidden_layers = 4;
     xfm.config.head_dim = 64;
@@ -2161,7 +2161,7 @@ test "qwen4 MTP head KV stays dense under the engine-default trunk scheme unless
     try t.expect(trunk.isQuant());
     try qwen4MtpApplyKvQuant(&xfm, trunk);
     try t.expectEqual(kv_quant.Scheme.off, qwen4_state.ofConst(&xfm).mtp.?.cache.config.scheme);
-    Trunk.mtp_head_kv_quant_override = true;
+    Trunk.mtpHeadKvQuantOverridePtr().* = true;
     try qwen4MtpApplyKvQuant(&xfm, trunk);
     try t.expectEqual(trunk.scheme, qwen4_state.ofConst(&xfm).mtp.?.cache.config.scheme);
     try t.expectEqual(trunk.bits, qwen4_state.ofConst(&xfm).mtp.?.cache.config.bits);
@@ -2336,8 +2336,8 @@ fn ladderAffine(rig: *Qwen4LadderRig, r: std.Random, rows: c_int, cols: c_int) !
 
 test "qwen4 forward: the layer dispatch resolves an affine projection once, in the weights it stores" {
     try mlx.requireGpu();
-    qwen4_common.qwen4_standin_override = .{ .gdn = true, .mlp = true, .hc = true };
-    defer qwen4_common.qwen4_standin_override = null;
+    qwen4_common.shared().qwen4_standin_override = .{ .gdn = true, .mlp = true, .hc = true };
+    defer qwen4_common.shared().qwen4_standin_override = null;
     var rig: Qwen4LadderRig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -2399,8 +2399,8 @@ test "qwen4 decode ladder: stride resolution keeps an explicit off and leaves ot
 
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride engages bit-identically" {
     try mlx.requireGpu();
-    qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
-    defer qwen4_common.qwen4_standin_override = null;
+    qwen4_common.shared().qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer qwen4_common.shared().qwen4_standin_override = null;
     var rig: Qwen4LadderRig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -2432,8 +2432,8 @@ test "qwen4 decode ladder: serial decode keeps the default off; an explicit stri
 
 test "qwen4 decode ladder: batched N=2 decode matches off bit-identically in logits and per-slot history" {
     try mlx.requireGpu();
-    qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
-    defer qwen4_common.qwen4_standin_override = null;
+    qwen4_common.shared().qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer qwen4_common.shared().qwen4_standin_override = null;
     var rig: Qwen4LadderRig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -2474,25 +2474,26 @@ test "qwen4 decode ladder: batched N=2 decode matches off bit-identically in log
 }
 
 test "qwen4 attention profiler: off and narrow widths stay idle, reset clears forward totals" {
-    const saved_on = Qwen4AttnProf.on;
-    defer Qwen4AttnProf.on = saved_on;
+    const st = qwen4_common.shared();
+    const saved_on = st.attn_prof_on;
+    defer st.attn_prof_on = saved_on;
     defer Qwen4AttnProf.reset();
     Qwen4AttnProf.reset();
-    Qwen4AttnProf.on = false;
+    st.attn_prof_on = false;
     try std.testing.expect(!Qwen4AttnProf.begin(.{ .ctx = null }, 8192));
-    Qwen4AttnProf.on = true;
+    st.attn_prof_on = true;
     for ([_]c_int{ 1, 2, 15, 16 }) |width| {
         try std.testing.expect(!Qwen4AttnProf.begin(.{ .ctx = null }, width));
     }
-    try std.testing.expectEqual(@as(u32, 0), Qwen4AttnProf.layers);
+    try std.testing.expectEqual(@as(u32, 0), st.attn_prof_layers);
     try std.testing.expect(Qwen4AttnProf.begin(.{ .ctx = null }, 17));
-    try std.testing.expect(Qwen4AttnProf.active);
-    try std.testing.expectEqual(@as(u32, 1), Qwen4AttnProf.layers);
-    Qwen4AttnProf.ns = .{ 1, 2, 3, 4 };
+    try std.testing.expect(st.attn_prof_active);
+    try std.testing.expectEqual(@as(u32, 1), st.attn_prof_layers);
+    st.attn_prof_ns = .{ 1, 2, 3, 4 };
     Qwen4AttnProf.reset();
-    try std.testing.expect(!Qwen4AttnProf.active);
-    try std.testing.expectEqual(@as(u32, 0), Qwen4AttnProf.layers);
-    try std.testing.expectEqual([_]u64{ 0, 0, 0, 0 }, Qwen4AttnProf.ns);
+    try std.testing.expect(!st.attn_prof_active);
+    try std.testing.expectEqual(@as(u32, 0), st.attn_prof_layers);
+    try std.testing.expectEqual([_]u64{ 0, 0, 0, 0 }, st.attn_prof_ns);
 }
 
 test "streamed deferred verification crosses only GDN MoE layers without PLE" {
@@ -3154,17 +3155,17 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
 
     const saved_affine = affine_int8.shared().override;
     const saved_fp8 = fp8_int8.shared().block_override;
-    const saved_standin = qwen4_common.qwen4_standin_override;
+    const saved_standin = qwen4_common.shared().qwen4_standin_override;
     const saved_tap = trunk_mod.shared().linear_tap;
-    const saved_trace = qwen4_common.qwen4_trace;
+    const saved_trace = qwen4_common.shared().qwen4_trace;
     defer {
         affine_int8.shared().override = saved_affine;
         fp8_int8.shared().block_override = saved_fp8;
-        qwen4_common.qwen4_standin_override = saved_standin;
+        qwen4_common.shared().qwen4_standin_override = saved_standin;
         trunk_mod.shared().linear_tap = saved_tap;
-        qwen4_common.qwen4_trace = saved_trace;
+        qwen4_common.shared().qwen4_trace = saved_trace;
     }
-    qwen4_common.qwen4_standin_override = .{};
+    qwen4_common.shared().qwen4_standin_override = .{};
 
     const Arm = struct { fp8: bool };
     const arms = [_]Arm{
@@ -3577,7 +3578,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             {
                 var tap_hits: u64 = 0;
                 const TapFn = struct {
-                    fn record(ctx_ptr: *anyopaque, _: mlx.mlx_array, _: mlx.mlx_array) void {
+                    fn record(ctx_ptr: *anyopaque, _: mlx.mlx_array, _: mlx.mlx_array) callconv(.c) void {
                         const hits: *u64 = @ptrCast(@alignCast(ctx_ptr));
                         hits.* += 1;
                     }
@@ -3608,8 +3609,8 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             {
                 var tr: qwen4_common.Qwen4Trace = .{};
                 defer tr.deinit();
-                qwen4_common.qwen4_trace = &tr;
-                defer qwen4_common.qwen4_trace = null;
+                qwen4_common.shared().qwen4_trace = &tr;
+                defer qwen4_common.shared().qwen4_trace = null;
                 layers[1].attn.full.idx_qk = saved_idx_lin;
                 const tr_slot = try Qwen4TestSlot.init(testing.allocator, 2);
                 defer tr_slot.deinit(testing.allocator);
@@ -3736,8 +3737,8 @@ test "packed prefill: three prompts forward jointly identical (logits, hiddens, 
     try mlx.requireGpu();
     // The stand-in override silences HC/GDN/attn/mlp sub-kernels exactly as the ladder tests do; both arms run the
     // same composed chain, so the packed concat/slice discipline is what the equality pins.
-    qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
-    defer qwen4_common.qwen4_standin_override = null;
+    qwen4_common.shared().qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer qwen4_common.shared().qwen4_standin_override = null;
     const alloc = testing.allocator;
     const prompts = [_][]const i32{ &.{ 5, 17, 42, 9, 3 }, &.{ 11, 4, 19, 60 }, &.{ 2, 7, 13, 21, 8, 33 } };
     for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |model_type| {
@@ -3920,9 +3921,9 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
 
     {
         const gather = @import("qwen4_qsa_gather.zig");
-        const saved = gather.qsa_gather_override;
-        defer gather.qsa_gather_override = saved;
-        gather.qsa_gather_override = false;
+        const saved = gather.qsaGatherOverridePtr().*;
+        defer gather.qsaGatherOverridePtr().* = saved;
+        gather.qsaGatherOverridePtr().* = false;
         try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));
         try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &no_idx, 1));
         try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));
@@ -3980,8 +3981,8 @@ fn checkProjectedSlots(indexed: bool) !void {
     try rig.init();
     defer rig.deinit();
 
-    const was_sealed = core.sealed;
-    defer core.sealed = was_sealed;
+    const was_sealed = core.testPtrs().sealed.*;
+    defer core.testPtrs().sealed.* = was_sealed;
     const prev_override = qwen4_qsa_attn.qsa_batched_slots_override;
     qwen4_qsa_attn.qsa_batched_slots_override = true;
     defer qwen4_qsa_attn.qsa_batched_slots_override = prev_override;
@@ -4023,7 +4024,7 @@ fn checkProjectedSlots(indexed: bool) !void {
     const kv_cfg: KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
     attn_kernels.forgetQsaGrants();
     defer attn_kernels.forgetQsaGrants();
-    core.sealed = false;
+    core.testPtrs().sealed.* = false;
     const builds = attn_kernels.qsa_attn_cfgs.builds;
     try qwen4_qsa_attn.settleQsaAttnWidth(es, &xfm.config, kv_cfg);
     try testing.expectEqual(builds, attn_kernels.qsa_attn_cfgs.builds);
@@ -4048,7 +4049,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         defer _ = mlx.mlx_array_free(stacked);
         var views = [_]trunk_mod.DenseKVView{ view, view };
         const late = mlx.engine.latePipelines();
-        core.sealed = true;
+        core.testPtrs().sealed.* = true;
         const verify = (try qwen4_qsa_attn.qsaDenseAttnWith(es, q, &view, 0.0625, false)) orelse return error.SplitKDeclined;
         defer _ = mlx.mlx_array_free(verify);
         var arms: [2]qwen4_qsa_state.QsaArm = @splat(.verify_gather);
@@ -4059,7 +4060,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         for (arms) |arm| try testing.expectEqual(qwen4_qsa_state.QsaArm.mask, arm);
         try mlx.check(mlx.mlx_array_eval(batch));
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         const want = try Trunk.concatAxis0(es, &.{ verify, verify });
         defer _ = mlx.mlx_array_free(want);
         try qkvExpectBitsEqual(es, want, batch);
@@ -4208,7 +4209,7 @@ fn checkProjectedSlots(indexed: bool) !void {
 
     const cases: []const Case = if (indexed) &(dense_cases ++ sparse_cases) else &dense_cases;
     for (cases) |tc| {
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         var pairs: [8]SlotPair = undefined;
         var inited: usize = 0;
         defer for (pairs[0..inited]) |*p| p.deinit();
@@ -4267,7 +4268,7 @@ fn checkProjectedSlots(indexed: bool) !void {
             };
             const disp_before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
             const late_before = mlx.engine.latePipelines();
-            if (tc.check_sealed) core.sealed = true;
+            if (tc.check_sealed) core.testPtrs().sealed.* = true;
             try qwen4_attn.qwen4AttnProjectedSubBatched(
                 xfm,
                 ctxs_b[0..tc.n],
@@ -4283,7 +4284,7 @@ fn checkProjectedSlots(indexed: bool) !void {
             );
             if (tc.check_sealed) {
                 try testing.expectEqual(late_before, mlx.engine.latePipelines());
-                core.sealed = false;
+                core.testPtrs().sealed.* = false;
             }
             try testing.expectEqual(disp_before + tc.want_slots_dispatches, qwen4_qsa_attn.qsa_batched_slots_dispatches);
             try testing.expectEqual(sentinel_cap, xfm.spec_capture_ssm);
@@ -4320,7 +4321,7 @@ fn checkProjectedSlots(indexed: bool) !void {
     // Partial-failure errdefer cleanup: sub-batch {0,1} (widths 2,2) succeeds and fills out_flat[0..2],
     // then singleton slot 2 (offset 4, width 1) fails because projections only has 4 rows.
     {
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         var pairs: [3]SlotPair = undefined;
         var inited: usize = 0;
         defer for (pairs[0..inited]) |*p| p.deinit();

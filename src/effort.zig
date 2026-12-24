@@ -16,7 +16,7 @@ pub const SharedState = struct {
     store_lock: std.atomic.Mutex = .unlocked,
     store: [all_families.len]Edits = @splat(.{}),
 };
-pub const state_cell = shared_cell.SharedOwned(.host, SharedState, "effort_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.text_chat, SharedState, "effort_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -44,7 +44,6 @@ pub const Family = enum {
     qwen4_exp,
     qwen4_moe,
     deepseek_v41,
-    step5_vl,
     mistral5,
 
     pub fn of(model_type: []const u8) ?Family {
@@ -61,10 +60,18 @@ pub const Family = enum {
         };
     }
 
-    pub fn spec(f: Family) *const Spec {
+    pub fn trySpec(f: Family) ?*const Spec {
         return switch (f) {
-            inline else => |c| arch_chat.tableSpec(@tagName(c)) orelse unreachable,
+            inline else => |c| arch_chat.tableSpec(@tagName(c)),
         };
+    }
+
+    pub fn registered(f: Family) bool {
+        return f.trySpec() != null;
+    }
+
+    pub fn spec(f: Family) *const Spec {
+        return f.trySpec() orelse unreachable;
     }
 
     /// Its template has a thinking-off switch.
@@ -112,16 +119,44 @@ pub const Row = effort_types.Row;
 pub const Table = effort_types.Table;
 pub const Arms = effort_types.Arms;
 
+/// Whether `f`'s arch chat face is registered at runtime (guards `-Dunits=true -Darchs=<subset>`
+/// where arch-independent units compile with all `families` enabled at comptime, but only linked
+/// archs register their `ChatVTable` at startup).
+pub fn isRegistered(f: Family) bool {
+    return f.registered();
+}
+
 /// A family's engine-own table (its arch's). Its built-in folds are served at a near word, with a notice.
 pub fn builtin(f: Family) Table {
     return f.spec().table;
 }
 
+/// Families whose arch `ChatVTable` is registered at runtime (matches `families` in full builds,
+/// and the `-Darchs=<subset>` slice in subset `-Dunits=true` builds where `text_chat.o` compiles arch-free).
+pub fn activeFamilies(buf: *[family_count]Family) []const Family {
+    var n: usize = 0;
+    for (families) |f| {
+        if (f.registered()) {
+            buf[n] = f;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
 fn builtinArms() *const [all_families.len]Arms {
     const st = shared();
     if (!st.builtin_arms_ready.load(.acquire)) {
-        for (families) |f| st.builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
-        st.builtin_arms_ready.store(true, .release);
+        lockStore();
+        defer st.store_lock.unlock();
+        if (!st.builtin_arms_ready.load(.monotonic)) {
+            for (families) |f| {
+                if (f.trySpec()) |s| {
+                    st.builtin_arms_buf[@backingInt(f)] = s.table.offeredArms();
+                }
+            }
+            st.builtin_arms_ready.store(true, .release);
+        }
     }
     return &st.builtin_arms_buf;
 }
@@ -606,7 +641,6 @@ test "effort table: each family's template takes only its own values, on save an
         .{ .f = .qwen4_exp, .body = "{\"high\":{\"sends\":\"high\"}}", .field = "sends" },
         .{ .f = .qwen4_exp, .body = "{\"low\":{\"sends\":62}}", .field = "sends" },
         .{ .f = .qwen4_moe, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
-        .{ .f = .step5_vl, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .mistral5, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
         .{ .f = .mistral5, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":0}}", .field = "sends" },
@@ -652,7 +686,7 @@ test "effort table: a load keeps the good fields of a row beside a bad one" {
 }
 
 test "effort table: the default word must be offered; a load that breaks it drops the edit that did" {
-    if (!Family.qwen4_exp.built() or !Family.step5_vl.built() or !Family.deepseek_v41.built()) return;
+    if (!Family.qwen4_exp.built() or !Family.mistral5.built() or !Family.deepseek_v41.built()) return;
     var e: Edits = .{};
     e.rows[rowIndex(.medium).?].offered = false;
     try testing.expectEqualStrings("default", checkTable(merge(.qwen4_exp, e)).?.key);
@@ -664,8 +698,8 @@ test "effort table: the default word must be offered; a load that breaks it drop
     d.rows[rowIndex(.high).?].offered = true;
     try testing.expect(checkTable(merge(.qwen4_exp, d)) == null);
     try testing.expectEqual(@as(?Effort, .high), servable(.qwen4_exp, d).default);
-    // Step-5 offers no off, so off can never be its default.
-    try testing.expect(checkTable(merge(.step5_vl, .{ .default = .off })) != null);
+    // Mistral 5 offers no off, so off can never be its default.
+    try testing.expect(checkTable(merge(.mistral5, .{ .default = .off })) != null);
     try testing.expect(checkTable(merge(.deepseek_v41, .{ .default = .off })) == null);
     // An unoffered non-off row with `sends == .none` (e.g. Mistral 5 medium/xhigh) must not be offered without a value.
     if (Family.mistral5.built()) {
@@ -704,14 +738,14 @@ test "effort table: the file keeps only the fields that differ from the built-in
 }
 
 test "effort table: a published table reaches the next lookup, and a reset brings the built-in one back" {
-    if (!Family.step5_vl.built()) return;
-    defer publish(.step5_vl, .{});
+    if (!Family.mistral5.built()) return;
+    defer publish(.mistral5, .{});
     var e: Edits = .{};
     e.rows[rowIndex(.low).?].cap = @as(?i32, 64);
-    publish(.step5_vl, e);
-    try testing.expectEqual(@as(?i32, 64), findEffortArm(servedArms("step5_vl").?.slice(), .low).?.budget);
-    publish(.step5_vl, .{});
-    try testing.expectEqual(@as(?i32, null), findEffortArm(servedArms("step5_vl").?.slice(), .low).?.budget);
+    publish(.mistral5, e);
+    try testing.expectEqual(@as(?i32, 64), findEffortArm(servedArms("mistral5").?.slice(), .low).?.budget);
+    publish(.mistral5, .{});
+    try testing.expectEqual(@as(?i32, null), findEffortArm(servedArms("mistral5").?.slice(), .low).?.budget);
 }
 
 test "effort table: --think picks its word from the served table" {
@@ -776,7 +810,6 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "qwen4_exp", .arms = "off low:cap2048:=low medium:cap8192:=medium high:->xhigh xhigh:=xhigh max:->xhigh ", .section = "qwen4_exp" },
         .{ .model_type = "qwen4_moe", .arms = "off low:=low medium:->high high:=high xhigh:=xhigh max:->xhigh ", .section = "qwen4_moe" },
         .{ .model_type = "deepseek_v41", .arms = "off low:=50 medium:=62 high:=75 xhigh:=87 max:=100 ", .section = "deepseek_v41" },
-        .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:=xhigh max:=max ", .section = "step5_vl" },
         .{ .model_type = "mistral5", .arms = "low:=low high:=high max:=max ", .section = "mistral5" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
@@ -796,7 +829,7 @@ test "every served model type offers the effort arms it always did" {
 }
 
 test "effort table: all_built is true when all served arches are built" {
-    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("step5")) {
+    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("mistral5")) {
         try testing.expect(all_built);
     }
 }
@@ -825,5 +858,110 @@ test "effort.servable guarantees checkTable passes for fold rows and sends=.none
                 try testing.expectEqual(@as(?Problem, null), checkTable(merge(f, servable(f, e2))));
             }
         }
+    }
+}
+
+test "effort: unregistered arch family under -Dunits -Darchs subset does not panic in builtinArms" {
+    const chat_vtable = @import("arch/chat_vtable.zig");
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "mistral5")) return;
+    chat_vtable.ensureRegistered();
+    const tbl = chat_vtable.table_cell.get();
+    const saved_entries = tbl.entries;
+    const saved_ordered = tbl.ordered;
+    const saved_count = tbl.count;
+    const st = shared();
+    const saved_ready = st.builtin_arms_ready.load(.acquire);
+    const saved_buf = st.builtin_arms_buf;
+    defer {
+        tbl.entries = saved_entries;
+        tbl.ordered = saved_ordered;
+        tbl.count = saved_count;
+        st.builtin_arms_buf = saved_buf;
+        st.builtin_arms_ready.store(saved_ready, .release);
+    }
+
+    // Drop qwen4 from the runtime chat_vtable (simulating `-Dunits=true -Darchs=mistral5`).
+    const qwen_idx = @intFromEnum(@field(arch_meta.Tag, "qwen4"));
+    tbl.entries[qwen_idx] = null;
+    var n: usize = 0;
+    for (tbl.entries) |opt| {
+        if (opt) |vt| {
+            tbl.ordered[n] = vt;
+            n += 1;
+        }
+    }
+    tbl.count = n;
+    st.builtin_arms_ready.store(false, .release);
+
+    // Calling effortArms for a registered arch must not panic on unregistered families.
+    try testing.expect(!isRegistered(.qwen4_exp));
+    try testing.expect(!isRegistered(.qwen4_moe));
+    try testing.expect(isRegistered(.mistral5));
+    const arms = effortArms("mistral5") orelse return error.TestUnexpectedResult;
+    try testing.expect(arms.len > 0);
+    try testing.expect(effortArms("qwen4_exp") == null);
+}
+
+test "effort.builtinArms skips unregistered arch families under subset vtable registration" {
+    const chat_vtable = @import("arch/chat_vtable.zig");
+    chat_vtable.ensureRegistered();
+    const tbl = chat_vtable.table_cell.get();
+    if (tbl.count < 2) return;
+
+    const saved_tbl = tbl.*;
+    const saved_ready = shared().builtin_arms_ready.load(.acquire);
+    const saved_buf = shared().builtin_arms_buf;
+    defer {
+        tbl.* = saved_tbl;
+        shared().builtin_arms_buf = saved_buf;
+        shared().builtin_arms_ready.store(saved_ready, .release);
+    }
+
+    // Simulate `-Dunits=true -Darchs=<subset>`: only the first registered arch's ChatVTable is active,
+    // while `effort.families` still contains every family compiled into arch-free `text_chat.o`.
+    const kept_vt = saved_tbl.ordered[0];
+    tbl.entries = @splat(null);
+    tbl.entries[@intFromEnum(kept_vt.tag)] = kept_vt;
+    tbl.ordered[0] = kept_vt;
+    tbl.count = 1;
+    shared().builtin_arms_buf = @splat(.{});
+    shared().builtin_arms_ready.store(false, .release);
+
+    const model_type = arch_meta.modelTypesOfTag(kept_vt.tag)[0];
+    const arms = effortArms(model_type) orelse return error.ExpectedEffortArms;
+    try testing.expect(arms.len > 0);
+}
+
+test "effort.builtinArms initializes cleanly under concurrent readers" {
+    if (families.len == 0) return;
+    const saved_ready = shared().builtin_arms_ready.load(.acquire);
+    const saved_buf = shared().builtin_arms_buf;
+    defer {
+        shared().builtin_arms_buf = saved_buf;
+        shared().builtin_arms_ready.store(saved_ready, .release);
+    }
+
+    const model_type = @tagName(families[0]);
+    const want = effortArms(model_type) orelse return;
+    const expected_len = want.len;
+
+    const Worker = struct {
+        fn run(mt: []const u8, exp_len: usize, ok: *std.atomic.Value(bool)) void {
+            const got = effortArms(mt) orelse {
+                ok.store(false, .release);
+                return;
+            };
+            if (got.len != exp_len) ok.store(false, .release);
+        }
+    };
+
+    for (0..8) |_| {
+        shared().builtin_arms_buf = @splat(.{});
+        shared().builtin_arms_ready.store(false, .release);
+        var ok = std.atomic.Value(bool).init(true);
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ model_type, expected_len, &ok });
+        for (&threads) |*t| t.join();
+        try testing.expect(ok.load(.acquire));
     }
 }

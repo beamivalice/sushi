@@ -4,7 +4,7 @@ const arch_config = @import("../arch/config.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../tensor.zig");
 const expert_plan = @import("../expert_plan.zig");
-const stream = @import("../expert_stream.zig");
+const stream = @import("../expert_stream_types.zig");
 const expert_cache = @import("../expert_stream/cache.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const model = @import("dsv41_model.zig");
@@ -599,7 +599,9 @@ const SelLayer = struct {
     }
 };
 
-fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !bool {
+const LayerFlip = enum { none, route, attn };
+
+fn layerFlipKind(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !LayerFlip {
     var cand_a = try SelLayer.load(sc, a, "cand", li);
     defer if (cand_a) |*x| x.deinit();
     var cand_b = if (cand_a != null) (try SelLayer.load(sc, b, "cand", li)) orelse return error.TraceMissing else null;
@@ -612,7 +614,8 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
     defer ra.deinit();
     var rb = try RouteLayer.load(sc, m, li, b);
     defer rb.deinit();
-    var flipped = false;
+    var attn_flipped = false;
+    var route_flipped = false;
     for (0..rows) |row| {
         if (cand_a) |*ca| {
             var x = try ca.rowAt(row);
@@ -621,7 +624,7 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
             defer y.deinit();
             if (!x.sameSet(&y)) {
                 try expectTie("cand", li, &x, &y);
-                flipped = true;
+                attn_flipped = true;
             }
         }
         if (idx_a) |*ia| {
@@ -631,12 +634,18 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
             defer y.deinit();
             if (!x.sameSet(&y)) {
                 try expectTie("index", li, &x, &y);
-                flipped = true;
+                attn_flipped = true;
             }
         }
-        if (try routeRowDiffers(li, ra.rowAt(row), rb.rowAt(row))) flipped = true;
+        if (try routeRowDiffers(li, ra.rowAt(row), rb.rowAt(row))) route_flipped = true;
     }
-    return flipped;
+    if (attn_flipped) return .attn;
+    if (route_flipped) return .route;
+    return .none;
+}
+
+fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !bool {
+    return (try layerFlipKind(sc, m, li, a, b, rows)) != .none;
 }
 
 fn cosine(a: []const f32, b: []const f32) f64 {
@@ -718,9 +727,9 @@ fn traceOf(sc: *Scope, tr: *const w_mod.Trace, name: []const u8) ![]f32 {
 test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed rate-grouped experts) follows its dense twin (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     // Pin the f16 prepared-input prefill arm for the 0.9999 cosine / 1e-2 route-tie contract; INT8 NAX prefill has its own parity test.
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    exl3.kernels.int8_prefill_force = false;
-    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    exl3.kernels.int8PrefillForcePtr().* = false;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -908,11 +917,11 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // The prepared chain is the pack's geometry (5120/2304) in serving: it keeps the planes a settle reuses.
-    defer exl3.rate_groups.prepared_force = null;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     for ([_]struct { prepared: ?bool, slots: u64 }{ .{ .prepared = null, .slots = 8 }, .{ .prepared = null, .slots = 3 }, .{ .prepared = true, .slots = 3 } }) |case| {
         const prepared = case.prepared;
         const slots = case.slots;
-        exl3.rate_groups.prepared_force = prepared;
+        exl3.rate_groups.preparedForcePtr().* = prepared;
         var waiting: StqServed = undefined;
         try waiting.init(dir, .bfloat16, true, false, slots, s);
         defer waiting.deinit();
@@ -959,8 +968,8 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
 test "dsv41 stq: a settle that recomputes only the picks off the map gives the whole chain's bytes, 1 to 16 rows, one, two and every pick off (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     const s = mlx.gpuStream();
     var pack: StqServed = undefined;
     try pack.init(dir, .bfloat16, true, false, 4, s);
@@ -2031,8 +2040,8 @@ test "dsv41 resident: a decode-width layer runs the shared expert on the routed 
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // The serving geometry's prepared chain is the one the shared expert rides.
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     // The waiting schedule runs the shared expert as a chain of its own.
     var separate: StqServed = undefined;
     try separate.init(dir, .bfloat16, true, false, 3, s);
@@ -2118,9 +2127,9 @@ test "dsv41 borrow: a release that fails at any checked call leaves the layer ho
     const last = pair.last();
     const pool = engine.poolBytes(last);
 
-    mlx.fault.sites = .{ .lasts = false };
-    defer mlx.fault.sites = .{};
-    const points = try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, engine, LayerOps.borrowLast);
+    mlx.fault.sitesPtr().* = .{ .lasts = false };
+    defer mlx.fault.sitesPtr().* = .{};
+    const points = try mlx.sweepPoints(testing.allocator, mlx.fault.sitesPtr(), engine, LayerOps.borrowLast);
     defer testing.allocator.free(points);
     try engine.restoreLayer(last);
     var first_failure: ?u64 = null;
@@ -2442,9 +2451,9 @@ const NO_WORSE_F16_ULPS = 0.25;
 test "dsv41 stq: the served path is no farther from the f32 CPU truth than the GPU twin, layers 0 to 4 (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     // Pin the f16 prepared-input arm for the NO_WORSE_F16_ULPS / 2e-2 contract; INT8 NAX prefill is checked below.
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    exl3.kernels.int8_prefill_force = false;
-    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    exl3.kernels.int8PrefillForcePtr().* = false;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -2491,21 +2500,72 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     served.m.trace = null;
     defer _ = mlx.mlx_array_free(sl);
 
-    for (0..5) |li| for ([_][]const u8{ "attn_in", "attn", "ffn", "stream" }) |nm| {
-        var nb: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
-        const t = traceOf(&sc, &tt, name) catch continue;
-        defer testing.allocator.free(t);
-        const a = try traceOf(&sc, &wt, name);
-        defer testing.allocator.free(a);
-        const b = try traceOf(&sc, &st, name);
-        defer testing.allocator.free(b);
-        const twin_err = relErr(a, t);
-        const served_err = relErr(b, t);
-        if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq truth {s}: twin {e:.3} served {e:.3}\n", .{ name, twin_err, served_err });
-        const near_twin = !mlx.engine.tf32Units() or served_err <= twin_err + NO_WORSE_F16_ULPS * F16_ULP;
-        try testing.expect(near_twin and served_err < 2e-2);
-    };
+    // Under TF32, verify every layer up to the first verified top-k near-tie flip (`layerFlipKind` checks
+    // `expectTie` on any flipped index/cand pick and `routeRowDiffers` on any flipped route pick), plus
+    // every pre-flip trace on the flipped layer itself (`attn_in`/`sa_q`/`sa_kv` for an attention-selection
+    // flip, or `attn_in`/`attn`/`ffn_in` for a router-only flip so `attn` is never dropped).
+    var first_flip: usize = 5;
+    var first_flip_kind: LayerFlip = .none;
+    for (0..5) |li| {
+        const fk = try layerFlipKind(&sc, served.m, li, &st, &tt, ids.len);
+        if (fk != .none) {
+            first_flip = li;
+            first_flip_kind = fk;
+            break;
+        }
+    }
+    for (0..5) |li| {
+        if (li > first_flip) break;
+        const names: []const []const u8 = if (li == first_flip) switch (first_flip_kind) {
+            .attn => &.{ "attn_in", "sa_q", "sa_kv" },
+            .route => &.{ "attn_in", "attn", "ffn_in" },
+            .none => unreachable,
+        } else &.{ "attn_in", "attn", "ffn", "stream" };
+        for (names) |nm| {
+            var nb: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
+            const t = try traceOf(&sc, &tt, name);
+            defer testing.allocator.free(t);
+            const a = try traceOf(&sc, &wt, name);
+            defer testing.allocator.free(a);
+            const b = try traceOf(&sc, &st, name);
+            defer testing.allocator.free(b);
+            const twin_err = relErr(a, t);
+            const served_err = relErr(b, t);
+            if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq truth {s}: twin {e:.3} served {e:.3}\n", .{ name, twin_err, served_err });
+            const near_twin = !mlx.engine.tf32Units() or served_err <= twin_err + NO_WORSE_F16_ULPS * F16_ULP;
+            try testing.expect(near_twin and served_err < 2e-2);
+        }
+    }
+
+    // With exact f32 attention/indexer matmuls (`exact_matmul = true`, no TF32 near-tie flips), all 5 layers
+    // (`0..4`) must have zero selection/route flips and hold the strict `< 2e-2` bound against exact f32 truth.
+    if (first_flip < 5) {
+        w_mod.shared().exact_matmul = true;
+        defer w_mod.shared().exact_matmul = false;
+        var exact_served: StqServed = undefined;
+        try exact_served.initOwned(dir, .float32, false, false, 8, gs);
+        defer exact_served.deinit();
+        exact_served.m.fused = false;
+        var est: w_mod.Trace = .{ .gpa = testing.allocator };
+        defer est.deinit();
+        exact_served.m.trace = &est;
+        const esl = try model.extendSpan(exact_served.m, ids, .all, 64);
+        exact_served.m.trace = null;
+        defer _ = mlx.mlx_array_free(esl);
+        for (0..5) |li| try testing.expectEqual(LayerFlip.none, try layerFlipKind(&sc, exact_served.m, li, &est, &tt, ids.len));
+        for (0..5) |li| for ([_][]const u8{ "attn_in", "attn", "ffn", "stream" }) |nm| {
+            var nb: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
+            const t = try traceOf(&sc, &tt, name);
+            defer testing.allocator.free(t);
+            const b = try traceOf(&sc, &est, name);
+            defer testing.allocator.free(b);
+            const exact_err = relErr(b, t);
+            if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq exact truth {s}: served {e:.3}\n", .{ name, exact_err });
+            try testing.expect(exact_err < 2e-2);
+        };
+    }
 }
 
 /// INT8 NAX prefill parity bounds: per-128 Hadamard activation quantization and fixed codebook weight quantization
@@ -3242,10 +3302,10 @@ test "dsv41 moe.residentLayer respects per-layer layer_resident hook and default
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn allRes(ctx: *anyopaque) bool {
+        fn allRes(ctx: *anyopaque) callconv(.c) bool {
             return @as(*const @This(), @ptrCast(@alignCast(ctx))).all;
         }
-        fn layerRes(ctx: *anyopaque, li: usize) bool {
+        fn layerRes(ctx: *anyopaque, li: usize) callconv(.c) bool {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
             return li < self.per_layer.len and self.per_layer[li];
         }
@@ -3405,4 +3465,51 @@ test "dsv41 stream: EV-ZMSC clampVerifyTailOnMiss pads dead tail with cached unu
     try testing.expectEqual(@as(usize, 4), stq.verify_exact_rows);
     try testing.expectEqual(layers_before, stq.ev_zmsc_clamped_layers);
     try testing.expectEqualSlices(u16, &orig2, &host2);
+}
+
+test "dsv41 forward_exports: streamDestroy releases held/pinned Prepared leases and fixSpec forwards hook errors" {
+    const fwd_exports = @import("forward_exports.zig");
+    const types = @import("dsv41_types.zig");
+
+    // 1. streamDestroy must invoke Stream.deinit() so held and pinned Prepared allocations do not leak.
+    const st = try testing.allocator.create(Stream);
+    st.* = .{
+        .engine = undefined,
+        .cfg = undefined,
+        .act = .bfloat16,
+        .held = .{ .allocator = testing.allocator, .remapped = try testing.allocator.alloc(u16, 4) },
+        .pinned = .{ .layer = 0, .prepared = .{ .allocator = testing.allocator, .remapped = try testing.allocator.alloc(u16, 8) } },
+    };
+    fwd_exports.fns.streamDestroy(testing.allocator, @ptrCast(st));
+
+    // 2. fixSpec routes through dsv41_forward.o exports rather than calling hk.fix_spec raw across units.
+    const FixMock = struct {
+        called: bool = false,
+        fail: bool = false,
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn fixSpec(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called = true;
+            if (self.fail) return error.Dsv41StqSpecMapNotFixed;
+        }
+    };
+    var mock: FixMock = .{};
+    var m: types.Model = undefined;
+    m.experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = FixMock.apply,
+        .lease = FixMock.lease,
+        .release = FixMock.release,
+        .fix_spec = FixMock.fixSpec,
+    } };
+    try fwd_exports.fns.fixSpec(&m);
+    try testing.expect(mock.called);
+    mock.fail = true;
+    try expectError(error.Dsv41StqSpecMapNotFixed, fwd_exports.fns.fixSpec(&m));
 }

@@ -4,12 +4,12 @@
 //!
 //! Uses `std.zig.Ast` `.test_decl` nodes (covering string-literal, escaped, identifier,
 //! and nested-container tests) across all known architectures (`qwen4`, `mimo2`, `glm5`,
-//! `dsv41`, `hy4flash`, `step5`) plus any additional concrete `src/<arch>/` folder discovered
+//! `dsv41`, `hy4flash`, `mistral5`) plus any additional concrete `src/<arch>/` folder discovered
 //! dynamically on disk (identified by `arch.zig` or `arch_tests.zig`).
 //!
 //! Exempts `src/bento/` (the standalone offline converter module `-Dmodel=enc`, which
 //! intentionally houses per-architecture converter files such as `dsv41.zig`, `hy4.zig`,
-//! and `step5.zig`).
+//! and `mistral5.zig`).
 const std = @import("std");
 const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
@@ -31,7 +31,7 @@ const known_archs = [_]ArchSpec{
     .{ .folder = "glm5", .aliases = &.{"glm"} },
     .{ .folder = "dsv41", .aliases = &.{ "dsv41", "deepseek" } },
     .{ .folder = "hy4flash", .aliases = &.{ "hy4", "hy_v4" } },
-    .{ .folder = "step5", .aliases = &.{ "step5", "step-5", "step_5" } },
+    .{ .folder = "mistral5", .aliases = &.{ "mistral5", "mistral-5", "mistral_5" } },
 };
 
 const max_dynamic_archs = 32;
@@ -224,7 +224,7 @@ fn runCase(file: []const u8, source: [:0]const u8, extras: []const []const u8) !
     return findings.items.len;
 }
 
-test "arch-test-scope catches all 6 built-in architectures including hy4flash and step5" {
+test "arch-test-scope catches all 6 built-in architectures including hy4flash and mistral5" {
     const t = std.testing;
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"qwen router\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"mimo sinks\" {}\n", &.{}));
@@ -233,14 +233,14 @@ test "arch-test-scope catches all 6 built-in architectures including hy4flash an
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"dsv41 pool\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"Hy4-Flash vision\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"hy_v4_flash config\" {}\n", &.{}));
-    try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"Step-5 video\" {}\n", &.{}));
-    try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"step5_vl parser\" {}\n", &.{}));
+    try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"Mistral-5 vision\" {}\n", &.{}));
+    try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"mistral5 parser\" {}\n", &.{}));
 }
 
 test "arch-test-scope handles escaped strings, identifier tests, nested tests, and cross-arch folders" {
     const t = std.testing;
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"hy\\x34 escaped\" {}\n", &.{}));
-    try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test step5_ident {}\n", &.{}));
+    try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test mistral5_ident {}\n", &.{}));
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "const S = struct { test \"qwen nested\" {} };\n", &.{}));
     try t.expectEqual(@as(usize, 1), try runCase("src/mimo2/other.zig", "test \"hy4 in wrong folder\" {}\n", &.{}));
 }
@@ -250,8 +250,8 @@ test "arch-test-scope supports dynamically discovered arch folders and respects 
     try t.expectEqual(@as(usize, 1), try runCase("src/engine.zig", "test \"nova7 router\" {}\n", &.{"nova7"}));
     try t.expectEqual(@as(usize, 0), try runCase("src/nova7/router.zig", "test \"nova7 router\" {}\n", &.{"nova7"}));
     try t.expectEqual(@as(usize, 0), try runCase("src/hy4flash/hy4_model.zig", "test \"Hy4-Flash vision\" {}\n", &.{}));
-    try t.expectEqual(@as(usize, 0), try runCase("src/step5/step5_model.zig", "test \"Step-5 video\" {}\n", &.{}));
+    try t.expectEqual(@as(usize, 0), try runCase("src/mistral5/mistral5_model.zig", "test \"Mistral-5 vision\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 0), try runCase("src/qwen4/cross.zig", "test \"qwen4 vs glm5\" {}\n", &.{}));
-    try t.expectEqual(@as(usize, 0), try runCase("src/bento/step5.zig", "test \"step5 convert\" {}\n", &.{}));
+    try t.expectEqual(@as(usize, 0), try runCase("src/bento/mistral5.zig", "test \"mistral5 convert\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 0), try runCase("src/engine.zig", "test \"step 5 of pipeline\" {}\ntest {}\n", &.{}));
 }

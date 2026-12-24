@@ -12,7 +12,7 @@ const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const kv_quant_mod = @import("../kv_quant.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
-const expert_plan = @import("../expert_plan.zig");
+const expert_plan = @import("../expert_plan_types.zig");
 const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
@@ -46,12 +46,24 @@ pub fn applyTableCacheSettings(config: *ModelConfig, flags: @import("../flag_val
 /// Both load construction sites (here and main.zig's startup load) stamp the
 /// per-model settings onto the config the bills and defaults read.
 pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void {
+    applyWithKv(config, o, server_state.shared().configured_kv_quant);
+}
+
+/// Offline evaluations must not silently inherit a lossy serving layout.
+pub fn applyKldSettings(config: *ModelConfig, saved: model_settings.Override, opts: anytype) void {
+    var o = saved;
+    if (arch_config.fact(config, "own_kv_state")) o.kv_quant = null;
+    applyWithKv(config, o, if (opts.kv_quant_given) opts.kv_quant_config else null);
+}
+
+pub fn applyWithKv(config: *ModelConfig, o: model_settings.Override, flag: ?KVQuantConfig) void {
     config.overrides.ctx = o.ctx_size orelse 0;
     config.overrides.kv_quant = o.kv_quant;
     if (o.kv_quant) |k| if (arch_flags.kvQuantRequestRefusal(config, k)) |why| {
         config.overrides.kv_quant = null;
         log.warn("[model-settings] kv_quant {s} ignored: {s}\n", .{ k.wireName(), why });
     };
+    arch_flags.configureKv(config, flag);
     config.overrides.mtp = o.mtp;
     config.overrides.memory_budget_tenths = o.memory_budget_gb orelse 0;
     config.overrides.weight_budget_tenths = o.weight_budget_gb orelse 0;
@@ -260,6 +272,8 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     }
     if (arch_flags.archFlagRefusal(config, .{
         .kv_quant = kv_quant != null,
+        .kv_quant_config = launch_kv.config,
+        .kv_offload = config.kv_offload_active or server_state.activeKvOffloadMode().value == .on,
         .qwen_gdn_16 = !model_mod.shared().qwen_gdn_f32,
         .mtp_head_kv_quant = mtp_head_kv_quant,
         .drop_expert = config.drop_expert != 0,
@@ -387,7 +401,7 @@ pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, ne
 /// at its chunk's choice (D98), after its weights, and refuses there by name.
 pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills_machine.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
-    const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
+    const serving = if (bill_fn) |bill| @import("../arch/sched_abi.zig").callLoadServingBill(bill, config, if (avail.bytes) |b| b -| resident else 0) else null;
     return .{ .serving = serving, .needed = bills_ledger.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
 }
 
@@ -607,12 +621,12 @@ test "the width a load warms its spec verify at is the one it resolved, a file k
 }
 
 test "a model-settings kv_quant an arch cannot store is dropped at stamping, never a refused load" {
-    try test_note.needArchs(&.{ "step5", "qwen4" });
-    var step5 = ModelConfig{ .model_type = "step5_vl" };
-    applyModelSettings(&step5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
-    try testing.expect(step5.overrides.kv_quant == null);
-    applyModelSettings(&step5, .{ .kv_quant = KVQuantConfig.affine(8) });
-    try testing.expectEqual(@as(u8, 8), step5.overrides.kv_quant.?.bits);
+    try test_note.needArchs(&.{ "mistral5", "qwen4" });
+    var m5 = ModelConfig{ .model_type = "mistral5" };
+    applyModelSettings(&m5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
+    try testing.expect(m5.overrides.kv_quant == null);
+    applyModelSettings(&m5, .{ .kv_quant = KVQuantConfig.symI8() });
+    try testing.expectEqual(@as(u8, 8), m5.overrides.kv_quant.?.bits);
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
     applyModelSettings(&qwen, .{ .kv_quant = KVQuantConfig.affine(4) });
     try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
@@ -628,11 +642,6 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         var hy_bf16 = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
         applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
-    }
-    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
-        var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .trellis_k4 };
-        applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
-        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
     }
     if (@import("../arch/meta.zig").ofModelType("glm5_next") != null) {
         var glm = ModelConfig{ .model_type = "glm5_next" };
@@ -787,10 +796,39 @@ test "a launch flag or saved kv_quant the arch cannot act on is refused with its
     if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var buf: [384]u8 = undefined;
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
-    const r = launchRefusal(&buf, &dsv, KVQuantConfig.affine(8), 0, false).?;
-    try testing.expect(r.err == error.LaunchFlagUnsupported);
-    try testing.expect(std.mem.startsWith(u8, r.line, "--kv-quant has no effect on "));
+    try testing.expect(launchRefusal(&buf, &dsv, KVQuantConfig.symI8(), 0, false) == null);
+    const r8 = launchRefusal(&buf, &dsv, KVQuantConfig.affine(8), 0, false).?;
+    try testing.expect(r8.err == error.GlmKvQuantUnsupported);
+    const r = launchRefusal(&buf, &dsv, KVQuantConfig.affine(4), 0, false).?;
+    try testing.expect(r.err == error.GlmKvQuantUnsupported);
+    try testing.expect(std.mem.indexOf(u8, r.line, "deepseek_v41 only supports --kv-quant 8") != null);
     try testing.expect(launchRefusal(&buf, &dsv, null, 0, false) == null);
+}
+
+test "launchRefusal refuses --kv-offload on with default sym_i8 on unsupported arches, and allows kv4/kv6/off" {
+    var buf: [384]u8 = undefined;
+    const saved_mode = server_state.shared().kv_offload_flag;
+    defer server_state.shared().kv_offload_flag = saved_mode;
+    server_state.shared().kv_offload_flag = .on;
+
+    for ([_][]const u8{"qwen4_exp"}) |mt| {
+        if (@import("../arch/vtable.zig").ofModelType(mt) == null) continue;
+        const cfg = ModelConfig{ .model_type = mt, .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
+        const r_def = launchRefusal(&buf, &cfg, null, 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r_def.err);
+        try testing.expect(std.mem.indexOf(u8, r_def.line, "--kv-quant 4|6|off") != null);
+        const r_8 = launchRefusal(&buf, &cfg, KVQuantConfig.symI8(), 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r_8.err);
+        try testing.expect(launchRefusal(&buf, &cfg, KVQuantConfig.affine(4), 0, false) == null);
+        try testing.expect(launchRefusal(&buf, &cfg, KVQuantConfig.affine(6), 0, false) == null);
+        try testing.expect(launchRefusal(&buf, &cfg, .dense, 0, false) == null);
+    }
+    if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") != null) {
+        const dsv = ModelConfig{ .model_type = "deepseek_v41" };
+        try testing.expect(launchRefusal(&buf, &dsv, null, 0, false) == null);
+        const r_ds8 = launchRefusal(&buf, &dsv, KVQuantConfig.symI8(), 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r_ds8.err);
+    }
 }
 
 test "a model of no served arch is refused as such before any launch flag it cannot act on" {
@@ -997,8 +1035,8 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
 }
 
 test "clearMissingVisionTower clears keeps_tower on both load and trunk configs" {
-    var load_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
-    var trunk_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
+    var load_cfg: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .keeps_tower = true };
+    var trunk_cfg: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .keeps_tower = true };
     clearMissingVisionTower(&load_cfg, &trunk_cfg);
     try testing.expect(!load_cfg.keeps_tower);
     try testing.expect(!trunk_cfg.keeps_tower);
@@ -1039,8 +1077,8 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
-    if (@import("../arch/vtable.zig").ofModelType("step5_vl") != null) {
-        var non_loop = ModelConfig{ .model_type = "step5_vl" };
+    if (@import("../arch/vtable.zig").ofModelType("mistral5") != null) {
+        var non_loop = ModelConfig{ .model_type = "mistral5" };
         stampLoopAvailability(io, &non_loop, root);
         try testing.expect(!non_loop.loop.baked_available);
 
@@ -1255,7 +1293,7 @@ test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace 
 }
 
 test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {
-    const rpc = @import("../tp/rpc.zig");
+    const rpc = @import("../tp/rpc_types.zig");
     var a = ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120, .max_concurrent = 1 };
     var b = a;
     b.max_concurrent = 3;
@@ -1263,4 +1301,82 @@ test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {
     const h0 = rpc.Handshake.init(0, 2, a.tpConfigDigest());
     const h1 = rpc.Handshake.init(1, 2, b.tpConfigDigest());
     try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
+}
+
+test "model_settings.publishEffortTables skips unregistered arch families without panicking" {
+    const effort = @import("../effort.zig");
+    const chat_vtable = @import("../arch/chat_vtable.zig");
+    const arch_meta = @import("../arch/meta.zig");
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "mistral5")) return;
+    chat_vtable.ensureRegistered();
+    const tbl = chat_vtable.table_cell.get();
+    const saved_entries = tbl.entries;
+    const saved_ordered = tbl.ordered;
+    const saved_count = tbl.count;
+    defer {
+        tbl.entries = saved_entries;
+        tbl.ordered = saved_ordered;
+        tbl.count = saved_count;
+    }
+
+    // Drop qwen4 from runtime chat_vtable while leaving mistral5 registered.
+    tbl.entries[@intFromEnum(@field(arch_meta.Tag, "qwen4"))] = null;
+    var n: usize = 0;
+    for (tbl.entries) |opt| {
+        if (opt) |vt| {
+            tbl.ordered[n] = vt;
+            n += 1;
+        }
+    }
+    tbl.count = n;
+
+    const empty_settings: model_settings.Settings = .{};
+    model_settings.publishEffortTables(&empty_settings);
+    try testing.expectEqualDeep(effort.Edits{}, model_settings.effortEdits(&empty_settings, .qwen4_exp, false));
+}
+
+test "model_parse does not infer omitted model_type when owning arch is not runtime-registered" {
+    const model_parse = @import("../model_parse.zig");
+    const vtable = @import("../arch/vtable.zig");
+    const arch_meta = @import("../arch/meta.zig");
+    vtable.ensureRegistered();
+    const tbl: *vtable.Table = @ptrCast(@alignCast(vtable.table_cell.get().load(.acquire).?));
+    inline for (arch_meta.infer_rules) |rule| {
+        if (comptime arch_meta.has(rule.arch)) {
+            var json_buf = std.ArrayList(u8).empty;
+            defer json_buf.deinit(testing.allocator);
+            try json_buf.append(testing.allocator, '{');
+            for (rule.keys, 0..) |k, i| {
+                if (i > 0) try json_buf.append(testing.allocator, ',');
+                try json_buf.print(testing.allocator, "\"{s}\":{{}}", .{k});
+            }
+            try json_buf.append(testing.allocator, '}');
+
+            const saved_entries = tbl.entries;
+            const saved_ordered = tbl.ordered;
+            const saved_count = tbl.count;
+            defer {
+                tbl.entries = saved_entries;
+                tbl.ordered = saved_ordered;
+                tbl.count = saved_count;
+            }
+            tbl.entries[@intFromEnum(@field(arch_meta.Tag, rule.arch))] = null;
+            var n: usize = 0;
+            for (tbl.entries) |opt| {
+                if (opt) |vt| {
+                    tbl.ordered[n] = vt;
+                    n += 1;
+                }
+            }
+            tbl.count = n;
+
+            const cfg = try model_parse.parseConfigFromJson(testing.allocator, json_buf.items);
+            defer {
+                var mut_cfg = cfg;
+                mut_cfg.deinit(testing.allocator);
+            }
+            try testing.expectEqualStrings("unsupported", cfg.model_type);
+            try testing.expect(!std.mem.eql(u8, rule.model_type, cfg.model_type));
+        }
+    }
 }

@@ -187,19 +187,6 @@ eq "--only filters by glob" "$got" "pass qwen4
   boots: 1 shared + 0 own"
 got=$(SUSHI_TESTS_DIR="$FX" "$RUN" --list --tier live --model dsv41 | sed -n 2p)
 eq "a streamed DeepSeek serves one slot on a --ssd-budget-gb" "$got" "  boot api: --metrics --log-level debug --ssd-budget-gb 96 --max-concurrent 1"
-got=$(SUSHI_TESTS_DIR="$FX" "$RUN" --list --tier live --model step5 | sed -n 1,2p)
-eq "step5 is a model pass: the shared attach boots run in it" "$got" "pass step5
-  boot api: --metrics --log-level debug --max-concurrent 4"
-d="$WORK/step5fx"
-cp -R "$FX" "$d"
-mk "$d" test_step5_only.sh tier=live boot=api pack=step5
-mk "$d" step5/test_s_host.sh tier=host
-matrix "$d"
-SUSHI_TESTS_DIR="$d" "$RUN" --check > /dev/null 2>&1
-eq "--check takes pack=step5 on an attach script and a tests/step5 folder" "$?" "0"
-eq "a pack=step5 script runs in the step5 pass" "$(SUSHI_TESTS_DIR="$d" "$RUN" --list --tier live --model step5 | grep -c test_step5_only.sh)" "1"
-eq "  and in no other pass" "$(SUSHI_TESTS_DIR="$d" "$RUN" --list --tier live --model qwen4 | grep -c test_step5_only.sh)" "0"
-eq "a tests/step5 script runs in the step5 pass" "$(SUSHI_TESTS_DIR="$d" "$RUN" --list --model step5 | grep -c step5/test_s_host.sh)" "1"
 out=$(SUSHI_TESTS_DIR="$FX" "$RUN" --list --tier warm 2>&1)
 has "a bad --tier is refused" "$out" "--tier 'warm' is not"
 
@@ -273,7 +260,7 @@ if mode != "noready":
 srv.serve_forever()
 PY
 chmod +x "$STUB"
-mkdir -p "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw" "$WORK/models/Step-5-VL-Sushi-STQ-4bpw" "$WORK/models/stubpack"
+mkdir -p "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw" "$WORK/models/stubpack"
 echo '{"model_type":"qwen4_exp","expert_quant":{"format":"stq"}}' > "$WORK/models/stubpack/config.json"
 echo '{"model_type":"qwen4_exp","expert_quant":{"format":"stq"}}' > "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw/config.json"
 
@@ -416,7 +403,6 @@ PY
 pack)
     export SUSHI_MODELS_DIR="$WORK/models"
     echo "qwen4=$(sushi_pack qwen4)"
-    echo "step5=$(sushi_pack step5)"
     sushi_pack mistral5 > /dev/null 2> "$WORK/pack.err"
     echo "mistral5_rc=$?"
     echo "mistral5_err=$(cat "$WORK/pack.err")"
@@ -518,7 +504,6 @@ eq "require ledger passes on a /props that carries memory.ledger" "$(val "$out" 
 
 out=$(scen pack 2> /dev/null)
 eq "sushi_pack: the default pack under SUSHI_MODELS_DIR" "$(val "$out" qwen4)" "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
-eq "sushi_pack: step5 is the STQ 4bpw pack" "$(val "$out" step5)" "$WORK/models/Step-5-VL-Sushi-STQ-4bpw"
 eq "sushi_pack: a missing pack is SKIP (3)" "$(val "$out" mistral5_rc)" "3"
 has "  with one line naming it" "$(val "$out" mistral5_err)" "SKIP: pack 'mistral5' missing"
 eq "sushi_pack: SUSHI_TEST_PACK_<MODEL> overrides" "$(val "$out" override)" "$WORK/elsewhere"
@@ -530,9 +515,6 @@ printf '. "%s/lib/profiles.sh"\nsushi_profile_flags "$@"\n' "$TESTS" > "$PROF"
 eq "profile exact on mistral5 carries no MTP depth" "$(/bin/bash "$PROF" exact mistral5)" "--metrics --log-level debug --max-concurrent 4 --prefix-cache-mem off --prefix-cache-disk off"
 eq "profile exact accepts an arch name" "$(/bin/bash "$PROF" exact mistral_large5)" "$(/bin/bash "$PROF" exact mistral5)"
 eq "SUSHI_TEST_DSV41_BUDGET sets the streamed budget" "$(SUSHI_TEST_DSV41_BUDGET=64 /bin/bash "$PROF" ram dsv41)" "--metrics --log-level debug --ssd-budget-gb 64 --max-concurrent 1 --prefix-cache-mem 2GB --prefix-cache-disk off"
-eq "profile api on step5 takes the shared slots" "$(/bin/bash "$PROF" api step5)" "--metrics --log-level debug --max-concurrent 4"
-eq "profile exact on step5 carries no MTP depth" "$(/bin/bash "$PROF" exact step5)" "--metrics --log-level debug --max-concurrent 4 --prefix-cache-mem off --prefix-cache-disk off"
-eq "profile exact accepts step5's arch name" "$(/bin/bash "$PROF" exact step5_vl)" "$(/bin/bash "$PROF" exact step5)"
 /bin/bash "$PROF" api nope > /dev/null 2>&1
 eq "an unknown model is an error" "$?" "1"
 

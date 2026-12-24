@@ -4,8 +4,9 @@
 //! Every exported signature is comptime-checked against `media_call.Sigs`, and every shared
 //! value-type layout is comptime-checked field-for-field via `media_types.assertIdenticalLayout`.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const mlx = @import("tensor.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const unit_call = @import("unit_call.zig");
@@ -17,9 +18,32 @@ const vision = @import("vision.zig");
 const vision_queue = @import("vision_queue.zig");
 
 comptime {
+    mt.verifyCompatibilityPredicates();
+
     mt.assertIdenticalLayout(mt.VisionEncoder, vision.VisionEncoder);
     mt.assertIdenticalLayout(mt.RequestMedia, request_media.RequestMedia);
     mt.assertIdenticalLayout(mt.WireMessages, request_media.WireMessages);
+
+    // Mirrored constant parity across `media_types.zig` and `request_media.zig`.
+    std.debug.assert(mt.MAX_DATA_URL_HEADER == request_media.MAX_DATA_URL_HEADER);
+    std.debug.assert(mt.MAX_IMAGE_EDGE == request_media.MAX_IMAGE_EDGE);
+    std.debug.assert(mt.MAX_IMAGE_PIXELS == request_media.MAX_IMAGE_PIXELS);
+    std.debug.assert(mt.MAX_VIDEO_FRAMES == request_media.MAX_VIDEO_FRAMES);
+    std.debug.assert(mt.MAX_REQUEST_VIDEO_FRAMES == request_media.MAX_REQUEST_VIDEO_FRAMES);
+    std.debug.assert(mt.MAX_VIDEO_SOURCE_PIXELS == request_media.MAX_VIDEO_SOURCE_PIXELS);
+    std.debug.assert(mt.MAX_VIDEO_OUTPUT_PIXELS == request_media.MAX_VIDEO_OUTPUT_PIXELS);
+    std.debug.assert(mt.MAX_VIDEO_CONTAINER_BYTES == request_media.MAX_VIDEO_CONTAINER_BYTES);
+    std.debug.assert(mt.MAX_VIDEO_FRAME_CACHE_BYTES == request_media.MAX_VIDEO_FRAME_CACHE_BYTES);
+    std.debug.assert(mt.DEFAULT_VIDEO_CONTAINER_MAX_FRAMES == request_media.DEFAULT_VIDEO_CONTAINER_MAX_FRAMES);
+    std.debug.assert(mt.VIDEO_EXTRACT_DEADLINE_MS == request_media.VIDEO_EXTRACT_DEADLINE_MS);
+    std.debug.assert(mt.MIN_VIDEO_CONTAINER_GATE_BYTES == request_media.MIN_VIDEO_CONTAINER_GATE_BYTES);
+
+    // Bidirectional parity: every exported fn must be declared in `media_call.Sigs`.
+    for (std.meta.declarations(fns)) |decl_name| {
+        if (!@hasDecl(media_call.Sigs, decl_name)) {
+            @compileError("media_exports: fns." ++ decl_name ++ " missing from media_call.Sigs");
+        }
+    }
 }
 
 pub const fns = struct {
@@ -121,7 +145,7 @@ pub const fns = struct {
         consumed_rows: usize,
         steps: mt.EncodeSteps,
     ) anyerror!*mt.MediaEncodeHandle {
-        return vision_queue.createMediaEncode(.{ .allocator = allocator, .io = io, .vision = vision_hooks }, target, d, consumed_rows, steps);
+        return vision_queue.createMediaEncode(.{ .allocator = allocator, .io = io_util.local(io), .vision = vision_hooks }, target, d, consumed_rows, steps);
     }
 
     pub fn mediaEncode_stepsLeft(handle: *const mt.MediaEncodeHandle) u32 {

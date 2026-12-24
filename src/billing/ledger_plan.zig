@@ -2,14 +2,14 @@
 //! (MLX-free, host tier). Rank 4 leaf in the bills DAG: imports only `ledger.zig`, `machine.zig`,
 //! and `policy.zig` (never `budget.zig`, `static_bill.zig`, or `root.zig`).
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const metrics = @import("../status.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const ledger_mod = @import("ledger.zig");
@@ -32,7 +32,8 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
         .bounds => |b| effectiveLedgerChunkMax(config, b),
         .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
     } else 0;
-    const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| @import("../mtp_policy.zig").mtpVerifyDraftsMax(config) +| 1;
+    const verify_drafts: u64 = if (@import("../arch/handle.zig").verifyRowsMax(config)) |rows| @as(u64, rows - 1) else @import("../mtp_depth_bounds.zig").MAX_DEPTH;
+    const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| verify_drafts +| 1;
     const two_chunks: u64 = if (chunk_cap > 0) 2 *| chunk_cap +| 128 else 0;
     return @intCast(@min(@as(u64, cap), @max(@as(u64, manual), @max(warm, two_chunks))));
 }
@@ -293,7 +294,7 @@ pub fn isStreamedExperts(config: *const model_mod.ModelConfig) bool {
 /// (`ArenaHost.mount(..., .within_wide)`): on the static ledger (`ledgerArch`), streaming routed experts
 /// (`isStreamedExperts`), with positive borrowable decoder cache (`expert_borrow_bytes > 0`, e.g. DSv4.1 STQ
 /// with CED split) and active cache layers (`expert_cache_bytes > 0`, `expertLayerCount() > 0`).
-/// Returns false for resident loads, non-aliasing archs (Qwen4, Step5, FP4 DSv4.1), and zero-borrow configs.
+/// Returns false for resident loads, non-aliasing archs (Qwen4, FP4 DSv4.1), and zero-borrow configs.
 pub fn tailAliasesWideArena(config: *const model_mod.ModelConfig) bool {
     return ledgerArch(config) and
         isStreamedExperts(config) and
@@ -809,12 +810,8 @@ pub fn ledgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64,
     return t.at(bills_policy.warmReach(config, chunk));
 }
 
-pub const SharedState = struct {
-    per_request_chunk_override: ?bool = null,
-    adaptive_chunk_override: ?bool = null,
-    context_bills_priced: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "billing_ledger_plan_state", .{});
+pub const SharedState = runtime_cells.BillingLedgerPlanState;
+pub const state_cell = runtime_cells.billing_ledger_plan_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

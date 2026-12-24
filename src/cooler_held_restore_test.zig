@@ -326,7 +326,7 @@ test "cooler contract: a served Qwen turn that leaves the last turn's text betwe
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
-            const refused0 = route.refusals;
+            const refused0 = route.refusalCount();
             var f: u32 = 0;
             var first = try heldPrompt(a, ids, 1500, 0);
             defer first.deinit(a);
@@ -352,14 +352,14 @@ test "cooler contract: a served Qwen turn that leaves the last turn's text betwe
             var got = try sv.request(next.items, 16, &f);
             defer got.deinit(a);
             try testing.expect(sv.reused > 0 and sv.reused < first.items.len + reply.items.len);
-            try testing.expectEqual(@as(u64, 0), route.refusals - refused0);
+            try testing.expectEqual(@as(u64, 0), route.refusalCount() - refused0);
         }
     }.run);
 }
 
 test "cooler contract: a served Qwen turn whose partial share fits once an idle entry is evicted is served as a share, and the entry it restores from stays whole (#109)" {
     try qwenTinyServed(struct {
-        var cache: ?*const @import("prefix_cache.zig").HotPrefixCache = null;
+        var cache: ?*const @import("prefix_cache_client.zig").HotPrefixCache = null;
 
         /// Admission that refuses a warm share while the cache holds another entry than the one shared.
         fn fitsAlone(_: *const @import("model.zig").ModelConfig, _: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, _: u64, will_donate: bool, _: bool, _: @import("scheduler.zig").CheckpointPlan) bool {
@@ -409,7 +409,7 @@ test "cooler contract: a served Qwen turn whose partial share fits once an idle 
             defer sv.sch.services.admission.fits = fits_was;
             cache = hc;
             defer cache = null;
-            sv.sch.services.admission.fits = fitsAlone;
+            sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsAlone);
             var got = try sv.request(next.items, 16, &f);
             defer got.deinit(a);
             try testing.expect(sv.reused > 0);
@@ -431,12 +431,12 @@ test "cooler contract: a served Qwen conversation of takeovers, partial, regener
             try sv.initTiers(ld, dir, ram);
             defer sv.deinit();
             const poison: ?u8 = if (taken) 0xFF else null;
-            mlx.engine.poison.byte = poison;
-            defer mlx.engine.poison.byte = null;
+            mlx.engine.poison.bytePtr().* = poison;
+            defer mlx.engine.poison.bytePtr().* = null;
             var f: u32 = 0;
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             var prompt = try heldPrompt(a, ids, 544, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
@@ -517,7 +517,7 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             if (sh.cut > 0 and sh.say > 0) try testing.expect(said.items[0] != e[e.len - sh.cut]);
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             var f: u32 = 0;
             var got = try sv.request(prompt.items, 2, &f);
             defer got.deinit(a);
@@ -528,7 +528,7 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
 
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const prefix_cache = @import("prefix_cache.zig");
+            const prefix_cache = @import("prefix_cache_client.zig");
             const ld = try heldLoad(Q, dir);
             defer prefix_cache.shared().ssd_first_override = null;
             var shared_ref: [shapes.len]std.ArrayList(u32) = @splat(.empty);
@@ -564,7 +564,7 @@ test "cooler contract: a served Qwen takeover turn cancelled as its prefill ends
             {
                 const fits_was = sv.sch.services.admission.fits;
                 defer sv.sch.services.admission.fits = fits_was;
-                if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+                if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
                 const sch = &sv.sch;
                 const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = c.third.items, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 8 });
                 _ = sch.pending.orderedRemove(0);
@@ -617,12 +617,12 @@ test "cooler contract: a served speculative Qwen conversation of takeovers, part
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
             const poison: ?u8 = if (taken) 0xFF else null;
-            mlx.engine.poison.byte = poison;
-            defer mlx.engine.poison.byte = null;
+            mlx.engine.poison.bytePtr().* = poison;
+            defer mlx.engine.poison.bytePtr().* = null;
             var f: u32 = 0;
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsOnlyTaken);
             var prompt = try heldPrompt(a, ids, 600, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
@@ -687,7 +687,7 @@ test "cooler contract: a served Qwen partial takeover refused before it donates 
             if (refused_turn) {
                 const fits_was = sv.sch.services.admission.fits;
                 defer sv.sch.services.admission.fits = fits_was;
-                sv.sch.services.admission.fits = fitsNoWarm;
+                sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsNoWarm);
                 _ = try sv.requestToCleanup(c.third.items, 8, false);
                 // Refused before its append donated: turn 2's entry is back, whole.
                 try testing.expect(takeoverAtRest(hc));
@@ -910,9 +910,9 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             for (disk.held.items) |h| try testing.expect(h.bytes.len <= bills_policy.heldPointBytes(config));
             // Another conversation's chunk writes need the whole permit: the held points stay where they are.
             disk.held_cap_for_test = 4 * one;
-            const permit = disk.writer.?.permit_bytes;
-            defer disk.writer.?.permit_bytes = permit;
-            disk.writer.?.permit_bytes = one + (1 << 20);
+            const permit = disk.writer.?.permitBytesPtr().*;
+            defer disk.writer.?.permitBytesPtr().* = permit;
+            disk.writer.?.permitBytesPtr().* = one + (1 << 20);
             const before = ssmWritten();
             var r1 = try sv.request(p1.items, 4, &f);
             r1.deinit(a);
@@ -1014,8 +1014,8 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
         fn conversation(ld: *Load, dir: []const u8, ids: []const u32, taken: bool, reused: *u32, entries: *usize, refused: *u64) !std.ArrayList(u32) {
             const a = testing.allocator;
             const route = @import("tensor/route.zig");
-            const refused0 = route.refusals;
-            defer refused.* = route.refusals - refused0;
+            const refused0 = route.refusalCount();
+            defer refused.* = route.refusalCount() - refused0;
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
@@ -1042,7 +1042,7 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
             try next.appendSlice(a, more.items);
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            if (taken) sv.sch.services.admission.fits = onlyTaken;
+            if (taken) sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(onlyTaken);
             var got = try sv.request(next.items, 2, &f);
             errdefer got.deinit(a);
             reused.* = sv.reused;
@@ -1125,7 +1125,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
             defer conv.deinit();
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
-            sv.sch.services.admission.fits = fitsTaken;
+            sv.sch.services.admission.fits = @import("scheduler/services.zig").AdmissionHooks.wrapFits(fitsTaken);
             defer taken = null;
             // A whole take (turn 3 extends turn 2's entry), then a partial one (turn 4 re-renders turn 3's tail).
             var third: std.ArrayList(u32) = .empty;
@@ -1176,12 +1176,12 @@ const SsdRestore = struct {
         const a = testing.allocator;
         const prefill_driver = @import("scheduler/prefill_driver.zig");
         if (self.record_restore_only) {
-            mlx.engine.fault.sites.paused = true;
-            prefill_driver.record_restore_only_for_test = true;
+            mlx.engine.fault.setPaused(true);
+            prefill_driver.recordRestoreOnlyForTestPtr().* = true;
         }
         defer if (self.record_restore_only) {
-            prefill_driver.record_restore_only_for_test = false;
-            mlx.engine.fault.sites.paused = false;
+            prefill_driver.recordRestoreOnlyForTestPtr().* = false;
+            mlx.engine.fault.setPaused(false);
         };
         var sv: Served = undefined;
         try sv.init(self.ld, self.dir);
@@ -1206,7 +1206,7 @@ fn ssmWritten() u64 {
 }
 
 /// Every restore point the SSD tier's index names restores from where it lives: its held bytes or its file.
-fn expectListedPointsLive(disk: *@import("kv_disk_cache.zig").DiskTier) !void {
+fn expectListedPointsLive(disk: *@import("kv_disk_client.zig").DiskTier) !void {
     disk.drainWriter();
     for (disk.entries.items) |e| for (e.ssm_positions) |p| {
         if (disk.heldIndex(e.id, p) != null) continue;

@@ -197,8 +197,8 @@ test "cooler contract: a Cooler load whose widest served request holds more than
             shared.shared().root_hook = tmp.dir;
             defer shared.shared().root_hook = null;
             defer shared.forget();
-            cooler_warm.bill_for_test = 1 << 20;
-            defer cooler_warm.bill_for_test = null;
+            cooler_warm.billForTestPtr().* = 1 << 20;
+            defer cooler_warm.billForTestPtr().* = null;
             var cooler: Load = undefined;
             if (cooler.open(Q, dir, true)) |_| {
                 cooler.close();

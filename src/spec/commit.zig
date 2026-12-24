@@ -3,18 +3,18 @@
 //! dependency) so autoregressive MTP and parallel block drafters share
 //! common mechanics without cross-paradigm imports.
 const std = @import("std");
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const log = @import("../log.zig");
 const logprobs = @import("logprobs.zig");
 const metal_keys = @import("../metal_keys.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const round_cost = @import("../round_cost.zig");
-const row_grammar = @import("../text/row_grammar.zig");
-const rp_mod = @import("../reasoning_protocol.zig");
+const row_grammar = @import("../text_chat.zig").row_grammar;
+const rp_mod = @import("../text_chat.zig").reasoning_protocol;
 const sampler = @import("../sampler.zig");
 const sched_policy = @import("../sched_policy.zig");
 const spec_types = @import("types.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 
 const Constraint = decode_constraints.Constraint;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -222,7 +222,8 @@ pub fn advanceConstraintToken(
 ) !void {
     const adv = try row_grammar.advance(rowGrammarView(c, eos_token_ids), token);
     if (!adv.crossed) return;
-    const bytes = if (token < c.token_bytes.bytes.len) c.token_bytes.bytes[token] else null;
+    const tb_bytes = @import("../text_chat.zig").token_mask.bytesSliceOf(c.token_bytes);
+    const bytes = if (token < tb_bytes.len) tb_bytes[token] else null;
     c.pending_span = if (bytes == null)
         .{ .token_index = @intCast(index + 1), .byte_offset = 0 }
     else

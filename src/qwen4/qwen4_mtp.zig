@@ -16,7 +16,7 @@ const mtp_mod = @import("../mtp.zig");
 const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const qwen4_common = @import("qwen4_common.zig");
-const qwen4_attn = @import("qwen4_attn.zig");
+const qwen4_attn = @import("qwen4_attn_call.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -49,7 +49,6 @@ const log = trunk_mod.log;
 const materializedOwnedCopy = trunk_mod.materializedOwnedCopy;
 const ssmRestore = trunk_mod.ssmRestore;
 const truncatePooled = trunk_mod.truncatePooled;
-const weightTriple = trunk_mod.weightTriple;
 
 const Qwen4MtpLive = qwen4_common.Qwen4MtpLive;
 const beginMropeChunk = qwen4_state.beginMropeChunk;
@@ -66,7 +65,114 @@ const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
 /// Keeps its own KV cache (index `num_hidden_layers`) + indexer key history.
 pub const Qwen4Mtp = qwen4_state.Qwen4Mtp;
 
-/// Load the qwen4_exp MTP head when the pack ships `mtp.*` (null otherwise).
+var test_fc_q8: ?bool = null;
+
+const Projection = struct {
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    quantized: bool,
+    gs: u32,
+
+    fn bind(p: Projection, cfg: *const ModelConfig) !Linear {
+        if (!p.quantized) return Linear.bind(cfg, p.w, p.sc, p.bi);
+        // Already solved at quantization. Share one immutable geometry per group size.
+        inline for (.{ 32, 64, 128 }) |group| {
+            if (p.gs == group) {
+                const Cell = struct {
+                    var solved: linear_mod.Affine.Solved = .{ .bits = 8, .group = group };
+                };
+                return .{ .affine = .{ .w = p.w, .s = p.sc, .b = p.bi, .solved = &Cell.solved } };
+            }
+        }
+        return error.TensorShape;
+    }
+};
+
+fn loadMtpFc(comptime name: []const u8, config: *const ModelConfig, weights: *Weights, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !Projection {
+    // Affine banks use checkpoint [out,in]. Only the dense fallback needs [in,out].
+    const w = weights.get(name ++ ".weight") orelse return error.MissingWeight;
+    const sc = weights.get(name ++ ".scales") orelse mlx.mlx_array_new();
+    const bi = weights.get(name ++ ".biases") orelse mlx.mlx_array_new();
+    var result = try maybeQuantizeMtpFcQ8(config, w, sc, bi, owned, allocator, s);
+    if (result.quantized) {
+        weights.drop(name ++ ".weight");
+    } else try layer_weights.maybeTransposeForBf16(&result.w, sc, owned, allocator, s);
+    return result;
+}
+
+/// Quantizes a BF16/FP16 MTP `fc_embedding` / `fc_hidden` projection to affine Q8 at load
+/// (`SUSHI_QWEN4_MTP_FC_Q8=0` opts out). Packs that already store quantized weights are left untouched.
+/// Shared by both `qwen4_exp` (Flash-Next) and `qwen4_moe`.
+pub fn maybeQuantizeMtpFcQ8(
+    config: *const ModelConfig,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    owned: *std.ArrayList(mlx.mlx_array),
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+) !Projection {
+    if (sc.ctx != null or bi.ctx != null) return .{ .w = w, .sc = sc, .bi = bi, .quantized = false, .gs = 0 };
+    if (!(test_fc_q8 orelse qwen4_common.fcQ8Enabled())) {
+        return .{ .w = w, .sc = sc, .bi = bi, .quantized = false, .gs = 0 };
+    }
+    if (!mlx.streamIsGpu(s) or !mlx.engine.isActive() or plan_api.planned() or w.ctx == null) {
+        return .{ .w = w, .sc = sc, .bi = bi, .quantized = false, .gs = 0 };
+    }
+    const dt = mlx.mlx_array_dtype(w);
+    if (dt != .bfloat16 and dt != .float16) {
+        return .{ .w = w, .sc = sc, .bi = bi, .quantized = false, .gs = 0 };
+    }
+    const shape = mlx.getShape(w);
+    const gs: u32 = switch (config.quant_group_size) {
+        32, 64, 128 => config.quant_group_size,
+        else => 64,
+    };
+    if (shape.len != 2 or shape[0] <= 0 or shape[1] <= 0 or (@as(u32, @intCast(shape[1])) % gs) != 0) {
+        return .{ .w = w, .sc = sc, .bi = bi, .quantized = false, .gs = 0 };
+    }
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    const rc = mlx.mlx_quantize(
+        &out_vec,
+        w,
+        .{ .value = @intCast(gs), .has_value = true },
+        .{ .value = 8, .has_value = true },
+        "affine",
+        .{ .ctx = null },
+        s,
+    );
+    try mlx.check(rc);
+    var qw = mlx.mlx_array_new();
+    var qsc = mlx.mlx_array_new();
+    var qbi = mlx.mlx_array_new();
+    errdefer {
+        if (qw.ctx != null) _ = mlx.mlx_array_free(qw);
+        if (qsc.ctx != null) _ = mlx.mlx_array_free(qsc);
+        if (qbi.ctx != null) _ = mlx.mlx_array_free(qbi);
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&qw, out_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&qsc, out_vec, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&qbi, out_vec, 2));
+    try owned.ensureUnusedCapacity(allocator, 3);
+    owned.appendAssumeCapacity(qw);
+    qw = .{ .ctx = null };
+    owned.appendAssumeCapacity(qsc);
+    qsc = .{ .ctx = null };
+    owned.appendAssumeCapacity(qbi);
+    qbi = .{ .ctx = null };
+    const n = owned.items.len;
+    return .{
+        .w = owned.items[n - 3],
+        .sc = owned.items[n - 2],
+        .bi = owned.items[n - 1],
+        .quantized = true,
+        .gs = gs,
+    };
+}
+
+/// Load the qwen4_exp / qwen4_moe MTP head when the pack ships `mtp.*` (null otherwise).
 pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
     const mtp_prefix = "language_model.mtp";
     if (weights.get(mtp_prefix ++ ".fc_hidden.weight") == null) return null;
@@ -89,8 +195,11 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
         _ = mlx.mlx_array_free(entry.ssm_state);
         ssmFreeQsaState(&entry);
     }
-    const fe = try weightTriple(weights, mtp_prefix ++ ".fc_embedding", &owned, allocator, s);
-    const fh = try weightTriple(weights, mtp_prefix ++ ".fc_hidden", &owned, allocator, s);
+    const fe = try loadMtpFc(mtp_prefix ++ ".fc_embedding", &config, weights, &owned, allocator, s);
+    const fh = try loadMtpFc(mtp_prefix ++ ".fc_hidden", &config, weights, &owned, allocator, s);
+    if (fe.quantized or fh.quantized) {
+        log.info("[qwen4] MTP draft projections quantized to affine Q8 (emb={}, hid={}, gs={d})\n", .{ fe.quantized, fh.quantized, if (fe.quantized) fe.gs else fh.gs });
+    }
     var mixer = try loadHcWeights(weights, &config, mtp_prefix ++ ".hyper_connection_mixer", false, config.hc_count, config.hidden_size, &owned, allocator, s);
     try layer_weights.bindHcLinears(&mixer, &config);
     const pne = weights.get(mtp_prefix ++ ".pre_fc_norm_embedding.weight") orelse return error.MissingWeight;
@@ -102,8 +211,8 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
         .layer = layer,
         .pre_norm_emb = pne,
         .pre_norm_hidden = pnh,
-        .fc_emb = try Linear.bind(&config, fe.w, fe.sc, fe.bi),
-        .fc_hid = try Linear.bind(&config, fh.w, fh.sc, fh.bi),
+        .fc_emb = try fe.bind(&config),
+        .fc_hid = try fh.bind(&config),
         .mixer = mixer,
         .owned = try owned.toOwnedSlice(allocator),
         .cache = cache,
@@ -1442,4 +1551,77 @@ test "qwen4 MTP head: pooled-only truncate needs complete blocks and exact lefto
         }
         try t.expect(qwen4_qsa_state.qsaEntrySatisfiesForward(e, @intCast(keep)));
     };
+}
+
+test "maybeQuantizeMtpFcQ8 skips pre-quantized and non-GPU inputs for both qwen4_exp and qwen4_moe" {
+    const t = std.testing;
+    const dummy_w = mlx.mlx_array{ .ctx = null };
+    const dummy_sc = mlx.mlx_array{ .ctx = @ptrFromInt(16) };
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer owned.deinit(t.allocator);
+
+    inline for (.{ "qwen4_exp", "qwen4_moe" }) |mt| {
+        const cfg: ModelConfig = .{ .model_type = mt, .quant_group_size = 64 };
+        // Already quantized (scales non-null): untouched.
+        const r_pre = try maybeQuantizeMtpFcQ8(&cfg, dummy_w, dummy_sc, dummy_w, &owned, t.allocator, .{ .ctx = null });
+        try t.expect(!r_pre.quantized);
+        try t.expectEqual(@as(usize, 0), owned.items.len);
+
+        // Non-GPU stream: untouched.
+        const r_cpu = try maybeQuantizeMtpFcQ8(&cfg, dummy_w, dummy_w, dummy_w, &owned, t.allocator, .{ .ctx = null });
+        try t.expect(!r_cpu.quantized);
+        try t.expectEqual(@as(usize, 0), owned.items.len);
+    }
+}
+
+test "Q8 MTP projections round trip both dense types, reject ragged rows and unwind ownership failure" {
+    const api = @import("../tensor/api.zig");
+    try api.requireGpu();
+    const was = mlx.engine.setEnabled(true);
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    const saved = test_fc_q8;
+    defer test_fc_q8 = saved;
+    test_fc_q8 = true;
+    const t = std.testing;
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |v| api.free(v);
+        owned.deinit(t.allocator);
+    }
+    var vals: [192]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 64)) / 64 - 0.5;
+    const src = try api.newData(&vals, &.{ 3, 64 }, .float32);
+    defer api.free(src);
+    inline for (.{ "qwen4_exp", "qwen4_moe" }, .{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float16 }) |mt, dt| {
+        const cfg: ModelConfig = .{ .model_type = mt, .quant_group_size = 64 };
+        const w = try api.astype(src, dt);
+        defer api.free(w);
+        const odd = try api.reshape(w, &.{ 64, 3 });
+        defer api.free(odd);
+        try t.expect(!(try maybeQuantizeMtpFcQ8(&cfg, odd, api.none, api.none, &owned, t.allocator, s)).quantized);
+        var empty: std.ArrayList(mlx.mlx_array) = .empty;
+        var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+        try @import("../test_expect.zig").expectError(error.OutOfMemory, maybeQuantizeMtpFcQ8(&cfg, w, api.none, api.none, &empty, fail.allocator(), s));
+        try t.expectEqual(0, empty.items.len);
+        var weights = Weights.init(t.allocator);
+        defer weights.deinit();
+        const name = if (dt == .bfloat16) "fc_embedding" else "fc_hidden";
+        try weights.map.put(try t.allocator.dupe(u8, name ++ ".weight"), try api.retain(w));
+        const q = try loadMtpFc(name, &cfg, &weights, &owned, t.allocator, s);
+        try t.expect(weights.get(name ++ ".weight") == null);
+        try t.expect(q.quantized);
+        const lin = try q.bind(&cfg);
+        const params = lin.affine.solvedParams().?;
+        try t.expectEqual(8, params.bits);
+        try t.expectEqual(64, params.group_size);
+        try t.expectEqualSlices(c_int, &.{ 3, 16 }, api.getShape(q.w));
+        var out = mlx.mlx_array_new();
+        defer api.free(out);
+        try mlx.check(mlx.mlx_dequantize(&out, q.w, q.sc, q.bi, .{ .value = 64, .has_value = true }, .{ .value = 8, .has_value = true }, "affine", api.none, .{ .value = .float32, .has_value = true }, s));
+        for (vals, try api.data(f32, out)) |want, got| try t.expectApproxEqAbs(want, got, 0.006);
+    }
+    try t.expectEqual(6, owned.items.len);
 }

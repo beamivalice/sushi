@@ -4,12 +4,13 @@ const model_mod = @import("model.zig");
 const vision_mod = @import("vision.zig");
 const vision_emb_cache = @import("vision_emb_cache.zig");
 const encode_media = @import("tensor/plan/encode_media.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
 const mt = @import("media_types.zig");
+const media_state = @import("media_state.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
@@ -52,6 +53,8 @@ pub const MediaEncode = struct {
     logged: bool = false,
 
     /// Encodes what `consumed_rows` of restored prefix leaves uncovered.
+    /// Overwrites/initializes `self` directly (safe on `undefined` storage such as `createMediaEncode`
+    /// or stack locals); unlike `media_types.MediaEncode.begin`, it does not call `self.end()` first.
     pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !void {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);
@@ -82,7 +85,7 @@ pub const MediaEncode = struct {
         self.req.images = self.pix;
         self.req.videos = self.vids;
         self.req.order = self.order;
-        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
+        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| media_state.VisionHooks.callEncodeBill(bill, cfg, self.images, self.videos, rows) else 0;
         self.run = EncodeRun.begin(ctx, &self.req);
     }
 
@@ -134,7 +137,7 @@ pub const MediaEncode = struct {
             return .{ .embeddings = null, .skipped_rows = self.skip.rows };
         }
         const cfg = req.model.config.?;
-        if (req.error_name) |name| {
+        if (req.errorName()) |name| {
             if (std.mem.eql(u8, name, encode_cancelled_error)) return error.Cancelled;
             if (std.mem.eql(u8, name, image_undecodable_error)) {
                 refusal.* = MediaRefusal.init(false, "image {d} could not be decoded: the payload is not a readable JPEG, PNG, GIF, BMP or WebP image", .{self.skip.images + req.failed_image + 1});
@@ -143,7 +146,7 @@ pub const MediaEncode = struct {
             // A refusal for memory is the request's own 503, as a prefill's is.
             if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
             if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
-            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.ctx.vision.fit_fault) |f| f(cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
+            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.ctx.vision.fit_fault) |f| media_state.VisionHooks.callFitFault(f, cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
             refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
             return error.MediaRefused;
         }
@@ -178,6 +181,7 @@ pub const MediaEncode = struct {
         self.req.result = null;
         if (self.req.error_name) |name| allocator.free(name);
         self.req.error_name = null;
+        self.req.error_fallback_len = 0;
         allocator.free(self.pix);
         allocator.free(self.vids);
         allocator.free(self.order);
@@ -284,6 +288,10 @@ pub const VisionEncodeRequest = struct {
     available_bytes: u64 = 0,
     /// Output: error name on failure. Owned by `allocator`; caller frees.
     error_name: ?[]const u8 = null,
+    /// Inline fallback buffer used if `allocator.dupe` fails under OOM so critical error names
+    /// (`OutOfMemory`, `Cancelled`, `TransientCapExceeded`) are never dropped.
+    error_buf: [64]u8 = undefined,
+    error_fallback_len: usize = 0,
     /// Output: which image (an index into `images`) `image_undecodable_error` names.
     failed_image: usize = 0,
     /// Output: number of images fulfilled from the per-model host-RAM vision embedding cache.
@@ -296,6 +304,12 @@ pub const VisionEncodeRequest = struct {
     allocator: std.mem.Allocator,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,
+
+    pub fn errorName(self: *const VisionEncodeRequest) ?[]const u8 {
+        if (self.error_name) |name| return name;
+        if (self.error_fallback_len > 0) return self.error_buf[0..self.error_fallback_len];
+        return null;
+    }
 };
 
 fn estimatedDecodedPatchBytes(src: VisionImagePixels, config: ?*const model_mod.ModelConfig) u64 {
@@ -310,7 +324,7 @@ fn estimatedDecodedPatchBytes(src: VisionImagePixels, config: ?*const model_mod.
 }
 
 /// An `undecoded` image's file to its pixels; null cannot decode.
-pub const ImageDecodeFn = *const fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat_mod.ImageData;
+pub const ImageDecodeFn = media_state.VisionImageDecodeFn;
 
 /// Decodes the `undecoded` images of a request `decode_workers` at a time, one thread each, and frees
 /// each decoded image once its reader (the media key, the tower call) is done with it: a request of
@@ -354,7 +368,7 @@ pub const ImageDecodeWindow = struct {
                         w.skipped[i] = true;
                         continue;
                     };
-                    w.slots[i] = decode(w.allocator, src.pixels, config);
+                    w.slots[i] = media_state.VisionHooks.callImageDecode(decode, w.allocator, src.pixels, config);
                 }
             }
         }
@@ -397,7 +411,7 @@ pub const ImageDecodeWindow = struct {
             self.skipped[slot_idx] = false;
             const started = nowNs();
             if (self.decode) |decode| if (self.config) |config| {
-                self.slots[slot_idx] = decode(self.allocator, src.pixels, config);
+                self.slots[slot_idx] = media_state.VisionHooks.callImageDecode(decode, self.allocator, src.pixels, config);
             };
             self.decode_ns += nowNs() - started;
         }
@@ -428,7 +442,7 @@ pub const ImageDecodeWindow = struct {
 /// One image through the tower: a patch-grid ViT takes pixel_values [N, feat]
 /// and yields [1, N/merge², hidden].
 fn encodeImageBlock(vision_enc: *VisionEncoder, img: VisionImagePixels) !mlx.mlx_array {
-    if (@import("builtin").is_test) if (vision_block_test_hook) |hook| return hook(img);
+    if (@import("build_options").test_seams) if (vision_block_test_hook) |hook| return hook(img);
     if (img.grid_h > 0) {
         const n: usize = @as(usize, img.grid_h) * img.grid_w;
         const feat: usize = (img.pixels.len / 4) / n;
@@ -449,7 +463,7 @@ fn encodeImageBlock(vision_enc: *VisionEncoder, img: VisionImagePixels) !mlx.mlx
 fn encodeVideoGroup(vision_enc: *VisionEncoder, vid: VisionVideoPixels, t: u32) !mlx.mlx_array {
     const bytes = vid.pixels.len / vid.grid_t;
     const group = VisionVideoPixels{ .pixels = vid.pixels[t * bytes ..][0..bytes], .grid_t = 1, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
-    if (@import("builtin").is_test) if (video_group_test_hook) |hook| return hook(group);
+    if (@import("build_options").test_seams) if (video_group_test_hook) |hook| return hook(group);
     const n: usize = @as(usize, group.grid_h) * group.grid_w;
     const shape = [_]c_int{ @intCast(n), @intCast((bytes / 4) / n) };
     const pixel_arr = blk: {
@@ -487,8 +501,8 @@ pub const EncodeRun = struct {
 
     pub fn begin(sch: anytype, req: *VisionEncodeRequest) EncodeRun {
         const ctx = EncodeContext.from(sch);
-        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
-        const allow_cache = !hooked or (@import("builtin").is_test and vision_cache_test_allow);
+        const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
+        const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
         const emb_cache: ?*const vision_emb_cache.VisionEmbCache = if (allow_cache)
             if (req.model.vision_encoder) |ve| &@as(*const VisionEncoder, @ptrCast(@alignCast(ve))).emb_cache else null
         else
@@ -528,7 +542,7 @@ pub const EncodeRun = struct {
         const vision_enc_raw = req.model.vision_encoder orelse return self.fail("VisionEncoderNotLoaded");
         const vision_enc: *VisionEncoder = @ptrCast(@alignCast(vision_enc_raw));
         // A test's hook stands in for the encoder, whose handle it never reads.
-        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
+        const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         if (self.state == .opening) {
             if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
             if (req.bill_bytes > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
@@ -674,8 +688,8 @@ pub const EncodeRun = struct {
     /// Encodes the image or frame group at the cursor; the failure's name, or null.
     fn encodeStep(self: *EncodeRun, vision_enc: *VisionEncoder, is_image: bool) ?[]const u8 {
         const req = self.req;
-        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
-        const allow_cache = !hooked or (@import("builtin").is_test and vision_cache_test_allow);
+        const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
+        const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
         var image_cache_key: ?vision_emb_cache.Key = null;
         const emb = (if (is_image) blk: {
             const im = req.images[self.next_image];
@@ -788,7 +802,15 @@ fn finishVisionRequest(ctx: EncodeContext, req: *VisionEncodeRequest, err_name: 
     req.done_mu.lockUncancelable(ctx.io);
     defer req.done_mu.unlock(ctx.io);
     if (req.error_name) |old| req.allocator.free(old);
-    req.error_name = req.allocator.dupe(u8, err_name) catch null;
+    req.error_name = null;
+    req.error_fallback_len = 0;
+    if (req.allocator.dupe(u8, err_name)) |owned| {
+        req.error_name = owned;
+    } else |_| {
+        const n = @min(err_name.len, req.error_buf.len);
+        @memcpy(req.error_buf[0..n], err_name[0..n]);
+        req.error_fallback_len = n;
+    }
     req.done = true;
     req.done_cond.broadcast(ctx.io);
 }
@@ -814,7 +836,7 @@ test "H-01: ImageDecodeWindow bounds concurrent decoded patch buffers for large 
     var w = ImageDecodeWindow{
         .allocator = testing.allocator,
         .config = &cfg,
-        .decode = Probe.decode,
+        .decode = media_state.VisionHooks.wrapImageDecode(Probe.decode),
         .images = &images,
     };
     defer w.deinit();
@@ -860,7 +882,7 @@ test "ImageDecodeWindow skips cached undecoded images and lazily decodes if evic
     var w = ImageDecodeWindow{
         .allocator = testing.allocator,
         .config = &cfg,
-        .decode = Probe.decode,
+        .decode = media_state.VisionHooks.wrapImageDecode(Probe.decode),
         .images = &images,
         .emb_cache = &cache,
     };
@@ -955,7 +977,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     const sch = EncodeContext{
         .allocator = testing.allocator,
         .io = testing.io,
-        .vision = .{ .image_decode = Probe.decode },
+        .vision = .{ .image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decode) },
     };
 
     var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_patch = 16, .qv_temporal_patch = 2 };
@@ -1035,4 +1057,38 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     try testing.expectEqual(EncodeRun.Step.done, enc3.step());
     try @import("test_expect.zig").expectError(error.Cancelled, enc3.finish(&refusal));
     try testing.expect(!mlx.errorPending());
+}
+
+test "vision_queue: finishVisionRequest preserves OutOfMemory and Cancelled even when req.allocator fails" {
+    comptime mt.verifyCompatibilityPredicates();
+    const Failing = std.testing.FailingAllocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var fa = Failing.init(testing.allocator, .{ .fail_index = 0 });
+    const fail_alloc = fa.allocator();
+
+    var cfg: ModelConfig = .{ .model_type = "qwen3_vl", .qv_heads = 16, .qv_patch = 16, .qv_merge = 2, .qv_temporal_patch = 2 };
+    const imgs = [_]chat_mod.ImageData{.{ .pixels = "x", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 }};
+    const blocks = [_]MediaBlock{.{ .kind = .image, .rows = 1 }};
+    const media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
+
+    // Simulate a failed encode whose request allocator is exhausted when recording "OutOfMemory".
+    var enc: MediaEncode = .{
+        .ctx = .{ .allocator = fail_alloc, .io = io },
+        .d = &media,
+        .skip = .{},
+        .images = &imgs,
+        .videos = &.{},
+        .rows = 1,
+        .req = .{ .model = .{ .config = &cfg }, .images = &.{}, .allocator = fail_alloc },
+    };
+    enc.run = EncodeRun.begin(enc.ctx, &enc.req);
+    enc.run.?.state = .over;
+    defer enc.end();
+
+    finishVisionRequest(enc.ctx, &enc.req, "OutOfMemory");
+    var refusal: ?MediaRefusal = null;
+    try @import("test_expect.zig").expectError(error.OutOfMemory, enc.finish(&refusal));
+
+    finishVisionRequest(enc.ctx, &enc.req, encode_cancelled_error);
+    try @import("test_expect.zig").expectError(error.Cancelled, enc.finish(&refusal));
 }

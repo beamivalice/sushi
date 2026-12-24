@@ -3,7 +3,6 @@
 //! shared Metal arena `[host ring x 2 | scratch | optional tail alias]`, running both narrow and wide forwards
 //! through `core.beginNarrow` / `core.beginWide`.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../tensor.zig");
 const mlx_pages = @import("../tensor_pages.zig");
 const core = @import("../tensor/core.zig");
@@ -13,7 +12,7 @@ const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_model = @import("dsv41_forward_call.zig");
 const dsv41_weights = @import("dsv41_types.zig");
@@ -24,8 +23,7 @@ const dsv41_projection = @import("dsv41_forward_call.zig");
 const ablation = @import("../ablation.zig");
 const mla = @import("dsv41_forward_call.zig");
 const store_mod = @import("dsv41_store.zig");
-const dsv41_bill = @import("dsv41_bill.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const sampler_draw = @import("../sampler_draw.zig");
@@ -36,15 +34,7 @@ const Model = dsv41_model.Model;
 const Want = dsv41_weights.Want;
 const Heads = dsv41_forward.Heads;
 
-pub const Phase = enum {
-    forward,
-    joined,
-    draft,
-    draft_batch,
-    finish_verify,
-    finish_verify_joined,
-    wide,
-};
+pub const Phase = @import("dsv41_types.zig").PlanPhase;
 
 pub const Probe = struct {
     phase: Phase = .forward,
@@ -88,7 +78,7 @@ pub fn moeI8Bm32WarmEdges(max_rows: usize, experts: u32, topk: c_int, class: exl
 }
 
 pub fn joinedRows(config: *const model.ModelConfig) usize {
-    return dsv41_bill.coolerRows(config).rows;
+    return dsv41_weights.upper.coolerRows(config);
 }
 
 pub const SampleState = store_mod.SampleState;
@@ -223,10 +213,7 @@ pub fn ensureSpecFixed(m: *Model) !void {
         try exl3.kernels.prepareGemmNax(dec, .tile_major, s);
         try exl3.rate_groups.prepareSharedCaches(s);
     }
-    switch (m.experts) {
-        .hook => |hk| if (hk.fix_spec) |fix| try fix(hk.ctx),
-        .resident => {},
-    }
+    try dsv41_model.fixSpec(m);
 }
 
 fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, segs: []const dsv41_forward.Seg, m: *Model) !void {
@@ -241,7 +228,10 @@ fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, se
 }
 
 /// Tests: transient tensor frees (`prep_rec.deaths`) recorded during `recordOnePass`'s setup pass.
-pub var last_prep_deaths_for_test: u32 = 0;
+pub inline fn lastPrepDeathsForTestPtr() *u32 {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &shared().last_prep_deaths_for_test;
+}
 
 pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids) !Passes {
     return recordPassesCached(m, gpa, probe, reach, fill, ids_kind, null);
@@ -686,14 +676,14 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         };
         if (opts.cache) |cache| {
             try cache.prep_stage.recordOne(&prep_driver, .zeros, &ps, prepProbePass);
-            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
+            if (comptime @import("build_options").test_seams) shared().last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
         } else {
             var prep_rec = plan.Recorder.begin(gpa);
             defer prep_rec.deinit();
             try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
             defer core.endRecording() catch {};
             try prepProbePass(&ps);
-            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = prep_rec.deaths;
+            if (comptime @import("build_options").test_seams) shared().last_prep_deaths_for_test = prep_rec.deaths;
         }
     }
 
@@ -854,7 +844,10 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
     return max_p0 - (rem + 1);
 }
 
-pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
+pub inline fn shardedProbesForTestPtr() *[std.enums.values(Phase).len]usize {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &shared().sharded_probes_for_test;
+}
 
 threadlocal var narrow_cache_tls: ?*DryStateCache = null;
 
@@ -865,7 +858,9 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
-    if (@import("builtin").is_test and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
+    if (comptime @import("build_options").test_seams) if (m.adaptive_tp and tp.shared().planned_size > 1) {
+        shared().sharded_probes_for_test[@intFromEnum(probe.phase)] += 1;
+    };
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
@@ -1718,8 +1713,9 @@ pub fn effectiveHoistMaxNc(m: *const Model, query_rows: usize) usize {
     if (m.kv_offload != null or !m.qat_on or !m.pack_kv or !m.fused or m.act != .bfloat16) return 0;
     if (c.index_topk == 0 or !dsv41_kernels.dequantCompFp4GroupFits(c.head_dim, 16)) return 0;
     const nax = m.attn_nax and dsv41_kernels.attnNaxFits(c.heads, c.head_dim);
+    // On NAX GPUs, `fp4_e4m3` NVFP4 uses the zero-hoist inline `unpack_f16` kernel; keep BF16 hoist eligibility for non-NAX M1-M4 Macs.
     const hoist_ok = if (nax)
-        dsv41_kernels.attnQtileOn()
+        false
     else
         dsv41_kernels.attnFusedFits(c.heads, c.head_dim) and (c.head_dim == 256 or c.head_dim == 512);
     if (!hoist_ok) return 0;
@@ -2075,11 +2071,13 @@ pub const BorrowMode = arena_host.BorrowMode;
 
 /// Test hook: allow `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route late-compile contracts without artificially forcing SSD streaming.
-pub var force_alias_for_test: bool = false;
-
+/// Stored in `state_cell` (`SharedOwned(.dsv41_kld_aux, ...)`) so cross-domain tests (`test-cooler`) share it with `dsv41_kld_aux_test.o`.
+pub inline fn forceAliasForTestPtr() *bool {
+    return &shared().force_alias_for_test;
+}
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
 pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
-    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, force_alias_for_test);
+    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, shared().force_alias_for_test);
 }
 
 pub fn makeArenaWithBorrow(m: *Model, p: *Plans, engine: ?*expert_stream.Engine) !void {
@@ -2504,11 +2502,8 @@ pub fn runDraftSampled(
 
 /// Tests: grouped DSpark ticks a planned load ran in the wide region, off its narrow plans, and the ticks whose
 /// verify blocks it finished on them (`dsv41_sched.groupForward`).
-pub const SharedState = struct {
-    group_wide_ticks_for_test: usize = 0,
-    group_plan_ticks_for_test: usize = 0,
-};
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_plan_state", .{});
+pub const SharedState = dsv41_weights.PlanSharedState;
+pub const state_cell = dsv41_weights.plan_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -2525,6 +2520,46 @@ pub fn groupVerifyMax(m: *const Model) usize {
 
 pub fn probeVerifyRows(m: *const Model, rows: usize) u32 {
     return @intCast(@min(groupVerifyMax(m), rows));
+}
+
+pub fn dryWarmWidePlans(m: *Model, p: *Plans, plans: []const [2]usize, eff_width: usize) !void {
+    const verify_rows = cfg_mod.verify_rows;
+    try p.releaseAliasLease();
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
+    var session = try DrySession.init(m, m.gpa, p.reach);
+    defer session.deinit();
+    const WideKey = struct { rows: usize, n: usize, ced_skip: bool };
+    var seen: std.AutoHashMapUnmanaged(WideKey, void) = .empty;
+    defer seen.deinit(m.gpa);
+    for (plans) |plan_pair| {
+        const chunks = if (plan_pair[1] == 0) plan_pair[0..1] else plan_pair[0..2];
+        var fits = true;
+        for (chunks) |w| if (w > eff_width or w <= verify_rows) {
+            fits = false;
+            break;
+        };
+        if (!fits) continue;
+        var pos: usize = 0;
+        for (chunks, 0..) |w, i| {
+            const ahead_min = if (i + 1 < chunks.len) chunks[i + 1] else 0;
+            const ced_skip = m.ced_split != null and m.cfg.window > 0 and w > m.cfg.window and ahead_min > m.cfg.window;
+            const n_at = @min(pos, p.reach -| w);
+            const key: WideKey = .{ .rows = w, .n = n_at, .ced_skip = ced_skip };
+            const gop = try seen.getOrPut(m.gpa, key);
+            if (!gop.found_existing) {
+                try session.runProbe(.{
+                    .phase = .wide,
+                    .rows = w,
+                    .n = n_at,
+                    .want = .last,
+                    .ced_skip = ced_skip,
+                    .route_spec = m.route_spec,
+                }, .spread);
+            }
+            pos += w;
+        }
+    }
 }
 
 /// Whether the load's grouped DSpark ticks run on its narrow plans: it joins rows inside what the plans measured,
@@ -3480,7 +3515,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     try narrow.finish();
 }
 
-pub const envelope_arch = "dsv41-halves-v4";
+pub const envelope_arch = dsv41_weights.envelope_arch;
 
 pub const VisionEncodeKey = struct {
     quantized: bool = false,
@@ -3681,7 +3716,7 @@ pub fn envelopeKeyFor(
         .vocab_hi = m.vocab_hi,
         .prefill = tp_prefill,
     } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
-    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").shared().pick_tolerance == 0) else false;
+    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan_types.zig").shared().pick_tolerance == 0) else false;
     const tight_residency = if (engine) |e| dsv41_moe.isTightResidency(e.plan.slots_per_layer, e.geometry.experts) else false;
     return envelopeKey(.{
         .manifest_key = manifest_key,
@@ -3735,7 +3770,7 @@ pub fn envelopeKeyFor(
         .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, cache_bias_on, tight_residency),
         .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, true),
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
-        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
+        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("../kv_offload/types.zig").Policy.host_predictive_exact), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
@@ -3888,7 +3923,7 @@ test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
     const t = std.testing;
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const saved_tol = expert_plan.shared().pick_tolerance;
     defer expert_plan.shared().pick_tolerance = saved_tol;
     expert_plan.shared().pick_tolerance = 0;
@@ -3993,18 +4028,18 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));
 
     // Stochastic draft toggle invalidates the envelope key iff DSpark is loaded.
-    const saved_stoch = cfg_mod.stochastic_draft_for_test;
-    defer cfg_mod.stochastic_draft_for_test = saved_stoch;
-    cfg_mod.stochastic_draft_for_test = true;
+    const saved_stoch = cfg_mod.stochasticDraftForTestPtr().*;
+    defer cfg_mod.stochasticDraftForTestPtr().* = saved_stoch;
+    cfg_mod.stochasticDraftForTestPtr().* = true;
     const k_no_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-    cfg_mod.stochastic_draft_for_test = false;
+    cfg_mod.stochasticDraftForTestPtr().* = false;
     const k_no_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_no_ds_on, &k_no_ds_off);
 
     m.dspark = @as(dsv41_weights.DsparkW, undefined);
-    cfg_mod.stochastic_draft_for_test = true;
+    cfg_mod.stochasticDraftForTestPtr().* = true;
     const k_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-    cfg_mod.stochastic_draft_for_test = false;
+    cfg_mod.stochasticDraftForTestPtr().* = false;
     const k_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_ds_on, &k_ds_off));
 

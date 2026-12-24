@@ -8,7 +8,8 @@
 //! `dsv41_snapshot`, `dsv41_projection`, `dsv41_stream`, `dsv41_macro`, `dsv41_packed_prefill`,
 //! `dsv41_warm`).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
+const err_name = @import("../err_name.zig");
 const shared_cell = @import("../shared_cell.zig");
 const unit_call = @import("../unit_call.zig");
 const mlx = @import("../tensor.zig");
@@ -22,7 +23,7 @@ const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const fixed_ring = plan_host.fixed_ring;
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const sampler = @import("../sampler.zig");
 const engram_store = @import("../engram_store_types.zig");
 
@@ -31,6 +32,9 @@ const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 const engram = @import("dsv41_engram.zig");
+const qat_mod = @import("dsv41_qat.zig");
+const hck = @import("../hc_kernels.zig");
+const sel = @import("../sparse_select.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 
@@ -86,6 +90,23 @@ pub const HcExpandMode = enum { chain, tf32, fp32 };
 pub const ReadSite = enum { settle, settle_last, picks_sync, engram, state, head };
 const read_sites = std.enums.values(ReadSite).len;
 
+pub const RoutePicks = [cfg_mod.max_layers]A;
+pub const ProjectionForTest = struct { cap: u64 = 0, inter: u32 = 0 };
+
+pub const DrainFault = enum(u8) {
+    out_of_memory,
+    dsv41_test_drain_fault,
+    adaptive_test_drain,
+
+    pub fn toError(self: DrainFault) anyerror {
+        return switch (self) {
+            .out_of_memory => error.OutOfMemory,
+            .dsv41_test_drain_fault => error.Dsv41TestDrainFault,
+            .adaptive_test_drain => error.AdaptiveTestDrain,
+        };
+    }
+};
+
 pub const WeightsSharedState = struct {
     exact_matmul: bool = false,
     width_probe: ?*Trace = null,
@@ -97,6 +118,12 @@ pub const WeightsSharedState = struct {
     read_total: [read_sites]u64 = @splat(0),
     settle_site: ReadSite = .settle,
     index_arrays_built: std.atomic.Value(usize) = .init(0),
+    // Cross-unit test seams (0 bytes in production `-Dunits=true` builds where `test_seams == false`).
+    route_picks_for_test: if (build_options.test_seams) ?*RoutePicks else void = if (build_options.test_seams) null else {},
+    layer_inputs_for_test: if (build_options.test_seams) ?*[cfg_mod.max_layers]usize else void = if (build_options.test_seams) null else {},
+    split_every_layer: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {},
+    dry_greedy_heads_for_test: if (build_options.test_seams) usize else void = if (build_options.test_seams) 0 else {},
+    projection_for_test: if (build_options.test_seams) ProjectionForTest else void = if (build_options.test_seams) .{} else {},
 };
 pub const weights_state_cell = shared_cell.SharedOwned(.dsv41_forward, WeightsSharedState, "dsv41_weights_state", .{});
 pub inline fn weightsShared() *WeightsSharedState {
@@ -106,12 +133,22 @@ pub inline fn weightsShared() *WeightsSharedState {
 pub const state_ids_cell = shared_cell.SharedOwned(.dsv41_forward, u64, "dsv41_model_state_ids", 0);
 pub const dry_skip_greedy_choose_tls = shared_cell.SharedThreadLocalOwned(.dsv41_forward, bool, "dsv41_dry_skip_greedy_choose", false);
 
-// ── Test-only flags (zero-sized in production `-Dunits=true` builds) ──
+// ── Test-only flags (zero-sized in production `-Dunits=true` builds, backed by `shared_cells_test.o`) ──
 
-pub var force_tp_microbatch_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
-pub var tp_microbatch_min_rows_for_test: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {};
-pub var tp_sp_sim_for_test: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {};
-pub var markov_head_gathers_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+const test_seam_cells = @import("../test_seam_cells.zig");
+
+pub inline fn forceTpMicrobatchForTestPtr() *bool {
+    return &test_seam_cells.state().force_tp_microbatch;
+}
+pub inline fn tpMicrobatchMinRowsForTestPtr() *?usize {
+    return &test_seam_cells.state().tp_microbatch_min_rows;
+}
+pub inline fn tpSpSimForTestPtr() *?usize {
+    return &test_seam_cells.state().tp_sp_sim;
+}
+pub inline fn markovHeadGathersForTestPtr() *usize {
+    return &test_seam_cells.state().markov_head_gathers;
+}
 
 // ── Kernel / weight leaf structs ──
 
@@ -204,7 +241,7 @@ pub const Stq = struct {
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
         const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = sc.rows }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         if (sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
@@ -221,7 +258,7 @@ pub const Stq = struct {
         var rmode = sc.rows;
         rmode.out_f32 = true;
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         if (sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
@@ -232,14 +269,14 @@ pub const Stq = struct {
 
     pub fn applyGrouped(self: Stq, sc: *Scope, x: A) !A {
         const dt = mlx.mlx_array_dtype(x);
-        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         return if (mlx.mlx_array_dtype(y) == dt) y else sc.astype(y, dt);
     }
 
     pub fn applyGroupedF32Out(self: Stq, sc: *Scope, x: A) !A {
         var rmode = sc.rows;
         rmode.out_f32 = true;
-        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }));
         return if (mlx.mlx_array_dtype(y) == .float32) y else sc.astype(y, .float32);
     }
 };
@@ -281,9 +318,25 @@ pub const TapId = enum(u8) {
 
 pub const TapSink = struct {
     ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapId, x: A) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapId, x: A) err_name.Result(void),
+    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void),
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void),
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
+
+    pub inline fn callInput(self: TapSink, layer: usize, kind: TapId, x: A) err_name.Known!void {
+        return self.input(self.ctx, layer, kind, x).unwrap();
+    }
+
+    pub inline fn callRoutes(self: TapSink, layer: usize, idx: A, wts: A) err_name.Known!void {
+        return self.routes(self.ctx, layer, idx, wts).unwrap();
+    }
+
+    pub inline fn callExpertAct(self: TapSink, layer: usize, act: A, ids: A) err_name.Known!void {
+        return self.expert_act(self.ctx, layer, act, ids).unwrap();
+    }
 };
 
 pub const ActTap = struct { tap: TapSink, li: usize, ids: A };
@@ -342,8 +395,8 @@ pub const Experts = union(enum) {
         prefetch_visit: ?*const fn (ctx: *anyopaque, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void = null,
         can_prefetch: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
         spec: ?Spec = null,
-        all_resident: ?*const fn (ctx: *anyopaque) bool = null,
-        layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
+        all_resident: ?*const fn (ctx: *anyopaque) callconv(.c) bool = null,
+        layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) callconv(.c) bool = null,
         penalty: ?*const fn (ctx: *anyopaque, layer: usize) anyerror!?A = null,
         penalty_host: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) anyerror!bool = null,
         has_penalty: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
@@ -1367,7 +1420,7 @@ pub const AttnCtx = struct {
     }
 
     pub fn tapInput(self: AttnCtx, layer: usize, kind: TapId, x: A) !void {
-        if (self.tap) |t| try t.input(t.ctx, layer, kind, x);
+        if (self.tap) |t| try t.callInput(layer, kind, x);
     }
 
     pub fn activePassFixed(self: AttnCtx) ?*store_mod.PassFixed {
@@ -1427,7 +1480,7 @@ pub const MoeCtx = struct {
     }
 
     pub fn tapInput(self: MoeCtx, layer: usize, kind: TapId, x: A) !void {
-        if (self.tap) |t| try t.input(t.ctx, layer, kind, x);
+        if (self.tap) |t| try t.callInput(layer, kind, x);
     }
 
     pub fn sharedLayer(self: MoeCtx, li: usize, expand: ?Expand) SharedLayer {
@@ -1447,7 +1500,7 @@ pub const PipeCtx = struct {
     s: S,
     pipe: *Inflight,
     pipe_depth: usize,
-    drain_fault: if (builtin.is_test) *?anyerror else void,
+    drain_fault: if (build_options.test_seams) *?DrainFault else void,
 };
 
 pub const SpecGate = struct {
@@ -1737,9 +1790,45 @@ pub const TapKind = enum {
 
 pub const Tap = struct {
     ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: A) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: A) err_name.Result(void),
+    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void),
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void),
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
+
+    pub fn init(
+        ctx: *anyopaque,
+        comptime input_fn: anytype,
+        comptime routes_fn: anytype,
+        comptime expert_act_fn: anytype,
+    ) Tap {
+        const Wrap = struct {
+            fn input(c: *anyopaque, layer: usize, kind: TapKind, x: A) err_name.Result(void) {
+                return err_name.Result(void).from(input_fn(c, layer, kind, x));
+            }
+            fn routes(c: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void) {
+                return err_name.Result(void).from(routes_fn(c, layer, idx, wts));
+            }
+            fn expertAct(c: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void) {
+                return err_name.Result(void).from(expert_act_fn(c, layer, act, ids));
+            }
+        };
+        return .{ .ctx = ctx, .input = Wrap.input, .routes = Wrap.routes, .expert_act = Wrap.expertAct };
+    }
+
+    pub inline fn callInput(self: Tap, layer: usize, kind: TapKind, x: A) err_name.Known!void {
+        return self.input(self.ctx, layer, kind, x).unwrap();
+    }
+
+    pub inline fn callRoutes(self: Tap, layer: usize, idx: A, wts: A) err_name.Known!void {
+        return self.routes(self.ctx, layer, idx, wts).unwrap();
+    }
+
+    pub inline fn callExpertAct(self: Tap, layer: usize, act: A, ids: A) err_name.Known!void {
+        return self.expert_act(self.ctx, layer, act, ids).unwrap();
+    }
 };
 
 fn tapKindFromId(id: TapId) TapKind {
@@ -1757,17 +1846,17 @@ fn tapKindFromId(id: TapId) TapKind {
     };
 }
 
-fn tapInputBridge(raw: *anyopaque, layer: usize, id: TapId, x: A) anyerror!void {
+fn tapInputBridge(raw: *anyopaque, layer: usize, id: TapId, x: A) err_name.Result(void) {
     const t: *const Tap = @ptrCast(@alignCast(raw));
     return t.input(t.ctx, layer, tapKindFromId(id), x);
 }
 
-fn tapRoutesBridge(raw: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
+fn tapRoutesBridge(raw: *anyopaque, layer: usize, idx: A, wts: A) err_name.Result(void) {
     const t: *const Tap = @ptrCast(@alignCast(raw));
     return t.routes(t.ctx, layer, idx, wts);
 }
 
-fn tapExpertActBridge(raw: *anyopaque, layer: usize, act: A, ids: A) anyerror!void {
+fn tapExpertActBridge(raw: *anyopaque, layer: usize, act: A, ids: A) err_name.Result(void) {
     const t: *const Tap = @ptrCast(@alignCast(raw));
     return t.expert_act(t.ctx, layer, act, ids);
 }
@@ -1909,14 +1998,14 @@ pub fn tpSpIndexerEnabled() bool {
 }
 
 pub fn spIndexRows() ?SpRows {
-    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (comptime build_options.test_seams) if (tpSpSimForTestPtr().*) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on() or !tpSpIndexerEnabled()) return null;
     const size = tp.effSize();
     return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
 }
 
 pub fn engramShard() ?EngramShard {
-    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (comptime build_options.test_seams) if (tpSpSimForTestPtr().*) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on()) return null;
     const size = tp.effSize();
     return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
@@ -1983,7 +2072,7 @@ pub const Model = struct {
     dec_state: ?State = null,
     bound: ?*Request = null,
     lessee: ?*const Request = null,
-    drain_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
+    drain_fault: if (build_options.test_seams) ?DrainFault else void = if (build_options.test_seams) null else {},
     trace: ?*Trace = null,
     tap: ?Tap = null,
     fused: bool = true,
@@ -2060,7 +2149,7 @@ pub const Model = struct {
     prefill_int8: bool = false,
     loop: ?*Loop = null,
     loop_pass: usize = 0,
-    visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
+    visits_built: if (build_options.test_seams) ?*std.ArrayList(usize) else void = if (build_options.test_seams) null else {},
 
     pub fn hasVerifySlack(self: *const Model) bool {
         return self.dspark != null or self.lookup_spec;
@@ -2250,7 +2339,7 @@ pub const Model = struct {
             .s = self.s,
             .pipe = &self.pipe,
             .pipe_depth = self.pipe_depth,
-            .drain_fault = if (builtin.is_test) &self.drain_fault else {},
+            .drain_fault = if (build_options.test_seams) &self.drain_fault else {},
         };
     }
 
@@ -2476,7 +2565,7 @@ pub const Model = struct {
             .resident => {},
             .hook => |hk| {
                 const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
-                if (streamed and @import("../expert_plan.zig").shared().pick_tolerance > 0) return false;
+                if (streamed and @import("../expert_plan_types.zig").shared().pick_tolerance > 0) return false;
             },
         }
         return true;
@@ -2793,18 +2882,87 @@ pub fn nextCoveringTotal(cur: usize, limit: usize) usize {
     return @min(((cur / 32) + 1) * 32, limit);
 }
 
-/// Upward C-ABI hooks exported by `dsv41.o` (`arch.zig`) and called by `dsv41_warm.zig` /
-/// `dsv41_packed_prefill.zig` / `dsv41_macro.zig` inside `dsv41_forward.o` (0 reverse imports).
+pub const PlanPhase = enum {
+    forward,
+    joined,
+    draft,
+    draft_batch,
+    finish_verify,
+    finish_verify_joined,
+    wide,
+};
+
+/// Plan test counters and test-seam flags owned by `dsv41_kld_aux.o` (`dsv41_plan.zig`).
+pub const PlanSharedState = struct {
+    group_wide_ticks_for_test: usize = 0,
+    group_plan_ticks_for_test: usize = 0,
+    force_alias_for_test: bool = false,
+    last_prep_deaths_for_test: if (build_options.test_seams) u32 else void = if (build_options.test_seams) 0 else {},
+    sharded_probes_for_test: if (build_options.test_seams) [std.enums.values(PlanPhase).len]usize else void = if (build_options.test_seams) @splat(0) else {},
+};
+pub const plan_state_cell = shared_cell.SharedOwned(.dsv41_kld_aux, PlanSharedState, "dsv41_plan_state", .{});
+pub const envelope_arch = "dsv41-halves-v4";
+
+pub const StartStreams = struct { A, A };
+pub const HcSplit = hck.HcSplit;
+pub const topk_splits = sel.topk_splits;
+
+pub const Routes = struct {
+    idx: A,
+    wts: A,
+    logits: A = .{ .ctx = null },
+    local: A = .{ .ctx = null },
+};
+
+pub const RouteSplit = struct { routes: Routes, split: HcSplit, scores: A = .{ .ctx = null } };
+pub const MarkovRowOut = struct { row: A, conf: A };
+
+pub const HcMix = struct {
+    sp: ?qat_mod.Split = null,
+    z: A = none,
+
+    pub fn splitOnce(self: *HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
+        self.sp = try self.split(sc, c);
+        return self.sp.?;
+    }
+
+    pub fn split(self: HcMix, sc: *Scope, c: *const Config) !qat_mod.Split {
+        if (self.sp) |s| return s;
+        if (@import("build_options").host_tier) unreachable;
+        return unit_call.callTyped("sushi_dsv41_forward_hcMixSplitZ", fn (*Scope, A, *const Config) anyerror!qat_mod.Split, .{ sc, self.z, c });
+    }
+};
+
+pub const HcPre = struct { mix: HcMix, h: A, x1: A };
+pub const HcPrev = struct { y: A, prev: HcMix };
+pub const RideSplit = struct { z: A, out: *?qat_mod.Split, x: A, expanded: *bool, allow_expand: bool = true };
+
+pub const WarmSpec = struct {
+    heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    o_groups: usize,
+    act: mlx.mlx_dtype,
+    sink_dt: mlx.mlx_dtype,
+    qat_on: bool,
+    attn_nax: bool,
+};
+
+/// Upward C-ABI hooks exported by `dsv41.o` (`arch.zig`) and called by `dsv41_forward.o` /
+/// `dsv41_kld_aux.o` (`dsv41_packed_prefill`, `dsv41_macro`, `dsv41_vision`, `dsv41_plan`,
+/// `kld_capture`) with zero reverse imports into `DSV41_UPPER_FILES`.
 pub const UpperHookSigs = struct {
-    pub const ensureSpecFixed = fn (*Model) anyerror!void;
-    pub const makeGroupPipelines = fn (*Model, std.mem.Allocator) anyerror!bool;
-    pub const enterWarm = fn (u64, u64, *const Config) void;
-    pub const enterWarmRows = fn ([]const u64, *const Config) void;
-    pub const enterWarmGroupRows = fn ([]const u64, []const u64, *const Config) void;
     pub const modelOf = fn (*const @import("../trunk.zig").Trunk) ?*Model;
+    pub const expertsOf = fn (*const @import("../trunk.zig").Trunk) ?*StreamOpaque;
     pub const requestOf = fn (*const @import("../trunk.zig").ForwardCtx) ?*Request;
     pub const loopCdFor = fn (*const @import("../trunk.zig").ForwardCtx, ?*Request) bool;
     pub const forwardDsv41With = fn (*@import("../trunk.zig").Trunk, *@import("../trunk.zig").ForwardCtx, A, *Model) anyerror!A;
+    pub const visionBilled = fn () bool;
+    pub const enterVision = fn (u64, *const @import("../model.zig").ModelConfig) void;
+    pub const leaveVision = fn (*const @import("../model.zig").ModelConfig) void;
+    pub const poolRamCapPtr = fn () *u64;
+    pub const coolerRows = fn (*const @import("../model.zig").ModelConfig) usize;
+    pub const engramHostBytes = fn (*const @import("../model.zig").ModelConfig) u64;
 };
 
 pub const upper = struct {
@@ -2812,23 +2970,11 @@ pub const upper = struct {
         return unit_call.callTyped("sushi_dsv41_upper_" ++ name, @field(UpperHookSigs, name), args);
     }
 
-    pub fn ensureSpecFixed(m: *Model) anyerror!void {
-        return call("ensureSpecFixed", .{m});
-    }
-    pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) anyerror!bool {
-        return call("makeGroupPipelines", .{ m, gpa });
-    }
-    pub fn enterWarm(rows: u64, seq: u64, c: *const Config) void {
-        return call("enterWarm", .{ rows, seq, c });
-    }
-    pub fn enterWarmRows(seqs: []const u64, c: *const Config) void {
-        return call("enterWarmRows", .{ seqs, c });
-    }
-    pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const Config) void {
-        return call("enterWarmGroupRows", .{ rows, seqs, c });
-    }
     pub fn modelOf(t: *const @import("../trunk.zig").Trunk) ?*Model {
         return call("modelOf", .{t});
+    }
+    pub fn expertsOf(t: *const @import("../trunk.zig").Trunk) ?*StreamOpaque {
+        return call("expertsOf", .{t});
     }
     pub fn requestOf(ctx: *const @import("../trunk.zig").ForwardCtx) ?*Request {
         return call("requestOf", .{ctx});
@@ -2838,5 +2984,23 @@ pub const upper = struct {
     }
     pub fn forwardDsv41With(xfm: *@import("../trunk.zig").Trunk, ctx: *@import("../trunk.zig").ForwardCtx, tokens: A, m: *Model) anyerror!A {
         return call("forwardDsv41With", .{ xfm, ctx, tokens, m });
+    }
+    pub fn visionBilled() bool {
+        return call("visionBilled", .{});
+    }
+    pub fn enterVision(bytes: u64, cfg: *const @import("../model.zig").ModelConfig) void {
+        return call("enterVision", .{ bytes, cfg });
+    }
+    pub fn leaveVision(cfg: *const @import("../model.zig").ModelConfig) void {
+        return call("leaveVision", .{cfg});
+    }
+    pub fn poolRamCapPtr() *u64 {
+        return call("poolRamCapPtr", .{});
+    }
+    pub fn coolerRows(cfg: *const @import("../model.zig").ModelConfig) usize {
+        return call("coolerRows", .{cfg});
+    }
+    pub fn engramHostBytes(cfg: *const @import("../model.zig").ModelConfig) u64 {
+        return call("engramHostBytes", .{cfg});
     }
 };

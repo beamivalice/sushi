@@ -11,8 +11,8 @@ const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
-const disk_placement = @import("../disk_placement.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const services_mod = @import("../scheduler/services.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -43,7 +43,7 @@ pub const resolveWarmChunk = bills_warm.resolveWarmChunk;
 /// once (pi/opencode never re-read `/v1/models`) and budget their own
 /// `max_tokens` against it for the rest of the session.
 pub fn pinAutoContext(config: *model_mod.ModelConfig) u32 {
-    if (comptime split.call_engine_extern) return engine_call.billingPinAutoContext(config);
+    if (comptime split.call_model_load_billing_extern) return engine_call.billingPinAutoContext(config);
     return pinAutoContextImpl(config);
 }
 
@@ -87,7 +87,7 @@ pub fn archBillsRequest(config: *const model_mod.ModelConfig) bool {
 }
 
 pub fn requestContextRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv: trunk.KVQuantConfig, bill: AdmissionBill, warm: bills_policy.WarmPrefix) ?model_registry_mod.MemoryContextRefusal {
-    if (comptime split.call_engine_extern) return engine_call.billingRequestContextRefusal(config, prompt_len, max_tokens, kv, bill, warm);
+    if (comptime split.call_model_load_billing_extern) return engine_call.billingRequestContextRefusal(config, prompt_len, max_tokens, kv, bill, warm);
     return requestContextRefusalImpl(config, prompt_len, max_tokens, kv, bill, warm);
 }
 
@@ -131,7 +131,7 @@ fn fittingMaxTokens(config: *const model_mod.ModelConfig, prompt_len: usize, ask
 
 /// The refusal's text, whole: the caller frees it.
 pub fn memoryContextRefusalMessage(allocator: std.mem.Allocator, refusal: model_registry_mod.MemoryContextRefusal) anyerror![]u8 {
-    if (comptime split.call_engine_extern) return engine_call.billingMemoryContextRefusalMessage(allocator, refusal);
+    if (comptime split.call_model_load_billing_extern) return engine_call.billingMemoryContextRefusalMessage(allocator, refusal);
     return memoryContextRefusalMessageImpl(allocator, refusal);
 }
 
@@ -230,7 +230,7 @@ pub fn ssdFirstBudgetForLoad(
     quiet: bool,
 ) ?u64 {
     // The predicate, shared with the spill site: without a disk tier the mode's floor would be RAM the server cannot use.
-    if (!prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return null;
+    if (!bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return null;
     const budget = bills_policy.ssdFirstPrefixCacheMem(
         requested,
         ceiling,
@@ -393,7 +393,7 @@ pub fn memoryRefusalMessage(
     bill: AdmissionBill,
     carries_cache: bool,
 ) anyerror![]u8 {
-    if (comptime split.call_engine_extern) return engine_call.billingMemoryRefusalMessage(allocator, prompt_len, max_tokens, fitting_max_tokens, bill, carries_cache);
+    if (comptime split.call_model_load_billing_extern) return engine_call.billingMemoryRefusalMessage(allocator, prompt_len, max_tokens, fitting_max_tokens, bill, carries_cache);
     return memoryRefusalMessageImpl(allocator, prompt_len, max_tokens, fitting_max_tokens, bill, carries_cache);
 }
 
@@ -547,7 +547,7 @@ pub fn adaptivePrefillWidthNow(
 /// The hot cache is read once, as the published evictable atomic, never billed on top.
 /// `model` is the requested model, whose own hot cache alone is credited; null credits none.
 pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, model: ?*model_registry_mod.LoadedModel, prompt_len: usize, max_tokens: u32, kv_override: ?trunk.KVQuantConfig, unchunked_prefill: bool, prompt_tokens: ?[]const u32, warm: bills_policy.WarmPrefix) AdmissionBill {
-    if (comptime split.call_engine_extern) return engine_call.billingPrefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_tokens, warm);
+    if (comptime split.call_model_load_billing_extern) return engine_call.billingPrefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_tokens, warm);
     return prefillAdmissionBillImpl(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_tokens, warm);
 }
 
@@ -661,7 +661,7 @@ pub fn admissionLogLevel(needed: u64, available: u64, first_after_load: bool) lo
 /// One line per request at the admission decision, on admitted requests too. Every field comes
 /// off the same `bill` the arms act on. The level check runs first.
 pub fn logAdmissionDecision(bill: AdmissionBill) void {
-    if (comptime split.call_engine_extern) return engine_call.billingLogAdmissionDecision(bill);
+    if (comptime split.call_model_load_billing_extern) return engine_call.billingLogAdmissionDecision(bill);
     return logAdmissionDecisionImpl(bill);
 }
 

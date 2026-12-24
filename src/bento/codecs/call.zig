@@ -4,7 +4,7 @@
 //! - Invokes `sushi_bento_codecs_<name>` via `unit_call.callTyped`, never evaluating
 //!   `@import("exports.zig")` so `bento.o` (and per-arch units) never compile or cache-watch
 //!   heavy GPU codec implementations (`metal_search`, `pair_kernel`, `spec1_kernel`,
-//!   `metal_ops`, `stq_tensor`, `quantize`, `gpu_factor`, `vision_affine`, etc.).
+//!   `metal_ops`, `stq_tensor`, `quantize`, `gpu_factor`, etc.).
 //! Under `-Dunits=false` and tests (`!remote`):
 //! - Calls `exports.fns.<name>` directly with zero overhead.
 const std = @import("std");
@@ -12,6 +12,7 @@ const host = @import("tensor_host");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
+const sink_mod = @import("../core/sink.zig");
 const stages_mod = @import("../core/stages.zig");
 const types = @import("types.zig");
 const sigs = @import("sigs.zig");
@@ -262,8 +263,8 @@ pub const metal_ops = struct {
         call("metal_ops_encodeGatherBf16", .{ pass, pipes, src, idx_buf, idx_offset, dst_buf, dst_offset, m });
     }
 
-    pub fn encodeSwiglu(pass: metal.Pass, pipes: Pipelines, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, limit: f32, post_silu_clamp: bool) void {
-        call("metal_ops_encodeSwiglu", .{ pass, pipes, g_buf, g_offset, u_buf, u_offset, out_buf, out_offset, rows, cols, limit, post_silu_clamp });
+    pub fn encodeSwiglu(pass: metal.Pass, pipes: Pipelines, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, limit: f32) void {
+        call("metal_ops_encodeSwiglu", .{ pass, pipes, g_buf, g_offset, u_buf, u_offset, out_buf, out_offset, rows, cols, limit });
     }
 
     pub fn encodeSyrkAta(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, a_dtype: DType, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, scale: f32, beta: f32) void {
@@ -322,17 +323,9 @@ pub const stq_tensor = struct {
     }
 
     pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?ReportFn, report_ctx: ?*anyopaque) anyerror!Summary {
-        return call("stq_tensor_run", .{ allocator, io, opts, report, report_ctx });
-    }
-};
-
-pub const vision_affine = struct {
-    pub const vision_file = types.vision_affine.vision_file;
-    pub const Options = types.vision_affine.Options;
-    pub const Summary = types.vision_affine.Summary;
-
-    pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) anyerror!Summary {
-        return call("vision_affine_run", .{ a, io, opts });
+        var adapter = sink_mod.Adapter{};
+        const sink: ?sink_mod.Sink = if (report) |r| .{ .ctx = report_ctx, .write = r } else null;
+        return call("stq_tensor_run", .{ allocator, io, opts, adapter.bind(sink) });
     }
 };
 

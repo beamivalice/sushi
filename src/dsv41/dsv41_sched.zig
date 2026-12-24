@@ -7,7 +7,7 @@ const testTrunk = @import("../test_support.zig").testTrunk;
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const transformer = @import("../trunk.zig");
-const prefix_cache = @import("../prefix_cache.zig");
+const prefix_cache = @import("../prefix_cache_client.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const generate = @import("../generate.zig");
 const sched = @import("../arch/sched_types.zig");
@@ -24,7 +24,7 @@ const dsv41_snapshot = @import("dsv41_forward_call.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const log = @import("../log.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 
 const Slot = sched.SlotView;
 const LoadedView = sched.LoadedView;
@@ -739,7 +739,7 @@ const GroupTraits = struct {
         scope.planned = planned;
         if (m.plans) |p| if (!planned) {
             scope.wide = @import("../tensor/core.zig").widePhase();
-            if (@import("builtin").is_test) dsv41_plan.shared().group_wide_ticks_for_test += 1;
+            if (@import("build_options").test_seams) dsv41_plan.shared().group_wide_ticks_for_test += 1;
             try p.releaseAliasLease();
         };
 
@@ -920,14 +920,14 @@ const GroupTraits = struct {
             gs.resetPlainGain();
             return .proceed;
         }
-        if (comptime !@import("builtin").is_test) {
+        if (comptime !@import("build_options").test_seams) {
             if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
                 return .proceed;
             }
         }
         if (m.plans == null or dsv41_plan.groupPlanned(m)) {
             return .{ .plain_fallback = .{
-                .allow_plain = !@import("builtin").is_test and !any_forced,
+                .allow_plain = !@import("build_options").test_seams and !any_forced,
                 .template_cap_blocked = false,
             } };
         }
@@ -1014,7 +1014,7 @@ const GroupTraits = struct {
     ) !void {
         // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
         try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs, accepteds, scope.planned);
-        if (@import("builtin").is_test and scope.planned) dsv41_plan.shared().group_plan_ticks_for_test += 1;
+        if (@import("build_options").test_seams and scope.planned) dsv41_plan.shared().group_plan_ticks_for_test += 1;
         @memset(opened_ctxs, null);
     }
 
@@ -1049,7 +1049,7 @@ const GroupTraits = struct {
         const dspark_accepted: u32 = @min(verdict.accepted, @as(u32, @intCast(dspark_verified)));
         const trials = @min(dspark_accepted + 1, dspark_verified);
         gen.drafter_policy.observeGroupPrior(@floatFromInt(dspark_accepted), @floatFromInt(trials));
-        if (comptime !@import("builtin").is_test) {
+        if (comptime !@import("build_options").test_seams) {
             if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
                 observeGroupCalib(gs, conf_slice, dspark_verified, dspark_accepted);
             }
@@ -1608,7 +1608,7 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     var hc = prefix_cache.HotPrefixCache.initWithMem(gpa, 0, 0);
     defer hc.deinit();
     hc.ssd_first = true;
-    hc.disk = try @import("../kv_disk_cache.zig").DiskTier.init(gpa, std.testing.io, base, "dsv41-commitown-kvp", 0, 128);
+    hc.disk = try @import("../kv_disk_client.zig").DiskTier.init(gpa, std.testing.io, base, "dsv41-commitown-kvp", 0, 128);
     hc.disk.?.kvp_required = true;
     hc.commit_restored = .{ .id = 9, .rows = 64 };
 
@@ -1618,7 +1618,7 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     cps[0] = .{ .pos = 32, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
     const prompt = [_]u32{ 1, 2, 3, 4 };
     try std.testing.expect(commitOwn(&hc, slot, &gen, &prompt, cps, prompt.len));
-    try std.testing.expectEqual(@as(?@import("../kv_disk_cache.zig").RestoredRows, null), hc.commit_restored);
+    try std.testing.expectEqual(@as(?@import("../kv_disk_client.zig").RestoredRows, null), hc.commit_restored);
     try std.testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 }
 
@@ -2863,7 +2863,7 @@ test "dsv41 streamed plain_gain ticks with prior strike/window do not trip Episo
 test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib isolation, and penalty/constraint guards" {
     const testing = std.testing;
     const dsv41_dspark = @import("dsv41_dspark.zig");
-    const decode_constraints = @import("../text/decode_constraints.zig");
+    const decode_constraints = @import("../text_chat.zig").decode_constraints;
 
     // 1. slotCopyEligible mirrors solo drafter_round exactness & adaptive rules across greedy/seeded/sampled modes.
     var gen: Generator = undefined;
@@ -3338,15 +3338,15 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     xfm.config = .{ .model_type = "deepseek_v41", .static_prefill_chunk = 8192 };
     var box: TestSlotBox = .{};
     const slot = box.init(&xfm, &xfm.config, null);
-    var engine: @import("../expert_stream.zig").Engine = undefined;
+    var engine: @import("../expert_stream_types.zig").Engine = undefined;
     engine.layers = &.{};
     xfm.expert_stream = &engine;
     const m = try testing.allocator.create(dsv41_model.Model);
     defer testing.allocator.destroy(m);
     m.serves_rows = true;
     const Hook = struct {
-        fn allResident(ctx: *anyopaque) bool {
-            const e: *@import("../expert_stream.zig").Engine = @ptrCast(@alignCast(ctx));
+        fn allResident(ctx: *anyopaque) callconv(.c) bool {
+            const e: *@import("../expert_stream_types.zig").Engine = @ptrCast(@alignCast(ctx));
             return e.allResident();
         }
     };

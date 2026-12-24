@@ -5,12 +5,12 @@
 //! `store.zig`, and shared low-level MLX/IO/EXL3 modules. Never imports `expert_stream.zig`,
 //! `txn.zig`, `prefetch.zig`, `tensor/core.zig`, or architecture modules.
 const std = @import("std");
-const builtin = @import("builtin");
-const shared_cell = @import("../shared_cell.zig");
+const build_options = @import("build_options");
+const cells = @import("../expert_io_tp_cells.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const io_mod = @import("../expert_io.zig");
-const quant = @import("../expert_quant.zig");
+const quant = @import("../expert_store.zig");
 const plan_mod = @import("../expert_plan.zig");
 const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
@@ -27,10 +27,8 @@ const Ragged = sushi_trellis.Ragged;
 pub const HELD_MAX: usize = 2 * quant.component_count;
 pub const PENDING_READERS_MAX: usize = 2 * HELD_MAX;
 
-pub const SharedState = struct {
-    slab_release_timeouts: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "expert_stream_slabs_state", .{});
+pub const SharedState = cells.ExpertStreamSlabsSharedState;
+pub const state_cell = cells.expert_stream_slabs_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -428,7 +426,7 @@ pub const GroupedLayer = struct {
     }
 
     pub fn makeCacheBank(self: *const GroupedLayer, s: mlx.mlx_stream, cache: []const SlabOperand) !Ragged {
-        if (builtin.is_test) {
+        if (build_options.test_seams) {
             if (alias_bank_fail_after_for_test) |left| {
                 if (left == 0) {
                     alias_bank_fail_after_for_test = null;
@@ -586,7 +584,7 @@ pub const LayerState = struct {
             self.freeSpecMaps();
             @memset(self.spec_host, -2);
         }
-        if (builtin.is_test and spec_alloc_fail_for_test) {
+        if (build_options.test_seams and spec_alloc_fail_for_test) {
             spec_alloc_fail_for_test = false;
             return error.ExpertSpecMapAlloc;
         }

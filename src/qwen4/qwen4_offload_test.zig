@@ -9,6 +9,7 @@
 //! 5. Billing (`pageGeometryFor`, `ledgerTermsOffloaded`, `arch/kv_offload`), `coolerPipelineScope`,
 //!    `envelopeKey`, `reconfigSeats` static `N_SLABS` pin-headroom gate, and `plan.Mode.dry` no-op.
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const testing = std.testing;
 const mlx = @import("../tensor.zig");
 const api = @import("../tensor/api.zig");
@@ -357,9 +358,9 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
             const blocks = try makeBoundedSortedBlocks(rnd, q_len, k_len, 4, ratio, layout.blocks_per_slab);
             defer _ = mlx.mlx_array_free(blocks);
 
-            const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
-            qwen4_qsa_gather.qsa_tiled_gather_override = false;
-            defer qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+            const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
+            qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = false;
+            defer qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
             const ref_out = (if (ref_view.has_quant_triple)
                 try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blocks, ratio)
             else
@@ -401,12 +402,12 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
             defer _ = mlx.mlx_array_free(blocks);
 
             const saved_nax = qwen4_qsa_gather.qsa_nax_override;
-            const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+            const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
             qwen4_qsa_gather.qsa_nax_override = false;
-            qwen4_qsa_gather.qsa_tiled_gather_override = true;
+            qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = true;
             defer {
                 qwen4_qsa_gather.qsa_nax_override = saved_nax;
-                qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+                qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
             }
             const ref_out = (if (ref_view.has_quant_triple)
                 try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blocks, ratio)
@@ -690,10 +691,11 @@ test "qwen4 offload: Looped SSMCheckpoint packs 24-byte LOOP_OFFLOAD_MAGIC with 
 
     const Counter = struct {
         var truncated_to: usize = 0;
-        fn trunc(_: *anyopaque, _: u8, _: u8, keep_pos: usize) anyerror!void {
+        fn trunc(_: *anyopaque, _: u8, _: u8, keep_pos: usize) err_name.Result(void) {
             truncated_to = keep_pos;
+            return .of({});
         }
-        fn rel(_: *anyopaque, _: u8, _: u8) void {}
+        fn rel(_: *anyopaque, _: u8, _: u8) callconv(.c) void {}
     };
     Counter.truncated_to = 0;
     const vt: qwen4_qsa_state.OffloadVTable = .{ .truncate = Counter.trunc, .release = Counter.rel };
@@ -1228,12 +1230,12 @@ test "qwen4 offload: pos0=0 wide sub-chunked tiled prefill matches all-RAM gathe
     defer ref_view.deinit();
 
     const saved_nax = qwen4_qsa_gather.qsa_nax_override;
-    const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+    const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
     qwen4_qsa_gather.qsa_nax_override = false;
-    qwen4_qsa_gather.qsa_tiled_gather_override = true;
+    qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = true;
     defer {
         qwen4_qsa_gather.qsa_nax_override = saved_nax;
-        qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+        qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
     }
     const ref_out = (try qwen4_qsa_gather.gatherQsa256Packed(s, q_all, &ref_view, scale, blocks_all, ratio)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_out);
@@ -1319,7 +1321,7 @@ test "qwen4 offload: pos0=0 wide sub-chunked tiled prefill matches all-RAM gathe
     try testing.expectEqual(@as(u64, 0), st.decode_jobs);
     try testing.expectEqual(@as(u64, 0), st.p1_prefetches);
     try testing.expectEqual(@as(u64, 0), st.p1_fetched);
-    try testing.expectEqual(@as(u32, 0), rt.manager.pool.census().prot_n);
+    try testing.expectEqual(@as(u32, 0), rt.manager.poolPtr().census().prot_n);
 
     // Decode jobs (`is_prefill = false`) MUST wake dedicated `p1WorkerMain` without self-dropping on `worker_busy`!
     const dec_blocks = try makeBoundedSortedBlocks(rnd, 1, seq_len, 8, ratio, layout.blocks_per_slab);
@@ -1439,7 +1441,7 @@ test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) cause
 
     // Every sealed MTP page (0..13) MUST still be resident in pool (zero collateral wipe from kv8 trunk!).
     for (0..14) |pg| {
-        try testing.expect(rt.manager.pool.isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
+        try testing.expect(rt.manager.poolPtr().isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
     }
 
     // Deep rollback on trunk layer 0 ONLY (122 -> 50, page 4): MUST NOT drop MTP layer 1's pages 5..13!
@@ -1449,7 +1451,7 @@ test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) cause
     try testing.expectEqual(@as(usize, 50), rt.layerState(0, 0).pos);
     try testing.expectEqual(@as(usize, base_len + 2), rt.layerState(0, 1).pos);
     for (5..14) |pg| {
-        try testing.expect(rt.manager.pool.isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
+        try testing.expect(rt.manager.poolPtr().isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
     }
     try rt.truncateLayer(0, 0, 0, s);
     try testing.expect(!rt.layerState(0, 0).dense_retired);
@@ -1663,8 +1665,8 @@ test "qwen4 offload: MTP verify routes draft-only misses to spec_quarantine and 
         try rt.waitReady(rw.seq);
     }
     try rt.flushEpoch(s);
-    try rt.manager.pool.verify();
-    const c = rt.manager.pool.census();
+    try rt.manager.poolPtr().verify();
+    const c = rt.manager.poolPtr().census();
     // Committed routing keeps MTP verify pages in normal committed tiers (zero `spec_quarantine` churn).
     try testing.expectEqual(@as(u32, 0), c.spec_n);
     try testing.expectEqual(@as(u64, 0), rt.stats().worker_errors);
@@ -1819,8 +1821,8 @@ test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of Exact
     try rt.flushEpoch(s);
     try testing.expectEqual(orphan, rt.la_slot_done[1].load(.acquire));
     try testing.expectEqual(@as(u32, 0), rt.la_win_pins_active.load(.acquire));
-    try testing.expectEqual(@as(usize, 0), rt.manager.ring.heldPins());
-    try rt.manager.pool.verify();
+    try testing.expectEqual(@as(usize, 0), rt.manager.ringPtr().heldPins());
+    try rt.manager.poolPtr().verify();
 
     // Slot 2 still carries the synthetic unacknowledged seq from above: verify the ring-reuse guard skips it,
     // then clear the synthetic guard and verify encodeExternalSignal failure poisons cleanly.
@@ -1935,9 +1937,9 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
         const shapes = [_]struct { c_int, c_int }{ .{ hq, 1 }, .{ hq, 4 }, .{ 16, 17 }, .{ 16, 64 }, .{ 24, 17 }, .{ 24, 64 } };
         const n_shapes: usize = if (bits == 8) shapes.len else 2;
         {
-            const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
-            qwen4_qsa_gather.qsa_tiled_gather_override = false;
-            defer qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+            const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
+            qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = false;
+            defer qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
             for (shapes[0..n_shapes]) |shape| {
                 const heads, const q_len = shape;
                 const q = try makeBf16Tensor(rnd, &.{ 1, heads, q_len, hd });
@@ -1963,12 +1965,12 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
         // 2. Tiled prefill (S=32): `qsaTileUnion` + `remapSlabLut(..., true)` + `gatherQsa256TiledSlab`.
         {
             const saved_nax = qwen4_qsa_gather.qsa_nax_override;
-            const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+            const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
             qwen4_qsa_gather.qsa_nax_override = false;
-            qwen4_qsa_gather.qsa_tiled_gather_override = true;
+            qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = true;
             defer {
                 qwen4_qsa_gather.qsa_nax_override = saved_nax;
-                qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+                qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
             }
             const q_pf = try makeBf16Tensor(rnd, &.{ 1, hq, 32, hd });
             defer _ = mlx.mlx_array_free(q_pf);
@@ -1996,7 +1998,7 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
         try testing.expectEqual(@as(u64, 0), st_a.pwrites);
         try testing.expectEqual(@as(u64, 0), st_a.direct_lut_transitions);
         try testing.expectEqual(@as(u64, n_shapes + 1), st_a.direct_lut_dispatches);
-        try rt.manager.pool.verify();
+        try rt.manager.poolPtr().verify();
         _ = try rt.endRequest(0, null);
     }
 
@@ -2077,7 +2079,7 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
             }
         }
         try testing.expect(rt.isDirectLutActive());
-        try rt.manager.pool.verify();
+        try rt.manager.poolPtr().verify();
 
         // Phase 2: Continue appending tokens 240..720 on the SAME request -> live mid-request transition to SSD offload!
         {
@@ -2138,7 +2140,7 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
         const st_b = rt.stats();
         try testing.expectEqual(@as(u64, 0), st_b.worker_errors);
         try testing.expect(st_b.preads > 0);
-        try rt.manager.pool.verify();
+        try rt.manager.poolPtr().verify();
 
         // Phase 4: Ending the sole request re-arms Direct LUT cleanly for the next request!
         _ = try rt.endRequest(0, null);
@@ -2190,12 +2192,12 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
     defer _ = mlx.mlx_array_free(blk_arr);
 
     const saved_nax = qwen4_qsa_gather.qsa_nax_override;
-    const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+    const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
     qwen4_qsa_gather.qsa_nax_override = false;
-    qwen4_qsa_gather.qsa_tiled_gather_override = false;
+    qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = false;
     defer {
         qwen4_qsa_gather.qsa_nax_override = saved_nax;
-        qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+        qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
     }
     const ref_out = (try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blk_arr, ratio)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_out);
@@ -2248,7 +2250,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
     }
 
     // Subtest B: Direct LUT Fast Path `.kvp` snapshot -> restore (stays Direct LUT!) -> continue decode -> 0.0 diff!
-    const disk = @import("../kv_disk_cache.zig");
+    const disk = @import("../kv_disk_client.zig");
     var tier = try disk.DiskTier.init(testing.allocator, testing.io, dir, "kvp_prefix_test", 0, 128);
     defer tier.deinit();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2436,7 +2438,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         const st_o = rt_ovf.stats();
         try testing.expect(st_o.preads > 0);
         try testing.expectEqual(@as(u64, 0), st_o.worker_errors);
-        try rt_ovf.manager.pool.verify();
+        try rt_ovf.manager.poolPtr().verify();
         try testing.expect(tier.isKvpPinned(entry_id));
         _ = try rt_ovf.endRequest(slot_o, null);
         try testing.expect(!tier.isKvpPinned(entry_id));
@@ -2612,7 +2614,7 @@ test "qwen4 offload: M5 Max GQA=12 NAX slab gather, wide .rows prefill slab, set
         try rt.waitReady(rw_j.seq);
 
         try testing.expectEqual(@as(u64, 0), rt.stats().worker_errors);
-        try rt.manager.pool.verify();
+        try rt.manager.poolPtr().verify();
         for (slots) |sl| _ = try rt.endRequest(sl, null);
     }
 }
@@ -2650,8 +2652,8 @@ test "qwen4 offload: spill and per-token terms stay trunk-only while MTP stays b
     const saved = bills_server_state.shared().configured_kv_quant;
     defer bills_server_state.shared().configured_kv_quant = saved;
     bills_server_state.shared().configured_kv_quant = KVQuantConfig.affine(8);
-    const old = trunk_mod.Trunk.mtp_head_kv_quant_override;
-    defer trunk_mod.Trunk.mtp_head_kv_quant_override = old;
+    const old = trunk_mod.Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer trunk_mod.Trunk.mtpHeadKvQuantOverridePtr().* = old;
 
     for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |mt| {
         var cfg = fixtures.qwen4ExpOomConfig();
@@ -2669,14 +2671,14 @@ test "qwen4 offload: spill and per-token terms stay trunk-only while MTP stays b
         // `<= indexer_budget` dense KV + pooled QSA bank sit strictly in `fixed`.
         cfg.stream_mtp_head = true;
         cfg.overrides.mtp = true;
-        trunk_mod.Trunk.mtp_head_kv_quant_override = false;
+        trunk_mod.Trunk.mtpHeadKvQuantOverridePtr().* = false;
         try std.testing.expectEqual(trunk_spill, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
         try std.testing.expectEqual(no_mtp_geom, qwen4_bill.pageGeometryFor(&cfg, 8));
         const mtp_terms = qwen4_bill.ledgerTerms(&cfg, 8, 2048).?;
         try std.testing.expectEqual(no_mtp_terms.per_token, mtp_terms.per_token);
         try std.testing.expect(mtp_terms.fixed > no_mtp_terms.fixed);
 
-        trunk_mod.Trunk.mtp_head_kv_quant_override = true;
+        trunk_mod.Trunk.mtpHeadKvQuantOverridePtr().* = true;
         try std.testing.expectEqual(trunk_spill, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
 
         // Ceiling-boundary `indexer_budget = k*256*ratio + 1` (1025 / 4 -> Hold.per ceil = 257 -> 512 blocks
@@ -2829,8 +2831,7 @@ test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-e
     }
 }
 
-// Splithunt Round-3 RED test attacking `qwen4_offload.Runtime.snapshotSlotToKvp` (sibling: `dsv41_offload.zig:2058`,
-// contrast fixed `step5_prefix.zig:251`):
+// Splithunt Round-3 RED test attacking `qwen4_offload.Runtime.snapshotSlotToKvp` (sibling: `dsv41_offload.zig:2058`):
 // `snapshotSlotToKvp` creates its temporary delta with `snap_store.createDelta(0, entry_id +% 1, null, 0)` (slot 0!).
 // When `kvp_dir` coincides with the offload store's `<dir>/kvp` directory (the default shared cache dir) and live
 // slot 0 is running at `req_gen == entry_id + 1` (e.g. request #2 on slot 0 has `gen = 2` and commits as `entry_id = 1`),
@@ -2962,4 +2963,48 @@ test "qwen4 offload: failed commit releases the only request slot for reuse" {
     try testing.expectEqual(0, try rt.bindSlotForKey(0x1002));
     try testing.expectEqual(0x1002, rt.slot_keys[0]);
     _ = try rt.endRequest(0, null);
+}
+
+test "qwen4_offload Runtime.create rejects non-64 affine group_size and out-of-bounds mtp_layer_ord" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const layout = try SlabLayout.init(2, 256, 4, SlabLayout.default_ratio);
+    const geom: @import("../kv_offload/types.zig").PageGeometry = .{
+        .page_bytes = layout.page_bytes,
+        .page_tokens = @intCast(layout.page_tokens),
+        .offloaded_layers = 2,
+        .pinned_tail_slabs_per_layer = 2,
+        .max_unique_pages_per_window = 1,
+        .max_pinned_windows = 1,
+    };
+    const bad_affine: kv_quant.KVQuantConfig = .{ .scheme = .affine, .bits = 4, .group_size = 16 };
+    for ([_]qwen4_offload.RuntimeOptions{
+        .{ .offloaded_layers = 2, .geometry = geom, .n_slabs = 16, .max_slots = 1, .max_pages = 16, .dir = dir, .trunk_kv = bad_affine },
+        .{ .offloaded_layers = 2, .geometry = geom, .n_slabs = 16, .max_slots = 1, .max_pages = 16, .dir = dir, .trunk_kv = kv_quant.KVQuantConfig.affine(4), .mtp_kv = bad_affine },
+    }) |opts| {
+        if (qwen4_offload.Runtime.create(testing.allocator, opts)) |rt| {
+            rt.destroy();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidGeometry, err);
+        }
+    }
+    if (qwen4_offload.Runtime.create(testing.allocator, .{
+        .offloaded_layers = 2,
+        .geometry = geom,
+        .n_slabs = 16,
+        .max_slots = 1,
+        .max_pages = 16,
+        .dir = dir,
+        .trunk_kv = kv_quant.KVQuantConfig.affine(4),
+        .mtp_kv = kv_quant.KVQuantConfig.affine(4),
+        .mtp_layer_ord = 2,
+    })) |rt| {
+        rt.destroy();
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.InvalidSlot, err);
+    }
 }

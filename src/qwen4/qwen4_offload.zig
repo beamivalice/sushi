@@ -16,9 +16,10 @@
 //!   - `hydrateBoundaryTail` hydrates into a temporary buffer BEFORE `allocTail` (zero `@memcpy` alias).
 //!   - `plan.Mode.dry` (`api.core_mod.dryOn()`) is a strict no-op (zero signals, zero SSD I/O).
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const api = @import("../tensor/api.zig");
 const arch_kv = @import("../arch/kv_offload.zig");
-const kv_offload = @import("../kv_offload/mod.zig");
+const kv_offload = @import("../kv_offload_client.zig");
 const kv_quant = @import("../kv_quant.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const log = @import("../log.zig");
@@ -497,17 +498,22 @@ pub const Runtime = struct {
         if (opts.max_slots == 0 or opts.max_slots > max_slots_cap) return error.InvalidSlot;
         if (opts.offloaded_layers == 0 or opts.offloaded_layers > max_offload_layers) return error.InvalidSlot;
 
+        if (opts.trunk_kv.scheme == .sym_i8) return error.KvOffloadSymI8Unsupported;
+        if (opts.trunk_kv.scheme == .affine and opts.trunk_kv.group_size != 64) return error.InvalidGeometry;
         const trunk_bits: u8 = if (opts.trunk_kv.isQuant()) opts.trunk_kv.bits else 16;
         const trunk_layout = try SlabLayout.init(opts.hkv, opts.head_dim, trunk_bits, opts.ratio);
         if (trunk_layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;
 
         var layer_layouts: [max_offload_layers]SlabLayout = @splat(trunk_layout);
         if (opts.mtp_kv) |mkv| {
+            if (mkv.scheme == .sym_i8) return error.KvOffloadSymI8Unsupported;
+            if (mkv.scheme == .affine and mkv.group_size != 64) return error.InvalidGeometry;
             const mtp_bits: u8 = if (mkv.isQuant()) mkv.bits else 16;
             const mtp_layout = try SlabLayout.init(opts.hkv, opts.head_dim, mtp_bits, opts.ratio);
             if (mtp_layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;
             const mtp_ord: usize = opts.mtp_layer_ord orelse (opts.offloaded_layers - 1);
-            if (mtp_ord < opts.offloaded_layers) layer_layouts[mtp_ord] = mtp_layout;
+            if (mtp_ord >= opts.offloaded_layers) return error.InvalidSlot;
+            layer_layouts[mtp_ord] = mtp_layout;
         }
 
         const entries_per_window: u32 = @max(opts.entries_per_window, 64);
@@ -750,7 +756,7 @@ pub const Runtime = struct {
     fn canKeepDirectLut(self: *const Runtime, extra_slabs: usize, last_page: u32) bool {
         if (!self.direct_lut_active.load(.acquire)) return false;
         if (last_page >= self.lut_stride) return false;
-        return self.manager.pool.occupiedCount() + extra_slabs + self.directLutMargin() < self.n_slabs;
+        return self.manager.poolPtr().occupiedCount() + extra_slabs + self.directLutMargin() < self.n_slabs;
     }
 
     /// One-shot race-free fence transitioning from Zero-Event Direct `page_lut` mode to full
@@ -860,9 +866,9 @@ pub const Runtime = struct {
             try self.transitionFromDirectLut(api.stream());
         }
         self.manager.beginRequest(req_slot, req_gen, base) catch |e| {
-            if (!@import("builtin").is_test) {
+            if (!@import("build_options").test_seams) {
                 @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
-                    req_slot, req_gen, self.manager.opts.dir orelse "<none>", @errorName(e),
+                    req_slot, req_gen, self.manager.dir() orelse "<none>", @errorName(e),
                 });
             }
             return e;
@@ -894,7 +900,7 @@ pub const Runtime = struct {
         // Capture live SLRU tier census BEFORE releasing tails / invalidating the request slot!
         // When `releaseLayer` tears down layers sequentially, prefer the pre-teardown snapshot
         // taken before layer 0..L-2 were truncated so telemetry reflects full multi-layer occupancy.
-        const live_census = self.slot_teardown_census[req_slot] orelse self.manager.pool.census();
+        const live_census = self.slot_teardown_census[req_slot] orelse self.manager.poolPtr().census();
         self.slot_teardown_census[req_slot] = null;
         // Release or seal any live Direct LUT pages & tails before ending request.
         for (0..self.offloaded_layers) |l| {
@@ -925,7 +931,7 @@ pub const Runtime = struct {
             self.slot_teardown_census[req_slot] = null;
             self.last_decode_layer[req_slot] = std.math.maxInt(u8);
             if (self.last_trunk_slot == req_slot) self.last_trunk_slot = null;
-            if (self.allow_direct_lut and !self.direct_lut_active.load(.acquire) and self.manager.pool.occupiedCount() == 0) {
+            if (self.allow_direct_lut and !self.direct_lut_active.load(.acquire) and self.manager.poolPtr().occupiedCount() == 0) {
                 var any_active = false;
                 for (0..self.max_slots) |i| {
                     if (self.slot_active[i]) {
@@ -1060,7 +1066,7 @@ pub const Runtime = struct {
         if (!self.slot_active[req_slot]) return;
         self.flushEpoch(api.stream()) catch {};
         if (self.slot_teardown_census[req_slot] == null and self.bound_mask[req_slot] != 0) {
-            self.slot_teardown_census[req_slot] = self.manager.pool.census();
+            self.slot_teardown_census[req_slot] = self.manager.poolPtr().census();
         }
         const st = &self.layers[req_slot][layer_ord];
         self.releaseDirectUnsealedPages(req_slot, layer_ord, 0, false);
@@ -1093,7 +1099,7 @@ pub const Runtime = struct {
             if (self.slot_active[i]) active_reqs += 1;
         }
         _ = arch_kv.warmLayerTail(
-            &self.manager.pool,
+            self.manager.poolPtr(),
             req_slot,
             self.slot_gen[req_slot],
             layer_ord,
@@ -1104,12 +1110,12 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn truncateCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) anyerror!void {
+    pub fn truncateCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) err_name.Result(void) {
         const self: *Runtime = @ptrCast(@alignCast(raw));
-        try self.truncateLayer(req_slot, layer_ord, keep_pos, api.stream());
+        return err_name.Result(void).from(self.truncateLayer(req_slot, layer_ord, keep_pos, api.stream()));
     }
 
-    pub fn releaseCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8) void {
+    pub fn releaseCallback(raw: *anyopaque, req_slot: u8, layer_ord: u8) callconv(.c) void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.releaseLayer(req_slot, layer_ord);
     }
@@ -1182,7 +1188,7 @@ pub const Runtime = struct {
         // on unsealed `pinned_tail` frames!
         if (missing > 0 and !self.direct_lut_active.load(.acquire)) {
             self.seals.drainReady(self.manager, self.ev_gpu_step.signaledValue());
-            if (self.manager.pool.occupiedCount() + missing >= self.n_slabs and self.hasDeferredSeals(req_slot)) {
+            if (self.manager.poolPtr().occupiedCount() + missing >= self.n_slabs and self.hasDeferredSeals(req_slot)) {
                 try self.flushEpoch(s);
                 self.flushDeferredSealsForSlot(req_slot, null, null, false);
             }
@@ -1333,7 +1339,7 @@ pub const Runtime = struct {
         if (rem_tok > 0) {
             const slab = try self.manager.allocTail(req_slot, layer_ord, target_full_pages);
             errdefer self.manager.releaseTail(slab);
-            @memcpy(self.manager.pool.slabBytes(slab), tpl_slices[0]);
+            @memcpy(self.manager.poolPtr().slabBytes(slab), tpl_slices[0]);
             try st.tails.append(.{ .page_id = target_full_pages, .slab = slab, .write_seq = 0 });
         }
         st.pos = target_tokens;
@@ -1507,7 +1513,7 @@ pub const Runtime = struct {
                     if (ctx.rt.direct_lut_active.load(.acquire) and pg < ctx.rt.lut_stride) {
                         const raw_slab = ctx.rt.pageLutSlice(ctx.req_slot, lo)[pg];
                         if (raw_slab < 0) return error.PageNotOnDisk;
-                        @memcpy(dst, ctx.rt.manager.pool.slabBytes(@intCast(raw_slab)));
+                        @memcpy(dst, ctx.rt.manager.poolPtr().slabBytes(@intCast(raw_slab)));
                     } else {
                         const h = try ctx.rt.manager.hydrateBoundary(ctx.req_slot, lo, pg, dst);
                         if (h == .absent) return error.PageNotOnDisk;
@@ -1559,7 +1565,7 @@ pub const Runtime = struct {
         var base_owned = true;
         errdefer if (base_owned) base.close();
         if (val.total_pages == 0) return error.PageNotOnDisk;
-        if (val.max_page_id >= self.manager.st.max_pages) return error.PageOutOfRange;
+        if (val.max_page_id >= self.manager.maxPages()) return error.PageOutOfRange;
 
         const req_slot = try self.bindSlotForKey(trunk_cache_key);
         errdefer _ = self.endRequest(req_slot, null) catch {};
@@ -1711,7 +1717,7 @@ pub const Runtime = struct {
         }
 
         // 2. Acquire window slot (arm `errdefer abortCallback` so any later error never hangs worker).
-        const win_slot = try self.manager.ring.acquire(10_000 * std.time.ns_per_ms);
+        const win_slot = try self.manager.ringPtr().acquire(10_000 * std.time.ns_per_ms);
         errdefer Engine.abortCallback(self, 0);
         const win_idx = win_slot.index;
 
@@ -1772,13 +1778,13 @@ pub const Runtime = struct {
         const layer_pages: usize = logical_pos / layout.page_tokens;
         const est_total_pages: usize = layer_pages * @as(usize, self.offloaded_layers);
         const usable_slabs: usize = self.n_slabs -| (@as(usize, self.offloaded_layers) * 2);
-        return est_total_pages > usable_slabs or self.manager.engine.reads.load(.monotonic) > 0;
+        return est_total_pages > usable_slabs or self.manager.engineReads() > 0;
     }
 
     fn releaseLookaheadPinsLocked(self: *Runtime) void {
         if (self.la_win.n_pins > 0) {
             for (self.la_win.pins[0..self.la_win.n_pins]) |id| {
-                self.manager.pool.unpinSlab(id);
+                self.manager.poolPtr().unpinSlab(id);
             }
             self.la_win.n_pins = 0;
             self.la_win.n_phys = 0;
@@ -1837,7 +1843,7 @@ pub const Runtime = struct {
         self.la_slot_seq[la_idx] = seq;
         try self.q.enqueue(&self.poisoned, job);
         errdefer Engine.abortCallback(self, seq);
-        if (@import("builtin").is_test and self.fail_lookahead_signal) return error.InjectedSignalFailure;
+        if (@import("build_options").test_seams and self.fail_lookahead_signal) return error.InjectedSignalFailure;
         try api.encodeExternalSignal(self.ev_gpu_step, seq);
         return seq;
     }
@@ -1894,7 +1900,7 @@ pub const Runtime = struct {
     }
 
     pub fn logTelemetry(self: *const Runtime, tag: []const u8) void {
-        self.logTelemetryWithCensus(tag, self.manager.pool.census());
+        self.logTelemetryWithCensus(tag, self.manager.poolPtr().census());
     }
 
     pub fn logTelemetryWithCensus(self: *const Runtime, tag: []const u8, pc: kv_offload.pool.Census) void {
@@ -1997,7 +2003,7 @@ pub const Runtime = struct {
         {
             _ = self.p1_dropped_busy.fetchAdd(1, .monotonic);
             if (timeline.enabled() and self.gov.expert_active.load(.acquire) > 0) {
-                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(next_layer), 0, 0, self.manager.st.devLabel(), "expert_active");
+                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(next_layer), 0, 0, self.manager.devLabel(), "expert_active");
             }
             return;
         }
@@ -2062,7 +2068,7 @@ pub const Runtime = struct {
         n_hits: *u64,
     ) usize {
         if (cands.len == 0) return 0;
-        const hits = self.manager.pool.residentBatch(req_slot, req_gen, layer, cands, res_buf[0..cands.len]);
+        const hits = self.manager.poolPtr().residentBatch(req_slot, req_gen, layer, cands, res_buf[0..cands.len]);
         n_hits.* += hits;
         if (hits == cands.len) return 0;
         var n_miss: usize = 0;
@@ -2109,7 +2115,7 @@ pub const Runtime = struct {
                             "inflight_p0"
                         else
                             "busy";
-                        timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(hint.next_layer), 0, 0, self.manager.st.devLabel(), reason);
+                        timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(hint.next_layer), 0, 0, self.manager.devLabel(), reason);
                     }
                     continue;
                 },
@@ -2176,7 +2182,7 @@ pub const Runtime = struct {
         const tl_on = timeline.enabled();
         const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         const t_resolve_start = std.Io.Clock.awake.now(io_).nanoseconds;
-        self.manager.ring.observeGpuStep(job.seq);
+        self.manager.ringPtr().observeGpuStep(job.seq);
         self.seals.drainReady(self.manager, job.seq);
         if (job.drain_only) return;
         if (job.is_lookahead) {
@@ -2235,7 +2241,7 @@ pub const Runtime = struct {
             const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
             timeline.recordKvResolve(tl_t0, dur, layer_id, false, job_hits_tl, job_misses_tl, tl_sig_ts);
             if (job.n_reqs > 0 and job.reqs[0].layer_ord + 1 == self.offloaded_layers) {
-                timeline.recordKvPoolSnapshot(layer_id, self.manager.pool.traceSnap());
+                timeline.recordKvPoolSnapshot(layer_id, self.manager.poolPtr().traceSnap());
             }
         }
         const t_resolve_end = std.Io.Clock.awake.now(io_).nanoseconds;
@@ -2266,14 +2272,14 @@ pub const Runtime = struct {
 
         if (!ok or job.is_prefill or self.poisoned.load(.acquire)) return;
         // Zero-miss RAM-resident fast exit: skip all P1 work when no SSD reads have ever occurred.
-        if (self.manager.engine.reads.load(.monotonic) == 0) return;
+        if (self.manager.engineReads() == 0) return;
 
         // (D) Non-blocking Phase-1 hint handoff to dedicated `p1Worker` (NEVER runs SSD I/O on `workerMain`!).
         if (self.gov.expert_active.load(.acquire) > 0) {
             _ = self.ctr.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
             if (tl_on) {
                 const layer_id: i32 = if (job.n_reqs > 0) @intCast(job.reqs[0].layer_ord) else -1;
-                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, layer_id, 0, 0, self.manager.st.devLabel(), "expert_active");
+                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, layer_id, 0, 0, self.manager.devLabel(), "expert_active");
             }
             return;
         }
@@ -2780,60 +2786,3 @@ pub const Runtime = struct {
         return .{ .hits = out_hits, .misses = out_misses };
     }
 };
-
-// ── Per-Trunk Runtime Registry ──────────────────────────────────────────────────────────────────
-
-const TrunkSlot = struct {
-    key: usize = 0,
-    rt: ?*Runtime = null,
-};
-
-var trunk_reg_mu: std.Io.Mutex = .init;
-var trunk_reg: [16]TrunkSlot = @splat(.{});
-
-pub fn registerForTrunk(trunk_ptr: *const anyopaque, rt: *Runtime) !void {
-    const key = @intFromPtr(trunk_ptr);
-    const io_ = arch_kv.runtimeIo();
-    trunk_reg_mu.lockUncancelable(io_);
-    defer trunk_reg_mu.unlock(io_);
-    for (&trunk_reg) |*slot| {
-        if (slot.key == key) {
-            slot.rt = rt;
-            return;
-        }
-    }
-    for (&trunk_reg) |*slot| {
-        if (slot.rt == null) {
-            slot.key = key;
-            slot.rt = rt;
-            return;
-        }
-    }
-    return error.OutOfMemory;
-}
-
-pub fn runtimeForTrunk(trunk_ptr: *const anyopaque) ?*Runtime {
-    const key = @intFromPtr(trunk_ptr);
-    const io_ = arch_kv.runtimeIo();
-    trunk_reg_mu.lockUncancelable(io_);
-    defer trunk_reg_mu.unlock(io_);
-    for (&trunk_reg) |*slot| {
-        if (slot.key == key and slot.rt != null) return slot.rt;
-    }
-    return null;
-}
-
-pub fn unregisterForTrunk(trunk_ptr: *const anyopaque) ?*Runtime {
-    const key = @intFromPtr(trunk_ptr);
-    const io_ = arch_kv.runtimeIo();
-    trunk_reg_mu.lockUncancelable(io_);
-    defer trunk_reg_mu.unlock(io_);
-    for (&trunk_reg) |*slot| {
-        if (slot.key == key and slot.rt != null) {
-            const rt = slot.rt;
-            slot.* = .{};
-            return rt;
-        }
-    }
-    return null;
-}

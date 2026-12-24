@@ -8,8 +8,10 @@
 //! `qwen4.o`, `host.o`, `engine.o`, `bento*.o`, etc.) from compiling or cache-watching any
 //! heavy Trellis runtime implementation under `-Dunits=true`.
 const std = @import("std");
+const build_options = @import("build_options");
 const host = @import("tensor_host");
 const mlx = host.tensor;
+const host_side = @import("host_side.zig");
 const sources = @import("sushi_trellis_sources");
 const format = sources.format;
 const policy = sources.policy;
@@ -44,70 +46,98 @@ pub const STD1_W15 = format.Decode.tabled(.std1, .w15);
 pub const GROUP_ARMS = [_][]const u8{ "fused", "prep", "pairs", "sized" };
 pub const STQ_EMBED_GROUP_BLOCKS: usize = 32;
 pub const NAX_WIDE_CHUNK: c_int = sources.NAX_WIDE_CHUNK;
+pub const ROW32_I8_MAX: c_int = 32;
 
 // ── Layout verification helpers (mirrors `engram_store_types.zig`) ───────────────────────────────
 
-pub fn assertCompatibleType(comptime A: type, comptime B: type) void {
-    if (A == B) return;
+fn sentinelsMatch(comptime Child: type, comptime a_ptr: ?*const anyopaque, comptime b_ptr: ?*const anyopaque) bool {
+    if (a_ptr == null and b_ptr == null) return true;
+    if (a_ptr == null or b_ptr == null) return false;
+    const a_val: Child = @as(*const Child, @ptrCast(@alignCast(a_ptr.?))).*;
+    const b_val: Child = @as(*const Child, @ptrCast(@alignCast(b_ptr.?))).*;
+    return std.meta.eql(a_val, b_val);
+}
+
+/// Comptime structural ABI compatibility predicate for mirrored Trellis cross-unit types.
+/// Enforces identical type kind, size, alignment, pointer/array sentinels, struct layout/tuple
+/// flags, field names/offsets/alignments/comptime flags, and function signatures.
+pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
+    if (A == B) return true;
     const ta = @typeInfo(A);
     const tb = @typeInfo(B);
-    if (@intFromEnum(ta) != @intFromEnum(tb)) {
-        @compileError("trellis ABI type kind mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
+    if (@intFromEnum(ta) != @intFromEnum(tb)) return false;
     if (ta == .@"fn") {
         const af = ta.@"fn";
         const bf = tb.@"fn";
-        if (!std.meta.eql(af.attrs, bf.attrs) or af.param_types.len != bf.param_types.len) {
-            @compileError("trellis ABI fn signature mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-        }
+        if (!std.meta.eql(af.attrs, bf.attrs) or af.param_types.len != bf.param_types.len) return false;
         inline for (af.param_types, bf.param_types) |pa, pb| {
-            assertCompatibleType(pa.?, pb.?);
+            if ((pa == null) != (pb == null)) return false;
+            if (pa != null and !isCompatibleType(pa.?, pb.?)) return false;
         }
-        assertCompatibleType(af.return_type.?, bf.return_type.?);
-        return;
+        if ((af.return_type == null) != (bf.return_type == null)) return false;
+        return af.return_type == null or isCompatibleType(af.return_type.?, bf.return_type.?);
     }
-    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
-        @compileError("trellis ABI type layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    switch (ta) {
-        .@"struct" => assertIdenticalLayout(A, B),
-        .array => |aa| {
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
+    return switch (ta) {
+        .@"struct" => hasIdenticalLayout(A, B),
+        .array => |aa| blk: {
             const ba = tb.array;
-            if (aa.len != ba.len) @compileError("trellis ABI array len mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-            assertCompatibleType(aa.child, ba.child);
+            if (aa.len != ba.len) break :blk false;
+            if (!isCompatibleType(aa.child, ba.child)) break :blk false;
+            if ((aa.sentinel_ptr == null) != (ba.sentinel_ptr == null)) break :blk false;
+            if (aa.sentinel_ptr != null and aa.child != ba.child) break :blk false;
+            break :blk sentinelsMatch(aa.child, aa.sentinel_ptr, ba.sentinel_ptr);
         },
-        .optional => |ao| assertCompatibleType(ao.child, tb.optional.child),
-        .pointer => |ap| {
+        .optional => |ao| isCompatibleType(ao.child, tb.optional.child),
+        .pointer => |ap| blk: {
             const bp = tb.pointer;
-            if (ap.size != bp.size or !std.meta.eql(ap.attrs, bp.attrs)) {
-                @compileError("trellis ABI pointer mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-            }
-            assertCompatibleType(ap.child, bp.child);
+            if (ap.size != bp.size or !std.meta.eql(ap.attrs, bp.attrs)) break :blk false;
+            if (!isCompatibleType(ap.child, bp.child)) break :blk false;
+            if ((ap.sentinel_ptr == null) != (bp.sentinel_ptr == null)) break :blk false;
+            if (ap.sentinel_ptr != null and ap.child != bp.child) break :blk false;
+            break :blk sentinelsMatch(ap.child, ap.sentinel_ptr, bp.sentinel_ptr);
         },
-        else => @compileError("trellis ABI incompatible types: " ++ @typeName(A) ++ " vs " ++ @typeName(B)),
+        else => false,
+    };
+}
+
+pub fn hasIdenticalLayout(comptime A: type, comptime B: type) bool {
+    if (@typeInfo(A) != .@"struct" or @typeInfo(B) != .@"struct") return false;
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
+    const ai = @typeInfo(A).@"struct";
+    const bi = @typeInfo(B).@"struct";
+    if (ai.layout != bi.layout or ai.is_tuple != bi.is_tuple) return false;
+    if (ai.layout == .@"packed" and (@bitSizeOf(A) != @bitSizeOf(B) or ai.backing_integer != bi.backing_integer)) return false;
+    if (ai.field_names.len != bi.field_names.len) return false;
+    inline for (ai.field_names, ai.field_types, ai.field_attrs, bi.field_names, bi.field_types, bi.field_attrs) |a_name, a_type, a_attr, b_name, b_type, b_attr| {
+        if (!std.mem.eql(u8, a_name, b_name)) return false;
+        if (a_attr.@"comptime" != b_attr.@"comptime") return false;
+        if (!a_attr.@"comptime") {
+            const a_align = a_attr.@"align" orelse @alignOf(a_type);
+            const b_align = b_attr.@"align" orelse @alignOf(b_type);
+            if (a_align != b_align) return false;
+            if (ai.layout == .@"packed") {
+                if (@bitSizeOf(a_type) != @bitSizeOf(b_type)) return false;
+                if (@bitOffsetOf(A, a_name) != @bitOffsetOf(B, b_name)) return false;
+            } else {
+                if (@sizeOf(a_type) != @sizeOf(b_type) or @alignOf(a_type) != @alignOf(b_type)) return false;
+                if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) return false;
+            }
+        }
+        if (!isCompatibleType(a_type, b_type)) return false;
+    }
+    return true;
+}
+
+pub fn assertCompatibleType(comptime A: type, comptime B: type) void {
+    if (!isCompatibleType(A, B)) {
+        @compileError("trellis ABI incompatible types: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
     }
 }
 
 pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
-    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
+    if (!hasIdenticalLayout(A, B)) {
         @compileError("trellis ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    const ai = @typeInfo(A).@"struct";
-    const bi = @typeInfo(B).@"struct";
-    if (ai.field_names.len != bi.field_names.len) {
-        @compileError("trellis ABI field count mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    inline for (ai.field_names, ai.field_types, bi.field_names, bi.field_types) |a_name, a_type, b_name, b_type| {
-        if (!std.mem.eql(u8, a_name, b_name)) {
-            @compileError("trellis ABI field name mismatch: " ++ a_name ++ " vs " ++ b_name);
-        }
-        if (@sizeOf(a_type) != @sizeOf(b_type) or @alignOf(a_type) != @alignOf(b_type)) {
-            @compileError("trellis ABI field size/align mismatch on " ++ @typeName(A) ++ "." ++ a_name);
-        }
-        if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) {
-            @compileError("trellis ABI field offset mismatch on " ++ @typeName(A) ++ "." ++ a_name);
-        }
-        assertCompatibleType(a_type, b_type);
     }
 }
 
@@ -538,7 +568,69 @@ pub const TestBank = struct {
         alloc.free(self.suh);
         alloc.free(self.svh);
     }
+
+    pub fn tensors(self: *const TestBank) error{HostArrayRefused}![3]Arr {
+        return .{
+            try host_side.made(mlx.mlx_array_new_data(self.words.ptr, &[_]c_int{ @intCast(self.in / 16), @intCast(self.out / 16), @intCast(self.n) }, 3, .uint16)),
+            try host_side.made(mlx.mlx_array_new_data(self.suh.ptr, &[_]c_int{@intCast(self.in)}, 1, .float16)),
+            try host_side.made(mlx.mlx_array_new_data(self.svh.ptr, &[_]c_int{@intCast(self.out)}, 1, .float16)),
+        };
+    }
+
+    pub fn triple(self: *const TestBank, s: Stream) !Triple {
+        const raw = try self.tensors();
+        defer for (raw) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var t: Triple = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
+        try mlx.check(mlx.mlx_reshape(&t.w, raw[0], &[_]c_int{ 1, @intCast(self.in / 16), @intCast(self.out / 16), @intCast(self.n) }, 4, s));
+        try mlx.check(mlx.mlx_reshape(&t.s, raw[1], &[_]c_int{ 1, @intCast(self.in) }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&t.b, raw[2], &[_]c_int{ 1, @intCast(self.out) }, 2, s));
+        return t;
+    }
+
+    pub fn dense(self: *const TestBank, alloc: std.mem.Allocator, dec: format.Decode) ![]f32 {
+        const w = try alloc.alloc(f32, self.in * self.out);
+        try remoteCall("linear_decodeDense", .{ alloc, self.words, self.suh, self.svh, self.in, self.out, self.n, dec, w });
+        return w;
+    }
+
+    pub fn twin(self: *const TestBank, alloc: std.mem.Allocator, dec: format.Decode, s: Stream) !Triple {
+        const w = try self.dense(alloc, dec);
+        const f = try host_side.made(mlx.mlx_array_new_data(w.ptr, &[_]c_int{ @intCast(self.in), @intCast(self.out) }, 2, .float32));
+        defer _ = mlx.mlx_array_free(f);
+        var t: Triple = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
+        try mlx.check(mlx.mlx_astype(&t.w, f, .bfloat16, s));
+        return t;
+    }
 };
+
+pub const COUNTED_BF16_ROWS_MAX: c_int = 4;
+pub const CountedKind = enum { thru, stored, f32_out, normed, pair };
+
+/// Cross-unit test-only flags owned by `trellis_test.o` under `build_options.test_seams`
+/// (zero bytes in production `test_seams = false` builds).
+pub const TestFlags = struct {
+    gemm_nax_failed: bool = false,
+    int8_prefill_force: ?bool = null,
+    int8_moe_force: ?bool = null,
+    routed_nax_off_override: ?bool = null,
+    prefill_calls: u64 = 0,
+    dense_i8_fast_force: ?bool = null,
+    dense_i8_decode_calls: usize = 0,
+    prepared_force: ?bool = null,
+    prefill_chains: u64 = 0,
+    nax_force: ?bool = null,
+    nax_geom_force: ?policy.NaxSplit = null,
+    down_prep_override: ?bool = null,
+};
+
+pub const test_flags_cell = host.tensor.shared_cell.SharedOwned(.trellis, TestFlags, "trellis_test_flags", .{});
+
+pub inline fn testFlags() *TestFlags {
+    comptime std.debug.assert(build_options.test_seams);
+    return test_flags_cell.get();
+}
 
 // ── Shared-trellis, riders-gated, fold-gated descriptors ─────────────────────────────────────────
 
@@ -1086,4 +1178,44 @@ pub const EmbedGather = struct {
 
 pub fn stqEmbedLaunchBlocks(n: usize) usize {
     return std.math.ceilPowerOfTwoAssert(usize, @max(n, 1));
+}
+
+/// Comptime self-check verifying `isCompatibleType` and `hasIdenticalLayout` reject
+/// pointer/array sentinel, struct layout, tuple, packed bit/backing-integer, and field alignment skew.
+pub fn verifyCompatibilityPredicates() void {
+    const AutoA = struct { a: u32, b: u32 };
+    const AutoB = struct { a: u32, b: u32 };
+    const ExternA = extern struct { a: u32, b: u32 };
+    const TupleA = struct { u32, u32 };
+    const NamedTuple = struct { @"0": u32, @"1": u32 };
+    const PackedA = packed struct { a: u3, b: u5 };
+    const PackedB = packed struct { a: u3, b: u5 };
+    const PackedDiff = packed struct { a: u4, b: u4 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
+    const Align4 = struct { a: u32 align(4), b: u32 };
+    const Align8 = struct { a: u32 align(8), b: u32 };
+
+    // Valid compatible mirrors pass.
+    std.debug.assert(isCompatibleType(AutoA, AutoB));
+    std.debug.assert(hasIdenticalLayout(AutoA, AutoB));
+    std.debug.assert(isCompatibleType(PackedA, PackedB));
+    std.debug.assert(isCompatibleType([*:0]const u8, [*:0]const u8));
+    std.debug.assert(isCompatibleType([4:0]u8, [4:0]u8));
+
+    // Sentinel mismatches on pointers, slices, and arrays must be rejected.
+    std.debug.assert(!isCompatibleType([*:0]const u8, [*]const u8));
+    std.debug.assert(!isCompatibleType([:0]const u8, []const u8));
+    std.debug.assert(!isCompatibleType([:0]const u8, [:1]const u8));
+    std.debug.assert(!isCompatibleType([4:0]u8, [4:1]u8));
+    std.debug.assert(!isCompatibleType(*const [*:0]const u8, *const [*]const u8));
+
+    // Struct layout, tuple flag, packed bit/backing-integer layout, and field alignment mismatches must be rejected.
+    std.debug.assert(!isCompatibleType(AutoA, ExternA));
+    std.debug.assert(!hasIdenticalLayout(AutoA, ExternA));
+    std.debug.assert(!isCompatibleType(TupleA, NamedTuple));
+    std.debug.assert(!isCompatibleType(PackedA, PackedDiff));
+    std.debug.assert(!isCompatibleType(PackedU16, PackedI16));
+    std.debug.assert(!hasIdenticalLayout(PackedU16, PackedI16));
+    std.debug.assert(!isCompatibleType(Align4, Align8));
 }

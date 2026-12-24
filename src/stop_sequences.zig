@@ -9,9 +9,10 @@
 const std = @import("std");
 const log = @import("log.zig");
 const reply_tags = @import("reply_tags.zig");
+const abi = @import("text_chat_abi.zig");
 
 /// Maximum number of stop sequences accepted in a single request.
-pub const max_stops: usize = 64;
+pub const max_stops: usize = abi.max_stops;
 
 /// Whether a request's stop field is well formed: a string or an array of at most `max_stops` strings.
 pub fn valid(v: std.json.Value) bool {
@@ -35,7 +36,7 @@ pub fn append(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), v:
     }
 }
 
-pub const Hit = struct { index: usize, stop: []const u8 };
+pub const Hit = abi.StopHit;
 
 fn skipLeads(text: []const u8, pos: usize) usize {
     var i = pos;
@@ -122,19 +123,9 @@ pub fn earliest(text: []const u8, stops: []const []const u8) ?Hit {
 }
 
 /// How a reply surface got its text, which decides where the stop that ended it is read from.
-pub const Source = union(enum) {
-    /// Everything the model generated (a non-stream reply): the stop that ended it is still in the text.
-    whole,
-    /// What a `Gate` delivered (a stream's reply): cut before the stop, which the text never holds. `matched` is the
-    /// gate's own match, null when none fired; the cut position is the end of the text.
-    gated: ?[]const u8,
-};
+pub const Source = abi.StopSource;
 
-pub const Cut = struct {
-    text: []const u8,
-    /// The stop that ended the generation, null when none did.
-    stop: ?[]const u8,
-};
+pub const Cut = abi.StopCut;
 
 /// The ONE place a reply's stop is read, for every surface, streamed or not: a stream's end is the terminator its
 /// gate matched, never one searched for again in text the gate already cut.

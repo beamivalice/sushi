@@ -4,22 +4,21 @@
 //! Rank 1 leaf in the CLI DAG (never imports `main.zig`, `cli_serve.zig`, or `cli_offline.zig`).
 const std = @import("std");
 const trunk = @import("trunk.zig");
-const model_discovery = @import("model_discovery.zig");
 const streaming_budget = @import("billing/budget.zig");
 const bills_refusal = @import("billing/refusal.zig");
-const cli_mod = @import("cli.zig");
+const cli_parse = @import("cli_parse.zig");
+const cli_ops_call = @import("cli_ops_call.zig");
+const host_http_call = @import("host_http_call.zig");
+const server_api_admin_call = @import("server_api_admin_call.zig");
+const mcp_call = @import("mcp_call.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const mlb_call = @import("model_load_billing_call.zig");
+const trunk_kld_call = @import("trunk_kld_call.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const arch_flags = @import("arch/flags.zig");
-const bench_mod = @import("bench.zig");
-const launch_mod = @import("launch.zig");
 const log = @import("log.zig");
 const version_mod = @import("version.zig");
-const update_mod = @import("update.zig");
-const repack_mod = @import("repack.zig");
-const mcp_stdio = @import("mcp/stdio.zig");
 
 pub fn printText(io: std.Io, text: []const u8) void {
     var stdout_buf: [4096]u8 = undefined;
@@ -93,7 +92,7 @@ pub const DispatchState = struct {
     arg_start: usize = 1,
     run_model_dir: ?[]u8 = null,
     use_default_models_root: bool = false,
-    bench_run: ?*bench_mod.InProcess = null,
+    bench_run: ?*cli_ops_call.BenchInProcessOpaque = null,
     /// Started once the model is up, in place of a listener: `bench --model`'s run, or the engine dylib's host.
     embedded: ?*const fn () anyerror!std.Thread = null,
     /// The engine dylib: the host process owns SIGINT/SIGTERM.
@@ -101,7 +100,7 @@ pub const DispatchState = struct {
     repl_after_serve: bool = false,
 
     pub fn deinit(self: *DispatchState, allocator: std.mem.Allocator) void {
-        if (self.bench_run) |r| r.finish();
+        if (self.bench_run) |r| cli_ops_call.benchFinish(r);
         if (self.run_model_dir) |d| allocator.free(d);
         self.bench_run = null;
         self.run_model_dir = null;
@@ -115,7 +114,7 @@ pub const DispatchResult = union(enum) {
 
 /// The argument `sushi pull` names when it refuses one: the extra one, or an unknown flag.
 fn pullOffender(rest: []const []const u8) []const u8 {
-    return cli_mod.pullOffendingArg(rest);
+    return cli_parse.pullOffendingArg(rest);
 }
 
 /// Why `sushi run <model> [options]` (`rest` = everything after `run`) refuses before resolving anything: a
@@ -261,23 +260,23 @@ pub fn dispatchSubcommand(
         printUsage(io);
         return .done;
     } else if (std.mem.eql(u8, cmd, "pull")) {
-        const pull_args = cli_mod.parsePullArgs(initial_args[2..]) catch |err| {
+        const pull_args = cli_parse.parsePullArgs(initial_args[2..]) catch |err| {
             switch (err) {
                 error.MissingModel => log.err("usage: sushi pull <model> [--connections <n>]\n", .{}),
                 error.UnexpectedArgument => log.err("sushi pull: unexpected argument '{s}' (usage: sushi pull <model> [--connections <n>])\n", .{pullOffender(initial_args[2..])}),
                 error.MissingConnectionsValue => log.err("sushi pull: --connections expects an integer in 1..16 (usage: sushi pull <model> [--connections <n>])\n", .{}),
-                error.InvalidConnections => log.err("sushi pull: --connections expects an integer in 1..16; got '{s}'\n", .{cli_mod.pullBadConnectionsValue(initial_args[2..])}),
+                error.InvalidConnections => log.err("sushi pull: --connections expects an integer in 1..16; got '{s}'\n", .{cli_parse.pullBadConnectionsValue(initial_args[2..])}),
             }
             std.process.exit(1);
         };
-        try cli_mod.cmdPull(allocator, io, pull_args);
+        try cli_ops_call.cliCmdPull(allocator, io, pull_args);
         return .done;
     } else if (std.mem.eql(u8, cmd, "list")) {
-        const list_opts = cli_mod.parseListArgs(initial_args[2..]) catch {
+        const list_opts = cli_parse.parseListArgs(initial_args[2..]) catch {
             log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache] [--include-fixtures])\n", .{});
             std.process.exit(1);
         };
-        try cli_mod.cmdList(allocator, io, list_opts);
+        try cli_ops_call.cliCmdList(allocator, io, list_opts);
         return .done;
     } else if (std.mem.eql(u8, cmd, "run")) {
         if (initial_args.len < 3) {
@@ -298,12 +297,12 @@ pub fn dispatchSubcommand(
                 run_hf_cache = true;
             }
         }
-        state.run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, initial_args[2], .{
+        state.run_model_dir = try cli_ops_call.cliEnsureModelAvailableWithOptions(allocator, io, initial_args[2], .{
             .use_hf_cache = if (run_hf_cache) true else null,
         });
         // `run` is the chat UX — refuse non-chat models up front instead
         // of booting a server whose chat surface can only 400.
-        if (model_discovery.classifyModelPath(io, allocator, state.run_model_dir.?)) |kind| {
+        if (server_api_admin_call.discoveryClassifyModelPath(io, allocator, state.run_model_dir.?)) |kind| {
             if (kind != .chat) {
                 log.err("'{s}' is {s} — `sushi run` starts a chat REPL, which it can't serve.\n", .{ initial_args[2], kind.describe() });
                 std.process.exit(1);
@@ -319,49 +318,47 @@ pub fn dispatchSubcommand(
         return .{ .proceed = state };
     } else if (std.mem.eql(u8, cmd, "launch")) {
         if (initial_args.len < 3) {
-            log.err("usage: sushi launch <agent> — supported: {s}\n", .{launch_mod.AgentKind.names});
+            log.err("usage: sushi launch <agent> — supported: {s}\n", .{cli_ops_call.launchAgentNames()});
             std.process.exit(1);
         }
-        try launch_mod.cmdLaunch(allocator, io, initial_args[2..]);
+        try cli_ops_call.launchCmdLaunch(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "kld")) {
-        if (comptime split.call_engine_extern) {
-            try engine_call.cmdKld(allocator, io, initial_args[2..]);
+        if (comptime split.call_trunk_kld_extern) {
+            try trunk_kld_call.cmdKld(allocator, io, initial_args[2..]);
         } else {
-            try @import("module_root").engine_backend.kld.cmdKld(allocator, io, initial_args[2..]);
+            try @import("module_root").trunk_kld_backend.kld.cmdKld(allocator, io, initial_args[2..]);
         }
         return .done;
     } else if (std.mem.eql(u8, cmd, "bench")) {
-        switch (try bench_mod.start(allocator, io, initial_args[2..])) {
-            .done => return .done,
-            .in_process => |run| {
-                state.bench_run = run;
-                state.embedded = bench_mod.embeddedClient;
-                bench_mod.setCurrent(run);
-                // The serve parser below reads the flags the bench left, as `sushi serve --model` does.
-                state.args = try run.argv(initial_args[0]);
-                state.arg_start = 1;
-                return .{ .proceed = state };
-            },
+        if (try cli_ops_call.benchStart(allocator, io, initial_args[2..])) |run| {
+            state.bench_run = run;
+            state.embedded = cli_ops_call.benchEmbeddedClient;
+            cli_ops_call.benchSetCurrent(run);
+            // The serve parser below reads the flags the bench left, as `sushi serve --model` does.
+            state.args = try cli_ops_call.benchArgv(run, initial_args[0]);
+            state.arg_start = 1;
+            return .{ .proceed = state };
         }
+        return .done;
     } else if (std.mem.eql(u8, cmd, "convert")) {
         log.err("{s}\n", .{convert_moved_msg});
         std.process.exit(1);
     } else if (std.mem.eql(u8, cmd, "repack")) {
-        try repack_mod.cmdRepack(allocator, io, initial_args[2..]);
+        try cli_ops_call.repackCmdRepack(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "memory-bill")) {
-        if (comptime split.call_engine_extern) {
-            try engine_call.cmdMemoryBill(allocator, io, initial_args[2..]);
+        if (comptime split.call_model_load_billing_extern) {
+            try mlb_call.cmdMemoryBill(allocator, io, initial_args[2..]);
         } else {
-            try @import("module_root").engine_backend.memory_bill.cmdMemoryBill(allocator, io, initial_args[2..]);
+            try @import("module_root").model_load_billing_backend.memory_bill.cmdMemoryBill(allocator, io, initial_args[2..]);
         }
         return .done;
     } else if (std.mem.eql(u8, cmd, "update")) {
-        try update_mod.cmdUpdate(allocator, io, initial_args[2..]);
+        try host_http_call.updateCmdUpdate(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "mcp")) {
-        try mcp_stdio.run(allocator, io, initial_args[2..]);
+        try mcp_call.stdioRun(allocator, io, initial_args[2..]);
         return .done;
     } else if (try arch_flags.runCommand(allocator, io, cmd, initial_args[2..])) {
         return .done;

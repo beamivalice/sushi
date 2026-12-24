@@ -14,16 +14,14 @@ const spec_types = @import("spec_types.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const sampler = @import("sampler.zig");
-const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
+const Tokenizer = @import("text_chat.zig").tokenizer.Tokenizer;
 const trunk_mod = @import("trunk.zig");
 const Trunk = trunk_mod.Trunk;
-const bills = @import("billing/warm.zig");
-const bills_policy = @import("billing/policy.zig");
-const bills_ledger = @import("billing/ledger_plan.zig");
-const bills_machine = @import("billing/machine.zig");
+const split = @import("unit_split.zig");
+const billing_call = @import("billing/engine_call.zig");
 const arch_state = @import("arch/handle.zig");
 const manifest = @import("pipeline_manifest.zig");
-const expert_stream = @import("expert_stream.zig");
+const expert_stream = @import("expert_stream_types.zig");
 
 /// Every chunk width to twice a verify block's rows: kernels take a narrow width as a template value, and a prompt
 /// runs one row fewer than its length before its last token.
@@ -53,12 +51,20 @@ fn besideChunk(c: *const @import("model.zig").ModelConfig, chunk: u32) u32 {
     return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), true, chunk);
 }
 
+const test_seam_cells = @import("test_seam_cells.zig");
+
 /// The interleave-width chunk the last served warm ran, in a test process.
-pub var beside_rows_for_test: u32 = 0;
+pub inline fn besideRowsForTestPtr() *u32 {
+    return &test_seam_cells.state().cooler_warm_beside_rows;
+}
 /// Served warms that ran their requests, in a test process.
-pub var runs_for_test: u32 = 0;
+pub inline fn runsForTestPtr() *u32 {
+    return &test_seam_cells.state().cooler_warm_runs;
+}
 /// Arch warms (DeepSeek's `warmAllAt`) that ran, in a test process.
-pub var arch_warm_runs_for_test: u32 = 0;
+pub inline fn archWarmRunsForTestPtr() *u32 {
+    return &test_seam_cells.state().cooler_warm_arch_runs;
+}
 /// The manifest's name for a served warm that ran whole.
 const marker_function = "served warm";
 
@@ -80,7 +86,8 @@ pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
 /// The checkpoint stride `warmServed`'s longest request and `warmMarker` use: the load's resolved launch stride,
 /// 0 when both RAM and disk prefix-cache tiers are off so `warmServed` never captures unbilled SSM checkpoints.
 pub fn warmCheckpointStride(c: *const @import("model.zig").ModelConfig) u32 {
-    return bills_policy.launchCheckpointStride(c);
+    if (comptime split.call_model_load_billing_extern) return billing_call.billingLaunchCheckpointStride(c);
+    return @import("module_root").model_load_billing_backend.billing_policy.launchCheckpointStride(c);
 }
 
 /// What the served warm's requests are made of, as the key of its manifest marker: the manifest's scope (the pack, and
@@ -107,7 +114,11 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
         d.addInt("mtp min depth", depth.min);
         d.addInt("mtp max depth", depth.max);
     }
-    d.addInt("bill", bills.warmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null));
+    const warm_bill = if (comptime split.call_model_load_billing_extern)
+        billing_call.billingWarmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null)
+    else
+        @import("module_root").model_load_billing_backend.billing_warm.warmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null);
+    d.addInt("bill", warm_bill);
     d.addInt("checkpoint stride", warmCheckpointStride(c));
     d.addInt("indexer budget", c.indexer_budget);
     d.addInt("vocab", c.vocab_size);
@@ -121,19 +132,27 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
 }
 
 /// Test seam: the bill the warm's widest request is held to, in place of its own.
-pub var bill_for_test: ?u64 = null;
+pub inline fn billForTestPtr() *?u64 {
+    return &test_seam_cells.state().cooler_warm_bill;
+}
 
 /// What the warm's widest request asked of the pool at its peak, what the pool held then (its free buffers too) and its
 /// bill, as the last served warm measured them.
-pub const Longest = struct { asked: u64, held: u64, bill: u64 };
-pub var longest_for_test: ?Longest = null;
+pub const Longest = test_seam_cells.LongestReading;
+pub inline fn longestForTestPtr() *?Longest {
+    return &test_seam_cells.state().cooler_warm_longest;
+}
 
-fn underDeclaredLimit(buf: []u8, c: bills_machine.Ceiling) []const u8 {
-    const declared = c.declared.? >> 20;
-    const mb = bills_policy.mbUp(c.unplanned);
-    if (c.unplanned <= c.margin)
+fn mbUp(bytes: u64) u64 {
+    return (bytes +| ((1 << 20) - 1)) >> 20;
+}
+
+fn underDeclaredLimit(buf: []u8, declared_bytes: u64, unplanned: u64, margin: u64, gpu_floor: u64) []const u8 {
+    const declared = declared_bytes >> 20;
+    const mb = mbUp(unplanned);
+    if (unplanned <= margin)
         return std.fmt.bufPrint(buf, "iogpu.wired_limit_mb={d} less the {d} MB --wired-margin-gib keeps unplanned", .{ declared, mb }) catch "the declared limit";
-    if (c.gpu_floor == 0)
+    if (gpu_floor == 0)
         return std.fmt.bufPrint(buf, "iogpu.wired_limit_mb={d} less the {d} MB slack", .{ declared, mb }) catch "the declared limit";
     return std.fmt.bufPrint(buf, "iogpu.wired_limit_mb={d} less the {d} MB the GPU memory other processes hold, plus 512 MB, keeps unplanned", .{ declared, mb }) catch "the declared limit";
 }
@@ -221,21 +240,47 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     // (it selects blocks only there), off the tiles: paths a module takes from a row count on run only at such widths.
     const c = &xfm.config;
     // A request's chunk is sized by the live headroom: the warm's widest is what fits beside the load now.
-    const top = bills_ledger.widestServedRung(c);
-    const kv = bills_policy.configuredKvQuantFor(c);
+    const plan: billing_call.WarmPlan = if (comptime split.call_model_load_billing_extern)
+        billing_call.billingWarmPlan(c)
+    else blk: {
+        const mlb = @import("module_root").model_load_billing_backend;
+        const top_l = mlb.billing_ledger_plan.widestServedRung(c);
+        const kv_l = mlb.billing_policy.configuredKvQuantFor(c);
+        const bits_l: u64 = if (kv_l.scheme == .off) 16 else kv_l.bits;
+        const pick_l = mlb.billing_warm.resolveWarmChunk(c, bits_l, top_l);
+        const ceil_l = mlb.billing_machine.ceilingNow();
+        const floor_l = mlb.billing_policy.PREFILL_CHUNK_LADDER[mlb.billing_policy.PREFILL_CHUNK_LADDER.len - 1];
+        break :blk .{
+            .top = top_l,
+            .kv = kv_l,
+            .chunk = pick_l.chunk,
+            .headroom = pick_l.headroom,
+            .floor_peak = pick_l.floor_peak,
+            .floor_chunk = floor_l,
+            .ceiling_declared = ceil_l.declared,
+            .ceiling_unplanned = ceil_l.unplanned,
+            .ceiling_margin = ceil_l.margin,
+            .ceiling_gpu_floor = ceil_l.gpu_floor,
+            .ceiling_limit = ceil_l.limit(),
+            .longest = if (pick_l.chunk != 0) @intCast(mlb.billing_policy.warmLongestPrompt(c, pick_l.chunk)) else 0,
+            .warm_reply_tokens = mlb.billing_policy.WARM_REPLY_TOKENS,
+        };
+    };
+    const top = plan.top;
+    const kv = plan.kv;
     const bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
     // A static-bill load warms the one chunk its ledger fixed (D4): its arena and its request at its context fit there.
     const fixed = c.static_prefill_chunk;
-    const warm_pick = bills.resolveWarmChunk(c, bits, top);
-    const headroom = warm_pick.headroom;
-    const chunk: u32 = warm_pick.chunk;
+    const headroom = plan.headroom;
+    const chunk: u32 = plan.chunk;
     if (chunk == 0) {
-        const floor = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-        const ceil = bills_machine.ceilingNow();
         var under_buf: [160]u8 = undefined;
-        const under = if (ceil.declared != null) underDeclaredLimit(&under_buf, ceil) else "the GPU working set";
+        const under = if (plan.ceiling_declared) |decl|
+            underDeclaredLimit(&under_buf, decl, plan.ceiling_unplanned, plan.ceiling_margin, plan.ceiling_gpu_floor)
+        else
+            "the GPU working set";
         log.warn("[warm] no prefill chunk fits beside the load: the narrowest ({d} rows) needs {d} MB, the headroom is {d} MB (under {s}); a lower --memory-budget-gb or --weight-budget-gb leaves room\n", .{
-            floor, warm_pick.floor_peak >> 20, headroom >> 20, under,
+            plan.floor_chunk, plan.floor_peak >> 20, headroom >> 20, under,
         });
         return error.WarmChunkDoesNotFit;
     }
@@ -243,7 +288,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         log.info("[warm] the chunk is the {d} rows the load fixed on its ledger\n", .{chunk})
     else
         log.info("[warm] the widest chunk is {d} rows of {d}: headroom {d} MB\n", .{ chunk, top, headroom >> 20 });
-    const longest: usize = @intCast(bills_policy.warmLongestPrompt(c, chunk));
+    const longest: usize = plan.longest;
     const drafts = if (drafter) |d| d.kind().label() else "no drafter";
     // A manifest that holds the marker of a warm that ran whole under this shape has every pipeline these requests
     // make, already made from it: they are skipped, the fit above still holds. A load with no manifest has no marker.
@@ -252,9 +297,9 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         log.info("[warm] served requests skipped: the manifest holds a complete served warm of {d}-row chunks to {d} tokens with {s}, and made every pipeline it makes\n", .{ chunk, longest, drafts });
         return;
     };
-    if (@import("builtin").is_test) {
-        beside_rows_for_test = 0;
-        runs_for_test += 1;
+    if (comptime @import("build_options").test_seams) {
+        besideRowsForTestPtr().* = 0;
+        runsForTestPtr().* += 1;
     }
     const ids = try a.alloc(u32, @max(wide[wide.len - 1], longest));
     defer a.free(ids);
@@ -281,11 +326,11 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         // A chunk beside a decoding request runs the width the load fixes for it: one chunk of exactly those rows.
         if (beside != 0 and beside < chunk) {
             try request(io, a, xfm, ids[0 .. beside + 1], .{ .drafter = spec.drafter, .drafter_on = spec.drafter_on, .chunk = beside }, .{ .temperature = 0 }, 2, 0);
-            if (@import("builtin").is_test) beside_rows_for_test = beside;
+            if (comptime @import("build_options").test_seams) besideRowsForTestPtr().* = beside;
             stages.record("beside");
         }
-    } else if (@import("builtin").is_test and beside != 0 and beside < chunk) {
-        beside_rows_for_test = beside;
+    } else if (comptime @import("build_options").test_seams) {
+        if (beside != 0 and beside < chunk) besideRowsForTestPtr().* = beside;
     }
     // Split where a served prompt is, at its prefix-cache restore point: its tail and the drafter's history take the
     // pieces' shapes.
@@ -303,8 +348,11 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         // that the pool refuses, is refused here by name, not deep in a kernel on a served request. What the pool keeps
         // free up to its cap is not a bill's. The bill lends no decoder pool: the warm's chunk fits the headroom
         // (`warmChunkAdmitted` lends none either), so it releases none and takes its whole cap from the pool.
-        const billed = bills.warmRequestBill(c, bits, chunk, spec.drafter != null or spec.drafter_on);
-        const bill = if (@import("builtin").is_test) bill_for_test orelse billed else billed;
+        const billed = if (comptime split.call_model_load_billing_extern)
+            billing_call.billingWarmRequestBill(c, bits, chunk, spec.drafter != null or spec.drafter_on)
+        else
+            @import("module_root").model_load_billing_backend.billing_warm.warmRequestBill(c, bits, chunk, spec.drafter != null or spec.drafter_on);
+        const bill = if (comptime @import("build_options").test_seams) billForTestPtr().* orelse billed else billed;
         mlx.engine.close();
         const in_use0 = mlx.engine.poolTotal() - mlx.engine.poolFree();
         const held0 = mlx.engine.poolTotal();
@@ -313,14 +361,14 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         // When `dry_covered` already discovered every decode/verify/draft pipeline and no head-based `mtp_policy.warm_plans`
         // sweep needs 96 reply tokens, keep the full `longest`-token billed prefill (preserving `WarmOverBill` peak
         // working-set measurement and checkpoints) with 8 reply tokens instead of `WARM_REPLY_TOKENS` (96).
-        const longest_reply: u32 = if (dry_covered and spec.drafter == null) 8 else bills_policy.WARM_REPLY_TOKENS;
+        const longest_reply: u32 = if (dry_covered and spec.drafter == null) 8 else plan.warm_reply_tokens;
         const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, longest_reply, warmCheckpointStride(c));
         mlx.engine.close();
         const asked = mlx.engine.poolPeak(.process) -| in_use0;
         const held = mlx.engine.poolHeldPeak(.process) -| held0;
         const refused = mlx.engine.poolRefusals() != refusals0;
         log.debug("[warm] a {d}-token request at {d}-row chunks: {d} MB in use at its peak, {d} MB held, bill {d} MB\n", .{ longest, chunk, asked >> 20, held >> 20, bill >> 20 });
-        if (@import("builtin").is_test) longest_for_test = .{ .asked = asked, .held = held, .bill = bill };
+        if (comptime @import("build_options").test_seams) longestForTestPtr().* = .{ .asked = asked, .held = held, .bill = bill };
         if (refused or asked > bill) {
             log.err("[warm] a {d}-token request at {d}-row chunks {s}: {d} MB in use at its peak ({d} MB held) against its {d} MB bill; the bill misses a term of this pack\n", .{ longest, chunk, if (refused) "was refused by the pool" else "asked more than its bill", asked >> 20, held >> 20, bill >> 20 });
             return error.WarmOverBill;
@@ -1119,18 +1167,18 @@ test "the [warm] line names a declared limit's unplanned bytes once" {
     const t = std.testing;
     const mib: u64 = 1 << 20;
     var buf: [160]u8 = undefined;
-    const slack = underDeclaredLimit(&buf, .{ .declared = 300 * mib, .total_ram = 32 << 30, .margin = 0, .gpu_floor = 0, .unplanned = 512 * mib, .working_set = 24 << 30 });
+    const slack = underDeclaredLimit(&buf, 300 * mib, 512 * mib, 0, 0);
     try t.expectEqualStrings("iogpu.wired_limit_mb=300 less the 512 MB slack", slack);
-    const floor = underDeclaredLimit(&buf, .{ .declared = 2_048 * mib, .total_ram = 32 << 30, .margin = 1 << 30, .gpu_floor = 1_600 * mib, .unplanned = 2_112 * mib, .working_set = 24 << 30 });
+    const floor = underDeclaredLimit(&buf, 2_048 * mib, 2_112 * mib, 1 << 30, 1_600 * mib);
     try t.expectEqualStrings("iogpu.wired_limit_mb=2048 less the 2112 MB the GPU memory other processes hold, plus 512 MB, keeps unplanned", floor);
-    const margin = underDeclaredLimit(&buf, .{ .declared = 120_000 * mib, .total_ram = 128 << 30, .margin = 8 << 30, .gpu_floor = 0, .unplanned = 8 << 30, .working_set = 100 << 30 });
+    const margin = underDeclaredLimit(&buf, 120_000 * mib, 8 << 30, 8 << 30, 0);
     try t.expectEqualStrings("iogpu.wired_limit_mb=120000 less the 8192 MB --wired-margin-gib keeps unplanned", margin);
 }
 
 test "the [warm] line never names less unplanned than a declared limit keeps" {
     const mib: u64 = 1 << 20;
     var buf: [160]u8 = undefined;
-    const over = underDeclaredLimit(&buf, .{ .declared = 512 * mib, .total_ram = 32 << 30, .margin = 0, .gpu_floor = 0, .unplanned = 512 * mib + 1, .working_set = 24 << 30 });
+    const over = underDeclaredLimit(&buf, 512 * mib, 512 * mib + 1, 0, 0);
     try std.testing.expectEqualStrings("iogpu.wired_limit_mb=512 less the 513 MB slack", over);
 }
 
@@ -1160,7 +1208,6 @@ test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes
     const arch_cooler = @import("arch/handle.zig");
     const cases = [_]struct { model_type: []const u8, dtypes: []const mlx.mlx_dtype }{
         .{ .model_type = "deepseek_v41", .dtypes = &.{.float32} },
-        .{ .model_type = "step5_vl", .dtypes = &.{.float32} },
         .{ .model_type = "qwen4_exp", .dtypes = &.{.bfloat16} },
     };
     for (cases) |c| {
@@ -1176,7 +1223,7 @@ test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes
 test "cooler warm: archWarmDryPipelines returns false on trunks without dry warm hook" {
     const t = std.testing;
     const registry = @import("arch/meta.zig");
-    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl", "mistral5" }) |model_type| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mistral5" }) |model_type| {
         if (registry.ofModelType(model_type)) |tag| {
             var xfm = @import("test_support.zig").testTrunk(model_type);
             xfm.arch = tag;
@@ -1253,7 +1300,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
         try warmGlueVerdict(&xfm, gpu, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
     }
 
-    // Engine GPU stream (e.g., dsv41 / qwen4 / step5) after settling `sampler_draw`.
+    // Engine GPU stream (e.g., dsv41 / qwen4) after settling `sampler_draw`.
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was);

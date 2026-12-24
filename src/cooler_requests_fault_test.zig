@@ -109,10 +109,10 @@ fn servedRowsNoDisk(sv: *Served, prompts: [2][]const u32, n: u32, mtp: bool, out
 fn recordMlxSites(a: std.mem.Allocator, ctx: anytype, comptime run: fn (@TypeOf(ctx)) anyerror!void) ![]u64 {
     var list: std.ArrayList(u64) = .empty;
     errdefer list.deinit(a);
-    mlx.fault.sites = .{ .list = &list, .gpa = a };
+    mlx.fault.sitesPtr().* = .{ .list = &list, .gpa = a };
     const recorded = run(ctx);
-    const unrecorded = mlx.fault.sites.failed;
-    mlx.fault.sites = .{};
+    const unrecorded = mlx.fault.sitesPtr().failed;
+    mlx.fault.sitesPtr().* = .{};
     try recorded;
     if (unrecorded) return error.OutOfMemory;
     return list.toOwnedSlice(a);
@@ -240,7 +240,7 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
             };
             // A site the plain rows reach is the plain request's sweep's; the speculative ones are swept here.
             defer mlx.fault.disarm();
-            defer mlx.fault.sites = .{};
+            defer mlx.fault.sitesPtr().* = .{};
             const plain = try recordMlxSites(a, Rows{ .sv = &sv, .p = prompts, .mtp = false }, Rows.go);
             defer a.free(plain);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -270,7 +270,7 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
                     var msg: [256]u8 = undefined;
                     _ = mlx.takeError(&msg);
                     mlx.fault.arm(0);
-                    mlx.fault.sites.armAt(.{ .site = pt.site, .n = 1, .strict = false });
+                    mlx.fault.sitesPtr().armAt(.{ .site = pt.site, .n = 1, .strict = false });
                     r = servedRowsNoDisk(&sv, prompts, sweep_n, true, &o);
                     fired = mlx.fault.didFire();
                     mlx.fault.disarm();
@@ -549,7 +549,7 @@ test "cooler contract: a served drafted request failed at any checked MLX call s
             var want = try servedDraftsNoDisk(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
             defer want.deinit(a);
             defer mlx.fault.disarm();
-            defer mlx.fault.sites = .{};
+            defer mlx.fault.sitesPtr().* = .{};
             const plain = try recordMlxSites(a, Req{ .sv = &sv, .p = ids[0..n], .head = null }, Req.go);
             defer a.free(plain);
             for (plain) |site| try seen.put(a, archSite(C, site), {});
@@ -574,7 +574,7 @@ test "cooler contract: a served drafted request failed at any checked MLX call s
                     var tmp_said: [256]u8 = undefined;
                     _ = mlx.takeError(&tmp_said);
                     mlx.fault.arm(0);
-                    mlx.fault.sites.armAt(.{ .site = pt.site, .n = 1, .strict = false });
+                    mlx.fault.sitesPtr().armAt(.{ .site = pt.site, .n = 1, .strict = false });
                     fault_r = servedDraftsNoDisk(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
                     fired = mlx.fault.didFire();
                     mlx.fault.disarm();

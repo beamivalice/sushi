@@ -19,7 +19,6 @@
 //! and a rerun of the same command truncates to the committed windows and continues.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
@@ -37,9 +36,9 @@ const dsv_source = @import("dsv41_source.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
-const expert_plan = @import("../expert_plan.zig");
-const expert_metrics = @import("../expert_stream/metrics.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const expert_plan = @import("../expert_plan_types.zig");
+const expert_metrics = @import("../expert_stream_types.zig");
 const util = @import("../kld_capture_util.zig");
 const kld_calib = @import("../kld_calib.zig");
 const kld_lm = @import("../kld_layer_major.zig");
@@ -84,9 +83,14 @@ fn checkedMode(head_rows: bool, lean: bool) !Mode {
 /// How a DeepSeek source checkpoint names its experts; its capture builds the collector itself.
 const ffn_naming = imatrix_capture.Naming{ .layer_prefix = "layers.", .experts_infix = ".ffn.experts." };
 
+fn kvQuantOk(opts: kld.Options) bool {
+    if (!opts.kv_quant_config.isQuant()) return !opts.kv_quant_given;
+    return dsv_cfg.Config.acceptsKvQuant(opts.kv_quant_config);
+}
+
 pub fn refuse(config: *const model.ModelConfig, opts: kld.Options) !void {
     if (!arch_config.isOf(config, "dsv41")) return;
-    if (opts.kv_quant_config.isQuant()) return error.Dsv41KvQuantUnsupported;
+    if (!kvQuantOk(opts)) return error.Dsv41KvQuantUnsupported;
     if (!opts.qwen_gdn_f32) return error.Dsv41HasNoQwenGdnState;
     if (opts.hidden_out.len > 0) return error.Dsv41HiddenCaptureUnsupported;
     if (opts.imatrix_out.len > 0) return error.Dsv41ImatrixCaptureUnsupported;
@@ -112,7 +116,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
     const loop_spec = @import("../loop_spec.zig");
     const dsv41_loop = @import("dsv41_loop.zig");
     try xfm.resetCache();
-    const m = dsv41_state.modelOf(xfm) orelse return error.Dsv41NoModel;
+    const m = dsv_w.upper.modelOf(xfm) orelse return error.Dsv41NoModel;
     try dsv.setLoopParams(m, arm.depth, arm.cd_omega, arm.cd_ref, arm.exit_cos);
     if (xfm.expert_stream) |engine| {
         if (m.loop) |lp| {
@@ -152,7 +156,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
 
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     if (!arch_config.isOf(cfg, "dsv41") or opts.command != .capture or !opts.layer_major) return false;
-    if (opts.kv_quant_config.isQuant()) return error.Dsv41KvQuantUnsupported;
+    if (!kvQuantOk(opts)) return error.Dsv41KvQuantUnsupported;
     if (!opts.qwen_gdn_f32) return error.Dsv41HasNoQwenGdnState;
     if (opts.hidden_out.len > 0) return error.Dsv41HiddenCaptureUnsupported;
     if (opts.imatrix_windows != 0) return error.Dsv41ImatrixWindowsUnsupported;
@@ -175,7 +179,7 @@ fn resolveEffectiveBudget(cfg: *const model.ModelConfig, opts: kld.Options) !str
 
 fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) !void {
     cfg.engram_flags = opts.engram;
-    model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
+    model_load_settings.applyKldSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir), opts);
     const asked = try resolveEffectiveBudget(cfg, opts);
     if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
     cfg.expert_weight_budget_tenths = asked.weight_cap_tenths;
@@ -219,7 +223,7 @@ fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig,
     const dc = dsv_cfg.of(cfg).?;
     // What the load's plan bills resident: the trunk, the Engram row caches and the MLX buffer pool. The DSpark stages
     // and the vision tower stay out of a kld load.
-    const resident = try dsv_source.residentBytes(io, a, model_dir) +| @import("dsv41_bill.zig").engramHostPlanForConfig(cfg).totalBytes() +| cfg.expertPoolBytes();
+    const resident = try dsv_source.residentBytes(io, a, model_dir) +| dsv_w.upper.engramHostBytes(cfg) +| cfg.expertPoolBytes();
     return floorBudget(&dc, resident, try dsv_stream.expertBytes(&dc));
 }
 
@@ -408,7 +412,7 @@ const Capture = struct {
     }
 
     fn tap(self: *Capture) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn resetSums(self: *Capture) void {
@@ -651,7 +655,7 @@ const Run = struct {
             defer dsv_stream.streamUnpin(self.stream);
             self.capture.begin(li);
             for (windows) |*w| for (w.passes, w.tails) |*p, *tail| {
-                if (@import("builtin").is_test) if (interrupt_layers_for_test) |*left| {
+                if (@import("build_options").test_seams) if (interrupt_layers_for_test) |*left| {
                     if (left.* == 0) return error.TestInterrupted;
                     left.* -= 1;
                 };
@@ -798,8 +802,8 @@ pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Opt
 
 pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
     _ = try mode.check();
-    const m = dsv41_state.modelOf(&l.xfm) orelse return error.Dsv41ModelMissing;
-    const stream = dsv41_state.expertsOf(&l.xfm) orelse return error.Dsv41ModelMissing;
+    const m = dsv_w.upper.modelOf(&l.xfm) orelse return error.Dsv41ModelMissing;
+    const stream = dsv_w.upper.expertsOf(&l.xfm) orelse return error.Dsv41ModelMissing;
     const dc = &m.cfg;
     const cwd = std.Io.Dir.cwd();
     if (cwd.access(io, opts.out_dir, .{})) |_| return error.Dsv41CaptureOutputExists else |err| if (err != error.FileNotFound) return err;
@@ -874,7 +878,7 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     if (collector) |c| _ = try c.flush();
     ledger.dropStale(prompts.items.len);
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
+    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = dc.kvFormat() orelse "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     try util.completeBaseline(a, io, staging, records.items.len, opts.tokens);
     try kld.stampBaselineTf32(a, io, staging, kld.captureTf32Enabled());
     if (!std.mem.eql(u8, &config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or !std.mem.eql(u8, &stat_sha, &try sourceStatSha(a, io, opts.model_dir))) return error.Dsv41CaptureSourceChanged;
@@ -982,7 +986,7 @@ const TinyLoaded = struct {
         config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(dsv_cfg.ofPtr(&config).?);
         config.expert_source_dir = try a.dupe(u8, root);
         config.test_skip_warm = true;
-        self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../text/tokenizer.zig").loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
+        self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../text_chat.zig").tokenizer.loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
         errdefer self.loaded.tok.deinit();
         self.loaded.weights = try model_weights.loadWeightsForConfig(io, a, root, &self.loaded.config, false);
         errdefer self.loaded.weights.deinit();
@@ -1053,7 +1057,7 @@ const Recorder = struct {
     }
 
     fn tap(self: *Recorder) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn input(ctx: *anyopaque, layer: usize, kind: dsv.TapKind, x: A) anyerror!void {
@@ -1360,7 +1364,7 @@ test "deepseek_v41 layer-major capture equals the window-major forward byte for 
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const m = dsv41_state.modelOf(&tiny.loaded.xfm).?;
+    const m = dsv_w.upper.modelOf(&tiny.loaded.xfm).?;
     const layers = m.cfg.layers;
 
     var first_dir: ?[]const u8 = null;
@@ -1431,7 +1435,7 @@ test "deepseek_v41 layer-major capture equals the window-major forward byte for 
             }
         }
     }
-    try testing.expect(dsv_stream.streamPinnedLeases(dsv41_state.expertsOf(&tiny.loaded.xfm).?) > 0);
+    try testing.expect(dsv_stream.streamPinnedLeases(dsv_w.upper.expertsOf(&tiny.loaded.xfm).?) > 0);
 }
 
 test "deepseek_v41 layer-major logits are the generic window-major capture's fixture, file for file (DSV41_TINY)" {
@@ -1495,7 +1499,7 @@ test "deepseek_v41 layer-major capture interrupted inside a batch resumes to the
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const layers = dsv41_state.modelOf(&tiny.loaded.xfm).?.cfg.layers;
+    const layers = dsv_w.upper.modelOf(&tiny.loaded.xfm).?.cfg.layers;
 
     try runTiny(a, io, root, tiny, "t1747-whole", 3, 4);
     // Batch one is windows 0..2: 2 + 4 + 3 chunk passes per layer.
@@ -1516,7 +1520,7 @@ test "deepseek_v41 layer-major capture: flags it takes and refuses, and the batc
     const ok = kld.Options{ .command = .capture, .layer_major = true, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30 };
     try testing.expect(try accepts(&cfg, ok));
     try testing.expect(!try accepts(&cfg, .{ .command = .capture, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30 }));
-    try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "step5_vl" }, ok));
+    try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "mistral5" }, ok));
     var bad = ok;
     bad.tokens = 4;
     try expectError(error.Dsv41LayerMajorNeedsOneRow, accepts(&cfg, bad));
@@ -1684,7 +1688,7 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const m = dsv41_state.modelOf(&tiny.loaded.xfm).?;
+    const m = dsv_w.upper.modelOf(&tiny.loaded.xfm).?;
     const layers = m.cfg.layers;
     var tokens: usize = 0;
     for (windows) |w| tokens += w.len;
@@ -1810,7 +1814,7 @@ test "deepseek_v41 layer-major capture on the composed op chains writes the imat
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const tiny = try TinyLoaded.init(a, io, root);
     defer tiny.deinit();
-    const m = dsv41_state.modelOf(&tiny.loaded.xfm).?;
+    const m = dsv_w.upper.modelOf(&tiny.loaded.xfm).?;
     const orig_fused = m.fused;
     m.fused = false;
     defer m.fused = orig_fused;
@@ -1854,7 +1858,11 @@ test "deepseek_v41 capture: the floor budget is the least the streamed load's pl
 test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor" {
     const config = model.ModelConfig{ .model_type = "deepseek_v41" };
     try refuse(&config, .{});
-    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) }));
+    try refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.symI8(), .kv_quant_given = true });
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .kv_quant_given = true }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(4), .kv_quant_given = true }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(6), .kv_quant_given = true }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = .dense, .kv_quant_given = true }));
     try expectError(error.Dsv41HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
     try expectError(error.Dsv41HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
     try expectError(error.Dsv41ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
@@ -1885,7 +1893,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     };
     defer {
         matmul.cacheTf32ForTest(null);
-        matmul.mlx_tf32_for_test = null;
+        matmul.testPtrs().mlx_tf32_for_test.* = null;
     }
 
     var config = model.ModelConfig{ .model_type = "deepseek_v41" };
@@ -1902,7 +1910,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
     matmul.cacheTf32ForTest(true);
-    matmul.mlx_tf32_for_test = false;
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
     try offline.beforeLoad(&config, .{ .command = .capture });
     try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
     try testing.expect(!(try matmul.gpu()).tf32);
@@ -1941,7 +1949,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
         _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
-        matmul.mlx_tf32_for_test = true;
+        matmul.testPtrs().mlx_tf32_for_test.* = true;
         try expectError(error.Dsv41KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
     }
 }
@@ -1954,7 +1962,7 @@ test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box o
     if (streaming_budget.ramDefaultTierFor(&cfg) == null) {
         try expectError(error.ExpertStreamingRequired, kld.loadModel(io, testing.allocator, .{ .model_dir = dir }));
     } else if (kld.loadModel(io, testing.allocator, .{ .model_dir = dir })) |l| l.deinit() else |e| try testing.expect(e != error.ExpertStreamingRequired);
-    try expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .ssd_budget_bytes = 1 << 30 }));
+    try expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(4), .kv_quant_given = true, .ssd_budget_bytes = 1 << 30 }));
 }
 
 test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY)" {
@@ -1996,7 +2004,7 @@ test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY
 
     var quiet: kld.Out = .{ .silent = true };
     const teacher = try std.fmt.allocPrint(arena, "{s}/teacher", .{root});
-    dsv41_model.setFused(dsv41_state.modelOf(&loaded.xfm).?, true);
+    dsv41_model.setFused(dsv_w.upper.modelOf(&loaded.xfm).?, true);
     try kld.runCapture(io, allocator, &loaded, .{ .model_dir = root, .prompts = try std.fmt.allocPrint(arena, "{s}/prompts.jsonl", .{root}), .out_dir = teacher, .tokens = 4, .no_template = true }, &quiet);
     var base = try fixture_mod.readBaseline(allocator, io, teacher);
     defer base.deinit();

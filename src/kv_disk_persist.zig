@@ -8,7 +8,18 @@
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
-const trunk = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const prefix_aux_types = @import("arch/prefix_aux_types.zig");
+const trunk = struct {
+    pub const KVCacheEntry = kv_cache.KVCacheEntry;
+    pub const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+    pub const SSMCacheEntrySnapshot = ssm_cache.SSMCacheEntrySnapshot;
+    pub const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+    pub const ThinPolicy = ssm_cache.ThinPolicy;
+    pub const positionDropIndex = ssm_cache.positionDropIndex;
+    pub const QsaHeadMark = prefix_aux_types.QsaHeadMark;
+};
 const prefix_policy = @import("prefix_policy.zig");
 const io_util = @import("io_util.zig");
 const write_stats = @import("disk_write_stats.zig");
@@ -44,7 +55,6 @@ const mib = types.mib;
 const nonChunkBytes = types.nonChunkBytes;
 const clampAdd = types.clampAdd;
 const commonPrefixLen = types.commonPrefixLen;
-const Growth = types.Growth;
 const specGrowth = types.specGrowth;
 const StoreTarget = types.StoreTarget;
 const CommitMedia = types.CommitMedia;
@@ -115,7 +125,7 @@ pub const SpecSidecarResult = struct {
 
 pub const SegPrev = types.SegPrev;
 
-pub const SegResult = struct { segs: []SideSeg = &.{}, inherited: u32 = 0, written: u64 = 0 };
+pub const SegResult = types.SegResult;
 
 /// One staged tensor on the way to a safetensors file. `rows` names its token rows, which the content-addressed
 /// layer stores by absolute position, so a rewrite shares the row groups it keeps; plain files ignore it.
@@ -236,7 +246,9 @@ pub fn specFileBytes(sc_opt: ?SpecCommit) u64 {
     var n: u64 = FILE_OVERHEAD_BYTES;
     for (sc.entries) |*e| {
         if (!e.initialized) continue;
-        for (layerArrays(e)) |a| n += rowBytes(a) * sc.step + TENSOR_OVERHEAD_BYTES;
+        for (layerArrays(e)) |a| if (a.ctx != null) {
+            n += rowBytes(a) * sc.step + TENSOR_OVERHEAD_BYTES;
+        };
     }
     if (sc.head_aux) |h| for ([_]mlx.mlx_array{ h.aux_state, h.qsa_pooled }) |a| {
         if (a.ctx != null) n += nbytesOf(a) + TENSOR_OVERHEAD_BYTES;
@@ -645,9 +657,11 @@ pub fn appendLayerSlicesAlloc(
     try appendSliceAlloc(allocator, list, li, "v", entry.values.array, r0, r1, s);
     if (config.scheme != .off) {
         try appendSliceAlloc(allocator, list, li, "ks", entry.keys_scales.array, r0, r1, s);
-        try appendSliceAlloc(allocator, list, li, "kb", entry.keys_biases.array, r0, r1, s);
         try appendSliceAlloc(allocator, list, li, "vs", entry.values_scales.array, r0, r1, s);
-        try appendSliceAlloc(allocator, list, li, "vb", entry.values_biases.array, r0, r1, s);
+        if (config.hasBiases()) {
+            try appendSliceAlloc(allocator, list, li, "kb", entry.keys_biases.array, r0, r1, s);
+            try appendSliceAlloc(allocator, list, li, "vb", entry.values_biases.array, r0, r1, s);
+        }
     }
 }
 
@@ -721,17 +735,20 @@ pub fn appendSpecTensorsAlloc(
 ) !SpecMeta {
     if (sc.step == 0) return error.DiskCacheEmptyEntry;
     const limit: u32 = @intCast(sc.step);
-    const affine = sc.config.scheme != .off;
+    const quant = sc.config.scheme != .off;
+    const has_biases = sc.config.hasBiases();
     const first = list.items.len;
     for (sc.entries, 0..) |*entry, li| {
         if (!entry.initialized) continue;
         try appendSpecSliceAlloc(allocator, list, prefix, li, "k", entry.keys.array, limit, s);
         try appendSpecSliceAlloc(allocator, list, prefix, li, "v", entry.values.array, limit, s);
-        if (affine) {
+        if (quant) {
             try appendSpecSliceAlloc(allocator, list, prefix, li, "ks", entry.keys_scales.array, limit, s);
-            try appendSpecSliceAlloc(allocator, list, prefix, li, "kb", entry.keys_biases.array, limit, s);
             try appendSpecSliceAlloc(allocator, list, prefix, li, "vs", entry.values_scales.array, limit, s);
-            try appendSpecSliceAlloc(allocator, list, prefix, li, "vb", entry.values_biases.array, limit, s);
+            if (has_biases) {
+                try appendSpecSliceAlloc(allocator, list, prefix, li, "kb", entry.keys_biases.array, limit, s);
+                try appendSpecSliceAlloc(allocator, list, prefix, li, "vb", entry.values_biases.array, limit, s);
+            }
         }
     }
     for (list.items[first..]) |*t| t.rows = .{ .axis = 2, .pos0 = sc.base_pos };
@@ -822,7 +839,7 @@ pub fn writeSegmentsAt(
     letter: u8,
     list: *std.ArrayList(NamedTensor),
     rows: u32,
-    growthOf: *const fn ([]const u8, u32) ?Growth,
+    growthOf: types.GrowthAbiFn,
     ratio: u32,
     prev: SegPrev,
     kind: write_stats.Kind,
@@ -842,7 +859,7 @@ fn writeSegmentsImpl(
     letter: u8,
     list: *std.ArrayList(NamedTensor),
     rows: u32,
-    growthOf: *const fn ([]const u8, u32) ?Growth,
+    growthOf: types.GrowthAbiFn,
     ratio: u32,
     prev: SegPrev,
     kind: write_stats.Kind,
@@ -855,7 +872,7 @@ fn writeSegmentsImpl(
     const span = seg_span;
     var n: u32 = if (span > 0 and rows > 0) (rows - 1) / span else 0;
     for (list.items) |*t| {
-        const g = growthOf(t.key, ratio) orelse continue;
+        const g = types.callGrowth(growthOf, t.key, ratio) orelse continue;
         const sh = mlx.getShape(t.arr);
         if (g.div == 0 or g.axis >= sh.len or span % g.div != 0) {
             n = 0;
@@ -882,7 +899,7 @@ fn writeSegmentsImpl(
         var part = std.ArrayList(NamedTensor).empty;
         defer freeNamedAlloc(allocator, &part);
         for (list.items) |*t| {
-            const g = growthOf(t.key, ratio) orelse continue;
+            const g = types.callGrowth(growthOf, t.key, ratio) orelse continue;
             const r0: c_int = @intCast(@as(u64, j) * span / g.div);
             const r1: c_int = @intCast(@as(u64, j + 1) * span / g.div);
             const key = try allocator.dupe(u8, t.key);
@@ -934,7 +951,7 @@ fn writeSegmentsImpl(
     if (!defer_delete_tail and prev.own.len > n) deleteSegFilesAt(allocator, fs, writer, dir_abs, letter, n, prev.own.len);
     if (n > 0) {
         for (list.items) |*t| {
-            const g = growthOf(t.key, ratio) orelse continue;
+            const g = types.callGrowth(growthOf, t.key, ratio) orelse continue;
             const from: usize = @intCast(@as(u64, n) * span / g.div);
             var tail = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(tail);
@@ -982,7 +999,7 @@ pub fn writeSpecSidecarAt(
     res.mtp = try appendSpecTensorsAlloc(allocator, &list, "m", mtp.?, s);
     const ratio: u32 = if (res.mtp) |m| if (m.head) |h| @intCast(@max(h.ratio, 1)) else 1 else 1;
     var mutated_existing = false;
-    const seg = writeSegmentsImpl(allocator, fs, stats, writer, root, seg_span, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, specGrowth, ratio, prev, .spec, s, true, &mutated_existing) catch |err| {
+    const seg = writeSegmentsImpl(allocator, fs, stats, writer, root, seg_span, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, types.wrapGrowth(specGrowth), ratio, prev, .spec, s, true, &mutated_existing) catch |err| {
         if (mutated_existing) {
             invalidateSpecFiles(allocator, fs, writer, dir_abs, prev.own.len);
             return error.SpecSidecarInvalidated;
@@ -2438,7 +2455,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return writeSpecSidecarAt(self.allocator, &self.fs, self.stats, self.writer, self.root, self.seg_span, dir_abs, mtp, s, prev);
         }
 
-        pub fn writeSegments(self: *DiskTier, dir_abs: []const u8, letter: u8, list: *std.ArrayList(mod.NamedTensor), rows: u32, growthOf: *const fn ([]const u8, u32) ?Growth, ratio: u32, prev: mod.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) !mod.SegResult {
+        pub fn writeSegments(self: *DiskTier, dir_abs: []const u8, letter: u8, list: *std.ArrayList(mod.NamedTensor), rows: u32, growthOf: types.GrowthAbiFn, ratio: u32, prev: mod.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) !mod.SegResult {
             return writeSegmentsAt(self.allocator, &self.fs, self.stats, self.writer, self.root, self.seg_span, dir_abs, letter, list, rows, growthOf, ratio, prev, kind, s);
         }
 
@@ -2941,7 +2958,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
         pub fn heldCap(self: *const DiskTier) u64 {
             if (self.writer == null) return 0;
-            if (@import("builtin").is_test) if (self.held_cap_for_test) |c| return c;
+            if (@import("build_options").test_seams) if (self.held_cap_for_test) |c| return c;
             return self.held_cap;
         }
 
@@ -3140,7 +3157,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             self.held_bytes -|= h.bytes.len;
             defer self.allocator.free(h.bytes);
             errdefer index.unlistPoint(self, h.id, h.pos);
-            if (@import("builtin").is_test and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
+            if (@import("build_options").test_seams and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
             const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, h.id, h.pos });
             const sz = if (self.writer) |w|
                 try self.fs.stageSafetensorsBytes(w, path, h.bytes, .ssm)

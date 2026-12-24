@@ -13,13 +13,13 @@ const testing = std.testing;
 const KVCache = transformer.KVCache;
 const SSMCheckpoint = transformer.SSMCheckpoint;
 const dsv41_model = @import("dsv41_forward_call.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const log = @import("../log.zig");
-const pc = @import("../prefix_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
 const kv_quant = @import("../kv_quant.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
-const restore_dump = @import("../restore_dump.zig");
+const restore_dump = @import("../restore_dump_client.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 const store = @import("dsv41_store.zig");
@@ -598,9 +598,12 @@ pub fn markRows(cache: *transformer.KVCache, s: mlx.mlx_stream) !void {
     if (n == 0 or cache.entries.len == 0) return;
     const e = &cache.entries[0];
     transformer.resetKVEntry(e);
-    // A slot's cache takes the engine's KV scheme whatever the pack says, and a quantized entry owns six buffers.
-    const slots = [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
-    for (slots[0..if (cache.config.scheme == .off) 2 else 6]) |slot| {
+    // A slot's cache takes the engine's KV scheme whatever the pack says.
+    const slots = if (cache.config.scheme == .sym_i8)
+        [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases }
+    else
+        [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
+    for (slots[0..cache.config.bufferCount()]) |slot| {
         slot.deinit();
         const zeros = blk: {
             var made = mlx.mlx_array_new();
@@ -655,6 +658,11 @@ pub fn bindRows(xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, end
     try model.bindRequest(m, end, ctx.cache.step == 0);
 }
 
+/// Effective offload check delegated to `dsv41_bill.pageGeometryFor` (single source of truth).
+fn offloadActiveFor(config: *const @import("../model.zig").ModelConfig, c: *const cfg_mod.Config) bool {
+    return config.kv_offload_active and @import("dsv41_bill.zig").pageGeometryFor(c).offloaded_layers > 0;
+}
+
 pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, pos: usize, to_ssd: bool) !?SSMCheckpoint {
     const m = dsv41_state.modelOf(xfm) orelse return null;
     const lent = model.lendFor(m, dsv41_state.requestOf(ctx));
@@ -667,7 +675,7 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
     }
     // Under KV-offload, omit offloaded `ls.comp` rows even when `to_ssd == false` (short turns,
     // thought points, packed rows with tails), while still owning non-offloaded arrays.
-    if (xfm.config.kv_offload_active or m.kv_offload != null) {
+    if (m.kv_offload != null or offloadActiveFor(&xfm.config, &m.cfg)) {
         return try captureOwnedForDisk(allocator, m, pos);
     }
     return try capture(allocator, m, pos);
@@ -700,7 +708,7 @@ pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @i
     const c = cfg_mod.ofPtr(config) orelse return;
     const divs = try rowDivisorsWithExtra(allocator, c, config.drafterOn(), extra_layers);
     defer allocator.free(divs);
-    if (config.kv_offload_active) {
+    if (offloadActiveFor(config, c)) {
         // Offloaded `ls.comp` rows live in the `.kvp` sidecar, not `g*.safetensors`: zero their
         // divisors (only `idx_k` at 4*li+3 stays grown) and require the sidecar for a match.
         disk.kvp_required = true;
@@ -790,14 +798,19 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
     var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else try expert_usage.load(allocator, model_dir, config.expertDropRequest());
     defer if (drop) |*d| d.deinit();
     const m = dsv41_state.modelOf(xfm).?;
-    const tp = @import("../tp.zig");
+    const tp = @import("../tp_types.zig");
     const tp_world_size: u32 = if (tp.effSize() > 1)
         tp.effSize()
     else if (try config.tpSlicePlan()) |pl|
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const base_key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or offloadActiveFor(config, &m.cfg));
+    const key = if (m.cfg.comp_i8) blk: {
+        defer allocator.free(base_key);
+        const qat_suffix: []const u8 = if (m.cfg.comp_i8_keep_fp4_qat) "-qat" else "";
+        break :blk try std.fmt.allocPrint(allocator, "{s}-i8gs{d}{s}", .{ base_key, m.cfg.comp_i8_group, qat_suffix });
+    } else base_key;
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -912,7 +925,8 @@ const Into = struct {
         }
     }
 
-    fn onMeta(ctx: *anyopaque, file_layers: usize) anyerror!void {
+    fn onMeta(ctx: *anyopaque, file_layers: usize) @import("../err_name.zig").Result(void) {
+        const Res = @import("../err_name.zig").Result(void);
         const self: *Into = @ptrCast(@alignCast(ctx));
         const cur_has_ds = self.m.dspark != null;
         const extra = if (model.currentState(self.m) catch null) |st| st.extra_rings.len else 0;
@@ -920,15 +934,15 @@ const Into = struct {
         if (file_layers == cur_layers) {
             self.saved_has_ds = cur_has_ds;
             self.cross_dspark = false;
-            return;
+            return Res.of({});
         }
         const alt_layers = 2 * store.slotCountWithExtra(&self.m.cfg, !cur_has_ds, extra);
         if (self.m.cfg.n_mtp > 0 and file_layers == alt_layers) {
             self.saved_has_ds = !cur_has_ds;
             self.cross_dspark = true;
-            return;
+            return Res.of({});
         }
-        return self.fail(error.Dsv41CheckpointMismatch);
+        return Res.fail(self.fail(error.Dsv41CheckpointMismatch));
     }
 
     fn allocRingStage(self: *Into, target: *?[]u8, expected_rows: usize, dtype: mlx.mlx_dtype, want_dt: mlx.mlx_dtype, shape: []const c_int, width: usize) ![]u8 {
@@ -944,7 +958,12 @@ const Into = struct {
         return buf;
     }
 
-    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
+    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../safetensors.zig").Named) @import("../err_name.zig").Result(?[]u8) {
+        const Res = @import("../err_name.zig").Result(?[]u8);
+        return Res.from(destInner(ctx, li, field, row, t));
+    }
+
+    fn destInner(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../safetensors.zig").Named) anyerror!?[]u8 {
         const self: *Into = @ptrCast(@alignCast(ctx));
         if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
         const c = &self.m.cfg;
@@ -1093,7 +1112,7 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
             const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
             const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
             if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
-            store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_src_cap, job.pos);
+            store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_src_cap, job.pointPos());
         }
     }
     if (into.remap_extra) |extras| {
@@ -1102,7 +1121,7 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
                 const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
                 const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
                 if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
-                store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_extra_src_cap, job.pos);
+                store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_extra_src_cap, job.pointPos());
             }
         }
     }
@@ -1145,20 +1164,20 @@ fn finishDiskRestore(d: *kv_disk_cache.DiskTier, m: State, job: *kv_disk_cache.D
         m.last_kvp_restored_entry = 0;
         dsv41_model.resetState(m);
     }
-    try dsv41_snapshot.restoreEnd(m, job.pos, ids, counts);
+    try dsv41_snapshot.restoreEnd(m, job.pointPos(), ids, counts);
     const rt = m.kv_offload orelse return;
     var row_counts: [dsv41_offload.max_kv_sources]usize = @splat(0);
-    const n_kv = kvOffloadRowCounts(m, job.pos, &row_counts);
+    const n_kv = kvOffloadRowCounts(m, job.pointPos(), &row_counts);
     if (n_kv == 0) {
-        m.last_kvp_restored_entry = job.id;
+        m.last_kvp_restored_entry = job.entryId();
         return;
     }
     const st = try model.ensureState(m);
     const slot = (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = try d.kvpDirPath(&dir_buf);
-    try restorePinnedKvp(d, rt, slot, kvp_dir, job.id, row_counts[0..n_kv]);
-    m.last_kvp_restored_entry = job.id;
+    try restorePinnedKvp(d, rt, slot, kvp_dir, job.entryId(), row_counts[0..n_kv]);
+    m.last_kvp_restored_entry = job.entryId();
 }
 
 /// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
@@ -1828,7 +1847,7 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
 
 test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD prefix-cache dir" {
     const a = testing.allocator;
-    const tp = @import("../tp.zig");
+    const tp = @import("../tp_types.zig");
     const saved_planned = tp.shared().planned_size;
     defer tp.shared().planned_size = saved_planned;
 
@@ -1935,7 +1954,7 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
 
 test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly distinct across (digest, depth, omega, ref)" {
     const a = testing.allocator;
-    const tp = @import("../tp.zig");
+    const tp = @import("../tp_types.zig");
     const saved_planned = tp.shared().planned_size;
     defer tp.shared().planned_size = saved_planned;
     tp.shared().planned_size = 1;

@@ -5,23 +5,24 @@
 //! can hold `*Scheduler`, read lock-guarded gauges/sessions, and call scheduler operations via
 //! `engine_call` (`sushi_engine_*`) without compiling or cache-watching `src/scheduler.zig`.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("../io_util.zig");
 const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const prefix_cache_ops = @import("../prefix_cache_ops_types.zig");
 const runtime_state = @import("../runtime_state.zig");
 const sched_policy = @import("../sched_policy.zig");
 const streaming_budget = @import("../billing/budget.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const trunk = @import("../trunk.zig");
 const vision_queue = @import("../media_types.zig");
 const model_load_params = @import("../model_load/params.zig");
 const split = @import("../unit_split.zig");
-const engine_call = @import("../engine_call.zig");
+const scheduler_call = @import("../scheduler_call.zig");
+const mlb_call = @import("../model_load_billing_call.zig");
 
 pub const control_plane = @import("control_plane.zig");
 pub const prefill_driver = @import("prefill_driver.zig");
@@ -63,6 +64,12 @@ pub const AdminCmd = AdminQueue.Command;
 /// How long an unload waits for the requests that hold its model before refusing with `error.ModelBusy`.
 pub const UNLOAD_DRAIN_MS: i64 = 30_000;
 
+pub const TeardownTake = struct {
+    cleanup_n: usize,
+    abandoned: ?*Slot,
+    admin: ?AdminCmd,
+};
+
 pub const UnloadedIdle = struct { id: []const u8, bytes: u64 };
 
 pub const GaugeState = struct {
@@ -71,12 +78,40 @@ pub const GaugeState = struct {
 };
 
 /// Recruit chain context stored on `Scheduler` while a packed multi-prompt prefill group forms.
-/// `sch` and `loop` are type-erased pointers (`*Scheduler`, `*inference_loop.LoopState`) so
+/// `sch` and `loop` are type-erased pointers (`*Scheduler`, `*LoopState`) so
 /// `Scheduler` layout stays independent of `inference_loop.zig`.
 pub const PackedRecruitCtx = struct {
     sch: *anyopaque,
     loop: *anyopaque,
     lead: *const LoadedModel,
+};
+
+/// The inference loop's state across passes (`packed_group` is type-erased `?*prefill_job.PackedGroup`
+/// so `state.zig` stays independent of `prefill_job.zig`).
+pub const LoopState = struct {
+    active: std.ArrayList(*Slot) = .empty,
+    /// What the streams decoding are owed since the last prefill unit.
+    share: sched_policy.DecodeShare = .{},
+    /// Wall-time deficit tracker across active decoding models (single-model bypasses).
+    model_share: sched_policy.ModelDecodeShare = .{},
+    /// Last model identity ticked by `decodeTick`; switching models advances `work_epoch` so cross-model
+    /// ticks never pollute `EpochClock` / MTP timing samples.
+    last_decode_model: ?usize = null,
+    /// The slot that unit was, while its prefill still runs.
+    paid_for: ?*Slot = null,
+    /// Since the streams decoding last ticked: the burst-prefill gate serves them once they waited too long.
+    /// Null while no decoders are active; started when decoders first wait behind a burst and reset only when
+    /// a decode tick actually runs.
+    decode_idle: ?io_util.Stopwatch = null,
+    /// Type-erased `?*prefill_job.PackedGroup` storage, held here so it outlives a member's yield-before-finish.
+    packed_group: ?*anyopaque = null,
+    /// Recursion depth while a recruit chain is running members' units reentrantly (guards against nested formation).
+    packed_recruit_depth: usize = 0,
+    /// Slots already visited during the active recruit chain (prevents re-recruiting a slot that yielded/declined).
+    packed_visited: [trunk.MAX_BATCH_ROWS]*Slot = undefined,
+    packed_visited_n: usize = 0,
+    /// The recruit chain's context (scheduler + this loop + lead model), alive while a group is forming.
+    packed_recruit_ctx: PackedRecruitCtx = undefined,
 };
 
 /// Per-loaded-model runtime mount owned by `Scheduler`.
@@ -189,8 +224,11 @@ pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
 }
 
 pub fn submitTestScheduler(allocator: std.mem.Allocator, max_concurrent: u32) Scheduler {
-    if (comptime !builtin.is_test) @compileError("submitTestScheduler is test-only");
-    return @import("module_root").engine_backend.scheduler.submitTestScheduler(allocator, max_concurrent);
+    if (comptime !build_options.test_seams) @compileError("submitTestScheduler is test-only");
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    sch.kv_quant = .dense;
+    sch.queue_cap = max_concurrent;
+    return sch;
 }
 
 const state_self = @This();
@@ -316,22 +354,35 @@ pub const Scheduler = struct {
     pub const ModelRuntime = state_self.ModelRuntime;
     pub const UnloadedIdle = state_self.UnloadedIdle;
 
-    /// `UNLOAD_DRAIN_MS`, which a test shortens. Only read in `engine.o` / tests.
-    pub var unload_drain_ms: i64 = UNLOAD_DRAIN_MS;
+    /// `UNLOAD_DRAIN_MS`, which a test shortens via `test_seam_cells` (`test_seams = true` only).
+    pub inline fn unloadDrainMs() i64 {
+        return if (comptime build_options.test_seams) unloadDrainMsPtr().* else UNLOAD_DRAIN_MS;
+    }
+
+    pub inline fn unloadDrainMsPtr() *i64 {
+        comptime std.debug.assert(build_options.test_seams);
+        return &@import("../test_seam_cells.zig").state().scheduler_unload_drain_ms;
+    }
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, params: LoadParams, max_concurrent: u32) anyerror!*Scheduler {
-        if (comptime split.call_engine_extern) return engine_call.schedulerInit(allocator, io, params, max_concurrent);
-        return @import("module_root").engine_backend.scheduler.initImpl(allocator, io, params, max_concurrent);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerInit(allocator, io, params, max_concurrent);
+        return @import("module_root").scheduler_backend.scheduler.initImpl(allocator, io, params, max_concurrent);
     }
 
     pub fn awaitStartupLoad(self: *Scheduler) anyerror!void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerAwaitStartupLoad(self);
-        return @import("module_root").engine_backend.scheduler.awaitStartupLoadImpl(self);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerAwaitStartupLoad(self);
+        return @import("module_root").scheduler_backend.scheduler.awaitStartupLoadImpl(self);
     }
 
     pub fn hotPrefixCache(self: *const Scheduler) ?*prefix_cache_mod.HotPrefixCache {
         const model = self.current_model orelse return null;
         return if (model.prefix_cache) |*hc| hc else null;
+    }
+
+    /// Rebinds `self.io` onto the caller compile unit's `std.Io.Threaded` vtable under `-Dunits=true`
+    /// without mutating the concurrently shared `Scheduler.io` field.
+    pub inline fn localIo(self: *const Scheduler) std.Io {
+        return io_util.local(self.io);
     }
 
     pub fn beginModelLoad(self: *Scheduler) void {
@@ -399,8 +450,8 @@ pub const Scheduler = struct {
     }
 
     pub fn deinit(self: *Scheduler) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerDeinit(self);
-        return @import("module_root").engine_backend.scheduler.deinitImpl(self);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerDeinit(self);
+        return @import("module_root").scheduler_backend.scheduler.deinitImpl(self);
     }
 
     pub fn shutdownGate(self: *const Scheduler) control_plane.ShutdownGate {
@@ -412,15 +463,15 @@ pub const Scheduler = struct {
     }
 
     pub fn prefixHost(self: *Scheduler) prefix_ops.PrefixHost {
-        return @import("module_root").engine_backend.scheduler.prefixHostImpl(self);
+        return @import("module_root").scheduler_backend.scheduler.prefixHostImpl(self);
     }
 
     pub fn cullTarget(self: *Scheduler) prefix_ops.CullTarget {
-        return @import("module_root").engine_backend.scheduler.cullTargetImpl(self);
+        return @import("module_root").scheduler_backend.scheduler.cullTargetImpl(self);
     }
 
     pub fn prefillHost(self: *Scheduler) prefill_driver.PrefillHost {
-        return @import("module_root").engine_backend.scheduler.prefillHostImpl(self);
+        return @import("module_root").scheduler_backend.scheduler.prefillHostImpl(self);
     }
 
     pub fn refusingLocked(self: *const Scheduler) bool {
@@ -428,11 +479,11 @@ pub const Scheduler = struct {
     }
 
     pub fn residencyTarget(self: *Scheduler) control_plane.ResidencyTarget {
-        return @import("module_root").engine_backend.scheduler.residencyTargetImpl(self);
+        return @import("module_root").scheduler_backend.scheduler.residencyTargetImpl(self);
     }
 
     pub fn budgetReviseTarget(self: *Scheduler) control_plane.BudgetReviseTarget {
-        return @import("module_root").engine_backend.scheduler.budgetReviseTargetImpl(self);
+        return @import("module_root").scheduler_backend.scheduler.budgetReviseTargetImpl(self);
     }
 
     pub fn failQueuedWaiters(self: *Scheduler) void {
@@ -456,67 +507,71 @@ pub const Scheduler = struct {
     }
 
     pub fn submit(self: *Scheduler, params: SubmitParams) anyerror!*Slot {
-        if (comptime split.call_engine_extern) return engine_call.schedulerSubmit(self, params);
-        return @import("module_root").engine_backend.scheduler.submitImpl(self, params);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerSubmit(self, params);
+        return @import("module_root").scheduler_backend.scheduler.submitImpl(self, params);
     }
 
     pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitParams) anyerror!*Slot {
-        if (comptime split.call_engine_extern) return engine_call.schedulerReplaceForContinuation(self, old_slot, params);
-        return @import("module_root").engine_backend.scheduler.replaceForContinuationImpl(self, old_slot, params);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerReplaceForContinuation(self, old_slot, params);
+        return @import("module_root").scheduler_backend.scheduler.replaceForContinuationImpl(self, old_slot, params);
     }
 
     pub fn orphanVision(self: *Scheduler, ve: mlx.mlx_array) void {
-        @import("module_root").engine_backend.scheduler.orphanVisionImpl(self, ve);
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testOrphanVision(self, ve);
+        @import("module_root").scheduler_backend.scheduler.orphanVisionImpl(self, ve);
     }
 
     pub fn complete(self: *Scheduler, slot: *Slot) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerComplete(self, slot);
-        return @import("module_root").engine_backend.scheduler.completeImpl(self, slot);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerComplete(self, slot);
+        return @import("module_root").scheduler_backend.scheduler.completeImpl(self, slot);
     }
 
     pub fn pushCleanupLocked(self: *Scheduler, slot: *Slot) void {
-        @import("module_root").engine_backend.scheduler.pushCleanupLockedImpl(self, slot);
+        @import("module_root").scheduler_backend.scheduler.pushCleanupLockedImpl(self, slot);
     }
 
     pub fn popCleanupLocked(self: *Scheduler) ?*Slot {
-        return @import("module_root").engine_backend.scheduler.popCleanupLockedImpl(self);
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testPopCleanupLocked(self);
+        return @import("module_root").scheduler_backend.scheduler.popCleanupLockedImpl(self);
     }
 
     pub fn cleanupSettledLocked(self: *const Scheduler) bool {
-        return @import("module_root").engine_backend.scheduler.cleanupSettledLockedImpl(self);
+        return @import("module_root").scheduler_backend.scheduler.cleanupSettledLockedImpl(self);
     }
 
     pub fn drainCleanupQueue(self: *Scheduler) void {
-        @import("module_root").engine_backend.scheduler.drainCleanupQueueImpl(self);
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testDrainCleanupQueue(self);
+        @import("module_root").scheduler_backend.scheduler.drainCleanupQueueImpl(self);
     }
 
     pub fn deinitCleanupQueueForTest(self: *Scheduler) void {
-        @import("module_root").engine_backend.scheduler.deinitCleanupQueueForTestImpl(self);
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testDeinitCleanupQueueForTest(self);
+        @import("module_root").scheduler_backend.scheduler.deinitCleanupQueueForTestImpl(self);
     }
 
     pub fn leavePass(self: *Scheduler, slot: *Slot) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerLeavePass(self, slot);
-        return @import("module_root").engine_backend.scheduler.leavePassImpl(self, slot);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerLeavePass(self, slot);
+        return @import("module_root").scheduler_backend.scheduler.leavePassImpl(self, slot);
     }
 
     pub fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerLeavePassBatch(self, slots);
-        return @import("module_root").engine_backend.scheduler.leavePassBatchImpl(self, slots);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerLeavePassBatch(self, slots);
+        return @import("module_root").scheduler_backend.scheduler.leavePassBatchImpl(self, slots);
     }
 
     pub fn quiesce(self: *Scheduler, slot: *Slot) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerQuiesce(self, slot);
-        return @import("module_root").engine_backend.scheduler.quiesceImpl(self, slot);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerQuiesce(self, slot);
+        return @import("module_root").scheduler_backend.scheduler.quiesceImpl(self, slot);
     }
 
     pub fn beginShutdown(self: *Scheduler) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerBeginShutdown(self);
-        return @import("module_root").engine_backend.scheduler.beginShutdownImpl(self);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerBeginShutdown(self);
+        return @import("module_root").scheduler_backend.scheduler.beginShutdownImpl(self);
     }
 
     pub fn stillHeld(self: *Scheduler, buf: []u8) []const u8 {
-        if (comptime split.call_engine_extern) return engine_call.schedulerStillHeld(self, buf);
-        return @import("module_root").engine_backend.scheduler.stillHeldImpl(self, buf);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerStillHeld(self, buf);
+        return @import("module_root").scheduler_backend.scheduler.stillHeldImpl(self, buf);
     }
 
     pub fn takeRequestId(self: *Scheduler) u64 {
@@ -541,71 +596,72 @@ pub const Scheduler = struct {
     }
 
     pub fn gaugeState(self: *Scheduler) state_self.GaugeState {
-        if (comptime split.call_engine_extern) return engine_call.schedulerGaugeState(self);
-        return @import("module_root").engine_backend.scheduler.gaugeStateImpl(self);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerGaugeState(self);
+        return @import("module_root").scheduler_backend.scheduler.gaugeStateImpl(self);
     }
 
     pub fn phaseCounts(self: *Scheduler) metrics_mod.Phases {
-        if (comptime split.call_engine_extern) return engine_call.schedulerPhaseCounts(self);
-        return @import("module_root").engine_backend.scheduler.phaseCountsImpl(self);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerPhaseCounts(self);
+        return @import("module_root").scheduler_backend.scheduler.phaseCountsImpl(self);
     }
 
     pub fn cancelSlotById(self: *Scheduler, request_id: u64) bool {
-        if (comptime split.call_engine_extern) return engine_call.schedulerCancelSlotById(self, request_id);
-        return @import("module_root").engine_backend.scheduler.cancelSlotByIdImpl(self, request_id);
+        if (comptime split.call_scheduler_extern) return scheduler_call.schedulerCancelSlotById(self, request_id);
+        return @import("module_root").scheduler_backend.scheduler.cancelSlotByIdImpl(self, request_id);
     }
 
     pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) anyerror!*LoadedModel {
-        if (comptime split.call_engine_extern) return engine_call.schedulerEnsureLoaded(self, id_or_empty, report);
-        return @import("module_root").engine_backend.scheduler.ensureLoadedImpl(self, id_or_empty, report);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerEnsureLoaded(self, id_or_empty, report);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.ensureLoaded(self, id_or_empty, report);
     }
 
     pub fn ensureLoadedFresh(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) anyerror!*LoadedModel {
-        if (comptime split.call_engine_extern) return engine_call.schedulerEnsureLoadedFresh(self, id_or_empty, report);
-        return @import("module_root").engine_backend.scheduler.ensureLoadedFreshImpl(self, id_or_empty, report);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerEnsureLoadedFresh(self, id_or_empty, report);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.ensureLoadedFresh(self, id_or_empty, report);
     }
 
     pub fn release(self: *Scheduler, lm: *LoadedModel) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerRelease(self, lm);
-        return @import("module_root").engine_backend.scheduler.releaseImpl(self, lm);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerRelease(self, lm);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.release(self, lm);
     }
 
     pub fn releaseStatus(self: *Scheduler, lm: *LoadedModel) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerReleaseStatus(self, lm);
-        return @import("module_root").engine_backend.scheduler.releaseStatusImpl(self, lm);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerReleaseStatus(self, lm);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.releaseStatus(self, lm);
     }
 
     pub fn unloadModel(self: *Scheduler, id_or_empty: []const u8) anyerror!void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerUnloadModel(self, id_or_empty);
-        return @import("module_root").engine_backend.scheduler.unloadModelImpl(self, id_or_empty);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerUnloadModel(self, id_or_empty);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.unloadModel(self, id_or_empty);
     }
 
     pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64) anyerror!void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerUnloadModelIfIdle(self, id_or_empty, idle_window_ms);
-        return @import("module_root").engine_backend.scheduler.unloadModelIfIdleImpl(self, id_or_empty, idle_window_ms);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerUnloadModelIfIdle(self, id_or_empty, idle_window_ms);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.unloadModelIfIdle(self, id_or_empty, idle_window_ms);
     }
 
     pub fn requestDiskRearm(self: *Scheduler) void {
-        if (comptime split.call_engine_extern) return engine_call.schedulerRequestDiskRearm(self);
-        return @import("module_root").engine_backend.scheduler.requestDiskRearmImpl(self);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerRequestDiskRearm(self);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.requestDiskRearm(self);
     }
 
     pub fn prefixAdmin(self: *Scheduler, req_in: prefix_cache_ops.ClearRequest) anyerror!prefix_cache_ops.ClearRequest {
-        if (comptime split.call_engine_extern) return engine_call.schedulerPrefixAdmin(self, req_in);
-        return @import("module_root").engine_backend.scheduler.prefixAdminImpl(self, req_in);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerPrefixAdmin(self, req_in);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.prefixAdmin(self, req_in);
     }
 
     pub fn unloadLruIdleModel(self: *Scheduler, keep: []const u8) ?state_self.UnloadedIdle {
-        if (comptime split.call_engine_extern) return engine_call.schedulerUnloadLruIdleModel(self, keep);
-        return @import("module_root").engine_backend.scheduler.unloadLruIdleModelImpl(self, keep);
+        if (comptime split.call_model_load_billing_extern) return mlb_call.schedulerUnloadLruIdleModel(self, keep);
+        return @import("module_root").model_load_billing_backend.model_lifecycle.unloadLruIdleModel(self, keep);
     }
 
     pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) sched_policy.BatchVerdict {
-        return @import("module_root").engine_backend.scheduler.batchVerdictImpl(self, slot);
+        return @import("module_root").scheduler_backend.scheduler.batchVerdictImpl(self, slot);
     }
 
     pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
-        if (comptime !builtin.is_test) @compileError("Scheduler.initForTest is test-only");
-        return @import("module_root").engine_backend.scheduler.initForTest(io, allocator);
+        if (comptime !build_options.test_seams) @compileError("Scheduler.initForTest is test-only");
+        if (comptime split.call_scheduler_extern) return scheduler_call.testInitForTest(io, allocator);
+        return @import("module_root").scheduler_backend.scheduler.initForTest(io, allocator);
     }
 };

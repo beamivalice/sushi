@@ -2,7 +2,7 @@
 //! Mirrors MLX JACCL MeshGroup, RingGroup, TcpSideChannel, and ibverbs UC transport
 //! with native subnet-bound TCP coordinator, EINTR/deadline handling, and JACCL_ORDERED_RS=1.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const cells = @import("../expert_io_tp_cells.zig");
 const log = @import("../log.zig");
 
 const common = @import("jaccl/common.zig");
@@ -52,11 +52,8 @@ pub const IDLE_SPIN_NS = common.IDLE_SPIN_NS;
 pub const IDLE_SLEEP_MIN_NS = common.IDLE_SLEEP_MIN_NS;
 pub const IDLE_SLEEP_MAX_NS = common.IDLE_SLEEP_MAX_NS;
 
-pub const SharedState = struct {
-    release_failures: std.atomic.Value(u32) = .init(0),
-    pinned_bytes: std.atomic.Value(usize) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "tp_jaccl_state", .{});
+pub const SharedState = cells.TpJacclSharedState;
+pub const state_cell = cells.tp_jaccl_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

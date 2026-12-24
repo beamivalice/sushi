@@ -1,6 +1,5 @@
 // Unit tests for src/billing/policy.zig.
 const std = @import("std");
-const arch_config = @import("../arch/config.zig");
 const model_mod = @import("../model.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const disk_placement = @import("../disk_placement.zig");
@@ -29,7 +28,6 @@ const expertStreamingGateBytes = policy.expertStreamingGateBytes;
 const gateEstimateBytes = policy.gateEstimateBytes;
 const hotCacheDisabledLine = policy.hotCacheDisabledLine;
 const kvBytesPerTokenAtBits = policy.kvBytesPerTokenAtBits;
-const loadStagingBytes = policy.loadStagingBytes;
 const manualContext = policy.manualContext;
 const memoryContextForMargined = policy.memoryContextForMargined;
 const pooledCacheBytes = policy.pooledCacheBytes;
@@ -279,25 +277,36 @@ test "safeContextForBudget floors when memory is exhausted and caps at max_pos" 
 test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     const t = std.testing;
     // Dense: 16 caching layers x 4 kv heads x 256 head_dim x (K+V) x 2 B.
+    const cfg = model_mod.ModelConfig{ .num_key_value_heads = 1, .head_dim = 256 };
+    try t.expectEqual([4]u64{ 256, 256, 32, 32 }, policy.layerBufferRowBytes(&cfg, 0, 8));
     const dense: u64 = 16 * 4 * 256 * 2 * 2; // 65536
 
     // Dense/off bills fp16 verbatim — no change for anyone not using --kv-quant.
     try t.expectEqual(dense, kvBytesPerTokenAtBits(dense, 16));
     try t.expectEqual(dense, kvBytesPerTokenAtBits(dense, 32));
 
-    // Quantized widths carry the group scale/bias overhead (+0.5 bit/elem), the
-    // SAME expression prefillMemoryNeeded bills — the sizer and the admission
-    // guard must not disagree about what one token costs.
+    // Quantized widths match what the cache stores: affine kv4/kv6 at group 64
+    // (+0.5 bit/elem scale/bias) and sym_i8 kv8 at group 16 (+1.0 bit/elem fp16 scale).
     try t.expectEqual(dense * 9 / 32, kvBytesPerTokenAtBits(dense, 4)); // 18432
     try t.expectEqual(dense * 13 / 32, kvBytesPerTokenAtBits(dense, 6));
-    try t.expectEqual(dense * 17 / 32, kvBytesPerTokenAtBits(dense, 8));
-    // The bill is what the cache stores: `bits` per element plus a bf16 scale and bias per group of 64.
-    for ([_]u64{ 4, 6, 8 }) |bits| {
+    try t.expectEqual(dense * 9 / 16, kvBytesPerTokenAtBits(dense, 8)); // 36864
+    // Exact byte checks against stored codes + scale/bias tensors.
+    for ([_]u64{ 4, 6 }) |bits| {
         const elems = dense / 2;
         try t.expectEqual(elems * bits / 8 + elems / 64 * 4, kvBytesPerTokenAtBits(dense, bits));
     }
+    try t.expectEqual((dense / 2) + (dense / 2) / 16 * 2, kvBytesPerTokenAtBits(dense, 8));
     // 4-bit is what makes the 16 GB tier reachable: under a third of dense.
     try t.expect(kvBytesPerTokenAtBits(dense, 4) * 3 < dense);
+
+    // Config-aware billing distinguishes sym_i8 gs=16 (9/16) from affine(8) gs=64 (17/32).
+    try t.expectEqual(dense, policy.kvBytesPerTokenForConfig(dense, .dense));
+    try t.expectEqual(dense * 9 / 16, policy.kvBytesPerTokenForConfig(dense, .symI8()));
+    try t.expectEqual(dense * 17 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(8)));
+    try t.expectEqual(dense * 13 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(6)));
+    try t.expectEqual(dense * 9 / 32, policy.kvBytesPerTokenForConfig(dense, .affine(4)));
+    try t.expectEqual(dense, policy.kvBytesPerTokenForConfig(dense, .{ .scheme = .affine, .bits = 16, .group_size = 64 }));
+    try t.expectEqual(std.math.maxInt(u64), policy.kvBytesPerTokenForConfig(std.math.maxInt(u64), .{ .scheme = .sym_i8, .bits = 8, .group_size = 1 }));
 }
 
 test "prefix cache defaults: no RAM retention, an unnamed SSD tier on" {
@@ -453,17 +462,6 @@ test "a streamed Flash-Next load bills no expert fill peak; other archs keep the
     try testing.expectEqual(fill, billedFillPeakBytes(&other, fill));
 }
 
-test "a streamed Step-5 load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {
-    try test_note.needArchs(&.{"step5"});
-    const fill: u64 = 3_500_000_000;
-    const workspace: u64 = 1_821_392_896;
-    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_streaming = true };
-    try testing.expect(arch_config.fact(&step5, "fills_slabs_in_place"));
-    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&step5, fill));
-    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&step5, billedFillPeakBytes(&step5, fill), 0));
-    try testing.expectEqual(workspace, loadStagingBytes(&step5, billedFillPeakBytes(&step5, fill), workspace));
-}
-
 test "settings precedence: a prefix-cache number the operator named is used as given" {
     const config = model_mod.ModelConfig{};
     const default = launch_state.PREFIX_CACHE_MEM_DEFAULT;
@@ -564,10 +562,10 @@ test "a takeover's warm credit is the capacity it writes in place, up to the res
 }
 
 test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYTES and pooledCacheBytes covers pool size classes" {
-    try test_note.needArchs(&.{"step5"});
+    try test_note.needArchs(&.{"mistral5"});
     try testing.expectEqual(bills_machine.DEFAULT_BILL_MARGIN_BYTES, BILL_MARGIN_BYTES);
 
-    const cooler_cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
+    const cooler_cfg = model_mod.ModelConfig{ .model_type = "mistral5" };
 
     try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&cooler_cfg, 0));
 

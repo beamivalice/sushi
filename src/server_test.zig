@@ -9,7 +9,9 @@ const server = @import("server.zig");
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");
 const downloads = @import("downloads.zig");
-const model_load = @import("model_load.zig");
+const model_load = @import("model_load/params.zig");
+const split = @import("unit_split.zig");
+const test_seam_cells = @import("test_seam_cells.zig");
 const registry = @import("arch/registry.zig");
 const responses_api = @import("responses_api.zig");
 const http_conn = @import("http_conn.zig");
@@ -340,16 +342,17 @@ const SharedServer = struct {
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
+            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
+            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
             .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
+            .use_server_defaults = split.call_model_load_billing_extern,
         };
 
-        unwire_was = model_load.unwire_wait_max_ms;
-        model_load.unwire_wait_max_ms = 0;
-        errdefer model_load.unwire_wait_max_ms = unwire_was;
+        unwire_was = test_seam_cells.state().model_load_unwire_wait_max_ms;
+        test_seam_cells.state().model_load_unwire_wait_max_ms = 0;
+        errdefer test_seam_cells.state().model_load_unwire_wait_max_ms = unwire_was;
 
         prev_gpu_warm_secs = scheduler_mod.control_plane.shared().gpu_warm_secs;
         scheduler_mod.control_plane.shared().gpu_warm_secs = 0;
@@ -458,7 +461,7 @@ const SharedServer = struct {
         instr.shared().process = .{};
         model_load.freeCpuState(shared_alloc, &stub);
         reg.deinit();
-        model_load.unwire_wait_max_ms = unwire_was;
+        test_seam_cells.state().model_load_unwire_wait_max_ms = unwire_was;
         scheduler_mod.control_plane.shared().gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
@@ -666,11 +669,12 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
+            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
+            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
             .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
+            .use_server_defaults = split.call_model_load_billing_extern,
         };
         gpa = client_a;
         server_gpa = a;
@@ -678,9 +682,9 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         loads_first = !needs.cold;
         scenario_limit_ms = if (needs.cold or needs.loads or needs.tiny2) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
         failed = null;
-        const unwire_was = model_load.unwire_wait_max_ms;
-        model_load.unwire_wait_max_ms = 0;
-        defer model_load.unwire_wait_max_ms = unwire_was;
+        const unwire_was = test_seam_cells.state().model_load_unwire_wait_max_ms;
+        test_seam_cells.state().model_load_unwire_wait_max_ms = 0;
+        defer test_seam_cells.state().model_load_unwire_wait_max_ms = unwire_was;
         // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
         const prev_max = runtime_state.shared().max_concurrent;
         const prev_flag = runtime_state.shared().max_concurrent_flag;
@@ -1146,7 +1150,7 @@ const PrefillHold = struct {
     var held: std.atomic.Value(bool) = .init(false);
     var released: std.Io.Event = .unset;
 
-    fn chunk(cfg: *const model_mod.ModelConfig, n: usize, max: u32, kv: trunk.KVQuantConfig, a: bool, b: u64, c: u64, d: bool, e: bool) u32 {
+    fn chunk(cfg: *const model_mod.ModelConfig, n: usize, max: u32, kv: *const trunk.KVQuantConfig, a: bool, b: u64, c: u64, d: bool, e: bool) callconv(.c) u32 {
         if (armed.swap(false, .acq_rel)) {
             held.store(true, .release);
             released.waitUncancelable(io);
@@ -3652,9 +3656,9 @@ test "server: a request whose connection thread reads it after the shutdown was 
 }
 
 test "server: a client that stops reading its stream gives up its model, so an unload behind it and every request behind that go on" {
-    const was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 50;
-    defer http_conn.send_limit_ms = was;
+    const was = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 50;
+    defer http_conn.sendLimitMsPtr().* = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const got = try behindAStalledReader(120_000);
@@ -3666,12 +3670,12 @@ test "server: a client that stops reading its stream gives up its model, so an u
 }
 
 test "server: an unload whose model stays held past its drain bound is refused by name, and the request behind it is served" {
-    const was = scheduler_mod.Scheduler.unload_drain_ms;
-    scheduler_mod.Scheduler.unload_drain_ms = 50;
-    defer scheduler_mod.Scheduler.unload_drain_ms = was;
-    const send_was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 120;
-    defer http_conn.send_limit_ms = send_was;
+    const was = scheduler_mod.Scheduler.unloadDrainMsPtr().*;
+    scheduler_mod.Scheduler.unloadDrainMsPtr().* = 50;
+    defer scheduler_mod.Scheduler.unloadDrainMsPtr().* = was;
+    const send_was = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 120;
+    defer http_conn.sendLimitMsPtr().* = send_was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const got = try behindAStalledReader(120_000);
@@ -3683,9 +3687,9 @@ test "server: an unload whose model stays held past its drain bound is refused b
 }
 
 test "server: a shutdown during an unload's drain ends the unload and the requests waiting behind it with the shutdown error" {
-    const was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 500;
-    defer http_conn.send_limit_ms = was;
+    const was = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 500;
+    defer http_conn.sendLimitMsPtr().* = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         var asked: [3]Asked = undefined;
         fn allDone() bool {
@@ -4030,9 +4034,9 @@ test "server: a shutdown closes a WebSocket idle between turns with 1001 and an 
 }
 
 test "server: a WebSocket idle between turns does not hold its model against an unload" {
-    const was = scheduler_mod.Scheduler.unload_drain_ms;
-    scheduler_mod.Scheduler.unload_drain_ms = 200;
-    defer scheduler_mod.Scheduler.unload_drain_ms = was;
+    const was = scheduler_mod.Scheduler.unloadDrainMsPtr().*;
+    scheduler_mod.Scheduler.unloadDrainMsPtr().* = 200;
+    defer scheduler_mod.Scheduler.unloadDrainMsPtr().* = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const ws = try wsConnect();
@@ -4330,11 +4334,11 @@ test "server: the loaded model stays on the GPU before its first request" {
 test "server: test_skip_warm skips cooler_warm.warmServed on cold loads" {
     const cooler_warm = @import("cooler_warm.zig");
     try testing.expectEqual(false, (server_state.ServerConfig{}).test_skip_warm);
-    const before = cooler_warm.runs_for_test;
+    const before = cooler_warm.runsForTestPtr().*;
     try eachArch(1, .{ .one_arch = true }, struct {
         fn body() anyerror!void {}
     }.body);
-    try testing.expectEqual(before, cooler_warm.runs_for_test);
+    try testing.expectEqual(before, cooler_warm.runsForTestPtr().*);
 }
 
 test "server: stopServing waits for an embedded client's post-shutdown requests before draining" {
@@ -4564,14 +4568,14 @@ test "dashboard page: every other method is a 405 and /dashboard/x is not the pa
 
 test "dashboard page: --api-key leaves the page open and keeps the metrics feed behind the key" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const Case = struct { request: []const u8, status: []const u8 };
     for ([_]Case{
         .{ .request = "GET /dashboard HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
@@ -4602,20 +4606,20 @@ test "metrics enable: --api-key binds the route, and a foreign Origin is refused
     const t = std.testing;
     instr.shared().process = .{};
     defer instr.shared().process = .{};
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     const keyless = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
@@ -4685,15 +4689,15 @@ test "chat page: the API routes beside it answer as before" {
 
 test "chat page: --api-key leaves the page open and keeps the API behind the key" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
     // Strict so the loopback test peer is gated like a network one.
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const Case = struct { request: []const u8, status: []const u8 };
     for ([_]Case{
         .{ .request = "GET / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
@@ -4717,14 +4721,14 @@ test "chat page: --api-key leaves the page open and keeps the API behind the key
 
 test "self-update: /v1/update refuses by name over the wire and never shuts the server down" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const old_port = server_state.listen_port;
+    const prev_key = server_state.shared().g_api_key;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.listen_port = old_port;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().listen_port = old_port;
     }
     // The Origin cases name this port; a server test earlier in the binary leaves its own bound port behind.
-    server_state.listen_port = 12345;
+    server_state.shared().listen_port = 12345;
     // A test binary is no release install, in a checkout's cache or a gate's outside one: refused by the reason its
     // place gives, before asking whether a release is newer.
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -4743,7 +4747,7 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
         try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
     }
     // The key binds this route from loopback too: loopback is otherwise exempt.
-    server_state.g_api_key = "s3cret";
+    server_state.shared().g_api_key = "s3cret";
     const keyless = try serveOneForTest("POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
@@ -4753,14 +4757,14 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
 
 test "cross-origin policy: the routes answer 403 over the wire before any model resolves" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     const Case = struct { request: []const u8, status: []const u8 };
     for ([_]Case{
         .{ .request = "POST /v1/load-model HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 403 " },
@@ -4775,7 +4779,7 @@ test "cross-origin policy: the routes answer 403 over the wire before any model 
         defer t.allocator.free(response);
         try t.expect(std.mem.startsWith(u8, response, c.status));
     }
-    server_state.listen_host = "0.0.0.0";
+    server_state.shared().listen_host = "0.0.0.0";
     for ([_]Case{
         .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://192.168.1.5:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
         .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://evil.test:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
@@ -4835,14 +4839,14 @@ test "count_tokens: routed like /v1/messages, with Anthropic-shaped refusals, be
     try t.expect(http_conn.isTextGenRoute("POST", "/v1/messages/count_tokens"));
     try t.expectEqual(http.Api.anthropic, http.apiOfPath("/v1/messages/count_tokens"));
 
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const keyless = try serveOneForTest("POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
@@ -4944,16 +4948,16 @@ test "an error on an Anthropic route takes Anthropic's envelope, sent by the req
 
 test "every path under /v1/messages takes Anthropic's envelope, its 401 and its other errors alike" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
     var bad: usize = 0;
     for ([_]?[]const u8{ null, "s3cret" }) |key| {
-        server_state.g_api_key = key;
-        server_state.g_api_key_strict = key != null;
+        server_state.shared().g_api_key = key;
+        server_state.shared().g_api_key_strict = key != null;
         for ([_][]const u8{
             "POST /v1/messages/batches HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
             "GET /v1/messages/count_tokens HTTP/1.1\r\n\r\n",
@@ -4973,14 +4977,14 @@ test "every path under /v1/messages takes Anthropic's envelope, its 401 and its 
 
 test "the 401 takes the error envelope every other error takes, and a HEAD's 401 carries no body" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const chat = try serveOneForTest("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
     defer t.allocator.free(chat);
     try t.expectEqualStrings("{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\",\"param\":null,\"code\":401}}", responseBody(chat));
@@ -5297,14 +5301,14 @@ test "a message role the surface cannot carry is refused 400 by name on every ge
 
 test "H-06: /v1/responses/{id} and /v1/responses/compact refuse foreign origins and omit wildcard CORS" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     responses_api.initGlobalResponseStore(t.io, t.allocator);
     defer responses_api.deinitGlobalResponseStore();
     for ([_][]const u8{
@@ -5355,20 +5359,20 @@ test "H-06: early readRequestWithin and pre-registry errors omit wildcard CORS o
 
 test "M-11: OPTIONS /v1/tools under --api-key-strict returns empty preflight without tools or wildcard CORS" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
 
     const opt = try serveOneForTest("OPTIONS /v1/tools HTTP/1.1\r\nOrigin: http://localhost:12345\r\nContent-Length: 15\r\n\r\n{\"browse\":true}");
     defer t.allocator.free(opt);
@@ -5398,12 +5402,12 @@ test "M-16: plain GET /v1/responses without Upgrade websocket is rejected before
 
 test "M-48: unauthenticated requests with large Content-Length or chunked bodies get 401 before body allocation or read" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     const prev_registry = server_state.shared().global_registry;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
         server_state.shared().global_registry = prev_registry;
     }
 
@@ -5411,7 +5415,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
     server_state.shared().global_registry = reg;
-    server_state.g_api_key = "s3cret";
+    server_state.shared().g_api_key = "s3cret";
 
     const Helper = struct {
         /// Sends `raw_head` without closing the client write end and runs `handleConnection`
@@ -5466,7 +5470,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 10 }, .port = 12345 } };
 
     // 1. Strict mode: unauthenticated 32 MiB Content-Length (under default 64 MiB cap) with zero body bytes sent.
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key_strict = true;
     {
         const res = try Helper.runCapped(
             loopback,
@@ -5516,7 +5520,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     }
 
     // 5. Non-strict mode: non-loopback peer declaring 32 MiB Content-Length without body bytes gets 401 immediately.
-    server_state.g_api_key_strict = false;
+    server_state.shared().g_api_key_strict = false;
     {
         const res = try Helper.runCapped(
             remote,
@@ -5538,7 +5542,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     }
 
     // 7. Strict mode: authenticated Content-Length and chunked requests still read the full body identically.
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key_strict = true;
     {
         const cl = try serveOneForTest(
             "POST /v1/downloads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\nContent-Length: 21\r\n\r\n{\"repo\":\"other/Pack\"}",
@@ -5951,14 +5955,14 @@ test "gemini_api: server route dispatch returns Gemini error envelopes for 401, 
 
     // 401 UNAUTHENTICATED without key under strict auth, and accepted with x-goog-api-key.
     {
-        const prev_key = server_state.g_api_key;
-        const prev_strict = server_state.g_api_key_strict;
+        const prev_key = server_state.shared().g_api_key;
+        const prev_strict = server_state.shared().g_api_key_strict;
         defer {
-            server_state.g_api_key = prev_key;
-            server_state.g_api_key_strict = prev_strict;
+            server_state.shared().g_api_key = prev_key;
+            server_state.shared().g_api_key_strict = prev_strict;
         }
-        server_state.g_api_key = "s3cret";
-        server_state.g_api_key_strict = true;
+        server_state.shared().g_api_key = "s3cret";
+        server_state.shared().g_api_key_strict = true;
 
         const denied = try serveOneForTest(
             "POST /v1beta/models/org/local-model:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
@@ -6289,34 +6293,18 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
     const t = std.testing;
     const a = t.allocator;
     const GiB: u64 = 1 << 30;
-    const tokenizer_mod = @import("text/tokenizer.zig");
-    const prefix_cache = @import("prefix_cache.zig");
+    const tokenizer_mod = @import("text_chat.zig").tokenizer;
+    const prefix_cache = @import("prefix_cache_client.zig");
 
-    var byte_map: [256]u21 = undefined;
-    for (0..256) |b| byte_map[b] = @intCast(b);
-    var tok: tokenizer_mod.Tokenizer = undefined;
-    tok = .{
-        .vocab = std.StringHashMap(u32).init(a),
-        .id_to_token = std.AutoHashMap(u32, []const u8).init(a),
-        .merge_ranks = @TypeOf(tok.merge_ranks).init(a),
-        .allocator = a,
-        .special_tokens = std.StringHashMap(u32).init(a),
-        .byte_to_unicode = byte_map,
-        .unicode_to_byte = std.AutoHashMap(u21, u8).init(a),
-        .bos_id = null,
-        .eos_id = null,
-        .parsed_json = null,
-        .borrowed_strings = true,
-    };
-    defer tok.deinit();
-    for (0..256) |b| try tok.unicode_to_byte.put(@intCast(b), @intCast(b));
+    var tok = tokenizer_mod.Tokenizer.initEmpty(a);
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
 
-    try tok.id_to_token.put(1, "a");
-    try tok.id_to_token.put(2, "b");
-    try tok.id_to_token.put(3, "ab");
-    try tok.id_to_token.put(4, "c");
-    try tok.id_to_token.put(99, "<|im_end|>");
-    try tok.special_tokens.put("<|im_end|>", 99);
+    try tok.addTestIdToToken(1, "a");
+    try tok.addTestIdToToken(2, "b");
+    try tok.addTestIdToToken(3, "ab");
+    try tok.addTestIdToToken(4, "c");
+    try tok.addTestIdToToken(99, "<|im_end|>");
+    try tok.addTestSpecial("<|im_end|>", 99);
 
     var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 4096, .pinned_context = 4096 };
     var hc = prefix_cache.HotPrefixCache.initWithMem(a, 4, 1 * GiB);
@@ -6373,8 +6361,7 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
 test "models row: meta.pack_update appears only for a pack with a newer published revision" {
     const t = std.testing;
     const models_api = @import("models_api.zig");
-    const pack_update = @import("pack_update.zig");
-    const chat_mod = @import("chat.zig");
+    const chat_mod = @import("text_chat.zig").chat;
     var cfg = model_mod.ModelConfig{ .model_type = "example_arch", .quant_bits = 8 };
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
     var entry = LoadedModel{
@@ -6402,7 +6389,8 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     defer t.allocator.free(bare);
     try t.expect(std.mem.indexOf(u8, bare, "pack_update") == null);
 
-    pack_update.record(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
+    const host_http_call = @import("host_http_call.zig");
+    host_http_call.packUpdateRecord(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
     const row = try models_api.renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(row);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, row, .{});
@@ -6412,7 +6400,7 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     try t.expectEqualStrings("2.0", up.get("latest").?.string);
     try t.expectEqualStrings("sushi pull example-pack", up.get("command").?.string);
 
-    pack_update.record(t.io, entry.path, .current);
+    host_http_call.packUpdateRecord(t.io, entry.path, .current);
     const after = try models_api.renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(after);
     try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
@@ -6420,19 +6408,64 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
 
 test "settings api: a toggle reaches the loops at once, and a pinning flag keeps the key off" {
     const settings_api = @import("settings_api.zig");
-    const pack_update = @import("pack_update.zig");
+    const host_http_call = @import("host_http_call.zig");
     const model_settings = @import("model_settings.zig");
-    defer update_mod.setAutoCheck(true);
-    defer pack_update.setAuto(true);
+    defer host_http_call.updateSetAutoCheck(true);
+    defer host_http_call.packUpdateSetAuto(true);
     var locks: model_settings.LaunchLocks = .{};
     try testing.expectEqualStrings("applies at once", settings_api.applyUpdateCheck(&locks, "update_check", .{ .bool = false }));
-    try testing.expect(!update_mod.autoCheckOn());
-    try testing.expect(pack_update.autoOn());
+    try testing.expect(!host_http_call.updateAutoCheckOn());
+    try testing.expect(host_http_call.packUpdateAutoOn());
     _ = settings_api.applyUpdateCheck(&locks, "update_check", null);
-    try testing.expect(update_mod.autoCheckOn());
-    _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = false });
-    try testing.expect(!pack_update.autoOn());
+    try testing.expect(host_http_call.updateAutoCheckOn());
+    try testing.expectEqualStrings("applies at once", settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = false }));
+    try testing.expect(!host_http_call.packUpdateAutoOn());
     locks.pack_update_check.pin("--no-update-check", .{});
     _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = true });
-    try testing.expect(!pack_update.autoOn());
+    try testing.expect(!host_http_call.packUpdateAutoOn());
+}
+
+test "model_load_billing.o ensureLoaded rebinds sch.io so missing dir reports FileNotFound" {
+    if (comptime !split.units_enabled) return;
+
+    var reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.Scheduler.initForTest(io, testing.allocator);
+    sch.registry = reg;
+
+    _ = try reg.registerStub("sh20-missing-dir", "/tmp/sushi_definitely_missing_dir_sh20_999999", 0);
+    var rep_missing: scheduler_mod.LoadReport = .{};
+    const res_missing = sch.ensureLoaded("sh20-missing-dir", &rep_missing);
+    const missing_failed = rep_missing.failed.get() orelse "(none)";
+    if (res_missing) |lm| {
+        sch.release(lm);
+        return error.TestExpectedError;
+    } else |_| {
+        try testing.expectEqualStrings("FileNotFound", missing_failed);
+    }
+}
+
+test "model_load_billing.o ensureLoaded rebinds sch.io so params.json-only fallback runs" {
+    if (comptime !split.units_enabled) return;
+
+    var reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.Scheduler.initForTest(io, testing.allocator);
+    sch.registry = reg;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{invalid_json_sentinel" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_abs = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    _ = try reg.registerStub("sh20-params-only", tmp_abs, 0);
+    var rep_params: scheduler_mod.LoadReport = .{};
+    const res_params = sch.ensureLoaded("sh20-params-only", &rep_params);
+    const params_failed = rep_params.failed.get() orelse "(none)";
+    if (res_params) |lm| {
+        sch.release(lm);
+        return error.TestExpectedError;
+    } else |_| {
+        try testing.expectEqualStrings("SyntaxError", params_failed);
+    }
 }

@@ -7,10 +7,12 @@
 //! Pure Zig with zero MLX C calls — safe for host-tier tests (`test-host`).
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const io_util = @import("io_util.zig");
+const unit_split = @import("unit_split.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const load_clock = @import("load_clock.zig");
 const expectError = @import("test_expect.zig").expectError;
 const pipeline_manifest = @import("pipeline_manifest.zig");
@@ -22,12 +24,9 @@ pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PARSE_WORKERS: usize = 8;
 
 /// Instrumentation counters for regression tests proving zero redundant opens/header parses.
-pub const SharedState = struct {
-    open_count: std.atomic.Value(u64) = .init(0),
-    shard_parse_count: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "checkpoint_catalog_state", .{});
-pub const active_catalog_tls = shared_cell.SharedThreadLocal(?*const CheckpointCatalog, "checkpoint_catalog_active", null);
+pub const SharedState = runtime_cells.CheckpointCatalogState;
+pub const state_cell = runtime_cells.checkpoint_catalog_state_cell;
+pub const active_catalog_tls = runtime_cells.checkpoint_catalog_active_tls;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -125,7 +124,7 @@ pub const CheckpointCatalog = struct {
 
         pub fn end(self: Scope) void {
             self.manifest_scope.end();
-            active_catalog_tls.get().* = self.prev;
+            active_catalog_tls.get().* = if (self.prev) |p| @ptrCast(p) else null;
         }
     };
 
@@ -147,8 +146,8 @@ pub const CheckpointCatalog = struct {
 
     pub fn enter(self: *const CheckpointCatalog) Scope {
         const slot = active_catalog_tls.get();
-        const prev = slot.*;
-        slot.* = self;
+        const prev: ?*const CheckpointCatalog = if (slot.*) |p| @ptrCast(@alignCast(p)) else null;
+        slot.* = @ptrCast(self);
         return .{
             .prev = prev,
             .manifest_scope = pipeline_manifest.enterPackCatalog(self.packCatalogView()),
@@ -156,7 +155,8 @@ pub const CheckpointCatalog = struct {
     }
 
     pub fn currentFor(dir_path: []const u8) ?*const CheckpointCatalog {
-        const cat = active_catalog_tls.get().* orelse return null;
+        const raw = active_catalog_tls.get().* orelse return null;
+        const cat: *const CheckpointCatalog = @ptrCast(@alignCast(raw));
         if (std.mem.eql(u8, trimTrailingSlashes(cat.dir_path), trimTrailingSlashes(dir_path))) return cat;
         return null;
     }
@@ -166,6 +166,11 @@ pub const CheckpointCatalog = struct {
     }
 
     pub fn openWithOptions(allocator: Allocator, io: std.Io, dir_path: []const u8, opts: OpenOptions) !CheckpointCatalog {
+        if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("catalog_openWithOptions", @TypeOf(openWithOptionsImpl), .{ allocator, io, dir_path, opts });
+        return openWithOptionsImpl(allocator, io, dir_path, opts);
+    }
+
+    pub fn openWithOptionsImpl(allocator: Allocator, io: std.Io, dir_path: []const u8, opts: OpenOptions) anyerror!CheckpointCatalog {
         if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return error.InvalidPackModelPath;
         var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
         defer dir.close(io);

@@ -9,9 +9,8 @@ const load_settings = @import("../model_load/settings.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const model_load = @import("../model_load.zig");
 const sched = @import("../arch/sched.zig");
-const scheduler_mod = @import("../scheduler.zig");
 const static_bill = @import("../billing/static_bill.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const bills_policy = @import("../billing/policy.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const control_plane = @import("control_plane.zig");
@@ -21,7 +20,7 @@ const log = @import("../log.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const model_settings = @import("../model_settings.zig");
 const model_weights = @import("../model_weights.zig");
-const prefix_cache_admin = @import("../prefix_cache_ops.zig");
+const prefix_cache_admin = @import("../prefix_cache_ops_types.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const trunk = @import("../trunk.zig");
 
@@ -36,8 +35,8 @@ pub const UNLOAD_DRAIN_MS = state_mod.UNLOAD_DRAIN_MS;
 pub const UnloadedIdle = state_mod.UnloadedIdle;
 pub const ModelRuntime = state_mod.ModelRuntime;
 
-const Scheduler = scheduler_mod.Scheduler;
-const LoadRequest = scheduler_mod.LoadRequest;
+const Scheduler = state_mod.Scheduler;
+const LoadRequest = state_mod.LoadRequest;
 
 /// Plan 05 Phase D: resolve `id_or_empty` ("" / "sushi" → default)
 /// to a refcounted, ready `*LoadedModel`. Cold-loads on demand: if the
@@ -109,10 +108,10 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     // error). FileNotFound / parse errors land here.
     var attempt = self.registry.beginAttempt(entry);
     defer attempt.end();
-    const settings = model_settings.overrideFor(self.allocator, self.io, entry.path);
+    const settings = model_settings.overrideFor(self.allocator, self.localIo(), entry.path);
     // Parse config.json synchronously (~0.1 ms) and overlap tokenizer + chat-config loading (~90-500 ms)
     // on a background thread with catalog header parsing, streaming planning, eviction, and `loadTrunk`.
-    const cpu_preload = model_load.AsyncCpuPreload.start(self.allocator, self.io, entry.path) catch |err| {
+    const cpu_preload = model_load.AsyncCpuPreload.start(self.allocator, self.localIo(), entry.path) catch |err| {
         const ename = err_name.format(err);
         attempt.recordFailed(err, ename);
         rep.setFailedName(ename);
@@ -121,7 +120,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     defer cpu_preload.deinit();
     const owned_cfg = cpu_preload.config;
     load_settings.applyModelSettings(owned_cfg, settings);
-    load_settings.stampLoopAvailability(self.io, owned_cfg, entry.path);
+    load_settings.stampLoopAvailability(self.localIo(), owned_cfg, entry.path);
     var launch_buf: [384]u8 = undefined;
     if (load_settings.launchRefusal(&launch_buf, owned_cfg, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtpHeadKvQuantFlag().*)) |r| {
         log.err("{s}\n", .{r.line});
@@ -150,7 +149,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     };
     // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
     // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
-    var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned_cfg);
+    var gate_catalog = load_settings.openLoadCatalog(self.localIo(), self.allocator, entry.path, owned_cfg);
     defer if (gate_catalog) |*c| c.deinit();
 
     const settings_choice = checked_budget.budget;
@@ -162,10 +161,10 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     const pre_gate_kv_slab = owned_cfg.kv_offload_slab_bytes;
     const pre_gate_kv_pinned = owned_cfg.kv_offload_slab_pinned;
     if (owned_cfg.kv_offload_active and !is_streamed_gate) {
-        var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+        var pf_reader = load_streaming.PreflightReader{ .io = self.localIo(), .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
         _ = pf_reader.read();
         const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
-        const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.io, entry.path);
+        const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.localIo(), entry.path);
         load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, gate_ceiling);
     }
     const streaming_gate_bytes: ?u64 = blk_gate: {
@@ -175,9 +174,9 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned_cfg) == null) return error.ExpertStreamingRequired;
             const mtp = load_settings.mtpChoiceFor(self.mtp, owned_cfg);
             const head_supported = if (gate_catalog) |*c|
-                load_streaming.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned_cfg)
+                load_streaming.streamedHeadSupportedFromCatalog(self.localIo(), self.allocator, c, owned_cfg)
             else
-                load_streaming.streamedHeadSupportedAt(self.io, self.allocator, owned_cfg, entry.path);
+                load_streaming.streamedHeadSupportedAt(self.localIo(), self.allocator, owned_cfg, entry.path);
             const verdict = load_settings.mtpStreamingVerdict(mtp, head_supported);
             switch (verdict) {
                 .keep => owned_cfg.stream_mtp_head = true,
@@ -186,16 +185,16 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 .drop_default, .off => {},
             }
             if (owned_cfg.kv_offload_active) {
-                var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+                var pf_reader = load_streaming.PreflightReader{ .io = self.localIo(), .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
                 _ = pf_reader.read();
                 const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
                 load_settings.replanKvOffloadForStreamedBudget(owned_cfg, settings_budget, gate_ceiling);
             }
             const assistant_bytes: u64 = 0;
             const geom = if (gate_catalog) |*c|
-                try load_streaming.computeStreamingGeometry(self.io, self.allocator, c, owned_cfg)
+                try load_streaming.computeStreamingGeometry(self.localIo(), self.allocator, c, owned_cfg)
             else
-                try load_streaming.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned_cfg);
+                try load_streaming.computeStreamingGeometryForDir(self.localIo(), self.allocator, entry.path, owned_cfg);
             const load_vision = load_settings.coldLoadVision(owned_cfg, true);
             // Stamp `--memory-budget-gb` / `--weight-budget-gb` onto a planning copy BEFORE `packFromGeometry`
             // so `admission.residentExtra` prices the exact host RowCache/scale tier runtime allocates.
@@ -205,7 +204,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             const gate_ram_def = if (settings_choice.mode == .total_memory or settings_budget > 0)
                 null
             else
-                load_streaming.ramDefaultFromGeometry(self.io, &plan_cfg, &geom, streaming_budget.ramDefaultTierFor(&plan_cfg).?, load_vision, assistant_bytes, null);
+                load_streaming.ramDefaultFromGeometry(self.localIo(), &plan_cfg, &geom, streaming_budget.ramDefaultTierFor(&plan_cfg).?, load_vision, assistant_bytes, null);
             if (gate_ram_def) |d| if (d.kv_offload_slab_bytes) |shrunk| if (plan_cfg.kv_offload_active) {
                 plan_cfg.kv_offload_slab_bytes = shrunk;
             };
@@ -215,7 +214,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             else
                 settings_choice;
             const gate_machine_room: ?u64 = blk_room: {
-                var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+                var pf_reader = load_streaming.PreflightReader{ .io = self.localIo(), .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
                 _ = pf_reader.read();
                 const p = pf_reader.readings.ceiling.planning();
                 break :blk_room if (p > 0) p else null;
@@ -260,7 +259,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 .gate_bytes => |bytes| break :blk bytes,
             }
         } else if (try sched.coldLoadBill(.{
-            .io = self.io,
+            .io = self.localIo(),
             .allocator = self.allocator,
             .config = owned_cfg,
             .path = entry.path,
@@ -271,7 +270,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             bill
         else if (model_weights.usesSushiQuantMemoryBill(owned_cfg))
             try load_streaming.residentColdLoadBillBytes(
-                self.io,
+                self.localIo(),
                 self.allocator,
                 owned_cfg,
                 entry.path,
@@ -296,8 +295,8 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
-        self.registry.mutex.lockUncancelable(self.io);
-        errdefer self.registry.mutex.unlock(self.io); // the one unlock of every error return
+        self.registry.mutex.lockUncancelable(self.localIo());
+        errdefer self.registry.mutex.unlock(self.localIo()); // the one unlock of every error return
 
         // Wait out any concurrent .loading / .evicting state.
         wait_loop: while (true) {
@@ -309,7 +308,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             switch (entry.state) {
                 .ready => {
                     _ = entry.refcount.fetchAdd(1, .acq_rel);
-                    self.registry.mutex.unlock(self.io);
+                    self.registry.mutex.unlock(self.localIo());
                     return entry;
                 },
                 .loading, .evicting => {
@@ -375,12 +374,12 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         attempt.victims = victims_buf[0..n_victims];
         // Drain readers on each victim before the inference thread frees it.
         for (victims_buf[0..n_victims]) |v| try self.registry.waitForRefcountZeroLocked(v);
-        self.registry.mutex.unlock(self.io);
+        self.registry.mutex.unlock(self.localIo());
     }
 
     // ── Stage 2: build + post LoadRequest, wait for completion.
     const cold_disk = coldLoadDisk(self.services.storage, owned_cfg, self.ssm_checkpoint_stride);
-    if (comptime builtin.is_test) owned_cfg.test_skip_warm = self.test_skip_warm;
+    if (comptime build_options.test_seams) owned_cfg.test_skip_warm = self.test_skip_warm;
     try model_load.attachAsyncCpuPreload(entry, cpu_preload);
     defer model_load.detachAsyncCpuPreload(entry);
     var req = LoadRequest{
@@ -416,9 +415,9 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     attempt.posted();
 
     // Block until the inference thread signals done.
-    req.done_mu.lockUncancelable(self.io);
-    while (!req.done) req.done_cond.waitUncancelable(self.io, &req.done_mu);
-    req.done_mu.unlock(self.io);
+    req.done_mu.lockUncancelable(self.localIo());
+    while (!req.done) req.done_cond.waitUncancelable(self.localIo(), &req.done_mu);
+    req.done_mu.unlock(self.localIo());
 
     // On success the inference thread took ownership of cpu_state; otherwise `cpu_preload.deinit` frees it.
     switch (req.outcome) {
@@ -448,9 +447,9 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
 
     // Already referenced since the claim, so no other load evicted it; only an explicit
     // unload can have claimed it since `markReady`, and that is a 503, not a failed load.
-    self.registry.mutex.lockUncancelable(self.io);
+    self.registry.mutex.lockUncancelable(self.localIo());
     const ready = entry.state == .ready;
-    self.registry.mutex.unlock(self.io);
+    self.registry.mutex.unlock(self.localIo());
     if (!ready) return error.NotLoaded;
     attempt.kept = true;
     return entry;
@@ -479,19 +478,19 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
     if (shutdownAsked(self)) return error.Shutdown;
     const entry = try self.registry.resolveEntry(id_or_empty);
     {
-        self.registry.mutex.lockUncancelable(self.io);
+        self.registry.mutex.lockUncancelable(self.localIo());
         wait: while (true) {
             switch (entry.state) {
                 // Already free (or failed-load stub) → nothing to do.
                 .unloaded, .error_state => {
-                    self.registry.mutex.unlock(self.io);
+                    self.registry.mutex.unlock(self.localIo());
                     return;
                 },
                 // Another caller is mid load/evict — wait it out, then
                 // re-check (it may end up resident or unloaded).
                 .loading, .evicting => {
                     self.registry.waitStateChangeLocked() catch |err| {
-                        self.registry.mutex.unlock(self.io);
+                        self.registry.mutex.unlock(self.localIo());
                         return err;
                     };
                     continue :wait;
@@ -500,22 +499,22 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
             }
         }
         if (idle_window_ms) |window_ms| {
-            const now_ms = io_util.nowMsMonotonic(self.io);
+            const now_ms = io_util.nowMsMonotonic(self.localIo());
             if (!model_registry_mod.ModelRegistry.idleEvictable(entry, now_ms, window_ms)) {
-                self.registry.mutex.unlock(self.io);
+                self.registry.mutex.unlock(self.localIo());
                 return;
             }
         }
         self.registry.markEvictingLocked(entry);
-        const drained = self.registry.waitForRefcountZeroWithinLocked(entry, Scheduler.unload_drain_ms) catch |err| {
+        const drained = self.registry.waitForRefcountZeroWithinLocked(entry, Scheduler.unloadDrainMs()) catch |err| {
             self.registry.unmarkEvictingLocked(entry);
-            self.registry.mutex.unlock(self.io);
+            self.registry.mutex.unlock(self.localIo());
             return err;
         };
         if (!drained) {
             const held = entry.refcount.load(.acquire);
             self.registry.unmarkEvictingLocked(entry);
-            self.registry.mutex.unlock(self.io);
+            self.registry.mutex.unlock(self.localIo());
             // Never nest `queue_mu` inside `registry.mutex`: count the slots that name this model after unlocking,
             // so a leaked refcount is told apart from live work.
             var pending: u32 = 0;
@@ -524,8 +523,8 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
             var ids: [4]u64 = @splat(0);
             var ids_n: usize = 0;
             {
-                self.queue_mu.lockUncancelable(self.io);
-                defer self.queue_mu.unlock(self.io);
+                self.queue_mu.lockUncancelable(self.localIo());
+                defer self.queue_mu.unlock(self.localIo());
                 for (self.pending.items) |slot| {
                     if (slot.model != entry) continue;
                     pending += 1;
@@ -551,27 +550,27 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
                     }
                 }
             }
-            log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms (pending={d}, prefilling={d}, decoding={d}, reqs={any})\n", .{ entry.id, held, Scheduler.unload_drain_ms, pending, prefilling, decoding, ids[0..ids_n] });
+            log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms (pending={d}, prefilling={d}, decoding={d}, reqs={any})\n", .{ entry.id, held, Scheduler.unloadDrainMs(), pending, prefilling, decoding, ids[0..ids_n] });
             return error.ModelBusy;
         }
-        self.registry.mutex.unlock(self.io);
+        self.registry.mutex.unlock(self.localIo());
     }
 
     var req = UnloadRequest{ .entry = entry };
     self.postAdmin(.{ .unload_model = &req }) catch |err| {
         // Refused at the queue: the model serves on, so a request waiting on it does not wait on a job that never runs.
-        self.registry.mutex.lockUncancelable(self.io);
-        defer self.registry.mutex.unlock(self.io);
+        self.registry.mutex.lockUncancelable(self.localIo());
+        defer self.registry.mutex.unlock(self.localIo());
         if (entry.state == .evicting) self.registry.unmarkEvictingLocked(entry);
         return err;
     };
-    req.done_mu.lockUncancelable(self.io);
-    while (!req.done) req.done_cond.waitUncancelable(self.io, &req.done_mu);
+    req.done_mu.lockUncancelable(self.localIo());
+    while (!req.done) req.done_cond.waitUncancelable(self.localIo(), &req.done_mu);
     const shut = req.shutdown;
-    req.done_mu.unlock(self.io);
+    req.done_mu.unlock(self.localIo());
     if (shut) {
-        self.registry.mutex.lockUncancelable(self.io);
-        defer self.registry.mutex.unlock(self.io);
+        self.registry.mutex.lockUncancelable(self.localIo());
+        defer self.registry.mutex.unlock(self.localIo());
         if (entry.state == .evicting) self.registry.unmarkEvictingLocked(entry);
         return error.Shutdown;
     }
@@ -580,19 +579,19 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
 /// A saved SSD-cache setting: the loop tries the declined tiers again at its next turn.
 pub fn requestDiskRearm(self: *Scheduler) void {
     self.rearm.forced.store(true, .release);
-    self.queue_mu.lockUncancelable(self.io);
-    defer self.queue_mu.unlock(self.io);
-    self.queue_cond.broadcast(self.io);
+    self.queue_mu.lockUncancelable(self.localIo());
+    defer self.queue_mu.unlock(self.localIo());
+    self.queue_cond.broadcast(self.localIo());
 }
 
 /// Runs an SSD prefix-tier job (a clear, or a new byte ceiling) on the inference thread and waits for the answer.
 pub fn prefixAdmin(self: *Scheduler, req_in: prefix_cache_admin.ClearRequest) !prefix_cache_admin.ClearRequest {
     var req = req_in;
     try self.postAdmin(.{ .prefix_admin = &req });
-    req.done_mu.lockUncancelable(self.io);
-    while (!req.done) req.done_cond.waitUncancelable(self.io, &req.done_mu);
+    req.done_mu.lockUncancelable(self.localIo());
+    while (!req.done) req.done_cond.waitUncancelable(self.localIo(), &req.done_mu);
     const shut = req.shutdown;
-    req.done_mu.unlock(self.io);
+    req.done_mu.unlock(self.localIo());
     if (shut) return error.Shutdown;
     return req;
 }
@@ -600,18 +599,18 @@ pub fn prefixAdmin(self: *Scheduler, req_in: prefix_cache_admin.ClearRequest) !p
 /// Unloads the least recently used resident model nobody holds, other than `keep`, on the
 /// inference thread. Null when none was idle or a request took it before the commit.
 pub fn unloadLruIdleModel(self: *Scheduler, keep: []const u8) ?UnloadedIdle {
-    self.registry.mutex.lockUncancelable(self.io);
+    self.registry.mutex.lockUncancelable(self.localIo());
     const entry = self.registry.pickLruEvictable(keep) orelse {
-        self.registry.mutex.unlock(self.io);
+        self.registry.mutex.unlock(self.localIo());
         return null;
     };
     const bytes = entry.bytes_resident;
-    self.registry.mutex.unlock(self.io);
+    self.registry.mutex.unlock(self.localIo());
 
     unloadModelIfIdle(self, entry.id, 0) catch return null;
 
-    self.registry.mutex.lockUncancelable(self.io);
-    defer self.registry.mutex.unlock(self.io);
+    self.registry.mutex.lockUncancelable(self.localIo());
+    defer self.registry.mutex.unlock(self.localIo());
     if (entry.state == .ready) return null;
     return .{ .id = entry.id, .bytes = bytes };
 }

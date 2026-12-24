@@ -10,7 +10,7 @@ const Trunk = @import("../trunk.zig").Trunk;
 
 pub const Hooks = struct {
     pub const Draft = dsv41_forward.Draft;
-    pub const row_grammar = @import("../text/row_grammar.zig");
+    pub const row_grammar = @import("../text_chat.zig").row_grammar;
     /// A ring slack's rows.
     pub const max_verify_rows: u8 = @intCast(dsv41_config.ring_slack);
     pub const diag_env = "SUSHI_DSV41_DSPARK_ROWS";
@@ -67,12 +67,12 @@ pub const Hooks = struct {
     }
 
     pub fn beginLookupVerify(xfm: *Trunk, rows: usize, row_surv: []const f32) void {
-        if (@import("../tp.zig").on()) return;
+        if (@import("../tp_types.zig").on()) return;
         if (dsv41_state.stqExpertsOf(xfm)) |stq| @import("dsv41_forward_call.zig").stqStreamBeginVerifyRows(stq, rows, row_surv);
     }
 
     pub fn endLookupVerify(xfm: *Trunk, rows: usize) usize {
-        if (@import("../tp.zig").on()) return rows;
+        if (@import("../tp_types.zig").on()) return rows;
         if (dsv41_state.stqExpertsOf(xfm)) |stq| return @min(rows, @import("dsv41_forward_call.zig").stqStreamEndVerifyRows(stq));
         return rows;
     }
@@ -128,11 +128,11 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     const std = @import("std");
     const t = std.testing;
     const mlx = @import("../tensor.zig");
-    const tp = @import("../tp.zig");
+    const tp = @import("../tp_types.zig");
     const dsv41_model = @import("dsv41_types.zig");
     const dsv41_weights = @import("dsv41_types.zig");
     const dsv41_scope = @import("dsv41_scope.zig");
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
 
     const prev_tol = expert_plan.shared().pick_tolerance;
@@ -224,7 +224,7 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn allResident(ctx: *anyopaque) bool {
+        fn allResident(ctx: *anyopaque) callconv(.c) bool {
             return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
         }
         fn hasPenalty(ctx: *anyopaque, _: usize) bool {

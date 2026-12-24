@@ -8,9 +8,13 @@ const mlx = @import("../../tensor.zig");
 const core = @import("../core.zig");
 const mlx_pages = @import("../../tensor_pages.zig");
 const plan = @import("plan_api.zig");
+const split = @import("../../unit_split.zig");
+const cooler_call = @import("../../cooler_call.zig");
 const expectError = @import("../../test_expect.zig").expectError;
 
 const Arr = mlx.mlx_array;
+
+pub const Error = core.Error || error{ FixedBlocksHeld, InPlaceBufferOffPageGrid };
 
 /// Frees `slot.*` if present and resets it to `null`.
 pub fn freeOne(slot: *?Arr) void {
@@ -27,7 +31,8 @@ pub fn freeSlice(blocks: []?Arr) void {
 
 /// Ensures `slot.*` holds a flat `[>= cap, 1]` ring buffer of `dtype`, reusing an existing owner when
 /// shape and dtype already cover `cap`. No-op when `cap <= 0`.
-pub fn ensureCap(slot: *?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+pub fn ensureCap(slot: *?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_ensureCap", @TypeOf(ensureCap), .{ slot, cap, dtype, s });
     if (cap <= 0) return;
     const fits = if (slot.*) |b| blk: {
         const sh = mlx.getShape(b);
@@ -52,7 +57,8 @@ pub fn ensureSlice(slots: []?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_s
 
 /// Ensures `slot.*` holds a ring buffer with exact `shape` and `dtype`, reusing an existing owner when
 /// both already match.
-pub fn ensureShape(slot: *?Arr, shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+pub fn ensureShape(slot: *?Arr, shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_ensureShape", @TypeOf(ensureShape), .{ slot, shape, dtype, s });
     const fits = if (slot.*) |b|
         mlx.mlx_array_dtype(b) == dtype and std.mem.eql(c_int, mlx.getShape(b), shape)
     else
@@ -84,7 +90,8 @@ fn headRows(buf: Arr, rows: usize, s: mlx.mlx_stream) !Arr {
 
 /// Writes `value` over the fixed ring owner `buf` starting at origin 0 in place. Allocates or replaces
 /// `buf.*` with a ring buffer of shape `full` (and `value`'s dtype) only when missing or mismatched.
-pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream) !void {
+pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_writeFixed", @TypeOf(writeFixed), .{ buf, value, full, s });
     if (value.ctx == null) return error.TensorShape;
     const sh = mlx.getShape(value);
     const start: [4]c_int = @splat(0);
@@ -121,7 +128,8 @@ pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream
 
 /// Copies `value` into the first `size(value)` elements of flat `[>= cap_elems, 1]` ring owner `buf`
 /// and returns a zero-copy view reshaped to `value`'s exact shape.
-pub fn storeFixed(buf: *?Arr, value: Arr, cap_elems: c_int, s: mlx.mlx_stream) !Arr {
+pub fn storeFixed(buf: *?Arr, value: Arr, cap_elems: c_int, s: mlx.mlx_stream) Error!Arr {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_storeFixed", @TypeOf(storeFixed), .{ buf, value, cap_elems, s });
     if (value.ctx == null or cap_elems < 0) return error.TensorShape;
     const sh = mlx.getShape(value);
     const n_usize = mlx.mlx_array_size(value);
@@ -186,7 +194,8 @@ pub fn storeFixed(buf: *?Arr, value: Arr, cap_elems: c_int, s: mlx.mlx_stream) !
 /// Picks a sole slot in ring order from `blocks` starting at `turn_ptr.*`. Under a closed Cooler pool
 /// (`core.poolGate() != .open`), `null` slots are skipped and `error.FixedBlocksHeld` is returned when
 /// every pre-allocated slot is held by live external views.
-pub fn pickSoleSlice(blocks: []?Arr, turn_ptr: *usize, s: mlx.mlx_stream) !usize {
+pub fn pickSoleSlice(blocks: []?Arr, turn_ptr: *usize, s: mlx.mlx_stream) Error!usize {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_pickSoleSlice", @TypeOf(pickSoleSlice), .{ blocks, turn_ptr, s });
     const n = blocks.len;
     if (n == 0) return error.FixedBlocksHeld;
     const first = turn_ptr.* % n;
@@ -218,7 +227,8 @@ pub fn pickSoleSlice(blocks: []?Arr, turn_ptr: *usize, s: mlx.mlx_stream) !usize
 /// `turn_ptr.* ^ 1` when another view retains the preferred slot. When `refuse_when_held` is true,
 /// refuses with `error.FixedBlocksHeld` if no sole slot is available (and skips `null` slots while the
 /// Cooler pool is sealed or a transient D97 arena is active).
-pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream, refuse_when_held: bool) !u1 {
+pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream, refuse_when_held: bool) Error!u1 {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_pickSolePair", @TypeOf(pickSolePair), .{ blocks, turn_ptr, s, refuse_when_held });
     const first = turn_ptr.*;
     if (mlx.engine.isStream(s)) {
         const allow_null = plan.fixedRingAllowsNull(core.poolGate() == .open, plan.arenaActive(), refuse_when_held);
@@ -247,7 +257,8 @@ pub fn storeFixedPair(blocks: *[2]?Arr, turn_ptr: *u1, value: Arr, cap_elems: c_
 
 /// Copies a live transient tensor into a sole slot of a multi-slot fixed ring bank so it outlives
 /// `endNarrow`/`endWide`, replacing `arr.*` with the fixed view and freeing the transient handle.
-pub fn keepSlice(blocks: []?Arr, turn_ptr: *usize, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
+pub fn keepSlice(blocks: []?Arr, turn_ptr: *usize, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_keepSlice", @TypeOf(keepSlice), .{ blocks, turn_ptr, arr, min_cap, s });
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
     const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
@@ -260,7 +271,8 @@ pub fn keepSlice(blocks: []?Arr, turn_ptr: *usize, arr: *Arr, min_cap: c_int, s:
 
 /// Copies a live transient tensor into a sole slot of a 2-slot fixed ring pair, replacing `arr.*` with
 /// the fixed view and freeing the transient handle.
-pub fn keepPair(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
+pub fn keepPair(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_keepPair", @TypeOf(keepPair), .{ blocks, turn_ptr, arr, min_cap, s });
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
     const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
@@ -272,7 +284,8 @@ pub fn keepPair(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s: m
 
 /// Copies a live transient tensor into a single pre-allocated fixed ring slot, replacing `arr.*` with
 /// the fixed view and freeing the transient handle.
-pub fn keepOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
+pub fn keepOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_keepOne", @TypeOf(keepOne), .{ slot, arr, min_cap, s });
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
     const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
@@ -284,7 +297,8 @@ pub fn keepOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void 
 
 /// Writes rows `[start, stop)` of `joined` (`[total_rows, vocab]`) into the next sole logits block of
 /// `blocks` (`[rows, vocab]`) and returns a `[1, stop - start, vocab]` view.
-pub fn writeGroupBlock(blocks: *[2]?Arr, turn_ptr: *u1, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) !Arr {
+pub fn writeGroupBlock(blocks: *[2]?Arr, turn_ptr: *u1, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) Error!Arr {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_writeGroupBlock", @TypeOf(writeGroupBlock), .{ blocks, turn_ptr, joined, start, stop, rows, s });
     const vocab: c_int = mlx.getShape(joined)[1];
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
@@ -304,7 +318,8 @@ pub fn writeGroupBlock(blocks: *[2]?Arr, turn_ptr: *u1, joined: Arr, start: c_in
 
 /// Copies `ids` (`i32` slice) as `u32` into pre-allocated `[1, max_rows]` u32 ring block `block` in place
 /// and returns a `[1, ids.len]` zero-copy slice view.
-pub fn idsInputU32(block: Arr, ids: []const i32, s: mlx.mlx_stream) !Arr {
+pub fn idsInputU32(block: Arr, ids: []const i32, s: mlx.mlx_stream) Error!Arr {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_idsInputU32", @TypeOf(idsInputU32), .{ block, ids, s });
     const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(block));
     for (host[0..ids.len], ids) |*d, v| d.* = @bitCast(v);
     var view = mlx.mlx_array_new();

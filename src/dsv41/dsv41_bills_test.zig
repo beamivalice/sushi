@@ -1730,7 +1730,7 @@ test "dsv41 Engram: billing and load share per-field CLI, settings and env prece
     try t.expectEqualDeep(store.hostPlanWith(own.engram, dsv41_bill.engramHeadroomBytes(&cfg), .{}), dsv41_bill.engramHostPlanForConfig(&cfg));
 }
 
-test "DeepSeek Engram host plan: Auto bills 1M rows and disk scales across RAM and budget sizes" {
+test "DeepSeek Engram host plan: Auto uses 1M+disk below 256 GiB and 4M+RAM at/above 256 GiB, honoring explicit overrides" {
     const t = std.testing;
     const status = @import("../status.zig");
     const engram_store = @import("../engram_store_types.zig");
@@ -1741,25 +1741,63 @@ test "DeepSeek Engram host plan: Auto bills 1M rows and disk scales across RAM a
     const saved_total = status.shared().total_mem_override;
     defer status.shared().total_mem_override = saved_total;
 
-    const expected = 2 * engram_store.RowCache.bytesFor(1 << 20, 256, 8);
-    for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
-        status.shared().total_mem_override = ram * gib;
+    const expected_low = 2 * engram_store.RowCache.bytesFor(engram_store.cache_rows, 256, 8);
+    const expected_high = 2 * engram_store.RowCache.bytesFor(engram_store.expanded_cache_rows, 256, 0) + engram_store.scaleBytes(own.engram);
+
+    // Below 256 GiB (including exact boundary 256 GiB - 1): 1M rows + disk scales.
+    for ([_]u64{ 64 * gib, 96 * gib, 128 * gib, 192 * gib, 256 * gib - 1 }) |ram| {
+        status.shared().total_mem_override = ram;
         const p = dsv41_bill.engramHostPlanForConfig(&cfg);
         try t.expectEqual(engram_store.cache_rows, p.cache_rows_per_table);
         try t.expect(!p.resident_scales);
         try t.expectEqual(@as(u32, 8), p.cacheSdim(own.engram.head_dim));
-        try t.expectEqual(expected, p.totalBytes());
+        try t.expectEqual(expected_low, p.totalBytes());
         const geo = @import("dsv41_flags.zig").cacheGeometry(&cfg);
         try t.expectEqual(p.cache_rows_per_table, geo.auto_rows);
         try t.expect(!geo.autoScales(0) and !geo.autoScales(geo.auto_rows));
-        try t.expectEqual(expected, geo.bytes(geo.auto_rows, false));
+        try t.expectEqual(expected_low, geo.bytes(geo.auto_rows, false));
     }
+
+    // At/above 256 GiB (256, 384, 512 GiB): 4M rows + resident packed e8m0 scales.
+    for ([_]u64{ 256 * gib, 384 * gib, 512 * gib }) |ram| {
+        status.shared().total_mem_override = ram;
+        const p = dsv41_bill.engramHostPlanForConfig(&cfg);
+        try t.expectEqual(engram_store.expanded_cache_rows, p.cache_rows_per_table);
+        try t.expect(p.resident_scales);
+        try t.expectEqual(@as(u32, 0), p.cacheSdim(own.engram.head_dim));
+        try t.expectEqual(expected_high, p.totalBytes());
+        const geo = @import("dsv41_flags.zig").cacheGeometry(&cfg);
+        try t.expectEqual(p.cache_rows_per_table, geo.auto_rows);
+        try t.expect(geo.autoScales(0) and geo.autoScales(geo.auto_rows));
+        try t.expectEqual(expected_high, geo.bytes(geo.auto_rows, true) + geo.scale_bytes);
+    }
+
     try t.expectEqual(@as(u64, 64 << 20), engram_store.RowCache.doorkeeperBitsFor(engram_store.max_cache_rows));
     status.shared().total_mem_override = 256 * gib;
     for ([_]u32{ 2400, 1140 }) |budget| {
         cfg.expert_memory_budget_tenths = budget;
-        try t.expectEqual(expected, dsv41_bill.engramHostPlanForConfig(&cfg).totalBytes());
+        try t.expectEqual(expected_high, dsv41_bill.engramHostPlanForConfig(&cfg).totalBytes());
     }
+
+    // Explicit --engram-resident-scales off and --engram-cache-rows overrides disable/resize the 256 GiB default.
+    cfg.expert_memory_budget_tenths = 0;
+    cfg.engram_flags = .{ .scales = .off };
+    const scales_off = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.expanded_cache_rows, scales_off.cache_rows_per_table);
+    try t.expect(!scales_off.resident_scales);
+    try t.expectEqual(2 * engram_store.RowCache.bytesFor(engram_store.expanded_cache_rows, 256, 8), scales_off.totalBytes());
+
+    cfg.engram_flags = .{ .rows = .@"1M", .scales = .off };
+    const low_pinned = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.cache_rows, low_pinned.cache_rows_per_table);
+    try t.expect(!low_pinned.resident_scales);
+    try t.expectEqual(expected_low, low_pinned.totalBytes());
+
+    cfg.engram_flags = .{ .rows = .@"8M" };
+    const rows_8m = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.large_cache_rows, rows_8m.cache_rows_per_table);
+    try t.expect(rows_8m.resident_scales);
+    try t.expectEqual(2 * engram_store.RowCache.bytesFor(engram_store.large_cache_rows, 256, 0) + engram_store.scaleBytes(own.engram), rows_8m.totalBytes());
 }
 
 test "DeepSeek: arch/kv_offload dispatches DS4.1 -- supported, pageGeometry, policy, planOnConfig (host tier)" {
@@ -2724,7 +2762,6 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
 
 test "issue 1198: DeepSeek-V4.1 with kv_offload_active engages SSD-first, exposes commitKvOffloadSidecar, and drops phantom RAM checkpoints" {
     const t = std.testing;
-    const pc = @import("../prefix_cache.zig");
     const dsv41_prefix = @import("dsv41_prefix.zig");
     const kv_disk_index = @import("../kv_disk_index.zig");
     const kv_disk_types = @import("../kv_disk_types.zig");
@@ -2747,16 +2784,16 @@ test "issue 1198: DeepSeek-V4.1 with kv_offload_active engages SSD-first, expose
     cfg.prefix_cache.stamped = true;
 
     try t.expect(!cfg.ssdFirstCapable());
-    try t.expect(!pc.ssdFirstActive(&cfg, true, true));
-    try t.expect(pc.ssdFirstActive(&cfg, true, false));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, false));
     try t.expect(dsv41_bill.ramCheckpointCount(&cfg, 4096) > 0);
     const terms_ram = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
     try t.expectEqual(@as(u64, 0), terms_ram.copy_cap);
 
     cfg.kv_offload_active = true;
-    try t.expect(pc.ssdFirstActive(&cfg, true, true));
-    try t.expect(pc.ssdFirstActive(&cfg, true, false));
-    try t.expect(!pc.ssdFirstActive(&cfg, false, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, false));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, false, true));
     try t.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&cfg, 4096));
     const terms_off = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
     try t.expectEqual(bills_server_state.shared().disk_writer_permit_bytes, terms_off.copy_cap);
@@ -3270,14 +3307,14 @@ test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-
 
     const saved_cp_max = server_state.shared().ssm_checkpoint_max;
     const saved_cp_stride = server_state.shared().ssm_checkpoint_stride;
-    const saved_wt = pc.disk_write_through_override;
+    const saved_wt = pc.shared().disk_write_through_override;
     defer {
         server_state.shared().ssm_checkpoint_max = saved_cp_max;
         server_state.shared().ssm_checkpoint_stride = saved_cp_stride;
-        pc.disk_write_through_override = saved_wt;
+        pc.shared().disk_write_through_override = saved_wt;
     }
     server_state.shared().ssm_checkpoint_stride = 4096;
-    pc.disk_write_through_override = false;
+    pc.shared().disk_write_through_override = false;
 
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
@@ -3322,7 +3359,7 @@ test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-
     // 3. Explicit eager write-through (`lazy_disk_persist == false`) on RAM+SSD: prefill still holds `checkpointMax`
     //    (4) copies while `hot_keeps_newest` trims the committed hot entry to `CHECKPOINT_HOT_KEPT` (2).
     config.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
-    pc.disk_write_through_override = true;
+    pc.shared().disk_write_through_override = true;
     server_state.shared().ssm_checkpoint_max = 16;
     try testing.expectEqual(@as(u64, 4), dsv41_bill.ramCheckpointCount(&config, 2048));
     try testing.expectEqual(@as(u64, pc.CHECKPOINT_HOT_KEPT), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
@@ -3389,17 +3426,21 @@ test "dsv41 billing: joined Cooler groups cover wide scratch across the verify b
 test "dsv41 #1345: 128 GB streamed 1.75bpw (271 slots/layer) keeps unaliased chunk 4096 instead of tail-aliasing 8192" {
     const t = std.testing;
     const settings_resolve = @import("../settings_resolve.zig");
+    const status = @import("../status.zig");
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
 
+    const saved_total = status.shared().total_mem_override;
     const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
     const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
     const saved_ctx = bills_server_state.shared().server_config.max_context_size;
     defer {
+        status.shared().total_mem_override = saved_total;
         settings_resolve.shared().launch.prefill_chunk_min = saved_min;
         settings_resolve.shared().launch.prefill_chunk_max = saved_max;
         bills_server_state.shared().server_config.max_context_size = saved_ctx;
     }
+    status.shared().total_mem_override = 128 * GiB;
     settings_resolve.shared().launch.prefill_chunk_min = null;
     settings_resolve.shared().launch.prefill_chunk_max = null;
     bills_server_state.shared().server_config.max_context_size = 0;
@@ -3496,4 +3537,100 @@ test "dsv41 #1345: 128 GB streamed 1.75bpw (271 slots/layer) keeps unaliased chu
     const fixed_min8k = try bills.fixStaticPrefillChunk(&cfg, .{ .room = room_128g, .arena = NaxArena1345.iface });
     try t.expectEqual(@as(u32, 8192), fixed_min8k);
     try t.expect(cfg.tail_alias_wide_arena);
+}
+
+test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.deinit enforce unit-ABI invariants" {
+    const err_name = @import("../err_name.zig");
+    const fwd_call = @import("dsv41_forward_call.zig");
+    const types = @import("dsv41_types.zig");
+    const dsv41_stream = @import("dsv41_stream.zig");
+    const mlx = @import("../tensor.zig");
+    const none: mlx.mlx_array = .{ .ctx = null };
+
+    // 1. Tap and TapSink callbacks must return err_name.Result(void), never raw Zig error unions across .o units.
+    inline for (.{ types.Tap, types.TapSink }) |T| {
+        inline for (.{ "input", "routes", "expert_act" }) |fname| {
+            const FnPtr = @FieldType(T, fname);
+            const Ret = @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn".return_type.?;
+            try std.testing.expect(err_name.isResultType(Ret));
+        }
+    }
+
+    // Behavioral round-trip: Tap.init -> Model.tapSink() -> callInput/callRoutes/callExpertAct marshals
+    // both Known errors (OutOfMemory, StageTapOutOfOrder) and unknown errors (SyntheticUnmappedTapFault -> EngineFailed + err_name.last()).
+    const ProbeTap = struct {
+        mode: enum { ok, oom, mapped_tap, unmapped } = .ok,
+        calls: usize = 0,
+        fn input(raw: *anyopaque, _: usize, _: types.TapKind, _: mlx.mlx_array) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return switch (self.mode) {
+                .ok => {},
+                .oom => error.OutOfMemory,
+                .mapped_tap => error.StageTapOutOfOrder,
+                .unmapped => error.SyntheticUnmappedTapFault,
+            };
+        }
+        fn routes(raw: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.mode == .oom) return error.OutOfMemory;
+        }
+        fn expertAct(raw: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return switch (self.mode) {
+                .mapped_tap => error.StageTapOutOfOrder,
+                .unmapped => error.SyntheticUnmappedTapFault,
+                else => {},
+            };
+        }
+    };
+    var probe: ProbeTap = .{};
+    var model: types.Model = undefined;
+    model.tap = types.Tap.init(&probe, ProbeTap.input, ProbeTap.routes, ProbeTap.expertAct);
+    const sink = model.tapSink().?;
+    try sink.callInput(0, .attn_in, none);
+    try sink.callRoutes(0, none, none);
+    try sink.callExpertAct(0, none, none);
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
+
+    probe.mode = .oom;
+    const expectError = @import("../test_expect.zig").expectError;
+    try expectError(error.OutOfMemory, sink.callInput(0, .ffn_in, none));
+    try expectError(error.OutOfMemory, sink.callRoutes(0, none, none));
+
+    probe.mode = .mapped_tap;
+    try expectError(error.StageTapOutOfOrder, sink.callInput(0, .dspark_in, none));
+    try expectError(error.StageTapOutOfOrder, sink.callExpertAct(0, none, none));
+
+    probe.mode = .unmapped;
+    try expectError(error.EngineFailed, sink.callInput(0, .dspark_in, none));
+    try std.testing.expectEqualStrings("SyntheticUnmappedTapFault", err_name.last());
+    try expectError(error.EngineFailed, sink.callExpertAct(0, none, none));
+    try std.testing.expectEqualStrings("SyntheticUnmappedTapFault", err_name.last());
+
+    // 2. dsv41.o must route `fixSpec` through `dsv41_forward_call.Sigs` instead of invoking `hk.fix_spec` raw anyerror!void across units.
+    try std.testing.expect(@hasDecl(fwd_call.Sigs, "fixSpec"));
+    try std.testing.expect(@hasDecl(fwd_call, "fixSpec"));
+
+    // 3. `Experts.Hook.all_resident` and `layer_resident` (invoked across dsv41.o <-> dsv41_forward.o) must use C calling convention.
+    inline for (.{ "all_resident", "layer_resident" }) |fname| {
+        const OptPtr = @FieldType(types.Experts.Hook, fname);
+        const FnInfo = @typeInfo(@typeInfo(@typeInfo(OptPtr).optional.child).pointer.child).@"fn";
+        try std.testing.expectEqual(std.builtin.CallingConvention.c, FnInfo.attrs.@"callconv");
+    }
+
+    // 4. Stream.deinit releases both `held` and `pinned` Prepared allocations without leaking.
+    try std.testing.expect(@hasDecl(dsv41_stream.Stream, "deinit"));
+    var st: dsv41_stream.Stream = .{
+        .engine = undefined,
+        .cfg = undefined,
+        .act = .bfloat16,
+        .held = .{ .allocator = std.testing.allocator, .remapped = try std.testing.allocator.alloc(u16, 4) },
+        .pinned = .{ .layer = 0, .prepared = .{ .allocator = std.testing.allocator, .remapped = try std.testing.allocator.alloc(u16, 8) } },
+    };
+    st.deinit();
+    try std.testing.expect(st.held == null);
+    try std.testing.expect(st.pinned == null);
 }

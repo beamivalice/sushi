@@ -172,6 +172,7 @@ pub const metal_search = struct {
         out: usize,
         reg: []quantize.Regularized,
         l: [][]f32,
+        diag_b: [][]f32,
         damped: [][]f32,
         means: []f64,
         factor_owner: []usize,
@@ -179,13 +180,15 @@ pub const metal_search = struct {
         factor_stats: gpu_factor.Stats = .{},
 
         pub fn deinit(self: *Prepared) void {
-            for (self.reg, self.l, self.damped) |*r, l, d| {
+            for (self.reg, self.l, self.diag_b, self.damped) |*r, l, db, d| {
                 r.deinit(self.allocator);
                 self.allocator.free(l);
+                self.allocator.free(db);
                 self.allocator.free(d);
             }
             self.allocator.free(self.reg);
             self.allocator.free(self.l);
+            self.allocator.free(self.diag_b);
             self.allocator.free(self.damped);
             self.allocator.free(self.means);
             self.allocator.free(self.factor_owner);
@@ -436,30 +439,6 @@ pub const stq_tensor = struct {
     };
 
     pub const ReportFn = *const fn (ctx: ?*anyopaque, line: []const u8) void;
-};
-
-// ── Vision Affine types ──────────────────────────────────────────────────────────────────────────────
-
-pub const vision_affine = struct {
-    pub const vision_file = "model-vision.safetensors";
-
-    pub const Options = struct {
-        model_dir: []const u8,
-        out_dir: []const u8,
-        version: []const u8,
-    };
-
-    pub const Summary = struct {
-        quantized: usize = 0,
-        stored: usize = 0,
-        kept: usize = 0,
-        kept_bytes: u64 = 0,
-        rewritten: usize = 0,
-        cloned: usize = 0,
-        group: u32 = 0,
-        bytes_before: u64 = 0,
-        bytes_after: u64 = 0,
-    };
 };
 
 // ── Affine types ─────────────────────────────────────────────────────────────────────────────────────

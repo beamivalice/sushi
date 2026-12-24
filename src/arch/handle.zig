@@ -3,7 +3,7 @@
 //!
 //! Zero concrete architecture imports: all per-arch hooks dispatch through `arch/vtable.zig`.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const runtime_cells = @import("../runtime_cells.zig");
 const ablation_mod = @import("../ablation.zig");
 const core = @import("../tensor/core.zig");
 const err_name = @import("../err_name.zig");
@@ -16,7 +16,7 @@ const mtp = @import("../mtp_types.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const sampler = @import("../sampler_types.zig");
 const sushi_trellis = @import("sushi_trellis");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const transient_peak = @import("../transient_peak.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_types = @import("../trunk_types.zig");
@@ -213,13 +213,19 @@ pub fn warmup(a: Handle) !void {
 }
 
 /// The late-compile line's words for the forward in flight (`engine.lateWhere`).
-pub const SharedState = struct {
-    where_buf: [48]u8 = undefined,
-    recordings: ?*Recordings = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "arch_handle_state", .{});
+pub const SharedState = runtime_cells.ArchHandleState;
+pub const state_cell = runtime_cells.arch_handle_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
+}
+
+pub inline fn getRecordings() ?*Recordings {
+    const p = shared().recordings orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+pub inline fn setRecordings(r: ?*Recordings) void {
+    shared().recordings = if (r) |p| @ptrCast(p) else null;
 }
 
 /// One prefill chunk, decode step or verify block, as `ctx` says.
@@ -235,8 +241,8 @@ pub fn forward(a: Handle, ctx: *ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
     defer _ = mlx.engine.lateWhere(was);
     transient_peak.begin();
     defer if (peak_on) transient_peak.end(.ofRows(rows), rows, null);
-    const one = if (shared().recordings) |r| try r.begin(ids) else null;
-    defer if (one) |o| shared().recordings.?.end(o);
+    const one = if (getRecordings()) |r| try r.begin(ids) else null;
+    defer if (one) |o| getRecordings().?.end(o);
     return vtable.get(a.tag).runtime.forward(a.ptr.toOpaque(), ctx, ids).unwrap();
 }
 

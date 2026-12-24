@@ -749,7 +749,7 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
     tier.enableBackgroundWriter();
     var cache = try trunk.KVCache.initWithConfig(ta, 3, config);
     defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 3, 1100, 64, 0.0, dtype);
+    try @import("kv_disk_cache_fixtures_test.zig").fillCache(&cache, s, 3, 1100, 64, 0.0, dtype);
     var tokens: [1100]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 3);
     try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s));

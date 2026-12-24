@@ -726,9 +726,9 @@ test "exl3 trunk: a geo bound with NAX on runs the SIMD arm once the NAX latch i
     const xb = try alloc.alloc(u16, 8 * 2560);
     for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
 
-    const previous = kernels.gemm_nax_failed;
-    defer kernels.gemm_nax_failed = previous;
-    kernels.gemm_nax_failed = true;
+    const previous = kernels.gemmNaxFailedPtr().*;
+    defer kernels.gemmNaxFailedPtr().* = previous;
+    kernels.gemmNaxFailedPtr().* = true;
     for ([_]usize{ 1, 5 }) |rows| {
         const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ 1, @intCast(rows), 2560 }, 3, .bfloat16);
         defer _ = mlx.mlx_array_free(x);
@@ -768,9 +768,9 @@ test "exl3 trunk: banks of one shape share one geo, and a geo made after the NAX
     try testing.expectEqual(try linear.Geo.get(t[0].w, null, .{ .exact = true }), try linear.Geo.get(t[1].w, null, .{ .exact = true }));
     try testing.expect(try linear.Geo.get(t[0].w, null, .{ .exact = true }) != try linear.Geo.get(t[0].w, .{ 512, 1024, 1152 }, .{ .exact = true }));
     const before = try linear.Geo.get(t[0].w, null, .{ .exact = true });
-    const previous = kernels.gemm_nax_failed;
-    defer kernels.gemm_nax_failed = previous;
-    kernels.gemm_nax_failed = true;
+    const previous = kernels.gemmNaxFailedPtr().*;
+    defer kernels.gemmNaxFailedPtr().* = previous;
+    kernels.gemmNaxFailedPtr().* = true;
     const after = try linear.Geo.get(t[0].w, null, .{ .exact = true });
     try testing.expect(before != after);
     for (after.rows) |r| if (r) |row| try testing.expect(!row.g.nax);

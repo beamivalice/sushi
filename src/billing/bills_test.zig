@@ -680,13 +680,13 @@ test "prefillMemoryNeeded: a sparse-attention arch bills its KEY BOUND, not the 
     // PLUS the 15360 intermediate_size struct default — and 400'd.
     const available: u64 = 8629 * 1024 * 1024;
     const before = bills_policy.prefillMemoryNeeded(5806, 64, 1, 88064, 512, 512, 4096, 15360, 8, 5632, 5806, 0, 0, .{});
-    try t.expectEqual(@as(u64, 10277 + 640), before / (1024 * 1024));
+    try t.expectEqual(@as(u64, 10296 + 640), before / (1024 * 1024));
     try t.expect(before > available);
     // Fixed: 641 keys (window 128 + top-512 + sink) and the width the config
     // actually states (top_k 6 x moe_intermediate 2048 = 12288, what
     // prefillFfnWidth resolves for this checkpoint) — 4848 MB, admitted.
     const after = bills_policy.prefillMemoryNeeded(5806, 64, 1, 88064, 512, 512, 4096, 12288, 8, 5632, 641, 0, 0, .{});
-    try t.expectEqual(@as(u64, 4848 + 640), after / (1024 * 1024));
+    try t.expectEqual(@as(u64, 4867 + 640), after / (1024 * 1024));
     try t.expect(after < available);
     // The score term is the ONLY one the key bound may touch: same call with a
     // fused head_dim has no score scratch, so the bound changes nothing.
@@ -833,7 +833,7 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
     const f32_512 = bills_ledger.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb;
     const f32_2048 = bills_ledger.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb;
     const f32_4096 = bills_ledger.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb;
-    try t.expectEqual(@as(u64, 6_421), f32_512);
+    try t.expectEqual(@as(u64, 6_632), f32_512);
     try t.expect(f32_2048 > f32_512 and f32_4096 > f32_2048);
     cfg.gdn_state_f32 = false;
     const bf16_512 = bills_ledger.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb;
@@ -1020,8 +1020,8 @@ test "bill pin: kvBytesPerTokenAtBits" {
     var got = fixtures.PinGot{};
     for ([_]u64{ 1, 98_304, 12_345_678 }) |dense| for ([_]u64{ 4, 6, 8, 16 }) |bits| got.add(bills_policy.kvBytesPerTokenAtBits(dense, bits));
     try fixtures.pinEq("kvBytesPerTokenAtBits", &.{
-        0,       0,       0,       1,        27648, 39936, 52224, 98304,
-        3472221, 5015431, 6558641, 12345678,
+        0,       0,       0,       1,        27648, 39936, 55296, 98304,
+        3472221, 5015431, 6944443, 12345678,
     }, got.slice());
 }
 
@@ -1050,7 +1050,7 @@ test "bill pin: statePerTokenBilled" {
 }
 
 test "bill pin: sessionBytesPerToken" {
-    try fixtures.pinConfigs("sessionBytesPerToken", &.{ 17600, 29120, 890, 890 }, struct {
+    try fixtures.pinConfigs("sessionBytesPerToken", &.{ 18368, 29120, 890, 890 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| g.add(bills_policy.sessionBytesPerToken(c, b));
         }
@@ -1080,10 +1080,10 @@ test "bill pin: prefillFfnWidth prefillStreamBytesPerToken prefillDequantWeightB
 
 test "bill pin: prefillMemoryNeeded" {
     try fixtures.pinConfigs("prefillMemoryNeeded", &.{
-        1155274240, 945764375, 1167114240, 939458583, 1598768640, 1300559895, 1610608640, 1294254103,
-        2457994240, 1846628375, 3286794240, 2635202583, 3989079040, 3071496215, 4817879040, 3860070423,
-        1153777840, 938423255, 1144060340, 921015463, 1603518640, 1298215895, 1593801140, 1280808103,
-        1901047840, 970991255, 1220822840, 982425463, 3316625440, 2103453335, 2636400440, 2114887543,
+        1156234240, 946532375,  1167114240, 939458583,  1599728640, 1301327895, 1610608640, 1294254103,
+        2525194240, 1900388375, 3286794240, 2635202583, 4056279040, 3125256215, 4817879040, 3860070423,
+        1153812840, 938451255,  1144060340, 921015463,  1603553640, 1298243895, 1593801140, 1280808103,
+        1903497840, 972951255,  1220822840, 982425463,  3319075440, 2105413335, 2636400440, 2114887543,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             const terms = bills_policy.PrefillRequestTerms{ .reserved_kv_bytes = 1 << 20, .state_bytes = 2 << 20, .checkpoint_bytes = 3 << 20, .shared_resident_bytes = 1 << 19, .grow_coexist_bytes = 5, .qsa_ring_bytes = 7, .mtp_head_kv_bytes = 11, .uplift_16ths = 16, .dequant_scratch_bytes = 17 << 20 };
@@ -1098,7 +1098,7 @@ test "bill pin: prefillMemoryNeeded" {
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
     try fixtures.pinConfigs("prefillTransientReserve", &.{
         912883712, 1505280000, 3790831616, 4369645568, 911835136, 1371062272, 3782443008, 4235427840,
-        588627968, 589283328,  2782396416, 2783182848, 588627968, 589283328,  2782396416, 2783182848,
+        588627968, 593936384,  2782396416, 2783182848, 588627968, 593936384,  2782396416, 2783182848,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| for ([_]u64{ 512, 4096 }) |chunk| {
@@ -1168,7 +1168,7 @@ test "bill pin: sizerCtxKvBytes" {
     const saved = launch_state.shared().server_config.max_context_size;
     defer launch_state.shared().server_config.max_context_size = saved;
     launch_state.shared().server_config.max_context_size = 100_000;
-    try fixtures.pinConfigs("sizerCtxKvBytes", &.{ 1760098304, 2912098304, 95303744, 95303744 }, struct {
+    try fixtures.pinConfigs("sizerCtxKvBytes", &.{ 1836898304, 2912098304, 95303744, 95303744 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| g.add(bills_ledger.sizerCtxKvBytes(c, b));
         }
@@ -1180,7 +1180,7 @@ test "bill pin: sushiContextBytesAt and the max-context search" {
     defer launch_state.shared().server_config.max_context_size = saved;
     launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigs("maxSushiContext", &.{
-        4095757408, 512, 1048576, 1048576, 200000, 885282880, 512, 1048576,
+        4177435744, 512, 1048576, 1048576, 200000, 885282880, 512, 1048576,
         1048576,    200000,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1199,7 +1199,7 @@ test "bill pin: loadServingBill" {
     defer launch_state.shared().server_config.max_context_size = saved;
     launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigsRagged("loadServingBill", &.{
-        0, 1, 100000, 4095757408, 1048576, 8, 512, 0,
+        0, 1, 100000, 4177435744, 1048576, 8, 512, 0,
         0,
     }, .{ 7, 2 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1221,7 +1221,7 @@ test "bill pin: loadServingBill" {
 }
 
 test "bill pin: memoryContextAt and memoryContextAtChunk" {
-    try fixtures.pinConfigs("memoryContextAt", &.{ 1048576, 1048576, 565240, 565240, 1075751, 1075751, 1075751, 1075751 }, struct {
+    try fixtures.pinConfigs("memoryContextAt", &.{ 1048576, 1048576, 541688, 541688, 1075751, 1075751, 1075751, 1075751 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| {
                 g.add(bills_ledger.memoryContextAt(c, m[0], m[1]));
@@ -1282,9 +1282,9 @@ test "bill pin: clampedPrefixCacheMem and ssdFirstPrefixCacheMem" {
 
 test "bill pin: planHotCache" {
     try fixtures.pinConfigs("planHotCache", &.{
-        8192,        512,        912883712,  1760098304, 40276690944, 1024,      512,        912883712,
-        1760098304,  40276690944, 8192,      512,        912883712,   1760098304, 2147483648, 1024,
-        512,         912883712,  1760098304, 2147483648, 8192,        512,       588627968,  95303744,
+        8192,        512,        912883712,  1836898304, 40199890944, 1024,      512,        912883712,
+        1836898304,  40199890944, 8192,      512,        912883712,   1836898304, 2147483648, 1024,
+        512,         912883712,  1836898304, 2147483648, 8192,        512,       588627968,  95303744,
         42265741248, 1024,       512,        588627968,  95303744,    42265741248, 8192,     512,
         588627968,   95303744,   2147483648, 1024,       512,         588627968, 95303744,   2147483648,
     }, struct {
@@ -1339,7 +1339,7 @@ test "bill pin: the unnamed hot-cache ask" {
 
 test "bill pin: oneSessionEntryBytes and oneSessionFor" {
     try fixtures.pinConfigs("oneSession", &.{
-        2251204608,  2251204608, 37273739264, 4602191872, 1073741824, 2251204608, 96290880, 96290880,
+        2334296064,  2334296064, 37192060928, 4683870208, 1073741824, 2334296064, 96290880, 96290880,
         40631723968, 1244207168, 1073741824,  96290880,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1355,7 +1355,7 @@ test "bill pin: oneSessionEntryBytes and oneSessionFor" {
 }
 
 test "bill pin: diskBytesPerToken" {
-    try fixtures.pinConfigs("diskBytesPerToken", &.{ 30030, 41550, 1660, 1660 }, struct {
+    try fixtures.pinConfigs("diskBytesPerToken", &.{ 30798, 41550, 1660, 1660 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| g.add(bills_policy.diskBytesPerToken(c, b));
         }
@@ -1370,19 +1370,19 @@ test "bill pin: reservedCacheTokens" {
 
 test "bill pin: prefillRequestTerms" {
     try fixtures.pinConfigs("prefillRequestTerms", &.{
-        57968640,  12533760,  115642368, 0,          0,        98304,     0,         16,
-        2048000,   57968640,  13578240,  115642368,  0,        0,         106496,    11141120,
-        16,        2048000,   57968640,  12533760,   0,        66846720,  0,         98304,
-        0,         16,        2048000,   57968640,   13578240, 231284736, 0,         0,
+        61378560,  12533760,  115642368, 0,          0,        98304,     0,         16,
+        2048000,   61378560,  13578240,  115642368,  0,        0,         106496,    11141120,
+        16,        2048000,   61378560,  12533760,   0,        70778880,  0,         98304,
+        0,         16,        2048000,   61378560,   13578240, 231284736, 0,         0,
         106496,    11141120,  16,        2048000,    109117440, 12533760, 115642368, 0,
         0,         98304,     0,         16,         2048000,  109117440, 13578240,  115642368,
         0,         0,         106496,    11141120,   16,       2048000,   109117440, 12533760,
         0,         125829120, 0,         98304,      0,        16,        2048000,   109117440,
         13578240,  231284736, 0,         0,          106496,   11141120,  16,        2048000,
-        139751424, 255688704, 346927104, 0,          0,        98304,     0,         16,
-        134217728, 139751424, 276996096, 346927104,  0,        0,         106496,    226721792,
-        16,        134217728, 139751424, 255688704,  346927104, 783360000, 65280000, 98304,
-        0,         16,        134217728, 139751424,  276996096, 462569472, 0,        0,
+        147972096, 255688704, 346927104, 0,          0,        98304,     0,         16,
+        134217728, 147972096, 276996096, 346927104,  0,        0,         106496,    226721792,
+        16,        134217728, 147972096, 255688704,  346927104, 829440000, 69120000, 98304,
+        0,         16,        134217728, 147972096,  276996096, 462569472, 0,        0,
         106496,    226721792, 16,        134217728,  263061504, 255688704, 346927104, 0,
         0,         98304,     0,         16,         134217728, 263061504, 276996096, 346927104,
         0,         0,         106496,    226721792,  16,       134217728, 263061504, 255688704,
@@ -1443,9 +1443,9 @@ test "bill pin: growCoexistBytes and the eval-window terms" {
 
 test "bill pin: prefillNeededAtChunk" {
     try fixtures.pinConfigs("prefillNeededAtChunk", &.{
-        1430451440, 1442645232, 1201528832, 1558287600, 1743693440, 1755887232, 1561204352, 1871529600,
+        1434629360, 1446823152, 1201774592, 1562465520, 1747871360, 1760065152, 1561450112, 1875707520,
         1491072240, 1503266032, 1203167232, 1618908400, 1804314240, 1816508032, 1562842752, 1932150400,
-        3924315232, 4172352608, 3206235232, 4287994976, 5378793472, 5626830848, 4660713472, 5742473216,
+        4009335904, 4257373280, 3249015904, 4373015648, 5463814144, 5711851520, 4703494144, 5827493888,
         5065407584, 5313444960, 3713727584, 5429087328, 6519885824, 6767923200, 5168205824, 6883565568,
         710403216,  710403216,  663970960,  710403216,  975791248,  975791248,  975791248,  975791248,
         710403216,  710403216,  663970960,  710403216,  975791248,  975791248,  975791248,  975791248,
@@ -1519,13 +1519,13 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
 
     // Public commitTrimBytes path under --mtp-head-kv-quant + kv8 prices the trunk's attn banks
     // at `mtp_hold.end` (larger than trunk-only only by MTP's speculative rows past end).
-    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+    const saved_head = trunk.Trunk.mtpHeadKvQuantOverridePtr().*;
     const saved_kv = launch_state.shared().configured_kv_quant;
     defer {
-        trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+        trunk.Trunk.mtpHeadKvQuantOverridePtr().* = saved_head;
         launch_state.shared().configured_kv_quant = saved_kv;
     }
-    trunk.Trunk.mtp_head_kv_quant_override = true;
+    trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
     const mtp_hold = bills_policy.requestHold(&cfg, 4000, 96, cfg.prefillStartWidth(), bills_ledger.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
     const mtp_one_bank = bills_policy.pooledCacheBytes(&cfg, (mtp_hold.end / ratio) *| cfg.qsaPooledRowBytes());
@@ -1577,10 +1577,10 @@ test "bill pin: rungWidth" {
 
 test "bill pin: prefillChunkCost and the adaptive width" {
     try fixtures.pinConfigs("adaptivePrefillWidth", &.{
-        3315781632, 6180147200, 512, 512, 0, 1, 512, 512,
+        3404144640, 6268510208, 512, 512, 0, 1, 512, 512,
         0,          1,          512, 1024, 0, 0, 2048, 2048,
         0,          0,          512, 1024, 0, 0, 2048, 4096,
-        0,          0,          1,   1,    680443904, 2877964288, 512, 512,
+        0,          0,          1,   1,    685096960, 2877964288, 512, 512,
         0,          0,          1024, 1024, 0, 1, 512, 1024,
         0,          0,          2048, 4096, 0, 0, 512, 1024,
         0,          0,          2048, 4096, 0, 0, 1,   1,
@@ -1614,7 +1614,7 @@ test "bill pin: creditedAdmissionBill and its verdict" {
         10737418240, 12884901888, 5368709120, 3221225472, 1024, 1, 1, 0,
         2147483648,  12884901888, 10737418240, 5368709120, 3221225472, 1024, 0, 1,
         1,           2147483648,  12884901888, 11811160064, 5368709120, 3221225472, 1024, 0,
-        1,           1,           2147483648,  157827456,   10737418240, 12884901888, 0, 0,
+        1,           1,           2147483648,  165347712,   10737418240, 12884901888, 0, 0,
         1024,        1,           1,           0,           0,           12884901888, 10737418240, 0,
         0,           1024,        0,           0,           2,           0,           12884901888, 11811160064,
         0,           0,           1024,        0,           0,           2,           0,           0,
@@ -1772,7 +1772,7 @@ test "bill pin: the manual context and the KV scheme" {
     const saved = launch_state.shared().server_config.max_context_size;
     defer launch_state.shared().server_config.max_context_size = saved;
     try fixtures.pinConfigs("manualContext", &.{
-        0, 8, 8, 1, 262144, 0, 16, 0,
+        0, 8, 8, 2, 262144, 0, 16, 0,
         0, 262144,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1871,7 +1871,7 @@ test "bill pin: loadWarmupBytes" {
 
 test "bill pin: loadRequirementBytes" {
     try fixtures.pinLoadConfigs("loadRequirementBytes", &.{
-        65830979700, 85899345920, 65830979700, 85899345920, 77635934324, 77635934324, 77635934324, 77635934324,
+        65833068660, 85899345920, 65833068660, 85899345920, 77638023284, 77638023284, 77638023284, 77638023284,
         64965397320, 64965397320, 64965397320, 64965397320, 77850299208, 77850299208, 77850299208, 77850299208,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
@@ -2074,7 +2074,7 @@ test "a request whose prompt does not fill the context holds no more cache than 
 }
 
 test "no flag: every arch family's chunk bounds are the ones it ran with before (max = its ladder top, min = 512)" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("step5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41")) return error.SkipZigTest;
     const t = std.testing;
     const saved = settings_resolve.shared().launch;
     defer settings_resolve.shared().launch = saved;
@@ -2082,7 +2082,6 @@ test "no flag: every arch family's chunk bounds are the ones it ran with before 
     const cases = [_]struct { config: model_mod.ModelConfig, base_max: u32, wide_max: u32 }{
         .{ .config = fixtures.qwen4RequestTestConfig(), .base_max = 4096, .wide_max = 4096 },
         .{ .config = model_mod.ModelConfig{ .model_type = "deepseek_v41" }, .base_max = 2048, .wide_max = 8192 },
-        .{ .config = model_mod.ModelConfig{ .model_type = "step5_vl" }, .base_max = 4096, .wide_max = 4096 },
     };
     const wide_host = @import("../status.zig").getTotalMemBytes() >= settings_resolve.wide_default_chunk_min_ram_bytes;
     for (cases) |c| {
@@ -2102,7 +2101,7 @@ test "prefill chunk bounds: every served model takes both flags and both keys, a
     const saved = settings_resolve.shared().launch;
     defer settings_resolve.shared().launch = saved;
     var buf: [256]u8 = undefined;
-    const served = [_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl" };
+    const served = [_][]const u8{ "qwen4_exp", "deepseek_v41", "mistral5" };
     var seen: usize = 0;
     for (served) |model_type| {
         if (arch_registry.ofModelType(model_type) == null) continue;

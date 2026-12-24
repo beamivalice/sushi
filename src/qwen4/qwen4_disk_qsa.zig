@@ -1,6 +1,7 @@
-const kd = @import("../kv_disk_cache.zig");
-const kd_fs = @import("../kv_disk_fs.zig");
-const disk_placement = @import("../disk_placement.zig");
+const kd = @import("../kv_disk_client.zig");
+const kd_fs = kd.fs_test;
+const disk_placement = @import("../disk_placement_client.zig");
+const kd_fixtures = @import("../kv_disk_cache_fixtures_test.zig");
 const write_stats = @import("../disk_write_stats.zig");
 const log = @import("../log.zig");
 const std = @import("std");
@@ -21,14 +22,14 @@ const NamedTensor = DiskTier.NamedTensor;
 const QsaHistoryResult = DiskTier.QsaHistoryResult;
 const IndexEntry = kd.IndexEntry;
 const PersistOutcome = kd.PersistOutcome;
-const buildHybridEntries = kd.buildHybridEntries;
-const cacheValueAt = kd.cacheValueAt;
-const chunkShareTokens = kd.chunkShareTokens;
-const fillCache = kd.fillCache;
-const freeHybridEntries = kd.freeHybridEntries;
-const makeArange = kd.makeArange;
-const ssmArrVal = kd.ssmArrVal;
-const tmpRoot = kd.tmpRoot;
+const buildHybridEntries = kd_fixtures.buildHybridEntries;
+const cacheValueAt = kd_fixtures.cacheValueAt;
+const chunkShareTokens = kd_fixtures.chunkShareTokens;
+const fillCache = kd_fixtures.fillCache;
+const freeHybridEntries = kd_fixtures.freeHybridEntries;
+const makeArange = kd_fixtures.makeArange;
+const ssmArrVal = kd_fixtures.ssmArrVal;
+const tmpRoot = kd_fixtures.tmpRoot;
 
 /// A test tensor of `shape` filled with `v` (f32). Owned by the caller.
 fn filledArray(shape: []const c_int, v: f32, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -230,7 +231,7 @@ fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SS
     for (list.items) |*t| if (qsaGrowth(t.key, ratio)) |g| {
         t.rows = .{ .axis = @intCast(g.axis), .per_row = g.div };
     };
-    const seg = try self.writeSegments(dir_rel, 'q', &list, @intCast(DiskTier.qsaHistoryRowsOf(cp)), qsaGrowth, ratio, prev, .qsa, s);
+    const seg = try self.writeSegments(dir_rel, 'q', &list, @intCast(DiskTier.qsaHistoryRowsOf(cp)), @import("../kv_disk_types.zig").wrapGrowth(qsaGrowth), ratio, prev, .qsa, s);
     errdefer {
         if (seg.segs.len > prev.own.len) self.deleteSegFiles(dir_rel, 'q', prev.own.len, seg.segs.len);
         self.allocator.free(seg.segs);
@@ -281,7 +282,7 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
         entry_max_rows = e.qsa_history_rows;
         if (e.qsa_segs.len == 0) break;
         const ratio: u32 = @intCast((try qsaMetaInt(loaded.getMeta("qsa_ratio"), 1)) orelse 4);
-        const joined = self.joinSegments(&loaded, id, 'q', e.qsa_segs.len, qsaGrowth, ratio, cpu) orelse return error.DiskCacheQsaHistoryGap;
+        const joined = self.joinSegments(&loaded, id, 'q', e.qsa_segs.len, @import("../kv_disk_types.zig").wrapGrowth(qsaGrowth), ratio, cpu) orelse return error.DiskCacheQsaHistoryGap;
         loaded.deinit();
         loaded = joined;
         break;
@@ -1241,8 +1242,8 @@ test "DiskTier: a QSA overlay error resets the half-built restore" {
         .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
     };
     defer freeHybridEntries(&dst);
-    disk_placement.test_qsa_overlay_mismatch = true;
-    defer disk_placement.test_qsa_overlay_mismatch = false;
+    disk_placement.shared().test_qsa_overlay_mismatch = true;
+    defer disk_placement.shared().test_qsa_overlay_mismatch = false;
     try expectError(error.SsmCheckpointLayerMismatch, tier.restoreIntoHybrid(&cache2, &dst, 0, 256, s));
     try testing.expectEqual(@as(usize, 0), cache2.step);
 }
@@ -2927,9 +2928,11 @@ fn expectExtraKvExact(
     try expectSlicePrefixEq(we.values.array, ge.values.array, pos_ci, s);
     if (kv_cfg.scheme != .off) {
         try expectSlicePrefixEq(we.keys_scales.array, ge.keys_scales.array, pos_ci, s);
-        try expectSlicePrefixEq(we.keys_biases.array, ge.keys_biases.array, pos_ci, s);
         try expectSlicePrefixEq(we.values_scales.array, ge.values_scales.array, pos_ci, s);
-        try expectSlicePrefixEq(we.values_biases.array, ge.values_biases.array, pos_ci, s);
+        if (kv_cfg.hasBiases()) {
+            try expectSlicePrefixEq(we.keys_biases.array, ge.keys_biases.array, pos_ci, s);
+            try expectSlicePrefixEq(we.values_biases.array, ge.values_biases.array, pos_ci, s);
+        }
     }
 }
 
@@ -2978,6 +2981,7 @@ test "DiskTier: loop extra-pass QSA KV is stored once in segmented qsa files (O(
     const ssm_cache = @import("../ssm_cache.zig");
 
     for ([_]kv_quant.KVQuantConfig{
+        .engine_default,
         .{ .scheme = .off, .bits = 8, .group_size = 64 },
         .{ .scheme = .affine, .bits = 8, .group_size = 64 },
     }) |kv_cfg| {

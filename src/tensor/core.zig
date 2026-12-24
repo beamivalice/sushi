@@ -13,7 +13,7 @@
 //! One thread drives the engine, the inference thread, as it does MLX.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const mlx = @import("../tensor.zig");
 const wired_pin = @import("../wired_pin.zig");
@@ -124,6 +124,15 @@ pub fn recoverTickState() ?[]const u8 {
         into_next = null;
         into_taken = null;
     }
+    if (state) |*s| {
+        if (s.sched.rec.gate != null or s.sched.no_kick_depth != 0) {
+            if (label == null) label = "leaked dispatch gate";
+            if (s.sched.rec.grids == .pending) s.sched.rec.cancelPendingGrids();
+            s.sched.rec.grids = .idle;
+            s.sched.rec.gate = null;
+            s.sched.no_kick_depth = 0;
+        }
+    }
     if (ext_event_abort) |hook| {
         if (hook.reset_fn) |reset| {
             if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
@@ -192,6 +201,18 @@ pub var kernel_prof_hook: ?bool = null;
 pub var kernel_double_hook: ?[]const u8 = null;
 /// Tests set this; otherwise `SUSHI_ENGINE_POOL_PEAK_TRACE` decides, read once.
 pub var peak_trace_hook: ?bool = null;
+/// Maximum in-pass dispatch repeat factor (`SUSHI_REP_STAGE` / `SUSHI_REP_N`).
+pub const max_repeat_n: u32 = 64;
+/// Active in-pass dispatch repeat count (`SUSHI_REP_STAGE` / `SUSHI_REP_N`). `1` = disabled.
+var rep_stage_n: u32 = 1;
+
+pub fn setRepStage(n: u32) u32 {
+    const prev = rep_stage_n;
+    const clamped = if (recordingOn()) 1 else std.math.clamp(n, 1, max_repeat_n);
+    rep_stage_n = clamped;
+    if (state) |*s| s.sched.setRepeat(clamped);
+    return prev;
+}
 
 /// An execution's passes on the arena: max dispatches per pass and max passes in flight. Tests set them.
 pub var execution_pass_bounds: pass_mod.PassBounds = .{};
@@ -352,6 +373,12 @@ pub fn isKvOffloadActive() bool {
 
 /// Test/leak-cleanup path (`route`): force-clears refs + hook regardless of refcount.
 pub fn resetKvOffloadForTest() void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(build_options.test_seams);
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(resetKvOffloadForTest);
+        return uc.callTyped("sushi_cooler_test_core_reset_kv_offload_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     OffloadRegistration.head = null;
     kv_offload_refs.store(0, .release);
     kv_offload_active = false;
@@ -551,9 +578,35 @@ pub fn freeExternalSlab(slab: *ExternalSlab) void {
     freeExternalSlabInner(slab, true);
 }
 
+/// Returns true if releasing/unmapping an external slab must be deferred because a timed-out
+/// Metal 4 pass or uncompleted synced GPU/RDMA work may still reference its pages.
+pub fn shouldQuarantineExternalSlab(
+    timeout_done_cap: ?u64,
+    do_sync: bool,
+    sched_seq: u64,
+    sched_done: u64,
+    rdma_submitted: u64,
+    rdma_done: u64,
+) bool {
+    if (timeout_done_cap != null) return true;
+    return do_sync and (sched_seq -| 1 > sched_done or rdma_submitted > rdma_done);
+}
+
 fn freeExternalSlabInner(slab: *ExternalSlab, do_sync: bool) void {
     if (do_sync) {
         if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+    }
+    if (state) |*s| {
+        if (shouldQuarantineExternalSlab(
+            s.sched.timeout_done_cap,
+            do_sync,
+            s.sched.seq,
+            s.sched.done,
+            s.sched.rdma.rdma_seq_submitted,
+            pass_mod.RdmaState.doneCached(rdma_sync),
+        )) {
+            return;
+        }
     }
     for (failed_external_slabs.items, 0..) |item, idx| {
         if (item == slab) {
@@ -742,32 +795,87 @@ pub const fault = struct {
     var inner: pool_mod.FaultInjector = .{};
     /// Recording for a sweep by site (`mlx.sweepPoints`).
     pub var sites: mlx.FaultSites = .{};
+    var sites_ptr: *mlx.FaultSites = &sites;
+    var caller_bound: bool = false;
+
+    inline fn activeSites() *mlx.FaultSites {
+        return if (comptime build_options.test_seams) sites_ptr else &sites;
+    }
+
+    pub inline fn sitesPtr() *mlx.FaultSites {
+        bindSites();
+        return &sites;
+    }
+
+    pub fn bindRemoteSites(p: *mlx.FaultSites) void {
+        sites_ptr = p;
+    }
+
+    pub fn setPausedImpl(paused: bool) void {
+        activeSites().paused = paused;
+    }
+
+    pub fn setPaused(paused: bool) void {
+        if (comptime build_options.test_seams and split.call_cooler_extern) {
+            const uc = @import("../unit_call.zig");
+            const Fn = @TypeOf(setPausedImpl);
+            uc.callTyped("sushi_cooler_test_set_fault_paused_" ++ uc.abiSigHex(Fn), Fn, .{paused});
+            return;
+        }
+        activeSites().paused = paused;
+    }
+
+    pub inline fn bindSites() void {
+        if (comptime build_options.test_seams and split.call_cooler_extern) {
+            if (!caller_bound) {
+                caller_bound = true;
+                const uc = @import("../unit_call.zig");
+                const Fn = @TypeOf(bindRemoteSites);
+                uc.callTyped("sushi_cooler_test_bind_fault_sites_" ++ uc.abiSigHex(Fn), Fn, .{&sites});
+            }
+        }
+    }
 
     pub fn arm(k: u64) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_arm", @TypeOf(arm), .{k});
-        inner.arm(&sites, k);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_arm", @TypeOf(arm), .{k});
+        }
+        inner.arm(activeSites(), k);
     }
 
     /// Refuses every ask until `disarm`, as a pool with nothing left does.
     pub fn armEvery() void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_armEvery", @TypeOf(armEvery), .{});
-        inner.armEvery(&sites);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_armEvery", @TypeOf(armEvery), .{});
+        }
+        inner.armEvery(activeSites());
     }
 
     pub fn disarm() void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_disarm", @TypeOf(disarm), .{});
-        inner.disarm(&sites);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_disarm", @TypeOf(disarm), .{});
+        }
+        inner.disarm(activeSites());
     }
 
     /// Refuses the buffer of the n-th ask at `p.site`, whatever order the asks come in.
     pub fn armAt(p: mlx.FaultSites.SitePoint) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_armAt", @TypeOf(armAt), .{p});
-        inner.armAt(&sites, p);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_armAt", @TypeOf(armAt), .{p});
+        }
+        inner.armAt(activeSites(), p);
     }
 
     pub fn armed() bool {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_armed", @TypeOf(armed), .{});
-        return inner.armed(&sites);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_armed", @TypeOf(armed), .{});
+        }
+        return inner.armed(activeSites());
     }
 
     /// Buffers the pool was asked for since the process began: the difference over a request is its sweep's length.
@@ -777,7 +885,7 @@ pub const fault = struct {
     }
 
     fn hit() bool {
-        return inner.hit(&sites);
+        return inner.hit(activeSites());
     }
 };
 
@@ -786,6 +894,10 @@ pub const poison = struct {
     pub var byte: ?u8 = null;
     /// Reused buffers handed out as they were: the open pass's predecessors still bound them.
     pub var skipped: u64 = 0;
+
+    pub inline fn bytePtr() *?u8 {
+        return testPtrs().poison_byte;
+    }
 
     /// Writes `b` over every free buffer, every pass having run. The bytes written.
     pub fn free(b: u8) usize {
@@ -932,6 +1044,7 @@ fn dropStore(store: *Store) void {
                         s.sched.commitOpenRdmaPass(execEnv(s)) catch {};
                         rs.wait(pending) catch {};
                     };
+                    if (pool_mod.Pool.storeStillBound(store, &s.sched, rdma_sync)) return;
                     freeAlias(s, store);
                 };
             } else freeAlias(s, store);
@@ -1041,7 +1154,7 @@ fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
             &refused_budget,
             &pool_refusals,
             &fault.inner,
-            &fault.sites,
+            fault.activeSites(),
             poison.byte,
             &poison.skipped,
         );
@@ -1413,7 +1526,12 @@ pub fn isSuspended() bool {
 
 /// TEST-ONLY: resets leaked suspension state so a failing test does not poison subsequent tests.
 pub fn resetSuspendedForTest() void {
-    if (comptime !builtin.is_test) return;
+    if (comptime !build_options.test_seams) return;
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(resetSuspendedForTest);
+        return uc.callTyped("sushi_cooler_test_core_reset_suspended_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     if (!arena_mgr.isSuspended()) return;
     arena_mgr.resetSuspendedForTest();
     plan.current().* = .{};
@@ -1827,13 +1945,14 @@ pub fn pass() Error!metal.Pass {
     const dry = dryOn();
     const prof = kernelProfOn();
     const rec = recordingOn();
-    const dbl = (if (comptime builtin.is_test) kernel_double_hook != null else false) or profiler.double_env != null;
+    const dbl = (if (comptime build_options.test_seams) kernel_double_hook != null else false) or profiler.double_env != null;
     s.sched.pass_flags = .{
         .dry_on = dry,
         .kernel_prof_on = prof,
         .recording_on = rec,
         .doubling_on = dbl,
     };
+    s.sched.setRepeat(if (rec) 1 else rep_stage_n);
     if (dry) return .{ .cmd = null, .encoder = null, .rec = &dry_rec };
     return s.sched.openPass(execEnv(s), prof);
 }
@@ -1897,14 +2016,127 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     }
     beforeDispatch();
     p.dispatch(grid, group);
-    if (flags.doubling_on) {
+    if (flags.doubling_on and !flags.rep_on) {
         @branchHint(.unlikely);
-        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        const hook = if (comptime build_options.test_seams) kernel_double_hook else null;
         if (profiler.kernelDoubled(hook, &s.stats)) {
             s.sched.doubledLevel();
             p.dispatch(grid, group);
         }
     }
+    if (flags.rep_on and s.sched.rec.gate == null) {
+        @branchHint(.unlikely);
+        var r: u32 = 1;
+        while (r < s.sched.repeat_n) : (r += 1) {
+            s.sched.doubledLevel();
+            p.dispatch(grid, group);
+        }
+    }
+}
+
+pub const DispatchGateResult = struct { slots: u32, bad: u32 };
+var active_gate: metal.Recorder.DispatchGate = undefined;
+
+/// Begins a scoped GPU indirect-dispatch gate on the open pass scheduler. Every subsequent
+/// `dispatch`/`dispatchGroups` reads its `[3]u32` threadgroup count from `args` at
+/// `base_offset + slot * 12` and records the original threadgroup grid into `full`.
+/// Returns `false` in dry recording mode so dry probes keep recording worst-case work.
+pub fn beginDispatchGate(args: *const Tensor, base_offset: usize, full: []u32, max_slots: u32) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginDispatchGate", @TypeOf(beginDispatchGate), .{ args, base_offset, full, max_slots });
+    const s = try st();
+    if (dryOn()) return false;
+    if (s.sched.rec.gate != null) return refusing("nested dispatch gate", error.TensorUnsupported);
+    if (s.sched.no_kick_depth == 0) return refusing("dispatch gate outside no-kick scope", error.TensorUnsupported);
+    const total_bytes = std.math.mul(usize, max_slots, 12) catch return error.TensorShape;
+    const end_off = std.math.add(usize, base_offset, total_bytes) catch return error.TensorShape;
+    if (args.dtype != .uint32 or !args.rowContiguous() or (args.store.at + args.offset) % 4 != 0 or base_offset % 4 != 0 or end_off > args.nbytes() or full.len < @as(usize, max_slots) * 3) return error.TensorShape;
+    active_gate = .{
+        .args = args.store.buffer,
+        .base_offset = args.store.at + args.offset + base_offset,
+        .full = full,
+        .slot = 0,
+        .max_slots = max_slots,
+        .bad = 0,
+        .store = @ptrCast(args.store),
+    };
+    s.sched.rec.gate = &active_gate;
+    return true;
+}
+
+/// Cache moves that preserve committed rows must follow host metadata even on rejection.
+/// Returns the previous setting, or null outside a gate.
+pub fn setGateMaintenance(on: bool) ?bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_setGateMaintenance", @TypeOf(setGateMaintenance), .{on});
+    const s = &(state orelse return null);
+    const g = s.sched.rec.gate orelse return null;
+    const prev = g.maintenance;
+    g.maintenance = on;
+    return prev;
+}
+
+/// Closes the active indirect-dispatch gate and returns the consumed slot count and fallback error count.
+pub fn endDispatchGate() DispatchGateResult {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_endDispatchGate", @TypeOf(endDispatchGate), .{});
+    const s = &(state orelse return .{ .slots = 0, .bad = 0 });
+    const g = s.sched.rec.gate orelse return .{ .slots = 0, .bad = 0 };
+    s.sched.rec.gate = null;
+    if (g.bad != 0) s.sched.rec.cancelPendingGrids();
+    return .{ .slots = g.slot, .bad = g.bad };
+}
+
+/// Suppresses automatic pass kicks until the matching `endNoKick()` call so multi-step
+/// gated GPU sequences stay inside one command buffer.
+pub fn beginNoKick() Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginNoKick", @TypeOf(beginNoKick), .{});
+    const s = try st();
+    if (dryOn()) return;
+    if (s.sched.no_kick_depth != 0 or s.sched.rec.gate != null) return refusing("nested no-kick scope", error.TensorUnsupported);
+    s.sched.no_kick_depth = 1;
+    s.sched.rec.grids = .pending;
+}
+
+pub fn endNoKick() void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_endNoKick", @TypeOf(endNoKick), .{});
+    const s = &(state orelse return);
+    if (s.sched.rec.grids == .pending) s.sched.rec.cancelPendingGrids();
+    s.sched.rec.grids = .idle;
+    s.sched.rec.gate = null;
+    s.sched.no_kick_depth = 0;
+}
+
+/// Copies CPU-recorded indirect dispatch grid words directly into a shared-memory tensor
+/// before the open pass is submitted. Caller must hold `beginNoKick()` so the pass is unsubmitted.
+pub fn writeSharedWords(dst: *Tensor, word_offset: usize, src: []const u32) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_writeSharedWords", @TypeOf(writeSharedWords), .{ dst, word_offset, src });
+    if (dryOn()) return;
+    const s = try st();
+    if (s.sched.no_kick_depth == 0 or s.sched.rec.gate != null) return refusing("grid publication outside closed gate", error.TensorUnsupported);
+    if (s.sched.rec.grids == .direct) return;
+    if (s.sched.rec.grids != .pending or dst.dtype != .uint32 or !dst.rowContiguous() or
+        word_offset > dst.size() or src.len > dst.size() - word_offset) return error.TensorShape;
+    const bytes = dst.store.ptr + dst.offset + word_offset * @sizeOf(u32);
+    @memcpy(bytes[0 .. src.len * @sizeOf(u32)], std.mem.sliceAsBytes(src));
+    s.sched.rec.grids = .idle;
+}
+
+/// `dispatchGroups` whose `[3]u32` threadgroup grid is supplied by the GPU from `args` at `offset`.
+pub fn dispatchGroupsIndirect(p: metal.Pass, args: *const Tensor, offset: usize, group: metal.Size) void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_dispatchGroupsIndirect", @TypeOf(dispatchGroupsIndirect), .{ p, args, offset, group });
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    if (flags.dry_on) {
+        dry_rec.clear();
+        return;
+    }
+    if (!args.rowContiguous() or args.nbytes() -| offset < 12) @panic("invalid indirect tensor range");
+    args.store.seq = s.sched.seq;
+    if (args.store.bind_seq != s.sched.seq) {
+        args.store.bind_seq = s.sched.seq;
+        s.sched.pass_binds.append(gpa, args.store) catch @panic("engine: out of memory tracking a pass");
+    }
+    _ = s.sched.next_in.add(gpa, args.store) catch @panic("engine: out of memory tracking a pass");
+    beforeDispatch();
+    p.dispatchGroupsIndirect(args.store.buffer, args.store.at + args.offset + offset, group);
 }
 
 /// `dispatch` with `grid` in threadgroups.
@@ -1918,10 +2150,18 @@ pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     }
     beforeDispatch();
     p.dispatchGroups(grid, group);
-    if (flags.doubling_on) {
+    if (flags.doubling_on and !flags.rep_on) {
         @branchHint(.unlikely);
-        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        const hook = if (comptime build_options.test_seams) kernel_double_hook else null;
         if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatchGroups(grid, group);
+        }
+    }
+    if (flags.rep_on and s.sched.rec.gate == null) {
+        @branchHint(.unlikely);
+        var r: u32 = 1;
+        while (r < s.sched.repeat_n) : (r += 1) {
             s.sched.doubledLevel();
             p.dispatchGroups(grid, group);
         }
@@ -1938,7 +2178,7 @@ pub fn madePipeline(name: []const u8, t0: u64, pipeline: metal.Pipeline) void {
     const log = @import("../log.zig");
     if (!sealed) return log.debug("[engine] compiled {s}\n", .{name});
     pipelines_late += 1;
-    if (comptime builtin.is_test) noteLate(name);
+    if (comptime build_options.test_seams) noteLate(name);
     log.warn("[engine] compiled inside a request ({d} ms, {s}): {s}\n", .{ ns / std.time.ns_per_ms, late_where, name });
 }
 
@@ -2153,8 +2393,49 @@ pub fn hostBytes(t: *const Tensor) Error![]u8 {
     return s.sched.hostBytes(t, dryOn(), refusal(), execEnv(s));
 }
 
+/// Cross-unit test-seam pointers into `cooler_test.o`'s private engine state (`build_options.test_seams` only).
+/// Zero symbols or storage exist in production (`test_seams == false`).
+pub const TestPtrs = struct {
+    sealed: *bool,
+    pipelines: *u64,
+    pipelines_late: *u64,
+    pool_refusals: *u64,
+    refused_wide: *?WideRefusal,
+    dry_makes: *bool,
+    kernel_prof_hook: *?bool,
+    poison_byte: *?u8,
+    arena_check_byte: *?u8,
+    arena_check_hits: *u64,
+    arena_mgr: *arena_mod.Manager,
+    into_taken: *?*const Store,
+};
+
+/// Returns direct pointers to the live Cooler unit's test-seam globals (whether local or in `cooler_test.o`).
+pub fn testPtrs() TestPtrs {
+    comptime std.debug.assert(build_options.test_seams);
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(testPtrs);
+        return uc.callTyped("sushi_cooler_test_core_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
+    return .{
+        .sealed = &sealed,
+        .pipelines = &pipelines,
+        .pipelines_late = &pipelines_late,
+        .pool_refusals = &pool_refusals,
+        .refused_wide = &refused_wide,
+        .dry_makes = &dry_makes,
+        .kernel_prof_hook = &kernel_prof_hook,
+        .poison_byte = &poison.byte,
+        .arena_check_byte = &arena_check.byte,
+        .arena_check_hits = &arena_check.hits,
+        .arena_mgr = &arena_mgr,
+        .into_taken = &into_taken,
+    };
+}
+
 /// Test-only hooks for `src/tensor/core_test.zig`; empty in non-test builds so private engine state stays hidden.
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub fn externalEventAbort() ?ExternalEventAbort {
         return ext_event_abort;
     }
@@ -2176,7 +2457,7 @@ pub const test_hooks = if (builtin.is_test) struct {
     }
 
     pub fn arenaMgrPtr() *arena_mod.Manager {
-        return &arena_mgr;
+        return testPtrs().arena_mgr;
     }
 
     pub fn peaksPtr() *pool_mod.PeakTracker {
@@ -2200,6 +2481,6 @@ pub const test_hooks = if (builtin.is_test) struct {
     }
 
     pub fn intoTakenPtr() *?*const Store {
-        return &into_taken;
+        return testPtrs().into_taken;
     }
 } else struct {};

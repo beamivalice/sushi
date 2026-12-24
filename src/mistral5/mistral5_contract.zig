@@ -41,13 +41,15 @@ pub fn prompt(a: Allocator, dir: []const u8) ![]u32 {
 }
 
 pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
+    const fwd_call = @import("mistral5_forward_call.zig");
     const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return error.Mistral5ModelMissing;
-    return util.weightsMapOutsideRegions(&model.storage);
+    return util.weightsMapOutsideRegions(fwd_call.modelStorage(model));
 }
 
 pub fn headLoaded(xfm: *Trunk) bool {
+    const fwd_call = @import("mistral5_forward_call.zig");
     const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return false;
-    return model.mtp_enabled;
+    return fwd_call.modelMtpEnabled(model);
 }
 
 pub fn specTokens(a: Allocator, xfm: *Trunk, ids: []const u32, n: u32) !std.ArrayList(u32) {
@@ -102,11 +104,11 @@ fn forwardIds(xfm: *Trunk, ctx: *@import("../trunk.zig").ForwardCtx, p: []const 
 
 pub fn greedyRows(a: Allocator, xfm: *Trunk, prompts: []const []const u32, n: u32) ![]std.ArrayList(u32) {
     const trunk_mod = @import("../trunk.zig");
-    const model = @import("mistral5_model.zig");
+    const fwd_call = @import("mistral5_forward_call.zig");
     const sched = @import("mistral5_sched.zig");
-    const m = try model.of(xfm);
+    const m = try fwd_call.of(xfm);
     const k = prompts.len;
-    const reqs = try a.alloc(model.Request, k);
+    const reqs = try a.alloc(fwd_call.Request, k);
     var reqs_made: usize = 0;
     defer {
         for (reqs[0..reqs_made]) |*r| r.deinit();
@@ -126,7 +128,7 @@ pub fn greedyRows(a: Allocator, xfm: *Trunk, prompts: []const []const u32, n: u3
     }
     const next = try a.alloc(u32, k);
     defer a.free(next);
-    const req_ptrs = try a.alloc(*model.Request, k);
+    const req_ptrs = try a.alloc(*fwd_call.Request, k);
     defer a.free(req_ptrs);
 
     for (prompts, 0..) |p, i| {
@@ -148,11 +150,11 @@ pub fn greedyRows(a: Allocator, xfm: *Trunk, prompts: []const []const u32, n: u3
         try argmaxRows(xfm, logits, next[i .. i + 1]);
         try out[i].append(a, next[i]);
     }
-    const scope = api.enter(m.s);
+    const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
     var step: u32 = 1;
     while (step < n) : (step += 1) {
-        const joined = try m.joinPlain(req_ptrs, next, false);
+        const joined = try fwd_call.modelJoinPlain(m, req_ptrs, next, false);
         defer api.free(joined);
         try argmaxRows(xfm, joined, next);
         for (out, next) |*o, t| try o.append(a, t);
@@ -162,12 +164,14 @@ pub fn greedyRows(a: Allocator, xfm: *Trunk, prompts: []const []const u32, n: u3
 
 /// Only the written prefix is deterministic. A cold GDP layer has no readable history.
 pub fn stateRead(a: Allocator, m: anytype, r: anytype) !std.ArrayList(api.Arr) {
+    const fwd_call = @import("mistral5_forward_call.zig");
+    const s: api.Stream = if (@TypeOf(m) == *fwd_call.ModelOpaque or @TypeOf(m) == *const fwd_call.ModelOpaque) fwd_call.modelStream(m) else m.s;
     var out: std.ArrayList(api.Arr) = .empty;
     errdefer util.freeArrayList(a, &out);
     for (r.cache.gdpConst()) |*layer| {
         if (layer.cold) continue;
-        try util.appendContiguous(a, &out, layer.state, m.s);
-        try util.appendContiguous(a, &out, layer.hist, m.s);
+        try util.appendContiguous(a, &out, layer.state, s);
+        try util.appendContiguous(a, &out, layer.hist, s);
     }
     const pos = r.cache.pos;
     if (pos != 0) {
@@ -179,10 +183,10 @@ pub fn stateRead(a: Allocator, m: anytype, r: anytype) !std.ArrayList(api.Arr) {
             for ([_]api.Arr{ slot.kv, slot.index }) |buf| {
                 const view = try api.slice(buf, &.{ 0, 0 }, &.{ @intCast(n), api.getShape(buf)[1] }, &.{ 1, 1 });
                 defer api.free(view);
-                try util.appendContiguous(a, &out, view, m.s);
+                try util.appendContiguous(a, &out, view, s);
             }
         }
     }
-    if (r.hidden.ctx != null) try util.appendContiguous(a, &out, r.hidden, m.s);
+    if (r.hidden.ctx != null) try util.appendContiguous(a, &out, r.hidden, s);
     return out;
 }

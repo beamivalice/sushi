@@ -21,7 +21,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const log = @import("../log.zig");
 const transient_peak = @import("../transient_peak.zig");
-const dsv41_borrow = @import("dsv41_borrow.zig");
+const types = @import("dsv41_types.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const matmul = @import("../tensor/matmul.zig");
 const attention_plan = @import("../tensor/attention.zig");
@@ -468,7 +468,7 @@ pub const Dsv41Vision = struct {
     }
 
     pub fn encodeInto(self: *Dsv41Vision, xfm: *@import("../trunk.zig").Trunk, media: *A, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        const m = @import("dsv41_state.zig").modelOf(xfm) orelse return error.Dsv41NoModel;
+        const m = types.upper.modelOf(xfm) orelse return error.Dsv41NoModel;
         return @import("../tensor/plan/plan_host.zig").encode_media.runInto(
             *Dsv41Vision,
             if (m.plans) |p| &p.host else null,
@@ -494,7 +494,7 @@ pub const Dsv41Vision = struct {
     };
 
     fn engage(self: *const Dsv41Vision, patches: usize) !Run {
-        if (!dsv41_borrow.visionBilled() and !plan_api.planned()) try mlx.engine.budget(scratchOf(self.v, self.out_dim, patches));
+        if (!types.upper.visionBilled() and !plan_api.planned()) try mlx.engine.budget(scratchOf(self.v, self.out_dim, patches));
         return .{ .makers = mlx.engine.makers(true) };
     }
 
@@ -1149,7 +1149,7 @@ test "dsv41 vision: tower, aligner and span match the reference" {
 test "dsv41 vision: the tokenizer reads the image atom as the config's image token, once" {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try @import("../test_models.zig").packPath(&buf, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
-    var tok = @import("../text/tokenizer.zig").loadTokenizer(testing.io, testing.allocator, dir) catch return error.SkipZigTest;
+    var tok = @import("../text_chat.zig").tokenizer.loadTokenizer(testing.io, testing.allocator, dir) catch return error.SkipZigTest;
     defer tok.deinit();
     const rc = try releaseConfig();
     const c = cfg_mod.of(&rc).?;
@@ -1418,9 +1418,9 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
     defer mlx.engine.budget(1 << 62) catch {};
     // The request's end closes the pass the join left open, as `endRequest` does.
     defer mlx.engine.close();
-    const ram_cap = dsv41_borrow.pool_ram_cap;
-    dsv41_borrow.pool_ram_cap = 8 << 30;
-    defer dsv41_borrow.pool_ram_cap = ram_cap;
+    const ram_cap = types.upper.poolRamCapPtr().*;
+    types.upper.poolRamCapPtr().* = 8 << 30;
+    defer types.upper.poolRamCapPtr().* = ram_cap;
 
     const large = [2]u32{ 126, 126 };
     const grids = [_][2]u32{ large, large, large, large, large, large, large, large, .{ 48, 48 } };
@@ -1432,8 +1432,8 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
         inputs += @as(u64, g[0]) * g[1] * 48 * 4;
     }
     const bill = scratchOf(v, dim, large[0] * large[1]) + inputs + 3 * rows * dim * 2;
-    dsv41_borrow.enterVision(bill, &config);
-    defer dsv41_borrow.leaveVision(&config);
+    types.upper.enterVision(bill, &config);
+    defer types.upper.leaveVision(&config);
 
     var spans: std.ArrayList(A) = .empty;
     defer {

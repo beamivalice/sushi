@@ -8,7 +8,6 @@ const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const http_head = @import("http_head.zig");
 const server_state = @import("server_state.zig");
-const update_mod = @import("update.zig");
 const repl_tools = @import("repl_tools.zig");
 
 /// The browser orchestrates calls; this local-only bridge shares the REPL's restrictions.
@@ -19,8 +18,8 @@ pub fn handleWebTools(allocator: std.mem.Allocator, stream: *http_conn.Conn, hea
     var origin_it = http_head.fields(headers, "origin");
     const origin = origin_it.next() orelse "";
     const duplicate_origin = origin_it.next() != null;
-    if (duplicate_origin or !http_conn.peerIsLoopback(stream) or !update_mod.isLoopbackHost(server_state.listen_host) or
-        !update_mod.originMatches(origin, server_state.listen_host, server_state.listen_port))
+    if (duplicate_origin or !http_conn.peerIsLoopback(stream) or !http.isLoopbackHost(server_state.shared().listen_host) or
+        !http.originMatches(origin, server_state.shared().listen_host, server_state.shared().listen_port))
     {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Tools require this Mac's chat page Origin and a loopback server bind", 403);
     }
@@ -57,7 +56,7 @@ pub fn handleWebTools(allocator: std.mem.Allocator, stream: *http_conn.Conn, hea
     if (name == null) {
         const defs = try std.json.parseFromSlice(std.json.Value, allocator, repl_tools.definitionsJson(vision, writable), .{});
         defer defs.deinit();
-        const json = try std.json.Stringify.valueAlloc(allocator, .{ .tools = defs.value, .root = root, .edit_default = server_state.g_web_edit }, .{});
+        const json = try std.json.Stringify.valueAlloc(allocator, .{ .tools = defs.value, .root = root, .edit_default = server_state.shared().g_web_edit }, .{});
         defer allocator.free(json);
         return http_conn.sendResponse(stream, "200 OK", "application/json", json);
     }
@@ -134,14 +133,14 @@ fn invokeWebToolsForTest(origin: []const u8, body: []const u8) ![]u8 {
 
 test "web tools: list, confined execution, and browser origin guard" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     const Case = struct { origin: []const u8, body: []const u8, status: []const u8, contains: []const u8, lacks: []const u8 = "" };
     const write_call = "{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"../outside.md\\\",\\\"content\\\":\\\"x\\\"}\",\"write\":true}";
     const cases = [_]Case{
@@ -162,10 +161,10 @@ test "web tools: list, confined execution, and browser origin guard" {
         .{ .origin = "http://localhost:12345", .body = "{\"write\":\"yes\"}", .status = "400 Bad Request", .contains = "boolean" },
         .{ .origin = "http://evil.test", .body = write_call, .status = "403 Forbidden", .contains = "Origin" },
     };
-    const old_edit = server_state.g_web_edit;
-    defer server_state.g_web_edit = old_edit;
+    const old_edit = server_state.shared().g_web_edit;
+    defer server_state.shared().g_web_edit = old_edit;
     for ([_]bool{ false, true }) |edit_default| {
-        server_state.g_web_edit = edit_default;
+        server_state.shared().g_web_edit = edit_default;
         const extra = [_]Case{.{ .origin = "http://localhost:12345", .body = "{}", .status = "200 OK", .contains = if (edit_default) "\"edit_default\":true" else "\"edit_default\":false", .lacks = "write_file" }};
         for (if (edit_default) &extra else &cases) |c| {
             const response = try invokeWebToolsForTest(c.origin, c.body);
@@ -180,14 +179,14 @@ test "web tools: list, confined execution, and browser origin guard" {
 test "web tools: the folder picker names why a folder will not open, and only a missing one is a 404" {
     const t = std.testing;
     const io = t.io;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "Models/beamster");
@@ -215,14 +214,14 @@ test "web tools: the folder picker names why a folder will not open, and only a 
 
 test "M-11: handleWebTools rejects non-POST methods such as OPTIONS without executing tools" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     for ([_][]const u8{ "OPTIONS", "GET" }) |method| {
         const headers = try std.fmt.allocPrint(t.allocator, "{s} /v1/tools HTTP/1.1\r\nOrigin: http://localhost:12345\r\n", .{method});
         defer t.allocator.free(headers);
@@ -248,14 +247,14 @@ test "M-11: handleWebTools rejects non-POST methods such as OPTIONS without exec
 
 test "web tools: duplicate Origin headers fail closed regardless of case or loopback prefix" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     for ([_][]const u8{
         "POST /v1/tools HTTP/1.1\r\nOrigin: http://127.0.0.1:12345\r\nOrigin: https://evil.example\r\n\r\n",
         "POST /v1/tools HTTP/1.1\r\nOrigin:\t http://localhost:12345 \t\r\nORIGIN: http://localhost:12345\r\n\r\n",

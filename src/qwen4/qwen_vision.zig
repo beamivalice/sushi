@@ -2016,10 +2016,10 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
             } else {
                 var list: std.ArrayList(u64) = .empty;
                 defer list.deinit(a);
-                mlx.fault.sites = .{ .list = &list, .gpa = a };
+                mlx.fault.sitesPtr().* = .{ .list = &list, .gpa = a };
                 const recorded = G.go(h);
-                const unrecorded = mlx.fault.sites.failed;
-                mlx.fault.sites = .{};
+                const unrecorded = mlx.fault.sitesPtr().failed;
+                mlx.fault.sitesPtr().* = .{};
                 try recorded;
                 if (unrecorded) return error.OutOfMemory;
                 // A checked call's point is its call number; the set below keeps each site's first.
@@ -2080,7 +2080,7 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
         var points: std.ArrayList(u64) = .empty;
         defer points.deinit(a);
         {
-            const rec = if (pool) &mlx.engine.fault.sites else &mlx.fault.sites;
+            const rec = if (pool) &mlx.engine.fault.sites else mlx.fault.sitesPtr();
             var list: std.ArrayList(u64) = .empty;
             defer list.deinit(a);
             var w = try tinyTowerOnEngine();

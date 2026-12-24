@@ -6,6 +6,14 @@ const Allocator = std.mem.Allocator;
 pub const max_blocks: usize = 128;
 pub const max_sublayers: usize = 256;
 
+pub const sampling_defaults = .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.005 };
+
+pub fn samplingDefaults(config: anytype) void {
+    if (config.gen_temperature == null) config.gen_temperature = sampling_defaults.temperature;
+    if (config.gen_top_p == null) config.gen_top_p = sampling_defaults.top_p;
+    if (@hasField(@TypeOf(config.*), "gen_min_p") and config.gen_min_p == null) config.gen_min_p = sampling_defaults.min_p;
+}
+
 pub const MixerType = enum(u8) { gdp, full_attention };
 pub const FfnType = enum(u8) { none, dense, moe };
 pub const RouterBiasSpace = enum(u8) { score, logit };
@@ -709,72 +717,22 @@ test "mistral5 MTP KV quantization follows the pack unless enabled" {
     try testing.expectEqual(1156, bill.drafterBytesPerToken(&c));
     c.applyRuntimeFlags(true);
     try testing.expect(c.mtp.?.dsa.fp8_kv_cache);
-    try testing.expectEqual(528, Spec.fromConfig(&c).kvWidth(c.num_dsa_blocks));
-    try testing.expectEqual(660, bill.drafterBytesPerToken(&c));
+    try testing.expectEqual(576, Spec.fromConfig(&c).kvWidth(c.num_dsa_blocks));
+    try testing.expectEqual(708, bill.drafterBytesPerToken(&c));
     c.applyRuntimeFlags(false);
     try testing.expect(c.mtp.?.dsa.fp8_kv_cache);
     c.mtp = null;
     c.applyRuntimeFlags(true);
     try testing.expect(c.mtp == null);
 }
-
-test "mistral5 Pixtral vision codec bills every projection and scale" {
-    const schema = @import("mistral5_weights.zig");
-    const Counter = struct {
-        bytes: u64 = 0,
-        matrices: usize = 0,
-        scales: usize = 0,
-        expected: [2]c_int = undefined,
-
-        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !void {
-            var size: u64 = if (kind == .i8) 1 else 2;
-            for (shape) |x| size *= @intCast(x);
-            self.bytes += size;
-            switch (kind) {
-                .i8 => {
-                    try testing.expectEqual(2, shape.len);
-                    self.expected = .{ @divExact(shape[1], 128), shape[0] };
-                    self.matrices += 1;
-                },
-                .f16 => {
-                    try testing.expect(std.mem.endsWith(u8, name, ".scales"));
-                    try testing.expectEqualSlices(c_int, &self.expected, shape);
-                    self.scales += 1;
-                },
-                .bf16 => {},
-                else => return error.InvalidVisionWeight,
-            }
-        }
-    };
-    for ([_][]const u8{ fixture, fixtures.flash_config }, [_]u64{ 3339231232, 3394281472 }, [_]u64{ 1697013760, 1724968960 }) |json, bf, fast| {
-        var c = try Config.parseParamsJson(testing.allocator, json);
-        defer c.deinit(testing.allocator);
-        for ([_]OutputCodec{ .bf16, .fast8 }) |codec| {
-            c.pack = .{ .vision_codec = codec };
-            var counter: Counter = .{};
-            try schema.describeVision(&c, &counter);
-            try testing.expectEqual(if (codec == .fast8) fast else bf, counter.bytes);
-            try testing.expectEqual(@as(usize, if (codec == .fast8) 213 else 0), counter.matrices);
-            try testing.expectEqual(counter.matrices, counter.scales);
-        }
-    }
-}
-
-test "mistral5 PAIR1 rejects unsupported clamp and router width before loading" {
-    const a = testing.allocator;
-    const json =
-        \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1"},
-    ++ fixture[1..];
-    inline for (.{ "clamp_scale\": 16.0", "num_experts_per_tok\": 10" }, .{ "clamp_scale\": 8.0", "num_experts_per_tok\": 17" }) |from, to| {
-        const bad = try std.mem.replaceOwned(u8, a, json, from, to);
-        defer a.free(bad);
-        try expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
-    }
-}
-
-test "M5 hybrid probe marker requires STQ metadata" {
-    const json =
-        \\{"sushi_mistral5_pack":{"format":"mistral5_lossless_v1","pack_version":1,"expert_format":"mxfp4","hybrid_probe":true},
-    ++ fixture[1..];
-    try expectError(error.InvalidMistral5Pack, Config.parseParamsJson(testing.allocator, json));
+test "Mistral v15 sampling defaults preserve explicit settings" {
+    var config = struct { gen_temperature: ?f32 = null, gen_top_p: ?f32 = null, gen_min_p: ?f32 = null }{};
+    samplingDefaults(&config);
+    try testing.expectEqual(@as(f32, 1), config.gen_temperature.?);
+    try testing.expectEqual(@as(f32, 1), config.gen_top_p.?);
+    try testing.expectEqual(@as(f32, 0.005), config.gen_min_p.?);
+    var existing = struct { gen_temperature: ?f32 = 0, gen_top_p: ?f32 = 0.75 }{};
+    samplingDefaults(&existing);
+    try testing.expectEqual(@as(f32, 0), existing.gen_temperature.?);
+    try testing.expectEqual(@as(f32, 0.75), existing.gen_top_p.?);
 }

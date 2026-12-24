@@ -12,6 +12,7 @@ const std = @import("std");
 const mlx = @import("../tensor.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const rep_stage = @import("../rep_stage.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -403,7 +404,7 @@ fn prepareHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const 
     const kv: c_int = offset + seq_len;
     entry.qsa_ratio = ratio;
     if (!qsaEntrySatisfiesForward(entry, offset)) return error.QsaHistoryGap;
-    if (diagEnvOnCached(&qwen4_common.qwen4_no_pooled_env, "QWEN4_NO_POOLED")) return error.QsaPooledRequired;
+    if (diagEnvOnCached(&qwen4_common.shared().qwen4_no_pooled_env, "QWEN4_NO_POOLED")) return error.QsaPooledRequired;
     const nb: c_int = @divTrunc(kv, ratio);
     const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
     if (nb > nb_cached) {
@@ -563,7 +564,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     }
 
     // Pooled block keys: mean of leftover + this chunk, already appended above.
-    if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
+    if (diagEnvOnCached(&qwen4_common.shared().qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         const qs = mlx.getShape(entry.qsa_pooled);
         std.debug.print("[qsa] kv={d} nb={d} pooled shape {any} keys {any}\n", .{ kv, nb, qs, mlx.getShape(keys) });
     }
@@ -574,7 +575,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     const k32 = try qsaScoreOperand(self, entry, batch, nb, idx_hd, fused);
 
     // A packed cache gathers at every width (split-K, packed, or from its rebuild), never the mask arm.
-    const quantized = ctx.cache.config.scheme == .affine;
+    const quantized = ctx.cache.config.isQuant();
     const row_sparse = qsaAttnKernelEnabled() and
         (qsaSparseAttnServes(quantized, seq_len) or (quantized and seq_len >= FUSED256_MIN_Q_LEN));
     const gqa_ok = cfg.num_key_value_heads > 0 and
@@ -592,7 +593,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.
-        const prof = diagEnvOnCached(&qwen4_common.qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
+        const prof = diagEnvOnCached(&qwen4_common.shared().qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
         var clk: ProfClock = undefined;
         if (prof) {
             if (k32.ctx != null) try mlx.check(mlx.mlx_array_eval(k32));
@@ -614,10 +615,14 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
         return mlx.mlx_array_new();
     }
 
-    const scores = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
+    const scores = blk: {
+        const rep = rep_stage.enter(.qsa_index);
+        defer rep.end();
+        break :blk try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
+    };
     defer _ = mlx.mlx_array_free(scores);
 
-    if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
+    if (diagEnvOnCached(&qwen4_common.shared().qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         var f = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f);
         try mlx.check(mlx.mlx_astype(&f, scores, .float32, self.s));
@@ -814,7 +819,11 @@ pub fn qsaSelectBlocks(self: *Trunk, q_rope: mlx.mlx_array, k32t: mlx.mlx_array,
         defer _ = mlx.mlx_array_free(q_chunk);
         try mlx.check(mlx.mlx_slice(&q_chunk, q_rope, &[_]c_int{ 0, 0, r0, 0 }, 4, &[_]c_int{ 1, n_idx, r1, idx_hd }, 4, &strides4, 4, self.s));
         qwen4_qsa_select.qsa_index_score_graphs += 1;
-        const scores = try qsaScoreSheet(self.s, q_chunk, pooled, k32t, fused);
+        const scores = blk: {
+            const rep = rep_stage.enter(.qsa_index);
+            defer rep.end();
+            break :blk try qsaScoreSheet(self.s, q_chunk, pooled, k32t, fused);
+        };
         defer _ = mlx.mlx_array_free(scores);
         const sorted = try qsaChunkSelect(self, scores, canonical, offset + r0, rows, nb, ratio, kb, block_topk, qsaAllBlocksVisible(offset + r0, nb, ratio));
         errdefer _ = mlx.mlx_array_free(sorted);
@@ -878,7 +887,8 @@ pub fn qsaBatchedAttn(
             }
         }
     }
-    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, slots[0].cache.config.scheme == .off);
+    const allow_bf16_slots = slots[0].cache.config.scheme == .off and (layer != self.config.num_hidden_layers or self.cache.config.scheme == .off);
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, allow_bf16_slots);
     for (slots, arms) |slot_ctx, arm| {
         qwen4_state.ctxOf(slot_ctx).qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {

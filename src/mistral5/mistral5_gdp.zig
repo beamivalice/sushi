@@ -3,39 +3,17 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 
 const Arr = api.Arr;
+const types = @import("mistral5_types.zig");
 const mlp = @import("mistral5_mlp.zig");
+const rep_stage = @import("../rep_stage.zig");
 const kernel = mlp.kernel;
 
-pub const dk = 128;
-pub const dv = 64;
-pub const updates = 3;
-pub const l2_eps: f32 = 1e-6;
+pub const dk = types.gdp_dk;
+pub const dv = types.gdp_dv;
+pub const updates = types.gdp_updates;
+pub const l2_eps = types.gdp_l2_eps;
 
-pub const Geometry = struct {
-    heads: u32,
-    q_dim: u32,
-    k_dim: u32,
-    output_dim: u32,
-    channels: u32,
-    projected: u32,
-    gate_dim: u32,
-
-    pub fn init(n_heads: u32) Geometry {
-        const q = n_heads * dk;
-        const k = updates * q;
-        const o = n_heads * dv;
-        const ch = q + k + updates * o;
-        return .{
-            .heads = n_heads,
-            .q_dim = q,
-            .k_dim = k,
-            .output_dim = o,
-            .channels = ch,
-            .projected = ch + o,
-            .gate_dim = n_heads * (1 + updates),
-        };
-    }
-};
+pub const Geometry = types.GdpGeometry;
 
 pub const Options = struct {
     eps: f32 = 1e-5,
@@ -153,23 +131,13 @@ pub const gate_source = msl.gate_source;
 pub const wave = msl.wave;
 pub const specs = msl.specs;
 
-pub const Cache = struct {
-    state: Arr = api.none,
-    hist: Arr = api.none,
-    cold: bool = false,
+pub const Cache = types.GdpCache;
 
-    // Keep the catalog's hist input slot. Each lane reads and shifts its own
-    // three float4s through the writable binding alone.
-    fn stepOutputs(self: *const Cache, out: Arr) [3]Arr {
-        return .{ self.state, out, self.hist };
-    }
-
-    pub fn deinit(self: *Cache) void {
-        if (self.state.ctx != null) api.free(self.state);
-        if (self.hist.ctx != null) api.free(self.hist);
-        self.* = .{};
-    }
-};
+// Keep the catalog's hist input slot. Each lane reads and shifts its own
+// three float4s through the writable binding alone.
+fn stepOutputs(self: *const Cache, out: Arr) [3]Arr {
+    return .{ self.state, out, self.hist };
+}
 
 pub const Params = struct { conv: Arr, a_log: Arr, dt_bias: Arr, o_norm: Arr };
 
@@ -322,7 +290,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         while (true) {
             step.grid = .{ n_heads * threads, 1, 1 };
             step.group = .{ threads, 1, 1 };
-            api.launchInPlace(k1, &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm }, &step, &cache.stepOutputs(out)) catch |err| {
+            api.launchInPlace(k1, &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm }, &step, &stepOutputs(cache, out)) catch |err| {
                 if (err != error.ThreadGroupTooLarge or threads == 256) return err;
                 threads = @divExact(threads, 2);
                 continue;
@@ -347,6 +315,17 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
         const step_k = if (shared_step) try kernel(prefill.specs[0]) else try kernel(specs[1]);
+        const gdp_rep = rep_stage.repeatCount(.gdp);
+        if (gdp_rep > 1) {
+            @branchHint(.unlikely);
+            // Reuse the result allocation and read the original state on every pass.
+            var probe = step;
+            try probe.addTemplate("COMMIT_STATE", .{ .boolean = false });
+            const rep_g = rep_stage.enterCount(gdp_rep - 1);
+            defer rep_g.end();
+            try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &probe, &.{ cache.state, y });
+        }
+        try step.addTemplate("COMMIT_STATE", .{ .boolean = true });
         try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
     }
     cache.cold = false;
@@ -638,7 +617,7 @@ test "GDP step1 binds the same history across warm ticks" {
     const cache: Cache = .{ .state = .{ .ctx = &markers[0] }, .hist = .{ .ctx = &markers[1] } };
     for (markers[2..]) |*token| {
         const out: Arr = .{ .ctx = token };
-        const dst = cache.stepOutputs(out);
+        const dst = stepOutputs(&cache, out);
         try std.testing.expect(dst[0].ctx == cache.state.ctx);
         try std.testing.expect(dst[1].ctx == out.ctx);
         try std.testing.expect(dst[2].ctx == cache.hist.ctx);
@@ -698,6 +677,8 @@ test "mistral5_gdp non-NAX shared_step rows 2..15 matches specs[1] bit-for-bit (
             defer api.free(ref_out);
 
             const got_out = blk: {
+                const saved = rep_stage.setStateForTest(rep_stage.stageBit(.gdp), if (rows == 5) 4 else 1);
+                defer rep_stage.restoreStateForTest(saved);
                 const simd_scope = device.withProfile(device.simdOnly());
                 defer simd_scope.end();
                 break :blk try applyPacked(&got_cache, x, p, opts);

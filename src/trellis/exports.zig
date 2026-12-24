@@ -31,6 +31,8 @@ const Stream = mlx.mlx_stream;
 const Dt = mlx.mlx_dtype;
 
 comptime {
+    types.verifyCompatibilityPredicates();
+
     types.assertIdenticalLayout(types.Ragged, rate_groups.Ragged);
     types.assertIdenticalLayout(types.EarlyPlanes, rate_groups.EarlyPlanes);
     types.assertIdenticalLayout(types.FillStages, rate_groups.FillStages);
@@ -40,6 +42,9 @@ comptime {
     types.assertIdenticalLayout(types.LinearShared, linear.Shared);
     types.assertIdenticalLayout(types.GemmScope, linear.GemmScope);
     types.assertIdenticalLayout(types.StqGather, stq_embed.Gather);
+
+    host.unit_call.err_name.assertNoRawErrors(types.FillStages);
+    host.unit_call.err_name.assertNoRawErrors(types.SharedLora);
 
     std.debug.assert(types.DIRECT_PLANES == rate_groups.DIRECT_PLANES);
     std.debug.assert(types.META_WORDS == rate_groups.META_WORDS);
@@ -55,6 +60,33 @@ comptime {
     std.debug.assert(types.DENSE_I8_FAST_MIN_ROWS == kernels.DENSE_I8_FAST_MIN_ROWS);
     std.debug.assert(types.STQ_EMBED_GROUP_BLOCKS == stq_embed.group_blocks);
     std.debug.assert(types.NAX_WIDE_CHUNK == project_rows.NAX_WIDE_CHUNK);
+    std.debug.assert(types.ROW32_I8_MAX == project_rows.ROW32_I8_MAX);
+    std.debug.assert(types.SHARED_ROWS_MAX == trunk.SHARED_ROWS_MAX);
+    std.debug.assert(types.DECODE_GROUP_MAX_SLOTS == kernels.DECODE_GROUP_MAX_SLOTS);
+    std.debug.assert(std.mem.eql(c_int, &types.GROUP_BUCKETS, &kernels.GROUP_BUCKETS));
+    std.debug.assert(types.DECODE_ROWS_MAX == kernels.DECODE_ROWS_MAX);
+    std.debug.assert(types.REDUCE_MAX_TOPK == kernels.REDUCE_MAX_TOPK);
+    std.debug.assert(std.mem.eql(f32, &types.SERVED_W12_BANKS, &kernels.SERVED_W12_BANKS));
+    std.debug.assert(std.meta.eql(types.SPEC1_W15, kernels.SPEC1_W15));
+    std.debug.assert(std.meta.eql(types.STD1_W15, kernels.STD1_W15));
+    std.debug.assert(types.GROUP_ARMS.len == kernels.GROUP_ARMS.len);
+    for (types.GROUP_ARMS, kernels.GROUP_ARMS) |a, b| std.debug.assert(std.mem.eql(u8, a, b));
+
+    // Verify every remote method signature in `types.method_sigs` is mirrored in `sigs.Sigs`,
+    // and every exported function in `fns` has a matching entry in `sigs.Sigs` (bidirectional parity).
+    for (std.meta.declarations(types.method_sigs)) |decl_name| {
+        if (!@hasDecl(sigs.Sigs, decl_name)) {
+            @compileError("trellis/exports: types.method_sigs." ++ decl_name ++ " missing from sigs.Sigs");
+        }
+        if (@field(types.method_sigs, decl_name) != @field(sigs.Sigs, decl_name)) {
+            @compileError("trellis/exports: types.method_sigs." ++ decl_name ++ " diverges from sigs.Sigs");
+        }
+    }
+    for (std.meta.declarations(fns)) |decl_name| {
+        if (!@hasDecl(sigs.Sigs, decl_name)) {
+            @compileError("trellis/exports: exported fn '" ++ decl_name ++ "' missing from sigs.Sigs");
+        }
+    }
 }
 
 inline fn asImpl(comptime T: type, p: anytype) T {
@@ -378,9 +410,22 @@ pub const fns = struct {
     pub const trunk_matmulThruBf16Stored = trunk.matmulThruBf16Stored;
     pub const trunk_matmulThruBf16Swiglu = trunk.matmulThruBf16Swiglu;
     pub const trunk_matmulThruBf16With = trunk.matmulThruBf16With;
-    pub fn trunk_sharedProject(s: Stream, x: Arr, sh: types.LinearShared, dec: format.Decode, outs: []Arr, wide: bool) anyerror!bool {
-        return trunk.sharedProject(s, x, types.bitReinterpret(linear.Shared, sh), dec, outs, wide);
-    }
+    pub const trunk_sharedProject = blk: {
+        break :blk struct {
+            fn call(s: Stream, x: Arr, sh: types.LinearShared, dec: format.Decode, outs: []Arr, wide: bool) anyerror!bool {
+                return trunk.sharedProject(s, x, types.bitReinterpret(linear.Shared, sh), dec, outs, wide);
+            }
+        }.call;
+    };
+
+    pub const kernels_gemmGridYx = kernels.gemmGridYx;
+    pub const project_rows_columnRowsGeometry = project_rows_dispatch.columnRowsGeometry;
+    pub const project_rows_countedKernelFits = project_rows_dispatch.countedKernelFits;
+    pub const project_rows_dynRowsFits = project_rows_dispatch.dynRowsFits;
+    pub const project_rows_ropeKernelFits = project_rows_dispatch.ropeKernelFits;
+    pub const rate_groups_foldLaunchCount = rate_groups.foldLaunchCount;
+    pub const rate_groups_foldedCount = rate_groups.foldedCount;
+    pub const rate_groups_routedNaxPrecheck = rate_groups.routedNaxPrecheck;
 };
 
 pub fn exportAll() void {

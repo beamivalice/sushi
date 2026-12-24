@@ -6,8 +6,8 @@
 //! constraints through L5 `request_policy.zig` and L7 `request_ingress.zig`, and drives
 //! streaming through L7 `stream_pump.zig` and L4 `reply_stream.zig`.
 const std = @import("std");
-const chat_mod = @import("chat.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const effort_mod = @import("effort.zig");
 const gemini = @import("gemini.zig");
 const generation_stream = @import("generation_stream.zig");
@@ -18,22 +18,23 @@ const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
-const reply_mod = @import("reply.zig");
-const reply_stream = @import("reply_stream.zig");
+const reply_mod = @import("text_chat.zig").reply;
+const reply_stream = @import("text_chat.zig").reply_stream;
 const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
 const request_ingress = @import("request_ingress.zig");
 const request_media = @import("media_types.zig");
 const request_parse = @import("request_parse.zig");
 const request_policy = @import("request_policy.zig");
-const rp_mod = @import("reasoning_protocol.zig");
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const sampler = @import("sampler.zig");
 const server_state = @import("server_state.zig");
 const stream_pump = @import("stream_pump.zig");
-const think_tags = @import("think_tags.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const tool_calls_mod = @import("tool_calls.zig");
-const tool_syntax = @import("tool_syntax.zig");
+const reply_pump = @import("reply_pump.zig");
+const think_tags = @import("text_chat.zig").think_tags;
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
+const tool_syntax = @import("text_chat.zig").tool_syntax;
 
 const Conn = http_conn.Conn;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -604,7 +605,7 @@ fn handleGeminiStreaming(
     };
     defer sink.deinit();
 
-    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+    var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .none,
         .capture_token_ids = true,
         .capture_delivered_reasoning = true,
@@ -626,7 +627,7 @@ fn handleGeminiStreaming(
 
     if (!pr.client_gone) {
         const thoughts_tokens: u32 = @intCast(
-            generation_stream.reasoningTokens(allocator, job.tok, rs.cfg.reading, rs.cfg.prompt_opened_think, pr.generated_ids.items, rs.delivered_reasoning.items) catch 0,
+            generation_stream.reasoningTokens(allocator, job.tok, rs.cfg().reading, rs.cfg().prompt_opened_think, pr.generated_ids.items, rs.deliveredReasoning()) catch 0,
         );
         try sink.emitFormattedChunk(.{
             .finish_reason = gemini.finishReason(finish_reason),
@@ -775,7 +776,7 @@ const GeminiSink = struct {
 
 const testing = std.testing;
 const scheduler_mod = @import("scheduler/state.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
 
 const GeminiFixture = struct {
     arena: std.heap.ArenaAllocator,

@@ -339,8 +339,8 @@ test "Qwen shared expert folded into the one-bank routed launches is bit exact t
                         gate = try scope.own(try trunk_mod.qmatmulBits(x, w.logit.weight, w.logit.scales, w.logit.biases, 8, 64, .affine, s));
                     } else sh.logit = w.logit;
                     for ([_]?bool{ null, false }) |prep_ov| {
-                        api.fold_gated.down_prep_override = prep_ov;
-                        defer api.fold_gated.down_prep_override = null;
+                        api.fold_gated.downPrepOverridePtr().* = prep_ov;
+                        defer api.fold_gated.downPrepOverridePtr().* = null;
                         const expected_launches: usize = if (prep_ov == null) 4 else 3;
                         const folded_before = api.fold_gated.foldedCount();
                         const launches_before = api.fold_gated.launchCount();
@@ -536,8 +536,8 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
                 } else sh.logit = w.logit;
                 const prep_modes: []const ?bool = if (chain_kind == 0) &.{ null, false } else &.{null};
                 for (prep_modes) |prep_ov| {
-                    api.fold_gated.down_prep_override = prep_ov;
-                    defer api.fold_gated.down_prep_override = null;
+                    api.fold_gated.downPrepOverridePtr().* = prep_ov;
+                    defer api.fold_gated.downPrepOverridePtr().* = null;
                     const dispatches_before = api.kernels.fusedDispatchCount();
                     const expected_dispatches: u32 = if (chain_kind == 0)
                         (if (prep_ov == null) 4 else 3)
@@ -875,9 +875,9 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
         try std.testing.expect(served > 0);
         if (c.trellis_bits == 0 or !api.kernels.gemmNaxOn()) continue;
         // Once the NAX latch is set, a bare layer falls back to pure-SIMD shared_trellis while a stale NAX-bound geo declines.
-        const previous = api.kernels.gemm_nax_failed;
-        defer api.kernels.gemm_nax_failed = previous;
-        api.kernels.gemm_nax_failed = true;
+        const previous = api.kernels.gemmNaxFailedPtr().*;
+        defer api.kernels.gemmNaxFailedPtr().* = previous;
+        api.kernels.gemmNaxFailedPtr().* = true;
         var nax_scope = Ops{ .s = s };
         defer nax_scope.deinit();
         const route = try routing(&nax_scope, rnd, 2, 24);
@@ -909,9 +909,9 @@ test "Qwen shared expert fold: a stored geometry and routed shape save the shape
         const given = try handedLogit(&scope, c, x);
         for ([_]*const MoeMlpWeights{ &layer.bare, &layer.mw }, counts) |mw, *n| {
             for (0..2) |_| {
-                const before = mlx.query_count;
+                const before = mlx.queryCount();
                 _ = try scope.own((try folded(s, x, mw, route.ids, route.scores, layer.dec, layer.trunk_dec, given)) orelse return error.TestExpectedFold);
-                n.* = mlx.query_count - before;
+                n.* = mlx.queryCount() - before;
             }
         }
     }

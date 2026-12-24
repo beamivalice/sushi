@@ -48,7 +48,7 @@ trap 'rm -f "$LOG" "$LOG".*' EXIT
 
 # Arches whose template refuses thinking off use low effort.
 NOTHINK='"enable_thinking":false'
-case "${SUSHI_ARCH:-}" in step5_vl | mistral5) NOTHINK='"reasoning_effort":"low"' ;; esac
+case "${SUSHI_ARCH:-}" in mistral5) NOTHINK='"reasoning_effort":"low"' ;; esac
 MODEL_ID="$(curl -s "$BASE/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')"
 # A prompt whose only stable continuation is the same short cycle: the
 # period-1..8 tier convicts it within ~130 tokens, so the whole script is fast.

@@ -1,6 +1,9 @@
 //! The STQ/EXL3 encoder behind `bento`. Imports `sushi_trellis` for the codebooks and decoders.
 const std = @import("std");
 const host = @import("tensor_host");
+pub const unit_split = if (@hasDecl(host, "unit_split")) host.unit_split else struct {
+    pub const units_enabled: bool = false;
+};
 const cli_mod = @import("cli.zig");
 const sink_mod = @import("core/sink.zig");
 const qwen4_exports = @import("arch/qwen4_exports.zig");
@@ -78,21 +81,6 @@ const LocalBackends = struct {
         }
     };
 
-    pub const step5 = struct {
-        pub fn run(
-            allocator: std.mem.Allocator,
-            io: std.Io,
-            opts: @import("arch/step5_types.zig").Options,
-            sink: ?@import("arch/step5_types.zig").Sink,
-        ) anyerror!@import("arch/step5_types.zig").Summary {
-            if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
-                var adapter = sink_mod.Adapter{};
-                return @import("arch/step5_exports.zig").fns.run(allocator, io, opts, adapter.bind(sink));
-            }
-            return error.ArchitectureNotConvertible;
-        }
-    };
-
     pub const mistral5 = mistral5_exports.fns;
 
     pub fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
@@ -143,7 +131,6 @@ pub const quantize = @import("codecs/quantize.zig");
 pub const spec1_kernel = @import("codecs/spec1_kernel.zig");
 pub const stq_tensor = @import("codecs/stq_tensor.zig");
 pub const target = @import("codecs/target.zig");
-pub const vision_affine = @import("codecs/vision_affine.zig");
 
 // Layer 2: pipeline/
 pub const convert = @import("pipeline/convert.zig");
@@ -164,7 +151,6 @@ pub const trunk_stq = @import("arch/qwen4_trunk_stq.zig");
 pub const dsv41 = @import("arch/dsv41.zig");
 pub const dsv41_dspark_fold = @import("arch/dsv41_dspark_fold.zig");
 pub const dsv41_loop_fold = @import("arch/dsv41_loop_fold.zig");
-pub const step5 = @import("arch/step5.zig");
 pub const mistral5_lossless_pack = @import("arch/mistral5_lossless_pack.zig");
 pub const mistral5_stq_plan = @import("arch/mistral5_stq_plan.zig");
 pub const mistral5_stq_pack = @import("arch/mistral5_stq_pack.zig");
@@ -205,7 +191,6 @@ test {
     _ = dsv41_dspark_fold;
     _ = dsv41_loop_fold;
     _ = qwen4_loop_fold;
-    if (comptime !@hasDecl(@import("tensor_host"), "has_step5") or @import("tensor_host").has_step5) _ = step5;
     _ = encode;
     _ = fisher;
     _ = hessians;
@@ -230,7 +215,6 @@ test {
     _ = target;
     _ = pool;
     _ = trunk;
-    _ = vision_affine;
     _ = trunk_stq;
     _ = stq_driver;
     _ = stq_tensor;

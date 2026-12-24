@@ -2,7 +2,7 @@
 //! Images only, no M-RoPE. The rows are spliced inside the model's own pass.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
@@ -18,7 +18,8 @@ pub const scratchBytes = dsv41_vision.encodeScratchBytes;
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
     const c = dsv41_config.ofPtr(config) orelse return null;
     if (c.vision == null) return null;
-    return @import("dsv41_encode_plan.zig").mediaBytes(c.dim, rows) +| input_bytes;
+    const raw = std.mem.alignForward(u64, @max(@as(u64, rows) * c.dim * 2, 1), std.heap.page_size_min);
+    return raw +| input_bytes;
 }
 
 pub fn claims(config: *const model.ModelConfig) bool {
@@ -74,5 +75,6 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
 }
 
 pub fn testConfig() model.ModelConfig {
-    return model_parse.parseConfigFromJson(std.testing.allocator, @import("dsv41_config.zig").release_config) catch unreachable;
+    const a = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
+    return model_parse.parseConfigFromJson(a, @import("dsv41_config.zig").release_config) catch unreachable;
 }

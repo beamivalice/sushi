@@ -201,11 +201,11 @@ pub const Table = struct {
     }
 
     pub fn rowBytes(self: *const Table) u32 {
-        return self.w_row + self.sdim;
+        return self.w_row;
     }
 
     pub fn tableBytes(self: *const Table) u64 {
-        return self.rows *| @as(u64, self.rowBytes());
+        return self.rows *| @as(u64, self.w_row) +| self.rows *| @as(u64, self.sdim);
     }
 
     pub inline fn isMapped(self: *const Table) bool {

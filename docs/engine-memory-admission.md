@@ -6,7 +6,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [bill_redesign](bill_redes
 
 ## Where the bills live
 
-Static-bill Cooler loads (`dsv41`, `qwen4`, `step5`) serve on **Sushi Cooler's exact static ledger** (`src/billing/static_bill.zig`, `src/billing/ledger.zig`, `src/billing/ledger_plan.zig`) backed by unified D97 measured arenas (`src/tensor/plan/`, see [bill_redesign](bill_redesign.md)). Off-ledger loads (`mistral5` Cooler-only pending D97 wiring) route through `src/billing/ledger_plan.zig` and `src/billing/policy.zig`.
+Static-bill Cooler loads (`dsv41`, `qwen4`) serve on **Sushi Cooler's exact static ledger** (`src/billing/static_bill.zig`, `src/billing/ledger.zig`, `src/billing/ledger_plan.zig`) backed by unified D97 measured arenas (`src/tensor/plan/`, see [bill_redesign](bill_redesign.md)). Off-ledger loads (`mistral5` Cooler-only pending D97 wiring) route through `src/billing/ledger_plan.zig` and `src/billing/policy.zig`.
 
 `src/billing/` forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (zero upward/peer/arch imports, zero legacy bridge imports, and `root.zig` carries zero forwarder shims). All leaves run in `zig build test-host`:
 
@@ -25,7 +25,7 @@ Supporting modules:
 - `src/gpu_mem.zig`: live Metal/Cooler counters (panics on `host_tier` so host tests never touch the GPU).
 - `src/memory_bill.zig` & `src/arch/memory_bill.zig`: offline `sushi memory-bill <pack>` dry-load breakdown (host-tier).
 - `src/model_load/streaming.zig` & `src/model_load/cooler_lifecycle.zig`: load-time streaming planner, preflight settling, `LoadTransaction`, ledger open/seal, and donor-cede execution.
-- Per-arch bills: `src/dsv41/dsv41_bill.zig`, `src/qwen4/qwen4_bill.zig`, `src/step5/step5_bill.zig`, `src/mistral5/mistral5_bill.zig`.
+- Per-arch bills: `src/dsv41/dsv41_bill.zig`, `src/qwen4/qwen4_bill.zig`, `src/mistral5/mistral5_bill.zig`.
 
 `--log-level debug` prints per-term bills (`[ledger] model bill ...` on static-bill loads, `[bill] prefill ...` on off-ledger loads).
 
@@ -81,7 +81,7 @@ Supporting modules:
 ### Static-bill chunk selection (`src/billing/ledger_plan.zig`)
 
 - Static-bill loads fix their prefill chunk **once at load** on `settings_resolve.static_chunk_rungs`: **`16384, 8192, 4096, 2048, 1024, 512`** (`--prefill-chunk` is removed; `--prefill-chunk-max` and `--prefill-chunk-min` bound the search and refuse non-rung values or `min > max`).
-- Default max (`settings_resolve.defaultChunkMaxForMem`): arch's `static_chunk_default` (`4096` on `qwen4`, `step5`; `2048` on `dsv41`, widened to `8192` via `dsv41_bill.ledgerWideChunkMax`), widening up to `min(static_chunk_max, prefillStartWidth)` on `>= 384 GiB` hosts.
+- Default max (`settings_resolve.defaultChunkMaxForMem`): arch's `static_chunk_default` (`4096` on `qwen4`; `2048` on `dsv41`, widened to `8192` via `dsv41_bill.ledgerWideChunkMax`), widening up to `min(static_chunk_max, prefillStartWidth)` on `>= 384 GiB` hosts.
 - `chooseLedgerPrefillChunk`:
   - Probes `b.max` first when it differs from `b.min` to skip redundant `b.min` probes on roomy hosts.
   - Explicit/pinned context (`ctx.source != .auto`) sizes beside `max(1, max_concurrent) * terms.at(ctx)` (falling back to `b.min` if 1 request fits but fewer than `max_concurrent` fit).
@@ -101,7 +101,7 @@ Supporting modules:
 - **SSD-first default**: RAM retention is off by default (`--prefix-cache-mem` enables it) and SSD tier is on (`--prefix-cache-disk`, default sized for `default_disk_sizing_entries = 32` entries at pinned context via `disk_placement.resolveDiskBudget`).
 - On static-ledger loads, `prefixCacheMemForLoad` leaves `--prefix-cache-mem` unclamped (as `ssd_idle_mem` under SSD-first), because parked RAM entries sit on the ledger's `.parked` line and admission evicts them as needed.
 - **Writer permit**: `kv_disk_writer.permitForRam = clamp(total_ram / 128, 128 MiB, 1 GiB)`; pageable host bytes outside the GPU ceiling, not billed by GPU admission.
-- **Held off-grid restore points** (`policy.heldPointsBill`): on archs with `holds_off_grid_points` (Qwen4 SSD-first), `max_concurrent * HELD_POINTS_PER_REQUEST + 1` points are billed on the static ledger's `.host` line (`0` on `dsv41`, `step5`).
+- **Held off-grid restore points** (`policy.heldPointsBill`): on archs with `holds_off_grid_points` (Qwen4 SSD-first), `max_concurrent * HELD_POINTS_PER_REQUEST + 1` points are billed on the static ledger's `.host` line (`0` on `dsv41`).
 
 <a id="bill-net"></a>
 ### Request bill net, phases, and regrow
@@ -124,7 +124,7 @@ Supporting modules:
 
 ## The ledger: a load on the static bill
 
-Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills_ledger.ledgerArch(config)` — currently `dsv41`, `qwen4`, and `step5`). Offline tools (`sushi kld`, `sushi memory-bill`, single-prompt runs) do not open a serving ledger.
+Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills_ledger.ledgerArch(config)` — currently `dsv41` and `qwen4`). Offline tools (`sushi kld`, `sushi memory-bill`, single-prompt runs) do not open a serving ledger.
 
 ### Open, chunk, and seal (`src/billing/static_bill.zig`, `src/model_load/cooler_lifecycle.zig`)
 
