@@ -990,7 +990,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
             .accepteds = tc.accepteds,
         }, reach, .zeros, .zeros);
         defer got.deinit();
-        try testing.expectEqual(@as(u32, 0), dsv41_plan.last_prep_deaths_for_test);
+        try testing.expectEqual(@as(u32, 0), dsv41_plan.lastPrepDeathsForTestPtr().*);
         try testing.expectEqual(@as(usize, 1), got.traces.len);
 
         var ref = try recordFinishVerifyJoinedViaExtendRows(m, testing.allocator, tc.groups, tc.accepteds, tc.n, reach);
@@ -1015,7 +1015,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
             .verify = true,
         }, reach, .zeros, .zeros);
         defer got.deinit();
-        try testing.expectEqual(@as(u32, 0), dsv41_plan.last_prep_deaths_for_test);
+        try testing.expectEqual(@as(u32, 0), dsv41_plan.lastPrepDeathsForTestPtr().*);
         try testing.expectEqual(@as(usize, 1), got.traces.len);
 
         var ref = try recordFinishVerifyViaVerify(m, testing.allocator, tc.rows, tc.keep, tc.n, reach);

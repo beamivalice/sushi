@@ -183,7 +183,40 @@ const KvLayerCheck = struct {
     v_dim: ?c_int = null,
     k_sc_dt: ?mlx.mlx_dtype = null,
     v_sc_dt: ?mlx.mlx_dtype = null,
+    row_marker: bool = false,
 };
+
+fn isRowMarkerTensor(allow_row_markers: bool, li: usize, shape0: c_int, shape1: c_int, width: c_int, dtype: mlx.mlx_dtype) bool {
+    return allow_row_markers and li == 0 and dtype == .uint8 and shape0 == 1 and shape1 == 1 and width == 1;
+}
+
+/// Validates a KV chunk tensor's dtype and width, allowing the legacy DSv4.1 layer-0 `[1, 1, n, 1]` `.uint8`
+/// row-marker sentinel (`dsv41_prefix.markRows`) strictly when `allow_row_markers` is set (SSM checkpoint entry),
+/// uniformly across all layer-0 `kinds`, and with no `li > 0` layers present.
+fn validateKvChunkTensorLayout(
+    quant: kv_quant.KVQuantConfig,
+    allow_row_markers: bool,
+    li: usize,
+    ki: usize,
+    shape0: c_int,
+    shape1: c_int,
+    dtype: mlx.mlx_dtype,
+    width: c_int,
+    chk: *KvLayerCheck,
+    marker_only_layer0: *bool,
+) bool {
+    if (width <= 0) return false;
+    if (li > 0 and marker_only_layer0.*) return false;
+    if (ki == 0 and isRowMarkerTensor(allow_row_markers, li, shape0, shape1, width, dtype)) {
+        chk.row_marker = true;
+        marker_only_layer0.* = true;
+        return true;
+    }
+    if (chk.row_marker) {
+        return isRowMarkerTensor(allow_row_markers, li, shape0, shape1, width, dtype);
+    }
+    return validateKvTensorLayout(quant, ki, dtype, width, chk);
+}
 
 /// Validates a restored KV tensor's dtype and last-axis width against `quant`.
 /// Tracks unpacked head dimensions and affine scale dtypes per layer so scales/biases match.
@@ -480,6 +513,7 @@ fn applyKvChunkToBuffers(
     limit: u32,
     n_layers: usize,
     quant: kv_quant.KVQuantConfig,
+    allow_row_markers: bool,
     kinds: []const []const u8,
     dsts: []mlx_pages.InPlace,
     present: []bool,
@@ -489,6 +523,7 @@ fn applyKvChunkToBuffers(
     defer _ = mlx.mlx_vector_array_free(chunk_arrays);
 
     var key_buf: [32]u8 = undefined;
+    var marker_only_layer0 = false;
     for (0..n_layers) |li| {
         const rows_held: c_int = if (chunk_i == 0) @intCast(try restoredRowsFromChunk(loaded, li, kinds, limit, s)) else 0;
         var chk: KvLayerCheck = .{};
@@ -511,7 +546,7 @@ fn applyKvChunkToBuffers(
             // Slice down to the committed range; never trust the file.
             const shape = mlx.getShape(arr);
             if (shape.len != 4 or shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0 or shape[3] <= 0) return error.DiskCacheCorruptChunk;
-            if (!validateKvTensorLayout(quant, ki, mlx.mlx_array_dtype(arr), shape[3], &chk)) return error.DiskCacheCorruptChunk;
+            if (!validateKvChunkTensorLayout(quant, allow_row_markers, li, ki, shape[0], shape[1], mlx.mlx_array_dtype(arr), shape[3], &chk, &marker_only_layer0)) return error.DiskCacheCorruptChunk;
             const have: u64 = @intCast(shape[2]);
             if (have < need) return error.DiskCacheCorruptChunk;
             if (have > need) {
@@ -1027,6 +1062,7 @@ fn tryParallelRestoreKv(
     allow_empty_chunks: bool,
     n_layers: usize,
     quant: kv_quant.KVQuantConfig,
+    allow_row_markers: bool,
     kinds: []const []const u8,
     dsts: []mlx_pages.InPlace,
     present: []bool,
@@ -1133,6 +1169,7 @@ fn tryParallelRestoreKv(
         pins[ci_usize].by_key = by_key;
 
         // Validate layer presence, 4D shapes, dtypes, bounds, and block layouts across all chunks.
+        var marker_only_layer0 = false;
         for (0..n_layers) |li| {
             var chk: KvLayerCheck = .{};
             for (kinds, 0..) |kind, ki| {
@@ -1151,7 +1188,7 @@ fn tryParallelRestoreKv(
                 if (pe.shape.len != 4 or pe.shape[0] <= 0 or pe.shape[1] <= 0 or pe.shape[2] <= 0 or pe.shape[3] <= 0) {
                     return error.DiskCacheCorruptChunk;
                 }
-                if (!validateKvTensorLayout(quant, ki, pe.dtype, @intCast(pe.shape[3]), &chk)) {
+                if (!validateKvChunkTensorLayout(quant, allow_row_markers, li, ki, pe.shape[0], pe.shape[1], pe.dtype, pe.shape[3], &chk, &marker_only_layer0)) {
                     return error.DiskCacheCorruptChunk;
                 }
                 if (pe.shape[0] != 1) return .fallback_sequential;
@@ -2182,6 +2219,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer self.allocator.free(present);
             @memset(present, false);
 
+            const allow_row_markers = e.ssm_positions.len > 0;
             // Two-phase parallel header-prescan direct-pread wave for multi-chunk restores (`O_NOFOLLOW`, `F_NOCACHE=1`,
             // `F_RDAHEAD=0`, peak 1 open FD in Phase 1, up to `min(n_chunks, 8)` workers in Phase 2). Falls back cleanly
             // to sequential `self.fs.loadTensors` for single-chunk restores, unsupported layouts, or exhausted FDs.
@@ -2200,6 +2238,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                     allow_empty_chunks,
                     n_layers,
                     quant,
+                    allow_row_markers,
                     kinds,
                     dsts,
                     present,
@@ -2229,7 +2268,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 defer self.allocator.free(path);
                 var loaded = try self.fs.loadTensors(path, cpu);
                 defer loaded.deinit();
-                try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, quant, kinds, dsts, present, s);
+                try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, quant, allow_row_markers, kinds, dsts, present, s);
                 if (chunk_i == 0 and !allow_empty_chunks and n_layers > 0) {
                     const any_present = for (present) |p| {
                         if (p) break true;

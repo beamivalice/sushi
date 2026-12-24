@@ -2617,3 +2617,142 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         try testing.expectEqual(rej_dir + 1, kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic));
     }
 }
+
+test "kv_disk_restore: layer-0 uint8 row markers require SSM checkpoints and reject malformed or multi-layer mixing" {
+    try mlx.requireGpu();
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const safetensors = @import("safetensors.zig");
+    const restore_mod = @import("kv_disk_restore.zig");
+    const mlx_pages = @import("tensor_pages.zig");
+
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*tk, i| tk.* = @intCast(50 + i);
+
+    const buildMarkerCache = struct {
+        fn make(n_layers: u32, quant: kv_quant.KVQuantConfig, stream: mlx.mlx_stream) !KVCache {
+            var cache = try KVCache.initWithConfig(testing.allocator, n_layers, quant);
+            errdefer cache.deinit();
+            const e = &cache.entries[0];
+            const slots = if (quant.scheme == .sym_i8)
+                [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases }
+            else
+                [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
+            for (slots[0..quant.bufferCount()]) |slot| {
+                const zeros = blk: {
+                    var z = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(z);
+                    try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 1, 1, 512, 1 }, 4, .uint8, stream));
+                    break :blk z;
+                };
+                slot.* = mlx_pages.InPlace.adopt(zeros, .paged);
+                try mlx.check(mlx.mlx_array_eval(slot.array));
+            }
+            e.offset = 512;
+            e.initialized = true;
+            cache.step = 512;
+            return cache;
+        }
+    }.make;
+
+    // 1. Uniform layer-0 [1,1,n,1] uint8 row markers succeed ONLY when SSM checkpoints exist, across dense/sym_i8/affine,
+    //    in both sequential and parallel restore, and fail with DiskCacheCorruptChunk without SSM checkpoints.
+    for ([_]kv_quant.KVQuantConfig{ kv_quant.KVQuantConfig.dense, kv_quant.KVQuantConfig.symI8(), kv_quant.KVQuantConfig.affine(4) }) |quant| {
+        for ([_]bool{ true, false }) |has_ssm| {
+            for ([_]bool{ true, false }) |force_seq| {
+                var tmp = testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
+                var buf: [512]u8 = undefined;
+                const base = try tmpRoot(&tmp, io, &buf);
+                var tier = try DiskTier.init(testing.allocator, io, base, "row-markers", 0, 128);
+                defer tier.deinit();
+
+                var cache = try buildMarkerCache(2, quant, s);
+                defer cache.deinit();
+                var ssm_src = buildHybridEntries(s, 1.0, 2.0);
+                defer freeHybridEntries(&ssm_src);
+                var cps = [1]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &ssm_src, 512, s)};
+                defer cps[0].deinit(testing.allocator);
+
+                _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, if (has_ssm) &cps else null, s);
+                try testing.expectEqual(@as(usize, 1), tier.entryCount());
+
+                const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
+                defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
+
+                var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                defer dst.deinit();
+                if (has_ssm) {
+                    try tier.restorePrefixInto(&dst, 0, 512, s);
+                    try testing.expectEqual(@as(usize, 512), dst.step);
+                    try testing.expect(dst.entries[0].initialized);
+                    try testing.expect(!dst.entries[1].initialized);
+                } else {
+                    try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&dst, 0, 512, s));
+                    try testing.expectEqual(@as(usize, 0), dst.step);
+                }
+            }
+        }
+    }
+
+    // 2. Malformed marker chunks (bad width=2, mixed dtype on l0, or real l1 layer alongside l0 marker) must be rejected
+    //    even when SSM checkpoints are present, in both sequential and parallel paths.
+    const quant = kv_quant.KVQuantConfig.dense;
+    for ([_]enum { bad_width, mixed_l0, multi_layer }{ .bad_width, .mixed_l0, .multi_layer }) |case| {
+        for ([_]bool{ true, false }) |force_seq| {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            var buf: [512]u8 = undefined;
+            const base = try tmpRoot(&tmp, io, &buf);
+            var tier = try DiskTier.init(testing.allocator, io, base, "row-markers-bad", 0, 128);
+            defer tier.deinit();
+
+            var cache = try buildMarkerCache(2, quant, s);
+            defer cache.deinit();
+            var ssm_src = buildHybridEntries(s, 1.0, 2.0);
+            defer freeHybridEntries(&ssm_src);
+            var cps = [1]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &ssm_src, 512, s)};
+            defer cps[0].deinit(testing.allocator);
+            _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s);
+            const id = tier.entries.items[0].id;
+
+            const u8_1 = try testing.allocator.alloc(u8, 128);
+            defer testing.allocator.free(u8_1);
+            @memset(u8_1, 0);
+            const u8_2 = try testing.allocator.alloc(u8, 256);
+            defer testing.allocator.free(u8_2);
+            @memset(u8_2, 0);
+            const f32_1 = try testing.allocator.alloc(f32, 128);
+            defer testing.allocator.free(f32_1);
+            @memset(f32_1, 0);
+
+            const m1 = try mlx.newData(u8_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .uint8);
+            defer _ = mlx.mlx_array_free(m1);
+            const m2 = try mlx.newData(u8_2.ptr, &[_]c_int{ 1, 1, 128, 2 }, .uint8);
+            defer _ = mlx.mlx_array_free(m2);
+            const f1 = try mlx.newData(f32_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .float32);
+            defer _ = mlx.mlx_array_free(f1);
+
+            const entries_slice: []const safetensors.Tensor = switch (case) {
+                .bad_width => &.{ .{ .key = "l0.k", .arr = m2 }, .{ .key = "l0.v", .arr = m2 } },
+                .mixed_l0 => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = f1 } },
+                .multi_layer => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l1.k", .arr = f1 }, .{ .key = "l1.v", .arr = f1 } },
+            };
+            const st = try safetensors.serialize(testing.allocator, entries_slice, &.{}, s);
+            defer testing.allocator.free(st);
+            for (0..4) |ci| {
+                const c_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, id, ci });
+                defer testing.allocator.free(c_path);
+                tier.fs.deleteFile(c_path);
+                _ = try tier.fs.saveSafetensorsBytesNow(c_path, st, .kv);
+            }
+
+            const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
+            defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
+            var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+            defer dst.deinit();
+            try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&dst, 0, 512, s));
+            try testing.expectEqual(@as(usize, 0), dst.step);
+        }
+    }
+}

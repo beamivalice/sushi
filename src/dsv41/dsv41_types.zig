@@ -90,6 +90,23 @@ pub const HcExpandMode = enum { chain, tf32, fp32 };
 pub const ReadSite = enum { settle, settle_last, picks_sync, engram, state, head };
 const read_sites = std.enums.values(ReadSite).len;
 
+pub const RoutePicks = [cfg_mod.max_layers]A;
+pub const ProjectionForTest = struct { cap: u64 = 0, inter: u32 = 0 };
+
+pub const DrainFault = enum(u8) {
+    out_of_memory,
+    dsv41_test_drain_fault,
+    adaptive_test_drain,
+
+    pub fn toError(self: DrainFault) anyerror {
+        return switch (self) {
+            .out_of_memory => error.OutOfMemory,
+            .dsv41_test_drain_fault => error.Dsv41TestDrainFault,
+            .adaptive_test_drain => error.AdaptiveTestDrain,
+        };
+    }
+};
+
 pub const WeightsSharedState = struct {
     exact_matmul: bool = false,
     width_probe: ?*Trace = null,
@@ -101,6 +118,12 @@ pub const WeightsSharedState = struct {
     read_total: [read_sites]u64 = @splat(0),
     settle_site: ReadSite = .settle,
     index_arrays_built: std.atomic.Value(usize) = .init(0),
+    // Cross-unit test seams (0 bytes in production `-Dunits=true` builds where `test_seams == false`).
+    route_picks_for_test: if (build_options.test_seams) ?*RoutePicks else void = if (build_options.test_seams) null else {},
+    layer_inputs_for_test: if (build_options.test_seams) ?*[cfg_mod.max_layers]usize else void = if (build_options.test_seams) null else {},
+    split_every_layer: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {},
+    dry_greedy_heads_for_test: if (build_options.test_seams) usize else void = if (build_options.test_seams) 0 else {},
+    projection_for_test: if (build_options.test_seams) ProjectionForTest else void = if (build_options.test_seams) .{} else {},
 };
 pub const weights_state_cell = shared_cell.SharedOwned(.dsv41_forward, WeightsSharedState, "dsv41_weights_state", .{});
 pub inline fn weightsShared() *WeightsSharedState {
@@ -1477,7 +1500,7 @@ pub const PipeCtx = struct {
     s: S,
     pipe: *Inflight,
     pipe_depth: usize,
-    drain_fault: if (build_options.test_seams) *?anyerror else void,
+    drain_fault: if (build_options.test_seams) *?DrainFault else void,
 };
 
 pub const SpecGate = struct {
@@ -2049,7 +2072,7 @@ pub const Model = struct {
     dec_state: ?State = null,
     bound: ?*Request = null,
     lessee: ?*const Request = null,
-    drain_fault: if (build_options.test_seams) ?anyerror else void = if (build_options.test_seams) null else {},
+    drain_fault: if (build_options.test_seams) ?DrainFault else void = if (build_options.test_seams) null else {},
     trace: ?*Trace = null,
     tap: ?Tap = null,
     fused: bool = true,
@@ -2859,11 +2882,23 @@ pub fn nextCoveringTotal(cur: usize, limit: usize) usize {
     return @min(((cur / 32) + 1) * 32, limit);
 }
 
+pub const PlanPhase = enum {
+    forward,
+    joined,
+    draft,
+    draft_batch,
+    finish_verify,
+    finish_verify_joined,
+    wide,
+};
+
 /// Plan test counters and test-seam flags owned by `dsv41_kld_aux.o` (`dsv41_plan.zig`).
 pub const PlanSharedState = struct {
     group_wide_ticks_for_test: usize = 0,
     group_plan_ticks_for_test: usize = 0,
     force_alias_for_test: bool = false,
+    last_prep_deaths_for_test: if (build_options.test_seams) u32 else void = if (build_options.test_seams) 0 else {},
+    sharded_probes_for_test: if (build_options.test_seams) [std.enums.values(PlanPhase).len]usize else void = if (build_options.test_seams) @splat(0) else {},
 };
 pub const plan_state_cell = shared_cell.SharedOwned(.dsv41_kld_aux, PlanSharedState, "dsv41_plan_state", .{});
 pub const envelope_arch = "dsv41-halves-v4";

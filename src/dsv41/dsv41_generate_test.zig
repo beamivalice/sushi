@@ -3246,8 +3246,8 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
             var batch_picks: dsv.RoutePicks = @splat(.{ .ctx = null });
             defer for (&batch_picks) |*x| dsv41_weights.freeHandle(x);
             if (wide) {
-                dsv.route_picks_for_test = &batch_picks;
-                defer dsv.route_picks_for_test = null;
+                dsv.routePicksForTestPtr().* = &batch_picks;
+                defer dsv.routePicksForTestPtr().* = null;
                 const rows = try dsv41_serving.forwardRows(&fx.xfm, ordered[0..n]);
                 defer _ = mlx.mlx_array_free(rows);
                 var reference: std.ArrayList(u8) = .empty;
@@ -3262,8 +3262,8 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
             for (0..n) |i| {
                 var solo_picks: dsv.RoutePicks = @splat(.{ .ctx = null });
                 defer for (&solo_picks) |*x| dsv41_weights.freeHandle(x);
-                if (wide) dsv.route_picks_for_test = &solo_picks;
-                defer dsv.route_picks_for_test = null;
+                if (wide) dsv.routePicksForTestPtr().* = &solo_picks;
+                defer dsv.routePicksForTestPtr().* = null;
                 const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
                 defer _ = mlx.mlx_array_free(one);
                 var want: std.ArrayList(u8) = .empty;
@@ -3572,8 +3572,8 @@ test "dsv41 engine: a joined decode forward copies a request's rows out only at 
     };
     // Count the request-local work directly. Adjacent slice joins can be views and the HC pre stays joined.
     var inputs: [dsv41_config.max_layers]usize = @splat(0);
-    dsv41_model.layer_inputs_for_test = &inputs;
-    defer dsv41_model.layer_inputs_for_test = null;
+    dsv41_model.layerInputsForTestPtr().* = &inputs;
+    defer dsv41_model.layerInputsForTestPtr().* = null;
     const route_spec = m.route_spec;
     m.route_spec = false;
     defer m.route_spec = route_spec;
@@ -3581,8 +3581,8 @@ test "dsv41 engine: a joined decode forward copies a request's rows out only at 
     core.testPtrs().kernel_prof_hook.* = true;
     defer core.testPtrs().kernel_prof_hook.* = hook;
     const every = blk: {
-        dsv41_forward.split_every_layer = true;
-        defer dsv41_forward.split_every_layer = false;
+        dsv41_forward.splitEveryLayerPtr().* = true;
+        defer dsv41_forward.splitEveryLayerPtr().* = false;
         break :blk try Joined.copies(fx, &control, &next);
     };
     for (inputs[0..m.cfg.layers]) |calls| try testing.expectEqual(@as(usize, n), calls);
@@ -6287,7 +6287,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     ctx = fx.xfm.defaultCtx();
     dsv41_state.ctxOf(&ctx).request = &r;
     ctx.cache.step = 12;
-    m.drain_fault = error.Dsv41TestDrainFault;
+    m.drain_fault = .dsv41_test_drain_fault;
     defer m.drain_fault = null;
     try expectError(error.Dsv41TestDrainFault, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     m.drain_fault = null;
@@ -6897,8 +6897,8 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         }
         const saved_size = tp.shared().planned_size;
         const full_inter = m.cfg.moe_inter;
-        const greedy_heads = dsv.dry_greedy_heads_for_test;
-        const previous = plans.sharded_probes_for_test;
+        const greedy_heads = dsv.dryGreedyHeadsForTestPtr().*;
+        const previous = plans.shardedProbesForTestPtr().*;
         const p = try plans.record(m, m.gpa, reach, 0, joined_rows);
         m.recorded = p;
         const wide = try plans.regionAt(m, p, 18);
@@ -6908,8 +6908,8 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             try testing.expectEqual(m.cfg.vocab, m.vocab_hi - m.vocab_lo);
             try testing.expectEqual(p.narrow, p.narrow.max(single_n));
             try testing.expectEqual(wide, wide.max(single_w));
-            try testing.expect(dsv.dry_greedy_heads_for_test > greedy_heads);
-            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
+            try testing.expect(dsv.dryGreedyHeadsForTestPtr().* > greedy_heads);
+            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.shardedProbesForTestPtr().*[@intFromEnum(phase)] > previous[@intFromEnum(phase)]);
         }
         m.recorded = null;
         m.plans = p;
@@ -6953,9 +6953,10 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 tp.shared().size = old_size;
                 tp.shared().rank = old_rank;
             }
-            // Warm all three greedy-head PSOs before pool refusal / seal, then verify 0 late compiles.
+            // Warm all three greedy-head PSOs before pool refusal / seal, then verify masked greedy verify
+            // compiles 0 new PSOs after unmasked verify has warmed the test's skipped trunk PSOs
+            // (`fx.prepare` sets `test_skip_warm = true`, matching `dsv41_serving.zig`).
             try dsv41_warm.warmOwnGreedyHead(m);
-            const pso_after_warm = core.testPtrs().pipelines.*;
             const gate = core.poolGate();
             try core.closePool(.refuse);
             defer core.closePool(gate) catch {};
@@ -7007,7 +7008,9 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 vcache.step = plain.position();
 
                 // 2. Masked greedy verify suppressing `unmasked_top0` returns [L] uint32 with 0 late PSOs
-                //    and never picks the suppressed token id.
+                //    and never picks the suppressed token id (`warmOwnGreedyHead` already warmed
+                //    `dsv41_local_argmax_masked` before pool refusal).
+                const pso_before_masked = core.testPtrs().pipelines.*;
                 const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
                 defer testing.allocator.free(mask_buf);
                 @memset(mask_buf, false);
@@ -7028,7 +7031,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 try mlx.check(mlx.mlx_array_eval(mpick));
                 try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
                 try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
-                try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
+                try testing.expectEqual(pso_before_masked, core.testPtrs().pipelines.*);
                 const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
                 for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
                 try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
@@ -7062,8 +7065,8 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             const sharded_cap = bill.forwardCapWith(&m.cfg, dsv41_config.verify_rows, step + 1, true);
             var local = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
             defer local.deinit();
-            try testing.expectEqual(full_inter / 2, dsv41_serving.projection_for_test.inter);
-            try testing.expectEqual(sharded_cap, dsv41_serving.projection_for_test.cap);
+            try testing.expectEqual(full_inter / 2, dsv41_serving.projectionForTestPtr().inter);
+            try testing.expectEqual(sharded_cap, dsv41_serving.projectionForTestPtr().cap);
             try Peak.check(draft_base, sharded_cap);
         }
         const base = Peak.begin();

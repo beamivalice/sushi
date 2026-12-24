@@ -34,15 +34,7 @@ const Model = dsv41_model.Model;
 const Want = dsv41_weights.Want;
 const Heads = dsv41_forward.Heads;
 
-pub const Phase = enum {
-    forward,
-    joined,
-    draft,
-    draft_batch,
-    finish_verify,
-    finish_verify_joined,
-    wide,
-};
+pub const Phase = @import("dsv41_types.zig").PlanPhase;
 
 pub const Probe = struct {
     phase: Phase = .forward,
@@ -236,7 +228,10 @@ fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, se
 }
 
 /// Tests: transient tensor frees (`prep_rec.deaths`) recorded during `recordOnePass`'s setup pass.
-pub var last_prep_deaths_for_test: u32 = 0;
+pub inline fn lastPrepDeathsForTestPtr() *u32 {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &shared().last_prep_deaths_for_test;
+}
 
 pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids) !Passes {
     return recordPassesCached(m, gpa, probe, reach, fill, ids_kind, null);
@@ -681,14 +676,14 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         };
         if (opts.cache) |cache| {
             try cache.prep_stage.recordOne(&prep_driver, .zeros, &ps, prepProbePass);
-            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
+            if (comptime @import("build_options").test_seams) shared().last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
         } else {
             var prep_rec = plan.Recorder.begin(gpa);
             defer prep_rec.deinit();
             try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
             defer core.endRecording() catch {};
             try prepProbePass(&ps);
-            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = prep_rec.deaths;
+            if (comptime @import("build_options").test_seams) shared().last_prep_deaths_for_test = prep_rec.deaths;
         }
     }
 
@@ -849,7 +844,10 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
     return max_p0 - (rem + 1);
 }
 
-pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
+pub inline fn shardedProbesForTestPtr() *[std.enums.values(Phase).len]usize {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &shared().sharded_probes_for_test;
+}
 
 threadlocal var narrow_cache_tls: ?*DryStateCache = null;
 
@@ -860,7 +858,9 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
-    if (@import("build_options").test_seams and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
+    if (comptime @import("build_options").test_seams) if (m.adaptive_tp and tp.shared().planned_size > 1) {
+        shared().sharded_probes_for_test[@intFromEnum(probe.phase)] += 1;
+    };
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
