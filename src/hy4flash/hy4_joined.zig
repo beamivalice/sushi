@@ -60,7 +60,7 @@ fn engramRowsJoined(self: *Model, segs: []const Seg, pf_ids_out: *?[]u32) !?Engr
     return .{ .ids = out, .live = live };
 }
 
-fn attendLatentSingleRow(
+noinline fn attendLatentSingleRow(
     self: *Model,
     o: *Ops,
     l: usize,
@@ -410,7 +410,7 @@ fn engramRowsJoinedGroups(self: *Model, groups: []const Group, total: usize, pf_
     return .{ .ids = out, .live = live };
 }
 
-fn attendLatentGroup(
+noinline fn attendLatentGroup(
     self: *Model,
     o: *Ops,
     l: usize,
