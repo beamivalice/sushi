@@ -368,37 +368,31 @@ pub const ATEM_INVOKE: InvokeDialect = .{
 /// Returns an owned slice (always caller-freed) without double-unescaping `&amp;quot;`.
 pub fn unescapeXmlAttr(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (std.mem.indexOfScalar(u8, raw, '&') == null) return allocator.dupe(u8, raw);
+    const entities = [_]struct { seq: []const u8, ch: u8 }{
+        .{ .seq = "&quot;", .ch = '"' },
+        .{ .seq = "&#39;", .ch = '\'' },
+        .{ .seq = "&apos;", .ch = '\'' },
+        .{ .seq = "&lt;", .ch = '<' },
+        .{ .seq = "&gt;", .ch = '>' },
+        .{ .seq = "&amp;", .ch = '&' },
+    };
     var out = try std.ArrayList(u8).initCapacity(allocator, raw.len);
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < raw.len) {
         if (raw[i] == '&') {
             const rest = raw[i..];
-            if (std.mem.startsWith(u8, rest, "&quot;")) {
-                out.appendAssumeCapacity('"');
-                i += 6;
-                continue;
-            } else if (std.mem.startsWith(u8, rest, "&#39;")) {
-                out.appendAssumeCapacity('\'');
-                i += 5;
-                continue;
-            } else if (std.mem.startsWith(u8, rest, "&apos;")) {
-                out.appendAssumeCapacity('\'');
-                i += 6;
-                continue;
-            } else if (std.mem.startsWith(u8, rest, "&lt;")) {
-                out.appendAssumeCapacity('<');
-                i += 4;
-                continue;
-            } else if (std.mem.startsWith(u8, rest, "&gt;")) {
-                out.appendAssumeCapacity('>');
-                i += 4;
-                continue;
-            } else if (std.mem.startsWith(u8, rest, "&amp;")) {
+            for (entities) |ent| {
+                if (std.mem.startsWith(u8, rest, ent.seq)) {
+                    out.appendAssumeCapacity(ent.ch);
+                    i += ent.seq.len;
+                    break;
+                }
+            } else {
                 out.appendAssumeCapacity('&');
-                i += 5;
-                continue;
+                i += 1;
             }
+            continue;
         }
         out.appendAssumeCapacity(raw[i]);
         i += 1;
@@ -406,18 +400,59 @@ pub fn unescapeXmlAttr(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Append `raw` escaped with Glimmer's `esc_header` (and optionally `esc_attr` XML attribute entities)
+/// matching `chat_template.jinja:17-35`.
+pub fn appendAtemEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8, comptime xml_attr: bool) !void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        const rest = raw[i..];
+        if (std.mem.startsWith(u8, rest, "<|")) {
+            try out.appendSlice(allocator, if (xml_attr) "&lt; |" else "< |");
+            i += 2;
+        } else if (std.mem.startsWith(u8, rest, "<image>")) {
+            try out.appendSlice(allocator, if (xml_attr) "&lt; image&gt;" else "< image>");
+            i += "<image>".len;
+        } else if (std.mem.startsWith(u8, rest, "<video>")) {
+            try out.appendSlice(allocator, if (xml_attr) "&lt; video&gt;" else "< video>");
+            i += "<video>".len;
+        } else {
+            const c = raw[i];
+            i += 1;
+            if (c == '\r' or c == '\n') {
+                try out.append(allocator, ' ');
+            } else if (xml_attr) {
+                switch (c) {
+                    '&' => try out.appendSlice(allocator, "&amp;"),
+                    '"' => try out.appendSlice(allocator, "&quot;"),
+                    '\'' => try out.appendSlice(allocator, "&#39;"),
+                    '<' => try out.appendSlice(allocator, "&lt;"),
+                    '>' => try out.appendSlice(allocator, "&gt;"),
+                    else => try out.append(allocator, c),
+                }
+            } else {
+                try out.append(allocator, c);
+            }
+        }
+    }
+}
+
 /// Linear monotonic cursor for ATEM `<atem:parameter>` / `</atem:parameter>` scanning.
 pub const AtemParamCursor = struct {
     param_open: reply_tags.Next = .{ .needle = ATEM_INVOKE.param },
     param_close: reply_tags.Next = .{ .needle = ATEM_INVOKE.param_close },
+    no_qualifying_close: bool = false,
 };
+
+fn atemTagFollows(body: []const u8, i: usize, comptime tag: []const u8) bool {
+    return std.mem.startsWith(u8, body[i..], tag) and
+        (i + tag.len == body.len or std.ascii.isWhitespace(body[i + tag.len]));
+}
 
 fn atemParamEndsAt(body: []const u8, p: usize) bool {
     var i = skipSpace(body, p);
-    if (i == body.len) return true;
-    if (reply_tags.leadLenAt(body, i) > 0) return true;
-    if (std.mem.startsWith(u8, body[i..], ATEM_INVOKE.param) or
-        std.mem.startsWith(u8, body[i..], ATEM_INVOKE.invoke) or
+    if (i == body.len or reply_tags.leadLenAt(body, i) > 0) return true;
+    if (atemTagFollows(body, i, ATEM_INVOKE.param) or
+        atemTagFollows(body, i, ATEM_INVOKE.invoke) or
         std.mem.startsWith(u8, body[i..], "<|eom|>") or
         std.mem.startsWith(u8, body[i..], "<|eot|>")) return true;
     var closed = false;
@@ -431,7 +466,13 @@ fn atemParamEndsAt(body: []const u8, p: usize) bool {
         closed = true;
         i = skipSpace(body, i + close_len);
     }
-    return closed and !std.mem.startsWith(u8, body[i..], ATEM_INVOKE.param_close);
+    if (!closed) return false;
+    return i == body.len or
+        reply_tags.leadLenAt(body, i) > 0 or
+        atemTagFollows(body, i, ATEM_INVOKE.invoke) or
+        std.mem.startsWith(u8, body[i..], ATEM_CALLS_OPEN) or
+        std.mem.startsWith(u8, body[i..], "<|eom|>") or
+        std.mem.startsWith(u8, body[i..], "<|eot|>");
 }
 
 /// Linear closer scan for one ATEM parameter value starting at `vstart` via `reply_tags.Next`:
@@ -439,12 +480,13 @@ fn atemParamEndsAt(body: []const u8, p: usize) bool {
 /// falls back to the first `</atem:parameter>` if none qualifies.
 pub fn atemParamClose(body: []const u8, vstart: usize, cursor: *AtemParamCursor) ?usize {
     const first = cursor.param_close.find(body, vstart) orelse return null;
-    if (atemParamEndsAt(body, first + ATEM_INVOKE.param_close.len)) return first;
+    if (cursor.no_qualifying_close or atemParamEndsAt(body, first + ATEM_INVOKE.param_close.len)) return first;
     var probe = first + ATEM_INVOKE.param_close.len;
     while (cursor.param_close.find(body, probe)) |at| {
         if (atemParamEndsAt(body, at + ATEM_INVOKE.param_close.len)) return at;
         probe = at + ATEM_INVOKE.param_close.len;
     }
+    cursor.no_qualifying_close = true;
     return first;
 }
 

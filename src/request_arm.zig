@@ -221,7 +221,9 @@ pub fn armCallForce(
     }
     const sep_ids: []u32 = if (text.sep.len == 0) &.{} else tok.encode(allocator, text.sep) catch return null;
     defer if (sep_ids.len > 0) allocator.free(sep_ids);
-    const call_ids = (if (name != null and names.slices.len == 0)
+    const call_ids = (if (name != null and names.slices.len == 0 and
+        text.call.len >= name.?.len + text.name_tails[0].len and
+        std.mem.eql(u8, text.call[text.call.len - name.?.len - text.name_tails[0].len .. text.call.len - text.name_tails[0].len], name.?))
         chat_mod.encodeCallText(allocator, tok, text.call[0 .. text.call.len - name.?.len - text.name_tails[0].len], name.?, text.name_tails[0])
     else
         tok.encode(allocator, text.call)) catch return null;

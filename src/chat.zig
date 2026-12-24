@@ -995,7 +995,7 @@ pub fn renderChatSpansWithResponseFormat(
 
     if (prefill) |partial| {
         const turn = messages[messages.len - 1];
-        if (try renderContinuation(allocator, render_tpl, &settings, effective_tools_json, effective_messages, turn, partial, chat_config)) |cont| return cont;
+        if (try renderContinuation(allocator, render_tpl, &settings, effective_tools_json, response_format_json, effective_messages, turn, partial, chat_config)) |cont| return cont;
         if (thought_only) return error.ContinuationDropsThought;
     }
 
@@ -1105,6 +1105,7 @@ fn renderContinuation(
     tmpl: *const Tpl,
     settings: *const Settings,
     tools: ?[]const u8,
+    response_format: ?[]const u8,
     history: []const Message,
     turn: Message,
     partial: []const u8,
@@ -1117,7 +1118,7 @@ fn renderContinuation(
     const probe = "\u{E000}sushi-content\u{E000}";
     turns[history.len] = .{ .role = "assistant", .content = if (partial.len == 0) probe else partial, .reasoning_content = turn.reasoning_content };
     var failure: EngineFailure = .{};
-    const context = RenderContext{ .messages = turns, .image_atom = chat_config.image_placeholder, .tools = tools, .settings = settings };
+    const context = RenderContext{ .messages = turns, .image_atom = chat_config.image_placeholder, .tools = tools, .response_format = response_format, .settings = settings };
     const engine_out = try renderEngine(allocator, tmpl, &context, false, &failure) orelse return null;
     defer freeSpans(allocator, engine_out);
     const rendered = try collapseDoubledThinkTags(allocator, engine_out);
@@ -1544,7 +1545,14 @@ pub fn forcedCallText(allocator: std.mem.Allocator, chat_config: *const ChatConf
         try tails.ensureTotalCapacity(allocator, 1);
         const call = if (name) |n| blk: {
             tails.appendAssumeCapacity(try allocator.dupe(u8, "\">\n"));
-            break :blk try std.fmt.allocPrint(allocator, " to={s}<|message|><atem:function_calls>\n<atem:invoke name=\"{s}\">\n", .{ n, n });
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            try out.appendSlice(allocator, " to=");
+            try tool_syntax.appendAtemEscaped(allocator, &out, n, false);
+            try out.appendSlice(allocator, "<|message|><atem:function_calls>\n<atem:invoke name=\"");
+            try tool_syntax.appendAtemEscaped(allocator, &out, n, true);
+            try out.appendSlice(allocator, "\">\n");
+            break :blk try out.toOwnedSlice(allocator);
         } else blk: {
             tails.appendAssumeCapacity(try allocator.dupe(u8, "<|message|><atem:function_calls>\n"));
             break :blk try allocator.dupe(u8, " to=");

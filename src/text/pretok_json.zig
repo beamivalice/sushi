@@ -44,7 +44,8 @@ pub fn isO200kPreTokenizer(pre_tokenizer: std.json.Value) bool {
     if (byte_level != .object) return false;
     const bl_ty = byte_level.object.get("type") orelse return false;
     if (bl_ty != .string or !std.mem.eql(u8, bl_ty.string, "ByteLevel")) return false;
-    if (byte_level.object.get("use_regex")) |ur| if (ur != .bool or ur.bool) return false;
+    const ur = byte_level.object.get("use_regex") orelse return false;
+    if (ur != .bool or ur.bool) return false;
     if (byte_level.object.get("add_prefix_space")) |aps| if (aps != .bool or aps.bool) return false;
     return true;
 }
@@ -96,4 +97,22 @@ test "pretok_json: isO200kPreTokenizer matches o200k Split and Sequence(Split, B
     const not_o200k = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\p{N}{1,3}\"},\"behavior\":\"Isolated\",\"invert\":false}", .{});
     defer not_o200k.deinit();
     try testing.expect(!isO200kPreTokenizer(not_o200k.value));
+
+    // Reject GPT-2 / Qwen / Llama pre-tokenizers and ByteLevel configurations that re-run regex or add prefix spaces.
+    const rx_json = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(o200k_regex, .{})});
+    defer a.free(rx_json);
+    const bad_seqs = [_][]const u8{
+        "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true}",
+        "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":@RX@},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true}]}",
+        "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":@RX@},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false}]}",
+        "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":@RX@},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":false}]}",
+        "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":@RX@},\"behavior\":\"Removed\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]}",
+    };
+    for (bad_seqs) |tmpl| {
+        const raw = try std.mem.replaceOwned(u8, a, tmpl, "@RX@", rx_json);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expect(!isO200kPreTokenizer(parsed.value));
+    }
 }

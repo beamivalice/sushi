@@ -295,32 +295,28 @@ fn markedRecipientSpelling(rt: RecipientTokens, id: u32) ?[]const u8 {
     return null;
 }
 
+fn markedTokenSpelling(tok: *const Tokenizer, reading: Reading, id: u32) !?[]const u8 {
+    if (reading == .recipient_token) {
+        const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
+        return markedRecipientSpelling(rt, id);
+    }
+    const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
+    return markedSpelling(tok, reading, think, id);
+}
+
 /// A reply's tokens as the text every reply surface reads. A structural token of the reading (a think tag; in
 /// `.call_token` a call opener; in `.recipient_token` `<|start|>`, `<|message|>`, `<|eom|>`) is `tag_lead` and
 /// its spelling; a noncharacter a plain piece spells is the replacement character, so no plain text carries the lead.
 pub fn decodeReply(allocator: std.mem.Allocator, tok: *const Tokenizer, reading: Reading, ids: []const u32) ![]u8 {
     if (reading == .text) return tok.decode(allocator, ids);
     if (reading == .recipient_token) {
-        const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
-        var run: usize = 0;
-        for (ids, 0..) |id, i| {
-            const spelling = markedRecipientSpelling(rt, id) orelse continue;
-            try appendPlain(allocator, tok, &out, ids[run..i]);
-            try out.appendSlice(allocator, tag_lead);
-            try out.appendSlice(allocator, spelling);
-            run = i + 1;
-        }
-        try appendPlain(allocator, tok, &out, ids[run..]);
-        return out.toOwnedSlice(allocator);
-    }
-    const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
+        if (recipientTokens(tok) == null) return error.ThinkTokensMissing;
+    } else if (thinkTokens(tok) == null) return error.ThinkTokensMissing;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     var run: usize = 0;
     for (ids, 0..) |id, i| {
-        const spelling = markedSpelling(tok, reading, think, id) orelse continue;
+        const spelling = (try markedTokenSpelling(tok, reading, id)) orelse continue;
         try appendPlain(allocator, tok, &out, ids[run..i]);
         try out.appendSlice(allocator, tag_lead);
         try out.appendSlice(allocator, spelling);
@@ -378,14 +374,7 @@ pub const ReplyDecoder = struct {
             try tok.decodeAppend(allocator, id, out);
             return .{ .flush_end = before, .token_from = before, .token_to = out.items.len };
         }
-        const marked: ?[]const u8 = if (self.reading == .recipient_token) blk: {
-            const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
-            break :blk markedRecipientSpelling(rt, id);
-        } else blk: {
-            const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
-            break :blk markedSpelling(tok, self.reading, think, id);
-        };
-        if (marked) |spelling| {
+        if (try markedTokenSpelling(tok, self.reading, id)) |spelling| {
             if (self.carry_len > 0) {
                 try out.appendSlice(allocator, self.carry[0..self.carry_len]);
                 self.carry_len = 0;
@@ -449,14 +438,7 @@ pub const ReplyDecoder = struct {
             try tok.decodeAppend(allocator, token_id, out);
             return out.items;
         }
-        const marked: ?[]const u8 = if (self.reading == .recipient_token) blk: {
-            const rt = recipientTokens(tok) orelse return error.ThinkTokensMissing;
-            break :blk markedRecipientSpelling(rt, token_id);
-        } else blk: {
-            const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
-            break :blk markedSpelling(tok, self.reading, think, token_id);
-        };
-        if (marked) |spelling| {
+        if (try markedTokenSpelling(tok, self.reading, token_id)) |spelling| {
             const n = self.carry_len;
             try out.ensureUnusedCapacity(allocator, n + tag_lead.len + spelling.len);
             if (n > 0) {
