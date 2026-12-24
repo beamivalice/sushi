@@ -58,7 +58,8 @@ const SchedSpec = struct {
     pub const RowsWidthErr = error.Hy4RowsWidth;
 
     pub const cost_policy: group_policy.CostPolicy = .{
-        .resident = .{ .base_ms = 12.4, .row_ms = 2.5, .draft_ms = 4.5 },
+        // GroupCost learns whole-batch draft time. Seed it at four concurrent slots.
+        .resident = .{ .base_ms = 13.6, .row_ms = 2.2, .draft_ms = 3.8 },
         .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
         .plain_row_drift = 0.02,
         .require_measured_plain = true,
@@ -165,4 +166,3 @@ pub const publishLive = Kit.publishLive;
 pub const modelStateBytes = Kit.modelStateBytes;
 pub const releaseParked = Kit.releaseParked;
 pub const parkedStateBytes = Kit.parkedStateBytes;
-

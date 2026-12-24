@@ -60,8 +60,6 @@ pub fn mix(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps
     return .{ .post = post, .x = try collapse(o, h, pre) };
 }
 
-
-
 fn hcKernels(o: *Ops) bool {
     return api.streamIsGpu(o.s);
 }
@@ -85,9 +83,6 @@ pub fn mixNorm(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm
     _ = try o.own(r.pre);
     return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
 }
-
-
-
 
 /// The most rows W_o finishes its own partials for: a block's last threadgroup to count in finishes every row alone, a
 /// tail that past three rows outweighs the partials the mix's threadgroups no longer re-read (hy4-flash-arch.md).
@@ -221,7 +216,6 @@ pub fn norm(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
     return normAs(o, x, null, w, eps, .float32);
 }
 
-
 /// `norm(x + y, w, eps)` (`y` absent: of `x`; the add in f32) cast to `out_dt`.
 pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     if (hy4_norm.applies(o.s, x, y, w)) return o.own(try hy4_norm.rows(o.s, x, y, w, eps, out_dt));
@@ -232,7 +226,6 @@ pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !Ar
 /// The most of a weight a linear widens to f32 at once.
 pub var widen_block_bytes: u64 = default_widen_block_bytes;
 pub const default_widen_block_bytes: u64 = 64 << 20;
-
 
 /// `x · Wᵀ` for a linear's weight `W` [out, in], as f32. At `products` .bf16 a BF16 weight multiplies as stored: the rows rounded to BF16,
 /// the sums in f32 (MLX's BF16 product, as transformers' BF16 forward and llama.cpp's BF16 kernels take it), the result
@@ -473,7 +466,6 @@ fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
 
 /// Whether a GPU stream runs Hy4's small f32 chains as `hy4_chain`'s one launch each rather than the ops. A test seam:
 /// both give the same bytes.
-
 /// A SwiGLU block's three linears.
 pub const Swiglu = types.Swiglu;
 
@@ -1022,7 +1014,6 @@ pub fn ropeScaled(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, st
 
 /// Whether a GPU stream rotates through `hy4_rope.tail`'s one launch rather than the slice, rope and concat. A test
 /// seam: both give the same bytes.
-
 /// `ropeScaled` cast to `out_dt` (the kernel writes it so).
 fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
     if (hy4_rope.applies(o.s, x, rope_dims)) return o.own(try hy4_rope.tail(o.s, x, rope_dims, theta, pos0, step, out_dt));
@@ -1296,10 +1287,94 @@ fn attendGatedMask(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: A
     return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
 }
 
+/// Flatten [H,T,K] against shared keys, keeping the tile and split of each [H,K] decode product.
+fn sharedProduct(o: *Ops, a: Arr, b: Arr) !Arr {
+    const sh = api.getShape(a);
+    if (!api.isStream(o.s) or sh[0] < 2 or api.getShape(b)[1] == 1) {
+        var rows: [verify_rows_max]Arr = undefined;
+        const t: usize = @intCast(sh[1]);
+        for (rows[0..t], 0..) |*row, i| {
+            const r: c_int = @intCast(i);
+            row.* = try o.binary(.mm, try o.slice(a, 1, r, r + 1), b);
+        }
+        return o.concat(rows[0..t], 1);
+    }
+    const flat = try o.reshape(a, &.{ sh[0] * sh[1], sh[2] });
+    const out = try mmAs(o, flat, b, sh[0]);
+    return o.reshape(out, &.{ sh[0], sh[1], api.getShape(b)[1] });
+}
+
+fn directRange(o: *Ops, ql: Arr, qp: Arr, c: Arr, pe: Arr, w: Attn, g: AttnGeometry) ?hy4_chain.DirectKeys {
+    const t = api.getShape(ql)[1];
+    const n = api.getShape(c)[0];
+    if (api.dtype(c) != .bfloat16 or api.dtype(ql) != .float32 or api.dtype(qp) != .float32 or
+        !directAttnFits(o.s, w, g, n, t, true, 0, 0)) return null;
+    const keys: hy4_chain.DirectKeys = .{ .mode = .range, .n = n, .c = c, .pe = pe };
+    if (!hy4_chain.steelDirectKeysValid(o.s, keys, g.latent, g.rope, t)) return null;
+    return keys;
+}
+
+/// Keep the same split-K count across the prefix, including the fused/split transition at K == N.
+fn prefixFits(p0: c_int, n: c_int, g: AttnGeometry, sinks: Arr) bool {
+    return g.heads >= 2 and p0 >= 1 and n < 4096 and
+        (p0 >= @max(g.latent, g.rope) or @divTrunc(p0, 32) == @divTrunc(n - 1, 32)) and
+        (n <= g.latent or p0 >= g.latent) and (n <= g.rope or p0 >= g.rope) and
+        api.getShape(sinks).len == 1 and api.getShape(sinks)[0] == g.heads and
+        (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16);
+}
+
+fn prefixRow(o: *Ops, scores: Arr, row: c_int, end: c_int) !Arr {
+    return o.slice(try o.slice(scores, 1, row, row + 1), 2, 0, end);
+}
+
+/// Batch the two scores but retain each row's sink lane and value reduction width.
+fn prefixLatent(o: *Ops, ql: Arr, qp: Arr, c: Arr, pe: Arr, direct: ?hy4_chain.DirectKeys, w: Attn, g: AttnGeometry) !Arr {
+    const t = api.getShape(ql)[1];
+    const n = api.getShape(c)[0];
+    const c32 = try o.cast(c, .float32);
+    const combined = if (direct) |keys|
+        try o.transpose(try o.own(try hy4_chain.steelDirectScores(o.s, ql, qp, keys, true)), &.{ 1, 0, 2 })
+    else
+        null;
+    const products: ?hy4_chain.Scores = if (combined == null) .{
+        .s1 = try sharedProduct(o, ql, try o.transpose(c32, &.{ 1, 0 })),
+        .s2 = try sharedProduct(o, qp, try o.transpose(try o.cast(pe, .float32), &.{ 1, 0 })),
+    } else null;
+    const u = try freshBuf(o, &.{ t, g.heads, g.latent }, .float32);
+    var r: c_int = 0;
+    while (r < t) : (r += 1) {
+        const end = n - t + r + 1;
+        const scores = if (combined) |sum|
+            try o.contiguous(try prefixRow(o, sum, r, end))
+        else
+            try o.binary(.add, try prefixRow(o, products.?.s1, r, end), try prefixRow(o, products.?.s2, r, end));
+        const p = try o.own(try hy4_chain.sinkSoftmaxCausalSingle(o.s, scores, w.sinks, scaleOf(g), end - 1, 0, true));
+        try mmInto(p, try o.slice(c32, 0, 0, end), try o.reshape(try o.slice(u, 0, r, r + 1), &.{ g.heads, 1, g.latent }));
+    }
+    return o.transpose(u, &.{ 1, 0, 2 });
+}
+
 pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask_spec: MaskSpec) !Arr {
     const t = api.getShape(q_lat)[1];
     const n = api.getShape(c)[0];
     const own_stream = api.isStream(o.s);
+    const direct = directRange(o, q_lat, q_pe, c, k_pe, w, g);
+    if (direct) |keys| {
+        // A growing prefix places its sink immediately after the last visible key, separately for each row.
+        const eligible = switch (mask_spec) {
+            .array => |m| hy4_chain.maskFits(m, t, n),
+            .causal => |cm| (cm.ring_p0 == null or (n <= cm.window and cm.ring_p0.? + t <= cm.window)) and
+                (!isVerifyBlock(t) or (cm.p0 >= n - 1 and cm.window == 0)),
+        };
+        if (eligible and (t <= verify_rows_max or hy4_chain.sameDirectPlan(g.heads, t, n, g.latent, g.rope))) {
+            const scores = try o.own(try hy4_chain.steelDirectScores(o.s, q_lat, q_pe, keys, true));
+            const probs = try o.own(switch (mask_spec) {
+                .array => |m| try hy4_chain.sinkSoftmaxMaskSingle(o.s, scores, m, w.sinks, scaleOf(g), false),
+                .causal => |cm| try hy4_chain.sinkSoftmaxCausalSingle(o.s, scores, w.sinks, scaleOf(g), cm.p0, cm.window, false),
+            });
+            return o.own(try hy4_chain.steelDirectValues(o.s, probs, keys, g.latent, true));
+        }
+    }
     // A verify block's rows each take the one-row shapes of the score and value products: their bytes are the
     // decode step's (MLX's GEMM picks its kernel by the row count).
     return if (isVerifyBlock(t)) blk: {
@@ -1347,6 +1422,10 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
                     };
                     break :rk .{ .c = rc, .pe = try o.own(built.pe) };
                 } else null;
+                if (!use_ring and own_stream and api.streamIsGpu(o.s) and cm.p0 + t == n and
+                    (cm.window == 0 or (n <= cm.window and (cm.ring_p0 orelse cm.p0) + t <= cm.window)) and
+                    prefixFits(cm.p0, n, g, w.sinks))
+                    break :blk try prefixLatent(o, q_lat, q_pe, c, k_pe, direct, w, g);
                 const c32 = if (use_ring) undefined else try o.cast(c, .float32);
                 const pe32 = if (use_ring) undefined else try o.cast(k_pe, .float32);
                 const u_buf: ?Arr = if (own_stream) try freshBuf(o, &.{ t, g.heads, g.latent }, .float32) else null;
@@ -1397,50 +1476,20 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
                 const pe32 = try o.cast(k_pe, .float32);
                 const c32_t = try o.transpose(c32, &.{ 1, 0 });
                 const pe32_t = try o.transpose(pe32, &.{ 1, 0 });
-                if (own_stream) {
-                    const s1_t = try freshBuf(o, &.{ t, g.heads, n }, .float32);
-                    const s2_t = try freshBuf(o, &.{ t, g.heads, n }, .float32);
-                    for (0..tu) |r| {
-                        const ri: c_int = @intCast(r);
-                        try mmInto(try o.slice(q_lat, 1, ri, ri + 1), c32_t, try o.reshape(try o.slice(s1_t, 0, ri, ri + 1), &.{ g.heads, 1, n }));
-                        try mmInto(try o.slice(q_pe, 1, ri, ri + 1), pe32_t, try o.reshape(try o.slice(s2_t, 0, ri, ri + 1), &.{ g.heads, 1, n }));
-                    }
-                    const p_t = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1_t, s2_t, m, w.sinks, false))
-                        try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1_t, s2_t, m, w.sinks, scaleOf(g), false))
-                    else inner: {
-                        const m3 = if (api.getShape(m).len == 2) try o.reshape(m, &.{ t, 1, n }) else m;
-                        break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1_t, s2_t), try o.scalar(scaleOf(g), .float32)), m3), w.sinks, g.heads, t, n, false);
-                    };
-                    const u_buf = try freshBuf(o, &.{ t, g.heads, g.latent }, .float32);
-                    for (0..tu) |r| {
-                        const ri: c_int = @intCast(r);
-                        try mmInto(try o.reshape(try o.slice(p_t, 0, ri, ri + 1), &.{ g.heads, 1, n }), c32, try o.reshape(try o.slice(u_buf, 0, ri, ri + 1), &.{ g.heads, 1, g.latent }));
-                    }
-                    break :blk try o.transpose(u_buf, &.{ 1, 0, 2 });
-                }
-                var s1_rows: [verify_rows_max]Arr = undefined;
-                var s2_rows: [verify_rows_max]Arr = undefined;
-                for (0..tu) |r| {
-                    const ri: c_int = @intCast(r);
-                    s1_rows[r] = try o.binary(.mm, try o.slice(q_lat, 1, ri, ri + 1), c32_t);
-                    s2_rows[r] = try o.binary(.mm, try o.slice(q_pe, 1, ri, ri + 1), pe32_t);
-                }
-                const s1 = try o.concat(s1_rows[0..tu], 1);
-                const s2 = try o.concat(s2_rows[0..tu], 1);
+                const s1 = try sharedProduct(o, q_lat, c32_t);
+                const s2 = try sharedProduct(o, q_pe, pe32_t);
                 const p = if (hy4_chain.sinkSoftmaxMaskApplies(o.s, s1, s2, m, w.sinks, true))
                     try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1, s2, m, w.sinks, scaleOf(g), true))
-                else
-                    try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), m), w.sinks, g.heads, t, n, true);
-                for (0..tu) |r| {
-                    const ri: c_int = @intCast(r);
-                    u_rows[r] = try o.binary(.mm, try o.slice(p, 1, ri, ri + 1), c32);
-                }
-                break :blk try o.concat(u_rows[0..tu], 1);
+                else inner: {
+                    const mask = if (own_stream and api.getShape(m).len == 3) try o.transpose(m, &.{ 1, 0, 2 }) else m;
+                    break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1, s2), try o.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, n, true);
+                };
+                break :blk try sharedProduct(o, p, c32);
             },
         }
     } else blk: {
         const c32 = try o.cast(c, .float32);
-        const steel = t == 1 and mask_spec == .causal and mask_spec.causal.steel and hy4_chain.steelScoresApplies(o.s, q_lat, q_pe, c32, k_pe);
+        const steel = t == 1 and hy4_chain.steelScoresApplies(o.s, q_lat, q_pe, c32, k_pe);
         var s1: Arr = undefined;
         var s2: Arr = undefined;
         if (steel) {
@@ -1532,13 +1581,8 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
         var s1: Arr = undefined;
         var s2: Arr = undefined;
         if (own_stream) {
-            s1 = try freshBuf(o, &.{ t, g.heads, sel }, .float32);
-            s2 = try freshBuf(o, &.{ t, g.heads, sel }, .float32);
-            for (0..tu) |r| {
-                const ri: c_int = @intCast(r);
-                try mmInto(try o.slice(q_lat, 0, ri, ri + 1), try o.slice(c_g_t, 0, ri, ri + 1), try o.slice(s1, 0, ri, ri + 1));
-                try mmInto(try o.slice(q_pe, 0, ri, ri + 1), try o.slice(pe_g_t, 0, ri, ri + 1), try o.slice(s2, 0, ri, ri + 1));
-            }
+            s1 = try mmGrouped(o, try o.contiguous(q_lat), try o.contiguous(c_g), true);
+            s2 = try mmGrouped(o, try o.contiguous(q_pe), try o.contiguous(pe_g), true);
         } else {
             var s1_rows: [verify_rows_max]Arr = undefined;
             var s2_rows: [verify_rows_max]Arr = undefined;
@@ -1558,12 +1602,8 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
             break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, scores, try o.scalar(scaleOf(g), .float32)), mask), w.sinks, g.heads, t, sel, false);
         };
         if (own_stream) {
-            const u_buf = try freshBuf(o, &.{ t, g.heads, g.latent }, .float32);
-            for (0..tu) |r| {
-                const ri: c_int = @intCast(r);
-                try mmInto(try o.slice(p, 0, ri, ri + 1), try o.slice(c_g, 0, ri, ri + 1), try o.slice(u_buf, 0, ri, ri + 1));
-            }
-            break :blk try o.transpose(u_buf, &.{ 1, 0, 2 });
+            const u = try mmGrouped(o, try o.contiguous(p), try o.contiguous(c_g), false);
+            break :blk try o.transpose(u, &.{ 1, 0, 2 });
         }
         var u_rows: [verify_rows_max]Arr = undefined;
         for (0..tu) |r| {
@@ -1617,7 +1657,6 @@ fn stackRows(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
 
 /// Whether a joined decode tick runs its sliding layers' attention as one grouped chain over every row
 /// (`attendJoinedGated`) rather than each row's own: read only by a test build, the bytes are the same either way.
-
 /// Grouped chains run (`attendJoinedGated` calls): counted and read only by a test build.
 pub var grouped_chains_for_test: u64 = 0;
 
@@ -2239,8 +2278,6 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
     return .{ .rows = sel.rows, .keep = sel.keep };
 }
 
-
-
 /// Pooled keys [G, d] rotated at their groups' first positions (`g · ratio`), on the trailing `rope` dims.
 fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
     const groups = api.getShape(pooled)[0];
@@ -2318,4 +2355,3 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
     }
     return o.own(try hy4_engram_gate.delta(o.s, h, v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
 }
-

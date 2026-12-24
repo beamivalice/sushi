@@ -46,7 +46,7 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
-    return drafter_rows.CostPriors{ .plain_ms = 12.4, .step_ms = 2.5, .draft_ms = 4.5 };
+    return drafter_rows.CostPriors{ .plain_ms = 13.6, .step_ms = 2.2, .draft_ms = 1.9 };
 }
 
 const HeadMod = struct {
@@ -130,3 +130,12 @@ pub const finishGroupVerify = Kit.finishGroupVerify;
 pub const rounds = Kit.rounds;
 pub const nextDrafterRound = Kit.nextDrafterRound;
 pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
+
+test "hy4 resident solo draft starts below the short-draft cost threshold" {
+    var trunk: Trunk = undefined;
+    trunk.config = .{ .expert_resident = true };
+    const priors = soloCostPriors(&trunk).?;
+    try std.testing.expect(priors.draft_ms < 0.20 * priors.plain_ms);
+    trunk.config.expert_resident = false;
+    try std.testing.expect(soloCostPriors(&trunk) == null);
+}

@@ -672,7 +672,7 @@ pub const Model = struct {
         self.freeLogitsBlocks();
         if (self.ids_fixed) |a| api.free(a);
         self.ids_fixed = null;
-        hy4_moe.dropLastMoeAcc(&self.last_moe_acc);
+        fixed_ring.freeOne(&self.last_moe_acc);
         self.unpin();
         self.own.deinit();
         for (self.seats) |*seat| {
@@ -701,7 +701,7 @@ pub const Model = struct {
 
     /// Drops the request's state: the next `forward` starts at position 0.
     pub fn reset(self: *Model) void {
-        hy4_moe.dropLastMoeAcc(&self.last_moe_acc);
+        fixed_ring.freeOne(&self.last_moe_acc);
         const r = self.req();
         const was_bound = self.bound;
         r.reset();
@@ -730,8 +730,14 @@ pub const Model = struct {
         return arch_seats.ScopedOptBool.push(&self.rows_lm_head_nax, v);
     }
 
-    /// The head's logits [T, vocab] f32 over the normed rows `x` [T, D]: the f32 head, or its trellis bank.
+    /// DFly flattens the draft slots before calling the head, so only the total row count is known here.
     pub fn lmHead(self: *Model, o: *Ops, x: Arr) !Arr {
+        const prev_phase = beginPass(.mtp_draft, 0, @intCast(api.getShape(x)[0]));
+        defer _ = api.engine.setPassPhase(prev_phase);
+        return self.projectLogits(o, x);
+    }
+
+    fn projectLogits(self: *Model, o: *Ops, x: Arr) !Arr {
         if (self.lm_head_stq) |b| return hy4_stq.applyWith(o, x, b, self.rows_lm_head_nax orelse false);
         return fwd.linearF32(o, x, self.lm_head);
     }
@@ -746,6 +752,16 @@ pub const Model = struct {
         var keys = hy4_kv.sparseKeys(req_.kv, &req_.state[l]);
         if (req_.last_picks[l]) |pk| return .{ .c = try hy4_kv.latentAt(req_.kv, o, &keys, pk.rows), .k_pe = try o.cast(try o.take(keys.k_pe.?, pk.rows, 0), .float32), .keep = pk.keep };
         return .{ .c = try hy4_kv.latentRange(req_.kv, o, &keys, 0, n), .k_pe = try o.cast(try o.slice(keys.k_pe.?, 0, 0, n), .float32), .keep = null };
+    }
+
+    pub fn beginPass(kind: api.engine.PassPhase.Kind, slots: usize, rows: usize) api.engine.PassPhase {
+        const n: u16 = @intCast(@min(rows, std.math.maxInt(u16)));
+        return api.engine.setPassPhase(.{
+            .kind = kind,
+            .active_slots = @intCast(slots),
+            .total_rows = n,
+            .verify_rows = if (kind == .mtp_verify) n else 0,
+        });
     }
 
     /// Extends the request by the rows `ids` and gives their logits [T, vocab] in f32 (the head widened, llama.cpp).
@@ -833,6 +849,8 @@ pub const Model = struct {
     }
 
     pub fn forwardSpliced(self: *Model, ids: []const u32, image: ?VisionRows, readout: Readout) !Arr {
+        const prev_phase = beginPass(if (ids.len == 1) .decode else if (self.req().verify != null) .mtp_verify else .prefill, 1, ids.len);
+        defer _ = api.engine.setPassPhase(prev_phase);
         const req_ = self.req();
         const t: c_int = @intCast(ids.len);
         const p0: c_int = @intCast(req_.pos);
@@ -848,7 +866,7 @@ pub const Model = struct {
         };
         // A layer's rows are appended as it runs, so a forward that fails past its first layer leaves rows no position names.
         errdefer self.reset();
-        defer hy4_moe.dropLastMoeAcc(&self.last_moe_acc);
+        defer fixed_ring.freeOne(&self.last_moe_acc);
         // A layer's write-back may run the next layer's attention mix (`Passed.next`), which that layer then reads.
         var ahead: ?fwd.Mixed = null;
         defer hy4_kv.freeMixed(ahead);
@@ -863,7 +881,7 @@ pub const Model = struct {
             hs = next.hs;
         }
         if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs);
-        hy4_moe.dropLastMoeAcc(&self.last_moe_acc);
+        fixed_ring.freeOne(&self.last_moe_acc);
         if (readout == .none and !api.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
             try api.eval(hs);
             eng.drainPendingReaders();
@@ -1013,9 +1031,9 @@ pub const Model = struct {
         if (self.tap) |tp| try tp.input(tp.ctx, c.layers, .head_in, all.?);
         return switch (readout) {
             .none => api.none,
-            .all => o.result(try self.lmHead(&o, all.?)),
+            .all => o.result(try self.projectLogits(&o, all.?)),
             // The read row on its own, as with no tap: a product over one row need not round as one over T.
-            .last => o.result(try self.lmHead(&o, try head_in(self, &o, try o.slice(hs, 0, t - 1, t)))),
+            .last => o.result(try self.projectLogits(&o, try head_in(self, &o, try o.slice(hs, 0, t - 1, t)))),
             .hidden_last => o.result(try head_in(self, &o, try o.slice(hs, 0, t - 1, t))),
         };
     }
@@ -1320,6 +1338,8 @@ pub const Model = struct {
     }
 
     pub fn markSpan(self: *Model, max_rows: usize) !Mark {
+        const prev_phase = beginPass(.mtp_verify, 1, max_rows);
+        defer _ = api.engine.setPassPhase(prev_phase);
         return hy4_kv.markSpan(self.kvEnv(), self.req().kvMut(), max_rows);
     }
 
@@ -1331,6 +1351,8 @@ pub const Model = struct {
     /// (`hy4_plan.run`, on the arena where the load planned the replay): the request as a serial run of those rows
     /// leaves it, the rows, rings, open groups and Engram history. The mark stays valid for another rollback.
     pub fn rollbackTo(self: *Model, mk: *const Mark, replay: []const u32) !void {
+        const prev_phase = beginPass(.mtp_verify, 1, self.req().pos -| mk.pos);
+        defer _ = api.engine.setPassPhase(prev_phase);
         const req_ = self.req();
         if (!req_.marked or mk.epoch != req_.epoch) return error.Hy4PointMismatch;
         if (mk.span > 0 and (req_.pos < mk.pos or req_.pos - mk.pos > mk.span)) return error.Hy4PointMismatch;
@@ -1346,6 +1368,8 @@ pub const Model = struct {
     }
 
     pub fn keepRows(self: *Model, mk: *const Mark, keep: usize) !void {
+        const prev_phase = beginPass(.mtp_verify, 1, self.req().pos -| mk.pos);
+        defer _ = api.engine.setPassPhase(prev_phase);
         const req_ = self.req();
         if (!self.keepRowsApplies(mk, keep)) return error.Hy4PointMismatch;
         errdefer self.reset();
@@ -1710,8 +1734,7 @@ pub const Model = struct {
             if (L.indexer) |iw| {
                 const ig = self.indexerGeometry();
                 const keys = keys_row orelse try fwd.tokenKeys(&o, xx, iw, ig);
-                if (env.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, self.s);
-                try hy4_kv.poolClosed(&o, st, keys, iw, ig);
+                try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
                 if (n > ig.group_topk * ig.ratio) pooled = try attn_held.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
             }
             if (joined) |j| {

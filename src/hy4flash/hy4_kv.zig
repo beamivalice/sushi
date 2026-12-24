@@ -112,10 +112,8 @@ pub const Point = struct {
     disk_id: ?u64 = null,
 };
 
-/// A verify block's mark: the state before the block, its small state copied into the model's mark blocks
-/// (`mark_fixed`), whole, so a mark asks for nothing and its bytes do not follow the position. `rollbackTo` returns
-/// to it; `dropMark` lets it go. `held`: which of a layer's blocks it copied (bit `i` for `point_fields[i]`);
-/// `open`: each sparse layer's open rows.
+/// A verify mark saves whole rings or a bounded span in `mark_fixed`. Bit i of `held` names a copied
+/// `point_fields[i]`. A bounded mark can keep an open group's prefix in place, recording only its length.
 pub const Mark = struct {
     pos: usize,
     epoch: u64,
@@ -311,11 +309,15 @@ pub fn appendRows(store: *?row_store.Store, rows: []const Arr, s: api.Stream) !v
 /// Pools the groups the new token keys `keys` [T, d] close, after the open group's: their pooled keys join
 /// `st.pooled`, and the rows of the group still open stay in `st.open`. Pooling is per group, so this equals pooling
 /// every token key so far.
-pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.IndexerGeometry) !void {
+pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.IndexerGeometry, journal: ?*?Arr) !void {
     const all = if (st.open) |open| try o.concat(&.{ open, keys }, 0) else keys;
     const n = api.getShape(all)[0];
     const closed = @divTrunc(n, g.ratio) * g.ratio;
-    if (closed > 0) try appendRows(&st.pooled, &.{try fwd.pool(o, try o.slice(all, 0, 0, closed), w, g)}, o.s);
+    if (closed > 0) {
+        // keepSparse reads the journal only when acceptance rolls back across a group boundary.
+        if (journal) |buf| try fixed_ring.writeFixed(buf, keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, o.s);
+        try appendRows(&st.pooled, &.{try fwd.pool(o, try o.slice(all, 0, 0, closed), w, g)}, o.s);
+    }
     // The rows of the group still open go into the layer's open block, in place: the forward keeps nothing of its own.
     if (st.open) |open| api.free(open);
     st.open = null;
@@ -750,69 +752,32 @@ fn freeSlot(env: KvEnv, req_: ReqConst) !u8 {
 /// layer's open block (its rows a count in `open`) and the handover. `held`: which of a layer's blocks hold a copy
 /// (bit `i` for `point_fields[i]`). Whether the handover was copied.
 pub fn copySmall(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_arrays]?Arr, hidden_block: *?Arr, held: *[max_layers]u8, open: *[max_layers]u8) !bool {
-    const n = env.config.layers;
-    for (req_.state[0..n], blocks[0..n], 0..) |*st, *slots, l| inline for (mark_fields, mark_slots) |f, i| {
-        // A closed group's block holds no row of the state.
-        const src = if (i == 4) (if (st.open != null) st.open_buf else null) else @field(st, f);
-        if (src) |b| {
-            try fixed_ring.writeFixed(&slots[i], b, api.getShape(b), env.s);
-            held[l] |= 1 << i;
-        }
-        if (i == 4) if (st.open) |o| {
-            open[l] = @intCast(api.getShape(o)[0]);
-        };
-    };
-    const h = req_.last_hidden.* orelse return false;
-    try fixed_ring.writeFixed(hidden_block, h, api.getShape(h), env.s);
-    return true;
+    return copySmallSpan(env, req_, blocks, hidden_block, held, open, 0, env.config.window);
 }
 
-/// Copies only the `span` ring slots starting at `pos % window` for each sliding layer (plus each sparse layer's
-/// open block and handover) into `blocks` and `hidden_block`: 64x-256x less memory traffic than `copySmall` for
-/// bounded verify blocks (`markSpan`), with zero host-ring allocations (safe under a sealed Cooler engine).
+/// A full window saves an independent point. A bounded mark needs only the slots the verify can overwrite.
 pub fn copySmallSpan(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_arrays]?Arr, hidden_block: *?Arr, held: *[max_layers]u8, open: *[max_layers]u8, pos: usize, span: usize) !bool {
     const n = env.config.layers;
     const w: usize = env.config.window;
     for (req_.state[0..n], blocks[0..n], 0..) |*st, *slots, l| {
         if (env.layers[l].indexer != null) {
-            if (st.open != null) {
-                if (st.open_buf) |b| {
+            if (st.open) |o| {
+                open[l] = @intCast(api.getShape(o)[0]);
+                // Until a group closes, poolClosed preserves its prefix in open_buf.
+                if (span == w or saveOpen(open[l], span, env.config.indexer.group)) {
+                    const b = st.open_buf orelse return error.Hy4PointMismatch;
                     try fixed_ring.writeFixed(&slots[4], b, api.getShape(b), env.s);
                     held[l] |= 1 << 4;
                 }
-                open[l] = @intCast(api.getShape(st.open.?)[0]);
             }
             continue;
         }
-        inline for (.{ "c", "k_pe", "c_scales" }, .{ 0, 1, 2 }) |f, idx| if (@field(st, f)) |src| {
-            const sh = api.getShape(src);
-            const dt = api.dtype(src);
-            const cols = sh[1];
-            if (slots[idx]) |b| if (api.dtype(b) != dt or !std.mem.eql(c_int, api.getShape(b), sh)) {
-                api.free(b);
-                slots[idx] = null;
-            };
-            if (slots[idx] == null) slots[idx] = (try tensor_pages.ringBuffer(sh, dt, env.s)).array;
-            var at = pos;
-            const end = pos + span;
-            while (at < end) {
-                const slot: c_int = @intCast(at % w);
-                const run: c_int = @intCast(@min(end - at, w - at % w));
-                var o: Ops = .{ .s = env.s };
-                defer o.deinit();
-                const rows_s = try o.slice(src, 0, slot, slot + run);
-                const next = blk: {
-                    var up = api.empty();
-                    errdefer api.free(up);
-                    break :blk try tensor_pages.InPlace.adopt(slots[idx].?, .ring).write(&up, rows_s, &.{ slot, 0 }, &.{ slot + run, cols }, env.s);
-                };
-                api.free(slots[idx].?);
-                slots[idx] = next.array;
-                try next.landed(env.s);
-                at += @intCast(run);
-            }
-            held[l] |= @as(u8, 1) << @intCast(idx);
+        const planes = [3]?Arr{ st.c, st.k_pe, st.c_scales };
+        for (planes, 0..) |plane, i| if (plane) |src| {
+            try fixed_ring.ensureShape(&slots[i], api.getShape(src), api.dtype(src), env.s);
+            held[l] |= @as(u8, 1) << @intCast(i);
         };
+        try copySpan(env.s, planes, .{ &slots[0], &slots[1], &slots[2] }, w, pos, span);
     }
     const h = req_.last_hidden.* orelse return false;
     try fixed_ring.writeFixed(hidden_block, h, api.getShape(h), env.s);
@@ -859,7 +824,11 @@ pub fn rollbackFrom(env: KvEnv, req_: ReqMut, p: Back, for_rows: usize, mutated:
         if (env.layers[l].indexer != null) {
             if (st.rows) |*r| try r.truncate(p.pos);
             if (st.pooled) |*r| try r.truncate(p.pos / g);
-            if (p.open_rows) |rows| try openBlockFrom(env.s, st, row[4], rows[l]) else try openFrom(env.config, env.s, st, row[4]);
+            if (p.ring_span and row[4] == null and p.open_rows != null and p.open_rows.?[l] > 0) {
+                const prefix = try headRows(st.open_buf orelse return error.Hy4PointMismatch, p.open_rows.?[l], env.s);
+                if (st.open) |old| api.free(old);
+                st.open = prefix;
+            } else if (p.open_rows) |rows| try openBlockFrom(env.s, st, row[4], rows[l]) else try openFrom(env.config, env.s, st, row[4]);
             continue;
         }
         if (p.ring_span) {
@@ -1141,28 +1110,62 @@ fn keepSparse(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr
 
 /// The sliding ring's slots past `pk` written back from the mark's copy.
 fn restoreRing(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr, pk: usize) !void {
-    const w: usize = env.config.window;
-    inline for (.{ "c", "k_pe", "c_scales" }, 0..) |f, i| if (row[i]) |src| if (@field(st, f) != null) {
+    try copySpan(env.s, row[0..3].*, .{ &st.c, &st.k_pe, &st.c_scales }, env.config.window, pk, req_.pos.* - pk);
+    st.ring = @intCast(pk);
+}
+
+fn saveOpen(open: usize, span: usize, group: usize) bool {
+    return open != 0 and open + span >= group;
+}
+
+// Point order is codes, rope, scales. The kernel takes codes, scales, rope and wraps both rings.
+noinline fn copySpan(s: api.Stream, srcs: [3]?Arr, dsts: [3]*?Arr, w: usize, pos: usize, span: usize) !void {
+    if (span == 0) return;
+    const count: c_int = @intCast(@min(w, span));
+    fused: {
+        if (comptime @import("build_options").host_tier) break :fused;
+        var src: [3]Arr = undefined;
+        var dst: [3]Arr = undefined;
+        for ([_]usize{ 0, 2, 1 }, 0..) |i, j| {
+            src[j] = srcs[i] orelse break :fused;
+            dst[j] = dsts[i].* orelse break :fused;
+            if (api.dtype(src[j]) != api.dtype(dst[j]) or !std.mem.eql(c_int, api.getShape(src[j]), api.getShape(dst[j]))) break :fused;
+        }
+        if (!hy4_latent.copyRingApplies(s, src[0], src[1], src[2], count) or api.getShape(src[0])[0] != w) break :fused;
+        for (dst) |d| if (!try api.engine.sole(d)) break :fused;
+        const slot: c_int = @intCast(pos % w);
+        // Outside the forward arena, capture and restore need four host i32s for copyRing's offsets.
+        const metadata = api.engine.widePhase();
+        defer metadata.end();
+        return hy4_latent.copyRing(s, src, dst, count, slot, slot, @intCast(w), @intCast(w));
+    }
+    for (srcs, dsts) |plane, dest| {
+        const src = plane orelse continue;
+        if (span == w) {
+            try fixed_ring.writeFixed(dest, src, api.getShape(src), s);
+            continue;
+        }
+        if (dest.* == null) continue;
         const cols = api.getShape(src)[1];
-        var at = pk;
-        while (at < req_.pos.*) {
+        var at = pos;
+        const end = pos + span;
+        while (at < end) {
             const slot: c_int = @intCast(at % w);
-            const run: c_int = @intCast(@min(req_.pos.* - at, w - at % w));
-            var o: Ops = .{ .s = env.s };
+            const run: c_int = @intCast(@min(end - at, w - at % w));
+            var o: Ops = .{ .s = s };
             defer o.deinit();
             const rows = try o.slice(src, 0, slot, slot + run);
             const next = blk: {
                 var up = api.empty();
                 errdefer api.free(up);
-                break :blk try tensor_pages.InPlace.adopt(@field(st, f).?, .ring).write(&up, rows, &.{ slot, 0 }, &.{ slot + run, cols }, env.s);
+                break :blk try tensor_pages.InPlace.adopt(dest.*.?, .ring).write(&up, rows, &.{ slot, 0 }, &.{ slot + run, cols }, s);
             };
-            api.free(@field(st, f).?);
-            @field(st, f) = next.array;
-            try next.landed(env.s);
+            api.free(dest.*.?);
+            dest.* = next.array;
+            try next.landed(s);
             at += @intCast(run);
         }
-    };
-    st.ring = @intCast(pk);
+    }
 }
 
 /// Row keep-1's hidden state and picks as the drafter's handover, run through the one-row head as the replay's last

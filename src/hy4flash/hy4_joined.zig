@@ -89,7 +89,7 @@ noinline fn attendLatentSingleRow(
         try hy4_kv.appendLatent(kv, &row, st, c_i, kpe_i);
         const ig = self.indexerGeometry();
         const keys_i = try row.slice(keys_joined.?, 0, ri, ri + 1);
-        try hy4_kv.poolClosed(&row, st, keys_i, iw, ig);
+        try hy4_kv.poolClosed(&row, st, keys_i, iw, ig, null);
         var keys = hy4_kv.sparseKeys(kv, st);
         const n_pos = p0_i + 1;
         const thr = ig.group_topk * ig.ratio;
@@ -126,6 +126,8 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
     const max_rows: usize = @intCast(trellis.project_rows.NAX_ROWS_MAX);
     const n = segs.len;
     if (n == 0 or n > @as(usize, @intCast(fwd.joinedRowsMax()))) return error.Hy4RowsWidth;
+    const prev_phase = Model.beginPass(.decode, n, n);
+    defer _ = api.engine.setPassPhase(prev_phase);
     for (segs, 0..) |sg, i| for (segs[0..i]) |other| {
         if (other.request == sg.request) return error.Hy4RowsSameRequest;
     };
@@ -444,8 +446,7 @@ noinline fn attendLatentGroup(
         try hy4_kv.appendLatent(kv, &row, st, c_g, kpe_g);
         const ig = self.indexerGeometry();
         const keys_g = try row.slice(keys_joined.?, 0, r0, r1);
-        if (env.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys_g, &.{ fwd.verify_rows_max, api.getShape(keys_g)[1] }, self.s);
-        try hy4_kv.poolClosed(&row, st, keys_g, iw, ig);
+        try hy4_kv.poolClosed(&row, st, keys_g, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
         var keys = hy4_kv.sparseKeys(kv, st);
         const thr = ig.group_topk * ig.ratio;
         if (n_pos <= thr or st.pooled == null) {
@@ -499,6 +500,8 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
         total += t;
     }
     if (n == 0 or n > max_rows or total > @as(usize, @intCast(fwd.joinedRowsMax()))) return error.Hy4RowsWidth;
+    const prev_phase = Model.beginPass(if (total == n) .decode else .mtp_verify, n, total);
+    defer _ = api.engine.setPassPhase(prev_phase);
     for (groups, 0..) |g, i| for (groups[0..i]) |other| {
         if (other.request == g.request) return error.Hy4RowsSameRequest;
     };

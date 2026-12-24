@@ -174,10 +174,8 @@ pub fn swigluAs(s: api.Stream, g: Arr, u: Arr, out_dt: api.Dtype) !Arr {
     return api.reshape(out[0], sh);
 }
 
-
 var swiglu_finish_prepare_kernel: ?api.Kernel = null;
 var swiglu_finish_prepare_i8_kernel: ?api.Kernel = null;
-
 
 /// `silu(gate) · up` from the two banks' unfinished GEMM rows (`hy4_stq.applyInner`), finished with their `svh`, then
 /// prepared for the down bank (`suh`, Hadamard, f16): the finishes, the SwiGLU and the prepare in one launch, their
@@ -203,7 +201,6 @@ pub fn swigluFinishPrepareI8(s: api.Stream, g_inner: Arr, g_svh: Arr, u_inner: A
 
 /// `recallAt`'s groups [T, take + 1] f32: the picks `order` [T, take] (int32) widened, then each row's own group
 /// `floor((p0 + t) / ratio)` (the arange, the Divide and the Floor).
-
 var groups_kernel: ?api.Kernel = null;
 var rows_kernel: ?api.Kernel = null;
 
@@ -244,7 +241,6 @@ fn applyOuts(_: api.Stream, k: api.Kernel, inputs: []const Arr, cfg: kcfg.Config
 
 /// The attention output gate: `u ⊙ σ(gate)` with `u` [H, T, v] (any strides) and the gate's rows [T, H·v] as stored,
 /// widened, written [T, H·v] as `W_o` reads them (the Cast, the Sigmoid, the Multiply and the transpose's copy).
-
 var gate_kernel: ?api.Kernel = null;
 
 /// Whether `gated` takes `u` [H, T, v] f32 and `gate` [T, H·v] (BF16 or f32) on a GPU stream.
@@ -268,7 +264,6 @@ pub fn gated(s: api.Stream, u: Arr, gate: Arr) !Arr {
     try applyOuts(s, gate_kernel.?, &.{ u, gate }, cfg, &out);
     return out[0];
 }
-
 
 var gate_into_kernel: ?api.Kernel = null;
 
@@ -295,7 +290,6 @@ pub fn gatedInto(_: api.Stream, u: Arr, gate: Arr, dst: Arr, r0: c_int) !void {
     defer api.free(row0);
     api.free(try api.launchInto(gate_into_kernel.?, &.{ u, gate, row0 }, cfg, dst));
 }
-
 
 var gate_prepared_into_kernel: ?api.Kernel = null;
 
@@ -324,7 +318,6 @@ pub fn gatedPreparedInto(_: api.Stream, u: Arr, gate: Arr, suh: Arr, dst: Arr, r
     api.free(try api.launchInto(gate_prepared_into_kernel.?, &.{ u, gate, suh, row0 }, cfg, dst));
 }
 
-
 var sink_sm_causal_kernel: ?api.Kernel = null;
 var sink_sm_mask_kernel: ?api.Kernel = null;
 
@@ -346,10 +339,12 @@ pub fn sinkSoftmaxCausalApplies(s: api.Stream, a: Arr, b: Arr, sinks: Arr, heads
 pub fn sinkSoftmaxMaskApplies(s: api.Stream, a: Arr, b: Arr, mask: Arr, sinks: Arr, heads_first: bool) bool {
     if (!sinkSoftmaxCausalApplies(s, a, b, sinks, heads_first)) return false;
     const sa = api.getShape(a);
+    return maskFits(mask, if (heads_first) sa[1] else sa[0], sa[2]);
+}
+
+pub fn maskFits(mask: Arr, t: c_int, n: c_int) bool {
     const sm = api.getShape(mask);
     const mdt = api.dtype(mask);
-    const t = if (heads_first) sa[1] else sa[0];
-    const n = sa[2];
     return sm.len == 2 and sm[0] == t and sm[1] == n and (mdt == .bool_ or mdt == .float32);
 }
 
@@ -402,7 +397,6 @@ fn sinkSoftmaxMaskImpl(s: api.Stream, a: Arr, b: Arr, mask: Arr, sinks: Arr, sca
     return out[0];
 }
 
-
 var block_mask_kernel: ?api.Kernel = null;
 
 /// Builds DFly2's block mask `[t, p0 + t]` f32 in a single launch: `keep` over columns `0..p0` (all visible when
@@ -430,7 +424,6 @@ pub fn blockMask(s: api.Stream, t: c_int, p0: c_int, keep: ?Arr) !Arr {
     try applyOuts(s, k, &.{ keep orelse dummy.?, meta }, &cfg, &out);
     return out[0];
 }
-
 
 var ring_keys_kernel: ?api.Kernel = null;
 
@@ -493,7 +486,6 @@ fn steelPlan(m: c_int, n: c_int, k: c_int) ?SteelPlan {
     if (@rem(tk, parts) != 0) return null;
     return .{ .parts = parts, .pk = @divTrunc(tk, parts) * 16 };
 }
-
 
 var steel_scores_kernel: ?api.Kernel = null;
 var steel_values_kernel: ?api.Kernel = null;
@@ -617,7 +609,6 @@ pub fn steelValues(s: api.Stream, p: Arr, c: Arr) !Arr {
     return out[0];
 }
 
-
 var steel_scores_groups_kernel: ?api.Kernel = null;
 var steel_values_groups_kernel: ?api.Kernel = null;
 
@@ -715,7 +706,6 @@ pub fn steelValuesGroups(s: api.Stream, groups: c_int, p: Arr, c: Arr) !Arr {
 
 // ── Direct BF16 / inline-KV8 steel decode & verify attention (0 ct_int, bit-exact to steelPlan) ──
 
-
 var steel_scores_direct_kernel: ?api.Kernel = null;
 var steel_scores_direct_kv8_kernel: ?api.Kernel = null;
 var steel_values_direct_kernel: ?api.Kernel = null;
@@ -762,6 +752,16 @@ pub fn steelDirectFits(h: c_int, n: c_int, lat: c_int, rope: c_int) bool {
     const rp = steelPlan(h, n, rope) orelse return false;
     if (rp.parts != 1) return false;
     return steelPlan(h, n, lat) != null and steelPlan(h, lat, n) != null;
+}
+
+/// Wide spans used a flattened H*T product. Only substitute direct steel if all three reduction orders agree.
+pub fn sameDirectPlan(h: c_int, t: c_int, n: c_int, lat: c_int, rope: c_int) bool {
+    for ([_][2]c_int{ .{ n, lat }, .{ n, rope }, .{ lat, n } }) |nk| {
+        const solo = steelPlan(h, nk[0], nk[1]) orelse return false;
+        const flat = steelPlan(h * t, nk[0], nk[1]) orelse return false;
+        if (solo.parts != flat.parts) return false;
+    }
+    return true;
 }
 
 pub fn steelDirectKeysValid(s: api.Stream, keys: DirectKeys, lat: c_int, rope: c_int, groups: c_int) bool {
@@ -1608,5 +1608,52 @@ test "hy4 chain blockMask: matches host truth byte for byte across null/bool kee
             }
         }
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), try hostF32(&o, got));
+    }
+}
+
+test "hy4 chain: short prefix and array attention keep solo bytes and batch score products" {
+    const fwd = @import("hy4_forward.zig");
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const g: types.AttnGeometry = .{ .heads = 32, .latent = 512, .rope = 64, .nope = 192, .v = 256, .theta = 10000, .eps = 1e-6 };
+    var w: types.Attn = undefined;
+    w.sinks = try randomF32(&o, &.{32}, 91, 0.2);
+    const t = 6;
+    const n = 96;
+    const ql = try randomF32(&o, &.{ 32, t, 512 }, 92, 0.2);
+    const qp = try randomF32(&o, &.{ 32, t, 64 }, 93, 0.2);
+    const c = try o.cast(try randomF32(&o, &.{ n, 512 }, 94, 0.2), .bfloat16);
+    const pe = try o.cast(try randomF32(&o, &.{ n, 64 }, 95, 0.2), .bfloat16);
+    const c32 = try o.cast(c, .float32);
+    const pe32 = try o.cast(pe, .float32);
+    const mask = try blockMask(es, t, n - t, null);
+    defer api.free(mask);
+    for ([_]types.MaskSpec{ .{ .array = mask }, .{ .causal = .{ .p0 = n - t, .window = 512, .ring_p0 = n - t } } }) |spec| {
+        const count, const got = try dispatchesOf(fwd.causalLatent, .{ &o, ql, qp, c, pe, w, g, spec });
+        if (spec == .array) try testing.expectEqual(@as(u64, 3), count) else try testing.expect(count < 4 * t);
+        const wide_count, const wide = try dispatchesOf(fwd.causalLatent, .{ &o, ql, qp, c32, pe, w, g, spec });
+        try testing.expect(wide_count < 4 * t);
+        for (0..t) |r| {
+            const i: c_int = @intCast(r);
+            const end = if (spec == .array) n else n - t + i + 1;
+            const cr = try o.slice(c32, 0, 0, end);
+            const er = try o.slice(pe32, 0, 0, end);
+            const a = try o.binary(.mm, try o.slice(ql, 1, i, i + 1), try o.transpose(cr, &.{ 1, 0 }));
+            const b = try o.binary(.mm, try o.slice(qp, 1, i, i + 1), try o.transpose(er, &.{ 1, 0 }));
+            const p = try o.own(try sinkSoftmaxCausal(es, a, b, w.sinks, 1.0 / 16.0, n - t + i, 0, true));
+            const want = try o.binary(.mm, p, cr);
+            const expected = try hostF32(&o, want);
+            for ([_]Arr{ got, wide }) |out|
+                try testing.expectEqualSlices(u8, expected, try hostF32(&o, try o.slice(out, 1, i, i + 1)));
+        }
     }
 }

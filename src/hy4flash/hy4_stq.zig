@@ -219,5 +219,21 @@ pub fn routedAs(s: api.Stream, dec: trellis.format.Decode, limit: f32, rb: *cons
 
 /// `routedAs` with explicit `routed_nax` opt-in for `9..16`-row non-bit-exact sorted BF16 NAX MoE paths.
 pub fn routedAsWith(s: api.Stream, dec: trellis.format.Decode, limit: f32, rb: *const trellis.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: api.Dtype, routed_nax: bool) !Arr {
+    // The SIMD finish accumulates in f32. Round once at its store when lat_up consumes BF16,
+    // avoiding a full f32 output and a separate cast. Single-row finish returns a vector.
+    const shape = api.getShape(picks);
+    if (out_dt == .bfloat16 and shape[0] >= 2 and shape[0] <= trellis.kernels.DECODE_ROWS_MAX) {
+        const flat = [_]c_int{shape[0] * shape[1]};
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const slots = try o.reshape(try o.cast(picks, .uint32), &flat);
+        const scores = try o.reshape(try o.cast(weights, .float32), &flat);
+        const x = try o.cast(lat, .bfloat16);
+        try dec.requireTable();
+        trellis.kernels.setDecodeParams(dec);
+        return trellis.rate_groups.moeDecodeClampedWith(s, x, rb, slots, scores, shape[1], out_dt, null, null, @intFromFloat(limit), .{
+            .routed_nax_off = !routed_nax,
+        });
+    }
     return stq_bank.routedClamped(s, dec, .pre_silu, @intFromFloat(limit), rb, lat, picks, weights, out_dt, routed_nax);
 }

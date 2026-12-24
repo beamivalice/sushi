@@ -493,8 +493,8 @@ pub const Drafter = struct {
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const out = try self.forwardBlockFor(&o, m, t1, n_draft, false);
-        const best = try o.contiguous(try o.cast(out.best, .uint32));
-        const conf = try o.contiguous(try o.cast(out.conf, .float32));
+        const best = out.best;
+        const conf = out.conf;
         try api.evalAll(&.{ best, conf });
         const ids = try self.gpa.alloc(u32, n_draft + 1);
         errdefer self.gpa.free(ids);
@@ -629,6 +629,7 @@ pub const Drafter = struct {
         // 5 draft decoder layers: single-stream pre-norm + causal GatedMLA (shared target sym_i8_gs16 KV)
         // + post_proj_norm (wired via ly.attn.post_norm) + dense SwiGLU FFN.
         const dfly_eps = c.dfly.rms_norm_eps;
+        var masks: BlockMasks = .{};
         for (self.layers) |*ly| {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
@@ -637,7 +638,7 @@ pub const Drafter = struct {
             const shared = try m.sharedRows(&ol, ly.target);
             const keys_c = try ol.concat(&.{ shared.c, pr.c }, 0);
             const keys_pe = try ol.concat(&.{ shared.k_pe, pr.k_pe }, 0);
-            const mask = try blockMask(&ol, t, api.getShape(shared.c)[0], shared.keep);
+            const mask = try masks.get(&ol, o, t, api.getShape(shared.c)[0], shared.keep);
             const attn_y = if (need_logits)
                 try fwd.attend(&ol, a, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask, null)
             else
@@ -657,8 +658,8 @@ pub const Drafter = struct {
         // Single batched target lm_head over all `n_draft` slots (1 GEMM instead of 7 sequential GEMVs).
         const base_logits = try m.lmHead(o, hf);
 
-        const parts = try self.gpa.alloc(Arr, 3 * n_draft);
-        defer self.gpa.free(parts);
+        var storage: [3 * max_probe_slots]Arr = undefined;
+        const parts = storage[0 .. 3 * n_draft];
         for (0..n_draft) |s| {
             var os: Ops = .{ .s = o.s };
             defer os.deinit();
@@ -769,12 +770,14 @@ pub const Drafter = struct {
         }
 
         const dfly_eps = c.dfly.rms_norm_eps;
+        var masks: BlockMasks = .{};
         for (self.layers) |*ly| {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
             const a = try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
             const pr = try fwd.projectRowsJoinedFull(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, .float32);
             const gate_all = try fwd.linearStored(&ol, a, ly.attn.gate);
+            const kv_b32 = if (fwd.absorbServes(ol.s, ly.attn.kv_b, ly.geometry, t)) null else try ol.cast(ly.attn.kv_b, .float32);
             var gated_parts: [max_batch_slots]Arr = undefined;
             for (reqs, 0..) |req_i, i| {
                 const lent = m.lend(req_i);
@@ -786,11 +789,11 @@ pub const Drafter = struct {
                 const shared = try m.sharedRows(&sl, ly.target);
                 const keys_c = try sl.concat(&.{ shared.c, try sl.slice(pr.c, 0, r0, r1) }, 0);
                 const keys_pe = try sl.concat(&.{ shared.k_pe, try sl.slice(pr.k_pe, 0, r0, r1) }, 0);
-                const mask = try blockMask(&sl, t, api.getShape(shared.c)[0], shared.keep);
+                const mask = try masks.get(&sl, &o, t, api.getShape(shared.c)[0], shared.keep);
                 const q_i = try sl.slice(pr.q_full.?, 1, r0, r1);
                 const q_raw_i = if (pr.q_raw) |qr| try sl.slice(qr, 1, r0, r1) else null;
                 const gate_i = try sl.slice(gate_all, 0, r0, r1);
-                const g_i = try fwd.attendDrafter(&sl, .{ .gate = gate_i, .whole = false, .q_raw = q_raw_i }, q_i, keys_c, keys_pe, ly.attn, ly.geometry, mask);
+                const g_i = try fwd.attendDrafter(&sl, .{ .gate = gate_i, .kv_b32 = kv_b32, .whole = false, .q_raw = q_raw_i }, q_i, keys_c, keys_pe, ly.attn, ly.geometry, mask);
                 gated_parts[i] = try ol.own(try sl.result(g_i));
             }
             const attn_out = try fwd.output(&ol, try ol.concat(gated_parts[0..n], 0), ly.attn, ly.geometry, null);
@@ -841,8 +844,8 @@ pub const Drafter = struct {
             }
         }
 
-        const all_best = try o.contiguous(try o.concat(best_steps[0..n_use], 0));
-        const all_conf = try o.contiguous(try o.concat(conf_steps[0..n_use], 0));
+        const all_best = if (n_use == 1) best_steps[0] else try o.concat(best_steps[0..n_use], 0);
+        const all_conf = if (n_use == 1) conf_steps[0] else try o.concat(conf_steps[0..n_use], 0);
         try api.evalAll(&.{ all_best, all_conf });
         const best_host = try api.hostResult(u32, all_best, @intCast(c.vocab));
         const conf_host = try api.hostResult(f32, all_conf, null);
@@ -1006,6 +1009,26 @@ fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
     return o.cast(try o.take(m.embed, ids, 0), .float32);
 }
 
+// Within a draft, query width is fixed and each unfiltered prefix spans its request's
+// full context. Sparse keep bits can differ even at equal lengths.
+const BlockMasks = struct {
+    lengths: [Drafter.max_batch_slots]c_int = undefined,
+    values: [Drafter.max_batch_slots]Arr = undefined,
+    len: usize = 0,
+
+    fn get(self: *BlockMasks, local: *Ops, owner: *Ops, t: c_int, rows: c_int, keep: ?Arr) !Arr {
+        if (keep != null) return blockMask(local, t, rows, keep);
+        for (self.lengths[0..self.len], 0..) |length, i| {
+            if (length == rows) return self.values[i];
+        }
+        const mask = try blockMask(owner, t, rows, null);
+        self.lengths[self.len] = rows;
+        self.values[self.len] = mask;
+        self.len += 1;
+        return mask;
+    }
+};
+
 /// Causal block mask `[T, p0 + T]` over the `p0` shared target sparse rows (`keep`) and the draft block.
 pub fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
     if (api.streamIsGpu(o.s) and t > 0 and p0 >= 0 and (keep == null or api.dtype(keep.?) == .bool_)) {
@@ -1034,4 +1057,22 @@ test "hy4 dfly21 probe: tally counts accepted prefix, per-slot match, and confid
     try std.testing.expectEqualSlices(usize, &.{ 1, 1, 0, 0, 0 }, t.accepted[0..5]);
     try std.testing.expectEqualSlices(usize, &.{ 1, 2, 1, 2, 1 }, t.alone[0..5]);
     try std.testing.expectEqualSlices(f64, &.{ 1, 0.5, 1, 1, 1 }, t.conf[0..5]);
+}
+
+test "hy4 dfly21 gpu: draft masks reuse full prefixes and isolate sparse keeps" {
+    const stream = api.stream();
+    if (!api.isStream(stream) or !api.streamIsGpu(stream)) return error.SkipZigTest;
+    var owner: Ops = .{ .s = stream };
+    defer owner.deinit();
+    var local: Ops = .{ .s = stream };
+    defer local.deinit();
+    var masks: BlockMasks = .{};
+    const full = try masks.get(&local, &owner, 1, 2, null);
+    const shorter = try masks.get(&local, &owner, 1, 1, null);
+    try std.testing.expectEqual(@as(c_int, 2), api.getShape(shorter)[1]);
+    try std.testing.expect(full.ctx == (try masks.get(&local, &owner, 1, 2, null)).ctx);
+    const keep = try local.own(try api.newData(&[_]bool{ false, true }, &.{2}, .bool_));
+    const sparse = try masks.get(&local, &owner, 1, 2, keep);
+    try api.eval(sparse);
+    try std.testing.expectEqualSlices(f32, &.{ -std.math.inf(f32), 0, 0 }, try api.hostResult(f32, sparse, null));
 }
