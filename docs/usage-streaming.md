@@ -56,14 +56,14 @@ Everything `sushi` loads (weights + context/scratch) must fit under the GPU limi
 
 ## What streaming does
 
-Qwen, DeepSeek, Mistral 5, and Step-5 are Mixture-of-Experts models where most of the pack's size is routed experts and each token uses only a few per layer.
+Qwen, DeepSeek, and Mistral 5 are Mixture-of-Experts models where most of the pack's size is routed experts and each token uses only a few per layer.
 
 With `--memory-budget-gb <n[.d]>` (e.g. `46` or `45.5`, or **Memory budget (GiB)** in WebUI **Models** settings), `sushi` fits the entire load inside `n` GiB of total RAM: resident weights, speculative head, cached experts, streaming buffers, and planned serving/KV/vision overhead for all `--max-concurrent` slots. Uncached experts are read on demand from the SSD. Output is **byte-for-byte identical** to a resident load unless you enable lossy `--expert-cache-bias` or `--expert-pick-tolerance`.
 
 - **Bigger budget = faster:** more cached experts per layer means fewer SSD misses.
 - **Composable RAM & weight budgets:** `sushi` deducts planned serving/KV/vision overhead automatically and sizes the expert cache from the remainder. By default it maximizes cached experts above the 512-row prefill arena; pass `--prefill-chunk-min 2048` to trade a few expert slots for wider prefill chunks, or combine `--memory-budget-gb <M>` with `--weight-budget-gb <W>` (both `0.1..512.0` GiB in `0.1` steps, `W <= M`, e.g. `--memory-budget-gb 53 --weight-budget-gb 42`) to cap resident weights + expert cache + scratch so `M - W` (`11 GiB`) stays reserved for KV cache, prefill chunks, and concurrency. The WebUI **Models** panel exposes **Memory budget (GiB)**, **Weight budget (GiB)**, and a live stacked memory-bill bar previewing the split. Legacy whole-GiB `--ssd-budget-gb` is kept as an alias for `--weight-budget-gb` and cannot be combined with it.
 - **Fast internal SSD required:** streaming is read-only and stalls on slow/external drives.
-- **Vision while streaming:** off by default on Qwen (pass `--vision` to enable; ~0.6 GB on Qwen3.8 STQ-4bpw); **on by default** on DeepSeek-V4.1, Mistral 5, and Step-5 (`--no-vision` reclaims it for expert cache).
+- **Vision while streaming:** off by default on Qwen (pass `--vision` to enable; ~0.6 GB on Qwen3.8 STQ-4bpw); **on by default** on DeepSeek-V4.1 and Mistral 5 (`--no-vision` reclaims it for expert cache).
 - If a budget cannot fit, `sushi` refuses the load and reports the largest `--memory-budget-gb` (or minimum `--weight-budget-gb` when the weight cap binds) that fits under current limits and free RAM.
 
 ## Example setups
@@ -118,6 +118,6 @@ Streamed 4bpw cuts code decode and long-prompt prefill roughly in half for close
 
 **Stream when:** the pack exceeds your GPU limit, you prefer its precision over a smaller resident pack, and you have a fast internal SSD.
 
-**Do not stream when:** a pack you are happy with fits in memory, you need zero-cost vision on Qwen (DeepSeek, Mistral 5, and Step-5 keep vision on while streaming), or the pack lives on an external/slow drive.
+**Do not stream when:** a pack you are happy with fits in memory, you need zero-cost vision on Qwen (DeepSeek and Mistral 5 keep vision on while streaming), or the pack lives on an external/slow drive.
 
 Internals: [engine-expert-streaming](engine-expert-streaming.md).

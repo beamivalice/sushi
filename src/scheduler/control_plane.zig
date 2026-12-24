@@ -653,7 +653,7 @@ pub fn gpuWarmTick(_: std.Io, _: *ModelRegistry) void {
     mlx.gpuTouch();
 }
 
-/// Writes the live restore points of one resident model that keeps any (DeepSeek/Step-5/Mistral-5), and flushes any
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Mistral-5), and flushes any
 /// dirty lazy-persisted RAM prefix entries to SSD (idle timeout, model unload, graceful shutdown). Inference thread.
 pub fn flushLiveState(
     entry: *LoadedModel,
@@ -1111,7 +1111,7 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
         },
     };
     var cfg_seat: model_mod.ModelConfig = .{
-        .model_type = "step5_vl",
+        .model_type = "deepseek_v41",
         .prefix_cache = .{
             .stamped = true,
             .plan = .{

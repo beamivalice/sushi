@@ -493,10 +493,6 @@ test "cooler contract: after a Cooler load's served warm, lengths, restore and b
     try contract.servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, checkLateFixture);
 }
 
-test "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" {
-    try contract.servedOn("step5", &.{"STEP5_BF16_TINY"}, checkLateFixture);
-}
-
 test "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Mistral 5" {
     try contract.servedOn("mistral5", &.{"MISTRAL5_TINY"}, checkLateFixture);
 }

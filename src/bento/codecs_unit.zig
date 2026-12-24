@@ -2,7 +2,7 @@
 //!
 //! Owns the heavy GPU/quantization search & codec kernels in `src/bento/codecs/`
 //! (`metal_search`, `pair_kernel`, `spec1_kernel`, `metal_ops`, `stq_tensor`, `quantize`,
-//! `gpu_factor`, `vision_affine`, `pair_search`, `encode`, `affine`, `gptq`, `target`,
+//! `gpu_factor`, `pair_search`, `encode`, `affine`, `gptq`, `target`,
 //! `fast_dense`) and exports the narrow `sushi_bento_codecs_*` C-ABI surface plus the
 //! process-wide bento shared cells (`metal_ctx`, `pool`, `stages`).
 pub const sushi_unit = .bento_codecs;

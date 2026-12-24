@@ -686,7 +686,7 @@ pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_
 
 /// The expert fill peak a streamed load and its requests bill. Flash-Next's streamed prefill peaked no higher than
 /// its resident one, the union workspace and bounce already inside the budget (engine-expert-streaming.md#budget).
-/// Architectures with `fills_slabs_in_place` (DeepSeek, Step-5) fill preallocated slabs in place: their fill stages
+/// Architectures with `fills_slabs_in_place` (DeepSeek, Mistral 5) fill preallocated slabs in place: their fill stages
 /// nothing beyond the workspace and bounce the budget holds.
 pub fn billedFillPeakBytes(config: *const model_mod.ModelConfig, prefill_peak_bytes: u64) u64 {
     return if (config.longCtxGated() or arch_config.fact(config, "fills_slabs_in_place")) 0 else prefill_peak_bytes;

@@ -11,7 +11,7 @@
 //! 3. **Acyclic `generate <-> arch/*` split**:
 //!    - `src/generate.zig` never imports `src/arch/spec_dispatch.zig`, `src/arch/registry.zig`, or
 //!      `src/arch/drafter_rounds.zig`.
-//!    - Trunk-level arch drafters (`dsv41_drafter`, `step5_drafter_head`, `qwen4_drafter`,
+//!    - Trunk-level arch drafters (`dsv41_drafter`, `qwen4_drafter`,
 //!      `qwen4_mtp_batch`) never import `generate.zig`, round runners, or `arch/spec_dispatch.zig`.
 //! 4. **Rank 0 MLX-free host leaves** (`spec_kind`, `spec_cost_gate`, `spec_stats`, `mtp_depth_bounds`,
 //!    `mtp_group_cost`, `mtp_group_planner`, `group_spec_policy`, `sched_policy`):
@@ -71,7 +71,6 @@ const scheduler_forbidden_spec = [_][]const u8{
 
 const trunk_drafters = [_][]const u8{
     "src/dsv41/dsv41_drafter.zig",
-    "src/step5/step5_drafter_head.zig",
     "src/qwen4/qwen4_drafter.zig",
     "src/qwen4/qwen4_mtp_batch.zig",
 };
@@ -84,7 +83,6 @@ const trunk_drafter_forbidden = [_][]const u8{
     "src/arch/spec_dispatch.zig",
     "src/arch/drafter_rounds.zig",
     "src/dsv41/dsv41_dspark.zig",
-    "src/step5/step5_drafter.zig",
 };
 
 const generate_forbidden = [_][]const u8{

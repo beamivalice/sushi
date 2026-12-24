@@ -43,6 +43,5 @@ test {
     // Each arch's `host_tests` read nothing of MLX; `dsv41` lives in `tests_host_bills_dsv41.zig`
     // so both arch-bill host binaries compile in parallel.
     if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
-    if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
 }

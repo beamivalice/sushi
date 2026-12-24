@@ -1579,7 +1579,7 @@ test "effort table: a request resolves against one table while a save publishes 
     }
 }
 
-test "effort table: with off unoffered, chat, Anthropic and Responses refuse a request that turns thinking off, as Step-5 does" {
+test "effort table: with off unoffered, chat, Anthropic and Responses refuse a request that turns thinking off" {
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1613,15 +1613,15 @@ test "effort table: with off unoffered, chat, Anthropic and Responses refuse a r
         }
     }
     const snap = effort_mod.snapshot();
-    if (arch_chat.modelTypeOf("step5")) |mt| {
+    if (arch_chat.modelTypeOf("mistral5")) |mt| {
         const cfg = model_mod.ModelConfig{ .model_type = mt };
         for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
         for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
     }
 }
 
-test "effort table: Step-5 refuses thinking off on every surface and names its 400 refusal message" {
-    try test_note.needArchs(&.{"step5"});
+test "effort table: Mistral 5 refuses thinking off on every surface and names its 400 refusal message" {
+    try test_note.needArchs(&.{"mistral5"});
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1629,7 +1629,7 @@ test "effort table: Step-5 refuses thinking off on every surface and names its 4
     defer effort_mod.shared().think_effort_flag = saved;
     effort_mod.shared().think_effort_flag = null;
 
-    const cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
+    const cfg = model_mod.ModelConfig{ .model_type = "mistral5" };
     const snap = effort_mod.snapshot();
     const asks_off = [_]struct { OffSurface, []const u8 }{
         .{ .chat, "{\"enable_thinking\":false}" },
@@ -1645,8 +1645,8 @@ test "effort table: Step-5 refuses thinking off on every surface and names its 4
     };
     for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
     for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
-    const refusal = arch_chat.thinkOffRefusal("step5_vl") orelse return error.MissingRefusal;
-    try testing.expect(std.mem.indexOf(u8, refusal, "thinking off is not supported") != null);
+    const refusal = arch_chat.thinkOffRefusal("mistral5") orelse return error.MissingRefusal;
+    try testing.expect(std.mem.indexOf(u8, refusal, "Thinking cannot be disabled") != null);
 }
 
 test "effort table: a non-word effort is refused on every surface, a word or null is read as before" {
@@ -1681,7 +1681,7 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
 }
 
 test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-level reasoning_effort on every turn" {
-    try test_note.needArchs(&.{ "qwen4", "step5" });
+    try test_note.needArchs(&.{ "qwen4", "mistral5" });
     const qwen4_template = @embedFile("fixtures/qwen4_moe_chat_template.jinja");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1757,11 +1757,11 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
         const k2 = try tokenize_cache_mod.TokenizeCache.keyFor(a, &msgs, null, null, turn2.enable, turn2.template, false, null);
         try testing.expect(!std.mem.eql(u8, k1.bytes, k2.bytes));
     }
-    // 5. Step-5 refuses chat_template_kwargs.reasoning_effort: "off".
+    // 5. Mistral 5 refuses chat_template_kwargs.reasoning_effort: "off".
     {
-        const s5_arms = effort_mod.servedArms("step5_vl").?;
+        const m5_arms = effort_mod.servedArms("mistral5").?;
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
-        try expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, s5_arms.slice()));
+        try expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, m5_arms.slice()));
     }
 }
 

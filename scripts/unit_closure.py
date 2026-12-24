@@ -8,8 +8,8 @@ unit instead of pulling the monolithic graph.
 
 Enforced units (23):
   shared_cells, sushibar, gen-metallib, cooler, trellis, text_chat, engram, media,
-  qwen4_forward, qwen4, dsv41_forward, dsv41, step5, mistral5,
-  bento_core, bento_codecs, bento_qwen4, bento_dsv41, bento_step5,
+  qwen4_forward, qwen4, dsv41_forward, dsv41, mistral5,
+  bento_core, bento_codecs, bento_qwen4, bento_dsv41,
   bento_mistral5, bento_cli, engine, server_api, host (+ metallib_resolve)
 
 Usage:
@@ -74,7 +74,7 @@ COMMON_LEAVES = (
     "src/kv_offload/types.zig",
 )
 
-ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "mistral5")
 ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
 ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
 
@@ -608,50 +608,6 @@ DSV41_UPPER_FILES = {
     "src/dsv41_unit.zig",
 }
 
-STEP5_FORWARD_FILES = {
-    "src/step5/forward_unit.zig",
-    "src/step5/forward_exports.zig",
-    "src/step5/forward_host_policy_exports.zig",
-    "src/step5/step5_embed.zig",
-    "src/step5/step5_norm.zig",
-    "src/step5/step5_rope.zig",
-    "src/step5/step5_route.zig",
-    "src/step5/step5_kv.zig",
-    "src/step5/step5_expert_mv.zig",
-    "src/step5/step5_index.zig",
-    "src/step5/step5_attn.zig",
-    "src/step5/step5_forward.zig",
-    "src/step5/step5_vision.zig",
-    "src/step5/step5_mtp.zig",
-    "src/step5/step5_stq.zig",
-    "src/step5/step5_model.zig",
-    "src/step5/step5_store.zig",
-    "src/step5/step5_offload.zig",
-    "src/step5/step5_layer_major.zig",
-    "src/step5_forward_unit.zig",
-}
-
-STEP5_UPPER_FILES = {
-    "src/step5/unit.zig",
-    "src/step5/arch.zig",
-    "src/step5/step5_state.zig",
-    "src/step5/step5_plan.zig",
-    "src/step5/step5_sample_plan.zig",
-    "src/step5/step5_encode_plan.zig",
-    "src/step5/step5_sched.zig",
-    "src/step5/step5_drafter.zig",
-    "src/step5/step5_drafter_head.zig",
-    "src/step5/step5_prefix.zig",
-    "src/step5/step5_media.zig",
-    "src/step5/step5_load.zig",
-    "src/step5/step5_contract.zig",
-    "src/step5/step5_held.zig",
-    "src/step5/step5_kld_capture.zig",
-    "src/step5/step5_flags.zig",
-    "src/step5/step5_chat.zig",
-    "src/step5_unit.zig",
-}
-
 MISTRAL5_FORWARD_FILES = {
     "src/mistral5/forward_unit.zig",
     "src/mistral5/forward_exports.zig",
@@ -720,7 +676,7 @@ def _make_arch_allow(arch, forbidden_own=()):
     return _allow
 
 
-BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "step5", "mistral5")
+BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5")
 BENTO_ARCH_CLI_ALLOW = {
     "src/bento/arch/qwen4_types.zig",
     "src/bento/arch/qwen4_sigs.zig",
@@ -728,9 +684,6 @@ BENTO_ARCH_CLI_ALLOW = {
     "src/bento/arch/dsv41_types.zig",
     "src/bento/arch/dsv41_sigs.zig",
     "src/bento/arch/dsv41_call.zig",
-    "src/bento/arch/step5_types.zig",
-    "src/bento/arch/step5_sigs.zig",
-    "src/bento/arch/step5_call.zig",
     "src/bento/arch/mistral5_types.zig",
     "src/bento/arch/mistral5_sigs.zig",
     "src/bento/arch/mistral5_call.zig",
@@ -763,7 +716,6 @@ def _allow_bento(path):
         "src/bento/codecs_unit.zig",
         "src/bento/arch_qwen4_unit.zig",
         "src/bento/arch_dsv41_unit.zig",
-        "src/bento/arch_step5_unit.zig",
         "src/bento/arch_mistral5_unit.zig",
     ):
         return False
@@ -805,7 +757,6 @@ def _allow_bento_codecs(path):
         "src/bento/tune_unit.zig",
         "src/bento/arch_qwen4_unit.zig",
         "src/bento/arch_dsv41_unit.zig",
-        "src/bento/arch_step5_unit.zig",
         "src/bento/arch_mistral5_unit.zig",
     ):
         return False
@@ -1274,18 +1225,6 @@ UNITS = {
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch KLD capture + plan + macro/snapshot unit (Wave C3c)",
     },
-    "step5": {
-        "root": "src/step5/unit.zig",
-        "allow": _make_arch_allow("step5", STEP5_FORWARD_FILES),
-        "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch model/serving unit (Wave C3b)",
-    },
-    "step5_forward": {
-        "root": "src/step5/forward_unit.zig",
-        "allow": _make_arch_allow("step5", STEP5_UPPER_FILES),
-        "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch forward compute unit (Wave C3b)",
-    },
     "mistral5": {
         "root": "src/mistral5/unit.zig",
         "allow": _make_arch_allow("mistral5", MISTRAL5_FORWARD_FILES),
@@ -1327,12 +1266,6 @@ UNITS = {
         "allow": _make_bento_arch_allow("dsv41"),
         "tensor_host": "src/bento_unit_host_dsv41.zig",
         "target_note": "isolated bento DeepSeek-V4.1 converter unit",
-    },
-    "bento_step5": {
-        "root": "src/bento/arch_step5_unit.zig",
-        "allow": _make_bento_arch_allow("step5"),
-        "tensor_host": "src/bento_unit_host_step5.zig",
-        "target_note": "isolated bento Step-5 converter unit",
     },
     "bento_mistral5": {
         "root": "src/bento/arch_mistral5_unit.zig",
@@ -1413,8 +1346,6 @@ UNIT_ORDER = (
     "dsv41",
     "dsv41_forward",
     "dsv41_kld_aux",
-    "step5",
-    "step5_forward",
     "mistral5",
     "mistral5_forward",
     "bento",
@@ -1422,7 +1353,6 @@ UNIT_ORDER = (
     "bento_codecs",
     "bento_qwen4",
     "bento_dsv41",
-    "bento_step5",
     "bento_mistral5",
     "engram",
     "media",
@@ -1692,7 +1622,7 @@ def _bento_layer(path):
         return ("top", None)
     sub, base = rel.split("/", 1)
     if sub == "arch":
-        for fam in ("qwen4", "dsv41", "step5", "mistral5"):
+        for fam in ("qwen4", "dsv41", "mistral5"):
             if base == f"{fam}.zig" or base.startswith(f"{fam}_"):
                 return ("arch", fam)
         return ("arch", base)
@@ -1740,7 +1670,7 @@ def run_self_test():
     # 4. Multiline @import(\n "foo.zig" \n) is extracted with correct line number.
     assert extract_imports_from_source('const a = 1;\nconst x = @import(\n    "foo.zig"\n);\n') == [("foo.zig", 2)]
     # 5. Boundary predicates block text_chat_impl in bento_<arch> and arch/registry.zig in engine/host_http units.
-    for u in ("bento_qwen4", "bento_dsv41", "bento_step5", "bento_mistral5"):
+    for u in ("bento_qwen4", "bento_dsv41", "bento_mistral5"):
         assert not UNITS[u]["allow"]("src/chat.zig"), f"{u} must forbid src/chat.zig"
     for u in ("scheduler", "model_load_billing", "trunk_kld", "host_http"):
         assert not UNITS[u]["allow"]("src/arch/registry.zig"), f"{u} must forbid src/arch/registry.zig"

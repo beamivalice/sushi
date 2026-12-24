@@ -226,7 +226,7 @@ pub fn addSushiMetallib(
 
     // Defer static stock shaders behind `gen_runs[.light]` so their 17 short `xcrun metal` jobs (0.05s–5s)
     // do not flood Wave 1 worker slots and starve heavy 60–80s `.o` compile units (`host`, `dsv41`,
-    // `bento`, `step5`, `engine`). They still finish in ~5s alongside the generated shaders, well
+    // `bento`, `engine`). They still finish in ~5s alongside the generated shaders, well
     // before `metallib stitch` runs.
     for (sushi_units) |stem| {
         const compile = b.addSystemCommand(&metal_flags);

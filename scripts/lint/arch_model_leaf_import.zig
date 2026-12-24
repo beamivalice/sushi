@@ -1,6 +1,6 @@
 //! Rule `arch-model-leaf-import`: enforces the strict acyclic downward DAG among the extracted
 //! `src/dsv41/` model modules, blocks upward imports into server/scheduler
-//! seams, and forbids cross-architecture imports between `src/dsv41/`, `src/step5/`, and any
+//! seams, and forbids cross-architecture imports between `src/dsv41/` and any
 //! other concrete architecture folder:
 //!
 //!   `src/dsv41/` downward DAG:
@@ -11,8 +11,8 @@
 //!     Tier 3b (top):     `dsv41_warm.zig` -> Tier 0-3a + `dsv41_borrow`, `dsv41_plan` (never imported by Tier 0-3a or `dsv41_{borrow,plan,prefix,dspark}`)
 //!
 //!   Cross-architecture isolation:
-//!     Every file under `src/dsv41/` or `src/step5/` is forbidden from importing
-//!     any foreign concrete architecture folder (including `dsv41` <-> `step5`).
+//!     Every file under `src/dsv41/` is forbidden from importing
+//!     any foreign concrete architecture folder.
 //!
 //! Checked across top-level imports, function bodies, and test blocks.
 const std = @import("std");
@@ -20,9 +20,9 @@ const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "arch-model-leaf-import";
-pub const reason = "dsv41 model split modules obey a strict acyclic downward DAG, and dsv41/step5 never import across architectures or into server/scheduler seams";
+pub const reason = "dsv41 model split modules obey a strict acyclic downward DAG, and dsv41 never imports across architectures or into server/scheduler seams";
 
-const Arch = enum { dsv41, step5 };
+const Arch = enum { dsv41 };
 
 const Role = enum {
     // src/dsv41/
@@ -35,8 +35,6 @@ const Role = enum {
     dsv_warm,
     dsv_no_warm,
     dsv_other,
-    // src/step5/
-    step5_other,
 };
 
 fn roleOf(file: []const u8) ?Role {
@@ -51,16 +49,12 @@ fn roleOf(file: []const u8) ?Role {
         if (contains(&dsv_no_warm_files, file)) return .dsv_no_warm;
         return .dsv_other;
     }
-    if (std.mem.startsWith(u8, file, "src/step5/")) {
-        return .step5_other;
-    }
     return null;
 }
 
 fn archOf(role: Role) Arch {
     return switch (role) {
         .dsv_weights, .dsv_mla, .dsv_moe, .dsv_model, .dsv_forward, .dsv_snapshot, .dsv_warm, .dsv_no_warm, .dsv_other => .dsv41,
-        .step5_other => .step5,
     };
 }
 
@@ -202,7 +196,6 @@ fn isForeignArchPath(own: Arch, path: []const u8) bool {
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
     const own_dir = switch (own) {
         .dsv41 => "dsv41",
-        .step5 => "step5",
     };
     return !std.mem.eql(u8, rest[0..slash], own_dir);
 }
@@ -222,7 +215,7 @@ fn violationFor(
         return "cross-architecture import between concrete arch folders is forbidden";
     }
 
-    if (role == .dsv_other or role == .step5_other) return null;
+    if (role == .dsv_other) return null;
 
     if (role != .dsv_no_warm and contains(&forbidden_upper_shared, resolved)) {
         return "model split modules cannot import server.zig or scheduler.zig";
@@ -238,6 +231,6 @@ fn violationFor(
         .dsv_snapshot => if (in_dsv and !contains(&allowed_dsv_snapshot, resolved)) "violates acyclic dsv41 downward DAG (Tier-3a dsv41_snapshot)" else null,
         .dsv_warm => if (contains(&forbidden_dsv_warm, resolved)) "violates acyclic dsv41 downward DAG (Tier-3b dsv41_warm)" else null,
         .dsv_no_warm => if (std.mem.eql(u8, resolved, "src/dsv41/dsv41_warm.zig")) "cannot import Tier-3b dsv41_warm.zig" else null,
-        .dsv_other, .step5_other => null,
+        .dsv_other => null,
     };
 }

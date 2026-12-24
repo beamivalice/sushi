@@ -69,7 +69,7 @@ Implemented in `src/ubench_main.zig` with the shared steps in `src/bench_box.zig
 ## Adding a bench
 
 - A bench is a `report.Bench` (`src/ubench_report.zig`): name `<scope>.<what>` with scope one of `qwen4`, `mimo2`,
-  `glm5`, `dsv41`, `hy4`, `step5`, `enc`, `shared`; kind (`kernel` on synthetic tensors, or `pack`); unit; steps;
+  `dsv41`, `qwen4`, `mistral5`, `enc`, `shared`; kind (`kernel` on synthetic tensors, or `pack`); unit; steps;
   axes; arms; reference arm; opts; and a body.
 - Register it in `src/ubench_main.zig`'s `registry`, or for an architecture in that arch's `ubench` module (declared as
   `pub const ubench` in `src/<arch>/arch.zig`; its `benches` are pulled in for every built arch). A duplicate name is
@@ -113,7 +113,6 @@ benches are marked (pack).
 | `dsv41.settle_redo` | a route-spec settle at layers 2 and 23: whole chain vs only the missed picks, with and without kept planes |
 | `dsv41.seg_ffn_decode` | cold-weight 40-layer decode FFN/attention entry kernels: `segFfnIn` vs `hcStageFastEx` vs `hcStageFast` vs 3 dispatches |
 | `dsv41.wo_pair` | attention output (`wo_a` G8 4096->1024, `wo_b` 8192->5120): the pair launch vs two launches |
-| `step5.attn_core` | GQA-16 D=192 sliding attention over SWA-512 keys: fused kernel (NAX/SIMD) vs stock ops |
 | `shared.exl3_decode_chain` | Trellis decode chain at Flash-Next geometry: a rate vs n32, n48, n64, 1 to 4 rows |
 | `shared.exl3_grouped_decode` | decode chain at 1 to 8 rows with verify rows sharing expert reads |
 | `shared.exl3_moe_layer` | a Flash-Next MoE layer (E512, top-10, K4) per codebook vs affine-4 `gather_qmm` x3 |

@@ -2074,7 +2074,7 @@ test "a request whose prompt does not fill the context holds no more cache than 
 }
 
 test "no flag: every arch family's chunk bounds are the ones it ran with before (max = its ladder top, min = 512)" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("step5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41")) return error.SkipZigTest;
     const t = std.testing;
     const saved = settings_resolve.shared().launch;
     defer settings_resolve.shared().launch = saved;
@@ -2082,7 +2082,6 @@ test "no flag: every arch family's chunk bounds are the ones it ran with before 
     const cases = [_]struct { config: model_mod.ModelConfig, base_max: u32, wide_max: u32 }{
         .{ .config = fixtures.qwen4RequestTestConfig(), .base_max = 4096, .wide_max = 4096 },
         .{ .config = model_mod.ModelConfig{ .model_type = "deepseek_v41" }, .base_max = 2048, .wide_max = 8192 },
-        .{ .config = model_mod.ModelConfig{ .model_type = "step5_vl" }, .base_max = 4096, .wide_max = 4096 },
     };
     const wide_host = @import("../status.zig").getTotalMemBytes() >= settings_resolve.wide_default_chunk_min_ram_bytes;
     for (cases) |c| {
@@ -2102,7 +2101,7 @@ test "prefill chunk bounds: every served model takes both flags and both keys, a
     const saved = settings_resolve.shared().launch;
     defer settings_resolve.shared().launch = saved;
     var buf: [256]u8 = undefined;
-    const served = [_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl" };
+    const served = [_][]const u8{ "qwen4_exp", "deepseek_v41", "mistral5" };
     var seen: usize = 0;
     for (served) |model_type| {
         if (arch_registry.ofModelType(model_type) == null) continue;

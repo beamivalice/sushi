@@ -24,7 +24,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_cache_admin.zig` | Namespace listing, queued model clear, stale-root sweep, live `set_cap` |
 | `src/cache_stats.zig`, `src/disk_write_stats.zig` | Process-wide tier hit/eviction/residency atomics and per-kind SSD write/stored byte counters |
 | `src/restore_dump.zig`, `src/restore_tape.zig` | Restore diagnostics (`tests/diff_restore_dump.py`) and JSONL tape (`SUSHI_RESTORE_TAPE`, `tests/diff_restore_tape.py`) |
-| `src/<arch>/<arch>_prefix.zig` | Per-arch prefix adapters: `qwen4`, `dsv41`, `step5`, `mistral5` |
+| `src/<arch>/<arch>_prefix.zig` | Per-arch prefix adapters: `qwen4`, `dsv41`, `mistral5` |
 
 <a id="policy-format"></a>
 ## Policy and wire format
@@ -52,13 +52,13 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 - **`State` / `Rows` / `CacheState`**: arch restore target (`Recurrent.arch`), GLM MLA rows (`Entry.rows`), and per-cache live records (`HotPrefixCache.arch.<arch>`).
 - **`arraysOn(config)`**: Cooler stream (`cooler_side.stream`) for cached tensors, overriding caller streams so `prefix_vfs_tensors.loadTensors` scatters verified CAS blocks directly into Cooler Metal buffers (`engine.hostFilled`).
 - **`ramBacking(xfm)`**:
-  - **`.snapshots`** (`qwen4`, `dsv41`, `mistral5`): detached snapshots in `HotPrefixCache.entries`, bounded by `max_kv_bytes`.
-  - **`.seats`** (served `step5` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
+  - **`.snapshots`** (`qwen4`, `mistral5`): detached snapshots in `HotPrefixCache.entries`, bounded by `max_kv_bytes`.
+  - **`.seats`** (served `dsv41` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
 - **Seat selection (`src/arch/prefix_controller.zig`)**: `take(views)` picks the free seat continuing the prompt furthest (`Turn.ownFrom`, ties to most recently used), else an unparked seat, else the LRU parked seat (flushed to SSD before reuse). `release(views, spare)` evicts the LRU parked seat, sparing the waiting prompt's continuation seat until last.
 - **Whole-state split-row tiers (`setDiskGrownSpec`, `points_hold_state = true`)**:
-  - `dsv41`, `step5`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
+  - `dsv41`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
   - `mistral5`: `checkpoint_stride = 4096`, `points_hold_state = true`; a prefill holds `checkpointMax = 1` detached point + incoming, a RAM entry up to `entry_checkpoint_cap = 8` with [lean points](#lean-points).
-  - When `--kv-offload on` is active, `dsv41`, `step5`, `mistral5`, and `qwen4` set `disk.kvp_required = true`, zeroing offloaded KV row divisors in `g*` (keeping only RAM-resident indexer/state rows in `g*` / `s*`) and requiring a valid v13 `.kvp` sidecar for restore.
+  - When `--kv-offload on` is active, `dsv41`, `mistral5`, and `qwen4` set `disk.kvp_required = true`, zeroing offloaded KV row divisors in `g*` (keeping only RAM-resident indexer/state rows in `g*` / `s*`) and requiring a valid v13 `.kvp` sidecar for restore.
 
 <a id="basics"></a>
 ## Core invariants
@@ -73,7 +73,7 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
   - Commits only extend/supersede under an equal `vision_key` (or pre-media text, `commitShares`), while chunk/segment/checkpoint donors (`commitSharesWithChain`, `chunkShareDonor`, `segmentDonor`, `donorShared`) link shared prefixes up to the new image. Whole chunks and row segments below `CommitParams.restored` are also linked directly (`restoredSource`, `restoredSegmentSource`) instead of rewritten.
   - Truncated writes (write-through, budget cut, rollback, cancel) claim only covered blocks via `truncatedMediaKey`. `HotPrefixCache.commit_media_chain` is consumed on commit entry before any early return.
 - **Live rollback & direct-into-state restore**:
-  - `dsv41`, `step5` roll live seated state back via `prefix_arch.rollbackLive` before consulting SSD/RAM unless a stored point reaches further. Off-grid live points flush via `live_points.flush` on handover, unload, 300 s idle, or shutdown.
+  - `dsv41` rolls live seated state back via `prefix_arch.rollbackLive` before consulting SSD/RAM unless a stored point reaches further. Off-grid live points flush via `live_points.flush` on handover, unload, 300 s idle, or shutdown.
   - <a id="restore-in-parts"></a>**Whole vs stepped SSD restore (`DiskTier.beginPoint`, `PointJob.step`, `endPoint`)**: Cooler whole-state archs (`points_hold_state`) skip empty `c*` stubs and scatter point + `g*` segment blocks directly into destination request buffers in [pack order](#pack-order-reads) with zero staging arrays. Under `DiskArm.stepped`, the scheduler advances one bounded read unit per tick ([server-lifecycle](server-lifecycle.md#restore-units)). Files stay pinned (`DiskTier.restoring`) so GC/cuts defer (`budget_deferred`) until `finishRestore`; invalidation or poisoning mid-restore cancels cleanly (`DiskCacheNoCheckpoint`) and re-runs with `DiskArm.off`. `error.Cancelled` never poisons an entry.
 
 <a id="candidate-ranking-and-trimming"></a>
@@ -121,7 +121,6 @@ Both tiers resolve per model at load via `settings_resolve.resolvePrefixCache` (
 - **Fingerprints & namespaces**: hash model path, `config.json` size/mtime + overrides, sorted weight shards size/mtime, `ngram_table.bin` size/mtime (statted through symlinks, never content-hashed), plus arch layout tag:
   - `qwen4`: `gdn-f32-state-v1` (default) or `gdn-gate-f32-v1` (`--qwen-gdn 16`), plus `-loop-v2-t{T}-{digest}`, `-kvoff1`, `-pick`/`-cbias` when non-zero.
   - `dsv41`: includes `--drop-expert` digest, non-zero `-pick`/`-cbias`, drafter state, and kv-offload mode.
-  - `step5`: `step5-state-v1` (or `step5-state-v1-kvoff1`) + `-cbias` when non-zero.
   - `mistral5`: `mistral5-gdp-dsa[-mtp][-i8gs16]-v3[-kvoff1]` + `-cbias` when non-zero.
   - KV quant width is matched per manifest entry, not in the namespace.
 - **Media chain (`request_media.zig`, `prefix_policy.mediaShareLimit`)**: multimodal prompts key each entry by the cumulative content hash of its covered image/video spans plus first placeholder start (`MediaStamp`), allowing follow-up turns to reuse KV across earlier images. For images that still fall past the restored KV prefix (e.g. rolling-window pruning of an earlier image), each loaded `VisionEncoder` maintains a bounded host-RAM LRU embedding cache (`src/vision_emb_cache.zig`, 128 MiB–1 GiB scaled by system RAM, freed on unload) keyed by SHA-256 of the image payload + patch grid so unchanged images skip both encode-stage decode and GPU vision encoding with zero Metal wired-memory overhead.

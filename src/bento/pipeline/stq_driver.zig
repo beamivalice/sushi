@@ -1,18 +1,15 @@
-//! Shared STQ pack encoder driver and helpers used by `bento/step5.zig` and
-//! `bento/dsv41.zig`:
-//! - Shared codecs (`trunk_dec`, `default_expert_dec`), `Codes`, `Sink`, `Dense`, `quantizeDense`, `Sums`,
-//!   capture I/O (`fileArray`, `fileSize`, `readWhole`, `hashCaptureFile`, `readRoutes`, `rowsFile`),
-//!   `pairMajorIndex`, `buildPackIndex`, router row permutation, `putQuantObject`, and synthetic bank generation.
-//! - Shard integrity verification (`validateShardPayload`, `validateShardFile`, `resumableShard`) ensuring
+//! Shared STQ pack encoder driver and helpers used by `bento/arch/dsv41.zig`,
+//! `bento/arch/qwen4_loop_fold.zig`, `bento/arch/qwen4_trunk.zig`, and `bento/arch/mistral5_stq_pack.zig`:
+//! - Shared codec (`trunk_dec`), `Sink`, `Dense`, `quantizeDense`, `Sums`,
+//!   capture I/O (`fileMatrix`, `fileSize`, `readWhole`, `hashCaptureFile`, `readRoutes`),
+//!   `pairMajorIndex`, `writePackIndex`, router row permutation, and `putQuantObject`.
+//! - Shard integrity verification (`validateShardPayload`, `validateShardFile`) ensuring
 //!   `--resume` rejects any shard whose on-disk size is shorter than the maximum `data_offsets` end.
-//! - `StqWriter(ArchSpec)`: unified checkpoint-to-STQ writer for architectures with per-layer expert + trunk
-//!   shards, synthetic / identity-Hessian / capture modes, batched trunk LDLQ rounding, and atomic synced publish.
 const std = @import("std");
 const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const sink_mod = @import("../core/sink.zig");
-const source = @import("../core/source.zig");
 const convert = @import("convert.zig");
 const shard = @import("../core/shard.zig");
 const pack = @import("../core/pack.zig");
@@ -21,46 +18,26 @@ const rate_plan = @import("rate_plan.zig");
 const pool_mod = @import("../core/pool.zig");
 const codecs_call = @import("../codecs/call.zig");
 const encode = codecs_call.encode;
-const hessians = @import("hessians.zig");
 const stages_mod = @import("../core/stages.zig");
 const trunk_from = @import("../core/trunk_from.zig");
 const quantize = codecs_call.quantize;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const metal_ops = codecs_call.metal_ops;
 const metal_search = codecs_call.metal_search;
-const pair_search = codecs_call.pair_search;
 const gpu_factor = codecs_call.gpu_factor;
 const expectError = @import("../core/test_expect.zig").expectError;
 
-pub const default_min_rows: u64 = 64;
 /// The seed the expert converter's signs use (`convert.Policy.seed`).
 pub const sign_seed: u64 = 0x5eed_e3c0_de00_0001;
-/// Working memory cap per trunk search batch (`trunkJobBytes` per bank).
-pub const trunk_batch_bytes: usize = 24 << 30;
-
-/// One bank's share of a batch: its weight, Hessian and signs here, and `prepareBatch`'s regularized weight,
-/// factor and damped Hessian.
-pub fn trunkJobBytes(in: usize, out: usize) usize {
-    return 4 * (3 * in * in + 2 * in * out + in + out);
-}
 
 pub const trunk_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
-pub const default_expert_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = codebook_tables.indexOf("pair1-w16-v1") };
 
-pub const Codes = sink_mod.Codes;
 pub const Sink = sink_mod.Sink;
 
 pub fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;
     var buf: [512]u8 = undefined;
     s.write(s.ctx, std.fmt.bufPrint(&buf, fmt, args) catch return);
-}
-
-pub fn sayStages(sink: ?Sink, label: []const u8, stages: *const stages_mod.Stages) void {
-    var buf: [448]u8 = undefined;
-    var sw = std.Io.Writer.fixed(&buf);
-    stages.write(&sw) catch {};
-    say(sink, "{s}: {s}", .{ label, sw.buffered() });
 }
 
 pub fn secondsBetween(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
@@ -77,18 +54,9 @@ pub fn layerTrunkFile(buf: []u8, layer: u32) ![]const u8 {
     return std.fmt.bufPrint(buf, "model-trunk-{d:0>2}.safetensors", .{layer});
 }
 
-pub fn onGrid(shape: []const usize) bool {
-    return shape.len == 2 and shape[0] % 128 == 0 and shape[1] % 128 == 0;
-}
-
 pub fn exists(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     _ = dir.statFile(io, name, .{}) catch return false;
     return true;
-}
-
-pub fn fileBytes(io: std.Io, dir: std.Io.Dir, name: []const u8) !u64 {
-    const stat = try dir.statFile(io, name, .{});
-    return stat.size;
 }
 
 pub fn uniformClasses(a: std.mem.Allocator, experts: usize, rate: format.Rate) ![]convert.Class {
@@ -198,55 +166,6 @@ pub fn readRoutes(a: std.mem.Allocator, io: std.Io, path: []const u8, experts: u
     return ids;
 }
 
-/// A MoE layer's captured rows: `mlp-in-LL.bf16` at the BF16 products, `mlp-in-LL.f32` at the f32 products a
-/// lossless teacher runs. Holding both or neither is refused.
-pub const RowsFile = struct { path: []const u8, dtype: metal_ops.DType, itemsize: usize };
-
-pub fn rowsFile(a: std.mem.Allocator, buf: []u8, capture_dir: []const u8, layer: usize) !RowsFile {
-    const forms = [_]struct { ext: []const u8, dtype: metal_ops.DType, itemsize: usize }{
-        .{ .ext = "bf16", .dtype = .bf16, .itemsize = 2 },
-        .{ .ext = "f32", .dtype = .f32, .itemsize = 4 },
-    };
-    var found: ?usize = null;
-    for (forms, 0..) |f, i| {
-        const path = try std.fmt.bufPrint(buf, "{s}/mlp-in-{d:0>2}.{s}", .{ capture_dir, layer, f.ext });
-        _ = fileSize(a, path) catch |err| if (err == error.CaptureFileMissing) continue else return err;
-        if (found != null) return error.CaptureRowsAmbiguous;
-        found = i;
-    }
-    const f = forms[found orelse return error.CaptureFileMissing];
-    return .{ .path = try std.fmt.bufPrint(buf, "{s}/mlp-in-{d:0>2}.{s}", .{ capture_dir, layer, f.ext }), .dtype = f.dtype, .itemsize = f.itemsize };
-}
-
-/// Streaming SHA-256 over `trunk-head.safetensors` and every requested layer's capture inputs in ascending
-/// layer order (`trunk-LL.safetensors`, plus `route-LL.u16` and `mlp-in-LL.*` on MoE layers).
-pub fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, layers: []const u32, ctx: anytype, comptime isMoeFn: fn (@TypeOf(ctx), u32) bool) ![32]u8 {
-    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
-    defer dir.close(io);
-    const chunk = try a.alloc(u8, 1 << 20);
-    defer a.free(chunk);
-    const sorted = try a.dupe(u32, layers);
-    defer a.free(sorted);
-    std.mem.sortUnstable(u32, sorted, {}, std.sort.asc(u32));
-
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    try hashCaptureFile(io, dir, "trunk-head.safetensors", &h, chunk);
-    var nb: [64]u8 = undefined;
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    var prev: ?u32 = null;
-    for (sorted) |l| {
-        if (prev != null and prev.? == l) continue;
-        prev = l;
-        try hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "trunk-{d:0>2}.safetensors", .{l}), &h, chunk);
-        if (isMoeFn(ctx, l)) {
-            try hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "route-{d:0>2}.u16", .{l}), &h, chunk);
-            const rf = try rowsFile(a, &pb, capture_dir, l);
-            try hashCaptureFile(io, dir, std.fs.path.basename(rf.path), &h, chunk);
-        }
-    }
-    return h.finalResult();
-}
-
 pub const Sums = struct {
     raw: []u8,
     file: st.File,
@@ -277,7 +196,7 @@ pub const Sums = struct {
     }
 };
 
-// ── dense trellis bank & synthetic helpers ───────────────────────────────────────────────────────────
+// ── dense trellis bank ───────────────────────────────────────────────────────────────────────────────
 
 pub const Dense = struct {
     trellis: []u16,
@@ -315,76 +234,6 @@ pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const 
     try metal_search.finishBatch(a, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
     return .{ .trellis = result[0].packed_out, .suh = result[0].suh, .svh = result[0].svh };
 }
-
-pub fn tensorSeed(seed: u64, name: []const u8) u64 {
-    return std.hash.Wyhash.hash(seed, name);
-}
-
-pub fn fillCodes(dst: []u16, seed: u64) void {
-    var prng = std.Random.DefaultPrng.init(seed);
-    prng.random().bytes(std.mem.sliceAsBytes(dst));
-}
-
-/// The RMS of the weights random codes decode to at unit scales: a scale of `rms / codeRms` gives a bank of RMS `rms`.
-pub fn codeRms(a: std.mem.Allocator, rate: format.Rate, dec: format.Decode) !f32 {
-    const side = 256;
-    const trellis = try a.alloc(u16, (side / 16) * (side / 16) * rate.n);
-    defer a.free(trellis);
-    fillCodes(trellis, 0x5ca1e ^ rate.n);
-    var ones: [side]u16 = undefined;
-    @memset(&ones, format.f32ToF16Bits(1));
-    const w = try a.alloc(u16, side * side);
-    defer a.free(w);
-    try format.reconstructPublic(a, trellis, &ones, &ones, side, side, rate, dec, w);
-    var sum: f64 = 0;
-    for (w) |b| {
-        const v: f64 = format.f16BitsToF32(b);
-        sum += v * v;
-    }
-    const rms: f32 = @floatCast(@sqrt(sum / @as(f64, @floatFromInt(w.len))));
-    if (!(rms > 0) or !std.math.isFinite(rms)) return error.SyntheticCodeRms;
-    return rms;
-}
-
-pub fn rmsBf16(raw: []const u8) f32 {
-    var sum: f64 = 0;
-    const n = raw.len / 2;
-    for (0..n) |i| {
-        const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-        const v: f64 = @as(f32, @bitCast(@as(u32, bits) << 16));
-        sum += v * v;
-    }
-    return @floatCast(@sqrt(sum / @as(f64, @floatFromInt(@max(n, 1)))));
-}
-
-/// One synthetic bank `[experts, in/16, out/16, n]`: random codes, `suh` the RMS-matching scale, `svh` one.
-pub const SynthBank = struct {
-    trellis: []u16,
-    suh: []u16,
-    svh: []u16,
-
-    pub fn init(a: std.mem.Allocator, experts: usize, in: usize, out: usize, rate: format.Rate, scale: f32, seed: u64) !SynthBank {
-        const bank = try alloc(a, experts, in, out, rate);
-        fillCodes(bank.trellis, seed);
-        @memset(bank.suh, format.f32ToF16Bits(scale));
-        @memset(bank.svh, format.f32ToF16Bits(1));
-        return bank;
-    }
-
-    pub fn alloc(a: std.mem.Allocator, experts: usize, in: usize, out: usize, rate: format.Rate) !SynthBank {
-        const trellis = try a.alloc(u16, experts * (in / 16) * (out / 16) * rate.n);
-        errdefer a.free(trellis);
-        const suh = try a.alloc(u16, experts * in);
-        errdefer a.free(suh);
-        return .{ .trellis = trellis, .suh = suh, .svh = try a.alloc(u16, experts * out) };
-    }
-
-    pub fn deinit(self: *SynthBank, a: std.mem.Allocator) void {
-        a.free(self.trellis);
-        a.free(self.suh);
-        a.free(self.svh);
-    }
-};
 
 // ── shard payload validation & --resume checks ───────────────────────────────────────────────────────
 
@@ -451,22 +300,6 @@ pub fn validateShardPayload(io: std.Io, dir: std.Io.Dir, file: []const u8, heade
 pub fn validateShardFile(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) !bool {
     var opened = (try readShardHeader(a, io, dir, file)) orelse return false;
     defer opened.header.parsed.deinit();
-    try validateShardPayloadSize(opened.size, &opened.header);
-    return true;
-}
-
-/// With `resuming`, checks whether `file` was already written by this run's `revision`, matches `want_pair_major`
-/// tile order, and contains the full payload declared by every tensor's `data_offsets`.
-pub fn resumableShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8, revision: []const u8, want_pair_major: bool) !bool {
-    var opened = (try readShardHeader(a, io, dir, file)) orelse return false;
-    defer opened.header.parsed.deinit();
-    const md = opened.header.root.get("__metadata__") orelse return error.ResumeRevisionMismatch;
-    if (md != .object) return error.ResumeRevisionMismatch;
-    const rev = md.object.get("pack_revision") orelse return error.ResumeRevisionMismatch;
-    if (rev != .string or !std.mem.eql(u8, rev.string, revision)) return error.ResumeRevisionMismatch;
-    const want: ?[]const u8 = if (want_pair_major) "pair_major" else null;
-    const have: ?[]const u8 = if (md.object.get("tile_order")) |t| (if (t == .string) t.string else "") else null;
-    if ((want == null) != (have == null) or (want != null and !std.mem.eql(u8, want.?, have.?))) return error.ResumeTileOrderMismatch;
     try validateShardPayloadSize(opened.size, &opened.header);
     return true;
 }
@@ -588,595 +421,11 @@ pub fn putQuantObject(
     try root.put(ar, key, .{ .object = o });
 }
 
-/// Updates `h` with the common revision hash fields shared by STQ own-writer encoders.
-pub fn hashCommonRevisionPrefix(
-    h: *std.crypto.hash.sha2.Sha256,
-    version: []const u8,
-    rate: format.Rate,
-    plan: ?*const rate_plan.Plan,
-    seed: u64,
-    codes: Codes,
-    expert_dec: format.Decode,
-    pin_pass: u32,
-    pair1_i8_aware: pair_search.Pair1I8Aware,
-) void {
-    var k_buf: [16]u8 = undefined;
-    h.update(version);
-    h.update(rate.kText(&k_buf));
-    if (plan) |p| h.update(&p.sha256);
-    h.update(std.mem.asBytes(&seed));
-    h.update(@tagName(codes));
-    if (codes == .capture) h.update(hessians.gramTag());
-    h.update(@tagName(expert_dec.codebook));
-    const win_bits: u8 = if (expert_dec.window == .w16_18) 0 else expert_dec.window.bits();
-    h.update(std.mem.asBytes(&win_bits));
-    if (expert_dec.window == .w16_18) h.update(expert_dec.window.resumeText());
-    if (expert_dec.table) |tab| {
-        h.update(&.{ 1, tab });
-    } else {
-        h.update(&.{0});
-    }
-    h.update(std.mem.asBytes(&pin_pass));
-    if (expert_dec.codebook == .pair1 and pair1_i8_aware != .off) {
-        h.update("pair1_i8:");
-        h.update(@tagName(pair1_i8_aware));
-    }
-}
-
-pub fn finishRevisionId(
-    buf: []u8,
-    h: *std.crypto.hash.sha2.Sha256,
-    codes: Codes,
-    source_config: []const u8,
-    index: []const u8,
-    capture_digest: []const u8,
-    min_rows: u64,
-) ![]const u8 {
-    h.update(source_config);
-    h.update(index);
-    h.update(capture_digest);
-    h.update(std.mem.asBytes(&min_rows));
-    const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
-    return std.fmt.bufPrint(buf, "{s}-{s}", .{ switch (codes) {
-        .synthetic => "synthetic",
-        .identity_hessian => "identity",
-        .capture => "capture",
-    }, hex[0..12] });
-}
-
-// ── parameterized STQ writer (Step-5) ────────────────────────────────────────────────────────────────
-
-pub const Form = enum {
-    trunk_bank,
-    routed,
-    router,
-    engram_table,
-    stored,
-    skip,
-};
-
-pub const TapKind = struct { name: []const u8, layer: ?u32 };
-
-pub const ExpertGeom = struct { experts: usize, in: usize, inter: usize };
-
-/// Validates captured MoE routes/rows and trunk/head Gram sums against the source checkpoint.
-pub fn checkCaptureCore(
-    a: std.mem.Allocator,
-    io: std.Io,
-    src: *const source.SafetensorsSource,
-    capture_dir: []const u8,
-    layers: []const u32,
-    head: bool,
-    top_k: usize,
-    ctx: anytype,
-    comptime Hooks: type,
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
-    defer dir.close(io);
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    var nb: [128]u8 = undefined;
-    for (layers) |l| if (Hooks.isMoeLayer(ctx, l)) {
-        const in_dim = try Hooks.expertInputDim(src, l);
-        const routes = try fileSize(a, try std.fmt.bufPrint(&pb, "{s}/route-{d:0>2}.u16", .{ capture_dir, l }));
-        if (routes % (2 * top_k) != 0) return error.CaptureRowsMismatch;
-        const rf = try rowsFile(a, &pb, capture_dir, l);
-        if (try fileSize(a, rf.path) != routes / (2 * top_k) * in_dim * rf.itemsize) return error.CaptureRowsMismatch;
-    };
-    for (0..layers.len + @intFromBool(head)) |i| {
-        const layer: ?u32 = if (i < layers.len) layers[i] else null;
-        const file = if (layer) |l| try std.fmt.bufPrint(&pb, "trunk-{d:0>2}.safetensors", .{l}) else "trunk-head.safetensors";
-        var header = trunk_from.readHeader(a, io, dir, file) catch |err| return if (err == error.FileNotFound) error.CaptureSumMissing else err;
-        defer header.parsed.deinit();
-        var it = src.tensors.iterator();
-        while (it.next()) |e| {
-            const name = e.key_ptr.*;
-            if (!std.mem.endsWith(u8, name, ".weight") or e.value_ptr.shape.len != 2) continue;
-            const kind = Hooks.tapKindOf(name[0 .. name.len - ".weight".len]) orelse continue;
-            if (!std.meta.eql(kind.layer, layer)) continue;
-            const key = if (kind.layer) |l| try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ l, kind.name }) else kind.name;
-            var rb: [136]u8 = undefined;
-            const rows_v = header.root.get(try std.fmt.bufPrint(&rb, "{s}.rows", .{key})) orelse return error.CaptureSumMissing;
-            const rows_t = try trunk_from.Tensor.of(a, rows_v);
-            defer rows_t.deinit(a);
-            if (!std.mem.eql(u8, rows_t.dtype, "I64") or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
-            const gram = try trunk_from.Tensor.of(a, header.root.get(key) orelse return error.CaptureSumMissing);
-            defer gram.deinit(a);
-            const in = e.value_ptr.shape[1];
-            if (!std.mem.eql(u8, gram.dtype, "F32") or !std.mem.eql(usize, gram.shape, &.{ in, in })) return error.CaptureSumShape;
-        }
-    }
-}
-
-/// Shared STQ pack writer parameterized by an architecture spec (`Arch`).
-/// `Arch` supplies config/options/summary/entry/unit types and pure arch-specific hooks:
-/// `formOf`, `unitOf`, `bankRate`, `unitRate`, `tapKindOf`, `allowMissingCaptureLayer`,
-/// `expertGeometry`, `readExpert0Rms`, `synthExpertSeed`, `topK`, `swigluLimit`, `onUnitWritten`,
-/// `convert_arch`, and `post_silu_clamp`.
-pub fn StqWriter(comptime Arch: type) type {
-    return struct {
-        const Self = @This();
-
-        a: std.mem.Allocator,
-        io: std.Io,
-        src: *const source.SafetensorsSource,
-        out: std.Io.Dir,
-        opts: *const Arch.Options,
-        entries: std.StringHashMap(Arch.Entry),
-        pool: *pool_mod.Pool,
-        trunk_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
-        expert_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
-        revision: []const u8,
-        summary: *Arch.Summary,
-        stages: stages_mod.Stages = .{},
-        cfg: *const Arch.Config,
-        pair_major: bool,
-        rounded: std.StringHashMap(Dense),
-
-        pub fn deinit(self: *Self) void {
-            var it = self.rounded.iterator();
-            while (it.next()) |e| {
-                self.a.free(e.key_ptr.*);
-                e.value_ptr.deinit(self.a);
-            }
-            self.rounded.deinit();
-        }
-
-        pub fn metadata(self: *const Self, k_buf: []u8, rate: format.Rate) [9][2][]const u8 {
-            return .{
-                .{ "format", "stq" },
-                .{ "codebook", "spec1" },
-                .{ "codebook_table", "spec1-w15" },
-                .{ "window", "15" },
-                .{ "k", rate.kText(k_buf) },
-                .{ "encoder", self.opts.version },
-                .{ "synthetic", if (self.opts.codes == .synthetic) "true" else "false" },
-                .{ "hessian", self.opts.codes.hessian() },
-                .{ "pack_revision", self.revision },
-            };
-        }
-
-        pub fn unitNames(self: *const Self, unit: Arch.Unit) ![][]const u8 {
-            var names = std.ArrayList([]const u8).empty;
-            errdefer names.deinit(self.a);
-            var it = self.entries.iterator();
-            while (it.next()) |e| {
-                const f = Arch.formOf(self.cfg, self.opts, e.value_ptr.role, e.key_ptr.*, self.src.tensors.get(e.key_ptr.*).?);
-                if (f == .routed or f == .engram_table or f == .skip) continue;
-                if (!Arch.unitOf(e.value_ptr.*).eql(unit)) continue;
-                try names.append(self.a, e.key_ptr.*);
-            }
-            std.mem.sortUnstable([]const u8, names.items, {}, struct {
-                fn lt(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lt);
-            return names.toOwnedSlice(self.a);
-        }
-
-        pub fn resumable(self: *const Self, file: []const u8, routed: bool) !bool {
-            if (!self.opts.resuming) return false;
-            return resumableShard(self.a, self.io, self.out, file, self.revision, routed and self.pair_major);
-        }
-
-        pub fn writeUnit(self: *Self, unit: Arch.Unit, file: []const u8, perm: ?[]const u32) !void {
-            return self.writeUnitWith(unit, file, perm, null);
-        }
-
-        fn writeUnitWith(self: *Self, unit: Arch.Unit, file: []const u8, perm: ?[]const u32, async_writer: ?*convert.AsyncWriter) !void {
-            const names = try self.unitNames(unit);
-            defer self.a.free(names);
-            var b = pack.ShardBuilder.init(self.a);
-            defer b.deinit();
-            for (names) |name| {
-                const loc = self.src.tensors.get(name).?;
-                switch (Arch.formOf(self.cfg, self.opts, self.entries.get(name).?.role, name, loc)) {
-                    .trunk_bank => try self.addTrunkBank(&b, name, loc),
-                    .router => try self.addRouter(&b, name, loc, perm orelse return error.RouterWithoutExperts),
-                    .stored => {
-                        const raw = try self.src.readAllAlloc(self.a, name);
-                        defer self.a.free(raw);
-                        try b.add(name, loc.dtype, loc.shape, raw);
-                        self.summary.stored += 1;
-                    },
-                    .routed, .engram_table, .skip => unreachable,
-                }
-            }
-            self.summary.bytes_written += b.size();
-            var k_buf: [16]u8 = undefined;
-            const md = self.metadata(&k_buf, Arch.unitRate(self.cfg, self.opts, unit));
-            if (async_writer) |aw| {
-                try aw.submitShard(&b, file, &md);
-            } else {
-                try b.flush(self.io, self.out, file, &md);
-            }
-            Arch.onUnitWritten(self.cfg, self.summary, unit);
-        }
-
-        fn addTrunkBank(self: *Self, b: *pack.ShardBuilder, name: []const u8, loc: source.TensorLoc) !void {
-            const out = loc.shape[0];
-            const in = loc.shape[1];
-            const base = name[0 .. name.len - ".weight".len];
-            const role = self.entries.get(name).?.role;
-            const rate = Arch.bankRate(self.cfg, role, name, self.opts);
-            var bank: SynthBank = undefined;
-            switch (self.opts.codes) {
-                .synthetic => {
-                    const raw = try self.src.readAllAlloc(self.a, name);
-                    defer self.a.free(raw);
-                    if (self.trunk_code_rms[rate.n] == 0) self.trunk_code_rms[rate.n] = try codeRms(self.a, rate, trunk_dec);
-                    bank = try SynthBank.init(self.a, 1, in, out, rate, rmsBf16(raw) / self.trunk_code_rms[rate.n], tensorSeed(self.opts.seed, name));
-                },
-                .identity_hessian, .capture => {
-                    const kv = self.rounded.fetchRemove(base) orelse return error.TrunkBankNotRounded;
-                    self.a.free(kv.key);
-                    bank = .{ .trellis = kv.value.trellis, .suh = kv.value.suh, .svh = kv.value.svh };
-                },
-            }
-            defer bank.deinit(self.a);
-            var nb: [192]u8 = undefined;
-            try b.add(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), "U16", &.{ in / 16, out / 16, rate.n }, std.mem.sliceAsBytes(bank.trellis));
-            try b.add(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), "F16", &.{in}, std.mem.sliceAsBytes(bank.suh));
-            try b.add(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), "F16", &.{out}, std.mem.sliceAsBytes(bank.svh));
-            self.summary.trunk_banks += 1;
-        }
-
-        fn trunkHessian(self: *const Self, base: []const u8, h: []f32) !enum { captured, no_capture, untapped, short } {
-            if (self.opts.codes != .capture) return .no_capture;
-            const kind = Arch.tapKindOf(base) orelse return .untapped;
-            const allow_missing = if (kind.layer) |l| Arch.allowMissingCaptureLayer(self.cfg, l) else false;
-            var pb: [std.fs.max_path_bytes]u8 = undefined;
-            const file = if (kind.layer) |l| try std.fmt.bufPrint(&pb, "trunk-{d:0>2}.safetensors", .{l}) else "trunk-head.safetensors";
-            var nb: [96]u8 = undefined;
-            const key = if (kind.layer) |l| try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ l, kind.name }) else kind.name;
-            var dir = try std.Io.Dir.cwd().openDir(self.io, self.opts.capture_dir, .{});
-            defer dir.close(self.io);
-            var header = trunk_from.readHeader(self.a, self.io, dir, file) catch |err| {
-                if (allow_missing and err == error.FileNotFound) return .untapped;
-                return err;
-            };
-            defer header.parsed.deinit();
-            var rb: [128]u8 = undefined;
-            const rows_v = header.root.get(try std.fmt.bufPrint(&rb, "{s}.rows", .{key})) orelse return if (allow_missing) .untapped else error.CaptureSumMissing;
-            const gram_v = header.root.get(key) orelse return if (allow_missing) .untapped else error.CaptureSumMissing;
-            const rows_t = try trunk_from.Tensor.of(self.a, rows_v);
-            defer rows_t.deinit(self.a);
-            const gram_t = try trunk_from.Tensor.of(self.a, gram_v);
-            defer gram_t.deinit(self.a);
-            if (!std.mem.eql(u8, gram_t.dtype, "F32") or gram_t.hi - gram_t.lo != h.len * 4 or
-                !std.mem.eql(u8, rows_t.dtype, "I64") or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
-            var f = try dir.openFile(self.io, file, .{});
-            defer f.close(self.io);
-            const payload_start = std.math.add(u64, 8, header.len) catch return error.TruncatedSafetensors;
-            const rows_off = std.math.add(u64, payload_start, rows_t.lo) catch return error.TruncatedSafetensors;
-            const gram_off = std.math.add(u64, payload_start, gram_t.lo) catch return error.TruncatedSafetensors;
-            var rows_bytes: [8]u8 = undefined;
-            if (try f.readPositionalAll(self.io, &rows_bytes, rows_off) != 8) return error.TruncatedSafetensors;
-            const rows = std.mem.readInt(i64, &rows_bytes, .little);
-            if (rows < 0) return error.CaptureSumShape;
-            if (@as(u64, @intCast(rows)) < self.opts.min_rows) return .short;
-            if (try f.readPositionalAll(self.io, std.mem.sliceAsBytes(h), gram_off) != h.len * 4) return error.TruncatedSafetensors;
-            return .captured;
-        }
-
-        pub fn roundTrunk(self: *Self, units: []const Arch.Unit) !void {
-            const Job = struct { base: []const u8, in: usize, out: usize, n: u32 };
-            var jobs = std.ArrayList(Job).empty;
-            defer jobs.deinit(self.a);
-            var it = self.entries.iterator();
-            while (it.next()) |e| {
-                const loc = self.src.tensors.get(e.key_ptr.*).?;
-                if (Arch.formOf(self.cfg, self.opts, e.value_ptr.role, e.key_ptr.*, loc) != .trunk_bank) continue;
-                const u = Arch.unitOf(e.value_ptr.*);
-                var wanted = false;
-                for (units) |x| wanted = wanted or x.eql(u);
-                if (!wanted) continue;
-                const base = e.key_ptr.*[0 .. e.key_ptr.len - ".weight".len];
-                try jobs.append(self.a, .{ .base = base, .in = loc.shape[1], .out = loc.shape[0], .n = Arch.bankRate(self.cfg, e.value_ptr.role, e.key_ptr.*, self.opts).n });
-            }
-            std.mem.sortUnstable(Job, jobs.items, {}, struct {
-                fn lt(_: void, x: Job, y: Job) bool {
-                    if (x.n != y.n) return x.n < y.n;
-                    if (x.in != y.in) return x.in < y.in;
-                    if (x.out != y.out) return x.out < y.out;
-                    return std.mem.lessThan(u8, x.base, y.base);
-                }
-            }.lt);
-            var i: usize = 0;
-            while (i < jobs.items.len) {
-                const first = jobs.items[i];
-                const cost = trunkJobBytes(first.in, first.out);
-                var j = i + 1;
-                while (j < jobs.items.len and jobs.items[j].n == first.n and jobs.items[j].in == first.in and jobs.items[j].out == first.out and (j - i + 1) * cost <= trunk_batch_bytes) j += 1;
-                const bases = try self.a.alloc([]const u8, j - i);
-                defer self.a.free(bases);
-                for (bases, jobs.items[i..j]) |*b, job| b.* = job.base;
-                try self.roundBatch(bases, first.in, first.out, .{ .n = first.n });
-                i = j;
-            }
-        }
-
-        fn roundBatch(self: *Self, bases: []const []const u8, in: usize, out: usize, rate: format.Rate) !void {
-            const n = bases.len;
-            const bufs = try self.a.alloc([]f32, 3 * n);
-            defer self.a.free(bufs);
-            var made: usize = 0;
-            defer for (bufs[0..made]) |b| self.a.free(b);
-            const jobs = try self.a.alloc(metal_search.TensorJob, n);
-            defer self.a.free(jobs);
-            for (bases, jobs) |base, *job| {
-                const w = try self.a.alloc(f32, in * out);
-                bufs[made] = w;
-                made += 1;
-                const h = try self.a.alloc(f32, in * in);
-                bufs[made] = h;
-                made += 1;
-                const sg = try quantize.signs(self.a, sign_seed, base, in + out);
-                bufs[made] = sg;
-                made += 1;
-                try self.src.readLinearPublic(self.a, base, out, in, w);
-                const why = try self.trunkHessian(base, h);
-                if (why != .captured) {
-                    @memset(h, 0);
-                    for (0..in) |r| h[r * in + r] = 1;
-                }
-                self.summary.untapped_banks += @intFromBool(why == .untapped);
-                self.summary.short_banks += @intFromBool(why == .short);
-                job.* = .{ .w = w, .h = h, .sign_in = sg[0..in], .sign_out = sg[in..] };
-            }
-            var prepared = try metal_search.prepareBatch(self.a, self.pool, jobs, in, out, .auto, .f64);
-            defer prepared.deinit();
-            const results = try self.a.alloc(quantize.Quantized, n);
-            defer self.a.free(results);
-            try metal_search.finishBatch(self.a, self.pool, &prepared, rate, trunk_dec, self.opts.pin_pass, &self.stages, results, null);
-            var kept: usize = 0;
-            errdefer for (results[kept..]) |*r| r.deinit(self.a);
-            try self.rounded.ensureUnusedCapacity(@intCast(n));
-            for (bases, results) |base, r| {
-                const key = try self.a.dupe(u8, base);
-                self.rounded.putAssumeCapacity(key, .{ .trellis = r.packed_out, .suh = r.suh, .svh = r.svh });
-                kept += 1;
-            }
-        }
-
-        fn addRouter(self: *Self, b: *pack.ShardBuilder, name: []const u8, loc: source.TensorLoc, perm: []const u32) !void {
-            const raw = try self.src.readAllAlloc(self.a, name);
-            defer self.a.free(raw);
-            const out = try permuteRows(self.a, raw, loc.shape[0], perm);
-            defer self.a.free(out);
-            try b.add(name, loc.dtype, loc.shape, out);
-            self.summary.stored += 1;
-        }
-
-        pub fn writeExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8) !void {
-            const g = try Arch.expertGeometry(self.src, layer);
-            if (self.opts.codes != .synthetic) return self.searchExperts(layer, classes, file, g, null);
-
-            const rms = try Arch.readExpert0Rms(self.a, self.src, layer, g);
-            const dims = [3][2]usize{ .{ g.in, g.inter }, .{ g.in, g.inter }, .{ g.inter, g.in } };
-            const roles = [3][]const u8{ "gate", "up", "down" };
-
-            const banks = try self.a.alloc([3]SynthBank, classes.len);
-            defer self.a.free(banks);
-            var made: usize = 0;
-            defer for (banks[0..made]) |*set| for (set) |*bk| bk.deinit(self.a);
-            const groups = try self.a.alloc(shard.Group, classes.len);
-            defer self.a.free(groups);
-            for (classes, 0..) |c, gi| {
-                const rates = [3]format.Rate{ c.gate_up, c.gate_up, c.down };
-                var p_done: usize = 0;
-                errdefer for (banks[gi][0..p_done]) |*bk| bk.deinit(self.a);
-                for (0..3) |p| {
-                    var sb: [96]u8 = undefined;
-                    const seed_name = try Arch.synthExpertSeed(&sb, layer, roles[p], gi);
-                    if (self.expert_code_rms[rates[p].n] == 0) self.expert_code_rms[rates[p].n] = try codeRms(self.a, rates[p], self.opts.expert_dec);
-                    const scale = rms[p] / self.expert_code_rms[rates[p].n];
-                    banks[gi][p] = try SynthBank.init(self.a, c.ids.len, dims[p][0], dims[p][1], rates[p], scale, tensorSeed(self.opts.seed, seed_name));
-                    p_done += 1;
-                }
-                made += 1;
-                var gb: [3]shard.Bank = undefined;
-                for (&gb, banks[gi], dims) |*o, bk, d| o.* = .{ .experts = c.ids.len, .in_features = d[0], .out_features = d[1], .trellis = bk.trellis, .suh = bk.suh, .svh = bk.svh };
-                groups[gi] = .{ .banks = gb, .rates = rates };
-            }
-            var nest_buf: [48]u8 = undefined;
-            const provenance = [_][2][]const u8{
-                .{ "encoder", self.opts.version },
-                .{ "synthetic", "true" },
-                .{ "hessian", self.opts.codes.hessian() },
-                .{ "pack_revision", self.revision },
-            };
-            try shard.writeGroupsNamed(self.a, self.io, self.out, .{ .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}), .file = file, .pair_major = self.pair_major }, groups, self.opts.expert_dec, &provenance);
-            for (groups) |gr| for (gr.banks) |bk| {
-                self.summary.bytes_written += (bk.trellis.len + bk.suh.len + bk.svh.len) * 2;
-            };
-            self.summary.expert_layers += 1;
-            self.summary.expert_groups += groups.len;
-        }
-
-        fn searchExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8, g: ExpertGeom, async_writer: ?*convert.AsyncWriter) !void {
-            var widest = format.Rate{ .n = 0 };
-            for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
-            var tok_buf: [24]u8 = undefined;
-            var rows_buf: [24]u8 = undefined;
-            var pin_buf: [24]u8 = undefined;
-            var nest_buf: [48]u8 = undefined;
-            const top_k = Arch.topK(self.cfg);
-            const geom = convert.Geometry{ .experts = g.experts, .hidden = g.in, .inter = g.inter };
-            var rh: ?hessians.RowsHessians = null;
-            var ids: []i32 = &.{};
-            defer if (ids.len > 0) self.a.free(ids);
-            var x: ?metal_ops.MappedMatrix = null;
-            defer if (rh) |*r| r.deinit();
-            defer if (x) |*m| m.deinit();
-            if (self.opts.codes == .capture) {
-                var pb: [2][std.fs.max_path_bytes]u8 = undefined;
-                const routes_path = try std.fmt.bufPrint(&pb[0], "{s}/route-{d:0>2}.u16", .{ self.opts.capture_dir, layer });
-                const rf = try rowsFile(self.a, &pb[1], self.opts.capture_dir, layer);
-                ids = try readRoutes(self.a, self.io, routes_path, g.experts);
-                if (top_k == 0 or ids.len % top_k != 0) return error.CaptureRowsMismatch;
-                const tokens = ids.len / top_k;
-                if (try fileSize(self.a, rf.path) != tokens * g.in * rf.itemsize) return error.CaptureRowsMismatch;
-                x = try fileMatrix(self.a, rf.path, tokens, g.in, rf.dtype);
-                rh = try hessians.RowsHessians.init(self.a, self.src, layer, false, geom, x.?.view(), ids, top_k);
-                rh.?.arch = Arch.convert_arch;
-                rh.?.limit = Arch.swigluLimit(self.cfg, layer);
-                rh.?.post_silu_clamp = Arch.post_silu_clamp;
-            }
-            const provenance = [_][2][]const u8{
-                .{ "encoder", self.opts.version },
-                .{ "quantizer", "ldlq" },
-                .{ "synthetic", "false" },
-                .{ "hessian", self.opts.codes.hessian() },
-                .{ "calib_tokens", try std.fmt.bufPrint(&tok_buf, "{d}", .{ids.len / top_k}) },
-                .{ "hessian_min_rows", try std.fmt.bufPrint(&rows_buf, "{d}", .{self.opts.min_rows}) },
-                .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{self.opts.pin_pass}) },
-                .{ "pack_revision", self.revision },
-            };
-            const stats = try convert.convertQwenLayer(self.a, self.io, self.out, self.src, layer, false, geom, .{
-                .rate = widest,
-                .dec = self.opts.expert_dec,
-                .min_rows = self.opts.min_rows,
-                .batch = self.opts.batch,
-                .pin_pass = self.opts.pin_pass,
-                .provenance = &provenance,
-                .classes = classes,
-                .arch = Arch.convert_arch,
-                .naming = .{ .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}), .file = file, .pair_major = self.pair_major },
-                .double_buffer = async_writer != null,
-                .async_writer = async_writer,
-            }, if (rh) |*r| r.hessianSource() else null);
-            self.stages.merge(&stats.stages);
-            self.summary.short_banks += if (self.opts.codes == .capture) stats.gate_up_identity + stats.down_identity else 0;
-            if (async_writer == null) self.summary.bytes_written += try fileBytes(self.io, self.out, file);
-            self.summary.expert_layers += 1;
-            self.summary.expert_groups += classes.len;
-        }
-
-        pub const PendingUnit = struct {
-            unit: Arch.Unit,
-            file: []const u8,
-            perm: ?[]const u32,
-        };
-
-        /// Validates every expected shard on disk up front when `opts.resuming` is set, refusing mismatched
-        /// revisions, tile orders, truncated payloads, or zero matching shards (`ResumeNothingToResume`)
-        /// before any new shard is written.
-        pub fn validateResumableShards(self: *const Self, layers: []const u32, extra_files: []const []const u8) !void {
-            if (!self.opts.resuming) return;
-            var check_buf: [64]u8 = undefined;
-            var found_shards: usize = 0;
-            for (layers) |layer| {
-                if (Arch.isMoeLayer(self.cfg, layer) and try self.resumable(try layerExpertsFile(&check_buf, layer), true)) found_shards += 1;
-                if (try self.resumable(try layerTrunkFile(&check_buf, layer), false)) found_shards += 1;
-            }
-            for (extra_files) |file| {
-                if (try self.resumable(file, false)) found_shards += 1;
-            }
-            if (self.opts.only_layers == null and try self.resumable(globals_file, false)) found_shards += 1;
-            if (found_shards == 0) return error.ResumeNothingToResume;
-        }
-
-        /// Converts (or resumes) every MoE layer's routed experts in `layers`, populating `perms[i]` with each
-        /// MoE layer's router permutation and widening `widest` to the maximum rate across all rate groups.
-        pub fn runExperts(self: *Self, layers: []const u32, perms: []?[]u32, widest: *format.Rate, sink: ?Sink) !void {
-            const total_layers = Arch.numLayers(self.cfg);
-            const num_experts = Arch.numExperts(self.cfg);
-            var aw = convert.AsyncWriter.init(self.a, self.io, self.out);
-            defer aw.deinit();
-            var written_async = std.ArrayList(u32).empty;
-            defer written_async.deinit(self.a);
-            for (layers, perms) |layer, *perm| {
-                if (!Arch.isMoeLayer(self.cfg, layer)) continue;
-                const t0 = std.Io.Timestamp.now(self.io, .awake);
-                var owned: ?[]convert.Class = null;
-                defer if (owned) |c| freeClasses(self.a, c);
-                const classes: []const convert.Class = (if (self.opts.plan) |p| p.classes(layer) else null) orelse blk: {
-                    owned = try uniformClasses(self.a, num_experts, self.opts.rate);
-                    break :blk owned.?;
-                };
-                for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
-                perm.* = try rate_plan.permutation(self.a, classes);
-                var eb: [64]u8 = undefined;
-                const file = try layerExpertsFile(&eb, layer);
-                if (try self.resumable(file, true)) {
-                    self.summary.experts_resumed += 1;
-                    continue;
-                }
-                if (self.opts.codes != .synthetic) {
-                    const g = try Arch.expertGeometry(self.src, layer);
-                    try self.searchExperts(layer, classes, file, g, &aw);
-                    try written_async.append(self.a, layer);
-                    if (metal_ctx.default()) |mctx| mctx.drainPool() else |_| {}
-                } else {
-                    try self.writeExperts(layer, classes, file);
-                }
-                say(sink, "layer {d}/{d} experts: {d:.1} s", .{ layer + 1, total_layers, secondsBetween(t0, std.Io.Timestamp.now(self.io, .awake)) });
-                sayStages(sink, "experts stages", &self.stages);
-                self.stages = .{};
-            }
-            try aw.wait();
-            for (written_async.items) |layer| {
-                var eb: [64]u8 = undefined;
-                const file = try layerExpertsFile(&eb, layer);
-                self.summary.bytes_written += try fileBytes(self.io, self.out, file);
-            }
-        }
-
-        /// Filters `pending` against already-resumed shards, runs batched trunk rounding for non-synthetic runs,
-        /// and writes every remaining unit shard (overlapping disk I/O via `AsyncWriter`).
-        pub fn runUnits(self: *Self, pending: *std.ArrayList(PendingUnit), sink: ?Sink) !void {
-            var units = std.ArrayList(Arch.Unit).empty;
-            defer units.deinit(self.a);
-            var kept: usize = 0;
-            for (pending.items) |p| {
-                if (try self.resumable(p.file, false)) {
-                    self.summary.units_resumed += 1;
-                    continue;
-                }
-                try units.append(self.a, p.unit);
-                pending.items[kept] = p;
-                kept += 1;
-            }
-            pending.shrinkRetainingCapacity(kept);
-            if (self.opts.codes != .synthetic) {
-                const t0 = std.Io.Timestamp.now(self.io, .awake);
-                try self.roundTrunk(units.items);
-                say(sink, "trunk banks: {d:.1} s", .{secondsBetween(t0, std.Io.Timestamp.now(self.io, .awake))});
-                sayStages(sink, "trunk stages", &self.stages);
-            }
-            var aw = convert.AsyncWriter.init(self.a, self.io, self.out);
-            defer aw.deinit();
-            for (pending.items) |p| try self.writeUnitWith(p.unit, p.file, p.perm, &aw);
-            try aw.wait();
-        }
-    };
-}
-
 // ── unit tests ───────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
 
-test "stq_driver: validateShardFile and resumableShard reject truncated payload shorter than data_offsets" {
+test "stq_driver: validateShardFile rejects truncated payload shorter than data_offsets" {
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1186,27 +435,20 @@ test "stq_driver: validateShardFile and resumableShard reject truncated payload 
     defer sb.deinit();
     const payload: [64]u8 = @splat(0x5a);
     try sb.add("t.weight", "BF16", &.{ 4, 8 }, &payload);
-    try sb.flush(io, tmp.dir, "good.safetensors", &.{
-        .{ "pack_revision", "synthetic-deadbeef1234" },
-    });
+    try sb.flush(io, tmp.dir, "good.safetensors", &.{});
 
     try testing.expect(try validateShardFile(a, io, tmp.dir, "good.safetensors"));
     try testing.expect(!try validateShardFile(a, io, tmp.dir, "missing.safetensors"));
-    try testing.expect(try resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-deadbeef1234", false));
-    try expectError(error.ResumeRevisionMismatch, resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-000000000000", false));
-    try expectError(error.ResumeTileOrderMismatch, resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-deadbeef1234", true));
 
     // Chop 1 byte off the tail: header still parses, payload falls short of data_offsets[1].
     const full = try tmp.dir.readFileAlloc(io, "good.safetensors", a, .limited(1 << 20));
     defer a.free(full);
     try tmp.dir.writeFile(io, .{ .sub_path = "trunc.safetensors", .data = full[0 .. full.len - 1] });
     try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "trunc.safetensors"));
-    try expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "trunc.safetensors", "synthetic-deadbeef1234", false));
 
     // Empty/zero-byte shard, short (<8 byte) prefix, zero-length header, oversized header len, and malformed JSON.
     try tmp.dir.writeFile(io, .{ .sub_path = "empty.safetensors", .data = "" });
     try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "empty.safetensors"));
-    try expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "empty.safetensors", "synthetic-deadbeef1234", false));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "short4.safetensors", .data = "1234" });
     try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "short4.safetensors"));
@@ -1241,7 +483,6 @@ test "stq_driver: validateShardFile and resumableShard reject truncated payload 
 
     try writeRawShard(a, io, tmp.dir, "malformed.safetensors", "{not valid json", &payload);
     try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "malformed.safetensors"));
-    try expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "malformed.safetensors", "synthetic-deadbeef1234", false));
 
     try writeRawShard(a, io, tmp.dir, "array_root.safetensors", "[1,2,3]", &payload);
     try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "array_root.safetensors"));
@@ -1278,198 +519,4 @@ test "stq_driver: readRoutes rejects odd-byte truncated files" {
     const full_path = try std.fmt.allocPrint(a, "{s}/odd.u16", .{dir_path});
     defer a.free(full_path);
     try expectError(error.CaptureRowsMismatch, readRoutes(a, io, full_path, 8));
-}
-
-test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row counts" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-
-    const DummyArch = struct {
-        pub const Config = struct {};
-        pub const Options = struct {
-            codes: Codes = .capture,
-            capture_dir: []const u8,
-            min_rows: u64 = 1,
-            seed: u64 = 0,
-            expert_dec: format.Decode = default_expert_dec,
-            version: []const u8 = "test",
-            resuming: bool = false,
-            only_layers: ?[]const u32 = null,
-            rate: format.Rate = .{ .n = 32 },
-            plan: ?*const rate_plan.Plan = null,
-            batch: usize = 1,
-            pin_pass: u32 = 0,
-        };
-        pub const Summary = struct {
-            stored: usize = 0,
-            trunk_banks: usize = 0,
-            bytes_written: u64 = 0,
-            untapped_banks: usize = 0,
-            short_banks: usize = 0,
-            expert_layers: usize = 0,
-            expert_groups: usize = 0,
-            experts_resumed: usize = 0,
-            units_resumed: usize = 0,
-        };
-        pub const Entry = struct { role: u8 = 0 };
-        pub const Unit = enum { globals };
-        pub const convert_arch = source.Arch.step5_vl;
-        pub const post_silu_clamp = false;
-        pub fn tapKindOf(_: []const u8) ?TapKind {
-            return .{ .name = "head_in", .layer = null };
-        }
-        pub fn isMoeLayer(_: *const Config, _: u32) bool {
-            return false;
-        }
-        pub fn expertInputDim(_: *const source.SafetensorsSource, _: u32) !usize {
-            return 2;
-        }
-        pub fn allowMissingCaptureLayer(_: *const Config, _: u32) bool {
-            return false;
-        }
-    };
-    const W = StqWriter(DummyArch);
-    const cfg: DummyArch.Config = .{};
-    const opts: DummyArch.Options = .{ .capture_dir = dir_path };
-    var summary: DummyArch.Summary = .{};
-    var w: W = .{
-        .a = a,
-        .io = io,
-        .src = undefined,
-        .cfg = &cfg,
-        .opts = &opts,
-        .out = tmp.dir,
-        .entries = std.StringHashMap(DummyArch.Entry).init(a),
-        .pool = undefined,
-        .rounded = std.StringHashMap(Dense).init(a),
-        .summary = &summary,
-        .revision = "test",
-        .pair_major = true,
-    };
-    defer w.entries.deinit();
-    defer w.rounded.deinit();
-
-    // 1. Non-I64 `.rows` dtype (F64 with 8 bytes) must be rejected with error.CaptureSumShape (pre-flight and runtime).
-    {
-        try tmp.dir.createDirPath(io, "src");
-        var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
-        defer src_dir.close(io);
-        var msb = pack.ShardBuilder.init(a);
-        defer msb.deinit();
-        const w_bytes: [8]u8 = @splat(0);
-        try msb.add("lm_head.weight", "BF16", &.{ 2, 2 }, &w_bytes);
-        try msb.flush(io, src_dir, "model.safetensors", &.{});
-        var src = try source.SafetensorsSource.open(a, io, src_dir);
-        defer src.deinit();
-
-        var sb = pack.ShardBuilder.init(a);
-        defer sb.deinit();
-        const gram = [_]f32{ 1, 0, 0, 1 };
-        const bad_rows: f64 = 10.0;
-        try sb.add("head_in", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&gram));
-        try sb.add("head_in.rows", "F64", &.{1}, std.mem.asBytes(&bad_rows));
-        try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
-        try expectError(error.CaptureSumShape, checkCaptureCore(a, io, &src, dir_path, &.{}, true, 1, &cfg, DummyArch));
-        var h_buf: [4]f32 = undefined;
-        try expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
-    }
-
-    // 2. Negative I64 `.rows` must be rejected with error.CaptureSumShape (not silently treated as `.short`).
-    {
-        var sb = pack.ShardBuilder.init(a);
-        defer sb.deinit();
-        const gram = [_]f32{ 1, 0, 0, 1 };
-        const neg_rows: i64 = -5;
-        try sb.add("head_in", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&gram));
-        try sb.add("head_in.rows", "I64", &.{1}, std.mem.asBytes(&neg_rows));
-        try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
-        var h_buf: [4]f32 = undefined;
-        try expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
-    }
-}
-
-test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails before SynthBank.init" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const DummyArch = struct {
-        pub const Config = struct {};
-        pub const Options = struct {
-            codes: Codes = .synthetic,
-            capture_dir: []const u8 = "",
-            min_rows: u64 = 1,
-            seed: u64 = 1,
-            expert_dec: format.Decode = default_expert_dec,
-            version: []const u8 = "test",
-            resuming: bool = false,
-            only_layers: ?[]const u32 = null,
-            rate: format.Rate = .{ .n = 32 },
-            plan: ?*const rate_plan.Plan = null,
-            batch: usize = 1,
-            pin_pass: u32 = 0,
-        };
-        pub const Summary = struct {
-            stored: usize = 0,
-            trunk_banks: usize = 0,
-            bytes_written: u64 = 0,
-            untapped_banks: usize = 0,
-            short_banks: usize = 0,
-            expert_layers: usize = 0,
-            expert_groups: usize = 0,
-            experts_resumed: usize = 0,
-            units_resumed: usize = 0,
-        };
-        pub const Entry = struct { role: u8 = 0 };
-        pub const Unit = enum { globals };
-        pub const convert_arch = source.Arch.step5_vl;
-        pub const post_silu_clamp = false;
-        pub fn expertGeometry(_: *const source.SafetensorsSource, _: u32) !ExpertGeom {
-            return .{ .experts = 1, .in = 128, .inter = 128 };
-        }
-        pub fn readExpert0Rms(_: std.mem.Allocator, _: *const source.SafetensorsSource, _: u32, _: ExpertGeom) ![3]f32 {
-            return .{ 0.1, 0.1, 0.1 };
-        }
-        pub fn topK(_: *const Config) usize {
-            return 1;
-        }
-        pub fn swigluLimit(_: *const Config, _: u32) f32 {
-            return 7.0;
-        }
-        pub fn synthExpertSeed(buf: []u8, layer: u32, role: []const u8, gi: usize) ![]const u8 {
-            if (std.mem.eql(u8, role, "down")) return error.NoSpaceLeft;
-            return std.fmt.bufPrint(buf, "l{d}.{s}.g{d}", .{ layer, role, gi });
-        }
-    };
-    const W = StqWriter(DummyArch);
-    const cfg: DummyArch.Config = .{};
-    const opts: DummyArch.Options = .{};
-    var summary: DummyArch.Summary = .{};
-    var w: W = .{
-        .a = a,
-        .io = io,
-        .src = undefined,
-        .cfg = &cfg,
-        .opts = &opts,
-        .out = tmp.dir,
-        .entries = std.StringHashMap(DummyArch.Entry).init(a),
-        .pool = undefined,
-        .rounded = std.StringHashMap(Dense).init(a),
-        .summary = &summary,
-        .revision = "test",
-        .pair_major = true,
-    };
-    defer w.entries.deinit();
-    defer w.rounded.deinit();
-
-    var ids = [_]u32{0};
-    const classes = [_]convert.Class{.{ .gate_up = .{ .n = 32 }, .down = .{ .n = 32 }, .ids = &ids }};
-    // p==0 (gate) and p==1 (up) allocate SynthBanks; p==2 (down) fails in synthExpertSeed before SynthBank.init.
-    // testing.allocator asserts zero leaked bytes on exit.
-    try expectError(error.NoSpaceLeft, w.writeExperts(0, &classes, "unused.safetensors"));
 }

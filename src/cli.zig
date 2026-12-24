@@ -1742,7 +1742,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     if (count == 0 and !online) {
         if (!root_opened) {
             try w.print("no models yet (looked in {s})\n", .{root});
-            // A build whose archs ship no pack yet (Step-5 alone) has no name to suggest.
+            // A build whose archs ship no pack yet (e.g. Mistral 5 alone) has no name to suggest.
             if (list.len > 0) try w.print("try: sushi pull {s}\n", .{list[0].name});
         } else if (list.len > 0) {
             try w.print("(none) — try: sushi pull {s}\n", .{list[0].name});

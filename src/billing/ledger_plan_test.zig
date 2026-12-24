@@ -97,32 +97,6 @@ test "bills_ledger: ledgerBesideLoadBytesFor and ledgerDesiredBudgetFor are zero
     try testing.expectEqual(@as(u64, 10 << 30), ledgerDesiredBudgetFor(&cfg, 10 << 30, 128 << 20));
 }
 
-test "bills_ledger: planReach caps at contextCap on small fixtures and floors at two chunks on long contexts" {
-    try test_note.needArchs(&.{"step5"});
-    const saved_ctx = launch_state.shared().server_config.max_context_size;
-    defer launch_state.shared().server_config.max_context_size = saved_ctx;
-    launch_state.shared().server_config.max_context_size = 0;
-
-    // Small-context fixture (max_pos = 128): must never overshoot contextCap even when chunk_cap is larger.
-    var small = model_mod.ModelConfig{ .model_type = "step5_vl", .max_position_embeddings = 128 };
-    try testing.expectEqual(@as(u32, 128), planReach(&small));
-    small.overrides.ctx = 64;
-    try testing.expectEqual(@as(u32, 128), planReach(&small));
-
-    // Long-context model with narrow manual ctx and bounded chunk_max=1024: must floor at 2*1024 + 128 = 2176
-    // (or warmReach if larger) while remaining <= contextCap.
-    var long = model_mod.ModelConfig{ .model_type = "step5_vl", .max_position_embeddings = 65_536 };
-    long.overrides.ctx = 512;
-    long.overrides.prefill_chunk_max = 1024;
-    const reach_long = planReach(&long);
-    try testing.expect(reach_long >= 2 * 1024 + 128);
-    try testing.expect(reach_long <= 65_536);
-
-    // Manual ctx larger than floor is preserved up to contextCap.
-    long.overrides.ctx = 16_384;
-    try testing.expectEqual(@as(u32, 16_384), planReach(&long));
-}
-
 test "issue #469: expertStreamingPlannedSeq honors session-pinned context on streamed loads and chunkBeforeLoad honors --prefill-chunk-max" {
     try test_note.needArchs(&.{"qwen4"});
     const saved_ctx = launch_state.shared().server_config.max_context_size;

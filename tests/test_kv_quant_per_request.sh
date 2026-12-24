@@ -7,7 +7,7 @@
 #      tokens (30; kv4 is the lossiest and takes 20). KV quantization is lossy, so the bar catches kernel bugs (wrong dequantize, off-by-one slice
 #      update, NaN), not the float-reduction tail (docs/engine-kv-cache.md, "Byte stability").
 # DeepSeek has no KV cache to quantize. A load on the static bill
-# (Step-5) serves only the width it loaded with: its own width answers, every other one is a named 400, and there is
+# serves only the width it loaded with: its own width answers, every other one is a named 400, and there is
 # no second width to compare against.
 set -u
 . "$(dirname "$0")/lib/boot.sh"

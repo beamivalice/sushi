@@ -28,7 +28,7 @@ FAIL=0
 TOTAL=0
 command -v jq >/dev/null 2>&1 || { echo "FAIL: jq is required"; exit 1; }
 case "${SUSHI_ARCH:-}" in
-    step5_vl | mistral5)
+    mistral5)
         NT_CHAT='"reasoning_effort": "low", "reasoning_budget_tokens": 16,'
         NT_MSG='"thinking": {"type": "enabled", "budget_tokens": 16},'
         ;;

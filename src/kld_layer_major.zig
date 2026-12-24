@@ -1,13 +1,12 @@
-//! Shared layer-major KLD calibration capture scaffolding used across `step5/step5_layer_major.zig`
-//! and `dsv41/kld_capture.zig`:
+//! Shared layer-major KLD calibration capture scaffolding used by `dsv41/kld_capture.zig`:
 //! - Capture mode tags (`ModeWith`), manifest builder (`Manifest`), budget sizing (`batchWindows`, `checkBatch`),
 //!   disk space pre-check (`checkDiskSpace`), and prompt encoding/validation (`encodePrompts`).
 //! - Exact BF16-from-F32 SIMD packing (`packExactBf16FromF32Le`), double-buffered GPU Gram accumulation
 //!   (`accumulateGram`), head-row and route writers, folder sum submission (`submitLayerSums`), and
 //!   append-only calibration file management (`CalibFiles`) with macOS `F.FULLFSYNC` durability (`calib.fullSync`).
 //! - Window fixture writing (`writeWindowFixture`), exact `#767` resume entropy restoration (`restoredEntropy`,
-//!   `restoredPromptRecord` with `error.OutOfMemory` propagation and non-finite/negative rejection),
-//!   batch commit/progress loop (`capturePromptsLoop`), and atomic baseline/sums finalization (`finalizeCalibRun`).
+//!   `restoredPromptRecord` with `error.OutOfMemory` propagation and non-finite/negative rejection), and
+//!   window fixture syncing (`syncWindowFixtureFiles`).
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("tensor.zig");
@@ -15,7 +14,6 @@ const kld = @import("kld.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const util = @import("kld_capture_util.zig");
 const calib = @import("kld_calib.zig");
-const expert_metrics = @import("expert_stream_types.zig");
 const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const Arr = mlx.mlx_array;
 
@@ -530,178 +528,4 @@ pub fn syncWindowFixtureFiles(a: std.mem.Allocator, staging: []const u8, dir: []
         defer a.free(path);
         try calib.fullSyncPath(path);
     }
-}
-
-// ── shared batch capture loop & finalization (Step-5) ──────────────────────────────────────
-
-/// Runs every uncommitted window in `batch`-sized batches, draining folder sums, syncing calibration and fixture
-/// files with `F.FULLFSYNC`, committing `windows.jsonl`, updating `progress.json`, and logging batch throughput.
-pub fn capturePromptsLoop(
-    a: std.mem.Allocator,
-    io: std.Io,
-    ledger: *calib.Ledger,
-    folder: *calib.Folder,
-    prompts: []const fixture_mod.Prompt,
-    inputs: []const []u32,
-    row: []f32,
-    batch: u32,
-    pause_file: []const u8,
-    out: *kld.Out,
-    records: *std.ArrayList(fixture_mod.PromptRecord),
-    runner: anytype,
-    comptime disk_err: anyerror,
-    comptime row_count_err: anyerror,
-) !void {
-    for (ledger.records) |r| {
-        try records.ensureUnusedCapacity(a, 1);
-        records.appendAssumeCapacity(try restoredPromptRecord(a, io, ledger.staging, r, row, error.CalibLogCorrupt, error.CalibWindowChanged));
-    }
-    try runner.truncateCapture(ledger.committed_tokens);
-    try ledger.truncateTokens();
-    var next = ledger.records.len;
-    ledger.dropStale(next);
-    var remaining: u64 = 0;
-    for (inputs[next..]) |ids| remaining += ids.len;
-    const needed = runner.diskBytesRemaining(remaining, prompts.len - next);
-    try checkDiskSpace(ledger.calib, needed, disk_err);
-
-    const run_clock = expert_metrics.Clock.init();
-    var run_tokens: u64 = 0;
-    const results = try a.alloc(WindowResult, batch);
-    defer a.free(results);
-    var lines: std.ArrayList(calib.WindowRecord) = .empty;
-    defer lines.deinit(a);
-
-    while (next < prompts.len) {
-        try util.waitWhilePaused(a, io, pause_file, next, out);
-        const end = @min(prompts.len, next + batch);
-        const batch_results = results[0 .. end - next];
-        @memset(batch_results, .{});
-        defer for (batch_results) |r| if (r.record) |rec| rec.deinit(a);
-        const stats: BatchStats = try runner.runBatch(next, end, batch_results);
-        try folder.drain();
-        try runner.syncCapture();
-        lines.clearRetainingCapacity();
-        var offset = ledger.committed_tokens;
-        var tokens: u64 = 0;
-        const ids_shas = try a.alloc([64]u8, end - next);
-        defer a.free(ids_shas);
-        for (batch_results, next.., ids_shas) |*res, i, *ids_sha| {
-            const record = res.record orelse return row_count_err;
-            try syncWindowFixtureFiles(a, ledger.staging, record.dir);
-            ids_sha.* = util.shaHex(std.mem.sliceAsBytes(inputs[i]));
-            try lines.append(a, .{
-                .window = i,
-                .id = record.id,
-                .dir = record.dir,
-                .tokens = inputs[i].len,
-                .token_offset = offset,
-                .chosen = res.chosen,
-                .nll_bits = @bitCast(record.strict_nll_mean),
-                .entropy_bits = @bitCast(record.entropy_mean),
-                .logits_dtype = "float32",
-                .ids_sha256 = ids_sha,
-                .logits_sha256 = &res.logits_sha256,
-            });
-            offset += inputs[i].len;
-            tokens += inputs[i].len;
-        }
-        try ledger.commit(inputs[next..end], lines.items);
-        ledger.dropStale(end);
-        for (batch_results) |*res| {
-            try records.append(a, res.record.?);
-            res.record = null;
-        }
-        const wall = @as(f64, @floatFromInt(stats.wall_ns)) / 1e9;
-        const pin = @as(f64, @floatFromInt(stats.pin_ns)) / 1e9;
-        const extra = @as(f64, @floatFromInt(stats.extra_ns)) / 1e9;
-        const forward = wall - pin - extra;
-        run_tokens += tokens;
-        remaining -= tokens;
-        const rate = @as(f64, @floatFromInt(run_tokens)) / (@as(f64, @floatFromInt(run_clock.start.untilNow(run_clock.io, .boot).nanoseconds)) / 1e9);
-        try util.json(a, io, ledger.staging, "progress.json", .{
-            .complete = false,
-            .phase = "layer-major",
-            .committed_windows = end,
-            .total_windows = prompts.len,
-            .batch_windows = batch,
-            .batch_seconds = wall,
-            .batch_forward_seconds = forward,
-            .batch_pin_seconds = pin,
-            .batch_extra_seconds = extra,
-            .batch_fill_seconds = @as(f64, @floatFromInt(stats.fill_ns)) / 1e9,
-            .batch_fill_bytes = stats.fill_bytes,
-            .batch_tokens = tokens,
-            .tokens_per_second = rate,
-            .eta_hours = @as(f64, @floatFromInt(remaining)) / rate / 3600,
-        });
-        out.print("[kld] layer-major windows {d}..{d} of {d}: {d} tokens in {d:.1} s ({d:.2} tok/s), read {d:.1} GB; forward {d:.1} s, expert pin {d:.1} s, capture extras {d:.1} s; {d:.2} h left\n", .{
-            next,
-            end,
-            prompts.len,
-            tokens,
-            wall,
-            @as(f64, @floatFromInt(tokens)) / wall,
-            @as(f64, @floatFromInt(stats.fill_bytes)) / 1e9,
-            forward,
-            pin,
-            extra,
-            @as(f64, @floatFromInt(remaining)) / rate / 3600,
-        });
-        next = end;
-    }
-}
-
-/// Completes a staged layer-major calibration capture: drops stale files, writes `baseline.json`, verifies the
-/// source checkpoint didn't mutate mid-run, finalizes trunk sums, writes `layout.json` and `progress.json`,
-/// and atomically publishes `<out>.partial` -> `<out>`.
-pub fn finalizeCalibRun(
-    a: std.mem.Allocator,
-    io: std.Io,
-    ledger: *calib.Ledger,
-    staging: []const u8,
-    calib_dir: []const u8,
-    opts: kld.Options,
-    rope: ?fixture_mod.Rope,
-    ssd_budget_gb: u64,
-    elapsed: f64,
-    records: []const fixture_mod.PromptRecord,
-    config_sha: *const [64]u8,
-    stat_sha: *const [64]u8,
-    num_layers: usize,
-    lean: bool,
-    layout_val: anytype,
-    arch_label: []const u8,
-    out: *kld.Out,
-    comptime source_changed_err: anyerror,
-) !void {
-    const cwd = std.Io.Dir.cwd();
-    ledger.dropStale(records.len);
-    try fixture_mod.writeBaseline(a, io, staging, .{
-        .rope = rope,
-        .label = opts.label,
-        .model = opts.model_dir,
-        .run = opts.label,
-        .kv_cache_format = "bf16",
-        .inference_profile = "greedy",
-        .prompt_set = opts.prompts,
-        .ssd_budget_gb = ssd_budget_gb,
-        .tokens_per_prompt = opts.tokens,
-        .top_k = opts.top_k,
-        .elapsed_secs = elapsed,
-    }, records);
-    try util.completeBaseline(a, io, staging, records.len, opts.tokens);
-    if (!std.mem.eql(u8, config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or
-        !std.mem.eql(u8, stat_sha, &try calib.sourceStatSha(a, io, opts.model_dir)))
-        return source_changed_err;
-    if (!lean) try calib.finalizeSums(a, io, calib_dir, num_layers, records.len);
-    try util.json(a, io, calib_dir, "layout.json", layout_val);
-    try util.json(a, io, staging, "progress.json", .{
-        .complete = true,
-        .phase = "complete",
-        .completed_prompts = records.len,
-        .tokens = ledger.committed_tokens,
-    });
-    try cwd.renamePreserve(staging, cwd, opts.out_dir, io);
-    out.print("[kld] layer-major {s} captured {d} windows into {s}\n", .{ arch_label, records.len, opts.out_dir });
 }

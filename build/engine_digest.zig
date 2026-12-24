@@ -108,7 +108,6 @@ pub const excluded_top_files = [_][]const u8{
     "bento_unit_host_dsv41.zig",
     "bento_unit_host_mistral5.zig",
     "bento_unit_host_qwen4.zig",
-    "bento_unit_host_step5.zig",
     "bento_unit_host_tune.zig",
     "cli.zig",
     "cli_dispatch.zig",

@@ -43,4 +43,4 @@ Quick lookup for **bug hunters**, reviewers, and maintainers. Read this **before
 
 - **HTTP/API/streaming/tool-call parsing & templates:** `src/http*.zig`, `chat_completions.zig`, `responses_api.zig`, `anthropic.zig`, `tool_calls/*`, `template/*`, `reasoning_protocol.zig`, `think_tags.zig`, `webui/*`
 - **Model load, pack parsing & safetensors I/O:** `src/model_load/*`, `safetensors.zig`, `pack_index.zig`, `pack_stamp.zig`, `hf_pull.zig`, `loop_download.zig`
-- **Other architectures:** `src/glm5/*`, `src/hy4flash/*`, `src/step5/*`, `src/vision*.zig`
+- **Other architectures:** `src/mistral5/*`, `src/vision*.zig`

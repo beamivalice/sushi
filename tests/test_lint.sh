@@ -2087,11 +2087,9 @@ printf '%s\n' 'pub fn ok() void {' '    const w = @import("./dsv41_warm.zig");' 
 expect_red "dsv41_plan upward import of dsv41_warm.zig" 'src/dsv41/dsv41_plan.zig:2:15 \[arch-model-leaf-import\] ok: forbidden leaf @import("./dsv41_warm.zig")'
 
 tree
-mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/step5"
-printf '%s\n' 'const s = @import("../step5/step5_model.zig");' 'pub fn ok() void { _ = s; }' > "$TMP/t/src/dsv41/dsv41_sched.zig"
-printf '%s\n' 'const d = @import("../dsv41/dsv41_model.zig");' 'pub fn ok() void { _ = d; }' > "$TMP/t/src/step5/step5_sched.zig"
-expect_red "cross-arch dsv41 importing step5" 'src/dsv41/dsv41_sched.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../step5/step5_model.zig")'
-expect_red "cross-arch step5 importing dsv41" 'src/step5/step5_sched.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../dsv41/dsv41_model.zig")'
+mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/mistral5"
+printf '%s\n' 'const s = @import("../mistral5/mistral5_model.zig");' 'pub fn ok() void { _ = s; }' > "$TMP/t/src/dsv41/dsv41_sched.zig"
+expect_red "cross-arch dsv41 importing mistral5" 'src/dsv41/dsv41_sched.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../mistral5/mistral5_model.zig")'
 
 tree
 mkdir -p "$TMP/t/src/dsv41"
@@ -2101,7 +2099,7 @@ expect_red "dsv41_weights importing server.zig" 'src/dsv41/dsv41_weights.zig:1:1
 expect_red "dsv41_model importing scheduler.zig" 'src/dsv41/dsv41_model.zig:1:13 \[arch-model-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
 
 tree
-mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/step5"
+mkdir -p "$TMP/t/src/dsv41"
 printf '%s\n' 'const cfg = @import("dsv41_config.zig");' 'pub fn ok() void { _ = cfg; }' > "$TMP/t/src/dsv41/dsv41_weights.zig"
 printf '%s\n' 'const w = @import("dsv41_weights.zig");' 'pub fn ok() void { _ = w; }' > "$TMP/t/src/dsv41/dsv41_mla.zig"
 printf '%s\n' 'const w = @import("dsv41_weights.zig");' 'pub fn ok() void { _ = w; }' > "$TMP/t/src/dsv41/dsv41_moe.zig"
@@ -2109,8 +2107,7 @@ printf '%s\n' 'const w = @import("dsv41_weights.zig");' 'const a = @import("dsv4
 printf '%s\n' 'const m = @import("dsv41_model.zig");' 'const a = @import("dsv41_mla.zig");' 'const e = @import("dsv41_moe.zig");' 'pub fn ok() void { _ = m; _ = a; _ = e; }' > "$TMP/t/src/dsv41/dsv41_forward.zig"
 printf '%s\n' 'const m = @import("dsv41_model.zig");' 'const e = @import("dsv41_moe.zig");' 'pub fn ok() void { _ = m; _ = e; }' > "$TMP/t/src/dsv41/dsv41_snapshot.zig"
 printf '%s\n' 'const m = @import("dsv41_model.zig");' 'const f = @import("dsv41_forward.zig");' 'const s = @import("dsv41_snapshot.zig");' 'const b = @import("dsv41_borrow.zig");' 'const p = @import("dsv41_plan.zig");' 'pub fn ok() void { _ = m; _ = f; _ = s; _ = b; _ = p; }' > "$TMP/t/src/dsv41/dsv41_warm.zig"
-printf '%s\n' 'const f = @import("step5_forward.zig");' 'const m = @import("../tensor/api.zig");' 'pub fn ok() void { _ = f; _ = m; }' > "$TMP/t/src/step5/step5_model.zig"
-expect_green "valid strict acyclic dsv41 and step5 model imports"
+expect_green "valid strict acyclic dsv41 model imports"
 
 # AST-level @import coverage across all 11 layering rules: function bodies, comptime blocks,
 # grouped expressions, escaped string literals, `++` concatenation, multiline strings, and fail-closed non-literals.
@@ -2221,7 +2218,7 @@ printf '%s\n' \
 printf '%s\n' \
   'pub fn f() void { _ = @import(("ser" ++ "ver.zig")); }' > "$TMP/t/src/http_conn.zig"
 printf '%s\n' \
-  'comptime { _ = @import(("../step5/" ++ "step5_model.zig")); }' > "$TMP/t/src/dsv41/dsv41_weights.zig"
+  'comptime { _ = @import(("../mistral5/" ++ "mistral5_model.zig")); }' > "$TMP/t/src/dsv41/dsv41_weights.zig"
 printf '%s\n' \
   'pub fn f() void { _ = @import(("prefix_" ++ "cache\x2ezig")); const p = "prefix_cache.zig"; _ = @import(p); }' > "$TMP/t/src/prefix_cache_commit.zig"
 printf '%s\n' \
@@ -2242,7 +2239,7 @@ expect_red "trellis-layer-import concat @import in fn body" 'src/trellis/sources
 expect_red "bills-leaf-import non-literal @import in fn body" 'src/billing/policy.zig:1:45 \[bills-leaf-import\] f: forbidden non-literal @import(...)'
 expect_red "model-load-leaf-import comptime escaped @import" 'src/model_load/weights.zig:1:16 \[model-load-leaf-import\] -: forbidden leaf @import("../model_load.zig")'
 expect_red "server-ingress-layer grouped concat @import in fn body" 'src/http_conn.zig:1:23 \[server-ingress-layer\] f: layer violation @import("server.zig")'
-expect_red "arch-model-leaf-import comptime grouped concat @import" 'src/dsv41/dsv41_weights.zig:1:16 \[arch-model-leaf-import\] -: forbidden leaf @import("../step5/step5_model.zig")'
+expect_red "arch-model-leaf-import comptime grouped concat @import" 'src/dsv41/dsv41_weights.zig:1:16 \[arch-model-leaf-import\] -: forbidden leaf @import("../mistral5/mistral5_model.zig")'
 expect_red "cache-cycle-layer grouped concat escaped @import in fn body" 'src/prefix_cache_commit.zig:1:23 \[cache-cycle-layer\] f: forbidden prefix-cache upward/peer @import("prefix_cache.zig")'
 expect_red "cache-cycle-layer non-literal @import in fn body" 'src/prefix_cache_commit.zig:1:97 \[cache-cycle-layer\] f: forbidden non-literal @import(...)'
 expect_red "cache-cycle-layer comptime concat @import" 'src/kv_disk_persist.zig:1:16 \[cache-cycle-layer\] -: forbidden kv-disk upward/peer @import("kv_disk_cache.zig")'
@@ -2341,26 +2338,6 @@ tree
 mkdir -p "$TMP/t/src/arch"
 printf '%s\n' 'pub fn f() []const u8 { return "mimo_v2"; }' > "$TMP/t/src/arch/memory_bill.zig"
 expect_red "arch/memory_bill naming an architecture" "src/arch/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'mimo' in string literal"
-
-tree
-printf '%s\n' 'pub fn f() void { _ = @import("step5/step5_bill.zig"); }' > "$TMP/t/src/memory_bill.zig"
-expect_red "memory_bill importing step5 concrete arch folder" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("step5/step5_bill.zig")'
-
-tree
-printf '%s\n' 'fn step5CatalogSplit() void {}' 'pub fn f() void { step5CatalogSplit(); }' > "$TMP/t/src/memory_bill.zig"
-expect_red "memory_bill identifier naming step5" "src/memory_bill.zig:1:4 \[memory-bill-arch-seam\] step5CatalogSplit: forbidden architecture name 'step5' in identifier 'step5CatalogSplit'"
-
-tree
-printf '%s\n' 'pub fn f() []const u8 { return "step5_vl"; }' > "$TMP/t/src/memory_bill.zig"
-expect_red "memory_bill string literal naming step5" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'step5' in string literal"
-
-tree
-printf '%s\n' 'pub fn f() []const u8 { return "Step_5"; }' > "$TMP/t/src/memory_bill.zig"
-expect_red "memory_bill string literal naming step_5" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'step_5' in string literal"
-
-tree
-printf '%s\n' 'pub fn f() []const u8 { return "StepFun"; }' > "$TMP/t/src/memory_bill.zig"
-expect_red "memory_bill string literal naming stepfun" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'stepfun' in string literal"
 
 tree
 mkdir -p "$TMP/t/src/arch"
@@ -2596,14 +2573,14 @@ printf '%s\n' \
   'pub fn a(s: []const u8) bool { return s.len == "hy4flash".len; }' \
   'pub fn b() []const u8 { return "ds" ++ "v41"; }' \
   'pub fn c() []const u8 { return "qwen\x34_exp"; }' \
-  'pub fn d() []const u8 { return "step5"; }' \
+  'pub fn d() []const u8 { return "glm5"; }' \
   'pub fn e() []const u8 { return' \
   '    \\inline void dsv41_helper() {}' \
   '; }' > "$TMP/t/src/cooler_warm.zig"
 expect_red "shared file string literal naming hy4flash" "src/cooler_warm.zig:1:48 \[shared-arch-seam\] a: forbidden architecture name 'hy4flash' in string literal"
 expect_red "shared file concatenated string literal naming dsv41" "src/cooler_warm.zig:2:32 \[shared-arch-seam\] b: forbidden architecture name 'dsv41' in string literal"
 expect_red "shared file escaped string literal naming qwen4" "src/cooler_warm.zig:3:32 \[shared-arch-seam\] c: forbidden architecture name 'qwen4' in string literal"
-expect_red "shared file word-bounded string literal naming step5" "src/cooler_warm.zig:4:32 \[shared-arch-seam\] d: forbidden architecture name 'step5' in string literal"
+expect_red "shared file word-bounded string literal naming glm5" "src/cooler_warm.zig:4:32 \[shared-arch-seam\] d: forbidden architecture name 'glm5' in string literal"
 expect_red "shared file multiline string literal naming dsv41" "src/cooler_warm.zig:6:5 \[shared-arch-seam\] e: forbidden architecture name 'dsv41' in string literal"
 
 tree
@@ -2658,11 +2635,11 @@ expect_red "declaration-scoped allowlist does not blind sibling top-level @impor
 tree
 printf '%s\n' 'pub const evil = @import("qwen4/arch.zig");' > "$TMP/t/src/text_chat_unit.zig"
 printf '%s\n' 'pub const evil = @import("dsv41/arch.zig");' > "$TMP/t/src/engine_unit.zig"
-printf '%s\n' 'pub const evil = @import("step5/arch.zig");' > "$TMP/t/src/server_api_unit.zig"
+printf '%s\n' 'pub const evil = @import("mistral5/arch.zig");' > "$TMP/t/src/server_api_unit.zig"
 printf '%s\n' 'pub fn g() []const u8 { return "mistral_large5"; }' > "$TMP/t/src/scheduler.zig"
 expect_red "shared unit root text_chat_unit.zig is not exempt from shared-arch-seam" 'src/text_chat_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("qwen4/arch.zig")'
 expect_red "shared unit root engine_unit.zig is not exempt from shared-arch-seam" 'src/engine_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("dsv41/arch.zig")'
-expect_red "shared unit root server_api_unit.zig is not exempt from shared-arch-seam" 'src/server_api_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("step5/arch.zig")'
+expect_red "shared unit root server_api_unit.zig is not exempt from shared-arch-seam" 'src/server_api_unit.zig:1:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("mistral5/arch.zig")'
 expect_red "shared file string literal naming mistral_large5" "src/scheduler.zig:1:32 \[shared-arch-seam\] g: forbidden architecture name 'mistral_large5' in string literal"
 
 tree
@@ -2684,59 +2661,50 @@ printf '%s\n' \
   'test "arch tests allowed" { _ = testHelper(); _ = "qwen4_exp"; _ = .dsv41; }' > "$TMP/t/src/cooler_warm.zig"
 expect_green "arch-neutral shared code, generic @hasField(T, param/@tagName), registry, arch folders, tests, testOnly helpers, and encoder stay green"
 
-# cooler-no-mlx-import: tensor/api.zig and step5/** non-test files never import tensor.zig
+# cooler-no-mlx-import: tensor/api.zig never imports tensor.zig
 tree
-mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5"
+mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/api.zig"
 expect_red "tensor/api.zig importing tensor.zig" 'src/tensor/api.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
 
 tree
-mkdir -p "$TMP/t/src/step5"
-printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/step5/step5_forward.zig"
-expect_red "step5 prod file importing tensor.zig" 'src/step5/step5_forward.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
-
-tree
-mkdir -p "$TMP/t/src/step5/sub" "$TMP/t/src/tensor"
+mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' \
-  'const a = @import("./../step5/../tensor.zig");' \
+  'const a = @import("./../tensor/../tensor.zig");' \
   'const b = @import("../" ++ "tensor.zig");' \
   'const c = @import(' '    \\../tensor.zig' ');' \
   'const p = "../tensor.zig";' \
   'const d = @import(p);' \
   'const e = @import("../TENSOR.zig");' \
   'const f = @import("mlx");' \
-  'pub fn use() void { _ = .{ a, b, c, d, e, f }; }' > "$TMP/t/src/step5/step5_bypass.zig"
-printf '%s\n' 'pub fn g() void { _ = @import("../../tensor.zig"); }' > "$TMP/t/src/step5/sub/deep.zig"
-expect_red "normalized relative path bypass blocked" 'src/step5/step5_bypass.zig:1:11 \[cooler-no-mlx-import\] -: forbidden @import("./../step5/../tensor.zig")'
-expect_red "concat bypass blocked" 'src/step5/step5_bypass.zig:2:11 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
-expect_red "multiline @import bypass blocked" 'src/step5/step5_bypass.zig:3:11 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
-expect_red "non-literal const alias bypass blocked" 'src/step5/step5_bypass.zig:7:11 \[cooler-no-mlx-import\] -: forbidden non-literal @import'
-expect_red "case-variant bypass blocked" 'src/step5/step5_bypass.zig:8:11 \[cooler-no-mlx-import\] -: forbidden @import("../TENSOR.zig")'
-expect_red "named module mlx bypass blocked" 'src/step5/step5_bypass.zig:9:11 \[cooler-no-mlx-import\] -: forbidden @import("mlx")'
-expect_red "nested subdir fn-body relative mlx import blocked" 'src/step5/sub/deep.zig:1:23 \[cooler-no-mlx-import\] g: forbidden @import("../../tensor.zig")'
+  'pub fn use() void { _ = .{ a, b, c, d, e, f }; }' > "$TMP/t/src/tensor/api.zig"
+expect_red "normalized relative path bypass blocked" 'src/tensor/api.zig:1:11 \[cooler-no-mlx-import\] -: forbidden @import("./../tensor/../tensor.zig")'
+expect_red "concat bypass blocked" 'src/tensor/api.zig:2:11 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
+expect_red "multiline @import bypass blocked" 'src/tensor/api.zig:3:11 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
+expect_red "non-literal const alias bypass blocked" 'src/tensor/api.zig:7:11 \[cooler-no-mlx-import\] -: forbidden non-literal @import'
+expect_red "case-variant bypass blocked" 'src/tensor/api.zig:8:11 \[cooler-no-mlx-import\] -: forbidden @import("../TENSOR.zig")'
+expect_red "named module mlx bypass blocked" 'src/tensor/api.zig:9:11 \[cooler-no-mlx-import\] -: forbidden @import("mlx")'
 
 tree
-mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5"
+mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const core = @import("core.zig");' 'pub fn f() void { _ = core; }' > "$TMP/t/src/tensor/api.zig"
-printf '%s\n' 'const api = @import("../tensor/api.zig");' 'pub fn f() void { _ = api; }' > "$TMP/t/src/step5/step5_forward.zig"
-printf '%s\n' 'const mlx = @import("../tensor.zig");' 'test "oracle" { _ = mlx; }' > "$TMP/t/src/step5/step5_mtp_test.zig"
-expect_green "tensor/api.zig, step5 prod on api.zig, and *_test.zig oracle tests stay green"
+expect_green "tensor/api.zig importing core.zig stays green"
 
-# arch-test-scope: AST guard over all architectures (including hy4flash, step5, and dynamically discovered arch dirs)
+# arch-test-scope: AST guard over all architectures (including hy4flash, mistral5, and dynamically discovered arch dirs)
 taskpolicy -a "$ZIG" test scripts/lint/arch_test_scope.zig >"$TMP/out" 2>&1 || fail "scripts/lint/arch_test_scope.zig unit tests pass"
 
 tree
 printf '%s\n' \
   'test "GLM planted outside its folder" {}' \
   'test "Hy4-Flash vision planted" {}' \
-  'test "Step-5 video planted" {}' \
+  'test "Mistral-5 video planted" {}' \
   'test "hy\x34 escaped planted" {}' \
-  'test step5_ident_planted {}' > "$TMP/t/src/engine.zig"
+  'test mistral5_ident_planted {}' > "$TMP/t/src/engine.zig"
 expect_red "arch-test-scope catches GLM in shared file" 'src/engine.zig:1:1 \[arch-test-scope\] GLM_planted_outside_its_folder:'
 expect_red "arch-test-scope catches Hy4-Flash in shared file" 'src/engine.zig:2:1 \[arch-test-scope\] Hy4_Flash_vision_planted:'
-expect_red "arch-test-scope catches Step-5 in shared file" 'src/engine.zig:3:1 \[arch-test-scope\] Step_5_video_planted:'
+expect_red "arch-test-scope catches Mistral-5 in shared file" 'src/engine.zig:3:1 \[arch-test-scope\] Mistral_5_video_planted:'
 expect_red "arch-test-scope catches escaped hy4 literal" 'src/engine.zig:4:1 \[arch-test-scope\] hy_x34_escaped_planted:'
-expect_red "arch-test-scope catches identifier test name" 'src/engine.zig:5:1 \[arch-test-scope\] step5_ident_planted:'
+expect_red "arch-test-scope catches identifier test name" 'src/engine.zig:5:1 \[arch-test-scope\] mistral5_ident_planted:'
 
 tree
 mkdir -p "$TMP/t/src/mimo2" "$TMP/t/src/nova7"
@@ -2747,12 +2715,12 @@ expect_red "arch-test-scope catches cross-arch test in wrong arch folder" 'src/m
 expect_red "arch-test-scope discovers dynamic arch folders via arch.zig" 'src/engine.zig:1:1 \[arch-test-scope\] nova7_planted_outside_its_dynamic_folder:'
 
 tree
-mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/step5" "$TMP/t/src/bento" "$TMP/t/src/nova7"
+mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/mistral5" "$TMP/t/src/bento" "$TMP/t/src/nova7"
 printf '%s\n' 'pub const tag = 1;' > "$TMP/t/src/nova7/arch.zig"
 printf '%s\n' 'test "Hy4-Flash own folder" {}' > "$TMP/t/src/hy4flash/hy4_model.zig"
-printf '%s\n' 'test "Step-5 own folder" {}' > "$TMP/t/src/step5/step5_model.zig"
+printf '%s\n' 'test "Mistral-5 own folder" {}' > "$TMP/t/src/mistral5/mistral5_model.zig"
 printf '%s\n' 'test "nova7 own dynamic folder" {}' > "$TMP/t/src/nova7/model.zig"
-printf '%s\n' 'test "step5 convert in bento" {}' > "$TMP/t/src/bento/step5.zig"
+printf '%s\n' 'test "mistral5 convert in bento" {}' > "$TMP/t/src/bento/mistral5.zig"
 printf '%s\n' 'test "step 5 of pipeline" {}' 'test {}' > "$TMP/t/src/engine.zig"
 expect_green "arch-test-scope allows own folders, dynamic arch folder, encoder, unnamed tests, and near misses"
 

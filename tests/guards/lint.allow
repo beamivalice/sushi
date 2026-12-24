@@ -70,7 +70,6 @@ detached-global-read src/loop_download.zig:begin RegistryUse is the gate: loop a
 detached-global-read src/loop_download.zig:handleDownload runs on a connection thread (POST /v1/models/loop/download), which the shutdown drain waits for
 detached-global-read src/loop_download.zig:handleCheck runs on a connection thread (POST /v1/models/loop/check), which the shutdown drain waits for
 in-place-write src/ssm_cache.zig:ssmSliceUpdateRow rewrites one row of a batch's stacked state at a fixed shape: a row patch, never an appended buffer, so it has no page grid
-engine-lifecycle src/step5/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
 engine-lifecycle src/dsv41/ubench.zig:runSegFfnDecode a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
 device-probe src/cli.zig:parseModelEfforts reads the /v1/models JSON row's architecture field, not the GPU device profile
 undefined-partial-pass src/mtp_round.zig:batched_MTP_draft_rows_stop_at_their_own_depth mtpDraftActiveRows reads only each chain's m
@@ -90,12 +89,11 @@ shared-arch-seam src/layer_weights.zig:appendStructArrays generic comptime refle
 shared-arch-seam src/layer_weights.zig:add generic comptime reflection over Linear shadow fields (field.name ++ "_w")
 shared-arch-seam src/expert_stream.zig:stageBankOn legacy Dsv41StqLayerNotGrouped error variant queued for neutral error rename
 shared-arch-seam src/request_media.zig:dsv41 test-only Processors helper struct field (only used by testOnly fn processors)
-shared-arch-seam src/request_media.zig:step5 test-only Processors helper struct field (only used by testOnly fn processors)
 shared-arch-seam src/kld.zig:loadModel offline KLD tool applies --ngram-bf16-dir to qwen4 checkpoints
 shared-arch-seam src/metrics.zig:renderPrometheus Prometheus gauge help string describes the qwen4 n-gram page-cache warm
 error-body-literal src/cache_transfer.zig:failure mlx-router consumes the cache protocol reason and message fields
 error-body-literal src/cache_rdma.zig:bad mlx-router consumes the RDMA protocol reason and message fields
-arch-test-scope src/arch/registry_test.zig:arch_flags__uniform_MTP_depth_cap_validation_across_deepseek_v41__qwen4_exp__and_step5_vl shared code tested at qwen4 geometry
+arch-test-scope src/arch/registry_test.zig:arch_flags__uniform_MTP_depth_cap_validation_across_deepseek_v41_and_qwen4_exp shared code tested at qwen4 geometry
 arch-test-scope src/arch/flags.zig:deepseek_v41_refuses_the_launch_flags_it_cannot_act_on__and_ignores_a_model_settings_kv_quant_with_one_line shared code tested at dsv41 geometry
 arch-test-scope src/arch/flags.zig:settingsFit__qwen4_and_dsv41_fit_flags_and_ssd_prefetch_applicability shared code tested at qwen4 geometry
 arch-test-scope src/arch/sched.zig:Cooler_rows__a_streamed_DeepSeek_load_serves_one_row_and_names_why__a_fully_resident_one_joins_rows_and_names_their_cost shared code tested at dsv41 geometry
@@ -111,7 +109,6 @@ arch-test-scope src/billing/bills_test.zig:an_SSD_tier_bounds_the_checkpoints_a_
 arch-test-scope src/billing/bills_test.zig:expertPoolBytes__only_DeepSeek_V4_1_takes_a_ledger_pool__within_the_RAM_wide_cap shared code tested at dsv41 geometry
 arch-test-scope src/billing/bills_test.zig:prefillChunkCap__the_chunk_sizer_s_two_long_context_changes_are_qwen4_exp_only shared code tested at qwen4 geometry
 arch-test-scope src/billing/budget_test.zig:issue__469__packFromGeometry_bills_streamedRerankCoarseBill_for_Qwen4_MTP_and_reserves_Cooler_ledger_floor_across_12_25_GiB shared code tested at qwen4 geometry
-arch-test-scope src/billing/policy_test.zig:a_streamed_Step_5_load_fills_preallocated_slabs_in_place__zero_fill_peak__loadStagingBytes_bills_workspace_only shared code tested at step5 geometry
 arch-test-scope src/chat_test.zig:GLM_serving_template_receives_low_high_max_without_a_derived_reasoning_budget shared code tested at glm5 geometry
 arch-test-scope src/chat_test.zig:Qwen_s_late_system_edit_engages_on_any_revision_with_the_branch__and_one_without_it_folds shared code tested at qwen4 geometry
 arch-test-scope src/chat_test.zig:chat__Qwen_s_late_system_edit_reaches_only_a_Qwen_typed_config__never_another_arch_s_or_an_untyped_one shared code tested at qwen4 geometry
@@ -147,7 +144,6 @@ arch-test-scope src/cooler_held_restore_test.zig:cooler_contract__a_served_specu
 arch-test-scope src/cooler_held_restore_test.zig:cooler_contract__a_speculative_Qwen_turn_that_ends_on_its_end_of_turn_token_asks_the_closed_pool_nothing_at_its_commit__and_its_head_s_history_reaches_the_reply_end shared code tested at qwen4 geometry
 arch-test-scope src/cooler_held_restore_test.zig:cooler_contract__held_Qwen_restore_points_are_the_load_s_own_budget__a_commit_that_fills_the_writer_s_permit_writes_none_of_them__and_a_point_whose_write_fails_as_the_cap_sheds_it_is_not_listed shared code tested at qwen4 geometry
 arch-test-scope src/cooler_late_test.zig:cooler_contract__after_a_Cooler_load_s_served_warm__lengths__restore_and_bench_compile_no_kernel__on_DeepSeek shared code tested at dsv41 geometry
-arch-test-scope src/cooler_late_test.zig:cooler_contract__after_a_Cooler_load_s_served_warm__lengths__restore_and_bench_compile_no_kernel__on_Step5 shared code tested at step5 geometry
 arch-test-scope src/cooler_late_test.zig:cooler_contract__after_a_Cooler_load_s_served_warm__lengths__widest_chunk__restore_and_bench_compile_no_kernel__on_the_Qwen_cut shared code tested at qwen4 geometry
 arch-test-scope src/cooler_late_test.zig:cooler_contract__after_a_Cooler_load_s_served_warm__lengths__widest_chunk__restore_and_bench_compile_no_kernel__on_the_Qwen_tinies shared code tested at qwen4 geometry
 arch-test-scope src/cooler_load_test.zig:cooler_contract__the_first_served_DeepSeek_request_after_a_Cooler_load_s_warm_starts_from_the_state_the_second_does__and_a_streamed_load_s_first_wide_prefill_is_served_through_a_late_unwiring_borrow__issue_107_ shared code tested at dsv41 geometry
@@ -242,7 +238,6 @@ arch-test-scope src/loop_catalog.zig:loop_catalog__verifyStagedDir_validates_qwe
 arch-test-scope src/model_discovery.zig:expert_streaming_is_qwen4_exp_only__the_same_switch_mlp_pack_is_no_candidate_under_another_model_type shared code tested at qwen4 geometry
 arch-test-scope src/model_discovery.zig:qwen4_streaming_index_completeness_requires_every_target_bank_and_PLE_shard shared code tested at qwen4 geometry
 arch-test-scope src/model_discovery.zig:real_qwen_checkpoint_is_a_complete_streaming_discovery_candidate shared code tested at qwen4 geometry
-arch-test-scope src/model_discovery.zig:streamingIndexComplete_accepts_Step_5_pair_major_STQ_pack_without_ngram_table_bin shared code tested at step5 geometry
 arch-test-scope src/model_registry_test.zig:a_qwen4_exp_config_refusal_keeps_its_own_name_in_the_503_text shared code tested at qwen4 geometry
 arch-test-scope src/model_test.zig:ModelConfig_longCtxGated__the_long_context_blast_radius_is_ONE_predicate__qwen4_exp_only shared code tested at qwen4 geometry
 arch-test-scope src/model_test.zig:Qwen3_8_Flash_Next_thinks_at_medium_effort_by_default__under_the_launch_flag_and_the_checkpoint_s_own_word shared code tested at qwen4 geometry
@@ -255,8 +250,6 @@ arch-test-scope src/model_test.zig:parseConfig_prefers_processor_config_and_fill
 arch-test-scope src/model_test.zig:parseVisionProcessorDefaultsFromJson_supports_current_and_legacy_Qwen_layouts shared code tested at qwen4 geometry
 arch-test-scope src/model_test.zig:qwen_resident_bill__the_tower_bills_as_affine_8_bit_codes__and_as_stored_under___vision_bf16 shared code tested at qwen4 geometry
 arch-test-scope src/model_test.zig:real_qwen_streaming_resident_estimate_is_trunk_plus_MTP_only shared code tested at qwen4 geometry
-arch-test-scope src/model_test.zig:step5_parseConfig_refuses_pack_order_and_mismatched_tile_orders_and_accepts_pair_major shared code tested at step5 geometry
-arch-test-scope src/model_test.zig:thinking_policy_launch_defaults_are_model_specific_and_preserve_Step_5_high shared code tested at step5 geometry
 arch-test-scope src/models_api.zig:an_unloaded_qwen4_stub_is_text_only_only_when_the_checkpoint_must_stream shared code tested at qwen4 geometry
 arch-test-scope src/models_api.zig:ngramWarmPropsJson___props_names_how_far_the_qwen4_ngram_warm_has_got shared code tested at qwen4 geometry
 arch-test-scope src/moe_stream_compute.zig:the_GPU_expert_pick_matches_the_host_on_a_sigmoid_router_s_log_sigmoid_logits__MiMo_s_E_and_K shared code tested at mimo2 geometry
@@ -270,15 +263,11 @@ arch-test-scope src/mtp_tick.zig:plannerRows_keeps_mixed_length_Qwen4_QSA_slots_
 arch-test-scope src/request_admission.zig:the_concurrency_verdict__a_resident_qwen4_batches__an_exclusive_model_queues__another_MoE_interleaves shared code tested at qwen4 geometry
 arch-test-scope src/request_media.zig:DeepSeek_s_Cooler_image_encode_bill_prices_Media_buffer_plus_host_input_pixels shared code tested at dsv41 geometry
 arch-test-scope src/request_media.zig:DeepSeek_vision_serving__the_processor_carries_the_release_s_budgets__a_placeholder_expands_to_the_whole_span__and_its_encode_is_billed shared code tested at dsv41 geometry
-arch-test-scope src/request_media.zig:Step_5_video_url__frames_array_and_inline_AVFoundation_MP4_expand__bill__and_enforce_SSRF_caps shared code tested at step5 geometry
-arch-test-scope src/request_media.zig:Step_5_vision_serving__crops___delimiters_expand_into_lazy_tiles__detail_low_high_auto_and_invalid_detail_work_cleanly shared code tested at step5 geometry
 arch-test-scope src/request_media.zig:deepseek_v41__the_image_token_spelled_in_a_text_only_prompt_is_text__with_no_placeholder_check shared code tested at dsv41 geometry
-arch-test-scope src/request_media.zig:the_largest_image_reserve_covers_the_rows_the_runtime_bills_of_any_image_DeepSeek_and_Step_5_admit shared code tested at dsv41 geometry
+arch-test-scope src/request_media.zig:the_largest_image_reserve_covers_the_rows_the_runtime_bills_of_any_image_DeepSeek_admits shared code tested at dsv41 geometry
 arch-test-scope src/request_policy.zig:effort_off_default__DeepSeek_resolves_and_renders_as_before shared code tested at dsv41 geometry
 arch-test-scope src/request_policy.zig:effort_off_default__Qwen_stays_off_on_chat__Anthropic_and_Responses_for_a_request_naming_no_effort_word_or_budget shared code tested at qwen4 geometry
 arch-test-scope src/request_policy.zig:effort_off_default__a_Qwen_request_naming_an_effort_word_or_a_budget_still_thinks__at_that_word_or_Qwen_s_unnamed_level shared code tested at qwen4 geometry
-arch-test-scope src/request_policy.zig:effort_table__Step_5_refuses_thinking_off_on_every_surface_and_names_its_400_refusal_message shared code tested at step5 geometry
-arch-test-scope src/request_policy.zig:effort_table__with_off_unoffered__chat__Anthropic_and_Responses_refuse_a_request_that_turns_thinking_off__as_Step_5_does shared code tested at step5 geometry
 arch-test-scope src/request_policy.zig:thinking_policy_HTTP__Qwen_re_routes_the_missing_graded_words_and_DeepSeek_accepts_all_graded_words shared code tested at qwen4 geometry
 arch-test-scope src/responses_api.zig:Responses__a_stored_chain_and_an_input_replay_render_the_same_Qwen_prompt shared code tested at qwen4 geometry
 arch-test-scope src/round_cost.zig:round_cost__a_MiMo_boot_keeps_each_long_context_rung_s_rounds_in_its_own_bucket shared code tested at mimo2 geometry

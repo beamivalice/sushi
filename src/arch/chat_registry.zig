@@ -13,7 +13,6 @@ const chat_vtable = @import("chat_vtable.zig");
 const archs = struct {
     pub const dsv41 = struct { const chat = @import("../dsv41/dsv41_chat.zig"); }; // arch:dsv41
     pub const qwen4 = struct { const chat = @import("../qwen4/qwen4_chat.zig"); }; // arch:qwen4
-    pub const step5 = struct { const chat = @import("../step5/step5_chat.zig"); }; // arch:step5
     pub const mistral5 = struct { const chat = @import("../mistral5/mistral5_chat.zig"); }; // arch:mistral5
 };
 
@@ -62,7 +61,7 @@ pub fn exportChatAlways() void {
 }
 
 /// Exports per-architecture `sushi_arch_chat_vtable_<arch>` C-ABI accessors from `text_chat.o`
-/// so per-arch `.o` units (`dsv41`, `qwen4`, `step5`, `mistral5`) never import `<arch>_chat.zig`.
+/// so per-arch `.o` units (`dsv41`, `qwen4`, `mistral5`) never import `<arch>_chat.zig`.
 pub fn exportChatVtables() void {
     comptime {
         for (std.meta.tags(Tag)) |t| {

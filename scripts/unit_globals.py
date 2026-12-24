@@ -53,8 +53,6 @@ DEFAULT_OWNERS = (
     "dsv41",
     "dsv41_forward",
     "dsv41_kld_aux",
-    "step5",
-    "step5_forward",
     "mistral5",
     "mistral5_forward",
     "bento",
@@ -62,7 +60,6 @@ DEFAULT_OWNERS = (
     "bento_codecs",
     "bento_qwen4",
     "bento_dsv41",
-    "bento_step5",
     "bento_mistral5",
     "metallib_resolve",
 )

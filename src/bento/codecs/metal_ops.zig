@@ -282,7 +282,6 @@ const SwigluParams = extern struct {
     rows: u32,
     cols: u32,
     limit: f32,
-    post_silu_clamp: u32,
 };
 
 const SyrkParams = extern struct {
@@ -393,14 +392,12 @@ pub fn encodeSwiglu(
     rows: usize,
     cols: usize,
     limit: f32,
-    post_silu_clamp: bool,
 ) void {
     if (rows == 0 or cols == 0) return;
     const p = SwigluParams{
         .rows = @intCast(rows),
         .cols = @intCast(cols),
         .limit = limit,
-        .post_silu_clamp = @intFromBool(post_silu_clamp),
     };
     pass.pipeline(pipes.fused_swiglu_clamp_f32);
     pass.buffer(g_buf, g_offset, 0);
@@ -990,7 +987,6 @@ const ops_msl: [:0]const u8 =
     \\    uint rows;
     \\    uint cols;
     \\    float limit;
-    \\    uint post_silu_clamp;
     \\};
     \\
     \\kernel void fused_swiglu_clamp_f32(
@@ -1004,14 +1000,8 @@ const ops_msl: [:0]const u8 =
     \\    const float gv = g[off];
     \\    const float uv = u[off];
     \\    const float uc = (p.limit > 0.0f) ? clamp(uv, -p.limit, p.limit) : uv;
-    \\    float sv;
-    \\    if (p.limit > 0.0f && p.post_silu_clamp == 0u) {
-    \\        const float gc = isnan(gv) ? gv : min(gv, p.limit);
-    \\        sv = (gc <= -88.0f) ? 0.0f : (gc / (1.0f + exp(-gc)));
-    \\    } else {
-    \\        sv = (gv <= -88.0f) ? 0.0f : (gv / (1.0f + exp(-gv)));
-    \\        if (p.limit > 0.0f) sv = isnan(sv) ? sv : min(sv, p.limit);
-    \\    }
+    \\    const float gc = (p.limit > 0.0f) ? (isnan(gv) ? gv : min(gv, p.limit)) : gv;
+    \\    const float sv = (gc <= -88.0f) ? 0.0f : (gc / (1.0f + exp(-gc)));
     \\    out[off] = sv * uc;
     \\}
     \\
@@ -2998,19 +2988,15 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         defer ctx.releasePooled(g_entry);
         const out_pre = try ctx.acquirePooled(idx_vals.len * cols * @sizeOf(f32));
         defer ctx.releasePooled(out_pre);
-        const out_post = try ctx.acquirePooled(idx_vals.len * cols * @sizeOf(f32));
-        defer ctx.releasePooled(out_post);
 
         const pass = try ctx.beginSecondary();
         encodeGatherF32(pass, pipes, mapped.view(), idx_entry.buf, 0, g_entry.buf, 0, idx_vals.len);
         barrierIfM3(pass);
-        encodeSwiglu(pass, pipes, g_entry.buf, 0, g_entry.buf, 0, out_pre.buf, 0, idx_vals.len, cols, 7.0, false);
-        encodeSwiglu(pass, pipes, g_entry.buf, 0, g_entry.buf, 0, out_post.buf, 0, idx_vals.len, cols, 7.0, true);
+        encodeSwiglu(pass, pipes, g_entry.buf, 0, g_entry.buf, 0, out_pre.buf, 0, idx_vals.len, cols, 7.0);
         try pass.commit().wait();
 
         const got_g: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, g_entry.buf.bytes()[0 .. idx_vals.len * cols * @sizeOf(f32)]));
         const got_pre: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_pre.buf.bytes()[0 .. idx_vals.len * cols * @sizeOf(f32)]));
-        const got_post: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_post.buf.bytes()[0 .. idx_vals.len * cols * @sizeOf(f32)]));
         for (idx_vals, 0..) |sr, r| {
             for (0..cols) |c| {
                 const want_g = f32FromBf16(src_bf16[@as(usize, @intCast(sr)) * cols + c]);
@@ -3018,9 +3004,7 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
                 const uc = std.math.clamp(want_g, -7.0, 7.0);
                 const gc = @min(want_g, @as(f32, 7.0));
                 const want_pre = (gc / (1.0 + @exp(-gc))) * uc;
-                const want_post = @min(want_g / (1.0 + @exp(-want_g)), @as(f32, 7.0)) * uc;
                 try testing.expectApproxEqAbs(want_pre, got_pre[r * cols + c], 1e-4);
-                try testing.expectApproxEqAbs(want_post, got_post[r * cols + c], 1e-4);
             }
         }
         // Verify NaN gate propagates instead of silently zeroing.
@@ -3033,7 +3017,7 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         const nan_out = try ctx.acquirePooled(2 * @sizeOf(f32));
         defer ctx.releasePooled(nan_out);
         const npass = try ctx.beginSecondary();
-        encodeSwiglu(npass, pipes, mg.entry.buf, 0, mu.entry.buf, 0, nan_out.buf, 0, 1, 2, 7.0, false);
+        encodeSwiglu(npass, pipes, mg.entry.buf, 0, mu.entry.buf, 0, nan_out.buf, 0, 1, 2, 7.0);
         try npass.commit().wait();
         const got_nan: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, nan_out.buf.bytes()[0 .. 2 * @sizeOf(f32)]));
         try testing.expect(std.math.isNan(got_nan[0]));

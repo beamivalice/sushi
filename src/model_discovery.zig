@@ -315,7 +315,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             experts.deinit();
         },
         .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {},
-        .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
+        .bf16_individual, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
@@ -1330,14 +1330,11 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     };
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
-        cfgU32(root, text_cfg, "n_routed_experts") > 0 or
-        cfgU32(root, text_cfg, "moe_num_experts") > 0;
+        cfgU32(root, text_cfg, "n_routed_experts") > 0;
     meta.num_experts = cfgU32(root, text_cfg, "num_experts");
     if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "n_routed_experts");
     if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "num_local_experts");
-    if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "moe_num_experts");
     meta.num_experts_per_tok = cfgU32(root, text_cfg, "num_experts_per_tok");
-    if (meta.num_experts_per_tok == 0) meta.num_experts_per_tok = cfgU32(root, text_cfg, "moe_top_k");
     meta.expert_hidden = cfgU32(root, text_cfg, "routed_expert_hidden_size");
     meta.moe_intermediate_size = cfgU32(root, text_cfg, "moe_intermediate_size");
     if (root.get("moe")) |mv| if (mv == .object) {
@@ -1385,29 +1382,6 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
                 if (last + 1 <= meta.num_hidden_layers and last + 1 <= std.math.maxInt(u16))
                     meta.last_moe_layer_excl = @intCast(last + 1);
             };
-        } else if (cfg.get("moe_layer_list")) |v| {
-            if (v == .array) {
-                var first: ?u32 = null;
-                var last: u32 = 0;
-                var valid = true;
-                for (v.array.items) |item| {
-                    if (item != .integer) {
-                        valid = false;
-                        break;
-                    }
-                    const idx = std.math.cast(u32, item.integer) orelse {
-                        valid = false;
-                        break;
-                    };
-                    first = if (first) |f| @min(f, idx) else idx;
-                    last = @max(last, idx);
-                }
-                if (valid) if (first) |f| {
-                    meta.first_moe_layer = f;
-                    if (last + 1 <= meta.num_hidden_layers and last + 1 <= std.math.maxInt(u16))
-                        meta.last_moe_layer_excl = @intCast(last + 1);
-                };
-            }
         }
     }
     // Vision: a `vision_config` or Mistral `vision_encoder` block on a non-`_text` arch (the `_text` guard
@@ -1967,7 +1941,7 @@ test "real qwen checkpoint is a complete streaming discovery candidate" {
 }
 
 test "discoverModelsMany merges roots in order and de-dups by id" {
-    try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "mistral5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var a_dir = std.testing.tmpDir(.{ .iterate = true });
@@ -1980,7 +1954,7 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
     // a duplicate entry — it fails the whole registry init, i.e. the server
     // does not start. De-dup is not tidiness here.
     try a_dir.dir.createDirPath(io, "org/shared");
-    try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"step5_vl\"}" });
+    try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"mistral5\"}" });
     try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/model.safetensors", .data = "x" });
     try a_dir.dir.createDirPath(io, "org/only-in-a");
     try a_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-a/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
@@ -2020,7 +1994,7 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
         // registry stores a path nothing can open.
         try std.testing.expect(m.path.len > 0 and m.path[0] == '/');
     }
-    try std.testing.expectEqualStrings("step5_vl", shared_type);
+    try std.testing.expectEqualStrings("mistral5", shared_type);
     try std.testing.expect(saw_a and saw_b);
 
     // One root behaves exactly like `discoverModels` — the multi path is the
@@ -2948,105 +2922,6 @@ test "discoverModels skips malformed models--* HF cache directories instead of s
     var res = try discoverModels(io, a, hf_abs);
     defer res.deinit();
     try std.testing.expectEqual(@as(usize, 0), res.models.len);
-}
-
-test "parseStubMeta falls back to moe_layer_list when moe_layers_enum is absent" {
-    const json =
-        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
-        \\  "vocab_size":512,"hidden_size":64,"num_hidden_layers":8,
-        \\  "moe_num_experts":4,"moe_top_k":2,"moe_intermediate_size":32,
-        \\  "moe_layer_list":[5,3,6,4]
-        \\}}
-    ;
-    const m = parseStubMeta(std.testing.allocator, json, false);
-    try std.testing.expect(m.found);
-    try std.testing.expectEqualStrings("step5_vl", m.modelType());
-    try std.testing.expectEqual(@as(u32, 3), m.first_moe_layer);
-    try std.testing.expectEqual(@as(?u16, 7), m.last_moe_layer_excl);
-    try std.testing.expect(m.has_vision);
-}
-
-test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_table.bin" {
-    if (comptime !@hasField(@import("arch/meta.zig").Tag, "step5")) {
-        test_note.notePartSkipped("step5: not in this build (-Darchs)");
-        return error.SkipZigTest;
-    }
-    const io = std.testing.io;
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "step5-stq");
-    var dir = try tmp.dir.openDir(io, "step5-stq", .{ .iterate = true });
-    defer dir.close(io);
-
-    // Minimal valid Step-5 pair_major STQ shard for layers 1..3 (first_moe_layer=1, last_moe_layer_excl=3, 4 layers total).
-    // hidden=128, intermediate=128, experts=2, k=2 (n=32), pair_major trellis_pm shape [2, 4, 8, 2, 32] U16 = 8192 bytes, suh/svh [2, 128] F16 = 512 bytes.
-    const cfg =
-        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
-        \\  "vocab_size":256,"hidden_size":128,"num_hidden_layers":4,
-        \\  "moe_num_experts":2,"moe_top_k":1,"moe_intermediate_size":128,
-        \\  "moe_layer_list":[1,2]
-        \\},
-        \\"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
-    ;
-    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
-
-    var header: std.ArrayList(u8) = .empty;
-    defer header.deinit(a);
-    var index: std.ArrayList(u8) = .empty;
-    defer index.deinit(a);
-    try header.appendSlice(a, "{\"__metadata__\":{\"tile_order\":\"pair_major\"}");
-    try index.appendSlice(a, "{\"weight_map\":{");
-    var at: u64 = 0;
-    var first = true;
-    for ([_]u16{ 1, 2 }) |l| {
-        for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
-            const specs = [_]struct { suffix: []const u8, dtype: []const u8, shape: []const u8, bytes: u64 }{
-                .{ .suffix = "g0.trellis_pm", .dtype = "U16", .shape = "[2,4,8,2,32]", .bytes = 2 * 4 * 8 * 2 * 32 * 2 },
-                .{ .suffix = "g0.suh", .dtype = "F16", .shape = "[2,128]", .bytes = 2 * 128 * 2 },
-                .{ .suffix = "g0.svh", .dtype = "F16", .shape = "[2,128]", .bytes = 2 * 128 * 2 },
-            };
-            for (specs) |sp| {
-                var key_buf: [160]u8 = undefined;
-                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.switch_mlp.{s}.{s}", .{ l, proj, sp.suffix });
-                const h_entry = try std.fmt.allocPrint(a, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{
-                    key, sp.dtype, sp.shape, at, at + sp.bytes,
-                });
-                defer a.free(h_entry);
-                try header.appendSlice(a, h_entry);
-                const i_entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"model.safetensors\"", .{
-                    if (first) "" else ",", key,
-                });
-                defer a.free(i_entry);
-                try index.appendSlice(a, i_entry);
-                at += sp.bytes;
-                first = false;
-            }
-        }
-    }
-    try header.append(a, '}');
-    try index.appendSlice(a, "}}");
-
-    const file_bytes = try a.alloc(u8, 8 + header.items.len + @as(usize, @intCast(at)));
-    defer a.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
-    @memcpy(file_bytes[8 .. 8 + header.items.len], header.items);
-    @memset(file_bytes[8 + header.items.len ..], 0);
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes });
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
-
-    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_abs);
-    const pack_abs = try std.fmt.allocPrint(a, "{s}/step5-stq", .{root_abs});
-    defer a.free(pack_abs);
-
-    // No ngram_table.bin present — Step-5 STQ must still discover as complete .trellis_k4.
-    try std.testing.expectEqual(@as(?expert_quant.Layout, .trellis_k4), streamingIndexComplete(io, a, pack_abs));
-    var res = try discoverModels(io, a, root_abs);
-    defer res.deinit();
-    try std.testing.expectEqual(@as(usize, 1), res.models.len);
-    try std.testing.expectEqualStrings("step5_vl", res.models[0].model_type);
-    try std.testing.expect(res.models[0].streaming_index_complete);
 }
 
 test "parseStubMeta does not infer omitted model_type when owning arch is not runtime-registered" {
