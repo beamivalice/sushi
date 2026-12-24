@@ -255,12 +255,14 @@ pub const SoloPolicy = struct {
         const max_d: u32 = self.range.max_rows -| 1;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         const top = ladderTopRung(max_d);
+        const floor_rung: u8 = if (self.allowShortDraftClamp()) 0 else ladder_start_rung;
         if (self.draft_rung > top) self.draft_rung = top;
+        if (self.draft_rung < floor_rung) self.draft_rung = floor_rung;
         const r = self.draft_rung;
         if (r < top and accepted >= ladder_up_thresh[r]) {
             self.draft_rung = r + 1;
             self.rung_low_streak = 0;
-        } else if (r > 0 and accepted < ladder_down_thresh[r]) {
+        } else if (r > floor_rung and accepted < ladder_down_thresh[r]) {
             if (!allow_demote) return;
             self.rung_low_streak +|= 1;
             if (self.rung_low_streak >= ladder_down_streak) {
@@ -284,17 +286,24 @@ pub const SoloPolicy = struct {
         return self.cost.streamed;
     }
 
+    /// True when clamping drafts below `default_block` (5 -> 2) saves real cost:
+    /// streamed loads or spiky drafters (`draft_ms >= 0.20 * plain_ms`).
+    inline fn allowShortDraftClamp(self: *const SoloPolicy) bool {
+        return self.isStreamedCost() or self.cost.draft_ms >= 0.20 * self.cost.plain_ms;
+    }
+
     pub fn draftLimit(self: *const SoloPolicy) ?u32 {
         if (self.range.min_rows != 1) return null;
         const max_d: u32 = self.range.max_rows -| 1;
         if (max_d > spec_types.default_block) {
             const top = ladderTopRung(max_d);
-            const r = @min(self.draft_rung, top);
+            const floor_rung: u8 = if (self.allowShortDraftClamp()) 0 else ladder_start_rung;
+            const r = @min(@max(self.draft_rung, floor_rung), top);
             return if (r >= top) null else draft_ladder[r];
         }
         // Only skip short_drafts clamping on fast resident/TP drafters (`prior < 5 ms`) where
         // extra verify rows and draft stages are cheap; streamed loads pay real draft + SSD-miss row cost.
-        return if (self.low_stages == 3 and (self.isStreamedCost() or self.cost.draft_ms >= 0.20 * self.cost.plain_ms)) short_drafts else null;
+        return if (self.low_stages == 3 and self.allowShortDraftClamp()) short_drafts else null;
     }
 
     pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
@@ -1511,6 +1520,36 @@ test "SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders
     try t.expectEqual(@as(?u32, null), p.draftLimit());
     p.low_stages = 3;
     try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), p.draftLimit());
+
+    // Wide block (B=8): fast resident drafters hold floor at default_block (5) instead of
+    // demoting to short_drafts (2) after 2 misses, while still climbing to full 8 on saturation.
+    const conf8 = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    var res8 = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 18.0, .step_ms = 1.2, .draft_ms = 2.0 });
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit());
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit()); // stays at 5, never drops to 2
+    res8.observeRound(&conf8, 6, 5, 2.0, 23.0);
+    try t.expectEqual(@as(?u32, null), res8.draftLimit()); // climbs to full 8
+    res8.observeRound(&conf8, 9, 0, 2.2, 22.0);
+    res8.observeRound(&conf8, 9, 0, 2.2, 22.0);
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit()); // steps down 8 -> 5
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit()); // holds floor at 5
+
+    // Spiky resident wide block (draft_ms >= 0.20 * plain_ms) still clamps 5 -> 2 after 2 misses.
+    var spiky8 = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 10.0, .step_ms = 1.2, .draft_ms = 2.5 });
+    spiky8.observeRound(&conf8, 6, 0, 2.5, 11.0);
+    spiky8.observeRound(&conf8, 6, 0, 2.5, 11.0);
+    try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), spiky8.draftLimit());
+
+    // Streamed wide block still clamps 5 -> 2 after 2 misses.
+    var str8 = SoloPolicy.init(.{}, 8);
+    str8.observeRound(&conf8, 6, 0, 2.0, 30.0);
+    str8.observeRound(&conf8, 6, 0, 2.0, 30.0);
+    try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), str8.draftLimit());
 }
 
 test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owed on retry, and recovers" {
