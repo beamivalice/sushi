@@ -19,24 +19,28 @@ const mw = @import("../model_weights.zig");
 const chat = @import("../chat_types.zig");
 const arch_media = @import("../arch/media.zig");
 const buffers = @import("../tensor/plan/encode_media.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const vision_common = @import("../vision_common.zig");
 const emb_cache = @import("../vision_emb_cache.zig");
-const vision = @import("glimmer_vision.zig");
+const g_cfg = @import("glimmer_config.zig");
+const types = @import("glimmer_types.zig");
+const fwd_call = @import("glimmer_forward_call.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 
-pub const PATCH_SIZE: u32 = vision.PATCH_SIZE; // 14
-pub const MERGE_SIZE: u32 = vision.MERGE_SIZE; // 2
-pub const PATCH_TEMPORAL: u32 = vision.PATCH_TEMPORAL; // 2
-pub const PATCH_FEATURES: u32 = vision.PATCH_FEATURES; // 1176
-pub const VIDEO_POOL_FACTOR: u32 = vision.VIDEO_POOL_FACTOR; // 2
+pub const mode = @import("../arch/meta.zig").Mode.glimmer;
+
+pub const PATCH_SIZE: u32 = types.vision_patch_size; // 14
+pub const MERGE_SIZE: u32 = types.vision_merge_size; // 2
+pub const PATCH_TEMPORAL: u32 = types.vision_patch_temporal; // 2
+pub const PATCH_FEATURES: u32 = types.vision_patch_features; // 1176
+pub const VIDEO_POOL_FACTOR: u32 = types.vision_video_pool_factor; // 2
 pub const IMAGE_FACTOR: u32 = PATCH_SIZE * MERGE_SIZE; // 28
 pub const VIDEO_FACTOR: u32 = PATCH_SIZE * MERGE_SIZE * VIDEO_POOL_FACTOR; // 56
-pub const MAX_IMAGE_TOKENS: u32 = vision.MAX_IMAGE_TOKENS; // 4096
+pub const MAX_IMAGE_TOKENS: u32 = types.vision_max_image_tokens; // 4096
 pub const MAX_IMAGE_PATCHES: u64 = @as(u64, MAX_IMAGE_TOKENS) * MERGE_SIZE * MERGE_SIZE; // 16384
-pub const MAX_VIDEO_FRAME_TOKENS: u32 = vision.MAX_VIDEO_FRAME_TOKENS; // 256
+pub const MAX_VIDEO_FRAME_TOKENS: u32 = types.vision_max_video_frame_tokens; // 256
 pub const MAX_VIDEO_FRAMES: u32 = 600;
 pub const DEFAULT_VIDEO_FPS: f64 = 2.0;
 pub const DEFAULT_SOURCE_FPS: f64 = 24.0;
@@ -62,6 +66,20 @@ pub fn claims(config: *const model.ModelConfig) bool {
     return config.has_vision and @import("../arch/config.zig").isOf(config, "glimmer");
 }
 
+pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
+    if (!claims(config)) return .{};
+    return .{
+        .mode = mode,
+        .patch = PATCH_SIZE,
+        .tps = PATCH_TEMPORAL,
+        .merge = MERGE_SIZE,
+        .min_pixels = IMAGE_FACTOR * IMAGE_FACTOR,
+        .max_pixels = @intCast(MAX_IMAGE_PATCHES * PATCH_SIZE * PATCH_SIZE),
+        .max_tokens = MAX_IMAGE_TOKENS,
+        .max_video_tokens = MAX_VIDEO_FRAME_TOKENS,
+    };
+}
+
 pub fn maxImagePatches(_: chat.VisionPreproc) u64 {
     return MAX_IMAGE_PATCHES;
 }
@@ -71,17 +89,17 @@ pub fn maxImageRows(_: chat.VisionPreproc) usize {
 }
 
 pub fn imageRows(_: u32, grid_h: u32, grid_w: u32) usize {
-    return vision.imageRowsOf(grid_h, grid_w) catch 0;
+    return types.imageRowsOf(grid_h, grid_w) catch 0;
 }
 
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     if (patches == 0) return 0;
-    const dim = if (config.hidden_size > 0) config.hidden_size else vision.TEXT_HIDDEN_SIZE;
-    return vision.scratchBytes(patches, dim) +| @import("../billing/policy.zig").BILL_MARGIN_BYTES;
+    const dim = if (config.hidden_size > 0) config.hidden_size else types.vision_text_hidden_size;
+    return types.visionScratchBytes(patches, dim) +| @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 pub fn mediaBill(config: *const model.ModelConfig, worst_patches: u64, input_bytes: u64, rows: usize) u64 {
-    const dim = if (config.hidden_size > 0) config.hidden_size else vision.TEXT_HIDDEN_SIZE;
+    const dim = if (config.hidden_size > 0) config.hidden_size else types.vision_text_hidden_size;
     return buffers.mediaBytes(dim, rows, .bfloat16) +| input_bytes +| scratchBytes(config, worst_patches);
 }
 
@@ -170,7 +188,7 @@ pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.Ima
 }
 
 pub fn planVideoGrid(src_w: u32, src_h: u32, pool_factor: u32, max_frame_tokens: u32) ?Grid {
-    if (pool_factor == 0 or @as(u64, pool_factor) * pool_factor > vision.MAX_VIDEO_COMPRESSION_RATIO) return null;
+    if (pool_factor == 0 or @as(u64, pool_factor) * pool_factor > types.vision_max_video_compression_ratio) return null;
     const cap = if (max_frame_tokens > 0) @min(max_frame_tokens, MAX_VIDEO_FRAME_TOKENS) else MAX_VIDEO_FRAME_TOKENS;
     const factor = PATCH_SIZE * MERGE_SIZE * pool_factor;
     const rs = smartResize(src_h, src_w, factor, cap) orelse return null;
@@ -439,7 +457,7 @@ pub fn preprocessVideoFrames(
 /// Expands one image into `<|image_start|>` + `N * <|patch|>` + `<|image_end|>`.
 /// Returns `N` (the number of vision feature rows).
 pub fn expandImageTokens(a: Allocator, out: *std.ArrayList(u32), grid_h: u32, grid_w: u32) !usize {
-    const rows = try vision.imageRowsOf(grid_h, grid_w);
+    const rows = try types.imageRowsOf(grid_h, grid_w);
     try out.ensureUnusedCapacity(a, rows + 2);
     out.appendAssumeCapacity(IMAGE_START_TOKEN_ID);
     out.appendNTimesAssumeCapacity(PATCH_TOKEN_ID, rows);
@@ -483,7 +501,7 @@ pub fn expandVideoTokens(
     group_timestamps: ?[]const f64,
     fallback_fps: f64,
 ) !usize {
-    const total_rows = try vision.videoRowsOf(grid_t, grid_h, grid_w, pool_factor);
+    const total_rows = try types.videoRowsOf(grid_t, grid_h, grid_w, pool_factor);
     const tokens_per_group = total_rows / grid_t;
     const eff_fps = if (fallback_fps > 0.0) fallback_fps else DEFAULT_VIDEO_FPS;
 
@@ -536,23 +554,30 @@ pub fn expandVideo(
 
 // ── Media Tower Wrapper with Host-RAM Content-Addressed Vision Embedding Cache ──
 
+pub fn initTower(a: Allocator, config: model.ModelConfig, weights: *mw.Weights) !Tower {
+    if (!claims(&config)) return error.MissingVisionWeights;
+    var vcfg: types.VisionConfig = if (g_cfg.Config.ofPtr(&config)) |c| c.vision else .{};
+    if (config.hidden_size > 0) vcfg.text_hidden_size = config.hidden_size;
+    return Tower.init(a, vcfg, weights, 0);
+}
+
 pub const Tower = struct {
-    encoder: vision.Tower,
+    encoder: *types.TowerOpaque,
     cache: emb_cache.VisionEmbCache,
     dim: u32,
 
-    pub fn init(a: Allocator, cfg: vision.VisionConfig, weights: *const mw.Weights, cache_budget_bytes: u64) !Tower {
-        const encoder = try vision.Tower.init(a, cfg, weights);
+    pub fn init(a: Allocator, cfg: types.VisionConfig, weights: *const mw.Weights, cache_budget_bytes: u64) !Tower {
+        const encoder = try fwd_call.visionTowerInit(a, cfg, weights);
         return .{
             .encoder = encoder,
             .cache = emb_cache.VisionEmbCache.init(a, cache_budget_bytes),
-            .dim = encoder.cfg.text_hidden_size,
+            .dim = cfg.text_hidden_size,
         };
     }
 
     pub fn deinit(self: *Tower) void {
         self.cache.deinit();
-        self.encoder.deinit();
+        fwd_call.visionTowerDeinit(self.encoder);
     }
 
     pub fn ownStream(_: *const Tower) ?api.Stream {
@@ -565,22 +590,22 @@ pub const Tower = struct {
 
     /// `[grid_h * grid_w, 1176]` BF16 -> `[1, N_out, text_hidden]` BF16.
     pub fn forward(self: *const Tower, patches: api.Arr, grid_h: u32, grid_w: u32) !api.Arr {
-        const rows = try self.encoder.encodeImage(patches, grid_h, grid_w);
+        const rows = try fwd_call.visionTowerEncodeImage(self.encoder, patches, grid_h, grid_w);
         defer api.free(rows);
         return api.reshape(rows, &.{ 1, -1, @intCast(self.dim) });
     }
 
     /// `[grid_t * grid_h * grid_w, 1176]` BF16 -> `[1, N_out, text_hidden]` BF16.
     pub fn forwardVideo(self: *const Tower, patches: api.Arr, grid_t: u32, grid_h: u32, grid_w: u32) !api.Arr {
-        const rows = try self.encoder.encodeVideo(patches, grid_t, grid_h, grid_w);
+        const rows = try fwd_call.visionTowerEncodeVideo(self.encoder, patches, grid_t, grid_h, grid_w);
         defer api.free(rows);
         return api.reshape(rows, &.{ 1, -1, @intCast(self.dim) });
     }
 
     /// Encodes one still image (`pixels` = BF16 `[grid_h * grid_w, 1176]` bytes) into `media[row0..row0+rows]`,
-    /// reusing host-RAM `VisionEmbCache` on content-hash hits.
-    pub fn encodeInto(self: *Tower, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        const rows = try vision.imageRowsOf(grid_h, grid_w);
+    /// reusing host-RAM `VisionEmbCache` on content-hash hits. Matches `MediaVTable.tower_encode_into`.
+    pub fn encodeInto(self: *Tower, _: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        const rows = try types.imageRowsOf(grid_h, grid_w);
         const expected = @as(usize, grid_h) * grid_w * PATCH_FEATURES * @sizeOf(u16);
         if (pixels.len != expected) return error.InvalidVisionPatches;
 
@@ -610,8 +635,8 @@ pub const Tower = struct {
 
     /// Encodes one video (`pixels` = BF16 `[grid_t * grid_h * grid_w, 1176]` bytes) into `media[row0..row0+rows]`.
     pub fn encodeVideoInto(self: *Tower, media: *api.Arr, row0: usize, pixels: []const u8, grid_t: u32, grid_h: u32, grid_w: u32) !void {
-        const pf = try self.encoder.cfg.videoPoolFactor();
-        _ = try vision.videoRowsOf(grid_t, grid_h, grid_w, pf);
+        const pf = try fwd_call.visionTowerPoolFactor(self.encoder);
+        _ = try types.videoRowsOf(grid_t, grid_h, grid_w, pf);
         const total_patches: usize = @as(usize, grid_t) * grid_h * grid_w;
         if (pixels.len != total_patches * PATCH_FEATURES * @sizeOf(u16)) return error.InvalidVisionPatches;
 

@@ -60,21 +60,25 @@ pub fn embedNormed(s: api.Stream, c: *const Config, w: *const GlimmerWeights, id
             if (psh.len != 2 or @as(usize, @intCast(psh[0])) != vis.positions.len or @as(u32, @intCast(psh[1])) != c.hidden_size) {
                 return error.InvalidGlimmerInput;
             }
-            const out = try api.copyOwned(normed);
-            normed_owned = false;
-            api.free(normed);
-            errdefer api.free(out);
             const patches_bf = if (api.dtype(vis.patch_rows) == .bfloat16) try api.retain(vis.patch_rows) else try api.astype(vis.patch_rows, .bfloat16);
             defer api.free(patches_bf);
+            const idx_host = try std.heap.c_allocator.alloc(u32, ids.len);
+            defer std.heap.c_allocator.free(idx_host);
+            for (0..ids.len) |i| idx_host[i] = @intCast(i);
             for (vis.positions, 0..) |pos_idx, pi| {
                 if (pos_idx >= ids.len) return error.InvalidGlimmerInput;
-                const src_row = try types.rows(patches_bf, pi, pi + 1);
-                defer api.free(src_row);
-                const dst_row = try types.rows(out, pos_idx, pos_idx + 1);
-                defer api.free(dst_row);
-                try api.copyInto(dst_row, src_row);
+                idx_host[pos_idx] = @intCast(ids.len + pi);
             }
-            return out;
+            const both = try api.concat(&.{ normed, patches_bf }, 0);
+            defer api.free(both);
+            const take_idx = try api.newData(idx_host.ptr, &.{@intCast(ids.len)}, .uint32);
+            defer api.free(take_idx);
+            var o: @import("../tensor_ops.zig").Ops = .{ .s = s };
+            defer o.deinit();
+            const spliced = try o.result(try o.take(both, take_idx, 0));
+            normed_owned = false;
+            api.free(normed);
+            return spliced;
         }
     }
     return normed;

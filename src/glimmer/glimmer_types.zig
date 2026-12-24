@@ -10,6 +10,8 @@ const g_cfg = @import("glimmer_config.zig");
 pub const Arr = api.Arr;
 
 pub const ModelOpaque = opaque {};
+pub const TowerOpaque = opaque {};
+pub const DFlash2StateOpaque = opaque {};
 
 pub const max_layers: usize = 128;
 pub const max_swa_layers: usize = 96;
@@ -17,6 +19,167 @@ pub const max_full_layers: usize = 64;
 pub const max_batch: usize = 64;
 pub const max_group_rows: usize = 4096;
 pub const max_tap_layers: usize = 8;
+
+pub const dflash2_max_block: usize = 16;
+pub const dflash2_max_drafts: usize = dflash2_max_block - 1;
+pub const dflash2_max_rows: u8 = @intCast(dflash2_max_block);
+
+/// Pure-host block draft result passed between `glimmer_forward.o` and `drafter_round.Rounds`.
+pub const Draft = struct {
+    allocator: std.mem.Allocator,
+    ids: []u32,
+    conf: []f32,
+    logits: []f32 = &.{},
+
+    pub fn deinit(self: *Draft) void {
+        self.allocator.free(self.ids);
+        self.allocator.free(self.conf);
+        self.allocator.free(self.logits);
+    }
+};
+
+// ── Pure-Host Vision Geometry & Billing Helpers (shared by `glimmer.o` & `glimmer_forward.o`) ──
+
+pub const vision_hidden_size: u32 = 1536;
+pub const vision_num_heads: u32 = 16;
+pub const vision_head_dim: u32 = 96;
+pub const vision_intermediate_size: u32 = 8960;
+pub const vision_num_layers: u32 = 50;
+pub const vision_max_layers: usize = 64;
+pub const vision_patch_size: u32 = 14;
+pub const vision_patch_temporal: u32 = 2;
+pub const vision_patch_features: u32 = vision_patch_temporal * 3 * vision_patch_size * vision_patch_size; // 1176
+pub const vision_pos_emb_side: u32 = 32;
+pub const vision_window_patches: u32 = 32;
+pub const vision_merge_size: u32 = 2;
+pub const vision_video_compression_ratio: u32 = 4;
+pub const vision_max_video_compression_ratio: u32 = 16;
+pub const vision_video_pool_factor: u32 = 2;
+pub const vision_out_hidden_size: u32 = vision_hidden_size * vision_merge_size * vision_merge_size; // 6144
+pub const vision_projector_hidden_size: u32 = 4096;
+pub const vision_text_hidden_size: u32 = 6656;
+pub const vision_layer_norm_eps: f32 = 1.0e-5;
+pub const vision_perception_norm_eps: f32 = 1.0e-5;
+pub const vision_rope_theta: f64 = 10000.0;
+pub const vision_max_image_tokens: u32 = 4096;
+pub const vision_max_video_frame_tokens: u32 = 256;
+pub const vision_max_patches_per_chunk: usize = 16384;
+pub const vision_mlp_row_stripe: usize = 4096;
+
+pub const VisionConfig = struct {
+    num_layers: u32 = vision_num_layers,
+    hidden_size: u32 = vision_hidden_size,
+    num_heads: u32 = vision_num_heads,
+    intermediate_size: u32 = vision_intermediate_size,
+    patch_size: u32 = vision_patch_size,
+    patch_temporal: u32 = vision_patch_temporal,
+    pos_emb_side: u32 = vision_pos_emb_side,
+    merge_size: u32 = vision_merge_size,
+    video_compression_ratio: u32 = vision_video_compression_ratio,
+    out_hidden_size: u32 = vision_out_hidden_size,
+    projector_hidden_size: u32 = vision_projector_hidden_size,
+    text_hidden_size: u32 = vision_text_hidden_size,
+    layer_norm_eps: f32 = vision_layer_norm_eps,
+    perception_norm_eps: f32 = vision_perception_norm_eps,
+    rope_theta: f64 = vision_rope_theta,
+    use_ij_pos_encoding: bool = true,
+
+    pub fn validated(self: VisionConfig) !VisionConfig {
+        if (self.num_layers == 0 or self.num_layers > vision_max_layers) return error.InvalidVisionConfig;
+        if (self.hidden_size != vision_hidden_size or self.num_heads != vision_num_heads) return error.InvalidVisionConfig;
+        if (self.intermediate_size == 0 or self.intermediate_size % 32 != 0) return error.InvalidVisionConfig;
+        if (self.patch_size != vision_patch_size or self.patch_temporal != vision_patch_temporal) return error.InvalidVisionConfig;
+        if (self.pos_emb_side == 0 or self.merge_size != vision_merge_size) return error.InvalidVisionConfig;
+        if (self.out_hidden_size != self.hidden_size * self.merge_size * self.merge_size) return error.InvalidVisionConfig;
+        if (self.projector_hidden_size == 0 or self.projector_hidden_size % 32 != 0) return error.InvalidVisionConfig;
+        if (self.text_hidden_size == 0 or self.text_hidden_size % 32 != 0) return error.InvalidVisionConfig;
+        const pf = try self.videoPoolFactor();
+        if (pf == 0) return error.InvalidVisionConfig;
+        if (!(self.layer_norm_eps > 0) or !(self.perception_norm_eps > 0) or !(self.rope_theta > 0)) {
+            return error.InvalidVisionConfig;
+        }
+        return self;
+    }
+
+    pub fn videoPoolFactor(self: VisionConfig) !u32 {
+        if (self.video_compression_ratio == 0 or self.video_compression_ratio > vision_max_video_compression_ratio) {
+            return error.InvalidVisionConfig;
+        }
+        const pf = std.math.sqrt(self.video_compression_ratio);
+        if (pf * pf != self.video_compression_ratio) return error.InvalidVisionConfig;
+        return pf;
+    }
+
+    pub fn isFullAttentionLayer(self: VisionConfig, layer_idx: u32) bool {
+        return (layer_idx + 1) % 4 == 0 or layer_idx + 1 == self.num_layers;
+    }
+
+    pub fn windowPatches(self: VisionConfig) u32 {
+        return self.pos_emb_side;
+    }
+};
+
+pub fn imageRowsOf(grid_h: u32, grid_w: u32) !usize {
+    if (grid_h == 0 or grid_w == 0 or grid_h % vision_merge_size != 0 or grid_w % vision_merge_size != 0) {
+        return error.InvalidImageGrid;
+    }
+    const patches: u64 = @as(u64, grid_h) * grid_w;
+    const rows_out = patches / (vision_merge_size * vision_merge_size);
+    if (rows_out == 0 or rows_out > vision_max_image_tokens) return error.InvalidImageGrid;
+    return @intCast(rows_out);
+}
+
+pub fn videoRowsOf(grid_t: u32, grid_h: u32, grid_w: u32, pool_factor: u32) !usize {
+    if (grid_t == 0 or grid_h == 0 or grid_w == 0 or pool_factor == 0) return error.InvalidVideoGrid;
+    if (@as(u64, pool_factor) * pool_factor > vision_max_video_compression_ratio) return error.InvalidVideoGrid;
+    const step = vision_merge_size * pool_factor;
+    if (grid_h % step != 0 or grid_w % step != 0) return error.InvalidVideoGrid;
+    const patches_per_group: u64 = @as(u64, grid_h) * grid_w;
+    if (patches_per_group > vision_max_patches_per_chunk) return error.InvalidVideoGrid;
+    const per_group: u64 = @as(u64, grid_h / step) * @as(u64, grid_w / step);
+    if (per_group == 0 or per_group > vision_max_video_frame_tokens) return error.InvalidVideoGrid;
+    return @intCast(@as(u64, grid_t) * per_group);
+}
+
+pub fn visionScratchBytes(n_patches: u64, text_hidden: u32) u64 {
+    if (n_patches == 0) return 0;
+    const n: u64 = @min(n_patches, @as(u64, vision_max_patches_per_chunk));
+    const h_bytes: u64 = n * vision_hidden_size * 2;
+    const pre_peak: u64 = n * vision_patch_features * 2 + 2 * h_bytes + n * 36 + (2 << 20);
+    const attn_peak: u64 = 6 * h_bytes + 2 * n * @as(u64, vision_head_dim / 2) * 4 + (2 << 20);
+    const stripe: u64 = @min(n, @as(u64, vision_mlp_row_stripe));
+    const mlp_base: u64 = if (n > vision_mlp_row_stripe)
+        3 * h_bytes + stripe * vision_hidden_size * 2
+    else
+        2 * h_bytes;
+    const mlp_peak: u64 = mlp_base + 2 * stripe * vision_intermediate_size * 2 + (4 << 20);
+    const n_out: u64 = @max(@as(u64, 1), n / (vision_merge_size * vision_merge_size));
+    const tail_pool_peak: u64 = 2 * h_bytes + n_out * @as(u64, vision_out_hidden_size) * 2 + (4 << 20);
+    const tail_proj_peak: u64 = n_out * (@as(u64, vision_projector_hidden_size) + 2 * @as(u64, text_hidden)) * 2 + (4 << 20);
+    return @max(@max(pre_peak, attn_peak), @max(mlp_peak, @max(tail_pool_peak, tail_proj_peak)));
+}
+
+/// Pure-host DFlash-2 drafter billing & config metadata (5 SWA-2048 layers, 8 KV heads, D=128, BF16 -> 40.31 MiB ring).
+pub const DFlash2Meta = struct {
+    enabled: bool = false,
+    num_layers: u32 = 5,
+    num_kv_heads: u32 = 8,
+    head_dim: u32 = 128,
+    sliding_window: u32 = 2048,
+    block_size: u32 = 16,
+    weight_bytes: u64 = 0,
+
+    pub fn ringCapacity(self: DFlash2Meta) u64 {
+        return if (self.sliding_window > 0) @as(u64, self.sliding_window) +| @as(u64, self.block_size) else 4096;
+    }
+
+    /// Exact static D97 BF16 KV ring bytes per request (`5 * 2 * 8 * 2064 * 128 * 2 = 42,270,720 B = 40.3125 MiB`).
+    pub fn kvRingBytes(self: DFlash2Meta) u64 {
+        if (!self.enabled) return 0;
+        return @as(u64, self.num_layers) *| 2 *| @as(u64, self.num_kv_heads) *|
+            self.ringCapacity() *| @as(u64, self.head_dim) *| 2;
+    }
+};
 
 /// Global NoPE KV storage format (39 SWA layers always stay BF16 in fixed ring buffers).
 pub const GlobalKvMode = enum(u8) {
@@ -145,6 +308,9 @@ pub fn copyRows(dst: Arr, src: Arr, count: usize) !void {
 
 pub const CoreHookSigs = struct {
     pub const modelDeinit = fn (*ModelOpaque) void;
+    pub const dflashStateDeinit = fn (*DFlash2StateOpaque) void;
+    pub const dflashStateReset = fn (*DFlash2StateOpaque, u32) void;
+    pub const dflashStateBytes = fn (*const DFlash2StateOpaque) u64;
 };
 
 pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@field(CoreHookSigs, name))) @typeInfo(@field(CoreHookSigs, name)).@"fn".return_type.? {

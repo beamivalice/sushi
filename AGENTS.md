@@ -7,7 +7,7 @@ OpenAI/Anthropic/Gemini HTTP, no serve-time Python; a detached fork of `ddalcu/m
 (`libsushi_engine.dylib`). **Sushi Cooler** (`src/tensor/`, precompiled `sushi.metallib`) is the sole Metal engine
 (zero MLX).
 
-Four architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serve may route the model type here):
+Five architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serve may route the model type here):
 
 | arch | `model_type` | engine | speculative | status |
 |---|---|---|---|---|
@@ -15,6 +15,7 @@ Four architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serv
 | `dsv41` | `deepseek_v41` | Cooler | DSpark | shipped, guest |
 | `mistral5` | `mistral5`, `mistral_large5` | Cooler | MTP | shipped (NemoChonk, 1.11.0+), guest |
 | `step5` | `step5_vl` | Cooler | MTP-3 | experimental, no published pack |
+| `glimmer` | `muse_glimmer`, `muse_glimmer_text` | Cooler | DFlash-2 | experimental (Muse-Glimmer-1.5), guest |
 
 - **sushi** is public code: every change ships with its license, NOTICE and docs story.
 - **sashimi** is the PRIVATE quant-creation stack. This repo keeps only the CONSUMER contract (`docs/pack-format.md`,

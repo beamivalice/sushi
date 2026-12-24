@@ -1,12 +1,14 @@
 //! Strictly MLX-free static D97 memory billing for Muse-Glimmer-1.5:
 //! - 39 SWA-2048 layers in BF16 fixed ring buffers (`78.00 MiB` steady-state, `97.50 MiB` w/ 512 slack)
 //! - 13 Global NoPE layers in `sym_i8_gs16` (`7,488 B/tok`), BF16 (`13,312 B/tok`), or `kv4` (`3,744 B/tok`)
+//! - Optional DFlash-2 drafter weights + `40.31 MiB` (`42,270,720 B`) BF16 KV ring per request
 //! - Exact activation & logits scratch bills, zero hidden multipliers.
 const std = @import("std");
 const cfg = @import("glimmer_config.zig");
 const types = @import("glimmer_types.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const ledger = @import("../billing/ledger.zig");
+const safetensors = @import("../safetensors.zig");
 
 pub const Config = cfg.Config;
 pub const Terms = ledger.RequestTerms;
@@ -38,8 +40,75 @@ pub fn kvBytesPerToken(c: *const Config, kv_bits: u64) u64 {
     return globalBytesPerToken(c, kv_bits);
 }
 
+/// Per-request DFlash-2 BF16 KV ring bytes (`5 * 2 * 8 * 2064 * 128 * 2 = 42,270,720 B = 40.31 MiB`).
+pub fn dflash2RingBytes(c: *const Config) u64 {
+    return c.dflash2.kvRingBytes();
+}
+
+/// Resident DFlash-2 drafter weight bytes when `--draft-model` is active, else 0.
+pub fn dflash2WeightBytes(c: *const Config) u64 {
+    return if (c.dflash2.enabled) c.dflash2.weight_bytes else 0;
+}
+
+/// Pure-host header-only probe of a DFlash-2 `--draft-model` directory (BF16 `-assistant` or
+/// QAD INT4 `-INT4-assistant`): parses `config.json` and sums safetensors tensor byte sizes
+/// without mapping or loading GPU buffers.
+pub fn probeDraftDir(io: std.Io, allocator: std.mem.Allocator, draft_dir: []const u8) ?types.DFlash2Meta {
+    var dir = std.Io.Dir.cwd().openDir(io, draft_dir, .{}) catch return null;
+    defer dir.close(io);
+    const raw = dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return null;
+    defer allocator.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root = parsed.value.object;
+    const dc_obj: ?std.json.ObjectMap = if (root.get("dflash_config")) |dc| (if (dc == .object) dc.object else null) else null;
+
+    const getU32 = struct {
+        fn get(o: std.json.ObjectMap, k: []const u8) ?u32 {
+            const v = o.get(k) orelse return null;
+            return if (v == .integer) std.math.cast(u32, v.integer) else null;
+        }
+    }.get;
+
+    const bs = (if (dc_obj) |o| getU32(o, "block_size") else null) orelse getU32(root, "block_size") orelse return null;
+    const has_mask = (if (dc_obj) |o| o.get("mask_token_id") != null else false) or root.get("mask_token_id") != null;
+    const has_taps = (if (dc_obj) |o| o.get("target_layer_ids") != null else false) or root.get("target_layer_ids") != null;
+    if (bs < 2 or !has_mask or !has_taps) return null;
+
+    var meta: types.DFlash2Meta = .{
+        .enabled = true,
+        .num_layers = getU32(root, "num_hidden_layers") orelse 5,
+        .num_kv_heads = getU32(root, "num_key_value_heads") orelse getU32(root, "num_attention_heads") orelse 8,
+        .head_dim = getU32(root, "head_dim") orelse 128,
+        .sliding_window = getU32(root, "sliding_window") orelse 2048,
+        .block_size = bs,
+        .weight_bytes = probeSafetensorsBytes(io, allocator, draft_dir),
+    };
+    _ = &meta;
+    return meta;
+}
+
+fn probeSafetensorsBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    var total: u64 = 0;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        const file = dir.openFile(io, entry.name, .{}) catch continue;
+        defer file.close(io);
+        const hdr = safetensors.readHeaderFile(io, aa, file) catch continue;
+        for (hdr.entries) |e| total +|= e.nbytes;
+    }
+    return total;
+}
+
 pub fn stateFixedBytes(c: *const Config) u64 {
-    return swaRingBytes(c);
+    return swaRingBytes(c) +| dflash2RingBytes(c);
 }
 
 pub fn allocatedGlobalRows(seq: u64) u64 {
@@ -57,7 +126,7 @@ pub fn globalGrowthCopyBytes(c: *const Config, kv_bits: u64, seq: u64) u64 {
 }
 
 pub fn stateBytesFor(c: *const Config, kv_bits: u64, seq: u64) u64 {
-    return swaRingBytes(c) +| globalBytesPerToken(c, kv_bits) *| allocatedGlobalRows(seq);
+    return stateFixedBytes(c) +| globalBytesPerToken(c, kv_bits) *| allocatedGlobalRows(seq);
 }
 
 /// Peak activation scratch for `rows` tokens during forward (attention & MLP sublayers are
@@ -90,7 +159,7 @@ pub fn logitsBytes(c: *const Config, rows: u64) u64 {
 pub fn ledgerTermsFor(c: *const Config, kv_bits: u64, chunk: u64, copy_cap: u64) Terms {
     const rate = globalBytesPerToken(c, kv_bits);
     // Include the 256-row global allocation floor/quantum in fixed so short requests never under-bill.
-    const fixed = swaRingBytes(c) +| rate *| 256 +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, chunk);
+    const fixed = stateFixedBytes(c) +| rate *| 256 +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, chunk);
     return .{
         .per_token = rate,
         .fixed = fixed,
@@ -165,4 +234,13 @@ test "glimmer_bill: exact SWA-2048 BF16 (78 MiB) and Global sym_i8_gs16 (7,488 B
         try std.testing.expect(s >= prev);
         prev = s;
     }
+
+    // DFlash-2 drafter KV ring: 5 * 2 * 8 * (2048 + 16) * 128 * 2 = 42,270,720 B = 40.3125 MiB exact!
+    var c_df = c;
+    try std.testing.expectEqual(@as(u64, 0), dflash2RingBytes(&c_df));
+    c_df.dflash2.enabled = true;
+    c_df.dflash2.weight_bytes = 2_400_000_000;
+    try std.testing.expectEqual(@as(u64, 42_270_720), dflash2RingBytes(&c_df));
+    try std.testing.expectEqual(@as(u64, 2_400_000_000), dflash2WeightBytes(&c_df));
+    try std.testing.expectEqual(swaRingBytes(&c) + 42_270_720, stateFixedBytes(&c_df));
 }

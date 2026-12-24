@@ -69,7 +69,7 @@ pub fn facts(_: *const Config) sched.Facts {
 pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
     if (state.ofConst(xfm).model == null) return false;
     const r = state.requestOf(ctx) orelse return false;
-    return r.cache.pos > 0 and r.cache.pos == ctx.cache.step;
+    return r.verify_start_pos == null and r.cache.pos > 0 and r.cache.pos == ctx.cache.step;
 }
 
 pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {

@@ -3,11 +3,14 @@
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
 const msl = @import("glimmer_msl.zig");
+const vision_msl = @import("glimmer_vision_msl.zig");
+const dflash2_msl = @import("glimmer_dflash2_msl.zig");
 
-pub const specs: []const custom.KernelSpec = &msl.specs;
+const all_specs = msl.specs ++ vision_msl.metallib_specs_array ++ dflash2_msl.metallib_specs_array;
+pub const specs: []const custom.KernelSpec = &all_specs;
 
-test "glimmer metallib catalog resolves all 11 precompiled kernel specs" {
-    try std.testing.expectEqual(@as(usize, 11), specs.len);
+test "glimmer metallib catalog resolves all 25 precompiled kernel specs (32 functions)" {
+    try std.testing.expectEqual(@as(usize, 25), specs.len);
     const Checker = struct {
         alloc: std.mem.Allocator,
         seen: *std.StringHashMapUnmanaged(void),
@@ -41,7 +44,32 @@ test "glimmer metallib catalog resolves all 11 precompiled kernel specs" {
                     },
                     .io_dtype => vi += 1,
                     .fc_int => {
-                        const v: i32 = if (p.ints.len > 0) p.ints[0] else p.default_int orelse 0;
+                        const v: i32 = if (p.ints.len > 0)
+                            p.ints[0]
+                        else if (p.default_int) |d|
+                            d
+                        else if (std.mem.eql(u8, p.name, "HALF"))
+                            0
+                        else if (std.mem.eql(u8, p.name, "KSIZE"))
+                            2
+                        else if (std.mem.eql(u8, p.name, "GSIZE") or std.mem.eql(u8, p.name, "K") or std.mem.eql(u8, p.name, "N_CHUNKS"))
+                            16
+                        else if (std.mem.eql(u8, p.name, "D"))
+                            128
+                        else if (std.mem.eql(u8, p.name, "N_HEADS") or std.mem.eql(u8, p.name, "N_Q"))
+                            32
+                        else if (std.mem.eql(u8, p.name, "N_KV"))
+                            8
+                        else if (std.mem.eql(u8, p.name, "RING_CAP"))
+                            2064
+                        else if (std.mem.eql(u8, p.name, "WINDOW"))
+                            2048
+                        else if (std.mem.eql(u8, p.name, "M_POS"))
+                            15
+                        else if (std.mem.eql(u8, p.name, "RANK"))
+                            256
+                        else
+                            1;
                         targs[n_targs] = .{ .name = p.name, .value = .{ .int = v } };
                         n_targs += 1;
                     },
@@ -76,9 +104,12 @@ test "glimmer metallib catalog resolves all 11 precompiled kernel specs" {
         while (it.next()) |k| alloc.free(k.*);
         seen.deinit(alloc);
     }
+    var total_fns: usize = 0;
     for (specs) |*ks| {
         var checker: Checker = .{ .alloc = alloc, .seen = &seen };
         try custom.visitSpec(ks, &checker, Checker.check);
         try std.testing.expect(checker.count > 0);
+        total_fns += checker.count;
     }
+    try std.testing.expectEqual(@as(usize, 32), total_fns);
 }

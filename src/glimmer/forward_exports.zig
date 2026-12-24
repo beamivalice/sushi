@@ -17,12 +17,14 @@ const fwd_call = @import("glimmer_forward_call.zig");
 const policy_exports = @import("forward_host_policy_exports.zig");
 const g_model = @import("glimmer_model.zig");
 const g_load = @import("glimmer_load.zig");
+const g_vision = @import("glimmer_vision.zig");
 
 const Arr = api.Arr;
 const ModelConfig = model_mod.ModelConfig;
 const Trunk = trunk.Trunk;
 const ForwardCtx = trunk.ForwardCtx;
 const ModelOpaque = types.ModelOpaque;
+const TowerOpaque = types.TowerOpaque;
 const Request = state.Request;
 const Group = state.Group;
 const ForwardOpts = types.ForwardOpts;
@@ -34,6 +36,22 @@ inline fn asModel(op: *ModelOpaque) *g_model.Model {
 }
 
 inline fn asModelConst(op: *const ModelOpaque) *const g_model.Model {
+    return @ptrCast(@alignCast(op));
+}
+
+inline fn asTower(op: *TowerOpaque) *g_vision.Tower {
+    return @ptrCast(@alignCast(op));
+}
+
+inline fn asTowerConst(op: *const TowerOpaque) *const g_vision.Tower {
+    return @ptrCast(@alignCast(op));
+}
+
+inline fn asDFlashBox(op: *types.DFlash2StateOpaque) *g_model.DFlash2Box {
+    return @ptrCast(@alignCast(op));
+}
+
+inline fn asDFlashBoxConst(op: *const types.DFlash2StateOpaque) *const g_model.DFlash2Box {
     return @ptrCast(@alignCast(op));
 }
 
@@ -93,6 +111,84 @@ pub const fns = struct {
 
     pub fn modelForwardGroupsRaw(op: *ModelOpaque, groups: []const Group, emb: Arr, taps: ?TapSpec) anyerror!Arr {
         return asModel(op).forwardGroupsRaw(groups, emb, taps);
+    }
+
+    pub fn modelLoadDrafter(io: std.Io, op: *ModelOpaque, draft_dir: []const u8) anyerror!void {
+        return asModel(op).loadDrafter(io_util.local(io), draft_dir);
+    }
+
+    pub fn modelHasDrafter(op: *const ModelOpaque) bool {
+        return asModelConst(op).hasDrafter();
+    }
+
+    pub fn modelDrafterBlockSize(op: *const ModelOpaque) u32 {
+        return asModelConst(op).drafterBlockSize();
+    }
+
+    pub fn modelDrafterWindow(op: *const ModelOpaque) usize {
+        return asModelConst(op).drafterWindow();
+    }
+
+    pub fn modelDrafterWeightBytes(op: *const ModelOpaque) u64 {
+        return asModelConst(op).drafterWeightBytes();
+    }
+
+    pub fn modelDraftBlock(op: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!types.Draft {
+        return asModel(op).draftBlock(r, t1, limit, temp, seed);
+    }
+
+    pub fn modelVerifyPlain(op: *ModelOpaque, r: *Request, id: u32) anyerror!Arr {
+        return asModel(op).verifyPlain(r, id);
+    }
+
+    pub fn modelVerifyBlock(op: *ModelOpaque, r: *Request, ids: []const u32) anyerror!Arr {
+        return asModel(op).verifyBlock(r, ids);
+    }
+
+    pub fn modelFinishVerify(op: *ModelOpaque, r: *Request, accepted: usize) anyerror!void {
+        return asModel(op).finishVerify(r, accepted);
+    }
+
+    pub fn modelAbortVerify(op: *ModelOpaque, r: *Request) void {
+        asModel(op).abortVerify(r);
+    }
+
+    pub fn dflashStateDeinit(op: *types.DFlash2StateOpaque) void {
+        asDFlashBox(op).deinitAndDestroy();
+    }
+
+    pub fn dflashStateReset(op: *types.DFlash2StateOpaque, start_pos: u32) void {
+        asDFlashBox(op).state.reset(start_pos);
+    }
+
+    pub fn dflashStateBytes(op: *const types.DFlash2StateOpaque) u64 {
+        return asDFlashBoxConst(op).state.byteSize();
+    }
+
+    pub fn visionTowerInit(a: std.mem.Allocator, vcfg: types.VisionConfig, w: *const model_weights.Weights) anyerror!*TowerOpaque {
+        const t = try a.create(g_vision.Tower);
+        errdefer a.destroy(t);
+        t.* = try g_vision.Tower.init(a, vcfg, w);
+        return @ptrCast(t);
+    }
+
+    pub fn visionTowerDeinit(op: *TowerOpaque) void {
+        const t = asTower(op);
+        const a = t.a;
+        t.deinit();
+        a.destroy(t);
+    }
+
+    pub fn visionTowerEncodeImage(op: *const TowerOpaque, patches: Arr, grid_h: u32, grid_w: u32) anyerror!Arr {
+        return asTowerConst(op).encodeImage(patches, grid_h, grid_w);
+    }
+
+    pub fn visionTowerEncodeVideo(op: *const TowerOpaque, patches: Arr, grid_t: u32, grid_h: u32, grid_w: u32) anyerror!Arr {
+        return asTowerConst(op).encodeVideo(patches, grid_t, grid_h, grid_w);
+    }
+
+    pub fn visionTowerPoolFactor(op: *const TowerOpaque) anyerror!u32 {
+        return asTowerConst(op).cfg.videoPoolFactor();
     }
 
     pub fn loadWeights(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) anyerror!?model_weights.Weights {

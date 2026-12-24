@@ -25,6 +25,7 @@ const dense_linear = @import("../dense_linear.zig");
 const mw = @import("../model_weights.zig");
 const nax_gate = @import("../nax_gate.zig");
 const st = @import("../safetensors.zig");
+const types = @import("glimmer_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
@@ -32,138 +33,38 @@ const Arr = api.Arr;
 const Dtype = api.Dtype;
 const Stream = api.Stream;
 
-pub const HIDDEN_SIZE: u32 = 1536;
-pub const NUM_HEADS: u32 = 16;
-pub const HEAD_DIM: u32 = 96;
-pub const INTERMEDIATE_SIZE: u32 = 8960;
-pub const NUM_LAYERS: u32 = 50;
-pub const MAX_LAYERS: usize = 64;
-pub const PATCH_SIZE: u32 = 14;
-pub const PATCH_TEMPORAL: u32 = 2;
-pub const PATCH_FEATURES: u32 = PATCH_TEMPORAL * 3 * PATCH_SIZE * PATCH_SIZE; // 1176
-pub const POS_EMB_SIDE: u32 = 32;
-pub const WINDOW_PATCHES: u32 = 32;
-pub const WINDOW_SIZE: u32 = WINDOW_PATCHES * PATCH_SIZE; // 448
-pub const MERGE_SIZE: u32 = 2;
-pub const VIDEO_COMPRESSION_RATIO: u32 = 4;
-pub const MAX_VIDEO_COMPRESSION_RATIO: u32 = 16; // pool_factor in {1, 2, 4} so 256 * (2*pf)^2 <= MAX_PATCHES_PER_CHUNK
-pub const VIDEO_POOL_FACTOR: u32 = 2;
-pub const OUT_HIDDEN_SIZE: u32 = HIDDEN_SIZE * MERGE_SIZE * MERGE_SIZE; // 6144
-pub const PROJECTOR_HIDDEN_SIZE: u32 = 4096;
-pub const TEXT_HIDDEN_SIZE: u32 = 6656;
-pub const LAYER_NORM_EPS: f32 = 1.0e-5;
-pub const PERCEPTION_NORM_EPS: f32 = 1.0e-5;
-pub const ROPE_THETA: f64 = 10000.0;
-pub const MAX_IMAGE_TOKENS: u32 = 4096;
-pub const MAX_VIDEO_FRAME_TOKENS: u32 = 256;
-pub const MAX_PATCHES_PER_CHUNK: usize = 16384;
-pub const MLP_ROW_STRIPE: usize = 4096;
+pub const HIDDEN_SIZE: u32 = types.vision_hidden_size;
+pub const NUM_HEADS: u32 = types.vision_num_heads;
+pub const HEAD_DIM: u32 = types.vision_head_dim;
+pub const INTERMEDIATE_SIZE: u32 = types.vision_intermediate_size;
+pub const NUM_LAYERS: u32 = types.vision_num_layers;
+pub const MAX_LAYERS: usize = types.vision_max_layers;
+pub const PATCH_SIZE: u32 = types.vision_patch_size;
+pub const PATCH_TEMPORAL: u32 = types.vision_patch_temporal;
+pub const PATCH_FEATURES: u32 = types.vision_patch_features;
+pub const POS_EMB_SIDE: u32 = types.vision_pos_emb_side;
+pub const WINDOW_PATCHES: u32 = types.vision_window_patches;
+pub const WINDOW_SIZE: u32 = WINDOW_PATCHES * PATCH_SIZE;
+pub const MERGE_SIZE: u32 = types.vision_merge_size;
+pub const VIDEO_COMPRESSION_RATIO: u32 = types.vision_video_compression_ratio;
+pub const MAX_VIDEO_COMPRESSION_RATIO: u32 = types.vision_max_video_compression_ratio;
+pub const VIDEO_POOL_FACTOR: u32 = types.vision_video_pool_factor;
+pub const OUT_HIDDEN_SIZE: u32 = types.vision_out_hidden_size;
+pub const PROJECTOR_HIDDEN_SIZE: u32 = types.vision_projector_hidden_size;
+pub const TEXT_HIDDEN_SIZE: u32 = types.vision_text_hidden_size;
+pub const LAYER_NORM_EPS: f32 = types.vision_layer_norm_eps;
+pub const PERCEPTION_NORM_EPS: f32 = types.vision_perception_norm_eps;
+pub const ROPE_THETA: f64 = types.vision_rope_theta;
+pub const MAX_IMAGE_TOKENS: u32 = types.vision_max_image_tokens;
+pub const MAX_VIDEO_FRAME_TOKENS: u32 = types.vision_max_video_frame_tokens;
+pub const MAX_PATCHES_PER_CHUNK: usize = types.vision_max_patches_per_chunk;
+pub const MLP_ROW_STRIPE: usize = types.vision_mlp_row_stripe;
 pub const ATTN_BQ: u32 = 64;
 
-pub const VisionConfig = struct {
-    num_layers: u32 = NUM_LAYERS,
-    hidden_size: u32 = HIDDEN_SIZE,
-    num_heads: u32 = NUM_HEADS,
-    intermediate_size: u32 = INTERMEDIATE_SIZE,
-    patch_size: u32 = PATCH_SIZE,
-    patch_temporal: u32 = PATCH_TEMPORAL,
-    pos_emb_side: u32 = POS_EMB_SIDE,
-    merge_size: u32 = MERGE_SIZE,
-    video_compression_ratio: u32 = VIDEO_COMPRESSION_RATIO,
-    out_hidden_size: u32 = OUT_HIDDEN_SIZE,
-    projector_hidden_size: u32 = PROJECTOR_HIDDEN_SIZE,
-    text_hidden_size: u32 = TEXT_HIDDEN_SIZE,
-    layer_norm_eps: f32 = LAYER_NORM_EPS,
-    perception_norm_eps: f32 = PERCEPTION_NORM_EPS,
-    rope_theta: f64 = ROPE_THETA,
-    use_ij_pos_encoding: bool = true,
-
-    pub fn validated(self: VisionConfig) !VisionConfig {
-        if (self.num_layers == 0 or self.num_layers > MAX_LAYERS) return error.InvalidVisionConfig;
-        if (self.hidden_size != HIDDEN_SIZE or self.num_heads != NUM_HEADS) return error.InvalidVisionConfig;
-        if (self.intermediate_size == 0 or self.intermediate_size % 32 != 0) return error.InvalidVisionConfig;
-        if (self.patch_size != PATCH_SIZE or self.patch_temporal != PATCH_TEMPORAL) return error.InvalidVisionConfig;
-        if (self.pos_emb_side == 0 or self.merge_size != MERGE_SIZE) return error.InvalidVisionConfig;
-        if (self.out_hidden_size != self.hidden_size * self.merge_size * self.merge_size) return error.InvalidVisionConfig;
-        if (self.projector_hidden_size == 0 or self.projector_hidden_size % 32 != 0) return error.InvalidVisionConfig;
-        if (self.text_hidden_size == 0 or self.text_hidden_size % 32 != 0) return error.InvalidVisionConfig;
-        const pf = try self.videoPoolFactor();
-        if (pf == 0) return error.InvalidVisionConfig;
-        if (!(self.layer_norm_eps > 0) or !(self.perception_norm_eps > 0) or !(self.rope_theta > 0)) {
-            return error.InvalidVisionConfig;
-        }
-        return self;
-    }
-
-    pub fn videoPoolFactor(self: VisionConfig) !u32 {
-        if (self.video_compression_ratio == 0 or self.video_compression_ratio > MAX_VIDEO_COMPRESSION_RATIO) {
-            return error.InvalidVisionConfig;
-        }
-        const pf = std.math.sqrt(self.video_compression_ratio);
-        if (pf * pf != self.video_compression_ratio) return error.InvalidVisionConfig;
-        return pf;
-    }
-
-    pub fn isFullAttentionLayer(self: VisionConfig, layer_idx: u32) bool {
-        return (layer_idx + 1) % 4 == 0 or layer_idx + 1 == self.num_layers;
-    }
-
-    pub fn windowPatches(self: VisionConfig) u32 {
-        return self.pos_emb_side;
-    }
-};
-
-/// Output token rows for one still image of patch grid `(grid_h, grid_w)`.
-pub fn imageRowsOf(grid_h: u32, grid_w: u32) !usize {
-    if (grid_h == 0 or grid_w == 0 or grid_h % MERGE_SIZE != 0 or grid_w % MERGE_SIZE != 0) {
-        return error.InvalidImageGrid;
-    }
-    const patches: u64 = @as(u64, grid_h) * grid_w;
-    const rows = patches / (MERGE_SIZE * MERGE_SIZE);
-    if (rows == 0 or rows > MAX_IMAGE_TOKENS) return error.InvalidImageGrid;
-    return @intCast(rows);
-}
-
-/// Output token rows for one video of temporal-group patch grid `(grid_t, grid_h, grid_w)` with `pool_factor`.
-pub fn videoRowsOf(grid_t: u32, grid_h: u32, grid_w: u32, pool_factor: u32) !usize {
-    if (grid_t == 0 or grid_h == 0 or grid_w == 0 or pool_factor == 0) return error.InvalidVideoGrid;
-    if (@as(u64, pool_factor) * pool_factor > MAX_VIDEO_COMPRESSION_RATIO) return error.InvalidVideoGrid;
-    const step = MERGE_SIZE * pool_factor;
-    if (grid_h % step != 0 or grid_w % step != 0) return error.InvalidVideoGrid;
-    const patches_per_group: u64 = @as(u64, grid_h) * grid_w;
-    if (patches_per_group > MAX_PATCHES_PER_CHUNK) return error.InvalidVideoGrid;
-    const per_group: u64 = @as(u64, grid_h / step) * @as(u64, grid_w / step);
-    if (per_group == 0 or per_group > MAX_VIDEO_FRAME_TOKENS) return error.InvalidVideoGrid;
-    return @intCast(@as(u64, grid_t) * per_group);
-}
-
-/// Bounded transient GPU scratch bytes for one chunk of `n_patches` (`<= 16,384`).
-/// Accounts for exact peak simultaneously-live GPU buffers across pre-embed, flash attention
-/// (6 * h_bytes during launchRope2D: x + h1 + q_raw + k_raw + q_rot + k_rot + RoPE tables),
-/// striped MLP (x + h2 + accumulated stripes + h_slice + fc1_raw + act), and tail projection.
-pub fn scratchBytes(n_patches: u64, text_hidden: u32) u64 {
-    if (n_patches == 0) return 0;
-    const n: u64 = @min(n_patches, @as(u64, MAX_PATCHES_PER_CHUNK));
-    const h_bytes: u64 = n * HIDDEN_SIZE * 2; // 48 MiB at N=16384
-    // Pre-embed peak (tightly scoped inside pre_blk): x_in + 2*h_bytes + pos lookup buffers.
-    const pre_peak: u64 = n * PATCH_FEATURES * 2 + 2 * h_bytes + n * 36 + (2 << 20);
-    // Attention peak during launchRope2D: x + h1 + q_raw + k_raw + q_rot + k_rot (6 * h_bytes = 288 MiB at N=16384)
-    // + RoPE cos/sin tables (2 * N * 48 * 4 B = 6 MiB) + window tiles (< 2 MiB).
-    const attn_peak: u64 = 6 * h_bytes + 2 * n * @as(u64, HEAD_DIM / 2) * 4 + (2 << 20);
-    // MLP peak: unstriped (n <= 4096) holds x + h2 + fc1_raw + act;
-    // striped (n > 4096) holds x + h2 + accumulated parts (<= h_bytes) + h_slice + fc1_raw + act.
-    const stripe: u64 = @min(n, @as(u64, MLP_ROW_STRIPE));
-    const mlp_base: u64 = if (n > MLP_ROW_STRIPE)
-        3 * h_bytes + stripe * HIDDEN_SIZE * 2
-    else
-        2 * h_bytes;
-    const mlp_peak: u64 = mlp_base + 2 * stripe * INTERMEDIATE_SIZE * 2 + (4 << 20);
-    // Tail peak (after x/tiles/cos/sin freed): max(unwin + post_normed + shuffled, a2 + projected + out).
-    const n_out: u64 = @max(@as(u64, 1), n / (MERGE_SIZE * MERGE_SIZE));
-    const tail_pool_peak: u64 = 2 * h_bytes + n_out * @as(u64, OUT_HIDDEN_SIZE) * 2 + (4 << 20);
-    const tail_proj_peak: u64 = n_out * (@as(u64, PROJECTOR_HIDDEN_SIZE) + 2 * @as(u64, text_hidden)) * 2 + (4 << 20);
-    return @max(@max(pre_peak, attn_peak), @max(mlp_peak, @max(tail_pool_peak, tail_proj_peak)));
-}
+pub const VisionConfig = types.VisionConfig;
+pub const imageRowsOf = types.imageRowsOf;
+pub const videoRowsOf = types.videoRowsOf;
+pub const scratchBytes = types.visionScratchBytes;
 
 // ── Weight Representation (BF16 via dense_linear + Meta PTQ Q4_1 / Q8_0 via tensor/quantized.zig) ──
 

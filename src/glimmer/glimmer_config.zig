@@ -4,6 +4,7 @@ const std = @import("std");
 const kv_quant_cfg = @import("../kv_quant_config.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const expectError = @import("../test_expect.zig").expectError;
+const types = @import("glimmer_types.zig");
 
 pub const max_layers: usize = 128;
 pub const max_swa_layers: usize = 96;
@@ -71,6 +72,8 @@ pub const Config = struct {
     num_full_layers: u32 = 13,
     layer_slot: [max_layers]u16 = @splat(0),
     kv_quant: ?kv_quant_cfg.KVQuantConfig = null,
+    vision: types.VisionConfig = .{},
+    dflash2: types.DFlash2Meta = .{},
 
     pub fn ofPtr(c: *const ModelConfig) ?*const Config {
         return c.ownConfig(Config);
@@ -152,7 +155,27 @@ pub const Config = struct {
         var c: Config = .{};
         c.is_text_only_layout = root.get("text_config") == null;
         if (root.get("vision_config")) |vc| {
-            c.has_vision_config = (vc == .object);
+            if (vc == .object) {
+                c.has_vision_config = true;
+                const vo = vc.object;
+                if (getU32(vo, "num_hidden_layers")) |v| c.vision.num_layers = v;
+                if (getU32(vo, "hidden_size")) |v| c.vision.hidden_size = v;
+                if (getU32(vo, "num_attention_heads")) |v| c.vision.num_heads = v;
+                if (getU32(vo, "intermediate_size")) |v| c.vision.intermediate_size = v;
+                if (getU32(vo, "patch_size")) |v| c.vision.patch_size = v;
+                if (getU32(vo, "patch_temporal")) |v| c.vision.patch_temporal = v;
+                if (getU32(vo, "temporal_patch_size")) |v| c.vision.patch_temporal = v;
+                if (getU32(vo, "spatial_merge_size")) |v| c.vision.merge_size = v;
+                if (getU32(vo, "video_compression_ratio")) |v| c.vision.video_compression_ratio = v;
+                if (getU32(vo, "out_hidden_size")) |v| c.vision.out_hidden_size = v;
+                if (getU32(vo, "projector_hidden_size")) |v| c.vision.projector_hidden_size = v;
+                if (getF32(vo, "layer_norm_eps")) |v| c.vision.layer_norm_eps = v;
+                if (getF32(vo, "perception_norm_eps")) |v| c.vision.perception_norm_eps = v;
+                if (getF32(vo, "rope_theta")) |v| c.vision.rope_theta = @floatCast(v);
+                if (vo.get("use_ij_pos_encoding")) |v| if (v == .bool) {
+                    c.vision.use_ij_pos_encoding = v.bool;
+                };
+            }
         }
         if (getU32(root, "image_token_id")) |v| c.image_token_id = v;
         if (getU32(root, "video_token_id")) |v| c.video_token_id = v;
@@ -239,6 +262,7 @@ pub const Config = struct {
         if (c.num_eos_tokens == 0) addEosUnique(&c, end_of_text_id);
         if (c.vocab_size > eot_token_id) addEosUnique(&c, eot_token_id);
 
+        c.vision.text_hidden_size = c.hidden_size;
         c.rebuildSlotIndex();
         try c.validate();
         return c;
@@ -276,8 +300,21 @@ pub const Config = struct {
         config.first_k_dense_replace = self.num_hidden_layers;
         config.image_token_id = self.image_token_id;
         config.video_token_id = self.video_token_id;
-        // Wave 2B (`glimmer_vision.zig`) will enable `has_vision` once the ViT tower lands.
-        config.has_vision = false;
+        config.has_vision = self.has_vision_config;
+        if (self.has_vision_config) {
+            config.qv_depth = self.vision.num_layers;
+            config.qv_hidden = self.vision.hidden_size;
+            config.qv_heads = self.vision.num_heads;
+            config.qv_head_dim = types.vision_head_dim;
+            config.qv_intermediate = self.vision.intermediate_size;
+            config.qv_patch = self.vision.patch_size;
+            config.qv_temporal_patch = self.vision.patch_temporal;
+            config.qv_merge = self.vision.merge_size;
+            config.qv_out_hidden = self.hidden_size;
+            const factor = self.vision.patch_size * self.vision.merge_size;
+            config.qv_min_pixels = factor * factor;
+            config.qv_max_pixels = @as(u32, types.vision_max_image_tokens) * factor * factor;
+        }
         for (self.eos_token_ids[0..self.num_eos_tokens]) |id| config.addEosToken(id);
         samplingDefaults(config);
         _ = &copy;

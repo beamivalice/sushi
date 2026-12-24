@@ -20,4 +20,8 @@ pub const tests = .{
     @import("glimmer_attn.zig"),
     @import("glimmer_contract.zig"),
     @import("glimmer_chat.zig"),
+    @import("glimmer_vision.zig"),
+    @import("glimmer_media.zig"),
+    @import("glimmer_dflash2.zig"),
+    @import("glimmer_drafter.zig"),
 };

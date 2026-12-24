@@ -14,7 +14,7 @@
 //!   - Bigram `candidate_selector` (`rank = 256`, `top_k = 16`: GPU top-K + GPU bigram transition edges + path trace),
 //!   - Full-head scoring (`use_selector = false` or when `candidate_selector` weights are absent).
 //! - All 36 quantized matrices in `-INT4-assistant` run via `dense_linear.Linear` with `ActMode = .w4a16`.
-//! - All 7 custom Metal 4 kernels live in `src/kernels/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
+//! - All 7 custom Metal 4 kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
 
 const std = @import("std");
 const api = @import("../tensor/api.zig");

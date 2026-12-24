@@ -127,6 +127,10 @@ pub const Request = struct {
     spec: Spec = .{},
     cache: Cache = .{},
     limit: usize = 1_048_576,
+    dflash: ?*types.DFlash2StateOpaque = null,
+    verify_start_pos: ?usize = null,
+    verify_taps: [types.max_tap_layers]Arr = @splat(api.none),
+    verify_tap_count: usize = 0,
 
     pub fn initFor(c: *const Config, kv_mode: GlobalKvMode) Request {
         return .{
@@ -141,7 +145,17 @@ pub const Request = struct {
     }
 
     pub fn residentBytes(self: *const Request) u64 {
-        return self.cache.residentBytes();
+        const df_b: u64 = if (self.dflash) |df| types.callCore("dflashStateBytes", .{df}) else 0;
+        return self.cache.residentBytes() +| df_b;
+    }
+
+    pub fn clearVerify(self: *Request) void {
+        for (self.verify_taps[0..self.verify_tap_count]) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        }
+        self.verify_tap_count = 0;
+        self.verify_start_pos = null;
     }
 
     pub fn reserve(self: *Request, need: usize) !void {
@@ -184,10 +198,17 @@ pub const Request = struct {
     }
 
     pub fn reset(self: *Request) void {
+        self.clearVerify();
         self.cache.reset();
+        if (self.dflash) |df| types.callCore("dflashStateReset", .{ df, 0 });
     }
 
     pub fn deinit(self: *Request) void {
+        self.clearVerify();
+        if (self.dflash) |df| {
+            types.callCore("dflashStateDeinit", .{df});
+            self.dflash = null;
+        }
         self.cache.deinit();
     }
 };
@@ -220,6 +241,10 @@ pub const State = struct {
 
 pub const Ctx = struct {
     request: ?*Request = null,
+
+    pub fn verifyRowsMax(_: *const @import("../model.zig").ModelConfig) u8 {
+        return types.dflash2_max_rows;
+    }
 };
 
 pub fn of(xfm: *trunk.Trunk) *State {

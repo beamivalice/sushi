@@ -21,11 +21,14 @@ const ForwardCtx = trunk.ForwardCtx;
 const CheckpointCatalog = checkpoint_catalog.CheckpointCatalog;
 
 pub const ModelOpaque = types.ModelOpaque;
+pub const TowerOpaque = types.TowerOpaque;
 pub const Request = state.Request;
 pub const Group = state.Group;
 pub const ForwardOpts = types.ForwardOpts;
 pub const VisionInput = types.VisionInput;
 pub const TapSpec = types.TapSpec;
+pub const VisionConfig = types.VisionConfig;
+pub const Draft = types.Draft;
 
 pub const HostPolicySigs = struct {
     pub const loadCatalogResidentSplit = fn (std.mem.Allocator, *const CheckpointCatalog, *const ModelConfig, bool, bool, bool, bool) anyerror!?model_weights.ResidentSplit;
@@ -46,6 +49,24 @@ pub const Sigs = struct {
     pub const modelForwardTrunk = fn (*Trunk, *ForwardCtx, Arr) anyerror!Arr;
     pub const modelJoinPlain = fn (*ModelOpaque, []const *Request, []const u32) anyerror!Arr;
     pub const modelForwardGroupsRaw = fn (*ModelOpaque, []const Group, Arr, ?TapSpec) anyerror!Arr;
+    pub const modelLoadDrafter = fn (std.Io, *ModelOpaque, []const u8) anyerror!void;
+    pub const modelHasDrafter = fn (*const ModelOpaque) bool;
+    pub const modelDrafterBlockSize = fn (*const ModelOpaque) u32;
+    pub const modelDrafterWindow = fn (*const ModelOpaque) usize;
+    pub const modelDrafterWeightBytes = fn (*const ModelOpaque) u64;
+    pub const modelDraftBlock = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
+    pub const modelVerifyPlain = fn (*ModelOpaque, *Request, u32) anyerror!Arr;
+    pub const modelVerifyBlock = fn (*ModelOpaque, *Request, []const u32) anyerror!Arr;
+    pub const modelFinishVerify = fn (*ModelOpaque, *Request, usize) anyerror!void;
+    pub const modelAbortVerify = fn (*ModelOpaque, *Request) void;
+    pub const dflashStateDeinit = fn (*types.DFlash2StateOpaque) void;
+    pub const dflashStateReset = fn (*types.DFlash2StateOpaque, u32) void;
+    pub const dflashStateBytes = fn (*const types.DFlash2StateOpaque) u64;
+    pub const visionTowerInit = fn (std.mem.Allocator, VisionConfig, *const model_weights.Weights) anyerror!*TowerOpaque;
+    pub const visionTowerDeinit = fn (*TowerOpaque) void;
+    pub const visionTowerEncodeImage = fn (*const TowerOpaque, Arr, u32, u32) anyerror!Arr;
+    pub const visionTowerEncodeVideo = fn (*const TowerOpaque, Arr, u32, u32, u32) anyerror!Arr;
+    pub const visionTowerPoolFactor = fn (*const TowerOpaque) anyerror!u32;
     pub const loadWeights = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool) anyerror!?model_weights.Weights;
     pub const loadResidentLoadBytes = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool, bool) anyerror!?u64;
 };
@@ -116,6 +137,66 @@ pub fn modelJoinPlain(m: *ModelOpaque, reqs: []const *Request, ids: []const u32)
 
 pub fn modelForwardGroupsRaw(m: *ModelOpaque, groups: []const Group, emb: Arr, taps: ?TapSpec) anyerror!Arr {
     return call("modelForwardGroupsRaw", .{ m, groups, emb, taps });
+}
+
+pub fn modelLoadDrafter(io: std.Io, m: *ModelOpaque, draft_dir: []const u8) anyerror!void {
+    return call("modelLoadDrafter", .{ io, m, draft_dir });
+}
+
+pub fn modelHasDrafter(m: *const ModelOpaque) bool {
+    return call("modelHasDrafter", .{m});
+}
+
+pub fn modelDrafterBlockSize(m: *const ModelOpaque) u32 {
+    return call("modelDrafterBlockSize", .{m});
+}
+
+pub fn modelDrafterWindow(m: *const ModelOpaque) usize {
+    return call("modelDrafterWindow", .{m});
+}
+
+pub fn modelDrafterWeightBytes(m: *const ModelOpaque) u64 {
+    return call("modelDrafterWeightBytes", .{m});
+}
+
+pub fn modelDraftBlock(m: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!Draft {
+    return call("modelDraftBlock", .{ m, r, t1, limit, temp, seed });
+}
+
+pub fn modelVerifyPlain(m: *ModelOpaque, r: *Request, id: u32) anyerror!Arr {
+    return call("modelVerifyPlain", .{ m, r, id });
+}
+
+pub fn modelVerifyBlock(m: *ModelOpaque, r: *Request, ids: []const u32) anyerror!Arr {
+    return call("modelVerifyBlock", .{ m, r, ids });
+}
+
+pub fn modelFinishVerify(m: *ModelOpaque, r: *Request, accepted: usize) anyerror!void {
+    return call("modelFinishVerify", .{ m, r, accepted });
+}
+
+pub fn modelAbortVerify(m: *ModelOpaque, r: *Request) void {
+    call("modelAbortVerify", .{ m, r });
+}
+
+pub fn visionTowerInit(a: std.mem.Allocator, vcfg: VisionConfig, w: *const model_weights.Weights) anyerror!*TowerOpaque {
+    return call("visionTowerInit", .{ a, vcfg, w });
+}
+
+pub fn visionTowerDeinit(t: *TowerOpaque) void {
+    call("visionTowerDeinit", .{t});
+}
+
+pub fn visionTowerEncodeImage(t: *const TowerOpaque, patches: Arr, grid_h: u32, grid_w: u32) anyerror!Arr {
+    return call("visionTowerEncodeImage", .{ t, patches, grid_h, grid_w });
+}
+
+pub fn visionTowerEncodeVideo(t: *const TowerOpaque, patches: Arr, grid_t: u32, grid_h: u32, grid_w: u32) anyerror!Arr {
+    return call("visionTowerEncodeVideo", .{ t, patches, grid_t, grid_h, grid_w });
+}
+
+pub fn visionTowerPoolFactor(t: *const TowerOpaque) anyerror!u32 {
+    return call("visionTowerPoolFactor", .{t});
 }
 
 pub const load = struct {

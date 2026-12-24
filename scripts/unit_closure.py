@@ -704,6 +704,8 @@ GLIMMER_FORWARD_FILES = {
     "src/glimmer/glimmer_attn.zig",
     "src/glimmer/glimmer_forward.zig",
     "src/glimmer/glimmer_model.zig",
+    "src/glimmer/glimmer_vision.zig",
+    "src/glimmer/glimmer_dflash2.zig",
     "src/glimmer_forward_unit.zig",
 }
 
@@ -712,6 +714,8 @@ GLIMMER_UPPER_FILES = {
     "src/glimmer/arch.zig",
     "src/glimmer/glimmer_flags.zig",
     "src/glimmer/glimmer_chat.zig",
+    "src/glimmer/glimmer_media.zig",
+    "src/glimmer/glimmer_drafter.zig",
     "src/glimmer/glimmer_sched.zig",
     "src/glimmer/glimmer_prefix.zig",
     "src/glimmer/glimmer_kld_capture.zig",

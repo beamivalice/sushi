@@ -7,8 +7,6 @@ const trunk = @import("../trunk.zig");
 const host = @import("../arch/host.zig");
 const ac = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
-const chat_types = @import("../chat_types.zig");
-const model_weights = @import("../model_weights.zig");
 
 const fwd_call = @import("glimmer_forward_call.zig");
 const native = @import("glimmer_state.zig");
@@ -21,6 +19,8 @@ pub const Model = *trunk.Trunk;
 pub const State = native.State;
 pub const Ctx = native.Ctx;
 pub const flags = @import("glimmer_flags.zig");
+pub const media = @import("glimmer_media.zig");
+pub const drafter = @import("glimmer_drafter.zig");
 pub const sched = @import("glimmer_sched.zig");
 pub const prefix = @import("glimmer_prefix.zig");
 pub const bill = @import("glimmer_bill.zig");
@@ -48,38 +48,10 @@ pub const config_facts: ac.Facts = .{
     .reads_own_source = true,
     .renders_own_chat_template = true,
     .thinks_by_default = true,
-    .serves_video = false,
+    .serves_video = true,
     .state_beside_kv = true,
     .streams_experts = false,
     .resident_bf16 = true,
-};
-
-// Wave 2B (`glimmer_media.zig` + `glimmer_vision.zig`) replaces this minimal stub on merge.
-pub const media = struct {
-    pub const mode = @import("../arch/meta.zig").Mode.glimmer;
-
-    pub const Tower = struct {
-        pub fn deinit(_: *Tower) void {}
-        pub fn forward(_: *Tower, _: api.Arr, _: u32, _: u32) !api.Arr {
-            return error.GlimmerVisionUnavailable;
-        }
-    };
-
-    pub fn claims(_: *const Config) bool {
-        return false;
-    }
-
-    pub fn preproc(_: *const Config) chat_types.VisionPreproc {
-        return .{};
-    }
-
-    pub fn initTower(_: std.mem.Allocator, _: Config, _: *model_weights.Weights) !Tower {
-        return error.GlimmerVisionUnavailable;
-    }
-
-    pub fn scratchBytes(_: *const Config, _: u64) u64 {
-        return 0;
-    }
 };
 
 pub fn serveDefaults(comptime D: type) D {
@@ -100,6 +72,32 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
     return bill.kvBytesPerToken(c, kv_mode.toKvBits());
 }
 
+pub fn drafterOn(config: *const Config) bool {
+    if (config.overrides.mtp == false) return false;
+    if (OwnConfig.ofPtr(config)) |c| if (c.dflash2.enabled) return true;
+    return flags.draftModelDir() != null;
+}
+
+pub fn residentExtra(config: *const Config) u64 {
+    const c = OwnConfig.ofPtr(config) orelse return 0;
+    if (!drafterOn(config)) return 0;
+    return bill.dflash2WeightBytes(c);
+}
+
+pub fn shipsHead(io: std.Io, a: std.mem.Allocator, _: []const u8) bool {
+    const dir = flags.draftModelDir() orelse return false;
+    return bill.probeDraftDir(io, a, dir) != null;
+}
+
+pub fn parseDir(config: *Config, a: std.mem.Allocator, _: []const u8) !void {
+    const dir = flags.draftModelDir() orelse return;
+    if (config.overrides.mtp == false) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (bill.probeDraftDir(io, a, dir)) |meta| {
+        if (OwnConfig.ofMut(config)) |c| c.dflash2 = meta;
+    }
+}
+
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     return switch (@import("glimmer_types.zig").GlobalKvMode.ofModelConfig(config) orelse .sym_i8_gs16) {
         .bf16 => "glimmer-v1-swa-bf16-global-bf16",
@@ -113,14 +111,22 @@ pub fn parseConfig(config: *Config, root: std.json.ObjectMap, obj: std.json.Obje
     c.applyToModelConfig(config);
 }
 
-pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
+pub fn init(io: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
     const s = api.stream();
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try fwd_call.modelInit(a, &config, weights, s);
     errdefer fwd_call.modelDeinit(m);
+    if (config.overrides.mtp != false) {
+        if (flags.draftModelDir()) |draft_dir| {
+            try fwd_call.modelLoadDrafter(io, m, draft_dir);
+            if (OwnConfig.ofMut(&shell.config)) |c| {
+                c.dflash2 = fwd_call.modelConfig(m).dflash2;
+            }
+        }
+    }
     native.of(&shell).* = .{ .model = m, .weights = fwd_call.modelStorage(m) };
-    host.finishCoolerBoot(&config);
+    host.finishCoolerBoot(&shell.config);
     return shell;
 }
 
@@ -156,7 +162,7 @@ fn sessionBytes(config: *const Config, kv_bits: u64) ?u64 {
 
 fn slotRing(config: *const Config, _: u64) ?u64 {
     const c = OwnConfig.ofPtr(config) orelse return null;
-    return bill.swaRingBytes(c);
+    return bill.stateFixedBytes(c);
 }
 
 fn transientReserve(config: *const Config, _: u64, chunk: u64, seq: u64) ?u64 {
@@ -169,6 +175,7 @@ pub const kernel_traits: traits.KernelTraits = .{};
 
 pub const billing_traits = traits.make(traits.BillingTraits, .{
     .cooler_pipeline_scope = plan.coolerPipelineScope,
+    .load_ships_head = shipsHead,
     .ledger_terms = bill.ledgerTerms,
     .load_warmup = bill.loadWarmup,
     .prefill_chunk_cap = bill.prefillChunkCap,
@@ -221,12 +228,28 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .disk_layout_key = prefix.diskLayoutKey,
 });
 
-// Wave 2C (`glimmer_dflash2.zig`) wires DFlash-2 into `SpecTypes` / `spec_traits` / `spec_round_traits`.
-pub const SpecTypes = traits.SpecTraits(void, void);
-pub const spec_traits: SpecTypes = .{ .kinds = &.{} };
-pub const spec_round_traits: traits.SpecRoundTraits = .{};
+pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const host_spec_traits: SpecTypes = traits.make(SpecTypes, .{
+    .kinds = &drafter.kinds,
+    .head_kind = drafter.head_kind,
+    .uses_drafter_rounds = drafter.uses_drafter_rounds,
+    .solo_cost_priors = drafter.soloCostPriors,
+});
+pub const spec_traits: SpecTypes = traits.make(SpecTypes, .{
+    .kinds = &drafter.kinds,
+    .head_kind = drafter.head_kind,
+    .uses_drafter_rounds = drafter.uses_drafter_rounds,
+    .head_of = drafter.headOf,
+    .drafter_diag = drafter.drafterDiag,
+    .stage_block = drafter.stageBlock,
+    .solo_cost_priors = drafter.soloCostPriors,
+});
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_drafter_round = drafter.nextDrafterRound,
+    .drafter_resume_after_forced = drafter.drafterResumeAfterForced,
+});
 
-test "glimmer arch: parses release fixture, wires EOS, billing, and namespace" {
+test "glimmer arch: parses release fixture, wires EOS, vision, DFlash-2 billing, and namespace" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @import("glimmer_fixtures.zig").config, .{});
     defer parsed.deinit();
     var config: Config = .{};
@@ -235,6 +258,8 @@ test "glimmer arch: parses release fixture, wires EOS, billing, and namespace" {
     try std.testing.expectEqual(@as(u32, 6656), config.hidden_size);
     try std.testing.expectEqual(@as(u32, 202048), config.vocab_size);
     try std.testing.expectEqualSlices(u32, &.{ 200001, 200008 }, config.eosTokenSlice());
+    try std.testing.expect(!config.has_vision);
+    try std.testing.expect(!media.claims(&config));
     config.overrides.kv_quant = .engine_default;
     try std.testing.expectEqual(@as(?u64, 7488), kvBytesPerToken(&config));
     try std.testing.expectEqualStrings("glimmer-v1-swa-bf16-global-i8gs16", cacheLayoutNamespace(&config).?);
@@ -242,4 +267,24 @@ test "glimmer arch: parses release fixture, wires EOS, billing, and namespace" {
     try std.testing.expectEqual(@as(?u64, 13312), kvBytesPerToken(&config));
     try std.testing.expectEqualStrings("glimmer-v1-swa-bf16-global-bf16", cacheLayoutNamespace(&config).?);
     try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024), billing_traits.slot_ring.?(&config, 8));
+
+    // Vision config enables `has_vision`, `media.claims`, and ViT-G/14 preproc.
+    const vis_json =
+        \\{"model_type":"muse_glimmer","vision_config":{"num_hidden_layers":50,"hidden_size":1536,"patch_size":14,"spatial_merge_size":2},"text_config":{"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":52,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"vocab_size":202048,"sliding_window":2048}}
+    ;
+    const vis_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, vis_json, .{});
+    defer vis_parsed.deinit();
+    var vis_cfg: Config = .{};
+    try parseConfig(&vis_cfg, vis_parsed.value.object, vis_parsed.value.object);
+    try std.testing.expect(vis_cfg.has_vision);
+    try std.testing.expect(media.claims(&vis_cfg));
+    try std.testing.expectEqual(@as(u32, 14), media.preproc(&vis_cfg).patch);
+    try std.testing.expectEqual(@as(u32, 4096), media.preproc(&vis_cfg).max_tokens);
+
+    // DFlash-2 active adds exact 40.31 MiB (`42,270,720 B`) KV ring to `slot_ring` and drafter weights to `residentExtra`.
+    OwnConfig.ofMut(&vis_cfg).?.dflash2.enabled = true;
+    OwnConfig.ofMut(&vis_cfg).?.dflash2.weight_bytes = 2_400_000_000;
+    try std.testing.expect(drafterOn(&vis_cfg));
+    try std.testing.expectEqual(@as(u64, 2_400_000_000), residentExtra(&vis_cfg));
+    try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024 + 42_270_720), billing_traits.slot_ring.?(&vis_cfg, 8));
 }
