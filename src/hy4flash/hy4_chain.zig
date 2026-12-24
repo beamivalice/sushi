@@ -1861,3 +1861,23 @@ test "hy4 chain: short prefix and array attention keep solo bytes and batch scor
         }
     }
 }
+
+test "hy4 joined metadata preserves the first verify window and offsets sparse suffixes" {
+    const Row = @import("hy4_joined_msl.zig").Row;
+    const t = std.testing;
+    const first = Row.window(3, 7, 511, 0, 512);
+    const last = Row.window(3, 7, 511, 7, 512);
+    try t.expectEqual(@as(i32, 0), first.base);
+    try t.expectEqual(@as(i32, 7), last.base);
+    try t.expectEqual(@as(i32, 512), last.count);
+    try t.expectEqual(@as(i32, 511), last.p0);
+    try t.expectEqual(@as(i32, 7), last.fresh);
+    try t.expectEqual(@as(i32, 3), last.slot);
+    try t.expectEqual(last.base, Row.committed(3, 518, 512).base);
+    try t.expectEqual(@as(i32, 0), Row.committed(0, 1023, 512).base);
+    try t.expectEqual(@as(i32, 1), Row.committed(0, 1024, 512).base);
+    try t.expectEqual(@as(i32, 1), Row.window(0, 0, 0, 0, 512).count);
+    try t.expectEqual(@as(i32, -1), Row.sparse(1, 2046, 1, 2, 2048, 4096).pick);
+    try t.expectEqual(@as(i32, 4096), Row.sparse(1, 2046, 2, 2, 2048, 4096).pick);
+    try t.expectEqual(@as(i32, 6144), Row.sparse(1, 2046, 3, 2, 2048, 4096).pick);
+}

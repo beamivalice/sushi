@@ -386,6 +386,37 @@ const absorb_prepared_sg: KernelSpec = .{
     },
 };
 
+const joined = @import("hy4_joined_msl.zig");
+
+fn joinedSpec(comptime ring: bool, comptime kv8: bool) KernelSpec {
+    @setEvalBranchQuota(20000);
+    const names = joined.inputs(ring, kv8);
+    var slots: [names.len]InputSlot = undefined;
+    for (names, 0..) |n, i| {
+        slots[i] = .{ .name = n, .ty = if (std.mem.eql(u8, n, "sinks")) .{ .param = "TS" } else .{ .fixed = switch (n[0]) {
+            'q' => .float32,
+            'm' => .int32,
+            'k' => .bool_,
+            'p' => if (std.mem.eql(u8, n, "picks")) .uint32 else .bfloat16,
+            'c' => if (kv8) .uint8 else .bfloat16,
+            's' => .float16,
+            else => unreachable,
+        } } };
+    }
+    const ins = slots;
+    return .{
+        .name = joined.name(ring, kv8),
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) joined.source(ring, kv8) else "",
+        .inputs = &ins,
+        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
+        .params = &[_]ParamSpec{
+            .{ .name = "TS", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "H", .kind = .fc_int },
+        } ++ if (ring) &[_]ParamSpec{.{ .name = "W", .kind = .fc_int }} else &[_]ParamSpec{},
+    };
+}
+
 const base_specs: []const KernelSpec = &.{
     // ── hy4_attn (NAX) ──────────────────────────────────────────────────────────
     .{
@@ -931,6 +962,10 @@ const base_specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{},
     },
+    joinedSpec(true, true),
+    joinedSpec(true, false),
+    joinedSpec(false, true),
+    joinedSpec(false, false),
     .{
         .name = "sushi_hy4_steel_scores_direct",
         .header = if (custom.is_codegen) hy4_chain.header else "",

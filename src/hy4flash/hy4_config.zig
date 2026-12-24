@@ -20,7 +20,7 @@ pub fn flushBeforeWindow(rows: usize, window_rows: usize) bool {
 }
 
 /// Default prefill chunk ceiling when no bound names one.
-pub const default_chunk: u32 = 4096;
+pub const default_chunk: u32 = 8192;
 /// Widest speculative verify block whose rows match one-row decode (`dfly_block_size = 8`: 1 bonus + 7 drafts).
 pub const verify_rows_max: u32 = 8;
 /// Maximum concurrent request slots joined in one tick.
@@ -719,4 +719,9 @@ test "capture audit: explicit Engram encoding must match disk" {
     e = (try parseText("{\"engram_tables\":\"sym_i8_row\"," ++ release_config[1..])).engram;
     try e.checkEncoding(i8_row);
     try expectError(error.Hy4EngramEncodingMismatch, e.checkEncoding(bf16));
+}
+
+test "hy4 default prefill admits an 8K chunk within the wide arena limit" {
+    try std.testing.expectEqual(@as(u32, 8192), default_chunk);
+    try std.testing.expect(default_chunk <= widest_chunk);
 }

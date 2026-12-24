@@ -10,6 +10,7 @@ const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_latent = @import("hy4_forward_call.zig").latent;
+const joined_msl = @import("hy4_joined_msl.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const hy4_moe = @import("hy4_forward_call.zig").moe;
 const hy4_model = @import("hy4_model.zig");
@@ -185,7 +186,8 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
             defer o.deinit();
             const mixed = ahead orelse try fwd.mixNorm(&o, hs, L.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.input_norm);
             const x_joined = mixed.x;
-            const proj = try fwd.projectRowsJoined(&o, x_joined, L.attn, L.geometry, p0[0..n], .bfloat16, .float32);
+            const project = if (self.tap == null) &fwd.projectRowsJoined else &fwd.projectRowsJoinedFull;
+            const proj = try project(&o, x_joined, L.attn, L.geometry, p0[0..n], .bfloat16, .float32);
             const gate_joined = try fwd.linearSpans(&o, x_joined, L.attn.gate, self.span_rows);
             const keys_joined: ?Arr = if (L.indexer) |iw| try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry()) else null;
             const can_join = n >= 2 and L.indexer == null and self.tap == null and same_kv and kv.scheme != .off and
@@ -197,51 +199,55 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 const q_lat_rows = try fwd.absorbQueryRows(&o, proj.q_raw.?, L.attn, L.geometry);
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
                 const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
-                var u_rows: [max_rows]Arr = @splat(none);
-                var u_made: usize = 0;
-                defer for (u_rows[0..u_made]) |u| {
-                    api.free(u);
-                };
-                if (joined_attn) {
-                    var cs: [max_rows]Arr = @splat(none);
-                    var pes: [max_rows]Arr = @splat(none);
-                    defer for (cs[0..n], pes[0..n]) |a, b| {
-                        api.free(a);
-                        api.free(b);
+                const u_joined = if (fusedFits(self, l, n, n, same_kv))
+                    try fusedAttention(self, &o, l, segs, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
+                else blk: {
+                    var u_rows: [max_rows]Arr = @splat(none);
+                    var u_made: usize = 0;
+                    defer for (u_rows[0..u_made]) |u| {
+                        api.free(u);
                     };
-                    for (segs, 0..) |sg, i| {
-                        var row: Ops = .{ .s = self.s };
-                        defer row.deinit();
-                        const lent = self.lend(sg.request);
-                        defer lent.end();
-                        const ri: c_int = @intCast(i);
-                        const st = &sg.request.state[l];
-                        const c_bf = try row.cast(try row.slice(proj.c, 0, ri, ri + 1), .bfloat16);
-                        const pe_bf = try row.cast(try row.slice(proj.k_pe, 0, ri, ri + 1), .bfloat16);
-                        sg.request.version += 1;
-                        try hy4_kv.writeRingLatent(self.s, c.window, sg.request.kv, st, c_bf, pe_bf, p0[i], 1);
-                        cs[i] = try Ops.share(try hy4_kv.latentRange(sg.request.kv, &row, st, 0, win_w));
-                        pes[i] = try Ops.share(try row.slice(st.k_pe.?, 0, 0, win_w));
+                    if (joined_attn) {
+                        var cs: [max_rows]Arr = @splat(none);
+                        var pes: [max_rows]Arr = @splat(none);
+                        defer for (cs[0..n], pes[0..n]) |a, b| {
+                            api.free(a);
+                            api.free(b);
+                        };
+                        for (segs, 0..) |sg, i| {
+                            var row: Ops = .{ .s = self.s };
+                            defer row.deinit();
+                            const lent = self.lend(sg.request);
+                            defer lent.end();
+                            const ri: c_int = @intCast(i);
+                            const st = &sg.request.state[l];
+                            const c_bf = try row.cast(try row.slice(proj.c, 0, ri, ri + 1), .bfloat16);
+                            const pe_bf = try row.cast(try row.slice(proj.k_pe, 0, ri, ri + 1), .bfloat16);
+                            sg.request.version += 1;
+                            try hy4_kv.writeRingLatent(self.s, c.window, sg.request.kv, st, c_bf, pe_bf, p0[i], 1);
+                            cs[i] = try Ops.share(try hy4_kv.latentRange(sg.request.kv, &row, st, 0, win_w));
+                            pes[i] = try Ops.share(try row.slice(st.k_pe.?, 0, 0, win_w));
+                        }
+                        const u_all = try fwd.attendJoinedLatent(self.gpa, &o, q_lat_rows, proj.q_pe_rows.?, cs[0..n], pes[0..n], L.attn, L.geometry);
+                        for (0..n) |i| {
+                            const ri: c_int = @intCast(i);
+                            try api.set(&u_rows[i], try o.slice(u_all, 0, ri, ri + 1));
+                            u_made = i + 1;
+                        }
+                    } else {
+                        var row_o: Ops = .{ .s = self.s };
+                        defer row_o.deinit();
+                        for (segs, 0..) |sg, i| {
+                            const ri: c_int = @intCast(i);
+                            const lent = self.lend(sg.request);
+                            defer lent.end();
+                            const u_i = try attendLatentSingleRow(self, &row_o, l, q_lat_rows, proj.q_pe_rows.?, proj.c, proj.k_pe, keys_joined, idx_q_joined, idx_hw_joined, ri, p0[i]);
+                            try api.set(&u_rows[i], u_i);
+                            u_made = i + 1;
+                        }
                     }
-                    const u_all = try fwd.attendJoinedLatent(self.gpa, &o, q_lat_rows, proj.q_pe_rows.?, cs[0..n], pes[0..n], L.attn, L.geometry);
-                    for (0..n) |i| {
-                        const ri: c_int = @intCast(i);
-                        try api.set(&u_rows[i], try o.slice(u_all, 0, ri, ri + 1));
-                        u_made = i + 1;
-                    }
-                } else {
-                    var row_o: Ops = .{ .s = self.s };
-                    defer row_o.deinit();
-                    for (segs, 0..) |sg, i| {
-                        const ri: c_int = @intCast(i);
-                        const lent = self.lend(sg.request);
-                        defer lent.end();
-                        const u_i = try attendLatentSingleRow(self, &row_o, l, q_lat_rows, proj.q_pe_rows.?, proj.c, proj.k_pe, keys_joined, idx_q_joined, idx_hw_joined, ri, p0[i]);
-                        try api.set(&u_rows[i], u_i);
-                        u_made = i + 1;
-                    }
-                }
-                const u_joined = try o.concat(u_rows[0..n], 0);
+                    break :blk try o.concat(u_rows[0..n], 0);
+                };
                 gated_joined = try fwd.absorbValueGatedRows(&o, u_joined, gate_joined, L.attn, L.geometry);
             } else {
                 var gated: [max_rows]Arr = undefined;
@@ -570,7 +576,8 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
             defer o.deinit();
             const mixed = ahead orelse try fwd.mixNorm(&o, hs, L.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.input_norm);
             const x_joined = mixed.x;
-            const proj = try fwd.projectRowsJoined(&o, x_joined, L.attn, L.geometry, flat_pos[0..total], .bfloat16, .float32);
+            const project = if (self.tap == null) &fwd.projectRowsJoined else &fwd.projectRowsJoinedFull;
+            const proj = try project(&o, x_joined, L.attn, L.geometry, flat_pos[0..total], .bfloat16, .float32);
             const gate_joined = try fwd.linearSpans(&o, x_joined, L.attn.gate, self.span_rows);
             const keys_joined: ?Arr = if (L.indexer) |iw| try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry()) else null;
             const can_join = total >= 2 and L.indexer == null and self.tap == null and same_kv and kv.scheme != .off and
@@ -583,7 +590,9 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                 const q_lat_rows = try fwd.absorbQueryRows(&o, proj.q_raw.?, L.attn, L.geometry);
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
                 const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
-                const u_joined: Arr = blk_attn: {
+                const u_joined: Arr = if (fusedFits(self, l, n, total, same_kv))
+                    try fusedAttention(self, &o, l, groups, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
+                else blk_attn: {
                     if (joined_attn) {
                         var c_parts: [max_rows]Arr = @splat(none);
                         var pe_parts: [max_rows]Arr = @splat(none);
@@ -748,4 +757,213 @@ fn submitGroupStates(self: *Model, groups: []const Group, logits: ?Arr) !void {
         };
     }
     if (count > 0) try api.core_mod.submit();
+}
+
+const JoinedSlot = struct {
+    req: *Request,
+    start: c_int,
+    t: c_int,
+    p0: c_int,
+};
+
+const Planes = struct {
+    c: Arr,
+    scales: ?Arr,
+    pe: Arr,
+
+    fn from(st: *const hy4_kv.LayerState) Planes {
+        return .{ .c = st.c.?, .scales = st.c_scales, .pe = st.k_pe.? };
+    }
+};
+
+const Wave = struct {
+    caches: [joined_msl.wave]Planes = undefined,
+    meta: joined_msl.Meta,
+    picks: [joined_msl.wave]Arr = undefined,
+    keep: [joined_msl.wave]Arr = undefined,
+    selected: usize = 0,
+    offset: c_int = 0,
+
+    fn prepareSparse(w: *Wave, self: *Model, hold: *Ops, l: usize, slot: JoinedSlot, i: usize, rows: []joined_msl.Row, proj: fwd.ProjectedJoined, keys: Arr, iq: Arr, hw: Arr) !void {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const req = slot.req;
+        const st = &req.state[l];
+        const ig = self.indexerGeometry();
+        const end = slot.start + slot.t;
+        const n = slot.p0 + slot.t;
+        const journal = self.kvEnv().journals(slot.t);
+        try hy4_kv.appendLatent(req.kv, &o, st, try o.slice(proj.c, 0, slot.start, end), try o.slice(proj.k_pe, 0, slot.start, end));
+        try hy4_kv.poolClosed(&o, st, try o.slice(keys, 0, slot.start, end), self.layers[l].indexer.?, ig, if (journal) &req.key_journal[l] else null);
+        w.caches[i] = Planes.from(&hy4_kv.sparseKeys(req.kv, st));
+        const thr = ig.group_topk * ig.ratio;
+        const cut = if (st.pooled == null) slot.t else std.math.clamp(thr - slot.p0, 0, slot.t);
+        var width: c_int = 0;
+        if (cut < slot.t) {
+            const pool = try o.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
+            const sel = try fwd.recalledFromProjected(&o, try o.slice(iq, 0, slot.start + cut, end), try o.slice(hw, 0, slot.start + cut, end), pool, ig, slot.p0 + cut, n);
+            if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req.kvMut(), &o, l, sel.rows, sel.keep, cut, journal);
+            width = fwd.selectedWidth(sel.rows);
+            const shape = [_]c_int{(slot.t - cut) * width};
+            w.picks[w.selected] = try hold.own(try o.result(try o.reshape(sel.rows, &shape)));
+            w.keep[w.selected] = try hold.own(try o.result(try o.reshape(sel.keep, &shape)));
+            w.selected += 1;
+        }
+        for (rows, 0..) |*r, j| r.* = joined_msl.Row.sparse(@intCast(i), slot.p0, @intCast(j), cut, width, w.offset);
+        w.offset += (slot.t - cut) * width;
+    }
+
+    fn launch(w: *Wave, o: *Ops, slots: usize, count: c_int, q: Arr, qp: Arr, sinks: Arr, fresh: ?Planes, window: c_int, dst: Arr) !Arr {
+        const kv8 = w.caches[0].scales != null;
+        const ring = fresh != null;
+        const shape = api.getShape(q);
+        const meta = try o.own(try api.newData(&w.meta, &.{joined_msl.Meta.words(count)}, .int32));
+        var ins: [30]Arr = undefined;
+        ins[0] = q;
+        ins[1] = meta;
+        ins[2] = sinks;
+        var at: usize = 3;
+        if (fresh) |f| {
+            if (!kv8) {
+                ins[at] = qp;
+                at += 1;
+            }
+            ins[at] = f.c;
+            at += 1;
+            if (f.scales) |sc| {
+                ins[at] = sc;
+                at += 1;
+            }
+            ins[at] = f.pe;
+            at += 1;
+        } else {
+            ins[3] = qp;
+            const empty: u32 = 0;
+            ins[4] = switch (w.selected) {
+                0 => try o.own(try api.newData(&empty, &.{1}, .uint32)),
+                1 => w.picks[0],
+                else => try o.concat(w.picks[0..w.selected], 0),
+            };
+            ins[5] = switch (w.selected) {
+                0 => try o.own(try api.newData(&empty, &.{1}, .bool_)),
+                1 => w.keep[0],
+                else => try o.concat(w.keep[0..w.selected], 0),
+            };
+            at = 6;
+        }
+        for (0..joined_msl.wave) |i| {
+            const p = w.caches[@min(i, slots - 1)];
+            ins[at] = p.c;
+            ins[at + 1] = p.pe;
+            at += 2;
+            if (p.scales) |sc| {
+                ins[at] = sc;
+                at += 1;
+            }
+        }
+        var cfg: api.KernelConfig = .{ .grid = .{ shape[1] * 256, count, 1 }, .group = .{ 256, 1, 1 } };
+        try cfg.addOutput(&.{ shape[1], shape[0], 512 }, .float32);
+        try cfg.addTemplate("H", .{ .int = shape[1] });
+        if (ring) try cfg.addTemplate("W", .{ .int = window });
+        const kernel = if (ring)
+            (if (kv8) try joinedKernel(true, true) else try joinedKernel(true, false))
+        else
+            (if (kv8) try joinedKernel(false, true) else try joinedKernel(false, false));
+        return api.launchInto(kernel, ins[0..at], &cfg, dst);
+    }
+};
+
+var joined_kernel: [2][2]?api.Kernel = @splat(@splat(null));
+
+fn joinedKernel(comptime ring: bool, comptime kv8: bool) !api.Kernel {
+    const slot = &joined_kernel[@intFromBool(ring)][@intFromBool(kv8)];
+    const names = comptime joined_msl.inputs(ring, kv8);
+    if (slot.* == null) slot.* = try api.createKernel(joined_msl.name(ring, kv8), names, &.{"out"}, comptime joined_msl.source(ring, kv8), joined_msl.header, true, false);
+    return slot.*.?;
+}
+
+fn fusedFits(self: *Model, l: usize, n: usize, total: usize, same_kv: bool) bool {
+    const g = self.layers[l].geometry;
+    const sinks = self.layers[l].attn.sinks;
+    // The vector tile owns 16 latent and two RoPE elements per lane.
+    // The unabsorbed QK width fixes the score multiplier at 1/sqrt(256).
+    return n >= 2 and n <= 16 and total <= 64 and same_kv and api.isStream(self.s) and api.streamIsGpu(self.s) and
+        g.latent == 512 and g.rope == 64 and g.nope == 192 and self.config.window > 0 and
+        (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16) and std.mem.eql(c_int, api.getShape(sinks), &.{g.heads});
+}
+
+noinline fn fusedAttention(self: *Model, o: *Ops, l: usize, batch: anytype, p0: []const c_int, proj: fwd.ProjectedJoined, ql: Arr, keys: ?Arr, iq: ?Arr, hw: ?Arr) !Arr {
+    var work: Ops = .{ .s = self.s };
+    defer work.deinit();
+    const kv = batch[0].request.kv;
+    const window: c_int = @intCast(self.config.window);
+    const qp = proj.q_pe_rows.?;
+    // A one-token write only evicts a key outside its own window. It can
+    // read the committed cache through the same bindings as a dense prefix.
+    const committed = keys == null and api.getShape(ql)[0] == batch.len and kv.scheme != .off and
+        hy4_latent.appendFits(self.s, 1, 512, 64, kv.group_size, kv.bits, window);
+    const ring = keys == null and !committed;
+    // Pack Q only where three cache planes per slot and three fresh planes
+    // would otherwise exceed Metal's 31 bindings.
+    const q = if (ring and kv.scheme != .off) try work.concat(&.{ ql, qp }, 2) else ql;
+    const fresh = if (ring) try hy4_kv.freshRows(kv, &work, &work, proj.c, proj.k_pe) else null;
+    var slots: [16]JoinedSlot = undefined;
+    var total: c_int = 0;
+    for (batch, 0..) |b, i| {
+        const t: c_int = if (@TypeOf(b) == Seg) 1 else @intCast(b.ids.len);
+        slots[i] = .{ .req = b.request, .p0 = p0[i], .start = total, .t = t };
+        total += t;
+    }
+    var dst: Arr = none;
+    errdefer api.free(dst);
+    var base: usize = 0;
+    while (base < batch.len) : (base += joined_msl.wave) {
+        var hold: Ops = .{ .s = self.s };
+        defer hold.deinit();
+        const run = slots[base..@min(batch.len, base + joined_msl.wave)];
+        var wave: Wave = .{ .meta = .{ .offset = run[0].start, .total = total } };
+        var count: usize = 0;
+        for (run, 0..) |slot, i| {
+            const lent = self.lend(slot.req);
+            defer lent.end();
+            slot.req.version += 1;
+            const rows = wave.meta.rows[count..][0..@intCast(slot.t)];
+            if (fresh) |*f| {
+                const st = &slot.req.state[l];
+                wave.caches[i] = if (slot.p0 == 0) Planes.from(f) else Planes.from(st);
+                for (rows, 0..) |*r, j| r.* = joined_msl.Row.window(@intCast(i), slot.start, slot.p0, @intCast(j), window);
+            } else if (committed) {
+                const st = &slot.req.state[l];
+                const end = slot.start + 1;
+                try hy4_kv.writeRingLatent(self.s, self.config.window, kv, st, try hold.slice(proj.c, 0, slot.start, end), try hold.slice(proj.k_pe, 0, slot.start, end), slot.p0, 1);
+                wave.caches[i] = Planes.from(st);
+                rows[0] = joined_msl.Row.committed(@intCast(i), slot.p0, window);
+            } else try wave.prepareSparse(self, &hold, l, slot, i, rows, proj, keys.?, iq.?, hw.?);
+            count += rows.len;
+        }
+        const out = try wave.launch(&hold, run.len, @intCast(count), q, qp, self.layers[l].attn.sinks, if (fresh) |*f| Planes.from(f) else null, window, dst);
+        api.free(dst);
+        dst = out;
+    }
+    // A later verify row can evict a key still visible to an earlier one.
+    if (fresh) |f| for (slots[0..batch.len]) |slot| {
+        var row: Ops = .{ .s = self.s };
+        defer row.deinit();
+        const end = slot.start + slot.t;
+        const st = &slot.req.state[l];
+        if (f.c_scales != null and st.c != null and slot.t <= window) {
+            try hy4_latent.copyRing(self.s, .{ f.c.?, f.c_scales.?, f.k_pe.? }, .{ st.c.?, st.c_scales.?, st.k_pe.? }, slot.t, slot.start, slot.p0, 0, window);
+            st.ring = slot.p0 + slot.t;
+        } else {
+            var part: hy4_kv.LayerState = .{};
+            inline for (.{ "c", "c_scales", "k_pe" }) |field| {
+                if (@field(f, field)) |a| @field(part, field) = try row.slice(a, 0, slot.start, end);
+            }
+            try hy4_kv.writeRing(self.s, self.config.window, st, &part, slot.p0, slot.t);
+        }
+    };
+    const result = dst;
+    dst = none;
+    // The joined value projection accepts a row-major view and consumes its transpose.
+    return o.transpose(try o.own(result), &.{ 1, 0, 2 });
 }

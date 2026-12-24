@@ -2076,9 +2076,32 @@ pub const Indexer = types.Indexer;
 
 pub const IndexerGeometry = types.IndexerGeometry;
 
+// Share one rounded activation across Engram's value and key projections.
+const PrefillInput = struct {
+    x: Arr,
+    bf: ?Arr = null,
+
+    fn project(self: *PrefillInput, o: *Ops, w: Arr, span: ?c_int) !Arr {
+        const ws = api.getShape(w);
+        if (api.getShape(self.x)[0] >= 64 and api.dtype(w) == .bfloat16 and
+            @rem(ws[0], 64) == 0 and @rem(ws[1], 64) == 0 and api.streamIsGpu(o.s) and
+            router_pf_nax.enabled() and router_pf_nax.naxHardwareAvailable())
+        {
+            const exact = api.engine.exactF32();
+            exact.end();
+            if (!exact.was) {
+                if (self.bf == null) self.bf = try o.cast(self.x, .bfloat16);
+                if (try router_pf_nax.matmulRowMajor(o.s, self.bf.?, w, 64)) |y| return o.own(y);
+            }
+        }
+        return if (span) |n| linearF32Spans(o, self.x, w, n) else linearF32(o, self.x, w);
+    }
+};
+
 /// The token keys `RMS(W_k·x)` [T, d] of the rows `x`, which the layer keeps until their group closes.
 pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
-    return norm(o, try linearF32(o, x, w.token_key), w.token_key_norm, g.eps);
+    var input = PrefillInput{ .x = x };
+    return norm(o, try input.project(o, w.token_key, null), w.token_key_norm, g.eps);
 }
 
 /// The pooled key of each complete group of `ratio` token keys (`pool_groups`): per group and channel
@@ -2235,8 +2258,10 @@ pub fn indexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: I
     const rows = t - r0;
     const xs = if (r0 == 0) x else try o.slice(x, 0, r0, t);
     const qs = if (r0 == 0) q_resid else try o.slice(q_resid, 0, r0, t);
-    const q_rows = try linearF32Spans(o, qs, w.query, span);
-    const hw = try o.cast(try linearF32Spans(o, xs, w.head_weight, span), .float32);
+    var query_input = PrefillInput{ .x = qs };
+    var head_input = PrefillInput{ .x = xs };
+    const q_rows = try query_input.project(o, w.query, span);
+    const hw = try o.cast(try head_input.project(o, w.head_weight, span), .float32);
     const q_in = try o.transpose(try o.reshape(q_rows, &.{ rows, g.heads, g.dim }), &.{ 1, 0, 2 });
     const qt = if (hy4_rope.applies(o.s, q_in, g.rope))
         try o.own(try hy4_rope.tailRows(o.s, q_in, g.rope, g.theta, p0 + r0, 1, .float32))
@@ -2311,12 +2336,13 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
     }
     const u = try o.concat(heads[0..w.head_norms.len], 1);
     try At.input(at, .engram_in, u);
-    const v = try o.binary(.add, try linearF32(o, u, w.value_w), try o.cast(w.value_b, .float32));
+    var input = PrefillInput{ .x = u };
+    const v = try o.binary(.add, try input.project(o, w.value_w, null), try o.cast(w.value_b, .float32));
     const y = try o.binary(.mul, try o.binary(.mul, v, try rowRsqrt(o, v, engram_eps)), try o.cast(w.gamma, .float32));
     const inv_sqrt_d = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(d))), .float32);
     var streams: [8]Arr = undefined;
     for (0..w.key_w.len) |c| {
-        const k = try norm(o, try o.binary(.add, try linearF32(o, u, w.key_w[c]), try o.cast(w.key_b[c], .float32)), w.norm_key[c], engram_eps);
+        const k = try norm(o, try o.binary(.add, try input.project(o, w.key_w[c], null), try o.cast(w.key_b[c], .float32)), w.norm_key[c], engram_eps);
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
         const q = try norm(o, hc, w.norm_query[c], engram_eps);
         const dot = try o.binary(.mul, try o.reduce(try o.binary(.mul, k, q), -1, false, true), inv_sqrt_d);
@@ -2342,13 +2368,14 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
     const d = api.getShape(h)[2];
     const u = try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps));
     try At.input(at, .engram_in, u);
-    const vs = try hy4_engram_gate.valueSq(o.s, try linearF32(o, u, w.value_w), w.value_b);
+    var input = PrefillInput{ .x = u };
+    const vs = try hy4_engram_gate.valueSq(o.s, try input.project(o, w.value_w, null), w.value_b);
     const v = try o.own(vs.v);
     const vsum = try o.reduce(try o.own(vs.sq), -1, false, true);
     var dsums: [8]Arr = undefined;
     for (0..w.key_w.len) |c| {
         const bias = try o.reshape(w.key_b[c], &.{ 1, d });
-        const k = try o.own(try hy4_norm.rows(o.s, try linearF32(o, u, w.key_w[c]), bias, w.norm_key[c], engram_eps, .float32));
+        const k = try o.own(try hy4_norm.rows(o.s, try input.project(o, w.key_w[c], null), bias, w.norm_key[c], engram_eps, .float32));
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
         const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
         dsums[c] = try o.reduce(kq, -1, false, true);

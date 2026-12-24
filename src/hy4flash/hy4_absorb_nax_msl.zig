@@ -1,4 +1,4 @@
-//! Four 32x32 simdgroups share a split BF16 activation panel. Weights stay in their
+//! Four 32x32 simdgroups share a BF16 activation panel. Weights stay in their
 //! stored orientation and each simdgroup streams its own columns directly from kv_b.
 pub const header: [:0]const u8 =
     \\#include <metal_tensor>
@@ -44,10 +44,9 @@ const setup =
 
 const product =
     \\alignas(16) threadgroup B panel[M * panel_width];
-    \\auto hi = metal::tensor(panel, metal::extents<int, BK, M>{});
-    \\auto lo = metal::tensor(panel + M * BK, metal::extents<int, BK, M>{});
+    \\auto activations = metal::tensor(panel, metal::extents<int, BK, M>{});
     \\using DT = metal::tensor<device B, metal::extents<int, 32, 32>, metal::tensor_inline>;
-    \\auto acc = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(hi)>, DT, float>();
+    \\auto acc = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(activations)>, DT, float>();
     \\#pragma clang loop unroll(full)
     \\for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
     \\const int col = (tid & 7) * 4;
@@ -62,16 +61,12 @@ const product =
     \\        a = *(const device float4*)p;
     \\      else a = float4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
     \\    }
-    \\    const B4 b = B4(a);
-    \\    threadgroup B4* dst = (threadgroup B4*)(panel + r * BK + col);
-    \\    dst[0] = b;
-    \\    dst[M * BK / 4] = B4(a - float4(b));
+    \\    *(threadgroup B4*)(panel + r * BK + col) = B4(a);
     \\  }
     \\  auto weights = metal::tensor(w + (transpose_w ? k : k * LAT),
     \\      metal::extents<int, 32, 32>{}, metal::array<int, 2>{1, LAT});
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  op.run(lo, weights, acc);
-    \\  op.run(hi, weights, acc);
+    \\  op.run(activations, weights, acc);
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
     \\
@@ -134,7 +129,7 @@ const prepare =
     \\}
 ;
 
-const small = setup ++ "constexpr int panel_width = 2 * BK;\n" ++ product;
+const small = setup ++ "constexpr int panel_width = BK;\n" ++ product;
 pub const q: [:0]const u8 = query ++ small ++ plain;
 pub const v: [:0]const u8 = value ++ small ++ plain;
 pub const gated: [:0]const u8 = value ++ small ++ gate ++ gated_store;

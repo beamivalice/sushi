@@ -702,7 +702,7 @@ test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi
     }
 }
 
-fn expectSplitProduct(got: Arr, want: Arr) !void {
+fn expectBf16Product(got: Arr, want: Arr) !void {
     try api.evalAll(&.{ got, want });
     try testing.expectEqual(api.Dtype.float32, api.dtype(got));
     try testing.expectEqualSlices(c_int, api.getShape(want), api.getShape(got));
@@ -712,7 +712,7 @@ fn expectSplitProduct(got: Arr, want: Arr) !void {
     for (a, b) |ref, val| try testing.expectApproxEqAbs(ref, val, 0.0001);
 }
 
-test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated/Into/PreparedInto match steel f32 GEMM + hy4_chain byte for byte" {
+test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated/Into/PreparedInto match Steel with f32 SG or BF16 NAX inputs and byte-exact gates" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -817,8 +817,10 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
                 try chain.gatedPreparedInto(es, v, gate_bf, suh_f16, prep_want, r0);
                 try valueOutWideSgPreparedInto(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got, r0);
                 try api.evalAll(&.{ nax_q, v, nax_vg, ref_vg, dst_got, dst_want, prep_got, prep_want });
-                try expectSplitProduct(nax_q, want_q);
-                try expectSplitProduct(v, want_v);
+                const qb = try oi.cast(try oi.cast(try oi.slice(q_slice, 2, 0, g.nope), .bfloat16), .float32);
+                const ub = try oi.cast(try oi.cast(u_f32, .bfloat16), .float32);
+                try expectBf16Product(nax_q, try oi.binary(.mm, qb, w_k));
+                try expectBf16Product(v, try oi.binary(.mm, ub, w_vt));
                 try expectSameBytesNoEval(nax_vg, ref_vg);
                 try expectSameBytesNoEval(dst_got, dst_want);
                 try expectSameBytesNoEval(prep_got, prep_want);
