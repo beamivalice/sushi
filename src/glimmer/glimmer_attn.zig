@@ -531,10 +531,22 @@ fn chooseSplits(q_len: c_int, max_k_len: i64, use_nax: bool) c_int {
         if (max_k_len >= 1024) return 2;
         return 1;
     }
-    if (q_len > 4 or max_k_len < 256) return 1;
-    if (max_k_len >= 4096) return 16;
-    if (max_k_len >= 1024) return 8;
-    return 4;
+    // Non-NAX SIMD is GQA-16 packed (grid.x = hkv * gqa_tiles * splits * 128), matching NAX's
+    // Split-K need for q_len=1..32 on hkv=2.
+    if (q_len > 32 or max_k_len < 512) return 1;
+    if (q_len == 1) {
+        if (max_k_len >= 1536) return 32;
+        if (max_k_len >= 1024) return 16;
+        return 8;
+    }
+    if (q_len <= 16) {
+        if (max_k_len >= 4096) return 16;
+        if (max_k_len >= 1024) return 8;
+        return 4;
+    }
+    if (max_k_len >= 4096) return 4;
+    if (max_k_len >= 1024) return 2;
+    return 1;
 }
 
 /// Shared destination buffer for writing multiple request slots' attention outputs directly
@@ -896,8 +908,9 @@ fn attentionChunkInto(
     const meta_arr = try api.newData(&meta_buf, &.{meta_len}, .int32);
     defer api.free(meta_arr);
 
+    const gqa_tiles: c_int = if (use_nax) 1 else @divTrunc(gqa + 15, 16);
     var cfg: api.KernelConfig = .{
-        .grid = .{ (if (use_nax) hkv else hq) * splits * 128, t_len, 1 },
+        .grid = .{ hkv * gqa_tiles * splits * 128, t_len, 1 },
         .group = .{ 128, 1, 1 },
     };
     if (split_k) {
@@ -1239,13 +1252,21 @@ test "glimmer_attn: chooseSplits saturates M5 NAX across decode T=1, DFlash-2 ve
     try testing.expectEqual(@as(c_int, 1), chooseSplits(33, 4983, true));
     try testing.expectEqual(@as(c_int, 1), chooseSplits(4983, 4983, true));
 
-    // M1–M4 SIMD (hq=32): split only for q_len<=4; q_len>=5 already has >=160 TGs.
-    try testing.expectEqual(@as(c_int, 1), chooseSplits(1, 255, false));
-    try testing.expectEqual(@as(c_int, 4), chooseSplits(1, 256, false));
+    // M1–M4 SIMD (GQA-16 packed, hkv=2): Split-K active for q_len=1..32 (empirically tuned).
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(1, 511, false));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(1, 512, false));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(1, 1024, false));
+    try testing.expectEqual(@as(c_int, 32), chooseSplits(1, 1536, false));
+    try testing.expectEqual(@as(c_int, 32), chooseSplits(1, 2048, false));
+    try testing.expectEqual(@as(c_int, 32), chooseSplits(1, 4983, false));
+    try testing.expectEqual(@as(c_int, 4), chooseSplits(4, 512, false));
     try testing.expectEqual(@as(c_int, 8), chooseSplits(4, 2048, false));
-    try testing.expectEqual(@as(c_int, 1), chooseSplits(5, 2048, false));
-    try testing.expectEqual(@as(c_int, 1), chooseSplits(8, 4983, false));
-    try testing.expectEqual(@as(c_int, 1), chooseSplits(16, 4983, false));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(5, 4983, false));
+    try testing.expectEqual(@as(c_int, 8), chooseSplits(16, 2048, false));
+    try testing.expectEqual(@as(c_int, 16), chooseSplits(16, 4983, false));
+    try testing.expectEqual(@as(c_int, 2), chooseSplits(24, 1024, false));
+    try testing.expectEqual(@as(c_int, 4), chooseSplits(24, 4096, false));
+    try testing.expectEqual(@as(c_int, 1), chooseSplits(33, 4983, false));
 }
 
 test "glimmer_attn: postNormAddRmsnorm matches separate postNormAdd + rmsnorm(centered) for uint4 and bfloat4 tail" {
@@ -1926,7 +1947,7 @@ test "glimmer_attn: attentionGatedTree (NAX + simdOnly) and compactKv parity acr
             try testing.expectEqualSlices(u8, before[src_slot * rb ..][0..rb], after[dst_slot * rb ..][0..rb]);
         }
         // Prefix slots [p0 - 15 .. p0) must remain completely intact!
-        for (p0 - 15 .. p0) |abs_p| {
+        for (p0 - 15..p0) |abs_p| {
             const s_idx = abs_p % ring_cap;
             try testing.expectEqualSlices(u8, before[s_idx * rb ..][0..rb], after[s_idx * rb ..][0..rb]);
         }
@@ -1993,6 +2014,53 @@ test "glimmer_attn: attentionGatedTree (NAX + simdOnly) and compactKv parity acr
                 try testing.expectEqualSlices(u8, before[(p0 + src_rel) * rb ..][0..rb], after[(p0 + i) * rb ..][0..rb]);
             }
             try testing.expectEqualSlices(u8, before[0 .. p0 * rb], after[0 .. p0 * rb]);
+        }
+    }
+}
+
+test "glimmer_attn: simdOnly edge GQA (1, 4, 20 > 16) parity across non-split and split-K" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+    const al = testing.allocator;
+
+    const d: usize = 128;
+    const hkv: usize = 2;
+    const k_len: usize = 540; // triggers split-K on q_len=1 (8 splits) and non-split on p0=40
+    var pos_host: [k_len]i32 = undefined;
+    for (0..k_len) |i| pos_host[i] = @intCast(i);
+    const pos_arr = try api.newData(&pos_host, &.{@intCast(k_len)}, .int32);
+    defer api.free(pos_arr);
+
+    const k_buf = try makeBf16Buf(al, &.{ @intCast(k_len), @intCast(hkv * d) }, 0x9001, 0.5);
+    defer {
+        api.free(k_buf.arr);
+        al.free(k_buf.host);
+    }
+    const v_buf = try makeBf16Buf(al, &.{ @intCast(k_len), @intCast(hkv * d) }, 0x9002, 0.5);
+    defer {
+        api.free(v_buf.arr);
+        al.free(v_buf.host);
+    }
+    const g_cache = try api.zerosOnGpu(&.{ @intCast(k_len), @intCast(GlobalKvMode.bf16.rowBytes(hkv, d)) }, .uint8);
+    defer api.free(g_cache);
+    try globalWrite(k_buf.arr, v_buf.arr, pos_arr, g_cache, .bf16);
+
+    for ([_]usize{ 1, 4, 20 }) |gqa| {
+        const hq: usize = hkv * gqa;
+        const q_buf = try makeBf16Buf(al, &.{ 1, @intCast(hq * d) }, 0x9100 + gqa, 1.2);
+        defer {
+            api.free(q_buf.arr);
+            al.free(q_buf.host);
+        }
+        for ([_]usize{ 40, k_len - 1 }) |p0| {
+            const ref = try cpuRefAttn(al, q_buf.host, k_buf.host, v_buf.host, 1, k_len, p0, hq, hkv, null);
+            defer al.free(ref);
+            const got = try attention(q_buf.arr, g_cache, p0, hkv, false, 0, 0, .bf16);
+            defer api.free(got);
+            try checkCosRmse(got, ref, 6e-3, 0.9999);
         }
     }
 }

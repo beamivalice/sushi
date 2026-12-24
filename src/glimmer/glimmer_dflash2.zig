@@ -14,7 +14,7 @@
 //!   - Bigram `candidate_selector` (`rank = 256`, `top_k = 16`: GPU top-K + GPU bigram transition edges + path trace),
 //!   - Full-head scoring (`use_selector = false` or when `candidate_selector` weights are absent).
 //! - All 36 quantized matrices in `-INT4-assistant` run via `dense_linear.Linear` with `ActMode = .w4a16`.
-//! - All 13 custom kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
+//! - All 14 custom kernels live in `src/glimmer/glimmer_dflash2_msl.zig` (zero runtime MSL compilation).
 
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -824,6 +824,7 @@ var k_qknorm_rope_pair: ?api.Kernel = null;
 var k_kv_ring_write: ?api.Kernel = null;
 var k_swa_attn: ?api.Kernel = null;
 var k_swa_attn_nax: ?api.Kernel = null;
+var k_swa_attn_simd16: ?api.Kernel = null;
 var k_swa_attn_reduce: ?api.Kernel = null;
 var k_swiglu: ?api.Kernel = null;
 var k_topk_part: ?api.Kernel = null;
@@ -1200,6 +1201,120 @@ pub fn launchSwaAttnNax(
     return api.launch1(rmk, &.{ outs[1], outs[2] }, &rcfg);
 }
 
+pub fn chooseSwaAttnSimd16Splits(total_k: u32, n_kv: u32, n_qblk: u32) u32 {
+    if (total_k < 128 or n_kv == 0 or n_qblk == 0) return 1;
+    const base_tgs = n_kv * n_qblk;
+    if (total_k >= 1024) {
+        if (base_tgs <= 16) return 16;
+        if (base_tgs <= 32) return 8;
+        return 4;
+    }
+    if (total_k >= 512) {
+        if (base_tgs <= 16) return 8;
+        if (base_tgs <= 32) return 4;
+        return 2;
+    }
+    if (total_k >= 256) return if (base_tgs <= 16) 4 else 2;
+    return if (base_tgs < 32) 2 else 1;
+}
+
+pub fn launchSwaAttnSimd16(
+    q: Arr,
+    k_ring: Arr,
+    v_ring: Arr,
+    k_blk: Arr,
+    v_blk: Arr,
+    n_q: u32,
+    n_kv: u32,
+    ring_cap: u32,
+    window: u32,
+    ctx_start: u32,
+    ctx_end: u32,
+    anchor_pos: u32,
+    scale: f32,
+) !Arr {
+    const qsh = api.getShape(q);
+    if (qsh.len != 2 or qsh[0] <= 0 or n_kv == 0 or n_q % n_kv != 0) return error.InvalidDFlash2TensorShape;
+    const gqa: u32 = n_q / n_kv;
+    if (gqa == 0 or gqa > 8) return error.InvalidDFlash2Config;
+    const dt = api.dtype(q);
+    if (dt != .bfloat16 or qsh[1] != @as(c_int, @intCast(n_q * 128))) return error.InvalidDFlash2TensorShape;
+    const l_u: u32 = @intCast(qsh[0]);
+    const q_per_sg: u32 = 8 / gqa;
+    const q_per_tg: u32 = 4 * q_per_sg;
+    const n_qblk: u32 = (l_u + q_per_tg - 1) / q_per_tg;
+    const tg_win_lo: u32 = if (window > 0) (anchor_pos -| (window - 1)) else ctx_start;
+    const tg_eff_start: u32 = @max(ctx_start, tg_win_lo);
+    const ctx_cnt_tg: u32 = ctx_end -| tg_eff_start;
+    const total_k_tg: u32 = ctx_cnt_tg + l_u;
+    const splits: u32 = chooseSwaAttnSimd16Splits(total_k_tg, n_kv, n_qblk);
+    const split_k = splits > 1;
+
+    const meta = [_]i32{
+        @intCast(ctx_start),
+        @intCast(ctx_end),
+        @intCast(anchor_pos),
+        @intCast(splits),
+    };
+    const meta_arr = try api.newData(&meta, &.{4}, .int32);
+    defer api.free(meta_arr);
+    const sc_arr = try api.newFloat(scale);
+    defer api.free(sc_arr);
+
+    const grid_x: c_int = @intCast(@as(u64, n_kv) * splits * n_qblk * 128);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ grid_x, 1, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    if (split_k) {
+        try cfg.addOutput(&.{1}, .bfloat16);
+        try cfg.addOutput(&.{ qsh[0], @intCast(n_q), @intCast(splits), 128 }, .float32);
+        try cfg.addOutput(&.{ qsh[0], @intCast(n_q), @intCast(splits), 2 }, .float32);
+    } else {
+        try cfg.addOutput(qsh, .bfloat16);
+        try cfg.addOutput(&.{1}, .float32);
+        try cfg.addOutput(&.{1}, .float32);
+    }
+    try cfg.addTemplate("N_Q", .{ .int = @intCast(n_q) });
+    try cfg.addTemplate("N_KV", .{ .int = @intCast(n_kv) });
+    try cfg.addTemplate("RING_CAP", .{ .int = @intCast(ring_cap) });
+    try cfg.addTemplate("WINDOW", .{ .int = @intCast(window) });
+    try cfg.addTemplate("SPLIT_K", .{ .boolean = split_k });
+
+    const mk = try getKernel(
+        &k_swa_attn_simd16,
+        "sushi_dflash2_swa_attn_simd16",
+        &.{ "q", "k_ring", "v_ring", "k_blk", "v_blk", "meta", "scale" },
+        &.{ "out_buf", "part_out", "part_ml" },
+        "q_shape",
+    );
+    const outs = try api.launch3(mk, &.{ q, k_ring, v_ring, k_blk, v_blk, meta_arr, sc_arr }, &cfg);
+    if (!split_k) {
+        api.free(outs[1]);
+        api.free(outs[2]);
+        return outs[0];
+    }
+    defer {
+        api.free(outs[0]);
+        api.free(outs[1]);
+        api.free(outs[2]);
+    }
+
+    var rcfg: api.KernelConfig = .{
+        .grid = .{ @intCast(n_q * 128), qsh[0], 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try rcfg.addOutput(qsh, .bfloat16);
+    const rmk = try getKernel(
+        &k_swa_attn_reduce,
+        "sushi_dflash2_swa_attn_reduce",
+        &.{ "part_out", "part_ml" },
+        &.{"out_buf"},
+        "part_out_shape",
+    );
+    return api.launch1(rmk, &.{ outs[1], outs[2] }, &rcfg);
+}
+
 pub fn launchBf16SkinnyMmNax(x: Arr, w: Arr) !Arr {
     const xsh = api.getShape(x);
     const wsh = api.getShape(w);
@@ -1248,8 +1363,9 @@ pub fn launchBf16SkinnyMmSimd(x: Arr, w: Arr) !Arr {
     const k: u32 = @intCast(xsh[1]);
     const n: u32 = @intCast(wsh[0]);
     if (m > 32) return error.InvalidDFlash2TensorShape;
-    const ks: u32 = if (k >= 256) 8 else 4;
-    const tiles_n: c_int = @intCast(n);
+    const use_smat = dt == .bfloat16 and m >= 2 and (k % 32) == 0;
+    const ks: u32 = if (use_smat) 4 else if (k >= 256) 8 else 4;
+    const tiles_n: c_int = @intCast(if (use_smat) (n + 7) / 8 else n);
     const tiles_m: c_int = @intCast((m + 15) / 16);
     const tg_x: c_int = @intCast(ks * 32);
 
@@ -1803,8 +1919,30 @@ pub fn forwardHidden(
             cfg.num_key_value_heads >= 1 and
             cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
             (cfg.num_attention_heads / cfg.num_key_value_heads) <= 16;
+        const use_simd16_swa = !use_nax_swa and
+            weights.act_dtype == .bfloat16 and
+            cfg.head_dim == 128 and
+            cfg.num_key_value_heads >= 1 and
+            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
         const attn_out = if (use_nax_swa)
             try launchSwaAttnNax(
+                q_rot,
+                ring.k,
+                ring.v,
+                k_rot,
+                qkv[2],
+                cfg.num_attention_heads,
+                cfg.num_key_value_heads,
+                state.ring_cap,
+                win,
+                ctx_start,
+                ctx_end,
+                anchor_pos,
+                attn_scale,
+            )
+        else if (use_simd16_swa)
+            try launchSwaAttnSimd16(
                 q_rot,
                 ring.k,
                 ring.v,
@@ -1967,6 +2105,13 @@ fn forwardHiddenBatchChunk(
         cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
         (cfg.num_attention_heads / cfg.num_key_value_heads) <= 16;
 
+    const use_simd16_swa = !use_nax_swa and
+        weights.act_dtype == .bfloat16 and
+        cfg.head_dim == 128 and
+        cfg.num_key_value_heads >= 1 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
+
     for (weights.layers, 0..) |*lw, li| {
         // 1. Attention sublayer: weights run ONCE across full `[total_L, H]`; conv & SWA slice per slot.
         const normed = try rmsNorm(pass, x, lw.input_layernorm, cfg.rms_norm_eps);
@@ -2005,6 +2150,22 @@ fn forwardHiddenBatchChunk(
             const ring = &st.layers[li];
             attn_parts[i] = if (use_nax_swa)
                 try launchSwaAttnNax(
+                    qk_rot[0],
+                    ring.k,
+                    ring.v,
+                    qk_rot[1],
+                    v_i,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    st.ring_cap,
+                    win,
+                    ctx_start,
+                    ctx_ends[i],
+                    anchor_pos,
+                    attn_scale,
+                )
+            else if (use_simd16_swa)
+                try launchSwaAttnSimd16(
                     qk_rot[0],
                     ring.k,
                     ring.v,
@@ -4228,6 +4389,142 @@ test "glimmer_dflash2: NAX matmul2d SWA attention GPU parity vs 1-pass SIMD acro
                 std.debug.print("NAX SWA parity failed L={d} ctx=[{d},{d}) win={d}: rmse={e:.6}\n", .{ l, tc.ctx_start, tc.ctx_end, tc.win, rmse });
                 return error.TestExpectedApproxEqAbs;
             }
+        }
+    }
+}
+
+test "glimmer_dflash2: Metal 3.2 FA2 split-Q SWA attention GPU parity vs 1-pass SIMD across L=1..16 wrapped & unwrapped rings" {
+    try api.requireGpu();
+    const al = testing.allocator;
+
+    try testing.expectEqual(@as(u32, 16), chooseSwaAttnSimd16Splits(2064, 8, 2));
+    try testing.expectEqual(@as(u32, 16), chooseSwaAttnSimd16Splits(2056, 8, 1));
+    try testing.expectEqual(@as(u32, 8), chooseSwaAttnSimd16Splits(600, 8, 2));
+    try testing.expectEqual(@as(u32, 4), chooseSwaAttnSimd16Splits(300, 8, 2));
+    try testing.expectEqual(@as(u32, 1), chooseSwaAttnSimd16Splits(96, 8, 2));
+
+    const n_q: u32 = 32;
+    const n_kv: u32 = 8;
+    const d: u32 = 128;
+    const window: u32 = 2048;
+    const ring_cap: u32 = 2064;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+    const ring_sh = [_]c_int{ @intCast(n_kv), @intCast(ring_cap), @intCast(d) };
+    const k_ring = try makeBf16Array(al, &ring_sh, 0xE501, 0.2);
+    defer {
+        api.free(k_ring.arr);
+        al.free(k_ring.host);
+    }
+    const v_ring = try makeBf16Array(al, &ring_sh, 0xE502, 0.2);
+    defer {
+        api.free(v_ring.arr);
+        al.free(v_ring.host);
+    }
+
+    const cases = [_]struct { ctx_start: u32, ctx_end: u32, anchor: u32, win: u32 }{
+        .{ .ctx_start = 0, .ctx_end = 0, .anchor = 0, .win = window }, // empty ring
+        .{ .ctx_start = 0, .ctx_end = 96, .anchor = 96, .win = window }, // short unwrapped (splits = 1)
+        .{ .ctx_start = 0, .ctx_end = 600, .anchor = 600, .win = window }, // unwrapped split-K
+        .{ .ctx_start = 152, .ctx_end = 2200, .anchor = 2200, .win = window }, // wrapped ring (ctx_end > RING_CAP)
+        .{ .ctx_start = 1800, .ctx_end = 3848, .anchor = 3848, .win = window }, // wrapped past 1.8x RING_CAP
+        .{ .ctx_start = 200, .ctx_end = 400, .anchor = 400, .win = 0 }, // full attention (WINDOW == 0)
+        .{ .ctx_start = 0, .ctx_end = 200, .anchor = 200, .win = 8 }, // tiny window (WINDOW < L)
+    };
+    const ls = [_]u32{ 1, 4, 6, 8, 12, 16 };
+
+    for (ls) |l| {
+        const q = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_q * d) }, 0xE600 + l, 0.25);
+        defer {
+            api.free(q.arr);
+            al.free(q.host);
+        }
+        const kb = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xE700 + l, 0.25);
+        defer {
+            api.free(kb.arr);
+            al.free(kb.host);
+        }
+        const vb = try makeBf16Array(al, &.{ @intCast(l), @intCast(n_kv * d) }, 0xE800 + l, 0.25);
+        defer {
+            api.free(vb.arr);
+            al.free(vb.host);
+        }
+        for (cases) |tc| {
+            const ref_arr = try launchSwaAttn(q.arr, k_ring.arr, v_ring.arr, kb.arr, vb.arr, n_q, n_kv, d, ring_cap, tc.win, tc.ctx_start, tc.ctx_end, tc.anchor, scale);
+            defer api.free(ref_arr);
+            const got_arr = try launchSwaAttnSimd16(q.arr, k_ring.arr, v_ring.arr, kb.arr, vb.arr, n_q, n_kv, ring_cap, tc.win, tc.ctx_start, tc.ctx_end, tc.anchor, scale);
+            defer api.free(got_arr);
+            const ref_f32 = try api.astype(ref_arr, .float32);
+            defer api.free(ref_f32);
+            const got_f32 = try api.astype(got_arr, .float32);
+            defer api.free(got_f32);
+            try api.evalAll(&.{ ref_f32, got_f32 });
+            const ref_data = try api.data(f32, ref_f32);
+            const got_data = try api.data(f32, got_f32);
+            var sq: f64 = 0.0;
+            for (got_data, ref_data) |g, r| {
+                const diff = @as(f64, g) - @as(f64, r);
+                sq += diff * diff;
+            }
+            const rmse = @sqrt(sq / @as(f64, @floatFromInt(ref_data.len)));
+            if (rmse >= 2.0e-3) {
+                std.debug.print("SIMD16 SWA parity failed L={d} ctx=[{d},{d}) win={d}: rmse={e:.6}\n", .{ l, tc.ctx_start, tc.ctx_end, tc.win, rmse });
+                return error.TestExpectedApproxEqAbs;
+            }
+        }
+    }
+
+    // Extra GQA = {1, 2, 8} check with wrapped ring and tiny RING_CAP edge case (RING_CAP == 8).
+    for ([_]u32{ 1, 2, 8 }) |gqa| {
+        const g_kv: u32 = 2;
+        const g_q: u32 = g_kv * gqa;
+        const g_cap: u32 = 64;
+        const l: u32 = 9;
+        const kr = try makeBf16Array(al, &.{ @intCast(g_kv), @intCast(g_cap), @intCast(d) }, 0xE900 + gqa, 0.2);
+        defer {
+            api.free(kr.arr);
+            al.free(kr.host);
+        }
+        const vr = try makeBf16Array(al, &.{ @intCast(g_kv), @intCast(g_cap), @intCast(d) }, 0xE910 + gqa, 0.2);
+        defer {
+            api.free(vr.arr);
+            al.free(vr.host);
+        }
+        const q = try makeBf16Array(al, &.{ @intCast(l), @intCast(g_q * d) }, 0xE920 + gqa, 0.25);
+        defer {
+            api.free(q.arr);
+            al.free(q.host);
+        }
+        const kb = try makeBf16Array(al, &.{ @intCast(l), @intCast(g_kv * d) }, 0xE930 + gqa, 0.25);
+        defer {
+            api.free(kb.arr);
+            al.free(kb.host);
+        }
+        const vb = try makeBf16Array(al, &.{ @intCast(l), @intCast(g_kv * d) }, 0xE940 + gqa, 0.25);
+        defer {
+            api.free(vb.arr);
+            al.free(vb.host);
+        }
+        const ref_arr = try launchSwaAttn(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, g_q, g_kv, d, g_cap, 48, 40, 88, 88, scale);
+        defer api.free(ref_arr);
+        const got_arr = try launchSwaAttnSimd16(q.arr, kr.arr, vr.arr, kb.arr, vb.arr, g_q, g_kv, g_cap, 48, 40, 88, 88, scale);
+        defer api.free(got_arr);
+        const ref_f32 = try api.astype(ref_arr, .float32);
+        defer api.free(ref_f32);
+        const got_f32 = try api.astype(got_arr, .float32);
+        defer api.free(got_f32);
+        try api.evalAll(&.{ ref_f32, got_f32 });
+        const ref_data = try api.data(f32, ref_f32);
+        const got_data = try api.data(f32, got_f32);
+        var sq: f64 = 0.0;
+        for (got_data, ref_data) |g, r| {
+            const diff = @as(f64, g) - @as(f64, r);
+            sq += diff * diff;
+        }
+        const rmse = @sqrt(sq / @as(f64, @floatFromInt(ref_data.len)));
+        if (rmse >= 2.0e-3) {
+            std.debug.print("SIMD16 SWA GQA={d} parity failed: rmse={e:.6}\n", .{ gqa, rmse });
+            return error.TestExpectedApproxEqAbs;
         }
     }
 }

@@ -106,14 +106,13 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 }
 
 /// Hardware-aware grouped cost policy matching `glimmer_drafter.soloCostPriors`.
-/// On G17/NAX, `cliff_rows = 16` isolates the `BM = 16` tile boundary in `nax_kpar_f16_bn32`.
+/// Both G17/NAX (`nax_kpar_f16_bn32`) and non-NAX Metal 3 (`smat_kpar_f16_n16`) share the `BM = 16` tile boundary.
 pub fn costPolicyFor(_: *const Config) group_policy.CostPolicy {
-    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
     const priors: group_policy.CostPriors = .{
         .base_ms = 30.0,
         .row_ms = 0.55,
         .draft_ms = 4.0,
-        .cliff_rows = if (has_g17) 16 else 0,
+        .cliff_rows = 16,
     };
     return .{
         .resident = priors,
@@ -915,7 +914,7 @@ test "glimmer_sched: grouped DFlash-2 row budget, costPolicyFor, slotReadyToDraf
     }
     try testing.expectEqual(@as(usize, 12), draftBudget(12));
 
-    // costPolicyFor isolates BM=16 NAX tile cliff on G17 and disables it on SIMD-only devices.
+    // costPolicyFor isolates BM=16 tile cliff on both G17/NAX and SIMD-only devices.
     var cfg: Config = .{ .model_type = "muse_glimmer" };
     {
         const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
@@ -930,7 +929,7 @@ test "glimmer_sched: grouped DFlash-2 row budget, costPolicyFor, slotReadyToDraf
     {
         const simd = device.withProfile(device.simdOnly());
         defer simd.end();
-        try testing.expectEqual(@as(usize, 0), costPolicyFor(&cfg).resident.cliff_rows);
+        try testing.expectEqual(@as(usize, 16), costPolicyFor(&cfg).resident.cliff_rows);
     }
 
     // groupEligible / slotReadyToDraft gate on open verify frame, room, cache sync, and generator flags.

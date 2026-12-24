@@ -2,6 +2,7 @@
 //! Uses `glimmer_forward_call.zig` C-ABI exclusively so `glimmer.o` never imports `glimmer_dflash2.zig`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const device = @import("sushi_device");
 const trunk = @import("../trunk.zig");
 const sampler = @import("../sampler.zig");
 const drafter_rows = @import("../drafter_rows.zig");
@@ -43,9 +44,23 @@ const topStageBlock = stageBlock;
 
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
-    // M5 Max Muse-Glimmer-1.5-30B-INT4 resident priors: ~30 ms plain decode, flat ~0.08 ms/row verify
-    // inside a single BM=16 NAX tile (1..16 rows), ~4.5 ms DFlash-2 draft pass.
-    return .{ .plain_ms = 30.0, .step_ms = 0.08, .draft_ms = 4.5 };
+    if (device.current().has(.matrix_g17)) {
+        // M5 Max NAX resident priors: ~30 ms plain decode, flat ~0.08 ms/row verify
+        // inside a single BM=16 NAX tile (1..16 rows), ~4.5 ms DFlash-2 draft pass.
+        return .{ .plain_ms = 30.0, .step_ms = 0.08, .draft_ms = 4.5 };
+    }
+    // Metal 3 non-NAX resident priors: flat BM=8 m8_n16 tile (~45 ms for 1..8 rows vs ~75 ms
+    // for 9..16 rows) and ~9.5 ms DFlash-2 draft pass (`lm_head` on <=7 rows in m8_n16).
+    return .{ .plain_ms = 30.3, .step_ms = 0.15, .draft_ms = 9.5 };
+}
+
+/// Hardware-aware solo draft cap: NAX keeps the full `BM=16` tile (`stage_cap = 15`), while
+/// Metal 3 non-NAX stays inside the `BM=8` `m8_n16` tile (`7` drafts = `8` verify rows, avoiding
+/// the +30 ms `BM=8 -> BM=16` compute cliff and cutting `lm_head` to `m8_n16`) unless an explicit
+/// `SUSHI_GLIMMER_DFLASH2_ROWS` diagnostic override is active.
+pub fn soloHardwareDraftCap(stage_cap: u32, has_g17: bool, diag_active: bool) u32 {
+    if (has_g17 or diag_active) return stage_cap;
+    return @min(stage_cap, 7);
 }
 
 /// Adaptive DFlash-2 draft depth from `SoloPolicy.draftLimit()`.
@@ -108,7 +123,7 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
-        const stage_cap: u32 = topStageBlock(xfm);
+        const stage_cap: u32 = soloHardwareDraftCap(topStageBlock(xfm), device.current().has(.matrix_g17), drafterDiag() != .off);
         const bounds = @import("../mtp_depth_bounds.zig").shared().active;
         const cap: u32 = if (bounds.max != 0) @min(stage_cap, bounds.max) else stage_cap;
         const eff_limit: u32 = adaptiveDraftLimit(cap, limit);
@@ -233,6 +248,10 @@ test "glimmer_drafter: exposes block drafter contract, 16-row verify cap, and 20
     try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, null));
     try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, 2));
     try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, null));
+    try std.testing.expectEqual(@as(u32, 15), soloHardwareDraftCap(15, true, false));
+    try std.testing.expectEqual(@as(u32, 7), soloHardwareDraftCap(15, false, false));
+    try std.testing.expectEqual(@as(u32, 15), soloHardwareDraftCap(15, false, true));
+    try std.testing.expectEqual(@as(u32, 4), soloHardwareDraftCap(4, false, false));
 
     // TreeMeta + SoloPolicy.treeRows: resident Glimmer priors (step_ms=0.12) keep all 16 profitable tree nodes!
     var pol = drafter_rows.Policy.initWithPriors(.{}, 15, priors);

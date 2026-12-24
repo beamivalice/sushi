@@ -157,6 +157,16 @@ var k_nax_kpar_i8_bn32: ?api.Kernel = null;
 var k_prefill_w4a8_64x64: ?api.Kernel = null;
 var k_prefill_w4a16_128x64: ?api.Kernel = null;
 var k_smat_w4a16: ?api.Kernel = null;
+var k_smat_kpar_f16_m8_n16: ?api.Kernel = null;
+var k_smat_kpar_f16_m8_n16_shared2: ?api.Kernel = null;
+var k_smat_kpar_f16_m8_n16_shared3: ?api.Kernel = null;
+var k_smat_kpar_f16_m8_n16_shared4: ?api.Kernel = null;
+var k_smat_kpar_f16_m8_n16_swiglu: ?api.Kernel = null;
+var k_smat_kpar_f16_n16: ?api.Kernel = null;
+var k_smat_kpar_f16_n16_shared2: ?api.Kernel = null;
+var k_smat_kpar_f16_n16_shared3: ?api.Kernel = null;
+var k_smat_kpar_f16_n16_shared4: ?api.Kernel = null;
+var k_smat_kpar_f16_n16_swiglu: ?api.Kernel = null;
 var k_embed_gather: ?api.Kernel = null;
 
 fn getKernel(
@@ -884,6 +894,155 @@ fn launchSmatW4A16(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype) !Arr {
     return api.launch1(mk, &.{ x2, w.weight_packed, w.weight_scale, w.weight_offset }, &cfg);
 }
 
+fn launchSmatKparF16(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype) !Arr {
+    const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
+    const gx: c_int = std.math.cast(c_int, ceilDiv(@as(i64, n_c), 16) * 128) orelse return error.ShapeOverflow;
+    const is_m8 = rows <= 8;
+    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), if (is_m8) 8 else 16)) orelse return error.ShapeOverflow;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, gy, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ rows, n_c }, out_dtype);
+    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
+    const mk = if (is_m8)
+        try getKernel(&k_smat_kpar_f16_m8_n16, "sushi_qad_smat_kpar_f16_m8_n16", &.{ "x", "w_pk", "w_sc", "w_off" }, &.{"y"}, "x_shape w_pk_shape")
+    else
+        try getKernel(&k_smat_kpar_f16_n16, "sushi_qad_smat_kpar_f16_n16", &.{ "x", "w_pk", "w_sc", "w_off" }, &.{"y"}, "x_shape w_pk_shape");
+    return api.launch1(mk, &.{ x2, w.weight_packed, w.weight_scale, w.weight_offset }, &cfg);
+}
+
+fn launchSmatKparF16Shared2(x2: Arr, weights: []const Weight, rows: c_int, out_dtype: Dtype) ![2]Arr {
+    const n0: c_int = std.math.cast(c_int, weights[0].n) orelse return error.ShapeOverflow;
+    const n1: c_int = std.math.cast(c_int, weights[1].n) orelse return error.ShapeOverflow;
+    const tgs = ceilDiv(@as(i64, n0), 16) + ceilDiv(@as(i64, n1), 16);
+    const gx: c_int = std.math.cast(c_int, tgs * 128) orelse return error.ShapeOverflow;
+    const is_m8 = rows <= 8;
+    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), if (is_m8) 8 else 16)) orelse return error.ShapeOverflow;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, gy, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ rows, n0 }, out_dtype);
+    try cfg.addOutput(&.{ rows, n1 }, out_dtype);
+    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
+    const mk = if (is_m8)
+        try getKernel(&k_smat_kpar_f16_m8_n16_shared2, "sushi_qad_smat_kpar_f16_m8_n16_shared2", &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off" }, &.{ "y0", "y1" }, "x_shape w0_pk_shape w1_pk_shape")
+    else
+        try getKernel(&k_smat_kpar_f16_n16_shared2, "sushi_qad_smat_kpar_f16_n16_shared2", &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off" }, &.{ "y0", "y1" }, "x_shape w0_pk_shape w1_pk_shape");
+    return api.launch2(mk, &.{
+        x2,
+        weights[0].weight_packed,
+        weights[0].weight_scale,
+        weights[0].weight_offset,
+        weights[1].weight_packed,
+        weights[1].weight_scale,
+        weights[1].weight_offset,
+    }, &cfg);
+}
+
+fn launchSmatKparF16Shared3(x2: Arr, weights: []const Weight, rows: c_int, out_dtype: Dtype) ![3]Arr {
+    const n0: c_int = std.math.cast(c_int, weights[0].n) orelse return error.ShapeOverflow;
+    const n1: c_int = std.math.cast(c_int, weights[1].n) orelse return error.ShapeOverflow;
+    const n2: c_int = std.math.cast(c_int, weights[2].n) orelse return error.ShapeOverflow;
+    const tgs = ceilDiv(@as(i64, n0), 16) + ceilDiv(@as(i64, n1), 16) + ceilDiv(@as(i64, n2), 16);
+    const gx: c_int = std.math.cast(c_int, tgs * 128) orelse return error.ShapeOverflow;
+    const is_m8 = rows <= 8;
+    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), if (is_m8) 8 else 16)) orelse return error.ShapeOverflow;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, gy, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ rows, n0 }, out_dtype);
+    try cfg.addOutput(&.{ rows, n1 }, out_dtype);
+    try cfg.addOutput(&.{ rows, n2 }, out_dtype);
+    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
+    const mk = if (is_m8)
+        try getKernel(&k_smat_kpar_f16_m8_n16_shared3, "sushi_qad_smat_kpar_f16_m8_n16_shared3", &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off", "w2_pk", "w2_sc", "w2_off" }, &.{ "y0", "y1", "y2" }, "x_shape w0_pk_shape w1_pk_shape w2_pk_shape")
+    else
+        try getKernel(&k_smat_kpar_f16_n16_shared3, "sushi_qad_smat_kpar_f16_n16_shared3", &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off", "w2_pk", "w2_sc", "w2_off" }, &.{ "y0", "y1", "y2" }, "x_shape w0_pk_shape w1_pk_shape w2_pk_shape");
+    return api.launch3(mk, &.{
+        x2,
+        weights[0].weight_packed,
+        weights[0].weight_scale,
+        weights[0].weight_offset,
+        weights[1].weight_packed,
+        weights[1].weight_scale,
+        weights[1].weight_offset,
+        weights[2].weight_packed,
+        weights[2].weight_scale,
+        weights[2].weight_offset,
+    }, &cfg);
+}
+
+fn launchSmatKparF16Shared4(x2: Arr, weights: []const Weight, rows: c_int, out_dtype: Dtype) ![4]Arr {
+    const n0: c_int = std.math.cast(c_int, weights[0].n) orelse return error.ShapeOverflow;
+    const n1: c_int = std.math.cast(c_int, weights[1].n) orelse return error.ShapeOverflow;
+    const n2: c_int = std.math.cast(c_int, weights[2].n) orelse return error.ShapeOverflow;
+    const n3: c_int = std.math.cast(c_int, weights[3].n) orelse return error.ShapeOverflow;
+    const tgs = ceilDiv(@as(i64, n0), 16) + ceilDiv(@as(i64, n1), 16) +
+        ceilDiv(@as(i64, n2), 16) + ceilDiv(@as(i64, n3), 16);
+    const gx: c_int = std.math.cast(c_int, tgs * 128) orelse return error.ShapeOverflow;
+    const is_m8 = rows <= 8;
+    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), if (is_m8) 8 else 16)) orelse return error.ShapeOverflow;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, gy, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ rows, n0 }, out_dtype);
+    try cfg.addOutput(&.{ rows, n1 }, out_dtype);
+    try cfg.addOutput(&.{ rows, n2 }, out_dtype);
+    try cfg.addOutput(&.{ rows, n3 }, out_dtype);
+    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
+    const mk = if (is_m8)
+        try getKernel(&k_smat_kpar_f16_m8_n16_shared4, "sushi_qad_smat_kpar_f16_m8_n16_shared4", &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off", "w2_pk", "w2_sc", "w2_off", "w3_pk", "w3_sc", "w3_off" }, &.{ "y0", "y1", "y2", "y3" }, "x_shape w0_pk_shape w1_pk_shape w2_pk_shape w3_pk_shape")
+    else
+        try getKernel(&k_smat_kpar_f16_n16_shared4, "sushi_qad_smat_kpar_f16_n16_shared4", &.{ "x", "w0_pk", "w0_sc", "w0_off", "w1_pk", "w1_sc", "w1_off", "w2_pk", "w2_sc", "w2_off", "w3_pk", "w3_sc", "w3_off" }, &.{ "y0", "y1", "y2", "y3" }, "x_shape w0_pk_shape w1_pk_shape w2_pk_shape w3_pk_shape");
+    var out = [4]Arr{ api.none, api.none, api.none, api.none };
+    try api.launch(mk, &.{
+        x2,
+        weights[0].weight_packed,
+        weights[0].weight_scale,
+        weights[0].weight_offset,
+        weights[1].weight_packed,
+        weights[1].weight_scale,
+        weights[1].weight_offset,
+        weights[2].weight_packed,
+        weights[2].weight_scale,
+        weights[2].weight_offset,
+        weights[3].weight_packed,
+        weights[3].weight_scale,
+        weights[3].weight_offset,
+    }, &cfg, &out);
+    return out;
+}
+
+fn launchSmatKparF16Swiglu(x2: Arr, gate_w: Weight, up_w: Weight, rows: c_int, out_dtype: Dtype) !Arr {
+    const n_c: c_int = std.math.cast(c_int, gate_w.n) orelse return error.ShapeOverflow;
+    const gx: c_int = std.math.cast(c_int, ceilDiv(@as(i64, n_c), 16) * 128) orelse return error.ShapeOverflow;
+    const is_m8 = rows <= 8;
+    const gy: c_int = std.math.cast(c_int, ceilDiv(@as(i64, rows), if (is_m8) 8 else 16)) orelse return error.ShapeOverflow;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ gx, gy, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg.addOutput(&.{ rows, n_c }, out_dtype);
+    try cfg.addTemplate("T", .{ .dtype = api.dtype(x2) });
+    const mk = if (is_m8)
+        try getKernel(&k_smat_kpar_f16_m8_n16_swiglu, "sushi_qad_smat_kpar_f16_m8_n16_swiglu", &.{ "x", "wg_pk", "wg_sc", "wg_off", "wu_pk", "wu_sc", "wu_off" }, &.{"y"}, "x_shape wg_pk_shape")
+    else
+        try getKernel(&k_smat_kpar_f16_n16_swiglu, "sushi_qad_smat_kpar_f16_n16_swiglu", &.{ "x", "wg_pk", "wg_sc", "wg_off", "wu_pk", "wu_sc", "wu_off" }, &.{"y"}, "x_shape wg_pk_shape");
+    return api.launch1(mk, &.{
+        x2,
+        gate_w.weight_packed,
+        gate_w.weight_scale,
+        gate_w.weight_offset,
+        up_w.weight_packed,
+        up_w.weight_scale,
+        up_w.weight_offset,
+    }, &cfg);
+}
+
 fn naxPrefillAvailable() bool {
     return nax_gate.verifyQmmNaxAvailable();
 }
@@ -912,7 +1071,7 @@ pub fn canFuseSwiglu(mode: ActMode, rows: c_int) bool {
     const nax_prefill = naxPrefillAvailable();
     const nax_coop = naxCoopAvailable();
     if (usesW4A8With(mode, rows, nax_prefill, nax_coop)) return false;
-    return rows == 1 or (rows >= 2 and rows <= 32 and nax_coop);
+    return rows >= 1 and rows <= 32;
 }
 
 fn dispatchW4A8Core(qa: QuantizedAct, w: Weight, out_dtype: Dtype, nax_prefill: bool, nax_coop: bool) !Arr {
@@ -929,7 +1088,7 @@ fn dispatchW4A8Core(qa: QuantizedAct, w: Weight, out_dtype: Dtype, nax_prefill: 
 fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax_prefill: bool, nax_coop: bool) !Arr {
     if (rows == 1) return launchGemvM1Nr2(x2, w, 1, out_dtype);
     if (!nax_prefill) {
-        if (rows <= 4) return launchGemvMr4U4(x2, w, rows, out_dtype);
+        if (rows <= 32) return launchSmatKparF16(x2, w, rows, out_dtype);
         return launchSmatW4A16(x2, w, rows, out_dtype);
     }
     if (rows <= 32) {
@@ -937,8 +1096,7 @@ fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax_pref
             if ((rows <= 8 and w.n <= 65536) or (rows <= 16 and w.n <= 8192)) return launchNaxKparF16Bn16(x2, w, rows, out_dtype);
             return launchNaxKparF16(x2, w, rows, out_dtype);
         }
-        if (rows <= 4) return launchGemvMr4U4(x2, w, rows, out_dtype);
-        return launchSmatW4A16(x2, w, rows, out_dtype);
+        return launchSmatKparF16(x2, w, rows, out_dtype);
     }
     return launchPrefillW4A16(x2, w, rows, out_dtype);
 }
@@ -947,7 +1105,7 @@ fn dispatchW4A16Core(x2: Arr, w: Weight, rows: c_int, out_dtype: Dtype, nax_pref
 /// - `M=1`: GEMV (`m1_nr2` / `w4a8_m1_nr4`)
 /// - `M=2..32`: NAX-KPar 4-SG (`f16_bn32` / `i8_bn32`, `BM=16, BN=32, 4 KiB` TG, gated on macOS 26.3+ coop tensors)
 /// - `M>=33` (and `M>=32` on hybrid/w4a8 prefill): NAX prefill (`w4a8_128x64` 4-sub `uint4` swizzled / `w4a16_f16_128x64`)
-/// - M1–M4 non-NAX: `qad_gemv_mr4_u4` (`M=2..4`) / `qad_smat_w4a16` (`M>=5`, `6,144 B` TG SRAM) / `qad_gemv_*`
+/// - M1–M4 non-NAX: `smat_kpar_f16_m8_n16` (`M=2..8`) / `smat_kpar_f16_n16` (`M=9..32`) / double-buffered `smat_w4a16` (`M>32`, `20,480 B` TG) / `gemv_*`
 pub fn matmul(_: Stream, x: Arr, w: Weight, mode: ActMode, out_dtype_opt: ?Dtype) !Arr {
     if (!w.isValid()) return error.InvalidQadWeight;
     const flat = try flattenRows(x, w.k);
@@ -1104,6 +1262,33 @@ pub fn matmulShared(
         return;
     }
 
+    if (!nax_coop and flat.rows >= 2 and flat.rows <= 32) {
+        if (weights.len == 4) {
+            const ys = try launchSmatKparF16Shared4(flat.x2, weights, flat.rows, out_dtype);
+            for (ys, 0..) |y2, i| {
+                const n_c: c_int = std.math.cast(c_int, weights[i].n) orelse return error.ShapeOverflow;
+                outs[i] = try reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
+            }
+            return;
+        }
+        if (weights.len == 3) {
+            const ys = try launchSmatKparF16Shared3(flat.x2, weights, flat.rows, out_dtype);
+            for (ys, 0..) |y2, i| {
+                const n_c: c_int = std.math.cast(c_int, weights[i].n) orelse return error.ShapeOverflow;
+                outs[i] = try reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
+            }
+            return;
+        }
+        if (weights.len == 2) {
+            const ys = try launchSmatKparF16Shared2(flat.x2, weights, flat.rows, out_dtype);
+            for (ys, 0..) |y2, i| {
+                const n_c: c_int = std.math.cast(c_int, weights[i].n) orelse return error.ShapeOverflow;
+                outs[i] = try reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
+            }
+            return;
+        }
+    }
+
     for (weights, 0..) |w, i| {
         const n_c: c_int = std.math.cast(c_int, w.n) orelse return error.ShapeOverflow;
         const y2 = try dispatchW4A16Core(flat.x2, w, flat.rows, out_dtype, nax_prefill, nax_coop);
@@ -1114,7 +1299,8 @@ pub fn matmulShared(
 /// Fused QAD INT4 Gate+Up+SwiGLU (`silu(x @ gate_w^T) * (x @ up_w^T)`):
 /// - `M=1`: `sushi_qad_gemv_m1_nr2_swiglu` (0 B TG, 0 barriers, shares `x` in registers)
 /// - `M=2..32` (NAX): `sushi_qad_nax_kpar_f16_n16_swiglu` (4 KiB TG, <64 GPR, beats spilled bn32_swiglu by 2.2x)
-/// Returns `error.UnsupportedFusedSwiglu` when `!canFuseSwiglu(mode, rows)` (W4A8 / prefill / non-NAX M>=2).
+/// - `M=2..32` (non-NAX Metal 3.2): `sushi_qad_smat_kpar_f16_{m8_,}n16_swiglu` (3/6 KiB TG, 1 barrier total)
+/// Returns `error.UnsupportedFusedSwiglu` when `!canFuseSwiglu(mode, rows)` (W4A8 / prefill).
 pub fn matmulSwiglu(_: Stream, x: Arr, gate_w: Weight, up_w: Weight, mode: ActMode, out_dtype_opt: ?Dtype) !Arr {
     if (!gate_w.isValid() or !up_w.isValid()) return error.InvalidQadWeight;
     if (gate_w.n != up_w.n) return error.InvalidSharedArgs;
@@ -1131,6 +1317,8 @@ pub fn matmulSwiglu(_: Stream, x: Arr, gate_w: Weight, up_w: Weight, mode: ActMo
         try launchGemvM1Nr2Swiglu(flat.x2, gate_w, up_w, 1, out_dtype)
     else if (nax_coop and flat.rows >= 2 and flat.rows <= 32)
         try launchNaxKparF16Bn16Swiglu(flat.x2, gate_w, up_w, flat.rows, out_dtype)
+    else if (flat.rows >= 2 and flat.rows <= 32)
+        try launchSmatKparF16Swiglu(flat.x2, gate_w, up_w, flat.rows, out_dtype)
     else
         return error.UnsupportedFusedSwiglu;
     return reshapeToLeading(y2, flat.xsh[0..flat.ndim], n_c);
@@ -2077,12 +2265,15 @@ test "qad_int4: fused SwiGLU (m1_nr2 + bn16 + bn32) and shared3 (m1_nr2 + bn16 +
             try expectError(error.InvalidSharedArgs, matmulSwiglu(s, act4.arr, wq.w, wk.w, .hybrid, .float32));
         }
 
-        // Non-NAX M>=2 cleanly reports cannot fuse SwiGLU.
+        // Non-NAX M=1..32 fuses SwiGLU via Metal 3.2 smat_kpar_f16_{m8_,}n16_swiglu; M>32 falls back.
         {
             const sc = device.withProfile(device.simdOnly());
             defer sc.end();
             try testing.expect(canFuseSwiglu(.hybrid, 1));
-            try testing.expect(!canFuseSwiglu(.hybrid, 4));
+            try testing.expect(canFuseSwiglu(.hybrid, 4));
+            try testing.expect(canFuseSwiglu(.hybrid, 16));
+            try testing.expect(canFuseSwiglu(.hybrid, 32));
+            try testing.expect(!canFuseSwiglu(.hybrid, 33));
         }
     }
 }
@@ -2146,5 +2337,146 @@ test "qad_int4: prefill_w4a8 cross-group accumulation never overflows fp16 range
     for (got, ref) |gv, rv| {
         try testing.expect(std.math.isFinite(gv));
         try testing.expect(@abs(@as(f64, gv) - rv) <= @max(1.0e-2, @abs(rv) * 1.0e-3));
+    }
+}
+
+test "qad_int4: non-NAX Metal 3.2 kpar_f16 ({m8_,}n16 + shared2/3/4 + swiglu) and db smat_w4a16 parity" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+    const device = @import("sushi_device");
+    const scope = device.withProfile(device.simdOnly());
+    defer scope.end();
+
+    const k: usize = 512;
+    var w0 = try makeSyntheticQadWeight(al, 192, k, 0x8101);
+    defer w0.deinit(al);
+    var w1 = try makeSyntheticQadWeight(al, 37, k, 0x8102);
+    defer w1.deinit(al);
+    var w2 = try makeSyntheticQadWeight(al, 19, k, 0x8103);
+    defer w2.deinit(al);
+    var w3 = try makeSyntheticQadWeight(al, 5, k, 0x8104);
+    defer w3.deinit(al);
+    var w0u = try makeSyntheticQadWeight(al, 192, k, 0x8105);
+    defer w0u.deinit(al);
+    var w2u = try makeSyntheticQadWeight(al, 19, k, 0x8106);
+    defer w2u.deinit(al);
+
+    // 1. Single matmul across M=1,2,4,7,8,9,15,16,17,32,33,65,130, N=192/19, bf16+f16, out=bf16/f16/f32.
+    const ms = [_]usize{ 1, 2, 4, 7, 8, 9, 15, 16, 17, 32, 33, 65, 130 };
+    for (ms) |m| {
+        for ([_]Dtype{ .bfloat16, .float16 }) |in_dt| {
+            const act = try makeSyntheticAct(al, &.{ @intCast(m), @intCast(k) }, in_dt, 0x8200 + m * 7 + @as(u64, @intCast(@backingInt(in_dt))));
+            defer {
+                api.free(act.arr);
+                al.free(act.host);
+            }
+            for ([_]CpuQadWeight{ w0, w2 }) |wt| {
+                const ref = try cpuRefQadFp64(al, act.host, wt, m, false, false);
+                defer al.free(ref);
+                for ([_]Dtype{ .float32, .float16, .bfloat16 }) |out_dt| {
+                    const y = try matmul(s, act.arr, wt.w, .hybrid, out_dt);
+                    defer api.free(y);
+                    try testing.expectEqual(out_dt, api.dtype(y));
+                    const met = try evalMetrics(al, y, ref);
+                    const rmse_lim: f64 = if (out_dt == .bfloat16) 5.0e-3 else 1.5e-3;
+                    const cos_lim: f64 = if (out_dt == .bfloat16) 0.9999 else 0.99999;
+                    try testing.expect(met.rmse < rmse_lim and met.cossim >= cos_lim);
+                }
+            }
+        }
+    }
+
+    // 2. Fused shared2/3/4 and SwiGLU across M=2,4,7,8,9,15,16,17,32 (covers both m8_n16 and n16!).
+    for ([_]usize{ 2, 4, 7, 8, 9, 15, 16, 17, 32 }) |m| {
+        const act = try makeSyntheticAct(al, &.{ @intCast(m), @intCast(k) }, .bfloat16, 0x8300 + m);
+        defer {
+            api.free(act.arr);
+            al.free(act.host);
+        }
+        var o2 = [_]Arr{ api.none, api.none };
+        defer for (o2) |a| api.free(a);
+        try matmulShared(s, act.arr, &.{ w0.w, w2.w }, &o2, .hybrid, .float32);
+        for ([_]struct { out: Arr, wt: CpuQadWeight }{ .{ .out = o2[0], .wt = w0 }, .{ .out = o2[1], .wt = w2 } }) |pair| {
+            const ref = try cpuRefQadFp64(al, act.host, pair.wt, m, false, false);
+            defer al.free(ref);
+            const met = try evalMetrics(al, pair.out, ref);
+            try testing.expect(met.rmse < 5.0e-4 and met.cossim >= 0.999999);
+        }
+
+        var o3 = [_]Arr{ api.none, api.none, api.none };
+        defer for (o3) |a| api.free(a);
+        try matmulShared(s, act.arr, &.{ w0.w, w1.w, w2.w }, &o3, .hybrid, .float32);
+        for ([_]struct { out: Arr, wt: CpuQadWeight }{ .{ .out = o3[0], .wt = w0 }, .{ .out = o3[1], .wt = w1 }, .{ .out = o3[2], .wt = w2 } }) |pair| {
+            const ref = try cpuRefQadFp64(al, act.host, pair.wt, m, false, false);
+            defer al.free(ref);
+            const met = try evalMetrics(al, pair.out, ref);
+            try testing.expect(met.rmse < 5.0e-4 and met.cossim >= 0.999999);
+        }
+
+        var o4 = [_]Arr{ api.none, api.none, api.none, api.none };
+        defer for (o4) |a| api.free(a);
+        try matmulShared(s, act.arr, &.{ w0.w, w1.w, w2.w, w3.w }, &o4, .hybrid, .float32);
+        for ([_]struct { out: Arr, wt: CpuQadWeight }{ .{ .out = o4[0], .wt = w0 }, .{ .out = o4[1], .wt = w1 }, .{ .out = o4[2], .wt = w2 }, .{ .out = o4[3], .wt = w3 } }) |pair| {
+            const ref = try cpuRefQadFp64(al, act.host, pair.wt, m, false, false);
+            defer al.free(ref);
+            const met = try evalMetrics(al, pair.out, ref);
+            try testing.expect(met.rmse < 5.0e-4 and met.cossim >= 0.999999);
+        }
+
+        inline for ([_]struct { g: CpuQadWeight, u: CpuQadWeight }{ .{ .g = w0, .u = w0u }, .{ .g = w2, .u = w2u } }) |pair| {
+            var gu = [_]Arr{ api.none, api.none };
+            defer for (gu) |a| api.free(a);
+            try matmulShared(s, act.arr, &.{ pair.g.w, pair.u.w }, &gu, .hybrid, .float32);
+            const gv = try api.data(f32, gu[0]);
+            const uv = try api.data(f32, gu[1]);
+            const y_sw = try matmulSwiglu(s, act.arr, pair.g.w, pair.u.w, .hybrid, .float32);
+            defer api.free(y_sw);
+            const got = try api.data(f32, y_sw);
+            for (got, gv, uv) |got_v, g_v, u_v| {
+                const ref_v: f32 = (g_v / (1.0 + @exp(-g_v))) * u_v;
+                try testing.expect(@abs(got_v - ref_v) <= 1.0e-3);
+            }
+        }
+    }
+
+    // 3. Exact cancellation (q=7, off=-7, sc=fp16(0.01) -> exact 0.0) and extreme BF16 clamping (no inf/NaN!).
+    {
+        const n_c: usize = 32;
+        const w_pk = try al.alloc(u8, n_c * (k / 2));
+        defer al.free(w_pk);
+        @memset(w_pk, 0x77);
+        const w_sc = try al.alloc(f16, n_c * (k / GROUP_SIZE));
+        defer al.free(w_sc);
+        @memset(w_sc, @as(f16, @floatCast(@as(f32, 0.01))));
+        const w_off = try al.alloc(f16, n_c * (k / GROUP_SIZE));
+        defer al.free(w_off);
+        @memset(w_off, @as(f16, -7.0));
+        var wc = blk: {
+            const pk_a = try api.newData(w_pk.ptr, &.{ @intCast(n_c), @intCast(k / 2) }, .uint8);
+            const sc_a = try api.newData(w_sc.ptr, &.{ @intCast(n_c), @intCast(k / GROUP_SIZE) }, .float16);
+            const off_a = try api.newData(w_off.ptr, &.{ @intCast(n_c), @intCast(k / GROUP_SIZE) }, .float16);
+            break :blk try Weight.init(pk_a, sc_a, off_a);
+        };
+        defer wc.deinit();
+
+        const x_ext_host = try al.alloc(f32, 33 * k);
+        defer al.free(x_ext_host);
+        for (x_ext_host, 0..) |*v, idx| v.* = if ((idx & 1) == 0) 1.0e8 else -1.0e8;
+        const x_ext_f32 = try api.newData(x_ext_host.ptr, &.{ 33, @intCast(k) }, .float32);
+        defer api.free(x_ext_f32);
+        const x_ext_bf = try api.astype(x_ext_f32, .bfloat16);
+        defer api.free(x_ext_bf);
+
+        for ([_]usize{ 4, 16, 33 }) |m| {
+            const xm = try api.slice(x_ext_bf, &.{ 0, 0 }, &.{ @intCast(m), @intCast(k) }, &.{ 1, 1 });
+            defer api.free(xm);
+            const yc = try matmul(s, xm, wc, .hybrid, .float32);
+            defer api.free(yc);
+            for (try api.data(f32, yc)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+            const yw = try matmul(s, xm, w2.w, .hybrid, .float32);
+            defer api.free(yw);
+            for (try api.data(f32, yw)) |v| try testing.expect(std.math.isFinite(v));
+        }
     }
 }

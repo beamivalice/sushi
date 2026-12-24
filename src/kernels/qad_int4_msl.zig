@@ -38,6 +38,29 @@ pub const QAD_COMMON_HEADER: [:0]const u8 =
     \\  return float4(float(b0 & 0xFu), float(b0 >> 4u), float(b1 & 0xFu), float(b1 >> 4u));
     \\}
     \\
+    \\__attribute__((always_inline)) static inline half4 qad_unpack_u4x4_h4(ushort p) {
+    \\  const uchar b0 = uchar(p & 0xFFu);
+    \\  const uchar b1 = uchar(p >> 8u);
+    \\  return half4(half(b0 & 0xFu), half(b0 >> 4u), half(b1 & 0xFu), half(b1 >> 4u));
+    \\}
+    \\
+    \\template <typename T>
+    \\__attribute__((always_inline)) static inline void qad_load8_h4(
+    \\    const device T* ptr, thread half4& lo, thread half4& hi) {
+    \\  const uint4 raw = *(const device uint4*)ptr;
+    \\  if constexpr (is_same_v<T, half>) {
+    \\    lo = as_type<half4>(raw.xy);
+    \\    hi = as_type<half4>(raw.zw);
+    \\  } else {
+    \\    const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
+    \\    const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
+    \\    lo = half4(clamp(float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])),
+    \\                     float4(-65504.0f), float4(65504.0f)));
+    \\    hi = half4(clamp(float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])),
+    \\                     float4(-65504.0f), float4(65504.0f)));
+    \\  }
+    \\}
+    \\
     \\__attribute__((always_inline)) static inline void qad_st4(
     \\    device uint8_t* y, size_t row_off, uint col, uint N, float4 v, int dt) {
     \\  if (((N & 3u) == 0u) && (col + 3u < N)) {
@@ -1540,10 +1563,10 @@ pub const PREFILL_W4A16_F16_128X64_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 8. Non-NAX M1-M4 SIMD Fallback: simdgroup_half8x8 -> float8x8 (BM=64, BN=64, BK=16, 6,144 B TG <= 8 KiB!) ──
+// ── 8. Non-NAX M1-M4 SIMD Fallback: Double-Buffered simdgroup_half8x8 -> float8x8 (BM=64, BN=64, BK=32, 20,480 B TG <= 32 KiB) ──
 
 pub const SMAT_W4A16_SOURCE: [:0]const u8 =
-    \\constexpr uint BM = 64u, BN = 64u, BK = 16u, STRIDE = 24u;
+    \\constexpr uint BM = 64u, BN = 64u, BK = 32u, STRIDE = 40u;
     \\const uint M = uint(x_shape[0]);
     \\const uint K = uint(x_shape[1]);
     \\const uint N = uint(w_pk_shape[0]);
@@ -1553,15 +1576,21 @@ pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\const uint tid = sg * 32u + lane;
     \\const uint sg_m = sg >> 1u;
     \\const uint sg_n = sg & 1u;
-    \\const uint tg_m = threadgroup_position_in_grid.y * BM;
-    \\const uint tg_n = threadgroup_position_in_grid.x * BN;
+    \\const uint SW = (N <= 4096u) ? 12u : ((N <= 8192u) ? 8u : 4u);
+    \\const uint bid = threadgroup_position_in_grid.y * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
+    \\const uint group_id = bid / (SW * threadgroups_per_grid.y);
+    \\const uint first_x = group_id * SW;
+    \\const uint gs_x = min(threadgroups_per_grid.x - first_x, SW);
+    \\const uint in_grp = bid % (SW * threadgroups_per_grid.y);
+    \\const uint tg_n = (first_x + (in_grp % gs_x)) * BN;
+    \\const uint tg_m = (in_grp / gs_x) * BM;
     \\if (tg_m >= M || tg_n >= N) return;
     \\
-    \\// 2 * 64 * 24 * 2 = 6,144 B; epilogue out[8][8][20] = 5,120 B -> total 6,144 B (<= 8,192 B, zero TG_SRAM_CLIFF!)
+    \\// Double-buffered 2 * (64*40*2 + 64*40*2) = 20,480 B (<= 32 KiB Metal 3); epilogue out[8][8][20] = 5,120 B overlaid.
     \\threadgroup union {
     \\  struct {
-    \\    half X[BM][STRIDE];
-    \\    half W[BN][STRIDE];
+    \\    half X[2][BM][STRIDE];
+    \\    half W[2][BN][STRIDE];
     \\  } s;
     \\  float out[8][8][20];
     \\} tg __attribute__((aligned(16)));
@@ -1573,53 +1602,82 @@ pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\    acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\
     \\const uint row_idx = tid >> 2u;
-    \\const uint col_idx = (tid & 3u) * 4u;
+    \\const uint col_idx = (tid & 3u) * 8u;
     \\const uint gm = tg_m + row_idx;
     \\const bool valid_m = gm < M;
     \\const uint wn = min(tg_n + row_idx, N - 1u);
-    \\const device ushort* w_src = (const device ushort*)(w_pk + (size_t)wn * (K >> 1u)) + (tid & 3u);
+    \\const device uint* w_src = (const device uint*)(w_pk + (size_t)wn * (K >> 1u)) + (tid & 3u);
     \\const device half* sc_src = w_sc + (size_t)wn * KG;
     \\const device half* off_src = w_off + (size_t)wn * KG;
     \\
-    \\for (uint g = 0u; g < KG; ++g) {
-    \\  const float sf = float(sc_src[g]);
-    \\  const float of = float(off_src[g]);
-    \\  const uint g_k = g * 256u;
-    \\  const uint g_u16 = g * 64u;
-    \\  #pragma clang loop unroll(disable)
-    \\  for (uint sub = 0u; sub < 16u; ++sub) {
-    \\    const uint k_off = g_k + sub * BK;
-    \\    half4 xh = half4(0.0h);
-    \\    if (valid_m) {
-    \\      if constexpr (is_same_v<T, half>) {
-    \\        xh = *(const device half4*)(x + (size_t)gm * K + k_off + col_idx);
-    \\      } else {
-    \\        const vec<T, 4> xv = *(const device vec<T, 4>*)(x + (size_t)gm * K + k_off + col_idx);
-    \\        const float4 xf = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
-    \\        xh = half4(clamp(xf, float4(-65504.0f), float4(65504.0f)));
-    \\      }
-    \\    }
-    \\    *(threadgroup half4*)(&tg.s.X[row_idx][col_idx]) = xh;
-    \\    const ushort pk = w_src[g_u16 + sub * 4u];
-    \\    *(threadgroup half4*)(&tg.s.W[row_idx][col_idx]) = half4((qad_unpack_u4x4_f4(pk) + float4(of)) * sf);
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint kk = 0u; kk < BK; kk += 8u) {
-    \\      simdgroup_half8x8 a[2], bm[4];
-    \\      simdgroup_load(a[0], &tg.s.X[sg_m * 16u + 0u][kk], STRIDE);
-    \\      simdgroup_load(a[1], &tg.s.X[sg_m * 16u + 8u][kk], STRIDE);
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint in = 0u; in < 4u; ++in)
-    \\        simdgroup_load(bm[in], &tg.s.W[sg_n * 32u + in * 8u][kk], STRIDE, ulong2(0, 0), true);
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint im = 0u; im < 2u; ++im)
-    \\        for (uint in = 0u; in < 4u; ++in)
-    \\          simdgroup_multiply_accumulate(acc[im][in], a[im], bm[in], acc[im][in]);
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\// Prologue load into slot 0
+    \\{
+    \\  const half sf0 = sc_src[0];
+    \\  const half of0 = off_src[0];
+    \\  threadgroup half4* xd = (threadgroup half4*)(&tg.s.X[0][row_idx][col_idx]);
+    \\  if (valid_m) {
+    \\    half4 x0, x1;
+    \\    qad_load8_h4<T>(x + (size_t)gm * K + col_idx, x0, x1);
+    \\    xd[0] = x0;
+    \\    xd[1] = x1;
+    \\  } else {
+    \\    xd[0] = half4(0.0h);
+    \\    xd[1] = half4(0.0h);
     \\  }
+    \\  const uint pk = w_src[0];
+    \\  threadgroup half4* wd = (threadgroup half4*)(&tg.s.W[0][row_idx][col_idx]);
+    \\  wd[0] = (qad_unpack_u4x4_h4(ushort(pk & 0xFFFFu)) + of0) * sf0;
+    \\  wd[1] = (qad_unpack_u4x4_h4(ushort(pk >> 16u)) + of0) * sf0;
     \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\const uint total_subs = KG * 8u;
+    \\half sf = sc_src[0];
+    \\half of = off_src[0];
+    \\#pragma clang loop unroll(disable)
+    \\for (uint t = 0u; t < total_subs; ++t) {
+    \\  const uint cur = t & 1u;
+    \\  const uint nxt = cur ^ 1u;
+    \\  const bool has_next = (t + 1u) < total_subs;
+    \\  if (has_next) {
+    \\    const uint nt = t + 1u;
+    \\    if ((nt & 7u) == 0u) {
+    \\      const uint ng = nt >> 3u;
+    \\      sf = sc_src[ng];
+    \\      of = off_src[ng];
+    \\    }
+    \\    const uint k_off = nt * BK + col_idx;
+    \\    threadgroup half4* xd = (threadgroup half4*)(&tg.s.X[nxt][row_idx][col_idx]);
+    \\    if (valid_m) {
+    \\      half4 x0, x1;
+    \\      qad_load8_h4<T>(x + (size_t)gm * K + k_off, x0, x1);
+    \\      xd[0] = x0;
+    \\      xd[1] = x1;
+    \\    } else {
+    \\      xd[0] = half4(0.0h);
+    \\      xd[1] = half4(0.0h);
+    \\    }
+    \\    const uint pk = w_src[nt * 4u];
+    \\    threadgroup half4* wd = (threadgroup half4*)(&tg.s.W[nxt][row_idx][col_idx]);
+    \\    wd[0] = (qad_unpack_u4x4_h4(ushort(pk & 0xFFFFu)) + of) * sf;
+    \\    wd[1] = (qad_unpack_u4x4_h4(ushort(pk >> 16u)) + of) * sf;
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint kk = 0u; kk < BK; kk += 8u) {
+    \\    simdgroup_half8x8 a[2], bm[4];
+    \\    simdgroup_load(a[0], &tg.s.X[cur][sg_m * 16u + 0u][kk], STRIDE);
+    \\    simdgroup_load(a[1], &tg.s.X[cur][sg_m * 16u + 8u][kk], STRIDE);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint in = 0u; in < 4u; ++in)
+    \\      simdgroup_load(bm[in], &tg.s.W[cur][sg_n * 32u + in * 8u][kk], STRIDE, ulong2(0, 0), true);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint im = 0u; im < 2u; ++im)
+    \\      for (uint in = 0u; in < 4u; ++in)
+    \\        simdgroup_multiply_accumulate(acc[im][in], a[im], bm[in], acc[im][in]);
+    \\  }
+    \\  if (has_next) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\threadgroup float* sg_buf = &tg.out[sg][0][0];
     \\const uint lane_r = lane >> 4u;
@@ -1640,6 +1698,703 @@ pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\      }
     \\    }
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+;
+
+// ── 8b. Non-NAX M1-M4 K-Parallel Skinny-M (M = 2..32): Register-direct simdgroup_half8x8 -> float8x8 ──
+// Zero TG staging for X/W, K_perm(t, i) = t*8 + i -> coalesced uint4 X + uint2 W (128 B/group across 4 SGs),
+// exact (half4(q) + off) * sc dequant, and 1 single threadgroup_barrier at the very end!
+
+const SMAT_KPAR_F16_M8_N16_BODY: [:0]const u8 =
+    \\const uint m_live = min(8u, M - m0);
+    \\const uint last_m = M - 1u;
+    \\const uint row_i = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+    \\const uint col_j = ((lane >> 1u) & 4u) + 2u * (lane & 1u);
+    \\const uint xm0a = min(m0 + col_j, last_m);
+    \\const uint xm0b = min(m0 + col_j + 1u, last_m);
+    \\const size_t k_half = K >> 1u;
+    \\const uint sn0 = min(n0 + row_i, N - 1u);
+    \\const uint sn1 = min(n0 + 8u + row_i, N - 1u);
+    \\const device uint8_t* wp0 = w_pk + (size_t)sn0 * k_half + col_j * 4u;
+    \\const device uint8_t* wp1 = w_pk + (size_t)sn1 * k_half + col_j * 4u;
+    \\const device half* sc0 = w_sc + (size_t)sn0 * KG;
+    \\const device half* sc1 = w_sc + (size_t)sn1 * KG;
+    \\const device half* of0 = w_off + (size_t)sn0 * KG;
+    \\const device half* of1 = w_off + (size_t)sn1 * KG;
+    \\const device T* xa0 = x + (size_t)xm0a * K + row_i * 8u;
+    \\const device T* xb0 = x + (size_t)xm0b * K + row_i * 8u;
+    \\
+    \\simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\#pragma clang loop unroll(disable)
+    \\for (uint g = 0u; g < KG; ++g) {
+    \\  const uint k_off = g * 256u + sg * 64u;
+    \\  const uint b_off = g * 128u + sg * 32u;
+    \\  half4 a0l, a0h, b0l, b0h;
+    \\  qad_load8_h4<T>(xa0 + k_off, a0l, a0h);
+    \\  qad_load8_h4<T>(xb0 + k_off, b0l, b0h);
+    \\  const uint2 pk0 = *(const device uint2*)(wp0 + b_off);
+    \\  const uint2 pk1 = *(const device uint2*)(wp1 + b_off);
+    \\  const half s0 = sc0[g], o0 = of0[g], s1 = sc1[g], o1 = of1[g];
+    \\  {
+    \\    const half4 ql0 = (qad_unpack_u4x4_h4(ushort(pk0.x & 0xFFFFu)) + o0) * s0;
+    \\    const half4 ql1 = (qad_unpack_u4x4_h4(ushort(pk0.x >> 16u)) + o0) * s0;
+    \\    const half4 qh0 = (qad_unpack_u4x4_h4(ushort(pk0.y & 0xFFFFu)) + o0) * s0;
+    \\    const half4 qh1 = (qad_unpack_u4x4_h4(ushort(pk0.y >> 16u)) + o0) * s0;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am;
+    \\      wm.thread_elements()[0] = ql0[i]; wm.thread_elements()[1] = qh0[i];
+    \\      am.thread_elements()[0] = a0l[i]; am.thread_elements()[1] = b0l[i];
+    \\      simdgroup_multiply_accumulate(a0, wm, am, a0);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am;
+    \\      wm.thread_elements()[0] = ql1[i]; wm.thread_elements()[1] = qh1[i];
+    \\      am.thread_elements()[0] = a0h[i]; am.thread_elements()[1] = b0h[i];
+    \\      simdgroup_multiply_accumulate(a0, wm, am, a0);
+    \\    }
+    \\  }
+    \\  {
+    \\    const half4 ql0 = (qad_unpack_u4x4_h4(ushort(pk1.x & 0xFFFFu)) + o1) * s1;
+    \\    const half4 ql1 = (qad_unpack_u4x4_h4(ushort(pk1.x >> 16u)) + o1) * s1;
+    \\    const half4 qh0 = (qad_unpack_u4x4_h4(ushort(pk1.y & 0xFFFFu)) + o1) * s1;
+    \\    const half4 qh1 = (qad_unpack_u4x4_h4(ushort(pk1.y >> 16u)) + o1) * s1;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am;
+    \\      wm.thread_elements()[0] = ql0[i]; wm.thread_elements()[1] = qh0[i];
+    \\      am.thread_elements()[0] = a0l[i]; am.thread_elements()[1] = b0l[i];
+    \\      simdgroup_multiply_accumulate(a1, wm, am, a1);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am;
+    \\      wm.thread_elements()[0] = ql1[i]; wm.thread_elements()[1] = qh1[i];
+    \\      am.thread_elements()[0] = a0h[i]; am.thread_elements()[1] = b0h[i];
+    \\      simdgroup_multiply_accumulate(a1, wm, am, a1);
+    \\    }
+    \\  }
+    \\}
+    \\if (sg > 0u) {
+    \\  const uint base = (sg - 1u) * 64u + lane;
+    \\  red[base +  0u] = float2(a0.thread_elements()[0], a0.thread_elements()[1]);
+    \\  red[base + 32u] = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  float2 s0 = float2(a0.thread_elements()[0], a0.thread_elements()[1]);
+    \\  float2 s1 = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint k = 0u; k < 3u; ++k) {
+    \\    s0 += red[k * 64u + lane];
+    \\    s1 += red[k * 64u + 32u + lane];
+    \\  }
+    \\  const size_t o0_off = (size_t)(m0 + col_j) * N;
+    \\  const size_t o1_off = (size_t)(m0 + col_j + 1u) * N;
+    \\  const uint c0 = n0 + row_i;
+    \\  const uint c1 = n0 + 8u + row_i;
+    \\  if (c0 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y_out, o0_off + c0, s0.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y_out, o1_off + c0, s0.y, OT_DT);
+    \\  }
+    \\  if (c1 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y_out, o0_off + c1, s1.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y_out, o1_off + c1, s1.y, OT_DT);
+    \\  }
+    \\}
+;
+
+const SMAT_KPAR_F16_N16_BODY: [:0]const u8 =
+    \\const uint m_live = min(16u, M - m0);
+    \\const uint last_m = M - 1u;
+    \\const uint row_i = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+    \\const uint col_j = ((lane >> 1u) & 4u) + 2u * (lane & 1u);
+    \\const uint xm0a = min(m0 + col_j, last_m);
+    \\const uint xm0b = min(m0 + col_j + 1u, last_m);
+    \\const uint xm1a = min(m0 + 8u + col_j, last_m);
+    \\const uint xm1b = min(m0 + 8u + col_j + 1u, last_m);
+    \\const size_t k_half = K >> 1u;
+    \\const uint sn0 = min(n0 + row_i, N - 1u);
+    \\const uint sn1 = min(n0 + 8u + row_i, N - 1u);
+    \\const device uint8_t* wp0 = w_pk + (size_t)sn0 * k_half + col_j * 4u;
+    \\const device uint8_t* wp1 = w_pk + (size_t)sn1 * k_half + col_j * 4u;
+    \\const device half* sc0 = w_sc + (size_t)sn0 * KG;
+    \\const device half* sc1 = w_sc + (size_t)sn1 * KG;
+    \\const device half* of0 = w_off + (size_t)sn0 * KG;
+    \\const device half* of1 = w_off + (size_t)sn1 * KG;
+    \\const device T* xa0 = x + (size_t)xm0a * K + row_i * 8u;
+    \\const device T* xb0 = x + (size_t)xm0b * K + row_i * 8u;
+    \\const device T* xa1 = x + (size_t)xm1a * K + row_i * 8u;
+    \\const device T* xb1 = x + (size_t)xm1b * K + row_i * 8u;
+    \\
+    \\simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\#pragma clang loop unroll(disable)
+    \\for (uint g = 0u; g < KG; ++g) {
+    \\  const uint k_off = g * 256u + sg * 64u;
+    \\  const uint b_off = g * 128u + sg * 32u;
+    \\  half4 a0l, a0h, b0l, b0h, a1l, a1h, b1l, b1h;
+    \\  qad_load8_h4<T>(xa0 + k_off, a0l, a0h);
+    \\  qad_load8_h4<T>(xb0 + k_off, b0l, b0h);
+    \\  qad_load8_h4<T>(xa1 + k_off, a1l, a1h);
+    \\  qad_load8_h4<T>(xb1 + k_off, b1l, b1h);
+    \\  const uint2 pk0 = *(const device uint2*)(wp0 + b_off);
+    \\  const uint2 pk1 = *(const device uint2*)(wp1 + b_off);
+    \\  const half s0 = sc0[g], o0 = of0[g], s1 = sc1[g], o1 = of1[g];
+    \\  {
+    \\    const half4 ql0 = (qad_unpack_u4x4_h4(ushort(pk0.x & 0xFFFFu)) + o0) * s0;
+    \\    const half4 ql1 = (qad_unpack_u4x4_h4(ushort(pk0.x >> 16u)) + o0) * s0;
+    \\    const half4 qh0 = (qad_unpack_u4x4_h4(ushort(pk0.y & 0xFFFFu)) + o0) * s0;
+    \\    const half4 qh1 = (qad_unpack_u4x4_h4(ushort(pk0.y >> 16u)) + o0) * s0;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am0, am1;
+    \\      wm.thread_elements()[0] = ql0[i]; wm.thread_elements()[1] = qh0[i];
+    \\      am0.thread_elements()[0] = a0l[i]; am0.thread_elements()[1] = b0l[i];
+    \\      am1.thread_elements()[0] = a1l[i]; am1.thread_elements()[1] = b1l[i];
+    \\      simdgroup_multiply_accumulate(a00, wm, am0, a00);
+    \\      simdgroup_multiply_accumulate(a01, wm, am1, a01);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am0, am1;
+    \\      wm.thread_elements()[0] = ql1[i]; wm.thread_elements()[1] = qh1[i];
+    \\      am0.thread_elements()[0] = a0h[i]; am0.thread_elements()[1] = b0h[i];
+    \\      am1.thread_elements()[0] = a1h[i]; am1.thread_elements()[1] = b1h[i];
+    \\      simdgroup_multiply_accumulate(a00, wm, am0, a00);
+    \\      simdgroup_multiply_accumulate(a01, wm, am1, a01);
+    \\    }
+    \\  }
+    \\  {
+    \\    const half4 ql0 = (qad_unpack_u4x4_h4(ushort(pk1.x & 0xFFFFu)) + o1) * s1;
+    \\    const half4 ql1 = (qad_unpack_u4x4_h4(ushort(pk1.x >> 16u)) + o1) * s1;
+    \\    const half4 qh0 = (qad_unpack_u4x4_h4(ushort(pk1.y & 0xFFFFu)) + o1) * s1;
+    \\    const half4 qh1 = (qad_unpack_u4x4_h4(ushort(pk1.y >> 16u)) + o1) * s1;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am0, am1;
+    \\      wm.thread_elements()[0] = ql0[i]; wm.thread_elements()[1] = qh0[i];
+    \\      am0.thread_elements()[0] = a0l[i]; am0.thread_elements()[1] = b0l[i];
+    \\      am1.thread_elements()[0] = a1l[i]; am1.thread_elements()[1] = b1l[i];
+    \\      simdgroup_multiply_accumulate(a10, wm, am0, a10);
+    \\      simdgroup_multiply_accumulate(a11, wm, am1, a11);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      simdgroup_half8x8 wm, am0, am1;
+    \\      wm.thread_elements()[0] = ql1[i]; wm.thread_elements()[1] = qh1[i];
+    \\      am0.thread_elements()[0] = a0h[i]; am0.thread_elements()[1] = b0h[i];
+    \\      am1.thread_elements()[0] = a1h[i]; am1.thread_elements()[1] = b1h[i];
+    \\      simdgroup_multiply_accumulate(a10, wm, am0, a10);
+    \\      simdgroup_multiply_accumulate(a11, wm, am1, a11);
+    \\    }
+    \\  }
+    \\}
+    \\if (sg > 0u) {
+    \\  const uint base = (sg - 1u) * 128u + lane;
+    \\  red[base +  0u] = float2(a00.thread_elements()[0], a00.thread_elements()[1]);
+    \\  red[base + 32u] = float2(a01.thread_elements()[0], a01.thread_elements()[1]);
+    \\  red[base + 64u] = float2(a10.thread_elements()[0], a10.thread_elements()[1]);
+    \\  red[base + 96u] = float2(a11.thread_elements()[0], a11.thread_elements()[1]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  float2 s00 = float2(a00.thread_elements()[0], a00.thread_elements()[1]);
+    \\  float2 s01 = float2(a01.thread_elements()[0], a01.thread_elements()[1]);
+    \\  float2 s10 = float2(a10.thread_elements()[0], a10.thread_elements()[1]);
+    \\  float2 s11 = float2(a11.thread_elements()[0], a11.thread_elements()[1]);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint k = 0u; k < 3u; ++k) {
+    \\    const uint base = k * 128u + lane;
+    \\    s00 += red[base +  0u]; s01 += red[base + 32u];
+    \\    s10 += red[base + 64u]; s11 += red[base + 96u];
+    \\  }
+    \\  const size_t o0_off = (size_t)(m0 + col_j) * N;
+    \\  const size_t o1_off = (size_t)(m0 + col_j + 1u) * N;
+    \\  const size_t o2_off = (size_t)(m0 + 8u + col_j) * N;
+    \\  const size_t o3_off = (size_t)(m0 + 8u + col_j + 1u) * N;
+    \\  const uint c0 = n0 + row_i;
+    \\  const uint c1 = n0 + 8u + row_i;
+    \\  if (c0 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y_out, o0_off + c0, s00.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y_out, o1_off + c0, s00.y, OT_DT);
+    \\    if (8u + col_j < m_live) sushi_fc_st(y_out, o2_off + c0, s01.x, OT_DT);
+    \\    if (8u + col_j + 1u < m_live) sushi_fc_st(y_out, o3_off + c0, s01.y, OT_DT);
+    \\  }
+    \\  if (c1 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y_out, o0_off + c1, s10.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y_out, o1_off + c1, s10.y, OT_DT);
+    \\    if (8u + col_j < m_live) sushi_fc_st(y_out, o2_off + c1, s11.x, OT_DT);
+    \\    if (8u + col_j + 1u < m_live) sushi_fc_st(y_out, o3_off + c1, s11.y, OT_DT);
+    \\  }
+    \\}
+;
+
+pub const SMAT_KPAR_F16_M8_N16_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[192];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_pk_shape[0]);
+    \\const uint KG = K >> 8u;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = threadgroup_position_in_grid.x * 16u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 8u;
+    \\if (n0 >= N || m0 >= M) return;
+    \\device uint8_t* y_out = y;
+    \\
+++ SMAT_KPAR_F16_M8_N16_BODY;
+
+pub const SMAT_KPAR_F16_M8_N16_SHARED2_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[192];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 8u;
+    \\if (m0 >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 15u) >> 4u;
+    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg1) return;
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0) { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else           { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 16u;
+    \\if (n0 >= N) return;
+    \\
+++ SMAT_KPAR_F16_M8_N16_BODY;
+
+pub const SMAT_KPAR_F16_M8_N16_SHARED3_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[192];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 8u;
+    \\if (m0 >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint n2_a = uint(w2_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 15u) >> 4u;
+    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
+    \\const uint tg2 = tg1 + ((n2_a + 15u) >> 4u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg2) return;
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0)      { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else if (tgx < tg1) { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\else                { w_pk = w2_pk; w_sc = w2_sc; w_off = w2_off; y_out = y2; N = n2_a; local_tgx = tgx - tg1; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 16u;
+    \\if (n0 >= N) return;
+    \\
+++ SMAT_KPAR_F16_M8_N16_BODY;
+
+pub const SMAT_KPAR_F16_M8_N16_SHARED4_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[192];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 8u;
+    \\if (m0 >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint n2_a = uint(w2_pk_shape[0]);
+    \\const uint n3_a = uint(w3_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 15u) >> 4u;
+    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
+    \\const uint tg2 = tg1 + ((n2_a + 15u) >> 4u);
+    \\const uint tg3 = tg2 + ((n3_a + 15u) >> 4u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg3) return;
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0)      { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else if (tgx < tg1) { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\else if (tgx < tg2) { w_pk = w2_pk; w_sc = w2_sc; w_off = w2_off; y_out = y2; N = n2_a; local_tgx = tgx - tg1; }
+    \\else                { w_pk = w3_pk; w_sc = w3_sc; w_off = w3_off; y_out = y3; N = n3_a; local_tgx = tgx - tg2; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 16u;
+    \\if (n0 >= N) return;
+    \\
+++ SMAT_KPAR_F16_M8_N16_BODY;
+
+pub const SMAT_KPAR_F16_M8_N16_SWIGLU_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[384];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(wg_pk_shape[0]);
+    \\const uint KG = K >> 8u;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = threadgroup_position_in_grid.x * 16u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 8u;
+    \\if (n0 >= N || m0 >= M) return;
+    \\const uint m_live = min(8u, M - m0);
+    \\const uint last_m = M - 1u;
+    \\const uint row_i = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+    \\const uint col_j = ((lane >> 1u) & 4u) + 2u * (lane & 1u);
+    \\const uint xm0a = min(m0 + col_j, last_m);
+    \\const uint xm0b = min(m0 + col_j + 1u, last_m);
+    \\const size_t k_half = K >> 1u;
+    \\const uint sn0 = min(n0 + row_i, N - 1u);
+    \\const uint sn1 = min(n0 + 8u + row_i, N - 1u);
+    \\const device uint8_t* gwp0 = wg_pk + (size_t)sn0 * k_half + col_j * 4u;
+    \\const device uint8_t* gwp1 = wg_pk + (size_t)sn1 * k_half + col_j * 4u;
+    \\const device uint8_t* uwp0 = wu_pk + (size_t)sn0 * k_half + col_j * 4u;
+    \\const device uint8_t* uwp1 = wu_pk + (size_t)sn1 * k_half + col_j * 4u;
+    \\const device half* gsc0 = wg_sc + (size_t)sn0 * KG;
+    \\const device half* gsc1 = wg_sc + (size_t)sn1 * KG;
+    \\const device half* gof0 = wg_off + (size_t)sn0 * KG;
+    \\const device half* gof1 = wg_off + (size_t)sn1 * KG;
+    \\const device half* usc0 = wu_sc + (size_t)sn0 * KG;
+    \\const device half* usc1 = wu_sc + (size_t)sn1 * KG;
+    \\const device half* uof0 = wu_off + (size_t)sn0 * KG;
+    \\const device half* uof1 = wu_off + (size_t)sn1 * KG;
+    \\const device T* xa0 = x + (size_t)xm0a * K + row_i * 8u;
+    \\const device T* xb0 = x + (size_t)xm0b * K + row_i * 8u;
+    \\
+    \\simdgroup_float8x8 g0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 g1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 u0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 u1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\#pragma clang loop unroll(disable)
+    \\for (uint g = 0u; g < KG; ++g) {
+    \\  const uint k_off = g * 256u + sg * 64u;
+    \\  const uint b_off = g * 128u + sg * 32u;
+    \\  half4 a0l, a0h, b0l, b0h;
+    \\  qad_load8_h4<T>(xa0 + k_off, a0l, a0h);
+    \\  qad_load8_h4<T>(xb0 + k_off, b0l, b0h);
+    \\  const uint2 gp0 = *(const device uint2*)(gwp0 + b_off);
+    \\  const uint2 gp1 = *(const device uint2*)(gwp1 + b_off);
+    \\  const uint2 up0 = *(const device uint2*)(uwp0 + b_off);
+    \\  const uint2 up1 = *(const device uint2*)(uwp1 + b_off);
+    \\  #define QAD_M8_STEP(PK, SC, OF, ACC) do { \
+    \\    const half _s = (SC), _o = (OF); \
+    \\    const half4 ql0 = (qad_unpack_u4x4_h4(ushort((PK).x & 0xFFFFu)) + _o) * _s; \
+    \\    const half4 ql1 = (qad_unpack_u4x4_h4(ushort((PK).x >> 16u)) + _o) * _s; \
+    \\    const half4 qh0 = (qad_unpack_u4x4_h4(ushort((PK).y & 0xFFFFu)) + _o) * _s; \
+    \\    const half4 qh1 = (qad_unpack_u4x4_h4(ushort((PK).y >> 16u)) + _o) * _s; \
+    \\    for (uint i = 0u; i < 4u; ++i) { \
+    \\      simdgroup_half8x8 wm, am; \
+    \\      wm.thread_elements()[0] = ql0[i]; wm.thread_elements()[1] = qh0[i]; \
+    \\      am.thread_elements()[0] = a0l[i]; am.thread_elements()[1] = b0l[i]; \
+    \\      simdgroup_multiply_accumulate((ACC), wm, am, (ACC)); \
+    \\    } \
+    \\    for (uint i = 0u; i < 4u; ++i) { \
+    \\      simdgroup_half8x8 wm, am; \
+    \\      wm.thread_elements()[0] = ql1[i]; wm.thread_elements()[1] = qh1[i]; \
+    \\      am.thread_elements()[0] = a0h[i]; am.thread_elements()[1] = b0h[i]; \
+    \\      simdgroup_multiply_accumulate((ACC), wm, am, (ACC)); \
+    \\    } \
+    \\  } while (0)
+    \\  QAD_M8_STEP(gp0, gsc0[g], gof0[g], g0);
+    \\  QAD_M8_STEP(up0, usc0[g], uof0[g], u0);
+    \\  QAD_M8_STEP(gp1, gsc1[g], gof1[g], g1);
+    \\  QAD_M8_STEP(up1, usc1[g], uof1[g], u1);
+    \\  #undef QAD_M8_STEP
+    \\}
+    \\if (sg > 0u) {
+    \\  const uint base = (sg - 1u) * 128u + lane;
+    \\  red[base +  0u] = float2(g0.thread_elements()[0], g0.thread_elements()[1]);
+    \\  red[base + 32u] = float2(g1.thread_elements()[0], g1.thread_elements()[1]);
+    \\  red[base + 64u] = float2(u0.thread_elements()[0], u0.thread_elements()[1]);
+    \\  red[base + 96u] = float2(u1.thread_elements()[0], u1.thread_elements()[1]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  float2 sg0 = float2(g0.thread_elements()[0], g0.thread_elements()[1]);
+    \\  float2 sg1 = float2(g1.thread_elements()[0], g1.thread_elements()[1]);
+    \\  float2 su0 = float2(u0.thread_elements()[0], u0.thread_elements()[1]);
+    \\  float2 su1 = float2(u1.thread_elements()[0], u1.thread_elements()[1]);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint k = 0u; k < 3u; ++k) {
+    \\    const uint base = k * 128u + lane;
+    \\    sg0 += red[base +  0u]; sg1 += red[base + 32u];
+    \\    su0 += red[base + 64u]; su1 += red[base + 96u];
+    \\  }
+    \\  const float2 o0 = (sg0 / (1.0f + precise::exp(-sg0))) * su0;
+    \\  const float2 o1 = (sg1 / (1.0f + precise::exp(-sg1))) * su1;
+    \\  const size_t o0_off = (size_t)(m0 + col_j) * N;
+    \\  const size_t o1_off = (size_t)(m0 + col_j + 1u) * N;
+    \\  const uint c0 = n0 + row_i;
+    \\  const uint c1 = n0 + 8u + row_i;
+    \\  if (c0 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y, o0_off + c0, o0.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y, o1_off + c0, o0.y, OT_DT);
+    \\  }
+    \\  if (c1 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y, o0_off + c1, o1.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y, o1_off + c1, o1.y, OT_DT);
+    \\  }
+    \\}
+;
+
+pub const SMAT_KPAR_F16_N16_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[384];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_pk_shape[0]);
+    \\const uint KG = K >> 8u;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = threadgroup_position_in_grid.x * 16u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (n0 >= N || m0 >= M) return;
+    \\device uint8_t* y_out = y;
+    \\
+++ SMAT_KPAR_F16_N16_BODY;
+
+pub const SMAT_KPAR_F16_N16_SHARED2_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[384];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (m0 >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 15u) >> 4u;
+    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg1) return;
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0) { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else           { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 16u;
+    \\if (n0 >= N) return;
+    \\
+++ SMAT_KPAR_F16_N16_BODY;
+
+pub const SMAT_KPAR_F16_N16_SHARED3_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[384];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (m0 >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint n2_a = uint(w2_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 15u) >> 4u;
+    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
+    \\const uint tg2 = tg1 + ((n2_a + 15u) >> 4u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg2) return;
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0)      { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else if (tgx < tg1) { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\else                { w_pk = w2_pk; w_sc = w2_sc; w_off = w2_off; y_out = y2; N = n2_a; local_tgx = tgx - tg1; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 16u;
+    \\if (n0 >= N) return;
+    \\
+++ SMAT_KPAR_F16_N16_BODY;
+
+pub const SMAT_KPAR_F16_N16_SHARED4_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[384];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (m0 >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint n2_a = uint(w2_pk_shape[0]);
+    \\const uint n3_a = uint(w3_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 15u) >> 4u;
+    \\const uint tg1 = tg0 + ((n1_a + 15u) >> 4u);
+    \\const uint tg2 = tg1 + ((n2_a + 15u) >> 4u);
+    \\const uint tg3 = tg2 + ((n3_a + 15u) >> 4u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg3) return;
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0)      { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else if (tgx < tg1) { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\else if (tgx < tg2) { w_pk = w2_pk; w_sc = w2_sc; w_off = w2_off; y_out = y2; N = n2_a; local_tgx = tgx - tg1; }
+    \\else                { w_pk = w3_pk; w_sc = w3_sc; w_off = w3_off; y_out = y3; N = n3_a; local_tgx = tgx - tg2; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 16u;
+    \\if (n0 >= N) return;
+    \\
+++ SMAT_KPAR_F16_N16_BODY;
+
+pub const SMAT_KPAR_F16_N16_SWIGLU_SOURCE: [:0]const u8 =
+    \\threadgroup float2 red[768];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(wg_pk_shape[0]);
+    \\const uint KG = K >> 8u;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = threadgroup_position_in_grid.x * 16u;
+    \\const uint m0 = threadgroup_position_in_grid.y * 16u;
+    \\if (n0 >= N || m0 >= M) return;
+    \\const uint m_live = min(16u, M - m0);
+    \\const uint last_m = M - 1u;
+    \\const uint row_i = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+    \\const uint col_j = ((lane >> 1u) & 4u) + 2u * (lane & 1u);
+    \\const uint xm0a = min(m0 + col_j, last_m);
+    \\const uint xm0b = min(m0 + col_j + 1u, last_m);
+    \\const uint xm1a = min(m0 + 8u + col_j, last_m);
+    \\const uint xm1b = min(m0 + 8u + col_j + 1u, last_m);
+    \\const size_t k_half = K >> 1u;
+    \\const uint sn0 = min(n0 + row_i, N - 1u);
+    \\const uint sn1 = min(n0 + 8u + row_i, N - 1u);
+    \\const device uint8_t* gwp0 = wg_pk + (size_t)sn0 * k_half + col_j * 4u;
+    \\const device uint8_t* gwp1 = wg_pk + (size_t)sn1 * k_half + col_j * 4u;
+    \\const device uint8_t* uwp0 = wu_pk + (size_t)sn0 * k_half + col_j * 4u;
+    \\const device uint8_t* uwp1 = wu_pk + (size_t)sn1 * k_half + col_j * 4u;
+    \\const device half* gsc0 = wg_sc + (size_t)sn0 * KG;
+    \\const device half* gsc1 = wg_sc + (size_t)sn1 * KG;
+    \\const device half* gof0 = wg_off + (size_t)sn0 * KG;
+    \\const device half* gof1 = wg_off + (size_t)sn1 * KG;
+    \\const device half* usc0 = wu_sc + (size_t)sn0 * KG;
+    \\const device half* usc1 = wu_sc + (size_t)sn1 * KG;
+    \\const device half* uof0 = wu_off + (size_t)sn0 * KG;
+    \\const device half* uof1 = wu_off + (size_t)sn1 * KG;
+    \\const device T* xa0 = x + (size_t)xm0a * K + row_i * 8u;
+    \\const device T* xb0 = x + (size_t)xm0b * K + row_i * 8u;
+    \\const device T* xa1 = x + (size_t)xm1a * K + row_i * 8u;
+    \\const device T* xb1 = x + (size_t)xm1b * K + row_i * 8u;
+    \\
+    \\simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 g01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 g10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 g11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\simdgroup_float8x8 u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\#pragma clang loop unroll(disable)
+    \\for (uint g = 0u; g < KG; ++g) {
+    \\  const uint k_off = g * 256u + sg * 64u;
+    \\  const uint b_off = g * 128u + sg * 32u;
+    \\  half4 a0l, a0h, b0l, b0h, a1l, a1h, b1l, b1h;
+    \\  qad_load8_h4<T>(xa0 + k_off, a0l, a0h);
+    \\  qad_load8_h4<T>(xb0 + k_off, b0l, b0h);
+    \\  qad_load8_h4<T>(xa1 + k_off, a1l, a1h);
+    \\  qad_load8_h4<T>(xb1 + k_off, b1l, b1h);
+    \\  const uint2 gp0 = *(const device uint2*)(gwp0 + b_off);
+    \\  const uint2 gp1 = *(const device uint2*)(gwp1 + b_off);
+    \\  const uint2 up0 = *(const device uint2*)(uwp0 + b_off);
+    \\  const uint2 up1 = *(const device uint2*)(uwp1 + b_off);
+    \\  #define QAD_M16_STEP(PK, SC, OF, ACC0, ACC1) do { \
+    \\    const half _s = (SC), _o = (OF); \
+    \\    const half4 ql0 = (qad_unpack_u4x4_h4(ushort((PK).x & 0xFFFFu)) + _o) * _s; \
+    \\    const half4 ql1 = (qad_unpack_u4x4_h4(ushort((PK).x >> 16u)) + _o) * _s; \
+    \\    const half4 qh0 = (qad_unpack_u4x4_h4(ushort((PK).y & 0xFFFFu)) + _o) * _s; \
+    \\    const half4 qh1 = (qad_unpack_u4x4_h4(ushort((PK).y >> 16u)) + _o) * _s; \
+    \\    for (uint i = 0u; i < 4u; ++i) { \
+    \\      simdgroup_half8x8 wm, am0, am1; \
+    \\      wm.thread_elements()[0] = ql0[i]; wm.thread_elements()[1] = qh0[i]; \
+    \\      am0.thread_elements()[0] = a0l[i]; am0.thread_elements()[1] = b0l[i]; \
+    \\      am1.thread_elements()[0] = a1l[i]; am1.thread_elements()[1] = b1l[i]; \
+    \\      simdgroup_multiply_accumulate((ACC0), wm, am0, (ACC0)); \
+    \\      simdgroup_multiply_accumulate((ACC1), wm, am1, (ACC1)); \
+    \\    } \
+    \\    for (uint i = 0u; i < 4u; ++i) { \
+    \\      simdgroup_half8x8 wm, am0, am1; \
+    \\      wm.thread_elements()[0] = ql1[i]; wm.thread_elements()[1] = qh1[i]; \
+    \\      am0.thread_elements()[0] = a0h[i]; am0.thread_elements()[1] = b0h[i]; \
+    \\      am1.thread_elements()[0] = a1h[i]; am1.thread_elements()[1] = b1h[i]; \
+    \\      simdgroup_multiply_accumulate((ACC0), wm, am0, (ACC0)); \
+    \\      simdgroup_multiply_accumulate((ACC1), wm, am1, (ACC1)); \
+    \\    } \
+    \\  } while (0)
+    \\  QAD_M16_STEP(gp0, gsc0[g], gof0[g], g00, g01);
+    \\  QAD_M16_STEP(up0, usc0[g], uof0[g], u00, u01);
+    \\  QAD_M16_STEP(gp1, gsc1[g], gof1[g], g10, g11);
+    \\  QAD_M16_STEP(up1, usc1[g], uof1[g], u10, u11);
+    \\  #undef QAD_M16_STEP
+    \\}
+    \\if (sg > 0u) {
+    \\  const uint base = (sg - 1u) * 256u + lane;
+    \\  red[base +   0u] = float2(g00.thread_elements()[0], g00.thread_elements()[1]);
+    \\  red[base +  32u] = float2(g01.thread_elements()[0], g01.thread_elements()[1]);
+    \\  red[base +  64u] = float2(g10.thread_elements()[0], g10.thread_elements()[1]);
+    \\  red[base +  96u] = float2(g11.thread_elements()[0], g11.thread_elements()[1]);
+    \\  red[base + 128u] = float2(u00.thread_elements()[0], u00.thread_elements()[1]);
+    \\  red[base + 160u] = float2(u01.thread_elements()[0], u01.thread_elements()[1]);
+    \\  red[base + 192u] = float2(u10.thread_elements()[0], u10.thread_elements()[1]);
+    \\  red[base + 224u] = float2(u11.thread_elements()[0], u11.thread_elements()[1]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  float2 sg00 = float2(g00.thread_elements()[0], g00.thread_elements()[1]);
+    \\  float2 sg01 = float2(g01.thread_elements()[0], g01.thread_elements()[1]);
+    \\  float2 sg10 = float2(g10.thread_elements()[0], g10.thread_elements()[1]);
+    \\  float2 sg11 = float2(g11.thread_elements()[0], g11.thread_elements()[1]);
+    \\  float2 su00 = float2(u00.thread_elements()[0], u00.thread_elements()[1]);
+    \\  float2 su01 = float2(u01.thread_elements()[0], u01.thread_elements()[1]);
+    \\  float2 su10 = float2(u10.thread_elements()[0], u10.thread_elements()[1]);
+    \\  float2 su11 = float2(u11.thread_elements()[0], u11.thread_elements()[1]);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint k = 0u; k < 3u; ++k) {
+    \\    const uint base = k * 256u + lane;
+    \\    sg00 += red[base +   0u]; sg01 += red[base +  32u];
+    \\    sg10 += red[base +  64u]; sg11 += red[base +  96u];
+    \\    su00 += red[base + 128u]; su01 += red[base + 160u];
+    \\    su10 += red[base + 192u]; su11 += red[base + 224u];
+    \\  }
+    \\  const float2 o00 = (sg00 / (1.0f + precise::exp(-sg00))) * su00;
+    \\  const float2 o01 = (sg01 / (1.0f + precise::exp(-sg01))) * su01;
+    \\  const float2 o10 = (sg10 / (1.0f + precise::exp(-sg10))) * su10;
+    \\  const float2 o11 = (sg11 / (1.0f + precise::exp(-sg11))) * su11;
+    \\  const size_t o0_off = (size_t)(m0 + col_j) * N;
+    \\  const size_t o1_off = (size_t)(m0 + col_j + 1u) * N;
+    \\  const size_t o2_off = (size_t)(m0 + 8u + col_j) * N;
+    \\  const size_t o3_off = (size_t)(m0 + 8u + col_j + 1u) * N;
+    \\  const uint c0 = n0 + row_i;
+    \\  const uint c1 = n0 + 8u + row_i;
+    \\  if (c0 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y, o0_off + c0, o00.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y, o1_off + c0, o00.y, OT_DT);
+    \\    if (8u + col_j < m_live) sushi_fc_st(y, o2_off + c0, o01.x, OT_DT);
+    \\    if (8u + col_j + 1u < m_live) sushi_fc_st(y, o3_off + c0, o01.y, OT_DT);
+    \\  }
+    \\  if (c1 < N) {
+    \\    if (col_j < m_live) sushi_fc_st(y, o0_off + c1, o10.x, OT_DT);
+    \\    if (col_j + 1u < m_live) sushi_fc_st(y, o1_off + c1, o10.y, OT_DT);
+    \\    if (8u + col_j < m_live) sushi_fc_st(y, o2_off + c1, o11.x, OT_DT);
+    \\    if (8u + col_j + 1u < m_live) sushi_fc_st(y, o3_off + c1, o11.y, OT_DT);
     \\  }
     \\}
 ;
@@ -2119,6 +2874,232 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "w_pk", .ty = .{ .fixed = .uint8 } },
             .{ .name = "w_sc", .ty = .{ .fixed = .float16 } },
             .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_m8_n16",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_M8_N16_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_m8_n16_shared2",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_M8_N16_SHARED2_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_m8_n16_shared3",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_M8_N16_SHARED3_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w2_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+            .{ .name = "y2", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_m8_n16_shared4",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_M8_N16_SHARED4_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w2_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w3_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w3_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w3_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+            .{ .name = "y2", .ty = .{ .param = "OT" } },
+            .{ .name = "y3", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_m8_n16_swiglu",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_M8_N16_SWIGLU_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "wg_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "wg_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "wg_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "wu_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "wu_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "wu_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_n16",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_N16_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_n16_shared2",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_N16_SHARED2_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_n16_shared3",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_N16_SHARED3_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w2_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+            .{ .name = "y2", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_n16_shared4",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_N16_SHARED4_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w2_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w3_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w3_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w3_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+            .{ .name = "y2", .ty = .{ .param = "OT" } },
+            .{ .name = "y3", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_smat_kpar_f16_n16_swiglu",
+        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
+        .source = if (custom.is_codegen) SMAT_KPAR_F16_N16_SWIGLU_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "wg_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "wg_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "wg_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "wu_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "wu_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "wu_off", .ty = .{ .fixed = .float16 } },
         },
         .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
         .params = &.{

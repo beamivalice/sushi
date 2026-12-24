@@ -214,8 +214,8 @@ pub fn projectShared(
 }
 
 /// Optional fused QAD INT4 Gate+Up+SwiGLU (`silu(x @ gate_lin^T) * (x @ up_lin^T)`).
-/// Returns `null` when fused QAD SwiGLU does not apply (BF16 weights, W4A8/prefill `M >= 32`,
-/// non-NAX `M >= 2`, or unsupported input dtype), so callers cleanly fall back to `projectShared` + `swiglu`.
+/// Returns `null` when fused QAD SwiGLU does not apply (BF16 weights, W4A8/prefill `M >= 32` on NAX or `M > 32` on non-NAX,
+/// or unsupported input dtype), so callers cleanly fall back to `projectShared` + `swiglu`.
 pub fn tryProjectSwiglu(
     pass: Stream,
     x: Arr,
@@ -738,7 +738,20 @@ test "dense_linear: tryProjectSwiglu parity and clean null fallbacks" {
         if (m >= 2) {
             const sc_simd = device.withProfile(device.simdOnly());
             defer sc_simd.end();
-            try testing.expectEqual(@as(?Arr, null), try tryProjectSwiglu(s, xm_bf, qg.lin, qu.lin, &sc_hyb));
+            var gu_simd = [_]Arr{ api.none, api.none };
+            defer for (gu_simd) |a| api.free(a);
+            try projectShared(s, xm_bf, &.{ qg.lin, qu.lin }, &gu_simd, &sc_hyb);
+            const gsv = try api.data(f32, gu_simd[0]);
+            const usv = try api.data(f32, gu_simd[1]);
+            const fused_simd_opt = try tryProjectSwiglu(s, xm_bf, qg.lin, qu.lin, &sc_hyb);
+            try testing.expect(fused_simd_opt != null);
+            const fused_simd = fused_simd_opt.?;
+            defer api.free(fused_simd);
+            const fsv = try api.data(f32, fused_simd);
+            for (fsv, gsv, usv) |got_v, g_v, u_v| {
+                const ref_v: f32 = (g_v / (1.0 + @exp(-g_v))) * u_v;
+                try testing.expect(@abs(got_v - ref_v) <= 1.0e-3);
+            }
         }
     }
 }
