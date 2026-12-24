@@ -12,7 +12,7 @@ pub const max_full_layers: usize = 64;
 pub const max_eos: usize = 8;
 pub const default_chunk: u32 = 4096;
 pub const widest_chunk: u32 = 16384;
-pub const swa_chunk_slack: u32 = 512;
+pub const swa_chunk_slack: u32 = 2048;
 
 pub const bos_token_id_default: u32 = 200000;
 pub const end_of_text_id: u32 = 200001;
@@ -439,8 +439,7 @@ test "glimmer_config: rejects invalid head_dim and GQA > 16" {
     try expectError(error.GlimmerUnsupportedGeometry, bad_full.validate());
 
     // Parses release vision_config keys: merge_size, pos_emb_height/width, vision rope_parameters, and root projector/out hidden sizes.
-    const vis_c = try Config.parseJsonText(
-        std.testing.allocator,
+    const vis_c = try Config.parseJsonText(std.testing.allocator,
         \\{"model_type":"muse_glimmer","out_hidden_size":6144,"projector_hidden_size":2048,
         \\ "vision_config":{"num_hidden_layers":12,"hidden_size":1536,"merge_size":2,"pos_emb_height":16,"pos_emb_width":16,"rope_parameters":{"rope_theta":20000.0}},
         \\ "text_config":{"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":4,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"vocab_size":202048,"sliding_window":2048}}
@@ -464,8 +463,7 @@ test "glimmer_config: rejects invalid head_dim and GQA > 16" {
     try expectError(error.GlimmerUnsupportedGeometry, nan_cfg.validate());
 
     // Parses nested HF rope_parameters.{sliding_attention,full_attention}.rope_theta.
-    const nested_rp = try Config.parseJsonText(
-        std.testing.allocator,
+    const nested_rp = try Config.parseJsonText(std.testing.allocator,
         \\{"model_type":"muse_glimmer_text","num_hidden_layers":4,
         \\ "rope_parameters":{"sliding_attention":{"rope_theta":10000.0},"full_attention":{"rope_theta":0.0}}}
     );

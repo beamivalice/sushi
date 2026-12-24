@@ -19,10 +19,11 @@ const qad_i32_u32 = [_]custom.Dtype{ .uint32, .int32 };
 
 pub const QAD_COMMON_HEADER: [:0]const u8 =
     \\__attribute__((always_inline)) static inline uint2 qad_unpack_u4x8_to_i8x8(uint u) {
-    \\  const uint lo = (u & 0x000Fu) | ((u & 0x00F0u) << 4u) | ((u & 0x0F00u) << 8u) | ((u & 0xF000u) << 12u);
-    \\  const uint uhi = u >> 16u;
-    \\  const uint hi = (uhi & 0x000Fu) | ((uhi & 0x00F0u) << 4u) | ((uhi & 0x0F00u) << 8u) | ((uhi & 0xF000u) << 12u);
-    \\  return uint2(lo, hi);
+    \\  const uchar4 ev = as_type<uchar4>(u & 0x0F0F0F0Fu);
+    \\  const uchar4 od = as_type<uchar4>((u >> 4u) & 0x0F0F0F0Fu);
+    \\  return uint2(
+    \\      as_type<uint>(uchar4(ev.x, od.x, ev.y, od.y)),
+    \\      as_type<uint>(uchar4(ev.z, od.z, ev.w, od.w)));
     \\}
     \\
     \\__attribute__((always_inline)) static inline char4 qad_unpack_u4x4_to_c4(ushort p) {
@@ -62,6 +63,16 @@ pub const QAD_NAX_HEADER: [:0]const u8 = QAD_COMMON_HEADER ++
     \\template <typename T>
     \\__attribute__((always_inline)) static inline vec<T, 4> qad_dequant4(ushort pk, float s, float o) {
     \\  const float4 v = (qad_unpack_u4x4_f4(pk) + float4(o)) * s;
+    \\  if constexpr (is_same_v<T, half>) {
+    \\    return half4(v);
+    \\  } else {
+    \\    return vec<T, 4>(static_cast<T>(v.x), static_cast<T>(v.y), static_cast<T>(v.z), static_cast<T>(v.w));
+    \\  }
+    \\}
+    \\
+    \\template <typename T>
+    \\__attribute__((always_inline)) static inline vec<T, 4> qad_dequant4_fma(ushort pk, float s, float so) {
+    \\  const float4 v = fma(qad_unpack_u4x4_f4(pk), float4(s), float4(so));
     \\  if constexpr (is_same_v<T, half>) {
     \\    return half4(v);
     \\  } else {
@@ -481,31 +492,13 @@ pub const GEMV_W4A8_M1_NR4_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 4. M=5..32 NAX-KPar W4A16 (BN=32, 8 KiB TG, sub-split balanced, ~60 GPR LOW) ──
+// ── 4. M=2..32 NAX-KPar W4A16 (4-SG, BM=16, BN=32, 4 KiB TG, hoisted fma dequant) ──
 
-pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 =
-    \\constexpr uint BN = 32u;
-    \\threadgroup float4 scratch[512];
-    \\const uint M = uint(x_shape[0]);
-    \\const uint K = uint(x_shape[1]);
-    \\const uint N = uint(w_pk_shape[0]);
-    \\const uint KG = K >> 8u;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint n0 = threadgroup_position_in_grid.x * BN;
-    \\const uint m_block = threadgroup_position_in_grid.y * 32u;
-    \\if (n0 >= N || m_block >= M) return;
-    \\
-    \\const bool k8 = (M - m_block) <= 16u;
-    \\const uint P = k8 ? 8u : 4u;
-    \\const uint R = k8 ? 4u : 2u;
-    \\const uint tile = k8 ? 0u : (sg >> 2u);
-    \\const uint k_id = k8 ? sg : (sg & 3u);
-    \\const uint m_base = m_block + tile * 16u;
-    \\const uint m_live = (m_base < M) ? min(16u, M - m_base) : 0u;
+const NAX_KPAR_F16_BN32_BODY: [:0]const u8 =
+    \\const uint m_live = min(16u, M - m_block);
     \\const uint last_row = M - 1u;
     \\
-    \\constexpr auto desc = matmul2d_descriptor(16, BN, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
     \\auto left = op.template get_left_input_cooperative_tensor<T, T, float>();
     \\auto right = op.template get_right_input_cooperative_tensor<T, T, float>();
@@ -527,17 +520,24 @@ pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 =
     \\
     \\#pragma clang loop unroll(disable)
     \\for (uint g = 0u; g < KG; ++g) {
+    \\  float sv[4], sov[4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint r = 0u; r < 4u; ++r) {
+    \\    const size_t go = (size_t)gn[r] * KG + g;
+    \\    sv[r] = float(w_sc[go]);
+    \\    sov[r] = float(w_off[go]) * sv[r];
+    \\  }
     \\  const uint g_k = g * 256u;
     \\  const uint g_u16 = g * 64u;
-    \\  for (uint sub = k_id; sub < 8u; sub += P) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint u = 0u; u < 2u; ++u) {
+    \\    const uint sub = sg + u * 4u;
     \\    const uint wb = g_u16 + sub * 8u + k_u16_off;
     \\    #pragma clang loop unroll(full)
     \\    for (uint r = 0u; r < 4u; ++r) {
-    \\      const size_t go = (size_t)gn[r] * KG + g;
-    \\      const float sv = float(w_sc[go]), ov = float(w_off[go]);
     \\      const device ushort* wp = (const device ushort*)(w_pk + (size_t)gn[r] * k_half);
-    \\      const vec<T, 4> vlo = qad_dequant4<T>(wp[wb], sv, ov);
-    \\      const vec<T, 4> vhi = qad_dequant4<T>(wp[wb + 4u], sv, ov);
+    \\      const vec<T, 4> vlo = qad_dequant4_fma<T>(wp[wb], sv[r], sov[r]);
+    \\      const vec<T, 4> vhi = qad_dequant4_fma<T>(wp[wb + 4u], sv[r], sov[r]);
     \\      right[r * 4u + 0u] = vlo[0]; right[r * 4u + 1u] = vlo[1]; right[r * 4u + 2u] = vlo[2]; right[r * 4u + 3u] = vlo[3];
     \\      right[16u + r * 4u + 0u] = vhi[0]; right[16u + r * 4u + 1u] = vhi[1]; right[16u + r * 4u + 2u] = vhi[2]; right[16u + r * 4u + 3u] = vhi[3];
     \\    }
@@ -554,35 +554,31 @@ pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 =
     \\  }
     \\}
     \\
-    \\constexpr uint NF4 = 4u;
-    \\const uint sg_stride = NF4 * 32u;
-    \\const uint sbase = tile * R * sg_stride + lane;
-    \\if (k_id >= R) {
+    \\const uint sbase = lane;
+    \\if (sg >= 2u) {
     \\  #pragma clang loop unroll(full)
-    \\  for (uint j = 0u; j < NF4; ++j)
-    \\    scratch[sbase + (k_id - R) * sg_stride + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
+    \\  for (uint j = 0u; j < 4u; ++j)
+    \\    scratch[(sg - 2u) * 128u + j * 32u + sbase] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (k_id < R) {
+    \\if (sg < 2u) {
     \\  #pragma clang loop unroll(full)
-    \\  for (uint j = 0u; j < NF4; ++j) {
-    \\    const float4 v = scratch[sbase + k_id * sg_stride + j * 32u];
+    \\  for (uint j = 0u; j < 4u; ++j) {
+    \\    const float4 v = scratch[sg * 128u + j * 32u + sbase];
     \\    d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
     \\  }
-    \\  if (k_id > 0u) {
+    \\  if (sg == 1u) {
     \\    #pragma clang loop unroll(full)
-    \\    for (uint j = 0u; j < NF4; ++j)
-    \\      scratch[sbase + k_id * sg_stride + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
+    \\    for (uint j = 0u; j < 4u; ++j)
+    \\      scratch[128u + j * 32u + sbase] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
     \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (k_id == 0u && m_live > 0u) {
-    \\  for (uint s = 1u; s < R; ++s) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint j = 0u; j < NF4; ++j) {
-    \\      const float4 v = scratch[sbase + s * sg_stride + j * 32u];
-    \\      d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
-    \\    }
+    \\if (sg == 0u) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint j = 0u; j < 4u; ++j) {
+    \\    const float4 v = scratch[128u + j * 32u + sbase];
+    \\    d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
     \\  }
     \\  const size_t o0_off = (size_t)(m_base + uint(origin.y)) * N;
     \\  const size_t o1_off = o0_off + 8u * (size_t)N;
@@ -591,13 +587,93 @@ pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (uint ct = 0u; ct < 2u; ++ct) {
     \\    const uint col0 = n0 + ct * 16u + uint(origin.x);
-    \\    if (l0) qad_st4(y, o0_off, col0, N, float4(d[ct * 8u], d[ct * 8u + 1u], d[ct * 8u + 2u], d[ct * 8u + 3u]), OT_DT);
-    \\    if (l1) qad_st4(y, o1_off, col0, N, float4(d[ct * 8u + 4u], d[ct * 8u + 5u], d[ct * 8u + 6u], d[ct * 8u + 7u]), OT_DT);
+    \\    if (l0) qad_st4(y_out, o0_off, col0, N, float4(d[ct * 8u], d[ct * 8u + 1u], d[ct * 8u + 2u], d[ct * 8u + 3u]), OT_DT);
+    \\    if (l1) qad_st4(y_out, o1_off, col0, N, float4(d[ct * 8u + 4u], d[ct * 8u + 5u], d[ct * 8u + 6u], d[ct * 8u + 7u]), OT_DT);
     \\  }
     \\}
 ;
 
-// ── 5. M=2..32 NAX-KPar W4A8 (int8 x int8 -> int32, BN=32, 8 KiB TG, single op_acc) ──
+pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 =
+    \\threadgroup float4 scratch[256];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_pk_shape[0]);
+    \\const uint KG = K >> 8u;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = threadgroup_position_in_grid.x * 32u;
+    \\const uint m_block = threadgroup_position_in_grid.y * 16u;
+    \\if (n0 >= N || m_block >= M) return;
+    \\const uint m_base = m_block;
+    \\device uint8_t* y_out = y;
+    \\
+++ NAX_KPAR_F16_BN32_BODY;
+
+pub const NAX_KPAR_F16_BN32_SHARED2_SOURCE: [:0]const u8 =
+    \\threadgroup float4 scratch[256];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m_block = threadgroup_position_in_grid.y * 16u;
+    \\if (m_block >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 31u) >> 5u;
+    \\const uint tg1 = tg0 + ((n1_a + 31u) >> 5u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg1) return;
+    \\
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0) { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else           { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 32u;
+    \\if (n0 >= N) return;
+    \\const uint m_base = m_block;
+    \\
+++ NAX_KPAR_F16_BN32_BODY;
+
+pub const NAX_KPAR_F16_BN32_SHARED4_SOURCE: [:0]const u8 =
+    \\threadgroup float4 scratch[256];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint KG = K >> 8u;
+    \\const uint m_block = threadgroup_position_in_grid.y * 16u;
+    \\if (m_block >= M) return;
+    \\const uint n0_a = uint(w0_pk_shape[0]);
+    \\const uint n1_a = uint(w1_pk_shape[0]);
+    \\const uint n2_a = uint(w2_pk_shape[0]);
+    \\const uint n3_a = uint(w3_pk_shape[0]);
+    \\const uint tg0 = (n0_a + 31u) >> 5u;
+    \\const uint tg1 = tg0 + ((n1_a + 31u) >> 5u);
+    \\const uint tg2 = tg1 + ((n2_a + 31u) >> 5u);
+    \\const uint tg3 = tg2 + ((n3_a + 31u) >> 5u);
+    \\const uint tgx = threadgroup_position_in_grid.x;
+    \\if (tgx >= tg3) return;
+    \\
+    \\const device uint8_t* w_pk;
+    \\const device half* w_sc;
+    \\const device half* w_off;
+    \\device uint8_t* y_out;
+    \\uint N, local_tgx;
+    \\if (tgx < tg0)      { w_pk = w0_pk; w_sc = w0_sc; w_off = w0_off; y_out = y0; N = n0_a; local_tgx = tgx; }
+    \\else if (tgx < tg1) { w_pk = w1_pk; w_sc = w1_sc; w_off = w1_off; y_out = y1; N = n1_a; local_tgx = tgx - tg0; }
+    \\else if (tgx < tg2) { w_pk = w2_pk; w_sc = w2_sc; w_off = w2_off; y_out = y2; N = n2_a; local_tgx = tgx - tg1; }
+    \\else                { w_pk = w3_pk; w_sc = w3_sc; w_off = w3_off; y_out = y3; N = n3_a; local_tgx = tgx - tg2; }
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = local_tgx * 32u;
+    \\if (n0 >= N) return;
+    \\const uint m_base = m_block;
+    \\
+++ NAX_KPAR_F16_BN32_BODY;
+
+// ── 5. M=2..32 NAX-KPar W4A8 (int8 x int8 -> int32, 4-SG, BM=16, BN=32, 4 KiB TG, single op_acc) ──
 
 pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\constexpr uint BN = 32u;
@@ -609,16 +685,10 @@ pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint n0 = threadgroup_position_in_grid.x * BN;
-    \\const uint m_block = threadgroup_position_in_grid.y * 32u;
+    \\const uint m_block = threadgroup_position_in_grid.y * 16u;
     \\if (n0 >= N || m_block >= M) return;
     \\
-    \\const bool k8 = (M - m_block) <= 16u;
-    \\const uint P = k8 ? 8u : 4u;
-    \\const uint R = k8 ? 4u : 2u;
-    \\const uint tile = k8 ? 0u : (sg >> 2u);
-    \\const uint k_id = k8 ? sg : (sg & 3u);
-    \\const uint m_base = m_block + tile * 16u;
-    \\const uint m_live = (m_base < M) ? min(16u, M - m_base) : 0u;
+    \\const uint m_live = min(16u, M - m_block);
     \\const uint last_row = M - 1u;
     \\
     \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -629,9 +699,9 @@ pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\auto ct = op_acc.get_destination_cooperative_tensor<at_t, metal::remove_addrspace_t<decltype(right)>, int32_t>();
     \\
     \\const short2 origin = qad_nax_origin(lane);
-    \\const uint r0_idx = min(m_base + uint(origin.y), last_row);
-    \\const uint r1_idx = min(m_base + uint(origin.y) + 8u, last_row);
-    \\const device int8_t* xq_base = xq + (size_t)min(m_base, RPAD - 16u) * K;
+    \\const uint r0_idx = min(m_block + uint(origin.y), last_row);
+    \\const uint r1_idx = min(m_block + uint(origin.y) + 8u, last_row);
+    \\const device int8_t* xq_base = xq + (size_t)min(m_block, RPAD - 16u) * K;
     \\
     \\auto o0 = right.get_multidimensional_index(short(0));
     \\auto o1 = right.get_multidimensional_index(short(1));
@@ -643,7 +713,7 @@ pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
     \\
     \\#pragma clang loop unroll(disable)
-    \\for (uint g = k_id; g < KG; g += P) {
+    \\for (uint g = sg; g < KG; g += 4u) {
     \\  #pragma clang loop unroll(full)
     \\  for (uint i = 0u; i < 16u; ++i) ct[i] = 0;
     \\  const uint g_k = g * 256u;
@@ -681,38 +751,36 @@ pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\  }
     \\}
     \\
-    \\threadgroup float4 scratch[512];
-    \\const uint sbase = tile * R * 128u + lane;
-    \\if (k_id >= R) {
-    \\  scratch[sbase + (k_id - R) * 128u + 0u] = a0;
-    \\  scratch[sbase + (k_id - R) * 128u + 32u] = a1;
-    \\  scratch[sbase + (k_id - R) * 128u + 64u] = a2;
-    \\  scratch[sbase + (k_id - R) * 128u + 96u] = a3;
+    \\threadgroup float4 scratch[256];
+    \\const uint sbase = lane;
+    \\if (sg >= 2u) {
+    \\  scratch[(sg - 2u) * 128u + sbase] = a0;
+    \\  scratch[(sg - 2u) * 128u + 32u + sbase] = a1;
+    \\  scratch[(sg - 2u) * 128u + 64u + sbase] = a2;
+    \\  scratch[(sg - 2u) * 128u + 96u + sbase] = a3;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (k_id < R) {
-    \\  a0 += scratch[sbase + k_id * 128u + 0u];
-    \\  a1 += scratch[sbase + k_id * 128u + 32u];
-    \\  a2 += scratch[sbase + k_id * 128u + 64u];
-    \\  a3 += scratch[sbase + k_id * 128u + 96u];
-    \\  if (k_id > 0u) {
-    \\    scratch[sbase + k_id * 128u + 0u] = a0;
-    \\    scratch[sbase + k_id * 128u + 32u] = a1;
-    \\    scratch[sbase + k_id * 128u + 64u] = a2;
-    \\    scratch[sbase + k_id * 128u + 96u] = a3;
+    \\if (sg < 2u) {
+    \\  a0 += scratch[sg * 128u + sbase];
+    \\  a1 += scratch[sg * 128u + 32u + sbase];
+    \\  a2 += scratch[sg * 128u + 64u + sbase];
+    \\  a3 += scratch[sg * 128u + 96u + sbase];
+    \\  if (sg == 1u) {
+    \\    scratch[128u + sbase] = a0;
+    \\    scratch[128u + 32u + sbase] = a1;
+    \\    scratch[128u + 64u + sbase] = a2;
+    \\    scratch[128u + 96u + sbase] = a3;
     \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (k_id == 0u && m_live > 0u) {
-    \\  for (uint s = 1u; s < R; ++s) {
-    \\    a0 += scratch[sbase + s * 128u + 0u];
-    \\    a1 += scratch[sbase + s * 128u + 32u];
-    \\    a2 += scratch[sbase + s * 128u + 64u];
-    \\    a3 += scratch[sbase + s * 128u + 96u];
-    \\  }
+    \\if (sg == 0u) {
+    \\  a0 += scratch[128u + sbase];
+    \\  a1 += scratch[128u + 32u + sbase];
+    \\  a2 += scratch[128u + 64u + sbase];
+    \\  a3 += scratch[128u + 96u + sbase];
     \\  const float tok_s0 = float(xs[r0_idx]);
     \\  const float tok_s1 = float(xs[r1_idx]);
-    \\  const size_t y0 = (size_t)(m_base + uint(origin.y)) * N;
+    \\  const size_t y0 = (size_t)(m_block + uint(origin.y)) * N;
     \\  const size_t y1 = y0 + 8u * (size_t)N;
     \\  const bool l0 = uint(origin.y) < m_live;
     \\  const bool l1 = uint(origin.y) + 8u < m_live;
@@ -723,10 +791,10 @@ pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 6. M>=32 NAX W4A8 Prefill (BM=64, BN=64, BK=32, 8 SGs 4x2 of 16x32x32, 6,656 B TG, ~94 GPR MED, 16B uint4) ──
+// ── 6. M>=32 NAX W4A8 Prefill (BM=128, BN=64, BK=32, 8 SGs of 16x64x32, 4-sub uint4 16B eager unpack, SW=4 swizzle, 2 barriers/group, 25,088 B TG) ──
 
 pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
-    \\constexpr uint BM = 64u, BN = 64u, BKP = 48u;
+    \\constexpr uint BM = 128u, BN = 64u, BKP = 48u, SW = 4u;
     \\const uint M = uint(M_size);
     \\const uint RPAD = uint(xq_shape[0]);
     \\const uint K = uint(xq_shape[1]);
@@ -735,19 +803,24 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint tid = sg * 32u + lane;
-    \\const uint y_row = threadgroup_position_in_grid.y * BM;
-    \\const uint y_col = threadgroup_position_in_grid.x * BN;
+    \\const uint bid = threadgroup_position_in_grid.y * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
+    \\const uint group_id = bid / (SW * threadgroups_per_grid.y);
+    \\const uint first_x = group_id * SW;
+    \\const uint gs_x = min(threadgroups_per_grid.x - first_x, SW);
+    \\const uint in_grp = bid % (SW * threadgroups_per_grid.y);
+    \\const uint y_col = (first_x + (in_grp % gs_x)) * BN;
+    \\const uint y_row = (in_grp / gs_x) * BM;
     \\if (y_row >= M || y_col >= N) return;
     \\
-    \\threadgroup uint4 ws_raw[2u * 64u * (BKP / 16u)];
+    \\threadgroup uint4 ws_raw[8u * BN * (BKP / 16u)];
     \\threadgroup int8_t* Ws = (threadgroup int8_t*)ws_raw;
-    \\threadgroup half Sb[2u * 64u] __attribute__((aligned(16)));
-    \\threadgroup half Ob[2u * 64u] __attribute__((aligned(16)));
+    \\threadgroup half Sb[2u * BN] __attribute__((aligned(16)));
+    \\threadgroup half Ob[2u * BN] __attribute__((aligned(16)));
     \\
-    \\const uint wr = tid >> 1u;
-    \\const uint bj = tid & 1u;
+    \\const uint wr = tid >> 2u;
+    \\const uint sub_off = tid & 3u;
     \\const uint wn = min(y_col + wr, N - 1u);
-    \\const device uint2* w_src = (const device uint2*)(w_pk + (size_t)wn * (K >> 1u)) + bj;
+    \\const device uint4* w_src = (const device uint4*)(w_pk + (size_t)wn * (K >> 1u)) + sub_off;
     \\const device half* sc_src = w_sc + (size_t)wn * KG;
     \\const device half* off_src = w_off + (size_t)wn * KG;
     \\
@@ -774,11 +847,15 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\float4 d1[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
     \\
     \\{
-    \\  const uint2 raw = w_src[0];
-    \\  const uint2 a = qad_unpack_u4x8_to_i8x8(raw.x);
-    \\  const uint2 b = qad_unpack_u4x8_to_i8x8(raw.y);
-    \\  *(threadgroup uint4*)(Ws + wr * BKP + bj * 16u) = uint4(a.x, a.y, b.x, b.y);
-    \\  if (bj == 0u) {
+    \\  const uint4 raw = w_src[0];
+    \\  const uint2 a0 = qad_unpack_u4x8_to_i8x8(raw.x);
+    \\  const uint2 a1 = qad_unpack_u4x8_to_i8x8(raw.y);
+    \\  const uint2 a2 = qad_unpack_u4x8_to_i8x8(raw.z);
+    \\  const uint2 a3 = qad_unpack_u4x8_to_i8x8(raw.w);
+    \\  threadgroup uint4* dst = (threadgroup uint4*)(Ws + sub_off * (BN * BKP) + wr * BKP);
+    \\  dst[0] = uint4(a0.x, a0.y, a1.x, a1.y);
+    \\  dst[1] = uint4(a2.x, a2.y, a3.x, a3.y);
+    \\  if (sub_off == 0u) {
     \\    Sb[wr] = sc_src[0];
     \\    Ob[wr] = off_src[0];
     \\  }
@@ -787,37 +864,44 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\
     \\for (uint g = 0u; g < KG; ++g) {
     \\  const uint g_k = g * 256u;
-    \\  const uint g_u2 = g * 16u;
+    \\  const uint g_u4 = g * 8u;
     \\  const bool more_g = (g + 1u) < KG;
-    \\  const uint sb_cur = (g & 1u) * 64u;
-    \\  const uint sb_nxt = ((g + 1u) & 1u) * 64u;
-    \\  #pragma clang loop unroll(disable)
-    \\  for (uint sub = 0u; sub < 8u; ++sub) {
-    \\    const bool more_sub = (sub < 7u) || more_g;
-    \\    uint4 nxt_dec = uint4(0u);
+    \\  const uint sb_cur = (g & 1u) * BN;
+    \\  const uint sb_nxt = ((g + 1u) & 1u) * BN;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint half_g = 0u; half_g < 2u; ++half_g) {
+    \\    const bool more = (half_g == 0u) || more_g;
+    \\    uint4 dec0 = uint4(0u), dec1 = uint4(0u);
     \\    half nxt_sc = half(0.0h), nxt_off = half(0.0h);
-    \\    if (more_sub) {
-    \\      const uint nxt_u2 = (sub < 7u) ? (g_u2 + (sub + 1u) * 2u) : ((g + 1u) * 16u);
-    \\      const uint2 raw = w_src[nxt_u2];
-    \\      const uint2 a = qad_unpack_u4x8_to_i8x8(raw.x);
-    \\      const uint2 b = qad_unpack_u4x8_to_i8x8(raw.y);
-    \\      nxt_dec = uint4(a.x, a.y, b.x, b.y);
-    \\      if (sub == 7u && bj == 0u) {
+    \\    if (more) {
+    \\      const uint4 raw = w_src[(half_g == 0u) ? (g_u4 + 4u) : ((g + 1u) * 8u)];
+    \\      const uint2 a0 = qad_unpack_u4x8_to_i8x8(raw.x);
+    \\      const uint2 a1 = qad_unpack_u4x8_to_i8x8(raw.y);
+    \\      const uint2 a2 = qad_unpack_u4x8_to_i8x8(raw.z);
+    \\      const uint2 a3 = qad_unpack_u4x8_to_i8x8(raw.w);
+    \\      dec0 = uint4(a0.x, a0.y, a1.x, a1.y);
+    \\      dec1 = uint4(a2.x, a2.y, a3.x, a3.y);
+    \\      if (half_g == 1u && sub_off == 0u) {
     \\        nxt_sc = sc_src[g + 1u];
     \\        nxt_off = off_src[g + 1u];
     \\      }
     \\    }
     \\    if (rows > 0u) {
-    \\      threadgroup int8_t* ws_cur = Ws + (sub & 1u) * (BN * BKP);
-    \\      at_t tA((device int8_t*)(xq_base + g_k + sub * 32u), ext_a(), array<int, 2>{1, int(K)});
-    \\      bt_t tB(ws_cur, ext_b(), array<int, 2>{1, int(BKP)});
-    \\      if (sub == 0u) op_mul.run(tA, tB, ct);
-    \\      else op_acc.run(tA, tB, ct);
+    \\      const uint slot = half_g * 4u;
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint s = 0u; s < 4u; ++s) {
+    \\        at_t tA((device int8_t*)(xq_base + g_k + (half_g * 4u + s) * 32u), ext_a(), array<int, 2>{1, int(K)});
+    \\        bt_t tB(Ws + (slot + s) * (BN * BKP), ext_b(), array<int, 2>{1, int(BKP)});
+    \\        if (half_g == 0u && s == 0u) op_mul.run(tA, tB, ct);
+    \\        else op_acc.run(tA, tB, ct);
+    \\      }
     \\    }
-    \\    if (more_sub) {
-    \\      threadgroup int8_t* ws_nxt = Ws + ((sub + 1u) & 1u) * (BN * BKP);
-    \\      *(threadgroup uint4*)(ws_nxt + wr * BKP + bj * 16u) = nxt_dec;
-    \\      if (sub == 7u && bj == 0u) {
+    \\    if (more) {
+    \\      const uint nslot = (1u - half_g) * 4u + sub_off;
+    \\      threadgroup uint4* dst = (threadgroup uint4*)(Ws + nslot * (BN * BKP) + wr * BKP);
+    \\      dst[0] = dec0;
+    \\      dst[1] = dec1;
+    \\      if (half_g == 1u && sub_off == 0u) {
     \\        Sb[sb_nxt + wr] = nxt_sc;
     \\        Ob[sb_nxt + wr] = nxt_off;
     \\      }
@@ -1194,6 +1278,60 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
         },
         .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_nax_kpar_f16_bn32_shared2",
+        .nax = true,
+        .header = if (custom.is_codegen) QAD_NAX_HEADER else "",
+        .source = if (custom.is_codegen) NAX_KPAR_F16_BN32_SHARED2_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
+            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
+        },
+    },
+    .{
+        .name = "sushi_qad_nax_kpar_f16_bn32_shared4",
+        .nax = true,
+        .header = if (custom.is_codegen) QAD_NAX_HEADER else "",
+        .source = if (custom.is_codegen) NAX_KPAR_F16_BN32_SHARED4_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w0_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w0_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w0_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w1_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w1_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w2_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w2_off", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w3_pk", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "w3_sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "w3_off", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{
+            .{ .name = "y0", .ty = .{ .param = "OT" } },
+            .{ .name = "y1", .ty = .{ .param = "OT" } },
+            .{ .name = "y2", .ty = .{ .param = "OT" } },
+            .{ .name = "y3", .ty = .{ .param = "OT" } },
+        },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
             .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },

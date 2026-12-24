@@ -47,6 +47,17 @@ pub fn soloCostPriors(_: *const Trunk) ?drafter_rows.CostPriors {
     return .{ .plain_ms = 30.0, .step_ms = 0.55, .draft_ms = 4.0 };
 }
 
+/// Adaptive DFlash-2 draft depth from `SoloPolicy.draftLimit()`.
+/// Gives `SoloPolicy` +3 drafts of headroom above the current ladder rung so easy/code prompts
+/// climb rapidly to full `L=16` (`15` drafts) while hard reasoning / cold start stays at `6..8`
+/// drafts (avoiding bidirectional 15-`[MASK]` attention dilution).
+/// Preserves exact `limit` for `0`/`1` (end-of-generation `rem_tokens` clamps) and honors `cap`.
+pub fn adaptiveDraftLimit(cap: u32, limit: ?u32) u32 {
+    const lim = limit orelse return cap;
+    if (lim <= 1) return @min(cap, lim);
+    return @min(cap, @max(@as(u32, 6), lim +| 3));
+}
+
 pub const Hooks = struct {
     pub const Draft = types.Draft;
     pub const row_grammar = @import("../text_chat.zig").row_grammar;
@@ -81,7 +92,7 @@ pub const Hooks = struct {
         return draftMeasured(xfm, ctx, t1, null, null);
     }
 
-    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, _: ?u32, meter: ?*dr.RoundMeter) !Draft {
+    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter) !Draft {
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
         if (r.cache.pos != ctx.cache.step or r.verify_start_pos != null) return error.GlimmerCachePositionMismatch;
@@ -89,12 +100,10 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
-        // DFlash-2 is a parallel block drafter: predicting all 15 drafts costs nearly the same as 5
-        // (same weight-bound QAD INT4 + lm_head pass). Bypass SoloPolicy's autoregressive draft_ladder
-        // truncation while still honoring explicit --mtp-max-depth so SoloPolicy.rows() can pick 1..16.
-        const cap: u32 = topStageBlock(xfm);
+        const stage_cap: u32 = topStageBlock(xfm);
         const bounds = @import("../mtp_depth_bounds.zig").shared().active;
-        const eff_limit: u32 = if (bounds.max != 0) @min(cap, bounds.max) else cap;
+        const cap: u32 = if (bounds.max != 0) @min(stage_cap, bounds.max) else stage_cap;
+        const eff_limit: u32 = adaptiveDraftLimit(cap, limit);
         const block = try fwd_call.modelDraftBlock(m, r, t1, eff_limit, 0.0, null);
         if (meter) |timer| timer.mark(.stage);
         return block;
@@ -177,4 +186,15 @@ test "glimmer_drafter: exposes block drafter contract, 16-row verify cap, and 20
     try std.testing.expectEqual(@as(usize, 15), arm.block);
     const priors = soloCostPriors(&xfm).?;
     try std.testing.expect(priors.step_ms > 0 and priors.step_ms < priors.plain_ms);
+
+    // Adaptive draft_k across SoloPolicy ladder rungs {2, 5, 8, 12, null} + explicit caps + tail rem_tokens.
+    try std.testing.expectEqual(@as(u32, 0), adaptiveDraftLimit(15, 0));
+    try std.testing.expectEqual(@as(u32, 1), adaptiveDraftLimit(15, 1));
+    try std.testing.expectEqual(@as(u32, 6), adaptiveDraftLimit(15, 2));
+    try std.testing.expectEqual(@as(u32, 8), adaptiveDraftLimit(15, 5));
+    try std.testing.expectEqual(@as(u32, 11), adaptiveDraftLimit(15, 8));
+    try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, 12));
+    try std.testing.expectEqual(@as(u32, 15), adaptiveDraftLimit(15, null));
+    try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, 2));
+    try std.testing.expectEqual(@as(u32, 4), adaptiveDraftLimit(4, null));
 }

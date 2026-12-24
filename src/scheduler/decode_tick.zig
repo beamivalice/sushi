@@ -273,6 +273,14 @@ pub fn decodeTickRows(sch: *Scheduler, active: []*Slot) !void {
     try mlx.checkLatch();
 }
 
+/// Wraps a single-slot decode tick with `.decode` pass-phase attribution (restoring the outer phase).
+fn runSinglePhaseTick(sch: *Scheduler, slot: *Slot, tag: []const u8) void {
+    timeline.registerMainThread();
+    const prev_pp = mlx.engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
+    defer _ = mlx.engine.setPassPhase(prev_pp);
+    tickUnit((&slot)[0..1], runSingleDecodeTick(sch, slot), tag);
+}
+
 /// One tick of the active Cooler decode slots.
 pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
     // The slots the planner's tick did not take: the regular path's.
@@ -308,7 +316,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
     // byte-equivalence test can run the batched kernel at active.len==1 and
     // assert it matches the single-slot path token-for-token.
     if (active.len == 1 and !sch.force_batched) {
-        tickUnit(active[0..1], runSingleDecodeTick(sch, active[0]), "[scheduler] a row");
+        runSinglePhaseTick(sch, active[0], "[scheduler] a row");
         return;
     }
 
@@ -346,7 +354,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
             .serial => {
                 // legacy single-slot for spec / grammar / overflow
                 slot_admission.noteSerial(sch, s, why);
-                tickUnit((&s)[0..1], runSingleDecodeTick(sch, s), "[scheduler] a serial row");
+                runSinglePhaseTick(sch, s, "[scheduler] a serial row");
             },
         }
     }
@@ -395,7 +403,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
         if (sched.rowsInCompany(slot, rows_buf[0..rows_n], batchable_buf[0..batchable_n]) and batchable_n < batchable_buf.len) {
             batchable_buf[batchable_n] = slot;
             batchable_n += 1;
-        } else tickUnit((&slot)[0..1], runSingleDecodeTick(sch, slot), "[scheduler] a row");
+        } else runSinglePhaseTick(sch, slot, "[scheduler] a row");
     }
     if (batchable_n == 0) return;
 
@@ -413,7 +421,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
             for (group[row_cap..]) |s| {
                 s.setMtpPlainTick(false);
                 slot_admission.noteSerial(sch, s, .row_cap);
-                tickUnit((&s)[0..1], runSingleDecodeTick(sch, s), "[scheduler] a row past the group's cap");
+                runSinglePhaseTick(sch, s, "[scheduler] a row past the group's cap");
             }
             group = group[0..row_cap];
         }
@@ -443,7 +451,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
                 for (group[keep..]) |s| {
                     s.setMtpPlainTick(false);
                     slot_admission.noteSerial(sch, s, .pad_waste);
-                    tickUnit((&s)[0..1], runSingleDecodeTick(sch, s), "[scheduler] a row past the pad-waste cap");
+                    runSinglePhaseTick(sch, s, "[scheduler] a row past the pad-waste cap");
                 }
                 group = group[0..keep];
             }

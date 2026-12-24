@@ -324,7 +324,7 @@ test "glimmer arch: parses release fixture, wires EOS, vision, DFlash-2 billing,
     config.overrides.kv_quant = .dense;
     try std.testing.expectEqual(@as(?u64, 13312), kvBytesPerToken(&config));
     try std.testing.expectEqualStrings("glimmer-v1-swa-bf16-global-bf16", cacheLayoutNamespace(&config).?);
-    try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024), billing_traits.slot_ring.?(&config, 8));
+    try std.testing.expectEqual(@as(?u64, 156 * 1024 * 1024), billing_traits.slot_ring.?(&config, 8));
 
     // Vision config enables `has_vision`, `media.claims`, and ViT-G/14 preproc.
     const vis_json =
@@ -344,7 +344,7 @@ test "glimmer arch: parses release fixture, wires EOS, vision, DFlash-2 billing,
     OwnConfig.ofMut(&vis_cfg).?.dflash2.weight_bytes = 2_400_000_000;
     try std.testing.expect(drafterOn(&vis_cfg));
     try std.testing.expectEqual(@as(u64, 2_400_000_000), residentExtra(&vis_cfg));
-    try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024 + 42_270_720), billing_traits.slot_ring.?(&vis_cfg, 8));
+    try std.testing.expectEqual(@as(?u64, 156 * 1024 * 1024 + 42_270_720), billing_traits.slot_ring.?(&vis_cfg, 8));
 
     // --no-mtp (configured_mtp=false) disables drafterOn, residentExtra, and DFlash-2 slot_ring;
     // transientReserve includes verify logits; memory_bill exposes hasMtpTensorsForConfig & disableDrafter.
@@ -363,7 +363,7 @@ test "glimmer arch: parses release fixture, wires EOS, vision, DFlash-2 billing,
     runtime_state.shared().configured_mtp = false;
     try std.testing.expect(!drafterOn(&vis_cfg));
     try std.testing.expectEqual(@as(u64, 0), residentExtra(&vis_cfg));
-    try std.testing.expectEqual(@as(?u64, 97 * 1024 * 1024 + 512 * 1024), billing_traits.slot_ring.?(&vis_cfg, 8));
+    try std.testing.expectEqual(@as(?u64, 156 * 1024 * 1024), billing_traits.slot_ring.?(&vis_cfg, 8));
 
     runtime_state.shared().configured_mtp = null;
     try std.testing.expect(memory_bill.hasMtpTensorsForConfig(&vis_cfg, undefined));

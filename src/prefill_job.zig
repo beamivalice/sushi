@@ -278,6 +278,44 @@ pub const VisionChunking = struct {
     adapt_chunked: bool,
 };
 
+pub const FoldFinalTail = struct {
+    loop_end: usize,
+    deferred_end_cp: bool,
+};
+
+/// For architectures that always slice `h[t_len-1..t_len]` before `lm_head` (e.g. Muse-Glimmer-1.5),
+/// splitting off a 1-token final forward when `snapshot_backoff == 0` wastes an entire extra weight
+/// sweep (~27 ms on 30B) without saving any logits memory. When the last chunk + final token fit in
+/// `default_chunk`, fold that trailing span into `finish()` and defer any end-of-prompt checkpoint
+/// capture to run right after `finish()`'s forward.
+pub fn foldFinalTail(
+    slices_last_row_for_logits: bool,
+    prompt_len: usize,
+    base_loop_end: usize,
+    snapshot_backoff: usize,
+    default_chunk: usize,
+    static_chunk: bool,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    ssm_cp_offset: usize,
+    width_is_adaptive: bool,
+    mtp_active: bool,
+) FoldFinalTail {
+    if (!slices_last_row_for_logits or mtp_active or snapshot_backoff != 0 or prompt_len <= 1 or default_chunk == 0) {
+        return .{ .loop_end = base_loop_end, .deferred_end_cp = false };
+    }
+    var prev: usize = 0;
+    while (prev < base_loop_end) {
+        const next = prefill_plan.chunkEndFor(static_chunk, prev, base_loop_end, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive);
+        if (next >= base_loop_end) break;
+        prev = next;
+    }
+    if (prompt_len - prev > default_chunk) {
+        return .{ .loop_end = base_loop_end, .deferred_end_cp = false };
+    }
+    return .{ .loop_end = prev, .deferred_end_cp = want_ssm_cp };
+}
+
 /// Resolves vision chunking and initial chunk width for `PrefillJob.init`.
 /// Static-bill Cooler loads (`static_prefill_chunk != 0`) pin their arena and `idsArray` buffer at
 /// `static_prefill_chunk` (matching `bills_ledger.requestPrefillPick`), so `SUSHI_VISION_CHUNKED=0`
@@ -338,6 +376,9 @@ pub const PrefillJob = struct {
     /// The chunk loop covers `prompt_ids[0..loop_end]`; the final span starts at `final_start`.
     loop_end: usize,
     final_start: usize,
+    /// When the trailing partial span is folded into `finish()` (avoiding a 1-token dense weight sweep),
+    /// defer the end-of-prompt checkpoint capture until after `finish()`'s forward commits `prompt_ids.len`.
+    deferred_end_cp: bool = false,
 
     /// Prompt tokens the chunks so far have forwarded.
     pos: usize = 0,
@@ -589,11 +630,11 @@ pub const PrefillJob = struct {
             prefix_arch.requestCaptureBackoff(arch_request.?, options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
         else
             prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, arch_config.TokenLookup.from(Tokenizer, tok), prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
-        const loop_end = prefix_len - snapshot_backoff;
+        const base_loop_end = prefix_len - snapshot_backoff;
         // Vision prompts chunk like text (issue #197) — the splice offset
         // below keeps the row scatter chunk-exact. Kill switch restores
         // the whole-prompt forward only on non-static-bill loads (`static_prefill_chunk == 0`).
-        const vc = resolveVisionChunking(has_vision, prefill_plan.visionChunkedPrefillEnabled(), xfm.config.static_prefill_chunk, PREFILL_CHUNK, loop_end);
+        const vc = resolveVisionChunking(has_vision, prefill_plan.visionChunkedPrefillEnabled(), xfm.config.static_prefill_chunk, PREFILL_CHUNK, base_loop_end);
         const vision_chunked = vc.vision_chunked;
         const default_chunk = vc.default_chunk;
 
@@ -654,6 +695,21 @@ pub const PrefillJob = struct {
             if (xfm.config.longCtxGated() or arch_request != null) .min_span_recency else .oldest;
         var cur_chunk: usize = default_chunk;
         var reprice_due = false;
+        const folded = foldFinalTail(
+            xfm.arch == .glimmer,
+            prompt_ids.len,
+            base_loop_end,
+            snapshot_backoff,
+            default_chunk,
+            xfm.config.static_prefill_chunk != 0,
+            want_ssm_cp,
+            ssm_cp_stride,
+            ssm_cp_offset,
+            width_is_adaptive,
+            mtp_active,
+        );
+        const loop_end = folded.loop_end;
+        const deferred_end_cp = folded.deferred_end_cp;
 
         if (prompt_ids.len > 1) {
             final_start = loop_end;
@@ -703,6 +759,7 @@ pub const PrefillJob = struct {
             .cap_adapt = cap_adapt,
             .loop_end = loop_end,
             .final_start = final_start,
+            .deferred_end_cp = deferred_end_cp,
             .cur_chunk = cur_chunk,
             .adapt_state = adapt_state,
             .reprice_due = reprice_due,
@@ -1099,7 +1156,7 @@ pub const PrefillJob = struct {
         // With it, the cache restores to position 749 (~99% of the
         // prompt) and only the last token + new tail re-forwards.
         // Skipped on `prompt_ids.len == 1` (no prefill chunks ran).
-        if (self.want_ssm_cp and self.loop_end > 0) {
+        if (self.want_ssm_cp and self.loop_end > 0 and !self.deferred_end_cp) {
             // The snapshot sits at the chunk loop's end — snapshot_backoff
             // tokens BEFORE the prompt end, where the next turn's prefix
             // match can actually reach it (the template's generation
@@ -1259,6 +1316,23 @@ pub const PrefillJob = struct {
             break :blk sliced;
         };
         held = logits;
+        if (self.deferred_end_cp and self.want_ssm_cp) {
+            const final_abs = self.prompt_ids.len + self.ssm_cp_offset;
+            const already_have = self.ssm_checkpoints.items.len > 0 and
+                self.ssm_checkpoints.items[self.ssm_checkpoints.items.len - 1].pos == final_abs;
+            if (!already_have and prefix_arch.restorableCheckpoint(self.arch_request, final_abs)) {
+                const cp = try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, final_abs, options.write_through_hook != null);
+                self.ssm_checkpoints.append(allocator, cp) catch |e| {
+                    var doomed = cp;
+                    doomed.deinit(allocator);
+                    return e;
+                };
+                if (prefix_arch.restorePointModel(xfm)) if (options.write_through_hook) |wt| wt.call(wt.ctx, final_abs, self.ssm_checkpoints.items, true);
+                self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
+                const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
+                if (freed and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
+            }
+        }
         if (self.trace_enabled) {
             const last_ns = self.prefill_sw.read() - last_start_ns;
             const total_ns = self.prefill_sw.read();
@@ -1871,4 +1945,50 @@ test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keep
     try testing.expect(!text_vc.vision_chunked);
     try testing.expectEqual(@as(usize, 4096), text_vc.default_chunk);
     try testing.expect(text_vc.adapt_chunked);
+}
+
+test "prefill_job: foldFinalTail removes 1-token tail on last-row-slicing arch when snapshot_backoff is 0" {
+    // Glimmer 4983p (chunk=4096, stride=4096): chunk 1 covers [0, 4096), finish covers [4096, 4983) (887 tok),
+    // and end-of-prompt checkpoint is deferred to finish().
+    const f_4983 = foldFinalTail(true, 4983, 4982, 0, 4096, true, true, 4096, 0, false, false);
+    try testing.expectEqual(@as(usize, 4096), f_4983.loop_end);
+    try testing.expect(f_4983.deferred_end_cp);
+
+    // Glimmer 500p <= chunk: single forward [0, 500) with deferred checkpoint.
+    const f_500 = foldFinalTail(true, 500, 499, 0, 4096, true, true, 4096, 0, false, false);
+    try testing.expectEqual(@as(usize, 0), f_500.loop_end);
+    try testing.expect(f_500.deferred_end_cp);
+
+    // Glimmer 4096p == chunk: single forward [0, 4096) with deferred checkpoint.
+    const f_4096 = foldFinalTail(true, 4096, 4095, 0, 4096, true, true, 4096, 0, false, false);
+    try testing.expectEqual(@as(usize, 0), f_4096.loop_end);
+    try testing.expect(f_4096.deferred_end_cp);
+
+    // Glimmer 4097p (chunk + 1): exceeds default_chunk, so leaves loop_end at base_loop_end (4096).
+    const f_4097 = foldFinalTail(true, 4097, 4096, 0, 4096, true, true, 4096, 0, false, false);
+    try testing.expectEqual(@as(usize, 4096), f_4097.loop_end);
+    try testing.expect(!f_4097.deferred_end_cp);
+
+    // Warm prefix hit (offset=4096, tail=887): single forward [0, 887) with deferred checkpoint.
+    const f_warm = foldFinalTail(true, 887, 886, 0, 4096, true, true, 4096, 4096, false, false);
+    try testing.expectEqual(@as(usize, 0), f_warm.loop_end);
+    try testing.expect(f_warm.deferred_end_cp);
+
+    // Prefix cache disabled (want_ssm_cp=false): still folds tail, no deferred checkpoint.
+    const f_nocp = foldFinalTail(true, 4983, 4982, 0, 4096, true, false, 0, 0, false, false);
+    try testing.expectEqual(@as(usize, 4096), f_nocp.loop_end);
+    try testing.expect(!f_nocp.deferred_end_cp);
+
+    // Non-Glimmer arch, snapshot_backoff > 0, or mtp_active: left strictly untouched.
+    const f_other = foldFinalTail(false, 4983, 4982, 0, 4096, true, true, 4096, 0, false, false);
+    try testing.expectEqual(@as(usize, 4982), f_other.loop_end);
+    try testing.expect(!f_other.deferred_end_cp);
+
+    const f_back = foldFinalTail(true, 4983, 4952, 30, 4096, true, true, 4096, 0, false, false);
+    try testing.expectEqual(@as(usize, 4952), f_back.loop_end);
+    try testing.expect(!f_back.deferred_end_cp);
+
+    const f_mtp = foldFinalTail(true, 4983, 4982, 0, 4096, true, true, 4096, 0, false, true);
+    try testing.expectEqual(@as(usize, 4982), f_mtp.loop_end);
+    try testing.expect(!f_mtp.deferred_end_cp);
 }

@@ -1,7 +1,7 @@
 //! Pure-MSL kernel specifications for Muse-Glimmer-1.5 (`sushi.metallib`).
 //! Imports ONLY `../tensor/metallib_custom.zig` — ZERO runtime MLX/Metal imports.
 //!
-//! All 11 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
+//! All 12 kernels are function-constant-first and strictly `<= 8,192 B` TG SRAM
 //! (max `5,248 B` in `sushi_glimmer_attn_nax`).
 const custom = @import("../tensor/metallib_custom.zig");
 const KernelSpec = custom.KernelSpec;
@@ -17,7 +17,7 @@ fn outp(name: []const u8, dt: custom.Dtype) OutputSlot {
 }
 
 // ── 1. Unified RMSNorm (MODE=0: weightless, MODE=1: centered 1+w, MODE=2: standard w) ──
-// 256 threads/TG, 32 B TG SRAM.
+// 256 threads/TG, 32 B TG SRAM, 16 B uint4 loads/stores when D % 8 == 0.
 
 pub const rmsnorm_spec: KernelSpec = .{
     .name = "sushi_glimmer_rmsnorm",
@@ -33,32 +33,64 @@ pub const rmsnorm_spec: KernelSpec = .{
     \\const device bfloat16_t* xr = x + size_t(row) * size_t(D);
     \\device bfloat16_t* yr = out + size_t(row) * size_t(D);
     \\threadgroup float sg_sum[8];
-    \\float acc = 0.0f;
-    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
-    \\    const float4 v = float4(*reinterpret_cast<const device bfloat4*>(xr + i));
-    \\    acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-    \\}
-    \\const float s = simd_sum(acc);
-    \\if (lane == 0u) sg_sum[sg] = s;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
-    \\                  + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
-    \\const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
-    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
-    \\    float4 v = float4(*reinterpret_cast<const device bfloat4*>(xr + i)) * inv_rms;
-    \\    if (MODE == 1) {
-    \\        const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
-    \\        v *= (float4(1.0f) + wv);
-    \\    } else if (MODE == 2) {
-    \\        const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
-    \\        v *= wv;
+    \\if ((D & 7u) == 0u) {
+    \\    float acc = 0.0f;
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 raw = *reinterpret_cast<const device uint4*>(xr + i);
+    \\        const float4 vlo = float4(as_type<bfloat4>(raw.xy));
+    \\        const float4 vhi = float4(as_type<bfloat4>(raw.zw));
+    \\        acc += vlo.x * vlo.x + vlo.y * vlo.y + vlo.z * vlo.z + vlo.w * vlo.w
+    \\             + vhi.x * vhi.x + vhi.y * vhi.y + vhi.z * vhi.z + vhi.w * vhi.w;
     \\    }
-    \\    *reinterpret_cast<device bfloat4*>(yr + i) = bfloat4(v);
+    \\    const float s = simd_sum(acc);
+    \\    if (lane == 0u) sg_sum[sg] = s;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                      + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 raw = *reinterpret_cast<const device uint4*>(xr + i);
+    \\        float4 vlo = float4(as_type<bfloat4>(raw.xy)) * inv_rms;
+    \\        float4 vhi = float4(as_type<bfloat4>(raw.zw)) * inv_rms;
+    \\        if (MODE == 1) {
+    \\            const uint4 wraw = *reinterpret_cast<const device uint4*>(w + i);
+    \\            vlo *= (float4(1.0f) + float4(as_type<bfloat4>(wraw.xy)));
+    \\            vhi *= (float4(1.0f) + float4(as_type<bfloat4>(wraw.zw)));
+    \\        } else if (MODE == 2) {
+    \\            const uint4 wraw = *reinterpret_cast<const device uint4*>(w + i);
+    \\            vlo *= float4(as_type<bfloat4>(wraw.xy));
+    \\            vhi *= float4(as_type<bfloat4>(wraw.zw));
+    \\        }
+    \\        *reinterpret_cast<device uint4*>(yr + i) = uint4(as_type<uint2>(bfloat4(vlo)), as_type<uint2>(bfloat4(vhi)));
+    \\    }
+    \\} else {
+    \\    float acc = 0.0f;
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        const float4 v = float4(*reinterpret_cast<const device bfloat4*>(xr + i));
+    \\        acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\    }
+    \\    const float s = simd_sum(acc);
+    \\    if (lane == 0u) sg_sum[sg] = s;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                      + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        float4 v = float4(*reinterpret_cast<const device bfloat4*>(xr + i)) * inv_rms;
+    \\        if (MODE == 1) {
+    \\            const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
+    \\            v *= (float4(1.0f) + wv);
+    \\        } else if (MODE == 2) {
+    \\            const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
+    \\            v *= wv;
+    \\        }
+    \\        *reinterpret_cast<device bfloat4*>(yr + i) = bfloat4(v);
+    \\    }
     \\}
     ,
 };
 
-// ── 2. Fused Post-Norm (centered 1+w, eps=1e-8) + BF16 Residual Add (32 B TG SRAM) ──
+// ── 2. Fused Post-Norm (centered 1+w, eps=1e-8) + BF16 Residual Add (32 B TG SRAM, 16 B uint4) ──
 
 pub const post_norm_add_spec: KernelSpec = .{
     .name = "sushi_glimmer_post_norm_add",
@@ -74,23 +106,152 @@ pub const post_norm_add_spec: KernelSpec = .{
     \\const device bfloat16_t* sr = sub + size_t(row) * size_t(D);
     \\device bfloat16_t* yr = out + size_t(row) * size_t(D);
     \\threadgroup float sg_sum[8];
-    \\float acc = 0.0f;
-    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
-    \\    const float4 v = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
-    \\    acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\if ((D & 7u) == 0u) {
+    \\    float acc = 0.0f;
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\        const float4 vlo = float4(as_type<bfloat4>(sraw.xy));
+    \\        const float4 vhi = float4(as_type<bfloat4>(sraw.zw));
+    \\        acc += vlo.x * vlo.x + vlo.y * vlo.y + vlo.z * vlo.z + vlo.w * vlo.w
+    \\             + vhi.x * vhi.x + vhi.y * vhi.y + vhi.z * vhi.z + vhi.w * vhi.w;
+    \\    }
+    \\    const float s = simd_sum(acc);
+    \\    if (lane == 0u) sg_sum[sg] = s;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                      + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\        const uint4 wraw = *reinterpret_cast<const device uint4*>(w + i);
+    \\        const uint4 rraw = *reinterpret_cast<const device uint4*>(rr + i);
+    \\        const bfloat4 nlo = bfloat4(float4(as_type<bfloat4>(sraw.xy)) * inv_rms * (float4(1.0f) + float4(as_type<bfloat4>(wraw.xy))));
+    \\        const bfloat4 nhi = bfloat4(float4(as_type<bfloat4>(sraw.zw)) * inv_rms * (float4(1.0f) + float4(as_type<bfloat4>(wraw.zw))));
+    \\        const bfloat4 olo = bfloat4(float4(as_type<bfloat4>(rraw.xy)) + float4(nlo));
+    \\        const bfloat4 ohi = bfloat4(float4(as_type<bfloat4>(rraw.zw)) + float4(nhi));
+    \\        *reinterpret_cast<device uint4*>(yr + i) = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
+    \\    }
+    \\} else {
+    \\    float acc = 0.0f;
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        const float4 v = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
+    \\        acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\    }
+    \\    const float s = simd_sum(acc);
+    \\    if (lane == 0u) sg_sum[sg] = s;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                      + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        const float4 sv = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
+    \\        const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
+    \\        const bfloat4 normed = bfloat4(sv * inv_rms * (float4(1.0f) + wv));
+    \\        const float4 rv = float4(*reinterpret_cast<const device bfloat4*>(rr + i));
+    \\        *reinterpret_cast<device bfloat4*>(yr + i) = bfloat4(rv + float4(normed));
+    \\    }
     \\}
-    \\const float s = simd_sum(acc);
-    \\if (lane == 0u) sg_sum[sg] = s;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const float total = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
-    \\                  + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
-    \\const float inv_rms = 1.0f / precise::sqrt(total / float(D) + eps_buf[0]);
-    \\for (uint i = tid * 4u; i < D; i += 256u * 4u) {
-    \\    const float4 sv = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
-    \\    const float4 wv = float4(*reinterpret_cast<const device bfloat4*>(w + i));
-    \\    const bfloat4 normed = bfloat4(sv * inv_rms * (float4(1.0f) + wv));
-    \\    const float4 rv = float4(*reinterpret_cast<const device bfloat4*>(rr + i));
-    \\    *reinterpret_cast<device bfloat4*>(yr + i) = bfloat4(rv + float4(normed));
+    ,
+};
+
+// ── 2b. Fused Post-Norm Add + Next Centered RMSNorm (64 B TG SRAM, 2 barriers, 16 B uint4) ──
+// params[2]: { eps1 (post_norm_eps), eps2 (rms_norm_eps) }
+// Outputs both (res_out, norm_out) in one dispatch, matching post_norm_add -> rmsnorm(MODE=1).
+
+pub const post_norm_add_rmsnorm_spec: KernelSpec = .{
+    .name = "sushi_glimmer_post_norm_add_rmsnorm",
+    .inputs = &.{ inp("res", .bfloat16), inp("sub", .bfloat16), inp("w1", .bfloat16), inp("w2", .bfloat16), inp("params", .float32) },
+    .outputs = &.{ outp("res_out", .bfloat16), outp("norm_out", .bfloat16) },
+    .source =
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid >> 5u;
+    \\const uint lane = tid & 31u;
+    \\const uint D = uint(sub_shape[1]);
+    \\const size_t roff = size_t(row) * size_t(D);
+    \\const device bfloat16_t* rr = res + roff;
+    \\const device bfloat16_t* sr = sub + roff;
+    \\device bfloat16_t* yr = res_out + roff;
+    \\device bfloat16_t* nr = norm_out + roff;
+    \\threadgroup float sg_sum[8];
+    \\threadgroup float sg_sum2[8];
+    \\if ((D & 7u) == 0u) {
+    \\    float acc1 = 0.0f;
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\        const float4 vlo = float4(as_type<bfloat4>(sraw.xy));
+    \\        const float4 vhi = float4(as_type<bfloat4>(sraw.zw));
+    \\        acc1 += vlo.x * vlo.x + vlo.y * vlo.y + vlo.z * vlo.z + vlo.w * vlo.w
+    \\              + vhi.x * vhi.x + vhi.y * vhi.y + vhi.z * vhi.z + vhi.w * vhi.w;
+    \\    }
+    \\    const float s1 = simd_sum(acc1);
+    \\    if (lane == 0u) sg_sum[sg] = s1;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total1 = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                       + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms1 = 1.0f / precise::sqrt(total1 / float(D) + params[0]);
+    \\    float acc2 = 0.0f;
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 sraw = *reinterpret_cast<const device uint4*>(sr + i);
+    \\        const uint4 w1raw = *reinterpret_cast<const device uint4*>(w1 + i);
+    \\        const uint4 rraw = *reinterpret_cast<const device uint4*>(rr + i);
+    \\        const bfloat4 nlo = bfloat4(float4(as_type<bfloat4>(sraw.xy)) * inv_rms1 * (float4(1.0f) + float4(as_type<bfloat4>(w1raw.xy))));
+    \\        const bfloat4 nhi = bfloat4(float4(as_type<bfloat4>(sraw.zw)) * inv_rms1 * (float4(1.0f) + float4(as_type<bfloat4>(w1raw.zw))));
+    \\        const bfloat4 olo = bfloat4(float4(as_type<bfloat4>(rraw.xy)) + float4(nlo));
+    \\        const bfloat4 ohi = bfloat4(float4(as_type<bfloat4>(rraw.zw)) + float4(nhi));
+    \\        *reinterpret_cast<device uint4*>(yr + i) = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
+    \\        const float4 flo = float4(olo);
+    \\        const float4 fhi = float4(ohi);
+    \\        acc2 += flo.x * flo.x + flo.y * flo.y + flo.z * flo.z + flo.w * flo.w
+    \\              + fhi.x * fhi.x + fhi.y * fhi.y + fhi.z * fhi.z + fhi.w * fhi.w;
+    \\    }
+    \\    const float s2 = simd_sum(acc2);
+    \\    if (lane == 0u) sg_sum2[sg] = s2;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total2 = (sg_sum2[0] + sg_sum2[1]) + (sg_sum2[2] + sg_sum2[3])
+    \\                       + (sg_sum2[4] + sg_sum2[5]) + (sg_sum2[6] + sg_sum2[7]);
+    \\    const float inv_rms2 = 1.0f / precise::sqrt(total2 / float(D) + params[1]);
+    \\    for (uint i = tid * 8u; i < D; i += 256u * 8u) {
+    \\        const uint4 yraw = *reinterpret_cast<const device uint4*>(yr + i);
+    \\        const uint4 w2raw = *reinterpret_cast<const device uint4*>(w2 + i);
+    \\        const bfloat4 mlo = bfloat4(float4(as_type<bfloat4>(yraw.xy)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.xy))));
+    \\        const bfloat4 mhi = bfloat4(float4(as_type<bfloat4>(yraw.zw)) * inv_rms2 * (float4(1.0f) + float4(as_type<bfloat4>(w2raw.zw))));
+    \\        *reinterpret_cast<device uint4*>(nr + i) = uint4(as_type<uint2>(mlo), as_type<uint2>(mhi));
+    \\    }
+    \\} else {
+    \\    float acc1 = 0.0f;
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        const float4 v = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
+    \\        acc1 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\    }
+    \\    const float s1 = simd_sum(acc1);
+    \\    if (lane == 0u) sg_sum[sg] = s1;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total1 = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])
+    \\                       + (sg_sum[4] + sg_sum[5]) + (sg_sum[6] + sg_sum[7]);
+    \\    const float inv_rms1 = 1.0f / precise::sqrt(total1 / float(D) + params[0]);
+    \\    float acc2 = 0.0f;
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        const float4 sv = float4(*reinterpret_cast<const device bfloat4*>(sr + i));
+    \\        const float4 w1v = float4(*reinterpret_cast<const device bfloat4*>(w1 + i));
+    \\        const bfloat4 nv = bfloat4(sv * inv_rms1 * (float4(1.0f) + w1v));
+    \\        const float4 rv = float4(*reinterpret_cast<const device bfloat4*>(rr + i));
+    \\        const bfloat4 ov = bfloat4(rv + float4(nv));
+    \\        *reinterpret_cast<device bfloat4*>(yr + i) = ov;
+    \\        const float4 fv = float4(ov);
+    \\        acc2 += fv.x * fv.x + fv.y * fv.y + fv.z * fv.z + fv.w * fv.w;
+    \\    }
+    \\    const float s2 = simd_sum(acc2);
+    \\    if (lane == 0u) sg_sum2[sg] = s2;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float total2 = (sg_sum2[0] + sg_sum2[1]) + (sg_sum2[2] + sg_sum2[3])
+    \\                       + (sg_sum2[4] + sg_sum2[5]) + (sg_sum2[6] + sg_sum2[7]);
+    \\    const float inv_rms2 = 1.0f / precise::sqrt(total2 / float(D) + params[1]);
+    \\    for (uint i = tid * 4u; i < D; i += 256u * 4u) {
+    \\        const float4 yv = float4(*reinterpret_cast<const device bfloat4*>(yr + i));
+    \\        const float4 w2v = float4(*reinterpret_cast<const device bfloat4*>(w2 + i));
+    \\        *reinterpret_cast<device bfloat4*>(nr + i) = bfloat4(yv * inv_rms2 * (float4(1.0f) + w2v));
+    \\    }
     \\}
     ,
 };
@@ -146,22 +307,29 @@ pub const qknorm_rope_spec: KernelSpec = .{
     ,
 };
 
-// ── 4. Fused Attention Output Gate: attn_out * sigmoid(gate) (0 B TG SRAM) ──
+// ── 4. Fused Attention Output Gate: attn_out * sigmoid(gate) (0 B TG SRAM, 16 B uint4) ──
 
 pub const gate_mul_spec: KernelSpec = .{
     .name = "sushi_glimmer_gate_mul",
     .inputs = &.{ inp("attn", .bfloat16), inp("gate", .bfloat16) },
     .outputs = &.{outp("out", .bfloat16)},
     .source =
-    \\const size_t idx4 = size_t(thread_position_in_grid.x) * 4u;
+    \\const size_t idx8 = size_t(thread_position_in_grid.x) * 8u;
     \\const size_t n = size_t(attn_shape[0]) * size_t(attn_shape[1]);
-    \\if (idx4 + 3u < n) {
-    \\    const float4 a = float4(*reinterpret_cast<const device bfloat4*>(attn + idx4));
-    \\    const float4 g = float4(*reinterpret_cast<const device bfloat4*>(gate + idx4));
-    \\    const bfloat4 sig = bfloat4(1.0f / (1.0f + precise::exp(-g)));
-    \\    *reinterpret_cast<device bfloat4*>(out + idx4) = bfloat4(a * float4(sig));
+    \\if (idx8 + 7u < n) {
+    \\    const uint4 araw = *reinterpret_cast<const device uint4*>(attn + idx8);
+    \\    const uint4 graw = *reinterpret_cast<const device uint4*>(gate + idx8);
+    \\    const float4 alo = float4(as_type<bfloat4>(araw.xy));
+    \\    const float4 ahi = float4(as_type<bfloat4>(araw.zw));
+    \\    const float4 glo = float4(as_type<bfloat4>(graw.xy));
+    \\    const float4 ghi = float4(as_type<bfloat4>(graw.zw));
+    \\    const bfloat4 slo = bfloat4(1.0f / (1.0f + precise::exp(-glo)));
+    \\    const bfloat4 shi = bfloat4(1.0f / (1.0f + precise::exp(-ghi)));
+    \\    const bfloat4 olo = bfloat4(alo * float4(slo));
+    \\    const bfloat4 ohi = bfloat4(ahi * float4(shi));
+    \\    *reinterpret_cast<device uint4*>(out + idx8) = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
     \\} else {
-    \\    for (size_t i = idx4; i < n; ++i) {
+    \\    for (size_t i = idx8; i < n; ++i) {
     \\        const bfloat16_t sig = bfloat16_t(1.0f / (1.0f + precise::exp(-float(gate[i]))));
     \\        out[i] = bfloat16_t(float(attn[i]) * float(sig));
     \\    }
@@ -169,22 +337,29 @@ pub const gate_mul_spec: KernelSpec = .{
     ,
 };
 
-// ── 5. Fused SwiGLU: silu(gate) * up (0 B TG SRAM) ──
+// ── 5. Fused SwiGLU: silu(gate) * up (0 B TG SRAM, 16 B uint4) ──
 
 pub const swiglu_spec: KernelSpec = .{
     .name = "sushi_glimmer_swiglu",
     .inputs = &.{ inp("gate", .bfloat16), inp("up", .bfloat16) },
     .outputs = &.{outp("out", .bfloat16)},
     .source =
-    \\const size_t idx4 = size_t(thread_position_in_grid.x) * 4u;
+    \\const size_t idx8 = size_t(thread_position_in_grid.x) * 8u;
     \\const size_t n = size_t(gate_shape[0]) * size_t(gate_shape[1]);
-    \\if (idx4 + 3u < n) {
-    \\    const float4 g = float4(*reinterpret_cast<const device bfloat4*>(gate + idx4));
-    \\    const float4 u = float4(*reinterpret_cast<const device bfloat4*>(up + idx4));
-    \\    const bfloat4 silu = bfloat4(g / (1.0f + precise::exp(-g)));
-    \\    *reinterpret_cast<device bfloat4*>(out + idx4) = bfloat4(float4(silu) * u);
+    \\if (idx8 + 7u < n) {
+    \\    const uint4 graw = *reinterpret_cast<const device uint4*>(gate + idx8);
+    \\    const uint4 uraw = *reinterpret_cast<const device uint4*>(up + idx8);
+    \\    const float4 glo = float4(as_type<bfloat4>(graw.xy));
+    \\    const float4 ghi = float4(as_type<bfloat4>(graw.zw));
+    \\    const float4 ulo = float4(as_type<bfloat4>(uraw.xy));
+    \\    const float4 uhi = float4(as_type<bfloat4>(uraw.zw));
+    \\    const bfloat4 slo = bfloat4(glo / (1.0f + precise::exp(-glo)));
+    \\    const bfloat4 shi = bfloat4(ghi / (1.0f + precise::exp(-ghi)));
+    \\    const bfloat4 olo = bfloat4(float4(slo) * ulo);
+    \\    const bfloat4 ohi = bfloat4(float4(shi) * uhi);
+    \\    *reinterpret_cast<device uint4*>(out + idx8) = uint4(as_type<uint2>(olo), as_type<uint2>(ohi));
     \\} else {
-    \\    for (size_t i = idx4; i < n; ++i) {
+    \\    for (size_t i = idx8; i < n; ++i) {
     \\        const float g = float(gate[i]);
     \\        const bfloat16_t silu = bfloat16_t(g / (1.0f + precise::exp(-g)));
     \\        out[i] = bfloat16_t(float(silu) * float(up[i]));
@@ -342,7 +517,7 @@ const attn_nax_header =
 
 // ── 9. M5 NAX BD=128 GQA<=16 Attention (SWA-BF16 ring + Global BF16/sym_i8_gs16/kv4, optional Split-K) ──
 // 128 threads/TG (4 SGs x 32 dims = 128), 5,248 B TG SRAM (<= 8,192 B, 4+ TG/slice on Apple10).
-// meta[5]: { p0, window_size (0 for global), ring_cap (0 for global), num_splits, hkv }
+// meta[6]: { p0, window_size (0 for global), ring_cap (0 for global), num_splits, hkv, out_row_off }
 
 pub const attn_nax_spec: KernelSpec = .{
     .name = "sushi_glimmer_attn_nax",
@@ -603,13 +778,14 @@ pub const attn_nax_spec: KernelSpec = .{
     \\const uint t_row_e = threadgroup_position_in_grid.y;
     \\const uint num_splits_e = uint(meta[3]);
     \\const uint hkv_e = uint(meta[4]);
+    \\const uint out_row_off_e = uint(meta[5]);
     \\const uint gqa_e = hq_e / hkv_e;
     \\const uint tg_x_e = threadgroup_position_in_grid.x;
     \\const uint hk_e = SPLIT_K ? (tg_x_e / num_splits_e) : tg_x_e;
     \\const uint sp_e = SPLIT_K ? (tg_x_e % num_splits_e) : 0u;
-    \\const size_t q_base_e = (size_t(t_row_e) * size_t(hq_e) + size_t(hk_e * gqa_e)) * BD;
     \\
     \\if (!SPLIT_K) {
+    \\    const size_t out_base_e = (size_t(out_row_off_e + t_row_e) * size_t(hq_e) + size_t(hk_e * gqa_e)) * BD;
     \\    #pragma clang loop unroll(full)
     \\    for (uint g = 0u; g < 4u; ++g) {
     \\        const uint head = r + 8u * (g & 1u);
@@ -618,7 +794,7 @@ pub const attn_nax_spec: KernelSpec = .{
     \\            const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     \\            const uint u = g * 4u;
     \\            const float4 ov = float4(acc[u], acc[u + 1u], acc[u + 2u], acc[u + 3u]) * inv;
-    \\            *reinterpret_cast<device bfloat4*>(out_buf + q_base_e + size_t(head) * BD + d + c + 16u * (g >> 1u)) = bfloat4(ov);
+    \\            *reinterpret_cast<device bfloat4*>(out_buf + out_base_e + size_t(head) * BD + d + c + 16u * (g >> 1u)) = bfloat4(ov);
     \\        }
     \\    }
     \\} else {
@@ -758,7 +934,8 @@ pub const attn_simd_spec: KernelSpec = .{
     \\}
     \\float val = w[0] * part[0][tid] + w[1] * part[1][tid] + w[2] * part[2][tid] + w[3] * part[3][tid];
     \\if (!SPLIT_K) {
-    \\    out_buf[q_off + tid] = bfloat16_t(total > 0.0f ? (val / total) : 0.0f);
+    \\    const size_t out_off = (size_t(uint(meta[5]) + t_row) * size_t(hq) + size_t(head)) * BD;
+    \\    out_buf[out_off + tid] = bfloat16_t(total > 0.0f ? (val / total) : 0.0f);
     \\} else {
     \\    const size_t p_row = (size_t(t_row) * size_t(hq) + size_t(head)) * size_t(num_splits) + size_t(sp);
     \\    part_out[p_row * BD + tid] = val;
@@ -770,11 +947,11 @@ pub const attn_simd_spec: KernelSpec = .{
     ,
 };
 
-// ── 11. Split-K Attention Reduce (0 B TG SRAM, splits <= 32) ──
+// ── 11. Split-K Attention Reduce (0 B TG SRAM, splits <= 32, shares meta[6] with attn_nax/attn_simd) ──
 
 pub const attn_reduce_spec: KernelSpec = .{
     .name = "sushi_glimmer_attn_reduce",
-    .inputs = &.{ inp("part_out", .float32), inp("part_ml", .float32) },
+    .inputs = &.{ inp("part_out", .float32), inp("part_ml", .float32), inp("meta", .int32) },
     .outputs = &.{outp("out_buf", .bfloat16)},
     .source =
     \\const uint head = threadgroup_position_in_grid.x;
@@ -784,6 +961,7 @@ pub const attn_reduce_spec: KernelSpec = .{
     \\const uint hq = uint(part_out_shape[1]);
     \\const uint splits = uint(part_out_shape[2]);
     \\const size_t row = size_t(t_row) * size_t(hq) + size_t(head);
+    \\const size_t out_row = (size_t(uint(meta[5])) + size_t(t_row)) * size_t(hq) + size_t(head);
     \\const float2 ml = (lane < splits)
     \\    ? reinterpret_cast<const device float2*>(part_ml)[row * size_t(splits) + size_t(lane)]
     \\    : float2(-INFINITY, 0.0f);
@@ -795,13 +973,14 @@ pub const attn_reduce_spec: KernelSpec = .{
     \\for (uint i = 0u; i < splits; ++i) {
     \\    val += simd_broadcast(w, ushort(i)) * po[size_t(i) * 128u];
     \\}
-    \\out_buf[row * 128u + d] = bfloat16_t(total > 0.0f ? (val / total) : 0.0f);
+    \\out_buf[out_row * 128u + d] = bfloat16_t(total > 0.0f ? (val / total) : 0.0f);
     ,
 };
 
 pub const specs = [_]KernelSpec{
     rmsnorm_spec,
     post_norm_add_spec,
+    post_norm_add_rmsnorm_spec,
     qknorm_rope_spec,
     gate_mul_spec,
     swiglu_spec,

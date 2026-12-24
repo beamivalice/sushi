@@ -1,5 +1,5 @@
 //! Strictly MLX-free static D97 memory billing for Muse-Glimmer-1.5:
-//! - 39 SWA-2048 layers in BF16 fixed ring buffers (`78.00 MiB` steady-state, `97.50 MiB` w/ 512 slack)
+//! - 39 SWA-2048 layers in BF16 fixed ring buffers (`78.00 MiB` steady-state, `156.00 MiB` w/ 2048 slack)
 //! - 13 Global NoPE layers in `sym_i8_gs16` (`7,488 B/tok`), BF16 (`13,312 B/tok`), or `kv4` (`3,744 B/tok`)
 //! - Optional DFlash-2 drafter weights + `40.31 MiB` (`42,270,720 B`) BF16 KV ring per request
 //! - Exact activation & logits scratch bills, zero hidden multipliers.
@@ -21,8 +21,8 @@ pub fn swaSteadyBytes(c: *const Config) u64 {
     return @as(u64, c.num_sliding_layers) *| row_b *| @as(u64, c.sliding_window);
 }
 
-/// Allocated SWA BF16 ring-buffer bytes including `swa_chunk_slack` (`2048 + 512 = 2560` rows):
-/// 39 * 1024 * 2560 = 102,236,160 B = 97.50 MiB.
+/// Allocated SWA BF16 ring-buffer bytes including `swa_chunk_slack` (`2048 + 2048 = 4096` rows):
+/// 39 * 1024 * 4096 = 163,577,856 B = 156.00 MiB.
 pub fn swaRingBytes(c: *const Config) u64 {
     const row_b: u64 = 2 *| @as(u64, c.num_key_value_heads) *| @as(u64, c.head_dim) *| 2;
     return @as(u64, c.num_sliding_layers) *| row_b *| @as(u64, c.swaRingCapacity());
@@ -314,8 +314,8 @@ test "glimmer_bill: exact SWA-2048 BF16 (78 MiB) and Global sym_i8_gs16 (7,488 B
 
     // 39 SWA layers * 2(KV) * 2(H_kv) * 128(D) * 2 B * 2048 = 78.00 MiB exact.
     try std.testing.expectEqual(@as(u64, 78 * 1024 * 1024), swaSteadyBytes(&c));
-    // With 512 slack (2560 rows) = 97.50 MiB exact.
-    try std.testing.expectEqual(@as(u64, 97 * 1024 * 1024 + 512 * 1024), swaRingBytes(&c));
+    // With 2048 slack (4096 rows) = 156.00 MiB exact.
+    try std.testing.expectEqual(@as(u64, 156 * 1024 * 1024), swaRingBytes(&c));
 
     // 13 Global NoPE layers:
     try std.testing.expectEqual(@as(u64, 7488), globalBytesPerToken(&c, 8));

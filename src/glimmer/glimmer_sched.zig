@@ -140,9 +140,7 @@ pub fn batchedForward(
     for (0..n) |i| {
         const row_view = try types.rows(joined, i, i + 1);
         defer api.free(row_view);
-        const owned = try api.copyOwned(row_view);
-        defer api.free(owned);
-        out_logits[i] = try api.reshape(owned, &.{ 1, 1, vocab });
+        out_logits[i] = try api.reshape(row_view, &.{ 1, 1, vocab });
         built += 1;
     }
     return out_logits;
