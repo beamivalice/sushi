@@ -1337,6 +1337,7 @@ test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and om
     m5_cfg.Config.set(&xfm.config, c);
     xfm.config.prefix_cache.setRamActive(true);
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     @import("mistral5_state.zig").of(&xfm).model = @ptrCast(&m);
 
     var empty_kv = try trunk.KVCache.init(a, 0);
@@ -1481,6 +1482,7 @@ test "mistral5 prefix: captureDecodeEndPoint enforces exact pos, pending, verify
     var xfm: trunk.Trunk = undefined;
     xfm.config = .{ .model_type = "mistral5" };
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     m5_state.of(&xfm).model = @ptrCast(&m);
 
     var empty_kv = try trunk.KVCache.init(a, 0);
@@ -1564,6 +1566,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
     var xfm: trunk.Trunk = undefined;
     xfm.config = cfg;
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     m5_state.of(&xfm).model = @ptrCast(&m);
 
     var tokens: [700]u32 = undefined;
