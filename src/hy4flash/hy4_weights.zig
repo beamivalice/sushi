@@ -310,6 +310,7 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
                 try engram_mod.Table.openAutoFromCatalog(ctx.gpa, cat, table_name, e.rows[i], e.head_dim)
             else
                 try engram_mod.Table.openAuto(ctx.gpa, from, table_name, e.rows[i], e.head_dim);
+            try e.checkEncoding(store.disk.?.encoding());
             if (ctx.engram_pool.* == null) ctx.engram_pool.* = engram_mod.ReadPool.create(ctx.gpa) catch null;
             store.disk.?.pool = ctx.engram_pool.*;
             const cache_rows = @min(cap_rows, e.rows[i]);
@@ -317,6 +318,10 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
                 store.disk.?.cache = engram_mod.RowCache.create(ctx.gpa, cache_rows, store.disk.?.w_row, store.disk.?.sdim) catch null;
                 if (store.disk.?.cache) |rc| cache_bytes += engram_mod.RowCache.bytesFor(rc.keys.len, rc.wl, rc.sl);
             }
+        } else if (e.encoding_declared) {
+            // Resident lookup gathers dense rows directly, without the disk decoder.
+            if (api.dtype(store.table) != .bfloat16) return error.Hy4EngramEncodingMismatch;
+            try e.checkEncoding(.bf16);
         }
         store.tensors = .{
             .head_norms = store.norms[0..cols],

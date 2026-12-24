@@ -12,6 +12,13 @@ pub const max_engram_primes = 16;
 pub const max_dfly_targets = 8;
 /// The widest forward the model runs, in rows: the ceiling of a load's prefill chunk (`--prefill-chunk-max`).
 pub const widest_chunk: u32 = 16384;
+/// FFN capture batches admit whole windows. A single larger window runs alone.
+pub const ffn_rows: usize = 16384;
+
+pub fn flushBeforeWindow(rows: usize, window_rows: usize) bool {
+    return rows > 0 and rows + window_rows > ffn_rows;
+}
+
 /// Default prefill chunk ceiling when no bound names one.
 pub const default_chunk: u32 = 4096;
 /// Widest speculative verify block whose rows match one-row decode (`dfly_block_size = 8`: 1 bonus + 7 drafts).
@@ -57,6 +64,13 @@ pub const Engram = struct {
     fp8_embedding: bool = false,
     /// True when pack `config.json` stamps `"engram_tables": "sym_i8_row"` (`U8 [rows, head_dim + 2]`, 98 B/row).
     sym_i8_row: bool = false,
+    encoding_declared: bool = false,
+
+    pub fn checkEncoding(self: *const Engram, actual: @import("../engram_types.zig").Encoding) !void {
+        if (!self.encoding_declared) return;
+        const expected: @TypeOf(actual) = if (self.sym_i8_row) .sym_i8_row else .bf16;
+        if (actual != expected) return error.Hy4EngramEncodingMismatch;
+    }
 
     /// On-disk & RowCache bytes per Engram row (`98` for `sym_i8_row`, `192` for BF16 on Hy4.1).
     pub fn rowBytes(self: Engram) u32 {
@@ -331,7 +345,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     if (c.hc_mult == 0 or c.hc_mult > 8 or !std.math.isFinite(c.hc_eps) or !(c.hc_eps > 0) or !std.math.isFinite(c.hc_magnitude) or !(c.hc_magnitude > 0)) return refuse("hc_mult {d}", .{c.hc_mult});
 
     c.engram = try parseEngram(text, c);
-    if (field(root, "engram_tables")) |et_v| {
+    if (root.get("engram_tables")) |et_v| {
+        c.engram.encoding_declared = true;
         if (et_v != .string) return refuse("engram_tables is not a string", .{});
         if (std.mem.eql(u8, et_v.string, "sym_i8_row")) {
             c.engram.sym_i8_row = true;
@@ -667,4 +682,41 @@ pub fn parseTextWith(allocator: std.mem.Allocator, json: []const u8) !Config {
 pub fn parseText(json: []const u8) !Config {
     const a = if (@import("builtin").is_test) std.testing.allocator else std.heap.page_allocator;
     return parseTextWith(a, json);
+}
+
+test "capture audit: mixed FFN windows flush before crossing the row limit" {
+    const lengths = [_]usize{ 2048, 2048, 2048, 2048, 2048, 2048, 2048, 1024, 512, 2048 };
+    var rows: usize = 0;
+    var flushed: usize = 0;
+    for (lengths) |len| {
+        if (flushBeforeWindow(rows, len)) {
+            try std.testing.expect(rows <= ffn_rows);
+            flushed += rows;
+            rows = 0;
+        }
+        rows += len;
+    }
+    try std.testing.expect(rows <= ffn_rows);
+    try std.testing.expectEqual(17920, flushed + rows);
+    try std.testing.expect(flushBeforeWindow(1, ffn_rows + 1));
+    try std.testing.expect(!flushBeforeWindow(0, ffn_rows + 1));
+    try std.testing.expect(!flushBeforeWindow(ffn_rows - 512, 512));
+}
+
+test "capture audit: explicit Engram encoding must match disk" {
+    const expectError = @import("../test_expect.zig").expectError;
+    try expectError(error.UnsupportedHy4Config, parseText("{\"engram_tables\":null," ++ release_config[1..]));
+    var e = (try parseText(release_config)).engram;
+    var table: @import("../engram_types.zig").Table = .{ .fd = -1, .rows = 1, .head_dim = 96, .w_off = 0, .s_off = 0, .sdim = 0, .w_row = 192 };
+    const bf16 = table.encoding();
+    table.w_row = 98;
+    const i8_row = table.encoding();
+    try e.checkEncoding(bf16);
+    try e.checkEncoding(i8_row);
+    e = (try parseText("{\"engram_tables\":\"bf16\"," ++ release_config[1..])).engram;
+    try e.checkEncoding(bf16);
+    try expectError(error.Hy4EngramEncodingMismatch, e.checkEncoding(i8_row));
+    e = (try parseText("{\"engram_tables\":\"sym_i8_row\"," ++ release_config[1..])).engram;
+    try e.checkEncoding(i8_row);
+    try expectError(error.Hy4EngramEncodingMismatch, e.checkEncoding(bf16));
 }
