@@ -952,7 +952,7 @@ const MarkupSendScan = struct {
 
     fn pendingTail(self: *const MarkupSendScan, unsent: []const u8) bool {
         if (self.func_held or self.invoke_held) return true;
-        if (std.mem.endsWith(u8, unsent, "<function") or std.mem.endsWith(u8, unsent, BARE_INVOKE.invoke) or invokeTailHolds(unsent)) return true;
+        if (std.mem.endsWith(u8, unsent, "<function") or std.mem.endsWith(u8, unsent, BARE_INVOKE.invoke) or std.mem.endsWith(u8, unsent, tool_syntax.ATEM_INVOKE.invoke) or invokeTailHolds(unsent)) return true;
         const win_start = unsent.len -| 32;
         var pos = win_start;
         while (std.mem.indexOfScalarPos(u8, unsent, pos, '<')) |i| {
@@ -1363,155 +1363,11 @@ fn trimTrailingThinkClosersIfPresent(reading: Reading, content: []const u8) []co
 
 // ── Muse-Glimmer-1.5 multi-message recipient protocol (`Reading.recipient_token`) ──
 
-pub const RecipientKind = enum { self, visible, tool, invalid_role };
-
-fn kindOfRecipientName(recip: []const u8) RecipientKind {
-    if (std.mem.eql(u8, recip, "self")) return .self;
-    if (recip.len == 0 or std.mem.eql(u8, recip, "commentary") or std.mem.eql(u8, recip, "user")) return .visible;
-    return .tool;
-}
-
-/// True when the text after `<|start|>` cannot be (or grow into, when `!done`) the `assistant` role.
-pub fn recipientRoleInvalid(hdr: []const u8, done: bool) bool {
-    const trimmed = std.mem.trimStart(u8, hdr, " \t\r\n");
-    if (trimmed.len == 0) return false;
-    const role_end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
-    const role = trimmed[0..role_end];
-    return if (done or role_end < trimmed.len)
-        !std.mem.eql(u8, role, "assistant")
-    else
-        !std.mem.startsWith(u8, "assistant", role);
-}
-
-/// Classify a decoded `.recipient_token` message header (`to=self`, `assistant to=read_file`, `user`, etc.).
-/// After an explicit `<|start|>` (`after_start == true`), any role other than `assistant` returns `.invalid_role`.
-pub fn classifyRecipientHeader(hdr: []const u8, after_start: bool) RecipientKind {
-    const h = std.mem.trim(u8, hdr, " \t\r\n");
-    if (after_start) {
-        const role_end = std.mem.indexOfAny(u8, h, " \t\r\n") orelse h.len;
-        if (!std.mem.eql(u8, h[0..role_end], "assistant")) return .invalid_role;
-        const rest = std.mem.trimStart(u8, h[role_end..], " \t\r\n");
-        if (rest.len == 0) return .visible;
-        return if (std.mem.startsWith(u8, rest, "to="))
-            kindOfRecipientName(std.mem.trim(u8, rest[3..], " \t\r\n"))
-        else
-            .invalid_role;
-    }
-    if (std.mem.startsWith(u8, h, "to=")) return kindOfRecipientName(std.mem.trim(u8, h[3..], " \t\r\n"));
-    if (std.mem.startsWith(u8, h, "assistant") and (h.len == "assistant".len or std.ascii.isWhitespace(h["assistant".len]))) {
-        const rest = std.mem.trimStart(u8, h["assistant".len..], " \t\r\n");
-        if (rest.len == 0) return .visible;
-        if (std.mem.startsWith(u8, rest, "to=")) return kindOfRecipientName(std.mem.trim(u8, rest[3..], " \t\r\n"));
-    }
-    return .visible;
-}
-
-fn isToPrefix(s: []const u8) bool {
-    if (std.mem.startsWith(u8, "to=", s)) return true;
-    return std.mem.startsWith(u8, s, "to=") and std.mem.indexOfAny(u8, s[3..], " \t") == null;
-}
-
-/// True when `buf` (trimmed of leading whitespace) is empty or looks like an incomplete single-line
-/// recipient header (`t`, `to`, `to=<name>`, `assistant`, `assistant to=<name>`) rather than plain prose.
-pub fn looksLikeRecipientHeaderPrefix(buf: []const u8) bool {
-    const h = std.mem.trimStart(u8, buf, " \t\r\n");
-    if (h.len == 0) return true;
-    if (std.mem.indexOfAny(u8, h, "\r\n") != null) return false;
-    if (isToPrefix(h)) return true;
-    if (std.mem.startsWith(u8, "assistant", h)) return true;
-    if (std.mem.startsWith(u8, h, "assistant") and (h.len == "assistant".len or h["assistant".len] == ' ' or h["assistant".len] == '\t')) {
-        const rest = std.mem.trimStart(u8, h["assistant".len..], " \t");
-        return rest.len == 0 or isToPrefix(rest);
-    }
-    return false;
-}
-
-/// Earliest of `a`, `b`, `c` (ignoring nulls).
-fn earliest3(a: ?usize, b: ?usize, c: ?usize) ?usize {
-    var best = a;
-    if (b) |v| if (best == null or v < best.?) {
-        best = v;
-    };
-    if (c) |v| if (best == null or v < best.?) {
-        best = v;
-    };
-    return best;
-}
-
-/// In `.recipient_token` reading, stop/cut at the first hallucinated non-assistant turn opener
-/// (`<|start|>user`, `<|start|>system`, `<|start|>developer`, `<|start|>tool ...`).
-/// Plain-text `<|start|>` without `tag_lead` is literal text and is never cut.
-pub fn recipientHallucinationCut(reading: Reading, text: []const u8) []const u8 {
-    if (reading != .recipient_token) return text;
-    const r_start = reply_tags.recipient_start_mark;
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, text, pos, r_start)) |at| {
-        const after_start = at + r_start.len;
-        const next_mark = earliest3(
-            std.mem.indexOfPos(u8, text, after_start, reply_tags.recipient_message_mark),
-            std.mem.indexOfPos(u8, text, after_start, reply_tags.recipient_eom_mark),
-            std.mem.indexOfPos(u8, text, after_start, r_start),
-        ) orelse text.len;
-        if (recipientRoleInvalid(text[after_start..next_mark], next_mark < text.len)) return text[0..at];
-        pos = after_start;
-    }
-    return text;
-}
-
-fn hasRecipientMarkers(text: []const u8) bool {
-    return std.mem.indexOf(u8, text, reply_tags.recipient_message_mark) != null or
-        std.mem.indexOf(u8, text, reply_tags.recipient_eom_mark) != null or
-        std.mem.indexOf(u8, text, reply_tags.recipient_start_mark) != null;
-}
-
-const RecipientBlock = struct { kind: RecipientKind, body: []const u8, closed: bool };
-
-/// Single-pass iterator over decoded `.recipient_token` messages, shared by `normalizeRecipientBlocks`
-/// and `splitRecipientDirect`.
-const RecipientBlockIter = struct {
-    cut: []const u8,
-    pos: usize = 0,
-
-    fn next(self: *RecipientBlockIter) ?RecipientBlock {
-        const r_start = reply_tags.recipient_start_mark;
-        const r_msg = reply_tags.recipient_message_mark;
-        const r_eom = reply_tags.recipient_eom_mark;
-        while (self.pos < self.cut.len) {
-            while (self.pos < self.cut.len and std.ascii.isWhitespace(self.cut[self.pos])) : (self.pos += 1) {}
-            if (self.pos >= self.cut.len) return null;
-            if (std.mem.startsWith(u8, self.cut[self.pos..], r_eom)) {
-                self.pos += r_eom.len;
-                continue;
-            }
-            const after_start = std.mem.startsWith(u8, self.cut[self.pos..], r_start);
-            if (after_start) self.pos += r_start.len;
-            const msg_at = std.mem.indexOfPos(u8, self.cut, self.pos, r_msg);
-            const eom_at = std.mem.indexOfPos(u8, self.cut, self.pos, r_eom);
-            const start_at = std.mem.indexOfPos(u8, self.cut, self.pos, r_start);
-            const next_delim = earliest3(eom_at, start_at, null);
-            if (msg_at != null and (next_delim == null or msg_at.? < next_delim.?)) {
-                const kind = classifyRecipientHeader(self.cut[self.pos..msg_at.?], after_start);
-                if (kind == .invalid_role) {
-                    self.pos = self.cut.len;
-                    return null;
-                }
-                const body_start = msg_at.? + r_msg.len;
-                const next_eom = std.mem.indexOfPos(u8, self.cut, body_start, r_eom);
-                const next_start = std.mem.indexOfPos(u8, self.cut, body_start, r_start);
-                const body_end = earliest3(next_eom, next_start, null) orelse self.cut.len;
-                self.pos = if (next_eom != null and body_end == next_eom.?) body_end + r_eom.len else body_end;
-                return .{ .kind = kind, .body = self.cut[body_start..body_end], .closed = body_end < self.cut.len };
-            }
-            if (next_delim) |nd| {
-                self.pos = if (eom_at != null and nd == eom_at.?) nd + r_eom.len else nd;
-            } else {
-                self.pos = self.cut.len;
-                return null;
-            }
-        }
-        return null;
-    }
-};
+pub const RecipientKind = reply_tags.RecipientKind;
+pub const recipientRoleInvalid = reply_tags.recipientRoleInvalid;
+pub const classifyRecipientHeader = reply_tags.classifyRecipientHeader;
+pub const looksLikeRecipientHeaderPrefix = reply_tags.looksLikeRecipientHeaderPrefix;
+pub const recipientHallucinationCut = reply_tags.recipientHallucinationCut;
 
 /// Normalize a decoded `.recipient_token` multi-message assistant reply into canonical
 /// `\uFDD1<think>...\uFDD1</think>\n{visible}\n{tool_calls}` so every downstream consumer
@@ -1519,14 +1375,15 @@ const RecipientBlockIter = struct {
 /// re-parses normalized visible replies (e.g. `"a"` or `"assistant..."`) as incomplete headers.
 fn normalizeRecipientBlocks(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     const cut = recipientHallucinationCut(.recipient_token, text);
-    if (!hasRecipientMarkers(cut)) {
+    if (!reply_tags.hasRecipientMarkers(cut)) {
         if (std.mem.startsWith(u8, cut, Reading.token.open())) {
             return if (cut.len < text.len) try allocator.dupe(u8, cut) else null;
         }
         if (looksLikeRecipientHeaderPrefix(cut) and std.mem.trim(u8, cut, " \t\r\n").len > 0) {
             return try allocator.alloc(u8, 0);
         }
-        return if (cut.len < text.len) try allocator.dupe(u8, cut) else null;
+        const trimmed_plain = std.mem.trimEnd(u8, std.mem.trimStart(u8, cut, "\n "), "\n\r\t ");
+        return if (trimmed_plain.len < text.len) try allocator.dupe(u8, trimmed_plain) else null;
     }
 
     var reasoning_parts = std.ArrayList([]const u8).empty;
@@ -1536,7 +1393,7 @@ fn normalizeRecipientBlocks(allocator: std.mem.Allocator, text: []const u8) !?[]
     var tool_parts = std.ArrayList([]const u8).empty;
     defer tool_parts.deinit(allocator);
 
-    var it = RecipientBlockIter{ .cut = cut };
+    var it = reply_tags.RecipientBlockIter{ .cut = cut };
     while (it.next()) |blk| switch (blk.kind) {
         .self => {
             const r = std.mem.trim(u8, blk.body, "\n ");
@@ -1596,24 +1453,24 @@ fn normalizeRecipientBlocks(allocator: std.mem.Allocator, text: []const u8) !?[]
 /// Zero-allocation direct split for unnormalized `.recipient_token` replies (single thought / single visible block).
 fn splitRecipientDirect(text: []const u8) ThinkSplit {
     const cut = recipientHallucinationCut(.recipient_token, text);
-    if (!hasRecipientMarkers(cut)) {
+    if (!reply_tags.hasRecipientMarkers(cut)) {
         if (looksLikeRecipientHeaderPrefix(cut) and std.mem.trim(u8, cut, " \t\r\n").len > 0) {
             return .{ .reasoning_content = null, .content = "" };
         }
-        return .{ .reasoning_content = null, .content = cut };
+        return .{ .reasoning_content = null, .content = std.mem.trimEnd(u8, std.mem.trimStart(u8, cut, "\n "), "\n\r\t ") };
     }
     var reasoning: ?[]const u8 = null;
     var closed = false;
     var content: []const u8 = "";
-    var it = RecipientBlockIter{ .cut = cut };
+    var it = reply_tags.RecipientBlockIter{ .cut = cut };
     while (it.next()) |blk| switch (blk.kind) {
         .self => {
             const r = std.mem.trim(u8, blk.body, "\n ");
             if (r.len > 0 and reasoning == null) reasoning = r;
-            if (blk.closed) closed = true;
+            closed = blk.closed;
         },
         .visible => {
-            const v = std.mem.trim(u8, blk.body, "\n ");
+            const v = std.mem.trimEnd(u8, std.mem.trimStart(u8, blk.body, "\n "), "\n\r\t ");
             if (v.len > 0 and content.len == 0) content = v;
         },
         .tool => {},

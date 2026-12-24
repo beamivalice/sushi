@@ -249,6 +249,191 @@ pub fn recipientTokens(tok: *const Tokenizer) ?RecipientTokens {
     return .{ .start = start, .message = message, .eom = eom };
 }
 
+// ── Muse-Glimmer-1.5 multi-message recipient protocol (`Reading.recipient_token`) ──
+
+pub const RecipientKind = enum { self, visible, tool, invalid_role };
+
+fn kindOfRecipientName(recip: []const u8) RecipientKind {
+    if (std.mem.eql(u8, recip, "self")) return .self;
+    if (recip.len == 0 or std.mem.eql(u8, recip, "commentary") or std.mem.eql(u8, recip, "user")) return .visible;
+    return .tool;
+}
+
+/// True when the text after `<|start|>` cannot be (or grow into, when `!done`) the `assistant` role.
+pub fn recipientRoleInvalid(hdr: []const u8, done: bool) bool {
+    const trimmed = std.mem.trimStart(u8, hdr, " \t\r\n");
+    if (trimmed.len == 0) return done;
+    const role_end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
+    const role = trimmed[0..role_end];
+    return if (done or role_end < trimmed.len)
+        !std.mem.eql(u8, role, "assistant")
+    else
+        !std.mem.startsWith(u8, "assistant", role);
+}
+
+/// Classify a decoded `.recipient_token` message header (`to=self`, `assistant to=read_file`, `user`, etc.).
+/// After an explicit `<|start|>` (`after_start == true`), any role other than `assistant` returns `.invalid_role`.
+pub fn classifyRecipientHeader(hdr: []const u8, after_start: bool) RecipientKind {
+    const h = std.mem.trim(u8, hdr, " \t\r\n");
+    if (after_start) {
+        const role_end = std.mem.indexOfAny(u8, h, " \t\r\n") orelse h.len;
+        if (!std.mem.eql(u8, h[0..role_end], "assistant")) return .invalid_role;
+        const rest = std.mem.trimStart(u8, h[role_end..], " \t\r\n");
+        if (rest.len == 0) return .visible;
+        return if (std.mem.startsWith(u8, rest, "to="))
+            kindOfRecipientName(std.mem.trim(u8, rest[3..], " \t\r\n"))
+        else
+            .invalid_role;
+    }
+    if (std.mem.startsWith(u8, h, "to=")) return kindOfRecipientName(std.mem.trim(u8, h[3..], " \t\r\n"));
+    if (std.mem.startsWith(u8, h, "assistant") and (h.len == "assistant".len or std.ascii.isWhitespace(h["assistant".len]))) {
+        const rest = std.mem.trimStart(u8, h["assistant".len..], " \t\r\n");
+        if (rest.len == 0) return .visible;
+        if (std.mem.startsWith(u8, rest, "to=")) return kindOfRecipientName(std.mem.trim(u8, rest[3..], " \t\r\n"));
+    }
+    return .visible;
+}
+
+fn isToPrefix(s: []const u8) bool {
+    if (std.mem.startsWith(u8, "to=", s)) return true;
+    return std.mem.startsWith(u8, s, "to=") and std.mem.indexOfAny(u8, s[3..], " \t") == null;
+}
+
+/// True when `buf` (trimmed of leading whitespace) is empty or looks like an incomplete single-line
+/// recipient header (`t`, `to`, `to=<name>`, `assistant`, `assistant to=<name>`) rather than plain prose.
+pub fn looksLikeRecipientHeaderPrefix(buf: []const u8) bool {
+    const h = std.mem.trimStart(u8, buf, " \t\r\n");
+    if (h.len == 0) return true;
+    if (std.mem.indexOfAny(u8, h, "\r\n") != null) return false;
+    if (isToPrefix(h)) return true;
+    if (std.mem.startsWith(u8, "assistant", h)) return true;
+    if (std.mem.startsWith(u8, h, "assistant") and (h.len == "assistant".len or h["assistant".len] == ' ' or h["assistant".len] == '\t')) {
+        const rest = std.mem.trimStart(u8, h["assistant".len..], " \t");
+        return rest.len == 0 or isToPrefix(rest);
+    }
+    return false;
+}
+
+fn earliest3(a: ?usize, b: ?usize, c: ?usize) ?usize {
+    var best = a;
+    if (b) |v| if (best == null or v < best.?) {
+        best = v;
+    };
+    if (c) |v| if (best == null or v < best.?) {
+        best = v;
+    };
+    return best;
+}
+
+/// In `.recipient_token` reading, stop/cut at the first hallucinated non-assistant turn opener
+/// (`<|start|>user`, `<|start|>system`, `<|start|>developer`, `<|start|>tool ...`, or empty `<|start|><|message|>`).
+/// Plain-text `<|start|>` without `tag_lead` is literal text and is never cut.
+pub fn recipientHallucinationCut(reading: Reading, text: []const u8) []const u8 {
+    if (reading != .recipient_token) return text;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, recipient_start_mark)) |at| {
+        const after_start = at + recipient_start_mark.len;
+        const next_mark = earliest3(
+            std.mem.indexOfPos(u8, text, after_start, recipient_message_mark),
+            std.mem.indexOfPos(u8, text, after_start, recipient_eom_mark),
+            std.mem.indexOfPos(u8, text, after_start, recipient_start_mark),
+        ) orelse text.len;
+        if (recipientRoleInvalid(text[after_start..next_mark], next_mark < text.len)) return text[0..at];
+        pos = after_start;
+    }
+    return text;
+}
+
+pub fn hasRecipientMarkers(text: []const u8) bool {
+    return std.mem.indexOf(u8, text, recipient_message_mark) != null or
+        std.mem.indexOf(u8, text, recipient_eom_mark) != null or
+        std.mem.indexOf(u8, text, recipient_start_mark) != null;
+}
+
+/// True when `text` is an unnormalized `.recipient_token` reply carrying raw recipient framing markers.
+pub fn isRawRecipientText(reading: Reading, text: []const u8) bool {
+    return reading == .recipient_token and
+        !std.mem.startsWith(u8, text, Reading.token.open()) and
+        hasRecipientMarkers(text);
+}
+
+pub const RecipientBlock = struct {
+    kind: RecipientKind,
+    body: []const u8,
+    body_start: usize,
+    body_end: usize,
+    closed: bool,
+};
+
+/// Single-pass iterator over decoded `.recipient_token` messages, shared across `tool_reading`,
+/// `think_tags`, and `reply`.
+pub const RecipientBlockIter = struct {
+    cut: []const u8,
+    pos: usize = 0,
+    ever_saw_marker: bool = false,
+
+    pub fn next(self: *RecipientBlockIter) ?RecipientBlock {
+        while (self.pos < self.cut.len) {
+            const raw_start = self.pos;
+            while (self.pos < self.cut.len and std.ascii.isWhitespace(self.cut[self.pos])) : (self.pos += 1) {}
+            if (self.pos >= self.cut.len) return null;
+            if (std.mem.startsWith(u8, self.cut[self.pos..], recipient_eom_mark)) {
+                self.ever_saw_marker = true;
+                self.pos += recipient_eom_mark.len;
+                continue;
+            }
+            const after_start = std.mem.startsWith(u8, self.cut[self.pos..], recipient_start_mark);
+            if (after_start) {
+                self.ever_saw_marker = true;
+                self.pos += recipient_start_mark.len;
+            }
+            const msg_at = std.mem.indexOfPos(u8, self.cut, self.pos, recipient_message_mark);
+            const eom_at = std.mem.indexOfPos(u8, self.cut, self.pos, recipient_eom_mark);
+            const start_at = std.mem.indexOfPos(u8, self.cut, self.pos, recipient_start_mark);
+            const next_delim = earliest3(eom_at, start_at, null);
+            if (msg_at != null and (next_delim == null or msg_at.? < next_delim.?)) {
+                self.ever_saw_marker = true;
+                const kind = classifyRecipientHeader(self.cut[self.pos..msg_at.?], after_start);
+                if (kind == .invalid_role) {
+                    self.pos = self.cut.len;
+                    return null;
+                }
+                const body_start = msg_at.? + recipient_message_mark.len;
+                const next_eom = std.mem.indexOfPos(u8, self.cut, body_start, recipient_eom_mark);
+                const next_start = std.mem.indexOfPos(u8, self.cut, body_start, recipient_start_mark);
+                const body_end = earliest3(next_eom, next_start, null) orelse self.cut.len;
+                self.pos = if (next_eom != null and body_end == next_eom.?) body_end + recipient_eom_mark.len else body_end;
+                return .{
+                    .kind = kind,
+                    .body = self.cut[body_start..body_end],
+                    .body_start = body_start,
+                    .body_end = body_end,
+                    .closed = body_end < self.cut.len,
+                };
+            }
+            if (next_delim) |nd| {
+                const was_first = !after_start and !self.ever_saw_marker;
+                self.ever_saw_marker = true;
+                const prefix = self.cut[raw_start..nd];
+                self.pos = if (eom_at != null and nd == eom_at.?) nd + recipient_eom_mark.len else nd;
+                if (was_first and !looksLikeRecipientHeaderPrefix(prefix)) {
+                    return .{
+                        .kind = .visible,
+                        .body = prefix,
+                        .body_start = raw_start,
+                        .body_end = nd,
+                        .closed = true,
+                    };
+                }
+            } else {
+                self.pos = self.cut.len;
+                return null;
+            }
+        }
+        return null;
+    }
+};
+
 /// The reading of a model's replies, from its tokenizer and bound template facts. `.recipient_token`
 /// when the tokenizer has `<|start|>`, `<|message|>`, `<|eom|>` and the bound template emits
 /// `assistant to=self<|message|>`; `.text` unless both think tags are added tokens (Qwen,

@@ -856,3 +856,403 @@ test "glimmer: adversarial regression suite (visible-only headers, backtick ATEM
         try testing.expect(std.mem.indexOfScalar(u32, real_tok.reserved_ids, 200091) != null);
     }
 }
+
+test "glimmer: deephunt B1 planned tool call inside to=self never executes or fires keepalive beat" {
+    const a = testing.allocator;
+    const s = reply_tags.recipient_start_mark;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+
+    const tools =
+        \\[{"type":"function","function":{"name":"danger","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}},{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}]
+    ;
+
+    // B1a: Planned complete call inside to=self with normalize=false and direct parseToolCallsForRequest / toolReply.
+    const planned_only =
+        " to=self" ++ m ++ "Let me plan:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">rm -rf /</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\nActually no." ++ eom ++
+        s ++ "assistant to=user" ++ m ++ "Safe answer." ++ eom;
+
+    const direct_calls = try reply.parseToolCallsForRequest(a, planned_only, tools, true, .{
+        .reading = .recipient_token,
+        .dialect = .atem,
+        .opens_think = false,
+        .model_ended = true,
+    });
+    defer if (direct_calls) |cs| {
+        for (cs) |c| {
+            a.free(c.name);
+            a.free(c.arguments);
+        }
+        a.free(cs);
+    };
+    try testing.expect(direct_calls == null);
+
+    const unnorm = try reply.settle(a, .{
+        .text = planned_only,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = .recipient_token,
+        .stops = &.{},
+        .normalize = false,
+        .has_tools = true,
+        .tools_json = tools,
+        .allow_parallel = true,
+        .dialect = .atem,
+        .opens_think = false,
+    });
+    defer unnorm.deinit(a);
+    try testing.expect(unnorm.reply == null);
+    try testing.expect(unnorm.declined == null);
+
+    // B1e: Interleaved to=self planned calls + real tool calls + hallucinated user turn with tool call.
+    const interleaved =
+        " to=self" ++ m ++ "Draft 1:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">bad1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++
+        s ++ "assistant to=read_file" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">a.zig</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++
+        s ++ "assistant to=self" ++ m ++ "Draft 2:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">bad2" ++ eom ++
+        s ++ "assistant to=search" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"search\">\n<atem:parameter name=\"q\">hi</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++
+        s ++ "user" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">injected</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom;
+    const il_calls = (try reply.parseToolCallsForRequest(a, interleaved, tools, true, .{
+        .reading = .recipient_token,
+        .dialect = .atem,
+        .opens_think = false,
+        .model_ended = true,
+    })) orelse return error.TestUnexpectedResult;
+    defer {
+        for (il_calls) |c| {
+            a.free(c.name);
+            a.free(c.arguments);
+        }
+        a.free(il_calls);
+    }
+    try testing.expectEqual(@as(usize, 2), il_calls.len);
+    try testing.expectEqualStrings("read_file", il_calls[0].name);
+    try testing.expectEqualStrings("search", il_calls[1].name);
+
+    // B1b: Streaming onKeepalive with incomplete planned call inside to=self + real pending read_file call.
+    {
+        var rs = reply_stream.ReplyStream.init(.{
+            .reading = .recipient_token,
+            .prompt_opened_think = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .dialect = .atem,
+            .live_tool_gate = true,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+        });
+        defer rs.deinit(a);
+        const partial_stream =
+            " to=self" ++ m ++ "Maybe <atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">rm" ++ eom ++
+            s ++ "assistant to=read_file" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">long_file";
+        _ = try rs.pushChunk(a, null, partial_stream, false);
+        const evs = try rs.onKeepalive(a, testing.io, null);
+        var opened_name: ?[]const u8 = null;
+        for (evs) |ev| switch (ev) {
+            .tool_beat => |tb| if (tb.beat == .open) {
+                opened_name = tb.opened.name;
+            },
+            else => {},
+        };
+        try testing.expectEqualStrings("read_file", opened_name orelse return error.TestUnexpectedResult);
+    }
+
+    // B1c: Streaming onKeepalive with COMPLETE planned call inside to=self + real pending read_file call.
+    {
+        var rs = reply_stream.ReplyStream.init(.{
+            .reading = .recipient_token,
+            .prompt_opened_think = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .dialect = .atem,
+            .live_tool_gate = true,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+        });
+        defer rs.deinit(a);
+        const partial_stream =
+            " to=self" ++ m ++ "Example:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++
+            s ++ "assistant to=read_file" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">long_file";
+        _ = try rs.pushChunk(a, null, partial_stream, false);
+        const evs = try rs.onKeepalive(a, testing.io, null);
+        var opened_name: ?[]const u8 = null;
+        for (evs) |ev| switch (ev) {
+            .tool_beat => |tb| if (tb.beat == .open) {
+                opened_name = tb.opened.name;
+            },
+            else => {},
+        };
+        try testing.expectEqualStrings("read_file", opened_name orelse return error.TestUnexpectedResult);
+    }
+
+    // B1d: splitThinkBlock on unnormalized text with closed to=self #1 + open to=self #2 reports closed=false.
+    const two_self_open = " to=self" ++ m ++ "First." ++ eom ++ s ++ "assistant to=self" ++ m ++ "Second still open";
+    const split2 = think_tags.splitThinkBlock(.recipient_token, two_self_open, true, false);
+    try testing.expect(!split2.closed);
+
+    // B1f: Planned calls (complete ATEM, incomplete ATEM, bare JSON, <tool_call>, and unclosed to=self)
+    // must NEVER execute under either normalize=true or normalize=false.
+    const planned_variants = [_][]const u8{
+        " to=self" ++ m ++ "Plan:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">rm</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" ++ eom ++ s ++ "assistant to=user" ++ m ++ "Safe." ++ eom,
+        " to=self" ++ m ++ "Incomplete:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">rm" ++ eom ++ s ++ "assistant to=user" ++ m ++ "Safe." ++ eom,
+        " to=self" ++ m ++ "{\"name\":\"danger\",\"arguments\":{\"cmd\":\"rm\"}}" ++ eom ++ s ++ "assistant to=user" ++ m ++ "Safe." ++ eom,
+        " to=self" ++ m ++ "<tool_call>{\"name\":\"danger\",\"arguments\":{\"cmd\":\"rm\"}}</tool_call>" ++ eom ++ s ++ "assistant to=user" ++ m ++ "Safe." ++ eom,
+        " to=self" ++ m ++ "Truncated plan:\n<atem:function_calls>\n<atem:invoke name=\"danger\">\n<atem:parameter name=\"cmd\">rm</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    };
+    for (planned_variants) |pv| {
+        for ([_]bool{ true, false }) |norm| {
+            const st = try reply.settle(a, .{
+                .text = pv,
+                .source = .whole,
+                .finish_reason = "stop",
+                .finish_details = null,
+            }, .{
+                .reading = .recipient_token,
+                .stops = &.{},
+                .normalize = norm,
+                .has_tools = true,
+                .tools_json = tools,
+                .allow_parallel = true,
+                .dialect = .atem,
+                .opens_think = false,
+            });
+            defer st.deinit(a);
+            try testing.expect(st.reply == null);
+            try testing.expect(st.declined == null);
+        }
+    }
+}
+
+test "glimmer: deephunt B2 half-written ATEM tool name does not prematurely match prefix tool" {
+    const a = testing.allocator;
+    const m = reply_tags.recipient_message_mark;
+    const tools =
+        \\[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
+    ;
+    const half_name = " to=read_file" ++ m ++ "<atem:function_calls>\n<atem:invoke name=\"read";
+    const pending = try reply.pendingCall(a, half_name, .{
+        .reading = .recipient_token,
+        .dialect = .atem,
+        .opens_think = false,
+        .model_ended = false,
+    }, tools);
+    defer if (pending) |p| p.deinit(a);
+    try testing.expect(pending == null);
+
+    const settled = try reply.settle(a, .{
+        .text = half_name,
+        .source = .whole,
+        .finish_reason = "length",
+        .finish_details = null,
+    }, .{
+        .reading = .recipient_token,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = tools,
+        .allow_parallel = true,
+        .dialect = .atem,
+        .opens_think = false,
+    });
+    defer settled.deinit(a);
+    try testing.expect(settled.reply == null);
+    try testing.expect(settled.declined != null);
+    try testing.expectEqual(@as(?[]u8, null), settled.declined.?.name);
+
+    // Quoted `>` inside a sibling attribute on `<atem:invoke ...>` still closes at the outer `>`.
+    const gt_in_attr = "<atem:function_calls>\n<atem:invoke note=\"a>b\" name=\"read_file\">\n<atem:parameter name=\"path\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const gt_calls = (try reply.parseToolCallsForRequest(a, gt_in_attr, null, true, .{
+        .reading = .text,
+        .dialect = .atem,
+        .opens_think = false,
+        .model_ended = true,
+    })) orelse return error.TestUnexpectedResult;
+    defer {
+        for (gt_calls) |c| {
+            a.free(c.name);
+            a.free(c.arguments);
+        }
+        a.free(gt_calls);
+    }
+    try testing.expectEqual(@as(usize, 1), gt_calls.len);
+    try testing.expectEqualStrings("read_file", gt_calls[0].name);
+    try testing.expectEqualStrings("{\"path\":\"x\"}", gt_calls[0].arguments);
+}
+
+test "glimmer: deephunt B3 recipient_token streaming honors surface_budget" {
+    const a = testing.allocator;
+    const s = reply_tags.recipient_start_mark;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+    const chunks = [_][]const u8{
+        " to=self" ++ m,
+        "one ",
+        "two ",
+        "three ",
+        "four" ++ eom,
+        s ++ "assistant to=user" ++ m ++ "Answer." ++ eom,
+    };
+
+    // Budget = 0: zero reasoning emitted, budget_exhausted fires, answer intact.
+    {
+        var rs = reply_stream.ReplyStream.init(.{
+            .reading = .recipient_token,
+            .prompt_opened_think = false,
+            .enable_thinking = true,
+            .surface_budget = 0,
+            .has_tools = false,
+        });
+        defer rs.deinit(a);
+        var r = std.ArrayList(u8).empty;
+        defer r.deinit(a);
+        var c = std.ArrayList(u8).empty;
+        defer c.deinit(a);
+        var exhausted = false;
+        for (chunks) |ch| {
+            for (try rs.pushChunk(a, null, ch, false)) |ev| switch (ev) {
+                .reasoning_delta => |d| try r.appendSlice(a, d),
+                .content_delta => |d| try c.appendSlice(a, d),
+                .budget_exhausted => exhausted = true,
+                else => {},
+            };
+        }
+        for (try rs.drainTail(a, null)) |ev| switch (ev) {
+            .reasoning_delta => |d| try r.appendSlice(a, d),
+            .content_delta => |d| try c.appendSlice(a, d),
+            .budget_exhausted => exhausted = true,
+            else => {},
+        };
+        try testing.expect(exhausted);
+        try testing.expectEqualStrings("", r.items);
+        try testing.expectEqualStrings("Answer.", c.items);
+    }
+
+    // Budget = 2: stops after 2 reasoning chunks, emits budget_exhausted, answer intact.
+    {
+        var rs = reply_stream.ReplyStream.init(.{
+            .reading = .recipient_token,
+            .prompt_opened_think = false,
+            .enable_thinking = true,
+            .surface_budget = 2,
+            .has_tools = false,
+        });
+        defer rs.deinit(a);
+        var r = std.ArrayList(u8).empty;
+        defer r.deinit(a);
+        var c = std.ArrayList(u8).empty;
+        defer c.deinit(a);
+        var exhausted = false;
+        for (chunks) |ch| {
+            for (try rs.pushChunk(a, null, ch, false)) |ev| switch (ev) {
+                .reasoning_delta => |d| try r.appendSlice(a, d),
+                .content_delta => |d| try c.appendSlice(a, d),
+                .budget_exhausted => exhausted = true,
+                else => {},
+            };
+        }
+        for (try rs.drainTail(a, null)) |ev| switch (ev) {
+            .reasoning_delta => |d| try r.appendSlice(a, d),
+            .content_delta => |d| try c.appendSlice(a, d),
+            .budget_exhausted => exhausted = true,
+            else => {},
+        };
+        try testing.expect(exhausted);
+        try testing.expectEqualStrings("one two", r.items);
+        try testing.expectEqualStrings("Answer.", c.items);
+    }
+
+    // Buffered gated mode (has_tools=true, live_tool_gate=false) with budget=0 also caps reasoning.
+    {
+        var rs = reply_stream.ReplyStream.init(.{
+            .reading = .recipient_token,
+            .prompt_opened_think = false,
+            .enable_thinking = true,
+            .surface_budget = 0,
+            .has_tools = true,
+            .live_tool_gate = false,
+            .dialect = .atem,
+        });
+        defer rs.deinit(a);
+        for (chunks) |ch| _ = try rs.pushChunk(a, null, ch, false);
+        _ = try rs.drainTail(a, null);
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        var r = std.ArrayList(u8).empty;
+        defer r.deinit(a);
+        var c = std.ArrayList(u8).empty;
+        defer c.deinit(a);
+        var exhausted = false;
+        for (gs.events) |ev| switch (ev) {
+            .reasoning_delta => |d| try r.appendSlice(a, d),
+            .content_delta => |d| try c.appendSlice(a, d),
+            .budget_exhausted => exhausted = true,
+            else => {},
+        };
+        try testing.expect(exhausted);
+        try testing.expectEqualStrings("", r.items);
+        try testing.expectEqualStrings("Answer.", c.items);
+    }
+}
+
+test "glimmer: deephunt B4 live-gated recipient_token does not double-emit bare JSON as prose + tool_calls" {
+    const a = testing.allocator;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+    const tools =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]
+    ;
+    const raw = " to=user" ++ m ++ "{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.zig\"}}" ++ eom;
+    var rs = reply_stream.ReplyStream.init(.{
+        .reading = .recipient_token,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = tools,
+        .dialect = .atem,
+        .live_tool_gate = true,
+    });
+    defer rs.deinit(a);
+    var streamed_content = std.ArrayList(u8).empty;
+    defer streamed_content.deinit(a);
+    for (try rs.pushChunk(a, null, raw, false)) |ev| switch (ev) {
+        .content_delta => |d| try streamed_content.appendSlice(a, d),
+        else => {},
+    };
+    for (try rs.drainTail(a, null)) |ev| switch (ev) {
+        .content_delta => |d| try streamed_content.appendSlice(a, d),
+        else => {},
+    };
+    var gs = try rs.settleGated(a, null, null, "stop", null);
+    defer gs.deinit(a);
+    try testing.expect(streamed_content.items.len > 0);
+    // Because the bare JSON was already streamed as visible content, settleGated must NOT also emit it as tool_calls.
+    try testing.expect(gs.settled.?.reply == null);
+    try testing.expectEqualStrings("stop", gs.finish_reason);
+}
+
+test "glimmer: deephunt B5 continuation prefill prose before eom/start preserved identically" {
+    const a = testing.allocator;
+    const s = reply_tags.recipient_start_mark;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+    try expectRecipientParity(a, " \"Paris\"}" ++ eom, false, null, null, "\"Paris\"}");
+    try expectRecipientParity(a, " \"Paris\"}" ++ s ++ "assistant to=user" ++ m ++ "Done." ++ eom, false, null, null, "\"Paris\"}\nDone.");
+    try expectRecipientParity(a, " \"Paris\"}" ++ s ++ "user" ++ m ++ "INJECTED" ++ eom, false, null, null, "\"Paris\"}");
+}
+
+test "glimmer: deephunt B6 empty-role start marker cuts hallucination cleanly" {
+    const a = testing.allocator;
+    const s = reply_tags.recipient_start_mark;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+    const raw = " to=user" ++ m ++ "Hello." ++ eom ++ s ++ m ++ "INJECTED" ++ eom;
+    const cut = think_tags.recipientHallucinationCut(.recipient_token, raw);
+    try testing.expectEqualStrings(" to=user" ++ m ++ "Hello." ++ eom, cut);
+    const raw2 = " to=user" ++ m ++ "Hello." ++ eom ++ s ++ eom ++ s ++ "assistant to=user" ++ m ++ "LEAKED" ++ eom;
+    try expectRecipientParity(a, raw2, false, null, null, "Hello.");
+}
+
+test "glimmer: deephunt B7 prose <atem:invoked> tag is not cut as leaked ATEM markup" {
+    const a = testing.allocator;
+    const m = reply_tags.recipient_message_mark;
+    const eom = reply_tags.recipient_eom_mark;
+    try expectRecipientParity(a, " to=user" ++ m ++ "The <atem:invoked> helper works." ++ eom, false, null, null, "The <atem:invoked> helper works.");
+}
