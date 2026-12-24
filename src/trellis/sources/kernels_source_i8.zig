@@ -353,21 +353,21 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
     \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg * 8u;
     \\const float sc = 0.08838834764831845f;
     \\uint prev_eid = 0xffffffffu;
-    \\float4 shg = 0.0f;
-    \\float4 shu = 0.0f;
+    \\half4 shg = 0.0h;
+    \\half4 shu = 0.0h;
     \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
+    \\  const uint slot = slot0 + r;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid >= uint(suhg_shape[0])) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base + (size_t)lane * 4u;
-    \\    shg = float4(*(const device half4 *)(suhg + sb));
-    \\    shu = float4(*(const device half4 *)(suhu + sb));
+    \\    shg = *(const device half4 *)(suhg + sb);
+    \\    shu = *(const device half4 *)(suhu + sb);
     \\  }
     \\  const uint orig = uint(order[slot]);
     \\  const uint row = orig / uint(TOPK);
@@ -397,7 +397,7 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\  } else {
     \\    x4 = float4(*(const device float4 *)(x + xb));
     \\  }
-    \\  float4 v = x4 * shg;
+    \\  float4 v = x4 * float4(shg);
     \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
     \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
     \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
@@ -408,8 +408,9 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\  {
     \\    const float4 va = metal::abs(v);
     \\    const float ga = max(max(va.x, va.y), max(va.z, va.w));
-    \\    const bool gfin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);
-    \\    const float gm = simd_max(ga);
+    \\    const uint gbits = simd_max(as_type<uint>(ga));
+    \\    const bool gfin = gbits < 0x7f800000u;
+    \\    const float gm = as_type<float>(gbits);
     \\    const bool gtiny = gfin && !x_pre && (gm > 0.0f) && (gm < 0x1.0p-110f);
     \\    const float gmu = gtiny ? ldexp(gm, 64) : gm;
     \\    const float gi = (gfin && gmu > 0.0f) ? (127.0f / gmu) : 0.0f;
@@ -421,7 +422,7 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\      yg_s[(size_t)slot * (size_t)(uint(IDIM) / 128u) + block] = gfin ? ((gmu > 0.0f && (x_pre || gtiny)) ? -gst : gst) : NAN;
     \\    }
     \\  }
-    \\  v = x4 * shu;
+    \\  v = x4 * float4(shu);
     \\  const float t0 = v.x + v.y, t1 = v.x - v.y, t2 = v.z + v.w, t3 = v.z - v.w;
     \\  v = float4(t0 + t2, t1 + t3, t0 - t2, t1 - t3);
     \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
@@ -432,8 +433,9 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\  {
     \\    const float4 va = metal::abs(v);
     \\    const float ua = max(max(va.x, va.y), max(va.z, va.w));
-    \\    const bool ufin = (simd_sum(uint(!metal::isfinite(ua))) == 0u);
-    \\    const float um = simd_max(ua);
+    \\    const uint ubits = simd_max(as_type<uint>(ua));
+    \\    const bool ufin = ubits < 0x7f800000u;
+    \\    const float um = as_type<float>(ubits);
     \\    const bool utiny = ufin && !x_pre && (um > 0.0f) && (um < 0x1.0p-110f);
     \\    const float umu = utiny ? ldexp(um, 64) : um;
     \\    const float ui = (ufin && umu > 0.0f) ? (127.0f / umu) : 0.0f;
@@ -526,13 +528,35 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
 ;
 
 pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.MID_MULTI_SOURCE,
+    src_f16.metalReplaceFound(
+        src_f16.metalReplaceFound(
+            src_f16.MID_MULTI_SOURCE,
+            \\float4 shg = 0.0f;
+            \\float4 shu = 0.0f;
+            \\float4 shd = 0.0f;
+        ,
+            \\half4 hg = 0.0h, hu = 0.0h, hd = 0.0h;
+        ),
+        \\    // Resident views can offset the scale row in half elements.
+        \\    shg = float4(*(const device packed_half4 *)(svhg + sb));
+        \\    shu = float4(*(const device packed_half4 *)(svhu + sb));
+        \\    shd = float4(*(const device packed_half4 *)(suhd + sb));
+        \\  }
+    ,
+        \\    // Copy a vector without requiring eight-byte alignment on resident views.
+        \\    __builtin_memcpy(&hg, svhg + sb, sizeof(hg));
+        \\    __builtin_memcpy(&hu, svhu + sb, sizeof(hu));
+        \\    __builtin_memcpy(&hd, suhd + sb, sizeof(hd));
+        \\  }
+        \\  const float4 shg = float4(hg), shu = float4(hu), shd = float4(hd);
+    ),
     \\  *(device half4 *)(yd + xb) = half4(v * sc);
 ,
     \\  const float4 va = metal::abs(v);
     \\  const float oa = max(max(va.x, va.y), max(va.z, va.w));
-    \\  const bool ofin = (simd_sum(uint(!metal::isfinite(oa))) == 0u);
-    \\  const float om = simd_max(oa);
+    \\  const uint obits = simd_max(as_type<uint>(oa));
+    \\  const bool ofin = obits < 0x7f800000u;
+    \\  const float om = as_type<float>(obits);
     \\  const bool otiny = ofin && (om > 0.0f) && (om < 0x1.0p-110f);
     \\  const float omu = otiny ? ldexp(om, 64) : om;
     \\  const float oi = (ofin && omu > 0.0f) ? (127.0f / omu) : 0.0f;

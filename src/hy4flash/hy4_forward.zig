@@ -2517,6 +2517,37 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
     return o.binary(.mul, all, try o.reshape(try o.cast(live, .float32), &.{ t, 1, 1 }));
 }
 
+const PairedRmsKey = struct { d: c_int, bias: api.Dtype, query: api.Dtype };
+var paired_rms_cfgs: hy4_row.Cache(PairedRmsKey) = .{};
+var paired_rms_kernel: ?api.Kernel = null;
+
+fn buildPairedRms(k: PairedRmsKey) !hy4_row.Config {
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ 1, k.d }, .float32);
+    cfg.group = .{ 32 * @divFloor(k.d + 127, 128), 1, 1 };
+    cfg.grid = cfg.group;
+    try cfg.addTemplate("HC", .{ .int = -1 });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("EPS", .{ .int = hy4_row.bits(engram_eps) });
+    try cfg.addTemplate("T", .{ .dtype = .float32 });
+    try cfg.addTemplate("TY", .{ .dtype = k.bias });
+    try cfg.addTemplate("TZ", .{ .dtype = k.query });
+    try cfg.addTemplate("OT", .{ .dtype = .float32 });
+    try cfg.addTemplate("ADD", .{ .boolean = true });
+    try cfg.addTemplate("YROW", .{ .boolean = false });
+    try cfg.addTemplate("MUL", .{ .boolean = true });
+    return cfg;
+}
+
+// HC = -1 pairs the stacked f32 key with a stream in z. The two unused expansion slots share a dtype.
+fn engramPairedRms(o: *Ops, key: Arr, bias: Arr, query: Arr, wk: Arr, wq: Arr) !Arr {
+    if (paired_rms_kernel == null)
+        paired_rms_kernel = try api.createKernel("sushi_hy4_rms", &.{ "x", "y", "z", "w", "hs", "post" }, &.{"out"}, hy4_norm.source, "", false, false);
+    const cfg = try paired_rms_cfgs.get(.{ .d = api.getShape(key)[1], .bias = api.dtype(bias), .query = api.dtype(query) }, buildPairedRms);
+    return o.own(try api.launch1(paired_rms_kernel.?, &.{ key, bias, query, wk, wq, wq }, cfg));
+}
+
 // One decode row per input keeps the same looped row reduction (Cooler switches at 32 rows).
 fn engramDecodeSums(o: *Ops, rows: []Arr) !void {
     const sums = try o.reduce(try o.concat(rows, 0), -1, false, true);
@@ -2548,10 +2579,14 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
     for (0..w.key_w.len) |c| {
         const bias = try o.reshape(w.key_b[c], &.{ 1, d });
         const key = if (stacked) |a| try o.slice(a, 0, @intCast(c + 1), @intCast(c + 2)) else try input.project(o, w.key_w[c], null);
-        const k = try o.own(try hy4_norm.rows(o.s, key, bias, w.norm_key[c], engram_eps, .float32));
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
-        const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
-        dsums[c] = if (stacked != null) kq else try o.reduce(kq, -1, false, true);
+        if (stacked != null) {
+            dsums[c] = try engramPairedRms(o, key, bias, hc, w.norm_key[c], w.norm_query[c]);
+        } else {
+            const k = try o.own(try hy4_norm.rows(o.s, key, bias, w.norm_key[c], engram_eps, .float32));
+            const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
+            dsums[c] = try o.reduce(kq, -1, false, true);
+        }
     }
     if (stacked != null) try engramDecodeSums(o, sums[0 .. 1 + dsums.len]);
     return o.own(try hy4_engram_gate.delta(o.s, h, v, sums[0], w.gamma, dsums, w.scales, try o.cast(live, .float32), engram_eps));
@@ -2736,4 +2771,28 @@ test "hy4 wide INT8 projection keeps short span tails separate" {
     const min = @max(joinedRowsMax() + 1, @import("sushi_trellis").kernels.DENSE_I8_FAST_MIN_ROWS);
     try std.testing.expect(!wideInt8Tail(min - 1));
     try std.testing.expect(wideInt8Tail(min));
+}
+
+test "hy4 Engram paired RMS preserves key times query bytes in one dispatch" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    const d = 3072;
+    const key = try o.reshape(try arangeFrom(&o, -1700, d), &.{ 1, d });
+    const query = try o.reshape(try arangeFrom(&o, -510, d), &.{ 1, d });
+    const bias = try o.cast(try o.binary(.mul, query, try o.scalar(0.013, .float32)), .bfloat16);
+    const wk = try o.reshape(bias, &.{d});
+    const wq = try o.cast(try arangeFrom(&o, -1111, d), .bfloat16);
+    const k = try o.own(try hy4_norm.rows(o.s, key, bias, wk, engram_eps, .float32));
+    const want = try o.own(try hy4_norm.rowsTimes(o.s, query, null, k, wq, engram_eps, .float32));
+    const before = api.engine.stats().dispatches;
+    const got = try engramPairedRms(&o, key, bias, query, wk, wq);
+    try std.testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+    try api.evalAll(&.{ got, want });
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, want)), std.mem.sliceAsBytes(try api.data(f32, got)));
 }

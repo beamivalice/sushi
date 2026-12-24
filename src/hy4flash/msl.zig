@@ -1681,10 +1681,13 @@ pub const norm = struct {
         \\uint simd_lane_id = thread_index_in_simdgroup;
         \\uint simd_group_id = simdgroup_index_in_threadgroup;
         \\const uint axis_size = uint(D);
-        \\threadgroup float local_inv_mean[1];
+        \\threadgroup float query_sums[SIMD_SIZE];
         \\threadgroup float local_sums[SIMD_SIZE];
         \\float acc = 0;
         \\float thread_x[N_READS];
+        \\// HC = -1 computes Engram's second RMS from z, weighted by hs, before multiplying.
+        \\float query_x[N_READS];
+        \\float query_acc = 0;
         \\#ifdef SUSHI_METALLIB
         \\const size_t x_off = (size_t)gid * (size_t)x_strides[0];
         \\const size_t y_off = YROW ? 0 : (size_t)gid * (size_t)y_strides[0];
@@ -1714,23 +1717,35 @@ pub const norm = struct {
         \\  }
         \\  thread_x[i] = v;
         \\  acc += thread_x[i] * thread_x[i];
-        \\}
-        \\acc = simd_sum(acc);
-        \\if (simd_group_id == 0) {
-        \\  local_sums[simd_lane_id] = 0;
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (simd_lane_id == 0) {
-        \\  local_sums[simd_group_id] = acc;
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (simd_group_id == 0) {
-        \\  acc = simd_sum(local_sums[simd_lane_id]);
-        \\  if (simd_lane_id == 0) {
-        \\    local_inv_mean[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
+        \\  if (HC == -1) {
+        \\    float q = 0;
+        \\    if (c < axis_size) {
+        \\#ifdef SUSHI_METALLIB
+        \\      q = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT);
+        \\#else
+        \\      q = static_cast<float>(zr[(size_t)c * (size_t)z_strides[1]]);
+        \\#endif
+        \\    }
+        \\    query_x[i] = q;
+        \\    query_acc += q * q;
         \\  }
         \\}
+        \\acc = simd_sum(acc);
+        \\if (HC == -1) query_acc = simd_sum(query_acc);
+        \\if (simd_lane_id == 0) {
+        \\  local_sums[simd_group_id] = acc;
+        \\  if (HC == -1) query_sums[simd_group_id] = query_acc;
+        \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\// Each SIMD repeats the same zero-padded second fold, avoiding two barriers.
+        \\const bool active_sum = simd_lane_id < (axis_size + 127u) / 128u;
+        \\acc = simd_sum(active_sum ? local_sums[simd_lane_id] : 0.0f);
+        \\const float inv_mean = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
+        \\float query_inv = 0;
+        \\if (HC == -1) {
+        \\  query_acc = simd_sum(active_sum ? query_sums[simd_lane_id] : 0.0f);
+        \\  query_inv = metal::precise::rsqrt(query_acc / axis_size + as_type<float>(EPS));
+        \\}
         \\#ifdef SUSHI_METALLIB
         \\const size_t o_off = (size_t)gid * (size_t)(HC > 0 ? HC : 1) * (size_t)D;
         \\device bfloat16_t* o_bf = reinterpret_cast<device bfloat16_t*>(out) + o_off;
@@ -1748,8 +1763,9 @@ pub const norm = struct {
         \\  uint c = lid * N_READS + i;
         \\  if (c < axis_size) {
         \\#ifdef SUSHI_METALLIB
-        \\    float v = HY4_RD(w_bf, w_f32, c, TW_DT) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
-        \\    if (MUL) v = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT) * v;
+        \\    float v = HY4_RD(w_bf, w_f32, c, TW_DT) * static_cast<float>(thread_x[i] * inv_mean);
+        \\    if (HC == -1) v = v * (HY4_RD(hs_bf, hs_f32, c, THP_DT) * (query_x[i] * query_inv));
+        \\    else if (MUL) v = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT) * v;
         \\    if (HC > 0) {
         \\      // The streams' write-back `post_k · y + h_k` (`hc_ident_expand`), one rounding a step.
         \\      for (int k = 0; k < HC; ++k) {
@@ -1761,8 +1777,9 @@ pub const norm = struct {
         \\      HY4_WR(o_bf, o_f32, c, OT_DT, v);
         \\    }
         \\#else
-        \\    float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
-        \\    if (MUL) v = static_cast<float>(zr[(size_t)c * (size_t)z_strides[1]]) * v;
+        \\    float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * inv_mean);
+        \\    if (HC == -1) v = v * (static_cast<float>(hs[c]) * (query_x[i] * query_inv));
+        \\    else if (MUL) v = static_cast<float>(zr[(size_t)c * (size_t)z_strides[1]]) * v;
         \\    if (HC > 0) {
         \\      // The streams' write-back `post_k · y + h_k` (`hc_ident_expand`), one rounding a step.
         \\      for (int k = 0; k < HC; ++k) {
@@ -4359,7 +4376,6 @@ pub const front = struct {
         \\uint lid = thread_position_in_threadgroup.x;
         \\uint simd_lane_id = thread_index_in_simdgroup;
         \\uint simd_group_id = simdgroup_index_in_threadgroup;
-        \\threadgroup float local_inv_mean[1];
         \\threadgroup float local_sums[SIMD_SIZE];
         \\{
         \\  const uint axis_size = uint(LAT);
@@ -4373,17 +4389,11 @@ pub const front = struct {
         \\    acc += thread_x[i] * thread_x[i];
         \\  }
         \\  acc = simd_sum(acc);
-        \\  if (simd_group_id == 0) local_sums[simd_lane_id] = 0;
-        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
         \\  if (simd_lane_id == 0) local_sums[simd_group_id] = acc;
         \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\  if (simd_group_id == 0) {
-        \\    acc = simd_sum(local_sums[simd_lane_id]);
-        \\    if (simd_lane_id == 0) {
-        \\      local_inv_mean[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-        \\    }
-        \\  }
-        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  const bool active_sum = simd_lane_id < (axis_size + 127u) / 128u;
+        \\  acc = simd_sum(active_sum ? local_sums[simd_lane_id] : 0.0f);
+        \\  const float inv_m = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
         \\  const uint start_row = uint(meta[1]);
         \\  const uint ring_len = uint(meta[2]);
         \\  const uint dst_row = ring_len > 0u ? ((start_row + gid) % ring_len) : (start_row + gid);
@@ -4391,7 +4401,6 @@ pub const front = struct {
         \\  if (lid < words) {
         \\    float qv[4];
         \\    float amax = 0.0f;
-        \\    const float inv_m = local_inv_mean[0];
         \\    for (int i = 0; i < 4; i++) {
         \\      uint c = lid * 4u + uint(i);
         \\      float v = HY4I_W(c) * static_cast<float>(thread_x[i] * inv_m);
