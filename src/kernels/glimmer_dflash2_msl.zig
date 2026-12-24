@@ -382,6 +382,7 @@ pub const TOPK_PART_SOURCE: [:0]const u8 =
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  const uint cur = atomic_load_explicit(&buf_cnt, memory_order_relaxed);
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  if (cur > 256u || step + 1u == n_steps) {
     \\    if (tid >= cur) {
     \\      bv[tid] = -INFINITY;
@@ -466,23 +467,28 @@ pub const SELECTOR_EDGES_SOURCE: [:0]const u8 =
     \\const uint tid = sg * 32u + lane;
     \\const uint rank = uint(RANK);
     \\const uint k_top = uint(K);
+    \\const uint cb_vocab = uint(pred_cb_shape[0]);
     \\const uint pred_tok = (t == 0u) ? anchor_id : cand_ids[(size_t)(t - 1u) * k_top + a];
-    \\const device T* pred_row = pred_cb + (size_t)pred_tok * rank;
+    \\const bool pred_ok = (pred_tok < cb_vocab);
+    \\const device T* pred_row = pred_cb + (size_t)(pred_ok ? pred_tok : 0u) * rank;
     \\const device T* hp_row = hp + (size_t)t * rank;
     \\threadgroup float ph[512];
     \\for (uint r = tid; r < rank; r += 128u) {
-    \\  ph[r] = float(pred_row[r]) * float(hp_row[r]);
+    \\  ph[r] = pred_ok ? (float(pred_row[r]) * float(hp_row[r])) : 0.0f;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const size_t out_row = ((size_t)t * k_top + a) * k_top;
     \\for (uint b = sg; b < k_top; b += 4u) {
     \\  const uint succ_tok = cand_ids[(size_t)t * k_top + b];
-    \\  const device T* succ_row = succ_cb + (size_t)succ_tok * rank;
-    \\  float acc = 0.0f;
-    \\  for (uint r = lane; r < rank; r += 32u) {
-    \\    acc = fma(ph[r], float(succ_row[r]), acc);
+    \\  float dot_val = 0.0f;
+    \\  if (succ_tok < cb_vocab) {
+    \\    const device T* succ_row = succ_cb + (size_t)succ_tok * rank;
+    \\    float acc = 0.0f;
+    \\    for (uint r = lane; r < rank; r += 32u) {
+    \\      acc = fma(ph[r], float(succ_row[r]), acc);
+    \\    }
+    \\    dot_val = simd_sum(acc);
     \\  }
-    \\  const float dot_val = simd_sum(acc);
     \\  if (lane == 0u) {
     \\    edges[out_row + b] = dot_val;
     \\  }

@@ -553,19 +553,23 @@ fn takeLinear(loaded: *safetensors.Loaded, prefix: []const u8, expect_n: usize, 
     var kb: [256]u8 = undefined;
     const pk_key = try std.fmt.bufPrint(&kb, "{s}.weight_packed", .{prefix});
     if (loaded.take(pk_key)) |pk| {
-        errdefer api.free(pk);
+        var raw_owned = true;
+        errdefer if (raw_owned) api.free(pk);
         const sc = try takeArr(loaded, try std.fmt.bufPrint(&kb, "{s}.weight_scale", .{prefix}));
-        errdefer api.free(sc);
+        errdefer if (raw_owned) api.free(sc);
         const off = try takeArr(loaded, try std.fmt.bufPrint(&kb, "{s}.weight_offset", .{prefix}));
-        errdefer api.free(off);
+        errdefer if (raw_owned) api.free(off);
         var qw = try qad_int4.Weight.init(pk, sc, off);
+        raw_owned = false;
         errdefer qw.deinit();
         if (qw.n != expect_n or qw.k != expect_k) return error.InvalidDFlash2TensorShape;
         return .{ .qad_int4 = qw };
     }
     const w = try takeArr(loaded, try std.fmt.bufPrint(&kb, "{s}.weight", .{prefix}));
-    errdefer api.free(w);
+    var w_owned = true;
+    errdefer if (w_owned) api.free(w);
     var bw = try dense_linear.Bf16Weight.init(w);
+    w_owned = false;
     errdefer bw.deinit();
     if (bw.n != expect_n or bw.k != expect_k) return error.InvalidDFlash2TensorShape;
     return .{ .bf16 = bw };
@@ -660,6 +664,8 @@ pub const DFlash2State = struct {
     sliding_window: u32,
     /// Absolute trunk position of the earliest token ever retained (nonzero on hot-prefix start).
     start_pos: u32,
+    /// Lowest contiguous actually-written position still valid in the ring (advances when `ingestTargetTaps` skips overflow).
+    written_start_pos: u32,
     /// Next absolute context position to be written (matches committed target `cache.step`).
     abs_pos: u32,
     /// High-water mark of written positions so `rollback` knows the un-overwritten ring floor.
@@ -689,6 +695,7 @@ pub const DFlash2State = struct {
             .ring_cap = cap,
             .sliding_window = cfg.sliding_window,
             .start_pos = start_pos,
+            .written_start_pos = start_pos,
             .abs_pos = start_pos,
             .max_written = start_pos,
             .dtype = dtype,
@@ -703,14 +710,20 @@ pub const DFlash2State = struct {
 
     pub fn reset(self: *DFlash2State, start_pos: u32) void {
         self.start_pos = start_pos;
+        self.written_start_pos = start_pos;
         self.abs_pos = start_pos;
         self.max_written = start_pos;
     }
 
-    /// Earliest absolute position still guaranteed intact in the ring buffer.
-    pub fn validStartPos(self: *const DFlash2State) u32 {
+    /// Lowest contiguous position actually written and not yet overwritten in the ring.
+    fn writtenFloor(self: *const DFlash2State) u32 {
         const ring_floor = self.max_written -| self.ring_cap;
-        const base = @max(self.start_pos, ring_floor);
+        return @max(@max(self.start_pos, self.written_start_pos), ring_floor);
+    }
+
+    /// Earliest absolute position still guaranteed intact in the ring buffer and within the active window.
+    pub fn validStartPos(self: *const DFlash2State) u32 {
+        const base = @min(self.writtenFloor(), self.abs_pos);
         if (self.sliding_window >= 2) {
             const win_floor = self.abs_pos -| (self.sliding_window - 1);
             return @max(base, win_floor);
@@ -730,16 +743,19 @@ pub const DFlash2State = struct {
     }
 
     /// O(1) rollback of `n_drop` most-recently ingested context tokens.
-    /// Zero memory copies; preserves all remaining in-window positions because `ring_cap = sliding_window + block_size`.
+    /// Zero memory copies; never exposes unwritten or overwritten ring slots.
     pub fn rollback(self: *DFlash2State, n_drop: u32) !void {
         if (n_drop == 0) return;
         const available = self.abs_pos -| self.start_pos;
         if (n_drop > available) return error.DFlash2RollbackOutOfRange;
         const target = self.abs_pos - n_drop;
-        const ring_floor = self.max_written -| self.ring_cap;
-        if (target < ring_floor and target > self.start_pos) return error.DFlash2RollbackExceedsRing;
+        const floor = self.writtenFloor();
+        if (target < floor and target > self.start_pos) return error.DFlash2RollbackExceedsRing;
         self.abs_pos = target;
-        if (target == self.start_pos) self.max_written = self.start_pos;
+        if (target == self.start_pos) {
+            self.max_written = self.start_pos;
+            self.written_start_pos = self.start_pos;
+        }
     }
 
     pub fn truncateTo(self: *DFlash2State, target_abs_pos: u32) !void {
@@ -1018,17 +1034,15 @@ pub fn launchTopkLogits(logits: Arr, k_top: u32) ![2]Arr {
         "logits_shape",
     );
     const parts = try api.launch2(mk1, &.{logits}, &cfg1);
-    if (n_chunks == 1) {
-        const flat_v = try api.reshape(parts[0], &.{ m, @intCast(k_eff) });
-        errdefer api.free(flat_v);
-        api.free(parts[0]);
-        const flat_i = try api.reshape(parts[1], &.{ m, @intCast(k_eff) });
-        api.free(parts[1]);
-        return .{ flat_v, flat_i };
-    }
     defer {
         api.free(parts[0]);
         api.free(parts[1]);
+    }
+    if (n_chunks == 1) {
+        const flat_v = try api.reshape(parts[0], &.{ m, @intCast(k_eff) });
+        errdefer api.free(flat_v);
+        const flat_i = try api.reshape(parts[1], &.{ m, @intCast(k_eff) });
+        return .{ flat_v, flat_i };
     }
 
     var cfg2: api.KernelConfig = .{
@@ -1083,7 +1097,7 @@ pub fn launchSelectorEdges(
         "sushi_dflash2_selector_edges",
         &.{ "hp", "pred_cb", "succ_cb", "cand_ids", "anchor_id" },
         &.{"edges"},
-        "",
+        "pred_cb_shape",
     );
     return api.launch1(mk, &.{ hp, pred_cb, succ_cb, cand_ids, anchor_arr }, &cfg);
 }
@@ -1179,6 +1193,9 @@ pub fn ingestTargetTaps(
         );
     }
 
+    if (skip > 0) {
+        state.written_start_pos = start_pos;
+    }
     state.abs_pos += t_total;
     state.max_written = @max(state.max_written, state.abs_pos);
 }
@@ -1349,6 +1366,13 @@ pub fn draftBlock(
     const bs = opts.block_size orelse cfg.block_size;
     if (bs < 2 or bs > cfg.block_size) return error.InvalidDFlash2BlockSize;
     if (opts.temperature > 0.0 and opts.random == null) return error.MissingRandomGenerator;
+    if (opts.use_selector) {
+        if (weights.selector) |*sel| {
+            const cb_vocab: usize = @intCast(api.getShape(sel.predecessor_codebook)[0]);
+            if (lm_head.rows() > cb_vocab) return error.DFlash2SelectorVocabMismatch;
+            if (@as(usize, last_accepted_tok) >= cb_vocab) return error.DFlash2TokenOutOfRange;
+        }
+    }
 
     // 1. Build [last_accepted_tok, MASK, ..., MASK] and gather RAW un-normed embeddings.
     var block_ids_buf: [64]u32 = undefined;
@@ -1432,6 +1456,11 @@ pub fn runCandidateSelector(
     const lsh = api.getShape(logits);
     const m: usize = @intCast(lsh[0]);
     const vocab: usize = @intCast(lsh[1]);
+    const cb_vocab: usize = @intCast(api.getShape(sel.predecessor_codebook)[0]);
+    if (vocab > cb_vocab or @as(usize, @intCast(api.getShape(sel.successor_codebook)[0])) < vocab) {
+        return error.DFlash2SelectorVocabMismatch;
+    }
+    if (@as(usize, anchor_id) >= cb_vocab) return error.DFlash2TokenOutOfRange;
     const k: usize = @min(@as(usize, top_k), vocab);
 
     const topk = try launchTopkLogits(logits, @intCast(k));
@@ -1529,16 +1558,28 @@ fn runFullHeadSelect(
     errdefer allocator.free(conf);
 
     if (temperature <= 0.0) {
-        // Fast GPU exact top-1 via `launchTopkLogits(logits, 1)` (avoids downloading full [m, V] logits).
+        // Fast GPU exact top-1 + exact max softmax probability `1 / sum_j exp(l_j - max_l)`.
         const top1 = try launchTopkLogits(logits, 1);
         defer {
             api.free(top1[0]);
             api.free(top1[1]);
         }
-        try api.evalAll(&.{ top1[0], top1[1] });
+        const logits_f32 = if (api.dtype(logits) == .float32)
+            try api.retain(logits)
+        else
+            try api.astype(logits, .float32);
+        defer api.free(logits_f32);
+        const shifted = try api.binary(.subtract, logits_f32, top1[0]);
+        defer api.free(shifted);
+        const exps = try api.unary(.exp, shifted);
+        defer api.free(exps);
+        const denom = try api.sumAxis(exps, 1, false);
+        defer api.free(denom);
+        try api.evalAll(&.{ top1[1], denom });
         const ids = try api.data(u32, top1[1]);
+        const denom_data = try api.data(f32, denom);
         @memcpy(tokens, ids[0..m]);
-        @memset(conf, 1.0);
+        for (0..m) |t| conf[t] = if (denom_data[t] > 0.0) (1.0 / denom_data[t]) else 0.0;
         return .{ .tokens = tokens, .conf = conf };
     }
 
@@ -2130,10 +2171,11 @@ test "glimmer_dflash2: full 5-layer ingestTargetTaps + draftBlock in BF16 and QA
     const sel_topk: u32 = 8;
 
     for ([_]bool{ false, true }) |use_qad| {
+        var owned_by_weights = false;
         const tl = try al.dupe(u32, &DEFAULT_TARGET_LAYER_IDS);
-        errdefer al.free(tl);
+        errdefer if (!owned_by_weights) al.free(tl);
         const sl = try al.alloc(bool, n_layers);
-        errdefer al.free(sl);
+        errdefer if (!owned_by_weights) al.free(sl);
         @memset(sl, true);
 
         const cfg = DFlash2Config{
@@ -2172,35 +2214,60 @@ test "glimmer_dflash2: full 5-layer ingestTargetTaps + draftBlock in BF16 and QA
         }.f;
 
         var fc = try makeLin(al, use_qad, h, n_taps * h, 0xE001);
-        errdefer fc.deinit();
+        errdefer if (!owned_by_weights) fc.deinit();
         const h_norm = try makeNormArray(al, h, 0xE002);
         al.free(h_norm.host);
-        errdefer api.free(h_norm.arr);
+        errdefer if (!owned_by_weights) api.free(h_norm.arr);
         const f_norm = try makeNormArray(al, h, 0xE003);
         al.free(f_norm.host);
-        errdefer api.free(f_norm.arr);
+        errdefer if (!owned_by_weights) api.free(f_norm.arr);
 
         const layers = try al.alloc(LayerWeights, n_layers);
         var built: usize = 0;
-        errdefer {
+        errdefer if (!owned_by_weights) {
             for (layers[0..built]) |*lw| lw.deinit();
             al.free(layers);
-        }
+        };
         for (0..n_layers) |li| {
             const sd: u64 = 0xE100 + li * 32;
+            var layer_transferred = false;
             const in_n = try makeNormArray(al, h, sd + 1);
             al.free(in_n.host);
+            errdefer if (!layer_transferred) api.free(in_n.arr);
             const post_n = try makeNormArray(al, h, sd + 2);
             al.free(post_n.host);
+            errdefer if (!layer_transferred) api.free(post_n.arr);
             const q_n = try makeNormArray(al, d, sd + 3);
             al.free(q_n.host);
+            errdefer if (!layer_transferred) api.free(q_n.arr);
             const k_n = try makeNormArray(al, d, sd + 4);
             al.free(k_n.host);
+            errdefer if (!layer_transferred) api.free(k_n.arr);
             const ac_b = try makeBf16Array(al, &.{ 2, 2, @intCast(h) }, sd + 5, 0.15);
             al.free(ac_b.host);
+            errdefer if (!layer_transferred) api.free(ac_b.arr);
             const mc_b = try makeBf16Array(al, &.{ 2, 2, @intCast(h) }, sd + 6, 0.15);
             al.free(mc_b.host);
+            errdefer if (!layer_transferred) api.free(mc_b.arr);
             const groups = h / 16;
+
+            var q_proj = try makeLin(al, use_qad, n_q * d, h, sd + 7);
+            errdefer if (!layer_transferred) q_proj.deinit();
+            var k_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 8);
+            errdefer if (!layer_transferred) k_proj.deinit();
+            var v_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 9);
+            errdefer if (!layer_transferred) v_proj.deinit();
+            var o_proj = try makeLin(al, use_qad, h, n_q * d, sd + 10);
+            errdefer if (!layer_transferred) o_proj.deinit();
+            var gate_proj = try makeLin(al, use_qad, inter, h, sd + 11);
+            errdefer if (!layer_transferred) gate_proj.deinit();
+            var up_proj = try makeLin(al, use_qad, inter, h, sd + 12);
+            errdefer if (!layer_transferred) up_proj.deinit();
+            var down_proj = try makeLin(al, use_qad, h, inter, sd + 13);
+            errdefer if (!layer_transferred) down_proj.deinit();
+            var ac_proj = try makeLin(al, false, 2 * 2 * groups, h, sd + 14);
+            errdefer if (!layer_transferred) ac_proj.deinit();
+            const mc_proj = try makeLin(al, false, 2 * 2 * groups, h, sd + 15);
 
             layers[li] = .{
                 .is_sliding = true,
@@ -2208,29 +2275,27 @@ test "glimmer_dflash2: full 5-layer ingestTargetTaps + draftBlock in BF16 and QA
                 .post_attention_layernorm = post_n.arr,
                 .q_norm = q_n.arr,
                 .k_norm = k_n.arr,
-                .q_proj = try makeLin(al, use_qad, n_q * d, h, sd + 7),
-                .k_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 8),
-                .v_proj = try makeLin(al, use_qad, n_kv * d, h, sd + 9),
-                .o_proj = try makeLin(al, use_qad, h, n_q * d, sd + 10),
-                .gate_proj = try makeLin(al, use_qad, inter, h, sd + 11),
-                .up_proj = try makeLin(al, use_qad, inter, h, sd + 12),
-                .down_proj = try makeLin(al, use_qad, h, inter, sd + 13),
-                .attention_conv = .{
-                    .base_kernel = ac_b.arr,
-                    .kernel_projection = try makeLin(al, false, 2 * 2 * groups, h, sd + 14),
-                },
-                .mlp_conv = .{
-                    .base_kernel = mc_b.arr,
-                    .kernel_projection = try makeLin(al, false, 2 * 2 * groups, h, sd + 15),
-                },
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .v_proj = v_proj,
+                .o_proj = o_proj,
+                .gate_proj = gate_proj,
+                .up_proj = up_proj,
+                .down_proj = down_proj,
+                .attention_conv = .{ .base_kernel = ac_b.arr, .kernel_projection = ac_proj },
+                .mlp_conv = .{ .base_kernel = mc_b.arr, .kernel_projection = mc_proj },
             };
+            layer_transferred = true;
             built += 1;
         }
 
         const pred_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(sel_rank) }, 0xE901, 0.15);
         al.free(pred_cb.host);
+        errdefer if (!owned_by_weights) api.free(pred_cb.arr);
         const succ_cb = try makeBf16Array(al, &.{ @intCast(vocab), @intCast(sel_rank) }, 0xE902, 0.15);
         al.free(succ_cb.host);
+        errdefer if (!owned_by_weights) api.free(succ_cb.arr);
+        const sel_hp = try makeLin(al, false, sel_rank, h, 0xE900);
 
         var weights = DFlash2Weights{
             .config = cfg,
@@ -2239,12 +2304,13 @@ test "glimmer_dflash2: full 5-layer ingestTargetTaps + draftBlock in BF16 and QA
             .final_norm = f_norm.arr,
             .layers = layers,
             .selector = .{
-                .hidden_projection = try makeLin(al, false, sel_rank, h, 0xE900),
+                .hidden_projection = sel_hp,
                 .predecessor_codebook = pred_cb.arr,
                 .successor_codebook = succ_cb.arr,
             },
             .act_dtype = .bfloat16,
         };
+        owned_by_weights = true;
         defer weights.deinit(al);
 
         var state = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
@@ -2365,4 +2431,215 @@ test "glimmer_dflash2: real Muse-Glimmer-1.5-30B-INT4-assistant load, byteSize, 
         sum_sq += @as(f64, v) * @as(f64, v);
     }
     try testing.expect(sum_sq > 1.0);
+}
+
+test "glimmer_dflash2: DeepReview regressions (ingest-2048+rollback, takeLinear shape mismatch, selector OOB, full-head conf)" {
+    try api.requireGpu();
+    const s = api.stream();
+    const al = testing.allocator;
+
+    // 1. takeLinear shape mismatch on BOTH .bf16 and .qad_int4 must return error cleanly with zero double-free.
+    {
+        var loaded = safetensors.Loaded.init(al);
+        defer loaded.deinit();
+        const bf = try makeBf16Array(al, &.{ 16, 256 }, 0xAA01, 0.1);
+        al.free(bf.host);
+        try loaded.put("bad_bf.weight", bf.arr);
+        try expectError(error.InvalidDFlash2TensorShape, takeLinear(&loaded, "bad_bf", 32, 256));
+
+        const qm = try makeQadLinear(al, 16, 256, 0xAA02);
+        al.free(qm.dense);
+        try loaded.put("bad_q.weight_packed", qm.lin.qad_int4.weight_packed);
+        try loaded.put("bad_q.weight_scale", qm.lin.qad_int4.weight_scale);
+        try loaded.put("bad_q.weight_offset", qm.lin.qad_int4.weight_offset);
+        try expectError(error.InvalidDFlash2TensorShape, takeLinear(&loaded, "bad_q", 32, 256));
+    }
+
+    // 2. Full-head greedy DraftResult.conf matches true max softmax probability (not hardcoded 1.0).
+    {
+        const logits_vals = [_]f32{
+            0.0, 1.0, 2.0, 0.5, // row 0: max=2.0 at idx 2
+            -1.0, 0.0, 0.0, -1.0, // row 1: max=0.0 at idx 1 (tie broken to smaller idx)
+        };
+        const logits_arr = try api.newData(&logits_vals, &.{ 2, 4 }, .float32);
+        defer api.free(logits_arr);
+        var full_res = try runFullHeadSelect(al, logits_arr, 2, 0.0, null);
+        defer full_res.deinit(al);
+        try testing.expectEqualSlices(u32, &.{ 2, 1 }, full_res.tokens);
+        for (0..2) |r| {
+            const row = logits_vals[r * 4 .. (r + 1) * 4];
+            const mx = row[full_res.tokens[r]];
+            var sum_e: f64 = 0.0;
+            for (row) |v| sum_e += @exp(@as(f64, v - mx));
+            const want_conf: f32 = @floatCast(1.0 / sum_e);
+            try testing.expect(@abs(full_res.conf[r] - want_conf) < 1e-4);
+            try testing.expect(full_res.conf[r] < 0.99);
+        }
+    }
+
+    // 3. Ingest sliding_window (=2048-style overflow: skip=1, pos 0 unwritten) + rollback(1)
+    //    must keep validStartPos() == 1 (never expose unwritten pos 0!) and reject rollback into unwritten gap.
+    {
+        const h: u32 = 256;
+        const inter: u32 = 256;
+        const n_q: u32 = 4;
+        const n_kv: u32 = 2;
+        const d: u32 = 64;
+        const vocab: u32 = 64;
+        const win: u32 = 32;
+        const bs: u32 = 4;
+
+        var owned_w = false;
+        const tl = try al.dupe(u32, &.{0});
+        errdefer if (!owned_w) al.free(tl);
+        const sl = try al.dupe(bool, &.{true});
+        errdefer if (!owned_w) al.free(sl);
+
+        const cfg = DFlash2Config{
+            .hidden_size = h,
+            .intermediate_size = inter,
+            .num_hidden_layers = 1,
+            .num_attention_heads = n_q,
+            .num_key_value_heads = n_kv,
+            .head_dim = d,
+            .vocab_size = vocab,
+            .rms_norm_eps = 1e-5,
+            .rope_theta = 500000.0,
+            .sliding_window = win,
+            .block_size = bs,
+            .mask_token_id = 63,
+            .conv_kernel_size = 0,
+            .conv_group_size = 0,
+            .selector_rank = 16,
+            .selector_top_k = 4,
+            .target_layer_ids = tl,
+            .is_sliding = sl,
+        };
+
+        const mkBf = struct {
+            fn f(a: Allocator, n: usize, k: usize, seed: u64) !Linear {
+                const m = try makeBf16Linear(a, n, k, seed, 0.05);
+                a.free(m.dense);
+                return m.lin;
+            }
+        }.f;
+
+        var fc = try mkBf(al, h, h, 0xAB01);
+        errdefer if (!owned_w) fc.deinit();
+        const hn = try makeNormArray(al, h, 0xAB02);
+        al.free(hn.host);
+        errdefer if (!owned_w) api.free(hn.arr);
+        const fn_w = try makeNormArray(al, h, 0xAB03);
+        al.free(fn_w.host);
+        errdefer if (!owned_w) api.free(fn_w.arr);
+
+        const layers = try al.alloc(LayerWeights, 1);
+        errdefer if (!owned_w) al.free(layers);
+        const in_n = try makeNormArray(al, h, 0xAB04);
+        al.free(in_n.host);
+        const po_n = try makeNormArray(al, h, 0xAB05);
+        al.free(po_n.host);
+        const q_n = try makeNormArray(al, d, 0xAB06);
+        al.free(q_n.host);
+        const k_n = try makeNormArray(al, d, 0xAB07);
+        al.free(k_n.host);
+        layers[0] = .{
+            .is_sliding = true,
+            .input_layernorm = in_n.arr,
+            .post_attention_layernorm = po_n.arr,
+            .q_norm = q_n.arr,
+            .k_norm = k_n.arr,
+            .q_proj = try mkBf(al, n_q * d, h, 0xAB08),
+            .k_proj = try mkBf(al, n_kv * d, h, 0xAB09),
+            .v_proj = try mkBf(al, n_kv * d, h, 0xAB0A),
+            .o_proj = try mkBf(al, h, n_q * d, 0xAB0B),
+            .gate_proj = try mkBf(al, inter, h, 0xAB0C),
+            .up_proj = try mkBf(al, inter, h, 0xAB0D),
+            .down_proj = try mkBf(al, h, inter, 0xAB0E),
+        };
+        const pred_cb = try makeBf16Array(al, &.{ vocab, 16 }, 0xAB0F, 0.1);
+        al.free(pred_cb.host);
+        const succ_cb = try makeBf16Array(al, &.{ vocab, 16 }, 0xAB10, 0.1);
+        al.free(succ_cb.host);
+
+        var weights = DFlash2Weights{
+            .config = cfg,
+            .fc = fc,
+            .hidden_norm = hn.arr,
+            .final_norm = fn_w.arr,
+            .layers = layers,
+            .selector = .{
+                .hidden_projection = try mkBf(al, 16, h, 0xAB11),
+                .predecessor_codebook = pred_cb.arr,
+                .successor_codebook = succ_cb.arr,
+            },
+            .act_dtype = .bfloat16,
+        };
+        owned_w = true;
+        defer weights.deinit(al);
+
+        var state = try DFlash2State.init(al, &weights.config, 0, .bfloat16);
+        defer state.deinit(al);
+
+        // Ingest `win` (=32) tokens in one call: skip=1 -> only [1..32) are written, pos 0 is unwritten!
+        const tap = try makeBf16Array(al, &.{ @intCast(win), @intCast(h) }, 0xAB20, 0.2);
+        defer {
+            api.free(tap.arr);
+            al.free(tap.host);
+        }
+        try ingestTargetTaps(&weights, &state, s, &.{tap.arr});
+        try testing.expectEqual(@as(u32, win), state.abs_pos);
+        try testing.expectEqual(@as(u32, 1), state.written_start_pos);
+        try testing.expectEqual(@as(u32, 1), state.validStartPos());
+
+        // Rollback 1 token -> abs_pos=31; validStartPos() MUST remain 1 (never expose unwritten pos 0!).
+        try state.rollback(1);
+        try testing.expectEqual(@as(u32, win - 1), state.abs_pos);
+        try testing.expectEqual(@as(u32, 1), state.validStartPos());
+        try testing.expectEqual(@as(u32, win - 2), state.cachedLen());
+
+        // Now ingest win+4 tokens so written_start_pos advances past 1; rollback into unwritten gap must error.
+        const tap2 = try makeBf16Array(al, &.{ @intCast(win + 4), @intCast(h) }, 0xAB21, 0.2);
+        defer {
+            api.free(tap2.arr);
+            al.free(tap2.host);
+        }
+        try ingestTargetTaps(&weights, &state, s, &.{tap2.arr});
+        // abs_pos = 31 + 36 = 67; skip = 36 - 31 = 5 -> written_start_pos = 31 + 5 = 36.
+        try testing.expectEqual(@as(u32, 36), state.written_start_pos);
+        try expectError(error.DFlash2RollbackExceedsRing, state.truncateTo(35));
+        // Full rollback to start_pos=0 still succeeds cleanly.
+        try state.truncateTo(0);
+        try testing.expectEqual(@as(u32, 0), state.cachedLen());
+
+        // 4. Selector OOB validation (host checks + GPU kernel bounds guard).
+        var emb = try mkBf(al, vocab, h, 0xAB30);
+        defer emb.deinit();
+        var head_ok = try mkBf(al, vocab, h, 0xAB31);
+        defer head_ok.deinit();
+        var head_too_big = try mkBf(al, vocab + 16, h, 0xAB32);
+        defer head_too_big.deinit();
+
+        try expectError(error.DFlash2TokenOutOfRange, draftBlock(al, &weights, &state, s, emb, head_ok, vocab, .{ .use_selector = true }));
+        try expectError(error.DFlash2SelectorVocabMismatch, draftBlock(al, &weights, &state, s, emb, head_too_big, 0, .{ .use_selector = true }));
+
+        // Direct GPU kernel OOB guard check: OOB anchor_id & cand_ids produce exact 0.0f without fault.
+        const hp_small = try makeBf16Array(al, &.{ 2, 16 }, 0xAB40, 0.3);
+        defer {
+            api.free(hp_small.arr);
+            al.free(hp_small.host);
+        }
+        const bad_cands = [_]u32{ 0, vocab + 5, 1, 999999, vocab + 1, 2, 3, 4 };
+        const cand_arr = try api.newData(&bad_cands, &.{ 2, 4 }, .uint32);
+        defer api.free(cand_arr);
+        const edges_oob = try launchSelectorEdges(hp_small.arr, pred_cb.arr, succ_cb.arr, cand_arr, vocab + 99);
+        defer api.free(edges_oob);
+        const e_data = try api.data(f32, edges_oob);
+        // Row t=0, a=0 had OOB anchor_id -> all 4 edges must be 0.0f.
+        for (0..4) |b| try testing.expectEqual(@as(f32, 0.0), e_data[b]);
+        // Row t=1, a=1 had OOB pred_tok (vocab+5) -> all 4 edges must be 0.0f.
+        for (0..4) |b| try testing.expectEqual(@as(f32, 0.0), e_data[(1 * 4 + 1) * 4 + b]);
+        // Row t=1, a=0 had valid pred_tok=0, but b=0 has OOB succ_tok (vocab+1) -> must be 0.0f.
+        try testing.expectEqual(@as(f32, 0.0), e_data[(1 * 4 + 0) * 4 + 0]);
+    }
 }
