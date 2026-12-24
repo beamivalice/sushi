@@ -224,30 +224,27 @@ pub fn rowsStored(s: api.Stream, x: Arr, w: Arr) !Arr {
 const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
 
-/// One row against a random BF16 weight [n, k], against the f32 product over the widened weight, byte for byte.
-fn rowCase(s: api.Stream, n: c_int, k: c_int, seed: u64) !void {
-    const gpa = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(seed);
-    const rnd = prng.random();
-    const w_bits = try gpa.alloc(u16, @intCast(n * k));
-    defer gpa.free(w_bits);
-    for (w_bits) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.05)))) >> 16);
-    const x_host = try gpa.alloc(f32, @intCast(k));
-    defer gpa.free(x_host);
-    for (x_host) |*v| v.* = @floatCast(rnd.floatNorm(f64));
-    var o: Ops = .{ .s = s };
-    defer o.deinit();
-    const w = try o.own(try api.newData(w_bits.ptr, &.{ n, k }, .bfloat16));
-    const x = try o.own(try api.newData(x_host.ptr, &.{ 1, k }, .float32));
-    try testing.expect(applies(s, x, w));
-    const want = try o.binary(.mm, x, try o.transpose(try o.cast(w, .float32), &.{ 1, 0 }));
-    const got = try o.own(try rowF32(s, x, w));
-    try api.eval(got);
-    try api.eval(want);
-    try testing.expectEqualSlices(c_int, api.getShape(want), api.getShape(got));
-    const a = try api.data(f32, want);
-    const b = try api.data(f32, got);
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+const rand_pool_len: usize = 16_381; // prime, coprime to all tested row dimensions
+
+fn tileFill(comptime T: type, out: []T, seed_len: usize) void {
+    var filled = seed_len;
+    while (filled < out.len) {
+        const take = @min(filled, out.len - filled);
+        @memcpy(out[filled..][0..take], out[0..take]);
+        filled += take;
+    }
+}
+
+fn fillRandomBf16(rnd: std.Random, out: []u16) void {
+    const seed_len = @min(out.len, rand_pool_len);
+    for (out[0..seed_len]) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.05)))) >> 16);
+    tileFill(u16, out, seed_len);
+}
+
+fn fillRandomF32(rnd: std.Random, out: []f32) void {
+    const seed_len = @min(out.len, rand_pool_len);
+    for (out[0..seed_len]) |*v| v.* = @floatCast(rnd.floatNorm(f64));
+    tileFill(f32, out, seed_len);
 }
 
 test "hy4 row: one row through a BF16 weight widened in the register is the f32 product's bytes, at the router's, Engram's, the indexer query's, token key's and head weights' shapes and the tiny's" {
@@ -260,47 +257,97 @@ test "hy4 row: one row through a BF16 weight widened in the register is the f32 
     defer scope.end();
     const exact = api.engine.exactF32();
     defer exact.end();
-    try rowCase(es, 512, 3072, 1);
-    try rowCase(es, 3072, 1536, 2);
-    try rowCase(es, 2048, 1024, 3);
-    try rowCase(es, 16, 128, 4);
-    // MLX's bm1 bn8 tile: the indexer's token key and head weights, and the tiny's head weights (a leftover block).
-    try rowCase(es, 128, 3072, 5);
-    try rowCase(es, 16, 3072, 6);
-    try rowCase(es, 4, 128, 7);
+    const gpa = testing.allocator;
+    const shapes = [_][2]c_int{
+        .{ 512, 3072 },
+        .{ 3072, 1536 },
+        .{ 2048, 1024 },
+        .{ 16, 128 },
+        // MLX's bm1 bn8 tile: the indexer's token key and head weights, and the tiny's head weights (a leftover block).
+        .{ 128, 3072 },
+        .{ 16, 3072 },
+        .{ 4, 128 },
+    };
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    var wants: [shapes.len]Arr = undefined;
+    var gots: [shapes.len]Arr = undefined;
+    var to_eval: [shapes.len * 2]Arr = undefined;
+    for (shapes, 0..) |sh, i| {
+        const n = sh[0];
+        const k = sh[1];
+        var prng = std.Random.DefaultPrng.init(1 + i);
+        const rnd = prng.random();
+        const w_bits = try gpa.alloc(u16, @intCast(n * k));
+        defer gpa.free(w_bits);
+        fillRandomBf16(rnd, w_bits);
+        const x_host = try gpa.alloc(f32, @intCast(k));
+        defer gpa.free(x_host);
+        fillRandomF32(rnd, x_host);
+        const w = try o.own(try api.newData(w_bits.ptr, &.{ n, k }, .bfloat16));
+        const x = try o.own(try api.newData(x_host.ptr, &.{ 1, k }, .float32));
+        try testing.expect(applies(es, x, w));
+        wants[i] = try o.binary(.mm, x, try o.transpose(try o.cast(w, .float32), &.{ 1, 0 }));
+        gots[i] = try o.own(try rowF32(es, x, w));
+        to_eval[i * 2] = wants[i];
+        to_eval[i * 2 + 1] = gots[i];
+    }
+    try api.evalAll(&to_eval);
+    for (wants, gots) |want, got| {
+        try testing.expectEqualSlices(c_int, api.getShape(want), api.getShape(got));
+        const a = try api.data(f32, want);
+        const b = try api.data(f32, got);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+    }
 }
 
-fn blockCase(s: api.Stream, t: c_int, n: c_int, k: c_int, seed: u64) !void {
+fn blockShapeCase(s: api.Stream, n: c_int, k: c_int, ts: []const c_int, seed: u64) !void {
     const gpa = testing.allocator;
+    const max_t = ts[ts.len - 1];
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     const w_bits = try gpa.alloc(u16, @intCast(n * k));
     defer gpa.free(w_bits);
-    for (w_bits) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.05)))) >> 16);
-    const x_host = try gpa.alloc(f32, @intCast(t * k));
+    fillRandomBf16(rnd, w_bits);
+    const x_host = try gpa.alloc(f32, @intCast(max_t * k));
     defer gpa.free(x_host);
-    for (x_host) |*v| v.* = @floatCast(rnd.floatNorm(f64));
+    fillRandomF32(rnd, x_host);
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const w = try o.own(try api.newData(w_bits.ptr, &.{ n, k }, .bfloat16));
-    const x = try o.own(try api.newData(x_host.ptr, &.{ t, k }, .float32));
-    try testing.expect(applies(s, x, w));
-    try api.eval(w);
-    try api.eval(x);
-    const before = api.engine.stats().dispatches;
-    const got = try o.own(try rowF32(s, x, w));
-    try api.eval(got);
-    try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-    try testing.expectEqualSlices(c_int, &.{ t, n }, api.getShape(got));
-    const got_data = try api.data(f32, got);
+    const x_all = try o.own(try api.newData(x_host.ptr, &.{ max_t, k }, .float32));
+    try api.evalAll(&.{ w, x_all });
+
+    var refs: [max_rows]Arr = undefined;
+    var gots: [6]Arr = undefined;
+    var to_eval: [max_rows + 6]Arr = undefined;
+    var ev_n: usize = 0;
+    for (0..@intCast(max_t)) |r| {
+        const ri: c_int = @intCast(r);
+        const xr = try o.slice(x_all, 0, ri, ri + 1);
+        refs[r] = try o.own(try rowF32(s, xr, w));
+        to_eval[ev_n] = refs[r];
+        ev_n += 1;
+    }
+    for (ts, 0..) |t, ti| {
+        const x_in = if (t == max_t) x_all else try o.slice(x_all, 0, 0, t);
+        try testing.expect(applies(s, x_in, w));
+        const before = api.engine.stats().dispatches;
+        gots[ti] = try o.own(try rowF32(s, x_in, w));
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        try testing.expectEqualSlices(c_int, &.{ t, n }, api.getShape(gots[ti]));
+        to_eval[ev_n] = gots[ti];
+        ev_n += 1;
+    }
+    try api.evalAll(to_eval[0..ev_n]);
+
     const nu: usize = @intCast(n);
-    const ku: usize = @intCast(k);
-    for (0..@intCast(t)) |r| {
-        const xr = try o.own(try api.newData(x_host[r * ku ..].ptr, &.{ 1, k }, .float32));
-        const want = try o.own(try rowF32(s, xr, w));
-        try api.eval(want);
-        const want_data = try api.data(f32, want);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_data), std.mem.sliceAsBytes(got_data[r * nu ..][0..nu]));
+    for (ts, 0..) |t, ti| {
+        const got_data = try api.data(f32, gots[ti]);
+        for (0..@intCast(t)) |r| {
+            const want_data = try api.data(f32, refs[r]);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_data), std.mem.sliceAsBytes(got_data[r * nu ..][0..nu]));
+        }
     }
 }
 
@@ -324,10 +371,19 @@ test "hy4 row: 2, 3, 6 and 8 rows through a BF16 weight in one launch equal each
         .{ 4, 128 },
     };
     const widest: c_int = @import("hy4_forward.zig").joinedRowsMax();
-    for ([_]c_int{ 2, 3, 6, 8, 9, 16 }, 0..) |t, ti| {
-        if (t > widest) continue;
+    const all_ts = [_]c_int{ 2, 3, 6, 8, 9, 16 };
+    var ts_buf: [all_ts.len]c_int = undefined;
+    var ts_len: usize = 0;
+    for (all_ts) |t| {
+        if (t <= widest) {
+            ts_buf[ts_len] = t;
+            ts_len += 1;
+        }
+    }
+    const ts = ts_buf[0..ts_len];
+    if (ts.len > 0) {
         for (shapes, 0..) |sh, si| {
-            try blockCase(es, t, sh[0], sh[1], 100 + ti * 16 + si);
+            try blockShapeCase(es, sh[0], sh[1], ts, 100 + si);
         }
     }
     var o: Ops = .{ .s = es };

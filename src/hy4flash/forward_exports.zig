@@ -165,9 +165,6 @@ pub const fns = struct {
     pub fn fwdIndexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: types.Indexer, g: types.IndexerGeometry, p0: c_int, r0: c_int, span: c_int) anyerror!?types.IndexIn {
         return hy4_forward.indexPrepare(o, x, q_resid, pooled, w, g, p0, r0, span);
     }
-    pub fn fwdIsVerifyBlock(rows: c_int) bool {
-        return hy4_forward.isVerifyBlock(rows);
-    }
     pub fn fwdLandRows(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) anyerror!void {
         return hy4_forward.landRows(o, sum, value, ids);
     }
@@ -179,9 +176,6 @@ pub const fns = struct {
     }
     pub fn fwdLinearF32(o: *Ops, x: Arr, w: Arr) anyerror!Arr {
         return hy4_forward.linearF32(o, x, w);
-    }
-    pub fn fwdLinearInputDtype(lin: types.Lin) api.Dtype {
-        return hy4_forward.linearInputDtype(lin);
     }
     pub fn fwdLinearSpans(o: *Ops, x: Arr, lin: types.Lin, span: c_int) anyerror!Arr {
         return hy4_forward.linearSpans(o, x, lin, span);
@@ -263,9 +257,6 @@ pub const fns = struct {
     }
     pub fn fwdRowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: types.Attn, g: types.AttnGeometry) anyerror!Arr {
         return hy4_forward.rowsLatent(o, q_lat_h, q_pe_h, c_g_flat, pe_g_flat, keep, w, g);
-    }
-    pub fn fwdSelectedWidth(rows: Arr) c_int {
-        return hy4_forward.selectedWidth(rows);
     }
     pub fn fwdSelectionSplits(g: types.IndexerGeometry, p0: c_int, t: c_int) bool {
         return hy4_forward.selectionSplits(g, p0, t);
@@ -497,9 +488,6 @@ pub const fns = struct {
     }
 
     // ── hy4_moe ──
-    pub fn moeDropLastMoeAcc(last_moe_acc: *?Arr) void {
-        hy4_moe.dropLastMoeAcc(last_moe_acc);
-    }
     pub fn moeFfnOne(ctx: types.MoeCtx, l: usize, x: Arr) anyerror!Arr {
         return hy4_moe.ffnOne(ctx, l, x);
     }

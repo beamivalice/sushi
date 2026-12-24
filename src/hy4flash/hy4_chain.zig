@@ -893,76 +893,117 @@ test "hy4 chain: N decode rows' score and value products in one launch each keep
     const n: c_int = 512;
     const lat: c_int = 512;
     const rope: c_int = 64;
+    const max_g: usize = 16;
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    var ql: [max_g]Arr = undefined;
+    var qp: [max_g]Arr = undefined;
+    var ck: [max_g]Arr = undefined;
+    var pe: [max_g]Arr = undefined;
+    var pr: [max_g]Arr = undefined;
+    var qw: [max_g]Arr = undefined;
+    var pw: [max_g]Arr = undefined;
+    var cw: [max_g]Arr = undefined;
+    var ew: [max_g]Arr = undefined;
+    var vw: [max_g]Arr = undefined;
+    for (0..max_g) |i| {
+        ql[i] = try randomF32(&o, &.{ h, 1, lat }, 3000 + i, 1.5);
+        qp[i] = try randomF32(&o, &.{ h, 1, rope }, 3500 + i, 1.0);
+        ck[i] = try randomF32(&o, &.{ n, lat }, 4000 + i, 2.0);
+        pe[i] = try randomBf16(&o, &.{ n, rope }, 4500 + i, 1.0);
+        pr[i] = try randomF32(&o, &.{ h, 1, n }, 5000 + i, 1.0);
+        qw[i] = try o.reshape(ql[i], &.{ 1, h, 1, lat });
+        pw[i] = try o.reshape(qp[i], &.{ 1, h, 1, rope });
+        cw[i] = try o.reshape(ck[i], &.{ 1, n, lat });
+        ew[i] = try o.reshape(pe[i], &.{ 1, n, rope });
+        vw[i] = try o.reshape(pr[i], &.{ 1, h, 1, n });
+    }
+    var want_s1_arr: [max_g]Arr = undefined;
+    var want_s2_arr: [max_g]Arr = undefined;
+    var want_u_arr: [max_g]Arr = undefined;
+    var eval_wants: [max_g * 3]Arr = undefined;
+    var solo_l: [max_g]u64 = undefined;
+    for (0..max_g) |i| {
+        const d0 = api.engine.stats().dispatches;
+        const sc = try steelScores(es, ql[i], qp[i], ck[i], pe[i]);
+        want_s1_arr[i] = try o.own(sc.s1);
+        want_s2_arr[i] = try o.own(sc.s2);
+        const u = try steelValues(es, pr[i], ck[i]);
+        want_u_arr[i] = try o.own(u);
+        solo_l[i] = api.engine.stats().dispatches - d0;
+        eval_wants[i * 3 + 0] = want_s1_arr[i];
+        eval_wants[i * 3 + 1] = want_s2_arr[i];
+        eval_wants[i * 3 + 2] = want_u_arr[i];
+    }
+    try api.evalAll(&eval_wants);
+    const s1_row_bytes: usize = @intCast(h * n * @sizeOf(f32));
+    const u_row_bytes: usize = @intCast(h * lat * @sizeOf(f32));
     for ([_]usize{ 2, 6, 16 }) |g| {
-        var o: Ops = .{ .s = es };
-        defer o.deinit();
-        var ql: [16]Arr = undefined;
-        var qp: [16]Arr = undefined;
-        var ck: [16]Arr = undefined;
-        var pe: [16]Arr = undefined;
-        var pr: [16]Arr = undefined;
-        var qw: [16]Arr = undefined;
-        var pw: [16]Arr = undefined;
-        var cw: [16]Arr = undefined;
-        var ew: [16]Arr = undefined;
-        var vw: [16]Arr = undefined;
-        for (0..g) |i| {
-            ql[i] = try randomF32(&o, &.{ h, 1, lat }, 3000 + g * 10 + i, 1.5);
-            qp[i] = try randomF32(&o, &.{ h, 1, rope }, 3500 + g * 10 + i, 1.0);
-            ck[i] = try randomF32(&o, &.{ n, lat }, 4000 + g * 10 + i, 2.0);
-            pe[i] = try o.cast(try randomF32(&o, &.{ n, rope }, 4500 + g * 10 + i, 1.0), .bfloat16);
-            pr[i] = try randomF32(&o, &.{ h, 1, n }, 5000 + g * 10 + i, 1.0);
-            qw[i] = try o.reshape(ql[i], &.{ 1, h, 1, lat });
-            pw[i] = try o.reshape(qp[i], &.{ 1, h, 1, rope });
-            cw[i] = try o.reshape(ck[i], &.{ 1, n, lat });
-            ew[i] = try o.reshape(pe[i], &.{ 1, n, rope });
-            vw[i] = try o.reshape(pr[i], &.{ 1, h, 1, n });
-            for ([_]Arr{ ql[i], qp[i], ck[i], pe[i], pr[i] }) |a| try api.eval(a);
-        }
-        var want_s1: [16][]const u8 = undefined;
-        var want_s2: [16][]const u8 = undefined;
-        var want_u: [16][]const u8 = undefined;
-        var solo_l: u64 = 0;
-        for (0..g) |i| {
-            const d0 = api.engine.stats().dispatches;
-            const sc = try steelScores(es, ql[i], qp[i], ck[i], pe[i]);
-            _ = try o.own(sc.s1);
-            _ = try o.own(sc.s2);
-            want_s1[i] = try hostF32(&o, sc.s1);
-            want_s2[i] = try hostF32(&o, sc.s2);
-            const u = try steelValues(es, pr[i], ck[i]);
-            _ = try o.own(u);
-            want_u[i] = try hostF32(&o, u);
-            solo_l += api.engine.stats().dispatches - d0;
-        }
-        const s1l = try o.concat(qw[0..g], 0);
-        const s2l = try o.concat(pw[0..g], 0);
-        const c_l = try o.concat(cw[0..g], 0);
-        const e_l = try o.concat(ew[0..g], 0);
-        const v_l = try o.concat(vw[0..g], 0);
-        for ([_]Arr{ s1l, s2l, c_l, e_l, v_l }) |a| try api.eval(a);
+        var o2: Ops = .{ .s = es };
+        defer o2.deinit();
+        const s1l = try o2.concat(qw[0..g], 0);
+        const s2l = try o2.concat(pw[0..g], 0);
+        const c_l = try o2.concat(cw[0..g], 0);
+        const e_l = try o2.concat(ew[0..g], 0);
+        const v_l = try o2.concat(vw[0..g], 0);
+        try api.evalAll(&.{ s1l, s2l, c_l, e_l, v_l });
         try testing.expect(steelScoresGroupsApplies(es, @intCast(g), s1l, s2l, c_l, e_l));
         try testing.expect(steelValuesGroupsApplies(es, @intCast(g), v_l, c_l));
         const d1 = api.engine.stats().dispatches;
         const sc = try steelScoresGroups(es, @intCast(g), s1l, s2l, c_l, e_l);
-        _ = try o.own(sc.s1);
-        _ = try o.own(sc.s2);
-        const u = try steelValuesGroups(es, @intCast(g), v_l, c_l);
-        _ = try o.own(u);
+        const gs1 = try o2.own(sc.s1);
+        const gs2 = try o2.own(sc.s2);
+        const gu = try o2.own(try steelValuesGroups(es, @intCast(g), v_l, c_l));
         const joined_l = api.engine.stats().dispatches - d1;
+        try api.evalAll(&.{ gs1, gs2, gu });
+        const gs1_bytes = try f32Bytes(gs1);
+        const gs2_bytes = try f32Bytes(gs2);
+        const gu_bytes = try f32Bytes(gu);
+        var solo_sum: u64 = 0;
         for (0..g) |i| {
-            const sl = @as(usize, @intCast(i));
-            try testing.expectEqualSlices(u8, want_s1[i], try hostF32(&o, try o.slice(sc.s1, 0, @intCast(sl), @intCast(sl + 1))));
-            try testing.expectEqualSlices(u8, want_s2[i], try hostF32(&o, try o.slice(sc.s2, 0, @intCast(sl), @intCast(sl + 1))));
-            try testing.expectEqualSlices(u8, want_u[i], try hostF32(&o, try o.slice(u, 0, @intCast(sl), @intCast(sl + 1))));
+            solo_sum += solo_l[i];
+            try expectSameBytesSlice(try f32Bytes(want_s1_arr[i]), gs1_bytes[i * s1_row_bytes ..][0..s1_row_bytes]);
+            try expectSameBytesSlice(try f32Bytes(want_s2_arr[i]), gs2_bytes[i * s1_row_bytes ..][0..s1_row_bytes]);
+            try expectSameBytesSlice(try f32Bytes(want_u_arr[i]), gu_bytes[i * u_row_bytes ..][0..u_row_bytes]);
         }
         try testing.expect(joined_l <= 2);
-        try testing.expect(joined_l < solo_l);
+        try testing.expect(joined_l < solo_sum);
     }
 }
 
 const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
+
+const gauss_period = 32749;
+var gauss_base: [gauss_period]f32 = undefined;
+var gauss_ready = false;
+
+fn ensureGauss() []const f32 {
+    if (!gauss_ready) {
+        var r = std.Random.DefaultPrng.init(0xc4a1_5eeda11);
+        const rnd = r.random();
+        for (&gauss_base) |*d| d.* = @floatCast(rnd.floatNorm(f64));
+        gauss_ready = true;
+    }
+    return &gauss_base;
+}
+
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+extern "c" fn memcmp(s1: [*]const u8, s2: [*]const u8, n: usize) c_int;
+
+fn expectSameBytesSlice(want: []const u8, got: []const u8) !void {
+    if (want.len != got.len or (want.len != 0 and memcmp(want.ptr, got.ptr, want.len) != 0)) {
+        try testing.expectEqualSlices(u8, want, got);
+    }
+}
+
+fn f32Bytes(a: Arr) ![]const u8 {
+    return std.mem.sliceAsBytes(try api.data(f32, a));
+}
 
 fn hostF32(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
@@ -975,8 +1016,14 @@ fn randomF32(o: *Ops, shape: []const c_int, seed: u64, scale: f64) !Arr {
     for (shape) |d| n *= @intCast(d);
     const v = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(v);
-    var r = std.Random.DefaultPrng.init(seed);
-    for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * scale);
+    const base = ensureGauss();
+    const sc: f32 = @floatCast(scale);
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
+    for (v) |*d| {
+        d.* = base[idx] * sc;
+        idx += 1;
+        if (idx == base.len) idx = 0;
+    }
     // Exact zeros, both signs, and values past the sigmoid's saturation.
     if (n > 4) {
         v[0] = 0;
@@ -985,6 +1032,28 @@ fn randomF32(o: *Ops, shape: []const c_int, seed: u64, scale: f64) !Arr {
         v[3] = -120;
     }
     return o.own(try api.newData(v.ptr, shape, .float32));
+}
+
+fn randomBf16(o: *Ops, shape: []const c_int, seed: u64, scale: f64) !Arr {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const v = try testing.allocator.alloc(u16, n);
+    defer testing.allocator.free(v);
+    const base = ensureGauss();
+    const sc: f32 = @floatCast(scale);
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
+    for (v) |*d| {
+        d.* = f32ToBf16(base[idx] * sc);
+        idx += 1;
+        if (idx == base.len) idx = 0;
+    }
+    if (n > 4) {
+        v[0] = f32ToBf16(0);
+        v[1] = f32ToBf16(-0.0);
+        v[2] = f32ToBf16(120);
+        v[3] = f32ToBf16(-120);
+    }
+    return o.own(try api.newData(v.ptr, shape, .bfloat16));
 }
 
 test "hy4 chain: the SwiGLU in one launch gives the bytes of Ops.silu then the multiply, f32, at the shared expert's and the dense FFN's widths" {
@@ -1160,37 +1229,48 @@ test "hy4 chain: attention score add, scale, mask, sink concat and softmax in on
         const add_m = try o.own(try api.where(keep, try o.scalar(0, .float32), try o.scalar(-std.math.inf(f32), .float32)));
         const m_bcast = if (c.heads_first) add_m else try o.reshape(add_m, &.{ c.t, 1, c.s });
         const want_m_arr = try o.slice(try o.softmax(try o.concat(&.{ try o.binary(.add, try o.binary(.mul, try o.binary(.add, a, b), try o.scalar(c.scale, .float32)), m_bcast), sink_col }, 2), 2), 2, 0, c.s);
-        const want_m = try hostF32(&o, want_m_arr);
-
-        for ([_]Arr{ a, b, sinks, keep, add_m }) |arr| try api.eval(arr);
+        const want_m_c = try o.contiguous(want_m_arr);
+        var want_c_c: ?Arr = null;
+        var p0_c: c_int = 0;
+        var win_c: c_int = 0;
+        if (c.heads_first) {
+            p0_c = if (c.t == 1) c.s - 1 else c.s - c.t;
+            win_c = if (c.t == 1) 0 else @divTrunc(c.s, 2);
+            const cm = try fwd.causalMask(&o, c.t, c.s, p0_c, win_c);
+            const want_c_arr = try o.slice(try o.softmax(try o.concat(&.{ try o.binary(.add, try o.binary(.mul, try o.binary(.add, a, b), try o.scalar(c.scale, .float32)), cm), sink_col }, 2), 2), 2, 0, c.s);
+            want_c_c = try o.contiguous(want_c_arr);
+        }
+        if (want_c_c) |wc|
+            try api.evalAll(&.{ a, b, sinks, keep, add_m, want_m_c, wc })
+        else
+            try api.evalAll(&.{ a, b, sinks, keep, add_m, want_m_c });
 
         try testing.expect(sinkSoftmaxMaskApplies(es, a, b, keep, sinks, c.heads_first));
         const d_bool, const got_bool = try dispatchesOf(sinkSoftmaxMask, .{ es, a, b, keep, sinks, c.scale, c.heads_first });
         _ = try o.own(got_bool);
-        try api.eval(got_bool);
         try testing.expectEqual(@as(u64, 1), d_bool);
-        try testing.expectEqualSlices(u8, want_m, try hostF32(&o, got_bool));
 
         try testing.expect(sinkSoftmaxMaskApplies(es, a, b, add_m, sinks, c.heads_first));
         const d_f32, const got_f32 = try dispatchesOf(sinkSoftmaxMask, .{ es, a, b, add_m, sinks, c.scale, c.heads_first });
         _ = try o.own(got_f32);
-        try api.eval(got_f32);
         try testing.expectEqual(@as(u64, 1), d_f32);
-        try testing.expectEqualSlices(u8, want_m, try hostF32(&o, got_f32));
 
+        var got_c: ?Arr = null;
         if (c.heads_first) {
-            const p0: c_int = if (c.t == 1) c.s - 1 else c.s - c.t;
-            const win: c_int = if (c.t == 1) 0 else @divTrunc(c.s, 2);
-            const cm = try fwd.causalMask(&o, c.t, c.s, p0, win);
-            const want_c_arr = try o.slice(try o.softmax(try o.concat(&.{ try o.binary(.add, try o.binary(.mul, try o.binary(.add, a, b), try o.scalar(c.scale, .float32)), cm), sink_col }, 2), 2), 2, 0, c.s);
-            const want_c = try hostF32(&o, want_c_arr);
             try testing.expect(sinkSoftmaxCausalApplies(es, a, b, sinks, true));
-            const d_c, const got_c = try dispatchesOf(sinkSoftmaxCausal, .{ es, a, b, sinks, c.scale, p0, win, true });
-            _ = try o.own(got_c);
-            try api.eval(got_c);
+            const d_c, const gc = try dispatchesOf(sinkSoftmaxCausal, .{ es, a, b, sinks, c.scale, p0_c, win_c, true });
+            _ = try o.own(gc);
             try testing.expectEqual(@as(u64, 1), d_c);
-            try testing.expectEqualSlices(u8, want_c, try hostF32(&o, got_c));
+            got_c = gc;
         }
+        if (got_c) |gc|
+            try api.evalAll(&.{ got_bool, got_f32, gc })
+        else
+            try api.evalAll(&.{ got_bool, got_f32 });
+        const want_m = try f32Bytes(want_m_c);
+        try testing.expectEqualSlices(u8, want_m, try f32Bytes(got_bool));
+        try testing.expectEqualSlices(u8, want_m, try f32Bytes(got_f32));
+        if (got_c) |gc| try testing.expectEqualSlices(u8, try f32Bytes(want_c_c.?), try f32Bytes(gc));
     }
 }
 
@@ -1320,27 +1400,22 @@ test "hy4 chain: a decode row's score and value products as one launch each give
         const want1 = if (cs.heads_lead) try o.binary(.mm, q_lat, try o.transpose(c, &.{ 1, 0 })) else try o.binary(.mm, q_lat, try o.transpose(c_in, &.{ 0, 2, 1 }));
         const want2 = if (cs.heads_lead) try o.binary(.mm, q_pe, try o.transpose(pe32, &.{ 1, 0 })) else try o.binary(.mm, q_pe, try o.transpose(try o.reshape(pe32, &.{ 1, cs.n, rope }), &.{ 0, 2, 1 }));
         const wantu = if (cs.heads_lead) try o.binary(.mm, p, c) else try o.binary(.mm, p, c_in);
-        const w1 = try hostF32(&o, want1);
-        const w2 = try hostF32(&o, want2);
-        const wu = try hostF32(&o, wantu);
-        for ([_]Arr{ q_lat, q_pe, c_in, pe_in, p }) |a| try api.eval(a);
+        try api.evalAll(&.{ want1, want2, wantu, q_lat, q_pe, c_in, pe_in, p });
 
         try testing.expect(steelScoresApplies(es, q_lat, q_pe, c_in, pe_in));
         const d_s, const got = try dispatchesOf(steelScores, .{ es, q_lat, q_pe, c_in, pe_in });
         _ = try o.own(got.s1);
         _ = try o.own(got.s2);
-        try api.eval(got.s1);
-        try api.eval(got.s2);
         try testing.expectEqual(@as(u64, 1), d_s);
-        try testing.expectEqualSlices(u8, w1, try hostF32(&o, got.s1));
-        try testing.expectEqualSlices(u8, w2, try hostF32(&o, got.s2));
 
         try testing.expect(steelValuesApplies(es, p, c_in));
         const d_v, const gu = try dispatchesOf(steelValues, .{ es, p, c_in });
         _ = try o.own(gu);
-        try api.eval(gu);
         try testing.expectEqual(@as(u64, 1), d_v);
-        try testing.expectEqualSlices(u8, wu, try hostF32(&o, gu));
+        try api.evalAll(&.{ got.s1, got.s2, gu });
+        try expectSameBytesSlice(try f32Bytes(want1), try f32Bytes(got.s1));
+        try expectSameBytesSlice(try f32Bytes(want2), try f32Bytes(got.s2));
+        try expectSameBytesSlice(try f32Bytes(wantu), try f32Bytes(gu));
     }
 }
 
@@ -1408,154 +1483,283 @@ test "hy4 chain: direct BF16 and inline-KV8 steel scores + single sink softmax +
     const scale: f32 = 1.0 / 16.0;
 
     // 1. Sliding MODE 0 (G=1 unordered ring) & MODE 1 (G=6, 12 ring + fresh, including wrap at p0=1022), BF16 and KV8.
-    for ([_]bool{ false, true }) |kv8| {
+    {
         const h: c_int = 64;
         const w: c_int = 512;
-        for ([_]struct { g: c_int, p0: c_int, mode: DirectMode }{
-            .{ .g = 1, .p0 = 512, .mode = .range },
-            .{ .g = 2, .p0 = 1023, .mode = .ring },
-            .{ .g = 5, .p0 = 1022, .mode = .ring },
-            .{ .g = 6, .p0 = 1022, .mode = .ring },
-            .{ .g = 12, .p0 = 1020, .mode = .ring },
-        }, 0..) |cs, ci| {
-            var o: Ops = .{ .s = es };
-            defer o.deinit();
-            const seed: u64 = 9000 + @as(u64, @intFromBool(kv8)) * 100 + ci * 10;
-            const ql_h = try randomF32(&o, &.{ h, cs.g, lat }, seed + 1, 1.0);
-            const qp_h = try randomF32(&o, &.{ h, cs.g, rope }, seed + 2, 1.0);
-            const ring_c_bf = try o.cast(try randomF32(&o, &.{ w, lat }, seed + 3, 1.5), .bfloat16);
-            const ring_pe_bf = try o.cast(try randomF32(&o, &.{ w, rope }, seed + 4, 1.0), .bfloat16);
-            const fresh_c_bf = try o.cast(try randomF32(&o, &.{ cs.g, lat }, seed + 5, 1.5), .bfloat16);
-            const fresh_pe_bf = try o.cast(try randomF32(&o, &.{ cs.g, rope }, seed + 6, 1.0), .bfloat16);
-            const sinks = try randomF32(&o, &.{h}, seed + 7, 1.0);
+        const max_g: c_int = 12;
+        var o_s: Ops = .{ .s = es };
+        defer o_s.deinit();
+        const ring_c_bf = try randomBf16(&o_s, &.{ w, lat }, 9003, 1.5);
+        const ring_pe_bf = try randomBf16(&o_s, &.{ w, rope }, 9004, 1.0);
+        const fresh_c_max = try randomBf16(&o_s, &.{ max_g, lat }, 9005, 1.5);
+        const fresh_pe_max = try randomBf16(&o_s, &.{ max_g, rope }, 9006, 1.0);
+        const sinks = try randomF32(&o_s, &.{h}, 9007, 1.0);
+        var q_ring_kv8 = try hy4_latent.packSymI8(es, ring_c_bf, 16);
+        defer q_ring_kv8.deinit();
+        var q_fresh_kv8 = try hy4_latent.packSymI8(es, fresh_c_max, 16);
+        defer q_fresh_kv8.deinit();
+        const ring_c_f32_bf = try o_s.cast(ring_c_bf, .float32);
+        const fresh_c_f32_bf = try o_s.cast(fresh_c_max, .float32);
+        const ring_c_f32_kv8 = try o_s.own(try hy4_latent.range(es, q_ring_kv8.codes, q_ring_kv8.scales, 16));
+        const fresh_c_f32_kv8 = try o_s.own(try hy4_latent.range(es, q_fresh_kv8.codes, q_fresh_kv8.scales, 16));
 
-            var q_ring = if (kv8) try hy4_latent.packSymI8(es, ring_c_bf, 16) else null;
-            defer if (q_ring) |*q| q.deinit();
-            var q_fresh = if (kv8) try hy4_latent.packSymI8(es, fresh_c_bf, 16) else null;
-            defer if (q_fresh) |*q| q.deinit();
+        for ([_]bool{ false, true }) |kv8| {
+            const ring_c_f32 = if (kv8) ring_c_f32_kv8 else ring_c_f32_bf;
+            const fresh_c_f32_all = if (kv8) fresh_c_f32_kv8 else fresh_c_f32_bf;
+            for ([_]struct { g: c_int, p0: c_int, mode: DirectMode }{
+                .{ .g = 1, .p0 = 512, .mode = .range },
+                .{ .g = 2, .p0 = 1023, .mode = .ring },
+                .{ .g = 12, .p0 = 1020, .mode = .ring },
+            }, 0..) |cs, ci| {
+                var o: Ops = .{ .s = es };
+                defer o.deinit();
+                const seed: u64 = 9000 + @as(u64, @intFromBool(kv8)) * 100 + ci * 10;
+                const ql_h = try randomF32(&o, &.{ h, cs.g, lat }, seed + 1, 1.0);
+                const qp_h = try randomF32(&o, &.{ h, cs.g, rope }, seed + 2, 1.0);
+                const fresh_c_bf = try o.slice(fresh_c_max, 0, 0, cs.g);
+                const fresh_pe_bf = try o.slice(fresh_pe_max, 0, 0, cs.g);
+                const fresh_c_f32 = try o.slice(fresh_c_f32_all, 0, 0, cs.g);
 
-            const ring_c_f32 = if (q_ring) |q| try o.own(try hy4_latent.range(es, q.codes, q.scales, 16)) else try o.cast(ring_c_bf, .float32);
-            const fresh_c_f32 = if (q_fresh) |q| try o.own(try hy4_latent.range(es, q.codes, q.scales, 16)) else try o.cast(fresh_c_bf, .float32);
+                const dk: DirectKeys = .{
+                    .c = if (kv8) q_ring_kv8.codes else ring_c_bf,
+                    .pe = ring_pe_bf,
+                    .scales = if (kv8) q_ring_kv8.scales else null,
+                    .c_fresh = if (cs.mode == .ring) (if (kv8) q_fresh_kv8.codes else fresh_c_bf) else null,
+                    .pe_fresh = if (cs.mode == .ring) fresh_pe_bf else null,
+                    .scales_fresh = if (cs.mode == .ring and kv8) q_fresh_kv8.scales else null,
+                    .mode = cs.mode,
+                    .n = w,
+                    .p0_mod = @mod(cs.p0, w),
+                    .window = w,
+                };
+                try testing.expect(steelDirectFits(h, w, lat, rope));
+                try testing.expect(steelDirectKeysValid(es, dk, lat, rope, cs.g));
 
-            const dk: DirectKeys = .{
-                .c = if (q_ring) |q| q.codes else ring_c_bf,
-                .pe = ring_pe_bf,
-                .scales = if (q_ring) |q| q.scales else null,
-                .c_fresh = if (cs.mode == .ring) (if (q_fresh) |q| q.codes else fresh_c_bf) else null,
-                .pe_fresh = if (cs.mode == .ring) fresh_pe_bf else null,
-                .scales_fresh = if (cs.mode == .ring and kv8) q_fresh.?.scales else null,
-                .mode = cs.mode,
-                .n = w,
-                .p0_mod = @mod(cs.p0, w),
-                .window = w,
-            };
-            try testing.expect(steelDirectFits(h, w, lat, rope));
-            try testing.expect(steelDirectKeysValid(es, dk, lat, rope, cs.g));
+                const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
+                const got_p = try o.own(try sinkSoftmaxCausalSingle(es, got_s, sinks, scale, w - 1, 0, false));
+                const got_u = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
 
-            const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
-            const got_p = try o.own(try sinkSoftmaxCausalSingle(es, got_s, sinks, scale, w - 1, 0, false));
-            const got_u = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
-            try api.eval(got_u);
-
-            // Reference: build each row's exact ring-ordered [w, lat] f32 and [w, rope] bf16 and run existing steelScores + sinkSoftmaxCausal + steelValues.
-            const combined_c = if (cs.mode == .ring) try o.concat(&.{ ring_c_f32, fresh_c_f32 }, 0) else ring_c_f32;
-            const combined_pe = if (cs.mode == .ring) try o.concat(&.{ ring_pe_bf, fresh_pe_bf }, 0) else ring_pe_bf;
-            const idx_host = try testing.allocator.alloc(u32, @intCast(w));
-            defer testing.allocator.free(idx_host);
-            for (0..@intCast(cs.g)) |ri| {
-                var o2: Ops = .{ .s = es };
-                defer o2.deinit();
-                const r_i: c_int = @intCast(ri);
-                var c_ref: Arr = ring_c_f32;
-                var pe_ref: Arr = ring_pe_bf;
-                if (cs.mode == .ring) {
-                    const p0m = @mod(cs.p0, w);
+                // Reference: build each row's exact ring-ordered [w, lat] f32 and [w, rope] bf16 and batch all evals in one sync.
+                const combined_c = if (cs.mode == .ring) try o.concat(&.{ ring_c_f32, fresh_c_f32 }, 0) else ring_c_f32;
+                const combined_pe = if (cs.mode == .ring) try o.concat(&.{ ring_pe_bf, fresh_pe_bf }, 0) else ring_pe_bf;
+                const idx_host = try testing.allocator.alloc(u32, @intCast(w));
+                defer testing.allocator.free(idx_host);
+                var u_refs: [12]Arr = undefined;
+                var eval_buf: [13]Arr = undefined;
+                eval_buf[0] = got_u;
+                const gu: usize = @intCast(cs.g);
+                for (0..gu) |ri| {
+                    const r_i: c_int = @intCast(ri);
+                    var c_ref: Arr = ring_c_f32;
+                    var pe_ref: Arr = ring_pe_bf;
+                    if (cs.mode == .ring) {
+                        const p0m = @mod(cs.p0, w);
+                        for (0..@intCast(w)) |slot| {
+                            const s_i: c_int = @intCast(slot);
+                            const d = @mod(s_i - p0m, w);
+                            idx_host[slot] = if (d <= r_i) @intCast(w + d) else @intCast(slot);
+                        }
+                        const idx_arr = try o.own(try api.newData(idx_host.ptr, &.{w}, .uint32));
+                        c_ref = try o.take(combined_c, idx_arr, 0);
+                        pe_ref = try o.take(combined_pe, idx_arr, 0);
+                    }
+                    const ql1 = try o.contiguous(try o.slice(ql_h, 1, r_i, r_i + 1));
+                    const qp1 = try o.contiguous(try o.slice(qp_h, 1, r_i, r_i + 1));
+                    const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
+                    const s1 = try o.own(sc_ref.s1);
+                    const s2 = try o.own(sc_ref.s2);
+                    const p_ref = try o.own(try sinkSoftmaxCausal(es, s1, s2, sinks, scale, w - 1, 0, true));
+                    u_refs[ri] = try o.own(try steelValues(es, p_ref, c_ref));
+                    eval_buf[1 + ri] = u_refs[ri];
+                }
+                try api.evalAll(eval_buf[0 .. 1 + gu]);
+                const got_data = try api.data(f32, got_u);
+                const hu: usize = @intCast(h);
+                const lu: usize = @intCast(lat);
+                for (0..gu) |ri| {
+                    const ref_data = try api.data(f32, u_refs[ri]);
+                    for (0..hu) |hh| {
+                        const g_slice = got_data[(hh * gu + ri) * lu ..][0..lu];
+                        const r_slice = ref_data[hh * lu ..][0..lu];
+                        try expectSameBytesSlice(std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                    }
+                }
+            }
+            // Share the 6 solo reference rows between G=5 and G=6 (both wrap at p0=1022).
+            {
+                var o: Ops = .{ .s = es };
+                defer o.deinit();
+                const seed: u64 = 9000 + @as(u64, @intFromBool(kv8)) * 100 + 30;
+                const p0: c_int = 1022;
+                const g_max_pair: c_int = 6;
+                const ql_pair = try randomF32(&o, &.{ h, g_max_pair, lat }, seed + 1, 1.0);
+                const qp_pair = try randomF32(&o, &.{ h, g_max_pair, rope }, seed + 2, 1.0);
+                const fresh_c_6 = try o.slice(fresh_c_max, 0, 0, g_max_pair);
+                const fresh_pe_6 = try o.slice(fresh_pe_max, 0, 0, g_max_pair);
+                const fresh_c_f32_6 = try o.slice(fresh_c_f32_all, 0, 0, g_max_pair);
+                const combined_c = try o.concat(&.{ ring_c_f32, fresh_c_f32_6 }, 0);
+                const combined_pe = try o.concat(&.{ ring_pe_bf, fresh_pe_6 }, 0);
+                const idx_host = try testing.allocator.alloc(u32, @intCast(w));
+                defer testing.allocator.free(idx_host);
+                var u_refs: [6]Arr = undefined;
+                var eval_buf: [8]Arr = undefined;
+                var ev_n: usize = 0;
+                const p0m = @mod(p0, w);
+                for (0..6) |ri| {
+                    const r_i: c_int = @intCast(ri);
                     for (0..@intCast(w)) |slot| {
                         const s_i: c_int = @intCast(slot);
                         const d = @mod(s_i - p0m, w);
                         idx_host[slot] = if (d <= r_i) @intCast(w + d) else @intCast(slot);
                     }
-                    const idx_arr = try o2.own(try api.newData(idx_host.ptr, &.{w}, .uint32));
-                    c_ref = try o2.take(combined_c, idx_arr, 0);
-                    pe_ref = try o2.take(combined_pe, idx_arr, 0);
+                    const idx_arr = try o.own(try api.newData(idx_host.ptr, &.{w}, .uint32));
+                    const c_ref = try o.take(combined_c, idx_arr, 0);
+                    const pe_ref = try o.take(combined_pe, idx_arr, 0);
+                    const ql1 = try o.contiguous(try o.slice(ql_pair, 1, r_i, r_i + 1));
+                    const qp1 = try o.contiguous(try o.slice(qp_pair, 1, r_i, r_i + 1));
+                    const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
+                    const s1 = try o.own(sc_ref.s1);
+                    const s2 = try o.own(sc_ref.s2);
+                    const p_ref = try o.own(try sinkSoftmaxCausal(es, s1, s2, sinks, scale, w - 1, 0, true));
+                    u_refs[ri] = try o.own(try steelValues(es, p_ref, c_ref));
+                    eval_buf[ev_n] = u_refs[ri];
+                    ev_n += 1;
                 }
-                const ql1 = try o2.contiguous(try o2.slice(ql_h, 1, r_i, r_i + 1));
-                const qp1 = try o2.contiguous(try o2.slice(qp_h, 1, r_i, r_i + 1));
-                const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
-                const s1 = try o2.own(sc_ref.s1);
-                const s2 = try o2.own(sc_ref.s2);
-                const p_ref = try o2.own(try sinkSoftmaxCausal(es, s1, s2, sinks, scale, w - 1, 0, true));
-                const u_ref = try o2.own(try steelValues(es, p_ref, c_ref));
-                const got_u_row = try o2.contiguous(try o2.slice(got_u, 1, r_i, r_i + 1));
-                try testing.expectEqualSlices(u8, try hostF32(&o2, u_ref), try hostF32(&o2, got_u_row));
+                var got_us: [2]Arr = undefined;
+                const pair_gs = [_]c_int{ 5, 6 };
+                for (pair_gs, 0..) |g_cur, pi| {
+                    const ql_h = if (g_cur == g_max_pair) ql_pair else try o.contiguous(try o.slice(ql_pair, 1, 0, g_cur));
+                    const qp_h = if (g_cur == g_max_pair) qp_pair else try o.contiguous(try o.slice(qp_pair, 1, 0, g_cur));
+                    const fresh_c_bf = if (g_cur == g_max_pair) fresh_c_6 else try o.slice(fresh_c_max, 0, 0, g_cur);
+                    const fresh_pe_bf = if (g_cur == g_max_pair) fresh_pe_6 else try o.slice(fresh_pe_max, 0, 0, g_cur);
+                    const dk: DirectKeys = .{
+                        .c = if (kv8) q_ring_kv8.codes else ring_c_bf,
+                        .pe = ring_pe_bf,
+                        .scales = if (kv8) q_ring_kv8.scales else null,
+                        .c_fresh = if (kv8) q_fresh_kv8.codes else fresh_c_bf,
+                        .pe_fresh = fresh_pe_bf,
+                        .scales_fresh = if (kv8) q_fresh_kv8.scales else null,
+                        .mode = .ring,
+                        .n = w,
+                        .p0_mod = p0m,
+                        .window = w,
+                    };
+                    try testing.expect(steelDirectFits(h, w, lat, rope));
+                    try testing.expect(steelDirectKeysValid(es, dk, lat, rope, g_cur));
+                    const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
+                    const got_p = try o.own(try sinkSoftmaxCausalSingle(es, got_s, sinks, scale, w - 1, 0, false));
+                    got_us[pi] = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
+                    eval_buf[ev_n] = got_us[pi];
+                    ev_n += 1;
+                }
+                try api.evalAll(eval_buf[0..ev_n]);
+                const hu: usize = @intCast(h);
+                const lu: usize = @intCast(lat);
+                for (pair_gs, 0..) |g_cur, pi| {
+                    const gu: usize = @intCast(g_cur);
+                    const got_data = try api.data(f32, got_us[pi]);
+                    for (0..gu) |ri| {
+                        const ref_data = try api.data(f32, u_refs[ri]);
+                        for (0..hu) |hh| {
+                            const g_slice = got_data[(hh * gu + ri) * lu ..][0..lu];
+                            const r_slice = ref_data[hh * lu ..][0..lu];
+                            try expectSameBytesSlice(std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                        }
+                    }
+                }
             }
         }
     }
 
     // 2. Sparse MODE 2 (indirect picks N=2048, H=32, G=1, 6, 12), BF16 and KV8.
-    for ([_]bool{ false, true }) |kv8| {
+    {
         const h: c_int = 32;
         const n_sel: c_int = 2048;
         const store_n: c_int = 3000;
-        for ([_]c_int{ 1, 2, 5, 6, 12 }, 0..) |g, ci| {
+        const max_g: c_int = 12;
+        var o_p: Ops = .{ .s = es };
+        defer o_p.deinit();
+        const st_c_bf = try randomBf16(&o_p, &.{ store_n, lat }, 9503, 1.5);
+        const st_pe_bf = try randomBf16(&o_p, &.{ store_n, rope }, 9504, 1.0);
+        const sinks = try randomF32(&o_p, &.{h}, 9505, 1.0);
+        var q_st_kv8 = try hy4_latent.packSymI8(es, st_c_bf, 16);
+        defer q_st_kv8.deinit();
+        var prng = std.Random.DefaultPrng.init(9506);
+        const rnd = prng.random();
+        const rows_host = try testing.allocator.alloc(u32, @intCast(max_g * n_sel));
+        defer testing.allocator.free(rows_host);
+        const keep_host = try testing.allocator.alloc(bool, @intCast(max_g * n_sel));
+        defer testing.allocator.free(keep_host);
+        for (rows_host, keep_host) |*r, *k| {
+            r.* = rnd.uintLessThan(u32, @intCast(store_n));
+            k.* = rnd.uintLessThan(u32, 10) != 0;
+        }
+        const rows_max = try o_p.own(try api.newData(rows_host.ptr, &.{ max_g, n_sel }, .uint32));
+        const keep_max = try o_p.own(try api.newData(keep_host.ptr, &.{ max_g, n_sel }, .bool_));
+
+        for ([_]bool{ false, true }) |kv8| {
             var o: Ops = .{ .s = es };
             defer o.deinit();
-            const seed: u64 = 9500 + @as(u64, @intFromBool(kv8)) * 100 + ci * 10;
-            const ql_h = try randomF32(&o, &.{ h, g, lat }, seed + 1, 1.0);
-            const qp_h = try randomF32(&o, &.{ h, g, rope }, seed + 2, 1.0);
-            const st_c_bf = try o.cast(try randomF32(&o, &.{ store_n, lat }, seed + 3, 1.5), .bfloat16);
-            const st_pe_bf = try o.cast(try randomF32(&o, &.{ store_n, rope }, seed + 4, 1.0), .bfloat16);
-            const sinks = try randomF32(&o, &.{h}, seed + 5, 1.0);
-
-            var prng = std.Random.DefaultPrng.init(seed + 6);
-            const rnd = prng.random();
-            const rows_host = try testing.allocator.alloc(u32, @intCast(g * n_sel));
-            defer testing.allocator.free(rows_host);
-            const keep_host = try testing.allocator.alloc(bool, @intCast(g * n_sel));
-            defer testing.allocator.free(keep_host);
-            for (rows_host, keep_host) |*r, *k| {
-                r.* = rnd.uintLessThan(u32, @intCast(store_n));
-                k.* = rnd.uintLessThan(u32, 10) != 0;
-            }
-            const rows_arr = try o.own(try api.newData(rows_host.ptr, &.{ g, n_sel }, .uint32));
-            const keep_arr = try o.own(try api.newData(keep_host.ptr, &.{ g, n_sel }, .bool_));
-
-            var q_st = if (kv8) try hy4_latent.packSymI8(es, st_c_bf, 16) else null;
-            defer if (q_st) |*q| q.deinit();
-
-            const dk: DirectKeys = .{
-                .c = if (q_st) |q| q.codes else st_c_bf,
-                .pe = st_pe_bf,
-                .scales = if (q_st) |q| q.scales else null,
-                .rows = rows_arr,
-                .mode = .picks,
-                .n = n_sel,
-            };
+            const seed: u64 = 9500 + @as(u64, @intFromBool(kv8)) * 100;
+            const ql_max = try randomF32(&o, &.{ h, max_g, lat }, seed + 1, 1.0);
+            const qp_max = try randomF32(&o, &.{ h, max_g, rope }, seed + 2, 1.0);
             try testing.expect(steelDirectFits(h, n_sel, lat, rope));
-            try testing.expect(steelDirectKeysValid(es, dk, lat, rope, g));
 
-            const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
-            const got_p = try o.own(try sinkSoftmaxMaskSingle(es, got_s, keep_arr, sinks, scale, false));
-            const got_u = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
-            try api.eval(got_u);
-
-            for (0..@intCast(g)) |ri| {
-                var o2: Ops = .{ .s = es };
-                defer o2.deinit();
+            // Compute the 12 solo reference rows once and share them across G = 1, 2, 5, 6, 12.
+            var u_refs: [12]Arr = undefined;
+            const gs = [_]c_int{ 1, 2, 5, 6, 12 };
+            var eval_buf: [12 + gs.len]Arr = undefined;
+            for (0..@intCast(max_g)) |ri| {
                 const r_i: c_int = @intCast(ri);
-                const idx1 = try o2.reshape(try o2.slice(rows_arr, 0, r_i, r_i + 1), &.{n_sel});
-                const keep1 = try o2.slice(keep_arr, 0, r_i, r_i + 1);
-                const c_ref = if (q_st) |q| try o2.own(try hy4_latent.gather(es, q.codes, q.scales, idx1, 16)) else try o2.cast(try o2.take(st_c_bf, idx1, 0), .float32);
-                const pe_ref = try o2.take(st_pe_bf, idx1, 0);
-                const ql1 = try o2.contiguous(try o2.slice(ql_h, 1, r_i, r_i + 1));
-                const qp1 = try o2.contiguous(try o2.slice(qp_h, 1, r_i, r_i + 1));
+                const idx1 = try o.reshape(try o.slice(rows_max, 0, r_i, r_i + 1), &.{n_sel});
+                const keep1 = try o.slice(keep_max, 0, r_i, r_i + 1);
+                const c_ref = if (kv8) try o.own(try hy4_latent.gather(es, q_st_kv8.codes, q_st_kv8.scales, idx1, 16)) else try o.cast(try o.take(st_c_bf, idx1, 0), .float32);
+                const pe_ref = try o.take(st_pe_bf, idx1, 0);
+                const ql1 = try o.contiguous(try o.slice(ql_max, 1, r_i, r_i + 1));
+                const qp1 = try o.contiguous(try o.slice(qp_max, 1, r_i, r_i + 1));
                 const sc_ref = try steelScores(es, ql1, qp1, c_ref, pe_ref);
-                const s1 = try o2.own(sc_ref.s1);
-                const s2 = try o2.own(sc_ref.s2);
-                const p_ref = try o2.own(try sinkSoftmaxMask(es, s1, s2, keep1, sinks, scale, true));
-                const u_ref = try o2.own(try steelValues(es, p_ref, c_ref));
-                const got_u_row = try o2.contiguous(try o2.slice(got_u, 1, r_i, r_i + 1));
-                try testing.expectEqualSlices(u8, try hostF32(&o2, u_ref), try hostF32(&o2, got_u_row));
+                const s1 = try o.own(sc_ref.s1);
+                const s2 = try o.own(sc_ref.s2);
+                const p_ref = try o.own(try sinkSoftmaxMask(es, s1, s2, keep1, sinks, scale, true));
+                u_refs[ri] = try o.own(try steelValues(es, p_ref, c_ref));
+                eval_buf[ri] = u_refs[ri];
+            }
+            var got_us: [gs.len]Arr = undefined;
+            for (gs, 0..) |g, gi| {
+                const ql_h = if (g == max_g) ql_max else try o.contiguous(try o.slice(ql_max, 1, 0, g));
+                const qp_h = if (g == max_g) qp_max else try o.contiguous(try o.slice(qp_max, 1, 0, g));
+                const rows_arr = if (g == max_g) rows_max else try o.slice(rows_max, 0, 0, g);
+                const keep_arr = if (g == max_g) keep_max else try o.slice(keep_max, 0, 0, g);
+
+                const dk: DirectKeys = .{
+                    .c = if (kv8) q_st_kv8.codes else st_c_bf,
+                    .pe = st_pe_bf,
+                    .scales = if (kv8) q_st_kv8.scales else null,
+                    .rows = rows_arr,
+                    .mode = .picks,
+                    .n = n_sel,
+                };
+                try testing.expect(steelDirectKeysValid(es, dk, lat, rope, g));
+
+                const got_s = try o.own(try steelDirectScores(es, ql_h, qp_h, dk, true));
+                const got_p = try o.own(try sinkSoftmaxMaskSingle(es, got_s, keep_arr, sinks, scale, false));
+                got_us[gi] = try o.own(try steelDirectValues(es, got_p, dk, lat, true));
+                eval_buf[12 + gi] = got_us[gi];
+            }
+            try api.evalAll(&eval_buf);
+            const hu: usize = @intCast(h);
+            const lu: usize = @intCast(lat);
+            for (gs, 0..) |g, gi| {
+                const got_data = try api.data(f32, got_us[gi]);
+                const gu: usize = @intCast(g);
+                for (0..gu) |ri| {
+                    const ref_data = try api.data(f32, u_refs[ri]);
+                    for (0..hu) |hh| {
+                        const g_slice = got_data[(hh * gu + ri) * lu ..][0..lu];
+                        const r_slice = ref_data[hh * lu ..][0..lu];
+                        try expectSameBytesSlice(std.mem.sliceAsBytes(r_slice), std.mem.sliceAsBytes(g_slice));
+                    }
+                }
             }
         }
     }

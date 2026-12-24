@@ -148,20 +148,113 @@ pub fn delta(_: api.Stream, h: Arr, v: Arr, vsum: Arr, gamma: Arr, dsums: []cons
 const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
 
+/// Prime-length N(0, 1) base table (coprime to all tested dims: 16, 96, 128, 1536, 3072) so large
+/// matrices get uncorrelated rows/columns in sub-millisecond Debug time without 47M Ziggurat calls.
+const gauss_period = 32749;
+var gauss_base: [gauss_period]f32 = undefined;
+var gauss_ready = false;
+
+fn ensureGauss() []const f32 {
+    if (!gauss_ready) {
+        var r = std.Random.DefaultPrng.init(0x6a05_5eeda11);
+        const rnd = r.random();
+        for (&gauss_base) |*d| d.* = @floatCast(rnd.floatNorm(f64));
+        gauss_ready = true;
+    }
+    return &gauss_base;
+}
+
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+/// Pre-tiled BF16 buffer at a fixed scale, sliced at distinct prime offsets for large weight matrices.
+const Bf16Pool = struct {
+    buf: []u16,
+
+    fn init(max_elems: usize, scale: f32) !Bf16Pool {
+        const base = ensureGauss();
+        const tile = try testing.allocator.alloc(u16, base.len);
+        defer testing.allocator.free(tile);
+        for (base, tile) |x, *d| d.* = f32ToBf16(x * scale);
+        const buf = try testing.allocator.alloc(u16, max_elems + base.len);
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const take = @min(base.len, buf.len - pos);
+            @memcpy(buf[pos..][0..take], tile[0..take]);
+            pos += take;
+        }
+        return .{ .buf = buf };
+    }
+
+    fn deinit(self: Bf16Pool) void {
+        testing.allocator.free(self.buf);
+    }
+
+    fn sliceArr(self: Bf16Pool, o: *Ops, shape: []const c_int, seed: u64) !Arr {
+        var n: usize = 1;
+        for (shape) |d| n *= @intCast(d);
+        const off = @as(usize, @intCast((seed *% 6151) % gauss_period));
+        return o.own(try api.newData(self.buf[off..][0..n].ptr, shape, .bfloat16));
+    }
+};
+
 fn randomArr(o: *Ops, shape: []const c_int, dt: api.Dtype, seed: u64, scale: f64) !Arr {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
+    const base = ensureGauss();
+    const sc: f32 = @floatCast(scale);
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
+    if (dt == .bfloat16) {
+        const v = try testing.allocator.alloc(u16, n);
+        defer testing.allocator.free(v);
+        for (v) |*d| {
+            d.* = f32ToBf16(base[idx] * sc);
+            idx += 1;
+            if (idx == base.len) idx = 0;
+        }
+        return o.own(try api.newData(v.ptr, shape, .bfloat16));
+    }
     const v = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(v);
-    var r = std.Random.DefaultPrng.init(seed);
-    for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * scale);
-    return o.cast(try o.own(try api.newData(v.ptr, shape, .float32)), dt);
+    for (v) |*d| {
+        d.* = base[idx] * sc;
+        idx += 1;
+        if (idx == base.len) idx = 0;
+    }
+    const a = try o.own(try api.newData(v.ptr, shape, .float32));
+    return if (dt == .float32) a else o.cast(a, dt);
 }
 
 fn hostF32(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
     try api.eval(c);
     return std.mem.sliceAsBytes(try api.data(f32, c));
+}
+
+fn buildEngramWeights(o: *Ops, w_pool: Bf16Pool, head_norms: []Arr, key_w: *[4]Arr, key_b: *[4]Arr, norm_key: *[4]Arr, norm_query: *[4]Arr, scales: *[4]Arr, hd: c_int, d: c_int, seed: u64) !@import("hy4_forward.zig").Engram {
+    const u_dim = @as(c_int, @intCast(head_norms.len)) * hd;
+    for (head_norms, 0..) |*a, j| a.* = try randomArr(o, &.{hd}, .bfloat16, seed + j, 0.5);
+    for (0..4) |s_| {
+        const b = seed + 100 + 10 * s_;
+        key_w[s_] = try w_pool.sliceArr(o, &.{ d, u_dim }, b);
+        key_b[s_] = try randomArr(o, &.{d}, .bfloat16, b + 1, 0.1);
+        norm_key[s_] = try randomArr(o, &.{d}, .bfloat16, b + 2, 0.5);
+        norm_query[s_] = try randomArr(o, &.{d}, .bfloat16, b + 3, 0.5);
+        scales[s_] = try randomArr(o, &.{d}, .bfloat16, b + 4, 0.2);
+    }
+    return .{
+        .head_norms = head_norms,
+        .key_w = key_w,
+        .key_b = key_b,
+        .norm_key = norm_key,
+        .norm_query = norm_query,
+        .scales = scales,
+        .value_w = try w_pool.sliceArr(o, &.{ d, u_dim }, seed + 200),
+        .value_b = try randomArr(o, &.{d}, .bfloat16, seed + 201, 0.1),
+        .gamma = try randomArr(o, &.{d}, .bfloat16, seed + 202, 0.5),
+    };
 }
 
 test "hy4 engram: the gate chain in its launches gives the bytes of the ops, at the release's 16 heads of 96, 3,072 wide over 4 streams, and the tiny's, a decode row and a block, a dead row among them" {
@@ -175,38 +268,34 @@ test "hy4 engram: the gate chain in its launches gives the bytes of the ops, at 
     defer scope.end();
     const exact = api.engine.exactF32();
     defer exact.end();
-    const Case = struct { t: c_int, heads: usize, hd: c_int, d: c_int };
-    for ([_]Case{ .{ .t = 1, .heads = 16, .hd = 96, .d = 3072 }, .{ .t = 6, .heads = 16, .hd = 96, .d = 3072 }, .{ .t = 3, .heads = 4, .hd = 16, .d = 128 } }, 0..) |c, ci| {
+    // Allocate release-shaped BF16 weight pool & GPU tensors once and share across t=1 and t=6.
+    const w_pool = try Bf16Pool.init(3072 * 16 * 96, 0.05);
+    defer w_pool.deinit();
+    var o_rel: Ops = .{ .s = es };
+    defer o_rel.deinit();
+    var rel_head_norms: [16]Arr = undefined;
+    var rel_key_w: [4]Arr = undefined;
+    var rel_key_b: [4]Arr = undefined;
+    var rel_norm_key: [4]Arr = undefined;
+    var rel_norm_query: [4]Arr = undefined;
+    var rel_scales: [4]Arr = undefined;
+    const w_rel = try buildEngramWeights(&o_rel, w_pool, &rel_head_norms, &rel_key_w, &rel_key_b, &rel_norm_key, &rel_norm_query, &rel_scales, 96, 3072, 1000);
+    const Case = struct { t: c_int, heads: usize, hd: c_int, d: c_int, release: bool };
+    for ([_]Case{
+        .{ .t = 1, .heads = 16, .hd = 96, .d = 3072, .release = true },
+        .{ .t = 6, .heads = 16, .hd = 96, .d = 3072, .release = true },
+        .{ .t = 3, .heads = 4, .hd = 16, .d = 128, .release = false },
+    }, 0..) |c, ci| {
         var o: Ops = .{ .s = es };
         defer o.deinit();
         const seed: u64 = 1000 * (ci + 1);
-        const u_dim = @as(c_int, @intCast(c.heads)) * c.hd;
-        var head_norms: [16]Arr = undefined;
-        for (head_norms[0..c.heads], 0..) |*a, j| a.* = try randomArr(&o, &.{c.hd}, .bfloat16, seed + j, 0.5);
-        var key_w: [4]Arr = undefined;
-        var key_b: [4]Arr = undefined;
-        var norm_key: [4]Arr = undefined;
-        var norm_query: [4]Arr = undefined;
-        var scales: [4]Arr = undefined;
-        for (0..4) |s_| {
-            const b = seed + 100 + 10 * s_;
-            key_w[s_] = try randomArr(&o, &.{ c.d, u_dim }, .bfloat16, b, 0.05);
-            key_b[s_] = try randomArr(&o, &.{c.d}, .bfloat16, b + 1, 0.1);
-            norm_key[s_] = try randomArr(&o, &.{c.d}, .bfloat16, b + 2, 0.5);
-            norm_query[s_] = try randomArr(&o, &.{c.d}, .bfloat16, b + 3, 0.5);
-            scales[s_] = try randomArr(&o, &.{c.d}, .bfloat16, b + 4, 0.2);
-        }
-        const w: fwd.Engram = .{
-            .head_norms = head_norms[0..c.heads],
-            .key_w = &key_w,
-            .key_b = &key_b,
-            .norm_key = &norm_key,
-            .norm_query = &norm_query,
-            .scales = &scales,
-            .value_w = try randomArr(&o, &.{ c.d, u_dim }, .bfloat16, seed + 200, 0.05),
-            .value_b = try randomArr(&o, &.{c.d}, .bfloat16, seed + 201, 0.1),
-            .gamma = try randomArr(&o, &.{c.d}, .bfloat16, seed + 202, 0.5),
-        };
+        var tiny_head_norms: [4]Arr = undefined;
+        var tiny_key_w: [4]Arr = undefined;
+        var tiny_key_b: [4]Arr = undefined;
+        var tiny_norm_key: [4]Arr = undefined;
+        var tiny_norm_query: [4]Arr = undefined;
+        var tiny_scales: [4]Arr = undefined;
+        const w: fwd.Engram = if (c.release) w_rel else try buildEngramWeights(&o, w_pool, &tiny_head_norms, &tiny_key_w, &tiny_key_b, &tiny_norm_key, &tiny_norm_query, &tiny_scales, c.hd, c.d, seed);
         const h = try randomArr(&o, &.{ c.t, 4, c.d }, .float32, seed + 300, 1);
         const rows = try randomArr(&o, &.{ c.t, @intCast(c.heads), c.hd }, .float32, seed + 301, 1);
         const lv = try testing.allocator.alloc(f32, @intCast(c.t));
@@ -221,6 +310,6 @@ test "hy4 engram: the gate chain in its launches gives the bytes of the ops, at 
         // Head norms, the value linear, its bias and square, its sum; per stream the key linear, its norm, the query
         // norm times the key, the sum; the write. At the release's decode row each linear is its one-row launch.
         if (ci == 0) try testing.expectEqual(@as(u64, 4 + 4 * 4 + 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, want, try hostF32(&o, got));
+        try testing.expectEqualSlices(u8, want, std.mem.sliceAsBytes(try api.data(f32, got)));
     }
 }

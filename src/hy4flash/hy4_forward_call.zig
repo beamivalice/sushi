@@ -76,12 +76,10 @@ pub const Sigs = struct {
     pub const fwdHostPicksAsyncInto = fn (std.mem.Allocator, *std.ArrayList(u32), *Ops, Arr, ?u32) anyerror![]u32;
     pub const fwdHostPicksInto = fn (std.mem.Allocator, *std.ArrayList(u32), *Ops, Arr, ?u32) anyerror![]u32;
     pub const fwdIndexPrepare = fn (*Ops, Arr, Arr, Arr, types.Indexer, types.IndexerGeometry, c_int, c_int, c_int) anyerror!?types.IndexIn;
-    pub const fwdIsVerifyBlock = fn (c_int) bool;
     pub const fwdLandRows = fn (*Ops, *Arr, Arr, []const u32) anyerror!void;
     pub const fwdLandRowsAsync = fn (*Ops, *Arr, Arr, []const u32) anyerror!void;
     pub const fwdLinear = fn (*Ops, Arr, types.Lin) anyerror!Arr;
     pub const fwdLinearF32 = fn (*Ops, Arr, Arr) anyerror!Arr;
-    pub const fwdLinearInputDtype = fn (types.Lin) api.Dtype;
     pub const fwdLinearSpans = fn (*Ops, Arr, types.Lin, c_int) anyerror!Arr;
     pub const fwdLinearStored = fn (*Ops, Arr, types.Lin) anyerror!Arr;
     pub const fwdMixNorm = fn (*Ops, Arr, types.Mix, c_int, f32, f32, f32, Arr) anyerror!types.Mixed;
@@ -109,7 +107,6 @@ pub const Sigs = struct {
     pub const fwdRoutedBatched = fn (std.mem.Allocator, api.Stream, []const Arr, []const Arr, []const u32, []const u32, types.MoeGeometry, Arr, Arr, ?types.At, []Arr) anyerror!void;
     pub const fwdRoutedExperts = fn (std.mem.Allocator, api.Stream, Arr, Arr, ?[]const u32, []const u32, types.MoeGeometry, Arr, Arr, ?types.ExpertTap) anyerror!Arr;
     pub const fwdRowsLatent = fn (*Ops, Arr, Arr, Arr, Arr, Arr, types.Attn, types.AttnGeometry) anyerror!Arr;
-    pub const fwdSelectedWidth = fn (Arr) c_int;
     pub const fwdSelectionSplits = fn (types.IndexerGeometry, c_int, c_int) bool;
     pub const fwdSumPlaced = fn (api.Stream, Arr, c_int, c_int) anyerror!Arr;
     pub const fwdSwiglu = fn (*Ops, Arr, types.Swiglu, ?types.At) anyerror!Arr;
@@ -200,7 +197,6 @@ pub const Sigs = struct {
     pub const weightsFreePrefetchBias = fn (std.mem.Allocator, *[max_layers]?[]f32) void;
 
     // hy4_moe
-    pub const moeDropLastMoeAcc = fn (*?Arr) void;
     pub const moeFfnOne = fn (types.MoeCtx, usize, Arr) anyerror!Arr;
     pub const moeFfnFor = fn (types.MoeCtx, usize, Arr, ?types.Back) anyerror!types.Fin;
     pub const moeFfnBatched = fn (?*const types.Pinned, *const [max_layers]types.Layer, *const [max_layers]?trellis.Ragged, types.Quant, api.Stream, usize) bool;
@@ -377,7 +373,7 @@ pub const fwd = struct {
         return call("fwdIndexPrepare", .{ o, x, q_resid, pooled, w, g, p0, r0, span });
     }
     pub fn isVerifyBlock(rows: c_int) bool {
-        return call("fwdIsVerifyBlock", .{rows});
+        return rows >= 2 and rows <= verify_rows_max;
     }
     pub fn landRows(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) anyerror!void {
         return call("fwdLandRows", .{ o, sum, value, ids });
@@ -392,7 +388,8 @@ pub const fwd = struct {
         return call("fwdLinearF32", .{ o, x, w });
     }
     pub fn linearInputDtype(lin: Lin) api.Dtype {
-        return call("fwdLinearInputDtype", .{lin});
+        const narrow = lin.stq != null or (api.dtype(lin.w) == .bfloat16);
+        return if (narrow) .bfloat16 else .float32;
     }
     pub fn linearSpans(o: *Ops, x: Arr, lin: Lin, span: c_int) anyerror!Arr {
         return call("fwdLinearSpans", .{ o, x, lin, span });
@@ -476,7 +473,7 @@ pub const fwd = struct {
         return call("fwdRowsLatent", .{ o, q_lat_h, q_pe_h, c_g_flat, pe_g_flat, keep, w, g });
     }
     pub fn selectedWidth(rows: Arr) c_int {
-        return call("fwdSelectedWidth", .{rows});
+        return api.getShape(rows)[1];
     }
     pub fn selectionSplits(g: IndexerGeometry, p0: c_int, t: c_int) bool {
         return call("fwdSelectionSplits", .{ g, p0, t });
@@ -755,7 +752,10 @@ pub const moe = struct {
     pub const MoeCtx = types.MoeCtx;
 
     pub fn dropLastMoeAcc(last_moe_acc: *?Arr) void {
-        return call("moeDropLastMoeAcc", .{last_moe_acc});
+        if (last_moe_acc.*) |a| {
+            api.free(a);
+            last_moe_acc.* = null;
+        }
     }
     pub fn ffnOne(ctx: MoeCtx, l: usize, x: Arr) anyerror!Arr {
         return call("moeFfnOne", .{ ctx, l, x });

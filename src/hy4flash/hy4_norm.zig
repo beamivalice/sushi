@@ -120,7 +120,6 @@ fn launch(_: api.Stream, x: Arr, y: ?Arr, z: ?Arr, w: Arr, eps: f32, out_dt: api
     return api.launch1(k, &ins, cfg);
 }
 
-
 var expand_inner_kernel: ?api.Kernel = null;
 const ExpandInnerKey = struct { rows: c_int, d: c_int, hc: c_int, eps: c_int };
 var expand_inner_cfgs: kcfg.Cache(ExpandInnerKey) = .{};
@@ -176,41 +175,93 @@ const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
 const fwd = @import("hy4_forward.zig");
 
-fn hostBytes(o: *Ops, a: Arr) ![]const u8 {
-    const c = try o.contiguous(a);
-    try api.eval(c);
-    return switch (api.dtype(c)) {
-        .float32 => std.mem.sliceAsBytes(try api.data(f32, c)),
-        else => std.mem.sliceAsBytes(try api.data(u16, c)),
+const gauss_period = 32749;
+var gauss_base: [gauss_period]f32 = undefined;
+var gauss_ready = false;
+
+fn ensureGauss() []const f32 {
+    if (!gauss_ready) {
+        var r = std.Random.DefaultPrng.init(0x9023_5eeda11);
+        const rnd = r.random();
+        for (&gauss_base) |*d| d.* = @floatCast(rnd.floatNorm(f64));
+        gauss_ready = true;
+    }
+    return &gauss_base;
+}
+
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+fn rawBytes(a: Arr) ![]const u8 {
+    return switch (api.dtype(a)) {
+        .float32 => std.mem.sliceAsBytes(try api.data(f32, a)),
+        else => std.mem.sliceAsBytes(try api.data(u16, a)),
     };
 }
 
 fn randomArr(o: *Ops, shape: []const c_int, dt: api.Dtype, seed: u64, scale: f64) !Arr {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
+    const base = ensureGauss();
+    const sc: f32 = @floatCast(scale);
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
+    if (dt == .bfloat16) {
+        const v = try testing.allocator.alloc(u16, n);
+        defer testing.allocator.free(v);
+        for (v) |*d| {
+            d.* = f32ToBf16(base[idx] * sc);
+            idx += 1;
+            if (idx == base.len) idx = 0;
+        }
+        return o.own(try api.newData(v.ptr, shape, .bfloat16));
+    }
     const v = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(v);
-    var r = std.Random.DefaultPrng.init(seed);
-    for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * scale);
+    for (v) |*d| {
+        d.* = base[idx] * sc;
+        idx += 1;
+        if (idx == base.len) idx = 0;
+    }
     const a = try o.own(try api.newData(v.ptr, shape, .float32));
-    return o.cast(a, dt);
+    return if (dt == .float32) a else o.cast(a, dt);
 }
 
-/// The kernel against the chain it replaces (the casts, the add, MLX's norm, the cast after), `x` as given (a view).
-fn normCase(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !void {
-    const sum = if (y) |b| try o.binary(.add, try o.cast(x, .float32), try o.cast(b, .float32)) else x;
-    const want = try o.cast(try o.rms(try o.cast(sum, .float32), try o.cast(w, .float32), eps), out_dt);
-    const want_bytes = try hostBytes(o, want);
-    try testing.expect(applies(o.s, x, y, w));
-    try api.eval(x);
-    if (y) |b| try api.eval(b);
-    try api.eval(w);
-    const before = api.engine.stats().dispatches;
-    const got = try o.own(try rows(o.s, x, y, w, eps, out_dt));
-    try api.eval(got);
-    try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-    try testing.expectEqual(out_dt, api.dtype(got));
-    try testing.expectEqualSlices(u8, want_bytes, try hostBytes(o, got));
+const NormSpec = struct { x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype };
+
+fn checkNormBatch(o: *Ops, specs: []const NormSpec) !void {
+    var wants: [8]Arr = undefined;
+    var gots: [8]Arr = undefined;
+    var eval_buf: [32]Arr = undefined;
+    var en: usize = 0;
+    for (specs, 0..) |sp, i| {
+        const sum = if (sp.y) |b| try o.binary(.add, try o.cast(sp.x, .float32), try o.cast(b, .float32)) else sp.x;
+        wants[i] = try o.cast(try o.rms(try o.cast(sum, .float32), try o.cast(sp.w, .float32), sp.eps), sp.out_dt);
+        eval_buf[en] = wants[i];
+        en += 1;
+        eval_buf[en] = sp.x;
+        en += 1;
+        if (sp.y) |b| {
+            eval_buf[en] = b;
+            en += 1;
+        }
+        eval_buf[en] = sp.w;
+        en += 1;
+    }
+    // Single sync settles every reference output and every input before checking single-dispatch launches.
+    try api.evalAll(eval_buf[0..en]);
+    for (specs, 0..) |sp, i| {
+        try testing.expect(applies(o.s, sp.x, sp.y, sp.w));
+        const before = api.engine.stats().dispatches;
+        gots[i] = try o.own(try rows(o.s, sp.x, sp.y, sp.w, sp.eps, sp.out_dt));
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        try testing.expectEqual(sp.out_dt, api.dtype(gots[i]));
+    }
+    try api.evalAll(gots[0..specs.len]);
+    for (specs, 0..) |_, i| {
+        try testing.expectEqualSlices(u8, try rawBytes(wants[i]), try rawBytes(gots[i]));
+    }
 }
 
 test "hy4 norm: one launch gives the bytes of the weight's cast, the add, MLX's f32 RMS norm and the cast after, at the release's widths (3,072, the latent's 512 as a slice, 1,024, 128, Engram's 96), BF16 and f32 weights and rows, one row and many" {
@@ -224,27 +275,38 @@ test "hy4 norm: one launch gives the bytes of the weight's cast, the add, MLX's 
     var seed: u64 = 1;
     for ([_]c_int{ 1, 3, 37 }) |t| {
         for ([_]c_int{ 3072, 1024, 128, 96, 4096, 200 }) |d| {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            var specs: [8]NormSpec = undefined;
+            var sn: usize = 0;
             for ([_]api.Dtype{ .bfloat16, .float32 }) |wdt| {
-                var o: Ops = .{ .s = es };
-                defer o.deinit();
                 seed += 1;
                 const w = try randomArr(&o, &.{d}, wdt, seed, 0.3);
                 const x = try randomArr(&o, &.{ t, d }, .float32, seed + 100, 2);
-                try normCase(&o, x, null, w, 1e-5, .float32);
-                try normCase(&o, x, null, w, fwd.engram_eps, .bfloat16);
-                try normCase(&o, x, try randomArr(&o, &.{ t, d }, .float32, seed + 200, 5), w, 1e-5, .float32);
-                try normCase(&o, try randomArr(&o, &.{ t, d }, .bfloat16, seed + 300, 2), null, w, 1e-5, .float32);
+                const y = try randomArr(&o, &.{ t, d }, .float32, seed + 200, 5);
+                const x_bf = try randomArr(&o, &.{ t, d }, .bfloat16, seed + 300, 2);
+                specs[sn..][0..4].* = .{
+                    .{ .x = x, .y = null, .w = w, .eps = 1e-5, .out_dt = .float32 },
+                    .{ .x = x, .y = null, .w = w, .eps = fwd.engram_eps, .out_dt = .bfloat16 },
+                    .{ .x = x, .y = y, .w = w, .eps = 1e-5, .out_dt = .float32 },
+                    .{ .x = x_bf, .y = null, .w = w, .eps = 1e-5, .out_dt = .float32 },
+                };
+                sn += 4;
             }
+            try checkNormBatch(&o, specs[0..sn]);
         }
         var o: Ops = .{ .s = es };
         defer o.deinit();
         // The latent: the first 512 of the 576-wide projection, read in place.
         const ckv = try randomArr(&o, &.{ t, 576 }, .float32, seed + 400, 1);
         const w = try randomArr(&o, &.{512}, .bfloat16, seed + 401, 0.3);
-        try normCase(&o, try o.slice(ckv, 1, 0, 512), null, w, 1e-5, .bfloat16);
         // One hash head's rows of Engram's [T, heads, 96] gather.
         const heads = try randomArr(&o, &.{ t, 16, 96 }, .float32, seed + 402, 1);
-        try normCase(&o, try o.reshape(try o.slice(heads, 1, 5, 6), &.{ t, 96 }), null, try randomArr(&o, &.{96}, .bfloat16, seed + 403, 0.3), fwd.engram_eps, .float32);
+        const hw = try randomArr(&o, &.{96}, .bfloat16, seed + 403, 0.3);
+        try checkNormBatch(&o, &.{
+            .{ .x = try o.slice(ckv, 1, 0, 512), .y = null, .w = w, .eps = 1e-5, .out_dt = .bfloat16 },
+            .{ .x = try o.reshape(try o.slice(heads, 1, 5, 6), &.{ t, 96 }), .y = null, .w = hw, .eps = fwd.engram_eps, .out_dt = .float32 },
+        });
     }
 }
 
@@ -269,19 +331,17 @@ test "hy4 norm: the launch with a broadcast bias added before and a row set mult
         // The chain: k = norm(lin + bias), q = norm(h_c), k · q.
         const k_want = try o.rms(try o.binary(.add, lin, try o.cast(bias, .float32)), try o.cast(wk, .float32), fwd.engram_eps);
         const kq_want = try o.binary(.mul, k_want, try o.rms(hc, try o.cast(wq, .float32), fwd.engram_eps));
-        const k_bytes = try hostBytes(&o, k_want);
-        const kq_bytes = try hostBytes(&o, kq_want);
         const bias_rows = try o.reshape(bias, &.{ 1, d });
         try testing.expect(applies(es, lin, bias_rows, wk));
         const k = try o.own(try rows(es, lin, bias_rows, wk, fwd.engram_eps, .float32));
-        try testing.expectEqualSlices(u8, k_bytes, try hostBytes(&o, k));
+        try api.evalAll(&.{ k_want, kq_want, k, hc, wq });
+        try testing.expectEqualSlices(u8, try rawBytes(k_want), try rawBytes(k));
         try testing.expect(appliesTimes(es, hc, null, k, wq));
-        try api.eval(k);
         const before = api.engine.stats().dispatches;
         const kq = try o.own(try rowsTimes(es, hc, null, k, wq, fwd.engram_eps, .float32));
         try api.eval(kq);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, kq_bytes, try hostBytes(&o, kq));
+        try testing.expectEqualSlices(u8, try rawBytes(kq_want), try rawBytes(kq));
     };
 }
 
@@ -304,14 +364,13 @@ test "hy4 norm: the combine norm with the streams' write-back in its launch give
         const h = try randomArr(&o, &.{ t, 4, d }, .float32, seed + 3, 3);
         const post = try randomArr(&o, &.{ t, 4 }, .float32, seed + 4, 1);
         const y = try o.own(try rows(es, up, shared, w, 1e-5, .float32));
-        const want = try hostBytes(&o, try o.own(try hy4_hc.expandIdentity(es, h, y, post)));
+        const want = try o.own(try hy4_hc.expandIdentity(es, h, y, post));
+        try api.evalAll(&.{ want, h, post });
         try testing.expect(expandApplies(es, up, shared, w, h, post));
-        try api.eval(h);
-        try api.eval(post);
         const before = api.engine.stats().dispatches;
         const got = try o.own(try rowsExpand(es, up, shared, w, 1e-5, h, post));
         try api.eval(got);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, want, try hostBytes(&o, got));
+        try testing.expectEqualSlices(u8, try rawBytes(want), try rawBytes(got));
     };
 }

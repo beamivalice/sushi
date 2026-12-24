@@ -728,14 +728,77 @@ pub fn backApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr,
 const testing = std.testing;
 const Ops = @import("../tensor_ops.zig").Ops;
 
+const gauss_period = 32749;
+var gauss_base: [gauss_period]f32 = undefined;
+var gauss_ready = false;
+
+fn ensureGauss() []const f32 {
+    if (!gauss_ready) {
+        var r = std.Random.DefaultPrng.init(0x4c_5eeda11);
+        const rnd = r.random();
+        for (&gauss_base) |*d| d.* = @floatCast(rnd.floatNorm(f64));
+        gauss_ready = true;
+    }
+    return &gauss_base;
+}
+
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
 fn randomArr(o: *Ops, shape: []const c_int, dt: api.Dtype, seed: u64, sc: f64) !Arr {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
-    const v = try testing.allocator.alloc(f32, n);
-    defer testing.allocator.free(v);
-    var r = std.Random.DefaultPrng.init(seed);
-    for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * sc);
-    return o.cast(try o.own(try api.newData(v.ptr, shape, .float32)), dt);
+    const base = ensureGauss();
+    const s: f32 = @floatCast(sc);
+    var idx = @as(usize, @intCast((seed *% 997) % base.len));
+    switch (dt) {
+        .float32 => {
+            const v = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(v);
+            for (v) |*d| {
+                d.* = base[idx] * s;
+                idx += 1;
+                if (idx == base.len) idx = 0;
+            }
+            return o.own(try api.newData(v.ptr, shape, .float32));
+        },
+        .bfloat16 => {
+            const v = try testing.allocator.alloc(u16, n);
+            defer testing.allocator.free(v);
+            for (v) |*d| {
+                d.* = f32ToBf16(base[idx] * s);
+                idx += 1;
+                if (idx == base.len) idx = 0;
+            }
+            return o.own(try api.newData(v.ptr, shape, .bfloat16));
+        },
+        .float16 => {
+            const v = try testing.allocator.alloc(f16, n);
+            defer testing.allocator.free(v);
+            for (v) |*d| {
+                d.* = @floatCast(base[idx] * s);
+                idx += 1;
+                if (idx == base.len) idx = 0;
+            }
+            return o.own(try api.newData(v.ptr, shape, .float16));
+        },
+        else => {
+            const v = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(v);
+            for (v) |*d| {
+                d.* = base[idx] * s;
+                idx += 1;
+                if (idx == base.len) idx = 0;
+            }
+            return o.cast(try o.own(try api.newData(v.ptr, shape, .float32)), dt);
+        },
+    }
+}
+
+fn f32Bytes(a: Arr) ![]const u8 {
+    return std.mem.sliceAsBytes(try api.data(f32, a));
 }
 
 fn bytesOf(o: *Ops, a: Arr) ![]const u8 {
@@ -754,48 +817,54 @@ test "hy4 hc: a decode row's mix and its collapse and norm in one launch give th
     defer scope.end();
     const tg_was = hck.shared().hc_tg;
     defer hck.shared().hc_tg = tg_was;
-    for ([_]c_int{ 1, 6 }) |t| for ([_]c_int{ 3072, 128 }) |d| {
+    for ([_]c_int{ 3072, 128 }) |d| {
         try probeForms(es, d);
-        var o: Ops = .{ .s = es };
-        defer o.deinit();
-        const seed: u64 = @intCast(3 * t + d);
-        const h = try o.contiguous(try randomArr(&o, &.{ t, 4, d }, .float32, seed, 1));
-        const y = try o.contiguous(try randomArr(&o, &.{ t, d }, .float32, seed + 1, 1));
-        const pin = try o.contiguous(try randomArr(&o, &.{ t, 4 }, .float32, seed + 2, 1));
-        const hw: hck.HcWeights = .{
-            .fn_w = try o.contiguous(try randomArr(&o, &.{ 8, 4 * d }, .float32, seed + 3, 0.05)),
-            .scale = try o.contiguous(try randomArr(&o, &.{3}, .float32, seed + 4, 1)),
-            .base = try o.contiguous(try randomArr(&o, &.{8}, .float32, seed + 5, 1)),
-        };
-        const w = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, seed + 6, 0.3));
-        const eps = try o.own(try identityEps(1e-6, 1e-6, 2.0));
-        try testing.expect(applies(es, h, hw.fn_w, hw.scale));
-        // The plain mix.
-        const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.shared().hc_mix_tile));
-        const want = try normIdentity(es, z, h, w, eps);
-        _ = try o.own(want.pre);
-        const wp = try bytesOf(&o, try o.own(want.post));
-        const wh = try bytesOf(&o, try o.own(want.h));
-        const before = api.engine.stats().dispatches;
-        const got = try mixNorm(es, h, hw, eps, w);
-        const gp = try o.own(got.post);
-        const gh = try o.own(got.h);
-        try api.eval(gh);
-        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
-        try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
-        // The mix over the expanded stream.
-        const ex = try mixExpandIdentity(es, h, y, pin, hw, eps, hck.shared().hc_mix_tile);
-        const em = try bytesOf(&o, try o.own(ex.m));
-        const wx = try normIdentity(es, try o.own(ex.z), ex.m, w, eps);
-        _ = try o.own(wx.pre);
-        const xp = try bytesOf(&o, try o.own(wx.post));
-        const xh = try bytesOf(&o, try o.own(wx.h));
-        const gx = try mixExpandNorm(es, h, y, pin, hw, eps, w);
-        try testing.expectEqualSlices(u8, xp, try bytesOf(&o, try o.own(gx.post)));
-        try testing.expectEqualSlices(u8, xh, try bytesOf(&o, try o.own(gx.h)));
-        try testing.expectEqualSlices(u8, em, try bytesOf(&o, try o.own(gx.m.?)));
-    };
+        for ([_]c_int{ 1, 6 }) |t| {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const seed: u64 = @intCast(3 * t + d);
+            const h = try randomArr(&o, &.{ t, 4, d }, .float32, seed, 1);
+            const y = try randomArr(&o, &.{ t, d }, .float32, seed + 1, 1);
+            const pin = try randomArr(&o, &.{ t, 4 }, .float32, seed + 2, 1);
+            const hw: hck.HcWeights = .{
+                .fn_w = try randomArr(&o, &.{ 8, 4 * d }, .float32, seed + 3, 0.05),
+                .scale = try randomArr(&o, &.{3}, .float32, seed + 4, 1),
+                .base = try randomArr(&o, &.{8}, .float32, seed + 5, 1),
+            };
+            const w = try randomArr(&o, &.{d}, .bfloat16, seed + 6, 0.3);
+            const eps = try o.own(try identityEps(1e-6, 1e-6, 2.0));
+            try testing.expect(applies(es, h, hw.fn_w, hw.scale));
+            // The plain mix.
+            const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.shared().hc_mix_tile));
+            const want = try normIdentity(es, z, h, w, eps);
+            _ = try o.own(want.pre);
+            const wp = try o.own(want.post);
+            const wh = try o.own(want.h);
+            // The mix over the expanded stream.
+            const ex = try mixExpandIdentity(es, h, y, pin, hw, eps, hck.shared().hc_mix_tile);
+            const em = try o.own(ex.m);
+            const wx = try normIdentity(es, try o.own(ex.z), ex.m, w, eps);
+            _ = try o.own(wx.pre);
+            const xp = try o.own(wx.post);
+            const xh = try o.own(wx.h);
+            try api.evalAll(&.{ wp, wh, em, xp, xh });
+            const before = api.engine.stats().dispatches;
+            const got = try mixNorm(es, h, hw, eps, w);
+            const gp = try o.own(got.post);
+            const gh = try o.own(got.h);
+            try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+            const gx = try mixExpandNorm(es, h, y, pin, hw, eps, w);
+            const gxp = try o.own(gx.post);
+            const gxh = try o.own(gx.h);
+            const gxm = try o.own(gx.m.?);
+            try api.evalAll(&.{ gp, gh, gxp, gxh, gxm });
+            try testing.expectEqualSlices(u8, try f32Bytes(wp), try f32Bytes(gp));
+            try testing.expectEqualSlices(u8, try f32Bytes(wh), try f32Bytes(gh));
+            try testing.expectEqualSlices(u8, try f32Bytes(xp), try f32Bytes(gxp));
+            try testing.expectEqualSlices(u8, try f32Bytes(xh), try f32Bytes(gxh));
+            try testing.expectEqualSlices(u8, try f32Bytes(em), try f32Bytes(gxm));
+        }
+    }
 }
 
 test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and norm in one launch give the bytes of rowsExpand and the mix after it, at the release's 4 streams of 3,072 and the tiny's, one row and six, 1,024 lanes and 512" {
@@ -809,41 +878,43 @@ test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and
     defer scope.end();
     const tg_was = hck.shared().hc_tg;
     defer hck.shared().hc_tg = tg_was;
-    for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 1, 6 }) |t| for ([_]c_int{ 3072, 128 }) |d| {
+    for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 3072, 128 }) |d| {
         hck.shared().hc_tg = tg;
         // A GPU that grants the fused mixes less (an M1) runs every kernel of the case at what it grants.
         try probeForms(es, d);
-        var o: Ops = .{ .s = es };
-        defer o.deinit();
-        const seed: u64 = @intCast(7 * t + d + @as(c_int, @intCast(tg)));
-        const h = try o.contiguous(try randomArr(&o, &.{ t, 4, d }, .float32, seed, 1));
-        const up = try o.contiguous(try randomArr(&o, &.{ t, d }, .float32, seed + 1, 0.7));
-        const shared = try o.contiguous(try randomArr(&o, &.{ t, d }, .float32, seed + 2, 0.4));
-        const pin = try o.contiguous(try randomArr(&o, &.{ t, 4 }, .float32, seed + 3, 1));
-        const wn = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, seed + 4, 0.3));
-        const hw: hck.HcWeights = .{
-            .fn_w = try o.contiguous(try randomArr(&o, &.{ 8, 4 * d }, .float32, seed + 5, 0.05)),
-            .scale = try o.contiguous(try randomArr(&o, &.{3}, .float32, seed + 6, 1)),
-            .base = try o.contiguous(try randomArr(&o, &.{8}, .float32, seed + 7, 1)),
-        };
-        const w = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, seed + 8, 0.3));
-        const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
-        try testing.expect(backApplies(es, h, pin, up, shared, wn, hw.fn_w, hw.scale));
-        const m = try o.own(try hy4_norm.rowsExpand(es, up, shared, wn, 1e-5, h, pin));
-        const want = try mixNorm(es, m, hw, eps, w);
-        const wm = try bytesOf(&o, m);
-        const wp = try bytesOf(&o, try o.own(want.post));
-        const wh = try bytesOf(&o, try o.own(want.h));
-        const before = api.engine.stats().dispatches;
-        const got = try backMixNorm(es, h, pin, up, shared, wn, 1e-5, hw, eps, w);
-        const gm = try o.own(got.m.?);
-        const gp = try o.own(got.post);
-        const gh = try o.own(got.h);
-        try api.eval(gh);
-        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-        try testing.expectEqualSlices(u8, wm, try bytesOf(&o, gm));
-        try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
-        try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
+        for ([_]c_int{ 1, 6 }) |t| {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const seed: u64 = @intCast(7 * t + d + @as(c_int, @intCast(tg)));
+            const h = try randomArr(&o, &.{ t, 4, d }, .float32, seed, 1);
+            const up = try randomArr(&o, &.{ t, d }, .float32, seed + 1, 0.7);
+            const shared = try randomArr(&o, &.{ t, d }, .float32, seed + 2, 0.4);
+            const pin = try randomArr(&o, &.{ t, 4 }, .float32, seed + 3, 1);
+            const wn = try randomArr(&o, &.{d}, .bfloat16, seed + 4, 0.3);
+            const hw: hck.HcWeights = .{
+                .fn_w = try randomArr(&o, &.{ 8, 4 * d }, .float32, seed + 5, 0.05),
+                .scale = try randomArr(&o, &.{3}, .float32, seed + 6, 1),
+                .base = try randomArr(&o, &.{8}, .float32, seed + 7, 1),
+            };
+            const w = try randomArr(&o, &.{d}, .bfloat16, seed + 8, 0.3);
+            const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
+            try testing.expect(backApplies(es, h, pin, up, shared, wn, hw.fn_w, hw.scale));
+            const m = try o.own(try hy4_norm.rowsExpand(es, up, shared, wn, 1e-5, h, pin));
+            const want = try mixNorm(es, m, hw, eps, w);
+            const wp = try o.own(want.post);
+            const wh = try o.own(want.h);
+            try api.evalAll(&.{ m, wp, wh });
+            const before = api.engine.stats().dispatches;
+            const got = try backMixNorm(es, h, pin, up, shared, wn, 1e-5, hw, eps, w);
+            const gm = try o.own(got.m.?);
+            const gp = try o.own(got.post);
+            const gh = try o.own(got.h);
+            try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+            try api.evalAll(&.{ gm, gp, gh });
+            try testing.expectEqualSlices(u8, try f32Bytes(m), try f32Bytes(gm));
+            try testing.expectEqualSlices(u8, try f32Bytes(wp), try f32Bytes(gp));
+            try testing.expectEqualSlices(u8, try f32Bytes(wh), try f32Bytes(gh));
+        }
     };
 }
 
@@ -943,31 +1014,58 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
     defer wide_on = true;
     forgetGrants();
     defer forgetGrants();
-    for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 1, 3, 8 }) |t| for ([_]c_int{ 3072, 128 }) |d| {
+    for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 3072, 128 }) |d| {
         hck.shared().hc_tg = tg;
         // A GPU that grants the fused mixes less (an M1) runs every kernel of the case at what it grants.
         try probeForms(es, d);
-        var o: Ops = .{ .s = es };
-        defer o.deinit();
-        const osplit: c_int = if (d == 3072) 32 else 16;
-        const c = try FormCase.init(&o, t, d, osplit, @intCast(11 * t + d + @as(c_int, @intCast(tg))));
-        try testing.expect(takesWide(es, t, 4));
-        for ([_]Form{ .plain, .expand, .back, .expand_parts, .expand_rows }) |form| {
+        for ([_]c_int{ 1, 3, 8 }) |t| {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const osplit: c_int = if (d == 3072) 32 else 16;
+            const c = try FormCase.init(&o, t, d, osplit, @intCast(11 * t + d + @as(c_int, @intCast(tg))));
+            try testing.expect(takesWide(es, t, 4));
+            const forms = [_]Form{ .plain, .expand, .back, .expand_parts, .expand_rows };
+            var wants: [forms.len]Normed = undefined;
+            var gots: [forms.len]Normed = undefined;
+            var eval_buf: [forms.len * 3]Arr = undefined;
+            var en: usize = 0;
             wide_on = false;
-            const want = try c.run(&o, form);
-            const wp = try bytesOf(&o, want.post);
-            const wh = try bytesOf(&o, want.h);
+            for (forms, 0..) |form, fi| {
+                wants[fi] = try c.run(&o, form);
+                eval_buf[en] = wants[fi].post;
+                en += 1;
+                eval_buf[en] = wants[fi].h;
+                en += 1;
+                if (wants[fi].m) |m| {
+                    eval_buf[en] = m;
+                    en += 1;
+                }
+            }
+            try api.evalAll(eval_buf[0..en]);
             wide_on = true;
-            const before = api.engine.stats().dispatches;
-            const wide_before = wide_launches;
-            const got = try c.run(&o, form);
-            try api.eval(got.h);
-            try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-            // A form whose wide pipeline this GPU refuses at this width (an M1 at 1,024 lanes) runs one threadgroup a row.
-            if (wide_launches == wide_before) try testing.expect(refusedGrants() > 0) else try testing.expectEqual(wide_before + 1, wide_launches);
-            try testing.expectEqualSlices(u8, wp, try bytesOf(&o, got.post));
-            try testing.expectEqualSlices(u8, wh, try bytesOf(&o, got.h));
-            if (want.m) |m| try testing.expectEqualSlices(u8, try bytesOf(&o, m), try bytesOf(&o, got.m.?));
+            en = 0;
+            for (forms, 0..) |form, fi| {
+                const before = api.engine.stats().dispatches;
+                const wide_before = wide_launches;
+                gots[fi] = try c.run(&o, form);
+                try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+                // A form whose wide pipeline this GPU refuses at this width (an M1 at 1,024 lanes) runs one threadgroup a row.
+                if (wide_launches == wide_before) try testing.expect(refusedGrants() > 0) else try testing.expectEqual(wide_before + 1, wide_launches);
+                eval_buf[en] = gots[fi].post;
+                en += 1;
+                eval_buf[en] = gots[fi].h;
+                en += 1;
+                if (gots[fi].m) |m| {
+                    eval_buf[en] = m;
+                    en += 1;
+                }
+            }
+            try api.evalAll(eval_buf[0..en]);
+            for (forms, 0..) |_, fi| {
+                try testing.expectEqualSlices(u8, try f32Bytes(wants[fi].post), try f32Bytes(gots[fi].post));
+                try testing.expectEqualSlices(u8, try f32Bytes(wants[fi].h), try f32Bytes(gots[fi].h));
+                if (wants[fi].m) |m| try testing.expectEqualSlices(u8, try f32Bytes(m), try f32Bytes(gots[fi].m.?));
+            }
         }
     };
 }
@@ -1271,49 +1369,46 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.shared().hc_mix_tile));
         const want = try normIdentity(es, z, h, w, eps);
         _ = try o.own(want.pre);
-        const wp = try bytesOf(&o, try o.own(want.post));
-        const wh = try bytesOf(&o, try o.own(want.h));
+        const wp = try o.own(want.post);
+        const wh = try o.own(want.h);
+        const ex = try mixExpandIdentity(es, h, y, pin, hw, eps, hck.shared().hc_mix_tile);
+        const em = try o.own(ex.m);
+        const wx = try normIdentity(es, try o.own(ex.z), ex.m, w, eps);
+        _ = try o.own(wx.pre);
+        const xp = try o.own(wx.post);
+        const xh = try o.own(wx.h);
+        const bm = try o.own(try hy4_norm.rowsExpand(es, up, shared, wn, 1e-5, h, pin));
+        const bw = try mixNorm(es, bm, hw, eps, w);
+        const bwp = try o.own(bw.post);
+        const bwh = try o.own(bw.h);
+        try api.evalAll(&.{ wp, wh, em, xp, xh, bm, bwp, bwh });
+
         const b0 = api.engine.stats().dispatches;
         const got = try mixNorm(es, h, hw, eps, w);
         const gp = try o.own(got.post);
         const gh = try o.own(got.h);
-        try api.eval(gh);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - b0);
-        try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
-        try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
-
-        const ex = try mixExpandIdentity(es, h, y, pin, hw, eps, hck.shared().hc_mix_tile);
-        const em = try bytesOf(&o, try o.own(ex.m));
-        const wx = try normIdentity(es, try o.own(ex.z), ex.m, w, eps);
-        _ = try o.own(wx.pre);
-        const xp = try bytesOf(&o, try o.own(wx.post));
-        const xh = try bytesOf(&o, try o.own(wx.h));
         const b1 = api.engine.stats().dispatches;
         const gx = try mixExpandNorm(es, h, y, pin, hw, eps, w);
         const gxm = try o.own(gx.m.?);
         const gxp = try o.own(gx.post);
         const gxh = try o.own(gx.h);
-        try api.eval(gxh);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - b1);
-        try testing.expectEqualSlices(u8, xp, try bytesOf(&o, gxp));
-        try testing.expectEqualSlices(u8, xh, try bytesOf(&o, gxh));
-        try testing.expectEqualSlices(u8, em, try bytesOf(&o, gxm));
-
-        const bm = try o.own(try hy4_norm.rowsExpand(es, up, shared, wn, 1e-5, h, pin));
-        const bw = try mixNorm(es, bm, hw, eps, w);
-        const bwm = try bytesOf(&o, bm);
-        const bwp = try bytesOf(&o, try o.own(bw.post));
-        const bwh = try bytesOf(&o, try o.own(bw.h));
         const b2 = api.engine.stats().dispatches;
         const bg = try backMixNorm(es, h, pin, up, shared, wn, 1e-5, hw, eps, w);
         const bgm = try o.own(bg.m.?);
         const bgp = try o.own(bg.post);
         const bgh = try o.own(bg.h);
-        try api.eval(bgh);
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - b2);
-        try testing.expectEqualSlices(u8, bwm, try bytesOf(&o, bgm));
-        try testing.expectEqualSlices(u8, bwp, try bytesOf(&o, bgp));
-        try testing.expectEqualSlices(u8, bwh, try bytesOf(&o, bgh));
+        try api.evalAll(&.{ gp, gh, gxm, gxp, gxh, bgm, bgp, bgh });
+        try testing.expectEqualSlices(u8, try f32Bytes(wp), try f32Bytes(gp));
+        try testing.expectEqualSlices(u8, try f32Bytes(wh), try f32Bytes(gh));
+        try testing.expectEqualSlices(u8, try f32Bytes(xp), try f32Bytes(gxp));
+        try testing.expectEqualSlices(u8, try f32Bytes(xh), try f32Bytes(gxh));
+        try testing.expectEqualSlices(u8, try f32Bytes(em), try f32Bytes(gxm));
+        try testing.expectEqualSlices(u8, try f32Bytes(bm), try f32Bytes(bgm));
+        try testing.expectEqualSlices(u8, try f32Bytes(bwp), try f32Bytes(bgp));
+        try testing.expectEqualSlices(u8, try f32Bytes(bwh), try f32Bytes(bgh));
     }
 }
 
@@ -1345,21 +1440,21 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
 
     const y_norm = try o.own(try hy4_norm.rows(es, y_raw, null, wn, 1e-5, .float32));
     const want = try mixExpandNorm(es, h, y_norm, pin, hw, eps, w);
-    const wm = try bytesOf(&o, try o.own(want.m.?));
-    const wp = try bytesOf(&o, try o.own(want.post));
-    const wh = try bytesOf(&o, try o.own(want.h));
+    const wm = try o.own(want.m.?);
+    const wp = try o.own(want.post);
+    const wh = try o.own(want.h);
+    try api.evalAll(&.{ wm, wp, wh });
 
-    try api.eval(y_raw);
     const before = api.engine.stats().dispatches;
     const got = try expandNormMixNorm(es, h, pin, y_raw, wn, 1e-5, hw, eps, w);
     const gm = try o.own(got.m.?);
     const gp = try o.own(got.post);
     const gh = try o.own(got.h);
-    try api.eval(gh);
     try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
-    try testing.expectEqualSlices(u8, wm, try bytesOf(&o, gm));
-    try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
-    try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
+    try api.evalAll(&.{ gm, gp, gh });
+    try testing.expectEqualSlices(u8, try f32Bytes(wm), try f32Bytes(gm));
+    try testing.expectEqualSlices(u8, try f32Bytes(wp), try f32Bytes(gp));
+    try testing.expectEqualSlices(u8, try f32Bytes(wh), try f32Bytes(gh));
 }
 
 test "hy4 hc: encodeGrants and decodeGrants round-trip bit-exact and reject corrupt payloads without mutating maps" {
