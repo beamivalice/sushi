@@ -116,6 +116,11 @@ pub const Model = struct {
         const ptr = try self.allocator.create(dflash2.DFlash2Weights);
         ptr.* = loaded;
         if (self.drafter) |old| {
+            if (self.own.dflash) |op| {
+                const box: *DFlash2Box = @ptrCast(@alignCast(op));
+                box.deinitAndDestroy();
+                self.own.dflash = null;
+            }
             old.deinit(self.allocator);
             self.allocator.destroy(old);
         }
@@ -190,6 +195,7 @@ pub const Model = struct {
 
     pub fn draftBlock(self: *Model, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) !types.Draft {
         const df = self.drafter orelse return error.GlimmerDrafterMissing;
+        if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
         const scope = api.enter(self.s);
         defer scope.end();
         const pos_u32: u32 = std.math.cast(u32, r.cache.pos) orelse return error.GlimmerContextExceeded;
@@ -331,15 +337,16 @@ pub const Model = struct {
         const t_len: usize = if (opts.vision) |vis| blk: {
             if (vis.full_embeds.ctx != null) {
                 const sh = api.getShape(vis.full_embeds);
-                if (sh.len == 2) break :blk @intCast(sh[0]);
-                if (sh.len == 3 and sh[0] == 1) break :blk @intCast(sh[1]);
+                if (sh.len == 2 and sh[0] > 0) break :blk @intCast(sh[0]);
+                if (sh.len == 3 and sh[0] == 1 and sh[1] > 0) break :blk @intCast(sh[1]);
                 return error.InvalidGlimmerInput;
             }
             break :blk ids.len;
         } else ids.len;
 
         if (t_len == 0) return error.InvalidGlimmerInput;
-        try req.reserve(req.cache.pos + t_len);
+        const next_pos = std.math.add(usize, req.cache.pos, t_len) catch return error.GlimmerContextExceeded;
+        try req.reserve(next_pos);
 
         const emb = try self.embedNormed(ids, opts.vision);
         defer api.free(emb);
@@ -348,21 +355,24 @@ pub const Model = struct {
         const h = try fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, &groups, emb, opts.taps);
         defer api.free(h);
 
-        try req.cache.advance(t_len);
-
-        switch (opts.mode) {
-            .skip_head => return api.none,
-            .hidden => return api.retain(h),
-            .logits, .raw_logits => {
+        // Compute output BEFORE advancing `req.cache.pos` so an `lmHead` failure never desyncs
+        // `req.cache.pos` from caller's `ctx.cache.step`.
+        const out: Arr = switch (opts.mode) {
+            .skip_head => api.none,
+            .hidden => try api.retain(h),
+            .logits, .raw_logits => blk: {
                 const skip_sc = opts.skip_softcap or opts.mode == .raw_logits;
                 if (opts.all_logits) {
-                    return self.lmHead(h, skip_sc);
+                    break :blk try self.lmHead(h, skip_sc);
                 }
                 const last = try types.rows(h, t_len - 1, t_len);
                 defer api.free(last);
-                return self.lmHead(last, skip_sc);
+                break :blk try self.lmHead(last, skip_sc);
             },
-        }
+        };
+        errdefer api.free(out);
+        try req.cache.advance(t_len);
+        return out;
     }
 
     pub fn forwardGroupsRaw(self: *Model, groups: []const Group, emb: Arr, taps: ?TapSpec) !Arr {
@@ -404,7 +414,12 @@ pub const Model = struct {
         var groups: [types.max_batch]Group = undefined;
         var start_pos: [types.max_batch]usize = undefined;
         for (reqs, 0..) |r, i| {
-            try r.reserve(r.cache.pos + 1);
+            if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
+            for (reqs[i + 1 ..]) |other| {
+                if (other == r) return error.InvalidGlimmerInput;
+            }
+            const next_pos = std.math.add(usize, r.cache.pos, 1) catch return error.GlimmerContextExceeded;
+            try r.reserve(next_pos);
             groups[i] = .{ .req = r, .rows = 1 };
             start_pos[i] = r.cache.pos;
         }
@@ -426,11 +441,16 @@ pub const Model = struct {
         const h = try fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups[0..reqs.len], emb, tap_opt);
         defer api.free(h);
 
+        // Compute logits BEFORE advancing any request's `cache.pos` or drafter state so an `lmHead`
+        // failure leaves every joined request synchronized with its `ctx.cache.step`.
+        const logits = try self.lmHead(h, false);
+        errdefer api.free(logits);
+
         if (n_taps > 0) {
             try self.ingestGroupTaps(groups[0..reqs.len], start_pos[0..reqs.len], tap_outs_buf[0..n_taps]);
         }
         for (reqs) |r| try r.cache.advance(1);
-        return self.lmHead(h, false);
+        return logits;
     }
 };
 
@@ -443,6 +463,7 @@ pub fn forwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids_arr: Arr) !Arr {
 
     const r = m.request(ctx);
     if (ctx.cache.step == 0 and r.cache.pos != 0) r.reset();
+    if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
     if (ctx.cache.step != r.cache.pos) return error.GlimmerCachePositionMismatch;
 
     const sh = api.getShape(ids_arr);
@@ -479,7 +500,7 @@ pub fn forwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids_arr: Arr) !Arr {
         defer api.free(flat_ve);
         const fsh = api.getShape(flat_ve);
         const end_off = try std.math.add(usize, ctx.vision_splice_offset, count);
-        if (fsh[0] < 0 or end_off > @as(usize, @intCast(fsh[0])) or @as(u32, @intCast(fsh[1])) != m.config.hidden_size) {
+        if (fsh[0] < 0 or fsh[1] <= 0 or end_off > @as(usize, @intCast(fsh[0])) or std.math.cast(u32, fsh[1]) != m.config.hidden_size) {
             return error.ImageSpliceMismatch;
         }
         vis_slice = try types.rows(flat_ve, ctx.vision_splice_offset, end_off);
@@ -828,4 +849,153 @@ test "glimmer_model: DFlash-2 verifyPlain/finishVerify/abortVerify rollback, log
     defer draft_after_reset.deinit();
     try testing.expectEqual(@as(usize, 3), draft_after_reset.ids.len);
     try testing.expectEqual(@as(u32, 2), box1.state.abs_pos);
+}
+
+test "glimmer_model: host contracts for 0-SWA Request.initFor cache.spec and mlx-vlm language_model.lm_head isTextKey" {
+    const testing = std.testing;
+    const g_load = @import("glimmer_load.zig");
+    try testing.expect(g_load.isTextKey("language_model.lm_head.weight"));
+    try testing.expect(g_load.isTextKey("language_model.lm_head.weight_packed"));
+
+    var c: Config = .{
+        .num_hidden_layers = 16,
+        .layer_types = @splat(.full),
+    };
+    c.rebuildSlotIndex();
+    try c.validate();
+    const r = Request.initFor(&c, .sym_i8_gs16);
+    try testing.expectEqual(@as(u16, 0), r.cache.spec.swa_count);
+    try testing.expectEqual(@as(u16, 16), r.cache.spec.full_count);
+    try testing.expectEqual(@as(usize, 0), r.cache.swaConst().len);
+    try testing.expectEqual(@as(usize, 16), r.cache.globalConst().len);
+}
+
+test "glimmer_model: mlx-vlm lm_head, tie_word_embeddings, un-softcapped output_multiplier, 0-SWA reserve, and group guards" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const al = testing.allocator;
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    // 1. 0-SWA config with 16 full layers (> default 13): reserve + residentBytes + deinit must stay synced with zero leaks!
+    {
+        var c0: Config = .{
+            .vocab_size = 320,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 16,
+            .num_attention_heads = 16,
+            .num_key_value_heads = 2,
+            .layer_types = @splat(.full),
+        };
+        c0.rebuildSlotIndex();
+        try c0.validate();
+        var r0 = Request.initFor(&c0, .sym_i8_gs16);
+        defer r0.deinit();
+        try r0.reserve(32);
+        try testing.expectEqual(@as(u16, 0), r0.cache.spec.swa_count);
+        try testing.expectEqual(@as(u16, 16), r0.cache.spec.full_count);
+        try testing.expectEqual(@as(u64, 16 * 256 * 576), r0.residentBytes());
+    }
+
+    // 2. mlx-vlm layout (`language_model.model.*` + `language_model.lm_head.*`) AND `tie_word_embeddings: true` + `final_logit_softcapping: 0.0`!
+    const buildMlxVlmWeights = struct {
+        fn build(alloc: std.mem.Allocator, include_lm_head: bool) !trunk.Weights {
+            var raw = trunk.Weights.init(alloc);
+            errdefer raw.deinit();
+            const p = "language_model.model";
+            try testPutBf16(alloc, &raw, p ++ ".embed_tokens.weight", &.{ 320, 256 }, 0x301, 0.25);
+            if (include_lm_head) {
+                try testPutBf16(alloc, &raw, "language_model.lm_head.weight", &.{ 320, 256 }, 0x302, 0.1);
+            }
+            try testPutBf16(alloc, &raw, p ++ ".norm.weight", &.{256}, 0x303, 0.2);
+            var b1: [128]u8 = undefined;
+            const lp = try std.fmt.bufPrint(&b1, "{s}.layers.0", .{p});
+            inline for (.{
+                .{ "input_layernorm", 1 },
+                .{ "post_attention_layernorm", 2 },
+                .{ "pre_feedforward_layernorm", 3 },
+                .{ "post_feedforward_layernorm", 4 },
+            }) |ln| {
+                var kb: [160]u8 = undefined;
+                try testPutBf16(alloc, &raw, try std.fmt.bufPrint(&kb, "{s}.{s}.weight", .{ lp, ln[0] }), &.{256}, 0x3000 + ln[1], 0.1);
+            }
+            const projs = [_]struct { name: []const u8, n: c_int, k: c_int, off: u64 }{
+                .{ .name = "self_attn.q_proj", .n = 2048, .k = 256, .off = 10 },
+                .{ .name = "self_attn.gate_proj", .n = 2048, .k = 256, .off = 11 },
+                .{ .name = "self_attn.k_proj", .n = 256, .k = 256, .off = 12 },
+                .{ .name = "self_attn.v_proj", .n = 256, .k = 256, .off = 13 },
+                .{ .name = "self_attn.o_proj", .n = 256, .k = 2048, .off = 14 },
+                .{ .name = "mlp.gate_proj", .n = 512, .k = 256, .off = 15 },
+                .{ .name = "mlp.up_proj", .n = 512, .k = 256, .off = 16 },
+                .{ .name = "mlp.down_proj", .n = 256, .k = 512, .off = 17 },
+            };
+            for (projs) |pr| {
+                var kb: [160]u8 = undefined;
+                try testPutBf16(alloc, &raw, try std.fmt.bufPrint(&kb, "{s}.{s}.weight", .{ lp, pr.name }), &.{ pr.n, pr.k }, 0x3000 + pr.off, 0.08);
+            }
+            return raw;
+        }
+    }.build;
+
+    const cfg_mlx =
+        \\{"model_type":"muse_glimmer","text_config":{
+        \\  "vocab_size":320,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,
+        \\  "num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"sliding_window":16,
+        \\  "output_multiplier":0.25,"final_logit_softcapping":0.0,"tie_word_embeddings":true
+        \\}}
+    ;
+    const g_c = try cfg.Config.parseJsonText(al, cfg_mlx);
+    var mc: ModelConfig = .{};
+    g_c.applyToModelConfig(&mc);
+    mc.overrides.kv_quant = .dense;
+
+    // 2a. Loads `language_model.lm_head.weight` cleanly.
+    {
+        var raw_w = try buildMlxVlmWeights(al, true);
+        defer raw_w.deinit();
+        const m = try Model.init(al, &mc, &raw_w, s);
+        defer m.deinit();
+
+        // With final_logit_softcapping == 0.0 and output_multiplier == 0.25, lmHead(h, false) == 0.25 * lmHead(h, true).
+        const h = try m.embedNormed(&.{ 1, 2 }, null);
+        defer api.free(h);
+        const raw_l = try m.lmHead(h, true);
+        defer api.free(raw_l);
+        const scaled_l = try m.lmHead(h, false);
+        defer api.free(scaled_l);
+        const r_data = try api.data(f32, raw_l);
+        const s_data = try api.data(f32, scaled_l);
+        for (r_data, s_data) |rv, sv| {
+            try testing.expectApproxEqAbs(rv * 0.25, sv, 1e-5);
+        }
+
+        // Unreserved request in forwardGroupsRaw is rejected cleanly (no GPU OOB).
+        var unres = Request.initFor(&g_c, .bf16);
+        defer unres.deinit();
+        try expectError(error.GlimmerContextExceeded, m.forwardGroupsRaw(&.{.{ .req = &unres, .rows = 2 }}, h, null));
+
+        // Duplicate request in forwardGroupsRaw / joinPlain is rejected cleanly.
+        try unres.reserve(16);
+        try expectError(error.InvalidGlimmerInput, m.forwardGroupsRaw(&.{
+            .{ .req = &unres, .rows = 1 },
+            .{ .req = &unres, .rows = 1 },
+        }, h, null));
+        try expectError(error.InvalidGlimmerInput, m.joinPlain(&.{ &unres, &unres }, &.{ 1, 2 }));
+    }
+
+    // 2b. `tie_word_embeddings: true` falls back to retaining `embed_tokens` when `lm_head` is omitted.
+    {
+        var raw_w = try buildMlxVlmWeights(al, false);
+        defer raw_w.deinit();
+        const m = try Model.init(al, &mc, &raw_w, s);
+        defer m.deinit();
+        var req = Request.initFor(&g_c, .bf16);
+        defer req.deinit();
+        const logits = try m.forward(&req, &.{ 1, 2 }, .{ .mode = .logits });
+        defer api.free(logits);
+        try testing.expectEqualSlices(c_int, &.{ 1, 320 }, api.getShape(logits));
+    }
 }

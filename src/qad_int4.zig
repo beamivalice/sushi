@@ -575,6 +575,7 @@ pub fn embedGather(_: Stream, w: Weight, token_ids: Arr) !Arr {
     if (id_dt != .uint32 and id_dt != .int32) return error.UnsupportedIdsDtype;
     var ib: [8]c_int = @splat(0);
     const ish = try readShape(token_ids, &ib);
+    if (ish.len + 1 > 8) return error.InvalidQadShape;
     const total_toks = api.size(token_ids);
     if (total_toks == 0) return error.InvalidQadShape;
     const t_c: c_int = std.math.cast(c_int, total_toks) orelse return error.ShapeOverflow;
@@ -585,8 +586,9 @@ pub fn embedGather(_: Stream, w: Weight, token_ids: Arr) !Arr {
     const ids1 = if (ish.len == 1) try api.retain(idsc) else try api.reshape(idsc, &.{t_c});
     defer api.free(ids1);
 
-    const gx: c_int = @divExact(k_c, 8);
-    const tg_x: c_int = @min(gx, @as(c_int, 256));
+    const blocks: i64 = @divExact(@as(i64, k_c), 8);
+    const tg_x: c_int = @intCast(@min(blocks, @as(i64, 256)));
+    const gx: c_int = std.math.cast(c_int, ceilDiv(blocks, tg_x) * tg_x) orelse return error.ShapeOverflow;
 
     var cfg: api.KernelConfig = .{
         .grid = .{ gx, t_c, 1 },
@@ -606,7 +608,6 @@ pub fn embedGather(_: Stream, w: Weight, token_ids: Arr) !Arr {
     if (ish.len == 1) return y2;
     defer api.free(y2);
     var out_sh: [8]c_int = undefined;
-    if (ish.len + 1 > 8) return error.InvalidQadShape;
     @memcpy(out_sh[0..ish.len], ish);
     out_sh[ish.len] = k_c;
     return api.reshape(y2, out_sh[0 .. ish.len + 1]);
@@ -1012,6 +1013,39 @@ test "qad_int4: matmulShared and embedGather raw BF16 parity vs CPU FP64" {
                 break :blk roundToDtypeF32((@as(f32, @floatFromInt(q)) + off) * sc, .bfloat16);
             };
             try testing.expectEqual(expected, got[ti * k + col]);
+        }
+    }
+
+    // Unsupported dtype / rank-8 token_ids rejected before GPU launch.
+    const ids_rank8 = try api.zeros(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, .uint32);
+    defer api.free(ids_rank8);
+    try expectError(error.InvalidQadShape, embedGather(s, w1.w, ids_rank8));
+
+    // Non-multiple-of-256 thread blocks in embedGather (K=2304 -> 288 blocks -> gx rounded up to 512).
+    {
+        const k_odd: usize = 2304;
+        var w_odd = try makeSyntheticQadWeight(al, 64, k_odd, 0xF303);
+        defer w_odd.deinit(al);
+        const emb_odd = try embedGather(s, w_odd.w, ids_arr);
+        defer api.free(emb_odd);
+        try testing.expectEqualSlices(c_int, &.{ 4, @intCast(k_odd) }, api.getShape(emb_odd));
+        const emb_odd_f32 = try api.astype(emb_odd, .float32);
+        defer api.free(emb_odd_f32);
+        const got_odd = try api.data(f32, emb_odd_f32);
+        const kh_o = k_odd / 2;
+        const kg_o = k_odd / GROUP_SIZE;
+        for (ids_u32, 0..) |vid, ti| {
+            for (0..k_odd) |col| {
+                const expected: f32 = if (vid >= w_odd.w.n) 0.0 else blk: {
+                    const byte = w_odd.w_pk[@as(usize, vid) * kh_o + (col / 2)];
+                    const q: u8 = if ((col & 1) == 0) (byte & 0x0F) else (byte >> 4);
+                    const g = col / GROUP_SIZE;
+                    const sc: f32 = @floatCast(w_odd.w_sc[@as(usize, vid) * kg_o + g]);
+                    const off: f32 = @floatCast(w_odd.w_off[@as(usize, vid) * kg_o + g]);
+                    break :blk roundToDtypeF32((@as(f32, @floatFromInt(q)) + off) * sc, .bfloat16);
+                };
+                try testing.expectEqual(expected, got_odd[ti * k_odd + col]);
+            }
         }
     }
 }

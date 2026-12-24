@@ -113,21 +113,38 @@ pub const Config = struct {
     }
 
     pub fn validate(self: *const Config) !void {
+        const max_ci: u32 = @intCast(std.math.maxInt(c_int));
         if (self.num_hidden_layers == 0 or self.num_hidden_layers > max_layers) return error.GlimmerUnsupportedGeometry;
         if (self.num_sliding_layers > max_swa_layers) return error.GlimmerUnsupportedGeometry;
         if (self.num_full_layers > max_full_layers) return error.GlimmerUnsupportedGeometry;
         if (self.num_sliding_layers + self.num_full_layers != self.num_hidden_layers) return error.GlimmerUnsupportedGeometry;
         if (self.hidden_size == 0 or self.intermediate_size == 0 or self.vocab_size == 0) return error.GlimmerUnsupportedGeometry;
+        if (self.hidden_size > max_ci or self.intermediate_size > max_ci or self.vocab_size > max_ci) return error.GlimmerUnsupportedGeometry;
         if (self.head_dim != 128) return error.GlimmerUnsupportedGeometry;
         if (self.num_key_value_heads == 0 or self.num_attention_heads == 0) return error.GlimmerUnsupportedGeometry;
+        if (self.num_key_value_heads > std.math.maxInt(u16)) return error.GlimmerUnsupportedGeometry;
         if (self.num_attention_heads % self.num_key_value_heads != 0) return error.GlimmerUnsupportedGeometry;
         const gqa = self.num_attention_heads / self.num_key_value_heads;
         if (gqa == 0 or gqa > 16) return error.GlimmerUnsupportedGeometry;
+        const q_dim = std.math.mul(u32, self.num_attention_heads, self.head_dim) catch return error.GlimmerUnsupportedGeometry;
+        if (q_dim > max_ci) return error.GlimmerUnsupportedGeometry;
+        const swa_rb = std.math.mul(u32, self.num_key_value_heads, self.head_dim * 4) catch return error.GlimmerUnsupportedGeometry;
+        if (swa_rb > max_ci) return error.GlimmerUnsupportedGeometry;
         if (self.hidden_size % 16 != 0 or self.intermediate_size % 16 != 0) return error.GlimmerUnsupportedGeometry;
-        if (self.num_sliding_layers > 0 and self.sliding_window == 0) return error.GlimmerUnsupportedGeometry;
-        if (self.rms_norm_eps <= 0.0 or self.post_norm_eps <= 0.0) return error.GlimmerUnsupportedGeometry;
-        if (self.final_logit_softcapping < 0.0) return error.GlimmerUnsupportedGeometry;
-        if (self.max_position_embeddings == 0) return error.GlimmerUnsupportedGeometry;
+        if (self.num_sliding_layers > 0) {
+            if (self.sliding_window == 0) return error.GlimmerUnsupportedGeometry;
+            const ring_cap = std.math.add(u32, self.sliding_window, swa_chunk_slack) catch return error.GlimmerUnsupportedGeometry;
+            if (ring_cap > max_ci) return error.GlimmerUnsupportedGeometry;
+        }
+        if (!(self.rms_norm_eps > 0.0) or !std.math.isFinite(self.rms_norm_eps)) return error.GlimmerUnsupportedGeometry;
+        if (!(self.post_norm_eps > 0.0) or !std.math.isFinite(self.post_norm_eps)) return error.GlimmerUnsupportedGeometry;
+        if (!(self.final_logit_softcapping >= 0.0) or !std.math.isFinite(self.final_logit_softcapping)) return error.GlimmerUnsupportedGeometry;
+        if (!std.math.isFinite(self.qk_scale_factor) or !std.math.isFinite(self.output_multiplier)) return error.GlimmerUnsupportedGeometry;
+        if (!(self.rope_theta >= 0.0) or !std.math.isFinite(self.rope_theta)) return error.GlimmerUnsupportedGeometry;
+        for (self.layer_rope_theta[0..self.num_hidden_layers]) |th| {
+            if (!(th >= 0.0) or !std.math.isFinite(th)) return error.GlimmerUnsupportedGeometry;
+        }
+        if (self.max_position_embeddings == 0 or self.max_position_embeddings > max_ci) return error.GlimmerUnsupportedGeometry;
     }
 
     pub fn rebuildSlotIndex(self: *Config) void {
@@ -213,10 +230,21 @@ pub const Config = struct {
         if (getU32(tc, "bos_token_id")) |v| c.bos_token_id = v;
         if (getU32(tc, "pad_token_id")) |v| c.pad_token_id = v;
 
-        // Default RoPE theta from rope_parameters.rope_theta or rope_theta.
+        // Default RoPE theta from rope_parameters (flat or per-layer-type) or rope_theta.
+        var full_rope_theta: f32 = 0.0;
         if (tc.get("rope_parameters")) |rp| {
             if (rp == .object) {
                 if (getF32(rp.object, "rope_theta")) |v| c.rope_theta = v;
+                if (rp.object.get("sliding_attention")) |sa| {
+                    if (sa == .object) {
+                        if (getF32(sa.object, "rope_theta")) |v| c.rope_theta = v;
+                    }
+                }
+                if (rp.object.get("full_attention")) |fa| {
+                    if (fa == .object) {
+                        if (getF32(fa.object, "rope_theta")) |v| full_rope_theta = v;
+                    }
+                }
             }
         }
         if (getF32(tc, "rope_theta")) |v| c.rope_theta = v;
@@ -244,7 +272,7 @@ pub const Config = struct {
             }
         }
 
-        // Per-layer RoPE theta: explicit `layer_rope_theta`, else `rope_theta` on sliding and `0` (NoPE) on full.
+        // Per-layer RoPE theta: explicit `layer_rope_theta`, else `rope_theta` on sliding and `full_rope_theta` (default 0/NoPE) on full.
         if (tc.get("layer_rope_theta")) |lrt| {
             if (lrt != .array or lrt.array.items.len != c.num_hidden_layers) return error.GlimmerUnsupportedGeometry;
             for (lrt.array.items, 0..) |item, i| {
@@ -252,7 +280,7 @@ pub const Config = struct {
             }
         } else {
             for (0..c.num_hidden_layers) |i| {
-                c.layer_rope_theta[i] = if (c.layer_types[i] == .sliding) c.rope_theta else 0.0;
+                c.layer_rope_theta[i] = if (c.layer_types[i] == .sliding) c.rope_theta else full_rope_theta;
             }
         }
 
@@ -324,9 +352,9 @@ pub const Config = struct {
             config.qv_temporal_patch = self.vision.patch_temporal;
             config.qv_merge = self.vision.merge_size;
             config.qv_out_hidden = self.hidden_size;
-            const factor = self.vision.patch_size * self.vision.merge_size;
-            config.qv_min_pixels = factor * factor;
-            config.qv_max_pixels = @as(u32, types.vision_max_image_tokens) * factor * factor;
+            const factor = self.vision.patch_size *| self.vision.merge_size;
+            config.qv_min_pixels = factor *| factor;
+            config.qv_max_pixels = @as(u32, types.vision_max_image_tokens) *| factor *| factor;
         }
         for (self.eos_token_ids[0..self.num_eos_tokens]) |id| config.addEosToken(id);
         samplingDefaults(config);
@@ -421,4 +449,27 @@ test "glimmer_config: rejects invalid head_dim and GQA > 16" {
     try std.testing.expectEqual(@as(u32, 2048), vis_c.vision.projector_hidden_size);
     try std.testing.expectEqual(@as(u32, 16), vis_c.vision.pos_emb_side);
     try std.testing.expectApproxEqAbs(@as(f64, 20000.0), vis_c.vision.rope_theta, 1e-6);
+
+    // Rejects u32/c_int overflow geometries and negative/NaN layer_rope_theta.
+    try expectError(error.GlimmerUnsupportedGeometry, Config.parseJsonText(
+        std.testing.allocator,
+        "{\"model_type\":\"muse_glimmer_text\",\"num_hidden_layers\":4,\"sliding_window\":4294967295}",
+    ));
+    try expectError(error.GlimmerUnsupportedGeometry, Config.parseJsonText(
+        std.testing.allocator,
+        "{\"model_type\":\"muse_glimmer_text\",\"num_hidden_layers\":4,\"layer_rope_theta\":[-1.0,500000.0,500000.0,0.0]}",
+    ));
+    var nan_cfg: Config = .{ .num_hidden_layers = 4, .rms_norm_eps = std.math.nan(f32) };
+    nan_cfg.rebuildSlotIndex();
+    try expectError(error.GlimmerUnsupportedGeometry, nan_cfg.validate());
+
+    // Parses nested HF rope_parameters.{sliding_attention,full_attention}.rope_theta.
+    const nested_rp = try Config.parseJsonText(
+        std.testing.allocator,
+        \\{"model_type":"muse_glimmer_text","num_hidden_layers":4,
+        \\ "rope_parameters":{"sliding_attention":{"rope_theta":10000.0},"full_attention":{"rope_theta":0.0}}}
+    );
+    try std.testing.expectEqual(@as(f32, 10000.0), nested_rp.rope_theta);
+    try std.testing.expectEqual(@as(f32, 10000.0), nested_rp.layer_rope_theta[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), nested_rp.layer_rope_theta[3]);
 }

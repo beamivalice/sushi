@@ -116,8 +116,11 @@ fn captureRows(a: api.Arr, n: usize) !api.Arr {
     return api.copyOwned(view);
 }
 
-pub fn captureRequest(a: Allocator, r: State, pos: usize, _: api.Stream) !Checkpoint {
+pub fn captureRequest(a: Allocator, r: State, pos: usize, s: api.Stream) !Checkpoint {
+    if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
     if (pos == 0 or r.cache.pos != pos) return error.GlimmerCachePositionMismatch;
+    const scope = api.enter(s);
+    defer scope.end();
     const swa_n: usize = r.spec.swa_count;
     const full_n: usize = r.spec.full_count;
     var cp: Checkpoint = .{ .pos = pos, .layers = try a.alloc(trunk.SSMCacheEntrySnapshot, swa_n + full_n) };
@@ -150,39 +153,46 @@ fn rowHolder(cps: []const Checkpoint, cp: *const Checkpoint) ?*const Checkpoint 
 }
 
 fn install(r: State, cp: *const Checkpoint, rows_cp: *const Checkpoint) !void {
-    if (cp.isReleased() or cp.pos == 0 or cp.pos > r.limit or cp.layers.len != layerCount(r)) {
+    if (r.verify_start_pos != null or cp.isReleased() or cp.pos == 0 or cp.pos > r.limit or cp.layers.len != layerCount(r)) {
         return error.GlimmerCheckpointMismatch;
     }
     const borrowed = rows_cp != cp;
     if (borrowed != cp.lean or !holdsRows(rows_cp) or rows_cp.pos < cp.pos or rows_cp.layers.len != cp.layers.len) {
         return error.GlimmerCheckpointMismatch;
     }
+
+    // Validate EVERY layer descriptor before reserving or mutating `r` so corrupt checkpoints
+    // leave the caller's existing request state completely untouched.
+    const swa_n: usize = r.spec.swa_count;
+    const swa_rb = r.spec.swaRowBytes();
+    const ring_c: c_int = @intCast(r.spec.ring_cap);
+    for (cp.layers[0..swa_n]) |l| {
+        if (!l.initialized or l.conv_state.ctx == null or api.dtype(l.conv_state) != .uint8) return error.GlimmerCheckpointMismatch;
+        const sh = api.getShape(l.conv_state);
+        if (sh.len != 2 or sh[0] != ring_c or sh[1] != swa_rb) return error.GlimmerCheckpointMismatch;
+    }
+    const g_rb = r.spec.globalRowBytes();
+    for (rows_cp.layers[swa_n..]) |l| {
+        if (!l.initialized or l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) return error.GlimmerCheckpointMismatch;
+        const sh = api.getShape(l.ssm_state);
+        if (sh.len != 2 or sh[0] < 0 or sh[1] != g_rb) return error.GlimmerCheckpointMismatch;
+        const have: usize = @intCast(sh[0]);
+        if (if (borrowed) have < cp.pos else have != cp.pos) return error.GlimmerCheckpointMismatch;
+    }
+    const pos_u32 = std.math.cast(u32, cp.pos) orelse return error.GlimmerContextExceeded;
+
     try r.reserve(cp.pos);
     errdefer r.reset();
     r.clearVerify();
 
-    const swa_n: usize = r.spec.swa_count;
-    const swa_rb = r.spec.swaRowBytes();
-    const ring_c: c_int = @intCast(r.spec.ring_cap);
     for (r.cache.swaSlice(), cp.layers[0..swa_n]) |dst, l| {
-        if (!l.initialized or l.conv_state.ctx == null or api.dtype(l.conv_state) != .uint8) return error.GlimmerCheckpointMismatch;
-        const sh = api.getShape(l.conv_state);
-        if (sh.len != 2 or sh[0] != ring_c or sh[1] != swa_rb) return error.GlimmerCheckpointMismatch;
         try api.copyInto(dst, l.conv_state);
     }
-
-    const g_rb = r.spec.globalRowBytes();
     for (r.cache.globalSlice(), rows_cp.layers[swa_n..]) |dst, l| {
-        if (!l.initialized or l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) return error.GlimmerCheckpointMismatch;
-        const sh = api.getShape(l.ssm_state);
-        if (sh.len != 2 or sh[1] != g_rb) return error.GlimmerCheckpointMismatch;
-        const have: usize = @intCast(sh[0]);
-        if (if (borrowed) have < cp.pos else have != cp.pos) return error.GlimmerCheckpointMismatch;
         try types.copyRows(dst, l.ssm_state, cp.pos);
     }
     r.cache.pos = cp.pos;
     if (r.dflash) |df| {
-        const pos_u32 = std.math.cast(u32, cp.pos) orelse return error.GlimmerContextExceeded;
         types.callCore("dflashStateReset", .{ df, pos_u32 });
     }
 }
@@ -219,10 +229,14 @@ pub fn restoreDisk(
         return null;
     };
     defer cp.deinit(d.allocator);
-    install(r, &cp, &cp) catch {
-        target.step = old;
-        return null;
-    };
+    {
+        const scope = api.enter(s);
+        defer scope.end();
+        install(r, &cp, &cp) catch {
+            target.step = old;
+            return null;
+        };
+    }
     const id = d.entries.items[match.idx].id;
     target.step = cp.pos;
     hc.last_restored_disk_id = id;

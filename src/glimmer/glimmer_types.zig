@@ -291,7 +291,7 @@ pub fn bytes(a: Arr) u64 {
 
 pub fn rows(a: Arr, start: usize, end: usize) !Arr {
     const sh = api.getShape(a);
-    if (sh.len != 2 or start >= end or end > @as(usize, @intCast(sh[0]))) return error.TensorShape;
+    if (sh.len != 2 or sh[0] <= 0 or start >= end or end > @as(usize, @intCast(sh[0]))) return error.TensorShape;
     return api.slice(a, &.{ @intCast(start), 0 }, &.{ @intCast(end), sh[1] }, &.{ 1, 1 });
 }
 
@@ -299,7 +299,7 @@ pub fn copyRows(dst: Arr, src: Arr, count: usize) !void {
     if (count == 0) return;
     const dsh = api.getShape(dst);
     const ssh = api.getShape(src);
-    if (dsh.len != 2 or ssh.len != 2 or dsh[1] != ssh[1]) return error.TensorShape;
+    if (dsh.len != 2 or ssh.len != 2 or dsh[0] <= 0 or ssh[0] <= 0 or dsh[1] != ssh[1]) return error.TensorShape;
     if (count > @as(usize, @intCast(dsh[0])) or count > @as(usize, @intCast(ssh[0]))) return error.TensorShape;
     const sv = try rows(src, 0, count);
     defer api.free(sv);

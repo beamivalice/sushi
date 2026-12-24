@@ -38,9 +38,11 @@ pub fn embedNormed(s: api.Stream, c: *const Config, w: *const GlimmerWeights, id
         if (vis.full_embeds.ctx != null) {
             const sh = api.getShape(vis.full_embeds);
             if (sh.len == 2) {
+                if (sh[0] <= 0 or sh[1] <= 0 or std.math.cast(u32, sh[1]) != c.hidden_size) return error.InvalidGlimmerInput;
                 return if (api.dtype(vis.full_embeds) == .bfloat16) api.retain(vis.full_embeds) else api.astype(vis.full_embeds, .bfloat16);
             }
             if (sh.len == 3 and sh[0] == 1) {
+                if (sh[1] <= 0 or sh[2] <= 0 or std.math.cast(u32, sh[2]) != c.hidden_size) return error.InvalidGlimmerInput;
                 const flat = try api.reshape(vis.full_embeds, &.{ sh[1], sh[2] });
                 defer api.free(flat);
                 return if (api.dtype(flat) == .bfloat16) api.retain(flat) else api.astype(flat, .bfloat16);
@@ -57,7 +59,7 @@ pub fn embedNormed(s: api.Stream, c: *const Config, w: *const GlimmerWeights, id
     if (vision) |vis| {
         if (vis.patch_rows.ctx != null and vis.positions.len > 0) {
             const psh = api.getShape(vis.patch_rows);
-            if (psh.len != 2 or @as(usize, @intCast(psh[0])) != vis.positions.len or @as(u32, @intCast(psh[1])) != c.hidden_size) {
+            if (psh.len != 2 or psh[0] <= 0 or psh[1] <= 0 or @as(usize, @intCast(psh[0])) != vis.positions.len or std.math.cast(u32, psh[1]) != c.hidden_size) {
                 return error.InvalidGlimmerInput;
             }
             const patches_bf = if (api.dtype(vis.patch_rows) == .bfloat16) try api.retain(vis.patch_rows) else try api.astype(vis.patch_rows, .bfloat16);
@@ -103,7 +105,14 @@ pub fn lmHead(
     var sc: dense_linear.Scratch = .{ .act_mode = .hybrid, .out_dtype = .float32 };
     var raw_logits: Arr = api.none;
     try w.lm_head.project(s, h_norm, &raw_logits, &sc);
-    if (skip_softcap or c.final_logit_softcapping <= 0.0) return raw_logits;
+    if (skip_softcap) return raw_logits;
+    if (c.final_logit_softcapping <= 0.0) {
+        if (c.output_multiplier == 1.0) return raw_logits;
+        defer api.free(raw_logits);
+        const mult_arr = try api.newData(&c.output_multiplier, &.{}, .float32);
+        defer api.free(mult_arr);
+        return api.binary(.multiply, raw_logits, mult_arr);
+    }
     defer api.free(raw_logits);
     return attn.softcap(raw_logits, c.output_multiplier, c.final_logit_softcapping);
 }
@@ -115,7 +124,8 @@ fn buildGroupPositions(allocator: std.mem.Allocator, groups: []const Group, tota
     for (groups) |g| {
         const base = g.req.cache.pos;
         for (0..g.rows) |ti| {
-            pos_host[row_off + ti] = @intCast(base + ti);
+            const p = std.math.add(usize, base, ti) catch return error.GlimmerContextExceeded;
+            pos_host[row_off + ti] = std.math.cast(i32, p) orelse return error.GlimmerContextExceeded;
         }
         row_off += g.rows;
     }
@@ -136,12 +146,21 @@ pub fn forwardGroupsRaw(
 ) !Arr {
     if (groups.len == 0) return error.InvalidGlimmerInput;
     var total_rows: usize = 0;
-    for (groups) |g| {
+    for (groups, 0..) |g, gi| {
         if (g.rows == 0) return error.InvalidGlimmerInput;
-        total_rows += g.rows;
+        for (groups[gi + 1 ..]) |other| {
+            if (other.req == g.req) return error.InvalidGlimmerInput;
+        }
+        const end_pos = std.math.add(usize, g.req.cache.pos, g.rows) catch return error.GlimmerContextExceeded;
+        if (end_pos > g.req.limit) return error.GlimmerContextExceeded;
+        if (c.num_sliding_layers > 0 and g.req.cache.swa[0].ctx == null) return error.GlimmerContextExceeded;
+        if (c.num_full_layers > 0 and (g.req.cache.global[0].ctx == null or end_pos > g.req.cache.capacity)) {
+            return error.GlimmerContextExceeded;
+        }
+        total_rows = std.math.add(usize, total_rows, g.rows) catch return error.GlimmerContextExceeded;
     }
     const hsh = api.getShape(h_in);
-    if (hsh.len != 2 or @as(usize, @intCast(hsh[0])) != total_rows or @as(u32, @intCast(hsh[1])) != c.hidden_size) {
+    if (hsh.len != 2 or hsh[0] <= 0 or hsh[1] <= 0 or @as(usize, @intCast(hsh[0])) != total_rows or std.math.cast(u32, hsh[1]) != c.hidden_size) {
         return error.TensorShape;
     }
 
@@ -159,7 +178,9 @@ pub fn forwardGroupsRaw(
     const positions = try buildGroupPositions(allocator, groups, total_rows);
     defer api.free(positions);
 
-    var h = try api.retain(h_in);
+    const h_bf = if (api.dtype(h_in) == .bfloat16) try api.retain(h_in) else try api.astype(h_in, .bfloat16);
+    defer api.free(h_bf);
+    var h = try api.contiguous(h_bf);
     errdefer api.free(h);
 
     var sc: dense_linear.Scratch = .{ .act_mode = .hybrid, .out_dtype = .bfloat16 };

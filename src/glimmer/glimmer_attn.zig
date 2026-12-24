@@ -106,17 +106,17 @@ pub fn qknormRope(q_in: Arr, k_in: Arr, positions: Arr, eps: f32, q_scale: f32, 
     return api.launch2(mk, &.{ q_in, k_in, positions, p_arr }, &cfg);
 }
 
-fn elemGrid(n: usize) struct { grid: [3]c_int, group: [3]c_int } {
-    const groups4: i64 = @intCast((n + 3) / 4);
+fn elemGrid(n: usize) !struct { grid: [3]c_int, group: [3]c_int } {
+    const groups4: i64 = std.math.cast(i64, (n +| 3) / 4) orelse return error.TensorShape;
     const tg: c_int = 256;
-    const gx: c_int = @intCast(@divTrunc(groups4 + tg - 1, tg) * tg);
+    const gx: c_int = std.math.cast(c_int, @divTrunc(groups4 + tg - 1, tg) * tg) orelse return error.TensorShape;
     return .{ .grid = .{ @max(gx, tg), 1, 1 }, .group = .{ tg, 1, 1 } };
 }
 
 pub fn gateMul(attn: Arr, gate: Arr) !Arr {
     const sh = api.getShape(attn);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
-    const g = elemGrid(api.size(attn));
+    const g = try elemGrid(api.size(attn));
     var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
     try cfg.addOutput(sh, .bfloat16);
     const mk = try getKernel(&k_gate_mul, "sushi_glimmer_gate_mul", &.{ "attn", "gate" }, &.{"out"}, "attn_shape");
@@ -126,7 +126,7 @@ pub fn gateMul(attn: Arr, gate: Arr) !Arr {
 pub fn swiglu(gate: Arr, up: Arr) !Arr {
     const sh = api.getShape(gate);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
-    const g = elemGrid(api.size(gate));
+    const g = try elemGrid(api.size(gate));
     var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
     try cfg.addOutput(sh, .bfloat16);
     const mk = try getKernel(&k_swiglu, "sushi_glimmer_swiglu", &.{ "gate", "up" }, &.{"out"}, "gate_shape");
@@ -134,12 +134,15 @@ pub fn swiglu(gate: Arr, up: Arr) !Arr {
 }
 
 pub fn softcap(logits: Arr, output_multiplier: f32, cap: f32) !Arr {
+    if (!(cap > 0.0) or !std.math.isFinite(cap) or !std.math.isFinite(output_multiplier)) {
+        return error.InvalidGlimmerInput;
+    }
     const sh = api.getShape(logits);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
     const params = [_]f32{ output_multiplier / cap, cap };
     const p_arr = try api.newData(&params, &.{2}, .float32);
     defer api.free(p_arr);
-    const g = elemGrid(api.size(logits));
+    const g = try elemGrid(api.size(logits));
     var cfg: api.KernelConfig = .{ .grid = g.grid, .group = g.group };
     try cfg.addOutput(sh, .float32);
     const mk = try getKernel(&k_softcap, "sushi_glimmer_softcap", &.{ "logits", "params" }, &.{"out"}, "logits_shape");
@@ -148,9 +151,14 @@ pub fn softcap(logits: Arr, output_multiplier: f32, cap: f32) !Arr {
 
 pub fn swaWrite(k: Arr, v: Arr, positions: Arr, cache: Arr) !void {
     const ksh = api.getShape(k);
+    const vsh = api.getShape(v);
+    const psh = api.getShape(positions);
     const csh = api.getShape(cache);
-    if (ksh.len != 2 or csh.len != 2 or ksh[0] <= 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    if (ksh.len != 2 or vsh.len != 2 or csh.len != 2 or psh.len != 1) return error.TensorShape;
+    if (ksh[0] <= 0 or ksh[1] <= 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    if (vsh[0] != ksh[0] or vsh[1] != ksh[1] or psh[0] != ksh[0]) return error.TensorShape;
     const hkv = @divExact(ksh[1], 128);
+    if (csh[0] <= 0 or csh[1] != hkv * 512) return error.TensorShape;
     const ring_meta = [_]i32{csh[0]};
     const meta_arr = try api.newData(&ring_meta, &.{1}, .int32);
     defer api.free(meta_arr);
@@ -165,9 +173,15 @@ pub fn swaWrite(k: Arr, v: Arr, positions: Arr, cache: Arr) !void {
 
 pub fn globalWrite(k: Arr, v: Arr, positions: Arr, cache: Arr, kv_mode: GlobalKvMode) !void {
     const ksh = api.getShape(k);
+    const vsh = api.getShape(v);
+    const psh = api.getShape(positions);
     const csh = api.getShape(cache);
-    if (ksh.len != 2 or csh.len != 2 or ksh[0] <= 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    if (ksh.len != 2 or vsh.len != 2 or csh.len != 2 or psh.len != 1) return error.TensorShape;
+    if (ksh[0] <= 0 or ksh[1] <= 0 or @mod(ksh[1], 128) != 0) return error.TensorShape;
+    if (vsh[0] != ksh[0] or vsh[1] != ksh[1] or psh[0] != ksh[0]) return error.TensorShape;
     const hkv = @divExact(ksh[1], 128);
+    const exp_rb: c_int = @intCast(kv_mode.rowBytes(@intCast(hkv), 128));
+    if (csh[0] <= 0 or csh[1] != exp_rb) return error.TensorShape;
     var cfg: api.KernelConfig = .{
         .grid = .{ hkv * 2 * 32, ksh[0], 1 },
         .group = .{ 32, 1, 1 },
@@ -200,13 +214,24 @@ pub fn attention(
     kv_mode: GlobalKvMode,
 ) !Arr {
     const qsh = api.getShape(q);
-    if (qsh.len != 2 or qsh[0] <= 0 or @mod(qsh[1], 128) != 0) return error.TensorShape;
+    const csh = api.getShape(cache);
+    if (qsh.len != 2 or csh.len != 2 or qsh[0] <= 0 or qsh[1] <= 0 or @mod(qsh[1], 128) != 0) return error.TensorShape;
+    if (csh[0] <= 0 or n_kv_heads == 0) return error.TensorShape;
     const total_t: usize = @intCast(qsh[0]);
     const hq: u32 = @intCast(@divExact(qsh[1], 128));
+    if (hq % n_kv_heads != 0) return error.TensorShape;
+    const end_pos = std.math.add(usize, p0, total_t) catch return error.GlimmerContextExceeded;
+    if (is_swa) {
+        if (ring_cap == 0 or ring_cap > @as(u32, @intCast(csh[0]))) return error.TensorShape;
+        if (csh[1] != @as(c_int, @intCast(n_kv_heads * 512))) return error.TensorShape;
+    } else {
+        if (end_pos > @as(usize, @intCast(csh[0]))) return error.GlimmerContextExceeded;
+        if (csh[1] != @as(c_int, @intCast(kv_mode.rowBytes(n_kv_heads, 128)))) return error.TensorShape;
+    }
     const max_k_span: i64 = if (is_swa and sliding_window > 0)
-        @min(@as(i64, @intCast(p0 + total_t)), @as(i64, sliding_window))
+        @min(@as(i64, @intCast(end_pos)), @as(i64, sliding_window))
     else
-        @as(i64, @intCast(p0 + total_t));
+        @as(i64, @intCast(end_pos));
     // Work estimate per query row: H_q * K_span * 128.
     const work_per_row: i64 = @max(@as(i64, hq) * max_k_span * 128, 1);
     const max_rows_per_dispatch: usize = @intCast(@max(@divTrunc(prefill_dispatch_budget, work_per_row), 1));
@@ -593,4 +618,24 @@ test "glimmer_attn: NAX + simdOnly parity across SWA ring wrap, Global BF16, sym
             }
         }
     }
+}
+
+test "glimmer_attn: rejects invalid softcap cap<=0/NaN and out-of-bounds global cache access" {
+    const expectError = @import("../test_expect.zig").expectError;
+    try expectError(error.InvalidGlimmerInput, softcap(api.none, 0.2, 0.0));
+    try expectError(error.InvalidGlimmerInput, softcap(api.none, 0.2, -1.0));
+    try expectError(error.InvalidGlimmerInput, softcap(api.none, 0.2, std.math.nan(f32)));
+
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const q = try api.zerosOnGpu(&.{ 2, 128 }, .bfloat16);
+    defer api.free(q);
+    const bad_cache = try api.zerosOnGpu(&.{ 4, 288 }, .uint8);
+    defer api.free(bad_cache);
+    // p0=3, T=2 -> end_pos=5 > cache rows=4 must fail before GPU launch!
+    try expectError(error.GlimmerContextExceeded, attention(q, bad_cache, 3, 1, false, 0, 0, .sym_i8_gs16));
+    // Wrong row_bytes (bf16 expects 512, not 288) must fail with TensorShape!
+    try expectError(error.TensorShape, attention(q, bad_cache, 0, 1, false, 0, 0, .bf16));
 }
