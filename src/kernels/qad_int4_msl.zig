@@ -96,17 +96,11 @@ pub const QUANT_A8_PER_TOK_SOURCE: [:0]const u8 =
     \\uint local_max_bits = 0u;
     \\for (uint g = sg; g < KG; g += 8u) {
     \\  const uint k = g * 256u + lane * 8u;
-    \\  float4 f0, f1;
-    \\  if constexpr (sizeof(T) == 2) {
-    \\    const uint4 raw = *(const device uint4*)(xr + k);
-    \\    const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\    const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\    f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3]));
-    \\    f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3]));
-    \\  } else {
-    \\    f0 = *(const device float4*)(xr + k);
-    \\    f1 = *(const device float4*)(xr + k + 4u);
-    \\  }
+    \\  const uint4 raw = *(const device uint4*)(xr + k);
+    \\  const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
+    \\  const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
+    \\  const float4 f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3]));
+    \\  const float4 f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3]));
     \\  const uint4 ab = max(as_type<uint4>(f0) & 0x7FFFFFFFu, as_type<uint4>(f1) & 0x7FFFFFFFu);
     \\  local_max_bits = max(local_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
     \\}
@@ -131,17 +125,11 @@ pub const QUANT_A8_PER_TOK_SOURCE: [:0]const u8 =
     \\
     \\for (uint g = sg; g < KG; g += 8u) {
     \\  const uint k = g * 256u + lane * 8u;
-    \\  float4 f0, f1;
-    \\  if constexpr (sizeof(T) == 2) {
-    \\    const uint4 raw = *(const device uint4*)(xr + k);
-    \\    const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\    const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\    f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])) * inv_s;
-    \\    f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])) * inv_s;
-    \\  } else {
-    \\    f0 = *(const device float4*)(xr + k) * inv_s;
-    \\    f1 = *(const device float4*)(xr + k + 4u) * inv_s;
-    \\  }
+    \\  const uint4 raw = *(const device uint4*)(xr + k);
+    \\  const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
+    \\  const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
+    \\  const float4 f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])) * inv_s;
+    \\  const float4 f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])) * inv_s;
     \\  const int4 q0 = int4(clamp(rint(f0), float4(-127.0f), float4(127.0f)));
     \\  const int4 q1 = int4(clamp(rint(f1), float4(-127.0f), float4(127.0f)));
     \\  const char4 c0 = char4(q0);
@@ -180,17 +168,11 @@ pub const GEMV_M1_NR2_SOURCE: [:0]const u8 =
     \\#pragma clang loop unroll(disable)
     \\for (uint g = 0u; g < KG; ++g) {
     \\  const uint k_off = g * 256u + lane * 8u;
-    \\  float4 f0, f1;
-    \\  if constexpr (sizeof(T) == 2) {
-    \\    const uint4 raw = *(const device uint4*)(xr + k_off);
-    \\    const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\    const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\    f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3]));
-    \\    f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3]));
-    \\  } else {
-    \\    f0 = *(const device float4*)(xr + k_off);
-    \\    f1 = *(const device float4*)(xr + k_off + 4u);
-    \\  }
+    \\  const uint4 raw = *(const device uint4*)(xr + k_off);
+    \\  const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
+    \\  const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
+    \\  const float4 f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3]));
+    \\  const float4 f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3]));
     \\  const float xs_l = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w);
     \\  const uint idx = g * 32u + lane;
     \\  {
@@ -215,78 +197,7 @@ pub const GEMV_M1_NR2_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 3. M=1 W4A16 K-Split GEMV (8 SGs/TG across 4 rows, 128 B TG) ──
-
-pub const GEMV_M1_SPLITK_SOURCE: [:0]const u8 =
-    \\const uint K = uint(x_shape[1]);
-    \\const uint N = uint(w_pk_shape[0]);
-    \\const uint KG = K >> 8u;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint n0 = threadgroup_position_in_grid.x * 4u;
-    \\if (n0 >= N) return;
-    \\
-    \\const size_t k_half = K >> 1u;
-    \\const uint r0 = n0;
-    \\const uint r1 = min(n0 + 1u, N - 1u);
-    \\const uint r2 = min(n0 + 2u, N - 1u);
-    \\const uint r3 = min(n0 + 3u, N - 1u);
-    \\const device uint* w0 = (const device uint*)(w_pk + (size_t)r0 * k_half);
-    \\const device uint* w1 = (const device uint*)(w_pk + (size_t)r1 * k_half);
-    \\const device uint* w2 = (const device uint*)(w_pk + (size_t)r2 * k_half);
-    \\const device uint* w3 = (const device uint*)(w_pk + (size_t)r3 * k_half);
-    \\
-    \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    \\for (uint g = sg; g < KG; g += 8u) {
-    \\  const uint k_off = g * 256u + lane * 8u;
-    \\  float4 f0, f1;
-    \\  if constexpr (sizeof(T) == 2) {
-    \\    const uint4 raw = *(const device uint4*)(x + k_off);
-    \\    const vec<T, 4> h0 = as_type<vec<T, 4>>(raw.xy);
-    \\    const vec<T, 4> h1 = as_type<vec<T, 4>>(raw.zw);
-    \\    f0 = float4(float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3]));
-    \\    f1 = float4(float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3]));
-    \\  } else {
-    \\    f0 = *(const device float4*)(x + k_off);
-    \\    f1 = *(const device float4*)(x + k_off + 4u);
-    \\  }
-    \\  const float xs_l = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w);
-    \\  const uint idx = g * 32u + lane;
-    \\  {
-    \\    const uint pk = w0[idx];
-    \\    const float d = dot(f0, qad_unpack_u4x4_f4(ushort(pk))) + dot(f1, qad_unpack_u4x4_f4(ushort(pk >> 16u)));
-    \\    a0 = fma(fma(float(w_off[(size_t)r0 * KG + g]), xs_l, d), float(w_sc[(size_t)r0 * KG + g]), a0);
-    \\  }
-    \\  {
-    \\    const uint pk = w1[idx];
-    \\    const float d = dot(f0, qad_unpack_u4x4_f4(ushort(pk))) + dot(f1, qad_unpack_u4x4_f4(ushort(pk >> 16u)));
-    \\    a1 = fma(fma(float(w_off[(size_t)r1 * KG + g]), xs_l, d), float(w_sc[(size_t)r1 * KG + g]), a1);
-    \\  }
-    \\  {
-    \\    const uint pk = w2[idx];
-    \\    const float d = dot(f0, qad_unpack_u4x4_f4(ushort(pk))) + dot(f1, qad_unpack_u4x4_f4(ushort(pk >> 16u)));
-    \\    a2 = fma(fma(float(w_off[(size_t)r2 * KG + g]), xs_l, d), float(w_sc[(size_t)r2 * KG + g]), a2);
-    \\  }
-    \\  {
-    \\    const uint pk = w3[idx];
-    \\    const float d = dot(f0, qad_unpack_u4x4_f4(ushort(pk))) + dot(f1, qad_unpack_u4x4_f4(ushort(pk >> 16u)));
-    \\    a3 = fma(fma(float(w_off[(size_t)r3 * KG + g]), xs_l, d), float(w_sc[(size_t)r3 * KG + g]), a3);
-    \\  }
-    \\}
-    \\a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
-    \\threadgroup float4 red[8];
-    \\if (lane == 0u) red[sg] = float4(a0, a1, a2, a3);
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0u && lane == 0u) {
-    \\  const float4 tot = (red[0] + red[1] + red[2] + red[3]) + (red[4] + red[5] + red[6] + red[7]);
-    \\  if (n0 + 0u < N) sushi_fc_st(y, n0 + 0u, tot.x, OT_DT);
-    \\  if (n0 + 1u < N) sushi_fc_st(y, n0 + 1u, tot.y, OT_DT);
-    \\  if (n0 + 2u < N) sushi_fc_st(y, n0 + 2u, tot.z, OT_DT);
-    \\  if (n0 + 3u < N) sushi_fc_st(y, n0 + 3u, tot.w, OT_DT);
-    \\}
-;
-
-// ── 4. Strict W4A8 M=1 (and multi-row non-NAX) GEMV NR=4 (0 B TG, 0 barriers) ──
+// ── 3. Strict W4A8 M=1 (and multi-row non-NAX) GEMV NR=4 (0 B TG, 0 barriers) ──
 
 pub const GEMV_W4A8_M1_NR4_SOURCE: [:0]const u8 =
     \\const uint M = uint(M_size);
@@ -345,158 +256,141 @@ pub const GEMV_W4A8_M1_NR4_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 5 & 6. M=2..32 NAX-KPar W4A16 (BN=16 -> 4 KiB TG, BN=32 -> 8 KiB TG) ──
+// ── 4. M=2..32 NAX-KPar W4A16 (BN=32, 8 KiB TG) ──
 
-fn naxKparF16Source(comptime bn: u32) [:0]const u8 {
-    const bn_str = if (bn == 16) "16u" else "32u";
-    const scratch_elems = if (bn == 16) "256" else "512";
-    return "constexpr uint BN = " ++ bn_str ++ ";\n" ++
-        "threadgroup float4 scratch[" ++ scratch_elems ++ "];\n" ++
-        \\const uint M = uint(x_shape[0]);
-        \\const uint K = uint(x_shape[1]);
-        \\const uint N = uint(w_pk_shape[0]);
-        \\const uint KG = K >> 8u;
-        \\const uint sg = simdgroup_index_in_threadgroup;
-        \\const uint lane = thread_index_in_simdgroup;
-        \\const uint n0 = threadgroup_position_in_grid.x * BN;
-        \\const uint m_block = threadgroup_position_in_grid.y * 32u;
-        \\if (n0 >= N || m_block >= M) return;
-        \\
-        \\const bool k8 = (M - m_block) <= 16u;
-        \\const uint P = k8 ? 8u : 4u;
-        \\const uint R = k8 ? 4u : 2u;
-        \\const uint tile = k8 ? 0u : (sg >> 2u);
-        \\const uint k_id = k8 ? sg : (sg & 3u);
-        \\const uint m_base = m_block + tile * 16u;
-        \\const uint m_live = (m_base < M) ? min(16u, M - m_base) : 0u;
-        \\const uint last_row = M - 1u;
-        \\
-        \\constexpr auto desc = matmul2d_descriptor(16, BN, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-        \\matmul2d<desc, execution_simdgroup> op;
-        \\auto left = op.template get_left_input_cooperative_tensor<T, T, float>();
-        \\auto right = op.template get_right_input_cooperative_tensor<T, T, float>();
-        \\auto d = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-        \\#pragma clang loop unroll(full)
-        \\for (uint s = 0u; s < d.get_capacity(); ++s) d[s] = 0.0f;
-        \\
-        \\const short2 origin = qad_nax_origin(lane);
-        \\const device T* x0 = x + (size_t)min(m_base + uint(origin.y), last_row) * K + uint(origin.x);
-        \\const device T* x1 = x + (size_t)min(m_base + uint(origin.y) + 8u, last_row) * K + uint(origin.x);
-        \\
-        \\const size_t k_half = K >> 1u;
-        \\const uint k_u16_off = uint(origin.x) >> 2u;
-        \\const uint gn0 = min(n0 + uint(origin.y) + 0u, N - 1u);
-        \\const uint gn1 = min(n0 + uint(origin.y) + 8u, N - 1u);
-        \\const uint gn2 = (BN == 32u) ? min(n0 + uint(origin.y) + 16u, N - 1u) : 0u;
-        \\const uint gn3 = (BN == 32u) ? min(n0 + uint(origin.y) + 24u, N - 1u) : 0u;
-        \\const device ushort* wp0 = (const device ushort*)(w_pk + (size_t)gn0 * k_half) + k_u16_off;
-        \\const device ushort* wp1 = (const device ushort*)(w_pk + (size_t)gn1 * k_half) + k_u16_off;
-        \\const device ushort* wp2 = (BN == 32u) ? ((const device ushort*)(w_pk + (size_t)gn2 * k_half) + k_u16_off) : wp0;
-        \\const device ushort* wp3 = (BN == 32u) ? ((const device ushort*)(w_pk + (size_t)gn3 * k_half) + k_u16_off) : wp0;
-        \\const device half* sc0p = w_sc + (size_t)gn0 * KG, *of0p = w_off + (size_t)gn0 * KG;
-        \\const device half* sc1p = w_sc + (size_t)gn1 * KG, *of1p = w_off + (size_t)gn1 * KG;
-        \\const device half* sc2p = w_sc + (size_t)gn2 * KG, *of2p = w_off + (size_t)gn2 * KG;
-        \\const device half* sc3p = w_sc + (size_t)gn3 * KG, *of3p = w_off + (size_t)gn3 * KG;
-        \\
-        \\#pragma clang loop unroll(disable)
-        \\for (uint g = k_id; g < KG; g += P) {
-        \\  const float s0 = float(sc0p[g]), o0 = float(of0p[g]);
-        \\  const float s1 = float(sc1p[g]), o1 = float(of1p[g]);
-        \\  float s2 = 0.0f, o2 = 0.0f, s3 = 0.0f, o3 = 0.0f;
-        \\  if constexpr (BN == 32u) {
-        \\    s2 = float(sc2p[g]); o2 = float(of2p[g]);
-        \\    s3 = float(sc3p[g]); o3 = float(of3p[g]);
-        \\  }
-        \\  const uint g_k = g * 256u;
-        \\  const uint g_u16 = g * 64u;
-        \\  #pragma clang loop unroll(disable)
-        \\  for (uint sub = 0u; sub < 8u; ++sub) {
-        \\    const uint kbase = g_k + sub * 32u;
-        \\    const uint wb = g_u16 + sub * 8u;
-        \\    const vec<T, 4> r0_lo = qad_dequant4<T>(wp0[wb], s0, o0);
-        \\    const vec<T, 4> r1_lo = qad_dequant4<T>(wp1[wb], s1, o1);
-        \\    const vec<T, 4> r0_hi = qad_dequant4<T>(wp0[wb + 4u], s0, o0);
-        \\    const vec<T, 4> r1_hi = qad_dequant4<T>(wp1[wb + 4u], s1, o1);
-        \\    if constexpr (BN == 16u) {
-        \\      right[0] = r0_lo[0]; right[1] = r0_lo[1]; right[2] = r0_lo[2]; right[3] = r0_lo[3];
-        \\      right[4] = r1_lo[0]; right[5] = r1_lo[1]; right[6] = r1_lo[2]; right[7] = r1_lo[3];
-        \\      right[8] = r0_hi[0]; right[9] = r0_hi[1]; right[10] = r0_hi[2]; right[11] = r0_hi[3];
-        \\      right[12] = r1_hi[0]; right[13] = r1_hi[1]; right[14] = r1_hi[2]; right[15] = r1_hi[3];
-        \\    } else {
-        \\      const vec<T, 4> r2_lo = qad_dequant4<T>(wp2[wb], s2, o2);
-        \\      const vec<T, 4> r3_lo = qad_dequant4<T>(wp3[wb], s3, o3);
-        \\      const vec<T, 4> r2_hi = qad_dequant4<T>(wp2[wb + 4u], s2, o2);
-        \\      const vec<T, 4> r3_hi = qad_dequant4<T>(wp3[wb + 4u], s3, o3);
-        \\      right[0]  = r0_lo[0]; right[1]  = r0_lo[1]; right[2]  = r0_lo[2]; right[3]  = r0_lo[3];
-        \\      right[4]  = r1_lo[0]; right[5]  = r1_lo[1]; right[6]  = r1_lo[2]; right[7]  = r1_lo[3];
-        \\      right[8]  = r2_lo[0]; right[9]  = r2_lo[1]; right[10] = r2_lo[2]; right[11] = r2_lo[3];
-        \\      right[12] = r3_lo[0]; right[13] = r3_lo[1]; right[14] = r3_lo[2]; right[15] = r3_lo[3];
-        \\      right[16] = r0_hi[0]; right[17] = r0_hi[1]; right[18] = r0_hi[2]; right[19] = r0_hi[3];
-        \\      right[20] = r1_hi[0]; right[21] = r1_hi[1]; right[22] = r1_hi[2]; right[23] = r1_hi[3];
-        \\      right[24] = r2_hi[0]; right[25] = r2_hi[1]; right[26] = r2_hi[2]; right[27] = r2_hi[3];
-        \\      right[28] = r3_hi[0]; right[29] = r3_hi[1]; right[30] = r3_hi[2]; right[31] = r3_hi[3];
-        \\    }
-        \\    const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + kbase);
-        \\    const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + kbase);
-        \\    const vec<T, 4> a2 = *(const device vec<T, 4>*)(x0 + kbase + 16u);
-        \\    const vec<T, 4> a3 = *(const device vec<T, 4>*)(x1 + kbase + 16u);
-        \\    left[0] = a0[0]; left[1] = a0[1]; left[2] = a0[2]; left[3] = a0[3];
-        \\    left[4] = a1[0]; left[5] = a1[1]; left[6] = a1[2]; left[7] = a1[3];
-        \\    left[8] = a2[0]; left[9] = a2[1]; left[10] = a2[2]; left[11] = a2[3];
-        \\    left[12] = a3[0]; left[13] = a3[1]; left[14] = a3[2]; left[15] = a3[3];
-        \\    op.run(left, right, d);
-        \\  }
-        \\}
-        \\
-        \\constexpr uint NF4 = BN / 8u;
-        \\const uint sg_stride = NF4 * 32u;
-        \\const uint sbase = tile * R * sg_stride + lane;
-        \\if (k_id >= R) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint j = 0u; j < NF4; ++j)
-        \\    scratch[sbase + (k_id - R) * sg_stride + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (k_id < R) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint j = 0u; j < NF4; ++j) {
-        \\    const float4 v = scratch[sbase + k_id * sg_stride + j * 32u];
-        \\    d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
-        \\  }
-        \\  if (k_id > 0u) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint j = 0u; j < NF4; ++j)
-        \\      scratch[sbase + k_id * sg_stride + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
-        \\  }
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (k_id == 0u && m_live > 0u) {
-        \\  for (uint s = 1u; s < R; ++s) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint j = 0u; j < NF4; ++j) {
-        \\      const float4 v = scratch[sbase + s * sg_stride + j * 32u];
-        \\      d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
-        \\    }
-        \\  }
-        \\  const size_t o0_off = (size_t)(m_base + uint(origin.y)) * N;
-        \\  const size_t o1_off = o0_off + 8u * (size_t)N;
-        \\  const bool l0 = uint(origin.y) < m_live;
-        \\  const bool l1 = uint(origin.y) + 8u < m_live;
-        \\  constexpr uint NCT = BN / 16u;
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint ct = 0u; ct < NCT; ++ct) {
-        \\    const uint col0 = n0 + ct * 16u + uint(origin.x);
-        \\    if (l0) qad_st4(y, o0_off, col0, N, float4(d[ct * 8u], d[ct * 8u + 1u], d[ct * 8u + 2u], d[ct * 8u + 3u]), OT_DT);
-        \\    if (l1) qad_st4(y, o1_off, col0, N, float4(d[ct * 8u + 4u], d[ct * 8u + 5u], d[ct * 8u + 6u], d[ct * 8u + 7u]), OT_DT);
-        \\  }
-        \\}
-    ;
-}
+pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 =
+    \\constexpr uint BN = 32u;
+    \\threadgroup float4 scratch[512];
+    \\const uint M = uint(x_shape[0]);
+    \\const uint K = uint(x_shape[1]);
+    \\const uint N = uint(w_pk_shape[0]);
+    \\const uint KG = K >> 8u;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint n0 = threadgroup_position_in_grid.x * BN;
+    \\const uint m_block = threadgroup_position_in_grid.y * 32u;
+    \\if (n0 >= N || m_block >= M) return;
+    \\
+    \\const bool k8 = (M - m_block) <= 16u;
+    \\const uint P = k8 ? 8u : 4u;
+    \\const uint R = k8 ? 4u : 2u;
+    \\const uint tile = k8 ? 0u : (sg >> 2u);
+    \\const uint k_id = k8 ? sg : (sg & 3u);
+    \\const uint m_base = m_block + tile * 16u;
+    \\const uint m_live = (m_base < M) ? min(16u, M - m_base) : 0u;
+    \\const uint last_row = M - 1u;
+    \\
+    \\constexpr auto desc = matmul2d_descriptor(16, BN, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc, execution_simdgroup> op;
+    \\auto left = op.template get_left_input_cooperative_tensor<T, T, float>();
+    \\auto right = op.template get_right_input_cooperative_tensor<T, T, float>();
+    \\auto d = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\#pragma clang loop unroll(full)
+    \\for (uint s = 0u; s < d.get_capacity(); ++s) d[s] = 0.0f;
+    \\
+    \\const short2 origin = qad_nax_origin(lane);
+    \\const device T* x0 = x + (size_t)min(m_base + uint(origin.y), last_row) * K + uint(origin.x);
+    \\const device T* x1 = x + (size_t)min(m_base + uint(origin.y) + 8u, last_row) * K + uint(origin.x);
+    \\
+    \\const size_t k_half = K >> 1u;
+    \\const uint k_u16_off = uint(origin.x) >> 2u;
+    \\const uint gn0 = min(n0 + uint(origin.y) + 0u, N - 1u);
+    \\const uint gn1 = min(n0 + uint(origin.y) + 8u, N - 1u);
+    \\const uint gn2 = min(n0 + uint(origin.y) + 16u, N - 1u);
+    \\const uint gn3 = min(n0 + uint(origin.y) + 24u, N - 1u);
+    \\const device ushort* wp0 = (const device ushort*)(w_pk + (size_t)gn0 * k_half) + k_u16_off;
+    \\const device ushort* wp1 = (const device ushort*)(w_pk + (size_t)gn1 * k_half) + k_u16_off;
+    \\const device ushort* wp2 = (const device ushort*)(w_pk + (size_t)gn2 * k_half) + k_u16_off;
+    \\const device ushort* wp3 = (const device ushort*)(w_pk + (size_t)gn3 * k_half) + k_u16_off;
+    \\const device half* sc0p = w_sc + (size_t)gn0 * KG, *of0p = w_off + (size_t)gn0 * KG;
+    \\const device half* sc1p = w_sc + (size_t)gn1 * KG, *of1p = w_off + (size_t)gn1 * KG;
+    \\const device half* sc2p = w_sc + (size_t)gn2 * KG, *of2p = w_off + (size_t)gn2 * KG;
+    \\const device half* sc3p = w_sc + (size_t)gn3 * KG, *of3p = w_off + (size_t)gn3 * KG;
+    \\
+    \\#pragma clang loop unroll(disable)
+    \\for (uint g = k_id; g < KG; g += P) {
+    \\  const float s0 = float(sc0p[g]), o0 = float(of0p[g]);
+    \\  const float s1 = float(sc1p[g]), o1 = float(of1p[g]);
+    \\  const float s2 = float(sc2p[g]), o2 = float(of2p[g]);
+    \\  const float s3 = float(sc3p[g]), o3 = float(of3p[g]);
+    \\  const uint g_k = g * 256u;
+    \\  const uint g_u16 = g * 64u;
+    \\  #pragma clang loop unroll(disable)
+    \\  for (uint sub = 0u; sub < 8u; ++sub) {
+    \\    const uint kbase = g_k + sub * 32u;
+    \\    const uint wb = g_u16 + sub * 8u;
+    \\    const vec<T, 4> r0_lo = qad_dequant4<T>(wp0[wb], s0, o0);
+    \\    const vec<T, 4> r1_lo = qad_dequant4<T>(wp1[wb], s1, o1);
+    \\    const vec<T, 4> r2_lo = qad_dequant4<T>(wp2[wb], s2, o2);
+    \\    const vec<T, 4> r3_lo = qad_dequant4<T>(wp3[wb], s3, o3);
+    \\    const vec<T, 4> r0_hi = qad_dequant4<T>(wp0[wb + 4u], s0, o0);
+    \\    const vec<T, 4> r1_hi = qad_dequant4<T>(wp1[wb + 4u], s1, o1);
+    \\    const vec<T, 4> r2_hi = qad_dequant4<T>(wp2[wb + 4u], s2, o2);
+    \\    const vec<T, 4> r3_hi = qad_dequant4<T>(wp3[wb + 4u], s3, o3);
+    \\    right[0]  = r0_lo[0]; right[1]  = r0_lo[1]; right[2]  = r0_lo[2]; right[3]  = r0_lo[3];
+    \\    right[4]  = r1_lo[0]; right[5]  = r1_lo[1]; right[6]  = r1_lo[2]; right[7]  = r1_lo[3];
+    \\    right[8]  = r2_lo[0]; right[9]  = r2_lo[1]; right[10] = r2_lo[2]; right[11] = r2_lo[3];
+    \\    right[12] = r3_lo[0]; right[13] = r3_lo[1]; right[14] = r3_lo[2]; right[15] = r3_lo[3];
+    \\    right[16] = r0_hi[0]; right[17] = r0_hi[1]; right[18] = r0_hi[2]; right[19] = r0_hi[3];
+    \\    right[20] = r1_hi[0]; right[21] = r1_hi[1]; right[22] = r1_hi[2]; right[23] = r1_hi[3];
+    \\    right[24] = r2_hi[0]; right[25] = r2_hi[1]; right[26] = r2_hi[2]; right[27] = r2_hi[3];
+    \\    right[28] = r3_hi[0]; right[29] = r3_hi[1]; right[30] = r3_hi[2]; right[31] = r3_hi[3];
+    \\    const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + kbase);
+    \\    const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + kbase);
+    \\    const vec<T, 4> a2 = *(const device vec<T, 4>*)(x0 + kbase + 16u);
+    \\    const vec<T, 4> a3 = *(const device vec<T, 4>*)(x1 + kbase + 16u);
+    \\    left[0] = a0[0]; left[1] = a0[1]; left[2] = a0[2]; left[3] = a0[3];
+    \\    left[4] = a1[0]; left[5] = a1[1]; left[6] = a1[2]; left[7] = a1[3];
+    \\    left[8] = a2[0]; left[9] = a2[1]; left[10] = a2[2]; left[11] = a2[3];
+    \\    left[12] = a3[0]; left[13] = a3[1]; left[14] = a3[2]; left[15] = a3[3];
+    \\    op.run(left, right, d);
+    \\  }
+    \\}
+    \\
+    \\constexpr uint NF4 = 4u;
+    \\const uint sg_stride = NF4 * 32u;
+    \\const uint sbase = tile * R * sg_stride + lane;
+    \\if (k_id >= R) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint j = 0u; j < NF4; ++j)
+    \\    scratch[sbase + (k_id - R) * sg_stride + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (k_id < R) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint j = 0u; j < NF4; ++j) {
+    \\    const float4 v = scratch[sbase + k_id * sg_stride + j * 32u];
+    \\    d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
+    \\  }
+    \\  if (k_id > 0u) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint j = 0u; j < NF4; ++j)
+    \\      scratch[sbase + k_id * sg_stride + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
+    \\  }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (k_id == 0u && m_live > 0u) {
+    \\  for (uint s = 1u; s < R; ++s) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint j = 0u; j < NF4; ++j) {
+    \\      const float4 v = scratch[sbase + s * sg_stride + j * 32u];
+    \\      d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
+    \\    }
+    \\  }
+    \\  const size_t o0_off = (size_t)(m_base + uint(origin.y)) * N;
+    \\  const size_t o1_off = o0_off + 8u * (size_t)N;
+    \\  const bool l0 = uint(origin.y) < m_live;
+    \\  const bool l1 = uint(origin.y) + 8u < m_live;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint ct = 0u; ct < 2u; ++ct) {
+    \\    const uint col0 = n0 + ct * 16u + uint(origin.x);
+    \\    if (l0) qad_st4(y, o0_off, col0, N, float4(d[ct * 8u], d[ct * 8u + 1u], d[ct * 8u + 2u], d[ct * 8u + 3u]), OT_DT);
+    \\    if (l1) qad_st4(y, o1_off, col0, N, float4(d[ct * 8u + 4u], d[ct * 8u + 5u], d[ct * 8u + 6u], d[ct * 8u + 7u]), OT_DT);
+    \\  }
+    \\}
+;
 
-pub const NAX_KPAR_F16_BN16_SOURCE: [:0]const u8 = naxKparF16Source(16);
-pub const NAX_KPAR_F16_BN32_SOURCE: [:0]const u8 = naxKparF16Source(32);
-
-// ── 7. M=2..32 NAX-KPar W4A8 (int8 x int8 -> int32, BN=32, 8 KiB TG) ──
+// ── 5. M=2..32 NAX-KPar W4A8 (int8 x int8 -> int32, BN=32, 8 KiB TG) ──
 
 pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\constexpr uint BN = 32u;
@@ -634,7 +528,7 @@ pub const NAX_KPAR_I8_BN32_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 8. M>=32 NAX W4A8 Prefill (BM=64, BN=64, BK=32, 4 SGs of 16x64x32, 6,656 B TG) ──
+// ── 6. M>=32 NAX W4A8 Prefill (BM=64, BN=64, BK=32, 4 SGs of 16x64x32, 6,656 B TG) ──
 
 pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\constexpr uint BM = 64u, BN = 64u, BKP = 48u;
@@ -766,7 +660,7 @@ pub const PREFILL_W4A8_64X64_16X64_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 9. M>=32 NAX W4A16 Prefill (BM=128, BN=64, BK=32, 8 SGs of 32x32x32, 5,120 B TG, <64 GPR) ──
+// ── 7. M>=32 NAX W4A16 Prefill (BM=128, BN=64, BK=32, 8 SGs of 32x32x32, 5,120 B TG, <64 GPR) ──
 
 pub const PREFILL_W4A16_F16_128X64_SOURCE: [:0]const u8 =
     \\constexpr uint BM = 128u, BN = 64u, BKP = 40u;
@@ -843,7 +737,7 @@ pub const PREFILL_W4A16_F16_128X64_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 10. Non-NAX M1-M4 SIMD Fallback: simdgroup_half8x8 -> float8x8 (BM=64, BN=64, BK=16, 6,144 B TG <= 8 KiB!) ──
+// ── 8. Non-NAX M1-M4 SIMD Fallback: simdgroup_half8x8 -> float8x8 (BM=64, BN=64, BK=16, 6,144 B TG <= 8 KiB!) ──
 
 pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\constexpr uint BM = 64u, BN = 64u, BK = 16u, STRIDE = 24u;
@@ -947,7 +841,7 @@ pub const SMAT_W4A16_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// ── 11. Raw BF16 Embed Gather-Dequant (1-row / T-row, 0 B TG, 0 barriers) ──
+// ── 9. Raw BF16 Embed Gather-Dequant (1-row / T-row, 0 B TG, 0 barriers) ──
 
 pub const EMBED_GATHER_SOURCE: [:0]const u8 =
     \\const uint N = uint(w_pk_shape[0]);
@@ -974,7 +868,7 @@ pub const EMBED_GATHER_SOURCE: [:0]const u8 =
     \\*dst = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
 ;
 
-// ── Precompiled Metallib Specs (23 total functions across 11 winning kernels) ──
+// ── Precompiled Metallib Specs (15 total functions across 9 winning kernels) ──
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
     .{
@@ -989,7 +883,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "xsum", .ty = .{ .fixed = .float32 } },
         },
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_floats },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
         },
     },
     .{
@@ -1004,23 +898,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
         .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_floats },
-            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
-        },
-    },
-    .{
-        .name = "sushi_qad_gemv_m1_splitk",
-        .header = if (custom.is_codegen) QAD_COMMON_HEADER else "",
-        .source = if (custom.is_codegen) GEMV_M1_SPLITK_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .param = "T" } },
-            .{ .name = "w_pk", .ty = .{ .fixed = .uint8 } },
-            .{ .name = "w_sc", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
-        },
-        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_floats },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
             .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
         },
     },
@@ -1038,23 +916,6 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
         .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
         .params = &.{
-            .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
-        },
-    },
-    .{
-        .name = "sushi_qad_nax_kpar_f16_bn16",
-        .nax = true,
-        .header = if (custom.is_codegen) QAD_NAX_HEADER else "",
-        .source = if (custom.is_codegen) NAX_KPAR_F16_BN16_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .param = "T" } },
-            .{ .name = "w_pk", .ty = .{ .fixed = .uint8 } },
-            .{ .name = "w_sc", .ty = .{ .fixed = .float16 } },
-            .{ .name = "w_off", .ty = .{ .fixed = .float16 } },
-        },
-        .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
             .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
         },
     },
@@ -1142,7 +1003,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
         .outputs = &.{.{ .name = "y", .ty = .{ .param = "OT" } }},
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_floats },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &qad_f16s },
             .{ .name = "OT", .kind = .fc_io_dtype, .dtypes = &qad_floats },
         },
     },

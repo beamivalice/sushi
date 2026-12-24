@@ -2778,10 +2778,11 @@ test "QSA split-K sym_i8 (QUANT=2) resolves solo and slots with fp16 scales" {
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_attn_qsa256_qsplit_slots", &slots_ins, &.{ .float32, .float32 }, &targs, &out));
 }
 
-test "QAD INT4 resolves all 11 kernels across bf16/f16/f32 and u32/i32 embed ids" {
+test "QAD INT4 resolves all 9 kernels across bf16/f16 inputs, bf16/f16/f32 outputs, and u32/i32 embed ids" {
     var out: custom.Resolved = undefined;
     const x_bf = custom.RuntimeInput{ .name = "x", .dtype = .bfloat16 };
     const x_f16 = custom.RuntimeInput{ .name = "x", .dtype = .float16 };
+    const x_f32 = custom.RuntimeInput{ .name = "x", .dtype = .float32 };
     const xq = custom.RuntimeInput{ .name = "xq", .dtype = .int8 };
     const xs = custom.RuntimeInput{ .name = "xs", .dtype = .float16 };
     const xsum = custom.RuntimeInput{ .name = "xsum", .dtype = .float32 };
@@ -2791,12 +2792,13 @@ test "QAD INT4 resolves all 11 kernels across bf16/f16/f32 and u32/i32 embed ids
     const m = custom.RuntimeInput{ .name = "M_size", .dtype = .int32, .scalar = true };
     const t_bf = custom.RuntimeTarg{ .name = "T", .value = cd(.bfloat16) };
     const t_f16 = custom.RuntimeTarg{ .name = "T", .value = cd(.float16) };
+    const t_f32 = custom.RuntimeTarg{ .name = "T", .value = cd(.float32) };
 
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_quant_a8_per_tok", &.{x_bf}, &.{ .int8, .float16, .float32 }, &.{t_bf}, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_quant_a8_per_tok", &.{x_f16}, &.{ .int8, .float16, .float32 }, &.{t_f16}, &out));
+    try std.testing.expect(!custom.resolveSpecs(specs, "sushi_qad_quant_a8_per_tok", &.{x_f32}, &.{ .int8, .float16, .float32 }, &.{t_f32}, &out));
     for ([_][]const u8{
         "sushi_qad_gemv_m1_nr2",
-        "sushi_qad_gemv_m1_splitk",
-        "sushi_qad_nax_kpar_f16_bn16",
         "sushi_qad_nax_kpar_f16_bn32",
         "sushi_qad_prefill_w4a16_f16_128x64",
         "sushi_qad_smat_w4a16",
@@ -2804,8 +2806,11 @@ test "QAD INT4 resolves all 11 kernels across bf16/f16/f32 and u32/i32 embed ids
         for (floats) |odt| {
             try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x_bf, wpk, wsc, woff }, &.{odt}, &.{t_bf}, &out));
             try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x_f16, wpk, wsc, woff }, &.{odt}, &.{t_f16}, &out));
+            try std.testing.expect(!custom.resolveSpecs(specs, name, &.{ x_f32, wpk, wsc, woff }, &.{odt}, &.{t_f32}, &out));
         }
     }
+    try std.testing.expect(!custom.resolveSpecs(specs, "sushi_qad_gemv_m1_splitk", &.{ x_bf, wpk, wsc, woff }, &.{.bfloat16}, &.{t_bf}, &out));
+    try std.testing.expect(!custom.resolveSpecs(specs, "sushi_qad_nax_kpar_f16_bn16", &.{ x_bf, wpk, wsc, woff }, &.{.bfloat16}, &.{t_bf}, &out));
     for (floats) |odt| {
         try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_gemv_w4a8_m1_nr4", &.{ xq, xs, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
         try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_nax_kpar_i8_bn32", &.{ xq, xs, xsum, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
