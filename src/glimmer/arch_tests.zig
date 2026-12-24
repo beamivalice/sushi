@@ -25,4 +25,5 @@ pub const tests = .{
     @import("glimmer_media.zig"),
     @import("glimmer_dflash2.zig"),
     @import("glimmer_drafter.zig"),
+    @import("glimmer_sched.zig"),
 };

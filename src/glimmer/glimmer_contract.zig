@@ -42,8 +42,9 @@ pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
     return util.weightsMapOutsideRegions(fwd_call.modelStorage(m));
 }
 
-pub fn headLoaded(_: *Trunk) bool {
-    return false;
+pub fn headLoaded(xfm: *Trunk) bool {
+    const m = fwd_call.of(xfm) catch return false;
+    return fwd_call.modelHasDrafter(m);
 }
 
 pub fn specTokens(_: Allocator, _: *Trunk, _: []const u32, _: u32) !std.ArrayList(u32) {

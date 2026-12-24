@@ -101,12 +101,22 @@ pub fn batchedForward(
     var reqs: [max_concurrent_slots]*state.Request = undefined;
     for (ctxs, 0..) |ctx, i| {
         const r = state.requestOf(ctx) orelse return error.GlimmerNoRequest;
-        if (r.cache.pos != ctx.cache.step) return error.GlimmerCachePositionMismatch;
+        if (r.verify_start_pos != null or r.cache.pos != ctx.cache.step) return error.GlimmerCachePositionMismatch;
+        for (reqs[0..i], ctxs[0..i]) |prev_r, prev_ctx| {
+            if (prev_r == r or prev_ctx.cache == ctx.cache) return error.InvalidGlimmerInput;
+        }
         reqs[i] = r;
     }
 
+    const prev_pp = mlx.engine.setPassPhase(.{ .kind = .decode, .active_slots = @intCast(n), .total_rows = @intCast(n) });
+    defer _ = mlx.engine.setPassPhase(prev_pp);
+
     const joined = try fwd_call.modelJoinPlain(m, reqs[0..n], next_tokens);
     defer api.free(joined);
+    // All requests' KV caches & DFlash-2 rings have already advanced by 1 inside `modelJoinPlain`;
+    // sync every `ctx.cache.step` upfront so an OOM slicing row `i` never desyncs remaining slots.
+    for (0..n) |i| ctxs[i].cache.step = reqs[i].cache.pos;
+
     const jsh = api.getShape(joined);
     const vocab = jsh[1];
 
@@ -124,7 +134,6 @@ pub fn batchedForward(
         defer api.free(owned);
         out_logits[i] = try api.reshape(owned, &.{ 1, 1, vocab });
         built += 1;
-        ctxs[i].cache.step = reqs[i].cache.pos;
     }
     return out_logits;
 }
@@ -146,7 +155,8 @@ pub fn packedPrefillEligible(slot: *const SlotConst) bool {
     if (slot.has_vision_embeddings or slot.has_deferred_media or slot.media_start != null or
         slot.media_chain.len != 0 or slot.mrope_pos != null or slot.top_logprobs != null) return false;
     if (slot.prefill_driver_started or slot.prefill_hot_matched) return false;
-    return if (slot.request.*) |*r| r.asConst(.glimmer, state.Request) != null else false;
+    const gr = (if (slot.request.*) |*r| r.asConst(.glimmer, state.Request) else null) orelse return false;
+    return gr.verify_start_pos == null and slot.full_prompt.len <= gr.limit;
 }
 
 pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []const *ForwardCtx, rows: []const *PrefilledRow) !void {
@@ -171,7 +181,10 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         if (ctx.vision_embeddings != null or ctx.skip_lm_head != ctxs[0].skip_lm_head or
             row.n_spans >= row.spans.len or total + len > limit) return error.PackedPrefillUnsupported;
         const r = state.requestOf(ctx) orelse return error.GlimmerNoRequest;
-        if (ctx.cache.step != 0 and r.cache.pos != ctx.cache.step) return error.GlimmerCachePositionMismatch;
+        if (r.verify_start_pos != null or (ctx.cache.step != 0 and r.cache.pos != ctx.cache.step)) return error.GlimmerCachePositionMismatch;
+        for (groups[0..i], ctxs[0..i], rows[0..i]) |prev_g, prev_ctx, prev_row| {
+            if (prev_g.req == r or prev_ctx.cache == ctx.cache or prev_row == row) return error.InvalidGlimmerInput;
+        }
         if (len > r.limit -| ctx.cache.step) return error.GlimmerContextExceeded;
         if (api.dtype(a) != .int32 and api.dtype(a) != .uint32) return error.InvalidGlimmerInput;
         const host = try api.hostResult(u32, a, m_cfg.vocab_size);
@@ -180,10 +193,28 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         total += len;
     }
 
-    errdefer for (groups[0..n], ctxs) |g, ctx| {
-        g.req.reset();
-        ctx.cache.step = 0;
-    };
+    const prev_pp = mlx.engine.setPassPhase(.{ .kind = .prefill, .active_slots = @intCast(n), .total_rows = @intCast(total) });
+    defer _ = mlx.engine.setPassPhase(prev_pp);
+
+    var committed_spans: usize = 0;
+    var mutated_kv = false;
+    errdefer {
+        for (rows[0..committed_spans]) |row| {
+            if (row.n_spans > 0) {
+                row.n_spans -= 1;
+                const sp = &row.spans[row.n_spans];
+                api.free(sp.logits);
+                sp.logits = api.none;
+                sp.len = 0;
+            }
+        }
+        for (groups[0..n], ctxs) |g, ctx| {
+            if (mutated_kv or ctx.cache.step == 0) {
+                g.req.reset();
+                ctx.cache.step = 0;
+            }
+        }
+    }
     for (groups[0..n], ctxs) |g, ctx| {
         if (ctx.cache.step == 0) g.req.reset();
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
@@ -191,6 +222,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
 
     const emb = try fwd_call.modelEmbedNormed(m, ids_buf[0..total], null);
     defer api.free(emb);
+    mutated_kv = true;
     const h = try fwd_call.modelForwardGroupsAutoTaps(m, groups[0..n], emb);
     defer api.free(h);
 
@@ -200,15 +232,18 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         try g.req.cache.advance(g.rows);
         ctx.cache.step = g.req.cache.pos;
         const span = &row.spans[row.n_spans];
-        span.len = g.rows;
         if (!ctx.skip_lm_head) {
             const last = try types.rows(h, end - 1, end);
             defer api.free(last);
             const logits = try fwd_call.modelLmHead(m, last, false);
             defer api.free(logits);
             span.logits = try api.reshape(logits, &.{ 1, 1, @intCast(m_cfg.vocab_size) });
+        } else {
+            span.logits = api.none;
         }
+        span.len = g.rows;
         row.n_spans += 1;
+        committed_spans += 1;
         start = end;
     }
 }
@@ -225,3 +260,32 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
 }
 
 pub fn restoreEnd(_: *Slot, _: *Trunk) void {}
+
+test "glimmer_sched: readyToBatch rejects open verify frame, pos 0, and cache mismatch" {
+    const testing = std.testing;
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{};
+    var dummy_model: u8 = 0;
+    state.of(&xfm).model = @ptrCast(&dummy_model);
+
+    var req = state.Request{};
+    req.cache.pos = 4;
+    var kv: @import("../trunk.zig").KVCache = undefined;
+    kv.step = 4;
+    var ctx: ForwardCtx = undefined;
+    ctx.cache = &kv;
+    ctx.arch_ctx = .{};
+    state.ctxOf(&ctx).request = &req;
+
+    try testing.expect(readyToBatch(&xfm, &ctx));
+    req.verify_start_pos = 4;
+    try testing.expect(!readyToBatch(&xfm, &ctx));
+    req.verify_start_pos = null;
+    req.cache.pos = 0;
+    kv.step = 0;
+    try testing.expect(!readyToBatch(&xfm, &ctx));
+    req.cache.pos = 5;
+    kv.step = 4;
+    try testing.expect(!readyToBatch(&xfm, &ctx));
+}
