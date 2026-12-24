@@ -1019,6 +1019,10 @@ pub const reply = struct {
         return dispatch("reply_soleThought", .{ allocator, text, ask });
     }
 
+    pub fn malformedToolOnly(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !bool {
+        return dispatch("reply_malformedToolOnly", .{ allocator, text, ask });
+    }
+
     pub fn declinedObject(allocator: std.mem.Allocator, d: Declined) ![]u8 {
         return dispatch("reply_declinedObject", .{ allocator, d });
     }

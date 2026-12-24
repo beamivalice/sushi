@@ -482,9 +482,54 @@ const ThoughtStep = union(enum) {
     /// It did, and is not continued: the `finish_details` naming why.
     kept: []const u8,
     /// The continuation's slot, the head slot's snapshotted accounting (since `replaceForContinuation`
-    /// has already released the head slot to cleanup), and the close tag carried before its tokens.
-    continued: struct { slot: *scheduler_mod.Slot, head: slot_outcome.Head, bridge: []u32 },
+    /// has already released the head slot to cleanup), its owned thought for a later recovery prompt, and the close
+    /// tag carried before its tokens.
+    continued: struct { slot: *scheduler_mod.Slot, head: slot_outcome.Head, thought: []u8, bridge: []u32 },
 };
+
+/// The first thought is part of the recovery continuation's history. Its message array and reasoning are owned here;
+/// the second and final continuation never extends this history because no third continuation is allowed.
+const ThoughtHistory = struct {
+    messages: []chat_mod.Message = &.{},
+    reasoning: ?[]u8 = null,
+
+    fn set(self: *ThoughtHistory, allocator: std.mem.Allocator, base: []const chat_mod.Message, thought: []u8) !void {
+        const turns = try allocator.alloc(chat_mod.Message, base.len + 1);
+        errdefer allocator.free(turns);
+        @memcpy(turns[0..base.len], base);
+        turns[base.len] = .{ .role = "assistant", .content = "", .reasoning_content = thought };
+        self.messages = turns;
+        self.reasoning = thought;
+    }
+
+    fn resumed(self: *const ThoughtHistory, base: *const ThoughtResume) ThoughtResume {
+        var r = base.*;
+        r.messages = self.messages;
+        return r;
+    }
+
+    fn deinit(self: *ThoughtHistory, allocator: std.mem.Allocator) void {
+        if (self.messages.len > 0) allocator.free(self.messages);
+        if (self.reasoning) |thought| allocator.free(thought);
+    }
+};
+
+fn paramsOfActiveContinuation(params: *scheduler_mod.SubmitParams, slot: *const scheduler_mod.Slot) void {
+    params.prompt_ids = slot.full_prompt;
+    params.full_prompt = slot.full_prompt;
+    params.max_tokens = slot.max_tokens;
+    params.sampling = slot.sampling;
+    params.may_continue = slot.may_continue;
+    params.continuation_of = slot.continuation_of;
+}
+
+fn resizeLogprobs(allocator: std.mem.Allocator, logprobs: *?[]?generate_mod.TokenLogprob, len: usize) !void {
+    const old = logprobs.* orelse return;
+    if (old.len == len) return;
+    const resized = try allocator.realloc(old, len);
+    if (len > old.len) @memset(resized[old.len..], null);
+    logprobs.* = resized;
+}
 
 /// After `slot`'s turn ends: whether it ended on its end-of-turn token with a thought and nothing else, and if so the
 /// once-only continuation, atomically replacing `slot` in the scheduler, or why none runs. `params` is what `slot`
@@ -507,7 +552,11 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
         .opens_think = request_arm.promptOpensThink(allocator, tok, params.prompt_ids),
     };
     const thought = (try reply_mod.soleThought(allocator, text, ask)) orelse return .none;
-    defer allocator.free(thought);
+    var thought_transferred = false;
+    defer if (!thought_transferred) allocator.free(thought);
+    // The ordinary thought continuation remains once-only. Only a reply made solely of malformed tool markup earns
+    // one recovery continuation; the caller's two-continuation cap prevents any further retry.
+    if (params.continuation_of != null and !try reply_mod.malformedToolOnly(allocator, text, ask)) return .none;
     if (r.kept) |k| return keptThought(slot, k);
     const turns = try std.mem.concat(allocator, chat_mod.Message, &.{ r.messages, &.{.{ .role = "assistant", .content = "", .reasoning_content = thought }} });
     defer allocator.free(turns);
@@ -528,7 +577,8 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     var next = params;
     // Keep the head's request id so every log line and cancelSlotById stay correlated to one request.
     next.request_id = head.request_id;
-    next.may_continue = false;
+    // Hold this pass's metrics until the reader decides whether its malformed reply gets the one recovery pass.
+    next.may_continue = true;
     next.continuation_of = head;
     next.prompt_ids = prompt;
     next.full_prompt = prompt;
@@ -538,14 +588,18 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     const bridge = if (think_tags.indexOfThinkCloseTag(reading, text, 0) == null) try tok.encode(allocator, think_tags.BARE_THINK_CLOSER) else try allocator.alloc(u32, 0);
     errdefer allocator.free(bridge);
     const cont = try sch.replaceForContinuation(slot, next);
-    log.info("  [thought] ended its turn inside its thought: continued once after its closed think block ({d} prompt tokens, {d} max_tokens left) req={d}\n", .{ prompt.len, left, cont.request_id });
-    return .{ .continued = .{ .slot = cont, .head = head, .bridge = bridge } };
+    log.info("  [thought] ended its turn inside its thought: continued after its closed think block ({d} prompt tokens, {d} max_tokens left) req={d}\n", .{ prompt.len, left, cont.request_id });
+    thought_transferred = true;
+    return .{ .continued = .{ .slot = cont, .head = head, .thought = thought, .bridge = bridge } };
 }
 
 /// The request's sampling for its continuation, which starts after the closed thought.
 fn continuationSampling(allocator: std.mem.Allocator, tok: *const Tokenizer, r: *const ThoughtResume, prompt: []const u32, base: sampler.SamplingParams, force: *?decode_constraints.CallForce) sampler.SamplingParams {
     var s = base;
     s.think_bound = null;
+    // A recovery continuation replaces the previous pass's force before arming its own.
+    if (force.*) |*f| f.deinit(allocator);
+    force.* = null;
     // The prompt closed the thought, so a forced call is armed as an answer's: committed at the first token.
     force.* = request_arm.armCallForce(allocator, tok, r.chat_config, prompt, false, r.tool_choice, r.tools_json);
     s.call_force = if (force.*) |*f| f else null;
@@ -769,23 +823,48 @@ pub fn nonStreamingViaScheduler(
     var cont_from: usize = 0;
     var bridged: usize = 0;
     var details = active_slot.finish_details;
-    if (end == .done) if (thought) |r| switch (try continueAfterThought(allocator, sch, tok, r, active_slot, output_ids.items, params, &force)) {
-        .none => {},
-        .kept => |d| details = d,
-        .continued => |c| {
-            defer allocator.free(c.bridge);
-            active_slot = c.slot;
-            head = c.head;
-            try output_ids.appendSlice(allocator, c.bridge);
-            bridged = c.bridge.len;
-            cont_from = output_ids.items.len;
-            end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
-            if (end == .failed) return slotFailure(active_slot);
-            logContinuation(active_slot);
-            details = continuedDetails(active_slot.finish_details);
-        },
-    };
-    if (head == null) slot_outcome.settleHeld(sch.metrics, active_slot);
+    var active_params = params;
+    var history: ThoughtHistory = .{};
+    defer history.deinit(allocator);
+    var continuations: u8 = 0;
+    while (end == .done and continuations < 2) {
+        const base_resume = thought orelse break;
+        if (continuations > 0 and stop.top_logprobs != null) {
+            const completed_len = output_ids.items.len;
+            try resizeLogprobs(allocator, &head_logprobs, completed_len);
+            for (cont_from..completed_len) |i| head_logprobs.?[i] = try active_slot.takeLogprob(i - cont_from, allocator);
+        }
+        const resumed = if (continuations == 0) base_resume.* else history.resumed(base_resume);
+        switch (try continueAfterThought(allocator, sch, tok, &resumed, active_slot, output_ids.items, active_params, &force)) {
+            .none => break,
+            .kept => |d| {
+                details = d;
+                break;
+            },
+            .continued => |c| {
+                defer allocator.free(c.bridge);
+                active_slot = c.slot;
+                head = c.head;
+                var thought_owned = true;
+                defer if (thought_owned) allocator.free(c.thought);
+                if (continuations == 0) {
+                    try history.set(allocator, base_resume.messages, c.thought);
+                    thought_owned = false;
+                }
+                continuations += 1;
+                paramsOfActiveContinuation(&active_params, active_slot);
+                try output_ids.appendSlice(allocator, c.bridge);
+                try resizeLogprobs(allocator, &head_logprobs, output_ids.items.len);
+                bridged += c.bridge.len;
+                cont_from = output_ids.items.len;
+                end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
+                if (end == .failed) return slotFailure(active_slot);
+                logContinuation(active_slot);
+                details = continuedDetails(active_slot.finish_details);
+            },
+        }
+    }
+    slot_outcome.settleHeld(sch.metrics, active_slot);
     // An early stop or a cancel reports the tokens it returned, not the ones decoded past its end.
     const returned = end == .stopped or end == .cancelled;
     const prompt_tokens: u32 = if (head) |h| h.prompt_tokens else active_slot.prompt_tokens;
@@ -961,6 +1040,9 @@ pub const StreamingTokenStream = struct {
         bridge_at: usize = 0,
         /// Why the turn that ended inside its thought was not continued.
         kept: ?[]const u8 = null,
+        /// Number of replacements, capped at the ordinary continuation plus one malformed-tool recovery.
+        continuations: u8 = 0,
+        history: ThoughtHistory = .{},
         /// The continuation's forced call, freed once its slot completes.
         force: ?decode_constraints.CallForce = null,
     };
@@ -995,6 +1077,7 @@ pub const StreamingTokenStream = struct {
             allocator.free(t.bridge);
             if (t.head != null) t.sch.complete(self.slot.?);
             if (t.force) |*f| f.deinit(allocator);
+            t.history.deinit(allocator);
         }
     }
 
@@ -1008,9 +1091,10 @@ pub const StreamingTokenStream = struct {
     /// At the end of the thought part: switch to the continuation when its turn ended inside its thought.
     fn resumeThought(self: *StreamingTokenStream, allocator: std.mem.Allocator) !bool {
         const t = if (self.thought) |*t| t else return false;
-        if (t.head != null) return false;
+        if (t.continuations >= 2) return false;
         const s = self.slot.?;
-        switch (try continueAfterThought(allocator, t.sch, t.tok, t.render, s, t.ids.items, t.params, &t.force)) {
+        const resumed = if (t.continuations == 0) t.render.* else t.history.resumed(t.render);
+        switch (try continueAfterThought(allocator, t.sch, t.tok, &resumed, s, t.ids.items, t.params, &t.force)) {
             .none => return false,
             .kept => |d| {
                 t.kept = d;
@@ -1018,8 +1102,19 @@ pub const StreamingTokenStream = struct {
             },
             .continued => |c| {
                 t.head = c.head;
-                t.bridge = c.bridge;
                 self.slot = c.slot;
+                var thought_owned = true;
+                defer if (thought_owned) allocator.free(c.thought);
+                if (t.continuations == 0) {
+                    try t.history.set(allocator, t.render.messages, c.thought);
+                    thought_owned = false;
+                }
+                t.continuations += 1;
+                paramsOfActiveContinuation(&t.params, c.slot);
+                allocator.free(t.bridge);
+                t.bridge = c.bridge;
+                t.bridge_at = 0;
+                t.ids.clearRetainingCapacity();
                 self.slot_delivered = 0;
                 return true;
             },
@@ -1042,7 +1137,7 @@ pub const StreamingTokenStream = struct {
         if (self.slot) |s| {
             if (s.cancelled.load(.acquire)) sch.quiesce(s);
             const head: ?slot_outcome.Head = if (self.thought) |t| t.head else null;
-            if (head == null) slot_outcome.settleHeld(sch.metrics, s);
+            slot_outcome.settleHeld(sch.metrics, s);
             if (head != null) logContinuation(s);
             self.prompt_tokens = if (head) |h| h.prompt_tokens else s.prompt_tokens;
             self.cached_tokens = if (head) |h| h.cached_tokens else slot_outcome.settledCachedTokens(s);
@@ -1117,7 +1212,7 @@ pub const StreamingTokenStream = struct {
                     }
                     self.slot_delivered += 1;
                     self.delivered += 1;
-                    if (self.thought) |*th| if (th.head == null) try th.ids.append(allocator, t);
+                    if (self.thought) |*th| if (th.continuations < 2) try th.ids.append(allocator, t);
                     return .{ .token = t };
                 },
                 .done => {
@@ -2603,6 +2698,118 @@ test "a continued thought keeps the request's forced tool_choice: the call is co
     }
 }
 
+test "a malformed tool reply after a thought continuation recovers once with both thoughts and no third continuation" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "｜DSML｜", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    const params: scheduler_mod.SubmitParams = .{ .request_id = null, .model = &lm, .prompt_ids = head_prompt, .full_prompt = head_prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 4096 };
+    const head_slot = try sch.submit(params);
+    const r: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]",
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = true,
+        .allow_parallel = true,
+        .tool_choice = .auto,
+    };
+    var stream = StreamingTokenStream.initFromSlot(head_slot, .regular, &eos);
+    defer if (!stream.headReplaced()) sch.complete(head_slot);
+    defer stream.deinit(a);
+    defer if (stream.slot) |s| {
+        s.legacy_gen = null;
+    };
+    stream.armThought(&sch, &tok, &r, params);
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const head_toks = try tok.encode(a, "<think>first</think>");
+    defer a.free(head_toks);
+    try stream.thought.?.ids.appendSlice(a, head_toks);
+    var gen: generate_mod.Generator = undefined;
+    gen.stop_token = eos_id;
+    head_slot.legacy_gen = gen;
+    head_slot.prompt_tokens = @intCast(head_prompt.len);
+    head_slot.completion_tokens = @intCast(head_toks.len);
+    head_slot.finish_reason = "stop";
+    try std.testing.expect(try stream.resumeThought(a));
+    head_slot.legacy_gen = null;
+
+    // A second ordinary thought-only turn is final: the extra pass is exclusively for malformed tool markup.
+    const ordinary_toks = try tok.encode(a, "<think>ordinary</think>");
+    defer a.free(ordinary_toks);
+    const first_cont = stream.slot.?;
+    first_cont.legacy_gen = gen;
+    first_cont.prompt_tokens = @intCast(first_cont.full_prompt.len);
+    first_cont.completion_tokens = @intCast(ordinary_toks.len);
+    first_cont.finish_reason = "stop";
+    stream.thought.?.ids.clearRetainingCapacity();
+    try stream.thought.?.ids.appendSlice(a, ordinary_toks);
+    try std.testing.expect(!try stream.resumeThought(a));
+    try std.testing.expectEqual(@as(u8, 1), stream.thought.?.continuations);
+    try std.testing.expect(stream.slot.? == first_cont);
+
+    const malformed_toks = try tok.encode(a, "<think>second</think>\n\n<｜DSML｜ calls for={\"pattern\":\"get_weather\",\"path\":\"adpc-jenkins\"}</｜DSML｜ par");
+    defer a.free(malformed_toks);
+    stream.thought.?.ids.clearRetainingCapacity();
+    try stream.thought.?.ids.appendSlice(a, malformed_toks);
+    first_cont.legacy_gen = gen;
+    first_cont.prompt_tokens = @intCast(first_cont.full_prompt.len);
+    first_cont.completion_tokens = @intCast(malformed_toks.len);
+    first_cont.finish_reason = "stop";
+    try std.testing.expect(try stream.resumeThought(a));
+    first_cont.legacy_gen = null;
+    const recovered_prompt = try tok.decode(a, stream.slot.?.full_prompt);
+    defer a.free(recovered_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, recovered_prompt, "first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recovered_prompt, "second") != null);
+    try std.testing.expectEqual(@as(u32, @intCast(head_toks.len + malformed_toks.len)), stream.thought.?.head.?.completion_tokens);
+
+    stream.thought.?.ids.clearRetainingCapacity();
+    try stream.thought.?.ids.appendSlice(a, malformed_toks);
+    const second_cont = stream.slot.?;
+    second_cont.legacy_gen = gen;
+    second_cont.prompt_tokens = @intCast(second_cont.full_prompt.len);
+    second_cont.completion_tokens = @intCast(malformed_toks.len);
+    second_cont.finish_reason = "stop";
+    try std.testing.expect(!try stream.resumeThought(a));
+    second_cont.legacy_gen = null;
+}
+
 test "a max_kv_tokens refusal answers 400 with the cap and the request's reservation, not a 500" {
     var text = forward_refusal_mod.Text{};
     const line = "This request reserves 9000 tokens (prompt 8000 + max_tokens 1000), above the model's max_kv_tokens 4096; lower the prompt or max_tokens, or raise max_kv_tokens";
@@ -2753,6 +2960,7 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     switch (step) {
         .continued => |c| {
             defer a.free(c.bridge);
+            defer a.free(c.thought);
             active_slot = c.slot;
             try std.testing.expectEqual(c.head.request_id, c.slot.request_id);
             logContinuation(c.slot);
@@ -2769,7 +2977,7 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     var want_req_buf: [32]u8 = undefined;
     const want_req = try std.fmt.bufPrint(&want_req_buf, " req={d}\n", .{slot.request_id});
     try std.testing.expect(std.mem.indexOf(u8, text, "as request ") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] ended its turn inside its thought: continued once after its closed think block (") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] ended its turn inside its thought: continued after its closed think block (") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] ended its turn inside its thought: not continued (max_tokens)") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] 0 of 0 prompt tokens restored, prefill 0 us") != null);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, want_req));
@@ -3273,11 +3481,11 @@ test "sendGenerationError writes nothing on WriteFailed, write_state.err, or pee
     }
 }
 
-test "nonStreamingViaScheduler: preserves head and continuation logprobs across continueAfterThought" {
+test "nonStreamingViaScheduler: preserves logprobs across thought and malformed recovery continuations" {
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<|im_end|>" });
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "｜DSML｜", "<|im_end|>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
 
@@ -3311,6 +3519,8 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
     const eos = [_]u32{eos_id};
     const head_toks = try tok.encode(a, "<think>hmm</think>");
     defer a.free(head_toks);
+    const malformed_toks = try tok.encode(a, "<think>recovery</think>\n\n<｜DSML｜ calls for={\"pattern\":\"get_weather\",\"path\":\"adpc-jenkins\"}</｜DSML｜ par");
+    defer a.free(malformed_toks);
     const cont_toks = try tok.encode(a, "ok");
     defer a.free(cont_toks);
 
@@ -3318,8 +3528,10 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
         sch: *scheduler_mod.Scheduler,
         eos_id: u32,
         head_toks: []const u32,
+        malformed_toks: []const u32,
         cont_toks: []const u32,
         head_slot_out: *?*scheduler_mod.Slot,
+        malformed_slot_out: *?*scheduler_mod.Slot,
         fn run(self: @This()) void {
             var head_slot: ?*scheduler_mod.Slot = null;
             var waited: usize = 0;
@@ -3356,12 +3568,39 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
                 }
                 self.sch.queue_mu.unlock(std.testing.io);
                 if (cont_slot) |cs| {
-                    const t0 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[0], .logprob = -0.25 }}) catch return;
-                    cs.pushTokenWithLogprob(self.cont_toks[0], .{ .token_id = self.cont_toks[0], .logprob = -0.25, .top = t0 });
-                    const t1 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[1], .logprob = -0.75 }}) catch return;
-                    cs.pushTokenWithLogprob(self.cont_toks[1], .{ .token_id = self.cont_toks[1], .logprob = -0.75, .top = t1 });
-                    cs.completion_tokens = 2;
+                    self.malformed_slot_out.* = cs;
+                    cs.legacy_gen = gen;
+                    for (self.malformed_toks) |tok_id| {
+                        const top = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = tok_id, .logprob = -0.25 }}) catch return;
+                        cs.pushTokenWithLogprob(tok_id, .{ .token_id = tok_id, .logprob = -0.25, .top = top });
+                    }
+                    cs.prompt_tokens = @intCast(cs.full_prompt.len);
+                    cs.completion_tokens = @intCast(self.malformed_toks.len);
                     cs.markFinished("stop");
+
+                    waited = 0;
+                    while (waited < 500) : (waited += 1) {
+                        self.sch.queue_mu.lockUncancelable(std.testing.io);
+                        var recovered_slot: ?*scheduler_mod.Slot = null;
+                        for (self.sch.pending.items) |s| {
+                            if (s != hs and s != cs) {
+                                recovered_slot = s;
+                                break;
+                            }
+                        }
+                        self.sch.queue_mu.unlock(std.testing.io);
+                        if (recovered_slot) |rs| {
+                            const t0 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[0], .logprob = -0.5 }}) catch return;
+                            rs.pushTokenWithLogprob(self.cont_toks[0], .{ .token_id = self.cont_toks[0], .logprob = -0.5, .top = t0 });
+                            const t1 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[1], .logprob = -0.75 }}) catch return;
+                            rs.pushTokenWithLogprob(self.cont_toks[1], .{ .token_id = self.cont_toks[1], .logprob = -0.75, .top = t1 });
+                            rs.prompt_tokens = @intCast(rs.full_prompt.len);
+                            rs.completion_tokens = 2;
+                            rs.markFinished("stop");
+                            return;
+                        }
+                        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                    }
                     return;
                 }
                 std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -3373,12 +3612,18 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
     defer if (head_slot_ref) |hs| {
         hs.legacy_gen = null;
     };
+    var malformed_slot_ref: ?*scheduler_mod.Slot = null;
+    defer if (malformed_slot_ref) |cs| {
+        cs.legacy_gen = null;
+    };
     const feeder = try std.Thread.spawn(.{}, Feeder.run, .{Feeder{
         .sch = &sch,
         .eos_id = eos_id,
         .head_toks = head_toks,
+        .malformed_toks = malformed_toks,
         .cont_toks = cont_toks,
         .head_slot_out = &head_slot_ref,
+        .malformed_slot_out = &malformed_slot_ref,
     }});
     defer feeder.join();
 
@@ -3389,13 +3634,13 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
     const r: ThoughtResume = .{
         .chat_config = &chat_cfg,
         .messages = &.{user},
-        .tools_json = null,
+        .tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]",
         .tool_choice_instruction = null,
         .enable_thinking = true,
         .effort = null,
         .stops = &.{},
-        .has_tools = false,
-        .allow_parallel = false,
+        .has_tools = true,
+        .allow_parallel = true,
         .tool_choice = .auto,
     };
 
@@ -3406,11 +3651,11 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
         &tok,
         head_prompt,
         head_prompt,
-        64,
+        4096,
         .{},
         &eos,
         0,
-        false,
+        true,
         true,
         false,
         false,
@@ -3428,15 +3673,21 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
     defer res.deinit(a);
 
     const lps = res.token_logprobs orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(head_toks.len + cont_toks.len, lps.len);
+    try std.testing.expectEqual(head_toks.len + malformed_toks.len + cont_toks.len, lps.len);
+    try std.testing.expectEqual(@as(u32, @intCast(lps.len)), res.completion_tokens);
     for (head_toks, 0..) |want_t, i| {
         try std.testing.expectEqual(want_t, lps[i].token_id);
         try std.testing.expectApproxEqAbs(-0.1 * @as(f32, @floatFromInt(i + 1)), lps[i].logprob, 1e-6);
     }
-    try std.testing.expectEqual(cont_toks[0], lps[head_toks.len].token_id);
-    try std.testing.expectApproxEqAbs(@as(f32, -0.25), lps[head_toks.len].logprob, 1e-6);
-    try std.testing.expectEqual(cont_toks[1], lps[head_toks.len + 1].token_id);
-    try std.testing.expectApproxEqAbs(@as(f32, -0.75), lps[head_toks.len + 1].logprob, 1e-6);
+    for (malformed_toks, 0..) |want_t, i| {
+        const at = head_toks.len + i;
+        try std.testing.expectEqual(want_t, lps[at].token_id);
+        try std.testing.expectApproxEqAbs(@as(f32, -0.25), lps[at].logprob, 1e-6);
+    }
+    try std.testing.expectEqual(cont_toks[0], lps[head_toks.len + malformed_toks.len].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.5), lps[head_toks.len + malformed_toks.len].logprob, 1e-6);
+    try std.testing.expectEqual(cont_toks[1], lps[head_toks.len + malformed_toks.len + 1].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.75), lps[head_toks.len + malformed_toks.len + 1].logprob, 1e-6);
 }
 
 test "takeSpecBatchTokens: stops at index-0 EOS without leaking post-EOS tokens" {

@@ -159,6 +159,7 @@ pub const Sigs = struct {
     pub const reply_setToolAutocorrect = fn (bool) void;
     pub const reply_getToolAutocorrect = fn () bool;
     pub const reply_soleThought = fn (std.mem.Allocator, []const u8, abi.ReplyAsk) anyerror!?[]u8;
+    pub const reply_malformedToolOnly = fn (std.mem.Allocator, []const u8, abi.ReplyAsk) anyerror!bool;
     pub const reply_declinedObject = fn (std.mem.Allocator, abi.ReplyDeclined) anyerror![]u8;
     pub const reply_toolReply = fn (std.mem.Allocator, []const u8, ?[]const u8, bool, abi.ReplyOrigin) anyerror!?abi.ToolReply;
     pub const reply_preambleOf = fn (abi.ReplyOrigin, []const u8, []const u8, []const abi.ParsedToolCall) []const u8;

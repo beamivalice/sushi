@@ -662,6 +662,16 @@ pub const corpus = [_]Expect{
         .content_exact = "",
     },
     .{
+        .family = "dsv41-dsml",
+        .name = "malformed calls-for reply after thinking leaves no content or call",
+        .raw = "The call needs recovery.</think>\n\n<｜DSML｜ calls for={\"pattern\":\"get_weather\",\"path\":\"adpc-jenkins\"}</｜DSML｜ par",
+        .thinking = true,
+        .opened_by_template = true,
+        .reasoning_contains = "needs recovery",
+        .no_tool_calls = true,
+        .content_exact = "",
+    },
+    .{
         // JSON-typed parameter (string="false") must arrive as its declared
         // type, not a stringified spelling.
         .family = "dsv4-dsml",

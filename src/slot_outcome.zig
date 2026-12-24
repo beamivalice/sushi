@@ -325,7 +325,7 @@ pub const Head = struct {
     spec_totals: spec_stats.Totals,
 
     pub fn of(slot: *const Slot, age_ns: u64) Head {
-        return .{
+        return includingPrior(.{
             .request_id = slot.request_id,
             .first_token_ns = slot.first_token_ns,
             .prefill_ns = slot.prefill_ns,
@@ -336,11 +336,11 @@ pub const Head = struct {
             .age_ns = age_ns,
             .spec_mode = slot.spec_mode,
             .spec_totals = slot.spec_totals,
-        };
+        }, slot.continuation_of);
     }
 
     fn ofStub(slot: *const OutcomeStub, age_ns: u64) Head {
-        return .{
+        return includingPrior(.{
             .request_id = slot.request_id,
             .first_token_ns = slot.first_token_ns,
             .prefill_ns = slot.prefill_ns,
@@ -351,7 +351,26 @@ pub const Head = struct {
             .age_ns = age_ns,
             .spec_mode = slot.spec_mode,
             .spec_totals = slot.spec_totals,
-        };
+        }, slot.continuation_of);
+    }
+
+    /// A recovery continuation replaces a slot that already carries the original head. Fold that chain into one
+    /// snapshot so accounting still describes one client request rather than only its final two generation passes.
+    fn includingPrior(current: Head, prior: ?Head) Head {
+        const h = prior orelse return current;
+        var out = current;
+        out.request_id = h.request_id;
+        out.first_token_ns = h.first_token_ns;
+        out.prompt_tokens = h.prompt_tokens;
+        out.cached_tokens = h.cached_tokens;
+        out.prefill_ns +|= h.prefill_ns;
+        out.decode_ns +|= h.decode_ns;
+        out.completion_tokens +|= h.completion_tokens;
+        if (out.spec_mode == .none) out.spec_mode = h.spec_mode;
+        out.spec_totals.rounds +|= h.spec_totals.rounds;
+        out.spec_totals.drafted +|= h.spec_totals.drafted;
+        out.spec_totals.accepted +|= h.spec_totals.accepted;
+        return out;
     }
 };
 
@@ -975,6 +994,21 @@ test "outcome: a reply continued after its thought is one request, counted and l
     const spec = row.get("spec").?.object;
     try testing.expectEqualStrings("mtp", spec.get("mode").?.string);
     try testing.expectEqual(@as(i64, 2), spec.get("rounds").?.integer);
+}
+
+test "outcome: a recovery head folds every prior generation into the original request" {
+    var head = OutcomeStub{ .request_id = 3, .prompt_tokens = 112, .cached_tokens = 12, .completion_tokens = 4, .spec_mode = .mtp, .spec_totals = .{ .rounds = 2, .drafted = 4, .accepted = 3 } };
+    var cont = OutcomeStub{ .request_id = 3, .prompt_tokens = 117, .cached_tokens = 116, .completion_tokens = 11, .first_token_ns = 1_000_000, .prefill_ns = 1_000_000, .decode_ns = 30_000_000, .continuation_of = Head.ofStub(&head, 0) };
+    const recovered = Head.ofStub(&cont, 0);
+    try testing.expectEqual(@as(u64, 3), recovered.request_id);
+    try testing.expectEqual(@as(u64, 5_000_000), recovered.first_token_ns);
+    try testing.expectEqual(@as(u32, 112), recovered.prompt_tokens);
+    try testing.expectEqual(@as(u32, 12), recovered.cached_tokens);
+    try testing.expectEqual(@as(u32, 15), recovered.completion_tokens);
+    try testing.expectEqual(@as(u64, 5_000_000), recovered.prefill_ns);
+    try testing.expectEqual(@as(u64, 50_000_000), recovered.decode_ns);
+    try testing.expectEqual(spec_stats.Mode.mtp, recovered.spec_mode);
+    try testing.expectEqual(@as(u64, 2), recovered.spec_totals.rounds);
 }
 
 test "outcome: a continuation that fails fails the one request its head began" {

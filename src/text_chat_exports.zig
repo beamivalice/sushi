@@ -867,6 +867,10 @@ pub const fns = struct {
         return real_reply.soleThought(allocator, text, ask);
     }
 
+    pub fn reply_malformedToolOnly(allocator: std.mem.Allocator, text: []const u8, ask: abi.ReplyAsk) anyerror!bool {
+        return real_reply.malformedToolOnly(allocator, text, ask);
+    }
+
     pub fn reply_declinedObject(allocator: std.mem.Allocator, d: abi.ReplyDeclined) anyerror![]u8 {
         return real_reply.declinedObject(allocator, d);
     }

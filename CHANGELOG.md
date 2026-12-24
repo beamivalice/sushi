@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- Fixed tool replies disappearing after a thought continuation when DeepSeek emits malformed DSML: one bounded recovery pass now preserves both reasoning blocks and retries without allowing a third generation.
+
 ## v2.0.0-preview1 — Zero-MLX Cooler Engine, `sushi-int8` KV Cache, Non-NAX / HSA-Spec & DeepSeek-V4.1 Prefill Speedups (2026-12-24)
 
 ### Highlights

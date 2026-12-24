@@ -43,7 +43,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
   - Tool-call `arguments` passed to templates are JSON objects (`{}` if malformed/non-object; duplicate keys take last value at first key's position). Assistant `reasoning_content` round-trips when present.
   - `preserve_thinking` reaches only templates that read it (`chat_template_kwargs.preserve_thinking` > `--preserve-thinking` > `model-settings.json` > template default) and is part of the tokenize-cache key.
   - `continue_final_message` renders the partial assistant turn through the template and slices at its assistant-origin byte end (refusing a close tag inside continued `content` with 400).
-  - **Thought-only auto-continuation** (`generation_stream.continueAfterThought`, `server.continue_after_thought`, default `true`): if a turn ends on EOS with reasoning and no answer/call, the server continues once in the same request (re-arming any forced `tool_choice`), setting `finish_details`/`stop_details` to `continued_after_thought` (or `thought_ended_turn` if skipped).
+  - **Thought-only auto-continuation** (`generation_stream.continueAfterThought`, `server.continue_after_thought`, default `true`): if a turn ends on EOS with reasoning and no answer/call, the server continues once in the same request (re-arming any forced `tool_choice`), setting `finish_details`/`stop_details` to `continued_after_thought` (or `thought_ended_turn` if skipped). If that continuation ends with reasoning and only malformed tool markup with zero parsed calls, one final recovery continuation keeps both thoughts; prose, valid calls, named unfinished calls, and every later turn remain final.
 
 ## Parsing tool calls
 

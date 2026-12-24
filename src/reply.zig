@@ -102,6 +102,28 @@ pub fn soleThought(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !?[
     return try allocator.dupe(u8, thought);
 }
 
+/// Whether a thought-only reply consists of malformed tool markup with no call parsed before it. This is the one
+/// extra recovery case after a thought continuation: valid calls, visible prose, and named unfinished calls keep
+/// their ordinary final handling instead of being generated a second time.
+pub fn malformedToolOnly(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !bool {
+    if (!ask.has_tools) return false;
+    const probe = tool_calls_mod.PartialRead.begin();
+    defer probe.end();
+    const settled = try settle(allocator, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
+    defer settled.deinit(allocator);
+    if (settled.reply != null) return false;
+    if (settled.declined) |d| if (d.name != null) return false;
+    const split = think_tags.splitThinkBlock(ask.reading, settled.text, true, ask.opens_think);
+    const bare_content = try reply_tags.withoutLead(allocator, split.content);
+    defer if (bare_content) |b| allocator.free(b);
+    if (std.mem.trim(u8, bare_content orelse split.content, " \t\r\n").len > 0) return false;
+    const origin: Origin = .{ .reading = ask.reading, .dialect = ask.dialect, .opens_think = ask.opens_think, .model_ended = true };
+    const defects = try tool_reading.defects(origin.reading, origin.opens_think, allocator, text, true);
+    defer allocator.free(defects);
+    const cut = (try unparsedOf(allocator, text, origin, defects)) orelse return false;
+    return cut.parsed_before == 0;
+}
+
 /// Framing is by byte COUNT, never a delimiter: both payloads are arbitrary bytes
 /// and any sentinel can occur inside them. libc `write(2)` like log.zig's sink
 /// (callers here carry no `Io`); O_APPEND keeps conn threads from interleaving.
@@ -1144,6 +1166,18 @@ test "a reply holds only its thought when it has no visible text and no call, it
         defer if (got) |g| a.free(g);
         if (c.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expect(got == null);
     }
+    // Decoded DeepSeek think tags carry their token-origin lead; only the malformed DSML tail is visible content.
+    const dsml_text = try std.mem.concat(a, u8, &.{ reply_tags.Reading.dsml.open(), "plan", reply_tags.Reading.dsml.close(), "\n\n<｜DSML｜ calls for={\"pattern\":\"get_weather\",\"path\":\"adpc-jenkins\"}</｜DSML｜ par" });
+    defer a.free(dsml_text);
+    const dsml_thought = (try soleThought(a, dsml_text, .{ .reading = .dsml, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = tools, .allow_parallel = true, .dialect = .dsml, .opens_think = false })) orelse return error.ExpectedThought;
+    defer a.free(dsml_thought);
+    try testing.expectEqualStrings("plan", dsml_thought);
+    const dsml_ask: Ask = .{ .reading = .dsml, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = tools, .allow_parallel = true, .dialect = .dsml, .opens_think = false };
+    try testing.expect(try malformedToolOnly(a, dsml_text, dsml_ask));
+    try testing.expect(!try malformedToolOnly(a, "plain answer", dsml_ask));
+    try testing.expect(!try malformedToolOnly(a, "prose\n<｜DSML｜ calls for={\"pattern\":\"get_weather\"}", dsml_ask));
+    const declared_open = "<｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">Oslo";
+    try testing.expect(!try malformedToolOnly(a, declared_open, dsml_ask));
     // Every details value this module writes has its object, and a loop after the continuation still parses no call.
     try testing.expect(thoughtDetailsJson(thought_continued) != null);
     try testing.expect(!shouldParseToolCalls(thought_loop));
