@@ -3143,7 +3143,7 @@ pub const default_m5u_markov_tgs: usize = 160;
 
 fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
     const p = raw orelse return null;
-    const s = std.mem.span(p);
+    const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
     if (s.len == 0) return null;
     if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
     if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
@@ -3152,24 +3152,27 @@ fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
 
 /// Pure grid-TG policy for `dsv41_markov_row*` (`TG = 256`, 8 SGs/TG).
 /// Default OFF keeps 1 tile/TG (`505` TGs = `50.5` SGs/core on 80-core M5 Ultra).
-/// When `SUSHI_DSV41_M5U_MARKOV_CAP=1` (or `SUSHI_DSV41_M5U_KERNEL_OPT=1` without `=0`) on `Class.d`, caps TGs to
-/// `SUSHI_DSV41_M5U_MARKOV_TGS` (default `160` = `16.0` SGs/core, safely under M5 Ultra's 18-SG/core bandwidth cliff).
-pub fn markovGridGroupsFor(v: usize, tg: usize, class: device.Class, cap_on: bool, tgs_override: ?usize) usize {
-    const full = (v + tg - 1) / tg;
-    if (!cap_on or class != .d or full <= 1) return full;
-    const cap = tgs_override orelse default_m5u_markov_tgs;
+/// When `SUSHI_DSV41_M5U_MARKOV_CAP=1` (or `SUSHI_M5U_KERNEL_OPT=1` without `=0`) on `matrix_g17` `Class.d`, caps TGs to
+/// `SUSHI_DSV41_M5U_MARKOV_TGS` (default `gpu_cores * 2`, or `160` fallback = `16.0` SGs/core on 80-core M5U, safely
+/// under M5 Ultra's 18-SG/core bandwidth cliff).
+pub fn markovGridGroupsFor(v: usize, tg: usize, profile: device.Profile, cap_on: bool, tgs_override: ?usize) usize {
+    if (v == 0 or tg == 0) return 0;
+    const full = (v - 1) / tg + 1;
+    if (!cap_on or profile.class != .d or !profile.has(.matrix_g17) or full <= 1) return full;
+    const default_cap: usize = if (profile.gpu_cores > 0) @as(usize, profile.gpu_cores) * 2 else default_m5u_markov_tgs;
+    const cap = tgs_override orelse default_cap;
     return @min(full, @max(@as(usize, 1), cap));
 }
 
 pub fn markovGridGroups(v: usize, tg: usize) usize {
     const cap_on = m5uOptEnvBool(std.c.getenv("SUSHI_DSV41_M5U_MARKOV_CAP")) orelse
-        m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse
-        (m5uOptEnvBool(std.c.getenv("SUSHI_DSV41_M5U_KERNEL_OPT")) orelse false);
+        (m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse false);
     const tgs_override: ?usize = if (std.c.getenv("SUSHI_DSV41_M5U_MARKOV_TGS")) |raw| blk: {
-        const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch break :blk null;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const n = std.fmt.parseInt(usize, s, 10) catch break :blk null;
         break :blk if (n >= 1) n else null;
     } else null;
-    return markovGridGroupsFor(v, tg, device.current().class, cap_on, tgs_override);
+    return markovGridGroupsFor(v, tg, device.current(), cap_on, tgs_override);
 }
 
 pub const MARKOV_ROW_SOURCE =
@@ -3177,7 +3180,7 @@ pub const MARKOV_ROW_SOURCE =
     \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     \\const int V = logits_shape[1], D = hout_shape[1], k = step[0];
     \\const device T* me = embed + size_t(prev[0]) * R;
-    \\threadgroup float t_me[512];
+    \\alignas(16) threadgroup float t_me[512];
     \\if (R <= 512) {
     \\  for (int j = int(tid); j < R; j += TG) t_me[j] = float(me[j]);
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);

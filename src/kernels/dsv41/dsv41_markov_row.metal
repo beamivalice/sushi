@@ -2,7 +2,7 @@ const uint tid = thread_index_in_threadgroup, tgx = threadgroup_position_in_grid
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int V = logits_shape[1], D = hout_shape[1], k = step[0];
 const size_t me_off = size_t(prev[0]) * R;
-threadgroup float t_me[512];
+alignas(16) threadgroup float t_me[512];
 if (R <= 512) {
   for (int j = int(tid); j < R; j += TG) t_me[j] = sushi_fc_ld(embed, me_off + j, T_DT);
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);

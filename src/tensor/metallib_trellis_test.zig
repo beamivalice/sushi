@@ -104,7 +104,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .n = 80 },
         .{ .in_dim = 256, .out_dim = 256, .groups = 4, .n = 64 },
     };
-    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + extra_shapes.len]Shape = undefined;
+    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.NAX_ULTRA_K6_WIDE.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + extra_shapes.len]Shape = undefined;
     var n_shapes: usize = 0;
     for (pol.NAX_TUNED) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
@@ -115,6 +115,10 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         n_shapes += 1;
     }
     for (pol.NAX_ULTRA_K6) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
+        n_shapes += 1;
+    }
+    for (pol.NAX_ULTRA_K6_WIDE) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
         n_shapes += 1;
     }

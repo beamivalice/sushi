@@ -7003,13 +7003,30 @@ test "dsv41 markovGridGroups: M5 Ultra occupancy-cliff cap and env precedence" {
     const V_TP2: usize = 64640;
     const TG: usize = 256;
 
-    // Pure policy checks across device classes and overrides.
-    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, .d, false, null));
-    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_FULL, TG, .d, true, null));
-    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_TP2, TG, .d, true, null));
-    try testing.expectEqual(@as(usize, 180), kernels.markovGridGroupsFor(V_FULL, TG, .d, true, 180));
-    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, .s, true, null));
-    try testing.expectEqual(@as(usize, 32), kernels.markovGridGroupsFor(32 * TG, TG, .d, true, null));
+    const ok_os: device.Os = .{ .major = 26, .minor = 4 };
+    const m5u_80 = device.Profile.fromProbes(.{ .arch = "applegpu_g17d", .os = "26.4", .gpu_cores = 80 });
+    const m5u_64 = device.Profile.fromProbes(.{ .arch = "applegpu_g17d", .os = "26.4", .gpu_cores = 64 });
+    const m5u_0 = device.Profile.from("applegpu_g17d", ok_os, false);
+    const m5_max = device.Profile.from("applegpu_g17s", ok_os, false);
+    const m3_ultra = device.Profile.from("applegpu_g14d", ok_os, false);
+
+    // Edge cases: v=0, tg=0, overflow-free maxInt(usize).
+    try testing.expectEqual(@as(usize, 0), kernels.markovGridGroupsFor(0, TG, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 0), kernels.markovGridGroupsFor(V_FULL, 0, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 0), kernels.markovGridGroupsFor(0, 0, m5u_80, false, null));
+    try testing.expectEqual(@as(usize, (std.math.maxInt(usize) - 1) / TG + 1), kernels.markovGridGroupsFor(std.math.maxInt(usize), TG, m5u_80, false, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(std.math.maxInt(usize), TG, m5u_80, true, null));
+
+    // Pure policy checks across device classes, matrix_g17, gpu_cores, and overrides.
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, m5u_80, false, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_FULL, TG, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_TP2, TG, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 128), kernels.markovGridGroupsFor(V_FULL, TG, m5u_64, true, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_FULL, TG, m5u_0, true, null));
+    try testing.expectEqual(@as(usize, 180), kernels.markovGridGroupsFor(V_FULL, TG, m5u_80, true, 180));
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, m5_max, true, null));
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, m3_ultra, true, null));
+    try testing.expectEqual(@as(usize, 32), kernels.markovGridGroupsFor(32 * TG, TG, m5u_80, true, null));
 
     // Env plumbing (pure stateless read; clean restore).
     const cap_env: [*:0]const u8 = "SUSHI_DSV41_M5U_MARKOV_CAP";
@@ -7042,14 +7059,49 @@ test "dsv41 markovGridGroups: M5 Ultra occupancy-cliff cap and env precedence" {
     _ = env.unsetenv(opt_env);
     try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
 
-    const is_ultra = device.current().class == .d;
+    const cur = device.current();
+    const is_m5u = cur.class == .d and cur.has(.matrix_g17);
+    const cur_default: usize = if (cur.gpu_cores > 0) @as(usize, cur.gpu_cores) * 2 else kernels.default_m5u_markov_tgs;
+
     _ = env.setenv(cap_env, "1", 1);
-    try testing.expectEqual(if (is_ultra) @as(usize, 160) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    try testing.expectEqual(if (is_m5u) @min(@as(usize, 505), cur_default) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+
+    // Whitespace-trimmed valid TGS and invalid TGS fallback (0, -5, abc).
+    _ = env.setenv(tgs_env, " 180 \n", 1);
+    try testing.expectEqual(if (is_m5u) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    for ([_][*:0]const u8{ "0", "-5", "abc", "" }) |bad| {
+        _ = env.setenv(tgs_env, bad, 1);
+        try testing.expectEqual(if (is_m5u) @min(@as(usize, 505), cur_default) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    }
+
+    // Precedence: explicit MARKOV_CAP=1 overrides M5U_KERNEL_OPT=0, and MARKOV_CAP=0 overrides M5U_KERNEL_OPT=1.
     _ = env.setenv(tgs_env, "180", 1);
-    try testing.expectEqual(if (is_ultra) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    _ = env.setenv(opt_env, "0", 1);
+    _ = env.setenv(cap_env, "1", 1);
+    try testing.expectEqual(if (is_m5u) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
     _ = env.unsetenv(cap_env);
     _ = env.setenv(opt_env, "1", 1);
-    try testing.expectEqual(if (is_ultra) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    try testing.expectEqual(if (is_m5u) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
     _ = env.setenv(cap_env, "0", 1);
     try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+}
+
+test "dsv41 woPairRowsOkFor: Class.d, low-nsplit NAX, and L=0 guards" {
+    // L == 0 is always rejected; L == 1 is always allowed; L > 6 is always rejected.
+    try testing.expect(!mla_mod.woPairRowsOkFor(0, 2, .d, true, true));
+    try testing.expect(!mla_mod.woPairRowsOkFor(0, 4, .d, true, true));
+    try testing.expect(mla_mod.woPairRowsOkFor(1, 8, .s, false, false));
+    try testing.expect(!mla_mod.woPairRowsOkFor(7, 2, .d, true, true));
+
+    // TP4 (o_groups <= 2) keeps existing 2..6 behavior on all classes.
+    try testing.expect(mla_mod.woPairRowsOkFor(5, 2, .s, false, false));
+    try testing.expect(mla_mod.woPairRowsOkFor(6, 1, .c, false, false));
+
+    // TP2 (o_groups == 4) at L=2..6 requires opt_on, Class.d, and low-nsplit NAX wo_a.
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 4, .d, false, true));
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 4, .s, true, true));
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 4, .d, true, false));
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 8, .d, true, true));
+    try testing.expect(mla_mod.woPairRowsOkFor(2, 4, .d, true, true));
+    try testing.expect(mla_mod.woPairRowsOkFor(6, 4, .d, true, true));
 }
