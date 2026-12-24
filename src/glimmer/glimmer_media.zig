@@ -92,6 +92,82 @@ pub fn imageRows(_: u32, grid_h: u32, grid_w: u32) usize {
     return types.imageRowsOf(grid_h, grid_w) catch 0;
 }
 
+pub fn videoRows(_: u32, grid_t: u32, grid_h: u32, grid_w: u32) usize {
+    return types.videoRowsOf(grid_t, grid_h, grid_w, VIDEO_POOL_FACTOR) catch 0;
+}
+
+pub fn videoResize(vp: chat.VisionPreproc, frames: u32, first_h: u32, first_w: u32, _: u32) ?vision_common.Resized {
+    if (frames == 0) return null;
+    const g = planVideoGrid(first_w, first_h, VIDEO_POOL_FACTOR, vp.max_video_tokens) orelse return null;
+    return .{ .h = g.height, .w = g.width };
+}
+
+pub fn videoGroupBytes(_: chat.VisionPreproc, grid_h: u32, grid_w: u32) usize {
+    return @as(usize, grid_h) * grid_w * PATCH_FEATURES * @sizeOf(u16);
+}
+
+/// Packs one temporal group (`<= 2` RGB8 frames) into `dst_bytes` (`[grid_h * grid_w, 1176]` BF16)
+/// using Lanczos-3 resize and exact `(pt, c, py, px)` feature order for `request_media.zig`.
+pub fn packVideoGroup(
+    a: Allocator,
+    _: chat.VisionPreproc,
+    rgb_frames: []const []const u8,
+    src_hs: []const u32,
+    src_ws: []const u32,
+    dst_h: u32,
+    dst_w: u32,
+    dst_bytes: []u8,
+) !void {
+    if (rgb_frames.len == 0 or rgb_frames.len != src_hs.len or rgb_frames.len != src_ws.len) return error.InvalidImageBuffer;
+    if (dst_h == 0 or dst_w == 0 or dst_h % VIDEO_FACTOR != 0 or dst_w % VIDEO_FACTOR != 0) return error.InvalidImageDimensions;
+    const gh: usize = dst_h / PATCH_SIZE;
+    const gw: usize = dst_w / PATCH_SIZE;
+    const need_bytes = gh * gw * PATCH_FEATURES * @sizeOf(u16);
+    if (dst_bytes.len != need_bytes) return error.InvalidImageBuffer;
+
+    const r0 = rgb_frames[0];
+    const h0 = src_hs[0];
+    const w0 = src_ws[0];
+    if (r0.len != @as(usize, h0) * w0 * 3) return error.InvalidImageBuffer;
+    const need_rs0 = h0 != dst_h or w0 != dst_w;
+    const f0 = if (need_rs0) try vision_common.resizeRgbU8(a, r0, h0, w0, dst_h, dst_w, .lanczos) else r0;
+    defer if (need_rs0) a.free(f0);
+
+    const same_frame = rgb_frames.len == 1 or (rgb_frames[1].ptr == r0.ptr and src_hs[1] == h0 and src_ws[1] == w0);
+    const need_rs1 = !same_frame and (src_hs[1] != dst_h or src_ws[1] != dst_w);
+    const f1: []const u8 = if (same_frame)
+        f0
+    else blk: {
+        const r1 = rgb_frames[1];
+        const h1 = src_hs[1];
+        const w1 = src_ws[1];
+        if (r1.len != @as(usize, h1) * w1 * 3) return error.InvalidImageBuffer;
+        break :blk if (need_rs1) try vision_common.resizeRgbU8(a, r1, h1, w1, dst_h, dst_w, .lanczos) else r1;
+    };
+    defer if (need_rs1) a.free(f1);
+
+    const half_feat: usize = 3 * PATCH_SIZE * PATCH_SIZE;
+    const dst = std.mem.bytesAsSlice(u16, dst_bytes);
+    for (0..gh) |gy| {
+        for (0..gw) |gx| {
+            const patch_base = (gy * gw + gx) * PATCH_FEATURES;
+            for (0..PATCH_SIZE) |py| {
+                const sy = gy * PATCH_SIZE + py;
+                for (0..PATCH_SIZE) |px| {
+                    const sx = gx * PATCH_SIZE + px;
+                    const src_off = (sy * dst_w + sx) * 3;
+                    const spatial_off = py * PATCH_SIZE + px;
+                    inline for (0..3) |c| {
+                        const feat_idx = c * (PATCH_SIZE * PATCH_SIZE) + spatial_off;
+                        dst[patch_base + feat_idx] = normPixelBf16(f0[src_off + c]);
+                        dst[patch_base + half_feat + feat_idx] = normPixelBf16(f1[src_off + c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     if (patches == 0) return 0;
     const dim = if (config.hidden_size > 0) config.hidden_size else types.vision_text_hidden_size;
@@ -634,7 +710,8 @@ pub const Tower = struct {
     }
 
     /// Encodes one video (`pixels` = BF16 `[grid_t * grid_h * grid_w, 1176]` bytes) into `media[row0..row0+rows]`.
-    pub fn encodeVideoInto(self: *Tower, media: *api.Arr, row0: usize, pixels: []const u8, grid_t: u32, grid_h: u32, grid_w: u32) !void {
+    /// Matches `MediaVTable.tower_encode_video_into`.
+    pub fn encodeVideoInto(self: *Tower, _: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_t: u32, grid_h: u32, grid_w: u32) !void {
         const pf = try fwd_call.visionTowerPoolFactor(self.encoder);
         _ = try types.videoRowsOf(grid_t, grid_h, grid_w, pf);
         const total_patches: usize = @as(usize, grid_t) * grid_h * grid_w;
@@ -790,6 +867,32 @@ test "glimmer_media: video uniform sampling, odd-frame padding, and prompt token
 
     var ts_buf: [32]u8 = undefined;
     try t.expectEqualStrings("Time: 1.5s", try formatGroupTimestamp(&ts_buf, 1.5));
+
+    // Shared MediaVTable video hooks: videoResize (mult 56), videoRows (vcr=4 pool), packVideoGroup -> BF16 patches.
+    const vp: chat.VisionPreproc = .{
+        .mode = mode,
+        .patch = PATCH_SIZE,
+        .tps = PATCH_TEMPORAL,
+        .merge = MERGE_SIZE,
+        .max_tokens = MAX_IMAGE_TOKENS,
+        .max_video_tokens = MAX_VIDEO_FRAME_TOKENS,
+    };
+    const vrs = videoResize(vp, 4, 112, 112, IMAGE_FACTOR).?;
+    try t.expectEqual(@as(u32, 112), vrs.h);
+    try t.expectEqual(@as(u32, 112), vrs.w);
+    try t.expect(videoResize(vp, 0, 112, 112, IMAGE_FACTOR) == null);
+    try t.expectEqual(@as(usize, 8), videoRows(MERGE_SIZE, 2, 8, 8)); // 2 groups * (8/4)*(8/4) = 8 (4x smaller than imageRows)
+    const gbytes = videoGroupBytes(vp, 4, 4);
+    try t.expectEqual(@as(usize, 16 * PATCH_FEATURES * 2), gbytes);
+    const f_rgb = try a.alloc(u8, 56 * 56 * 3);
+    defer a.free(f_rgb);
+    @memset(f_rgb, 255);
+    const packed_grp = try a.alloc(u8, gbytes);
+    defer a.free(packed_grp);
+    try packVideoGroup(a, vp, &.{ f_rgb, f_rgb }, &.{ 56, 56 }, &.{ 56, 56 }, 56, 56, packed_grp);
+    const packed_u16 = std.mem.bytesAsSlice(u16, packed_grp);
+    try t.expectEqual(@as(u16, 0x3F80), packed_u16[0]); // +1.0 BF16
+    try t.expectEqual(@as(u16, 0x3F80), packed_u16[588]); // pt=1 +1.0 BF16
 }
 
 test "glimmer_media: bit-exact patchify parity against PyTorch golden inputs" {

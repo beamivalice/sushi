@@ -159,6 +159,7 @@ fn install(r: State, cp: *const Checkpoint, rows_cp: *const Checkpoint) !void {
     }
     try r.reserve(cp.pos);
     errdefer r.reset();
+    r.clearVerify();
 
     const swa_n: usize = r.spec.swa_count;
     const swa_rb = r.spec.swaRowBytes();
@@ -180,6 +181,14 @@ fn install(r: State, cp: *const Checkpoint, rows_cp: *const Checkpoint) !void {
         try types.copyRows(dst, l.ssm_state, cp.pos);
     }
     r.cache.pos = cp.pos;
+    if (r.dflash) |df| {
+        const pos_u32 = std.math.cast(u32, cp.pos) orelse return error.GlimmerContextExceeded;
+        types.callCore("dflashStateReset", .{ df, pos_u32 });
+    }
+}
+
+pub fn installRequest(r: State, cp: *const Checkpoint) !void {
+    return install(r, cp, cp);
 }
 
 pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, prompt: []const u32) !usize {

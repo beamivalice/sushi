@@ -165,12 +165,25 @@ pub const Config = struct {
                 if (getU32(vo, "patch_size")) |v| c.vision.patch_size = v;
                 if (getU32(vo, "patch_temporal")) |v| c.vision.patch_temporal = v;
                 if (getU32(vo, "temporal_patch_size")) |v| c.vision.patch_temporal = v;
-                if (getU32(vo, "spatial_merge_size")) |v| c.vision.merge_size = v;
+                if (getU32(vo, "merge_size") orelse getU32(vo, "spatial_merge_size")) |v| c.vision.merge_size = v;
                 if (getU32(vo, "video_compression_ratio")) |v| c.vision.video_compression_ratio = v;
-                if (getU32(vo, "out_hidden_size")) |v| c.vision.out_hidden_size = v;
-                if (getU32(vo, "projector_hidden_size")) |v| c.vision.projector_hidden_size = v;
+                if (getU32(vo, "out_hidden_size") orelse getU32(root, "out_hidden_size")) |v| c.vision.out_hidden_size = v;
+                if (getU32(vo, "projector_hidden_size") orelse getU32(root, "projector_hidden_size")) |v| c.vision.projector_hidden_size = v;
+                if (getU32(vo, "pos_emb_height")) |ph| {
+                    if (getU32(vo, "pos_emb_width")) |pw| {
+                        if (ph != pw) return error.GlimmerUnsupportedGeometry;
+                    }
+                    c.vision.pos_emb_side = ph;
+                } else if (getU32(vo, "pos_emb_width")) |pw| {
+                    c.vision.pos_emb_side = pw;
+                }
                 if (getF32(vo, "layer_norm_eps")) |v| c.vision.layer_norm_eps = v;
                 if (getF32(vo, "perception_norm_eps")) |v| c.vision.perception_norm_eps = v;
+                if (vo.get("rope_parameters")) |vrp| {
+                    if (vrp == .object) {
+                        if (getF32(vrp.object, "rope_theta")) |v| c.vision.rope_theta = @floatCast(v);
+                    }
+                }
                 if (getF32(vo, "rope_theta")) |v| c.vision.rope_theta = @floatCast(v);
                 if (vo.get("use_ij_pos_encoding")) |v| if (v == .bool) {
                     c.vision.use_ij_pos_encoding = v.bool;
@@ -396,4 +409,16 @@ test "glimmer_config: rejects invalid head_dim and GQA > 16" {
     var bad_full: Config = .{ .num_hidden_layers = 70, .layer_types = @splat(.full) };
     bad_full.rebuildSlotIndex();
     try expectError(error.GlimmerUnsupportedGeometry, bad_full.validate());
+
+    // Parses release vision_config keys: merge_size, pos_emb_height/width, vision rope_parameters, and root projector/out hidden sizes.
+    const vis_c = try Config.parseJsonText(
+        std.testing.allocator,
+        \\{"model_type":"muse_glimmer","out_hidden_size":6144,"projector_hidden_size":2048,
+        \\ "vision_config":{"num_hidden_layers":12,"hidden_size":1536,"merge_size":2,"pos_emb_height":16,"pos_emb_width":16,"rope_parameters":{"rope_theta":20000.0}},
+        \\ "text_config":{"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":4,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"vocab_size":202048,"sliding_window":2048}}
+    );
+    try std.testing.expect(vis_c.has_vision_config);
+    try std.testing.expectEqual(@as(u32, 2048), vis_c.vision.projector_hidden_size);
+    try std.testing.expectEqual(@as(u32, 16), vis_c.vision.pos_emb_side);
+    try std.testing.expectApproxEqAbs(@as(f64, 20000.0), vis_c.vision.rope_theta, 1e-6);
 }

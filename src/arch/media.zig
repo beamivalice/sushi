@@ -107,6 +107,15 @@ pub const Tower = struct {
         return error.NoMediaBuffer;
     }
 
+    pub fn supportsEncodeVideoInto(self: *const Tower) bool {
+        return vtable.get(self.handle.tag).media.tower_encode_video_into != null;
+    }
+
+    pub fn encodeVideoInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_t: u32, grid_h: u32, grid_w: u32) !void {
+        if (vtable.get(self.handle.tag).media.tower_encode_video_into) |f| return f(self.handle.ptr, xfm.toOpaque(), media, row0, pixels, grid_t, grid_h, grid_w).unwrap();
+        return error.NoVideoEncoder;
+    }
+
     pub fn forwardVideo(self: *Tower, patches: mlx.mlx_array, grid_t: u32, grid_h: u32, grid_w: u32) !mlx.mlx_array {
         if (vtable.get(self.handle.tag).media.tower_forward_video) |f| return f(self.handle.ptr, patches, grid_t, grid_h, grid_w).unwrap();
         return error.NoVideoEncoder;
@@ -177,6 +186,12 @@ pub fn imageRows(config: *const model.ModelConfig, merge: u32, grid_h: u32, grid
     const vt = ofConfig(config) orelse return gridRows(1, grid_h, grid_w, merge);
     if (vt.media.image_rows) |f| return f(merge, grid_h, grid_w);
     return gridRows(1, grid_h, grid_w, merge);
+}
+
+pub fn videoRows(config: *const model.ModelConfig, merge: u32, grid_t: u32, grid_h: u32, grid_w: u32) usize {
+    const vt = ofConfig(config) orelse return @as(usize, grid_t) * imageRows(config, merge, grid_h, grid_w);
+    if (vt.media.video_rows) |f| return f(merge, grid_t, grid_h, grid_w);
+    return @as(usize, grid_t) * imageRows(config, merge, grid_h, grid_w);
 }
 
 pub fn expandVideo(
@@ -251,6 +266,32 @@ pub fn videoResize(vp: chat.VisionPreproc, frames: u32, first_h: u32, first_w: u
     const vt = ofMode(vp.mode) orelse return null;
     if (vt.media.video_resize) |f| return f(vp, frames, first_h, first_w, factor);
     return null;
+}
+
+pub fn packsVideoGroup(vp: chat.VisionPreproc) bool {
+    const vt = ofMode(vp.mode) orelse return false;
+    return vt.media.pack_video_group != null and vt.media.video_group_bytes != null;
+}
+
+pub fn videoGroupBytes(vp: chat.VisionPreproc, grid_h: u32, grid_w: u32) ?usize {
+    const vt = ofMode(vp.mode) orelse return null;
+    if (vt.media.video_group_bytes) |f| return f(vp, grid_h, grid_w);
+    return null;
+}
+
+pub fn packVideoGroup(
+    allocator: std.mem.Allocator,
+    vp: chat.VisionPreproc,
+    rgb_frames: []const []const u8,
+    src_hs: []const u32,
+    src_ws: []const u32,
+    dst_h: u32,
+    dst_w: u32,
+    dst_bytes: []u8,
+) !void {
+    const vt = ofMode(vp.mode) orelse return error.NoPatchGridProcessor;
+    if (vt.media.pack_video_group) |f| return f(allocator, vp, rgb_frames, src_hs, src_ws, dst_h, dst_w, dst_bytes).unwrap();
+    return error.NoPatchGridProcessor;
 }
 
 pub fn testConfig(model_type: []const u8) ?model.ModelConfig {

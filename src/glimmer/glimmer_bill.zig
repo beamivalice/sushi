@@ -72,39 +72,66 @@ pub fn probeDraftDir(io: std.Io, allocator: std.mem.Allocator, draft_dir: []cons
     }.get;
 
     const bs = (if (dc_obj) |o| getU32(o, "block_size") else null) orelse getU32(root, "block_size") orelse return null;
+    const tap_count: u32 = blk: {
+        const tv = (if (dc_obj) |o| o.get("target_layer_ids") else null) orelse root.get("target_layer_ids") orelse return null;
+        if (tv != .array or tv.array.items.len == 0 or tv.array.items.len > types.max_tap_layers) return null;
+        break :blk @intCast(tv.array.items.len);
+    };
+    _ = tap_count;
     const has_mask = (if (dc_obj) |o| o.get("mask_token_id") != null else false) or root.get("mask_token_id") != null;
-    const has_taps = (if (dc_obj) |o| o.get("target_layer_ids") != null else false) or root.get("target_layer_ids") != null;
-    if (bs < 2 or !has_mask or !has_taps) return null;
+    if (bs < 2 or !has_mask) return null;
 
-    var meta: types.DFlash2Meta = .{
+    const probed = probeSafetensorsInfo(io, allocator, draft_dir) orelse return null;
+    var elem_bytes: u8 = probed.elem_bytes;
+    if (elem_bytes == 0) {
+        const dt_str = if (root.get("dtype")) |v| (if (v == .string) v.string else null) else if (root.get("torch_dtype")) |v| (if (v == .string) v.string else null) else null;
+        elem_bytes = if (dt_str) |s| (if (std.mem.eql(u8, s, "float32")) 4 else 2) else 2;
+    }
+
+    return .{
         .enabled = true,
         .num_layers = getU32(root, "num_hidden_layers") orelse 5,
         .num_kv_heads = getU32(root, "num_key_value_heads") orelse getU32(root, "num_attention_heads") orelse 8,
         .head_dim = getU32(root, "head_dim") orelse 128,
-        .sliding_window = getU32(root, "sliding_window") orelse 2048,
+        .sliding_window = getU32(root, "sliding_window") orelse 0,
         .block_size = bs,
-        .weight_bytes = probeSafetensorsBytes(io, allocator, draft_dir),
+        .elem_bytes = elem_bytes,
+        .weight_bytes = probed.weight_bytes,
     };
-    _ = &meta;
-    return meta;
 }
 
-fn probeSafetensorsBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+const SafetensorsProbe = struct {
+    weight_bytes: u64,
+    elem_bytes: u8,
+};
+
+fn probeSafetensorsInfo(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?SafetensorsProbe {
     var total: u64 = 0;
+    var found_any = false;
+    var elem_bytes: u8 = 0;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
-    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return 0;
+    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);
     var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        const file = dir.openFile(io, entry.name, .{}) catch continue;
+    while (true) {
+        const entry = (it.next(io) catch return null) orelse break;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        found_any = true;
+        const file = dir.openFile(io, entry.name, .{}) catch return null;
         defer file.close(io);
-        const hdr = safetensors.readHeaderFile(io, aa, file) catch continue;
-        for (hdr.entries) |e| total +|= e.nbytes;
+        const hdr = safetensors.readHeaderFile(io, aa, file) catch return null;
+        for (hdr.entries) |e| {
+            total +|= e.nbytes;
+            if (elem_bytes == 0 and (std.mem.eql(u8, e.key, "hidden_norm.weight") or std.mem.eql(u8, e.key, "encoder.output_norm_enc.weight"))) {
+                elem_bytes = if (e.wire_dtype == .f32) 4 else 2;
+            }
+        }
     }
-    return total;
+    if (!found_any or total == 0) return null;
+    return .{ .weight_bytes = total, .elem_bytes = elem_bytes };
 }
 
 pub fn stateFixedBytes(c: *const Config) u64 {
@@ -129,12 +156,30 @@ pub fn stateBytesFor(c: *const Config, kv_bits: u64, seq: u64) u64 {
     return stateFixedBytes(c) +| globalBytesPerToken(c, kv_bits) *| allocatedGlobalRows(seq);
 }
 
+/// Extra peak scratch when DFlash-2 drafter is attached:
+/// - retained target taps (`5 * rows * hidden * 2 B`) during forward + concat/fc/norm over `<= ring_cap` rows.
+pub fn dflash2ScratchBytesFor(c: *const Config, rows: u64) u64 {
+    if (!c.dflash2.enabled) return 0;
+    const r = @max(rows, 1);
+    const h: u64 = c.hidden_size;
+    const eb: u64 = if (c.dflash2.elem_bytes >= 4) 4 else 2;
+    const kept_rows = @min(r, c.dflash2.ringCapacity());
+    const taps_bytes = 5 *| r *| h *| 2;
+    const ingest_peak = kept_rows *| (5 *| h +| 2 *| h) *| eb;
+    return taps_bytes +| ingest_peak;
+}
+
+pub fn verifyLogitsRows(c: *const Config) u64 {
+    return if (c.dflash2.enabled) @max(@as(u64, c.dflash2.block_size), 1) else 1;
+}
+
 /// Peak activation scratch for `rows` tokens during forward (attention & MLP sublayers are
 /// scoped in separate blocks so attention temporaries free before MLP runs):
 /// - residual (`h` + `h_next`): `2 * rows * hidden * 2 B`
 /// - attention sublayer peak: `x_in` (`h`) + `qkvg` (`2*q_dim + 2*kv_dim`) + rotated `qk_rot`
 ///   (`q_dim + kv_dim`) + `attn_out` (`q_dim`) + `attn_gated` (`q_dim`) + `o_out` (`h`) + split-K
 /// - MLP sublayer peak: `x_ff` (`h`) + `gate/up/swiglu` (`3*inter`) + `mlp_out` (`h`) + W4A8 act quant
+/// - DFlash-2 tap retention + concat/projection scratch when `--draft-model` is active
 pub fn prefillScratchBytesFor(c: *const Config, rows: u64) u64 {
     const r = @max(rows, 1);
     const h: u64 = c.hidden_size;
@@ -149,7 +194,7 @@ pub fn prefillScratchBytesFor(c: *const Config, rows: u64) u64 {
     const split_k_rows = @min(r, 16);
     const split_k = split_k_rows *| @as(u64, c.num_attention_heads) *| 16 *| (@as(u64, c.head_dim) +| 2) *| 4;
     const peak_sublayer = @max(attn_proj +| split_k, mlp_act +| w4a8_act);
-    return resid +| peak_sublayer;
+    return resid +| peak_sublayer +| dflash2ScratchBytesFor(c, r);
 }
 
 pub fn logitsBytes(c: *const Config, rows: u64) u64 {
@@ -159,7 +204,7 @@ pub fn logitsBytes(c: *const Config, rows: u64) u64 {
 pub fn ledgerTermsFor(c: *const Config, kv_bits: u64, chunk: u64, copy_cap: u64) Terms {
     const rate = globalBytesPerToken(c, kv_bits);
     // Include the 256-row global allocation floor/quantum in fixed so short requests never under-bill.
-    const fixed = stateFixedBytes(c) +| rate *| 256 +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, chunk);
+    const fixed = stateFixedBytes(c) +| rate *| 256 +| logitsBytes(c, verifyLogitsRows(c)) +| prefillScratchBytesFor(c, chunk);
     return .{
         .per_token = rate,
         .fixed = fixed,
@@ -176,31 +221,30 @@ pub fn requestBill(config: *const ModelConfig, prompt: u64, max_tokens: u32, kv_
     const c = Config.ofPtr(config) orelse return null;
     const seq = prompt +| @as(u64, max_tokens);
     const fwd_rows = @min(@max(chunk, 1), @max(prompt, 1));
-    return stateBytesFor(c, kv_bits, seq) +| globalGrowthCopyBytes(c, kv_bits, seq) +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, fwd_rows);
+    return stateBytesFor(c, kv_bits, seq) +| globalGrowthCopyBytes(c, kv_bits, seq) +| logitsBytes(c, verifyLogitsRows(c)) +| prefillScratchBytesFor(c, fwd_rows);
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
     const c = Config.ofPtr(config) orelse return null;
-    return stateBytesFor(c, 8, 16) +| logitsBytes(c, 1) +| prefillScratchBytesFor(c, 16);
+    return stateBytesFor(c, 8, 16) +| logitsBytes(c, verifyLogitsRows(c)) +| prefillScratchBytesFor(c, 16);
 }
 
-pub fn prefillChunkCap(config: *const ModelConfig, free_bytes: u64, kv_bits: u64, seq: u64, requested_chunk: u64) ?u64 {
-    const c = Config.ofPtr(config) orelse return null;
-    const state = stateBytesFor(c, kv_bits, seq) +| logitsBytes(c, 1);
-    if (free_bytes <= state) return 1;
-    const room = free_bytes - state;
-    const max_c = @min(@max(requested_chunk, 1), @as(u64, cfg.widest_chunk));
-    var lo: u64 = 1;
-    var hi: u64 = max_c;
-    while (lo < hi) {
-        const mid = lo + (hi - lo + 1) / 2;
-        if (prefillScratchBytesFor(c, mid) <= room) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return lo;
+/// Byte budget one prefill forward's transient may claim before stepping the chunk down
+/// (`BillingTraits.prefill_chunk_cap`). Allows up to half of free headroom while reserving
+/// `ctx_kv_bytes + 512 MiB` for KV growth and runtime safety.
+pub fn prefillChunkCap(
+    config: *const ModelConfig,
+    ceiling: u64,
+    active_mem: u64,
+    ctx_kv_bytes: u64,
+    hot_cache_ask: u64,
+) ?u64 {
+    if (Config.ofPtr(config) == null) return null;
+    const free: u64 = ceiling -| (active_mem +| hot_cache_ask);
+    const share_bar: u64 = free / 2;
+    const safety_floor: u64 = 512 << 20;
+    const ctx_bar: u64 = (free -| ctx_kv_bytes) -| safety_floor;
+    return @min(share_bar, ctx_bar);
 }
 
 pub fn diskTokenBytes(config: *const ModelConfig, kv_bits: u64) ?u64 {
@@ -243,4 +287,64 @@ test "glimmer_bill: exact SWA-2048 BF16 (78 MiB) and Global sym_i8_gs16 (7,488 B
     try std.testing.expectEqual(@as(u64, 42_270_720), dflash2RingBytes(&c_df));
     try std.testing.expectEqual(@as(u64, 2_400_000_000), dflash2WeightBytes(&c_df));
     try std.testing.expectEqual(swaRingBytes(&c) + 42_270_720, stateFixedBytes(&c_df));
+    // Active DFlash-2 bills multi-row verify logits and tap/concat scratch.
+    try std.testing.expectEqual(@as(u64, 16), verifyLogitsRows(&c_df));
+    try std.testing.expect(dflash2ScratchBytesFor(&c_df, 16) > 0);
+    try std.testing.expect(prefillScratchBytesFor(&c_df, 16) > prefillScratchBytesFor(&c, 16));
+
+    // Missing sliding_window (0) -> 4096 ring rows matching DFlash2Config.ringCapacity(); f32 elem_bytes -> 4 B.
+    var c_f32 = c_df;
+    c_f32.dflash2.sliding_window = 0;
+    c_f32.dflash2.elem_bytes = 4;
+    try std.testing.expectEqual(@as(u64, 5 * 2 * 8 * 4096 * 128 * 4), dflash2RingBytes(&c_f32));
+}
+
+test "glimmer_bill: probeDraftDir accepts symlinked safetensors, detects f32 elem_bytes, and refuses unreadable shards" {
+    const io = std.testing.io;
+    const al = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const hdr_json = "{\"hidden_norm.weight\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}";
+    var st_buf: [256]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], hdr_json.len, .little);
+    @memcpy(st_buf[8..][0..hdr_json.len], hdr_json);
+    @memset(st_buf[8 + hdr_json.len ..][0..16], 0);
+    const st_bytes = st_buf[0 .. 8 + hdr_json.len + 16];
+
+    // Write target safetensors outside draft subdir and symlink it (matches HF Hub cache layout).
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob.safetensors", .data = st_bytes });
+    try tmp.dir.createDirPath(io, "draft");
+    try tmp.dir.symLink(io, "../blob.safetensors", "draft/model.safetensors", .{});
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "draft/config.json",
+        .data = "{\"num_hidden_layers\":5,\"num_key_value_heads\":8,\"head_dim\":128,\"dflash_config\":{\"block_size\":16,\"mask_token_id\":201818,\"target_layer_ids\":[1,13,25,37,49]}}",
+    });
+
+    const draft_path = try tmp.dir.realPathFileAlloc(io, "draft", al);
+    defer al.free(draft_path);
+    const meta = probeDraftDir(io, al, draft_path) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(meta.enabled);
+    try std.testing.expectEqual(@as(u64, 16), meta.weight_bytes);
+    try std.testing.expectEqual(@as(u8, 4), meta.elem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), meta.sliding_window);
+    try std.testing.expectEqual(@as(u64, 4096), meta.ringCapacity());
+
+    // Corrupt safetensors must fail closed (null) instead of silently billing 0 B.
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob.safetensors", .data = "not-safetensors" });
+    try std.testing.expect(probeDraftDir(io, al, draft_path) == null);
+}
+
+test "glimmer_bill: prefillChunkCap returns byte budget (warm admission + KV safety floor)" {
+    const fixtures = @import("glimmer_fixtures.zig");
+    const c = try Config.parseJsonText(std.testing.allocator, fixtures.config);
+    var mc: ModelConfig = .{};
+    c.applyToModelConfig(&mc);
+    const gib: u64 = 1024 * 1024 * 1024;
+    // Warm admission passes (headroom, 0, 0, 0) -> half of headroom (never a 1-row count!).
+    try std.testing.expectEqual(@as(u64, 10 * gib), prefillChunkCap(&mc, 20 * gib, 0, 0, 0).?);
+    // Serving check: ceiling=32G, active=16G, kv=2G -> free=16G, share=8G, ctx_bar=13.5G -> 8G.
+    try std.testing.expectEqual(@as(u64, 8 * gib), prefillChunkCap(&mc, 32 * gib, 16 * gib, 2 * gib, 0).?);
+    // Tight KV: ceiling=20G, active=16G, kv=3G -> free=4G, share=2G, ctx_bar=0.5G -> 512 MiB.
+    try std.testing.expectEqual(@as(u64, 512 << 20), prefillChunkCap(&mc, 20 * gib, 16 * gib, 3 * gib, 0).?);
 }

@@ -304,6 +304,20 @@ test "glimmer_contract: synthetic BF16 & QAD INT4 forward, kv16 & kv8, NAX & sim
             const step2_ref = try al.dupe(f32, try api.data(f32, step2));
             defer al.free(step2_ref);
 
+            // Restore captured checkpoint into fresh req2 and verify bit-identical decode!
+            {
+                var req2 = (try sched_mod.initRequest(al, &mc)).?;
+                defer req2.deinit();
+                try prefix_mod.installRequest(&req2, &cp);
+                try testing.expectEqual(@as(usize, 6), req2.position());
+                const r_step1 = try fwd_call.modelForward(m, &req2, &.{tok1}, .{ .mode = .logits });
+                defer api.free(r_step1);
+                try testing.expectEqualSlices(f32, step1_ref, try api.data(f32, r_step1));
+                const r_step2 = try fwd_call.modelForward(m, &req2, &.{tok2}, .{ .mode = .logits });
+                defer api.free(r_step2);
+                try testing.expectEqualSlices(f32, step2_ref, try api.data(f32, r_step2));
+            }
+
             // Verify simdOnly matches NAX logits closely on a fresh identical run!
             {
                 const simd_scope = device.withProfile(device.simdOnly());
@@ -460,7 +474,12 @@ test "glimmer contract: real checkpoint golden parity (GLIMMER_TEST_MODEL)" {
         try testing.expectEqual(@as(u32, 13796), top5[0].id);
         if (strict) {
             try testing.expectApproxEqAbs(@as(f32, 17.375), top5[0].val, 0.25);
-            for (0..5) |k| try testing.expectEqual(golden_top5[k], top5[k].id);
+            // PyTorch BF16 ties #4/#5 (38 & 24420 at 13.8125; FP32 has 24420=13.869 > 38=13.841),
+            // so assert exact top-3 order and exact top-5 set.
+            for (0..3) |k| try testing.expectEqual(golden_top5[k], top5[k].id);
+            const t3 = top5[3].id;
+            const t4 = top5[4].id;
+            try testing.expect((t3 == 38 and t4 == 24420) or (t3 == 24420 and t4 == 38));
             try testing.expectEqualSlices(u32, &golden_seq, &gen);
         }
     }

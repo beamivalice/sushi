@@ -113,6 +113,10 @@ pub const fns = struct {
         return asModel(op).forwardGroupsRaw(groups, emb, taps);
     }
 
+    pub fn modelForwardGroupsAutoTaps(op: *ModelOpaque, groups: []const Group, emb: Arr) anyerror!Arr {
+        return asModel(op).forwardGroupsAutoTaps(groups, emb);
+    }
+
     pub fn modelLoadDrafter(io: std.Io, op: *ModelOpaque, draft_dir: []const u8) anyerror!void {
         return asModel(op).loadDrafter(io_util.local(io), draft_dir);
     }
@@ -127,10 +131,6 @@ pub const fns = struct {
 
     pub fn modelDrafterWindow(op: *const ModelOpaque) usize {
         return asModelConst(op).drafterWindow();
-    }
-
-    pub fn modelDrafterWeightBytes(op: *const ModelOpaque) u64 {
-        return asModelConst(op).drafterWeightBytes();
     }
 
     pub fn modelDraftBlock(op: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!types.Draft {

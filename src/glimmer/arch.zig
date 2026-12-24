@@ -148,7 +148,7 @@ pub fn warmup(xfm: Model) !void {
 pub const forward = fwd_call.forwardTrunk;
 
 pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
-    return fwd_call.modelLmHead(try fwd_call.of(xfm), x, false);
+    return fwd_call.modelLmHead(try fwd_call.of(xfm), x, true);
 }
 
 pub fn ownsModuleDecodeState(_: Model) bool {
@@ -176,7 +176,6 @@ pub const kernel_traits: traits.KernelTraits = .{};
 pub const billing_traits = traits.make(traits.BillingTraits, .{
     .cooler_pipeline_scope = plan.coolerPipelineScope,
     .load_ships_head = shipsHead,
-    .ledger_terms = bill.ledgerTerms,
     .load_warmup = bill.loadWarmup,
     .prefill_chunk_cap = bill.prefillChunkCap,
     .request_bill = bill.requestBill,

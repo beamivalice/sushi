@@ -167,17 +167,19 @@ pub const DFlash2Meta = struct {
     head_dim: u32 = 128,
     sliding_window: u32 = 2048,
     block_size: u32 = 16,
+    elem_bytes: u8 = 2,
     weight_bytes: u64 = 0,
 
     pub fn ringCapacity(self: DFlash2Meta) u64 {
         return if (self.sliding_window > 0) @as(u64, self.sliding_window) +| @as(u64, self.block_size) else 4096;
     }
 
-    /// Exact static D97 BF16 KV ring bytes per request (`5 * 2 * 8 * 2064 * 128 * 2 = 42,270,720 B = 40.3125 MiB`).
+    /// Exact static D97 KV ring bytes per request (BF16: `5 * 2 * 8 * 2064 * 128 * 2 = 42,270,720 B = 40.3125 MiB`).
     pub fn kvRingBytes(self: DFlash2Meta) u64 {
         if (!self.enabled) return 0;
+        const eb: u64 = if (self.elem_bytes >= 4) 4 else 2;
         return @as(u64, self.num_layers) *| 2 *| @as(u64, self.num_kv_heads) *|
-            self.ringCapacity() *| @as(u64, self.head_dim) *| 2;
+            self.ringCapacity() *| @as(u64, self.head_dim) *| eb;
     }
 };
 
@@ -312,6 +314,15 @@ pub const CoreHookSigs = struct {
     pub const dflashStateReset = fn (*DFlash2StateOpaque, u32) void;
     pub const dflashStateBytes = fn (*const DFlash2StateOpaque) u64;
 };
+
+pub fn isVisionKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "model.vision_tower.") or
+        std.mem.startsWith(u8, key, "model.vision_adapter.") or
+        std.mem.startsWith(u8, key, "model.vision_projection.") or
+        std.mem.startsWith(u8, key, "vision_tower.") or
+        std.mem.startsWith(u8, key, "vision_adapter.") or
+        std.mem.startsWith(u8, key, "vision_projection.");
+}
 
 pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@field(CoreHookSigs, name))) @typeInfo(@field(CoreHookSigs, name)).@"fn".return_type.? {
     return unit_call.callTyped("sushi_glimmer_forward_" ++ name, @field(CoreHookSigs, name), args);

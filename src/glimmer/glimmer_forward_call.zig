@@ -49,11 +49,11 @@ pub const Sigs = struct {
     pub const modelForwardTrunk = fn (*Trunk, *ForwardCtx, Arr) anyerror!Arr;
     pub const modelJoinPlain = fn (*ModelOpaque, []const *Request, []const u32) anyerror!Arr;
     pub const modelForwardGroupsRaw = fn (*ModelOpaque, []const Group, Arr, ?TapSpec) anyerror!Arr;
+    pub const modelForwardGroupsAutoTaps = fn (*ModelOpaque, []const Group, Arr) anyerror!Arr;
     pub const modelLoadDrafter = fn (std.Io, *ModelOpaque, []const u8) anyerror!void;
     pub const modelHasDrafter = fn (*const ModelOpaque) bool;
     pub const modelDrafterBlockSize = fn (*const ModelOpaque) u32;
     pub const modelDrafterWindow = fn (*const ModelOpaque) usize;
-    pub const modelDrafterWeightBytes = fn (*const ModelOpaque) u64;
     pub const modelDraftBlock = fn (*ModelOpaque, *Request, u32, ?u32, f32, ?u64) anyerror!Draft;
     pub const modelVerifyPlain = fn (*ModelOpaque, *Request, u32) anyerror!Arr;
     pub const modelVerifyBlock = fn (*ModelOpaque, *Request, []const u32) anyerror!Arr;
@@ -139,6 +139,10 @@ pub fn modelForwardGroupsRaw(m: *ModelOpaque, groups: []const Group, emb: Arr, t
     return call("modelForwardGroupsRaw", .{ m, groups, emb, taps });
 }
 
+pub fn modelForwardGroupsAutoTaps(m: *ModelOpaque, groups: []const Group, emb: Arr) anyerror!Arr {
+    return call("modelForwardGroupsAutoTaps", .{ m, groups, emb });
+}
+
 pub fn modelLoadDrafter(io: std.Io, m: *ModelOpaque, draft_dir: []const u8) anyerror!void {
     return call("modelLoadDrafter", .{ io, m, draft_dir });
 }
@@ -153,10 +157,6 @@ pub fn modelDrafterBlockSize(m: *const ModelOpaque) u32 {
 
 pub fn modelDrafterWindow(m: *const ModelOpaque) usize {
     return call("modelDrafterWindow", .{m});
-}
-
-pub fn modelDrafterWeightBytes(m: *const ModelOpaque) u64 {
-    return call("modelDrafterWeightBytes", .{m});
 }
 
 pub fn modelDraftBlock(m: *ModelOpaque, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) anyerror!Draft {

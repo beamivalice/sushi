@@ -247,7 +247,7 @@ fn jsonFloat(v: std.json.Value) f32 {
 fn readConfigFile(io: std.Io, allocator: Allocator, model_dir: []const u8) ![]u8 {
     const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
     defer allocator.free(path);
-    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var read_buf: [4096]u8 = undefined;
     var r = file.reader(io, &read_buf);
@@ -596,14 +596,14 @@ fn takeDynConv(
 fn loadDirTensors(io: std.Io, allocator: Allocator, s: Stream, model_dir: []const u8) !safetensors.Loaded {
     const single_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{model_dir});
     defer allocator.free(single_path);
-    if (std.Io.Dir.openFileAbsolute(io, single_path, .{})) |f| {
+    if (std.Io.Dir.cwd().openFile(io, single_path, .{})) |f| {
         f.close(io);
         return safetensors.loadFile(allocator, io, single_path, s);
     } else |_| {}
 
     const index_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir});
     defer allocator.free(index_path);
-    const idx_file = try std.Io.Dir.openFileAbsolute(io, index_path, .{});
+    const idx_file = try std.Io.Dir.cwd().openFile(io, index_path, .{});
     defer idx_file.close(io);
     var rbuf: [4096]u8 = undefined;
     var r = idx_file.reader(io, &rbuf);

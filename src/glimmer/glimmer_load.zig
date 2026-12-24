@@ -12,14 +12,7 @@ const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const TensorEntry = catalog_mod.TensorEntry;
 const ModelConfig = model.ModelConfig;
 
-pub fn isVisionKey(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, "model.vision_tower.") or
-        std.mem.startsWith(u8, key, "model.vision_adapter.") or
-        std.mem.startsWith(u8, key, "model.vision_projection.") or
-        std.mem.startsWith(u8, key, "vision_tower.") or
-        std.mem.startsWith(u8, key, "vision_adapter.") or
-        std.mem.startsWith(u8, key, "vision_projection.");
-}
+pub const isVisionKey = @import("glimmer_types.zig").isVisionKey;
 
 pub fn isTextKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "model.language_model.") or

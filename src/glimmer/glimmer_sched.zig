@@ -180,6 +180,10 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         total += len;
     }
 
+    errdefer for (groups[0..n], ctxs) |g, ctx| {
+        g.req.reset();
+        ctx.cache.step = 0;
+    };
     for (groups[0..n], ctxs) |g, ctx| {
         if (ctx.cache.step == 0) g.req.reset();
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
@@ -187,7 +191,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
 
     const emb = try fwd_call.modelEmbedNormed(m, ids_buf[0..total], null);
     defer api.free(emb);
-    const h = try fwd_call.modelForwardGroupsRaw(m, groups[0..n], emb, null);
+    const h = try fwd_call.modelForwardGroupsAutoTaps(m, groups[0..n], emb);
     defer api.free(h);
 
     var start: usize = 0;

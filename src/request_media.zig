@@ -1092,7 +1092,7 @@ fn placeMedia(
         } else {
             const vd = videos[next_video];
             next_video += 1;
-            const rows = @as(usize, vd.grid_t) * arch_media.imageRows(config, merge, vd.grid_h, vd.grid_w);
+            const rows = arch_media.videoRows(config, merge, vd.grid_t, vd.grid_h, vd.grid_w);
             const before = out.items.len;
             try arch_media.expandVideo(allocator, &out, config, tokenizer, vd, rows, t);
             try items.append(allocator, .{ .kind = .video, .start = before, .rows = rows, .token_len = out.items.len - before });
@@ -2731,20 +2731,40 @@ fn normalizeRgbFramesToVideo(
     const frame_rgb_len = std.math.mul(usize, std.math.mul(usize, h, w) catch return .unreadable, C) catch return .unreadable;
     if (rgb_all.len < frame_rgb_len * n_frames) return .unreadable;
 
-    const direct_chw = arch_media.decodesItself(vp);
+    const packs_group = arch_media.packsVideoGroup(vp);
+    const direct_chw = !packs_group and arch_media.decodesItself(vp);
     if (direct_chw and vp.tps != 1) return .unreadable;
 
     const chw_len: usize = @as(usize, C) * rh * rw;
-    const total_floats = if (direct_chw)
-        std.math.mul(usize, grid_t, chw_len) catch return .pixel_budget_exceeded
-    else
-        std.math.mul(usize, grid_t, std.math.mul(usize, n_per_group, feat) catch return .pixel_budget_exceeded) catch return .pixel_budget_exceeded;
-    const total_bytes = std.math.mul(usize, total_floats, 4) catch return .pixel_budget_exceeded;
+    const total_bytes: usize = if (packs_group) blk: {
+        const gb = arch_media.videoGroupBytes(vp, gh, gw) orelse return .unreadable;
+        break :blk std.math.mul(usize, grid_t, gb) catch return .pixel_budget_exceeded;
+    } else blk: {
+        const total_floats = if (direct_chw)
+            std.math.mul(usize, grid_t, chw_len) catch return .pixel_budget_exceeded
+        else
+            std.math.mul(usize, grid_t, std.math.mul(usize, n_per_group, feat) catch return .pixel_budget_exceeded) catch return .pixel_budget_exceeded;
+        break :blk std.math.mul(usize, total_floats, 4) catch return .pixel_budget_exceeded;
+    };
     const pv_bytes = allocator.alloc(u8, total_bytes) catch return .unreadable;
     var ok = false;
     defer if (!ok) allocator.free(pv_bytes);
 
-    if (direct_chw) {
+    if (packs_group) {
+        const gb = arch_media.videoGroupBytes(vp, gh, gw) orelse return .unreadable;
+        var g_frames: [8][]const u8 = undefined;
+        var g_hs: [8]u32 = undefined;
+        var g_ws: [8]u32 = undefined;
+        for (0..grid_t) |g| {
+            for (0..vp.tps) |k| {
+                const frame_idx = @min(g * vp.tps + k, n_frames - 1);
+                g_frames[k] = rgb_all[frame_idx * frame_rgb_len ..][0..frame_rgb_len];
+                g_hs[k] = h;
+                g_ws[k] = w;
+            }
+            arch_media.packVideoGroup(allocator, vp, g_frames[0..vp.tps], g_hs[0..vp.tps], g_ws[0..vp.tps], rh, rw, pv_bytes[g * gb ..][0..gb]) catch return .unreadable;
+        }
+    } else if (direct_chw) {
         const frame_f32 = allocator.alloc(f32, chw_len) catch return .unreadable;
         defer allocator.free(frame_f32);
         const frame_bytes = chw_len * 4;
@@ -2807,7 +2827,7 @@ fn decodeVideoContainerChecked(
     // Bound extraction frame count and AVFoundation decode size up front for fixed-size towers (Step-5).
     var effective_max_frames: u32 = max_frames;
     var max_target_side: u32 = 0;
-    if (arch_media.decodesItself(vp)) {
+    if (arch_media.decodesItself(vp) and !arch_media.packsVideoGroup(vp)) {
         const probe = arch_media.videoResize(vp, 1, 1, 1, factor) orelse return .unreadable;
         const per_frame_px = @as(u64, probe.h) * @as(u64, probe.w);
         if (per_frame_px == 0) return .unreadable;
@@ -2979,19 +2999,52 @@ fn decodeVideoUrlContentChecked(
 
     // Pass 2: decode and normalize one temporal group (`<= vp.tps` frames) at a time,
     // freeing each frame's RGB immediately after resize.
-    const direct_chw = arch_media.decodesItself(vp);
+    const packs_group = arch_media.packsVideoGroup(vp);
+    const direct_chw = !packs_group and arch_media.decodesItself(vp);
     if (direct_chw and vp.tps != 1) return .unreadable;
     const chw_len: usize = @as(usize, C) * rh * rw;
-    const total_floats = if (direct_chw)
-        std.math.mul(usize, grid_t, chw_len) catch return .pixel_budget_exceeded
-    else
-        std.math.mul(usize, grid_t, std.math.mul(usize, n_per_group, feat) catch return .pixel_budget_exceeded) catch return .pixel_budget_exceeded;
-    const total_bytes = std.math.mul(usize, total_floats, 4) catch return .pixel_budget_exceeded;
+    const total_bytes: usize = if (packs_group) blk: {
+        const gb = arch_media.videoGroupBytes(vp, gh, gw) orelse return .unreadable;
+        break :blk std.math.mul(usize, grid_t, gb) catch return .pixel_budget_exceeded;
+    } else blk: {
+        const total_floats = if (direct_chw)
+            std.math.mul(usize, grid_t, chw_len) catch return .pixel_budget_exceeded
+        else
+            std.math.mul(usize, grid_t, std.math.mul(usize, n_per_group, feat) catch return .pixel_budget_exceeded) catch return .pixel_budget_exceeded;
+        break :blk std.math.mul(usize, total_floats, 4) catch return .pixel_budget_exceeded;
+    };
     const pv_bytes = allocator.alloc(u8, total_bytes) catch return .unreadable;
     var ok = false;
     defer if (!ok) allocator.free(pv_bytes);
 
-    if (direct_chw) {
+    if (packs_group) {
+        const gb = arch_media.videoGroupBytes(vp, gh, gw) orelse return .unreadable;
+        for (0..grid_t) |g| {
+            var decoded_grp: [8]?DecodedRgb = @splat(null);
+            defer for (&decoded_grp) |*slot| if (slot.*) |*d| d.deinit(allocator);
+            var g_frames: [8][]const u8 = undefined;
+            var g_hs: [8]u32 = undefined;
+            var g_ws: [8]u32 = undefined;
+            for (0..vp.tps) |k| {
+                const frame_idx = g * vp.tps + k;
+                if (frame_idx < frame_urls.len) {
+                    const fb = videoFrameBytes(allocator, decoded_frames.items, frame_urls, frame_idx) orelse return .unreadable;
+                    defer fb.deinit(allocator);
+                    const rgb = decodeRgbOwned(allocator, fb.bytes) orelse return .unreadable;
+                    decoded_grp[k] = rgb;
+                    const src_len: usize = @as(usize, rgb.h) * rgb.w * C;
+                    g_frames[k] = rgb.rgb[0..src_len];
+                    g_hs[k] = rgb.h;
+                    g_ws[k] = rgb.w;
+                } else {
+                    g_frames[k] = g_frames[k - 1];
+                    g_hs[k] = g_hs[k - 1];
+                    g_ws[k] = g_ws[k - 1];
+                }
+            }
+            arch_media.packVideoGroup(allocator, vp, g_frames[0..vp.tps], g_hs[0..vp.tps], g_ws[0..vp.tps], rh, rw, pv_bytes[g * gb ..][0..gb]) catch return .unreadable;
+        }
+    } else if (direct_chw) {
         const frame_f32 = allocator.alloc(f32, chw_len) catch return .unreadable;
         defer allocator.free(frame_f32);
         const frame_bytes = chw_len * 4;

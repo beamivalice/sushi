@@ -565,7 +565,7 @@ pub const EncodeRun = struct {
                 const merge = arch_media.preproc(cfg).merge;
                 var rows: usize = 0;
                 for (req.images) |img| rows += arch_media.imageRows(cfg, merge, img.grid_h, img.grid_w);
-                for (req.videos) |vid| rows += @as(usize, vid.grid_t) * arch_media.imageRows(cfg, merge, vid.grid_h, vid.grid_w);
+                for (req.videos) |vid| rows += arch_media.videoRows(cfg, merge, vid.grid_t, vid.grid_h, vid.grid_w);
                 self.media = vision_enc.tower.?.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
             }
         }
@@ -751,8 +751,13 @@ pub const EncodeRun = struct {
             if (self.media) |*md| {
                 const bytes = vid.pixels.len / vid.grid_t;
                 const group_pixels = vid.pixels[self.group * bytes ..][0..bytes];
-                const rows = arch_media.imageRows(req.model.config.?, arch_media.preproc(req.model.config.?).merge, vid.grid_h, vid.grid_w);
-                vision_enc.tower.?.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| return mlx.settledErrorName(err);
+                const cfg = req.model.config.?;
+                const rows = arch_media.videoRows(cfg, arch_media.preproc(cfg).merge, 1, vid.grid_h, vid.grid_w);
+                if (vision_enc.tower.?.supportsEncodeVideoInto()) {
+                    vision_enc.tower.?.encodeVideoInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, group_pixels, 1, vid.grid_h, vid.grid_w) catch |err| return mlx.settledErrorName(err);
+                } else {
+                    vision_enc.tower.?.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| return mlx.settledErrorName(err);
+                }
                 self.media_row += rows;
                 self.n_video += rows;
                 return null;

@@ -50,23 +50,43 @@ pub const Model = struct {
         const scope = api.enter(s);
         defer scope.end();
 
+        // Keep vision weights in `raw_weights` so `loadVisionEncoder` finds them after `initTrunk`.
+        var vision_keys: std.ArrayList([]const u8) = .empty;
+        defer vision_keys.deinit(allocator);
+        {
+            var it = raw_weights.map.keyIterator();
+            while (it.next()) |k| {
+                if (types.isVisionKey(k.*)) try vision_keys.append(allocator, k.*);
+            }
+        }
+        var remaining = trunk.Weights.init(raw_weights.allocator);
+        errdefer remaining.deinit();
+        try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
+
         var gw = try weights_mod.GlimmerWeights.init(allocator, &c, raw_weights);
         errdefer gw.deinit();
 
         const self = try allocator.create(Model);
         errdefer allocator.destroy(self);
 
+        // Infallible handoff: text weights stay in `self.storage`; vision entries return to `raw_weights`.
+        var storage = raw_weights.*;
+        for (vision_keys.items) |k| {
+            if (storage.map.fetchRemove(k)) |kv| {
+                remaining.map.putAssumeCapacityNoClobber(kv.key, kv.value);
+            }
+        }
         self.* = .{
             .allocator = allocator,
             .config = c,
             .kv_mode = kv_mode,
             .weights = gw,
-            .storage = raw_weights.*,
+            .storage = storage,
             .own = Request.initFor(&c, kv_mode),
             .s = s,
             .drafter = null,
         };
-        raw_weights.* = trunk.Weights.init(raw_weights.allocator);
+        raw_weights.* = remaining;
         return self;
     }
 
@@ -107,6 +127,7 @@ pub const Model = struct {
             .head_dim = ptr.config.head_dim,
             .sliding_window = ptr.config.sliding_window,
             .block_size = ptr.config.block_size,
+            .elem_bytes = @intCast(api.itemsize(ptr.hidden_norm)),
             .weight_bytes = ptr.byteSize(),
         };
     }
@@ -121,10 +142,6 @@ pub const Model = struct {
 
     pub fn drafterWindow(self: *const Model) usize {
         return if (self.drafter) |df| (if (df.config.sliding_window > 0) df.config.sliding_window else 4096) else 2048;
-    }
-
-    pub fn drafterWeightBytes(self: *const Model) u64 {
-        return if (self.drafter) |df| df.byteSize() else 0;
     }
 
     fn ensureDFlashState(self: *Model, r: *Request, start_pos: u32) !*dflash2.DFlash2State {
@@ -153,12 +170,31 @@ pub const Model = struct {
         try dflash2.ingestTargetTaps(df, st, self.s, taps);
     }
 
+    fn ingestGroupTaps(self: *Model, groups: []const Group, start_positions: []const usize, taps: []const Arr) !void {
+        if (self.drafter == null or taps.len == 0) return;
+        var row_off: usize = 0;
+        for (groups, 0..) |g, gi| {
+            const row_end = row_off + g.rows;
+            var sub_taps: [types.max_tap_layers]Arr = @splat(api.none);
+            defer for (sub_taps[0..taps.len]) |a| api.free(a);
+            for (taps, 0..) |full_t, ti| {
+                sub_taps[ti] = if (groups.len == 1)
+                    try api.retain(full_t)
+                else
+                    try types.rows(full_t, row_off, row_end);
+            }
+            try self.ingestTapsFor(g.req, start_positions[gi], sub_taps[0..taps.len]);
+            row_off = row_end;
+        }
+    }
+
     pub fn draftBlock(self: *Model, r: *Request, t1: u32, limit: ?u32, temp: f32, seed: ?u64) !types.Draft {
         const df = self.drafter orelse return error.GlimmerDrafterMissing;
         const scope = api.enter(self.s);
         defer scope.end();
         const pos_u32: u32 = std.math.cast(u32, r.cache.pos) orelse return error.GlimmerContextExceeded;
         const st = try self.ensureDFlashState(r, pos_u32);
+        if (st.abs_pos != pos_u32) st.reset(pos_u32);
         const max_drafts: u32 = df.config.block_size -| 1;
         const n_drafts: u32 = @max(@as(u32, 1), @min(max_drafts, limit orelse max_drafts));
         var prng = std.Random.DefaultPrng.init(seed orelse 0x9e37_79b9_7f4a_7c15);
@@ -186,7 +222,11 @@ pub const Model = struct {
         errdefer self.allocator.free(conf_out);
         ids_out[0] = t1;
         @memcpy(ids_out[1..], res.tokens);
-        @memcpy(conf_out, res.conf);
+        // `drafter_round.Rounds` + `drafter_rows.Policy` consume log-odds (`sigmoid(conf) = p`).
+        for (res.conf, conf_out) |p, *dst| {
+            const pc = std.math.clamp(if (std.math.isFinite(p)) p else 0.5, 1.0e-4, 1.0 - 1.0e-4);
+            dst.* = @log(pc / (1.0 - pc));
+        }
         return .{
             .allocator = self.allocator,
             .ids = ids_out,
@@ -195,34 +235,9 @@ pub const Model = struct {
     }
 
     pub fn verifyPlain(self: *Model, r: *Request, id: u32) !Arr {
-        const scope = api.enter(self.s);
-        defer scope.end();
-        if (r.verify_start_pos != null) return error.GlimmerVerifyOpen;
-        const start_pos = r.cache.pos;
-        const df = self.drafter;
-
-        var tap_ids_buf: [types.max_tap_layers]usize = undefined;
-        var tap_outs_buf: [types.max_tap_layers]Arr = @splat(api.none);
-        defer for (&tap_outs_buf) |*a| {
-            api.free(a.*);
-            a.* = api.none;
-        };
-        const tap_opt: ?TapSpec = if (df) |d| blk: {
-            for (d.config.target_layer_ids, 0..) |lid, i| tap_ids_buf[i] = lid;
-            break :blk .{ .layers = tap_ids_buf[0..d.config.target_layer_ids.len], .outputs = tap_outs_buf[0..d.config.target_layer_ids.len] };
-        } else null;
-
-        const logits_2d = try self.forward(r, &.{id}, .{
-            .mode = .logits,
-            .all_logits = false,
-            .taps = tap_opt,
-        });
-        defer api.free(logits_2d);
-        if (df) |d| {
-            try self.ingestTapsFor(r, start_pos, tap_outs_buf[0..d.config.target_layer_ids.len]);
-        }
-        const lsh = api.getShape(logits_2d);
-        return api.reshape(logits_2d, &.{ 1, lsh[0], lsh[1] });
+        // Opens a 1-row verification frame identically to `verifyBlock` so `drafter_round.zig`'s
+        // unconditional `finish(0)` and `errdefer abort()` keep target KV & DFlash-2 KV atomic.
+        return self.verifyBlock(r, &.{id});
     }
 
     pub fn verifyBlock(self: *Model, r: *Request, ids: []const u32) !Arr {
@@ -261,15 +276,13 @@ pub const Model = struct {
         const scope = api.enter(self.s);
         defer scope.end();
         const start_pos = r.verify_start_pos orelse return error.GlimmerVerifyNotOpen;
-        defer r.clearVerify();
 
         const verified = r.cache.pos -| start_pos;
         const keep = 1 + accepted;
         if (keep > verified) return error.InvalidGlimmerInput;
 
-        // O(1) target rollback: 13 Global NoPE caches are linear and 39 SWA-2048 rings carry 512 slack rows (>> 16).
-        r.cache.pos = start_pos + keep;
-
+        // Ingest kept taps BEFORE committing `r.cache.pos` / clearing verify metadata so any error
+        // leaves `r.verify_start_pos` intact for caller's `abortVerify` rollback.
         if (self.drafter != null and r.verify_tap_count > 0) {
             var kept_taps: [types.max_tap_layers]Arr = @splat(api.none);
             defer for (kept_taps[0..r.verify_tap_count]) |a| api.free(a);
@@ -280,6 +293,10 @@ pub const Model = struct {
             }
             try self.ingestTapsFor(r, start_pos, kept_taps[0..r.verify_tap_count]);
         }
+
+        // O(1) target rollback: 13 Global NoPE caches are linear and 39 SWA-2048 rings carry 512 slack rows (>> 16).
+        r.cache.pos = start_pos + keep;
+        r.clearVerify();
     }
 
     pub fn abortVerify(self: *Model, r: *Request) void {
@@ -352,22 +369,66 @@ pub const Model = struct {
         return fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups, emb, taps);
     }
 
+    /// Runs `forwardGroupsRaw` and, when a DFlash-2 drafter is attached, captures & ingests each
+    /// group's target taps at its current `req.cache.pos` (used by packed prefill).
+    pub fn forwardGroupsAutoTaps(self: *Model, groups: []const Group, emb: Arr) !Arr {
+        if (groups.len == 0 or groups.len > types.max_batch) return error.InvalidGlimmerInput;
+        const scope = api.enter(self.s);
+        defer scope.end();
+        const df = self.drafter orelse return self.forwardGroupsRaw(groups, emb, null);
+
+        var start_pos: [types.max_batch]usize = undefined;
+        for (groups, 0..) |g, i| start_pos[i] = g.req.cache.pos;
+
+        var tap_ids_buf: [types.max_tap_layers]usize = undefined;
+        var tap_outs_buf: [types.max_tap_layers]Arr = @splat(api.none);
+        const n_taps = df.config.target_layer_ids.len;
+        defer for (tap_outs_buf[0..n_taps]) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        };
+        for (df.config.target_layer_ids, 0..) |lid, i| tap_ids_buf[i] = lid;
+        const tap_opt: TapSpec = .{ .layers = tap_ids_buf[0..n_taps], .outputs = tap_outs_buf[0..n_taps] };
+
+        const h = try fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups, emb, tap_opt);
+        errdefer api.free(h);
+        try self.ingestGroupTaps(groups, start_pos[0..groups.len], tap_outs_buf[0..n_taps]);
+        return h;
+    }
+
     pub fn joinPlain(self: *Model, reqs: []const *Request, ids: []const u32) !Arr {
         if (reqs.len == 0 or reqs.len != ids.len or reqs.len > types.max_batch) return error.InvalidGlimmerInput;
         const scope = api.enter(self.s);
         defer scope.end();
 
         var groups: [types.max_batch]Group = undefined;
+        var start_pos: [types.max_batch]usize = undefined;
         for (reqs, 0..) |r, i| {
             try r.reserve(r.cache.pos + 1);
             groups[i] = .{ .req = r, .rows = 1 };
+            start_pos[i] = r.cache.pos;
         }
         const emb = try self.embedNormed(ids, null);
         defer api.free(emb);
 
-        const h = try fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups[0..reqs.len], emb, null);
+        var tap_ids_buf: [types.max_tap_layers]usize = undefined;
+        var tap_outs_buf: [types.max_tap_layers]Arr = @splat(api.none);
+        const n_taps: usize = if (self.drafter) |df| df.config.target_layer_ids.len else 0;
+        defer for (tap_outs_buf[0..n_taps]) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        };
+        const tap_opt: ?TapSpec = if (self.drafter) |df| blk: {
+            for (df.config.target_layer_ids, 0..) |lid, i| tap_ids_buf[i] = lid;
+            break :blk .{ .layers = tap_ids_buf[0..n_taps], .outputs = tap_outs_buf[0..n_taps] };
+        } else null;
+
+        const h = try fwd.forwardGroupsRaw(self.allocator, self.s, &self.config, &self.weights, groups[0..reqs.len], emb, tap_opt);
         defer api.free(h);
 
+        if (n_taps > 0) {
+            try self.ingestGroupTaps(groups[0..reqs.len], start_pos[0..reqs.len], tap_outs_buf[0..n_taps]);
+        }
         for (reqs) |r| try r.cache.advance(1);
         return self.lmHead(h, false);
     }
@@ -497,4 +558,274 @@ pub fn forwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids_arr: Arr) !Arr {
     }
     const lsh = api.getShape(logits_2d);
     return api.reshape(logits_2d, &.{ 1, lsh[0], lsh[1] });
+}
+
+fn testPutBf16(al: std.mem.Allocator, w: *trunk.Weights, key: []const u8, shape: []const c_int, seed: u64, scale: f32) !void {
+    var count: usize = 1;
+    for (shape) |d| count *= @intCast(d);
+    const host = try al.alloc(f32, count);
+    defer al.free(host);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    for (host) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * scale;
+    const f32_a = try api.newData(host.ptr, shape, .float32);
+    defer api.free(f32_a);
+    const bf_a = try api.astype(f32_a, .bfloat16);
+    errdefer api.free(bf_a);
+    const k_dup = try al.dupe(u8, key);
+    errdefer al.free(k_dup);
+    try w.map.put(k_dup, bf_a);
+}
+
+fn testMakeBf16Arr(al: std.mem.Allocator, shape: []const c_int, seed: u64, scale: f32) !Arr {
+    var count: usize = 1;
+    for (shape) |d| count *= @intCast(d);
+    const host = try al.alloc(f32, count);
+    defer al.free(host);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    for (host) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * scale;
+    const f32_a = try api.newData(host.ptr, shape, .float32);
+    defer api.free(f32_a);
+    return api.astype(f32_a, .bfloat16);
+}
+
+fn testMakeBf16Lin(al: std.mem.Allocator, n: usize, k: usize, seed: u64, scale: f32) !dflash2.Linear {
+    const arr = try testMakeBf16Arr(al, &.{ @intCast(n), @intCast(k) }, seed, scale);
+    errdefer api.free(arr);
+    return .{ .bf16 = try @import("../dense_linear.zig").Bf16Weight.init(arr) };
+}
+
+fn testMakeSynthDFlash2(al: std.mem.Allocator) !*dflash2.DFlash2Weights {
+    const h: u32 = 256;
+    const inter: u32 = 256;
+    const n_q: u32 = 4;
+    const n_kv: u32 = 2;
+    const d: u32 = 64;
+    const vocab: u32 = 320;
+
+    const tl = try al.dupe(u32, &.{ 1, 3 });
+    errdefer al.free(tl);
+    const sl = try al.dupe(bool, &.{true});
+    errdefer al.free(sl);
+
+    const dcfg = dflash2.DFlash2Config{
+        .hidden_size = h,
+        .intermediate_size = inter,
+        .num_hidden_layers = 1,
+        .num_attention_heads = n_q,
+        .num_key_value_heads = n_kv,
+        .head_dim = d,
+        .vocab_size = vocab,
+        .rms_norm_eps = 1e-5,
+        .rope_theta = 500000.0,
+        .sliding_window = 32,
+        .block_size = 4,
+        .mask_token_id = 319,
+        .conv_kernel_size = 0,
+        .conv_group_size = 0,
+        .selector_rank = 16,
+        .selector_top_k = 4,
+        .target_layer_ids = tl,
+        .is_sliding = sl,
+    };
+
+    const layers = try al.alloc(dflash2.LayerWeights, 1);
+    layers[0] = .{
+        .is_sliding = true,
+        .input_layernorm = try testMakeBf16Arr(al, &.{h}, 0xD101, 0.2),
+        .post_attention_layernorm = try testMakeBf16Arr(al, &.{h}, 0xD102, 0.2),
+        .q_norm = try testMakeBf16Arr(al, &.{d}, 0xD103, 0.2),
+        .k_norm = try testMakeBf16Arr(al, &.{d}, 0xD104, 0.2),
+        .q_proj = try testMakeBf16Lin(al, n_q * d, h, 0xD105, 0.05),
+        .k_proj = try testMakeBf16Lin(al, n_kv * d, h, 0xD106, 0.05),
+        .v_proj = try testMakeBf16Lin(al, n_kv * d, h, 0xD107, 0.05),
+        .o_proj = try testMakeBf16Lin(al, h, n_q * d, 0xD108, 0.05),
+        .gate_proj = try testMakeBf16Lin(al, inter, h, 0xD109, 0.05),
+        .up_proj = try testMakeBf16Lin(al, inter, h, 0xD10A, 0.05),
+        .down_proj = try testMakeBf16Lin(al, h, inter, 0xD10B, 0.05),
+    };
+
+    const ptr = try al.create(dflash2.DFlash2Weights);
+    ptr.* = .{
+        .config = dcfg,
+        .fc = try testMakeBf16Lin(al, h, h * 2, 0xD100, 0.05),
+        .hidden_norm = try testMakeBf16Arr(al, &.{h}, 0xD10C, 0.2),
+        .final_norm = try testMakeBf16Arr(al, &.{h}, 0xD10D, 0.2),
+        .layers = layers,
+        .selector = .{
+            .hidden_projection = try testMakeBf16Lin(al, 16, h, 0xD10E, 0.05),
+            .predecessor_codebook = try testMakeBf16Arr(al, &.{ vocab, 16 }, 0xD10F, 0.05),
+            .successor_codebook = try testMakeBf16Arr(al, &.{ vocab, 16 }, 0xD110, 0.05),
+        },
+        .act_dtype = .bfloat16,
+    };
+    return ptr;
+}
+
+test "glimmer_model: DFlash-2 verifyPlain/finishVerify/abortVerify rollback, log-odds conf, joinPlain and packed group tap sync" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const al = testing.allocator;
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "muse_glimmer",
+        \\  "text_config": {
+        \\    "model_type": "muse_glimmer_text",
+        \\    "vocab_size": 320,
+        \\    "hidden_size": 256,
+        \\    "intermediate_size": 512,
+        \\    "num_hidden_layers": 4,
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 128,
+        \\    "max_position_embeddings": 1024,
+        \\    "sliding_window": 16,
+        \\    "rms_norm_eps": 1e-5,
+        \\    "post_norm_eps": 1e-8,
+        \\    "qk_scale_factor": 3.87,
+        \\    "output_multiplier": 0.19611613513818404,
+        \\    "final_logit_softcapping": 20.0,
+        \\    "rope_theta": 500000.0
+        \\  }
+        \\}
+    ;
+    const g_c = try cfg.Config.parseJsonText(al, cfg_json);
+    var mc: ModelConfig = .{};
+    g_c.applyToModelConfig(&mc);
+    mc.overrides.kv_quant = .dense;
+
+    var raw_w = trunk.Weights.init(al);
+    defer raw_w.deinit();
+    const p = "model.language_model";
+    try testPutBf16(al, &raw_w, p ++ ".embed_tokens.weight", &.{ 320, 256 }, 0x201, 0.25);
+    try testPutBf16(al, &raw_w, "lm_head.weight", &.{ 320, 256 }, 0x202, 0.1);
+    try testPutBf16(al, &raw_w, p ++ ".norm.weight", &.{256}, 0x203, 0.2);
+    for (0..4) |li| {
+        var b1: [128]u8 = undefined;
+        const lp = try std.fmt.bufPrint(&b1, "{s}.layers.{d}", .{ p, li });
+        const sb: u64 = 0x2000 + li * 0x100;
+        inline for (.{
+            .{ "input_layernorm", 1 },
+            .{ "post_attention_layernorm", 2 },
+            .{ "pre_feedforward_layernorm", 3 },
+            .{ "post_feedforward_layernorm", 4 },
+        }) |ln| {
+            var kb: [160]u8 = undefined;
+            try testPutBf16(al, &raw_w, try std.fmt.bufPrint(&kb, "{s}.{s}.weight", .{ lp, ln[0] }), &.{256}, sb + ln[1], 0.1);
+        }
+        const projs = [_]struct { name: []const u8, n: c_int, k: c_int, off: u64 }{
+            .{ .name = "self_attn.q_proj", .n = 2048, .k = 256, .off = 10 },
+            .{ .name = "self_attn.gate_proj", .n = 2048, .k = 256, .off = 11 },
+            .{ .name = "self_attn.k_proj", .n = 256, .k = 256, .off = 12 },
+            .{ .name = "self_attn.v_proj", .n = 256, .k = 256, .off = 13 },
+            .{ .name = "self_attn.o_proj", .n = 256, .k = 2048, .off = 14 },
+            .{ .name = "mlp.gate_proj", .n = 512, .k = 256, .off = 15 },
+            .{ .name = "mlp.up_proj", .n = 512, .k = 256, .off = 16 },
+            .{ .name = "mlp.down_proj", .n = 256, .k = 512, .off = 17 },
+        };
+        for (projs) |pr| {
+            var kb: [160]u8 = undefined;
+            try testPutBf16(al, &raw_w, try std.fmt.bufPrint(&kb, "{s}.{s}.weight", .{ lp, pr.name }), &.{ pr.n, pr.k }, sb + pr.off, 0.08);
+        }
+    }
+
+    // Include a dummy vision weight to verify `Model.init` preserves vision entries in `raw_w` for `loadVisionEncoder`.
+    try testPutBf16(al, &raw_w, "model.vision_tower.ln_pre.weight", &.{256}, 0x204, 0.2);
+
+    const m = try Model.init(al, &mc, &raw_w, s);
+    defer m.deinit();
+    try testing.expect(raw_w.get("model.vision_tower.ln_pre.weight") != null);
+    try testing.expect(raw_w.get("lm_head.weight") == null);
+    m.drafter = try testMakeSynthDFlash2(al);
+
+    var r1 = Request.initFor(&g_c, .bf16);
+    defer r1.deinit();
+    var r2 = Request.initFor(&g_c, .bf16);
+    defer r2.deinit();
+    try r1.reserve(64);
+    try r2.reserve(64);
+
+    // 1. Packed prefill via `forwardGroupsAutoTaps` ingests DFlash-2 taps for both requests.
+    const packed_ids = [_]u32{ 1, 10, 20, 2, 30, 40, 50 };
+    const packed_emb = try m.embedNormed(&packed_ids, null);
+    defer api.free(packed_emb);
+    const groups = [_]Group{
+        .{ .req = &r1, .rows = 3 },
+        .{ .req = &r2, .rows = 4 },
+    };
+    const gh = try m.forwardGroupsAutoTaps(&groups, packed_emb);
+    defer api.free(gh);
+    try r1.cache.advance(3);
+    try r2.cache.advance(4);
+
+    const box1: *DFlash2Box = @ptrCast(@alignCast(r1.dflash.?));
+    const box2: *DFlash2Box = @ptrCast(@alignCast(r2.dflash.?));
+    try testing.expectEqual(@as(u32, 3), box1.state.abs_pos);
+    try testing.expectEqual(@as(u32, 4), box2.state.abs_pos);
+
+    // 2. `draftBlock` returns log-odds confidence (negative for low-prob random logits) and never advances KV.
+    var draft = try m.draftBlock(&r1, 5, 3, 0.0, null);
+    defer draft.deinit();
+    try testing.expectEqual(@as(usize, 4), draft.ids.len);
+    try testing.expectEqual(@as(u32, 5), draft.ids[0]);
+    try testing.expectEqual(@as(usize, 3), draft.conf.len);
+    for (draft.conf) |c| {
+        try testing.expect(std.math.isFinite(c));
+        // With 320 random classes, max softmax prob << 0.5, so log-odds must be strictly negative!
+        try testing.expect(c < 0.0);
+    }
+    try testing.expectEqual(@as(u32, 3), box1.state.abs_pos);
+
+    // 3. `verifyPlain` opens a 1-row verify frame so `finishVerify(0)` commits cleanly (P0 fix).
+    const vp_logits = try m.verifyPlain(&r1, 5);
+    defer api.free(vp_logits);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 320 }, api.getShape(vp_logits));
+    try testing.expectEqual(@as(?usize, 3), r1.verify_start_pos);
+    try testing.expectEqual(@as(usize, 4), r1.cache.pos);
+    try testing.expectEqual(@as(u32, 3), box1.state.abs_pos);
+    try m.finishVerify(&r1, 0);
+    try testing.expectEqual(@as(?usize, null), r1.verify_start_pos);
+    try testing.expectEqual(@as(usize, 4), r1.cache.pos);
+    try testing.expectEqual(@as(u32, 4), box1.state.abs_pos);
+
+    // 4. `verifyBlock` + out-of-range `finishVerify` returns error while preserving `verify_start_pos` for `abortVerify`.
+    const vb_err_logits = try m.verifyBlock(&r1, &.{ 5, 6, 7, 8 });
+    defer api.free(vb_err_logits);
+    try testing.expectEqual(@as(usize, 8), r1.cache.pos);
+    try @import("../test_expect.zig").expectError(error.InvalidGlimmerInput, m.finishVerify(&r1, 99));
+    try testing.expectEqual(@as(?usize, 4), r1.verify_start_pos);
+    m.abortVerify(&r1);
+    try testing.expectEqual(@as(?usize, null), r1.verify_start_pos);
+    try testing.expectEqual(@as(usize, 4), r1.cache.pos);
+    try testing.expectEqual(@as(u32, 4), box1.state.abs_pos);
+
+    // 5. `verifyBlock` + partial accept `finishVerify(2)` keeps 3 rows (anchor + 2 accepted) in both target & drafter KV.
+    const vb_ok_logits = try m.verifyBlock(&r1, &.{ 5, 6, 7, 8 });
+    defer api.free(vb_ok_logits);
+    try m.finishVerify(&r1, 2);
+    try testing.expectEqual(@as(usize, 7), r1.cache.pos);
+    try testing.expectEqual(@as(u32, 7), box1.state.abs_pos);
+
+    // 6. `joinPlain` keeps DFlash-2 KV in sync with target KV across all joined requests.
+    const jl = try m.joinPlain(&.{ &r1, &r2 }, &.{ 10, 11 });
+    defer api.free(jl);
+    try testing.expectEqual(@as(usize, 8), r1.cache.pos);
+    try testing.expectEqual(@as(u32, 8), box1.state.abs_pos);
+    try testing.expectEqual(@as(usize, 5), r2.cache.pos);
+    try testing.expectEqual(@as(u32, 5), box2.state.abs_pos);
+
+    // 7. Resetting DFlash-2 state (as prefix restore does) realigns `abs_pos` cleanly with zero stale KV.
+    box1.state.reset(2);
+    r1.cache.pos = 2;
+    try testing.expectEqual(@as(u32, 2), box1.state.abs_pos);
+    try testing.expectEqual(@as(u32, 0), box1.state.cachedLen());
+    var draft_after_reset = try m.draftBlock(&r1, 9, 2, 0.0, null);
+    defer draft_after_reset.deinit();
+    try testing.expectEqual(@as(usize, 3), draft_after_reset.ids.len);
+    try testing.expectEqual(@as(u32, 2), box1.state.abs_pos);
 }

@@ -876,6 +876,12 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
                 return .from(p.encodeInto(Trunk.fromOpaque(xfm), media_arr, row0, pixels, gh, gw));
             }
         }.call else null,
+        .tower_encode_video_into = if (!host_only and @hasDecl(TowerT, "encodeVideoInto")) &struct {
+            fn call(raw: *anyopaque, xfm: *TrunkOpaque, media_arr: *mlx.mlx_array, row0: usize, pixels: []const u8, gt: u32, gh: u32, gw: u32) err_name.Result(void) {
+                const p: *TowerT = @ptrCast(@alignCast(raw));
+                return .from(p.encodeVideoInto(Trunk.fromOpaque(xfm), media_arr, row0, pixels, gt, gh, gw));
+            }
+        }.call else null,
         .tower_forward_video = if (!host_only and @hasDecl(TowerT, "forwardVideo")) &struct {
             fn call(raw: *anyopaque, patches: mlx.mlx_array, gt: u32, gh: u32, gw: u32) err_name.Result(mlx.mlx_array) {
                 const p: *TowerT = @ptrCast(@alignCast(raw));
@@ -892,6 +898,7 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .max_image_patches = if (@hasDecl(M, "maxImagePatches")) &M.maxImagePatches else null,
         .max_image_rows = if (@hasDecl(M, "maxImageRows")) &M.maxImageRows else null,
         .image_rows = if (@hasDecl(M, "imageRows")) &M.imageRows else null,
+        .video_rows = if (@hasDecl(M, "videoRows")) &M.videoRows else null,
         .expand_video = if (@hasDecl(M, "expandVideo")) &struct {
             fn call(a: std.mem.Allocator, out: *std.ArrayList(u32), cfg: *const ModelConfig, tok: ?*const tokenizer_types.TokenizerOpaque, v: chat.VideoData, count: usize) err_name.Result(void) {
                 const tok_handle: ?tokenizer_mod.Tokenizer = if (tok) |t| .{ .ptr = @constCast(t) } else null;
@@ -907,6 +914,8 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .normalize_chw = if (@hasDecl(M, "normalizeChw")) adapt(*const fn (std.mem.Allocator, chat.VisionPreproc, []f32, []const u8, u32, u32, u32, u32, u32) err_name.Result(void), M.normalizeChw) else null,
         .has_video_resize = @hasDecl(M, "videoResize"),
         .video_resize = if (@hasDecl(M, "videoResize")) &M.videoResize else null,
+        .video_group_bytes = if (@hasDecl(M, "videoGroupBytes")) &M.videoGroupBytes else null,
+        .pack_video_group = if (@hasDecl(M, "packVideoGroup")) adapt(*const fn (std.mem.Allocator, chat.VisionPreproc, []const []const u8, []const u32, []const u32, u32, u32, []u8) err_name.Result(void), M.packVideoGroup) else null,
         .test_config = if (build_options.test_seams and @hasDecl(M, "testConfig")) &M.testConfig else null,
         .quant_group_at_load = if (@hasDecl(M, "quantGroupAtLoad")) &M.quantGroupAtLoad else null,
         .expand_image = if (@hasDecl(M, "expandImage")) &struct {

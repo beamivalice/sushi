@@ -18,6 +18,7 @@ pub const tests = .{
     @import("glimmer_plan.zig"),
     @import("glimmer_kld_capture.zig"),
     @import("glimmer_attn.zig"),
+    @import("glimmer_model.zig"),
     @import("glimmer_contract.zig"),
     @import("glimmer_chat.zig"),
     @import("glimmer_vision.zig"),
