@@ -66,6 +66,10 @@ pub fn rowsMax(mode: Mode) c_int {
     return policy.rowsMax(mode, device.current(), .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().* });
 }
 
+pub fn linearRowsMax(mode: Mode, in_dim: c_int, out_dim: c_int, groups: c_int) c_int {
+    return policy.linearRowsMax(mode, in_dim, out_dim, groups, device.current(), .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().* });
+}
+
 pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
     return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), naxForcePtr().*, naxGeomForcePtr().*, .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().*, .smat_force = smat_force });
 }

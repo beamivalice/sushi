@@ -1101,9 +1101,19 @@ pub fn exactRowsMax(profile: device.Profile, overrides: Overrides) c_int {
     return if (naxAvailable(profile, overrides)) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
 }
 
+/// Dense multi-row row ceiling before the prefill GEMM arm: non-exact, non-wide calls keep the NAX rows arm to
+/// `ROWS_NAX_BF16_MAX` on NAX (`PROJECT_ROWS_MAX` elsewhere); exact calls keep `PROJECT_ROWS_MAX` unless `wide`.
 pub fn rowsMax(mode: RowsMode, profile: device.Profile, overrides: Overrides) c_int {
+    if (!mode.exact and !mode.wide) return if (naxAvailable(profile, overrides)) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
     if (!mode.wide or !mode.exact) return PROJECT_ROWS_MAX;
     return if (naxAvailable(profile, overrides)) NAX_ROWS_MAX else ROWS_SMAT_MAX;
+}
+
+/// Dense linear row ceiling: `rowsMax`, except a non-exact, non-wide vocab head (`isVocabHeadGeometry`) keeps
+/// `PROJECT_ROWS_MAX` so its prefill stays on the serial GEMM arm.
+pub fn linearRowsMax(mode: RowsMode, in_dim: c_int, out_dim: c_int, groups: c_int, profile: device.Profile, overrides: Overrides) c_int {
+    if (!mode.exact and !mode.wide and isVocabHeadGeometry(in_dim, out_dim, groups)) return PROJECT_ROWS_MAX;
+    return rowsMax(mode, profile, overrides);
 }
 
 fn rowsLaunch(
@@ -2332,4 +2342,62 @@ test "trellisEnv reads SUSHI_TRELLIS_* with SUSHI_EXL3_* fallback and canonical 
     var cell_legacy = std.atomic.Value(i32).init(-1);
     _ = env.unsetenv(canon);
     try t.expectEqual(@as(c_int, 7), envMinRows(&cell_legacy, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1));
+}
+
+test "exl3 policy: non-exact dense rows lift to the 16-row NAX cap, vocab heads stay at 8, and exact/wide caps hold" {
+    const t = std.testing;
+    const none: RowsMode = .{};
+    const wide: RowsMode = .{ .wide = true };
+    const exact: RowsMode = .{ .exact = true };
+    const exact_wide: RowsMode = .{ .exact = true, .wide = true };
+    for ([_]device.Profile{ prof_m5_max, prof_m5_ultra }) |prof| {
+        const scope = device.withProfile(prof);
+        defer scope.end();
+        const p = device.current();
+        try t.expectEqual(ROWS_NAX_BF16_MAX, rowsMax(none, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, rowsMax(wide, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, rowsMax(exact, p, .{}));
+        try t.expectEqual(NAX_ROWS_MAX, rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, rowsMax(none, p, .{ .gemm_nax_failed = true }));
+
+        // Heads keep the serial GEMM arm for non-exact prefill; trunk and shared shapes lift; exact/wide leaves heads.
+        for ([_][2]c_int{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |hd| {
+            try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(none, hd[0], hd[1], 1, p, .{}));
+            try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(wide, hd[0], hd[1], 1, p, .{}));
+            try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(exact, hd[0], hd[1], 1, p, .{}));
+            try t.expectEqual(NAX_ROWS_MAX, linearRowsMax(exact_wide, hd[0], hd[1], 1, p, .{}));
+            try t.expectEqual(ROWS_NAX_BF16_MAX, linearRowsMax(none, hd[0], hd[1], 2, p, .{}));
+            try t.expect(linearRowsMax(none, hd[0], hd[1], 1, p, .{ .gemm_nax_failed = true }) == PROJECT_ROWS_MAX);
+        }
+        for ([_][3]c_int{ .{ 5120, 2048, 1 }, .{ 512, 1024, 4 }, .{ 2304, 1280, 1 }, .{ 1280, 32768, 1 } }) |sh| {
+            try t.expectEqual(ROWS_NAX_BF16_MAX, linearRowsMax(none, sh[0], sh[1], sh[2], p, .{}));
+            try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(wide, sh[0], sh[1], sh[2], p, .{}));
+            try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(exact, sh[0], sh[1], sh[2], p, .{}));
+            try t.expectEqual(NAX_ROWS_MAX, linearRowsMax(exact_wide, sh[0], sh[1], sh[2], p, .{}));
+        }
+        for ([_]c_int{ 9, 12, 16 }) |rows| {
+            const g = rowsGeometry(2304, 1280, rows, 1, 64, none, p, null, null, .{});
+            try t.expect(g.nax);
+            try t.expectEqual(@as(c_int, ROWS_NAX_BF16_MAX), geomRowsMax(g));
+            const g_exact = rowsGeometry(2304, 1280, rows, 1, 64, exact_wide, p, null, null, .{});
+            try t.expectEqual(g_exact.nax, g.nax);
+            try t.expectEqual(g_exact.kph, g.kph);
+            try t.expectEqual(g_exact.nsplit, g.nsplit);
+            try t.expectEqual(g_exact.chunk, g.chunk);
+            // Head geometry already routed NAX before the policy lift; the linear gate keeps it on GEMM below 17.
+            try t.expect(rowsGeometry(5120, 129280, rows, 1, 64, none, p, null, null, .{}).nax);
+        }
+    }
+    for ([_]device.Profile{ prof_m4_max, prof_m1_max }) |prof| {
+        const scope = device.withProfile(prof);
+        defer scope.end();
+        const p = device.current();
+        try t.expectEqual(PROJECT_ROWS_MAX, rowsMax(none, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, rowsMax(wide, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, rowsMax(exact, p, .{}));
+        try t.expectEqual(ROWS_SMAT_MAX, rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(none, 2304, 1280, 1, p, .{}));
+        try t.expectEqual(PROJECT_ROWS_MAX, linearRowsMax(none, 5120, 129280, 1, p, .{}));
+        try t.expectEqual(ROWS_SMAT_MAX, linearRowsMax(exact_wide, 2304, 1280, 1, p, .{}));
+    }
 }

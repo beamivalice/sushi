@@ -218,6 +218,10 @@ Key policy constants and rules:
 - **Arm selection (`policy.rowsGeometry`):**
   - Unpinned: 1 row takes SIMD scalar (`ROWS_SOURCE`); `2+` rows take NAX (`ROWS_NAX_SOURCE`, `16×32×16` padded to 16
     rows) on `.matrix_g17`, else SIMD (`ROWS_SOURCE` at `1..8`, `ROWS_SMAT` at `9..16` and Qwen4 shared-expert banks).
+  - **Non-exact prefill (`RowsMode{}`):** keeps the NAX rows arm up to `ROWS_NAX_BF16_MAX` (`16`) on NAX
+    (`PROJECT_ROWS_MAX` `8` elsewhere); non-exact `wide` stays at `PROJECT_ROWS_MAX`. Dense linear gates keep vocab
+    heads (`isVocabHeadGeometry`) at `PROJECT_ROWS_MAX` in this mode (`linearRowsMax`), leaving head prefill on the
+    serial GEMM arm.
   - **Exact rows (`RowsMode.exact`):** pins 1..`exactRowsMax` (`16` on NAX, `8` on SIMD) to one row-invariant arm so a
     row beside others is bit-identical to itself alone. Vocab heads stay SIMD in exact mode unless `lm_head_nax`
     (`rows > 8`) or `lm_head_nax_all` (`1..16`) is set.

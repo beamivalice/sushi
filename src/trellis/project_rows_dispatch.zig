@@ -24,6 +24,7 @@ const ROWS_NAX_BF16_MAX = policy.ROWS_NAX_BF16_MAX;
 const NAX_ROWS_MAX = policy.NAX_ROWS_MAX;
 const geomRowsMax = facade.geomRowsMax;
 const rowsMax = facade.rowsMax;
+const linearRowsMax = facade.linearRowsMax;
 const rowsFolds = policy.rowsFolds;
 const rowsChunk = policy.rowsChunk;
 const rowsGeometry = facade.rowsGeometry;
@@ -134,7 +135,7 @@ pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         .float16, .bfloat16, .float32 => {},
         else => return error.BadTrellisShape,
     }
-    if (sh[0] <= 0 or sh[0] > rowsMax(mode)) return error.BadTrellisShape;
+    if (sh[0] <= 0 or sh[0] > linearRowsMax(mode, sh[1], ts[2] * 16, 1)) return error.BadTrellisShape;
     if (mode.thru_bf16) {
         var inner_mode = mode;
         inner_mode.thru_bf16 = false;

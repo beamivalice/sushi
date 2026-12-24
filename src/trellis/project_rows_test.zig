@@ -931,9 +931,13 @@ pub fn testCase08() !void {
 pub fn testCase09() !void {
     try mlx.requireGpu();
     const nax = kernels.gemmNaxOn();
-    try std.testing.expectEqual(PROJECT_ROWS_MAX, rowsMax(.{}));
+    const non_exact = if (nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+    try std.testing.expectEqual(non_exact, rowsMax(.{}));
+    try std.testing.expectEqual(non_exact, pr.linearRowsMax(.{}, 2560, 12288, 1));
+    try std.testing.expectEqual(PROJECT_ROWS_MAX, pr.linearRowsMax(.{}, 5120, 129280, 1));
     try std.testing.expect(!rowsGeometry(2560, 12288, 1, 1, 64, .{}).nax);
     try std.testing.expectEqual(nax, rowsGeometry(2560, 12288, 2, 1, 64, .{}).nax);
+    try std.testing.expectEqual(nax, rowsGeometry(2560, 12288, 12, 1, 64, .{}).nax);
     try std.testing.expectEqual(PROJECT_ROWS_MAX, rowsMax(.{ .wide = true }));
     try std.testing.expectEqual(if (nax) NAX_ROWS_MAX else ROWS_SMAT_MAX, rowsMax(.{ .exact = true, .wide = true }));
     try std.testing.expectEqual(nax, rowsGeometry(2560, 12288, 1, 1, 64, .{ .exact = true }).nax);
