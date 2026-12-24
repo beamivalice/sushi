@@ -137,6 +137,24 @@ test "served model types list each enabled arch's types once" {
     }
 }
 
+test "built arches expose their ubench modules through the registry" {
+    const testing = std.testing;
+    if (comptime @hasField(Tag, "dsv41")) {
+        const U = registry.Ubench(.dsv41);
+        try testing.expect(@hasDecl(U, "benches"));
+        if (comptime @hasDecl(U, "benches")) try testing.expect(U.benches.len > 0);
+    }
+    if (comptime @hasField(Tag, "qwen4")) {
+        const U = registry.Ubench(.qwen4);
+        try testing.expect(@hasDecl(U, "benches"));
+        try testing.expect(@hasDecl(U, "sharedFold"));
+    }
+    if (comptime @hasField(Tag, "mistral5")) {
+        const U = registry.Ubench(.mistral5);
+        try testing.expect(!@hasDecl(U, "benches"));
+    }
+}
+
 const known_sched_hooks = [_][]const u8{
     "facts",              "batches",              "rowCap",                          "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
     "readyToBatch",       "coolerRows",           "sampleJoinedRows",                "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",

@@ -9,6 +9,7 @@ pub const unit_call = @import("unit_call.zig");
 pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const report = @import("ubench_report.zig");
 pub const engine_backend = if (unit_split.call_scheduler_extern) struct {} else @import("engine_backend.zig");
 pub const scheduler_backend = if (unit_split.call_scheduler_extern) struct {} else @import("scheduler_backend.zig");
 pub const model_load_billing_backend = if (unit_split.call_model_load_billing_extern) struct {} else @import("model_load_billing_backend.zig");

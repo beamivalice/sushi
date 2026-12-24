@@ -71,8 +71,8 @@ Implemented in `src/ubench_main.zig` with the shared steps in `src/bench_box.zig
 - A bench is a `report.Bench` (`src/ubench_report.zig`): name `<scope>.<what>` with scope one of `qwen4`, `mimo2`,
   `dsv41`, `qwen4`, `mistral5`, `enc`, `shared`; kind (`kernel` on synthetic tensors, or `pack`); unit; steps;
   axes; arms; reference arm; opts; and a body.
-- Register it in `src/ubench_main.zig`'s `registry`, or for an architecture in that arch's `ubench` module (declared as
-  `pub const ubench` in `src/<arch>/arch.zig`; its `benches` are pulled in for every built arch). A duplicate name is
+- Register it in `src/ubench_main.zig`'s `registry`, or for an architecture in that arch's `ubench` module
+  (`pub const ubench` in the arch's `src/arch/registry.zig` line; its `benches` are pulled in for every built arch). A duplicate name is
   a compile error.
 - The body calls `run.interleave(label, ctx, f)` per rung, then `run.metric` / `run.invalid`. Chains of dependent calls
   come from `src/trellis_ubench/bench_util.zig`, so launch latency counts as it does in a forward.

@@ -2674,6 +2674,27 @@ pub const test_specs: []const KernelSpec = &.{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
+    // `trellis_ubench/bench_util.zig`'s chain link helper: copies `a` and waits on `d`, so
+    // dependent bench chains run on the zero-MLX Cooler engine (test/ubench metallibs only).
+    .{
+        .name = "sushi_trellis_bench_link",
+        .source =
+        \\const uint i = thread_position_in_grid.x;
+        \\if (i >= uint(LEN)) return;
+        \\out[i] = a[i];
+        \\if (i == 0u && float(d[0]) == 1.5e30f) out[0] = a[1];
+        ,
+        .inputs = &.{
+            .{ .name = "a", .ty = par("AT") },
+            .{ .name = "d", .ty = par("DT") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("AT") }},
+        .params = &.{
+            .{ .name = "AT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "DT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LEN", .kind = .fc_int },
+        },
+    },
 };
 
 test "FAST8 resolves native f32 head and gathered bf16 embeddings" {
@@ -2814,4 +2835,18 @@ test "QAD INT4 resolves all 11 kernels across bf16/f16/f32 and u32/i32 embed ids
     for (i32_u32) |idt| {
         try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_embed_gather", &.{ wpk, wsc, woff, .{ .name = "ids", .dtype = idt } }, &.{.bfloat16}, &.{.{ .name = "IT", .value = cd(idt) }}, &out));
     }
+}
+
+test "trellis bench link resolves across input and output dtypes" {
+    var out: custom.Resolved = undefined;
+    const a_bf = custom.RuntimeInput{ .name = "a", .dtype = .bfloat16 };
+    const a_f32 = custom.RuntimeInput{ .name = "a", .dtype = .float32 };
+    const d_bf = custom.RuntimeInput{ .name = "d", .dtype = .bfloat16 };
+    const d_f16 = custom.RuntimeInput{ .name = "d", .dtype = .float16 };
+    const len = custom.RuntimeTarg{ .name = "LEN", .value = ci(4096) };
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_f16 }, &.{.float32}, &.{len}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_bf }, &.{.bfloat16}, &.{len}, &out));
 }
