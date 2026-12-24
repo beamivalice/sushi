@@ -177,7 +177,7 @@ pub const ReplyStream = struct {
 
         if (self.cfg.reading == .recipient_token) {
             if (!self.gated_stream or self.cfg.live_tool_gate) {
-                try self.stepRecipient(allocator, token_text, reply_over);
+                try self.stepRecipient(allocator, tok, token_text, reply_over);
             }
             return self.finishEvents(allocator);
         }
@@ -236,7 +236,7 @@ pub const ReplyStream = struct {
 
         if (self.cfg.reading == .recipient_token) {
             if (!self.gated_stream or self.cfg.live_tool_gate) {
-                try self.stepRecipient(allocator, "", true);
+                try self.stepRecipient(allocator, null, "", true);
             }
             return self.finishEvents(allocator);
         }
@@ -301,8 +301,15 @@ pub const ReplyStream = struct {
         }
 
         if (self.cfg.reading == .recipient_token) {
+            log.debug("  checking {d} bytes of streamed text for tool calls\n", .{self.text_buf.items.len});
+            if (log.isDebug() and self.text_buf.items.len > 0) {
+                log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ self.text_buf.items.len, self.text_buf.items[0..@min(self.text_buf.items.len, 4000)] });
+                if (std.c.getenv("SUSHI_RAW_DUMP_FILE")) |dump_path| {
+                    reply_mod.appendRawToolDump(std.mem.span(dump_path), self.cfg.tools_json, self.text_buf.items);
+                }
+            }
             if (self.cfg.live_tool_gate) {
-                try self.stepRecipient(allocator, "", true);
+                try self.stepRecipient(allocator, tok, "", true);
             }
             var settled_r = try reply_mod.settle(allocator, .{
                 .text = self.text_buf.items,
@@ -322,7 +329,16 @@ pub const ReplyStream = struct {
             errdefer settled_r.deinit(allocator);
             if (!self.cfg.live_tool_gate) {
                 // Buffered gated mode: replay the cut buffer through the identical recipient state machine.
-                try self.stepRecipient(allocator, self.text_buf.items, true);
+                try self.stepRecipient(allocator, tok, self.text_buf.items, true);
+            } else if (settled_r.reply) |tr| {
+                // Anti-double-emit lock: bare-JSON text already streamed live as visible content
+                // must never retroactively re-emit as an untagged tool call.
+                var all_bare_json = tr.calls.len > 0;
+                for (tr.calls) |tc| all_bare_json = all_bare_json and tc.bare_json;
+                if (all_bare_json and think_tags.leakedToolMarkupStart(.recipient_token, settled_r.text) == null and self.recip.any_visible_emitted) {
+                    tr.deinit(allocator);
+                    settled_r.reply = null;
+                }
             }
             if (settled_r.reply) |tr| {
                 self.tool_stream.settle(if (tr.calls.len > 0) tr.calls[0] else null);
@@ -485,7 +501,15 @@ pub const ReplyStream = struct {
         };
     }
 
-    fn emitRecipientBodyChunk(self: *ReplyStream, allocator: std.mem.Allocator, is_reasoning: bool, chunk: []const u8) !void {
+    fn emitRecipientBodyChunk(
+        self: *ReplyStream,
+        allocator: std.mem.Allocator,
+        tok: ?*const Tokenizer,
+        is_reasoning: bool,
+        chunk: []const u8,
+        buffered_replay: bool,
+        counted_think_token: *bool,
+    ) !void {
         if (chunk.len == 0) return;
         var s = chunk;
         if (!self.recip.block_started) {
@@ -498,8 +522,33 @@ pub const ReplyStream = struct {
         if (trimmed_end.len > 0) {
             if (is_reasoning) {
                 if (!self.budget_exhausted) {
-                    if (self.recip.ws_hold.items.len > 0) try self.emitReasoning(allocator, self.recip.ws_hold.items);
-                    try self.emitReasoning(allocator, trimmed_end);
+                    if (buffered_replay and self.cfg.surface_budget >= 0) {
+                        var full = std.ArrayList(u8).empty;
+                        defer full.deinit(allocator);
+                        if (self.recip.ws_hold.items.len > 0) try full.appendSlice(allocator, self.recip.ws_hold.items);
+                        try full.appendSlice(allocator, trimmed_end);
+                        self.reasoning_streamed = 0;
+                        _ = try self.emitCappedReasoningTail(allocator, tok, full.items);
+                    } else if (self.cfg.surface_budget == 0) {
+                        self.budget_exhausted = true;
+                        try self.pending_events.append(allocator, .budget_exhausted);
+                    } else {
+                        if (self.cfg.surface_budget > 0 and !counted_think_token.*) {
+                            counted_think_token.* = true;
+                            self.think_tokens += 1;
+                        }
+                        if (self.cfg.surface_budget > 0 and self.think_tokens > self.cfg.surface_budget) {
+                            self.budget_exhausted = true;
+                            try self.pending_events.append(allocator, .budget_exhausted);
+                        } else {
+                            if (self.recip.ws_hold.items.len > 0) try self.emitReasoning(allocator, self.recip.ws_hold.items);
+                            try self.emitReasoning(allocator, trimmed_end);
+                            if (self.cfg.surface_budget > 0 and self.think_tokens >= self.cfg.surface_budget) {
+                                self.budget_exhausted = true;
+                                try self.pending_events.append(allocator, .budget_exhausted);
+                            }
+                        }
+                    }
                 }
             } else {
                 if (!self.recip.block_started and self.recip.any_visible_emitted) {
@@ -526,7 +575,8 @@ pub const ReplyStream = struct {
                 self.content.mark.final(.recipient_token, self.content.unsent.items)
             else
                 self.content.mark.sendable(.recipient_token, self.content.unsent.items);
-            if (n > 0) try self.emitRecipientBodyChunk(allocator, false, self.content.unsent.items[0..n]);
+            var unused_counted = false;
+            if (n > 0) try self.emitRecipientBodyChunk(allocator, null, false, self.content.unsent.items[0..n], false, &unused_counted);
             if (self.content.mark.cut or block_end) {
                 self.content.unsent.clearRetainingCapacity();
             } else if (n > 0) {
@@ -539,12 +589,14 @@ pub const ReplyStream = struct {
         }
     }
 
-    fn stepRecipient(self: *ReplyStream, allocator: std.mem.Allocator, token_text: []const u8, reply_over: bool) !void {
+    fn stepRecipient(self: *ReplyStream, allocator: std.mem.Allocator, tok: ?*const Tokenizer, token_text: []const u8, reply_over: bool) !void {
         const r_start = reply_tags.recipient_start_mark;
         const r_msg = reply_tags.recipient_message_mark;
         const r_eom = reply_tags.recipient_eom_mark;
         if (self.recip.phase == .halted) return;
         if (token_text.len > 0) try self.recip.buf.appendSlice(allocator, token_text);
+        const buffered_replay = self.gated_stream and !self.cfg.live_tool_gate;
+        var counted_think_token = false;
 
         while (true) {
             const buf = self.recip.buf.items;
@@ -623,11 +675,33 @@ pub const ReplyStream = struct {
                             .tool => .body_tool,
                             .invalid_role => .halted,
                         };
+                        if (self.recip.phase == .body_self and !self.budget_exhausted and self.cfg.surface_budget == 0) {
+                            self.budget_exhausted = true;
+                            try self.pending_events.append(allocator, .budget_exhausted);
+                        }
                         if (self.recip.phase == .halted) self.recip.buf.clearRetainingCapacity();
                         continue;
                     }
                     if (next_delim) |nd| {
+                        const was_first = !self.recip.after_start and !self.recip.ever_saw_marker;
                         self.recip.ever_saw_marker = true;
+                        if (was_first and !think_tags.looksLikeRecipientHeaderPrefix(buf[0..nd])) {
+                            const plain = try allocator.dupe(u8, buf[0..nd]);
+                            defer allocator.free(plain);
+                            if (eom_at != null and nd == eom_at.?) {
+                                self.recip.consume(nd + r_eom.len);
+                                self.recip.phase = .between;
+                            } else {
+                                self.recip.consume(nd + r_start.len);
+                                self.recip.after_start = true;
+                            }
+                            self.recip.block_started = false;
+                            self.recip.ws_hold.clearRetainingCapacity();
+                            self.content.mark = .{ .on = true };
+                            self.content.unsent.clearRetainingCapacity();
+                            try self.emitRecipientVisibleBody(allocator, plain, true);
+                            continue;
+                        }
                         if (eom_at != null and nd == eom_at.?) {
                             self.recip.consume(nd + r_eom.len);
                             self.recip.phase = .between;
@@ -658,7 +732,7 @@ pub const ReplyStream = struct {
                     if (end_opt) |end| {
                         switch (phase) {
                             .body_self => {
-                                try self.emitRecipientBodyChunk(allocator, true, buf[0..end]);
+                                try self.emitRecipientBodyChunk(allocator, tok, true, buf[0..end], buffered_replay, &counted_think_token);
                                 self.recip.ws_hold.clearRetainingCapacity();
                                 try self.closeReasoning(allocator);
                             },
@@ -679,7 +753,7 @@ pub const ReplyStream = struct {
                     if (reply_over) {
                         switch (phase) {
                             .body_self => {
-                                try self.emitRecipientBodyChunk(allocator, true, buf);
+                                try self.emitRecipientBodyChunk(allocator, tok, true, buf, buffered_replay, &counted_think_token);
                                 self.recip.ws_hold.clearRetainingCapacity();
                             },
                             .body_visible => try self.emitRecipientVisibleBody(allocator, buf, true),
@@ -693,7 +767,7 @@ pub const ReplyStream = struct {
                     const send_len = buf.len - hold;
                     if (send_len > 0) {
                         switch (phase) {
-                            .body_self => try self.emitRecipientBodyChunk(allocator, true, buf[0..send_len]),
+                            .body_self => try self.emitRecipientBodyChunk(allocator, tok, true, buf[0..send_len], buffered_replay, &counted_think_token),
                             .body_visible => try self.emitRecipientVisibleBody(allocator, buf[0..send_len], false),
                             .body_tool => {},
                             else => unreachable,

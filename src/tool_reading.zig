@@ -68,7 +68,7 @@ pub const families = [_]Family{
     .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .cut_reads = mistralReadsAsCall, .values = .mistral, .token_opener = true },
     // Muse-Glimmer-1.5 ATEM XML: `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`.
     .{ .openers = &.{tool_syntax.ATEM_CALLS_OPEN}, .closers = &.{tool_syntax.ATEM_CALLS_CLOSE}, .values = .atem, .container = true },
-    .{ .openers = &.{tool_syntax.ATEM_INVOKE.invoke}, .closers = &.{tool_syntax.ATEM_INVOKE.invoke_close}, .body_reads = atemInvokeReadsAsCall, .values = .atem },
+    .{ .openers = &.{tool_syntax.ATEM_INVOKE.invoke}, .closers = &.{tool_syntax.ATEM_INVOKE.invoke_close}, .body_reads = atemInvokeReadsAsCall, .cut_reads = atemInvokeOpenerShape, .values = .atem },
 };
 
 const mistral_family: *const Family = &families[families.len - 3];
@@ -171,6 +171,15 @@ fn dsmlInvokeReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
     const own = text[from..next];
     return std.mem.indexOf(u8, own, "<｜DSML｜parameter") != null or std.mem.indexOf(u8, own, "<｜DSML｜ parameter") != null or
         std.mem.indexOf(u8, own, "</｜DSML｜invoke>") != null or std.mem.indexOf(u8, own, "</｜DSML｜ invoke>") != null;
+}
+
+/// `<atem:invoke` followed by ASCII whitespace (so prose `<atem:invoked>` is not cut as ATEM markup).
+/// While streaming (`!scan.complete`), a bare `<atem:invoke` at the buffer end waits for its next byte.
+fn atemInvokeOpenerShape(text: []const u8, at: usize, scan: *Scan) bool {
+    const tail = text[at..];
+    const after = tool_syntax.ATEM_INVOKE.invoke.len;
+    if (tail.len <= after) return scan.complete;
+    return std.ascii.isWhitespace(tail[after]);
 }
 
 /// `<atem:invoke name="x">` with an `<atem:parameter` or its close before the next `<atem:invoke`, or text stopping inside it.
@@ -640,15 +649,22 @@ pub const Reader = struct {
     think: ?ThinkOpen = null,
     think_from: usize = 0,
     think_known: bool = false,
+    recip_mode: bool = false,
+    recip_iter: reply_tags.RecipientBlockIter = .{ .cut = "" },
+    recip_block: ?reply_tags.RecipientBlock = null,
 
     pub fn init(reading: reply_tags.Reading, text: []const u8, model_ended: bool) Reader {
+        const is_recip = reply_tags.isRawRecipientText(reading, text);
+        const cut = if (is_recip) reply_tags.recipientHallucinationCut(reading, text) else text;
         return .{
-            .text = text,
+            .text = cut,
             .model_ended = model_ended,
             .scan = Scan.init(reading),
             .outside_scan = Scan.init(reading),
             .thought_open = ThoughtOpenCursor.init(reading, false),
             .tags = .{ .reading = reading },
+            .recip_mode = is_recip,
+            .recip_iter = .{ .cut = cut },
         };
     }
 
@@ -682,6 +698,36 @@ pub const Reader = struct {
     }
 
     pub fn next(self: *Reader) ?Call {
+        if (self.recip_mode) {
+            while (true) {
+                const blk = self.recip_block orelse blk_next: {
+                    const next_blk = self.recip_iter.next() orelse return null;
+                    if (next_blk.kind == .self) continue;
+                    self.recip_block = next_blk;
+                    self.pos = next_blk.body_start;
+                    self.scan = Scan.init(self.scan.reading);
+                    break :blk_next next_blk;
+                };
+                const seg = self.text[0..blk.body_end];
+                const o = nextOpener(seg, self.pos, &self.scan) orelse {
+                    self.recip_block = null;
+                    continue;
+                };
+                switch (readAt(seg, o, self.model_ended or blk.closed, &self.scan)) {
+                    .call => |raw_c| {
+                        var c = raw_c;
+                        if (c.end == null and blk.closed) {
+                            c.end = blk.body_end;
+                            c.lost = true;
+                        }
+                        self.pos = c.end orelse blk.body_end;
+                        if (self.pos >= blk.body_end) self.recip_block = null;
+                        return c;
+                    },
+                    .enter, .mention => self.pos = o.at + o.len,
+                }
+            }
+        }
         if (!self.started) {
             self.started = true;
             if (leadingThoughtEndWith(self.text, self.model_ended, &self.tags, &self.outside_scan, &self.thought_open)) |end| self.pos = end;
@@ -890,6 +936,14 @@ fn leadingThoughtEndWith(text: []const u8, model_ended: bool, tags: *reply_tags.
 /// `<|channel>thought` strips only to `.channel_close`; template-opened text (no explicit leading
 /// opener) strips to whichever closer appears earliest outside calls.
 pub fn stripLeadingThought(reading: reply_tags.Reading, text: []const u8) []const u8 {
+    if (reply_tags.isRawRecipientText(reading, text)) {
+        const cut = reply_tags.recipientHallucinationCut(reading, text);
+        var it = reply_tags.RecipientBlockIter{ .cut = cut };
+        while (it.next()) |blk| {
+            if (blk.kind != .self) return cut[blk.body_start..];
+        }
+        return "";
+    }
     var tags: reply_tags.Tags = .{ .reading = reading };
     const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
     const pad = text.len - trimmed.len;

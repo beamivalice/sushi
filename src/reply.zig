@@ -251,11 +251,48 @@ fn unfinishedCall(allocator: std.mem.Allocator, text: []const u8, origin: Origin
     return .{ .name = try allocator.dupe(u8, calls[0].name) };
 }
 
+/// Collects only non-`to=self` (`.visible` / `.tool`) recipient block bodies from an unnormalized
+/// `.recipient_token` reply (after cutting hallucinated non-assistant turns), excising any `defects`
+/// ranges so planned tool calls inside `to=self` are never parsed as executable tool calls.
+fn appendRecipientNonSelfBody(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    defects: []const tool_reading.Defect,
+    out: *std.ArrayList(u8),
+) !void {
+    const cut = think_tags.recipientHallucinationCut(.recipient_token, text);
+    var it = reply_tags.RecipientBlockIter{ .cut = cut };
+    var di: usize = 0;
+    while (it.next()) |blk| {
+        if (blk.kind == .self) continue;
+        var cur = blk.body_start;
+        while (di < defects.len and defects[di].end <= cur) : (di += 1) {}
+        while (di < defects.len and defects[di].start < blk.body_end) : (di += 1) {
+            const d = defects[di];
+            if (d.start > cur) {
+                if (out.items.len > 0) try out.append(allocator, '\n');
+                try out.appendSlice(allocator, cut[cur..d.start]);
+            }
+            cur = @min(d.end, blk.body_end);
+            if (d.end > blk.body_end) break;
+        }
+        if (cur < blk.body_end) {
+            if (out.items.len > 0) try out.append(allocator, '\n');
+            try out.appendSlice(allocator, cut[cur..blk.body_end]);
+        }
+    }
+}
+
 fn declinedBareCall(allocator: std.mem.Allocator, text: []const u8, origin: Origin, tools_json: ?[]const u8) !?Declined {
-    const thought_end = leadingThoughtEnd(origin, text);
+    var recip_body = std.ArrayList(u8).empty;
+    defer recip_body.deinit(allocator);
+    const body = if (reply_tags.isRawRecipientText(origin.reading, text)) blk: {
+        try appendRecipientNonSelfBody(allocator, text, &.{}, &recip_body);
+        break :blk recip_body.items;
+    } else text[leadingThoughtEnd(origin, text)..];
     var open: ?[]u8 = null;
     errdefer if (open) |name| allocator.free(name);
-    if (try tool_calls_mod.parseToolCallsOpen(origin.reading, allocator, text[thought_end..], origin.dialect, &open)) |calls| {
+    if (try tool_calls_mod.parseToolCallsOpen(origin.reading, allocator, body, origin.dialect, &open)) |calls| {
         for (calls) |c| {
             allocator.free(c.name);
             allocator.free(c.arguments);
@@ -299,7 +336,17 @@ pub fn unparsedOf(allocator: std.mem.Allocator, text: []const u8, origin: Origin
     const thought_end = leadingThoughtEnd(origin, text);
     const start, const end = if (defects.len > 0)
         .{ defects[0].start, defects[0].end }
-    else if (think_tags.leakedToolMarkupStart(origin.reading, text[thought_end..])) |at|
+    else if (reply_tags.isRawRecipientText(origin.reading, text)) blk: {
+        const cut = think_tags.recipientHallucinationCut(.recipient_token, text);
+        var it = reply_tags.RecipientBlockIter{ .cut = cut };
+        while (it.next()) |b| {
+            if (b.kind == .self) continue;
+            if (think_tags.leakedToolMarkupStart(origin.reading, b.body)) |at| {
+                break :blk .{ b.body_start + at, b.body_end };
+            }
+        }
+        return null;
+    } else if (think_tags.leakedToolMarkupStart(origin.reading, text[thought_end..])) |at|
         .{ thought_end + at, text.len }
     else
         return null;
@@ -376,7 +423,10 @@ pub fn parseToolCallsForRequest(
     // thought holds is a call, and its own search for that close knows no thought the prompt opened.
     const thought_end = leadingThoughtEnd(origin, text);
     var body = text[thought_end..];
-    if (defects.len > 0) {
+    if (reply_tags.isRawRecipientText(origin.reading, text)) {
+        try appendRecipientNonSelfBody(allocator, text, defects, &rest);
+        body = rest.items;
+    } else if (defects.len > 0) {
         var at: usize = thought_end;
         for (defects) |d| {
             try rest.appendSlice(allocator, text[at..d.start]);

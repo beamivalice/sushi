@@ -685,6 +685,21 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
 ///   - Preserves parameter value whitespace verbatim (never trims spaces or newlines).
 ///   - Linear closer scanning via `reply_tags.Next` (`AtemParamCursor` + `atemInvokeCloserOutsideValue`).
 ///   - Emits raw string parameter values into valid JSON; `tool_schema.coerceToolArgsToSchema` types scalars/containers.
+fn findTagCloseOutsideQuotes(seg: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < seg.len) {
+        const c = seg[i];
+        if (c == '"' or c == '\'') {
+            const close = std.mem.indexOfScalarPos(u8, seg, i + 1, c) orelse return null;
+            i = close + 1;
+            continue;
+        }
+        if (c == '>') return i;
+        i += 1;
+    }
+    return null;
+}
+
 pub fn parseAtemToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
     const d = tool_syntax.ATEM_INVOKE;
     var inv_next: reply_tags.Next = .{ .needle = d.invoke };
@@ -692,12 +707,20 @@ pub fn parseAtemToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
     while (inv_next.find(text, pos)) |inv| {
         const after_tag = inv + d.invoke.len;
         const seg = text[after_tag..];
-        if (seg.len > 0 and !std.ascii.isWhitespace(seg[0])) {
+        if (seg.len == 0 or !std.ascii.isWhitespace(seg[0])) {
             pos = after_tag;
             continue;
         }
-        const raw_name = dsmlAttr(seg[0..@min(seg.len, 512)], "name") orelse {
-            pos = after_tag;
+        const tag_limit = @min(seg.len, 512);
+        const te = findTagCloseOutsideQuotes(seg[0..tag_limit]) orelse {
+            // Unterminated `<atem:invoke ...` opening tag: never emit a half-typed prefix name
+            // (e.g. `<atem:invoke name="read` matching `"read"` before `"read_file"` arrives).
+            pos = text.len;
+            break;
+        };
+        const raw_name = tool_syntax.quotedAttrValue(seg[0..te], "name") orelse
+            dsmlAttr(seg[0..te], "name") orelse {
+            pos = after_tag + te + 1;
             continue;
         };
         var name_slice = raw_name;
@@ -705,30 +728,25 @@ pub fn parseAtemToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             name_slice = trailingNameRun(name_slice, name_slice.len);
         }
         if (name_slice.len == 0) {
-            pos = after_tag;
+            pos = after_tag + te + 1;
             continue;
         }
         const name = try tool_syntax.unescapeXmlAttr(allocator, name_slice);
         errdefer allocator.free(name);
         if (name.len == 0) {
             allocator.free(name);
-            pos = after_tag;
+            pos = after_tag + te + 1;
             continue;
         }
 
-        var args_json: ?[]const u8 = null;
+        const body_all = seg[te + 1 ..];
+        const closer = tool_syntax.atemInvokeCloserOutsideValue(body_all);
+        var args_json: ?[]const u8 = try atemParamsToJson(allocator, body_all[0 .. closer orelse body_all.len]);
         errdefer if (args_json) |aj| allocator.free(aj);
-        if (std.mem.indexOfScalar(u8, seg, '>')) |te| {
-            const body_all = seg[te + 1 ..];
-            const closer = tool_syntax.atemInvokeCloserOutsideValue(body_all);
-            args_json = try atemParamsToJson(allocator, body_all[0 .. closer orelse body_all.len]);
-            pos = if (closer) |c|
-                after_tag + te + 1 + c + d.invoke_close.len
-            else
-                text.len;
-        } else {
-            pos = text.len;
-        }
+        pos = if (closer) |c|
+            after_tag + te + 1 + c + d.invoke_close.len
+        else
+            text.len;
 
         const arguments = if (args_json) |aj| blk: {
             args_json = null;
