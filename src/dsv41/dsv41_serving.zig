@@ -768,7 +768,10 @@ pub fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
 
 // Plain plans have a resident arena. An ablated pass uses an eager pool
 // alongside it, including on followers and on loads without an expert stream.
-pub var projection_for_test: struct { cap: u64 = 0, inter: u32 = 0 } = .{};
+pub inline fn projectionForTestPtr() *@import("dsv41_types.zig").ProjectionForTest {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &@import("dsv41_types.zig").weightsShared().projection_for_test;
+}
 
 const ProjectionBudget = struct {
     const core = @import("../tensor/core.zig");
@@ -788,7 +791,7 @@ const ProjectionBudget = struct {
         const guard: ProjectionBudget = .{ .previous = core.uncapped() };
         errdefer guard.end();
         try core.budget(bytes);
-        if (@import("build_options").test_seams) projection_for_test = .{ .cap = bytes, .inter = inter };
+        if (comptime @import("build_options").test_seams) @import("dsv41_types.zig").weightsShared().projection_for_test = .{ .cap = bytes, .inter = inter };
         return guard;
     }
 

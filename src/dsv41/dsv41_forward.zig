@@ -59,6 +59,8 @@ pub const Seg = types.Seg;
 /// caller frees). Each request keeps its own pass and attention state; a layer joins all rows for every projection and
 /// routed MoE. A row is its request's solo step/verify bit for bit (`serves_rows`).
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const n = segs.len;
     const cap = m.servedJoinedRows();
     if (n == 0 or n > store_mod.max_joined_slots or n > store_mod.joinedSlotsCap() or n > cap) return error.Dsv41RowsWidth;
@@ -176,12 +178,19 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
 }
 
 /// Test seam: true splits a joined forward's rows at every layer, as it did before `layerTakesOwnInput`.
-pub var split_every_layer: bool = false;
+pub inline fn splitEveryLayerPtr() *bool {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &w_mod.shared().split_every_layer;
+}
+
+inline fn splitEveryLayer() bool {
+    return if (comptime @import("build_options").test_seams) w_mod.shared().split_every_layer else false;
+}
 
 /// Whether layer `li` reads or writes a request's own rows before its block: its Engram rows or the tap.
 /// DSpark targets are captured directly from joined `x` without splitting/concatting rows.
 pub fn layerTakesOwnInput(m: *const Model, li: usize) bool {
-    return split_every_layer or m.tap != null or m.cfg.engram.layerAt(li) != null;
+    return splitEveryLayer() or m.tap != null or m.cfg.engram.layerAt(li) != null;
 }
 
 /// Captures DSpark target `mean(x, axis=1)` directly from joined `x` `[L, hc, dim]` into each pass's `p.targets[t]`,
@@ -300,7 +309,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
     if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
     if (plan_api.current().mode == .dry) return;
     const hs = &(m.hash orelse return);
-    if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or splitEveryLayer() or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
     // No `wkv.stq` gate: the gather (`Table.readWithCtx`) is byte-identical for resident and
     // STQ loads; only the projection differs, and `joinedEngram`'s own-input fallback still
@@ -336,7 +345,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
 fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
     if (plan_api.current().mode == .dry) return;
     const hs = &(m.hash orelse return);
-    if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or splitEveryLayer() or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
     const cols = hs.cols();
     const n_layers = hs.n_layers;
@@ -371,7 +380,7 @@ fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, to
 fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: usize, x: A) !?A {
     const ei = m.cfg.engram.layerAt(li) orelse return null;
     const e = &m.engrams[ei];
-    if (projection.any() or x.ctx == null or ps.len == 1 or e.wkv.stq == null or split_every_layer or
+    if (projection.any() or x.ctx == null or ps.len == 1 or e.wkv.stq == null or splitEveryLayer() or
         m.tap != null or m.profile != null) return null;
 
     const cols = m.hash.?.cols();
@@ -1625,6 +1634,8 @@ pub fn draftBatch(
         out_drafts[0] = try draftMeasuredWith(m, t1s[0], heads_wanted, widths[0], null, false);
         return;
     }
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     m.dropDraftEngramWarm();
     const c = &m.cfg;
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);

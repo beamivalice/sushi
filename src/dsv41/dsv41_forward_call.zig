@@ -107,6 +107,23 @@ pub const forceTpMicrobatchForTestPtr = types.forceTpMicrobatchForTestPtr;
 pub const tpMicrobatchMinRowsForTestPtr = types.tpMicrobatchMinRowsForTestPtr;
 pub const tpSpSimForTestPtr = types.tpSpSimForTestPtr;
 pub const markovHeadGathersForTestPtr = types.markovHeadGathersForTestPtr;
+pub const RoutePicks = types.RoutePicks;
+pub inline fn routePicksForTestPtr() *?*RoutePicks {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &types.weightsShared().route_picks_for_test;
+}
+pub inline fn layerInputsForTestPtr() *?*[cfg_mod.max_layers]usize {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &types.weightsShared().layer_inputs_for_test;
+}
+pub inline fn splitEveryLayerPtr() *bool {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &types.weightsShared().split_every_layer;
+}
+pub inline fn dryGreedyHeadsForTestPtr() *usize {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &types.weightsShared().dry_greedy_heads_for_test;
+}
 
 /// Pure-CPU billing/policy queries also available in `host_tier == true` (`test-host-bills`, `test-host-core`).
 pub const HostPolicySigs = struct {

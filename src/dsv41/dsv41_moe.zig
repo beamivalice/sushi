@@ -825,7 +825,7 @@ pub fn pipeSubmit(pc: PipeCtx, ev: []const A, x: A) !void {
 /// Waits for every pipelined layer and for the rest queued on the stream. A failed wait still empties the ring.
 /// Returns at once with nothing in flight, so decode and verify passes pay no stream sync for it.
 pub fn pipeDrain(pc: PipeCtx) !void {
-    if (comptime build_options.test_seams) if (pc.drain_fault.*) |e| return e;
+    if (comptime build_options.test_seams) if (pc.drain_fault.*) |f| return f.toError();
     if (pc.pipe.n == 0) return;
     var first: ?anyerror = null;
     while (pc.pipe.pop()) |x| w_mod.waitFree(x) catch |e| {
