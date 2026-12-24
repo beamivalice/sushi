@@ -884,11 +884,29 @@ pub fn verifyMaskRowRemap(rows: usize, exact_rows: usize, out: *[cfg_mod.ring_sl
 /// Copies row `exact - 1`'s routed expert picks (`idx`, and `local` when pre-mapped) onto masked tail
 /// rows `exact..rows-1` in-graph on GPU (zero host sync), so MoE expert dedup skips loading dead-tail
 /// experts while rows `0..exact-1` keep their exact routing. Both TP2 ranks run this identically.
-pub fn applyVerifyRouteMask(sc: *Scope, ctx: MoeCtx, li: usize, rows: usize, r: kernels.Routes) !kernels.Routes {
+/// When `sh` is provided, caches the 1D remap array once per forward on `Shared` so multi-layer forwards
+/// spend 1 host-ring allocation instead of one per layer.
+pub fn applyVerifyRouteMask(sc: *Scope, ctx: MoeCtx, li: usize, rows: usize, sh: ?*Shared, r: kernels.Routes) !kernels.Routes {
     if (li >= ctx.cfg.layers) return r;
     var remap_buf: [cfg_mod.ring_slack]i32 = undefined;
     const remap = verifyMaskRowRemap(rows, ctx.verify_mask_exact_rows, &remap_buf) orelse return r;
-    const remap_arr = try sc.ints(remap, &.{ci(rows)});
+    const remap_arr: A = blk: {
+        if (sh) |s_ptr| {
+            if (s_ptr.verify_mask_remap.ctx != null and s_ptr.verify_mask_rows == rows and s_ptr.verify_mask_exact == ctx.verify_mask_exact_rows) {
+                break :blk s_ptr.verify_mask_remap;
+            }
+            if (s_ptr.verify_mask_remap.ctx != null) {
+                _ = mlx.mlx_array_free(s_ptr.verify_mask_remap);
+                s_ptr.verify_mask_remap = none;
+            }
+            const made = try sc.ints(remap, &.{ci(rows)});
+            s_ptr.verify_mask_remap = sc.out(made);
+            s_ptr.verify_mask_rows = rows;
+            s_ptr.verify_mask_exact = ctx.verify_mask_exact_rows;
+            break :blk s_ptr.verify_mask_remap;
+        }
+        break :blk try sc.ints(remap, &.{ci(rows)});
+    };
     var masked = r;
     masked.idx = try sc.take(r.idx, remap_arr, 0);
     if (r.local.ctx != null) masked.local = try sc.take(r.local, remap_arr, 0);
@@ -900,7 +918,7 @@ pub fn applyVerifyRouteMask(sc: *Scope, ctx: MoeCtx, li: usize, rows: usize, r: 
 /// `expand`: the stream the sum is expanded into, which the route-spec queue and a resident layer take (`foldsExpand`);
 /// the result is then the new stream.
 pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.Routes, ride: []const A, expand: ?Expand) !A {
-    const r = try applyVerifyRouteMask(sc, ctx, li, dim(h, 0), r_in);
+    const r = try applyVerifyRouteMask(sc, ctx, li, dim(h, 0), sh, r_in);
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const pf = ctx.prof(dim(h, 0));
@@ -2195,14 +2213,14 @@ test "dsv41 moe: verifyMaskRowRemap and applyVerifyRouteMask guard invariants" {
         .verify_mask_exact_rows = 2,
     };
 
-    const stage_res = try applyVerifyRouteMask(&sc, ctx, 4, 4, routes);
+    const stage_res = try applyVerifyRouteMask(&sc, ctx, 4, 4, null, routes);
     try testing.expectEqual(routes.idx.ctx, stage_res.idx.ctx);
 
     ctx.verify_mask_exact_rows = 0;
-    const off_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, routes);
+    const off_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, null, routes);
     try testing.expectEqual(routes.idx.ctx, off_res.idx.ctx);
 
     ctx.verify_mask_exact_rows = 4;
-    const full_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, routes);
+    const full_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, null, routes);
     try testing.expectEqual(routes.idx.ctx, full_res.idx.ctx);
 }

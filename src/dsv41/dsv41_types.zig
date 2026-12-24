@@ -1072,6 +1072,9 @@ pub const Shared = struct {
     visit: usize = 0,
     loop_window: u32 = 0,
     topk_windowed: []bool = &.{},
+    verify_mask_remap: A = none,
+    verify_mask_rows: usize = 0,
+    verify_mask_exact: usize = 0,
 
     pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
         try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
@@ -1187,6 +1190,7 @@ pub const Shared = struct {
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
         freeHandle(&self.bos.mask);
+        freeHandle(&self.verify_mask_remap);
         if (self.spec) |*u| u.deinit();
         for (self.index_arrays[0..self.index_len]) |a| _ = mlx.mlx_array_free(a);
         for (self.topk) |a| if (a.ctx != null) {

@@ -64,6 +64,7 @@ pub const Probe = struct {
     ns: []const usize = &.{},
     accepteds: []const usize = &.{},
     ablated: bool = false,
+    verify_mask_exact_rows: usize = 0,
 };
 
 /// Both edges `{ lo, hi }` of the non-Ultra `.bm32_bn64` routed MoE INT8 schedule
@@ -729,6 +730,9 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
                     try dsv41_forward.extendState(m, ids_buf[0..probe.rows], dsv41_weights.SPAN, vr, &.{});
                     try dsv41_moe.pipeDrain(m.pipeCtx());
                 } else if (probe.verify) {
+                    const prev_mask = m.verify_mask_exact_rows;
+                    defer m.verify_mask_exact_rows = prev_mask;
+                    m.verify_mask_exact_rows = probe.verify_mask_exact_rows;
                     const lg = try dsv41_forward.verify(m, ids_buf[0..probe.rows]);
                     _ = mlx.mlx_array_free(lg);
                 } else {
@@ -1001,6 +1005,15 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 }
                 if ((vrows == v_max or vrows == spec_v_max) and spec_off_differs) {
                     try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false });
+                    probes += 1;
+                }
+            }
+            if (cfg_mod.verifyMaskTau() > 0.0) {
+                const max_v = reach -| v_max;
+                try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
+                probes += 1;
+                if (spec_off_differs) {
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
                     probes += 1;
                 }
             }

@@ -3465,7 +3465,6 @@ test "dsv41_sched: fillSlotBounds applies SUSHI_DSV41_SURV_CUTOFF per stream whi
     gen_a.completion_tokens = 0;
     gen_a.eos_token_ids = &.{2};
     gen_a.generated_ids = .empty;
-    defer gen_a.generated_ids.deinit(testing.allocator);
     gen_a.prompt_ids_owned = &.{};
 
     var box_a: TestSlotBox = .{};
