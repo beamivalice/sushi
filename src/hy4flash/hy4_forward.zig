@@ -1845,11 +1845,79 @@ pub fn directAttnFits(s: api.Stream, w: Attn, g: AttnGeometry, n: c_int, rows: c
     return hy4_chain.steelDirectFits(g.heads, n, g.latent, g.rope);
 }
 
-/// Bit-exact direct BF16 / inline-KV8 attention for 1..16 decode/verify rows: reads the stored ring/fresh/picked keys
-/// directly with zero `take`, `cast`, `ring_keys`, `concat2`, or `transpose`, running `steelDirectScores` +
-/// `sinkSoftmax*Single` + `steelDirectValues` and finishing via `gatedOut` (using `hy4_absorb` for 1..8 rows and
-/// Wave H1 `wideSg` for 9..16 rows).
+const joined_msl = @import("hy4_joined_msl.zig");
+var solo_kernels: [2]?api.Kernel = @splat(null);
+
+fn soloKernel(comptime ring: bool) !api.Kernel {
+    const slot = &solo_kernels[@intFromBool(ring)];
+    const names = comptime joined_msl.inputs(ring, true);
+    if (slot.* == null) slot.* = try api.createKernel(joined_msl.name(ring, true), names, &.{"out"}, comptime joined_msl.source(ring, true), joined_msl.header, true, false);
+    return slot.*.?;
+}
+
+/// One slot, row-major queries, head-major output. A committed ring is a wrapped dense prefix
+/// in the sparse kernel. Verify reads the old ring and the uncommitted suffix separately.
+fn singleLatent(o: *Ops, ql: Arr, qp: Arr, keys: hy4_chain.DirectKeys, keep: ?Arr, sinks: Arr) !Arr {
+    const shape = api.getShape(ql);
+    const t = shape[0];
+    const heads = shape[1];
+    const p0 = keys.n - t;
+    const ring = keys.window != 0 and t > 1;
+    const cut = if (keys.rows) |r| t - api.getShape(r)[0] else t;
+    const width = if (keys.rows) |r| selectedWidth(r) else 0;
+    var meta: joined_msl.Meta = .{ .offset = 0, .total = t };
+    for (meta.rows[0..@intCast(t)], 0..) |*row, j| {
+        row.* = if (ring)
+            joined_msl.Row.window(0, 0, p0, @intCast(j), keys.window)
+        else if (keys.window != 0)
+            joined_msl.Row.committed(0, p0, keys.window)
+        else
+            joined_msl.Row.sparse(0, p0, @intCast(j), cut, width, 0);
+    }
+    var ins: [30]Arr = undefined;
+    ins[0] = ql;
+    ins[1] = try o.own(try api.newData(&meta, &.{joined_msl.Meta.words(t)}, .int32));
+    ins[2] = sinks;
+    ins[3] = qp;
+    var at: usize = 6;
+    if (ring) {
+        ins[4] = keys.c_fresh.?;
+        ins[5] = keys.scales_fresh.?;
+        ins[6] = keys.pe_fresh.?;
+        at = 7;
+    } else if (keys.rows) |rows| {
+        const flat = [_]c_int{(t - cut) * width};
+        ins[4] = try o.contiguous(try o.reshape(rows, &flat));
+        ins[5] = try o.contiguous(try o.reshape(keep.?, &flat));
+    } else {
+        const empty: u32 = 0;
+        ins[4] = try o.own(try api.newData(&empty, &.{1}, .uint32));
+        ins[5] = try o.own(try api.newData(&empty, &.{1}, .bool_));
+    }
+    // Bind the same planes to unused slots, as in a partial joined wave.
+    for (0..if (ring) joined_msl.ring_wave else joined_msl.wave) |_| {
+        ins[at] = keys.c;
+        ins[at + 1] = keys.pe;
+        ins[at + 2] = keys.scales.?;
+        at += 3;
+    }
+    var cfg: api.KernelConfig = .{ .grid = .{ heads * 256, t, 1 }, .group = .{ 256, 1, 1 } };
+    try cfg.addOutput(&.{ heads, t, 512 }, .float32);
+    try cfg.addTemplate("H", .{ .int = heads });
+    if (ring) try cfg.addTemplate("W", .{ .int = keys.window });
+    const kernel = if (ring) try soloKernel(true) else try soloKernel(false);
+    return o.own(try api.launch1(kernel, ins[0..at], &cfg));
+}
+
+/// A logical range (p0_mod = -1) ends at the absolute position n. Physical ranges keep the steel chain.
 pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys, keep_mask: ?Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    if (keys.mode == .range and keys.p0_mod == -1) {
+        const q32 = try o.contiguous(try o.cast(q, .float32));
+        const ql = try absorbQueryRows(o, in.q_raw orelse q32, w, g);
+        const qp = try o.contiguous(try o.transpose(try o.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 }));
+        const u = try singleLatent(o, ql, qp, keys, keep_mask, w.sinks);
+        return gatedOut(o, in.gate, u, null, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+    }
     const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
     const s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
     const p = if (keep_mask) |km|
@@ -2448,4 +2516,79 @@ test "hy4 prefill projections dispatch NAX inside the layer exact scope at 64 ro
     _ = try wide.project(&o, w, null);
     _ = try wide.project(&o, hw, 32);
     try std.testing.expectEqual(before + 2, router_pf_nax.callCount());
+}
+
+test "hy4 solo attention alternates committed, fresh ring and straddling sparse launches" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    const scope = api.enter(o.s);
+    defer scope.end();
+    const sinks = try o.zeros(&.{1}, .float32);
+    const ql = try o.zeros(&.{ 2, 1, 512 }, .float32);
+    const qp = try o.zeros(&.{ 2, 1, 64 }, .float32);
+    const pe = try o.zeros(&.{ 2, 64 }, .bfloat16);
+    const picks = try o.zeros(&.{ 1, 1 }, .uint32);
+    const keep = try o.ones(&.{ 1, 1 }, .bool_);
+    var outputs: [3]Arr = undefined;
+    const scales = try o.ones(&.{ 2, 32 }, .float16);
+    var keys: hy4_chain.DirectKeys = .{
+        .mode = .range,
+        .n = 1,
+        .window = 2,
+        .c = try o.ones(&.{ 2, 512 }, .uint8),
+        .pe = pe,
+        .scales = scales,
+    };
+    outputs[0] = try singleLatent(&o, try o.slice(ql, 0, 0, 1), try o.slice(qp, 0, 0, 1), keys, null, sinks);
+    keys.n = 3;
+    keys.c_fresh = try o.zeros(&.{ 2, 512 }, .uint8);
+    keys.pe_fresh = pe;
+    keys.scales_fresh = scales;
+    outputs[1] = try singleLatent(&o, ql, qp, keys, null, sinks);
+    keys.window = 0;
+    keys.rows = picks;
+    outputs[2] = try singleLatent(&o, ql, qp, keys, keep, sinks);
+    try api.evalAll(&outputs);
+    // Zero scores give every visible key and the zero-valued sink equal weight.
+    for (outputs, 0..) |out, i| {
+        const values = try api.data(f32, out);
+        const expected = [_]f32{ 0.5, 1.0 / 3.0, 2.0 / 3.0 };
+        try std.testing.expectApproxEqAbs(expected[i], values[0], 1e-6);
+        if (i != 0) try std.testing.expectEqual(@as(f32, if (i == 1) 0 else 0.5), values[512]);
+    }
+}
+
+test "hy4 solo KV8 first decode after 146 tokens matches causal attention" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+
+    const n = 147;
+    const g: AttnGeometry = .{ .heads = 32, .latent = 512, .rope = 64, .nope = 192, .v = 256, .theta = 10000, .eps = 1e-6 };
+    var w: Attn = undefined;
+    w.sinks = try arangeFrom(&o, -16, 32);
+    var prng = std.Random.DefaultPrng.init(146);
+    var bytes: [n * 512]u8 = undefined;
+    prng.random().bytes(&bytes);
+    const codes = try o.own(try api.newData(&bytes, &.{ n, 512 }, .uint8));
+    const scales = try o.binary(.mul, try o.ones(&.{ n, 32 }, .float16), try o.scalar(1.0 / 128.0, .float16));
+    const c = try o.own(try @import("hy4_latent.zig").range(o.s, codes, scales, 16));
+    const pe = try o.cast(try o.slice(c, 1, 0, 64), .bfloat16);
+    const ql = try o.reshape(try o.slice(c, 0, 0, 32), &.{ 1, 32, 512 });
+    const qp = try o.reshape(try o.cast(try o.slice(pe, 0, 32, 64), .float32), &.{ 1, 32, 64 });
+    const got = try singleLatent(&o, ql, qp, .{ .mode = .range, .n = n, .window = 512, .c = codes, .scales = scales, .pe = pe }, null, w.sinks);
+    const want = try causalLatent(&o, try o.transpose(ql, &.{ 1, 0, 2 }), try o.transpose(qp, &.{ 1, 0, 2 }), c, pe, w, g, .{ .causal = .{ .p0 = n - 1, .window = 0 } });
+    try api.evalAll(&.{ got, want });
+    for (try api.data(f32, want), try api.data(f32, got)) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
 }

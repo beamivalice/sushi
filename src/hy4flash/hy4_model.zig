@@ -1094,7 +1094,7 @@ pub const Model = struct {
     /// Rows `r0..r1` of the chunk's gated attention (`fwd.attendGated`), over the keys they read: a sliding row its
     /// window, a sparse row every key up to the selection threshold and its recalled groups' rows past it (`pooled` is
     /// then the layer's pooled keys). `in` holds the chunk's gate rows.
-    fn attendSpan(self: *Model, o: *Ops, l: usize, x: Arr, p: fwd.Projected, in: fwd.SpanIn, pooled: ?Arr, win: *LayerState, fresh: *const LayerState, direct_layer: bool, core_keys: ?hy4_attn.Keys, r0: c_int, r1: c_int, n: c_int, p0: c_int, tap: ?fwd.At) !Arr {
+    fn attendSpan(self: *Model, o: *Ops, l: usize, x: Arr, p: fwd.Projected, in: fwd.SpanIn, pooled: ?Arr, win: *LayerState, fresh: *const LayerState, fused: bool, direct_layer: bool, core_keys: ?hy4_attn.Keys, r0: c_int, r1: c_int, n: c_int, p0: c_int, tap: ?fwd.At) !Arr {
         const L = &self.layers[l];
         const req_ = self.req();
         const st = &req_.state[l];
@@ -1103,6 +1103,34 @@ pub const Model = struct {
         const rows = r1 - r0;
         const at = p0 + r0;
         const last = p0 + r1; // keys past the span's last row are never read
+        if (fused) {
+            // Solo always owns the entire block. At depth zero verify has no previous ring to bind.
+            const cache = if (L.indexer != null) hy4_kv.sparseKeys(kv, st) else if (p0 == 0 and rows > 1) fresh.* else win.*;
+            var keys: hy4_chain.DirectKeys = .{
+                .mode = .range,
+                .n = n,
+                .p0_mod = -1, // absolute end position across the direct-attention ABI
+                .window = if (L.indexer == null) @intCast(self.config.window) else 0,
+                .c = cache.c.?,
+                .pe = cache.k_pe.?,
+                .scales = cache.c_scales,
+                .c_fresh = fresh.c,
+                .pe_fresh = fresh.k_pe,
+                .scales_fresh = fresh.c_scales,
+            };
+            var mask: ?Arr = null;
+            if (pooled) |all| {
+                const ig = self.indexerGeometry();
+                const cut = @max(0, ig.group_topk * ig.ratio - p0);
+                const sel = try fwd.recalledAt(o, try o.slice(x, 0, cut, rows), try o.slice(p.q_resid, 0, cut, rows), all, L.indexer.?, ig, p0 + cut, n);
+                if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(rows));
+                keys.rows = sel.rows;
+                mask = sel.keep;
+            }
+            var solo = in;
+            solo.q_raw = p.q_raw;
+            return fwd.attendDirectGated(o, solo, p.q, keys, mask, L.attn, L.geometry, null);
+        }
         const qs = try o.slice(p.q, 1, r0, r1);
         const sin: fwd.SpanIn = .{ .gate = try o.slice(in.gate, 0, r0, r1), .kv_b32 = in.kv_b32, .whole = in.whole, .o_left = in.o_left, .dst = if (in.dst) |d| .{ .block = d.block, .row = r0, .suh = d.suh } else null, .index = in.index, .rows_as = in.rows_as, .q_raw = if (p.q_raw) |r| try o.slice(r, 1, r0, r1) else null, .hold = in.hold };
         if (core_keys) |ck| if (rows > fwd.verify_rows_max) return self.attendSpanCore(o, l, x, p, sin, qs, pooled, ck, win.base, r0, r1, n, p0, tap);
@@ -1754,20 +1782,26 @@ pub const Model = struct {
                 p = .{ .q = try attn_held.own(try o.result(pp.q)), .c = undefined, .k_pe = undefined, .q_resid = try attn_held.own(try o.result(pp.q_resid)), .q_raw = if (pp.q_raw) |r| try attn_held.own(try o.result(r)) else null };
             }
         }
+        const g = L.geometry;
+        const sinks = L.attn.sinks;
+        const fused = joined == null and at == null and soloCacheFits(kv) and t >= 1 and t <= fwd.verify_rows_max and t <= self.span_rows and
+            api.isStream(self.s) and fwd.absorbServes(self.s, L.attn.kv_b, g, t) and g.latent == 512 and g.rope == 64 and g.nope == 192 and
+            (L.indexer != null or c.window == 512) and
+            (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16) and std.mem.eql(c_int, api.getShape(sinks), &.{g.heads});
         // Match layerKey: sliding reads the full ring, sparse reads selected rows directly from BF16 or KV8
         // once every query in the span has crossed the selection threshold.
         const win_w: c_int = @intCast(c.window);
-        const direct_sliding = L.indexer == null and t <= self.span_rows and (if (t == 1) n > win_w else p0 >= win_w) and
+        const direct_sliding = !fused and L.indexer == null and t <= self.span_rows and (if (t == 1) n > win_w else p0 >= win_w) and
             fwd.directAttnFits(self.s, L.attn, L.geometry, win_w, t, kv.scheme == .off, kv.bits, kv.group_size);
         const direct_sparse = blk_ds: {
-            if (L.indexer == null or t > self.span_rows) break :blk_ds false;
+            if (fused or L.indexer == null or t > self.span_rows) break :blk_ds false;
             const ig_d = self.indexerGeometry();
             const thr_d = ig_d.group_topk * ig_d.ratio;
             break :blk_ds p0 >= thr_d and fwd.directAttnFits(self.s, L.attn, L.geometry, thr_d, t, kv.scheme == .off, kv.bits, kv.group_size);
         };
-        const direct_layer = direct_sliding or direct_sparse;
+        const direct_layer = fused or direct_sliding or direct_sparse;
         // The window a sliding layer's spans read: a decode row writes its row into the ring and reads the ring as it
-        // stands; a direct verify block (`p0 >= w`) reads `st` + `fresh` in place without `windowKeys`; otherwise a
+        // stands; a fused or direct verify block reads `st` + `fresh` in place without `windowKeys`; otherwise a
         // chunk reads the ring's last `window - 1` rows in position order before its own rows, and writes its last
         // `window` rows after the spans.
         var win: LayerState = .{};
@@ -1776,7 +1810,7 @@ pub const Model = struct {
                 if (!ring_written) try hy4_kv.writeRing(self.s, c.window, st, &fresh, p0, t);
                 win = st.*;
                 win.unordered = true;
-            } else if (direct_sliding) {
+            } else if (fused or direct_sliding) {
                 win = st.*;
                 win.unordered = true;
             } else win = try hy4_kv.windowKeys(self.s, c.window, &attn_held, st, &fresh, p0);
@@ -1857,7 +1891,7 @@ pub const Model = struct {
             in.rows_as = if (step > span) span else null;
             var so: Ops = .{ .s = self.s };
             defer so.deinit();
-            const rows_out = try self.attendSpan(&so, l, x, p, in, pooled, &win, &fresh, direct_layer, core_keys, r0, r1, n, p0, at);
+            const rows_out = try self.attendSpan(&so, l, x, p, in, pooled, &win, &fresh, fused, direct_layer, core_keys, r0, r1, n, p0, at);
             const span_r0 = r0;
             r0 = r1;
             count += 1;
@@ -2018,12 +2052,20 @@ pub const Model = struct {
     }
 };
 
+// BF16 keeps the reference score and probability reductions. Online attention
+// rounds the running numerator before normalization and can change routed experts.
+fn soloCacheFits(kv: kv_quant.KVQuantConfig) bool {
+    return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == 16;
+}
+
 fn residentKick(layer: usize, layers: usize) bool {
     // Keep the last layer and readout in the same submission via submitState.
     return layer + 1 < layers and (layer == 0 or layer == 3 or layer % 16 == 15);
 }
 
 comptime {
+    if (soloCacheFits(.dense) or !soloCacheFits(.engine_default))
+        @compileError("solo online attention requires the default KV8 cache and must preserve BF16 reductions");
     for (0..42) |l| {
         const expected = switch (l) {
             0, 3, 15, 31 => true,

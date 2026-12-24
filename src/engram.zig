@@ -2142,7 +2142,12 @@ pub const Prefetch = struct {
     fn readSpan(self: *Prefetch, core: ?*PoolCore, g: *const Grid, table: *const Table, layer: usize, k: usize) !Result {
         const lo = k * self.span;
         const hi = @min(g.len, lo + self.span);
-        const mine = try self.gpa.alloc(u32, (hi - lo) * self.nc);
+        // Shard.initOwned retains its IDs. Local reads only borrow them for this call.
+        const sharded = if (self.shard_exchange) |ex| ex.size > 1 else false;
+        var stack: [16 * MAX_COLS]u32 = undefined;
+        const count = (hi - lo) * self.nc;
+        const heap = sharded or count > stack.len;
+        const mine = if (heap) try self.gpa.alloc(u32, count) else stack[0..count];
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
         const ctx: Table.ReadCtx = .{
             .core = core,
@@ -2153,7 +2158,7 @@ pub const Prefetch = struct {
             .imminent = core != null and self.pf_node.priority and layer == 0 and (self.layer_major or k == 0),
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
-        defer self.gpa.free(mine);
+        defer if (heap) self.gpa.free(mine);
         return .{ .raw = try table.readWithCtx(self.gpa, mine, ctx) };
     }
 
@@ -3261,19 +3266,22 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
     try expectPatternRows(cached, &probe);
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
 
-    // Pooled Prefetch serves multiple grids on the persistent worker without spawning.
-    var pf_ids: [4 * 2 * 2]u32 = undefined;
-    for (&pf_ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+    // Exercise both a split grid and a joined verify span beyond sixteen tokens.
     const tables = [_]*const Table{ &table, &table };
-    const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2);
-    defer pf.finish();
-    for (0..2) |layer| for (0..2) |k| {
-        const raw = try pf.take(0, layer, k);
-        defer raw.deinit(testing.allocator);
-        var want: [4]u32 = undefined;
-        for (0..2) |t| @memcpy(want[t * 2 ..][0..2], pf_ids[((k * 2 + t) * 2 + layer) * 2 ..][0..2]);
-        try expectPatternRows(raw, &want);
-    };
+    inline for (.{ 2, 17 }) |span| {
+        const tokens = if (span == 2) 4 else span;
+        var pf_ids: [tokens * 2 * 2]u32 = undefined;
+        for (&pf_ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+        const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = tokens, .ids = &pf_ids }}, 2, span);
+        defer pf.finish();
+        for (0..2) |layer| for (0..tokens / span) |k| {
+            const raw = try pf.take(0, layer, k);
+            defer raw.deinit(testing.allocator);
+            var want: [span * 2]u32 = undefined;
+            for (0..span) |t| @memcpy(want[t * 2 ..][0..2], pf_ids[((k * span + t) * 2 + layer) * 2 ..][0..2]);
+            try expectPatternRows(raw, &want);
+        };
+    }
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
 }
 

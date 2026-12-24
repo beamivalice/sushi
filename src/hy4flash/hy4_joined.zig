@@ -34,32 +34,64 @@ pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, ro
     };
 }
 
-fn engramRowsJoined(self: *Model, segs: []const Seg, pf_ids_out: *?[]u32) !?EngramRows {
-    const hash = self.hash orelse return null;
-    const env = self.kvEnv();
-    const n = segs.len;
-    const cols = hash.cols();
-    const mods = hash.n_layers;
-    const out = try self.gpa.alloc(u32, n * mods * cols);
-    errdefer self.gpa.free(out);
-    const live = try self.gpa.alloc(f32, n);
-    errdefer self.gpa.free(live);
-    const pf_ids = try self.gpa.alloc(u32, n * mods * cols);
-    errdefer self.gpa.free(pf_ids);
-    const row_mixed = try self.gpa.alloc(u32, mods * cols);
-    defer self.gpa.free(row_mixed);
-    for (segs, 0..) |sg, i| {
-        const comp = [_]u32{env.historyId(sg.id)};
-        hash.rows(sg.request.history.items, &comp, row_mixed);
-        @memcpy(pf_ids[i * mods * cols ..][0 .. mods * cols], row_mixed);
-        for (0..mods) |m| {
-            @memcpy(out[(m * n + i) * cols ..][0..cols], row_mixed[m * cols ..][0..cols]);
-        }
-        live[i] = if (env.engramId(sg.id) == self.config.engram.pad_id) 0 else 1;
-    }
-    pf_ids_out.* = pf_ids;
-    return .{ .ids = out, .live = live };
+const engram = @import("../engram_types.zig");
+const config = @import("hy4_config.zig");
+
+fn transposeEngram(out: []u32, mixed: []const u32, total: usize, mods: usize, cols: usize) void {
+    for (0..total) |t| for (0..mods) |m| {
+        @memcpy(out[(m * total + t) * cols ..][0..cols], mixed[(t * mods + m) * cols ..][0..cols]);
+    };
 }
+
+// Both layouts are bounded by joined admission and the validated hash geometry.
+// Prefetch copies its spec before returning, so no worker borrows this frame.
+const JoinedEngram = struct {
+    const max_rows: usize = @intCast(trellis.project_rows.NAX_ROWS_MAX);
+    const capacity = max_rows * config.max_engram * config.max_engram_primes;
+    ids: [capacity]u32,
+    live: [max_rows]f32,
+    pf: ?*engram.Prefetch,
+
+    fn prepare(buf: *JoinedEngram, self: *Model, batch: anytype, total: usize) ?EngramRows {
+        buf.pf = null;
+        const hash = self.hash orelse return null;
+        const env = self.kvEnv();
+        const cols = hash.cols();
+        const mods = hash.n_layers;
+        var mixed_buf: [capacity]u32 = undefined;
+        const mixed = mixed_buf[0 .. total * mods * cols];
+        var at: usize = 0;
+        for (batch) |entry| {
+            const ids: []const u32 = if (@TypeOf(entry) == Seg) &.{entry.id} else entry.ids;
+            var comp: [fwd.verify_rows_max]u32 = undefined;
+            for (ids, 0..) |id, k| {
+                comp[k] = env.historyId(id);
+                buf.live[at + k] = if (env.engramId(id) == self.config.engram.pad_id) 0 else 1;
+            }
+            hash.rows(entry.request.history.items, comp[0..ids.len], mixed[at * mods * cols ..][0 .. ids.len * mods * cols]);
+            at += ids.len;
+        }
+        const out = buf.ids[0..mixed.len];
+        transposeEngram(out, mixed, total, mods, cols);
+        if (!api.engine.dryOn() and mods != 0 and self.engram_store.len == mods)
+            buf.pf = startMissing(self, mixed, out, total, cols);
+        return .{ .ids = out, .live = buf.live[0..total] };
+    }
+
+    fn startMissing(self: *Model, mixed: []const u32, out: []const u32, total: usize, cols: usize) ?*engram.Prefetch {
+        var tables: [config.max_engram]*const engram.Table = undefined;
+        const width = total * cols;
+        var cached = true;
+        for (self.engram_store, 0..) |*store, m| {
+            const table = if (store.disk) |*d| d else return null;
+            tables[m] = table;
+            if (cached) cached = if (table.cache) |cache| cache.hasAll(out[m * width ..][0..width]) else false;
+        }
+        if (cached) return null;
+        const spec = engram.Prefetch.Spec{ .at = 0, .len = total, .ids = mixed };
+        return engram.Prefetch.startWithPool(self.engram_pool, self.gpa, tables[0..self.engram_store.len], &.{spec}, cols, total) catch null;
+    }
+};
 
 noinline fn attendLatentSingleRow(
     self: *Model,
@@ -146,11 +178,9 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
     }
     var hs = try self.embedStreams(ids_buf[0..n]);
     defer api.free(hs);
-    var pf_ids: ?[]u32 = null;
-    defer if (pf_ids) |b| self.gpa.free(b);
-    const engram_joined = try engramRowsJoined(self, segs, &pf_ids);
-    defer if (engram_joined) |r| r.deinit(self.gpa);
-    const engram_pf = if (pf_ids) |ids| self.startEngramPrefetch(ids, n) else null;
+    var scratch: JoinedEngram = undefined;
+    const engram_joined = scratch.prepare(self, segs, n);
+    const engram_pf = scratch.pf;
     defer if (engram_pf) |pf| pf.finish();
     var ahead: ?fwd.Mixed = null;
     defer hy4_kv.freeMixed(ahead);
@@ -382,42 +412,6 @@ fn submitStates(self: *Model, segs: []const Seg, logits: ?Arr) !void {
     if (count > 0) try api.core_mod.submit();
 }
 
-fn engramRowsJoinedGroups(self: *Model, groups: []const Group, total: usize, pf_ids_out: *?[]u32) !?EngramRows {
-    const hash = self.hash orelse return null;
-    const env = self.kvEnv();
-    const cols = hash.cols();
-    const mods = hash.n_layers;
-    const out = try self.gpa.alloc(u32, total * mods * cols);
-    errdefer self.gpa.free(out);
-    const live = try self.gpa.alloc(f32, total);
-    errdefer self.gpa.free(live);
-    const pf_ids = try self.gpa.alloc(u32, total * mods * cols);
-    errdefer self.gpa.free(pf_ids);
-    const max_t: usize = @intCast(fwd.verify_rows_max);
-    var comp_buf: [max_t]u32 = undefined;
-    const row_mixed = try self.gpa.alloc(u32, max_t * mods * cols);
-    defer self.gpa.free(row_mixed);
-    var row_off: usize = 0;
-    for (groups) |g| {
-        const t = g.ids.len;
-        for (g.ids, 0..) |id, k| {
-            comp_buf[k] = env.historyId(id);
-            live[row_off + k] = if (env.engramId(id) == self.config.engram.pad_id) 0 else 1;
-        }
-        const g_mixed = row_mixed[0 .. t * mods * cols];
-        hash.rows(g.request.history.items, comp_buf[0..t], g_mixed);
-        @memcpy(pf_ids[row_off * mods * cols ..][0 .. t * mods * cols], g_mixed);
-        for (0..t) |k| {
-            for (0..mods) |m| {
-                @memcpy(out[(m * total + row_off + k) * cols ..][0..cols], g_mixed[(k * mods + m) * cols ..][0..cols]);
-            }
-        }
-        row_off += t;
-    }
-    pf_ids_out.* = pf_ids;
-    return .{ .ids = out, .live = live };
-}
-
 noinline fn attendLatentGroup(
     self: *Model,
     o: *Ops,
@@ -534,11 +528,9 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
     start[n] = at;
     var hs = try self.embedStreams(ids_buf[0..total]);
     defer api.free(hs);
-    var pf_ids: ?[]u32 = null;
-    defer if (pf_ids) |b| self.gpa.free(b);
-    const engram_joined = try engramRowsJoinedGroups(self, groups, total, &pf_ids);
-    defer if (engram_joined) |r| r.deinit(self.gpa);
-    const engram_pf = if (pf_ids) |ids| self.startEngramPrefetch(ids, total) else null;
+    var scratch: JoinedEngram = undefined;
+    const engram_joined = scratch.prepare(self, groups, total);
+    const engram_pf = scratch.pf;
     defer if (engram_pf) |pf| pf.finish();
     var ahead: ?fwd.Mixed = null;
     defer hy4_kv.freeMixed(ahead);

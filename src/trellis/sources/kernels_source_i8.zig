@@ -467,9 +467,8 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\const float sc = 0.08838834764831845f;
     \\uint prev_eid = 0xffffffffu;
     \\float4 sh = 0.0f;
-    \\for (uint r = 0u; r < tile; r += 4u) {
-    \\  const uint slot = slot0 + r;
-    \\  if (slot >= nslots) break;
+    \\const uint end = min(nslots, slot0 + tile);
+    \\for (uint slot = slot0; slot < end; slot += 4u) {
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
@@ -521,7 +520,7 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\  *(device char4 *)(y + xb) = char4(clamp(int4(metal::rint(vq * oi)), int4(-127), int4(127)));
     \\  if (lane == 0u) {
     \\    const float ost = omu * (sc / 127.0f);
-    \\    scales[(size_t)slot * (size_t)(uint(IDIM) / 128u) + block] = ofin ? ((omu > 0.0f && (x_pre || otiny)) ? -ost : ost) : NAN;
+    \\    scales[xb >> 7u] = ofin ? ((omu > 0.0f && (x_pre || otiny)) ? -ost : ost) : NAN;
     \\  }
     \\}
 ;
@@ -574,6 +573,7 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\const uint col_off = sg * 16u + uint(origin.x);
     \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
     \\const device uint *wp = trellis_g + ((size_t)(kb0 * 8u) * (size_t)OT + (size_t)(ob * 8u + sg)) * PACKED_W;
+    \\// Split outputs are always f32 and origin.x starts an aligned four-column fragment.
     \\threadgroup float ep[16 * 128];
     \\if (uint(ROWS) <= 16u) {
     \\  constexpr auto desc_mul = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -641,18 +641,12 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    if (uint(origin.y) < uint(ROWS)) {
     \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s0v = acc0 * sw_f32;
-    \\      trellis_store(y + y0 + 0u, s0v.x);
-    \\      trellis_store(y + y0 + 1u, s0v.y);
-    \\      trellis_store(y + y0 + 2u, s0v.z);
-    \\      trellis_store(y + y0 + 3u, s0v.w);
+    \\      *((device float4 *)y + (y0 >> 2u)) = s0v;
     \\    }
     \\    if (uint(origin.y) + 8u < uint(ROWS)) {
     \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s1v = acc1 * sw_f32;
-    \\      trellis_store(y + y1 + 0u, s1v.x);
-    \\      trellis_store(y + y1 + 1u, s1v.y);
-    \\      trellis_store(y + y1 + 2u, s1v.z);
-    \\      trellis_store(y + y1 + 3u, s1v.w);
+    \\      *((device float4 *)y + (y1 >> 2u)) = s1v;
     \\    }
     \\  }
     \\} else {
@@ -738,34 +732,22 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    if (uint(origin.y) < uint(ROWS)) {
     \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s0v = acc0 * sw_f32;
-    \\      trellis_store(y + y0 + 0u, s0v.x);
-    \\      trellis_store(y + y0 + 1u, s0v.y);
-    \\      trellis_store(y + y0 + 2u, s0v.z);
-    \\      trellis_store(y + y0 + 3u, s0v.w);
+    \\      *((device float4 *)y + (y0 >> 2u)) = s0v;
     \\    }
     \\    if (uint(origin.y) + 8u < uint(ROWS)) {
     \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s1v = acc1 * sw_f32;
-    \\      trellis_store(y + y1 + 0u, s1v.x);
-    \\      trellis_store(y + y1 + 1u, s1v.y);
-    \\      trellis_store(y + y1 + 2u, s1v.z);
-    \\      trellis_store(y + y1 + 3u, s1v.w);
+    \\      *((device float4 *)y + (y1 >> 2u)) = s1v;
     \\    }
     \\    if (uint(origin.y) + 16u < uint(ROWS)) {
     \\      const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s2v = acc2 * sw_f32;
-    \\      trellis_store(y + y2 + 0u, s2v.x);
-    \\      trellis_store(y + y2 + 1u, s2v.y);
-    \\      trellis_store(y + y2 + 2u, s2v.z);
-    \\      trellis_store(y + y2 + 3u, s2v.w);
+    \\      *((device float4 *)y + (y2 >> 2u)) = s2v;
     \\    }
     \\    if (uint(origin.y) + 24u < uint(ROWS)) {
     \\      const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s3v = acc3 * sw_f32;
-    \\      trellis_store(y + y3 + 0u, s3v.x);
-    \\      trellis_store(y + y3 + 1u, s3v.y);
-    \\      trellis_store(y + y3 + 2u, s3v.z);
-    \\      trellis_store(y + y3 + 3u, s3v.w);
+    \\      *((device float4 *)y + (y3 >> 2u)) = s3v;
     \\    }
     \\  }
     \\}
