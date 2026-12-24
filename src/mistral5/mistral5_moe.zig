@@ -3,6 +3,7 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
+const log = @import("../log.zig");
 const mlp = @import("mistral5_mlp.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
 const rep_stage = @import("../rep_stage.zig");
@@ -11,6 +12,9 @@ const router_pf_nax = @import("../router_pf_nax.zig");
 pub const max_experts: c_int = 512;
 pub const max_top_k: u32 = 16;
 pub const max_latent_dim: c_int = 2048;
+pub const safehighk_min_rows: usize = 2;
+pub const safehighk_max_rows: usize = 16;
+pub const safehighk_flash_dim_threshold: u32 = 4096;
 
 pub const RouteOpts = struct {
     /// true for Nano (`keys = sigmoid(logits) + bias`), false for Flash (`keys = logits + bias`).
@@ -18,7 +22,267 @@ pub const RouteOpts = struct {
     routed_scale: f32 = 3.16,
     top_k: u32 = 10,
     clamp_scale: f32 = 16.0,
+    /// Optional model hidden dimension (`<= 4096` selects Nano SafeHighK preset, `> 4096` selects Flash).
+    /// When `0`, `inferIsFlash` falls back to gate `K` (if known) or `!bias_on_score`.
+    model_dim: u32 = 0,
 };
+
+/// Opt-in SafeHighK asymmetric draft MoE routing (`SUSHI_M5_SAFEHIGHK`).
+/// Default is completely off (`mode == .off`, 100% lossless native top-k).
+/// Accepted values:
+/// - unset / `0` / `false` / `off`: disabled
+/// - `1` / `true` / `on` / `auto`: auto-selects Nano (`dim <= 4096`: `10,4,3,2,2,...`) vs Flash (`dim > 4096`: `10,3,2,1,1,...`)
+/// - `nano`: forces Nano budget schedule (`10,4,3,2,2,...`)
+/// - `flash`: forces Flash budget schedule (`10,3,2,1,1,...`)
+/// - comma-separated list of >= 2 integers (e.g. `10,4,3,2` or `10,3,2,1`): row 0 stays native top-k,
+///   subsequent entries cap NEW experts added per draft row `m >= 1` (last entry repeats for further rows).
+pub const SafeHighKConfig = struct {
+    pub const Mode = enum { off, auto, nano, flash, custom };
+    pub const nano_budgets: [safehighk_max_rows]u8 = .{ 10, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+    pub const flash_budgets: [safehighk_max_rows]u8 = .{ 10, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+
+    mode: Mode = .off,
+    custom_budgets: [safehighk_max_rows]u8 = nano_budgets,
+
+    pub fn isEnabled(self: SafeHighKConfig) bool {
+        return self.mode != .off;
+    }
+
+    pub fn parse(raw: ?[]const u8) SafeHighKConfig {
+        const s = std.mem.trim(u8, raw orelse return .{}, " \t\r\n");
+        if (s.len == 0 or std.mem.eql(u8, s, "0") or
+            std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"))
+            return .{};
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or
+            std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "auto"))
+            return .{ .mode = .auto };
+        if (std.ascii.eqlIgnoreCase(s, "nano")) return .{ .mode = .nano };
+        if (std.ascii.eqlIgnoreCase(s, "flash")) return .{ .mode = .flash };
+
+        var budgets: [safehighk_max_rows]u8 = @splat(0);
+        var count: usize = 0;
+        var last: u8 = 0;
+        var it = std.mem.splitScalar(u8, s, ',');
+        while (it.next()) |tok| {
+            const item = std.mem.trim(u8, tok, " \t\r\n");
+            if (item.len == 0) return .{};
+            const v = std.fmt.parseInt(u32, item, 10) catch return .{};
+            const clamped: u8 = @intCast(@min(v, max_top_k));
+            if (count < safehighk_max_rows) budgets[count] = clamped;
+            last = clamped;
+            count += 1;
+        }
+        if (count < 2) return .{};
+        for (count..safehighk_max_rows) |i| budgets[i] = last;
+        return .{ .mode = .custom, .custom_budgets = budgets };
+    }
+
+    pub fn effectiveBudgets(self: SafeHighKConfig, is_flash: bool) [safehighk_max_rows]u8 {
+        return switch (self.mode) {
+            .off => @splat(@as(u8, @intCast(max_top_k))),
+            .auto => if (is_flash) flash_budgets else nano_budgets,
+            .nano => nano_budgets,
+            .flash => flash_budgets,
+            .custom => self.custom_budgets,
+        };
+    }
+
+    pub fn shouldApply(self: SafeHighKConfig, rows: usize, top_k: u32, n_exp: usize) bool {
+        if (!self.isEnabled()) return false;
+        return rows >= safehighk_min_rows and rows <= safehighk_max_rows and
+            top_k > 0 and top_k <= max_top_k and
+            n_exp >= top_k and n_exp <= @as(usize, @intCast(max_experts));
+    }
+
+    /// Packs draft row budgets `m = 1..15` (8 bits per row) into four 32-bit function constants.
+    pub fn packBudgets(self: SafeHighKConfig, is_flash: bool) [4]i32 {
+        const b = self.effectiveBudgets(is_flash);
+        var packed_u: [4]u32 = .{ 0, 0, 0, 0 };
+        for (1..safehighk_max_rows) |m| {
+            const idx = m - 1;
+            const shift: u5 = @intCast((idx & 3) * 8);
+            packed_u[idx >> 2] |= @as(u32, b[m]) << shift;
+        }
+        return .{ @bitCast(packed_u[0]), @bitCast(packed_u[1]), @bitCast(packed_u[2]), @bitCast(packed_u[3]) };
+    }
+};
+
+pub fn inferIsFlash(opts: RouteOpts, gate_dim: u32) bool {
+    const dim = if (opts.model_dim > 0) opts.model_dim else gate_dim;
+    if (dim > 0) return dim > safehighk_flash_dim_threshold;
+    return !opts.bias_on_score;
+}
+
+pub fn safeHighKConfig() SafeHighKConfig {
+    const Cache = struct {
+        // 0 = uninit, 1 = initializing, 2 = ready.
+        var state: std.atomic.Value(u8) = .init(0);
+        var cfg: SafeHighKConfig = .{};
+    };
+    if (Cache.state.load(.acquire) == 2) return Cache.cfg;
+    if (Cache.state.cmpxchgStrong(0, 1, .acquire, .acquire) == null) {
+        const raw = std.c.getenv("SUSHI_M5_SAFEHIGHK");
+        const parsed = SafeHighKConfig.parse(if (raw) |v| std.mem.span(v) else null);
+        Cache.cfg = parsed;
+        Cache.state.store(2, .release);
+        if (parsed.isEnabled() and !api.core_mod.dryOn()) {
+            switch (parsed.mode) {
+                .auto => log.info("[mistral5-moe] safehighk active: mode=auto (nano 10,4,3,2 / flash 10,3,2,1)\n", .{}),
+                .nano => log.info("[mistral5-moe] safehighk active: mode=nano (10,4,3,2,...)\n", .{}),
+                .flash => log.info("[mistral5-moe] safehighk active: mode=flash (10,3,2,1,...)\n", .{}),
+                .custom => log.info("[mistral5-moe] safehighk active: mode=custom ({d},{d},{d},{d},...)\n", .{
+                    parsed.custom_budgets[0],
+                    parsed.custom_budgets[1],
+                    parsed.custom_budgets[2],
+                    parsed.custom_budgets[3],
+                }),
+                .off => {},
+            }
+        }
+        return parsed;
+    }
+    while (Cache.state.load(.acquire) != 2) std.atomic.spinLoopHint();
+    return Cache.cfg;
+}
+
+/// Pure-CPU reference implementation of SafeHighK asymmetric draft MoE routing,
+/// matching `sushi_m5_safehighk` (`metallib.zig`) step-for-step.
+pub fn safeHighKCpu(
+    cfg: SafeHighKConfig,
+    is_flash: bool,
+    rows: usize,
+    top_k: usize,
+    n_exp: usize,
+    ids_in: []const u32,
+    wts_in: []const f32,
+    ids_out: []u32,
+    wts_out: []f32,
+) void {
+    const count = rows * top_k;
+    std.debug.assert(ids_in.len == count and wts_in.len == count);
+    std.debug.assert(ids_out.len == count and wts_out.len == count);
+    if (!cfg.shouldApply(rows, @intCast(top_k), n_exp)) {
+        @memcpy(ids_out, ids_in);
+        @memcpy(wts_out, wts_in);
+        return;
+    }
+
+    var tmp_ids: [safehighk_max_rows * max_top_k]u32 = undefined;
+    var tmp_wts: [safehighk_max_rows * max_top_k]f32 = undefined;
+    @memcpy(tmp_ids[0..count], ids_in);
+    @memcpy(tmp_wts[0..count], wts_in);
+
+    const budgets = cfg.effectiveBudgets(is_flash);
+    var in_union: [16]u32 = @splat(0);
+    var row0_ids: [max_top_k]u32 = @splat(0);
+    var row0_use: [max_top_k]u32 = @splat(0);
+    for (0..top_k) |k| {
+        const e = tmp_ids[k];
+        row0_ids[k] = e;
+        row0_use[k] = 1;
+        if (e < n_exp) in_union[e >> 5] |= @as(u32, 1) << @intCast(e & 31);
+    }
+
+    for (1..rows) |m| {
+        const base = m * top_k;
+        const budget: u32 = budgets[m];
+        var row_used: [16]u32 = @splat(0);
+        var keep: [max_top_k]bool = @splat(false);
+        var w_orig: f32 = 0.0;
+        var w_kept: f32 = 0.0;
+        var new_added: u32 = 0;
+        var any_pruned = false;
+
+        for (0..top_k) |k| {
+            const e = tmp_ids[base + k];
+            const w = tmp_wts[base + k];
+            w_orig += w;
+            const valid = e < n_exp;
+            const dup = valid and ((row_used[e >> 5] & (@as(u32, 1) << @intCast(e & 31))) != 0);
+            const in_u = valid and !dup and ((in_union[e >> 5] & (@as(u32, 1) << @intCast(e & 31))) != 0);
+            if (in_u) {
+                keep[k] = true;
+                w_kept += w;
+                row_used[e >> 5] |= @as(u32, 1) << @intCast(e & 31);
+            } else if (valid and !dup and new_added < budget) {
+                keep[k] = true;
+                new_added += 1;
+                w_kept += w;
+                row_used[e >> 5] |= @as(u32, 1) << @intCast(e & 31);
+            } else {
+                keep[k] = false;
+                any_pruned = true;
+            }
+        }
+
+        for (0..top_k) |k| {
+            if (!keep[k]) continue;
+            const e = tmp_ids[base + k];
+            if (e < n_exp) in_union[e >> 5] |= @as(u32, 1) << @intCast(e & 31);
+            for (0..top_k) |r| {
+                if (row0_ids[r] == e) {
+                    row0_use[r] += 1;
+                    break;
+                }
+            }
+        }
+
+        if (any_pruned) {
+            const renorm: f32 = if (w_kept > 0.0) w_orig / w_kept else 0.0;
+            for (0..top_k) |k| {
+                if (keep[k]) {
+                    tmp_wts[base + k] *= renorm;
+                } else {
+                    var best_r: usize = top_k;
+                    var best_use: u32 = std.math.maxInt(u32);
+                    for (0..top_k) |r| {
+                        const cand = row0_ids[r];
+                        if (cand < n_exp and ((row_used[cand >> 5] & (@as(u32, 1) << @intCast(cand & 31))) == 0)) {
+                            if (row0_use[r] < best_use) {
+                                best_use = row0_use[r];
+                                best_r = r;
+                            }
+                        }
+                    }
+                    if (best_r < top_k) {
+                        const cand = row0_ids[best_r];
+                        tmp_ids[base + k] = cand;
+                        row_used[cand >> 5] |= @as(u32, 1) << @intCast(cand & 31);
+                        row0_use[best_r] += 1;
+                    }
+                    tmp_wts[base + k] = 0.0;
+                }
+            }
+        }
+    }
+
+    @memcpy(ids_out, tmp_ids[0..count]);
+    @memcpy(wts_out, tmp_wts[0..count]);
+}
+
+/// Applies `sushi_m5_safehighk` on GPU (1 simdgroup, zero host syncs) to `[T, top_k]` routes.
+pub fn applySafeHighK(routes: [2]A, n_exp: c_int, sh_cfg: SafeHighKConfig, is_flash: bool) ![2]A {
+    const id_dims = api.getShape(routes[0]);
+    const wt_dims = api.getShape(routes[1]);
+    if (id_dims.len != 2 or !std.mem.eql(c_int, id_dims, wt_dims) or
+        api.dtype(routes[0]) != .uint32 or api.dtype(routes[1]) != .float32)
+        return error.TensorShape;
+    const t = id_dims[0];
+    const topk = id_dims[1];
+    if (t <= 0 or topk <= 0 or n_exp <= 0 or n_exp > max_experts or topk > @as(c_int, @intCast(max_top_k)) or topk > n_exp)
+        return error.TensorShape;
+    const packed_b = sh_cfg.packBudgets(is_flash);
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, 1, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(&.{ t, topk }, .uint32);
+    try cfg.addOutput(&.{ t, topk }, .float32);
+    try cfg.addTemplate("NUM_EXPERTS", .{ .int = n_exp });
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("B_PACK0", .{ .int = packed_b[0] });
+    try cfg.addTemplate("B_PACK1", .{ .int = packed_b[1] });
+    try cfg.addTemplate("B_PACK2", .{ .int = packed_b[2] });
+    try cfg.addTemplate("B_PACK3", .{ .int = packed_b[3] });
+    return api.launch2(try mlp.kernel(@import("metallib.zig").safehighk), &.{ routes[0], routes[1] }, &cfg);
+}
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
@@ -59,6 +323,8 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
         return error.TensorShape;
     try mlp.check(bias, .float32, &.{n_exp});
+    const sh_cfg = safeHighKConfig();
+    const use_sh = sh_cfg.shouldApply(@intCast(dims[0]), opts.top_k, @intCast(n_exp));
     const topk: c_int = @intCast(opts.top_k);
     var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ dims[0], topk }, .uint32);
@@ -69,7 +335,11 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
     const rep = rep_stage.enter(.router);
     defer rep.end();
-    return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
+    const raw = try api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
+    if (!use_sh) return raw;
+    defer api.free(raw[0]);
+    defer api.free(raw[1]);
+    return applySafeHighK(raw, n_exp, sh_cfg, inferIsFlash(opts, 0));
 }
 
 fn expertConfig(grid_x: c_int, tiles: c_int, group_x: c_int, pairs: c_int, n: c_int, topk: c_int, clamp_scale: f32, up: bool) !api.KernelConfig {
@@ -256,8 +526,12 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     if (!gateRouterFits(t, n_exp)) {
         const logits = try gateLogits(shortcut, gate);
         defer api.free(logits);
-        return router(logits, bias, opts);
+        var r_opts = opts;
+        if (r_opts.model_dim == 0) r_opts.model_dim = @intCast(dims[1]);
+        return router(logits, bias, r_opts);
     }
+    const sh_cfg = safeHighKConfig();
+    const use_sh = sh_cfg.shouldApply(@intCast(t), opts.top_k, @intCast(n_exp));
     const topk: c_int = @intCast(opts.top_k);
     const e_per_tg: c_int = if (n_exp >= 256) 2 else 1;
     const group: c_int = @as(c_int, @min(t, 4)) * 32;
@@ -276,7 +550,10 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     var outs: [3]A = undefined;
     try api.launchCounted(try mlp.kernel(specs[8]), &.{ shortcut, gate, bias }, &cfg, &outs);
     api.free(outs[2]);
-    return .{ outs[0], outs[1] };
+    if (!use_sh) return .{ outs[0], outs[1] };
+    defer api.free(outs[0]);
+    defer api.free(outs[1]);
+    return applySafeHighK(.{ outs[0], outs[1] }, n_exp, sh_cfg, inferIsFlash(opts, @intCast(dims[1])));
 }
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
@@ -1215,4 +1492,315 @@ test "mistral5 wide gate handles independent BF16 offsets and strided rows on fa
     const y = try gateLogits(view, view);
     defer api.free(y);
     for (try api.data(f32, y)) |v| try std.testing.expectEqual(@as(f32, 64), v);
+}
+
+test "mistral5 SafeHighK env parsing, preset selection, and budget packing" {
+    // Off / default / invalid values.
+    for ([_]?[]const u8{ null, "", "   ", "0", "false", "FALSE", "off", "OFF", "abc", "7", "10,", ",4,3", "10,-1,2", "10,x" }) |raw| {
+        const cfg = SafeHighKConfig.parse(raw);
+        try std.testing.expectEqual(SafeHighKConfig.Mode.off, cfg.mode);
+        try std.testing.expect(!cfg.isEnabled());
+        try std.testing.expect(!cfg.shouldApply(4, 10, 512));
+    }
+
+    // Auto / 1 / true / on.
+    for ([_][]const u8{ "1", "true", "TRUE", "on", "ON", "auto", " AUTO " }) |raw| {
+        const cfg = SafeHighKConfig.parse(raw);
+        try std.testing.expectEqual(SafeHighKConfig.Mode.auto, cfg.mode);
+        try std.testing.expect(cfg.isEnabled());
+        try std.testing.expectEqualSlices(u8, &SafeHighKConfig.nano_budgets, &cfg.effectiveBudgets(false));
+        try std.testing.expectEqualSlices(u8, &SafeHighKConfig.flash_budgets, &cfg.effectiveBudgets(true));
+        try std.testing.expect(!cfg.shouldApply(1, 10, 512));
+        try std.testing.expect(cfg.shouldApply(2, 10, 512));
+        try std.testing.expect(cfg.shouldApply(16, 10, 512));
+        try std.testing.expect(!cfg.shouldApply(17, 10, 512));
+    }
+
+    // Explicit Nano and Flash presets.
+    const nano = SafeHighKConfig.parse("nano");
+    try std.testing.expectEqual(SafeHighKConfig.Mode.nano, nano.mode);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 }, &nano.effectiveBudgets(true));
+    const flash = SafeHighKConfig.parse("FLASH");
+    try std.testing.expectEqual(SafeHighKConfig.Mode.flash, flash.mode);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, &flash.effectiveBudgets(false));
+
+    // Custom schedules repeat the trailing entry and clamp to max_top_k.
+    const custom = SafeHighKConfig.parse(" 10, 4, 3, 2 ");
+    try std.testing.expectEqual(SafeHighKConfig.Mode.custom, custom.mode);
+    try std.testing.expectEqualSlices(u8, &SafeHighKConfig.nano_budgets, &custom.effectiveBudgets(true));
+    const custom_zero = SafeHighKConfig.parse("10, 20, 0");
+    try std.testing.expectEqualSlices(u8, &.{ 10, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &custom_zero.effectiveBudgets(false));
+
+    // Dimension-based preset detection (dim <= 4096 => Nano, dim > 4096 => Flash).
+    try std.testing.expect(!inferIsFlash(.{ .model_dim = 3072, .bias_on_score = false }, 0));
+    try std.testing.expect(!inferIsFlash(.{ .model_dim = 4096, .bias_on_score = false }, 0));
+    try std.testing.expect(inferIsFlash(.{ .model_dim = 4097, .bias_on_score = true }, 0));
+    try std.testing.expect(inferIsFlash(.{ .model_dim = 5632, .bias_on_score = true }, 0));
+    try std.testing.expect(!inferIsFlash(.{ .model_dim = 0, .bias_on_score = false }, 3072));
+    try std.testing.expect(inferIsFlash(.{ .model_dim = 0, .bias_on_score = true }, 5632));
+    try std.testing.expect(!inferIsFlash(.{ .model_dim = 0, .bias_on_score = true }, 0));
+    try std.testing.expect(inferIsFlash(.{ .model_dim = 0, .bias_on_score = false }, 0));
+
+    // Packed budget words unpack identically to effectiveBudgets[1..16].
+    for ([_]struct { cfg: SafeHighKConfig, is_flash: bool }{
+        .{ .cfg = nano, .is_flash = false },
+        .{ .cfg = flash, .is_flash = true },
+        .{ .cfg = custom_zero, .is_flash = false },
+    }) |tc| {
+        const want = tc.cfg.effectiveBudgets(tc.is_flash);
+        const pk = tc.cfg.packBudgets(tc.is_flash);
+        const pku = [4]u32{ @bitCast(pk[0]), @bitCast(pk[1]), @bitCast(pk[2]), @bitCast(pk[3]) };
+        for (1..safehighk_max_rows) |m| {
+            const idx = m - 1;
+            const shift: u5 = @intCast((idx & 3) * 8);
+            const got: u8 = @intCast((pku[idx >> 2] >> shift) & 0xff);
+            try std.testing.expectEqual(want[m], got);
+        }
+    }
+}
+
+test "mistral5 SafeHighK CPU reference preserves row 0, grants free union reuse, bounds new experts, and renormalizes" {
+    const top_k: usize = 10;
+    const n_exp: usize = 512;
+
+    // Crafted 4-row test (Nano preset: 10, 4, 3, 2):
+    // Row 0 (anchor): experts 0..9.
+    // Row 1: 6 reused from row 0 (0..5) + 4 new (10..13) => all 10 kept (0 pruned, bit-exact weights!).
+    // Row 2: 2 reused from row 0 (0,1) + 2 reused from row 1's new experts (10,11) + 6 new (20..25)
+    //        => keeps 4 reused + 3 new (20,21,22) = 7 kept, prunes 3 (23,24,25), fills from unused row 0 with w=0.
+    // Row 3: 1 reused from row 2's new (20) + 9 new (30..38)
+    //        => keeps 1 reused + 2 new (30,31) = 3 kept, prunes 7 (32..38), fills from unused row 0 with w=0.
+    const ids_in = [4 * top_k]u32{
+        0,  1,  2,  3,  4,  5,  6,  7,  8,  9,
+        10, 0,  11, 1,  12, 2,  13, 3,  4,  5,
+        20, 0,  21, 10, 22, 1,  23, 11, 24, 25,
+        30, 31, 32, 20, 33, 34, 35, 36, 37, 38,
+    };
+    var wts_in: [4 * top_k]f32 = undefined;
+    for (0..4) |m| {
+        var sum: f32 = 0;
+        for (0..top_k) |k| {
+            wts_in[m * top_k + k] = @as(f32, @floatFromInt(10 - k)) + @as(f32, @floatFromInt(m)) * 0.25;
+            sum += wts_in[m * top_k + k];
+        }
+        for (0..top_k) |k| wts_in[m * top_k + k] = wts_in[m * top_k + k] / sum * 3.16;
+    }
+
+    const nano = SafeHighKConfig.parse("nano");
+    var ids_out: [4 * top_k]u32 = undefined;
+    var wts_out: [4 * top_k]f32 = undefined;
+    safeHighKCpu(nano, false, 4, top_k, n_exp, &ids_in, &wts_in, &ids_out, &wts_out);
+
+    // Row 0 is bit-for-bit untouched.
+    try std.testing.expectEqualSlices(u32, ids_in[0..top_k], ids_out[0..top_k]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wts_in[0..top_k]), std.mem.sliceAsBytes(wts_out[0..top_k]));
+
+    // Row 1 kept all 10 (6 reused + 4 new <= budget 4): bit-for-bit untouched.
+    try std.testing.expectEqualSlices(u32, ids_in[top_k .. 2 * top_k], ids_out[top_k .. 2 * top_k]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wts_in[top_k .. 2 * top_k]), std.mem.sliceAsBytes(wts_out[top_k .. 2 * top_k]));
+
+    // Row 2 kept slots {0,1,2,3,4,5,7} = {20,0,21,10,22,1,11} and pruned slots {6,8,9} = {23,24,25}.
+    for ([_]usize{ 0, 1, 2, 3, 4, 5, 7 }) |k| {
+        try std.testing.expectEqual(ids_in[2 * top_k + k], ids_out[2 * top_k + k]);
+        try std.testing.expect(wts_out[2 * top_k + k] > 0.0);
+    }
+    for ([_]usize{ 6, 8, 9 }) |k| {
+        try std.testing.expect(ids_out[2 * top_k + k] < 10); // filled from row 0
+        try std.testing.expectEqual(@as(f32, 0.0), wts_out[2 * top_k + k]);
+    }
+
+    // Row 3 kept slots {0,1,3} = {30,31,20} and pruned the remaining 7 slots.
+    for ([_]usize{ 0, 1, 3 }) |k| {
+        try std.testing.expectEqual(ids_in[3 * top_k + k], ids_out[3 * top_k + k]);
+        try std.testing.expect(wts_out[3 * top_k + k] > 0.0);
+    }
+    for ([_]usize{ 2, 4, 5, 6, 7, 8, 9 }) |k| {
+        try std.testing.expect(ids_out[3 * top_k + k] < 10); // filled from row 0
+        try std.testing.expectEqual(@as(f32, 0.0), wts_out[3 * top_k + k]);
+    }
+
+    // Every row has 10 strictly distinct valid IDs and preserves its original weight sum (3.16).
+    for (0..4) |m| {
+        var seen: [n_exp]bool = @splat(false);
+        var w_sum: f32 = 0.0;
+        for (0..top_k) |k| {
+            const e = ids_out[m * top_k + k];
+            try std.testing.expect(e < n_exp);
+            try std.testing.expect(!seen[e]);
+            seen[e] = true;
+            w_sum += wts_out[m * top_k + k];
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, 3.16), w_sum, 1e-5);
+    }
+
+    // Total unique experts across all 4 rows = 10 (row0) + 4 (row1) + 3 (row2) + 2 (row3) = 19.
+    var all_seen: [n_exp]bool = @splat(false);
+    var total_unique: usize = 0;
+    for (ids_out) |e| {
+        if (!all_seen[e]) {
+            all_seen[e] = true;
+            total_unique += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 19), total_unique);
+}
+
+test "mistral5 SafeHighK CPU randomized stress across Nano, Flash, zero-budget, and boundary T" {
+    const top_k: usize = 10;
+    const n_exp: usize = 512;
+    var prng = std.Random.DefaultPrng.init(0x5afe_4194);
+    const rng = prng.random();
+
+    const configs = [_]struct { cfg: SafeHighKConfig, is_flash: bool }{
+        .{ .cfg = SafeHighKConfig.parse("nano"), .is_flash = false },
+        .{ .cfg = SafeHighKConfig.parse("flash"), .is_flash = true },
+        .{ .cfg = SafeHighKConfig.parse("1"), .is_flash = false },
+        .{ .cfg = SafeHighKConfig.parse("1"), .is_flash = true },
+        .{ .cfg = SafeHighKConfig.parse("10,2,0,1"), .is_flash = false },
+    };
+
+    for (configs) |tc| {
+        const budgets = tc.cfg.effectiveBudgets(tc.is_flash);
+        for ([_]usize{ 1, 2, 4, 8, 12, 16, 17 }) |t| {
+            var ids_in: [17 * top_k]u32 = undefined;
+            var wts_in: [17 * top_k]f32 = undefined;
+            for (0..t) |m| {
+                var picked: [n_exp]bool = @splat(false);
+                var w_sum: f32 = 0.0;
+                for (0..top_k) |k| {
+                    var e = rng.uintLessThan(u32, @intCast(n_exp));
+                    while (picked[e]) e = (e + 1) % @as(u32, @intCast(n_exp));
+                    picked[e] = true;
+                    ids_in[m * top_k + k] = e;
+                    const w = 0.05 + rng.float(f32);
+                    wts_in[m * top_k + k] = w;
+                    w_sum += w;
+                }
+                for (0..top_k) |k| wts_in[m * top_k + k] = wts_in[m * top_k + k] / w_sum * 3.16;
+            }
+
+            const n = t * top_k;
+            var ids_out: [17 * top_k]u32 = undefined;
+            var wts_out: [17 * top_k]f32 = undefined;
+            safeHighKCpu(tc.cfg, tc.is_flash, t, top_k, n_exp, ids_in[0..n], wts_in[0..n], ids_out[0..n], wts_out[0..n]);
+
+            // T == 1 and T == 17 are completely untouched.
+            if (t == 1 or t == 17) {
+                try std.testing.expectEqualSlices(u32, ids_in[0..n], ids_out[0..n]);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wts_in[0..n]), std.mem.sliceAsBytes(wts_out[0..n]));
+                continue;
+            }
+
+            // Row 0 untouched.
+            try std.testing.expectEqualSlices(u32, ids_in[0..top_k], ids_out[0..top_k]);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wts_in[0..top_k]), std.mem.sliceAsBytes(wts_out[0..top_k]));
+
+            var cum_union: [n_exp]bool = @splat(false);
+            for (ids_out[0..top_k]) |e| cum_union[e] = true;
+
+            for (1..t) |m| {
+                var row_seen: [n_exp]bool = @splat(false);
+                var new_in_row: usize = 0;
+                var w_sum: f32 = 0.0;
+                var kept_nonzero: usize = 0;
+                for (0..top_k) |k| {
+                    const e = ids_out[m * top_k + k];
+                    const w = wts_out[m * top_k + k];
+                    try std.testing.expect(e < n_exp);
+                    try std.testing.expect(!row_seen[e]);
+                    try std.testing.expect(std.math.isFinite(w) and w >= 0.0);
+                    row_seen[e] = true;
+                    w_sum += w;
+                    if (!cum_union[e]) {
+                        try std.testing.expect(w > 0.0); // pruned slots must never introduce new experts
+                        new_in_row += 1;
+                    }
+                    if (w > 0.0) kept_nonzero += 1;
+                }
+                try std.testing.expect(new_in_row <= budgets[m]);
+                if (kept_nonzero > 0) try std.testing.expectApproxEqAbs(@as(f32, 3.16), w_sum, 1e-5);
+                for (ids_out[m * top_k ..][0..top_k]) |e| cum_union[e] = true;
+            }
+        }
+    }
+
+    // All-zero weight rows and zero-budget disjoint rows must produce finite 0.0 weights and distinct valid IDs.
+    var zero_ids_in: [2 * top_k]u32 = undefined;
+    for (0..top_k) |k| {
+        zero_ids_in[k] = @intCast(k);
+        zero_ids_in[top_k + k] = @intCast(100 + k);
+    }
+    const zero_wts_in: [2 * top_k]f32 = @splat(0.0);
+    var zero_ids_out: [2 * top_k]u32 = undefined;
+    var zero_wts_out: [2 * top_k]f32 = undefined;
+    safeHighKCpu(SafeHighKConfig.parse("10,0"), false, 2, top_k, n_exp, &zero_ids_in, &zero_wts_in, &zero_ids_out, &zero_wts_out);
+    for (zero_wts_out) |w| try std.testing.expectEqual(@as(f32, 0.0), w);
+    var seen_z: [n_exp]bool = @splat(false);
+    for (zero_ids_out[top_k..]) |e| {
+        try std.testing.expect(e < top_k);
+        try std.testing.expect(!seen_z[e]);
+        seen_z[e] = true;
+    }
+}
+
+test "mistral5 SafeHighK GPU kernel matches CPU reference for Nano, Flash, and custom schedules" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const top_k: usize = 10;
+    const n_exp: usize = 512;
+    var prng = std.Random.DefaultPrng.init(0x5afe_600d);
+    const rng = prng.random();
+
+    for ([_]usize{ 2, 5, 8, 12, 16 }) |t| {
+        var ids_in: [16 * top_k]u32 = undefined;
+        var wts_in: [16 * top_k]f32 = undefined;
+        for (0..t) |m| {
+            var picked: [n_exp]bool = @splat(false);
+            var w_sum: f32 = 0.0;
+            for (0..top_k) |k| {
+                var e = rng.uintLessThan(u32, @intCast(n_exp));
+                while (picked[e]) e = (e + 1) % @as(u32, @intCast(n_exp));
+                picked[e] = true;
+                ids_in[m * top_k + k] = e;
+                const w = 0.05 + rng.float(f32);
+                wts_in[m * top_k + k] = w;
+                w_sum += w;
+            }
+            for (0..top_k) |k| wts_in[m * top_k + k] = wts_in[m * top_k + k] / w_sum * 3.16;
+        }
+        const n = t * top_k;
+        const ids_a = try api.newData(&ids_in, &.{ @intCast(t), @intCast(top_k) }, .uint32);
+        defer api.free(ids_a);
+        const wts_a = try api.newData(&wts_in, &.{ @intCast(t), @intCast(top_k) }, .float32);
+        defer api.free(wts_a);
+
+        const cases = [_]struct { cfg: SafeHighKConfig, is_flash: bool }{
+            .{ .cfg = SafeHighKConfig.parse("nano"), .is_flash = false },
+            .{ .cfg = SafeHighKConfig.parse("flash"), .is_flash = true },
+            .{ .cfg = SafeHighKConfig.parse("10,2,0,1"), .is_flash = false },
+        };
+        for (cases) |tc| {
+            var want_ids: [16 * top_k]u32 = undefined;
+            var want_wts: [16 * top_k]f32 = undefined;
+            safeHighKCpu(tc.cfg, tc.is_flash, t, top_k, n_exp, ids_in[0..n], wts_in[0..n], want_ids[0..n], want_wts[0..n]);
+
+            const got = try applySafeHighK(.{ ids_a, wts_a }, @intCast(n_exp), tc.cfg, tc.is_flash);
+            defer api.free(got[0]);
+            defer api.free(got[1]);
+            try std.testing.expectEqualSlices(u32, want_ids[0..n], try api.data(u32, got[0]));
+            const got_wts = try api.data(f32, got[1]);
+            for (want_wts[0..n], got_wts) |w_ref, w_act| {
+                if (w_ref == 0.0) {
+                    try std.testing.expectEqual(@as(f32, 0.0), w_act);
+                } else {
+                    try std.testing.expectApproxEqAbs(w_ref, w_act, 1e-6);
+                }
+            }
+        }
+    }
 }

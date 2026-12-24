@@ -375,6 +375,7 @@ fn warmMoeAndGdpPipelines(
                 .routed_scale = c.moe.routed_scale,
                 .top_k = c.moe.top_k,
                 .clamp_scale = c.clamp_scale,
+                .model_dim = c.dim,
             };
             const sc2 = try api.zeros(&.{ 2, 4 }, .bfloat16);
             defer api.free(sc2);

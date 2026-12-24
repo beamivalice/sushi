@@ -750,6 +750,7 @@ fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: 
         .routed_scale = c.moe.routed_scale,
         .top_k = c.moe.top_k,
         .clamp_scale = c.clamp_scale,
+        .model_dim = c.dim,
     };
     const t_rows = api.getShape(shortcut)[0];
     const n_exp = api.getShape(w.gate.weight)[0];

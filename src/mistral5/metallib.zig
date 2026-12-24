@@ -22,7 +22,7 @@ const modules = .{
 pub const specs: []const KernelSpec = blk: {
     var out: []const KernelSpec = &.{};
     for (modules) |mod| out = out ++ mod.specs[0..];
-    break :blk out ++ &[_]KernelSpec{ head, head_rows };
+    break :blk out ++ &[_]KernelSpec{ head, head_rows, safehighk };
 };
 
 /// Preserve FP32 logits without widening the entire BF16 vocabulary table.
@@ -55,8 +55,137 @@ pub const head_rows: KernelSpec = .{
     .source = msl.mlp.linear_rows_f32_source,
 };
 
-test "mistral5 metallib catalog resolves all 87 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 87), specs.len);
+/// Opt-in SafeHighK asymmetric draft MoE routing (`SUSHI_M5_SAFEHIGHK`):
+/// keeps anchor row 0 bit-for-bit native top-k, bounds new unique experts per draft row `m >= 1`
+/// while granting free reuse of experts already in the cumulative union, renormalizes kept weights
+/// per draft row to preserve original row weight sum, and fills pruned slots with load-balanced
+/// unused row-0 experts at weight `0.0f` (distinct valid IDs in `0..NUM_EXPERTS-1`, zero new experts).
+pub const safehighk: KernelSpec = .{
+    .name = "sushi_m5_safehighk",
+    .inputs = &.{ msl.input("ids", .uint32), msl.input("weights", .float32) },
+    .outputs = &.{ msl.output("ids_out", .uint32), msl.output("weights_out", .float32) },
+    .params = &.{
+        .{ .name = "NUM_EXPERTS", .kind = .fc_int },
+        .{ .name = "TOPK", .kind = .fc_int },
+        .{ .name = "B_PACK0", .kind = .fc_int, .default_int = 0 },
+        .{ .name = "B_PACK1", .kind = .fc_int, .default_int = 0 },
+        .{ .name = "B_PACK2", .kind = .fc_int, .default_int = 0 },
+        .{ .name = "B_PACK3", .kind = .fc_int, .default_int = 0 },
+    },
+    .source =
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint T = uint(ids_shape[0]);
+    \\const uint topk = uint(TOPK);
+    \\const uint n_exp = uint(NUM_EXPERTS);
+    \\const uint count = T * topk;
+    \\if (T < 2u || T > 16u || topk == 0u || topk > 16u || n_exp == 0u || n_exp > 512u || topk > n_exp) {
+    \\    for (uint i = lane; i < count; i += 32u) {
+    \\        ids_out[i] = ids[i];
+    \\        weights_out[i] = weights[i];
+    \\    }
+    \\    return;
+    \\}
+    \\const uint b_pack[4] = { uint(B_PACK0), uint(B_PACK1), uint(B_PACK2), uint(B_PACK3) };
+    \\threadgroup uint tg_ids[256];
+    \\threadgroup float tg_wts[256];
+    \\for (uint i = lane; i < count; i += 32u) {
+    \\    tg_ids[i] = ids[i];
+    \\    tg_wts[i] = weights[i];
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (lane == 0u) {
+    \\    uint in_union[16];
+    \\    for (uint w = 0u; w < 16u; ++w) in_union[w] = 0u;
+    \\    uint row0_ids[16];
+    \\    uint row0_use[16];
+    \\    for (uint k = 0u; k < topk; ++k) {
+    \\        const uint e = tg_ids[k];
+    \\        row0_ids[k] = e;
+    \\        row0_use[k] = 1u;
+    \\        if (e < n_exp) in_union[e >> 5u] |= (1u << (e & 31u));
+    \\    }
+    \\    for (uint m = 1u; m < T; ++m) {
+    \\        const uint base = m * topk;
+    \\        const uint idx = m - 1u;
+    \\        const uint budget = (b_pack[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xffu;
+    \\        uint row_used[16];
+    \\        for (uint w = 0u; w < 16u; ++w) row_used[w] = 0u;
+    \\        bool keep[16];
+    \\        float w_orig = 0.0f;
+    \\        float w_kept = 0.0f;
+    \\        uint new_added = 0u;
+    \\        bool any_pruned = false;
+    \\        for (uint k = 0u; k < topk; ++k) {
+    \\            const uint e = tg_ids[base + k];
+    \\            const float w = tg_wts[base + k];
+    \\            w_orig += w;
+    \\            const bool valid = (e < n_exp);
+    \\            const bool dup = valid && ((row_used[e >> 5u] & (1u << (e & 31u))) != 0u);
+    \\            const bool in_u = valid && !dup && ((in_union[e >> 5u] & (1u << (e & 31u))) != 0u);
+    \\            if (in_u) {
+    \\                keep[k] = true;
+    \\                w_kept += w;
+    \\                row_used[e >> 5u] |= (1u << (e & 31u));
+    \\            } else if (valid && !dup && new_added < budget) {
+    \\                keep[k] = true;
+    \\                new_added += 1u;
+    \\                w_kept += w;
+    \\                row_used[e >> 5u] |= (1u << (e & 31u));
+    \\            } else {
+    \\                keep[k] = false;
+    \\                any_pruned = true;
+    \\            }
+    \\        }
+    \\        for (uint k = 0u; k < topk; ++k) {
+    \\            if (!keep[k]) continue;
+    \\            const uint e = tg_ids[base + k];
+    \\            if (e < n_exp) in_union[e >> 5u] |= (1u << (e & 31u));
+    \\            for (uint r = 0u; r < topk; ++r) {
+    \\                if (row0_ids[r] == e) {
+    \\                    row0_use[r] += 1u;
+    \\                    break;
+    \\                }
+    \\            }
+    \\        }
+    \\        if (any_pruned) {
+    \\            const float renorm = (w_kept > 0.0f) ? (w_orig / w_kept) : 0.0f;
+    \\            for (uint k = 0u; k < topk; ++k) {
+    \\                if (keep[k]) {
+    \\                    tg_wts[base + k] = tg_wts[base + k] * renorm;
+    \\                } else {
+    \\                    uint best_r = topk;
+    \\                    uint best_use = 0xffffffffu;
+    \\                    for (uint r = 0u; r < topk; ++r) {
+    \\                        const uint cand = row0_ids[r];
+    \\                        if (cand < n_exp && ((row_used[cand >> 5u] & (1u << (cand & 31u))) == 0u)) {
+    \\                            if (row0_use[r] < best_use) {
+    \\                                best_use = row0_use[r];
+    \\                                best_r = r;
+    \\                            }
+    \\                        }
+    \\                    }
+    \\                    if (best_r < topk) {
+    \\                        const uint cand = row0_ids[best_r];
+    \\                        tg_ids[base + k] = cand;
+    \\                        row_used[cand >> 5u] |= (1u << (cand & 31u));
+    \\                        row0_use[best_r] += 1u;
+    \\                    }
+    \\                    tg_wts[base + k] = 0.0f;
+    \\                }
+    \\            }
+    \\        }
+    \\    }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (uint i = lane; i < count; i += 32u) {
+    \\    ids_out[i] = tg_ids[i];
+    \\    weights_out[i] = tg_wts[i];
+    \\}
+    ,
+};
+
+test "mistral5 metallib catalog resolves all 88 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 88), specs.len);
     const Checker = struct {
         alloc: std.mem.Allocator,
         seen: *std.StringHashMapUnmanaged(void),
