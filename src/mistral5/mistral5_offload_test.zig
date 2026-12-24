@@ -1691,7 +1691,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         hc.commit_end_note = mtp_plan.EndPoint.taken.label();
         try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
         hc.flushPendingDisk(s);
-        if (hc.disk.?.writer) |w| w.fence(null);
+        if (hc.disk.?.writer) |w| w.drain();
 
         const turn2 = try decodeEndTestLookup(&hc, tokens[0..660], s);
         try t.expectEqual(decode_end_pos, turn2.matched);
