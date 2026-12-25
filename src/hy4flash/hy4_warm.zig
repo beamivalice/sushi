@@ -509,14 +509,17 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
                     try api.eval(out);
                 }
             }
-            const sink_dt_k: usize = @intFromBool(api.dtype(layer.attn.sinks) == .bfloat16);
-            if (!warmed_sm_hf[sink_dt_k]) {
-                warmed_sm_hf[sink_dt_k] = true;
-                var os: Ops = .{ .s = self.s };
-                defer os.deinit();
-                const sc = try os.zeros(&.{ layer.geometry.heads, 1, 32 }, .float32);
-                const p = try os.own(try hy4_chain.sinkSoftmaxCausalSingle(self.s, sc, layer.attn.sinks, 1.0, 31, 0, true));
-                try api.eval(p);
+            const sink_dt = api.dtype(layer.attn.sinks);
+            if ((sink_dt == .float32 or sink_dt == .bfloat16) and std.mem.eql(c_int, api.getShape(layer.attn.sinks), &.{layer.geometry.heads})) {
+                const sink_dt_k: usize = @intFromBool(sink_dt == .bfloat16);
+                if (!warmed_sm_hf[sink_dt_k]) {
+                    warmed_sm_hf[sink_dt_k] = true;
+                    var os: Ops = .{ .s = self.s };
+                    defer os.deinit();
+                    const sc = try os.zeros(&.{ layer.geometry.heads, 1, 32 }, .float32);
+                    const p = try os.own(try hy4_chain.sinkSoftmaxCausalSingle(self.s, sc, layer.attn.sinks, 1.0, 31, 0, true));
+                    try api.eval(p);
+                }
             }
             const h = layer.geometry.heads;
             const v = layer.geometry.v;
