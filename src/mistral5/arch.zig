@@ -103,6 +103,9 @@ pub const memory_bill = struct {
 };
 
 pub fn shipsHead(io: std.Io, a: std.mem.Allocator, dir: []const u8) bool {
+    if (@import("../checkpoint_catalog.zig").CheckpointCatalog.currentFor(dir)) |cat| {
+        return memory_bill.hasMtpTensors(cat);
+    }
     var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
     defer d.close(io);
     const raw = d.readFileAlloc(io, types.index_name, a, .limited(64 << 20)) catch return false;
@@ -617,6 +620,17 @@ test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
     try testing.expect(meta.has_vision);
     try testing.expect(meta.has_chat);
     try testing.expect(model_discovery.dirAdvertisesMtp(io, a, dir));
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pack_len = try dir.realPath(io, &path_buf);
+    try testing.expect(shipsHead(io, a, path_buf[0..pack_len]));
+
+    try tmp.dir.createDirPath(io, "m5-no-mtp");
+    var no_mtp_dir = try tmp.dir.openDir(io, "m5-no-mtp", .{});
+    defer no_mtp_dir.close(io);
+    try no_mtp_dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{\"tok_embeddings.weight\":\"consolidated-00001.safetensors\"}}" });
+    const no_mtp_len = try no_mtp_dir.realPath(io, &path_buf);
+    try testing.expect(!shipsHead(io, a, path_buf[0..no_mtp_len]));
 }
 
 test "mistral5 resident calibration capture" {
