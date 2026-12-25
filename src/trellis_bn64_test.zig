@@ -149,9 +149,16 @@ test "S4-6: Trellis LoraDownFn and FillStages callbacks use callconv(.c) and ext
     try t.expectEqual(@as(usize, 2), group_fn.param_types.len);
     try t.expectEqual(std.builtin.Type.ContainerLayout.@"extern", @typeInfo(group_fn.return_type.?).@"struct".layout);
 
-    const CabiRes = exl3.rate_groups.CallbackResult(void);
+    try t.expectEqual(exl3.rate_groups.CabiResult, exl3.rate_groups.CallbackResult(void));
+    const CabiRes = exl3.rate_groups.CabiResult;
     try CabiRes.success().unwrap();
     try @import("test_expect.zig").expectError(error.OutOfMemory, CabiRes.fail(error.OutOfMemory).unwrap());
+    const err_name = @import("err_name.zig");
+    err_name.clearLast();
+    defer err_name.clearLast();
+    const unmapped = CabiRes.fail(error.S46UnmappedTrellisCallbackError).unwrap();
+    try @import("test_expect.zig").expectError(error.EngineFailed, unmapped);
+    try t.expectEqualStrings("S46UnmappedTrellisCallbackError", err_name.last());
 }
 
 test "S4-7: bento/codecs/quantize.zig gates test overrides with build_options.test_seams, not builtin.is_test" {

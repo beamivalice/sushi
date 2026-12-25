@@ -377,8 +377,7 @@ test "hc_prefill: sigmoidTable refuses active arena miss without double-free or 
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
     const side_cache = @import("sushi_trellis").side_cache;
-    const was = mlx.engine.enabled;
-    mlx.engine.enable();
+    const was = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);

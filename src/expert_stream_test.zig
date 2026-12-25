@@ -2418,11 +2418,10 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
     defer t.allocator.free(source_file);
 
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer {
         mlx.engine.close();
-        mlx.engine.enabled = was_enabled;
+        _ = mlx.engine.setEnabled(was_enabled);
     }
     const s = mlx.engine.stream();
     const geometry: Geometry = .{
@@ -2842,9 +2841,8 @@ test "expert stream: bf16_fused cachePenalty and cachePenaltyHost score cached v
 test "expert stream: Cooler fixSpecMaps pins bf16_fused spec_pen in place only when bias is active and non-resident" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const s = mlx.engine.stream();
 
     var tmp = t.tmpDir(.{});

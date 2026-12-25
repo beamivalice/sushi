@@ -510,6 +510,7 @@ pub const rate_groups = struct {
     pub const StreamExpand = types.StreamExpand;
     pub const DecodeOpts = types.DecodeOpts;
     pub const SharedFusedOpts = types.SharedFusedOpts;
+    pub const CabiResult = types.CabiResult;
     pub const CallbackResult = types.CallbackResult;
 
     pub inline fn preparedForcePtr() *?bool {
