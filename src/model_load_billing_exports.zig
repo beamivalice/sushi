@@ -60,9 +60,10 @@ const Trunk = trunk.Trunk;
 const CheckpointCatalog = checkpoint_catalog.CheckpointCatalog;
 
 // Host-exported callbacks for the two host-owned scheduler service hooks.
-// Linked when `model_load_billing` is compiled as its own `.o` unit (`-Dunits=true`);
-// host-local / monolithic builds supply these via `server.serverServices()` or leave them null.
-const host_hooks = if (split.current == .model_load_billing) struct {
+// Linked in `-Dunits=true` non-host-tier builds where `model_load_billing` exports C-ABI symbols
+// (`model_load_billing.o` or GPU test binaries keeping `model_load_billing` local via `exportGpuTestHost`);
+// `host_tier` tests and monolithic (`-Dunits=false`) builds supply these via `server.serverServices()` or leave them null.
+const host_hooks = if (split.export_model_load_billing and !@import("build_options").host_tier) struct {
     extern fn sushi_host_note_activity() callconv(.c) void;
     extern fn sushi_host_loop_close_bound(
         alloc_ptr: *const std.mem.Allocator,

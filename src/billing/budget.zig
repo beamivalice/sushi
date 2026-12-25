@@ -1837,22 +1837,44 @@ pub fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: 
         std.fmt.bufPrint(buf, "[vision] off under expert streaming; pass --vision to load the tower (+{d:.2} GB, -{d} slots/layer)", .{ tower, lost })) catch "[vision]";
 }
 
-/// A streamed load's fit check once its plan is applied (`expertCacheFitForLoad`): returns true and populates `out` when refused, false when it fits.
-pub const FitResolver = *const fn (*const model_mod.ModelConfig, u64, *ExpertCacheRefusal) callconv(.c) bool;
+/// C-ABI refusal discriminant returned by `FitResolver` so no per-CU Zig error ID crosses `.o` units.
+pub const FitRefusalKind = enum(u8) {
+    none = 0,
+    ssd_budget_exceeds_wired_limit = 1,
+    expert_cache_does_not_fit = 2,
+};
+
+/// Error-free payload written by `FitResolver` when it returns a non-`.none` `FitRefusalKind`.
+pub const FitRefusalOut = struct {
+    refusal: bills_refusal.LoadMemoryRefusal,
+    readings: bills_machine.FitReadings,
+};
+
+/// A streamed load's fit check once its plan is applied (`expertCacheFitForLoad`): returns `.none` when it fits,
+/// or populates `out` and returns the corresponding `FitRefusalKind` when refused.
+pub const FitResolver = *const fn (*const model_mod.ModelConfig, u64, *FitRefusalOut) callconv(.c) FitRefusalKind;
 
 pub fn wrapFitResolver(comptime f: fn (*const model_mod.ModelConfig, u64) ?ExpertCacheRefusal) FitResolver {
     return struct {
-        fn call(cfg: *const model_mod.ModelConfig, resident_bytes: u64, out: *ExpertCacheRefusal) callconv(.c) bool {
-            const res = f(cfg, resident_bytes) orelse return false;
-            out.* = res;
-            return true;
+        fn call(cfg: *const model_mod.ModelConfig, resident_bytes: u64, out: *FitRefusalOut) callconv(.c) FitRefusalKind {
+            const res = f(cfg, resident_bytes) orelse return .none;
+            out.* = .{ .refusal = res.refusal, .readings = res.readings };
+            return switch (res.err) {
+                error.SsdBudgetExceedsWiredLimit => .ssd_budget_exceeds_wired_limit,
+                error.ExpertCacheDoesNotFit => .expert_cache_does_not_fit,
+            };
         }
     }.call;
 }
 
 pub fn callFitResolver(resolve: FitResolver, cfg: *const model_mod.ModelConfig, resident_bytes: u64) ?ExpertCacheRefusal {
-    var out: ExpertCacheRefusal = undefined;
-    return if (resolve(cfg, resident_bytes, &out)) out else null;
+    var out: FitRefusalOut = undefined;
+    const err: error{ SsdBudgetExceedsWiredLimit, ExpertCacheDoesNotFit } = switch (resolve(cfg, resident_bytes, &out)) {
+        .none => return null,
+        .ssd_budget_exceeds_wired_limit => error.SsdBudgetExceedsWiredLimit,
+        .expert_cache_does_not_fit => error.ExpertCacheDoesNotFit,
+    };
+    return .{ .err = err, .refusal = out.refusal, .readings = out.readings };
 }
 
 /// `Plan` gives the config a load at a budget applies and its resident bytes (`planAt`), and the `beside` and `mtp_on`

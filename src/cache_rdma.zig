@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
 const transfer = @import("cache_transfer.zig");
 const has_real_rdma = builtin.os.tag == .macos;
 pub const protocol_id = "uc_ring_v1";
@@ -231,7 +232,7 @@ const Stop = std.atomic.Value(c_int);
 const Role = enum { sender, receiver };
 
 fn nowMs(io: *const std.Io) callconv(.c) i64 {
-    return std.Io.Clock.awake.now(io.*).toMilliseconds();
+    return std.Io.Clock.awake.now(io_util.local(io.*)).toMilliseconds();
 }
 
 const Link = struct {

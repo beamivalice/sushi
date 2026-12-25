@@ -4,6 +4,7 @@
 //! server hands `handle` a parsed request and the callbacks form or tear down the TP group.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const err_name = @import("err_name.zig");
 
@@ -458,11 +459,11 @@ const Stall = struct {
 };
 
 fn monotonicMs(io: *const std.Io) callconv(.c) i64 {
-    return std.Io.Timestamp.now(io.*, .awake).toMilliseconds();
+    return std.Io.Timestamp.now(io_util.local(io.*), .awake).toMilliseconds();
 }
 
 fn wallMs(io: *const std.Io) callconv(.c) i64 {
-    return std.Io.Timestamp.now(io.*, .real).toMilliseconds();
+    return std.Io.Timestamp.now(io_util.local(io.*), .real).toMilliseconds();
 }
 
 pub const InternalModeController = struct {
@@ -488,12 +489,16 @@ pub const InternalModeController = struct {
         return self.now_fn_c(&io);
     }
 
+    fn localIo(self: *const InternalModeController) std.Io {
+        return io_util.local(self.io);
+    }
+
     fn lock(self: *InternalModeController) void {
-        self.mu.lockUncancelable(self.io);
+        self.mu.lockUncancelable(self.localIo());
     }
 
     fn unlock(self: *InternalModeController) void {
-        self.mu.unlock(self.io);
+        self.mu.unlock(self.localIo());
     }
 
     fn inFlightLocked(self: *InternalModeController) u32 {
@@ -581,7 +586,7 @@ pub const InternalModeController = struct {
             if (!draining) return false;
             if (idle) return true;
             if (monotonicMs(&self.io) >= deadline) return false;
-            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+            std.Io.sleep(self.localIo(), .fromMilliseconds(1), .awake) catch {};
         }
     }
 
@@ -702,7 +707,7 @@ pub const InternalModeController = struct {
             self.unlock();
             if (!starting) return true;
             if (expired) return false;
-            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+            std.Io.sleep(self.localIo(), .fromMilliseconds(1), .awake) catch {};
         }
     }
 

@@ -2561,10 +2561,11 @@ const ReconfigWork = struct {
 
     fn run(ctx: *anyopaque) callconv(.c) void {
         const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
+        const io = w.sch.localIo();
         var detached: ?kv_disk_cache.DiskTier = null;
         {
-            w.sch.registry.mutex.lockUncancelable(w.sch.io);
-            defer w.sch.registry.mutex.unlock(w.sch.io);
+            w.sch.registry.mutex.lockUncancelable(io);
+            defer w.sch.registry.mutex.unlock(io);
             if (w.entry.state == .ready and w.entry.config != null) {
                 const turn = arch_handle.turnFor(w.entry.handle, w.entry.config);
                 defer turn.end();
@@ -2574,20 +2575,21 @@ const ReconfigWork = struct {
             }
         }
         if (detached) |*d| d.deinit();
-        w.done.set(w.sch.io);
+        w.done.set(io);
     }
 
     fn cancel(ctx: *anyopaque) callconv(.c) void {
         const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
-        w.done.set(w.sch.io);
+        w.done.set(w.sch.localIo());
     }
 };
 
 fn applyModelEditsLive(sch: *scheduler.Scheduler, entry: *model_registry_mod.LoadedModel, edits: []const Edit) LiveModelApply {
     var result: LiveModelApply = .{};
+    const io = sch.localIo();
     const is_ready = blk: {
-        sch.registry.mutex.lockUncancelable(sch.io);
-        defer sch.registry.mutex.unlock(sch.io);
+        sch.registry.mutex.lockUncancelable(io);
+        defer sch.registry.mutex.unlock(io);
         break :blk entry.state == .ready and entry.config != null;
     };
     if (!is_ready) return result;
@@ -2613,7 +2615,7 @@ fn applyModelEditsLive(sch: *scheduler.Scheduler, entry: *model_registry_mod.Loa
     // 2. Dispatch remaining zero-reload / safe in-place edits onto the settled inference thread.
     var work: ReconfigWork = .{ .sch = sch, .entry = entry, .edits = remaining_buf[0..remaining_len] };
     sch.postAdmin(.{ .inference_work = .{ .ctx = &work, .run = ReconfigWork.run, .cancel = ReconfigWork.cancel } }) catch return result;
-    work.done.waitUncancelable(sch.io);
+    work.done.waitUncancelable(io);
     result.applied_count += work.applied;
     return result;
 }

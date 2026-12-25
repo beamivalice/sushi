@@ -1041,9 +1041,9 @@ const LoadBodyHold = struct {
         hold();
         return if (served) |f| f(cfg, requested, revise, idle) else requested;
     }
-    fn fit(cfg: *const model_mod.ModelConfig, bytes: u64, out: *streaming_budget.ExpertCacheRefusal) callconv(.c) bool {
+    fn fit(cfg: *const model_mod.ModelConfig, bytes: u64, out: *streaming_budget.FitRefusalOut) callconv(.c) streaming_budget.FitRefusalKind {
         hold();
-        return if (fit_served) |f| f(cfg, bytes, out) else false;
+        return if (fit_served) |f| f(cfg, bytes, out) else .none;
     }
     fn isHeld() bool {
         return held.load(.acquire);
