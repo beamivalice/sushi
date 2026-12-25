@@ -7,6 +7,7 @@ const log = @import("../log.zig");
 const api = @import("../tensor/api.zig");
 const nax_gate = @import("../nax_gate.zig");
 const Arr = api.Arr;
+const Rotary = @import("hy4_forward_types.zig").Rotary;
 const Ops = @import("../tensor_ops.zig").Ops;
 const kcfg = @import("hy4_row.zig");
 const sparse = @import("../sparse_select.zig");
@@ -28,7 +29,7 @@ var score_kernel: ?api.Kernel = null;
 
 fn scoreKernel() !api.Kernel {
     if (score_kernel) |k| return k;
-    const k = try api.createKernel("sushi_hy4_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, score_source, "", true, false);
+    const k = try api.createKernel("sushi_hy4_index_scores", &.{ "q", "keys", "w", "meta", "wsc", "thw" }, &.{"scores"}, score_source, "", true, false);
     score_kernel = k;
     return k;
 }
@@ -71,7 +72,7 @@ fn build(k: Key) !kcfg.Config {
 /// trailing `rope_dims` rotated (θ `theta`), then `Σ_h w_h · wscale · relu(q_h · k_g)` with `w` [T, heads] f32, -inf at
 /// and past each row's own group (`(p0 + t) / ratio`). The bytes of `fwd.recallAt`'s rope, key rotation and
 /// `sparse.indexScores`. The caller frees the result.
-pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims: c_int, theta: f32, wscale: f32, p0: c_int, ratio: c_int) !Arr {
+pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims: c_int, theta: f32, wscale: f32, p0: c_int, ratio: c_int, rotary: Rotary) !Arr {
     const ks = api.getShape(keys);
     const d = ks[1];
     if (heads <= 0 or heads > 32 or @rem(32, heads) != 0) return error.Hy4IndexScratch;
@@ -79,13 +80,13 @@ pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims:
     if (sm_need > 5160) return error.Hy4IndexScratch;
     const half = @divExact(rope_dims, 2);
     const cfg = try cfgs.get(.{ .t = api.getShape(q)[0], .nb = ks[0], .ih = heads, .ihd = d, .nope = d - rope_dims, .half = half, .theta_bits = kcfg.bits(theta), .kscale = kcfg.bits(@floatFromInt(ratio)) }, build);
-    const mv = [_]i32{ p0, ratio };
-    const meta = try api.newData(&mv, &.{2}, .int32);
+    const mv = [_]i32{ p0, ratio, rotary.total(), rotary.delta };
+    const meta = try api.newData(&mv, &.{mv.len}, .int32);
     defer api.free(meta);
     const sv = [_]f32{wscale};
     const wsc = try api.newData(&sv, &.{1}, .float32);
     defer api.free(wsc);
-    return api.launch1(try scoreKernel(), &.{ q, keys, w, meta, wsc }, cfg);
+    return api.launch1(try scoreKernel(), &.{ q, keys, w, meta, wsc, rotary.table orelse meta }, cfg);
 }
 
 /// `pick`: the top-k of each row's scores (`sparse.TOPK_BODY`, one threadgroup a row: the picks in ascending order,
@@ -370,9 +371,10 @@ test "hy4 index: a decode row's indexer scores with the query's and the pooled k
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    const Case = struct { h: c_int, d: c_int, rope: c_int, g: c_int, t: c_int };
+    const Case = struct { h: c_int, d: c_int, rope: c_int, g: c_int, t: c_int, image: bool = false };
     const cases = [_]Case{
         .{ .h = 16, .d = 128, .rope = 64, .g = 1024, .t = 1 },
+        .{ .h = 16, .d = 128, .rope = 64, .g = 37, .t = 3, .image = true },
         .{ .h = 16, .d = 128, .rope = 64, .g = 3750, .t = 1 },
         .{ .h = 16, .d = 128, .rope = 64, .g = 1001, .t = 3 },
         .{ .h = 4, .d = 32, .rope = 16, .g = 150, .t = 1 },
@@ -390,15 +392,24 @@ test "hy4 index: a decode row's indexer scores with the query's and the pooled k
         const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
         // At and past each row's group the scores are -inf: the last row sits in the last group.
         const p0: c_int = ratio * c.g - c.t + 1;
+        // The second pooled key starts inside this image; the queries are generated text.
+        const rotary: Rotary = if (c.image) blk: {
+            const coords = [3][8]i32{
+                .{ 0, 1, 1, 1, 1, 1, 1, 4 },
+                .{ 0, 1, 1, 1, 2, 2, 2, 4 },
+                .{ 0, 1, 2, 3, 1, 2, 3, 4 },
+            };
+            break :blk .{ .table = try o.own(try api.newData(&coords, &.{ 3, 8 }, .int32)), .delta = -3 };
+        } else .{};
         // The chain recallAt runs.
         const qv = try o.transpose(try o.reshape(q, &.{ c.t, c.h, c.d }), &.{ 1, 0, 2 });
-        const qr = try o.own(try hy4_rope.tail(es, qv, c.rope, 1e7, p0, 1, .float32));
+        const qr = try o.own(try hy4_rope.mapped(es, qv, c.rope, 1e7, p0, 1, .float32, false, rotary));
         const qt = try o.contiguous(try o.transpose(qr, &.{ 1, 0, 2 }));
-        const kr = try o.own(try hy4_rope.tail(es, try o.reshape(keys, &.{ 1, c.g, c.d }), c.rope, 1e7, 0, ratio, .float32));
+        const kr = try o.own(try hy4_rope.mapped(es, try o.reshape(keys, &.{ 1, c.g, c.d }), c.rope, 1e7, 0, ratio, .float32, false, rotary));
         const want = try o.own(try sparse.indexScores(es, qt, try o.reshape(kr, &.{ c.g, c.d }), w, scale, p0 - 1, @intCast(ratio)));
         try testing.expect(scoresApply(es, q, keys, c.h, c.rope));
         const before = api.engine.stats().dispatches;
-        const got = try o.own(try scores(es, q, keys, w, c.h, c.rope, 1e7, scale, p0, ratio));
+        const got = try o.own(try scores(es, q, keys, w, c.h, c.rope, 1e7, scale, p0, ratio, rotary));
         try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try api.evalAll(&.{ want, got });
         try testing.expectEqualSlices(u8, try f32Bytes(want), try f32Bytes(got));

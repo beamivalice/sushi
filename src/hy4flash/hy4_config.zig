@@ -467,6 +467,15 @@ fn isSparseSpelling(s: []const u8) bool {
 fn parseRope(rope: std.json.ObjectMap, kind: []const u8) Error!Rope {
     const r = try obj(rope, kind);
     if (!std.mem.eql(u8, try str(r, "rope_type"), "default")) return refuse("rope_parameters.{s}.rope_type is not default", .{kind});
+    // The fused projection and index kernels specialize the release's interleaving.
+    if (field(r, "mrope_interleaved") != null and !try reqBool(r, "mrope_interleaved")) return refuse("rope_parameters.{s}.mrope_interleaved", .{kind});
+    if (field(r, "mrope_section") != null) {
+        const sections = try list(r, "mrope_section");
+        if (sections.len != 3) return refuse("rope_parameters.{s}.mrope_section", .{kind});
+        for (sections, [_]i64{ 12, 10, 10 }) |v, want| {
+            if (v != .integer or v.integer != want) return refuse("rope_parameters.{s}.mrope_section", .{kind});
+        }
+    }
     const theta = try num(r, "rope_theta");
     const theta_f32: f32 = @floatCast(theta);
     if (!std.math.isFinite(theta) or !(theta > 0) or !std.math.isFinite(theta_f32) or !(theta_f32 > 0))

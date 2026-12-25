@@ -6,6 +6,7 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
+const Rotary = @import("hy4_forward_types.zig").Rotary;
 const kcfg = @import("hy4_row.zig");
 
 const msl = @import("msl.zig").rope;
@@ -17,7 +18,7 @@ fn getKernel() !api.Kernel {
     if (kernel) |k| return k;
     // The input is read through its strides: a view (a slice of the latent projection, a transposed query) is no copy.
     // The row count is the grid's, never a template value: a chunk of any width takes the pipeline warmed once.
-    const k = try api.createKernel("sushi_hy4_rope_tail", &.{ "x", "pos" }, &.{"out"}, source, "", false, false);
+    const k = try api.createKernel("sushi_hy4_rope_tail", &.{ "x", "pos", "thw" }, &.{"out"}, source, "", false, false);
     kernel = k;
     return k;
 }
@@ -55,27 +56,30 @@ fn build(k: Key) !kcfg.Config {
 /// `x` [A, T, D] with its trailing `rope_dims` rotated, row t at position `(pos0 + t) · step`, as `out_dt` [A, T, D]
 /// (contiguous). The caller frees the result.
 pub fn tail(s: api.Stream, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
-    const pv = [_]i32{pos0};
-    return tailWith(s, x, rope_dims, theta, &pv, step, out_dt, false, false);
+    return mapped(s, x, rope_dims, theta, pos0, step, out_dt, false, .{});
 }
 
 /// `tail` over rows laid out row-major [T, H, d] (each row's heads together), in `out_dt`.
 pub fn tailRows(s: api.Stream, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
-    const pv = [_]i32{pos0};
-    return tailWith(s, x, rope_dims, theta, &pv, step, out_dt, true, false);
+    return mapped(s, x, rope_dims, theta, pos0, step, out_dt, true, .{});
+}
+
+pub fn mapped(s: api.Stream, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype, row_major: bool, rotary: Rotary) !Arr {
+    const pv = [_]i32{ pos0, rotary.total(), rotary.delta };
+    return tailWith(s, x, rope_dims, theta, &pv, step, out_dt, row_major, false, rotary.table);
 }
 
 /// `tail` with row `t` rotated at its own `positions[t] · step`, as `out_dt` [A, T, D] (contiguous).
 pub fn tailPerRow(s: api.Stream, x: Arr, rope_dims: c_int, theta: f32, positions: []const c_int, step: c_int, out_dt: api.Dtype) !Arr {
-    return tailWith(s, x, rope_dims, theta, positions, step, out_dt, false, true);
+    return tailWith(s, x, rope_dims, theta, positions, step, out_dt, false, true, null);
 }
 
 /// `tailPerRow` laid out row-major [T, A, D], in `out_dt`.
 pub fn tailRowsPerRow(s: api.Stream, x: Arr, rope_dims: c_int, theta: f32, positions: []const c_int, step: c_int, out_dt: api.Dtype) !Arr {
-    return tailWith(s, x, rope_dims, theta, positions, step, out_dt, true, true);
+    return tailWith(s, x, rope_dims, theta, positions, step, out_dt, true, true, null);
 }
 
-fn tailWith(_: api.Stream, x: Arr, rope_dims: c_int, theta: f32, positions: []const c_int, step: c_int, out_dt: api.Dtype, row_major: bool, per_row: bool) !Arr {
+fn tailWith(_: api.Stream, x: Arr, rope_dims: c_int, theta: f32, positions: []const c_int, step: c_int, out_dt: api.Dtype, row_major: bool, per_row: bool, table: ?Arr) !Arr {
     const sh = api.getShape(x);
     if (per_row and positions.len != @as(usize, @intCast(sh[1]))) return error.Hy4RowsPositionsLen;
     const half = @divExact(rope_dims, 2);
@@ -84,7 +88,7 @@ fn tailWith(_: api.Stream, x: Arr, rope_dims: c_int, theta: f32, positions: []co
     const cfg = try cfgs.get(.{ .a = sh[0], .t = sh[1], .nope = sh[2] - rope_dims, .half = half, .in_dt = api.dtype(x), .out_dt = out_dt, .base = kcfg.bits(std.math.log2(theta)), .scale = kcfg.bits(@floatFromInt(step)), .row_major = row_major, .per_row = per_row }, build);
     const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
     defer api.free(pos);
-    return api.launch1(k, &.{ x, pos }, cfg);
+    return api.launch1(k, &.{ x, pos, table orelse pos }, cfg);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -229,5 +233,44 @@ test "hy4 rope: per-row positions match per-row single launches byte for byte (f
         try testing.expectEqualSlices(u8, try hostBytes(&o, want), try hostBytes(&o, try o.slice(got_hf, 1, ri, ri + 1)));
         const want_pe = try o.transpose(try o.slice(want, 2, 192, 256), &.{ 1, 0, 2 });
         try testing.expectEqualSlices(u8, try hostBytes(&o, want_pe), try hostBytes(&o, try o.slice(got_rm, 0, ri, ri + 1)));
+    }
+}
+
+test "hy4 M-RoPE: chunk and pooled keys select each axis by pair, decode keeps the delta" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const coords = [3][8]i32{
+        .{ 0, 1, 1, 1, 1, 1, 1, 4 },
+        .{ 0, 1, 1, 1, 2, 2, 2, 4 },
+        .{ 0, 1, 2, 3, 1, 2, 3, 4 },
+    };
+    const table = try o.own(try api.newData(&coords, &.{ 3, 8 }, .int32));
+    const x = try randomRows(&o, &.{ 1, 4, 64 }, 71);
+    for ([_]c_int{ 1, 4 }) |step| {
+        const start: c_int = if (step == 1) 5 else 0;
+        const got = try o.own(try mapped(es, x, 64, 1e7, start, step, .float32, false, .{ .table = table, .delta = -3 }));
+        try api.eval(got);
+        const values = try api.data(f32, got);
+        for (coords, 0..) |axis, a| {
+            var positions: [4]c_int = undefined;
+            for (&positions, 0..) |*p, j| {
+                const physical = (start + @as(i32, @intCast(j))) * step;
+                p.* = if (physical < 8) axis[@intCast(physical)] else physical - 3;
+            }
+            const ref = try o.own(try tailPerRow(es, x, 64, 1e7, &positions, 1, .float32));
+            try api.eval(ref);
+            const expected = try api.data(f32, ref);
+            for (values, expected, 0..) |v, w, j| {
+                const pair = j % 64 / 2;
+                if (a == (if (pair < 30) pair % 3 else 0)) try testing.expectEqual(w, v);
+            }
+        }
     }
 }

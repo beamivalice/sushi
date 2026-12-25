@@ -289,6 +289,8 @@ test "hy4.1 config: strict validation covers dense_layers, kv_lora, indexer, rop
     try expectError(error.UnsupportedHy4Config, parseEdited("\"attention_bias\": false", "\"attention_bias\": null"));
     try expectError(error.UnsupportedHy4Config, parseEdited("\"use_mla\": true", "\"use_mla\": \"true\""));
 
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"mrope_interleaved\": true", "\"mrope_interleaved\": false"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("[12, 10, 10]", "[10, 12, 10]"));
     // V3-34: special token IDs must be < vocab_size
     try expectError(error.UnsupportedHy4Config, parseEdited("\"eos_token_id\": 120025", "\"eos_token_id\": 120832"));
     try expectError(error.UnsupportedHy4Config, parseEdited("\"bos_token_id\": 120000", "\"bos_token_id\": 120832"));

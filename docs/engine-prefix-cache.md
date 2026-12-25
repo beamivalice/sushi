@@ -122,7 +122,7 @@ Both tiers resolve per model at load via `settings_resolve.resolvePrefixCache` (
   - `qwen4`: `gdn-f32-state-v1` (default) or `gdn-gate-f32-v1` (`--qwen-gdn 16`), plus `-loop-v2-t{T}-{digest}`, `-kvoff1`, `-pick`/`-cbias` when non-zero.
   - `dsv41`: includes `--drop-expert` digest, non-zero `-pick`/`-cbias`, drafter state, and kv-offload mode.
   - `mistral5`: `mistral5-gdp-dsa[-mtp][-i8gs16]-v3[-kvoff1]` + `-cbias` when non-zero.
-  - `hy4flash`: `hy41-state-v1` (`sym_i8_gs16` / BF16, zero `c_biases`) + `-cbias` when non-zero.
+  - `hy4flash`: `hy41-state-v2` (`sym_i8_gs16` / BF16, zero `c_biases`, interleaved M-RoPE). Each merged image row includes a newline column; text resumes after `max(rows, columns)` rotary positions while KV rows stay physical. Append `-cbias` when non-zero.
   - KV quant width is matched per manifest entry, not in the namespace.
 - **Media chain (`request_media.zig`, `prefix_policy.mediaShareLimit`)**: multimodal prompts key each entry by the cumulative content hash of its covered image/video spans plus first placeholder start (`MediaStamp`), allowing follow-up turns to reuse KV across earlier images. For images that still fall past the restored KV prefix (e.g. rolling-window pruning of an earlier image), each loaded `VisionEncoder` maintains a bounded host-RAM LRU embedding cache (`src/vision_emb_cache.zig`, 128 MiB–1 GiB scaled by system RAM, freed on unload) keyed by SHA-256 of the image payload + patch grid so unchanged images skip both encode-stage decode and GPU vision encoding with zero Metal wired-memory overhead.
 - **Stream discipline**: cache array ops run on `arraysStream` (Cooler engine stream when loaded on Cooler); lint `cache-gpu-stream` bans direct `gpuStream()` in `prefix_cache*.zig` and `ssm_cache.zig`.
