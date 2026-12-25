@@ -122,8 +122,8 @@ pub const fns = struct {
     pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) anyerror!bool {
         return dsv41_plan.makeGroupPipelines(m, gpa);
     }
-    pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) anyerror!bool {
-        return dsv41_plan.makeWarmPipelines(m, gpa, chunk, beside);
+    pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize, eng: ?*const expert_stream.Engine) anyerror!bool {
+        return dsv41_plan.makeWarmPipelines(m, gpa, chunk, beside, eng);
     }
     pub fn dryWarmWidePlans(m: *Model, p: *Plans, plans: []const [2]usize, eff_width: usize) anyerror!void {
         return dsv41_plan.dryWarmWidePlans(m, p, plans, eff_width);

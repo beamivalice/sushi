@@ -541,7 +541,7 @@ pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
 /// Dry-discovers served Metal pipelines for `cooler_warm` across narrow, wide, beside, and deep-context shapes.
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
     const m = dsv41_state.modelOf(xfm) orelse return false;
-    return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
+    return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside, xfm.expert_stream);
 }
 
 /// Tensor-parallel follower loop (`arch/serve.zig` `followLoop`), dispatching incoming TP commands on rank > 0.

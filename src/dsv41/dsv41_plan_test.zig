@@ -24,6 +24,26 @@ const Packed = struct {
         return openWithBudget(env_name, dspark, null);
     }
 
+    fn openStreamed(env_name: [:0]const u8, dspark: bool) !Packed {
+        const raw = std.c.getenv(env_name) orelse return error.SkipZigTest;
+        const dir = std.mem.span(raw);
+        var loaded: contract.Load = undefined;
+        try loaded.prepare(dsv41_contract, dir, true);
+        loaded.config.stream_mtp_head = dspark;
+        loaded.config.test_skip_warm = true;
+        loaded.config.expert_resident = false;
+        const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+        // Pack-order DSV41_STQ_TINY has all_bytes = 1,886,208 B (< 5*8*per_expert = 1,966,080 B),
+        // while page-aligned pair_major (DSV41_STQ_TINY_PM) needs 5*8*per_expert to clear its floor.
+        const slots: u64 = if (loaded.config.expert_tile_order == .pair_major) 5 else 3;
+        loaded.config.expert_cache_bytes = slots * 8 * per_expert;
+        try loaded.load(dir);
+        return .{
+            .loaded = loaded,
+            .mdl = dsv41_state.modelOf(loaded.xfm) orelse return error.Dsv41NoModel,
+        };
+    }
+
     fn openWithBudget(env_name: [:0]const u8, dspark: bool, cache_bytes: ?u64) !Packed {
         const raw = std.c.getenv(env_name) orelse return error.SkipZigTest;
         const dir = std.mem.span(raw);
@@ -1260,8 +1280,7 @@ test "dsv41 plan: bounded affine region sweep matches exhaustive full sweep and 
 
 test "dsv41 plan: streamed STQ wide split-bank dry recording covers two-chunk wideState+wideAhead under closed pool with clean canaries (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
-    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    var pack = try Packed.openStreamed("DSV41_STQ_TINY", false);
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
@@ -1611,8 +1630,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     const prev_i8 = exl3.kernels.int8MoeForcePtr().*;
     exl3.kernels.int8MoeForcePtr().* = true;
     defer exl3.kernels.int8MoeForcePtr().* = prev_i8;
-    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
-    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    var pack = try Packed.openStreamed("DSV41_STQ_TINY", false);
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
@@ -1778,8 +1796,26 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
         }
         {
             const saved_ds = m.dspark;
-            defer m.dspark = saved_ds;
-            m.dspark = @as(@typeInfo(@TypeOf(m.dspark)).optional.child, undefined);
+            const saved_targets = m.cfg.dspark.targets;
+            const saved_nt = m.cfg.dspark.n_targets;
+            defer {
+                m.dspark = saved_ds;
+                m.cfg.dspark.targets = saved_targets;
+                m.cfg.dspark.n_targets = saved_nt;
+            }
+            m.dspark = saved_ds orelse @as(@typeInfo(@TypeOf(m.dspark)).optional.child, undefined);
+            // DSpark with every target layer in the CED decoder (`split..layers`) is eligible.
+            for (&m.cfg.dspark.targets, 0..) |*t, ti| t.* = @intCast(split + (ti % (m.cfg.layers - split)));
+            m.cfg.dspark.n_targets = @intCast(@min(@as(usize, 3), m.cfg.dspark.targets.len));
+            try testing.expect(dsv41_macro.staticEligible(m, engine));
+            // Empty target list must disable macro.
+            m.cfg.dspark.n_targets = 0;
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+            m.cfg.dspark.n_targets = @intCast(@min(@as(usize, 3), m.cfg.dspark.targets.len));
+            // A DSpark target inside the encoder (`< split`) or out of range (`>= layers`) must disable macro.
+            m.cfg.dspark.targets[0] = 0;
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+            m.cfg.dspark.targets[0] = @intCast(m.cfg.layers);
             try testing.expect(!dsv41_macro.staticEligible(m, engine));
         }
         {
@@ -1803,13 +1839,100 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     }
 }
 
-test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with warm odd p0 matches wideState+wideAhead (DSV41_STQ_TINY)" {
+test "dsv41 macro: GPU draft after macro prefill matches chunked wideState+wideAhead bit-for-bit without precision pinning (DSV41_STQ_TINY, DSV41_STQ_TINY_PM)" {
+    try mlx.requireGpu();
+    var ran_any = false;
+    for ([_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM" }) |env_name| {
+        if (std.c.getenv(env_name) == null) continue;
+        ran_any = true;
+        var pack = try Packed.openStreamed(env_name, true);
+        defer pack.deinit();
+        const m = pack.mdl;
+        if (m.dspark == null) continue;
+        const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+        const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
+        try testing.expect(!engine.plan.resident);
+        const split = m.ced_split orelse continue;
+        try testing.expect(split > 0 and split < m.cfg.layers);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+
+        const sub_rows: usize = @max(@as(usize, 24), m.cfg.window);
+        const n_total: usize = 2 * sub_rows;
+        const reach: usize = @min(@as(usize, m.cfg.max_pos), n_total + 16);
+        try testing.expect(reach >= n_total + 1);
+
+        const plans = try dsv41_plan.record(m, testing.allocator, reach, sub_rows, 0);
+        m.plans = plans;
+        try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+
+        const ids = try testing.allocator.alloc(u32, n_total);
+        defer testing.allocator.free(ids);
+        for (ids, 0..) |*tok, i| tok.* = @intCast((i * 11 + 5) % m.cfg.vocab);
+        const t1: u32 = ids[n_total - 1];
+
+        // 1. Reference: chunked prefill, then a DSpark draft round over the rings wideState/wideAhead committed.
+        try dsv41_model.reserveNew(m, reach);
+        const st = try dsv41_model.ensureState(m);
+        try testing.expect(m.drafting(st));
+
+        // Verify `canRun` and `chunkMaxFor` remain active when `m.drafting(st) == true` (and `canRun` rejects `rem <= window`).
+        {
+            const saved_region = plans.region_rows;
+            const saved_win = m.cfg.window;
+            defer {
+                plans.region_rows = saved_region;
+                m.cfg.window = saved_win;
+            }
+            plans.region_rows = 512;
+            m.cfg.window = 128;
+            try testing.expect(dsv41_macro.canRun(m, 1024, null, engine));
+            try testing.expect(dsv41_macro.canRun(m, 512 + 129, null, engine));
+            try testing.expect(!dsv41_macro.canRun(m, 512 + 128, null, engine));
+            try testing.expect(!dsv41_macro.canRun(m, 512 + 17, null, engine));
+            const fctx = pack.loaded.xfm.defaultCtx();
+            try testing.expect(dsv41_macro.chunkMaxFor(pack.loaded.xfm, &fctx, 512) > 512);
+        }
+
+        try dsv41_plan.wideState(m, ids[0..sub_rows], null, &.{});
+        {
+            const lg = try dsv41_plan.wideAhead(m, ids[sub_rows..n_total], .last, null, &.{});
+            _ = mlx.mlx_array_free(lg);
+        }
+        var ref_draft = try dsv41_forward.draft(m, t1, true);
+        defer ref_draft.deinit();
+        dsv41_model.resetState(m);
+
+        // 2. Macro prefill, then the same draft round: the trailing `window`-row dec_pass in macro.run
+        //    must leave DSpark rings bit-identical to the chunked path (picks, biased scores, confidence)
+        //    without any precision pinning.
+        try dsv41_model.reserveNew(m, reach);
+        {
+            const armed = m.arm(.prefill);
+            defer armed.end();
+            const lg = try dsv41_macro.run(m, ids, null, .last, engine);
+            _ = mlx.mlx_array_free(lg);
+        }
+        var mac_draft = try dsv41_forward.draft(m, t1, true);
+        defer mac_draft.deinit();
+        dsv41_model.resetState(m);
+
+        try testing.expectEqualSlices(u32, ref_draft.ids, mac_draft.ids);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_draft.logits), std.mem.sliceAsBytes(mac_draft.logits));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_draft.conf), std.mem.sliceAsBytes(mac_draft.conf));
+    }
+    if (!ran_any) return error.SkipZigTest;
+}
+
+test "dsv41 macro: GPU rejects rem <= window and truncated macro + trailing chunk matches chunked CED (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const prev_i8 = exl3.kernels.int8MoeForcePtr().*;
     exl3.kernels.int8MoeForcePtr().* = true;
     defer exl3.kernels.int8MoeForcePtr().* = prev_i8;
-    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
-    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    var pack = try Packed.openStreamed("DSV41_STQ_TINY", false);
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
@@ -1818,9 +1941,10 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     const split = m.ced_split orelse return error.SkipZigTest;
     try testing.expect(split > 0 and split < m.cfg.layers);
 
-    // Set window=20 (> DECODE_ROWS_MAX=16, < sub_rows=24) so last_sb.len=18 exercises cross-sub-batch tail concat
-    // (`prev_sb[22..24] ++ last_sb[0..18]`) while staying strictly wide (> 16 rows).
+    // Set window=20 (> DECODE_ROWS_MAX=16, < sub_rows=24) so tail_len=18 has 16 < rem <= window.
+    const saved_window = m.cfg.window;
     m.cfg.window = 20;
+    defer m.cfg.window = saved_window;
     const own = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, own);
     const lent = dsv41_model.lendOwn(m);
@@ -1829,7 +1953,7 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     const sub_rows: usize = 24;
     const warm_p0: usize = 5;
     const tail_len: usize = 18;
-    const n_warm: usize = 2 * sub_rows + tail_len; // 66 = 24 + 24 + 18 = 23 + 22 + 21
+    const n_warm: usize = 2 * sub_rows + tail_len; // 66 = 24 + 24 + 18 (rem=18 <= window=20)
     const reach: usize = @min(@as(usize, m.cfg.max_pos), warm_p0 + n_warm + 16);
     try testing.expect(reach >= warm_p0 + n_warm + 1);
 
@@ -1843,16 +1967,24 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     for (ids, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % m.cfg.vocab);
     const follow = [_]u32{@intCast(((warm_p0 + n_warm) * 17 + 3) % m.cfg.vocab)};
 
-    // Reference: 23 + 22 + 21 = 66 (every chunk > window=20 and <= sub_rows=24, exact same CED floor = warm_p0 + 66 - 20).
+    // Direct macro.run with rem=18 <= window=20 must reject to prevent CED `sh.floor` divergence.
+    try dsv41_model.reserveNew(m, reach);
+    try expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, ids[warm_p0..], null, .last, engine));
+    dsv41_model.resetState(m);
+
+    // Reference: standard chunked CED `24 (state-only) + 24 (full CED, floor=end-20) + 18 (<= window, floor=null)`.
     try dsv41_model.reserveNew(m, reach);
     {
         const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, null);
         _ = mlx.mlx_array_free(pre);
     }
-    try dsv41_plan.wideState(m, ids[warm_p0 .. warm_p0 + 23], null, &.{});
-    try dsv41_plan.wideState(m, ids[warm_p0 + 23 .. warm_p0 + 45], null, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 .. warm_p0 + sub_rows], null, &.{});
+    {
+        const lg = try dsv41_plan.wideAhead(m, ids[warm_p0 + sub_rows .. warm_p0 + 2 * sub_rows], .last, null, &.{});
+        _ = mlx.mlx_array_free(lg);
+    }
     const ref_final = blk: {
-        const lg = try dsv41_plan.wideAhead(m, ids[warm_p0 + 45 ..], .last, null, &.{});
+        const lg = try dsv41_plan.wideAhead(m, ids[warm_p0 + 2 * sub_rows ..], .last, null, &.{});
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1865,15 +1997,21 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     defer testing.allocator.free(ref_next);
     dsv41_model.resetState(m);
 
-    // Macro: subs = [24, 24, 18] with last_sb.len = 18 < window = 20 -> cross-sub-batch tail concat!
+    // Truncated macro (`2 * 24 = 48`, want_opt=.last) + trailing `18`-row chunk (`floor=null`), matching prefill_job.zig.
     try dsv41_model.reserveNew(m, reach);
     defer dsv41_model.resetState(m);
     {
         const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, null);
         _ = mlx.mlx_array_free(pre);
     }
+    {
+        const armed = m.arm(.prefill);
+        defer armed.end();
+        const lg = try dsv41_macro.run(m, ids[warm_p0 .. warm_p0 + 2 * sub_rows], null, .last, engine);
+        _ = mlx.mlx_array_free(lg);
+    }
     const mac_final = blk: {
-        const lg = try dsv41_macro.run(m, ids[warm_p0..], null, .last, engine);
+        const lg = try dsv41_plan.wideAhead(m, ids[warm_p0 + 2 * sub_rows ..], .last, null, &.{});
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1889,13 +2027,96 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     for (ref_next, mac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
 }
 
-test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across boundary span, warm offset, mixed tail concat, exhausted literal, and state-only (DSV41_STQ_TINY)" {
+test "dsv41 macro: GPU dryWarmMergedMoe warms under warm_cache_only=true and seals zero late compiles (DSV41_STQ_TINY, DSV41_STQ_TINY_PM)" {
+    try mlx.requireGpu();
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    var ran_any = false;
+    for ([_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM" }) |env_name| {
+        if (std.c.getenv(env_name) == null) continue;
+        ran_any = true;
+        var pack = try Packed.openStreamed(env_name, true);
+        defer pack.deinit();
+        const m = pack.mdl;
+        const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+        const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
+        try testing.expect(!engine.plan.resident);
+        const split = m.ced_split orelse continue;
+        try testing.expect(split > 0 and split < m.cfg.layers);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+
+        const sub_rows: usize = @max(@as(usize, 24), m.cfg.window);
+        const n_total: usize = 2 * sub_rows;
+        const reach: usize = @min(@as(usize, m.cfg.max_pos), n_total + 16);
+        try testing.expect(reach >= n_total + 1);
+
+        const plans = try dsv41_plan.record(m, testing.allocator, reach, sub_rows, 0);
+        m.plans = plans;
+        try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+        try testing.expect(dsv41_macro.macroMoeMaxRows(sub_rows, m.cfg.dim, m.cfg.moe_inter, m.layers[0].top_k, m.act, plans.layout().g, plans.layout().h) > sub_rows);
+
+        // Simulate cooler_warm: warm_cache_only=true disables runtime staticEligible,
+        // while dryWarmMergedMoeAt must still run and warm union_ragged + splitBank.
+        engine.setWarmCacheOnly(true);
+        defer engine.setWarmCacheOnly(false);
+        try testing.expect(!dsv41_macro.staticEligible(m, engine));
+        try testing.expect(try dsv41_plan.makeWarmPipelines(m, testing.allocator, sub_rows, 0, engine));
+        const merged_probes = blk: {
+            const dry = plan_api.DryMakesGuard.begin();
+            defer dry.end();
+            break :blk try dsv41_macro.dryWarmMergedMoeAt(m, testing.allocator, engine, sub_rows, sub_rows);
+        };
+        const expect_merged = !exl3.policy.preferM16F16Kpar(
+            exl3.device.current().class,
+            m.cfg.expert_dec.?.codebook == .pair1,
+            engine.layers[0].grouped.?.union_ragged.tile_major,
+            @intCast(sub_rows),
+            engine.layers[0].grouped.?.union_ragged.policyExperts(),
+            @intCast(m.layers[0].top_k),
+            exl3.kernels.m16F16KparForce(),
+        );
+        if (expect_merged) {
+            try testing.expect(merged_probes > 0);
+        } else {
+            try testing.expectEqual(@as(usize, 0), merged_probes);
+        }
+        engine.setWarmCacheOnly(false);
+
+        const ids = try testing.allocator.alloc(u32, n_total);
+        defer testing.allocator.free(ids);
+        for (ids, 0..) |*tok, i| tok.* = @intCast((i * 11 + 5) % m.cfg.vocab);
+
+        try dsv41_model.reserveNew(m, reach);
+        defer dsv41_model.resetState(m);
+
+        // Seal pipelines and execute live merged-MoE macro prefill: must trigger 0 late PSO compiles.
+        core.late_names.clear();
+        const sealed_was = core.testPtrs().sealed.*;
+        const late0 = core.testPtrs().pipelines_late.*;
+        core.testPtrs().sealed.* = true;
+        defer core.testPtrs().sealed.* = sealed_was;
+        errdefer std.debug.print("late pipelines:\n{f}", .{core.late_names.snapshot()});
+        {
+            const armed = m.arm(.prefill);
+            defer armed.end();
+            const lg = try dsv41_macro.run(m, ids, null, .last, engine);
+            defer _ = mlx.mlx_array_free(lg);
+            _ = try evalSlice(lg);
+        }
+        try testing.expectEqual(late0, core.testPtrs().pipelines_late.*);
+    }
+    if (!ran_any) return error.SkipZigTest;
+}
+
+test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across boundary span, warm offset, mixed tail, exhausted literal, and state-only (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const prev_i8 = exl3.kernels.int8MoeForcePtr().*;
     exl3.kernels.int8MoeForcePtr().* = true;
     defer exl3.kernels.int8MoeForcePtr().* = prev_i8;
-    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
-    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    var pack = try Packed.openStreamed("DSV41_STQ_TINY", false);
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
@@ -1913,8 +2134,8 @@ test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across 
     const saved_img_id = m.cfg.image_token_id;
     const saved_window = m.cfg.window;
     m.cfg.image_token_id = img_id;
-    // window=20 (> DECODE_ROWS_MAX=16, < sub_rows=24) so last_sb.len=18 exercises cross-sub-batch tail concat.
-    m.cfg.window = 20;
+    // window=16 (< tail_len=18) so macro accepts 24+24+18 and shares exact CED floor with chunked 24+24+18.
+    m.cfg.window = 16;
     defer {
         m.cfg.image_token_id = saved_img_id;
         m.cfg.window = saved_window;
@@ -1980,9 +2201,9 @@ test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across 
             follow_tok: u32,
         ) ![]f32 {
             const off0 = dsv41_model.imageRows(mdl, ids[0..warm_p0]);
-            const c0 = ids[warm_p0 .. warm_p0 + 23];
-            const c1 = ids[warm_p0 + 23 .. warm_p0 + 45];
-            const c2 = ids[warm_p0 + 45 ..];
+            const c0 = ids[warm_p0 .. warm_p0 + sub_rows];
+            const c1 = ids[warm_p0 + sub_rows .. warm_p0 + 2 * sub_rows];
+            const c2 = ids[warm_p0 + 2 * sub_rows ..];
             const off1 = off0 + dsv41_model.imageRows(mdl, c0);
             const off2 = off1 + dsv41_model.imageRows(mdl, c1);
             const off3 = off2 + dsv41_model.imageRows(mdl, c2);
@@ -2078,9 +2299,9 @@ test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across 
         const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, .{ .rows = vis_rows, .offset = 0 });
         _ = mlx.mlx_array_free(pre);
     }
-    try dsv41_plan.wideState(m, ids[warm_p0 .. warm_p0 + 23], .{ .rows = vis_rows, .offset = 2 }, &.{});
-    try dsv41_plan.wideState(m, ids[warm_p0 + 23 .. warm_p0 + 45], .{ .rows = vis_rows, .offset = 4 }, &.{});
-    try dsv41_plan.wideState(m, ids[warm_p0 + 45 ..], .{ .rows = vis_rows, .offset = 8 }, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 .. warm_p0 + sub_rows], .{ .rows = vis_rows, .offset = 2 }, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 + sub_rows .. warm_p0 + 2 * sub_rows], .{ .rows = vis_rows, .offset = 5 }, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 + 2 * sub_rows ..], .{ .rows = vis_rows, .offset = 8 }, &.{});
     const ref_state_next = blk: {
         const lg = try dsv41_plan.wideAhead(m, &follow_wide, .last, .{ .rows = vis_rows, .offset = 8 }, &.{});
         defer _ = mlx.mlx_array_free(lg);
@@ -2630,7 +2851,7 @@ test "dsv41 plan: ablation narrow run, draft, verify, finish, joined (uniform + 
     const plans = try dsv41_plan.record(m, testing.allocator, reach, chunk_max, joined_cap);
     m.plans = plans;
     try dsv41_plan.makeArena(m, plans);
-    const warmed = try dsv41_plan.makeWarmPipelines(m, testing.allocator, chunk_max, 0);
+    const warmed = try dsv41_plan.makeWarmPipelines(m, testing.allocator, chunk_max, 0, null);
     try testing.expect(warmed);
 
     const pool_was = core.poolGate();
