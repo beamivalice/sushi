@@ -110,6 +110,9 @@ pub const Hooks = struct {
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
         if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        if (r.cache.pos + 1 > r.limit) return error.Mistral5ContextExceeded;
+        if (id >= fwd_call.modelConfig(m).vocab_size) return error.InvalidMistral5Input;
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
@@ -158,6 +161,8 @@ pub const Hooks = struct {
         if (tp.isLost()) return error.TpLost;
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
+        const v = if (r.verify) |*p| p else return error.Mistral5VerifyNotOpen;
+        if (accepted >= v.n) return error.SpecDecodeUnsupported;
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
         if (tp.canLeadLive()) try fwd_call.tpLeadFinishVerify(m, r, accepted);
@@ -185,8 +190,9 @@ pub fn beginGroupVerify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !void {
     if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
     const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
-    if (tp.canLeadLive()) try fwd_call.tpLeadBeginGroupVerify(m, r, ids);
     try r.beginVerify(ids);
+    errdefer r.abortVerify();
+    if (tp.canLeadLive()) try fwd_call.tpLeadBeginGroupVerify(m, r, ids);
 }
 
 pub const finishGroupVerify = Hooks.finish;

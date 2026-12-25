@@ -409,8 +409,14 @@ const Block = struct {
             .expert_hi = sh.expert_hi,
         };
         const logits = try self.o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
-        const rr = try moe_mod.router(logits, w.router_biases, route_opts);
-        const routes = [2]Arr{ try self.o.own(rr[0]), try self.o.own(rr[1]) };
+        const routes = blk: {
+            const rr = try moe_mod.router(logits, w.router_biases, route_opts);
+            const r0 = blk0: {
+                errdefer api.free(rr[1]);
+                break :blk0 try self.o.own(rr[0]);
+            };
+            break :blk [2]Arr{ r0, try self.o.own(rr[1]) };
+        };
         const latent = if (shortcut_rot) |sr|
             try linearMaybeRotated(self.o, sr, w.routed_expert_down_proj, true)
         else
@@ -1234,7 +1240,11 @@ fn expertsImpl(
         const sh = tp_shard.?;
         const local_routes = if (fused_routes) |r| r else blk: {
             const rr = try moe_mod.router(logits, w.router_biases, eff_route_opts);
-            break :blk .{ try o.own(rr[0]), try o.own(rr[1]) };
+            const r0 = blk0: {
+                errdefer api.free(rr[1]);
+                break :blk0 try o.own(rr[0]);
+            };
+            break :blk .{ r0, try o.own(rr[1]) };
         };
         const local_latent_f32 = try o.own(switch (w.bank) {
             .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatentPartial(moe_idx, latent, local_routes[0], local_routes[1], c.clamp_scale),

@@ -2652,7 +2652,7 @@ test "affine_int8_nax: swigluSigTable refuses active arena miss without double-f
     defer core.arenaRelease() catch {};
 
     side_cache.dropAll(1);
-    const dr0 = core.double_releases;
+    const dr0 = core.doubleReleases();
     {
         try core.beginNarrow();
         errdefer core.abortNarrow();
@@ -2660,7 +2660,7 @@ test "affine_int8_nax: swigluSigTable refuses active arena miss without double-f
         try testing.expect(!swigluSigTableCached(1, .bfloat16));
         try core.endNarrow();
     }
-    try testing.expectEqual(dr0, core.double_releases);
+    try testing.expectEqual(dr0, core.doubleReleases());
 }
 
 test "affine_int8_nax: proof-anchored 8-bit XOR centering, affine correction, and GS=128 int32 bounds" {

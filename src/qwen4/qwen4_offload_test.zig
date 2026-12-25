@@ -2831,8 +2831,7 @@ test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-e
     }
 }
 
-// Splithunt Round-3 RED test attacking `qwen4_offload.Runtime.snapshotSlotToKvp` (sibling: `dsv41_offload.zig:2058`,
-// contrast fixed `step5_prefix.zig:251`):
+// Splithunt Round-3 RED test attacking `qwen4_offload.Runtime.snapshotSlotToKvp` (sibling: `dsv41_offload.zig:2058`):
 // `snapshotSlotToKvp` creates its temporary delta with `snap_store.createDelta(0, entry_id +% 1, null, 0)` (slot 0!).
 // When `kvp_dir` coincides with the offload store's `<dir>/kvp` directory (the default shared cache dir) and live
 // slot 0 is running at `req_gen == entry_id + 1` (e.g. request #2 on slot 0 has `gen = 2` and commits as `entry_id = 1`),

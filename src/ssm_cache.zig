@@ -1335,8 +1335,8 @@ pub const SSMCheckpoint = struct {
     tp_snap_hooks: ?*const TpSnapHooks = null,
 
     pub const TpSnapHooks = struct {
-        retain: *const fn (snap_id: u64, is_lean: bool) void,
-        release: *const fn (snap_id: u64, is_lean: bool) void,
+        retain: *const fn (snap_id: u64, is_lean: bool) callconv(.c) void,
+        release: *const fn (snap_id: u64, is_lean: bool) callconv(.c) void,
     };
 
     /// Frees the recurrent state, keeping the position and clearing `layers.len` to 0 so
@@ -1353,6 +1353,7 @@ pub const SSMCheckpoint = struct {
             self.tp_snap_hooks = null;
             if (hooks) |h| h.release(id, was_lean);
         }
+        self.lean = false;
         for (self.layers) |*l| {
             ssmSnapshotDeinit(l);
             l.initialized = false;

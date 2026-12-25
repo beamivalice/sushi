@@ -1,7 +1,7 @@
 //! Thin linking executable root for `sushi` under `-Dunits=true`.
 //!
 //! `host.o`, `cooler.o`, `exl3.o`, and each selected architecture `.o` (`qwen4.o`, `dsv41.o`,
-//! `step5.o`) compile in parallel as independent objects. This tiny root wires
+//! `mistral5.o`) compile in parallel as independent objects. This tiny root wires
 //! per-build `-Darchs` registration (`sushi_arch_register_all`), `engine_digest`, and
 //! `metallib_resolve`, then hands `argc`/`argv`/`envp` to `sushi_host_main`.
 pub const sushi_unit = .link;

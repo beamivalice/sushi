@@ -37,8 +37,38 @@ pub const BudgetRevise = struct {
     quiet: bool = false,
 };
 
-/// Sizes the SSD budget for a model under a cache directory, null when the tier is off.
-pub const DiskResolver = *const fn (*model_mod.ModelConfig, []const u8, u64, bool) ?disk_placement.DefaultDiskBudget;
+/// Sizes the RAM prefix-cache budget for a model; C-ABI safe across `.o` units.
+pub const MemResolver = *const fn (*model_mod.ModelConfig, u64, *const BudgetRevise, *u64) callconv(.c) u64;
+
+pub fn wrapMemResolver(comptime f: fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64) MemResolver {
+    return struct {
+        fn call(cfg: *model_mod.ModelConfig, requested: u64, revise: *const BudgetRevise, ssd_idle_out: *u64) callconv(.c) u64 {
+            return f(cfg, requested, revise.*, ssd_idle_out);
+        }
+    }.call;
+}
+
+pub fn callMemResolver(resolve: MemResolver, cfg: *model_mod.ModelConfig, requested: u64, revise: BudgetRevise, ssd_idle_out: *u64) u64 {
+    return resolve(cfg, requested, &revise, ssd_idle_out);
+}
+
+/// Sizes the SSD budget for a model under a cache directory, false when the tier is off.
+pub const DiskResolver = *const fn (*model_mod.ModelConfig, [*]const u8, usize, u64, bool, *disk_placement.DefaultDiskBudget) callconv(.c) bool;
+
+pub fn wrapDiskResolver(comptime f: fn (*model_mod.ModelConfig, []const u8, u64, bool) ?disk_placement.DefaultDiskBudget) DiskResolver {
+    return struct {
+        fn call(cfg: *model_mod.ModelConfig, base_ptr: [*]const u8, base_len: usize, tier_bytes: u64, quiet: bool, out: *disk_placement.DefaultDiskBudget) callconv(.c) bool {
+            const res = f(cfg, base_ptr[0..base_len], tier_bytes, quiet) orelse return false;
+            out.* = res;
+            return true;
+        }
+    }.call;
+}
+
+pub fn callDiskResolver(resolve: DiskResolver, cfg: *model_mod.ModelConfig, base: []const u8, tier_bytes: u64, quiet: bool) ?disk_placement.DefaultDiskBudget {
+    var out: disk_placement.DefaultDiskBudget = undefined;
+    return if (resolve(cfg, base.ptr, base.len, tier_bytes, quiet, &out)) out else null;
+}
 
 pub const ColdLoadDisk = struct {
     bytes: u64,
@@ -110,7 +140,7 @@ pub fn LoadRequestFor(comptime FitResolver: type) type {
         load_vision: bool = false,
         warmup_eager: bool = true,
         kv_quant: ?trunk.KVQuantConfig = null,
-        prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
+        prefix_cache_mem_resolver: ?MemResolver = null,
         prefix_cache_disk_resolver: ?DiskResolver = null,
         memory_budget_tenths: u32 = 0,
         weight_budget_tenths: u32 = 0,
@@ -162,8 +192,8 @@ pub const UnloadRequest = struct {
 /// Parameterized on `LoadReq` and `ClearReq` to preserve strict leaf acyclicity.
 pub const InferenceWork = struct {
     ctx: *anyopaque,
-    run: *const fn (*anyopaque) void,
-    cancel: *const fn (*anyopaque) void,
+    run: *const fn (*anyopaque) callconv(.c) void,
+    cancel: *const fn (*anyopaque) callconv(.c) void,
 };
 
 pub fn AdminCmdFor(comptime LoadReq: type, comptime ClearReq: type) type {
@@ -310,14 +340,14 @@ pub fn AdminQueueFor(comptime LoadReq: type, comptime ClearReq: type) type {
 /// Resolves a loaded model's RAM prefix-cache budget through `resolver`, or returns `requested` when null.
 pub fn hotCacheMemForLoad(
     ram_prefix_cache: bool,
-    resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    resolver: ?MemResolver,
     config: *model_mod.ModelConfig,
     requested: u64,
     ssd_idle_out: *u64,
 ) u64 {
     if (!ram_prefix_cache) return 0;
     const resolve = resolver orelse return requested;
-    return resolve(config, requested, .{}, ssd_idle_out);
+    return callMemResolver(resolve, config, requested, .{}, ssd_idle_out);
 }
 
 /// The conversations a RAM-backed hot cache keeps. A byte budget (`max_kv_bytes > 0`) is the RAM ceiling, so the
@@ -329,8 +359,8 @@ pub fn hotCacheMaxEntries(max_kv_bytes: u64, max_concurrent: u32) u32 {
     return @max(32, max_concurrent *| 4);
 }
 
-pub const ParkedBytesFn = *const fn (*LoadedModel) u64;
-pub const AppendSeatedSessionsFn = *const fn (*LoadedModel, []metrics_mod.Session, *usize) void;
+pub const ParkedBytesFn = *const fn (*LoadedModel) callconv(.c) u64;
+pub const AppendSeatedSessionsFn = *const fn (*LoadedModel, [*]metrics_mod.Session, usize, *usize) callconv(.c) void;
 
 pub const ResidencyTarget = struct {
     io: std.Io,
@@ -350,9 +380,9 @@ pub const ResidencyTarget = struct {
 pub const BudgetReviseTarget = struct {
     residency: ResidencyTarget,
     current_model: ?*LoadedModel,
-    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    prefix_cache_mem_resolver: ?MemResolver,
     budget_revise_gen: *std.atomic.Value(u64),
-    sync_parked: *const fn (*LoadedModel) void,
+    sync_parked: *const fn (*LoadedModel) callconv(.c) void,
 };
 
 /// Re-clamps every resident model's hot-cache budget after residency changed, using each model's own
@@ -384,11 +414,11 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
             var idle: u64 = 0;
             if (hc.seats_ram_enabled) {
                 const seated = if (target.residency.parked_beside_live) |f| f(entry) else 0;
-                const cap = resolve(config, ram_ask, .{ .exclude_bytes = seated, .quiet = true }, &idle);
+                const cap = callMemResolver(resolve, config, ram_ask, .{ .exclude_bytes = seated, .quiet = true }, &idle);
                 hc.seat_ram_cap = cap;
                 config.prefix_cache.setResolvedRamBytes(cap);
             } else {
-                hc.setBudget(resolve(config, ram_ask, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
+                hc.setBudget(callMemResolver(resolve, config, ram_ask, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
                 hc.setMaxEntries(hotCacheMaxEntries(hc.max_kv_bytes, config.max_concurrent));
                 hc.ssd_idle_mem = idle;
             }
@@ -450,7 +480,7 @@ pub fn publishCachedSessionsWith(
                 n += 1;
             }
             if (hc.seats_ram_enabled) if (append_seated_sessions) |append| {
-                append(entry, rows[0..cap], &n);
+                append(entry, &rows, cap, &n);
                 if (n == cap) break :outer;
             };
         }
@@ -507,7 +537,7 @@ pub fn rearmCheckDue(
 /// Builds the cache-attach settings used when re-arming declined SSD tiers.
 pub fn cacheAttach(
     comptime Attach: type,
-    mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    mem_resolver: ?MemResolver,
     disk_resolver: ?DiskResolver,
     ssm_checkpoint_stride: u32,
     ssm_checkpoint_max: u32,
@@ -653,7 +683,7 @@ pub fn gpuWarmTick(_: std.Io, _: *ModelRegistry) void {
     mlx.gpuTouch();
 }
 
-/// Writes the live restore points of one resident model that keeps any (DeepSeek/Step-5/Mistral-5), and flushes any
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Mistral-5), and flushes any
 /// dirty lazy-persisted RAM prefix entries to SSD (idle timeout, model unload, graceful shutdown). Inference thread.
 pub fn flushLiveState(
     entry: *LoadedModel,
@@ -750,9 +780,10 @@ test "control_plane: a loaded model's hot-cache budget is the resolver's clamp, 
     var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     const forty_gb: u64 = 40 << 30;
     var idle: u64 = 0;
-    try testing.expectEqual(forty_gb / 4, hotCacheMemForLoad(true, Stub.clamp, &cfg, forty_gb, &idle));
+    const clamp_c = wrapMemResolver(Stub.clamp);
+    try testing.expectEqual(forty_gb / 4, hotCacheMemForLoad(true, clamp_c, &cfg, forty_gb, &idle));
     try testing.expectEqual(@as(u64, 7), idle);
-    try testing.expectEqual(@as(u64, 0), hotCacheMemForLoad(false, Stub.clamp, &cfg, forty_gb, &idle));
+    try testing.expectEqual(@as(u64, 0), hotCacheMemForLoad(false, clamp_c, &cfg, forty_gb, &idle));
     try testing.expectEqual(forty_gb, hotCacheMemForLoad(true, null, &cfg, forty_gb, &idle));
 }
 
@@ -955,7 +986,7 @@ test "control_plane: reviseHotCacheBudgets orders current_model last, excludes r
             idle_out.* = 42;
             return requested -| revise.exclude_bytes;
         }
-        fn syncParked(_: *LoadedModel) void {
+        fn syncParked(_: *LoadedModel) callconv(.c) void {
             synced += 1;
         }
     };
@@ -981,7 +1012,7 @@ test "control_plane: reviseHotCacheBudgets orders current_model last, excludes r
             .cached_session_count = &cached_count,
         },
         .current_model = b,
-        .prefix_cache_mem_resolver = Hooks.resolve,
+        .prefix_cache_mem_resolver = wrapMemResolver(Hooks.resolve),
         .budget_revise_gen = &gen,
         .sync_parked = Hooks.syncParked,
     });
@@ -1041,6 +1072,9 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
         fn syncParked(_: *LoadedModel) void {
             synced += 1;
         }
+        fn syncParkedC(_: *LoadedModel) callconv(.c) void {
+            synced += 1;
+        }
     };
     Hooks.rearmed_id = null;
     Hooks.flushed = 0;
@@ -1077,7 +1111,7 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
             .current_model = idle,
             .prefix_cache_mem_resolver = null,
             .budget_revise_gen = &gen,
-            .sync_parked = Hooks.syncParked,
+            .sync_parked = Hooks.syncParkedC,
         },
         Hooks.rearm,
     );
@@ -1111,7 +1145,7 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
         },
     };
     var cfg_seat: model_mod.ModelConfig = .{
-        .model_type = "step5_vl",
+        .model_type = "deepseek_v41",
         .prefix_cache = .{
             .stamped = true,
             .plan = .{
@@ -1166,7 +1200,7 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
             config.prefix_cache.setResolvedRamBytes(clamped);
             return clamped;
         }
-        fn syncParked(_: *LoadedModel) void {}
+        fn syncParked(_: *LoadedModel) callconv(.c) void {}
     };
 
     var gen = std.atomic.Value(u64).init(0);
@@ -1187,7 +1221,7 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
             .cached_session_count = &cached_count,
         },
         .current_model = e_snap,
-        .prefix_cache_mem_resolver = Hooks.resolve,
+        .prefix_cache_mem_resolver = wrapMemResolver(Hooks.resolve),
         .budget_revise_gen = &gen,
         .sync_parked = Hooks.syncParked,
     });
@@ -1245,7 +1279,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
         fn resolve(_: *model_mod.ModelConfig, _: u64, _: BudgetRevise, _: *u64) u64 {
             return next_budget;
         }
-        fn syncParked(_: *LoadedModel) void {}
+        fn syncParked(_: *LoadedModel) callconv(.c) void {}
     };
 
     var gen = std.atomic.Value(u64).init(0);
@@ -1268,7 +1302,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
             .cached_session_count = &cached_count,
         },
         .current_model = e,
-        .prefix_cache_mem_resolver = Hooks.resolve,
+        .prefix_cache_mem_resolver = wrapMemResolver(Hooks.resolve),
         .budget_revise_gen = &gen,
         .sync_parked = Hooks.syncParked,
     });
@@ -1290,7 +1324,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
             .cached_session_count = &cached_count,
         },
         .current_model = e,
-        .prefix_cache_mem_resolver = Hooks.resolve,
+        .prefix_cache_mem_resolver = wrapMemResolver(Hooks.resolve),
         .budget_revise_gen = &gen,
         .sync_parked = Hooks.syncParked,
     });
@@ -1337,6 +1371,9 @@ test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident model
         fn syncParked(_: *LoadedModel) void {
             synced += 1;
         }
+        fn syncParkedC(_: *LoadedModel) callconv(.c) void {
+            synced += 1;
+        }
     };
     Hooks.rearmed = 0;
     Hooks.flushed = 0;
@@ -1373,7 +1410,7 @@ test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident model
             .current_model = entries[0],
             .prefix_cache_mem_resolver = null,
             .budget_revise_gen = &gen,
-            .sync_parked = Hooks.syncParked,
+            .sync_parked = Hooks.syncParkedC,
         },
         Hooks.rearm,
     );

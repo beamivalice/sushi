@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
 const transfer = @import("cache_transfer.zig");
 const has_real_rdma = builtin.os.tag == .macos;
 pub const protocol_id = "uc_ring_v1";
@@ -58,21 +59,21 @@ extern fn msv_rdma_pull_offer(qp: *CQp, dst_buf: *anyopaque, len: u64, tid_16: *
 
 // ── Pluggable Transport VTable (Real IBVerbs + Loopback test transport) ──────
 
-pub const ServeStatus = enum { ok, cancelled, timeout, io_error };
-pub const ReadStatus = enum { ok, timeout, io_error };
+pub const ServeStatus = enum(u8) { ok, cancelled, timeout, io_error };
+pub const ReadStatus = enum(u8) { ok, timeout, io_error };
 
 pub const Transport = struct {
     qp_ring_bytes: usize = 0,
     ctx: *anyopaque,
-    available: *const fn (ctx: *anyopaque) bool,
-    list_devices: *const fn (ctx: *anyopaque, out: [][64]u8) usize,
-    dev_open: *const fn (ctx: *anyopaque, dev_name: []const u8, err_buf: []u8) ?*anyopaque,
-    dev_close: *const fn (ctx: *anyopaque, dev: *anyopaque) void,
-    qp_create: *const fn (ctx: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local_out: *CEndpoint, err_buf: []u8) ?*anyopaque,
-    qp_connect: *const fn (ctx: *anyopaque, qp: *anyopaque, peer_gid: [16]u8, peer_qpn: u32, peer_psn: u32, peer_lid: u16, err_buf: []u8) bool,
-    qp_destroy: *const fn (ctx: *anyopaque, qp: *anyopaque) void,
-    serve_offer: *const fn (ctx: *anyopaque, qp: *anyopaque, src_buf: []const u8, tid_16: [16]u8, stop_flag: *std.atomic.Value(c_int), timeout_ms: u64, err_buf: []u8) ServeStatus,
-    pull_offer: *const fn (ctx: *anyopaque, qp: *anyopaque, dst_buf: []u8, tid_16: [16]u8, stop_flag: *std.atomic.Value(c_int), timeout_ms: u64, err_buf: []u8) ReadStatus,
+    available: *const fn (ctx: *anyopaque) callconv(.c) bool,
+    list_devices: *const fn (ctx: *anyopaque, out_ptr: [*][64]u8, out_len: usize) callconv(.c) usize,
+    dev_open: *const fn (ctx: *anyopaque, dev_name_ptr: [*]const u8, dev_name_len: usize, err_ptr: [*]u8, err_len: usize) callconv(.c) ?*anyopaque,
+    dev_close: *const fn (ctx: *anyopaque, dev: *anyopaque) callconv(.c) void,
+    qp_create: *const fn (ctx: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local_out: *CEndpoint, err_ptr: [*]u8, err_len: usize) callconv(.c) ?*anyopaque,
+    qp_connect: *const fn (ctx: *anyopaque, qp: *anyopaque, peer_gid: *const [16]u8, peer_qpn: u32, peer_psn: u32, peer_lid: u16, err_ptr: [*]u8, err_len: usize) callconv(.c) bool,
+    qp_destroy: *const fn (ctx: *anyopaque, qp: *anyopaque) callconv(.c) void,
+    serve_offer: *const fn (ctx: *anyopaque, qp: *anyopaque, src_ptr: [*]const u8, src_len: usize, tid_16: *const [16]u8, stop_flag: *std.atomic.Value(c_int), timeout_ms: u64, err_ptr: [*]u8, err_len: usize) callconv(.c) ServeStatus,
+    pull_offer: *const fn (ctx: *anyopaque, qp: *anyopaque, dst_ptr: [*]u8, dst_len: usize, tid_16: *const [16]u8, stop_flag: *std.atomic.Value(c_int), timeout_ms: u64, err_ptr: [*]u8, err_len: usize) callconv(.c) ReadStatus,
 };
 
 var real_transport_dummy: u8 = 0;
@@ -95,20 +96,22 @@ fn reportNativeFailure(comptime operation: []const u8, err_buf: []const u8) void
     if (detail.len > 0) @import("log.zig").warn("[cache-rdma] " ++ operation ++ " failed: {s}\n", .{detail});
 }
 
-fn realAvailable(_: *anyopaque) bool {
+fn realAvailable(_: *anyopaque) callconv(.c) bool {
     if (comptime !has_real_rdma) return false;
     return msv_rdma_available() != 0;
 }
 
-fn realListDevices(_: *anyopaque, out: [][64]u8) usize {
+fn realListDevices(_: *anyopaque, out_ptr: [*][64]u8, out_len: usize) callconv(.c) usize {
     if (comptime !has_real_rdma) return 0;
-    if (out.len == 0) return 0;
-    const n = msv_rdma_list_devices(out.ptr, out.len);
-    return if (n > 0) @min(@as(usize, @intCast(n)), out.len) else 0;
+    if (out_len == 0) return 0;
+    const n = msv_rdma_list_devices(out_ptr, out_len);
+    return if (n > 0) @min(@as(usize, @intCast(n)), out_len) else 0;
 }
 
-fn realDevOpen(_: *anyopaque, dev_name: []const u8, err_buf: []u8) ?*anyopaque {
+fn realDevOpen(_: *anyopaque, dev_name_ptr: [*]const u8, dev_name_len: usize, err_ptr: [*]u8, err_len: usize) callconv(.c) ?*anyopaque {
     if (comptime !has_real_rdma) return null;
+    const dev_name = dev_name_ptr[0..dev_name_len];
+    const err_buf = err_ptr[0..err_len];
     var name_z: [64]u8 = undefined;
     if (dev_name.len == 0 or dev_name.len >= name_z.len) {
         _ = std.fmt.bufPrint(err_buf, "invalid rdma device name\x00", .{}) catch {};
@@ -123,13 +126,14 @@ fn realDevOpen(_: *anyopaque, dev_name: []const u8, err_buf: []u8) ?*anyopaque {
     return @ptrCast(d);
 }
 
-fn realDevClose(_: *anyopaque, dev: *anyopaque) void {
+fn realDevClose(_: *anyopaque, dev: *anyopaque) callconv(.c) void {
     if (comptime !has_real_rdma) return;
     msv_rdma_dev_close(@ptrCast(@alignCast(dev)));
 }
 
-fn realQpCreate(_: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local_out: *CEndpoint, err_buf: []u8) ?*anyopaque {
+fn realQpCreate(_: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local_out: *CEndpoint, err_ptr: [*]u8, err_len: usize) callconv(.c) ?*anyopaque {
     if (comptime !has_real_rdma) return null;
+    const err_buf = err_ptr[0..err_len];
     const q = msv_rdma_qp_create(
         @ptrCast(@alignCast(dev)),
         psn,
@@ -144,14 +148,15 @@ fn realQpCreate(_: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local
     return @ptrCast(q);
 }
 
-fn realQpConnect(_: *anyopaque, qp: *anyopaque, peer_gid: [16]u8, peer_qpn: u32, peer_psn: u32, peer_lid: u16, err_buf: []u8) bool {
+fn realQpConnect(_: *anyopaque, qp: *anyopaque, peer_gid: *const [16]u8, peer_qpn: u32, peer_psn: u32, peer_lid: u16, err_ptr: [*]u8, err_len: usize) callconv(.c) bool {
     if (comptime !has_real_rdma) return false;
-    const rc = msv_rdma_qp_connect(@ptrCast(@alignCast(qp)), &peer_gid, peer_qpn, peer_psn, peer_lid, err_buf.ptr, err_buf.len);
+    const err_buf = err_ptr[0..err_len];
+    const rc = msv_rdma_qp_connect(@ptrCast(@alignCast(qp)), peer_gid, peer_qpn, peer_psn, peer_lid, err_buf.ptr, err_buf.len);
     if (rc != 0) reportNativeFailure("connect QP", err_buf);
     return rc == 0;
 }
 
-fn realQpDestroy(_: *anyopaque, qp: *anyopaque) void {
+fn realQpDestroy(_: *anyopaque, qp: *anyopaque) callconv(.c) void {
     if (comptime !has_real_rdma) return;
     msv_rdma_qp_destroy(@ptrCast(@alignCast(qp)));
 }
@@ -159,18 +164,21 @@ fn realQpDestroy(_: *anyopaque, qp: *anyopaque) void {
 fn realServeOffer(
     _: *anyopaque,
     qp: *anyopaque,
-    src_buf: []const u8,
-    tid_16: [16]u8,
+    src_ptr: [*]const u8,
+    src_len: usize,
+    tid_16: *const [16]u8,
     stop_flag: *std.atomic.Value(c_int),
     timeout_ms: u64,
-    err_buf: []u8,
-) ServeStatus {
+    err_ptr: [*]u8,
+    err_len: usize,
+) callconv(.c) ServeStatus {
     if (comptime !has_real_rdma) return .io_error;
+    const err_buf = err_ptr[0..err_len];
     const rc = msv_rdma_serve_offer(
         @ptrCast(@alignCast(qp)),
-        src_buf.ptr,
-        src_buf.len,
-        &tid_16,
+        src_ptr,
+        src_len,
+        tid_16,
         @ptrCast(&stop_flag.raw),
         timeout_ms,
         err_buf.ptr,
@@ -188,18 +196,21 @@ fn realServeOffer(
 fn realPullOffer(
     _: *anyopaque,
     qp: *anyopaque,
-    dst_buf: []u8,
-    tid_16: [16]u8,
+    dst_ptr: [*]u8,
+    dst_len: usize,
+    tid_16: *const [16]u8,
     stop_flag: *std.atomic.Value(c_int),
     timeout_ms: u64,
-    err_buf: []u8,
-) ReadStatus {
+    err_ptr: [*]u8,
+    err_len: usize,
+) callconv(.c) ReadStatus {
     if (comptime !has_real_rdma) return .io_error;
+    const err_buf = err_ptr[0..err_len];
     const rc = msv_rdma_pull_offer(
         @ptrCast(@alignCast(qp)),
-        dst_buf.ptr,
-        dst_buf.len,
-        &tid_16,
+        dst_ptr,
+        dst_len,
+        tid_16,
         @ptrCast(&stop_flag.raw),
         timeout_ms,
         err_buf.ptr,
@@ -220,8 +231,8 @@ const Service = transfer.Service;
 const Stop = std.atomic.Value(c_int);
 const Role = enum { sender, receiver };
 
-fn nowMs(io: std.Io) i64 {
-    return std.Io.Clock.awake.now(io).toMilliseconds();
+fn nowMs(io: *const std.Io) callconv(.c) i64 {
+    return std.Io.Clock.awake.now(io_util.local(io.*)).toMilliseconds();
 }
 
 const Link = struct {
@@ -249,11 +260,11 @@ const Offer = struct {
 
     fn serve(o: *Offer, t: Transport, qp: *anyopaque, duration: u64) void {
         var detail: [256]u8 = @splat(0);
-        o.result = t.serve_offer(t.ctx, qp, o.envelope.body, o.id, &o.stop, duration, &detail);
+        o.result = t.serve_offer(t.ctx, qp, o.envelope.body.ptr, o.envelope.body.len, &o.id, &o.stop, duration, &detail, detail.len);
     }
 
     fn start(o: *Offer, m: *Manager, io: std.Io) !void {
-        const left = o.expires - m.clock_fn(io);
+        const left = o.expires - m.clock_fn(&io);
         if (left <= 0) return error.CacheMiss;
         o.stop.store(0, .release);
         o.result = null;
@@ -276,8 +287,8 @@ const Receipt = struct { id: [16]u8, session: [32]u8 };
 pub const Manager = struct {
     allocator: Allocator,
     transport: Transport,
-    clock_fn: *const fn (std.Io) i64 = nowMs,
-    distributed_active: ?*const fn (*anyopaque) bool = null,
+    clock_fn: *const fn (*const std.Io) callconv(.c) i64 = nowMs,
+    distributed_active: ?*const fn (*anyopaque) callconv(.c) bool = null,
     mu: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
     links: std.ArrayList(*Link) = .empty,
@@ -318,7 +329,7 @@ pub const Manager = struct {
         if (m.links.items.len >= 32) return error.Busy;
         const t = m.transport;
         var detail: [256]u8 = @splat(0);
-        const dev = t.dev_open(t.ctx, device, &detail) orelse return error.Unavailable;
+        const dev = t.dev_open(t.ctx, device.ptr, device.len, &detail, detail.len) orelse return error.Unavailable;
         errdefer t.dev_close(t.ctx, dev);
         var local: CEndpoint = .{};
         var random: [4]u8 = undefined;
@@ -326,7 +337,7 @@ pub const Manager = struct {
         const psn = std.mem.readInt(u32, &random, .little) & 0xffffff;
         const lease = if (t.qp_ring_bytes > 0) try svc.reserve(t.qp_ring_bytes) else transfer.Lease{};
         errdefer lease.release();
-        const qp = t.qp_create(t.ctx, dev, psn, role == .sender, &local, &detail) orelse return error.Unavailable;
+        const qp = t.qp_create(t.ctx, dev, psn, role == .sender, &local, &detail, detail.len) orelse return error.Unavailable;
         errdefer t.qp_destroy(t.ctx, qp);
         const l = try m.allocator.create(Link);
         errdefer m.allocator.destroy(l);
@@ -374,7 +385,7 @@ pub const Manager = struct {
 
     fn sweep(m: *Manager, io: std.Io) usize {
         const initial = m.offers.items.len;
-        const now = m.clock_fn(io);
+        const now = m.clock_fn(&io);
         var i: usize = 0;
         while (i < m.offers.items.len) {
             const o = m.offers.items[i];
@@ -510,7 +521,7 @@ fn handleOffer(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: 
     errdefer m.allocator.destroy(o);
     var id: [16]u8 = undefined;
     io.random(&id);
-    o.* = .{ .link = l, .envelope = exp, .id = id, .text = std.fmt.bytesToHex(id, .lower), .expires = m.clock_fn(io) +| @as(i64, @intCast(ttl)) };
+    o.* = .{ .link = l, .envelope = exp, .id = id, .text = std.fmt.bytesToHex(id, .lower), .expires = m.clock_fn(&io) +| @as(i64, @intCast(ttl)) };
     const hex = std.fmt.bytesToHex(l.local.gid, .lower);
     var res = try transfer.json(a, 200, .{
         .transfer_id = @as([]const u8, &o.text),
@@ -587,7 +598,7 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
     };
     const pinned_offer = if (sender) m.pinned(l) else null;
     var detail: [256]u8 = @splat(0);
-    if (!m.transport.qp_connect(m.transport.ctx, l.qp, ep.gid, ep.qpn, ep.psn, ep.lid, &detail)) {
+    if (!m.transport.qp_connect(m.transport.ctx, l.qp, &ep.gid, ep.qpn, ep.psn, ep.lid, &detail, detail.len)) {
         m.close(l);
         if (pinned_offer) |o| m.release(o, false);
         return error.Unavailable;
@@ -649,7 +660,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
     const id = transferId(p.transfer_id);
     var session: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(p.session_key, &session, .{});
-    const started = m.clock_fn(io);
+    const started = m.clock_fn(&io);
     const timeout = @min(p.deadline_ms, 300_000);
     const deadline = started +| @as(i64, @intCast(timeout));
     const l = blk: {
@@ -712,9 +723,9 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
     const bytes = m.allocator.alloc(u8, offer.byte_len) catch return bad(a, 400, "import_no_room");
     defer m.allocator.free(bytes);
     var detail: [256]u8 = @splat(0);
-    const remaining = deadline - m.clock_fn(io);
+    const remaining = deadline - m.clock_fn(&io);
     if (remaining <= 0) return error.TimedOut;
-    switch (m.transport.pull_offer(m.transport.ctx, l.qp, bytes, id, &l.stop, @intCast(remaining), &detail)) {
+    switch (m.transport.pull_offer(m.transport.ctx, l.qp, bytes.ptr, bytes.len, &id, &l.stop, @intCast(remaining), &detail, detail.len)) {
         .ok => {},
         .timeout => {
             broken = true;
@@ -725,7 +736,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
             return error.ReadFailed;
         },
     }
-    const received = m.clock_fn(io);
+    const received = m.clock_fn(&io);
     if (l.stop.load(.acquire) != 0) return error.Unavailable;
     if (received >= deadline) return error.TimedOut;
     var import_req = req;
@@ -738,7 +749,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
     var res = try svc.handleHttpImport(a, import_req);
     if (res.status != 200) return res;
     committed = true;
-    const timed = transfer.json(a, 200, .{ .status = "imported", .bytes = bytes.len, .rdma_ms = received - started, .attach_ms = m.clock_fn(io) - received }) catch return res;
+    const timed = transfer.json(a, 200, .{ .status = "imported", .bytes = bytes.len, .rdma_ms = received - started, .attach_ms = m.clock_fn(&io) - received }) catch return res;
     res.deinit(a);
     return timed;
 }
@@ -764,7 +775,7 @@ fn dispatch(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: Req
             const available = m.isAvailable();
             var names: [16][64]u8 = @splat(@splat(0));
             var devices: [16][]const u8 = undefined;
-            const count = if (available) @min(names.len, m.transport.list_devices(m.transport.ctx, &names)) else 0;
+            const count = if (available) @min(names.len, m.transport.list_devices(m.transport.ctx, &names, names.len)) else 0;
             for (names[0..count], 0..) |*n, i| devices[i] = std.mem.sliceTo(n, 0);
             return transfer.json(a, 200, .{ .available = available, .protocol = protocol_id, .distributed_active = distributed_active, .server_version = svc.version, .devices = devices[0..count] });
         },
@@ -785,7 +796,7 @@ fn dispatch(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: Req
             defer m.mu.unlock(io);
             _ = m.sweep(io);
             for (m.offers.items) |o| if (std.mem.eql(u8, tid, &o.text)) {
-                const left = @max(0, o.expires - m.clock_fn(io));
+                const left = @max(0, o.expires - m.clock_fn(&io));
                 m.release(o, !clean);
                 if (clean) return transfer.json(a, 200, .{ .status = "released" });
                 return transfer.json(a, 200, .{ .status = "quarantined", .remaining_ms = left });
@@ -897,20 +908,22 @@ pub const LoopbackFabric = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn available(_: *anyopaque) bool {
+    fn available(_: *anyopaque) callconv(.c) bool {
         return true;
     }
 
-    fn listDevices(_: *anyopaque, out: [][64]u8) usize {
-        if (out.len == 0) return 0;
+    fn listDevices(_: *anyopaque, out_ptr: [*][64]u8, out_len: usize) callconv(.c) usize {
+        if (out_len == 0) return 0;
+        const out = out_ptr[0..out_len];
         const name = "rdma_en2";
         @memset(&out[0], 0);
         @memcpy(out[0][0..name.len], name);
         return 1;
     }
 
-    fn devOpen(ctx: *anyopaque, dev_name: []const u8, _: []u8) ?*anyopaque {
+    fn devOpen(ctx: *anyopaque, dev_name_ptr: [*]const u8, dev_name_len: usize, _: [*]u8, _: usize) callconv(.c) ?*anyopaque {
         const self = me(ctx);
+        const dev_name = dev_name_ptr[0..dev_name_len];
         const d = self.allocator.create(FakeDev) catch return null;
         var gid: [16]u8 = @splat(0);
         gid[10] = 0xff;
@@ -927,9 +940,9 @@ pub const LoopbackFabric = struct {
         return d;
     }
 
-    fn devClose(_: *anyopaque, _: *anyopaque) void {}
+    fn devClose(_: *anyopaque, _: *anyopaque) callconv(.c) void {}
 
-    fn qpCreate(ctx: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local_out: *CEndpoint, _: []u8) ?*anyopaque {
+    fn qpCreate(ctx: *anyopaque, dev: *anyopaque, psn: u32, is_sender: bool, local_out: *CEndpoint, _: [*]u8, _: usize) callconv(.c) ?*anyopaque {
         const self = me(ctx);
         const d: *FakeDev = @ptrCast(@alignCast(dev));
         const q = self.allocator.create(FakeQp) catch return null;
@@ -944,17 +957,17 @@ pub const LoopbackFabric = struct {
         return q;
     }
 
-    fn qpConnect(_: *anyopaque, qp: *anyopaque, peer_gid: [16]u8, peer_qpn: u32, peer_psn: u32, _: u16, _: []u8) bool {
+    fn qpConnect(_: *anyopaque, qp: *anyopaque, peer_gid: *const [16]u8, peer_qpn: u32, peer_psn: u32, _: u16, _: [*]u8, _: usize) callconv(.c) bool {
         const q: *FakeQp = @ptrCast(@alignCast(qp));
         if (!q.alive) return false;
         q.connected = true;
-        q.peer_gid = peer_gid;
+        q.peer_gid = peer_gid.*;
         q.peer_qpn = peer_qpn;
         q.peer_psn = peer_psn & 0x00ffffff;
         return true;
     }
 
-    fn qpDestroy(_: *anyopaque, qp: *anyopaque) void {
+    fn qpDestroy(_: *anyopaque, qp: *anyopaque) callconv(.c) void {
         const q: *FakeQp = @ptrCast(@alignCast(qp));
         q.alive = false;
         q.connected = false;
@@ -963,20 +976,23 @@ pub const LoopbackFabric = struct {
     fn serveOffer(
         _: *anyopaque,
         qp: *anyopaque,
-        src_buf: []const u8,
-        tid_16: [16]u8,
+        src_ptr: [*]const u8,
+        src_len: usize,
+        tid_16: *const [16]u8,
         stop_flag: *std.atomic.Value(c_int),
         _: u64,
-        err_buf: []u8,
-    ) ServeStatus {
+        err_ptr: [*]u8,
+        err_len: usize,
+    ) callconv(.c) ServeStatus {
+        const err_buf = err_ptr[0..err_len];
         const q: *FakeQp = @ptrCast(@alignCast(qp));
         if (!q.alive or !q.connected or !q.is_sender) {
             _ = std.fmt.bufPrint(err_buf, "sender qp not connected\x00", .{}) catch {};
             return .io_error;
         }
-        q.armed_tid = tid_16;
-        q.armed_ptr = src_buf.ptr;
-        q.armed_len = src_buf.len;
+        q.armed_tid = tid_16.*;
+        q.armed_ptr = src_ptr;
+        q.armed_len = src_len;
         q.slot_state.store(SLOT_ARMED, .release);
 
         while (true) {
@@ -1001,13 +1017,17 @@ pub const LoopbackFabric = struct {
     fn pullOffer(
         ctx: *anyopaque,
         qp: *anyopaque,
-        dst_buf: []u8,
-        tid_16: [16]u8,
+        dst_ptr: [*]u8,
+        dst_len: usize,
+        tid_16: *const [16]u8,
         stop_flag: *std.atomic.Value(c_int),
         _: u64,
-        err_buf: []u8,
-    ) ReadStatus {
+        err_ptr: [*]u8,
+        err_len: usize,
+    ) callconv(.c) ReadStatus {
         const self = me(ctx);
+        const dst_buf = dst_ptr[0..dst_len];
+        const err_buf = err_ptr[0..err_len];
         if (self.inject_read_status != .ok) return self.inject_read_status;
         const q: *FakeQp = @ptrCast(@alignCast(qp));
         if (!q.alive or !q.connected or q.is_sender) {
@@ -1034,7 +1054,7 @@ pub const LoopbackFabric = struct {
         while (waited < 40_000) : (waited += 1) {
             if (stop_flag.load(.acquire) != 0) return .timeout;
             if (src_qp.slot_state.cmpxchgStrong(SLOT_ARMED, SLOT_COPYING, .acq_rel, .acquire) == null) {
-                if (!std.mem.eql(u8, &src_qp.armed_tid, &tid_16) or src_qp.armed_len != dst_buf.len or src_qp.armed_ptr == null) {
+                if (!std.mem.eql(u8, &src_qp.armed_tid, tid_16) or src_qp.armed_len != dst_buf.len or src_qp.armed_ptr == null) {
                     src_qp.slot_state.store(SLOT_ARMED, .release);
                     _ = std.fmt.bufPrint(err_buf, "armed offer tid/len mismatch\x00", .{}) catch {};
                     return .io_error;

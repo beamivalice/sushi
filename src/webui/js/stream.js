@@ -676,9 +676,11 @@ async function streamReply(model, history, signal, tools = null) {
     const decoder = new TextDecoder();
     let buffer = "";
     let done = false;
+    let sawDone = false;
     while (!done) {
       const chunk = await reader.read().catch((error) => {
         if (signal.aborted && error?.name === "AbortError") throw error;
+        if (completed && !streamError) return { done: true, value: undefined };
         throw new Error("Lost connection to the sushi server before the reply finished. Check that it is running, then Retry.");
       });
       done = chunk.done;
@@ -689,6 +691,7 @@ async function streamReply(model, history, signal, tools = null) {
       buffer = readSsePayloads(buffer, (payload) => {
         if (payload === "[DONE]") {
           completed = true;
+          sawDone = true;
           return;
         }
         let json;
@@ -728,6 +731,12 @@ async function streamReply(model, history, signal, tools = null) {
           perfMon.delta();
         }
       }, done, true);
+      if (sawDone) {
+        if (!done) {
+          try { reader.cancel?.()?.catch?.(() => {}); } catch {}
+        }
+        break;
+      }
     }
   } catch (error) {
     if (!(signal.aborted && error.name === "AbortError")) {

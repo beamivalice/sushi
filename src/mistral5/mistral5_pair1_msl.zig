@@ -44,7 +44,14 @@ const wht =
 // Expand one group prefix per routed row, alongside the input transform.
 const prepare =
     \\uint lane=thread_index_in_simdgroup,row=threadgroup_position_in_grid.y;
-    \\uint slot=ids_shape[0]>1?order[row]:row, L=x_shape[1], e=min(ids[slot],uint(suh_shape[0])/L-1);
+    \\uint count=uint(ids_shape[0])*uint(ids_shape[1]);
+    \\uint slot=ids_shape[0]>1?order[row]:row, L=x_shape[1];
+    \\uint raw_e=slot<count?ids[slot]:~0u;
+    \\if(raw_e>=uint(suh_shape[0])/L) {
+    \\    if(threadgroup_position_in_grid.x==0 && lane==0) desc[4*row]=0;
+    \\    return;
+    \\}
+    \\uint e=raw_e;
     \\uint col=threadgroup_position_in_grid.x*128+4*lane;
     \\if(threadgroup_position_in_grid.x==0) {
     \\    uint g=0;
@@ -442,6 +449,7 @@ const simd =
     \\    stop=first+count;
     \\}
     \\const uint H=desc[4u*first];
+    \\if(H==0u) return;
     \\const uint pitch=uint(x_shape[1]);
     \\const uint outPitch=threadgroups_per_grid.x*32u;
     \\const uint K=DOWN?H:pitch;
@@ -1270,8 +1278,10 @@ const buckets =
     \\uint capacity=min(count,(count+win_sz-1)/win_sz+uint(EXPERTS)-1);
     \\atomic_store_explicit(cursor+e,0u,memory_order_relaxed);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for(uint i=e;i<count;i+=512)
-    \\    atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
+    \\for(uint i=e;i<count;i+=512){
+    \\    uint id=ids[i];
+    \\    if(id<uint(EXPERTS)) atomic_fetch_add_explicit(cursor+id,1u,memory_order_relaxed);
+    \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\uint n=atomic_load_explicit(cursor+e,memory_order_relaxed);
     \\uint2 size=uint2(n,(n+win_sz-1)/win_sz);
@@ -1288,10 +1298,14 @@ const buckets =
     \\}
     \\if(e==511) totals[16]=base+size;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if(e+totals[16].y<capacity) windows[3*(e+totals[16].y)+2]=0;
+    \\for(uint w=totals[16].y+e;w<capacity;w+=512) windows[3*w+2]=0;
+    \\for(uint i=totals[16].x+e;i<count;i+=512) slots[i]=count;
     \\for(uint i=e;i<count;i+=512){
-    \\    uint pos=atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
-    \\    slots[pos]=i;
+    \\    uint id=ids[i];
+    \\    if(id<uint(EXPERTS)){
+    \\        uint pos=atomic_fetch_add_explicit(cursor+id,1u,memory_order_relaxed);
+    \\        slots[pos]=i;
+    \\    }
     \\}
 ;
 

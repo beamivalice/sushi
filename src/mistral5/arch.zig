@@ -51,6 +51,8 @@ pub const config_facts: ac.Facts = .{
     .serves_video = false,
     .moe_scores_f32 = true,
     .state_beside_kv = true,
+    // Named, so each request picks its width and steps down where a chunk no longer fits.
+    .prefill_start_width = 8192,
     .scores_picked_keys = true,
     .skips_mtp_weights_when_off = true,
     .streams_experts = true,
@@ -59,7 +61,6 @@ pub const config_facts: ac.Facts = .{
     .fills_slabs_in_place = true,
     .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},
-    .tp_replicates_experts = false,
     .tp_shards_experts_by_id = true,
     .tp_vision_rank0_only = true,
 };
@@ -105,10 +106,12 @@ pub const memory_bill = struct {
 };
 
 pub fn shipsHead(io: std.Io, a: std.mem.Allocator, dir: []const u8) bool {
+    if (@import("../checkpoint_catalog.zig").CheckpointCatalog.currentFor(dir)) |cat| {
+        return memory_bill.hasMtpTensors(cat);
+    }
     var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
     defer d.close(io);
-    const raw = d.readFileAlloc(io, types.index_name, a, .limited(64 << 20)) catch
-        d.readFileAlloc(io, types.store_index_name, a, .limited(64 << 20)) catch return false;
+    const raw = d.readFileAlloc(io, types.index_name, a, .limited(64 << 20)) catch return false;
     defer a.free(raw);
     return std.mem.indexOf(u8, raw, "\"mtp_linear.weight\"") != null;
 }
@@ -150,30 +153,55 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, _: ?
         c.n_kv_heads,
         c.head_dim,
         c.vocab_size,
+        @as(u32, @bitCast(c.clamp_scale)),
+        @as(u32, @bitCast(c.norm_eps)),
+        c.wide_res.num_streams,
+        @as(u32, @bitCast(c.wide_res.max_forget)),
         c.gdp.n_qk_heads,
         c.gdp.n_v_heads,
         c.gdp.qk_head_dim,
         c.gdp.v_head_dim,
+        c.gdp.conv_kernel_size,
+        c.gdp.num_householder,
+        @intFromBool(c.gdp.lower_bound != null),
+        if (c.gdp.lower_bound) |lb| @as(u32, @bitCast(lb)) else 0,
         c.dsa.n_heads,
         c.dsa.head_dim,
         c.dsa.topk,
+        @as(u32, @bitCast(c.dsa.norm_eps)),
         @intFromBool(c.dsa.fp8_kv_cache),
         c.moe.num_experts,
         c.moe.top_k,
         c.moe.expert_hidden_dim,
         c.moe.latent_dim,
         c.moe.num_shared_experts,
+        @intFromBool(c.moe.bias_on_score),
+        @as(u32, @bitCast(c.moe.routed_scale)),
+        @intFromBool(c.moe.shortcut_moe),
+        @intFromBool(c.moe.use_load_balancing_bias),
+        @intFromBool(c.moe.mxfp4),
         @intFromBool(c.fp8_trunk),
+        @intFromBool(c.quantize_attn_projections),
+        @intFromBool(c.quantize_indexer_q_projection),
         @intFromBool(c.pack != null),
         if (c.pack) |pk| @backingInt(pk.expert_format) else 0,
+        if (c.pack) |pk| @intFromBool(pk.hybrid_probe) else 0,
         if (c.pack) |pk| @backingInt(pk.trunk_codec) else 0,
         if (c.pack) |pk| @backingInt(pk.output_codec) else 0,
         if (c.pack) |pk| @backingInt(pk.vision_codec) else 0,
         if (c.pack) |pk| @backingInt(pk.embedding_codec) else 0,
         @intFromBool(c.mtp != null),
         @intFromBool(self.expert_resident),
+        @intFromBool(self.expert_streaming),
     };
     for (mf) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
+    for (c.layerSlice()) |l| {
+        const tag: u64 = @as(u64, @backingInt(l.mixer)) |
+            (@as(u64, @backingInt(l.ffn)) << 4) |
+            (@as(u64, @intFromBool(l.use_sparse)) << 8) |
+            (@as(u64, @intFromBool(l.has_indexer)) << 9);
+        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, tag)));
+    }
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
@@ -315,8 +343,9 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
 pub fn warmup(xfm: Model) !void {
     if (tp.isLost()) return error.TpLost;
     const was_suppressed = tp.leadSuppressed();
-    if (tp.on()) tp.setSuppressLead(true);
-    defer if (tp.on()) tp.setSuppressLead(was_suppressed);
+    const suppressed = tp.on();
+    if (suppressed) tp.setSuppressLead(true);
+    defer if (suppressed) tp.setSuppressLead(was_suppressed);
     const m = try fwd_call.of(xfm);
     const prev_warm = fwd_call.modelStreamWarmState(m, true);
     defer _ = fwd_call.modelStreamWarmState(m, prev_warm);
@@ -478,6 +507,8 @@ pub const billing_traits = traits.make(traits.BillingTraits, .{
     .load_warmup = bill.loadWarmup,
     .prefill_chunk_cap = bill.prefillChunkCap,
     .request_bill = bill.requestBill,
+    .chunk_growth_bytes = bill.chunkGrowthBytes,
+    .room_after = bill.roomAfter,
     .session_bytes = sessionBytes,
     .slot_ring = slotRing,
     .transient_reserve = transientReserve,
@@ -515,6 +546,8 @@ pub const host_prefix_traits: PrefixTypes = traits.make(
 pub const prefix_traits = traits.make(PrefixTypes, .{
     .restore_point_model = prefix.restorePointModel,
     .checkpoint_max = prefix.checkpointMax,
+    .row_caps = prefix.rowCaps,
+    .bind_rows = prefix.bindRows,
     .entry_checkpoint_max = prefix.entryCheckpointMax,
     .lean_points = prefix.leanPoints,
     .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
@@ -693,6 +726,17 @@ test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
     try testing.expect(meta.has_vision);
     try testing.expect(meta.has_chat);
     try testing.expect(model_discovery.dirAdvertisesMtp(io, a, dir));
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pack_len = try dir.realPath(io, &path_buf);
+    try testing.expect(shipsHead(io, a, path_buf[0..pack_len]));
+
+    try tmp.dir.createDirPath(io, "m5-no-mtp");
+    var no_mtp_dir = try tmp.dir.openDir(io, "m5-no-mtp", .{});
+    defer no_mtp_dir.close(io);
+    try no_mtp_dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{\"tok_embeddings.weight\":\"consolidated-00001.safetensors\"}}" });
+    const no_mtp_len = try no_mtp_dir.realPath(io, &path_buf);
+    try testing.expect(!shipsHead(io, a, path_buf[0..no_mtp_len]));
 }
 
 test "mistral5 resident calibration capture" {
@@ -902,7 +946,7 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
         }
     }
     const terms = bill.ledgerTermsForWithMtp(c, 8, 1, 0, false);
-    try t.expectEqual(terms.at(52) + bill.prefillScratchBytesFor(c, 51, false), bill.requestBill(&config, 51, 1, 8, 64, .{}).?);
+    try t.expectEqual(terms.at(52) + bill.checkpointReserve(&config, 51, 64) + bill.prefillScratchBytesFor(c, 51, false), bill.requestBill(&config, 51, 1, 8, 64, .{}).?);
 
     c.pack = null;
     c.moe.top_k = 16;
@@ -910,5 +954,5 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
     for ([_]bool{ false, true }) |multi_wave| {
         try t.expect(bill.prefillScratchBytesFor(c, 16, multi_wave) >= bill.prefillScratchBytesFor(c, 15, multi_wave));
     }
-    try t.expectEqual(bill.ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + fp32_peak, bill.requestBill(&config, 15, 1, 8, 64, .{}).?);
+    try t.expectEqual(bill.ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + bill.checkpointReserve(&config, 15, 64) + fp32_peak, bill.requestBill(&config, 15, 1, 8, 64, .{}).?);
 }

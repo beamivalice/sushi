@@ -555,8 +555,9 @@ fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
     return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
 }
 
-fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A) exl3.rate_groups.CallbackResult(A) {
-    return .from(loop_ops.loraDown(s, x, a_t));
+fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A, out: *A) callconv(.c) exl3.rate_groups.CallbackResult(void) {
+    out.* = loop_ops.loraDown(s, x, a_t) catch |err| return .fail(err);
+    return .success();
 }
 
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
@@ -825,7 +826,7 @@ pub fn pipeSubmit(pc: PipeCtx, ev: []const A, x: A) !void {
 /// Waits for every pipelined layer and for the rest queued on the stream. A failed wait still empties the ring.
 /// Returns at once with nothing in flight, so decode and verify passes pay no stream sync for it.
 pub fn pipeDrain(pc: PipeCtx) !void {
-    if (comptime build_options.test_seams) if (pc.drain_fault.*) |e| return e;
+    if (comptime build_options.test_seams) if (pc.drain_fault.*) |f| return f.toError();
     if (pc.pipe.n == 0) return;
     var first: ?anyerror = null;
     while (pc.pipe.pop()) |x| w_mod.waitFree(x) catch |e| {

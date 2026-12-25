@@ -26,7 +26,7 @@ pub const mtp_depth: usize = 7;
 pub const mtp_max_rows: usize = mtp_depth + 1;
 pub const verify_max: usize = @max(12, mtp_max_rows);
 pub const max_batch: usize = 64;
-pub const index_name = "model.safetensors.index.json";
+pub const index_name = "consolidated.safetensors.index.json";
 
 pub fn decodeTokensG17(expert_hidden: usize) c_int {
     return if (expert_hidden <= 4096) 16 else 4;
@@ -34,7 +34,6 @@ pub fn decodeTokensG17(expert_hidden: usize) c_int {
 pub const max_group_rows: usize = max_batch;
 pub const max_slots_cap: usize = 64;
 pub const max_dsa_layers: usize = 33; // max_dsa (32) + 1 MTP
-pub const store_index_name = "consolidated.safetensors.index.json";
 
 pub const Mode = enum { last, all, hidden, greedy, greedy_rows };
 

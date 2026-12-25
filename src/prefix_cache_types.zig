@@ -146,10 +146,23 @@ pub const DiskArm = enum {
 /// A restore from SSD planned and not yet read, of the one request whose lookup left it pending.
 pub const PendingRestore = struct {
     ctx: *anyopaque,
-    /// Reads the next blocks: one whatever its size, then what fits in `max_bytes`. False once all are read.
-    step: *const fn (ctx: *anyopaque, max_bytes: u64) err_name.Result(bool),
-    /// Ends the restore and frees `ctx`.
-    finish: *const fn (ctx: *anyopaque, failed: err_name.Result(void)) ?LookupResult,
+    /// Reads the next blocks: one whatever its size, then what fits in `max_bytes`. Writes false to `more_out` once all are read.
+    step: *const fn (ctx: *anyopaque, max_bytes: u64, more_out: *bool) callconv(.c) err_name.CResult,
+    /// Ends the restore and frees `ctx`. Returns true and writes `out` on success, else false.
+    finish: *const fn (ctx: *anyopaque, failed: err_name.CResult, out: *LookupResult) callconv(.c) bool,
+
+    pub fn callStep(self: PendingRestore, max_bytes: u64) anyerror!bool {
+        var more: bool = false;
+        try self.step(self.ctx, max_bytes, &more).unwrap();
+        return more;
+    }
+
+    pub fn callFinish(self: PendingRestore, failed: ?anyerror) ?LookupResult {
+        const status: err_name.CResult = if (failed) |e| .fail(e) else .success();
+        var out: LookupResult = undefined;
+        if (!self.finish(self.ctx, status, &out)) return null;
+        return out;
+    }
 };
 
 comptime {
@@ -232,11 +245,12 @@ pub const MediaRule = struct {
         return .{ .rule = .{ .ctx = self, .limitFor = limitFor } };
     }
 
-    fn limitFor(ctx: *const anyopaque, entry_key: u64, entry_start: ?u32) ?u32 {
+    fn limitFor(ctx: *const anyopaque, entry_key: u64, has_entry_start: bool, entry_start: u32, out: *u32) callconv(.c) bool {
         const self: *const MediaRule = @ptrCast(@alignCast(ctx));
-        const es: ?usize = if (entry_start) |v| @as(usize, v) else null;
-        const boundary = mediaShareLimit(entry_key, es, self.vision_key, self.media_start, self.chain) orelse return null;
-        return std.math.cast(u32, boundary) orelse kv_disk_types.MediaLimits.UNBOUNDED;
+        const es: ?usize = if (has_entry_start) @as(usize, entry_start) else null;
+        const boundary = mediaShareLimit(entry_key, es, self.vision_key, self.media_start, self.chain) orelse return false;
+        out.* = std.math.cast(u32, boundary) orelse kv_disk_types.MediaLimits.UNBOUNDED;
+        return true;
     }
 };
 

@@ -271,6 +271,10 @@ pub const bill = @import("qwen4_bill.zig"); // slot:bill (S2d)
 pub const kv_offload = bill.kv_offload;
 pub const offload = @import("qwen4_offload.zig");
 
+comptime {
+    std.debug.assert(bill.max_offload_layers == offload.max_offload_layers);
+}
+
 pub const kernels = struct {
     pub const batchedGatherOn = qwen4_forward.qsaBatchedGatherOn;
     pub const batchedGatherFloor = qwen4_forward.qsaBatchedGatherFloor;
@@ -306,10 +310,12 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
 }
 
-fn kvOffloadEffective(config: *const Config) bool {
+pub fn kvOffloadEffective(config: *const Config) bool {
+    const attn_layers = config.attnCacheLayerCount();
+    if (attn_layers == 0 or attn_layers > bill.max_offload_layers) return false;
     if (config.kv_offload_active) return true;
     const mode = @import("../runtime_state.zig").activeKvOffloadMode().value;
-    return mode == .on and bill.slabLayoutOf(config, 16) != null;
+    return mode == .on and bill.pageGeometryFor(config, 16).offloaded_layers > 0;
 }
 
 /// Resident GPU weight bytes (loop adapter) and headroom-gated host PLE `NgramRowCache` bytes held beside the trunk.
@@ -399,10 +405,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
         var geom = bill.pageGeometryFor(&xfm.config, kv_bits);
         const has_mtp = qwen4_state.ofConst(&xfm).mtp != null;
-        const base_attn: u16 = @intCast(xfm.config.attnCacheLayerCount());
-        const off_layers: u16 = base_attn;
-        geom.offloaded_layers = off_layers;
-        if (geom.offloaded_layers > 0) {
+        const off_layers: u16 = geom.offloaded_layers;
+        if (off_layers > 0) {
             const conc: u32 = @max(xfm.config.max_concurrent, 1);
             const min_slabs = geom.requiredSlabs(conc, 4);
             const pool_bytes: u64 = if (xfm.config.kv_offload_slab_bytes > 0)

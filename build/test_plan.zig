@@ -17,7 +17,7 @@ pub const TestProfile = enum { auto, @"32g", @"80g", @"200g", off };
 
 pub const SlotCaps = struct { gpu: u32 = 0, pso: u32 = 0 };
 
-pub const TestModel = enum { qwen4, dsv41, step5, mistral5, trellis, enc };
+pub const TestModel = enum { qwen4, dsv41, mistral5, hy4flash, trellis, enc };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
@@ -34,9 +34,6 @@ pub const gib: u64 = 1 << 30;
 
 /// An arch's `<arch>_bill.zig` is MLX-free and runs in the host tier; the bills test reaches each enabled arch's through the registry.
 pub const arch_bill_suffix = "_bill";
-
-/// Step-5's tiny GPU cells hold their bytes with f32 products off TF32.
-const step5_tf32_off: [2][]const u8 = .{ "SUSHI_ENABLE_TF32", "0" };
 
 /// A single named test prefix in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 pub const TestRef = struct { file: []const u8, name: []const u8 };
@@ -227,8 +224,8 @@ pub const test_domains = [_]TestDomain{
             .{
                 .name = "test-qwen-qsa",
                 .files = &.{
-                    "qwen4/qwen4_qsa",       "qwen4/qwen4_qsa_attn",  "qwen4/qwen4_qsa_gather", "qwen4/qwen4_qsa_select",
-                    "qwen4/qwen4_qsa_state", "qwen4/qwen4_qsa_test",  "qwen4/qwen4_gdn",        "qwen4/gdn_decode",
+                    "qwen4/qwen4_qsa",       "qwen4/qwen4_qsa_attn",    "qwen4/qwen4_qsa_gather", "qwen4/qwen4_qsa_select",
+                    "qwen4/qwen4_qsa_state", "qwen4/qwen4_qsa_test",    "qwen4/qwen4_gdn",        "qwen4/gdn_decode",
                     "qwen4/qwen_vision",     "qwen4/qwen4_encode_plan", "qwen4/qwen4_ssm_group",
                 },
                 .holds_cut = false,
@@ -253,19 +250,6 @@ pub const test_domains = [_]TestDomain{
         },
     },
     .{
-        .name = "step5",
-        .root = "src/tests_step5.zig",
-        .scoped_arch = "step5",
-        .compile_gib = 3,
-        .run_gib = 3,
-        .env = step5_tf32_off,
-        .weight = 10,
-        .steps = &.{
-            .{ .name = "test-step5-kv-offload", .files = &.{"step5/step5_offload_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
-            .{ .name = "test-step5", .rest = true, .run_gib = 3, .weight = 10 },
-        },
-    },
-    .{
         .name = "mistral5",
         .root = "src/tests_mistral5.zig",
         .scoped_arch = "mistral5",
@@ -274,6 +258,17 @@ pub const test_domains = [_]TestDomain{
         .weight = 10,
         .steps = &.{
             .{ .name = "test-mistral5", .rest = true, .run_gib = 3, .weight = 10 },
+        },
+    },
+    .{
+        .name = "hy4",
+        .root = "src/tests_hy4.zig",
+        .scoped_arch = "hy4flash",
+        .compile_gib = 3,
+        .run_gib = 4,
+        .weight = 10,
+        .steps = &.{
+            .{ .name = "test-hy4", .rest = true, .run_gib = 4, .weight = 10 },
         },
     },
     .{
@@ -303,7 +298,6 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-qwen-cut", .domain = "cooler", .weight = 16, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
     .{ .step = "cooler-late-dsv41", .domain = "cooler", .holds_cut = false, .weight = 26, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
     .{ .step = "cooler-late-dsv41-group-dspark", .domain = "cooler-requests", .holds_cut = false, .weight = 14, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark" },
-    .{ .step = "cooler-late-step5", .domain = "cooler", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
     .{ .step = "cooler-late-mistral5", .domain = "cooler", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Mistral 5" },
     .{ .step = "cooler-late-lend", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one" },
     .{ .step = "deepseek-late-new-row-count", .domain = "deepseek", .file = "dsv41/dsv41_kernels_test", .name = "dsv41 kernels: a new row count" },
@@ -311,7 +305,6 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "deepseek-late-stq", .domain = "deepseek-generate", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter" },
     .{ .step = "deepseek-late-release-layout", .domain = "deepseek-generate", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter" },
     .{ .step = "deepseek-late-manifest", .domain = "deepseek", .weight = 2, .file = "dsv41/dsv41_pipelines", .name = "dsv41 pipelines: a load with no manifest writes one" },
-    .{ .step = "step5-late-bf16-served", .domain = "cooler", .holds_cut = false, .run_gib = 5, .weight = 5, .env = step5_tf32_off, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm" },
     .{ .step = "qwen-late-gdn-captured-verify", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a captured verify" },
     .{ .step = "qwen-late-gdn-final-state", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a verify that keeps only" },
     .{ .step = "qwen-late-vision-tower", .domain = "qwen", .holds_cut = false, .weight = 2, .file = "qwen4/qwen4_media", .name = "qwen vision: a Cooler load's tower warms before the seal" },
@@ -1095,10 +1088,10 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "dsv41"
         else if (std.mem.startsWith(u8, d.name, "qwen"))
             "qwen4"
-        else if (std.mem.eql(u8, d.name, "step5"))
-            "step5"
         else if (std.mem.eql(u8, d.name, "mistral5"))
             "mistral5"
+        else if (std.mem.eql(u8, d.name, "hy4"))
+            "hy4flash"
         else
             null;
         if (expected) |want| {

@@ -3,8 +3,8 @@
 //! Owns the arch-agnostic orchestration of:
 //! - per-seat live-record tables (`Lives`), lookup metadata projection (`liveRecord`), and seat routing (`liveOf`/`liveFor`)
 //! - pure restore-point / cursor / media-boundary invariants (`sharedPrefixLen`, `restoreLimit`, `bestPointAtOrBelow`,
-//!   `pointBelow`, `evictionIndex`, `dropPointsPast`, `dropPointsAtOrPast`, `trimPointsForAppend`, `trimOldestToCap`,
-//!   `hasUnflushedAbove`, `commitPendingTurn`)
+//!   `pointBelow`, `evictionIndex`, `dropPointsPast`, `dropPointsAtOrPast`, `trimPointsForAppend`, `trimPointsToCap`,
+//!   `trimOldestToCap`, `hasUnflushedAbove`, `commitPendingTurn`)
 //! - seat lifecycle (`seatViews`, `seatRequest`, `releaseSeats`, `flushSeats`, `flushAll`, `seatsBytes`)
 //! - live-record persistence and rollback (`writeThroughChain`, `flushLive`, `releaseLive`, `handover`, `rollbackLive`)
 //! - RAM entry and direct-into-state SSD restores, whole and stepped (`restoreEntry`, `reserveRequest`,
@@ -455,6 +455,23 @@ pub fn trimPointsForAppend(
     }
 }
 
+/// Evicts points until `list.items.len <= cap`, preserving an open rollback anchor and sole pre-media anchor.
+pub fn trimPointsToCap(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    cap: usize,
+    open: bool,
+    base: usize,
+    media_start: ?u32,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
+    while (list.items.len > cap) {
+        var p = list.orderedRemove(evictionIndex(list.items, open, base, media_start));
+        releaseFn(ctx, &p);
+    }
+}
+
 /// Evicts oldest points from index 0 until `list.items.len <= cap`.
 pub fn trimOldestToCap(
     comptime P: type,
@@ -776,8 +793,8 @@ pub fn EngineBridge(comptime deps: struct {
         pub fn setPendingRestore(
             hc: Cache,
             ctx: *anyopaque,
-            step_fn: *const fn (*anyopaque, u64) err_name.Result(bool),
-            finish_fn: *const fn (*anyopaque, err_name.Result(void)) ?LookupResult,
+            step_fn: *const fn (*anyopaque, u64, *bool) callconv(.c) err_name.CResult,
+            finish_fn: *const fn (*anyopaque, err_name.CResult, *LookupResult) callconv(.c) bool,
         ) void {
             hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
         }
@@ -1233,14 +1250,15 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             into: A.DiskInto,
             point: B.PointJob,
 
-            fn step(ctx: *anyopaque, max_bytes: u64) err_name.Result(bool) {
+            fn step(ctx: *anyopaque, max_bytes: u64, more_out: *bool) callconv(.c) err_name.CResult {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 const sw = B.beginTimer(job.d);
                 defer job.ns += B.readTimer(sw);
-                return .from(job.point.step(max_bytes));
+                more_out.* = job.point.step(max_bytes) catch |e| return .fail(e);
+                return .success();
             }
 
-            fn finish(ctx: *anyopaque, failed: err_name.Result(void)) ?B.LookupResult {
+            fn finish(ctx: *anyopaque, failed: err_name.CResult, out: *B.LookupResult) callconv(.c) bool {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 defer B.cacheAllocator(job.hc).destroy(job);
                 defer if (comptime @hasDecl(A.DiskInto, "deinit")) job.into.deinit();
@@ -1255,10 +1273,11 @@ pub fn Controller(comptime B: type, comptime A: type) type {
                 const err = failed_err orelse blk: {
                     A.installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
                     const point_pos = if (comptime @hasDecl(@typeInfo(@TypeOf(job.point)).pointer.child, "pointPos")) job.point.pointPos() else job.point.pos;
-                    return A.onDiskRestored(job.hc, job.m, job.entry_id, point_pos, job.ids.len, job.ns + B.readTimer(sw), latch);
+                    out.* = A.onDiskRestored(job.hc, job.m, job.entry_id, point_pos, job.ids.len, job.ns + B.readTimer(sw), latch);
+                    return true;
                 };
                 diskRestoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, latch);
-                return null;
+                return false;
             }
         };
 
@@ -1469,7 +1488,6 @@ pub fn PointPrefix(comptime Spec: type) type {
                     return m.dropLive();
                 };
                 r.live_points.clearRetainingCapacity();
-                arch_seats.trimOldestToCap(LivePoint, &self.points, record_point_cap, m, releasePoint);
                 self.tokens.clearRetainingCapacity();
                 self.tokens.appendSlice(gpa, tokens) catch return self.clear(m);
                 self.tokens_hash = hashTokens(self.tokens.items);
@@ -1482,6 +1500,7 @@ pub fn PointPrefix(comptime Spec: type) type {
                 self.media_start = stamped.start;
                 self.version = r.version;
                 self.epoch = r.epoch;
+                arch_seats.trimPointsToCap(LivePoint, &self.points, record_point_cap, false, 0, self.media_start, m, releasePoint);
             }
 
             pub fn pointBelow(self: *const Live, end: usize) ?usize {
@@ -1898,15 +1917,32 @@ pub fn PointPrefix(comptime Spec: type) type {
             rows: [max_layers][point_arrays]usize = @splat(@splat(0)),
             failed: ?anyerror = null,
 
-            fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: prefix_vfs_tensors.Named) @import("../err_name.zig").Result(?[]u8) {
-                const Res = @import("../err_name.zig").Result(?[]u8);
+            fn dest(ctx: *anyopaque, li: usize, field: u8, row: usize, t_ptr: *const prefix_vfs_tensors.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult {
                 const self: *Into = @ptrCast(@alignCast(ctx));
-                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return Res.of(null);
-                const i = snap_slots[li % per_layer][field] orelse return Res.fail(self.fail(Spec.PointMismatch));
+                const t = t_ptr.*;
+                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) {
+                    out_ptr.* = null;
+                    out_len.* = 0;
+                    return .success();
+                }
+                if (field > 1) return .fail(self.fail(Spec.PointMismatch));
+                const i = snap_slots[li % per_layer][@as(u1, @intCast(field))] orelse return .fail(self.fail(Spec.PointMismatch));
                 const l = li / per_layer;
-                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return Res.fail(self.fail(e));
+                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return .fail(self.fail(e));
                 self.rows[l][i] += @intCast(t.shape[0]);
-                return Res.of(out);
+                if (@typeInfo(@TypeOf(out)) == .optional) {
+                    if (out) |slice| {
+                        out_ptr.* = slice.ptr;
+                        out_len.* = slice.len;
+                    } else {
+                        out_ptr.* = null;
+                        out_len.* = 0;
+                    }
+                } else {
+                    out_ptr.* = out.ptr;
+                    out_len.* = out.len;
+                }
+                return .success();
             }
 
             fn fail(self: *Into, e: anyerror) anyerror {
@@ -2167,8 +2203,21 @@ const TestLookupResult = struct {
 
 const TestPendingRestore = struct {
     ctx: *anyopaque,
-    step: *const fn (*anyopaque, u64) err_name.Result(bool),
-    finish: *const fn (*anyopaque, err_name.Result(void)) ?TestLookupResult,
+    step: *const fn (*anyopaque, u64, *bool) callconv(.c) err_name.CResult,
+    finish: *const fn (*anyopaque, err_name.CResult, *TestLookupResult) callconv(.c) bool,
+
+    fn callStep(self: TestPendingRestore, max_bytes: u64) anyerror!bool {
+        var more: bool = false;
+        try self.step(self.ctx, max_bytes, &more).unwrap();
+        return more;
+    }
+
+    fn callFinish(self: TestPendingRestore, failed: ?anyerror) ?TestLookupResult {
+        const status: err_name.CResult = if (failed) |e| .fail(e) else .success();
+        var out: TestLookupResult = undefined;
+        if (!self.finish(self.ctx, status, &out)) return null;
+        return out;
+    }
 };
 
 const TestRamMatch = struct {
@@ -2555,8 +2604,8 @@ const TestBridge = struct {
     pub fn setPendingRestore(
         hc: Cache,
         ctx: *anyopaque,
-        step_fn: *const fn (*anyopaque, u64) err_name.Result(bool),
-        finish_fn: *const fn (*anyopaque, err_name.Result(void)) ?LookupResult,
+        step_fn: *const fn (*anyopaque, u64, *bool) callconv(.c) err_name.CResult,
+        finish_fn: *const fn (*anyopaque, err_name.CResult, *LookupResult) callconv(.c) bool,
     ) void {
         hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
     }
@@ -3316,9 +3365,9 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     try testing.expect(planned.pending);
     const pr = hc.pending_restore.?;
     hc.pending_restore = null;
-    try testing.expect(try pr.step(pr.ctx, 4096).unwrap());
-    try testing.expect(!try pr.step(pr.ctx, 4096).unwrap());
-    const finished = pr.finish(pr.ctx, .of({})) orelse return error.TestExpectedFinish;
+    try testing.expect(try pr.callStep(4096));
+    try testing.expect(!try pr.callStep(4096));
+    const finished = pr.callFinish(null) orelse return error.TestExpectedFinish;
     try testing.expectEqual(@as(usize, 256), finished.matched);
     try testing.expectEqual(@as(u64, 103), finished.disk_restore.?.id);
     try testing.expectEqual(@as(usize, 2), disk.point_jobs_deinited);
@@ -3330,7 +3379,7 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     const pr_c = hc.pending_restore.?;
     hc.pending_restore = null;
     const resets_before = m.reset_calls;
-    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.finish(pr_c.ctx, .fail(error.Cancelled)));
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.callFinish(error.Cancelled));
     try testing.expectEqual(@as(usize, 0), disk.poisoned_ids.items.len);
     try testing.expectEqual(resets_before + 1, m.reset_calls);
     try testing.expectEqual(@as(usize, 3), disk.point_jobs_deinited);
@@ -3340,7 +3389,7 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     try testing.expect(planned_e.pending);
     const pr_e = hc.pending_restore.?;
     hc.pending_restore = null;
-    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.finish(pr_e.ctx, .fail(error.ReadCorrupt)));
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.callFinish(error.ReadCorrupt));
     try testing.expectEqual(@as(usize, 1), disk.poisoned_ids.items.len);
     try testing.expectEqual(@as(u64, 103), disk.poisoned_ids.items[0]);
 
@@ -3863,4 +3912,155 @@ test "Seat/Lent/swapTake/swapPark/ScopedOptBool preserve logits pins, borrow res
     try t.expectEqual(@as(?bool, true), m.rows_lm_head_nax);
     g.end();
     try t.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
+}
+
+test "PointPrefix.Live.publishWithChain preserves sole pre-media anchor across post-image checkpoint saturation" {
+    const a = testing.allocator;
+    const MockPoint = struct {
+        pos: usize,
+        disk_id: ?u64 = null,
+    };
+    const MockReq = struct {
+        epoch: u64 = 1,
+        version: u64 = 1,
+        pos: usize = 0,
+        kv: kv_quant.KVQuantConfig = .dense,
+        live_points: std.ArrayList(MockPoint) = .empty,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.live_points.deinit(alloc);
+        }
+    };
+    const MockModel = struct {
+        gpa: std.mem.Allocator,
+        request: MockReq = .{},
+        released_positions: std.ArrayList(usize) = .empty,
+
+        fn req(self: *@This()) *MockReq {
+            return &self.request;
+        }
+        fn releasePoint(self: *@This(), p: *MockPoint) void {
+            self.released_positions.append(self.gpa, p.pos) catch unreachable;
+        }
+        fn dropLive(self: *@This()) void {
+            self.request.live_points.clearRetainingCapacity();
+        }
+        fn deinit(self: *@This()) void {
+            self.request.deinit(self.gpa);
+            self.released_positions.deinit(self.gpa);
+        }
+    };
+    const MockKvDisk = struct {
+        pub const RestoredRows = struct { id: u64, rows: u32 };
+        pub const DiskTier = struct {};
+    };
+    const MockSpec = struct {
+        pub const deps = struct {
+            pub const mlx = struct {
+                pub const mlx_array = u8;
+            };
+            pub const trunk = struct {};
+            pub const pc = prefix_policy;
+            pub const kv_disk_cache = MockKvDisk;
+            pub const ssm_cache = struct {};
+            pub const live_points = struct {};
+            pub const prefix_arch = struct {};
+            pub const pool_class = struct {};
+            pub const restore_dump = struct {};
+            pub const prefix_vfs_tensors = struct {};
+            pub const model = struct {};
+            pub const kv_quant = @import("../kv_quant_config.zig");
+        };
+        pub const Model = MockModel;
+        pub const Request = MockReq;
+        pub const LivePoint = MockPoint;
+        pub const point_arrays: usize = 1;
+        pub const max_state_arrays: usize = 1;
+        pub const max_layers: usize = 1;
+        pub const per_layer: usize = 1;
+        pub const snap_slots = [1][2]?usize{.{ 0, null }};
+        pub const arch_field = "test_arch";
+        pub const log_tag = "[test-point-prefix]";
+        pub const record_point_cap: u32 = default_live_point_cap;
+        pub const ram_tier_max_bytes: u64 = 0;
+    };
+    const PP = PointPrefix(MockSpec);
+
+    const media_key: u64 = 0xDEAD_BEEF_CAFE_1234;
+    const media_start: u32 = 600;
+    const chain = [_]prefix_policy.MediaSpan{.{ .start = media_start, .len = 64, .key = media_key }};
+    const media = prefix_policy.MediaStamp.of(media_key, media_start);
+
+    var tokens: [2000]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(i + 1);
+
+    // Case 1: Multi-turn post-media saturation (1 pre-media anchor at 500 + 9 post-media turns).
+    {
+        var m: MockModel = .{ .gpa = a };
+        defer m.deinit();
+        var live: PP.Live = .{};
+        defer live.deinit(a);
+
+        // Turn 1 (text-only): leaves pre-media checkpoint at pos=500.
+        try m.request.live_points.append(a, .{ .pos = 500 });
+        m.request.pos = 550;
+        live.publishWithChain(&m, tokens[0..550], false, .{}, &.{});
+        try testing.expectEqual(@as(?u32, null), live.media_start);
+        try testing.expectEqual(@as(usize, 1), live.points.items.len);
+        try testing.expectEqual(@as(usize, 500), live.points.items[0].pos);
+
+        // Turns 2..10 (image at 600 + 9 post-media checkpoints at 700..1500):
+        // live_point_cap is 8, so 2 points must be evicted — both must be oldest post-media (700, 800),
+        // keeping the sole pre-media anchor at 500 intact.
+        for (0..9) |k| {
+            const pos = 700 + k * 100;
+            try m.request.live_points.append(a, .{ .pos = pos });
+            m.request.pos = pos + 50;
+            m.request.version += 1;
+            live.publishWithChain(&m, tokens[0 .. pos + 50], false, media, &chain);
+        }
+
+        try testing.expectEqual(@as(?u32, media_start), live.media_start);
+        try testing.expectEqual(@as(usize, default_live_point_cap), live.points.items.len);
+        try testing.expectEqual(@as(usize, 500), live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 900), live.points.items[1].pos);
+        try testing.expectEqual(@as(usize, 1500), live.points.items[default_live_point_cap - 1].pos);
+        try testing.expectEqualSlices(usize, &.{ 700, 800 }, m.released_positions.items);
+
+        // Follow-up clamped at media_start (different image) must hit the pre-media anchor at 500, not cold prefill.
+        const hit = live.servesIdx(&m.request, .dense, tokens[0..1000], false, media_start) orelse return error.TestExpectedLiveMatch;
+        try testing.expectEqual(@as(usize, 500), hit.pos);
+        try testing.expectEqual(@as(?usize, 0), hit.point_idx);
+    }
+
+    // Case 2: Single-turn transition from media_start == null to media_start == 600 with 8 post-media checkpoints
+    // in one publishWithChain call (verifies self.media_start is updated BEFORE trimming).
+    {
+        var m: MockModel = .{ .gpa = a };
+        defer m.deinit();
+        var live: PP.Live = .{};
+        defer live.deinit(a);
+
+        try m.request.live_points.append(a, .{ .pos = 300 });
+        try m.request.live_points.append(a, .{ .pos = 500 });
+        m.request.pos = 550;
+        live.publishWithChain(&m, tokens[0..550], false, .{}, &.{});
+        try testing.expectEqual(@as(?u32, null), live.media_start);
+
+        for (0..8) |k| {
+            try m.request.live_points.append(a, .{ .pos = 700 + k * 100 });
+        }
+        m.request.pos = 1500;
+        m.request.version += 1;
+        live.publishWithChain(&m, tokens[0..1500], false, media, &chain);
+
+        // 10 total points trimmed to 8: older pre-media 300 evicted first, then oldest post-media 700;
+        // sole remaining pre-media anchor 500 survives.
+        try testing.expectEqual(@as(?u32, media_start), live.media_start);
+        try testing.expectEqual(@as(usize, default_live_point_cap), live.points.items.len);
+        try testing.expectEqual(@as(usize, 500), live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 800), live.points.items[1].pos);
+        try testing.expectEqual(@as(usize, 1400), live.points.items[default_live_point_cap - 1].pos);
+        try testing.expectEqualSlices(usize, &.{ 300, 700 }, m.released_positions.items);
+    }
 }

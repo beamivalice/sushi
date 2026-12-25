@@ -111,7 +111,6 @@ for args in \
   "-Dmodel=dsv41 -Dtest-step=test-deepseek-core" \
   "-Dmodel=qwen4 -Dtest-step=test-qwen" \
   "-Dmodel=qwen4 -Dtest-step=test-qwen-core" \
-  "-Dmodel=step5 -Dtest-step=test-step5" \
   "-Dmodel=mistral5 -Dtest-step=test-mistral5" \
   "-Dtest-step=test-kernels" \
   "-Dmodel=trellis -Dtest-step=test-trellis-experts" \

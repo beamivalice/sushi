@@ -336,11 +336,11 @@ fn queueSnapAction(id: u64, action: SnapAction) void {
     }
 }
 
-fn snapHookRetain(id: u64, is_lean: bool) void {
+fn snapHookRetain(id: u64, is_lean: bool) callconv(.c) void {
     snap_tracker.retain(id, is_lean);
 }
 
-fn snapHookRelease(id: u64, is_lean: bool) void {
+fn snapHookRelease(id: u64, is_lean: bool) callconv(.c) void {
     const action = snap_tracker.release(id, is_lean);
     queueSnapAction(id, action);
 }
@@ -425,7 +425,8 @@ pub fn leadSnapTakeWithPeerGdp(m: *const model.Model, r: *state.Request, pos: us
     const rid = reqIdOf(m, r);
     const tracker = &snap_tracker;
     const snap_id = try tracker.reserve(std.heap.c_allocator);
-    errdefer tracker.cancel(snap_id);
+    var led = false;
+    errdefer if (!led) tracker.cancel(snap_id) else queueSnapAction(snap_id, tracker.release(snap_id, false));
     const body = encodeSnapTake(.{
         .rid = rid,
         .snap_id = snap_id,
@@ -434,6 +435,7 @@ pub fn leadSnapTakeWithPeerGdp(m: *const model.Model, r: *state.Request, pos: us
         .want_peer_gdp = want_peer_gdp,
     });
     try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.snap_take) }, &body);
+    led = true;
     if (!want_peer_gdp) return .{ .snap_id = snap_id };
 
     const per_rank: usize = @intCast(r.spec.fixedBytes());
@@ -448,25 +450,36 @@ pub fn leadSnapTakeWithPeerGdp(m: *const model.Model, r: *state.Request, pos: us
 
 pub fn leadDiskRestore(r: *state.Request, pos: usize, peer_gdp: []u8) !void {
     const pos_u32 = std.math.cast(u32, pos) orelse return error.Mistral5InvalidTpPayload;
-    const per_rank: usize = @intCast(r.spec.fixedBytes());
+    if (r.offload_rt != null or pos == 0 or pos > r.cache.capacity) return error.Mistral5CheckpointMismatch;
+    const per_rank: usize = std.math.cast(usize, r.spec.fixedBytes()) orelse return error.Mistral5InvalidTpPayload;
+    const per_rank_u32 = std.math.cast(u32, per_rank) orelse return error.Mistral5InvalidTpPayload;
     const world_size: usize = @intCast(tp.effSize());
     if (world_size <= 1 or peer_gdp.len != (world_size - 1) * per_rank) return error.Mistral5CheckpointMismatch;
+    const dsa_n: usize = r.spec.dsa_count;
+    var kv_slices: [state.max_dsa][]u8 = undefined;
+    var idx_slices: [state.max_dsa][]u8 = undefined;
+    for (r.cache.dsaSlice()[0..dsa_n], 0..) |d, i| {
+        const kv_w: usize = @intCast(r.cache.kvWidth(i));
+        const idx_w: usize = @intCast(state.index_width);
+        const kv_len = std.math.mul(usize, pos, kv_w) catch return error.Mistral5CheckpointMismatch;
+        const idx_len = std.math.mul(usize, pos, idx_w) catch return error.Mistral5CheckpointMismatch;
+        const kv_raw = try api.core_mod.hostBytes(api.core_mod.of(d.kv));
+        const idx_raw = try api.core_mod.hostBytes(api.core_mod.of(d.index));
+        if (kv_len > kv_raw.len or idx_len > idx_raw.len) return error.Mistral5CheckpointMismatch;
+        kv_slices[i] = kv_raw[0..kv_len];
+        idx_slices[i] = idx_raw[0..idx_len];
+    }
     const rid = markLedReq(r);
     const body = encodeDiskRestore(.{
         .rid = rid,
         .pos = pos_u32,
-        .gdp_bytes_per_rank = per_rank,
+        .gdp_bytes_per_rank = per_rank_u32,
     });
     try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.disk_restore) }, &body);
     try tp.bcastBytes(peer_gdp);
-    const dsa_n: usize = r.spec.dsa_count;
-    for (r.cache.dsaSlice()[0..dsa_n], 0..) |d, i| {
-        const kv_w: usize = @intCast(r.cache.kvWidth(i));
-        const idx_w: usize = @intCast(state.index_width);
-        const kv_raw = try api.core_mod.hostBytes(api.core_mod.of(d.kv));
-        const idx_raw = try api.core_mod.hostBytes(api.core_mod.of(d.index));
-        try tp.bcastBytes(kv_raw[0 .. pos * kv_w]);
-        try tp.bcastBytes(idx_raw[0 .. pos * idx_w]);
+    for (0..dsa_n) |i| {
+        try tp.bcastBytes(kv_slices[i]);
+        try tp.bcastBytes(idx_slices[i]);
     }
 }
 
@@ -488,26 +501,46 @@ pub fn leadForward(
     ids: []const u32,
     vision: ?types.VisionRows,
 ) !void {
-    const rid = markLed(m, r);
+    const goal_u32 = std.math.cast(u32, goal) orelse return error.Mistral5InvalidTpPayload;
+    const ids_len_u32 = std.math.cast(u32, ids.len) orelse return error.Mistral5InvalidTpPayload;
     var vis_words: usize = 0;
     var vis_bytes: []const u8 = &.{};
     var vis_ndim: u32 = 0;
     var vis_shape: [3]u32 = .{ 0, 0, 0 };
     var vis_dtype: u32 = 0;
     var vis_offset: u32 = 0;
+    var vis_contig: Arr = api.none;
+    defer api.free(vis_contig);
     if (vision) |v| {
-        const ve = v.rows;
-        try api.eval(ve);
-        const sh = api.getShape(ve);
-        if (sh.len > 3) return error.Mistral5InvalidTpPayload;
-        vis_ndim = @intCast(sh.len);
-        for (sh, 0..) |d, i| vis_shape[i] = @intCast(d);
-        const dt = api.dtype(ve);
-        vis_dtype = @intCast(@backingInt(dt));
-        vis_offset = @intCast(v.offset);
-        vis_bytes = try api.core_mod.hostRead(api.core_mod.of(ve));
-        vis_words = (vis_bytes.len + 3) / 4;
+        const img_n = std.mem.count(u32, ids, &.{types.vision_image_id});
+        if (img_n > 0) {
+            const ve = v.rows;
+            const sh = api.getShape(ve);
+            if (sh.len < 2 or sh.len > 3 or (sh.len == 3 and sh[0] != 1)) return error.Mistral5InvalidTpPayload;
+            const rows_dim = sh[sh.len - 2];
+            const dim = sh[sh.len - 1];
+            if (rows_dim < 0 or dim <= 0) return error.Mistral5InvalidTpPayload;
+            const total_rows: usize = @intCast(rows_dim);
+            const end_row = std.math.add(usize, v.offset, img_n) catch return error.Mistral5InvalidTpPayload;
+            if (end_row > total_rows) return error.ImageSpliceMismatch;
+            const sliced = if (sh.len == 2)
+                try types.rows(ve, v.offset, end_row)
+            else
+                try api.slice(ve, &.{ 0, @intCast(v.offset), 0 }, &.{ 1, @intCast(end_row), dim }, &.{ 1, 1, 1 });
+            defer api.free(sliced);
+            vis_contig = try api.contiguous(sliced);
+            try api.eval(vis_contig);
+            const csh = api.getShape(vis_contig);
+            vis_ndim = std.math.cast(u32, csh.len) orelse return error.Mistral5InvalidTpPayload;
+            for (csh, 0..) |d, i| vis_shape[i] = std.math.cast(u32, d) orelse return error.Mistral5InvalidTpPayload;
+            const dt = api.dtype(vis_contig);
+            vis_dtype = std.math.cast(u32, @backingInt(dt)) orelse return error.Mistral5InvalidTpPayload;
+            vis_offset = 0;
+            vis_bytes = try api.core_mod.hostRead(api.core_mod.of(vis_contig));
+            vis_words = (vis_bytes.len + 3) / 4;
+        }
     }
+    const rid = markLed(m, r);
     const meta_words: usize = 5;
     const total = meta_words + ids.len + vis_words;
     var stack_buf: [64]u32 = undefined;
@@ -520,9 +553,9 @@ pub fn leadForward(
     };
     body[0] = @truncate(rid);
     body[1] = @truncate(rid >> 32);
-    body[2] = @intCast(goal);
+    body[2] = goal_u32;
     body[3] = @intFromBool(reset_needed);
-    body[4] = @intCast(ids.len);
+    body[4] = ids_len_u32;
     @memcpy(body[meta_words..][0..ids.len], ids);
     if (vis_words > 0) {
         const dst_b = std.mem.sliceAsBytes(body[meta_words + ids.len ..]);
@@ -530,7 +563,7 @@ pub fn leadForward(
         @memcpy(dst_b[0..vis_bytes.len], vis_bytes);
     }
     try tp.lead(.prefill, .{
-        .rows = @intCast(ids.len),
+        .rows = ids_len_u32,
         .media_ndim = vis_ndim,
         .media_shape = vis_shape,
         .media_dtype = vis_dtype,
@@ -550,21 +583,23 @@ pub fn leadVerifyPlain(m: *const model.Model, r: *state.Request, id: u32) !void 
 }
 
 pub fn leadVerify(m: *const model.Model, r: *state.Request, ids: []const u32) !void {
+    const rows_u32 = std.math.cast(u32, ids.len) orelse return error.Mistral5InvalidTpPayload;
     const rid = markLed(m, r);
     try tp.lead(.verify, .{
         .pos = @truncate(rid),
         .arg = @truncate(rid >> 32),
-        .rows = @intCast(ids.len),
+        .rows = rows_u32,
         .flags = 0,
     }, ids);
 }
 
 pub fn leadFinishVerify(m: *const model.Model, r: *state.Request, accepted: usize) !void {
+    const acc_u32 = std.math.cast(u32, accepted) orelse return error.Mistral5InvalidTpPayload;
     const rid = markLed(m, r);
     try tp.lead(.end, .{
         .pos = @truncate(rid),
         .arg = @truncate(rid >> 32),
-        .prev_accepted = @intCast(accepted),
+        .prev_accepted = acc_u32,
     }, &.{});
 }
 
@@ -577,17 +612,22 @@ pub fn leadAbortVerify(m: *const model.Model, r: *state.Request) !void {
 }
 
 pub fn leadBeginGroupVerify(m: *const model.Model, r: *state.Request, ids: []const u32) !void {
+    const rows_u32 = std.math.cast(u32, ids.len) orelse return error.Mistral5InvalidTpPayload;
     const rid = markLed(m, r);
     try tp.lead(.begin_group, .{
         .pos = @truncate(rid),
         .arg = @truncate(rid >> 32),
-        .rows = @intCast(ids.len),
+        .rows = rows_u32,
     }, ids);
 }
 
 pub fn leadForwardGroups(m: *const model.Model, groups: []const state.GroupSpec) !void {
+    const count_u32 = std.math.cast(u32, groups.len) orelse return error.Mistral5InvalidTpPayload;
     var total_words: usize = 1;
-    for (groups) |g| total_words += 3 + g.ids.len;
+    for (groups) |g| {
+        _ = std.math.cast(u32, g.ids.len) orelse return error.Mistral5InvalidTpPayload;
+        total_words += 3 + g.ids.len;
+    }
     var stack_buf: [128]u32 = undefined;
     var heap_buf: ?[]u32 = null;
     defer if (heap_buf) |h| m.allocator.free(h);
@@ -596,7 +636,7 @@ pub fn leadForwardGroups(m: *const model.Model, groups: []const state.GroupSpec)
         heap_buf = h;
         break :blk h;
     };
-    body[0] = @intCast(groups.len);
+    body[0] = count_u32;
     var at: usize = 1;
     for (groups) |g| {
         const rid = markLed(m, g.req);
@@ -607,7 +647,7 @@ pub fn leadForwardGroups(m: *const model.Model, groups: []const state.GroupSpec)
         @memcpy(body[at..][0..g.ids.len], g.ids);
         at += g.ids.len;
     }
-    try tp.lead(.forward_rows, .{ .rows = @intCast(groups.len), .flags = 0 }, body);
+    try tp.lead(.forward_rows, .{ .rows = count_u32, .flags = 0 }, body);
 }
 
 pub fn leadForwardPrefillGroups(
@@ -617,11 +657,16 @@ pub fn leadForwardPrefillGroups(
     resets: []const bool,
     ids: []const u32,
 ) !void {
+    const count_u32 = std.math.cast(u32, groups.len) orelse return error.Mistral5InvalidTpPayload;
     var total_words: usize = 1;
-    for (groups) |g| total_words += 5 + g.rows;
+    for (groups, goals) |g, goal| {
+        _ = std.math.cast(u32, goal) orelse return error.Mistral5InvalidTpPayload;
+        _ = std.math.cast(u32, g.rows) orelse return error.Mistral5InvalidTpPayload;
+        total_words += 5 + g.rows;
+    }
     const body = try m.allocator.alloc(u32, total_words);
     defer m.allocator.free(body);
-    body[0] = @intCast(groups.len);
+    body[0] = count_u32;
     var at: usize = 1;
     var id_off: usize = 0;
     for (groups, goals, resets) |g, goal, do_reset| {
@@ -636,7 +681,7 @@ pub fn leadForwardPrefillGroups(
         at += g.rows;
         id_off += g.rows;
     }
-    try tp.lead(.forward_rows, .{ .rows = @intCast(groups.len), .flags = rows_flag_prefill }, body);
+    try tp.lead(.forward_rows, .{ .rows = count_u32, .flags = rows_flag_prefill }, body);
 }
 
 pub fn leadDropReq(rid: u64) void {
@@ -680,6 +725,82 @@ fn resolveFollowerReq(
     }
     try map.put(gpa, rid, r);
     return r;
+}
+
+fn followSnapTake(
+    gpa: Allocator,
+    m: *model.Model,
+    req_map: *std.AutoHashMapUnmanaged(u64, *state.Request),
+    follower_snaps: *std.AutoHashMapUnmanaged(u64, trunk.SSMCheckpoint),
+    payload: []const u32,
+    want_peer_gdp: *bool,
+    collective_entered: *bool,
+) !void {
+    const w = try decodeSnapTake(payload);
+    want_peer_gdp.* = w.want_peer_gdp;
+    const r: *state.Request = if (w.rid == 0)
+        &m.own
+    else
+        req_map.get(w.rid) orelse return error.Mistral5InvalidTpPayload;
+    try follower_snaps.ensureUnusedCapacity(gpa, 1);
+    var cp: trunk.SSMCheckpoint = undefined;
+    try types.callUpper("prefixCaptureRequestWithKv", .{ gpa, @as(*types.RequestOpaque, @ptrCast(r)), w.pos, m.s, w.want_kv, @as(*types.CheckpointOpaque, @ptrCast(&cp)) });
+    if (follower_snaps.fetchPutAssumeCapacity(w.snap_id, cp)) |prev| {
+        var old = prev.value;
+        old.deinit(gpa);
+    }
+    if (w.want_peer_gdp) {
+        const local_gdp = try packLocalGdp(gpa, r);
+        defer gpa.free(local_gdp);
+        collective_entered.* = true;
+        var gathered = try tp.allGatherBytes(gpa, local_gdp, local_gdp.len);
+        gathered.deinit(gpa);
+    }
+    if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
+}
+
+fn followDiskRestore(
+    gpa: Allocator,
+    m: *model.Model,
+    req_map: *std.AutoHashMapUnmanaged(u64, *state.Request),
+    payload: []const u32,
+    collective_done: *bool,
+) !void {
+    const w = try decodeDiskRestore(payload);
+    const r = try resolveFollowerReq(gpa, m, req_map, w.rid);
+    if (m.kv_offload != null or r.offload_rt != null) return error.Mistral5InvalidTpPayload;
+    r.reset();
+    try r.reserve(w.pos);
+    errdefer r.reset();
+    const world_size: usize = @intCast(m.shard.size);
+    if (world_size <= 1 or m.shard.rank == 0 or w.gdp_bytes_per_rank != @as(usize, @intCast(r.spec.fixedBytes())))
+        return error.Mistral5InvalidTpPayload;
+    const dsa_n: usize = r.spec.dsa_count;
+    var kv_slices: [state.max_dsa][]u8 = undefined;
+    var idx_slices: [state.max_dsa][]u8 = undefined;
+    for (r.cache.dsaSlice()[0..dsa_n], 0..) |d, i| {
+        const kv_w: usize = @intCast(r.cache.kvWidth(i));
+        const idx_w: usize = @intCast(state.index_width);
+        const kv_len = std.math.mul(usize, w.pos, kv_w) catch return error.Mistral5InvalidTpPayload;
+        const idx_len = std.math.mul(usize, w.pos, idx_w) catch return error.Mistral5InvalidTpPayload;
+        const kv_raw = try api.core_mod.hostBytes(api.core_mod.of(d.kv));
+        const idx_raw = try api.core_mod.hostBytes(api.core_mod.of(d.index));
+        if (kv_len > kv_raw.len or idx_len > idx_raw.len) return error.Mistral5InvalidTpPayload;
+        kv_slices[i] = kv_raw[0..kv_len];
+        idx_slices[i] = idx_raw[0..idx_len];
+    }
+    const all_peer_gdp = try gpa.alloc(u8, (world_size - 1) * w.gdp_bytes_per_rank);
+    defer gpa.free(all_peer_gdp);
+    try tp.bcastBytes(all_peer_gdp);
+    const my_off = (@as(usize, m.shard.rank) - 1) * w.gdp_bytes_per_rank;
+    try unpackLocalGdp(r, all_peer_gdp[my_off..][0..w.gdp_bytes_per_rank]);
+    for (0..dsa_n) |i| {
+        try tp.bcastBytes(kv_slices[i]);
+        try tp.bcastBytes(idx_slices[i]);
+    }
+    collective_done.* = true;
+    r.cache.pos = w.pos;
+    if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
 }
 
 pub fn followUntilWarmDone(xfm: *trunk.Trunk) !void {
@@ -909,25 +1030,15 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                 defer scope.end();
                 switch (sub) {
                     .snap_take => {
-                        const w = try decodeSnapTake(payload);
-                        const r: *state.Request = if (w.rid == 0)
-                            &m.own
-                        else
-                            req_map.get(w.rid) orelse return error.Mistral5InvalidTpPayload;
-                        try follower_snaps.ensureUnusedCapacity(gpa, 1);
-                        var cp: trunk.SSMCheckpoint = undefined;
-                        try types.callUpper("prefixCaptureRequestWithKv", .{ gpa, @as(*types.RequestOpaque, @ptrCast(r)), w.pos, m.s, w.want_kv, @as(*types.CheckpointOpaque, @ptrCast(&cp)) });
-                        if (follower_snaps.fetchPutAssumeCapacity(w.snap_id, cp)) |prev| {
-                            var old = prev.value;
-                            old.deinit(gpa);
-                        }
-                        if (w.want_peer_gdp) {
-                            const local_gdp = try packLocalGdp(gpa, r);
-                            defer gpa.free(local_gdp);
-                            var gathered = try tp.allGatherBytes(gpa, local_gdp, local_gdp.len);
-                            gathered.deinit(gpa);
-                        }
-                        if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
+                        var want_peer_gdp = true;
+                        var collective_entered = false;
+                        followSnapTake(gpa, m, &req_map, &follower_snaps, payload, &want_peer_gdp, &collective_entered) catch |err| {
+                            if (want_peer_gdp and !collective_entered) {
+                                tp.markLostWith(err, "mistral5_snap_take_pre_allgather");
+                                tp.cancelLink();
+                            }
+                            return err;
+                        };
                     },
                     .snap_restore => {
                         const w = try decodeSnapRestore(payload);
@@ -943,31 +1054,14 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                         if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
                     },
                     .disk_restore => {
-                        const w = try decodeDiskRestore(payload);
-                        const r = try resolveFollowerReq(gpa, m, &req_map, w.rid);
-                        r.reset();
-                        try m.ensureOffload(r);
-                        try r.reserve(w.pos);
-                        errdefer r.reset();
-                        const world_size: usize = @intCast(m.shard.size);
-                        if (world_size <= 1 or m.shard.rank == 0 or w.gdp_bytes_per_rank != @as(usize, @intCast(r.spec.fixedBytes())))
-                            return error.Mistral5InvalidTpPayload;
-                        const all_peer_gdp = try gpa.alloc(u8, (world_size - 1) * w.gdp_bytes_per_rank);
-                        defer gpa.free(all_peer_gdp);
-                        try tp.bcastBytes(all_peer_gdp);
-                        const my_off = (@as(usize, m.shard.rank) - 1) * w.gdp_bytes_per_rank;
-                        try unpackLocalGdp(r, all_peer_gdp[my_off..][0..w.gdp_bytes_per_rank]);
-                        const dsa_n: usize = r.spec.dsa_count;
-                        for (r.cache.dsaSlice()[0..dsa_n], 0..) |d, i| {
-                            const kv_w: usize = @intCast(r.cache.kvWidth(i));
-                            const idx_w: usize = @intCast(state.index_width);
-                            const kv_raw = try api.core_mod.hostBytes(api.core_mod.of(d.kv));
-                            const idx_raw = try api.core_mod.hostBytes(api.core_mod.of(d.index));
-                            try tp.bcastBytes(kv_raw[0 .. w.pos * kv_w]);
-                            try tp.bcastBytes(idx_raw[0 .. w.pos * idx_w]);
-                        }
-                        r.cache.pos = w.pos;
-                        if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
+                        var collective_done = false;
+                        followDiskRestore(gpa, m, &req_map, payload, &collective_done) catch |err| {
+                            if (!collective_done) {
+                                tp.markLostWith(err, "mistral5_disk_restore_follower");
+                                tp.cancelLink();
+                            }
+                            return err;
+                        };
                     },
                 }
             },
@@ -1271,6 +1365,24 @@ test "mistral5 ModelConfig tpSlicePlan, tpConfigDigest, and expertGeometry guard
     cfg.Config.ofMut(&mc).?.gdp.n_v_heads = 20;
     const d_changed = mc.tpConfigDigest();
     try t.expect(!std.mem.eql(u8, &d_r0, &d_changed));
+    cfg.Config.ofMut(&mc).?.gdp.n_v_heads = nano.gdp.n_v_heads;
+
+    // Newly hashed config fields (per-layer pattern, gdp.lower_bound, moe.routed_scale, expert_streaming, hybrid_probe).
+    cfg.Config.ofMut(&mc).?.gdp.lower_bound = -20.0;
+    try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+    cfg.Config.ofMut(&mc).?.gdp.lower_bound = nano.gdp.lower_bound;
+
+    cfg.Config.ofMut(&mc).?.moe.routed_scale = 2.0;
+    try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+    cfg.Config.ofMut(&mc).?.moe.routed_scale = nano.moe.routed_scale;
+
+    mc.expert_streaming = true;
+    try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+    mc.expert_streaming = false;
+
+    cfg.Config.ofMut(&mc).?.layers_buf[0].ffn = .none;
+    try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+    cfg.Config.ofMut(&mc).?.layers_buf[0].ffn = nano.layers_buf[0].ffn;
 }
 
 test "mistral5 TP sm64Sign + fillSignFixBf16 restores exact rotated dot product on rank > 0" {
@@ -1625,10 +1737,10 @@ test "mistral5 TP SnapTracker refcounts shared, leaned, released, and freed chec
         var tr: SnapTracker = .{};
         var leans: usize = 0;
         var frees: usize = 0;
-        fn onRetain(id: u64, is_lean: bool) void {
+        fn onRetain(id: u64, is_lean: bool) callconv(.c) void {
             tr.retain(id, is_lean);
         }
-        fn onRelease(id: u64, is_lean: bool) void {
+        fn onRelease(id: u64, is_lean: bool) callconv(.c) void {
             switch (tr.release(id, is_lean)) {
                 .none => {},
                 .lean => leans += 1,

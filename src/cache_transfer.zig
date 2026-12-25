@@ -328,8 +328,8 @@ pub const ParkedExportStore = struct {
 /// In production these hooks charge the shared byte ledger before allocation.
 pub const Budget = struct {
     ctx: *anyopaque,
-    acquire: *const fn (*anyopaque, u64) err_name.Result(void),
-    relinquish: *const fn (*anyopaque, u64) void,
+    acquire: *const fn (*anyopaque, u64) callconv(.c) err_name.CResult,
+    relinquish: *const fn (*anyopaque, u64) callconv(.c) void,
 
     pub fn reserve(self: Budget, bytes: u64) !Lease {
         try self.acquire(self.ctx, bytes).unwrap();
@@ -362,6 +362,11 @@ pub const TransferKey = struct {
     }
 };
 
+pub const IdentityFn = *const fn (*anyopaque, *Identity) callconv(.c) err_name.CResult;
+pub const HeadroomFn = *const fn (*anyopaque, u64) callconv(.c) err_name.CResult;
+pub const ExportSessionFn = *const fn (*anyopaque, *const Allocator, [*]const u8, usize, bool, u64, *Snapshot) callconv(.c) err_name.CResult;
+pub const ImportSessionFn = *const fn (*anyopaque, [*]const u8, usize, *const Decoded, bool, u64) callconv(.c) err_name.CResult;
+
 pub const Service = struct {
     ctx: *anyopaque,
     version: []const u8,
@@ -369,14 +374,20 @@ pub const Service = struct {
     session_variants: bool = false,
     key: ?TransferKey,
     budget: ?Budget = null,
-    identity: *const fn (*anyopaque) err_name.Result(Identity),
+    identity: IdentityFn,
     /// Optional export-specific identity hook; falls back to `identity` when null.
-    export_identity: ?*const fn (*anyopaque) err_name.Result(Identity) = null,
-    headroom: *const fn (*anyopaque, u64) err_name.Result(void),
-    export_session: *const fn (*anyopaque, Allocator, []const u8, ?u64) err_name.Result(Snapshot),
+    export_identity: ?IdentityFn = null,
+    headroom: HeadroomFn,
+    export_session: ExportSessionFn,
     /// On the inference thread, recheck identity, reserve actual peak bytes and
     /// validate the architecture payload before publishing any cache entry.
-    import_session: *const fn (*anyopaque, []const u8, Decoded, ?u64) err_name.Result(void),
+    import_session: ImportSessionFn,
+
+    fn callIdentity(id_fn: IdentityFn, ctx: *anyopaque) !Identity {
+        var out: Identity = undefined;
+        try id_fn(ctx, &out).unwrap();
+        return out;
+    }
 
     pub fn authorizedHeader(self: *const Service, authorization: ?[]const u8) bool {
         const header = authorization orelse return false;
@@ -393,12 +404,11 @@ pub const Service = struct {
     }
 
     pub fn ready(self: *const Service) !void {
-        _ = try self.identity(self.ctx).unwrap();
+        _ = try callIdentity(self.identity, self.ctx);
     }
 
     pub fn readyForExport(self: *const Service) !void {
-        const id_fn = self.export_identity orelse self.identity;
-        _ = try id_fn(self.ctx).unwrap();
+        _ = try callIdentity(self.export_identity orelse self.identity, self.ctx);
     }
 
     pub fn admit(self: *const Service, peak: u64) !void {
@@ -410,7 +420,7 @@ pub const Service = struct {
     }
 
     pub fn renderPropsFragment(self: *const Service, a: Allocator, rdma: bool) ![]u8 {
-        return self.renderPropsFor(a, rdma, self.identity(self.ctx).unwrap() catch null);
+        return self.renderPropsFor(a, rdma, callIdentity(self.identity, self.ctx) catch null);
     }
 
     pub fn renderPropsFor(self: *const Service, a: Allocator, rdma: bool, id: ?Identity) ![]u8 {
@@ -425,11 +435,11 @@ pub const Service = struct {
         }, .{});
     }
 
-    fn preflight(self: *const Service, req: Request, id_fn: *const fn (*anyopaque) err_name.Result(Identity)) !Identity {
+    fn preflight(self: *const Service, req: Request, id_fn: IdentityFn) !Identity {
         if (self.key == null) return error.TransferDisabled;
         if (!self.authorized(req)) return error.Unauthorized;
         if (!std.mem.eql(u8, req.method, "POST")) return error.MethodNotAllowed;
-        return id_fn(self.ctx).unwrap();
+        return callIdentity(id_fn, self.ctx);
     }
 
     pub fn handleHttpExport(self: *const Service, a: Allocator, req: Request) !Response {
@@ -440,7 +450,16 @@ pub const Service = struct {
         defer parsed.deinit();
         const args = parsed.value;
         if (args.session_key.len == 0 or args.deadline_ms == 0) return failure(a, error.BadRequest);
-        const snap = self.export_session(self.ctx, a, args.session_key, args.deadline_ms).unwrap() catch |err| return failure(a, err);
+        var snap: Snapshot = undefined;
+        self.export_session(
+            self.ctx,
+            &a,
+            args.session_key.ptr,
+            args.session_key.len,
+            args.deadline_ms != null,
+            args.deadline_ms orelse 0,
+            &snap,
+        ).unwrap() catch |err| return failure(a, err);
         defer snap.lease.release();
         defer a.free(snap.ids);
         defer a.free(snap.payload);
@@ -466,7 +485,14 @@ pub const Service = struct {
         // Prepare the reply before committing an import, so an allocation
         // failure after attach cannot turn a successful import into a retry.
         const result = try json(a, 200, .{ .status = "imported", .bytes = req.body.len, .tokens = view.token_bytes.len / 4 });
-        self.import_session(self.ctx, session, view, req.deadline_ms).unwrap() catch |err| {
+        self.import_session(
+            self.ctx,
+            session.ptr,
+            session.len,
+            &view,
+            req.deadline_ms != null,
+            req.deadline_ms orelse 0,
+        ).unwrap() catch |err| {
             result.deinit(a);
             return failure(a, err);
         };

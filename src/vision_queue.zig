@@ -53,6 +53,8 @@ pub const MediaEncode = struct {
     logged: bool = false,
 
     /// Encodes what `consumed_rows` of restored prefix leaves uncovered.
+    /// Overwrites/initializes `self` directly (safe on `undefined` storage such as `createMediaEncode`
+    /// or stack locals); unlike `media_types.MediaEncode.begin`, it does not call `self.end()` first.
     pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !void {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);

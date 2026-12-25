@@ -4447,7 +4447,10 @@ pub const moe = struct {
         \\        if(TOPK==0) sum=src[t*d+c];
         \\        else {
         \\            #pragma clang loop unroll_count(10)
-        \\            for(uint k=0;k<uint(TOPK);k++) sum=fma(weights[t*topk+k],src[(t*topk+k)*d+c],sum);
+        \\            for(uint k=0;k<uint(TOPK);k++) {
+        \\                float w=weights[t*topk+k];
+        \\                if(w!=0.0f) sum=fma(w,src[(t*topk+k)*d+c],sum);
+        \\            }
         \\        }
         \\    }
         \\    v[i]=bfloat4(sum);

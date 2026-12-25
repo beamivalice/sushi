@@ -44,8 +44,8 @@ pub const Family = enum {
     qwen4_exp,
     qwen4_moe,
     deepseek_v41,
-    step5_vl,
     mistral5,
+    hy_v4_flash,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;
@@ -642,7 +642,6 @@ test "effort table: each family's template takes only its own values, on save an
         .{ .f = .qwen4_exp, .body = "{\"high\":{\"sends\":\"high\"}}", .field = "sends" },
         .{ .f = .qwen4_exp, .body = "{\"low\":{\"sends\":62}}", .field = "sends" },
         .{ .f = .qwen4_moe, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
-        .{ .f = .step5_vl, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .mistral5, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
         .{ .f = .mistral5, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":0}}", .field = "sends" },
@@ -688,7 +687,7 @@ test "effort table: a load keeps the good fields of a row beside a bad one" {
 }
 
 test "effort table: the default word must be offered; a load that breaks it drops the edit that did" {
-    if (!Family.qwen4_exp.built() or !Family.step5_vl.built() or !Family.deepseek_v41.built()) return;
+    if (!Family.qwen4_exp.built() or !Family.mistral5.built() or !Family.deepseek_v41.built()) return;
     var e: Edits = .{};
     e.rows[rowIndex(.medium).?].offered = false;
     try testing.expectEqualStrings("default", checkTable(merge(.qwen4_exp, e)).?.key);
@@ -700,8 +699,8 @@ test "effort table: the default word must be offered; a load that breaks it drop
     d.rows[rowIndex(.high).?].offered = true;
     try testing.expect(checkTable(merge(.qwen4_exp, d)) == null);
     try testing.expectEqual(@as(?Effort, .high), servable(.qwen4_exp, d).default);
-    // Step-5 offers no off, so off can never be its default.
-    try testing.expect(checkTable(merge(.step5_vl, .{ .default = .off })) != null);
+    // Mistral 5 offers no off, so off can never be its default.
+    try testing.expect(checkTable(merge(.mistral5, .{ .default = .off })) != null);
     try testing.expect(checkTable(merge(.deepseek_v41, .{ .default = .off })) == null);
     // An unoffered non-off row with `sends == .none` (e.g. Mistral 5 medium/xhigh) must not be offered without a value.
     if (Family.mistral5.built()) {
@@ -740,14 +739,14 @@ test "effort table: the file keeps only the fields that differ from the built-in
 }
 
 test "effort table: a published table reaches the next lookup, and a reset brings the built-in one back" {
-    if (!Family.step5_vl.built()) return;
-    defer publish(.step5_vl, .{});
+    if (!Family.mistral5.built()) return;
+    defer publish(.mistral5, .{});
     var e: Edits = .{};
     e.rows[rowIndex(.low).?].cap = @as(?i32, 64);
-    publish(.step5_vl, e);
-    try testing.expectEqual(@as(?i32, 64), findEffortArm(servedArms("step5_vl").?.slice(), .low).?.budget);
-    publish(.step5_vl, .{});
-    try testing.expectEqual(@as(?i32, null), findEffortArm(servedArms("step5_vl").?.slice(), .low).?.budget);
+    publish(.mistral5, e);
+    try testing.expectEqual(@as(?i32, 64), findEffortArm(servedArms("mistral5").?.slice(), .low).?.budget);
+    publish(.mistral5, .{});
+    try testing.expectEqual(@as(?i32, null), findEffortArm(servedArms("mistral5").?.slice(), .low).?.budget);
 }
 
 test "effort table: --think picks its word from the served table" {
@@ -812,8 +811,8 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "qwen4_exp", .arms = "off low:cap2048:=low medium:cap8192:=medium high:->xhigh xhigh:=xhigh max:->xhigh ", .section = "qwen4_exp" },
         .{ .model_type = "qwen4_moe", .arms = "off low:=low medium:->high high:=high xhigh:=xhigh max:->xhigh ", .section = "qwen4_moe" },
         .{ .model_type = "deepseek_v41", .arms = "off low:=50 medium:=62 high:=75 xhigh:=87 max:=100 ", .section = "deepseek_v41" },
-        .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:=xhigh max:=max ", .section = "step5_vl" },
         .{ .model_type = "mistral5", .arms = "low:=low high:=high max:=max ", .section = "mistral5" },
+        .{ .model_type = "hy_v4_flash", .arms = "off low:cap2048:=high medium:cap16384:=high high:=high xhigh:=high max:=high minimal:cap2048:=high on:=high ", .section = "hy_v4_flash" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
         const text = try armsText(testing.allocator, arms);
@@ -832,7 +831,7 @@ test "every served model type offers the effort arms it always did" {
 }
 
 test "effort table: all_built is true when all served arches are built" {
-    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("step5")) {
+    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("mistral5") and arch_meta.has("hy4flash")) {
         try testing.expect(all_built);
     }
 }
@@ -866,7 +865,7 @@ test "effort.servable guarantees checkTable passes for fold rows and sends=.none
 
 test "effort: unregistered arch family under -Dunits -Darchs subset does not panic in builtinArms" {
     const chat_vtable = @import("arch/chat_vtable.zig");
-    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "step5")) return;
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "mistral5")) return;
     chat_vtable.ensureRegistered();
     const tbl = chat_vtable.table_cell.get();
     const saved_entries = tbl.entries;
@@ -883,7 +882,7 @@ test "effort: unregistered arch family under -Dunits -Darchs subset does not pan
         st.builtin_arms_ready.store(saved_ready, .release);
     }
 
-    // Drop qwen4 from the runtime chat_vtable (simulating `-Dunits=true -Darchs=step5`).
+    // Drop qwen4 from the runtime chat_vtable (simulating `-Dunits=true -Darchs=mistral5`).
     const qwen_idx = @intFromEnum(@field(arch_meta.Tag, "qwen4"));
     tbl.entries[qwen_idx] = null;
     var n: usize = 0;
@@ -899,8 +898,8 @@ test "effort: unregistered arch family under -Dunits -Darchs subset does not pan
     // Calling effortArms for a registered arch must not panic on unregistered families.
     try testing.expect(!isRegistered(.qwen4_exp));
     try testing.expect(!isRegistered(.qwen4_moe));
-    try testing.expect(isRegistered(.step5_vl));
-    const arms = effortArms("step5_vl") orelse return error.TestUnexpectedResult;
+    try testing.expect(isRegistered(.mistral5));
+    const arms = effortArms("mistral5") orelse return error.TestUnexpectedResult;
     try testing.expect(arms.len > 0);
     try testing.expect(effortArms("qwen4_exp") == null);
 }

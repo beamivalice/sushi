@@ -85,4 +85,4 @@ pub const Geometry = struct {
 };
 
 /// Routed experts are leading-index banks or individual source tensors.
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, trellis_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual, pair1_w12 };
+pub const Layout = enum { bf16_individual, bf16_fused, quantized_split, trellis_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual, pair1_w12 };

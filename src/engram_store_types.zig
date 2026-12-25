@@ -2,7 +2,7 @@
 //!
 //! Kept strictly free of `@import("engram_store.zig")`, `@import("engram.zig")`, `mlx.zig`, and
 //! heavy I/O / worker-pool / RowCache implementations so every caller unit (`host.o`, `engine.o`,
-//! `qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`, `bento*`) compiles without cache-watching or
+//! `qwen4.o`, `dsv41.o`, `mistral5.o`, `bento*`) compiles without cache-watching or
 //! codegenning `src/engram_store.zig`.
 //!
 //! Under `-Dunits=true` (`unit_split.call_engram_extern`), runtime methods route via C-ABI
@@ -744,12 +744,12 @@ pub const TaskBridge = struct {
 };
 
 pub const PrefetchVTable = struct {
-    run_body: *const fn (node: *PrefetchNode, core: *PoolCore) void,
-    retain: *const fn (node: *PrefetchNode) void,
-    release: *const fn (node: *PrefetchNode) void,
-    mark_ended: *const fn (node: *PrefetchNode) void,
-    request_stop: *const fn (node: *PrefetchNode) void,
-    is_ended: *const fn (node: *const PrefetchNode) bool,
+    run_body: *const fn (node: *PrefetchNode, core: *PoolCore) callconv(.c) void,
+    retain: *const fn (node: *PrefetchNode) callconv(.c) void,
+    release: *const fn (node: *PrefetchNode) callconv(.c) void,
+    mark_ended: *const fn (node: *PrefetchNode) callconv(.c) void,
+    request_stop: *const fn (node: *PrefetchNode) callconv(.c) void,
+    is_ended: *const fn (node: *const PrefetchNode) callconv(.c) bool,
 };
 
 pub const PrefetchNode = struct {

@@ -1630,15 +1630,16 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
     };
 }
 
-/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`),
+/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`, `dfly2`),
 /// else `none`. An MTP head is `settings.mtp`'s to describe.
 fn drafterPropsName(head: ?@import("spec_types.zig").Kind) []const u8 {
     if (head) |kind| if (kind != .mtp) return @tagName(kind);
     return "none";
 }
 
-test "/props names the drafter a load drafts with: the arch's own for a DSpark head, none for an MTP head" {
+test "/props names the drafter a load drafts with: the arch's own for a block drafter, none for an MTP head" {
     try testing.expectEqualStrings("dspark", drafterPropsName(.dspark));
+    try testing.expectEqualStrings("dfly2", drafterPropsName(.dfly2));
     try testing.expectEqualStrings("none", drafterPropsName(.mtp));
     try testing.expectEqualStrings("none", drafterPropsName(null));
 }
@@ -2785,20 +2786,11 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
         const ds_pack = try Helper.makePack("ds-pack", tmp.dir, "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
         try t.expect(estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
     }
-
-    if (comptime @hasField(arch_reg.Tag, "step5")) {
-        // 6. step5_vl: always on_ledger = true, including with empty arch_hint fallback.
-        case_name = "step5-default";
-        const s5_pack = try Helper.makePack("s5-pack", tmp.dir, "{\"model_type\":\"step5_vl\",\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":256}}", null, &pbuf);
-        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "step5_vl", true).on_ledger);
-        case_name = "step5-empty-hint";
-        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "", true).on_ledger);
-    }
 }
 
 test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
-    if (comptime !@hasField(@import("arch/meta.zig").Tag, "step5")) {
-        test_note.notePartSkipped("step5: not in this build (-Darchs)");
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "dsv41")) {
+        test_note.notePartSkipped("dsv41: not in this build (-Darchs)");
         return error.SkipZigTest;
     }
     try test_note.needArchs(&.{"qwen4"});
@@ -2806,14 +2798,14 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try tmp.dir.createDirPath(t.io, "step5");
+    try tmp.dir.createDirPath(t.io, "dsv41");
     try tmp.dir.writeFile(t.io, .{
-        .sub_path = "step5/config.json",
+        .sub_path = "dsv41/config.json",
         .data =
-        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\{"model_type":"deepseek_v41","vision_config":{},
         \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
-        \\  "max_position_embeddings":2048,"moe_num_experts":8,"moe_top_k":2,"moe_intermediate_size":128
-        \\}}
+        \\  "max_position_embeddings":2048,"n_routed_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128
+        \\}
         ,
     });
     try tmp.dir.createDirPath(t.io, "qwen4");
@@ -2829,17 +2821,17 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
 
     const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root_abs);
-    const step5_path = try std.fmt.allocPrint(t.allocator, "{s}/step5", .{root_abs});
-    defer t.allocator.free(step5_path);
+    const dsv41_path = try std.fmt.allocPrint(t.allocator, "{s}/dsv41", .{root_abs});
+    defer t.allocator.free(dsv41_path);
     const qwen4_path = try std.fmt.allocPrint(t.allocator, "{s}/qwen4", .{root_abs});
     defer t.allocator.free(qwen4_path);
 
-    var step5_entry: LoadedModel = .{
+    var dsv41_entry: LoadedModel = .{
         .allocator = t.allocator,
-        .id = "step5-bf16",
-        .path = step5_path,
+        .id = "dsv41-bf16",
+        .path = dsv41_path,
         .bytes_on_disk = 1 << 30,
-        .arch_hint = .static("step5_vl"),
+        .arch_hint = .static("deepseek_v41"),
         .streaming_index_complete = true,
         .config = null,
         .weights = null,
@@ -2856,13 +2848,13 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
         .state = .unloaded,
         .error_name = null,
     };
-    const step5_row = try renderModelEntry(t.allocator, t.io, &step5_entry);
-    defer t.allocator.free(step5_row);
-    try t.expect(std.mem.indexOf(u8, step5_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, step5_row, "\"vision\"") != null);
-    try t.expect(std.mem.indexOf(u8, step5_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+    const dsv41_row = try renderModelEntry(t.allocator, t.io, &dsv41_entry);
+    defer t.allocator.free(dsv41_row);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dsv41_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
 
-    var qwen4_entry = step5_entry;
+    var qwen4_entry = dsv41_entry;
     qwen4_entry.id = "qwen4-bf16";
     qwen4_entry.path = qwen4_path;
     qwen4_entry.arch_hint = .static("qwen4_exp");
@@ -2872,6 +2864,70 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") == null);
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") != null);
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+}
+
+test "models_api: unloaded stub advertises mtp_available from arch index head markers" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const t = std.testing;
+    defer model_discovery.clearStubMetaCache(t.io);
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const hy4_cfg =
+        \\{"model_type":"hy_v4_flash","vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
+        \\ "max_position_embeddings":2048,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128}
+    ;
+    try tmp.dir.createDirPath(t.io, "hy4-dfly");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hy4-dfly/config.json", .data = hy4_cfg });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "hy4-dfly/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.dfly_layers.0.self_attn.q_a_proj.weight\":\"model-00001.safetensors\"}}",
+    });
+    try tmp.dir.createDirPath(t.io, "hy4-plain");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hy4-plain/config.json", .data = hy4_cfg });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "hy4-plain/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001.safetensors\"}}",
+    });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root_abs);
+    const dfly_path = try std.fmt.allocPrint(t.allocator, "{s}/hy4-dfly", .{root_abs});
+    defer t.allocator.free(dfly_path);
+    const plain_path = try std.fmt.allocPrint(t.allocator, "{s}/hy4-plain", .{root_abs});
+    defer t.allocator.free(plain_path);
+
+    var entry: LoadedModel = .{
+        .allocator = t.allocator,
+        .id = "hy4-dfly",
+        .path = dfly_path,
+        .bytes_on_disk = 1 << 30,
+        .arch_hint = .static("hy_v4_flash"),
+        .streaming_index_complete = true,
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    const dfly_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(dfly_row);
+    try t.expect(std.mem.indexOf(u8, dfly_row, "\"mtp_available\":true") != null);
+
+    entry.id = "hy4-plain";
+    entry.path = plain_path;
+    const plain_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(plain_row);
+    try t.expect(std.mem.indexOf(u8, plain_row, "\"mtp_available\":false") != null);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -3166,7 +3222,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     }
 
     // 3. Non-loop arch never claims `baked_available` or `exit_supported` even when a `loop/loop.json` folder sits in its dir.
-    const unsup = stubLoopProps(io, "step5_vl", path);
+    const unsup = stubLoopProps(io, "mistral5", path);
     try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
     // 4. Pure affine Qwen3.8 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,

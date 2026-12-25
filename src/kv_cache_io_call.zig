@@ -111,19 +111,38 @@ pub const CommitOpts = struct { whole: bool = false, flush_bound: ?u64 = null };
 
 pub const PointSink = struct {
     ctx: *anyopaque,
-    dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: safetensors.Named) err_name.Result(?[]u8),
-    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: safetensors.Named) err_name.Result(?[]u8) = null,
+    dest: *const fn (ctx: *anyopaque, li: usize, field: u8, row: usize, t: *const safetensors.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult,
+    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: *const safetensors.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult = null,
     alt_n_layers: ?usize = null,
-    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) err_name.Result(void) = null,
+    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) callconv(.c) err_name.CResult = null,
+
+    pub fn callDest(self: PointSink, li: usize, field: u1, row: usize, t: safetensors.Named) anyerror!?[]u8 {
+        var out_ptr: ?[*]u8 = null;
+        var out_len: usize = 0;
+        try self.dest(self.ctx, li, field, row, &t, &out_ptr, &out_len).unwrap();
+        return if (out_ptr) |p| p[0..out_len] else null;
+    }
+
+    pub fn callAuxDest(self: PointSink, li: usize, t: safetensors.Named) anyerror!?[]u8 {
+        const cb = self.aux_dest orelse return error.DiskCacheCorruptSsm;
+        var out_ptr: ?[*]u8 = null;
+        var out_len: usize = 0;
+        try cb(self.ctx, li, &t, &out_ptr, &out_len).unwrap();
+        return if (out_ptr) |p| p[0..out_len] else null;
+    }
+
+    pub fn callOnMeta(self: PointSink, file_layers: usize) anyerror!void {
+        if (self.on_meta) |cb| try cb(self.ctx, file_layers).unwrap();
+    }
 };
 
 /// Cross-unit C-ABI `Speller` bridge (`hc_respelledPromptWithMedia`): marshals `decode` errors
-/// via `err_name.Result(void)` so `error.OutOfMemory` vs `error.TokenWithoutText` survive the
+/// via `err_name.CResult` so `error.OutOfMemory` vs `error.TokenWithoutText` survive the
 /// `engine.o` -> `kv_cache_io.o` boundary.
 pub const AbiSpeller = struct {
     ctx: *const anyopaque,
-    is_special: *const fn (ctx: *const anyopaque, id: u32) bool,
-    decode: *const fn (ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) err_name.Result(void),
+    is_special: *const fn (ctx: *const anyopaque, id: u32) callconv(.c) bool,
+    decode: *const fn (ctx: *const anyopaque, a: *const std.mem.Allocator, ids_ptr: [*]const u32, ids_len: usize, out: *std.ArrayList(u8)) callconv(.c) err_name.CResult,
     extra_specials: [16]u32 = @splat(0),
 };
 

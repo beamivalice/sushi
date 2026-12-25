@@ -650,10 +650,18 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     // EOS tokens
     if (root.get("eos_token_id")) |v| {
         switch (v) {
-            .integer => config.addEosToken(try cfgInt(u32, v)),
+            .integer => {
+                const tok = try cfgInt(u32, v);
+                if (config.vocab_size > 0 and tok >= config.vocab_size) return error.InvalidConfigField;
+                config.addEosToken(tok);
+            },
             .array => |arr| {
                 for (arr.items) |item| {
-                    if (item == .integer) config.addEosToken(try cfgInt(u32, item));
+                    if (item == .integer) {
+                        const tok = try cfgInt(u32, item);
+                        if (config.vocab_size > 0 and tok >= config.vocab_size) return error.InvalidConfigField;
+                        config.addEosToken(tok);
+                    }
                 }
             },
             else => {},

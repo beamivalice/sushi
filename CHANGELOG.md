@@ -6,20 +6,74 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
-### Sushi 2.0 Preview 1 (`2.0.0-preview1`) — 100% Native Cooler Engine (Zero MLX)
+## v2.0.0-preview2 — Hy4.1-Flash STQ, B=8 DSpark & SLRU Expert Streaming (2026-12-25)
 
-- **Zero MLX, Zero C++, Zero Homebrew Runtime Dependencies**:
+![Hy4.1 Flash on Sushi](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/hy41-flash-banner.jpg)
+
+### 1. Hy4.1-Flash STQ Packs (64 GB & 96 GB+ Macs)
+
+Full native Apple Silicon support for [Tencent's Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash) on both M5 (NAX) and M1–M4 Macs, with DFly2.1 speculative decoding, vision input, SSD-streamed Engram tables (`60.2 GB` kept off RAM, `0.45 GB` default RAM row cache), WebUI dashboard controls, and `bento` packing:
+
+- **[Hy4.1-Flash-Sushi-STQ (4bpw)](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ)** (`135.9 GB` on disk, fits `96 GB+` Macs, 8-cat KLD `0.01523` / `97.02%` top-1): `sushi pull hy4.1-flash:4bpw`
+- **[Hy4.1-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw)** (`104.8 GB` on disk, fits `64 GB+` Macs, 8-cat KLD `0.07210` / `93.07%` top-1): `sushi pull hy4.1-flash:2.25bpw`
+
+### 2. `@STRML`'s New DeepSeek-V4.1 `B=8` DSpark Drafter
+
+Retrained 8-token DSpark drop-in for **[DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw)** ([PR #3](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw/discussions/3)), paired with Sushi's new grouped `5 ↔ 8` speculative draft ladder (`+4.6%` code decode and `+2.9%` prose decode at `b=1` with `0` KLD change on the target model).
+
+- **How to download:** Run `sushi pull deepseek-v4.1-flash:2.7bpw` (or click **Update** in the WebUI Models page). Existing pulls only download the 4 updated files (`478.7 MB` total — all 40 main layers and Engram shards stay untouched).
+- **How to use:** Launch `sushi serve` (or select the model in the WebUI) as usual — Sushi detects `block_size=8` automatically and enables the wider speculative ladder with no extra flags needed.
+
+### 3. Expert Streaming Optimization (2-Segment SLRU — `@odokododok`)
+
+Replaced plain LRU with **2-segment SLRU eviction** (75% protected / 25% probationary, configurable via `SUSHI_EXPERT_CACHE_POLICY=slru|lru`) across DeepSeek-V4.1, Qwen4, and Mistral 5. New experts and prefetches enter the probationary segment and only promote to protected on a repeat hit, so long prefill scans no longer flush hot decode experts (`+7.8%` post-scan decode speed and `-11.3%` SSD reads on streamed Mistral 5 Nano, with `-5.1 GB` fewer total SSD reads across multi-turn sessions).
+
+### Other Highlights
+
+- **Memory pressure & stability fixes**: Disabled macOS file caching on prefix-cache pack files to eliminate 36–57 GB of phantom RAM growth during long sessions across all models, fixed Mistral 5 KV memory spikes and long-prefill GPU limits, restored live WebUI setting hot-swaps without reloading models, added `--ssd-prefetch auto`, and landed over 130 bug fixes across serving, prefix caching, KV offload, WebUI, MCP Board, and `bento`.
+- **Zero-MLX 2.0 foundation**: Builds on the 2.0 zero-MLX Cooler engine (zero C++ or Homebrew runtime dependencies, symmetric `sushi-int8` KV cache, macOS 26.2+) supporting Hy4.1-Flash, DeepSeek-V4.1, Mistral 5 (NemoChonk Nano & Flash), and Qwen4 / Qwen3.8-Flash-Next. Legacy 1.x models remain available side-by-side via `brew install beamivalice/tap/sushi@1`.
+
+### Performance (M5 Ultra 80-core, 256 GB)
+
+| Pack | Code Prefill (4k → 128k tok/s) | Code Decode (4k / 16k / 64k / 128k tok/s) | 8-cat KLD (to-EOS) |
+|---|---|---:|---:|
+| **Hy4.1-Flash STQ 4bpw** | 2,541 – 3,590 | 193.9 / 190.1 / 145.4 / 163.1 | 0.01523 (97.02% top-1) |
+| **Hy4.1-Flash STQ 2.25bpw** | 2,945 – 3,627 | 212.9 / 190.3 / 154.6 / 165.8 | 0.07210 (93.07% top-1) |
+| **DeepSeek-V4.1-Flash-1214 2.7bpw** | 4,700 – 6,019 | 225.7 / 155.6 / 154.7 / 124.1 | 0.07797 (92.49% top-1) |
+| **Qwen3.8-Flash-Next 4bpw** | 4,912 – 5,631 | 293.2 / 227.9 / 272.1 / 204.9 | — |
+| **NemoChonk-Nano-95B (lossless)** | 4,518 – 6,119 | 369.0 / 416.7 / 398.9 / 370.8 | 0.00757 (96.88% top-1) |
+| **NemoChonk-Flash-422B 2.4bpw** | 1,536 – 2,271 | 127.5 / 131.4 / 132.1 / 125.6 | 0.06329 (93.77% top-1) |
+
+- **Thanks**: `@STRML`, `@odokododok`, `@ViRb3`, `@rdbell`, `@Cuteshy`, `@jasontitus`, and `@ashe-wb`.
+
+---
+
+## v2.0.0-preview1 — Zero-MLX Cooler Engine, `sushi-int8` KV Cache, Non-NAX / HSA-Spec & DeepSeek-V4.1 Prefill Speedups (2026-12-24)
+
+### Highlights
+
+- **`sushi-int8` KV Cache — Symmetric 8-Bit Integer, Group Size 16 (`#1439`, `#1448`)**:
+  - **Replaces legacy 8-bit affine (`gs=64`) with `sushi-int8` (symmetric 8-bit integer, group size 16, zero bias, `576 B/tok` / `432 B/tok`)** across Qwen4 (`moe` + `exp`), Mistral 5 (`Nano` / `Flash`), and opt-in DeepSeek-V4.1 (`--kv-quant 8`, bypassing FP4 QAT math).
+  - **Shared `unpack_f16` kernel path** runs fast on both Apple M5 NAX and M1–M4 non-NAX hardware, hardened across disk prefix restore, Qwen4 probes, and DeepSeek-V4.1 offload gates (`#1448`).
+- **Community Speedups by `@odokododok` (`#1369`, `#1370`, `#1371`)**:
+  - **Head-less Lookup Speculation (`HSA-Spec`) & EV-ZMSC lossless tail-clamping** for DeepSeek-V4.1 `--no-mtp` (`#1371`).
+  - **Non-NAX 32-TG `simdgroup_matrix` MLA decode, bit-exact indexer & EXL3/Trellis SMAT thresholds** for M1–M4 Macs (`#1370`).
+  - **64-bit funnel-shift PAIR1 unpack** replacing `rotate()` (`#1369`).
+- **DeepSeek-V4.1 Prefill Speedups by `@STRML` (`#1416`, `#1423`)**:
+  - **Fused single-plane MoE gate, decoded `engram.wkv`, and `>=256 GiB` default Engram 4M + resident scales** for `+6.6–7.6%` faster cold prefill (`#1416`).
+  - **Hoisted indexer projections, cached FP4 KV hoist, widened 64K stream tile, and lowered `emit_ids` cutoff** (`#1423`).
+- **Zero MLX, Zero C++, Zero Homebrew Runtime Dependencies (`#1385`–`#1403`)**:
   - Removed all MLX submodules, `libmlx` / `libmlxc` / `libc++` linkage, `mlx.metallib`, and legacy MLX runtime fallbacks. `sushi`, `bento`, `sushibar`, and `libsushi_engine.dylib` link strictly against Apple system frameworks (`Metal`, `Foundation`, `CoreFoundation`, `IOKit`, `IOSurface`, `AVFoundation`, `CoreMedia`, `CoreGraphics`, `ImageIO`, `libSystem`, `libobjc`).
-  - Pure-Zig WebP decoder (`src/webp/`) replaces external `libwebp` / `libsharpyuv`.
-  - Requires macOS 26.2+ on Apple Silicon.
-- **Supported Architectures (100% Native Cooler)**:
-  - `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, `Qwen4` (STQ), and `Step-5` (including `Qwen3.8-Flash-Next`).
-  - Removed deprecated legacy MLX-only architectures (`GLM-5` / `GLM-5.x`, `MiMo-V2`, `HY-V4`, legacy `DFlash2` drafters) and legacy MLX-only engine flags (`--qwen-mlx-engine`, `--ds41-mlx-engine`).
-- **Parallel Compile Units & Build Speedups**:
-  - Split `sushi`, `bento`, and `libsushi_engine.dylib` into 20 isolated parallel `.o` compile units (`cooler`, `exl3`, `metallib_resolve`, `engram`, `media`, `server_api`, `engine`, `host`, 4 per-arch units, 7 `bento*` units, `webp`), enforced by `unit-closure` in `tests/hermetic_guards.sh`.
-  - Unified C/ObjC shims with `-O3 -fvisibility=hidden`, shared stateless `metallib_resolve_test.o` across GPU test binaries and `sushi-ubench`, and skipped discarded double `sushi.metallib` compilation during CI `engine-dylib` builds (`-Dno-metallib=true`).
-- **Fixes & Speedups Carried from `main` (`#1373`–`#1382`)**:
-  - Mistral 5 decode-end GDP/SSM restore points for append-only follow-ups (`#1373`, `#1378`), board worker stale-error cleanup (`#1379`), Hugging Face cache snapshot settings persistence across revisions (`#1380`), joined speculative effective memory bandwidth accounting (`#1381`), and partial miss-only settle redo on shared-LoRA streamed DeepSeek-V4.1 layers (`#1382`).
+  - Pure-Zig WebP decoder (`src/webp/`) replaces external `libwebp` / `libsharpyuv`. Requires macOS 26.2+ on Apple Silicon.
+  - **Supported Architectures (100% Native Cooler)**: `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, and `Qwen4` (STQ, including `Qwen3.8-Flash-Next`). Step-5 extracted and parked on branch `feat/step-5` (`#1456`). Legacy 1.x users (`GLM-5`, `MiMo-V2`, `HY-V4`) can install `sushi@1` (`sushi1`) side-by-side via `brew install beamivalice/tap/sushi@1`.
+- **Metal 4 NAX & Shared Kernel Upgrades (`#1382`, `#1435`–`#1438`, `#1455`)**:
+  - Natural DeepSeek-V4.1 `NVFP4 → half` (`unpack_f16`, zero BF16 hoist, zero-alloca split-K/decode, `#1435`), shared Metal 4 NAX prefill router `sushi_router_pf_nax` across DSv4.1 / Mistral 5 / Qwen4 (`#1436`), single-CB GPU indirect-dispatch MTP (`#1437`), per-row `verify_ms_by_rows` / `SUSHI_REP_STAGE` telemetry (`#1438`), and partial miss-only settle redo on shared-LoRA streamed layers (`#1382`, `@jasontitus`).
+  - Added precompiled `fractional_q4_gs256` (QAD INT4) kernels and common `dense_linear.zig` shim (`#1455`).
+- **Bento Quantizer & Parallel 32-Unit Build (`#1404`–`#1434`, `#1444`)**:
+  - Bento P1 post-LDLQ exact FP16 H-weighted `svh` refit + P2 outlier-tile `g_scale` & FP64 Cholesky guard (`#1444`, `-13%..-23%` excess KLD on Qwen4-35B GDN).
+  - Split `sushi`, `bento`, and `libsushi_engine.dylib` into `32` isolated parallel `.o` compile units enforced by `unit-closure` and `units-budget` (`<= 1.35 MiB` per unit) in `tests/hermetic_guards.sh`.
+- **Hardening & Community Fixes (`#1373`–`#1381`, `#1400`–`#1401`, `#1417`–`#1426`, `#1445`–`#1449`)**:
+  - MediaEncode init fix stopping SIGSEGV on media requests (`#1449`, `@STRML`), Hugging Face cache snapshot settings persistence (`#1380`, `@ViRb3`), Mistral 5 decode-end GDP/SSM restore points (`#1373`, `#1378`), board worker stale-error cleanup (`#1379`), joined speculative bandwidth accounting (`#1381`), and 50+ DeepHunt & SplitHunt seam, Metal 4 residency, prefix-cache, and KV-offload fixes (`#1400`, `#1401`, `#1417`–`#1426`, `#1445`–`#1448`).
 
 ---
 

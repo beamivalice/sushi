@@ -34,6 +34,7 @@ pub fn initRequest(_: std.mem.Allocator, config: *const Config) !?state.Request 
         .dim = c_local.dim,
         .limit = c_local.max_pos,
         .mtp_enabled = !shard.isFollower() and config.stream_mtp_head and c.mtp != null,
+        .defer_checkpoint_rows = !shard.isActive(),
     };
 }
 
@@ -193,11 +194,20 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     };
     var goals: [types.max_batch]usize = undefined;
     var resets: [types.max_batch]bool = undefined;
+    var will_reserve = false;
     for (groups, ctxs, 0..) |g, ctx, i| {
         resets[i] = ctx.cache.step == 0;
         goals[i] = ctx.cache.end_tokens;
-        if (resets[i]) g.req.reset();
+        if (resets[i]) {
+            if (g.req.cache.pos != 0 or g.req.verify != null or g.req.hidden.ctx != null) g.req.reset() else g.req.cache.reset();
+        }
         try fwd_call.modelEnsureOffload(m, g.req);
+        const need = @max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens));
+        if (need > g.req.cache.capacity or g.req.cache.offload_kv != (g.req.offload_rt != null)) will_reserve = true;
+    }
+    const cap = try @import("mistral5_prefix.zig").ScopedLiveCap.enter(xfm, fwd_call.modelStream(m), total > types.verify_max or will_reserve);
+    defer cap.end();
+    for (groups, ctxs) |g, ctx| {
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
     if (tp.canLeadLive()) try fwd_call.tpLeadForwardPrefillGroups(m, groups, goals[0..n], resets[0..n], ids[0..total]);
@@ -968,6 +978,124 @@ pub fn prepareCommit(slot: *Slot) !void {
     const m = fwd_call.of(xfm) catch return;
     const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse fwd_call.modelOwn(m) else fwd_call.modelOwn(m);
     fwd_call.modelBindSidecarSlot(m, @intFromPtr(slot.cache), r.offload_slot, r.cache.pos);
+}
+
+/// SSD-first prefill write-through: temporarily lends zero-copy DSA row views from `Request.cache`
+/// onto the newest lean checkpoint so `DiskTier` can stage/persist it without duplicating KV in RAM.
+pub fn writeThrough(
+    hc: *@import("../prefix_cache_client.zig").HotPrefixCache,
+    slot: *Slot,
+    _: *?u64,
+    tokens: []const u32,
+    media: @import("../prefix_cache_client.zig").MediaStamp,
+    cps: []@import("../trunk.zig").SSMCheckpoint,
+    _: bool,
+    s: api.Stream,
+) bool {
+    const d = if (hc.disk) |*dd| dd else return false;
+    if (d.kvp_required) return false;
+    const xfm = slot.model.trunk orelse return false;
+    const m = fwd_call.of(xfm) catch return false;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse fwd_call.modelOwn(m) else fwd_call.modelOwn(m);
+    const prefix = @import("mistral5_prefix.zig");
+    var lent_cp: ?*@import("../trunk.zig").SSMCheckpoint = null;
+    if (cps.len > 0) {
+        var i = cps.len;
+        while (i > 0) {
+            i -= 1;
+            if (!cps[i].isReleased()) {
+                if (cps[i].lean) {
+                    const scope = api.enter(fwd_call.modelStream(m));
+                    defer scope.end();
+                    const had_err = mlx.errorPending();
+                    if (prefix.lendRowsForWriteThrough(r, &cps[i]) catch |err| blk: {
+                        mlx.dropLatchedErrorUnless(had_err);
+                        @import("../log.zig").warn("[mistral5-prefix] write-through row lend failed: {s}\n", .{mlx.settledErrorName(err)});
+                        break :blk false;
+                    }) {
+                        lent_cp = &cps[i];
+                    } else {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    defer if (lent_cp) |cp| {
+        const scope = api.enter(fwd_call.modelStream(m));
+        defer scope.end();
+        prefix.dropLentRows(cp);
+    };
+    hc.commit_media_chain = slot.media_chain;
+    const flush_bound: u64 = if (hc.ram_enabled) 1 else std.math.maxInt(u64);
+    hc.writeThroughHybrid(
+        slot.cache.entries,
+        slot.cache.config,
+        tokens,
+        slot.has_tools,
+        media,
+        slot.restored_disk,
+        cps,
+        &.{},
+        flush_bound,
+        s,
+    );
+    return true;
+}
+
+/// Materializes/donates DSA rows from `Request.cache` onto the newest non-released lean checkpoint
+/// once at commit time (for both normal finishes and cancelled prefills), then returns `false` so
+/// the standard `commitWithRing`/`commitWithMediaState` + `.kvp` sidecar path commits it.
+pub fn commitOwn(
+    hc: *@import("../prefix_cache_client.zig").HotPrefixCache,
+    slot: *Slot,
+    gen: ?*Generator,
+    _: []const u32,
+    cps_opt: ?[]@import("../trunk.zig").SSMCheckpoint,
+    _: usize,
+) bool {
+    const cps = cps_opt orelse return false;
+    if (cps.len == 0) return false;
+    const prefix = @import("mistral5_prefix.zig");
+    prefix.leanPoints(cps);
+    var newest: ?*@import("../trunk.zig").SSMCheckpoint = null;
+    var i = cps.len;
+    while (i > 0) {
+        i -= 1;
+        if (!cps[i].isReleased()) {
+            newest = &cps[i];
+            break;
+        }
+    }
+    const last = newest orelse return false;
+    if (!last.lean) return false;
+
+    const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
+    const xfm = slot.model.trunk orelse {
+        _ = hc.takeCommitMeta();
+        for (cps) |*cp| cp.deinit(alloc);
+        alloc.free(cps);
+        return true;
+    };
+    const m = fwd_call.of(xfm) catch {
+        _ = hc.takeCommitMeta();
+        for (cps) |*cp| cp.deinit(alloc);
+        alloc.free(cps);
+        return true;
+    };
+    const r = if (slot.request.*) |*req| req.as(.mistral5, state.Request) orelse fwd_call.modelOwn(m) else fwd_call.modelOwn(m);
+    const to_ssd = if (hc.disk) |*d| d.kvp_required else !hc.ram_enabled;
+    const had_err = mlx.errorPending();
+    prefix.attachRowsForCommit(alloc, xfm, r, last, to_ssd) catch |err| {
+        mlx.dropLatchedErrorUnless(had_err);
+        @import("../log.zig").warn("[mistral5-prefix] checkpoint row handoff failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
+        _ = hc.takeCommitMeta();
+        for (cps) |*cp| cp.deinit(alloc);
+        alloc.free(cps);
+        return true;
+    };
+    return false;
 }
 
 pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) void {

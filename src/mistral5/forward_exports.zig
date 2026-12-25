@@ -61,7 +61,7 @@ inline fn asTower(op: *TowerOpaque) *m5_vision.Tower {
     return @ptrCast(@alignCast(op));
 }
 
-fn unpinKvpBridge(ctx: ?*anyopaque, entry_id: u64) void {
+fn unpinKvpBridge(ctx: ?*anyopaque, entry_id: u64) callconv(.c) void {
     types.callUpper("unpinKvp", .{ ctx, entry_id });
 }
 

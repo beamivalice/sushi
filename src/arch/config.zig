@@ -492,8 +492,25 @@ test "a text-only config type keeps its arch through tagOf and factsOfType" {
 }
 
 test "the arch gate text keeps the order its refusal has always listed" {
-    if (meta.served_model_types.len != 6) return;
-    try std.testing.expectEqualStrings("qwen4_exp, qwen4_moe, deepseek_v41, step5_vl, mistral5, mistral_large5", gate_text);
+    if (meta.served_model_types.len != 5) return;
+    try std.testing.expectEqualStrings("qwen4_exp, qwen4_moe, deepseek_v41, mistral5, mistral_large5", gate_text);
+}
+
+test "guest_model_types lists every enabled guest arch's model types in gate_order regardless of rank gaps" {
+    var expected: usize = 0;
+    var idx: usize = 0;
+    inline for (meta.gate_order) |t| {
+        const A = @field(meta.archs, @tagName(t));
+        if (A.guest) {
+            for (A.model_types) |m| {
+                try std.testing.expect(idx < meta.guest_model_types.len);
+                try std.testing.expectEqualStrings(m, meta.guest_model_types[idx]);
+                idx += 1;
+                expected += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(expected, meta.guest_model_types.len);
 }
 
 test "every published pack's tag names its bits per weight" {
@@ -515,6 +532,10 @@ test "a published pack knows whether a smaller pack of its model exists" {
         try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi"));
         try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
+    }
+    if (comptime @hasField(Tag, "hy4flash")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/Hy4.1-Flash-Sushi-STQ"));
     }
     try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
 }

@@ -6,7 +6,7 @@
 //! `fold_*.zig`, `root.zig`, or `exports.zig`).
 //!
 //! Under `-Dunits=true` (`host.unit_split.call_trellis_extern`), caller units (`host.o`,
-//! `dsv41.o`, `qwen4.o`, `step5.o`, `mistral5.o`, `engine.o`, `bento*.o`, etc.) dispatch every
+//! `dsv41.o`, `qwen4.o`, `mistral5.o`, `engine.o`, `bento*.o`, etc.) dispatch every
 //! runtime call through `unit_call.callTyped` against `sigs.Sigs` without opening or cache-watching
 //! any Trellis implementation file. Inside `trellis.o`, `src/trellis/exports.zig` comptime-checks
 //! every signature via `unit_call.verifySigs` and every mirrored struct layout via
@@ -510,6 +510,7 @@ pub const rate_groups = struct {
     pub const StreamExpand = types.StreamExpand;
     pub const DecodeOpts = types.DecodeOpts;
     pub const SharedFusedOpts = types.SharedFusedOpts;
+    pub const CabiResult = types.CabiResult;
     pub const CallbackResult = types.CallbackResult;
 
     pub inline fn preparedForcePtr() *?bool {

@@ -1,6 +1,6 @@
 //! Cooler-native SSD expert streaming for Mistral 5 (dense or ragged MXFP4 and grouped PAIR1).
 //! Strictly MLX-free (`cooler-no-mlx-import` compliant): allocates one contiguous `api.ExternalSlab`
-//! (`MTLStorageModeShared`, wired-pinned) per MoE layer, uses `expert_stream/cache.zig`'s pure LRU
+//! (`MTLStorageModeShared`, wired-pinned) per MoE layer, uses `expert_stream/cache.zig`'s 2-segment SLRU / LRU
 //! `GroupCache`, reads misses in parallel with `F_NOCACHE` via `expert_io.IoPool`, and dispatches
 //! into the same projection kernels as the resident banks.
 const std = @import("std");
@@ -405,7 +405,7 @@ pub fn decodeRaggedScales(
                     const idx = r * cols + c;
                     const code = (row_codes[c >> 2] >> @intCast(2 * (c & 3))) & 3;
                     if (code != 3) {
-                        out_raw[idx] = base +% code;
+                        out_raw[idx] = std.math.add(u8, base, code) catch return error.InvalidScale;
                     } else {
                         if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
                         out_raw[idx] = esc_val[esc_pos];
@@ -747,9 +747,18 @@ pub const StreamEngine = struct {
             allocator.free(layers);
         }
 
+        const policy_env = cache_mod.policyFromEnv();
+        if (policy_env.unknown) |bad| {
+            log.warn("[mistral5-stream] unknown SUSHI_EXPERT_CACHE_POLICY={s}, using slru\n", .{bad});
+        }
+        const cache_policy = policy_env.policy;
+        if (slots < num_experts and policy_env.explicit) {
+            log.info("[mistral5-stream] cache eviction policy: {s}\n", .{@tagName(cache_policy)});
+        }
+
         var total_cache_bytes: u64 = 0;
         for (layers, 0..) |*lc, li| {
-            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li], layouts[li]);
+            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li], layouts[li], cache_policy);
             total_cache_bytes += lc.slab.allocated_bytes;
             built_layers += 1;
         }
@@ -2064,8 +2073,9 @@ fn initLayerCache(
     latent_dim: u32,
     max_h: u32,
     strides: SlotLayout,
+    policy: cache_mod.EvictionPolicy,
 ) !LayerCache {
-    var cache = try GroupCache.init(allocator, slots, num_experts);
+    var cache = try GroupCache.initWithPolicy(allocator, slots, num_experts, policy);
     errdefer cache.deinit();
 
     if (layout == .pair1) {
@@ -3126,4 +3136,45 @@ test "StreamEngine biasAutoActive skips full layers and biasAutoKey strips trail
         StreamEngine.biasAutoKey("/nonexistent/sushi-model", 2, 4, 128),
         StreamEngine.biasAutoKey("/nonexistent/sushi-model///", 2, 4, 128),
     );
+}
+
+test "mistral5_stream: initLayerCache honors explicit LRU vs SLRU eviction policy" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const t = std.testing;
+
+    var slru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .slru);
+    defer {
+        slru_lc.deinitViews();
+        api.freeExternalSlab(slru_lc.slab);
+        slru_lc.cache.deinit();
+    }
+    try t.expectEqual(cache_mod.EvictionPolicy.slru, slru_lc.cache.policy);
+    try t.expectEqual(@as(u16, 6), slru_lc.cache.protected_cap);
+
+    var lru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .lru);
+    defer {
+        lru_lc.deinitViews();
+        api.freeExternalSlab(lru_lc.slab);
+        lru_lc.cache.deinit();
+    }
+    try t.expectEqual(cache_mod.EvictionPolicy.lru, lru_lc.cache.policy);
+    try t.expectEqual(@as(u16, 0), lru_lc.cache.protected_cap);
+}
+
+test "mistral5_stream: decodeRaggedScales mode 2 rejects wrapping base+code" {
+    var out: [4]u8 = @splat(0);
+    // Overflow: base=255 + code=1 wraps u8 -> must reject with error.InvalidScale.
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{0x01}, &.{255}, &.{}, &.{}, 1, 1, out[0..1]));
+    // Overflow: base=254 + code=2 wraps u8 -> must reject with error.InvalidScale.
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{0x02}, &.{254}, &.{}, &.{}, 1, 1, out[0..1]));
+    // Boundary: base=254 + code=1 = 255 succeeds; base=255 + code=0 = 255 succeeds; code=3 escape with base=255 succeeds.
+    try decodeRaggedScales(2, &.{0x01}, &.{254}, &.{}, &.{}, 1, 1, out[0..1]);
+    try std.testing.expectEqual(@as(u8, 255), out[0]);
+    const esc_idx = std.mem.toBytes(@as(u32, 1));
+    // col 0: code=0 (255+0=255), col 1: code=3 (escape -> 42). Packed byte: 0b00_00_11_00 = 0x0C.
+    try decodeRaggedScales(2, &.{0x0C}, &.{255}, &esc_idx, &.{42}, 1, 2, out[0..2]);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 42 }, out[0..2]);
 }

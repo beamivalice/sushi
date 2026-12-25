@@ -21,7 +21,7 @@ const Stream = tensor_types.Stream;
 const DType = tensor_types.Dtype;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
-pub const StagedReadyAbiFn = *const fn (ctx: *anyopaque, group: usize) err_name.Result(void);
+pub const StagedReadyAbiFn = *const fn (ctx: *anyopaque, group: usize) callconv(.c) err_name.CResult;
 
 pub const Sigs = struct {
     // ── TP runtime (`tp.zig`) ──────────────────────────────────────────────
@@ -105,6 +105,7 @@ pub const Sigs = struct {
 
     // ── Expert Stream Cache / BiasAuto / Prefetch / Slabs / Prepared ───────
     pub const es_gcInit = fn (std.mem.Allocator, u16, u16, *anyopaque) anyerror!void;
+    pub const es_gcInitWithPolicy = fn (std.mem.Allocator, u16, u16, u8, *anyopaque) anyerror!void;
     pub const es_gcDeinit = fn (*anyopaque) void;
     pub const es_gcReset = fn (*anyopaque) void;
     pub const es_gcResolveInto = fn (*anyopaque, *anyopaque, []const u16, bool, *anyopaque) anyerror!void;
@@ -215,6 +216,7 @@ pub const Sigs = struct {
     pub const es_stageScales = fn (*anyopaque, *anyopaque) anyerror!void;
     pub const es_startAsyncResidentLoad = fn (*anyopaque) anyerror!void;
     pub const es_startAsyncWarmCache = fn (*anyopaque) anyerror!void;
+    pub const es_startPrefetch = fn (*anyopaque, prefetch_plan.PrefetchCredit) anyerror!void;
     pub const es_startPrefetchWithProbe = fn (*anyopaque, []const u8, u8, bool, u8, bool, *anyopaque) bool;
     pub const es_startPrefillSplit = fn (*anyopaque, u16) anyerror!void;
     pub const es_swapGroupedMisses = fn (*anyopaque, u16, []u16, []const f32, f32, usize) anyerror!u32;
@@ -227,7 +229,8 @@ pub const Sigs = struct {
     pub const es_warmCache = fn (*anyopaque) anyerror!void;
     pub const es_logPrefetchStats = fn (*const anyopaque) void;
     pub const es_stopPrefetcher = fn (*anyopaque) void;
-    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) void;
+    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) bool;
+    pub const es_prefetchCredit = fn (*const anyopaque, *anyopaque) bool;
 };
 
 pub inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {

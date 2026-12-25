@@ -62,7 +62,8 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     const n_exp = dims[1];
     if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
         return error.TensorShape;
-    if (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp))))
+    if ((opts.expert_hi == 0 and opts.expert_lo != 0) or
+        (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp)))))
         return error.TensorShape;
     try mlp.check(bias, .float32, &.{n_exp});
     const topk: c_int = @intCast(opts.top_k);
@@ -288,7 +289,8 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     const n_exp = dims[0];
     if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
         return error.TensorShape;
-    if (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp))))
+    if ((opts.expert_hi == 0 and opts.expert_lo != 0) or
+        (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp)))))
         return error.TensorShape;
     try mlp.check(bias, .float32, &.{n_exp});
     const t = try mlp.rows(shortcut, dims[1]);

@@ -81,8 +81,8 @@ pub fn arenaActive() bool {
     return m == .narrow or m == .wide;
 }
 
-/// Decision for writing into a persistent fixed-ring owner slot (`fixed_ring.writeFixed` / `storeFixed` /
-/// `step5_store.writeFixedAt`): while executing inside a transient D97 arena on a Cooler stream, a fixed ring
+/// Decision for writing into a persistent fixed-ring owner slot (`fixed_ring.writeFixed` / `storeFixed`):
+/// while executing inside a transient D97 arena on a Cooler stream, a fixed ring
 /// owner MUST neither allocate/reallocate onto the transient arena nor silently CoW a non-sole block onto it
 /// (both would outlive `endNarrow`/`endWide`, trigger `error.PlanEscape`, and leave the slot permanently poisoned
 /// with `store.escaped = true`).

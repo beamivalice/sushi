@@ -15,7 +15,7 @@ import hashlib, json, sys, threading, time, urllib.request
 
 base, nonce, arch = sys.argv[1:]
 # Arches whose template has no thinking-off turn use low effort; thought tokens count as decode.
-think = {"reasoning_effort": "low"} if arch in ("step5_vl", "mistral5") else {"enable_thinking": False}
+think = {"reasoning_effort": "low"} if arch == "mistral5" else {"enable_thinking": False}
 
 
 def stream(payload, stamps, parts):

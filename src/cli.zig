@@ -1742,7 +1742,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     if (count == 0 and !online) {
         if (!root_opened) {
             try w.print("no models yet (looked in {s})\n", .{root});
-            // A build whose archs ship no pack yet (Step-5 alone) has no name to suggest.
+            // A build whose archs ship no pack yet (e.g. Mistral 5 alone) has no name to suggest.
             if (list.len > 0) try w.print("try: sushi pull {s}\n", .{list[0].name});
         } else if (list.len > 0) {
             try w.print("(none) — try: sushi pull {s}\n", .{list[0].name});
@@ -2212,7 +2212,7 @@ pub fn parseReplLine(allocator: std.mem.Allocator, line: []const u8) ?ReplDelta 
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const root = parsed.value.object;
-    if (root.get("error")) |e| {
+    if (root.get("error")) |e| if (e != .null) {
         const msg = switch (e) {
             .string => |str| str,
             .object => |o| if (o.get("message")) |m| (if (m == .string) m.string else "error") else "error",
@@ -2223,7 +2223,7 @@ pub fn parseReplLine(allocator: std.mem.Allocator, line: []const u8) ?ReplDelta 
             .done = true,
             .err = allocator.dupe(u8, msg) catch return null,
         };
-    }
+    };
     var content: []const u8 = "";
     var reasoning: ?[]const u8 = null;
     var tool_calls: []ToolCall = &.{};
@@ -2537,7 +2537,11 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         history.appendAssumeCapacity(.{ .role = "user", .content = try allocator.dupe(u8, trimmed), .images = images });
         driver.requests = 0;
         runToolTurn(allocator, &history, think, replToolsJson(opts, vision), driver.turnDriver()) catch |err| {
-            try w.print("\n[error: {s}]\n", .{err_name.format(err)});
+            if (err == error.ReplServerError or err == error.ReplHttpStatus) {
+                try w.writeAll("\n");
+            } else {
+                try w.print("\n[error: {s}]\n", .{err_name.format(err)});
+            }
             try w.flush();
             while (history.items.len > mark) history.pop().?.deinit(allocator);
             continue;
@@ -2751,13 +2755,17 @@ const ReplLineConsumer = struct {
         const delta = parseReplLine(self.allocator, line) orelse return true;
         defer delta.deinit(self.allocator);
         if (delta.err) |e| {
+            if (self.in_thought) {
+                try self.w.writeAll("\x1b[0m\n");
+                self.in_thought = false;
+            }
             var err_filter: repl_tools.TermFilter = .{};
             try self.w.writeAll("[server error: ");
             try err_filter.write(self.w, e);
             try self.w.writeAll("]");
             try self.w.flush();
             self.done = true;
-            return false;
+            return error.ReplServerError;
         }
         for (delta.tool_calls) |tc| try mergeToolCallDelta(self.allocator, &self.calls, tc);
         if (delta.reasoning) |t| {
@@ -2972,6 +2980,11 @@ const PromptLineConsumer = struct {
         }
         try self.w.flush();
         if (delta.done) {
+            if (self.in_thought) {
+                try self.w.writeAll("\n</think>\n");
+                self.in_thought = false;
+                try self.w.flush();
+            }
             self.done = true;
             return false;
         }
@@ -3136,3 +3149,44 @@ pub const test_hooks = if (build_options.test_seams) struct {
         return self.appendArgs(list, allocator);
     }
 } else struct {};
+
+test "cli: V1-13 ReplLineConsumer returns ReplServerError on mid-stream SSE error" {
+    const expectError = @import("test_expect.zig").expectError;
+    const a = std.testing.allocator;
+
+    const sse =
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n" ++
+        "data: {\"error\":{\"message\":\"context_length_exceeded\"}}\n";
+    var r: std.Io.Reader = .fixed(sse);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    try expectError(error.ReplServerError, readReplStreamWithLimit(a, &r, &out.writer, max_sse_line_bytes));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[0m\n[server error: context_length_exceeded]") != null);
+}
+
+test "cli: V1-14 parseReplLine ignores JSON error null and preserves content" {
+    const a = std.testing.allocator;
+
+    const line = "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}";
+    const d = parseReplLine(a, line) orelse return error.TestUnexpectedResult;
+    defer d.deinit(a);
+    try std.testing.expect(d.err == null);
+    try std.testing.expect(!d.done);
+    try std.testing.expectEqualStrings("hello", d.content);
+}
+
+test "cli: V1-15 readPromptStream closes open think tag on reasoning-only DONE" {
+    const a = std.testing.allocator;
+
+    const sse =
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n" ++
+        "data: [DONE]\n";
+    var r: std.Io.Reader = .fixed(sse);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    try readPromptStream(a, &r, &out.writer);
+    try std.testing.expectEqualStrings("<think>\nhmm\n</think>\n", out.written());
+}

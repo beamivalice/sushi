@@ -617,8 +617,14 @@
     }
     if (key === "ssd_prefetch") {
       const t = String(effectiveText ?? "").trim();
-      const loaded = Number(m.loaded_with?.ssd_prefetch ?? m.defaults?.ssd_prefetch ?? 0);
-      if (t === "0" || (loaded > 0 && /^\d+$/.test(t) && Number(t) > 0)) return "now";
+      const loadedRaw = m.loaded_with?.ssd_prefetch ?? m.defaults?.ssd_prefetch ?? 0;
+      const loadedActive = loadedRaw === "auto" || Number(loadedRaw) > 0;
+      const effNext = t === "" ? String(m.defaults?.ssd_prefetch ?? 0) : t;
+      const isInt = /^[+-]?\d+$/.test(effNext);
+      const n = isInt ? Number(effNext) : NaN;
+      const nextOff = isInt && n === 0;
+      const nextActive = effNext === "auto" || (isInt && n > 0 && n <= 100);
+      if (nextOff || (loadedActive && nextActive)) return "now";
     }
     return "next-load";
   }

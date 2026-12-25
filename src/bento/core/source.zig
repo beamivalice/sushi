@@ -6,21 +6,21 @@ const expectError = @import("test_expect.zig").expectError;
 pub const Arch = enum {
     qwen4_exp,
     deepseek_v41,
-    step5_vl,
     mistral5,
+    hy_v4_flash,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp => 8,
             .deepseek_v41 => 4,
-            .step5_vl, .mistral5 => 6,
+            .mistral5, .hy_v4_flash => 6,
         };
     }
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp => 64,
-            .deepseek_v41, .step5_vl, .mistral5 => 128,
+            .deepseek_v41, .mistral5, .hy_v4_flash => 128,
         };
     }
 };
@@ -86,7 +86,7 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     if (std.mem.eql(u8, mt, "qwen4_exp") or std.mem.eql(u8, mt, "qwen4_exp_text") or
         std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) return .qwen4_exp;
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
-    if (std.mem.eql(u8, mt, "step5_vl") or std.mem.eql(u8, mt, "step5")) return .step5_vl;
+    if (std.mem.eql(u8, mt, "hy_v4_flash")) return .hy_v4_flash;
     return error.ArchitectureUnsupported;
 }
 
@@ -394,7 +394,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             const gs: u32 = if (shape[1] % trunk_group == 0) trunk_group else 64;
             return .{ .affine = .{ .bits = trunk_bits, .group_size = gs, .override_in_config = gs != trunk_group } };
         },
-        .deepseek_v41, .step5_vl, .mistral5 => return .retain_source,
+        .deepseek_v41, .mistral5, .hy_v4_flash => return .retain_source,
     }
 }
 
@@ -575,20 +575,23 @@ pub const SafetensorsSource = struct {
                 try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
                 try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
             },
-            .mistral5 => return error.ArchitectureUnsupported,
-            .step5_vl => {
-                // Step-5 stores 3 separate 3D BF16 banks: `model.layers.{L}.moe.{gate,up,down}_proj.weight` (`[E, out, in]`).
-                if (mtp) return error.MissingTensor;
-                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.moe.{s}.weight", .{ layer, role.suffix() });
+            .hy_v4_flash => {
+                // Hy4.1-flash fused BF16 banks: `gate_up_proj` [E, 2I, L] (gate 0..I, up I..2I), `down_proj` [E, L, I].
+                if (mtp) return error.ArchitectureUnsupported;
+                const leaf = if (role == .down) "down_proj" else "gate_up_proj";
+                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{s}", .{ layer, leaf });
                 const loc = self.tensors.get(key) orelse return error.MissingTensor;
                 if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 3) return error.UnknownDtype;
-                if (expert >= loc.shape[0] or loc.shape[1] != out_dim or loc.shape[2] != in_dim) return error.BadShape;
-                const byte_offset: u64 = @intCast(expert * out_dim * in_dim * 2);
+                const exp_rows: usize = if (role == .down) out_dim else out_dim * 2;
+                if (expert >= loc.shape[0] or loc.shape[1] != exp_rows or loc.shape[2] != in_dim) return error.BadShape;
+                const row_offset: usize = if (role == .up) out_dim else 0;
+                const byte_offset: u64 = @intCast(((expert * exp_rows) + row_offset) * in_dim * 2);
                 const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
                 defer allocator.free(raw_u16);
                 try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
                 try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
             },
+            .mistral5 => return error.ArchitectureUnsupported,
             .deepseek_v41 => {
                 // `mtp` reads DSpark stage `layer`'s experts.
                 var skey_buf: [192]u8 = undefined;
@@ -660,8 +663,21 @@ pub const SafetensorsSource = struct {
         if (!std.mem.eql(u8, sloc.dtype, "F8_E8M0") or sloc.shape.len != 2) return error.UnknownDtype;
         const s_rows = sloc.shape[0];
         const s_cols = sloc.shape[1];
-        const block = (out_dim + s_rows - 1) / s_rows;
-        if ((in_dim + block - 1) / block != s_cols) return error.BadShape;
+        if (out_dim == 0 or in_dim == 0 or s_rows == 0 or s_cols == 0) return error.BadShape;
+        const lo = @max(
+            std.math.divCeil(usize, out_dim, s_rows) catch return error.BadShape,
+            std.math.divCeil(usize, in_dim, s_cols) catch return error.BadShape,
+        );
+        const hi_r: usize = if (s_rows > 1) (out_dim - 1) / (s_rows - 1) else std.math.maxInt(usize);
+        const hi_c: usize = if (s_cols > 1) (in_dim - 1) / (s_cols - 1) else std.math.maxInt(usize);
+        const hi = @min(hi_r, hi_c);
+        if (lo == 0 or lo > hi) return error.BadShape;
+        const block: usize = if (lo == hi) lo else blk: {
+            const p2 = std.math.ceilPowerOfTwo(usize, lo) catch break :blk lo;
+            break :blk if (p2 <= hi) p2 else lo;
+        };
+        if ((std.math.divCeil(usize, out_dim, block) catch return error.BadShape) != s_rows or
+            (std.math.divCeil(usize, in_dim, block) catch return error.BadShape) != s_cols) return error.BadShape;
         const codes = try allocator.alloc(u8, out_dim * in_dim);
         defer allocator.free(codes);
         const scale_codes = try allocator.alloc(u8, s_rows * s_cols);
@@ -792,6 +808,7 @@ test "source: architecture identification and per-tensor trunk rules match serve
     const t = std.testing;
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_exp\"}"));
     try t.expectEqual(Arch.deepseek_v41, try identifyConfigJson(t.allocator, "{\"model_type\":\"deepseek_v41\"}"));
+    try t.expectEqual(Arch.hy_v4_flash, try identifyConfigJson(t.allocator, "{\"model_type\":\"hy_v4_flash\"}"));
     try expectError(error.ArchitectureUnsupported, identifyConfigJson(t.allocator, "{\"model_type\":\"llama\"}"));
     try expectError(error.UnknownSourceFormat, identifyConfigJson(t.allocator, "{}"));
 
@@ -936,70 +953,11 @@ fn bfValue(i: usize) f32 {
     return @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
 }
 
-test "source: Step-5 bf16_split 3D routed experts identify and read as public [in, out]" {
+test "source: qwen4_moe aliases identify as qwen4_exp" {
     const t = std.testing;
-    const io = t.io;
-    try t.expectEqual(Arch.step5_vl, try identifyConfigJson(t.allocator, "{\"model_type\":\"step5_vl\"}"));
-    try t.expectEqual(Arch.step5_vl, try identifyConfigJson(t.allocator, "{\"model_type\":\"step5\"}"));
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_moe\"}"));
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_moe_text\"}"));
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"text_config\":{\"model_type\":\"qwen4_moe_text\"}}"));
-    try t.expectEqual(@as(u32, 6), Arch.step5_vl.defaultTrunkBits());
-    try t.expectEqual(@as(u32, 128), Arch.step5_vl.defaultTrunkGroup());
-    try t.expect(trunkSpecForTensor(.step5_vl, "model.layers.0.self_attn.q_proj.weight", "BF16", &.{ 128, 128 }, 6, 128) == .retain_source);
-
-    const E = 2;
-    const H = 64;
-    const I = 32;
-    var gate_bf: [E * I * H]u16 = undefined;
-    var up_bf: [E * I * H]u16 = undefined;
-    var down_bf: [E * H * I]u16 = undefined;
-    for (&gate_bf, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i + 1))) >> 16);
-    for (&up_bf, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i + 3))) >> 16);
-    for (&down_bf, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i + 5))) >> 16);
-
-    const g_bytes = gate_bf.len * 2;
-    const u_bytes = up_bf.len * 2;
-    const d_bytes = down_bf.len * 2;
-    const header = try std.fmt.allocPrint(
-        t.allocator,
-        "{{\"model.layers.3.moe.gate_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[0,{d}]}}," ++
-            "\"model.layers.3.moe.up_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.layers.3.moe.down_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
-        .{ E, I, H, g_bytes, E, I, H, g_bytes, g_bytes + u_bytes, E, H, I, g_bytes + u_bytes, g_bytes + u_bytes + d_bytes },
-    );
-    defer t.allocator.free(header);
-    var raw = std.ArrayList(u8).empty;
-    defer raw.deinit(t.allocator);
-    var len_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_buf, header.len, .little);
-    try raw.appendSlice(t.allocator, &len_buf);
-    try raw.appendSlice(t.allocator, header);
-    try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&gate_bf));
-    try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&up_bf));
-    try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&down_bf));
-
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"step5_vl\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw.items });
-    try t.expectEqual(Arch.step5_vl, try identifySourceDir(t.allocator, io, tmp.dir));
-    var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
-    defer src.deinit();
-
-    var got_gu: [H * I]f32 = undefined;
-    var got_dn: [I * H]f32 = undefined;
-    for (0..E) |e| {
-        try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, e, H, I, &got_gu);
-        for (0..I) |r| for (0..H) |c| try t.expectEqual(bfValue((e * I + r) * H + c + 1), got_gu[c * I + r]);
-        try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .up, e, H, I, &got_gu);
-        for (0..I) |r| for (0..H) |c| try t.expectEqual(bfValue((e * I + r) * H + c + 3), got_gu[c * I + r]);
-        try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .down, e, I, H, &got_dn);
-        for (0..H) |r| for (0..I) |c| try t.expectEqual(bfValue((e * H + r) * I + c + 5), got_dn[c * H + r]);
-    }
-    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, E, H, I, &got_gu));
-    try expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 3, true, .gate, 0, H, I, &got_gu));
-    try expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 0, false, .gate, 0, H, I, &got_gu));
 }
 
 test "source: preadAllChunked stitches multi-chunk reads, handles >2 GiB sparse offsets, and rejects truncation" {
@@ -1222,4 +1180,87 @@ test "tune_host: Mistral 5 native source detection respects HF precedence" {
         \\{"model_type":"deepseek_v41"}
     });
     try t.expectEqual(Arch.deepseek_v41, try identifySourceDir(t.allocator, t.io, tmp.dir));
+}
+
+test "source: FP8 readLinearPublic infers partial square tile blocks and refuses zero or impossible scale shapes" {
+    const t = std.testing;
+    const io = t.io;
+    const writeFp8 = struct {
+        fn run(allocator: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, out_dim: usize, in_dim: usize, s_rows: usize, s_cols: usize, codes: []const u8, scales: []const u8) !void {
+            const hdr = try std.fmt.allocPrint(
+                allocator,
+                "{{\"{s}.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
+                .{ name, out_dim, in_dim, codes.len, name, s_rows, s_cols, codes.len, codes.len + scales.len },
+            );
+            defer allocator.free(hdr);
+            var raw = std.ArrayList(u8).empty;
+            defer raw.deinit(allocator);
+            var len_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_buf, hdr.len, .little);
+            try raw.appendSlice(allocator, &len_buf);
+            try raw.appendSlice(allocator, hdr);
+            try raw.appendSlice(allocator, codes);
+            try raw.appendSlice(allocator, scales);
+            try dir.writeFile(io_, .{ .sub_path = "model.safetensors", .data = raw.items });
+        }
+    }.run;
+
+    // 1. Partial final row tile [33, 32] with [2, 1] scales -> uniquely block = 32.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const codes: [33 * 32]u8 = @splat(0x38); // 1.0 in E4M3
+        const scales = [_]u8{ 127, 128 }; // 1.0 for rows 0..31, 2.0 for row 32
+        try writeFp8(t.allocator, io, tmp.dir, "p", 33, 32, 2, 1, &codes, &scales);
+        var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+        defer src.deinit();
+        var got: [33 * 32]f32 = undefined;
+        try src.readLinearPublic(t.allocator, "p", 33, 32, &got);
+        for (0..33) |r| for (0..32) |c| {
+            const want: f32 = if (r < 32) 1.0 else 2.0;
+            try t.expectEqual(want, got[c * 33 + r]);
+        };
+    }
+
+    // 2. Symmetric partial tile [33, 33] with [2, 2] scales -> power-of-two block = 32 (not 17).
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const codes: [33 * 33]u8 = @splat(0x38); // 1.0
+        const scales = [_]u8{ 127, 128, 129, 130 }; // 1, 2, 4, 8
+        try writeFp8(t.allocator, io, tmp.dir, "s", 33, 33, 2, 2, &codes, &scales);
+        var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+        defer src.deinit();
+        var got: [33 * 33]f32 = undefined;
+        try src.readLinearPublic(t.allocator, "s", 33, 33, &got);
+        try t.expectEqual(@as(f32, 1.0), got[31 * 33 + 31]);
+        try t.expectEqual(@as(f32, 2.0), got[32 * 33 + 31]);
+        try t.expectEqual(@as(f32, 4.0), got[31 * 33 + 32]);
+        try t.expectEqual(@as(f32, 8.0), got[32 * 33 + 32]);
+    }
+
+    // 3. Zero scale dimensions [0, 1] / [1, 0] and impossible [3, 1] on [33, 32] return BadShape without dividing by zero.
+    {
+        const bad_cases = [_][4]usize{
+            .{ 4, 4, 0, 1 },
+            .{ 4, 4, 1, 0 },
+            .{ 33, 32, 3, 1 },
+        };
+        for (bad_cases) |bc| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const codes = try t.allocator.alloc(u8, bc[0] * bc[1]);
+            defer t.allocator.free(codes);
+            @memset(codes, 0x38);
+            const scales = try t.allocator.alloc(u8, bc[2] * bc[3]);
+            defer t.allocator.free(scales);
+            @memset(scales, 127);
+            try writeFp8(t.allocator, io, tmp.dir, "bad", bc[0], bc[1], bc[2], bc[3], codes, scales);
+            var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+            defer src.deinit();
+            const got = try t.allocator.alloc(f32, bc[0] * bc[1]);
+            defer t.allocator.free(got);
+            try expectError(error.BadShape, src.readLinearPublic(t.allocator, "bad", bc[0], bc[1], got));
+        }
+    }
 }

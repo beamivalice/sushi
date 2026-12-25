@@ -109,7 +109,7 @@ pub fn headDrafterName(lm: *const LoadedModel) []const u8 {
     return if (lm.mtp) |head| @tagName(head.kind()) else "mtp";
 }
 
-/// A block drafter (DSpark) or Step-5 MTP-3 drafter verifies each row under that row's grammar mask.
+/// A block drafter (e.g. DSpark) verifies each row under that row's grammar mask.
 pub fn rowMaskedDrafter(lm: *LoadedModel) bool {
     return if (lm.mtp) |head| head.usesDrafterRounds() else false;
 }
@@ -600,7 +600,7 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
 }
 
 test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error frame" {
-    if (!fixtures.archBuilt("step5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mistral5")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Frames = struct {
         out: std.ArrayList(u8) = .empty,
@@ -614,7 +614,7 @@ test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error f
     var bridge: http_conn.WsBridge = .{ .impl = &frames, .sendTextFn = &Frames.record };
     var conn: http_conn.Conn = undefined;
     conn.ws_mode = &bridge;
-    const cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl" };
+    const cfg: model_mod.ModelConfig = .{ .model_type = "mistral5" };
     try std.testing.expect(!try checkAttentionMemory(a, &conn, &.{ 1, 2, 3 }, 8, &cfg, null, false, .{ .scheme = .affine, .bits = 2, .group_size = 64 }, false, false, null));
     try std.testing.expect(std.mem.startsWith(u8, frames.out.items, "{\"type\":\"error\",\"status\":400,"));
 }

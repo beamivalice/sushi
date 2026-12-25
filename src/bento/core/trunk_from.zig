@@ -190,6 +190,7 @@ pub fn rewriteWithout(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir,
     while (it.next()) |e| {
         const v = e.value_ptr.*;
         if (std.mem.eql(u8, e.key_ptr.*, "__metadata__")) {
+            if (v == .null) continue;
             if (v != .object) return error.BadSafetensorsHeader;
             var mt = v.object.iterator();
             while (mt.next()) |m| if (m.value_ptr.* == .string) try meta.append(allocator, .{ m.key_ptr.*, m.value_ptr.string });
@@ -257,7 +258,13 @@ fn permuteRouter(allocator: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file
     const base = std.math.add(u64, 8, header_len) catch return error.TrunkRouterInvalid;
     const at = std.math.add(u64, base, lo) catch return error.TrunkRouterInvalid;
     const end = std.math.add(u64, base, hi) catch return error.TrunkRouterInvalid;
-    var f = try out.openFile(io, file, .{ .mode = .read_write });
+    {
+        const ro = try out.openFile(io, file, .{ .follow_symlinks = false });
+        defer ro.close(io);
+        const mode = (try ro.stat(io)).permissions.toMode();
+        if (mode & 0o200 == 0) try ro.setPermissions(io, .fromMode(mode | 0o200));
+    }
+    var f = try out.openFile(io, file, .{ .mode = .read_write, .follow_symlinks = false });
     defer f.close(io);
     if (end > (try f.stat(io)).size) return error.TruncatedSafetensors;
     const old = try allocator.alloc(u8, total);
@@ -500,4 +507,60 @@ test "trunk from: permuteRouter rejects undersized data_offsets span or truncate
     const after2 = try tmp.dir.readFileAlloc(io, "trunc.safetensors", t.allocator, .limited(4096));
     defer t.allocator.free(after2);
     try t.expectEqualSlices(u8, raw2.items, after2);
+}
+
+test "source: trunk_from rewriteWithout accepts null __metadata__ and permuteRouter reorders read-only cloned shards" {
+    const t = std.testing;
+    const io = t.io;
+
+    // 1. MLX save_safetensors emits "__metadata__": null.
+    {
+        var tmp = t.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const hdr = "{\"__metadata__\":null,\"keep\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[0,4]},\"drop\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[4,8]}}";
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(t.allocator);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, hdr.len, .little);
+        try raw.appendSlice(t.allocator, &len_buf);
+        try raw.appendSlice(t.allocator, hdr);
+        const payload = [_]u16{ 11, 22, 33, 44 };
+        try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&payload));
+        try tmp.dir.writeFile(io, .{ .sub_path = "mlx.safetensors", .data = raw.items });
+
+        const dropped = try rewriteWithout(t.allocator, io, tmp.dir, "mlx.safetensors", {}, struct {
+            fn drop(_: void, name: []const u8) bool {
+                return std.mem.eql(u8, name, "drop");
+            }
+        }.drop);
+        try t.expectEqual(@as(usize, 1), dropped);
+        var h = try readHeader(t.allocator, io, tmp.dir, "mlx.safetensors");
+        defer h.parsed.deinit();
+        try t.expect(h.root.contains("keep"));
+        try t.expect(!h.root.contains("drop"));
+    }
+
+    // 2. Read-only (0o444) source trunk shard cloned into out must still allow router permutation.
+    {
+        var from = t.tmpDir(.{ .iterate = true });
+        defer from.cleanup();
+        var out = t.tmpDir(.{ .iterate = true });
+        defer out.cleanup();
+        const router = [_]u16{ 10, 11, 20, 21 };
+        try writeTensors(io, from.dir, "ro-trunk.safetensors", &.{
+            .{ .name = "language_model.model.layers.0.mlp.gate.weight", .dtype = "BF16", .shape = &.{ 2, 2 }, .bytes = std.mem.sliceAsBytes(&router) },
+        });
+        {
+            const src_f = try from.dir.openFile(io, "ro-trunk.safetensors", .{});
+            defer src_f.close(io);
+            try src_f.setPermissions(io, .fromMode(0o444));
+        }
+        const perm = [_]u32{ 1, 0 };
+        const perms = [_]?[]const u32{&perm};
+        try t.expectEqual(@as(usize, 1), try copy(t.allocator, io, from.dir, out.dir, &perms, false, false));
+        const got = try out.dir.readFileAlloc(io, "ro-trunk.safetensors", t.allocator, .limited(4096));
+        defer t.allocator.free(got);
+        const permuted = [_]u16{ 20, 21, 10, 11 };
+        try t.expect(std.mem.endsWith(u8, got, std.mem.sliceAsBytes(&permuted)));
+    }
 }

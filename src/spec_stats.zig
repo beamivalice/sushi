@@ -7,15 +7,16 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const spec_kind = @import("spec_kind.zig");
 
-/// What drafted for a request: block drafters (`dspark`) or MTP heads (`mtp`).
+/// What drafted for a request: block drafters (`dspark`, `dfly2`) or MTP heads (`mtp`).
 pub const Mode = enum {
     none,
     dspark,
     mtp,
+    dfly2,
 
-    /// A block drafter's mode (DSpark): its rounds keep the verifier rows they carried.
+    /// A block drafter's mode (DSpark / DFly2.1): its rounds keep the verifier rows they carried.
     pub fn block(m: Mode) bool {
-        return m == .dspark;
+        return m == .dspark or m == .dfly2;
     }
 
     /// Maps a drafter `spec_kind.Kind` 1:1 to its telemetry/Prometheus mode label.
@@ -23,6 +24,7 @@ pub const Mode = enum {
         return switch (k) {
             .mtp => .mtp,
             .dspark => .dspark,
+            .dfly2 => .dfly2,
         };
     }
 
@@ -31,7 +33,7 @@ pub const Mode = enum {
         return switch (m) {
             .none => .none,
             .mtp => .autoregressive_mtp,
-            .dspark => .parallel_block,
+            .dspark, .dfly2 => .parallel_block,
         };
     }
 };
@@ -260,7 +262,7 @@ test "the rows metric's help names the block drafter" {
     try writePrometheus(snap, &w);
     const prom = w.buffered();
     try testing.expect(std.mem.indexOf(u8, prom, "sushi:spec_rows_total{mode=\"dspark\",rows=\"2\"} 5") != null);
-    try testing.expect(std.mem.indexOf(u8, prom, "carried (dspark)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom, "carried (dspark, dfly2)\n") != null);
 }
 
 test "proposed: the counted drafts when there are any, else the rounds at their cap" {
@@ -276,7 +278,9 @@ test "Totals: acceptance is accepted over drafted, and zero with nothing drafted
 test "Mode maps 1:1 with spec_kind.Kind and SpecParadigm" {
     try testing.expectEqual(Mode.mtp, Mode.fromKind(.mtp));
     try testing.expectEqual(Mode.dspark, Mode.fromKind(.dspark));
+    try testing.expectEqual(Mode.dfly2, Mode.fromKind(.dfly2));
     try testing.expectEqual(spec_kind.SpecParadigm.none, Mode.none.paradigm());
     try testing.expectEqual(spec_kind.SpecParadigm.autoregressive_mtp, Mode.mtp.paradigm());
     try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, Mode.dspark.paradigm());
+    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, Mode.dfly2.paradigm());
 }

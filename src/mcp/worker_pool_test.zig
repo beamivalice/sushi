@@ -1,6 +1,8 @@
 // Unit tests extracted from src/mcp/worker_pool.zig.
 const std = @import("std");
 const mcp_http = @import("http_client.zig");
+const mcp_board = @import("board.zig");
+const external_workers = @import("external_workers.zig");
 const native_worker = @import("native_worker.zig");
 const worker_log = @import("worker_log.zig");
 const sut = @import("worker_pool.zig");
@@ -1532,4 +1534,119 @@ test "worker_pool: 1.10 pause/resume, compact + FastModelResolver wiring, abortA
     defer a.free(del_ended);
     try testing.expect(std.mem.indexOf(u8, del_ended, "\"deleted\":2") != null);
     try testing.expect(std.mem.indexOf(u8, del_ended, "\"remaining\":0") != null);
+}
+
+test "worker_pool: V1-09 reserved name 'ended' is rejected by native and external admission" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    try testing.expect(!isValidWorkerName("ended"));
+    try testing.expect(!isValidWorkerName("ENDED"));
+    try testing.expect(!external_workers.isValidWorkerNameExt("ended"));
+    try testing.expect(!external_workers.isValidWorkerNameExt("ENDED"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
+    try srv.start();
+    defer srv.shutdown();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    try expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .model = "m", .name = "ended" }, null));
+
+    var ext = external_workers.ExternalWorkerRegistry.init(a, io);
+    defer ext.deinit();
+    try expectError(error.InvalidWorkerName, ext.register(.{ .name = "ended" }));
+}
+
+test "worker_pool: V1-10 @only-idlers and combined @only-actives @only-idlers skip paused workers" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
+    try srv.start();
+    defer srv.shutdown();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    const sp_p = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "nap" }, null);
+    defer a.free(sp_p);
+    const st_p = try pool.status("nap", 3000, 10, null);
+    defer a.free(st_p);
+    const pj = try pool.pauseWorker("nap");
+    defer a.free(pj);
+
+    const w_nap = pool.findWorker("nap") orelse return error.TestUnexpectedResult;
+    defer w_nap.release();
+    const nw_nap = w_nap.native orelse return error.TestUnexpectedResult;
+
+    // Direct atomic checks on paused NativeWorker: `.only_idle`, `.only_running`, and NotPaused must skip.
+    try testing.expectEqual(native_worker.NativeWorker.DeliverOutcome.skipped, try nw_nap.deliverBoardMessageWithSeqFiltered(1, 0, "idle-only", .auto, .only_idle));
+    try testing.expectEqual(native_worker.NativeWorker.DeliverOutcome.skipped, try nw_nap.deliverBoardMessageWithSeqFiltered(2, 0, "idle-only-fu", .follow_up, .only_idle));
+    try testing.expectEqual(native_worker.NativeWorker.DeliverOutcome.skipped, try nw_nap.deliverBoardMessageWithSeqNotPaused(3, 0, "both-groups", .auto));
+    try testing.expectEqual(@as(usize, 0), nw_nap.queuedSteers());
+    try testing.expectEqual(@as(usize, 0), nw_nap.queuedFollowUps());
+
+    // Pool-level `@only-idlers` and `@only-actives @only-idlers` must skip paused worker `nap`.
+    const r_idl = pool.deliverBoardNotificationWithMode("coordinator", 4, 0, "@only-idlers ping", &.{}, false, false, true, .auto);
+    try testing.expectEqual(@as(usize, 0), r_idl.steered + r_idl.woken + r_idl.queued + r_idl.failed);
+    const r_both = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "@only-actives @only-idlers ping", &.{}, false, true, true, .auto);
+    try testing.expectEqual(@as(usize, 0), r_both.steered + r_both.woken + r_both.queued + r_both.failed);
+    try testing.expectEqual(@as(usize, 0), nw_nap.queuedSteers());
+    try testing.expectEqual(@as(usize, 0), nw_nap.queuedFollowUps());
+
+    // Explicit `@nap` and `@all` still queue on a paused worker.
+    const r_named = pool.deliverBoardNotificationWithMode("coordinator", 6, 0, "@only-idlers @nap ping", &.{"nap"}, false, false, true, .auto);
+    try testing.expectEqual(@as(usize, 1), r_named.queued);
+    try testing.expectEqual(@as(usize, 1), nw_nap.queuedSteers());
+    const r_all = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "@all ping", &.{}, true, false, false, .follow_up);
+    try testing.expectEqual(@as(usize, 1), r_all.queued);
+    try testing.expectEqual(@as(usize, 1), nw_nap.queuedFollowUps());
+}
+
+test "mcp_board: V1-28 email hyphen and plus local-parts do not trigger board mentions" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    for ([_][]const u8{
+        "mail qa-@all.example for details",
+        "mail ops+@all.example for details",
+        "cc team-@only-idlers.example and dev+@only-actives.example",
+        "contact user-@alice.example or user+@bob.example",
+    }) |msg| {
+        var m = try mcp_board.extractMentions(a, msg, "coordinator");
+        defer m.deinit(a);
+        try testing.expect(!m.mention_all);
+        try testing.expect(!m.mention_only_actives);
+        try testing.expect(!m.mention_only_idlers);
+        try testing.expectEqual(@as(usize, 0), m.targets.len);
+    }
+
+    var board = mcp_board.Board.init(a, io);
+    defer board.deinit();
+    var post = try board.post("coordinator", "send logs to qa-@all.example and ops+@all.example");
+    defer post.deinit(a);
+    try testing.expect(!post.mention_all);
+
+    // Positive controls: whitespace or punctuation boundaries still match.
+    for ([_][]const u8{ "(@all)", "ping @all", "foo - @all", "@all" }) |msg| {
+        var m = try mcp_board.extractMentions(a, msg, "coordinator");
+        defer m.deinit(a);
+        try testing.expect(m.mention_all);
+    }
 }

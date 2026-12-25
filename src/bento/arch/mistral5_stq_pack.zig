@@ -2314,13 +2314,17 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try explicit_default.setRates(&.{ 28, 32, 40, 44 });
     _ = try pack(t.allocator, io, dir, dir, out, 1, true, explicit_default);
 
-    // Failed allocation (after validation succeeds) must leave --out empty so a corrected retry succeeds.
+    // Target equal to r[0] under floor_max_frac < 1.0 fails validation up-front; a strictly higher infeasible
+    // target passes validation and fails allocation with OverBudget, leaving --out empty so a corrected retry succeeds.
     const live_src = try dir.createDirPathOpen(io, "live_src", .{ .open_options = .{ .iterate = true } });
     defer live_src.close(io);
     try tinySource(a, live_src, true);
     const out_retry = try dir.createDirPathOpen(io, "out_retry", .{ .open_options = .{ .iterate = true } });
     defer out_retry.close(io);
-    var over_opts = plan.Options{ .target_tenths = 20, .w1_bonus_n = 8, .floor_max_frac = 0.30 };
+    var floor_opts = plan.Options{ .target_tenths = 20, .w1_bonus_n = 8, .floor_max_frac = 0.30 };
+    try floor_opts.setRates(&.{ 32, 48 });
+    try expectError(error.InvalidRateTarget, pack(t.allocator, io, live_src, live_src, out_retry, 1, false, floor_opts));
+    var over_opts = plan.Options{ .target_tenths = 21, .w1_bonus_n = 8, .floor_max_frac = 0.30 };
     try over_opts.setRates(&.{ 32, 48 });
     try expectError(error.OverBudget, pack(t.allocator, io, live_src, live_src, out_retry, 1, false, over_opts));
     _ = try pack(t.allocator, io, dir, dir, out_retry, 1, false, rates);
