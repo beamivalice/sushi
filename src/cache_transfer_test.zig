@@ -57,27 +57,30 @@ const Cache = struct {
         self.reserved += bytes;
     }
 
-    fn relinquish(ctx: *anyopaque, bytes: u64) void {
+    fn relinquish(ctx: *anyopaque, bytes: u64) callconv(.c) void {
         from(ctx).reserved -= bytes;
     }
 
-    fn identifyCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
-        return .from(identify(ctx));
+    fn identifyCb(ctx: *anyopaque, out: *transfer.Identity) callconv(.c) err_name.CResult {
+        out.* = identify(ctx) catch |err| return .fail(err);
+        return .success();
     }
-    fn identifyExportCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
-        return .from(identifyExport(ctx));
+    fn identifyExportCb(ctx: *anyopaque, out: *transfer.Identity) callconv(.c) err_name.CResult {
+        out.* = identifyExport(ctx) catch |err| return .fail(err);
+        return .success();
     }
-    fn checkCb(ctx: *anyopaque, peak: u64) err_name.Result(void) {
+    fn checkCb(ctx: *anyopaque, peak: u64) callconv(.c) err_name.CResult {
         return .from(check(ctx, peak));
     }
-    fn acquireCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+    fn acquireCb(ctx: *anyopaque, bytes: u64) callconv(.c) err_name.CResult {
         return .from(acquire(ctx, bytes));
     }
-    fn captureCb(ctx: *anyopaque, alloc: std.mem.Allocator, session_key: []const u8, deadline: ?u64) err_name.Result(transfer.Snapshot) {
-        return .from(capture(ctx, alloc, session_key, deadline));
+    fn captureCb(ctx: *anyopaque, alloc: *const std.mem.Allocator, session_ptr: [*]const u8, session_len: usize, has_deadline: bool, deadline: u64, out: *transfer.Snapshot) callconv(.c) err_name.CResult {
+        out.* = capture(ctx, alloc.*, session_ptr[0..session_len], if (has_deadline) deadline else null) catch |err| return .fail(err);
+        return .success();
     }
-    fn attachCb(ctx: *anyopaque, session_key: []const u8, decoded: transfer.Decoded, deadline: ?u64) err_name.Result(void) {
-        return .from(attach(ctx, session_key, decoded, deadline));
+    fn attachCb(ctx: *anyopaque, session_ptr: [*]const u8, session_len: usize, decoded: *const transfer.Decoded, has_deadline: bool, deadline: u64) callconv(.c) err_name.CResult {
+        return .from(attach(ctx, session_ptr[0..session_len], decoded.*, if (has_deadline) deadline else null));
     }
 
     fn budget(self: *Cache) transfer.Budget {
@@ -333,7 +336,7 @@ fn readReply(comptime T: type, reply: transfer.Response) !std.json.Parsed(T) {
     return std.json.parseFromSlice(T, a, reply.body, .{ .ignore_unknown_fields = true });
 }
 
-fn distributedActive(_: *anyopaque) bool {
+fn distributedActive(_: *anyopaque) callconv(.c) bool {
     return true;
 }
 
@@ -414,7 +417,7 @@ fn connectOffer(sender: *rdma.Manager, source: *const transfer.Service, receiver
     try t.expectEqual(offer.psn, src_qp.value.psn);
 }
 
-fn refuseReconnect(_: *anyopaque, _: *anyopaque, _: [16]u8, _: u32, _: u32, _: u16, _: []u8) bool {
+fn refuseReconnect(_: *anyopaque, _: *anyopaque, _: *const [16]u8, _: u32, _: u32, _: u16, _: [*]u8, _: usize) callconv(.c) bool {
     return false;
 }
 
@@ -711,7 +714,7 @@ test "quiesce rejects new offers, accepts, pulls and late completion of an expor
 }
 
 var clock_ms: i64 = 0;
-fn clock(_: std.Io) i64 {
+fn clock(_: *const std.Io) callconv(.c) i64 {
     return clock_ms;
 }
 
@@ -777,9 +780,9 @@ test "RDMA handleAccept reset reopen failure releases pinned offer instead of or
     const FailOpen = struct {
         var fail_dev_open: bool = false;
         var orig_dev_open: @TypeOf(transport.dev_open) = undefined;
-        fn devOpen(ctx: *anyopaque, dev: []const u8, err: []u8) ?*anyopaque {
+        fn devOpen(ctx: *anyopaque, dev_ptr: [*]const u8, dev_len: usize, err_ptr: [*]u8, err_len: usize) callconv(.c) ?*anyopaque {
             if (fail_dev_open) return null;
-            return orig_dev_open(ctx, dev, err);
+            return orig_dev_open(ctx, dev_ptr, dev_len, err_ptr, err_len);
         }
     };
     FailOpen.fail_dev_open = false;
@@ -823,20 +826,22 @@ test "cache_rdma quiesce waits for active handlePull after reserve drops receivi
         fn pull(
             ctx: *anyopaque,
             qp: *anyopaque,
-            dst_buf: []u8,
-            tid_16: [16]u8,
+            dst_ptr: [*]u8,
+            dst_len: usize,
+            tid_16: *const [16]u8,
             stop_flag: *std.atomic.Value(c_int),
             timeout_ms: u64,
-            err_buf: []u8,
-        ) rdma.ReadStatus {
+            err_ptr: [*]u8,
+            err_len: usize,
+        ) callconv(.c) rdma.ReadStatus {
             if (pause_pull) {
                 entered_pull.set(t.io);
                 resume_pull.waitUncancelable(t.io);
             }
-            return orig_pull(ctx, qp, dst_buf, tid_16, stop_flag, timeout_ms, err_buf);
+            return orig_pull(ctx, qp, dst_ptr, dst_len, tid_16, stop_flag, timeout_ms, err_ptr, err_len);
         }
 
-        fn destroy(ctx: *anyopaque, qp: *anyopaque) void {
+        fn destroy(ctx: *anyopaque, qp: *anyopaque) callconv(.c) void {
             _ = destroyed_count.fetchAdd(1, .acq_rel);
             orig_destroy(ctx, qp);
         }
@@ -1116,13 +1121,13 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     const BudgetCounter = struct {
         held: u64 = 0,
         peak: u64 = 0,
-        fn acquire(ctx: *anyopaque, n: u64) err_name.Result(void) {
+        fn acquire(ctx: *anyopaque, n: u64) callconv(.c) err_name.CResult {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.held += n;
             self.peak = @max(self.peak, self.held);
-            return .of({});
+            return .success();
         }
-        fn release(ctx: *anyopaque, n: u64) void {
+        fn release(ctx: *anyopaque, n: u64) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.held -= n;
         }

@@ -1868,7 +1868,7 @@ fn isLocked(locks: *const model_settings.LaunchLocks, key: []const u8) bool {
     return if (locks.model(key)) |l| l.set else false;
 }
 
-pub const MemResolverFn = *const fn (*model_mod.ModelConfig, u64, scheduler.BudgetRevise, *u64) u64;
+pub const MemResolverFn = scheduler.control_plane.MemResolver;
 
 fn resolveLiveRamBudget(
     c: *model_mod.ModelConfig,
@@ -1886,7 +1886,7 @@ fn resolveLiveRamBudget(
     c.prefix_cache.plan.ram = ram_ask;
     defer c.prefix_cache.plan.ram = prev_ram;
     ssd_idle_out.* = 0;
-    return resolve(c, ram_ask.bytes, .{ .exclude_bytes = exclude_bytes, .quiet = true }, ssd_idle_out);
+    return scheduler.control_plane.callMemResolver(resolve, c, ram_ask.bytes, .{ .exclude_bytes = exclude_bytes, .quiet = true }, ssd_idle_out);
 }
 
 fn syncPrefixCheckpointSettings(entry: *model_registry_mod.LoadedModel, c: *const model_mod.ModelConfig) void {
@@ -2559,7 +2559,7 @@ const ReconfigWork = struct {
     applied: usize = 0,
     done: std.Io.Event = .unset,
 
-    fn run(ctx: *anyopaque) void {
+    fn run(ctx: *anyopaque) callconv(.c) void {
         const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
         var detached: ?kv_disk_cache.DiskTier = null;
         {
@@ -2577,7 +2577,7 @@ const ReconfigWork = struct {
         w.done.set(w.sch.io);
     }
 
-    fn cancel(ctx: *anyopaque) void {
+    fn cancel(ctx: *anyopaque) callconv(.c) void {
         const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
         w.done.set(w.sch.io);
     }
@@ -6612,13 +6612,15 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
         entry.config = null;
     }
 
+    const clamp_half = scheduler.control_plane.wrapMemResolver(Resolver.clampHalf);
+
     // 1. Null prefix_cache enabling 2 GiB live clamps via mem_resolver.
     const r_on = applyModelEditsOnEntryWithResolver(
         a,
         entry,
         &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }},
         &empty_locks,
-        Resolver.clampHalf,
+        clamp_half,
     );
     try testing.expectEqual(@as(usize, 1), r_on.applied);
     try testing.expect(entry.prefix_cache != null);
@@ -6636,7 +6638,7 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
         entry,
         &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 4 } }},
         &empty_locks,
-        Resolver.clampHalf,
+        clamp_half,
     );
     try testing.expectEqual(@as(usize, 1), r_ssd_edit.applied);
     try testing.expect(entry.prefix_cache.?.ram_enabled);
@@ -6650,7 +6652,7 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
         entry,
         &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }},
         &empty_locks,
-        Resolver.clampHalf,
+        clamp_half,
     );
     try testing.expectEqual(@as(usize, 1), r_ssd_off.applied);
     try testing.expect(!entry.prefix_cache.?.ram_enabled);
@@ -6676,7 +6678,7 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
         entry,
         &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }},
         &empty_locks,
-        Resolver.clampHalf,
+        clamp_half,
     );
     try testing.expectEqual(@as(usize, 1), r_kvp.applied);
     try testing.expect(!entry.prefix_cache.?.ram_enabled);

@@ -342,9 +342,9 @@ const SharedServer = struct {
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
+            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else scheduler_mod.control_plane.wrapMemResolver(bills.prefixCacheMemForLoad),
+            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else scheduler_mod.control_plane.wrapDiskResolver(bills.prefixCacheDiskForLoad),
+            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.wrapFitResolver(streaming_budget.expertCacheFitForLoad),
             .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
             .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
             .use_server_defaults = split.call_model_load_billing_extern,
@@ -669,9 +669,9 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
+            .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else scheduler_mod.control_plane.wrapMemResolver(bills.prefixCacheMemForLoad),
+            .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else scheduler_mod.control_plane.wrapDiskResolver(bills.prefixCacheDiskForLoad),
+            .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.wrapFitResolver(streaming_budget.expertCacheFitForLoad),
             .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
             .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
             .use_server_defaults = split.call_model_load_billing_extern,
@@ -1015,7 +1015,7 @@ fn tinyState() @import("model_registry.zig").LoadState {
 /// claimed its model and freed its victims, and its body has not run. `fail_after`: the load then fails at its next
 /// pool buffer.
 const LoadBodyHold = struct {
-    const Resolver = *const fn (*model_mod.ModelConfig, u64, scheduler_mod.BudgetRevise, *u64) u64;
+    const Resolver = scheduler_mod.control_plane.MemResolver;
     var served: ?Resolver = null;
     var fit_served: ?streaming_budget.FitResolver = null;
     var armed: std.atomic.Value(bool) = .init(false);
@@ -1037,13 +1037,13 @@ const LoadBodyHold = struct {
         released.waitUncancelable(io);
         if (fail_after) mlx.engine.fault.arm(1);
     }
-    fn mem(cfg: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle: *u64) u64 {
+    fn mem(cfg: *model_mod.ModelConfig, requested: u64, revise: *const scheduler_mod.BudgetRevise, idle: *u64) callconv(.c) u64 {
         hold();
         return if (served) |f| f(cfg, requested, revise, idle) else requested;
     }
-    fn fit(cfg: *const model_mod.ModelConfig, bytes: u64) ?streaming_budget.ExpertCacheRefusal {
+    fn fit(cfg: *const model_mod.ModelConfig, bytes: u64, out: *streaming_budget.ExpertCacheRefusal) callconv(.c) bool {
         hold();
-        return if (fit_served) |f| f(cfg, bytes) else null;
+        return if (fit_served) |f| f(cfg, bytes, out) else false;
     }
     fn isHeld() bool {
         return held.load(.acquire);

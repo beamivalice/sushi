@@ -9,7 +9,6 @@ const chat_mod = @import("../text_chat.zig").chat;
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const trunk = @import("../trunk.zig");
 const metrics_mod = @import("../metrics.zig");
-const disk_placement = @import("../disk_placement_client.zig");
 const streaming_budget_mod = @import("../billing/budget.zig");
 const services_mod = @import("../scheduler/services.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
@@ -20,9 +19,13 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
-const BudgetRevise = control_plane.BudgetRevise;
 
-pub const DiskResolver = *const fn (*ModelConfig, []const u8, u64, bool) ?disk_placement.DefaultDiskBudget;
+pub const MemResolver = control_plane.MemResolver;
+pub const wrapMemResolver = control_plane.wrapMemResolver;
+pub const callMemResolver = control_plane.callMemResolver;
+pub const DiskResolver = control_plane.DiskResolver;
+pub const wrapDiskResolver = control_plane.wrapDiskResolver;
+pub const callDiskResolver = control_plane.callDiskResolver;
 
 /// Model-load plan executed on the scheduler's inference thread.
 ///
@@ -43,7 +46,7 @@ pub const LoadParams = struct {
     load_vision: bool = false,
     warmup_eager: bool = true,
     kv_quant: ?trunk.KVQuantConfig = null,
-    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
+    prefix_cache_mem_resolver: ?MemResolver = null,
     prefix_cache_disk_resolver: ?DiskResolver = null,
     memory_budget_tenths: u32 = 0,
     weight_budget_tenths: u32 = 0,

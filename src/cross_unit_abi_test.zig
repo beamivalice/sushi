@@ -938,3 +938,109 @@ test "mcp ServerHooks.wrap copies static slices, handles overlap, and rejects ov
     try std.testing.expectEqual(@as(u8, 2), loaded_abi.tag);
     try std.testing.expectEqual(@as(usize, 0), loaded_abi.id_len);
 }
+
+const Slice3AbiCheck = struct {
+    fn isCabiFnPtr(comptime T: type) bool {
+        const inner = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        const p = @typeInfo(inner);
+        if (p != .pointer) return true;
+        const c = @typeInfo(p.pointer.child);
+        if (c != .@"fn") return true;
+        return c.@"fn".attrs.@"callconv".eql(.c);
+    }
+
+    fn returnsRawError(comptime T: type) bool {
+        const inner = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        const p = @typeInfo(inner);
+        if (p != .pointer) return false;
+        const c = @typeInfo(p.pointer.child);
+        if (c != .@"fn") return false;
+        const rt = c.@"fn".return_type orelse return false;
+        return @typeInfo(rt) == .error_union;
+    }
+
+    fn checkStruct(comptime S: type) usize {
+        var bad: usize = 0;
+        const st = @typeInfo(S).@"struct";
+        inline for (st.field_types) |ftype| {
+            if (!isCabiFnPtr(ftype)) bad += 1;
+            if (returnsRawError(ftype)) bad += 1;
+        }
+        return bad;
+    }
+};
+
+test "S2-3: Scheduler.init with use_server_defaults=true applies defaults even when scheduler is local" {
+    const scheduler_state = @import("scheduler/state.zig");
+    const model_load_params = @import("model_load/params.zig");
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const reg = try model_registry.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("s2-3-stub", "/tmp/s2-3-stub", 1);
+
+    var stub = try model_load_params.headlessStubCpuState(a);
+    defer model_load_params.freeCpuState(a, &stub);
+
+    const sch = try scheduler_state.Scheduler.init(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .use_server_defaults = true,
+    }, 1);
+    defer sch.deinit();
+
+    // `LoadParams.use_server_defaults = true` promises Scheduler.init populates null resolvers & default services.
+    try std.testing.expect(sch.prefix_cache_mem_resolver != null);
+    try std.testing.expect(sch.prefix_cache_disk_resolver != null);
+    try std.testing.expect(sch.expert_cache_fit_resolver != null);
+    try std.testing.expect(sch.services.admission.fits != null);
+    try std.testing.expect(sch.services.storage.disk_ask != null);
+}
+
+test "S2-1d: ResidencyTarget and BudgetReviseTarget callbacks use callconv(.c) and zero raw errors" {
+    var violations: usize = 0;
+    violations += Slice3AbiCheck.checkStruct(control_plane.ResidencyTarget);
+    violations += Slice3AbiCheck.checkStruct(control_plane.BudgetReviseTarget);
+    try std.testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "S3-1: adaptive_serving cross-unit callbacks (cache_transfer, cache_rdma, internal_mode) use callconv(.c) and zero raw errors" {
+    const cache_transfer = @import("cache_transfer.zig");
+    const cache_rdma = @import("cache_rdma.zig");
+    const internal_mode = @import("internal_mode.zig");
+
+    var violations: usize = 0;
+    violations += Slice3AbiCheck.checkStruct(cache_transfer.Budget);
+    violations += Slice3AbiCheck.checkStruct(cache_transfer.Service);
+    violations += Slice3AbiCheck.checkStruct(cache_rdma.Transport);
+    violations += Slice3AbiCheck.checkStruct(cache_rdma.Manager);
+    violations += Slice3AbiCheck.checkStruct(internal_mode.Callbacks);
+    violations += Slice3AbiCheck.checkStruct(internal_mode.InternalModeController);
+    try std.testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "S3-2: InferenceWork and LoadParams resolver callbacks use callconv(.c) and zero raw errors" {
+    const load_params = @import("model_load/params.zig");
+
+    var violations: usize = 0;
+    violations += Slice3AbiCheck.checkStruct(control_plane.InferenceWork);
+    inline for (.{ "prefix_cache_mem_resolver", "prefix_cache_disk_resolver", "expert_cache_fit_resolver" }) |fname| {
+        const FT = @FieldType(load_params.LoadParams, fname);
+        if (!Slice3AbiCheck.isCabiFnPtr(FT)) violations += 1;
+        if (Slice3AbiCheck.returnsRawError(FT)) violations += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), violations);
+}

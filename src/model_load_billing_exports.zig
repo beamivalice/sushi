@@ -3,6 +3,7 @@
 //! against `model_load_billing_call.Sigs`.
 const std = @import("std");
 const unit_call = @import("unit_call.zig");
+const split = @import("unit_split.zig");
 const mlb_call = @import("model_load_billing_call.zig");
 const mlb_kld_call = @import("mlb_kld_call.zig");
 const billing_call = @import("billing/engine_call.zig");
@@ -59,16 +60,26 @@ const Trunk = trunk.Trunk;
 const CheckpointCatalog = checkpoint_catalog.CheckpointCatalog;
 
 // Host-exported callbacks for the two host-owned scheduler service hooks.
-extern fn sushi_host_note_activity() callconv(.c) void;
-extern fn sushi_host_loop_close_bound(
-    alloc_ptr: *const std.mem.Allocator,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ptr: [*]const u32,
-    prompt_len: usize,
-    enable_thinking: bool,
-    out: *decode_constraints.ThinkBound,
-) callconv(.c) bool;
+// Linked when `model_load_billing` is compiled as its own `.o` unit (`-Dunits=true`);
+// host-local / monolithic builds supply these via `server.serverServices()` or leave them null.
+const host_hooks = if (split.current == .model_load_billing) struct {
+    extern fn sushi_host_note_activity() callconv(.c) void;
+    extern fn sushi_host_loop_close_bound(
+        alloc_ptr: *const std.mem.Allocator,
+        lm: *LoadedModel,
+        tok: *const Tokenizer,
+        prompt_ptr: [*]const u32,
+        prompt_len: usize,
+        enable_thinking: bool,
+        out: *decode_constraints.ThinkBound,
+    ) callconv(.c) bool;
+
+    const note_activity: ?state.services_mod.NoteActivityFn = sushi_host_note_activity;
+    const loop_close_bound: ?state.services_mod.LoopCloseBoundFn = sushi_host_loop_close_bound;
+} else struct {
+    const note_activity: ?state.services_mod.NoteActivityFn = null;
+    const loop_close_bound: ?state.services_mod.LoopCloseBoundFn = null;
+};
 
 /// Fills billing/model-load server default resolvers and service hooks inside `model_load_billing.o`
 /// when `params.use_server_defaults` is true so `host.o` and `scheduler.o` never take addresses of
@@ -76,9 +87,9 @@ extern fn sushi_host_loop_close_bound(
 pub fn applyServerDefaults(params_in: LoadParams) LoadParams {
     var params = params_in;
     if (!params.use_server_defaults) return params;
-    if (params.prefix_cache_mem_resolver == null) params.prefix_cache_mem_resolver = bills.prefixCacheMemForLoad;
-    if (params.prefix_cache_disk_resolver == null) params.prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad;
-    if (params.expert_cache_fit_resolver == null) params.expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad;
+    if (params.prefix_cache_mem_resolver == null) params.prefix_cache_mem_resolver = control_plane.wrapMemResolver(bills.prefixCacheMemForLoad);
+    if (params.prefix_cache_disk_resolver == null) params.prefix_cache_disk_resolver = control_plane.wrapDiskResolver(bills.prefixCacheDiskForLoad);
+    if (params.expert_cache_fit_resolver == null) params.expert_cache_fit_resolver = streaming_budget.wrapFitResolver(streaming_budget.expertCacheFitForLoad);
     params.services = params.services.withDefaults(.{
         .admission = .{
             .fits = state.services_mod.AdmissionHooks.wrapFits(bills.prefillFitsNow),
@@ -101,10 +112,10 @@ pub fn applyServerDefaults(params_in: LoadParams) LoadParams {
             .effective_ssm_stride = state.services_mod.StorageHooks.wrapEffectiveSsmStride(bills_policy.effectiveSsmCheckpointStride),
         },
         .thinking = .{
-            .loop_close_bound = sushi_host_loop_close_bound,
+            .loop_close_bound = host_hooks.loop_close_bound,
         },
         .activity = .{
-            .note_activity = sushi_host_note_activity,
+            .note_activity = host_hooks.note_activity,
         },
         .shutdown_flag = &runtime_state.shared().shutdown_requested,
     });

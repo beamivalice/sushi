@@ -1837,8 +1837,23 @@ pub fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: 
         std.fmt.bufPrint(buf, "[vision] off under expert streaming; pass --vision to load the tower (+{d:.2} GB, -{d} slots/layer)", .{ tower, lost })) catch "[vision]";
 }
 
-/// A streamed load's fit check once its plan is applied (`expertCacheFitForLoad`): its refusal, or null.
-pub const FitResolver = *const fn (*const model_mod.ModelConfig, u64) ?ExpertCacheRefusal;
+/// A streamed load's fit check once its plan is applied (`expertCacheFitForLoad`): returns true and populates `out` when refused, false when it fits.
+pub const FitResolver = *const fn (*const model_mod.ModelConfig, u64, *ExpertCacheRefusal) callconv(.c) bool;
+
+pub fn wrapFitResolver(comptime f: fn (*const model_mod.ModelConfig, u64) ?ExpertCacheRefusal) FitResolver {
+    return struct {
+        fn call(cfg: *const model_mod.ModelConfig, resident_bytes: u64, out: *ExpertCacheRefusal) callconv(.c) bool {
+            const res = f(cfg, resident_bytes) orelse return false;
+            out.* = res;
+            return true;
+        }
+    }.call;
+}
+
+pub fn callFitResolver(resolve: FitResolver, cfg: *const model_mod.ModelConfig, resident_bytes: u64) ?ExpertCacheRefusal {
+    var out: ExpertCacheRefusal = undefined;
+    return if (resolve(cfg, resident_bytes, &out)) out else null;
+}
 
 /// `Plan` gives the config a load at a budget applies and its resident bytes (`planAt`), and the `beside` and `mtp_on`
 /// its preflight bills: `model_load.BudgetPlanner`, or a test's stand-in for a pack's planner.
