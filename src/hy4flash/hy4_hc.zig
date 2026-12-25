@@ -1034,7 +1034,15 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
     defer wide_on = true;
     forgetGrants();
     defer forgetGrants();
-    for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 3072, 128 }) |d| {
+    for ([_]struct { tg: usize, d: c_int }{
+        .{ .tg = 1024, .d = 3072 },
+        .{ .tg = 1024, .d = 128 },
+        .{ .tg = 512, .d = 3072 },
+        .{ .tg = 512, .d = 128 },
+        .{ .tg = 256, .d = 384 },
+    }) |cfg| {
+        const tg = cfg.tg;
+        const d = cfg.d;
         hck.shared().hc_tg = tg;
         // A GPU that grants the fused mixes less (an M1) runs every kernel of the case at what it grants.
         try probeForms(es, d);
@@ -1044,7 +1052,7 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
             const osplit: c_int = if (d == 3072) 32 else 16;
             const c = try FormCase.init(&o, t, d, osplit, @intCast(11 * t + d + @as(c_int, @intCast(tg))));
             try testing.expect(takesWide(es, t, 4));
-            const forms = [_]Form{ .plain, .expand, .back, .expand_parts, .expand_rows };
+            const forms = [_]Form{ .plain, .expand, .back, .back_inner, .expand_norm, .expand_parts, .expand_rows };
             var wants: [forms.len]Normed = undefined;
             var gots: [forms.len]Normed = undefined;
             var eval_buf: [forms.len * 3]Arr = undefined;
@@ -1087,7 +1095,7 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
                 if (wants[fi].m) |m| try testing.expectEqualSlices(u8, try f32Bytes(m), try f32Bytes(gots[fi].m.?));
             }
         }
-    };
+    }
 }
 
 test "hy4 hc: where the GPU grants the wide mix fewer threads a group than hc_tg, each row runs one threadgroup with the same bytes, from then on" {
@@ -1479,10 +1487,13 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    var o: Ops = .{ .s = es };
-    defer o.deinit();
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     const t: c_int = 64;
     const d: c_int = 3072;
+    try probeForms(es, d);
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
     const h = try o.contiguous(try randomArr(&o, &.{ t, 4, d }, .float32, 301, 1));
     const y_raw = try o.contiguous(try randomArr(&o, &.{ t, d }, .bfloat16, 302, 0.8));
     const pin = try o.contiguous(try randomArr(&o, &.{ t, 4 }, .float32, 303, 1));

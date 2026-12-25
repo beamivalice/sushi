@@ -490,6 +490,7 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
         var seen_ring: [16]RingKey = undefined;
         var seen_ring_n: usize = 0;
         var warmed_v: [2]bool = .{ false, false };
+        var warmed_sm_hf: [2]bool = .{ false, false };
         for (self.layers[0..self.config.layers]) |*layer| {
             const kind: usize = @intFromBool(layer.indexer != null);
             if (!warmed_v[kind]) {
@@ -500,9 +501,24 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
                     if (!hy4_absorb.applies(self.s, layer.attn.kv_b, ag, rows)) break;
                     var o: Ops = .{ .s = self.s };
                     defer o.deinit();
+                    const q = try o.own(try api.zeros(&.{ ag.heads, rows, ag.nope }, .float32));
+                    const q_out = try o.own(try hy4_absorb.queryLatent(self.s, q, layer.attn.kv_b, ag));
+                    try api.eval(q_out);
                     const u = try o.own(try api.zeros(&.{ ag.heads, rows, ag.latent }, .float32));
                     const out = try o.own(try hy4_absorb.valueOut(self.s, u, layer.attn.kv_b, ag));
                     try api.eval(out);
+                }
+            }
+            const sink_dt = api.dtype(layer.attn.sinks);
+            if ((sink_dt == .float32 or sink_dt == .bfloat16) and std.mem.eql(c_int, api.getShape(layer.attn.sinks), &.{layer.geometry.heads})) {
+                const sink_dt_k: usize = @intFromBool(sink_dt == .bfloat16);
+                if (!warmed_sm_hf[sink_dt_k]) {
+                    warmed_sm_hf[sink_dt_k] = true;
+                    var os: Ops = .{ .s = self.s };
+                    defer os.deinit();
+                    const sc = try os.zeros(&.{ layer.geometry.heads, 1, 32 }, .float32);
+                    const p = try os.own(try hy4_chain.sinkSoftmaxCausalSingle(self.s, sc, layer.attn.sinks, 1.0, 31, 0, true));
+                    try api.eval(p);
                 }
             }
             const h = layer.geometry.heads;
