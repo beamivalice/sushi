@@ -229,7 +229,10 @@ pub fn loadVisionWeightsUnpinnedFromCatalog(
         }
     }.lt);
 
-    const own = mlx.engine.ownWeights();
+    // Dynamic attach runs after model load (when `mlx.engine.ownWeights()` is false and D97 has closed
+    // Cooler's buffer pool with `.refuse`): always pack all non-empty tensors into unpinned `WeightArena`
+    // slabs (or dedicated unpinned regions) so zero tensors fall through to pool-allocated `wrapSmallHostBytes`.
+    const own = true;
     const floor = model_weights.importFloor(own);
     var arena = model_weights.WeightArena.init(allocator);
     defer arena.deinit();

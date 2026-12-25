@@ -528,7 +528,8 @@ pub const EncodeRun = struct {
     /// Ensures the vision tower is attached for this `EncodeRun` (acquiring a refcounted dynamic lease once).
     /// Idempotent across steps; guarantees `vision_enc.tower != null` unless running under a unit-test hook.
     fn ensureTowerAttached(self: *EncodeRun, vision_enc: *VisionEncoder, hooked: bool) !void {
-        if (vision_enc.isDynamic() and !self.holds_tower_lease) {
+        const allow_dyn = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
+        if (allow_dyn and vision_enc.isDynamic() and !self.holds_tower_lease) {
             try vision_enc.acquireLease();
             self.holds_tower_lease = true;
         }
@@ -1145,4 +1146,172 @@ test "vision_queue: finishVisionRequest preserves OutOfMemory and Cancelled even
 
     finishVisionRequest(enc.ctx, &enc.req, encode_cancelled_error);
     try @import("test_expect.zig").expectError(error.Cancelled, enc.finish(&refusal));
+}
+
+test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-slot single-attach, and cached 0-attach" {
+    try mlx.requireGpu();
+    @import("test_rest.zig").releaseHeld();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+
+    const Probe = struct {
+        var img_calls: usize = 0;
+        fn decode(allocator: std.mem.Allocator, file: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
+            const px = allocator.dupe(u8, file) catch return null;
+            return .{ .pixels = px, .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 };
+        }
+        fn imgTower(img: VisionImagePixels) anyerror!mlx.mlx_array {
+            img_calls += 1;
+            const v: f32 = @floatFromInt(img.pixels[0]);
+            const data = [_]f32{ v, v + 1, v + 2, v + 3 };
+            const host = mlx.engine.enter(mlx.engine.stream());
+            defer host.end();
+            return mlx.newData(&data, &[_]c_int{ 1, 1, 4 }, .float32);
+        }
+    };
+    Probe.img_calls = 0;
+
+    var hooks = vision_mod.DynamicTestHooks{};
+    vision_mod.dynamic_test_hooks = &hooks;
+    defer vision_mod.dynamic_test_hooks = null;
+    vision_block_test_hook = Probe.imgTower;
+    vision_cache_test_allow = true;
+    defer {
+        vision_block_test_hook = null;
+        vision_cache_test_allow = false;
+    }
+
+    const sch = EncodeContext{
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .vision = .{ .image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decode) },
+    };
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0, .has_vision = true, .vision_dynamic = true, .vision_attach_bytes = 64 << 20, .qv_patch = 16, .qv_temporal_patch = 2 };
+    var encoder = try VisionEncoder.initDynamic(testing.io, testing.allocator, "/virtual/dyn-model", cfg, cfg.vision_attach_bytes);
+    defer encoder.deinit();
+    // Tight cache holding at most 2 images (32 bytes = 2 * 16 bytes) so inserting a 3rd evicts LRU.
+    encoder.emb_cache.deinit();
+    encoder.emb_cache = vision_emb_cache.VisionEmbCache.init(testing.allocator, 32);
+
+    const model = EncodeTarget{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = @ptrCast(@alignCast(&encoder)),
+    };
+
+    // Seed both image A and image B in cache before request starts (all_cached == true at step 1).
+    const dt_raw: u32 = @intCast(@backingInt(mlx.mlx_dtype.float32));
+    const vals_a = [_]f32{ 0x11, 0x12, 0x13, 0x14 };
+    const vals_b = [_]f32{ 0x22, 0x23, 0x24, 0x25 };
+    const key_a = vision_emb_cache.keyEncoded(2, 2, "\x11");
+    const key_b = vision_emb_cache.keyEncoded(2, 2, "\x22");
+    encoder.emb_cache.putCopy(key_a, 1, 4, dt_raw, std.mem.sliceAsBytes(&vals_a));
+    encoder.emb_cache.putCopy(key_b, 1, 4, dt_raw, std.mem.sliceAsBytes(&vals_b));
+
+    // Part A: Step-2+ cache-eviction race.
+    // Step 1 hits cache for image A -> 0 attaches. Before step 2, evict image B -> step 2 misses,
+    // lazily calls ensureTowerAttached(), encodes image B, and detaches on finish!
+    const imgs_race = [_]chat_mod.ImageData{
+        .{ .pixels = "\x11", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x22", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    const blocks2 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
+    const media_race = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_race, .videos = &.{}, .blocks = &blocks2 };
+    var refusal: ?MediaRefusal = null;
+    {
+        var enc: MediaEncode = undefined;
+        try enc.begin(&sch, &model, &media_race, 0, .{});
+        defer enc.end();
+
+        // Step 1: image A hits cache -> 0 attaches, still detached.
+        try testing.expectEqual(EncodeRun.Step.more, enc.step());
+        try testing.expectEqual(@as(usize, 0), hooks.attach_calls);
+        try testing.expect(!encoder.isAttached());
+
+        // Evict image B before step 2 by inserting two other entries into the 32-byte cache.
+        const evict_vals = [_]f32{ 1, 2, 3, 4 };
+        encoder.emb_cache.putCopy(vision_emb_cache.keyEncoded(2, 2, "\xee"), 1, 4, dt_raw, std.mem.sliceAsBytes(&evict_vals));
+        encoder.emb_cache.putCopy(vision_emb_cache.keyEncoded(2, 2, "\xff"), 1, 4, dt_raw, std.mem.sliceAsBytes(&evict_vals));
+        try testing.expect(!encoder.emb_cache.contains(key_b));
+
+        // Step 2: image B misses cache -> lazily attaches once, encodes, and detaches on .done!
+        try testing.expectEqual(EncodeRun.Step.done, enc.step());
+        try testing.expectEqual(@as(usize, 1), hooks.attach_calls);
+        try testing.expectEqual(@as(usize, 1), hooks.detach_calls);
+        try testing.expect(!encoder.isAttached());
+        try testing.expectEqual(@as(usize, 1), Probe.img_calls);
+
+        const res = try enc.finish(&refusal);
+        defer _ = mlx.mlx_array_free(res.embeddings.?);
+        const out = (try encode_media.readRowsBytes(testing.allocator, res.embeddings.?, 0, 2, 4096)) orelse return error.TestUnexpectedNull;
+        defer testing.allocator.free(out.bytes);
+        const want = [_]f32{ 0x11, 0x12, 0x13, 0x14, 0x22, 0x23, 0x24, 0x25 };
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), out.bytes);
+    }
+
+    // Part B: Interleaved multi-slot single-attach (two uncached requests share 1 attach).
+    const imgs_c = [_]chat_mod.ImageData{
+        .{ .pixels = "\x33", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x44", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    const imgs_d = [_]chat_mod.ImageData{
+        .{ .pixels = "\x55", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x66", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    const media_c = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_c, .videos = &.{}, .blocks = &blocks2 };
+    const media_d = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_d, .videos = &.{}, .blocks = &blocks2 };
+    {
+        var enc_c: MediaEncode = undefined;
+        try enc_c.begin(&sch, &model, &media_c, 0, .{});
+        defer enc_c.end();
+        var enc_d: MediaEncode = undefined;
+        try enc_d.begin(&sch, &model, &media_d, 0, .{});
+        defer enc_d.end();
+
+        // Slot C step 1 attaches once.
+        try testing.expectEqual(EncodeRun.Step.more, enc_c.step());
+        try testing.expectEqual(@as(usize, 2), hooks.attach_calls);
+        try testing.expect(encoder.isAttached());
+
+        // Slot D step 1 reuses the SAME attached tower (0 extra attaches).
+        try testing.expectEqual(EncodeRun.Step.more, enc_d.step());
+        try testing.expectEqual(@as(usize, 2), hooks.attach_calls);
+        try testing.expect(encoder.isAttached());
+
+        // Slot C finishes: active_leases drops 2 -> 1, tower MUST stay attached for Slot D.
+        try testing.expectEqual(EncodeRun.Step.done, enc_c.step());
+        try testing.expectEqual(@as(usize, 1), hooks.detach_calls);
+        try testing.expect(encoder.isAttached());
+
+        // Slot D finishes: active_leases drops 1 -> 0, tower detaches cleanly.
+        try testing.expectEqual(EncodeRun.Step.done, enc_d.step());
+        try testing.expectEqual(@as(usize, 2), hooks.detach_calls);
+        try testing.expect(!encoder.isAttached());
+
+        const rc = try enc_c.finish(&refusal);
+        defer _ = mlx.mlx_array_free(rc.embeddings.?);
+        const rd = try enc_d.finish(&refusal);
+        defer _ = mlx.mlx_array_free(rd.embeddings.?);
+    }
+
+    // Part C: All-cached repeat request (images 0x44 and 0x66 are the 2 MRU entries in the 32-byte cache) -> 0 attaches!
+    const imgs_hit = [_]chat_mod.ImageData{
+        .{ .pixels = "\x44", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x66", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    const media_hit = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_hit, .videos = &.{}, .blocks = &blocks2 };
+    {
+        var enc_hit: MediaEncode = undefined;
+        try enc_hit.begin(&sch, &model, &media_hit, 0, .{});
+        defer enc_hit.end();
+        while (enc_hit.step() == .more) {}
+        const rhit = try enc_hit.finish(&refusal);
+        defer _ = mlx.mlx_array_free(rhit.embeddings.?);
+        try testing.expectEqual(@as(usize, 2), hooks.attach_calls);
+        try testing.expectEqual(@as(usize, 2), hooks.detach_calls);
+        try testing.expect(!encoder.isAttached());
+        try testing.expectEqual(@as(usize, 2), enc_hit.req.cached_images);
+    }
 }

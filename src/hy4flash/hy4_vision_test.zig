@@ -791,3 +791,204 @@ test "hy4 vision: towerForward VisionStages owns independent refs across o.deini
     st.deinit();
     try testing.expectEqual(dr0, api.core_mod.doubleReleases());
 }
+
+test "hy4 vision: dynamic attach/encode/detach 5x loop is zero-leak, bit-exact with resident, and compiles 0 late PSOs" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    cooler_pipelines.clearWarmedVisionKeysForTest();
+    defer cooler_pipelines.clearWarmedVisionKeysForTest();
+
+    const a = testing.allocator;
+    const io = testing.io;
+    const model_mod = @import("../model.zig");
+    const mw = @import("../model_weights.zig");
+    const metal = @import("../metal.zig");
+    const hy4_load = @import("hy4_load.zig");
+
+    const v: hy4_config.Vision = .{
+        .hidden = 128,
+        .inter = 256,
+        .heads = 4,
+        .layers = 2,
+        .patch = 2,
+        .merge = 2,
+        .out_hidden = 128,
+    };
+    var cfg: model_mod.ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true, .vision_dynamic = true };
+    cfg.setOwnConfig(hy4_config.Config{
+        .dim = 128,
+        .layers = 1,
+        .vocab = 256,
+        .vision = v,
+    });
+
+    // Write a compact BF16 Hy4.1-Flash vision shard to a temp directory.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const TSpec = struct { name: []const u8, shape: []const u64, bf16: bool };
+    const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
+    const merge_in: u64 = @as(u64, v.hidden) * v.merge * v.merge;
+    var specs: std.ArrayList(TSpec) = .empty;
+    defer specs.deinit(a);
+    var name_arena = std.heap.ArenaAllocator.init(a);
+    defer name_arena.deinit();
+    const na = name_arena.allocator();
+
+    try specs.appendSlice(a, &.{
+        .{ .name = "vit.embeddings.patch_embedding.weight", .shape = &.{ v.hidden, feat }, .bf16 = true },
+        .{ .name = "vit.embeddings.patch_embedding.bias", .shape = &.{v.hidden}, .bf16 = false },
+        .{ .name = "vit.embeddings.position_embedding.weight", .shape = &.{ 5, v.hidden }, .bf16 = false },
+        .{ .name = "vit.perceive.norm.weight", .shape = &.{v.hidden}, .bf16 = false },
+        .{ .name = "vit.perceive.proj.0.weight", .shape = &.{ merge_in, merge_in }, .bf16 = true },
+        .{ .name = "vit.perceive.proj.0.bias", .shape = &.{merge_in}, .bf16 = false },
+        .{ .name = "vit.perceive.proj.2.weight", .shape = &.{ v.out_hidden, merge_in }, .bf16 = true },
+        .{ .name = "vit.perceive.proj.2.bias", .shape = &.{v.out_hidden}, .bf16 = false },
+        .{ .name = "vit.perceive.image_newline", .shape = &.{v.out_hidden}, .bf16 = false },
+    });
+    for (0..v.layers) |li| {
+        const layer_specs = [_]TSpec{
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.input_layernorm.weight", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.input_layernorm.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.q_proj.weight", .{li}), .shape = &.{ v.hidden, v.hidden }, .bf16 = true },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.q_proj.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.k_proj.weight", .{li}), .shape = &.{ v.hidden, v.hidden }, .bf16 = true },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.k_proj.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.v_proj.weight", .{li}), .shape = &.{ v.hidden, v.hidden }, .bf16 = true },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.v_proj.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.o_proj.weight", .{li}), .shape = &.{ v.hidden, v.hidden }, .bf16 = true },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.self_attn.o_proj.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.post_attention_layernorm.weight", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.post_attention_layernorm.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.mlp.dense_h_to_4h.weight", .{li}), .shape = &.{ v.inter, v.hidden }, .bf16 = true },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.mlp.dense_h_to_4h.bias", .{li}), .shape = &.{v.inter}, .bf16 = false },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.mlp.dense_4h_to_h.weight", .{li}), .shape = &.{ v.hidden, v.inter }, .bf16 = true },
+            .{ .name = try std.fmt.allocPrint(na, "vit.layers.{d}.mlp.dense_4h_to_h.bias", .{li}), .shape = &.{v.hidden}, .bf16 = false },
+        };
+        try specs.appendSlice(a, &layer_specs);
+    }
+
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try hdr.append(a, '{');
+    for (specs.items, 0..) |sp, idx| {
+        if (idx > 0) try hdr.append(a, ',');
+        var elems: usize = 1;
+        for (sp.shape) |d| elems *= @intCast(d);
+        const start = payload.items.len;
+        if (sp.bf16) {
+            for (0..elems) |ei| {
+                const f: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((ei + idx * 7) % 11)) - 5)) * 0.02;
+                const b: u16 = @truncate(@as(u32, @bitCast(f)) >> 16);
+                try payload.appendSlice(a, std.mem.asBytes(&b));
+            }
+        } else {
+            const is_norm = std.mem.indexOf(u8, sp.name, "norm.weight") != null;
+            for (0..elems) |ei| {
+                const f: f32 = if (is_norm) 1.0 else @as(f32, @floatFromInt(@as(i32, @intCast((ei + idx * 3) % 7)) - 3)) * 0.01;
+                try payload.appendSlice(a, std.mem.asBytes(&f));
+            }
+        }
+        const end = payload.items.len;
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ sp.name, if (sp.bf16) "BF16" else "F32" }));
+        for (sp.shape, 0..) |d, di| {
+            if (di > 0) try hdr.append(a, ',');
+            try hdr.appendSlice(a, try std.fmt.allocPrint(na, "{d}", .{d}));
+        }
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "],\"data_offsets\":[{d},{d}]}}", .{ start, end }));
+    }
+    try hdr.append(a, '}');
+    const shard = try a.alloc(u8, 8 + hdr.items.len + payload.items.len);
+    defer a.free(shard);
+    std.mem.writeInt(u64, shard[0..8], hdr.items.len, .little);
+    @memcpy(shard[8..][0..hdr.items.len], hdr.items);
+    @memcpy(shard[8 + hdr.items.len ..], payload.items);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = shard });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    // Deterministic input patches for a 4x4 grid (4 merged cells -> 2x(2+1)=6 rows? exact 4 rows + 2 newlines).
+    const grid_h: u32 = 4;
+    const grid_w: u32 = 4;
+    const n_patches: usize = @as(usize, grid_h) * grid_w;
+    const patch_f32 = try a.alloc(f32, n_patches * @as(usize, @intCast(feat)));
+    defer a.free(patch_f32);
+    for (patch_f32, 0..) |*p, i| p.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.05;
+
+    // 1. Cold dry PSO warmup before sealing (0 SSD I/O).
+    {
+        var dry = try hy4_media.initDryTowerForPlan(a, cfg);
+        dry.deinit();
+    }
+
+    // 2. Resident reference encode (baseline bit-exact oracle).
+    const ref_bytes: []u8 = blk: {
+        var res_w = try hy4_load.loadVisionWeightsUnpinned(io, a, model_dir, &cfg);
+        defer res_w.deinit();
+        var res_tower = try hy4_vision.Tower.init(a, v, &res_w);
+        defer res_tower.deinit();
+        const scope = api.enter(api.stream());
+        defer scope.end();
+        const p_arr = try api.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+        defer api.free(p_arr);
+        var o: Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        const out = try hy4_vision.towerForward(&res_tower, &o, p_arr, grid_h, grid_w, null);
+        try api.eval(out);
+        const raw = try api.data(u8, out);
+        break :blk try a.dupe(u8, raw);
+    };
+    defer a.free(ref_bytes);
+
+    // Settle baseline and seal Metal pipelines before the 5x dynamic loop.
+    api.engine.close();
+    metal.commitResident();
+    api.engine.trim();
+
+    api.engine.seal(true);
+    defer api.engine.seal(false);
+
+    const regions0 = mw.ownedRegionCount();
+    const owned0 = model_mod.shared().owned_bytes.load(.monotonic);
+    const mapped0 = api.core_mod.mappedTotal();
+    const pool0 = api.core_mod.poolTotal();
+    const late0 = api.engine.latePipelines();
+
+    // 3. 5x dynamic attach (with D97 pool closed `.refuse`!) -> encode -> bit-exact parity -> deterministic zero-leak detach!
+    for (0..5) |_| {
+        try api.core_mod.closePool(.refuse);
+        var dyn = hy4_media.attachTower(io, a, model_dir, cfg) catch |err| {
+            api.core_mod.closePool(.open) catch {};
+            return err;
+        };
+        try api.core_mod.closePool(.open);
+        {
+            const scope = api.enter(api.stream());
+            defer scope.end();
+            const p_arr = try api.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+            defer api.free(p_arr);
+            var o: Ops = .{ .s = api.stream() };
+            defer o.deinit();
+            const out = try hy4_vision.towerForward(&dyn.tower, &o, p_arr, grid_h, grid_w, null);
+            try api.eval(out);
+            const raw = try api.data(u8, out);
+            try testing.expectEqualSlices(u8, ref_bytes, raw);
+        }
+        // Exact VisionEncoder.detachTower sequence.
+        api.engine.close();
+        dyn.deinit();
+        metal.commitResident();
+        api.engine.trim();
+
+        try testing.expectEqual(regions0, mw.ownedRegionCount());
+        try testing.expectEqual(owned0, model_mod.shared().owned_bytes.load(.monotonic));
+        try testing.expectEqual(mapped0, api.core_mod.mappedTotal());
+        try testing.expectEqual(pool0, api.core_mod.poolTotal());
+        try testing.expectEqual(late0, api.engine.latePipelines());
+    }
+}

@@ -900,3 +900,166 @@ test "mistral5 Pixtral warmEngine precompiles all pipelines so post-seal encode 
         try std.testing.expectEqual(late_before, api.engine.latePipelines());
     }
 }
+
+test "mistral5 Pixtral: dynamic attach/encode/detach 3x loop (FAST8) is zero-leak, bit-exact with resident, and compiles 0 late PSOs" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    cooler_pipelines.clearWarmedVisionKeysForTest();
+    defer cooler_pipelines.clearWarmedVisionKeysForTest();
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const metal = @import("../metal.zig");
+    const model_mod = @import("../model.zig");
+    const v = try VisionConfig.init(3072, eps);
+    var tmp_arena = std.heap.ArenaAllocator.init(a);
+    defer tmp_arena.deinit();
+    const ta = tmp_arena.allocator();
+    const specs = try manifest(ta, v);
+
+    // Build a compact FAST8 Pixtral safetensors shard: layers 1..29 alias layer 0's payload offsets
+    // so the shard is only ~96 MB on disk instead of 1.7 GB while exercising the real loadSpecs +
+    // allocateRegionsUnpinned + Tower.initDynamic + detach path.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    var idx_json: std.ArrayList(u8) = .empty;
+    defer idx_json.deinit(a);
+    var payload_len: u64 = 0;
+    const Off = struct { lo: u64, hi: u64 };
+    var layer0_w_off: [9]Off = undefined;
+    var layer0_s_off: [9]Off = undefined;
+
+    try hdr.append(a, '{');
+    try idx_json.appendSlice(a, "{\"weight_map\":{");
+    var first_entry = true;
+    for (specs, 0..) |*spec, idx| {
+        const quant = spec.isLinear();
+        var elems: u64 = 1;
+        for (spec.dims()) |dv| elems *= @intCast(dv);
+        const w_bytes: u64 = elems * (if (quant) @as(u64, 1) else 2);
+        const w_off: Off = if (idx >= 15) layer0_w_off[(idx - 6) % 9] else blk: {
+            const o = Off{ .lo = payload_len, .hi = payload_len + w_bytes };
+            payload_len += w_bytes;
+            if (idx >= 6 and idx < 15) layer0_w_off[idx - 6] = o;
+            break :blk o;
+        };
+        if (!first_entry) {
+            try hdr.append(a, ',');
+            try idx_json.append(a, ',');
+        }
+        first_entry = false;
+        try idx_json.appendSlice(a, try std.fmt.allocPrint(ta, "\"{s}\":\"model-00001-of-00001.safetensors\"", .{spec.name}));
+        try hdr.appendSlice(a, try std.fmt.allocPrint(ta, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ spec.name, if (quant) "I8" else "BF16" }));
+        for (spec.dims(), 0..) |dv, di| {
+            if (di > 0) try hdr.append(a, ',');
+            try hdr.appendSlice(a, try std.fmt.allocPrint(ta, "{d}", .{dv}));
+        }
+        try hdr.appendSlice(a, try std.fmt.allocPrint(ta, "],\"data_offsets\":[{d},{d}]}}", .{ w_off.lo, w_off.hi }));
+        if (quant) {
+            const ss = try spec.scaleSpec(ta);
+            var s_elems: u64 = 1;
+            for (ss.dims()) |dv| s_elems *= @intCast(dv);
+            const s_bytes: u64 = s_elems * 2;
+            const s_off: Off = if (idx >= 15) layer0_s_off[(idx - 6) % 9] else blk: {
+                const o = Off{ .lo = payload_len, .hi = payload_len + s_bytes };
+                payload_len += s_bytes;
+                if (idx >= 6 and idx < 15) layer0_s_off[idx - 6] = o;
+                break :blk o;
+            };
+            try idx_json.appendSlice(a, try std.fmt.allocPrint(ta, ",\"{s}\":\"model-00001-of-00001.safetensors\"", .{ss.name}));
+            try hdr.appendSlice(a, try std.fmt.allocPrint(ta, ",\"{s}\":{{\"dtype\":\"F16\",\"shape\":[", .{ss.name}));
+            for (ss.dims(), 0..) |dv, di| {
+                if (di > 0) try hdr.append(a, ',');
+                try hdr.appendSlice(a, try std.fmt.allocPrint(ta, "{d}", .{dv}));
+            }
+            try hdr.appendSlice(a, try std.fmt.allocPrint(ta, "],\"data_offsets\":[{d},{d}]}}", .{ s_off.lo, s_off.hi }));
+        }
+    }
+    try hdr.append(a, '}');
+    try idx_json.appendSlice(a, "}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = idx_json.items });
+
+    // Write sparse-backed shard with deterministic non-zero header + zero payload (valid FAST8 + BF16 weights).
+    {
+        var f = try tmp.dir.createFile(io, "model-00001-of-00001.safetensors", .{});
+        defer f.close(io);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, hdr.items.len, .little);
+        try f.writePositionalAll(io, &len_buf, 0);
+        try f.writePositionalAll(io, hdr.items, 8);
+        const zero_tail = [_]u8{0};
+        try f.writePositionalAll(io, &zero_tail, 8 + hdr.items.len + payload_len - 1);
+    }
+
+    // 1. Cold dry PSO warmup (0 SSD I/O) before seal.
+    try Tower.warmEngineDry(a, v, true);
+
+    // 2. Resident reference encode.
+    const ref_bytes: []u8 = blk: {
+        var res_w = try loadSpecs(io, a, ta, tmp.dir, specs);
+        defer res_w.deinit();
+        var res_tower = try Tower.init(a, v, &res_w);
+        defer res_tower.deinit();
+        const n: c_int = 4 * 4;
+        const patches = pblk: {
+            const scope = api.enter(api.stream());
+            defer scope.end();
+            break :pblk try api.zeros(&.{ n, features }, .float32);
+        };
+        defer api.free(patches);
+        const out = try res_tower.encodeBlocks(patches, 4, 4, 1);
+        defer api.free(out);
+        try api.eval(out);
+        const raw = try api.data(u8, out);
+        break :blk try a.dupe(u8, raw);
+    };
+    defer a.free(ref_bytes);
+
+    api.engine.close();
+    metal.commitResident();
+    api.engine.trim();
+
+    api.engine.seal(true);
+    defer api.engine.seal(false);
+
+    const regions0 = mw.ownedRegionCount();
+    const owned0 = model_mod.shared().owned_bytes.load(.monotonic);
+    const mapped0 = api.core_mod.mappedTotal();
+    const pool0 = api.core_mod.poolTotal();
+    const late0 = api.engine.latePipelines();
+
+    // 3. 3x dynamic attach -> encode -> bit-exact parity -> deterministic zero-leak detach -> 0 late PSOs!
+    for (0..3) |_| {
+        var dyn_w = try loadSpecs(io, a, ta, tmp.dir, specs);
+        var dyn_tower = try Tower.initDynamic(a, v, &dyn_w);
+        {
+            const n: c_int = 4 * 4;
+            const patches = pblk: {
+                const scope = api.enter(api.stream());
+                defer scope.end();
+                break :pblk try api.zeros(&.{ n, features }, .float32);
+            };
+            defer api.free(patches);
+            const out = try dyn_tower.encodeBlocks(patches, 4, 4, 1);
+            defer api.free(out);
+            try api.eval(out);
+            const raw = try api.data(u8, out);
+            try std.testing.expectEqualSlices(u8, ref_bytes, raw);
+        }
+        api.engine.close();
+        dyn_tower.deinit();
+        dyn_w.deinit();
+        metal.commitResident();
+        api.engine.trim();
+
+        try std.testing.expectEqual(regions0, mw.ownedRegionCount());
+        try std.testing.expectEqual(owned0, model_mod.shared().owned_bytes.load(.monotonic));
+        try std.testing.expectEqual(mapped0, api.core_mod.mappedTotal());
+        try std.testing.expectEqual(pool0, api.core_mod.poolTotal());
+        try std.testing.expectEqual(late0, api.engine.latePipelines());
+    }
+}

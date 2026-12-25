@@ -2062,6 +2062,7 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     errdefer mlx.dropLatchedErrorUnless(had_error);
     defer mlx.engine.seal(false);
     defer cooler_pipelines.forget();
+    defer cooler_pipelines.clearWarmedVisionKeysForTest();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2074,6 +2075,7 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
 
     // First load: no manifest, the load stores its own after its warm, then the tower warms and the manifest is
     // written again with the warm's marker.
+    cooler_pipelines.clearWarmedVisionKeysForTest();
     pipelines_registry.resetForTest();
     var first = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     defer first.deinit();
@@ -2093,6 +2095,7 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     try testing.expectEqual(@as(usize, 1), markers);
 
     // Same-key load, as a new process: the manifest's recipes make, the marker is trusted, and the tower runs no warm.
+    cooler_pipelines.clearWarmedVisionKeysForTest();
     pipelines_registry.resetForTest();
     var second = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     defer second.deinit();
@@ -2325,5 +2328,183 @@ test "dsv41 vision: fillRopeTablesHost matches scalar bit-for-bit across empty, 
         try Dsv41Vision.fillRopeTablesHost(testing.allocator, c.half, 10000.0, c.gh, c.gw, got_c, got_s);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_s), std.mem.sliceAsBytes(got_s));
+    }
+}
+
+test "dsv41 vision: dynamic attach/encode/detach 3x loop (affine-8 & bf16) is zero-leak, bit-exact with resident, and compiles 0 late PSOs" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    defer mlx.engine.seal(false);
+    defer mlx.engine.budget(1 << 62) catch {};
+
+    const a = testing.allocator;
+    const io = testing.io;
+    const prev_bf16 = common.shared().vision_bf16;
+    defer common.shared().vision_bf16 = prev_bf16;
+
+    // Write a compact safetensors shard matching `engine_vision` + `tiny_dim` (plus trunk `bias_vl` to verify split).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const v = engine_vision;
+    const d: u64 = v.hidden;
+    const inter: u64 = v.inter;
+    const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
+    const fold: u64 = d * v.downsample * v.downsample;
+    const out_d: u64 = tiny_dim;
+
+    var name_arena = std.heap.ArenaAllocator.init(a);
+    defer name_arena.deinit();
+    const na = name_arena.allocator();
+    const TSpec = struct { name: []const u8, shape: []const u64 };
+    var specs: std.ArrayList(TSpec) = .empty;
+    defer specs.deinit(a);
+    try specs.appendSlice(a, &.{
+        .{ .name = "vision.patch_embed.proj.weight", .shape = &.{ d, feat } },
+        .{ .name = "vision.patch_embed.proj.bias", .shape = &.{d} },
+    });
+    for (0..v.layers) |i| {
+        try specs.appendSlice(a, &.{
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.norm1.weight", .{i}), .shape = &.{d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.norm2.weight", .{i}), .shape = &.{d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wqkv.weight", .{i}), .shape = &.{ 3 * d, d } },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wqkv.bias", .{i}), .shape = &.{3 * d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wo.weight", .{i}), .shape = &.{ d, d } },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wo.bias", .{i}), .shape = &.{d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.mlp.w1.weight", .{i}), .shape = &.{ 2 * inter, d } },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.mlp.w2.weight", .{i}), .shape = &.{ d, inter } },
+        });
+    }
+    try specs.appendSlice(a, &.{
+        .{ .name = "vision.norm.weight", .shape = &.{d} },
+        .{ .name = "aligner.w1.weight", .shape = &.{ out_d, fold } },
+        .{ .name = "aligner.w1.bias", .shape = &.{out_d} },
+        .{ .name = "aligner.w2.weight", .shape = &.{ out_d, out_d } },
+        .{ .name = "aligner.w2.bias", .shape = &.{out_d} },
+        .{ .name = "image_start", .shape = &.{out_d} },
+        .{ .name = "image_end", .shape = &.{out_d} },
+        .{ .name = "image_newline", .shape = &.{out_d} },
+        .{ .name = "layers.0.ffn.gate.bias_vl", .shape = &.{64} },
+    });
+
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try hdr.append(a, '{');
+    for (specs.items, 0..) |sp, idx| {
+        if (idx > 0) try hdr.append(a, ',');
+        var elems: usize = 1;
+        for (sp.shape) |dim_v| elems *= @intCast(dim_v);
+        const start = payload.items.len;
+        const is_norm = std.mem.indexOf(u8, sp.name, "norm") != null;
+        for (0..elems) |ei| {
+            const f: f32 = if (is_norm) 1.0 else @as(f32, @floatFromInt(@as(i32, @intCast((ei + idx * 5) % 13)) - 6)) * 0.02;
+            const b: u16 = @truncate(@as(u32, @bitCast(f)) >> 16);
+            try payload.appendSlice(a, std.mem.asBytes(&b));
+        }
+        const end = payload.items.len;
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[", .{sp.name}));
+        for (sp.shape, 0..) |dim_v, di| {
+            if (di > 0) try hdr.append(a, ',');
+            try hdr.appendSlice(a, try std.fmt.allocPrint(na, "{d}", .{dim_v}));
+        }
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "],\"data_offsets\":[{d},{d}]}}", .{ start, end }));
+    }
+    try hdr.append(a, '}');
+    const shard = try a.alloc(u8, 8 + hdr.items.len + payload.items.len);
+    defer a.free(shard);
+    std.mem.writeInt(u64, shard[0..8], hdr.items.len, .little);
+    @memcpy(shard[8..][0..hdr.items.len], hdr.items);
+    @memcpy(shard[8 + hdr.items.len ..], payload.items);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = shard });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const cfg = configOf(v, tiny_dim);
+    const grid_h: u32 = 3;
+    const grid_w: u32 = 3;
+    const n_patches: usize = @as(usize, grid_h) * grid_w;
+    const patch_f32 = try a.alloc(f32, n_patches * @as(usize, @intCast(feat)));
+    defer a.free(patch_f32);
+    for (patch_f32, 0..) |*p, i| p.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.05;
+
+    for ([_]bool{ false, true }) |vision_bf16| {
+        common.shared().vision_bf16 = vision_bf16;
+        cooler_pipelines.clearWarmedVisionKeysForTest();
+        defer cooler_pipelines.clearWarmedVisionKeysForTest();
+
+        // 1. Cold dry PSO warmup (includes dummy requantize when affine-8) before seal.
+        mlx.engine.seal(false);
+        {
+            var dry = try Dsv41Vision.initDryForPlan(a, cfg);
+            dry.deinit();
+        }
+
+        // 2. Resident reference encode (loaded from the same safetensors shard).
+        const ref_bytes: []u8 = blk: {
+            var shards = try source.VisionTowerShards.open(io, a, model_dir);
+            defer shards.deinit();
+            var res_w = try shards.loadBaseUnpinned(true);
+            defer res_w.deinit();
+            var res_tower = try Dsv41Vision.init(a, cfg, &res_w);
+            defer res_tower.deinit();
+            const scope = mlx.engine.enter(res_tower.stream());
+            defer scope.end();
+            const p_arr = try mlx.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+            defer _ = mlx.mlx_array_free(p_arr);
+            const out = try res_tower.forward(p_arr, grid_h, grid_w);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            const raw = mlx.mlx_array_data_uint8(out).?;
+            break :blk try a.dupe(u8, raw[0 .. mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out)]);
+        };
+        defer a.free(ref_bytes);
+
+        mlx.engine.close();
+        metal.commitResident();
+        mlx.engine.trim();
+
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
+
+        const regions0 = model_weights.ownedRegionCount();
+        const owned0 = model.shared().owned_bytes.load(.monotonic);
+        const mapped0 = core.mappedTotal();
+        const pool0 = core.poolTotal();
+        const late0 = mlx.engine.latePipelines();
+
+        // 3. 3x dynamic attach (with D97 pool closed `.refuse`!) -> encode -> bit-exact parity -> zero-leak detach -> 0 late PSOs!
+        for (0..3) |_| {
+            try core.closePool(.refuse);
+            var attached = Dsv41Vision.attachDynamic(io, a, model_dir, cfg) catch |err| {
+                core.closePool(.open) catch {};
+                return err;
+            };
+            try core.closePool(.open);
+            {
+                const scope = mlx.engine.enter(attached.tower.stream());
+                defer scope.end();
+                const p_arr = try mlx.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+                defer _ = mlx.mlx_array_free(p_arr);
+                const out = try attached.tower.forward(p_arr, grid_h, grid_w);
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_eval(out));
+                const raw = mlx.mlx_array_data_uint8(out).?;
+                try testing.expectEqualSlices(u8, ref_bytes, raw[0 .. mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out)]);
+            }
+            mlx.engine.close();
+            attached.tower.deinit();
+            attached.owned_weights.deinit();
+            metal.commitResident();
+            mlx.engine.trim();
+
+            try testing.expectEqual(regions0, model_weights.ownedRegionCount());
+            try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+            try testing.expectEqual(mapped0, core.mappedTotal());
+            try testing.expectEqual(pool0, core.poolTotal());
+            try testing.expectEqual(late0, mlx.engine.latePipelines());
+        }
     }
 }

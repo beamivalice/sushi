@@ -2719,7 +2719,7 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
         cfg.model_type = "qwen4_exp";
         cfg.expert_layout = .trellis_k4;
         cfg.expert_quant_codebook = .spec1;
-            var on_engine = try QwenVision.initWith(a, cfg, &we, quantize);
+        var on_engine = try QwenVision.initWith(a, cfg, &we, quantize);
         defer on_engine.deinit();
         try std.testing.expect(on_engine.ownStream() != null);
         for ([_][2]u32{ .{ 4, 4 }, .{ 8, 6 } }) |grid| {
@@ -3269,5 +3269,182 @@ test "QwenVision.fillVisionRopeHost matches scalar bit-for-bit across empty, sub
         try QwenVision.fillVisionRopeHost(a, c.gh, c.gw, c.hd, c.merge, 10000.0, got_c, got_s);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_s), std.mem.sliceAsBytes(got_s));
+    }
+}
+
+test "qwen vision: dynamic attach/encode/detach 3x loop (affine-8 & bf16) is zero-leak, bit-exact with resident, and compiles 0 late PSOs" {
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const metal = @import("../metal.zig");
+    const prev_bf16 = common.shared().vision_bf16;
+    defer common.shared().vision_bf16 = prev_bf16;
+    defer mlx.engine.seal(false);
+    defer mlx.engine.budget(1 << 62) catch {};
+
+    var cfg = servedTowerConfig(2, 128, 4, 256, 128, 16);
+    cfg.qwen_vision = true;
+    cfg.has_vision = true;
+    cfg.vision_dynamic = true;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Write a compact Qwen3-VL safetensors shard (`model.visual.*`, channels_first Conv3d).
+    const h: u64 = cfg.qv_hidden;
+    const inter: u64 = cfg.qv_intermediate;
+    const m: u64 = h * 4;
+    const out_d: u64 = cfg.qv_out_hidden;
+    var name_arena = std.heap.ArenaAllocator.init(a);
+    defer name_arena.deinit();
+    const na = name_arena.allocator();
+    const TSpec = struct { name: []const u8, shape: []const u64 };
+    var specs: std.ArrayList(TSpec) = .empty;
+    defer specs.deinit(a);
+    try specs.appendSlice(a, &.{
+        .{ .name = "model.visual.patch_embed.proj.weight", .shape = &.{ h, 3, cfg.qv_temporal_patch, cfg.qv_patch, cfg.qv_patch } },
+        .{ .name = "model.visual.patch_embed.proj.bias", .shape = &.{h} },
+        .{ .name = "model.visual.pos_embed.weight", .shape = &.{ cfg.qv_num_pos_emb, h } },
+        .{ .name = "model.visual.merger.norm.weight", .shape = &.{h} },
+        .{ .name = "model.visual.merger.norm.bias", .shape = &.{h} },
+        .{ .name = "model.visual.merger.linear_fc1.weight", .shape = &.{ m, m } },
+        .{ .name = "model.visual.merger.linear_fc1.bias", .shape = &.{m} },
+        .{ .name = "model.visual.merger.linear_fc2.weight", .shape = &.{ out_d, m } },
+        .{ .name = "model.visual.merger.linear_fc2.bias", .shape = &.{out_d} },
+    });
+    for (0..cfg.qv_depth) |i| {
+        try specs.appendSlice(a, &.{
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.norm1.weight", .{i}), .shape = &.{h} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.norm1.bias", .{i}), .shape = &.{h} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.norm2.weight", .{i}), .shape = &.{h} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.norm2.bias", .{i}), .shape = &.{h} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.attn.qkv.weight", .{i}), .shape = &.{ 3 * h, h } },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.attn.qkv.bias", .{i}), .shape = &.{3 * h} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.attn.proj.weight", .{i}), .shape = &.{ h, h } },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.attn.proj.bias", .{i}), .shape = &.{h} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{i}), .shape = &.{ inter, h } },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{i}), .shape = &.{inter} },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{i}), .shape = &.{ h, inter } },
+            .{ .name = try std.fmt.allocPrint(na, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{i}), .shape = &.{h} },
+        });
+    }
+
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try hdr.append(a, '{');
+    for (specs.items, 0..) |sp, idx| {
+        if (idx > 0) try hdr.append(a, ',');
+        var elems: usize = 1;
+        for (sp.shape) |dv| elems *= @intCast(dv);
+        const start = payload.items.len;
+        const is_norm_w = std.mem.indexOf(u8, sp.name, "norm") != null and std.mem.endsWith(u8, sp.name, ".weight");
+        for (0..elems) |ei| {
+            const f: f32 = if (is_norm_w) 1.0 else @as(f32, @floatFromInt(@as(i32, @intCast((ei + idx * 7) % 11)) - 5)) * 0.02;
+            const b: u16 = @truncate(@as(u32, @bitCast(f)) >> 16);
+            try payload.appendSlice(a, std.mem.asBytes(&b));
+        }
+        const end = payload.items.len;
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[", .{sp.name}));
+        for (sp.shape, 0..) |dv, di| {
+            if (di > 0) try hdr.append(a, ',');
+            try hdr.appendSlice(a, try std.fmt.allocPrint(na, "{d}", .{dv}));
+        }
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "],\"data_offsets\":[{d},{d}]}}", .{ start, end }));
+    }
+    try hdr.append(a, '}');
+    const shard = try a.alloc(u8, 8 + hdr.items.len + payload.items.len);
+    defer a.free(shard);
+    std.mem.writeInt(u64, shard[0..8], hdr.items.len, .little);
+    @memcpy(shard[8..][0..hdr.items.len], hdr.items);
+    @memcpy(shard[8 + hdr.items.len ..], payload.items);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = shard });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const grid_h: u32 = 4;
+    const grid_w: u32 = 4;
+    const n_patches: usize = @as(usize, grid_h) * grid_w;
+    const feat: usize = 3 * cfg.qv_temporal_patch * cfg.qv_patch * cfg.qv_patch;
+    const patch_f32 = try a.alloc(f32, n_patches * feat);
+    defer a.free(patch_f32);
+    for (patch_f32, 0..) |*p, i| p.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 15)) - 7)) * 0.05;
+
+    for ([_]bool{ false, true }) |vision_bf16| {
+        common.shared().vision_bf16 = vision_bf16;
+        cooler_pipelines.clearWarmedVisionKeysForTest();
+        defer cooler_pipelines.clearWarmedVisionKeysForTest();
+
+        // 1. Cold dry PSO warmup (includes dummy requantize g=128/64 & transpose) before seal.
+        mlx.engine.seal(false);
+        {
+            var dry = try QwenVision.initDry(a, cfg);
+            defer dry.deinit();
+            try dry.warmEngineDry();
+        }
+
+        // 2. Resident reference encode loaded from the exact same shard.
+        const ref_bytes: []u8 = blk: {
+            var res_w = try model_weights.loadWeightsWithVision(io, a, model_dir);
+            defer res_w.deinit();
+            var res_tower = try QwenVision.init(a, cfg, &res_w);
+            defer res_tower.deinit();
+            const scope = mlx.engine.enter(res_tower.s);
+            defer scope.end();
+            const p_arr = try mlx.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+            defer _ = mlx.mlx_array_free(p_arr);
+            const out = try res_tower.forward(p_arr, grid_h, grid_w);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            const raw = mlx.mlx_array_data_uint8(out).?;
+            break :blk try a.dupe(u8, raw[0 .. mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out)]);
+        };
+        defer a.free(ref_bytes);
+
+        mlx.engine.close();
+        metal.commitResident();
+        mlx.engine.trim();
+
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
+
+        const regions0 = model_weights.ownedRegionCount();
+        const owned0 = model_mod.shared().owned_bytes.load(.monotonic);
+        const mapped0 = core.mappedTotal();
+        const pool0 = core.poolTotal();
+        const late0 = mlx.engine.latePipelines();
+
+        // 3. 3x dynamic attach (with D97 pool closed `.refuse`!) -> encode -> bit-exact parity -> zero-leak detach -> 0 late PSOs!
+        for (0..3) |_| {
+            try core.closePool(.refuse);
+            var dyn = QwenVision.attachDynamic(io, a, model_dir, cfg) catch |err| {
+                core.closePool(.open) catch {};
+                return err;
+            };
+            try core.closePool(.open);
+            {
+                const scope = mlx.engine.enter(dyn.s);
+                defer scope.end();
+                const p_arr = try mlx.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+                defer _ = mlx.mlx_array_free(p_arr);
+                const out = try dyn.forward(p_arr, grid_h, grid_w);
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_eval(out));
+                const raw = mlx.mlx_array_data_uint8(out).?;
+                try std.testing.expectEqualSlices(u8, ref_bytes, raw[0 .. mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out)]);
+            }
+            mlx.engine.close();
+            dyn.deinit();
+            metal.commitResident();
+            mlx.engine.trim();
+
+            try std.testing.expectEqual(regions0, model_weights.ownedRegionCount());
+            try std.testing.expectEqual(owned0, model_mod.shared().owned_bytes.load(.monotonic));
+            try std.testing.expectEqual(mapped0, core.mappedTotal());
+            try std.testing.expectEqual(pool0, core.poolTotal());
+            try std.testing.expectEqual(late0, mlx.engine.latePipelines());
+        }
     }
 }

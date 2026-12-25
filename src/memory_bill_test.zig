@@ -130,7 +130,7 @@ fn createStaticLedgerFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.
             "\"model.language_model.layers.0.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,64],\"data_offsets\":[{d},{d}]}}," ++
             "\"model.language_model.layers.1.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,128],\"data_offsets\":[{d},{d}]}}," ++
             "\"model.language_model.layers.1.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,64],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.visual.patch_embed.bias\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
+            "\"model.visual.patch_embed.proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
             "}}",
         .{ trunk_bytes / 2, off0, off1, off1, off2, off2, off3, off3, off4, off4, off5, vis_bytes / 2, off5, off6 },
     );
@@ -145,7 +145,7 @@ fn createStaticLedgerFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.
         \\    "model.language_model.layers.0.mlp.experts.down_proj": "model-00001-of-00001.safetensors",
         \\    "model.language_model.layers.1.mlp.experts.gate_up_proj": "model-00001-of-00001.safetensors",
         \\    "model.language_model.layers.1.mlp.experts.down_proj": "model-00001-of-00001.safetensors",
-        \\    "model.visual.patch_embed.bias": "model-00001-of-00001.safetensors"
+        \\    "model.visual.patch_embed.proj.weight": "model-00001-of-00001.safetensors"
         \\  }
         \\}
     ;
@@ -266,7 +266,7 @@ fn createStreamedMoeFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.I
 test "memory-bill: arch-owned CLI flags parse and validate through arch/memory_bill hooks" {
     if (comptime @hasField(arch_registry.Tag, "qwen4")) {
         const QwenBillOpts = arch_registry.Mod(.qwen4).memory_bill.OptionState;
-        const qwen_idx = @intFromEnum(arch_registry.Tag.qwen4);
+        const qwen_idx = @backingInt(arch_registry.Tag.qwen4);
         const ok16 = memory_bill.parseArgs(&.{ "/tmp/pack", "--qwen-gdn", "16" }).ok;
         try testing.expectEqual(@as(?bool, false), ok16.arch.per_arch[qwen_idx].get(QwenBillOpts).?.gdn_f32);
 
@@ -454,7 +454,7 @@ test "memory-bill: resident BF16 MoE loads resident by default, excludes SSD tab
             "\"model.language_model.layers.1.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[16,1024,2048],\"data_offsets\":[{d},{d}]}}," ++
             "\"model.language_model.layers.1.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[16,2048,512],\"data_offsets\":[{d},{d}]}}," ++
             "\"mtp.fc_hidden.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.visual.patch_embed.bias\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.visual.patch_embed.proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
             "\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
             "}}",
         .{ trunk_bytes / 2, o0, o1, o1, o2, o2, o3, o3, o4, o4, o5, mtp_bytes / 2, o5, o6, vis_bytes / 2, o6, o7, ple_mixed_bytes / 2, o7, off },
@@ -470,7 +470,7 @@ test "memory-bill: resident BF16 MoE loads resident by default, excludes SSD tab
         \\"model.language_model.layers.1.mlp.experts.gate_up_proj":"model-00002-of-00002.safetensors",
         \\"model.language_model.layers.1.mlp.experts.down_proj":"model-00002-of-00002.safetensors",
         \\"mtp.fc_hidden.weight":"model-00002-of-00002.safetensors",
-        \\"model.visual.patch_embed.bias":"model-00002-of-00002.safetensors",
+        \\"model.visual.patch_embed.proj.weight":"model-00002-of-00002.safetensors",
         \\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight":"model-00002-of-00002.safetensors"
         \\}}
     ;

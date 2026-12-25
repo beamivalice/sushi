@@ -266,8 +266,6 @@ pub const CheckpointCatalog = struct {
     }
 };
 
-
-
 const KeyFilterFn = *const fn ([]const u8, *const anyopaque) bool;
 
 const WorkerShardResult = struct {
@@ -498,7 +496,9 @@ fn openFilteredDirImpl(
     }
 
     // 2. When there is no live index (no index file, or none of its shards exist on disk), discover `*.safetensors`.
-    if (!cat.uses_index and filter_fn == null) {
+    // Note: when a valid index exists and `filter_fn != null` selected 0 keys, `cat.uses_index` was set true above
+    // so unselected shards are still never opened.
+    if (!cat.uses_index) {
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind != .file and entry.kind != .sym_link) continue;

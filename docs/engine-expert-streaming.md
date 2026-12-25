@@ -41,17 +41,19 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 - **Mistral 5 (`mistral5_stream.zig`)**: Cooler-native `StreamEngine` for dense/ragged MXFP4 and grouped PAIR1. Discovery accepts consolidated index when standard index is absent; resident expert bytes equal full arena plan minus trunk-only plan. Partial caches use per-layer [six column strides](pack-format.md#mistral-5-stq); misses read into shared storage; waves exceeding cache keep original token/rank shape with inactive ranks masked, summed in FP32 and normalized once. On G17, ragged batches switch to INT8 NAX at `>= 25` rows (override `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`) or `> 512` routed pairs.
 
 <a id="vision"></a>
-## Vision (`--vision`)
+## Vision (`--vision`, `--vision-dynamic`)
 
-- Streamed loads default vision **off** (logging cost `+X GB, -N slots/layer`; image requests return 400 naming `--vision`), **except** `dsv41`, `mistral5`, and `hy4flash` which declare `vision_on_streamed = true` and default vision **on** (`--no-vision` disables). Precedence: `--no-vision` > `--vision` / `vision: true` > default.
-- Tower weights are billed resident inside the ledger (`vision` term, `resolveStreamedVision`), shrinking the expert cache; budgets unable to hold the tower plus 2 slots/layer fail with `SsdBudgetBelowVision` (503).
-- Encode transient is not permanently reserved, but load admission proves `budget + planned_kv + largestImageEncodeBytes <= wired_limit` (`SsdBudgetExceedsWiredLimit`), and requests bill live via `towerFitFault`. `/props settings.vision` exposes `loaded`, `source`, tower, and encode bytes.
+- Streamed loads default vision **off** (logging cost `+X GB, -N slots/layer`; image requests return 400 naming `--vision`), **except** `dsv41`, `mistral5`, and `hy4flash` which declare `vision_on_streamed = true` and default vision **on** (`--no-vision` disables). Precedence: `--no-vision` > `--vision-dynamic` (implies vision on) / `--vision` > `model-settings.json` `vision` > `vision_dynamic` > arch default (`vision_dynamic_default = false`).
+- **Resident mode (default when vision is on)**: tower weights are billed resident inside the ledger (`vision` term, `resolveStreamedVision`), shrinking the expert cache; budgets unable to hold the tower plus 2 slots/layer fail with `SsdBudgetBelowVision` (503).
+- **Dynamic mode (`--vision-dynamic` / `vision_dynamic: true`)**: excludes the tower from resident weight bills (`0 B` GPU RAM at rest) across all 4 architectures (`qwen4`/`qwen4_exp`, `dsv41`, `mistral5`, `hy4flash`), in both full-resident and streamed loads. Cold loads precompile vision PSOs via a zero-byte dry phantom tower (`init_dry_tower_for_plan`) before `core.seal(true)` (`0` late PSO compiles on first image). Uncached images/videos stream vision shards from SSD into unpinned `WeightArena` slabs (`F_NOCACHE`, zero `mlock`), reserve `Line.vision_attach` (`B_attach`) once across active interleaved `EncodeRun` leases, and tear down deterministically (`mlx.engine.close()` → `tower.deinit()` → `commitResident()` → `trim()`) as soon as `active_leases == 0`. Repeat cached images (`VisionEmbCache` hit) perform `0` attaches; missing vision weights degrade cleanly to text-only via zero-I/O `arch_media.hasVisionWeights`. Under streaming, `solveMemoryBudgetForPackWith` enforces `effective_serving_floor = max(serving_floor, vision_transient_floor)` so freed tower RAM converts directly into extra expert cache slots whenever serving headroom already covers `B_attach`. Under TP2, `dsv41` and `mistral5` (`tp_vision_rank0_only = true`) attach only on Rank 0 (while keeping DeepSeek's 60 KB `layers.*.ffn.gate.bias_vl` resident on all ranks).
+- Encode transient is not permanently reserved, but load admission proves `budget + planned_kv + largestImageEncodeBytes <= wired_limit` (`SsdBudgetExceedsWiredLimit`), and requests bill live via `towerFitFault` (including `B_attach` when dynamic). `/props settings.vision` exposes `loaded`, `source`, `mode` (`off|resident|dynamic`), `dynamic`, `attached` (lock-free atomic), `tower_bytes`, `attach_bytes`, and `encode_bytes`.
 
-| Model | Tower billed | Largest image | Encode bill |
+| Model | Tower billed (resident / dynamic `B_attach`) | Largest image | Encode bill |
 |---|---|---|---|
-| `qwen4` | 597 MB (requantized; 898 MB BF16) | 1,003,520 px (3,920 patches) | 1.77 GB (Cooler D97 arena) |
-| `dsv41` | 501 MB (requantized; 0.97 GB BF16) | `max_tokens = 1024`, `ds = 3` (9,198) | `dsv41_vision.encodeScratchBytes` (D97) |
+| `qwen4` | 597 MB (requantized; 898 MB BF16) / ~639 MB (`~898 MB` BF16) | 1,003,520 px (3,920 patches) | 1.77 GB (Cooler D97 arena) |
+| `dsv41` | 501 MB (requantized; 0.97 GB BF16) / ~595 MB (`~970 MB` BF16) | `max_tokens = 1024`, `ds = 3` (9,198) | `dsv41_vision.encodeScratchBytes` (D97) |
 | `mistral5` | 3.34 GiB BF16 / 1.70 GiB FAST8 (Nano); 3.39 / 1.72 GiB (Flash) | 1540² cap (3,025 merged rows) | `arch/media.largestImageEncodeBytes` |
+| `hy4flash` | ~530 MB FAST8 / ~933 MB BF16 | `hy4_config.vision_max_pixels` | `hy4_media.scratchBytes` (D97) |
 
 <a id="budget"></a>
 ## Budget and admission (`src/billing/budget.zig`)

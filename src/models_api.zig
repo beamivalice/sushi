@@ -471,7 +471,10 @@ const ModelRowSnapshot = union(enum) {
             const has_vision = entry.vision_encoder != null or config.visionEnabled();
             const vision_dynamic = has_vision and config.vision_dynamic;
             const vision_mode: []const u8 = if (!has_vision) "off" else if (vision_dynamic) "dynamic" else "resident";
-            const vision_attached = if (entry.vision_encoder) |v| v.isAttached() else false;
+            const vision_attached = if (vision_dynamic)
+                (if (entry.vision_encoder) |v| v.isAttached() else false)
+            else
+                entry.vision_encoder != null;
             const vision_tower_bytes: u64 = if (has_vision and !vision_dynamic) config.expert_vision_tower_bytes else 0;
             const vision_attach_bytes: u64 = if (vision_dynamic)
                 (if (entry.vision_encoder) |v| @max(config.vision_attach_bytes, v.attachBytes()) else config.vision_attach_bytes)
@@ -1672,7 +1675,7 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
                 .source = mode_choice.sourceName(),
                 .mode = if (!loaded) "off" else if (dyn) "dynamic" else "resident",
                 .dynamic = dyn,
-                .attached = if (lm.vision_encoder) |v| v.isAttached() else false,
+                .attached = if (dyn) (if (lm.vision_encoder) |v| v.isAttached() else false) else loaded,
                 .tower_bytes = if (loaded and !dyn) config.expert_vision_tower_bytes else 0,
                 .attach_bytes = attach_b,
                 .encode_bytes = config.expert_vision_encode_bytes,
