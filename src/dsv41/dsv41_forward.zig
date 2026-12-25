@@ -1174,7 +1174,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
 
 /// Joins `advancePass` + `commitMain` across all non-verify passes of `extendRows` so the ~40 MB `ds.main_proj` and
 /// every stage `wkv` are read once instead of N times. Returns false to fall back to per-pass `advancePass`.
-fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
+pub fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
     const ds = &(m.dspark orelse return false);
     if (passes.len <= 1 or m.trace != null or ds.main_proj.stq == null) return false;
     const c = &m.cfg;
