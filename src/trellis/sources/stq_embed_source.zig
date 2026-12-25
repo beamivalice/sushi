@@ -28,21 +28,23 @@ pub const ROWS_SOURCE: [:0]const u8 =
     \\e[(size_t)t * uint(DIM) + i] = acc * (float(suh[i]) * float(svh[id]));
 ;
 
-/// Fused single-token Hadamard-128 (`rowFromId`): computes the row Hadamard along `o = 0..127` for the single column
-/// `col = id % 128` first, then the column Hadamard down `k = 0..127`, using `popcount` signs in registers (64× less
-/// work than `COLS_SOURCE` + `ROWS_SOURCE` and zero 64 KiB `had_table` host upload).
+/// Fused small-batch Hadamard-128 (`rowFromId` and `Gather.rows` for `ids.len <= 32`): computes the row Hadamard
+/// along `o = 0..127` for each token's column `col = id % 128` first, then the column Hadamard down `k = 0..127`,
+/// using `popcount` signs in registers (`row = threadgroup_position_in_grid.y`, 1 decoded 128-row block per token).
+/// `grid.y = 1` is the single-token `rowFromId` case. Eliminates `had_table` upload, `stq_embed_cols`, and permute.
 pub const ROW_FROM_ID_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const uint tid = thread_index_in_threadgroup;
     \\const uint ch = threadgroup_position_in_grid.x;
-    \\const uint id = uint(id_arr[0]);
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint id = uint(id_arr[row]);
     \\const uint col = id % 128u;
     \\constexpr float HSCALE = 0.08838834764831845f;
     \\threadgroup float tmp[128];
     \\{
     \\  const uint k = tid;
     \\  float acc = 0.0f;
-    \\  const device half *col_ptr = d + ch * 128u + k;
+    \\  const device half *col_ptr = d + (size_t)row * 128u * uint(DIM) + ch * 128u + k;
     \\  for (uint o = 0u; o < 128u; ++o) {
     \\    const float h = ((metal::popcount(o & col) & 1u) ? -HSCALE : HSCALE);
     \\    acc = acc + h * float(col_ptr[size_t(o) * uint(DIM)]);
@@ -58,6 +60,6 @@ pub const ROW_FROM_ID_SOURCE: [:0]const u8 =
     \\    acc = acc + h * tmp[k];
     \\  }
     \\  const uint i = ch * 128u + c;
-    \\  e[i] = acc * (float(suh[i]) * float(svh[id]));
+    \\  e[(size_t)row * uint(DIM) + i] = acc * (float(suh[i]) * float(svh[id]));
     \\}
 ;

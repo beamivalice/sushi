@@ -385,6 +385,27 @@ fn rewriteG2LrPartials(a: std.mem.Allocator, text: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, r4, 0);
 }
 
+const OLD_SG_SUM_SCALAR = "{ const threadgroup float *pg = p + g * PLANE; sum += float4(pg[0], pg[1], pg[2], pg[3]); }";
+const NEW_SG_SUM_VEC4 = "sum += *(const threadgroup float4 *)(p + g * PLANE);";
+const DOWN_G0_PARTIAL_UNALIGNED = "threadgroup float partial[4 * 16 * OTPT_CAP];";
+const DOWN_G0_PARTIAL_ALIGNED = "alignas(16) threadgroup float partial[4 * 16 * OTPT_CAP];";
+const DOWN_G0_PARTIAL_NSG = "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP];";
+const DOWN_G0_PARTIAL_NSG_SHRUNK = "alignas(16) threadgroup float part_s[4u * 16u * OTPT_CAP], part_l[SGS_CAP * 16u * OTPT_CAP];\nthreadgroup float *partial = uint(NSG) <= 4u ? part_s : part_l;";
+const DOWN_HALF4_TRAILING_BARRIER = " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);";
+const DOWN_HALF4_NO_BARRIER = " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}";
+
+/// Vectorizes `sgSumFloat4` threadgroup partial loads to aligned `float4` and drops the redundant
+/// trailing barrier after `half4` stores on `down_prepared` (`g0`/`g2`/`g4`) JIT sources.
+fn rewriteDownPreparedPartials(a: std.mem.Allocator, text: []const u8) ![:0]u8 {
+    const r = try replaceMatched(a, text, .{
+        .{ DOWN_G0_PARTIAL_UNALIGNED, DOWN_G0_PARTIAL_ALIGNED },
+        .{ OLD_SG_SUM_SCALAR, NEW_SG_SUM_VEC4 },
+        .{ DOWN_HALF4_TRAILING_BARRIER, DOWN_HALF4_NO_BARRIER },
+    });
+    defer a.free(r.text);
+    return a.dupeSentinel(u8, r.text, 0);
+}
+
 /// Metallib-folded variant of `residentBody`: uses `OT_STRIDE`/`OT_LO` function constants that
 /// default to 0 on TP1 so Metal PSO specialization eliminates the conditional with zero overhead.
 pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules) ![:0]u8 {
@@ -455,8 +476,11 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     const small = try replaceMatched(a, sel_down orelse if (decode) |d| d.text else patched, .{
         .{ "for (uint pj = 0u; pj < 2u; pj++) {", "#pragma clang loop unroll(full)\n    for (uint pj = 0u; pj < 2u; pj++) {" },
         .{ "alignas(16) threadgroup half prepared[7680];", "alignas(16) threadgroup half prep_s[1536], prep_l[7680];\nthreadgroup half *prepared = KSPAN <= 768u ? prep_s : prep_l;" },
+        .{ DOWN_G0_PARTIAL_UNALIGNED, DOWN_G0_PARTIAL_ALIGNED },
+        .{ DOWN_G0_PARTIAL_NSG, DOWN_G0_PARTIAL_NSG_SHRUNK },
         .{ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];", "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;" },
-        .{ " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}\n" ++ barrier, " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}" },
+        .{ OLD_SG_SUM_SCALAR, NEW_SG_SUM_VEC4 },
+        .{ DOWN_HALF4_TRAILING_BARRIER, DOWN_HALF4_NO_BARRIER },
     });
     defer a.free(small.text);
     if (small.hits == 0 and decode == null and sel_down == null) return patched;
@@ -570,7 +594,12 @@ pub fn mixedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const Rat
     }
     try out.appendSlice(alloc, "default: break;\n}\n");
     if (!down) try out.appendSlice(alloc, base[z + 1 ..]);
-    return out.toOwnedSliceSentinel(alloc, 0);
+    const raw_out = try out.toOwnedSliceSentinel(alloc, 0);
+    if (kind == .down_prepared) {
+        defer alloc.free(raw_out);
+        return rewriteDownPreparedPartials(alloc, raw_out);
+    }
+    return raw_out;
 }
 
 /// The fused mid with clamped SwiGLU after output scales: `limit > 0` caps gate pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
@@ -708,7 +737,9 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
         try out.appendSlice(alloc, "\n} break;\n");
     }
     try out.appendSlice(alloc, "default: break;\n}\n");
-    return out.toOwnedSliceSentinel(alloc, 0);
+    const raw_down = try out.toOwnedSliceSentinel(alloc, 0);
+    defer alloc.free(raw_down);
+    return rewriteDownPreparedPartials(alloc, raw_down);
 }
 
 pub fn mixedText(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, group: c_int, tile_major: bool, lowreg: bool) ![:0]u8 {
@@ -1509,7 +1540,9 @@ pub fn combineSource(alloc: std.mem.Allocator, planes: usize, chained: bool) ![:
     try out.appendSlice(alloc, "switch (g - uint(FIRST)) {\n");
     for (0..planes) |p| try out.print(alloc, "case {d}u: ((device half4 *)y)[at] = ((const device half4 *)p{d})[at]; break;\n", .{ p, p });
     try out.appendSlice(alloc, "default: break;\n}\n");
-    return out.toOwnedSliceSentinel(alloc, 0);
+    const raw_down = try out.toOwnedSliceSentinel(alloc, 0);
+    defer alloc.free(raw_down);
+    return rewriteDownPreparedPartials(alloc, raw_down);
 }
 
 /// Assigns `ptr` the plane `name{pg}`: the first plane, then one override per further group.
@@ -2735,11 +2768,33 @@ test "SELECT_G2, contiguous pair-partial layout, and prefill optimizations apply
     defer a.free(g2_folded);
     try std.testing.expect(std.mem.indexOf(u8, g2_folded, "part_s[4u * PLANE]") != null);
 
-    // JIT path: down_prepared g2 gets SELECT_G2.
+    // JIT + metallib path: down_prepared g0/g2 gets SELECT_G2 (g2), aligned float4 partial loads,
+    // half4 stores with no trailing barrier, and part_s/part_l TG shrink.
+    const dg0 = try mixedSourceNsg(a, .down_prepared, &down_classes, 0, true, true);
+    defer a.free(dg0);
+    try std.testing.expect(std.mem.indexOf(u8, dg0, NEW_SG_SUM_VEC4) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dg0, OLD_SG_SUM_SCALAR) == null);
+    try std.testing.expect(std.mem.indexOf(u8, dg0, DOWN_HALF4_TRAILING_BARRIER) == null);
+    const dg0_folded = try foldResidentBody(a, dg0, .mixed(.down_prepared, 0, false, true));
+    defer a.free(dg0_folded);
+    try std.testing.expect(std.mem.indexOf(u8, dg0_folded, "part_s[4u * 16u * OTPT_CAP]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dg0_folded, NEW_SG_SUM_VEC4) != null);
+
     const dg2 = try mixedGroupedSource(a, .down_prepared, &down_classes, 2, true, true, false);
     defer a.free(dg2);
     try std.testing.expect(std.mem.indexOf(u8, dg2, "const uint first_w = first >> 5u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, dg2, OLD_G2_SELECT_REG) == null);
+    try std.testing.expect(std.mem.indexOf(u8, dg2, NEW_SG_SUM_VEC4) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dg2, OLD_SG_SUM_SCALAR) == null);
+    const dg2_nsg = try mixedGroupedSourceNsg(a, .down_prepared, &down_classes, 2, true, true, false, true);
+    defer a.free(dg2_nsg);
+    const dg2_folded = try foldResidentBody(a, dg2_nsg, .mixed(.down_prepared, 2, false, true));
+    defer a.free(dg2_folded);
+    try std.testing.expect(std.mem.indexOf(u8, dg2_folded, "part_s[4u * PLANE]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dg2_folded, NEW_SG_SUM_VEC4) != null);
+    const dg2_folded2 = try foldResidentBody(a, dg2_folded, .mixed(.down_prepared, 2, true, false));
+    defer a.free(dg2_folded2);
+    try std.testing.expectEqualStrings(dg2_folded, dg2_folded2);
 
     // g4 must stay untouched by G2 selection rewrite.
     const g4 = try mixedGroupedSource(a, .pair_prepared, &classes, 4, true, true, false);

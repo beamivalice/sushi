@@ -1613,6 +1613,8 @@ pub const row = struct {
     ;
 
     pub const wide_source: [:0]const u8 =
+        \\using B4 = metal::vec<bfloat16_t, 4>;
+        \\using F4 = metal::vec<float, 4>;
         \\constexpr int TM = 4, TN = 4, BN = 8, SN = 32;
         \\constexpr int BLOCK_N = BN * SN * TN;
         \\constexpr int MAX_R = 16;
@@ -1626,51 +1628,90 @@ pub const row = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int tm = 0; tm < TM; tm++) result[r][tm] = 0.0f;
         \\}
-        \\float inter[TM][TN];
-        \\float v_coeff[TN];
         \\const int out_row = int(threadgroup_position_in_grid.x) * TM;
         \\const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
         \\int bn = (SN * int(sg) + int(lane)) * TN;
         \\const int n_iter = K / BLOCK_N;
         \\const int leftover = K - BLOCK_N * n_iter;
         \\for (int i = 0; i < n_iter; ++i) {
-        \\  int mat_offset = 0;
-        \\  #pragma clang loop unroll(full)
-        \\  for (int tm = 0; tm < TM; tm++) {
+        \\  if ((K & 3) == 0) {
+        \\    B4 mv[TM];
         \\    #pragma clang loop unroll(full)
-        \\    for (int tn = 0; tn < TN; tn++) inter[tm][tn] = static_cast<float>(mat[mat_offset + bn + tn]);
-        \\    mat_offset += K;
-        \\  }
-        \\  #pragma clang loop unroll(full)
-        \\  for (int r = 0; r < MAX_R; r++) {
-        \\    if (r >= R) break;
-        \\    const device float* xr = x + (size_t)r * (size_t)K;
+        \\    for (int tm = 0; tm < TM; tm++) {
+        \\      mv[tm] = *(const device B4*)(mat + (size_t)tm * (size_t)K + (size_t)bn);
+        \\    }
         \\    #pragma clang loop unroll(full)
-        \\    for (int tn = 0; tn < TN; tn++) v_coeff[tn] = xr[bn + tn];
+        \\    for (int r = 0; r < MAX_R; r++) {
+        \\      if (r >= R) break;
+        \\      const F4 cv = *(const device F4*)(x + (size_t)r * (size_t)K + (size_t)bn);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int tm = 0; tm < TM; tm++) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (int tn = 0; tn < TN; tn++) result[r][tm] += static_cast<float>(mv[tm][tn]) * cv[tn];
+        \\      }
+        \\    }
+        \\  } else {
+        \\    float inter[TM][TN];
+        \\    size_t mat_offset = 0;
         \\    #pragma clang loop unroll(full)
         \\    for (int tm = 0; tm < TM; tm++) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int tn = 0; tn < TN; tn++) result[r][tm] += inter[tm][tn] * v_coeff[tn];
+        \\      for (int tn = 0; tn < TN; tn++) inter[tm][tn] = static_cast<float>(mat[mat_offset + (size_t)bn + tn]);
+        \\      mat_offset += (size_t)K;
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < MAX_R; r++) {
+        \\      if (r >= R) break;
+        \\      const device float* xr = x + (size_t)r * (size_t)K;
+        \\      float v_coeff[TN];
+        \\      #pragma clang loop unroll(full)
+        \\      for (int tn = 0; tn < TN; tn++) v_coeff[tn] = xr[(size_t)bn + tn];
+        \\      #pragma clang loop unroll(full)
+        \\      for (int tm = 0; tm < TM; tm++) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (int tn = 0; tn < TN; tn++) result[r][tm] += inter[tm][tn] * v_coeff[tn];
+        \\      }
         \\    }
         \\  }
         \\  bn += BLOCK_N;
         \\}
         \\if (leftover > 0) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (int tm = 0; tm < TM; tm++) {
+        \\  if ((K & 3) == 0) {
+        \\    const bool in_bounds = bn < K;
+        \\    B4 mv[TM];
         \\    #pragma clang loop unroll(full)
-        \\    for (int tn = 0; tn < TN; tn++) inter[tm][tn] = bn + tn < K ? static_cast<float>(mat[tm * K + bn + tn]) : 0.0f;
-        \\  }
-        \\  #pragma clang loop unroll(full)
-        \\  for (int r = 0; r < MAX_R; r++) {
-        \\    if (r >= R) break;
-        \\    const device float* xr = x + (size_t)r * (size_t)K;
+        \\    for (int tm = 0; tm < TM; tm++) {
+        \\      mv[tm] = in_bounds ? *(const device B4*)(mat + (size_t)tm * (size_t)K + (size_t)bn) : B4(0);
+        \\    }
         \\    #pragma clang loop unroll(full)
-        \\    for (int tn = 0; tn < TN; tn++) v_coeff[tn] = bn + tn < K ? xr[bn + tn] : 0.0f;
+        \\    for (int r = 0; r < MAX_R; r++) {
+        \\      if (r >= R) break;
+        \\      const F4 cv = in_bounds ? *(const device F4*)(x + (size_t)r * (size_t)K + (size_t)bn) : F4(0.0f);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int tm = 0; tm < TM; tm++) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (int tn = 0; tn < TN; tn++) result[r][tm] += static_cast<float>(mv[tm][tn]) * cv[tn];
+        \\      }
+        \\    }
+        \\  } else {
+        \\    float inter[TM][TN];
         \\    #pragma clang loop unroll(full)
         \\    for (int tm = 0; tm < TM; tm++) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int tn = 0; tn < TN; tn++) result[r][tm] += inter[tm][tn] * v_coeff[tn];
+        \\      for (int tn = 0; tn < TN; tn++) inter[tm][tn] = bn + tn < K ? static_cast<float>(mat[(size_t)tm * (size_t)K + (size_t)bn + tn]) : 0.0f;
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < MAX_R; r++) {
+        \\      if (r >= R) break;
+        \\      const device float* xr = x + (size_t)r * (size_t)K;
+        \\      float v_coeff[TN];
+        \\      #pragma clang loop unroll(full)
+        \\      for (int tn = 0; tn < TN; tn++) v_coeff[tn] = bn + tn < K ? xr[(size_t)bn + tn] : 0.0f;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int tm = 0; tm < TM; tm++) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (int tn = 0; tn < TN; tn++) result[r][tm] += inter[tm][tn] * v_coeff[tn];
+        \\      }
         \\    }
         \\  }
         \\}
@@ -2283,265 +2324,139 @@ pub const absorb = struct {
     ;
 
     /// Wide-span absorbed query product `out[h, m, n] = Σ_k q[h, m, k] · float(kvb[h·ROWS + k, n])` on FP32
-    /// `simdgroup_float8x8` (BM=64, BN=64, BK=16, WM=2, WN=2): reads BF16 `kvb` directly (no f32 widening copy) and
-    /// strided f32 `q` directly (no slice copy), summing K in the exact 8-step `simdgroup_multiply_accumulate` order of
-    /// MLX's `steel_gemm_fused_nn_float32` so every output element matches byte-for-byte. Threadgroup memory stays at
-    /// 10.24 KB (<= 16 KB for 2+ TG/core occupancy), with double-buffered `Bs` (1 barrier / BK=16) and direct L1 `q`
-    /// loads on aligned tiles.
+    /// `simdgroup_float8x8` (BM=64, BN=64, WM=2, WN=2): direct-L1 coalesced `uint` (2 BF16 → float2) fragment loads
+    /// along contiguous `LAT` with 0 B threadgroup memory and 0 barriers, summing K in exact 8-wide ascending order.
     pub const q_sg_source: [:0]const u8 =
-        \\using B4 = metal::vec<bfloat16_t, 4>;
-        \\using F4 = metal::vec<float, 4>;
-        \\constexpr int BM = 64, BN = 64, BK = 16;
-        \\constexpr int A_STR = BK + 4;
-        \\constexpr int B_STR = BN + 4;
-        \\constexpr int BS_SZ = BK * B_STR;
-        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\constexpr int BM = 64, BN = 64;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint lane = thread_index_in_simdgroup;
         \\const int R = q_shape[1];
         \\const int h = int(threadgroup_position_in_grid.z);
         \\const int m0 = int(threadgroup_position_in_grid.y) * BM;
         \\const int n0 = int(threadgroup_position_in_grid.x) * BN;
         \\const int sg_m = int(sg) >> 1, sg_n = int(sg) & 1;
-        \\threadgroup float sm[2560];
+        \\const int fm = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+        \\const int fn = int(((lane >> 1) & 4u) | ((lane & 1u) << 1));
         \\simdgroup_float8x8 acc[4][4];
         \\#pragma clang loop unroll(full)
         \\for (int mi = 0; mi < 4; ++mi)
         \\  #pragma clang loop unroll(full)
         \\  for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        \\const int bk = int(tid) >> 3;
-        \\const int bn = (int(tid) & 7) * 8;
         \\const size_t qs0 = size_t(q_strides[0]), qs1 = size_t(q_strides[1]);
-        \\const device bfloat16_t* kvb_h = kvb + size_t(h) * size_t(ROWS) * size_t(LAT);
+        \\const device bfloat16_t* kvb_p = kvb + (size_t(h) * size_t(ROWS) + size_t(fm)) * size_t(LAT) + size_t(n0 + sg_n * 32 + fn);
         \\if (m0 + BM <= R && q_strides[2] == 1) {
         \\  const device float* q_sg = q + size_t(h) * qs0 + size_t(m0 + sg_m * 32) * qs1;
-        \\  {
-        \\    const device B4* bp = (const device B4*)(kvb_h + size_t(bk) * size_t(LAT) + size_t(n0 + bn));
-        \\    const B4 v0 = bp[0], v1 = bp[1];
-        \\    threadgroup F4* bdst = (threadgroup F4*)(sm + bk * B_STR + bn);
-        \\    bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\    bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\  }
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  int buf = 0;
-        \\  for (int k0 = 0; k0 < NOPE; k0 += BK, buf ^= 1) {
-        \\    threadgroup float* Bs_cur = sm + buf * BS_SZ;
-        \\    if (k0 + BK < NOPE) {
-        \\      const device B4* bp = (const device B4*)(kvb_h + size_t(k0 + BK + bk) * size_t(LAT) + size_t(n0 + bn));
-        \\      const B4 v0 = bp[0], v1 = bp[1];
-        \\      threadgroup F4* bdst = (threadgroup F4*)(sm + (buf ^ 1) * BS_SZ + bk * B_STR + bn);
-        \\      bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\      bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\    }
+        \\  for (int k0 = 0; k0 < NOPE; k0 += 8, kvb_p += 8 * LAT) {
+        \\    simdgroup_float8x8 a[4];
         \\    #pragma clang loop unroll(full)
-        \\    for (int kk = 0; kk < BK; kk += 8) {
-        \\      simdgroup_float8x8 a[4], b[4];
+        \\    for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], q_sg + size_t(mi * 8) * qs1 + size_t(k0), qs1);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int ni = 0; ni < 4; ++ni) {
+        \\      const uint w = *(const device uint*)(kvb_p + ni * 8);
+        \\      simdgroup_float8x8 b;
+        \\      b.thread_elements()[0] = as_type<float>((w & 0xffffu) << 16u);
+        \\      b.thread_elements()[1] = as_type<float>(w & 0xffff0000u);
         \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], q_sg + size_t(mi * 8) * qs1 + size_t(k0 + kk), qs1);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], Bs_cur + kk * B_STR + sg_n * 32 + ni * 8, B_STR);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
+        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b, acc[mi][ni]);
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  }
         \\  device float* dst = out + (size_t(h) * size_t(R) + size_t(m0 + sg_m * 32)) * size_t(LAT) + size_t(n0 + sg_n * 32);
         \\  #pragma clang loop unroll(full)
         \\  for (int mi = 0; mi < 4; ++mi)
         \\    #pragma clang loop unroll(full)
         \\    for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[mi][ni], dst + size_t(mi * 8) * size_t(LAT) + ni * 8, LAT);
-        \\} else {
-        \\  threadgroup float* As = sm;
-        \\  threadgroup float* Bs = sm + BM * A_STR;
-        \\  const int am = int(tid) >> 1;
-        \\  const int ak = (int(tid) & 1) * 8;
-        \\  const size_t q_row_base = size_t(h) * qs0 + size_t(m0 + am) * qs1;
+        \\} else if (m0 + sg_m * 32 < R) {
         \\  const size_t qs2 = size_t(q_strides[2]);
-        \\  const bool sg_active = (m0 + sg_m * 32) < R;
-        \\  const bool hi_active = (m0 + sg_m * 32 + 16) < R;
-        \\  for (int k0 = 0; k0 < NOPE; k0 += BK) {
-        \\    threadgroup F4* adst = (threadgroup F4*)(As + am * A_STR + ak);
-        \\    if (m0 + am < R) {
-        \\      if (qs2 == 1) {
-        \\        const device F4* qp4 = (const device F4*)(q + q_row_base + size_t(k0 + ak));
-        \\        adst[0] = qp4[0];
-        \\        adst[1] = qp4[1];
+        \\  const device float* q_sg = q + size_t(h) * qs0 + size_t(m0 + sg_m * 32) * qs1;
+        \\  const int rem_r = R - (m0 + sg_m * 32 + fm);
+        \\  for (int k0 = 0; k0 < NOPE; k0 += 8, kvb_p += 8 * LAT) {
+        \\    simdgroup_float8x8 a[4];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int mi = 0; mi < 4; ++mi) {
+        \\      if (mi * 8 < rem_r) {
+        \\        const device float* qp = q_sg + size_t(fm + mi * 8) * qs1;
+        \\        a[mi].thread_elements()[0] = qp[size_t(k0 + fn) * qs2];
+        \\        a[mi].thread_elements()[1] = qp[size_t(k0 + fn + 1) * qs2];
         \\      } else {
-        \\        const device float* qp = q + q_row_base;
-        \\        adst[0] = F4(qp[size_t(k0 + ak + 0) * qs2], qp[size_t(k0 + ak + 1) * qs2], qp[size_t(k0 + ak + 2) * qs2], qp[size_t(k0 + ak + 3) * qs2]);
-        \\        adst[1] = F4(qp[size_t(k0 + ak + 4) * qs2], qp[size_t(k0 + ak + 5) * qs2], qp[size_t(k0 + ak + 6) * qs2], qp[size_t(k0 + ak + 7) * qs2]);
+        \\        a[mi].thread_elements()[0] = 0.0f;
+        \\        a[mi].thread_elements()[1] = 0.0f;
         \\      }
-        \\    } else {
-        \\      adst[0] = F4(0.0f);
-        \\      adst[1] = F4(0.0f);
         \\    }
-        \\    const device B4* bp = (const device B4*)(kvb_h + size_t(k0 + bk) * size_t(LAT) + size_t(n0 + bn));
-        \\    const B4 v0 = bp[0], v1 = bp[1];
-        \\    threadgroup F4* bdst = (threadgroup F4*)(Bs + bk * B_STR + bn);
-        \\    bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\    bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    if (sg_active) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (int ni = 0; ni < 4; ++ni) {
+        \\      const uint w = *(const device uint*)(kvb_p + ni * 8);
+        \\      simdgroup_float8x8 b;
+        \\      b.thread_elements()[0] = as_type<float>((w & 0xffffu) << 16u);
+        \\      b.thread_elements()[1] = as_type<float>(w & 0xffff0000u);
         \\      #pragma clang loop unroll(full)
-        \\      for (int kk = 0; kk < BK; kk += 8) {
-        \\        simdgroup_float8x8 a[4], b[4];
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], Bs + kk * B_STR + sg_n * 32 + ni * 8, B_STR);
-        \\        #pragma clang loop unroll(full)
-        \\        for (int mi = 0; mi < 2; ++mi) simdgroup_load(a[mi], As + (sg_m * 32 + mi * 8) * A_STR + kk, A_STR);
-        \\        #pragma clang loop unroll(full)
-        \\        for (int mi = 0; mi < 2; ++mi)
-        \\          #pragma clang loop unroll(full)
-        \\          for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
-        \\        if (hi_active) {
-        \\          #pragma clang loop unroll(full)
-        \\          for (int mi = 2; mi < 4; ++mi) simdgroup_load(a[mi], As + (sg_m * 32 + mi * 8) * A_STR + kk, A_STR);
-        \\          #pragma clang loop unroll(full)
-        \\          for (int mi = 2; mi < 4; ++mi)
-        \\            #pragma clang loop unroll(full)
-        \\            for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
-        \\        }
-        \\      }
+        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b, acc[mi][ni]);
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  }
-        \\  const int c4 = (int(tid) & 15) * 4;
-        \\  for (int half_m = 0; half_m < 2; ++half_m) {
-        \\    if (m0 + half_m * 32 >= R) break;
-        \\    if (sg_m == half_m) {
+        \\  #pragma clang loop unroll(full)
+        \\  for (int mi = 0; mi < 4; ++mi) {
+        \\    if (mi * 8 < rem_r) {
+        \\      const int mr = m0 + sg_m * 32 + fm + mi * 8;
+        \\      device float* dst = out + (size_t(h) * size_t(R) + size_t(mr)) * size_t(LAT) + size_t(n0 + sg_n * 32 + fn);
         \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[mi][ni], sm + (mi * 8) * BN + sg_n * 32 + ni * 8, BN);
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    for (int r = int(tid) >> 4; r < 32; r += 8) {
-        \\      const int mr = m0 + half_m * 32 + r;
-        \\      if (mr < R) {
-        \\        device F4* dst = (device F4*)(out + (size_t(h) * size_t(R) + size_t(mr)) * size_t(LAT) + size_t(n0 + c4));
-        \\        *dst = *(const threadgroup F4*)(sm + r * BN + c4);
+        \\      for (int ni = 0; ni < 4; ++ni) {
+        \\        *(device float2*)(dst + ni * 8) = float2(acc[mi][ni].thread_elements()[0], acc[mi][ni].thread_elements()[1]);
         \\      }
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  }
         \\}
     ;
 
-    /// Shared `u_lat @ W_v^T` FP32 `simdgroup_float8x8` core (BM=64, BN=64, BK=16, WM=2, WN=2): stages BF16 `kvb`
-    /// non-transposed via coalesced `F4` stores into `Bs[BN][BK+4]` and uses hardware `simdgroup_load(..., true)`
-    /// transpose. Keeps threadgroup memory at 10.24 KB (<= 16 KB) with double-buffered `Bs` (1 barrier / BK=16) and
-    /// direct L1 `u` loads on aligned tiles.
+    /// Shared `u_lat @ W_v^T` FP32 `simdgroup_float8x8` core (BM=64, BN=64, WM=2, WN=2): direct-L1 BF16→F32 fragment
+    /// loads along contiguous `LAT` with 0 B threadgroup memory and 0 barriers, preserving exact 8-wide ascending K order.
     const v_sg_core: [:0]const u8 =
-        \\using B4 = metal::vec<bfloat16_t, 4>;
-        \\using F4 = metal::vec<float, 4>;
-        \\constexpr int BM = 64, BN = 64, BK = 16;
-        \\constexpr int A_STR = BK + 4;
-        \\constexpr int B_STR = BK + 4;
-        \\constexpr int BS_SZ = BN * B_STR;
-        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\constexpr int BM = 64, BN = 64;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint lane = thread_index_in_simdgroup;
         \\const int R = u_shape[1];
         \\const int h = int(threadgroup_position_in_grid.z);
         \\const int m0 = int(threadgroup_position_in_grid.y) * BM;
         \\const int n0 = int(threadgroup_position_in_grid.x) * BN;
         \\const int sg_m = int(sg) >> 1, sg_n = int(sg) & 1;
-        \\threadgroup float sm[2 * BS_SZ];
+        \\const int fm = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+        \\const int fn = int(((lane >> 1) & 4u) | ((lane & 1u) << 1));
         \\simdgroup_float8x8 acc[4][4];
         \\#pragma clang loop unroll(full)
         \\for (int mi = 0; mi < 4; ++mi)
         \\  #pragma clang loop unroll(full)
         \\  for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        \\const int bn = int(tid) >> 1;
-        \\const int bk = (int(tid) & 1) * 8;
-        \\const size_t us0 = size_t(u_strides[0]), us1 = size_t(u_strides[1]);
-        \\const device bfloat16_t* wv_row = kvb + (size_t(h) * size_t(ROWS) + size_t(NOPE) + size_t(n0 + bn)) * size_t(LAT);
-        \\if (m0 + BM <= R && u_strides[2] == 1) {
-        \\  const device float* u_sg = u + size_t(h) * us0 + size_t(m0 + sg_m * 32) * us1;
-        \\  {
-        \\    const device B4* bp = (const device B4*)(wv_row + size_t(bk));
-        \\    const B4 v0 = bp[0], v1 = bp[1];
-        \\    threadgroup F4* bdst = (threadgroup F4*)(sm + bn * B_STR + bk);
-        \\    bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\    bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\  }
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  int buf = 0;
-        \\  for (int k0 = 0; k0 < LAT; k0 += BK, buf ^= 1) {
-        \\    threadgroup float* Bs_cur = sm + buf * BS_SZ;
-        \\    if (k0 + BK < LAT) {
-        \\      const device B4* bp = (const device B4*)(wv_row + size_t(k0 + BK + bk));
-        \\      const B4 v0 = bp[0], v1 = bp[1];
-        \\      threadgroup F4* bdst = (threadgroup F4*)(sm + (buf ^ 1) * BS_SZ + bn * B_STR + bk);
-        \\      bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\      bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\    }
-        \\    #pragma clang loop unroll(full)
-        \\    for (int kk = 0; kk < BK; kk += 8) {
-        \\      simdgroup_float8x8 a[4], b[4];
+        \\const size_t us0 = size_t(u_strides[0]), us1 = size_t(u_strides[1]), us2 = size_t(u_strides[2]);
+        \\const device bfloat16_t* wv_p = kvb + (size_t(h) * size_t(ROWS) + size_t(NOPE) + size_t(n0 + sg_n * 32 + fn)) * size_t(LAT) + size_t(fm);
+        \\const device float* u_sg = u + size_t(h) * us0 + size_t(m0 + sg_m * 32) * us1;
+        \\const bool fast = (m0 + BM <= R && us2 == 1);
+        \\const int rem_r = R - (m0 + sg_m * 32 + fm);
+        \\if (m0 + sg_m * 32 < R) {
+        \\  for (int k0 = 0; k0 < LAT; k0 += 8, wv_p += 8) {
+        \\    simdgroup_float8x8 a[4];
+        \\    if (fast) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], u_sg + size_t(mi * 8) * us1 + size_t(k0 + kk), us1);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], Bs_cur + (sg_n * 32 + ni * 8) * B_STR + kk, B_STR, ulong2(0, 0), true);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  }
-        \\} else {
-        \\  threadgroup float* As = sm;
-        \\  threadgroup float* Bs = sm + BM * A_STR;
-        \\  const int am = bn;
-        \\  const int ak = bk;
-        \\  const size_t u_row_base = size_t(h) * us0 + size_t(m0 + am) * us1;
-        \\  const size_t us2 = size_t(u_strides[2]);
-        \\  const bool sg_active = (m0 + sg_m * 32) < R;
-        \\  const bool hi_active = (m0 + sg_m * 32 + 16) < R;
-        \\  for (int k0 = 0; k0 < LAT; k0 += BK) {
-        \\    threadgroup F4* adst = (threadgroup F4*)(As + am * A_STR + ak);
-        \\    if (m0 + am < R) {
-        \\      if (us2 == 1) {
-        \\        const device F4* up4 = (const device F4*)(u + u_row_base + size_t(k0 + ak));
-        \\        adst[0] = up4[0];
-        \\        adst[1] = up4[1];
-        \\      } else {
-        \\        const device float* up = u + u_row_base;
-        \\        adst[0] = F4(up[size_t(k0 + ak + 0) * us2], up[size_t(k0 + ak + 1) * us2], up[size_t(k0 + ak + 2) * us2], up[size_t(k0 + ak + 3) * us2]);
-        \\        adst[1] = F4(up[size_t(k0 + ak + 4) * us2], up[size_t(k0 + ak + 5) * us2], up[size_t(k0 + ak + 6) * us2], up[size_t(k0 + ak + 7) * us2]);
-        \\      }
+        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], u_sg + size_t(mi * 8) * us1 + size_t(k0), us1);
         \\    } else {
-        \\      adst[0] = F4(0.0f);
-        \\      adst[1] = F4(0.0f);
-        \\    }
-        \\    const device B4* bp = (const device B4*)(wv_row + size_t(k0 + bk));
-        \\    const B4 v0 = bp[0], v1 = bp[1];
-        \\    threadgroup F4* bdst = (threadgroup F4*)(Bs + bn * B_STR + bk);
-        \\    bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\    bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    if (sg_active) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int kk = 0; kk < BK; kk += 8) {
-        \\        simdgroup_float8x8 a[4], b[4];
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], Bs + (sg_n * 32 + ni * 8) * B_STR + kk, B_STR, ulong2(0, 0), true);
-        \\        #pragma clang loop unroll(full)
-        \\        for (int mi = 0; mi < 2; ++mi) simdgroup_load(a[mi], As + (sg_m * 32 + mi * 8) * A_STR + kk, A_STR);
-        \\        #pragma clang loop unroll(full)
-        \\        for (int mi = 0; mi < 2; ++mi)
-        \\          #pragma clang loop unroll(full)
-        \\          for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
-        \\        if (hi_active) {
-        \\          #pragma clang loop unroll(full)
-        \\          for (int mi = 2; mi < 4; ++mi) simdgroup_load(a[mi], As + (sg_m * 32 + mi * 8) * A_STR + kk, A_STR);
-        \\          #pragma clang loop unroll(full)
-        \\          for (int mi = 2; mi < 4; ++mi)
-        \\            #pragma clang loop unroll(full)
-        \\            for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
+        \\      for (int mi = 0; mi < 4; ++mi) {
+        \\        if (mi * 8 < rem_r) {
+        \\          const device float* up = u_sg + size_t(fm + mi * 8) * us1;
+        \\          a[mi].thread_elements()[0] = up[size_t(k0 + fn) * us2];
+        \\          a[mi].thread_elements()[1] = up[size_t(k0 + fn + 1) * us2];
+        \\        } else {
+        \\          a[mi].thread_elements()[0] = 0.0f;
+        \\          a[mi].thread_elements()[1] = 0.0f;
         \\        }
         \\      }
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int ni = 0; ni < 4; ++ni) {
+        \\      const device bfloat16_t* wp = wv_p + size_t(ni * 8) * size_t(LAT);
+        \\      simdgroup_float8x8 b;
+        \\      b.thread_elements()[0] = float(wp[0]);
+        \\      b.thread_elements()[1] = float(wp[LAT]);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b, acc[mi][ni]);
+        \\    }
         \\  }
         \\}
     ;
@@ -2553,32 +2468,24 @@ pub const absorb = struct {
         \\  for (int mi = 0; mi < 4; ++mi)
         \\    #pragma clang loop unroll(full)
         \\    for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[mi][ni], dst + size_t(mi * 8) * size_t(VDIM) + ni * 8, VDIM);
-        \\} else {
-        \\  const int c4 = (int(tid) & 15) * 4;
-        \\  for (int half_m = 0; half_m < 2; ++half_m) {
-        \\    if (m0 + half_m * 32 >= R) break;
-        \\    if (sg_m == half_m) {
+        \\} else if (m0 + sg_m * 32 < R) {
+        \\  #pragma clang loop unroll(full)
+        \\  for (int mi = 0; mi < 4; ++mi) {
+        \\    if (mi * 8 < rem_r) {
+        \\      const int mr = m0 + sg_m * 32 + fm + mi * 8;
+        \\      device float* dst = out + (size_t(h) * size_t(R) + size_t(mr)) * size_t(VDIM) + size_t(n0 + sg_n * 32 + fn);
         \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[mi][ni], sm + (mi * 8) * BN + sg_n * 32 + ni * 8, BN);
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    for (int r = int(tid) >> 4; r < 32; r += 8) {
-        \\      const int mr = m0 + half_m * 32 + r;
-        \\      if (mr < R) {
-        \\        device F4* dst = (device F4*)(out + (size_t(h) * size_t(R) + size_t(mr)) * size_t(VDIM) + size_t(n0 + c4));
-        \\        *dst = *(const threadgroup F4*)(sm + r * BN + c4);
+        \\      for (int ni = 0; ni < 4; ++ni) {
+        \\        *(device float2*)(dst + ni * 8) = float2(acc[mi][ni].thread_elements()[0], acc[mi][ni].thread_elements()[1]);
         \\      }
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  }
         \\}
     ;
 
     /// Fused wide-span `u_lat @ W_v^T` + `hy4_sigmoid(gate)` written directly row-major to `out[row0 + m, h·VDIM + n]`
-    /// as `OT` (bf16 or f32): eliminates both the `[H, R, VDIM]` f32 buffer and the `hy4_chain.gated`/`gatedInto` launch.
-    const v_sg_gated_header: [:0]const u8 = "#pragma clang fp contract(off)\n" ++
+    /// as `OT` (bf16 or f32): 0 B threadgroup memory, 0 barriers, direct lane epilogue.
+    const v_sg_gated_header: [:0]const u8 =
         \\#ifdef SUSHI_METALLIB
         \\#define HY4A_GRD(idx) sushi_fc_ld(gate, (idx), TG_DT)
         \\#define HY4A_GWR(idx, val) sushi_fc_st(out, (idx), (val), OT_DT)
@@ -2589,219 +2496,159 @@ pub const absorb = struct {
     ;
 
     pub const v_sg_gated_source: [:0]const u8 = v_sg_gated_header ++ "\n" ++ v_sg_core ++ "\n" ++
-        \\const int c4 = (int(tid) & 15) * 4;
-        \\const int base_row = row0[0];
-        \\const size_t hv = size_t(HEADS) * size_t(VDIM);
-        \\const size_t gcol = size_t(h) * size_t(VDIM) + size_t(n0 + c4);
-        \\const size_t gs0 = size_t(gate_strides[0]), gs1 = size_t(gate_strides[1]);
-        \\for (int half_m = 0; half_m < 2; ++half_m) {
-        \\  if (m0 + half_m * 32 >= R) break;
-        \\  if (sg_m == half_m) {
+        \\{
+        \\  #pragma clang fp contract(off)
+        \\  if (m0 + sg_m * 32 < R) {
+        \\    const int base_row = row0[0];
+        \\    const size_t hv = size_t(HEADS) * size_t(VDIM);
+        \\    const size_t col0 = size_t(h) * size_t(VDIM) + size_t(n0 + sg_n * 32 + fn);
+        \\    const size_t gs0 = size_t(gate_strides[0]), gs1 = size_t(gate_strides[1]);
         \\    #pragma clang loop unroll(full)
-        \\    for (int mi = 0; mi < 4; ++mi)
-        \\      #pragma clang loop unroll(full)
-        \\      for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[mi][ni], sm + (mi * 8) * BN + sg_n * 32 + ni * 8, BN);
-        \\  }
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  for (int r = int(tid) >> 4; r < 32; r += 8) {
-        \\    const int mr = m0 + half_m * 32 + r;
-        \\    if (mr < R) {
-        \\      const size_t g_off = size_t(mr) * gs0 + gcol * gs1;
-        \\      const size_t out_off = size_t(base_row + mr) * hv + gcol;
-        \\      #pragma clang loop unroll(full)
-        \\      for (int e = 0; e < 4; ++e) {
-        \\        const float uv = sm[r * BN + c4 + e];
-        \\        const float gv = HY4A_GRD(g_off + size_t(e) * gs1);
-        \\        HY4A_GWR(out_off + e, uv * hy4_sigmoid(gv));
+        \\    for (int mi = 0; mi < 4; ++mi) {
+        \\      if (mi * 8 < rem_r) {
+        \\        const int mr = m0 + sg_m * 32 + fm + mi * 8;
+        \\        const size_t g_row = size_t(mr) * gs0;
+        \\        const size_t o_row = size_t(base_row + mr) * hv;
+        \\        #pragma clang loop unroll(full)
+        \\        for (int ni = 0; ni < 4; ++ni) {
+        \\          const size_t c = col0 + size_t(ni * 8);
+        \\          const size_t g_off = g_row + c * gs1;
+        \\          const size_t o_off = o_row + c;
+        \\          HY4A_GWR(o_off, acc[mi][ni].thread_elements()[0] * hy4_sigmoid(HY4A_GRD(g_off)));
+        \\          HY4A_GWR(o_off + 1, acc[mi][ni].thread_elements()[1] * hy4_sigmoid(HY4A_GRD(g_off + gs1)));
+        \\        }
         \\      }
         \\    }
         \\  }
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\}
         \\#undef HY4A_GRD
         \\#undef HY4A_GWR
     ;
 
     /// Fused wide-span `u_lat @ W_v^T` + `hy4_sigmoid(gate)` + bf16 round + `suh` Hadamard-128 written directly into
-    /// `out[row0 + m, h·VDIM + n]` as `half` (BM=64, BN=128, BK=16, WM=2, WN=4, 256 threads): double-buffered `Bs`
-    /// (1 barrier / BK=16, 20 KB threadgroup memory) with register-prefetched BF16 loads, halving TG count and `kvb`
-    /// traffic vs BM=32, and a 2-pass 32×128 (16 KB) parallel 8-SG Hadamard-128 epilogue.
+    /// `out[row0 + m, h·VDIM + n]` as `half` (BM=64, BN=128, WM=2, WN=4, 256 threads): direct-L1 BF16→F32 fragment
+    /// loads with 0 K-loop barriers and an 8 KiB (16×128) 4-pass parallel 8-SG Hadamard-128 epilogue (2+ TG/core).
     pub const v_sg_prepared_into_source: [:0]const u8 =
-        \\#pragma clang fp contract(off)
         \\#ifdef SUSHI_METALLIB
         \\#define HY4P_GRD(idx) sushi_fc_ld(gate, (idx), TG_DT)
         \\#else
         \\#define HY4P_GRD(idx) float(gate[(idx)])
         \\#endif
-        \\using B4 = metal::vec<bfloat16_t, 4>;
-        \\using F4 = metal::vec<float, 4>;
-        \\constexpr int BM = 64, BN = 128, BK = 16;
-        \\constexpr int A_STR = BK + 4;
-        \\constexpr int B_STR = BK + 4;
-        \\constexpr int BS_SZ = BN * B_STR;
-        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\constexpr int BM = 64, BN = 128;
+        \\const uint sg = simdgroup_index_in_threadgroup;
         \\const ushort lane = thread_index_in_simdgroup;
         \\const int R = u_shape[1];
         \\const int h = int(threadgroup_position_in_grid.z);
         \\const int m0 = int(threadgroup_position_in_grid.y) * BM;
         \\const int n0 = int(threadgroup_position_in_grid.x) * BN;
         \\const int sg_m = int(sg) >> 2, sg_n = int(sg) & 3;
-        \\threadgroup float sm[2 * BS_SZ];
+        \\const int fm = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+        \\const int fn = int(((lane >> 1) & 4u) | ((lane & 1u) << 1));
+        \\threadgroup float sm[16 * BN];
         \\simdgroup_float8x8 acc[4][4];
         \\#pragma clang loop unroll(full)
         \\for (int mi = 0; mi < 4; ++mi)
         \\  #pragma clang loop unroll(full)
         \\  for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        \\const int bn = int(tid) >> 1;
-        \\const int bk = (int(tid) & 1) * 8;
-        \\const size_t us0 = size_t(u_strides[0]), us1 = size_t(u_strides[1]);
-        \\const device bfloat16_t* wv_row = kvb + (size_t(h) * size_t(ROWS) + size_t(NOPE) + size_t(n0 + bn)) * size_t(LAT);
-        \\if (m0 + BM <= R && u_strides[2] == 1) {
-        \\  const device float* u_sg = u + size_t(h) * us0 + size_t(m0 + sg_m * 32) * us1;
-        \\  {
-        \\    const device B4* bp = (const device B4*)(wv_row + size_t(bk));
-        \\    const B4 v0 = bp[0], v1 = bp[1];
-        \\    threadgroup F4* bdst = (threadgroup F4*)(sm + bn * B_STR + bk);
-        \\    bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\    bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\  }
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  int buf = 0;
-        \\  for (int k0 = 0; k0 < LAT; k0 += BK, buf ^= 1) {
-        \\    threadgroup float* Bs_cur = sm + buf * BS_SZ;
-        \\    B4 nv0 = B4(0), nv1 = B4(0);
-        \\    if (k0 + BK < LAT) {
-        \\      const device B4* bp = (const device B4*)(wv_row + size_t(k0 + BK + bk));
-        \\      nv0 = bp[0];
-        \\      nv1 = bp[1];
-        \\    }
-        \\    #pragma clang loop unroll(full)
-        \\    for (int kk = 0; kk < BK; kk += 8) {
-        \\      simdgroup_float8x8 a[4], b[4];
+        \\const size_t us0 = size_t(u_strides[0]), us1 = size_t(u_strides[1]), us2 = size_t(u_strides[2]);
+        \\const device bfloat16_t* wv_p = kvb + (size_t(h) * size_t(ROWS) + size_t(NOPE) + size_t(n0 + sg_n * 32 + fn)) * size_t(LAT) + size_t(fm);
+        \\const device float* u_sg = u + size_t(h) * us0 + size_t(m0 + sg_m * 32) * us1;
+        \\const bool fast = (m0 + BM <= R && us2 == 1);
+        \\const int rem_r = R - (m0 + sg_m * 32 + fm);
+        \\if (m0 + sg_m * 32 < R) {
+        \\  for (int k0 = 0; k0 < LAT; k0 += 8, wv_p += 8) {
+        \\    simdgroup_float8x8 a[4];
+        \\    if (fast) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], u_sg + size_t(mi * 8) * us1 + size_t(k0 + kk), us1);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], Bs_cur + (sg_n * 32 + ni * 8) * B_STR + kk, B_STR, ulong2(0, 0), true);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
-        \\    }
-        \\    if (k0 + BK < LAT) {
-        \\      threadgroup F4* bdst = (threadgroup F4*)(sm + (buf ^ 1) * BS_SZ + bn * B_STR + bk);
-        \\      bdst[0] = F4(float(nv0[0]), float(nv0[1]), float(nv0[2]), float(nv0[3]));
-        \\      bdst[1] = F4(float(nv1[0]), float(nv1[1]), float(nv1[2]), float(nv1[3]));
-        \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    }
-        \\  }
-        \\} else {
-        \\  threadgroup float* As = sm;
-        \\  threadgroup float* Bs = sm + BM * A_STR;
-        \\  const int am = int(tid) >> 2;
-        \\  const int ak = (int(tid) & 3) * 4;
-        \\  const size_t u_row_base = size_t(h) * us0 + size_t(m0 + am) * us1;
-        \\  const size_t us2 = size_t(u_strides[2]);
-        \\  const bool sg_active = (m0 + sg_m * 32) < R;
-        \\  const bool hi_active = (m0 + sg_m * 32 + 16) < R;
-        \\  for (int k0 = 0; k0 < LAT; k0 += BK) {
-        \\    threadgroup F4* adst = (threadgroup F4*)(As + am * A_STR + ak);
-        \\    if (m0 + am < R) {
-        \\      if (us2 == 1) {
-        \\        *adst = *(const device F4*)(u + u_row_base + size_t(k0 + ak));
-        \\      } else {
-        \\        const device float* up = u + u_row_base;
-        \\        *adst = F4(up[size_t(k0 + ak + 0) * us2], up[size_t(k0 + ak + 1) * us2], up[size_t(k0 + ak + 2) * us2], up[size_t(k0 + ak + 3) * us2]);
-        \\      }
+        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], u_sg + size_t(mi * 8) * us1 + size_t(k0), us1);
         \\    } else {
-        \\      *adst = F4(0.0f);
-        \\    }
-        \\    const device B4* bp = (const device B4*)(wv_row + size_t(k0 + bk));
-        \\    const B4 v0 = bp[0], v1 = bp[1];
-        \\    threadgroup F4* bdst = (threadgroup F4*)(Bs + bn * B_STR + bk);
-        \\    bdst[0] = F4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        \\    bdst[1] = F4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    if (sg_active) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int kk = 0; kk < BK; kk += 8) {
-        \\        simdgroup_float8x8 a[4], b[4];
-        \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], Bs + (sg_n * 32 + ni * 8) * B_STR + kk, B_STR, ulong2(0, 0), true);
-        \\        #pragma clang loop unroll(full)
-        \\        for (int mi = 0; mi < 2; ++mi) simdgroup_load(a[mi], As + (sg_m * 32 + mi * 8) * A_STR + kk, A_STR);
-        \\        #pragma clang loop unroll(full)
-        \\        for (int mi = 0; mi < 2; ++mi)
-        \\          #pragma clang loop unroll(full)
-        \\          for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
-        \\        if (hi_active) {
-        \\          #pragma clang loop unroll(full)
-        \\          for (int mi = 2; mi < 4; ++mi) simdgroup_load(a[mi], As + (sg_m * 32 + mi * 8) * A_STR + kk, A_STR);
-        \\          #pragma clang loop unroll(full)
-        \\          for (int mi = 2; mi < 4; ++mi)
-        \\            #pragma clang loop unroll(full)
-        \\            for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
+        \\      for (int mi = 0; mi < 4; ++mi) {
+        \\        if (mi * 8 < rem_r) {
+        \\          const device float* up = u_sg + size_t(fm + mi * 8) * us1;
+        \\          a[mi].thread_elements()[0] = up[size_t(k0 + fn) * us2];
+        \\          a[mi].thread_elements()[1] = up[size_t(k0 + fn + 1) * us2];
+        \\        } else {
+        \\          a[mi].thread_elements()[0] = 0.0f;
+        \\          a[mi].thread_elements()[1] = 0.0f;
         \\        }
         \\      }
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int ni = 0; ni < 4; ++ni) {
+        \\      const device bfloat16_t* wp = wv_p + size_t(ni * 8) * size_t(LAT);
+        \\      simdgroup_float8x8 b;
+        \\      b.thread_elements()[0] = float(wp[0]);
+        \\      b.thread_elements()[1] = float(wp[LAT]);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int mi = 0; mi < 4; ++mi) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b, acc[mi][ni]);
+        \\    }
         \\  }
         \\}
-        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\const int base_row = row0[0];
-        \\const size_t hv = size_t(HEADS) * size_t(VDIM);
-        \\const size_t base_col = size_t(h) * size_t(VDIM) + size_t(n0);
-        \\const size_t gs0 = size_t(gate_strides[0]), gs1 = size_t(gate_strides[1]);
-        \\const float s_0 = float(suh[base_col + lane]);
-        \\const float s_1 = float(suh[base_col + lane + 32u]);
-        \\const float s_2 = float(suh[base_col + lane + 64u]);
-        \\const float s_3 = float(suh[base_col + lane + 96u]);
-        \\const float sc = 0.08838834764831845f;
-        \\#pragma clang loop unroll(full)
-        \\for (int half_m = 0; half_m < 2; ++half_m) {
-        \\  if (m0 + half_m * 32 < R) {
-        \\    if (sg_m == half_m) {
-        \\      #pragma clang loop unroll(full)
-        \\      for (int mi = 0; mi < 4; ++mi)
+        \\{
+        \\  #pragma clang fp contract(off)
+        \\  const int base_row = row0[0];
+        \\  const size_t hv = size_t(HEADS) * size_t(VDIM);
+        \\  const size_t base_col = size_t(h) * size_t(VDIM) + size_t(n0);
+        \\  const size_t gs0 = size_t(gate_strides[0]), gs1 = size_t(gate_strides[1]);
+        \\  const float s_0 = float(suh[base_col + lane]);
+        \\  const float s_1 = float(suh[base_col + lane + 32u]);
+        \\  const float s_2 = float(suh[base_col + lane + 64u]);
+        \\  const float s_3 = float(suh[base_col + lane + 96u]);
+        \\  const float sc = 0.08838834764831845f;
+        \\  #pragma clang loop unroll(full)
+        \\  for (int pass = 0; pass < 4; ++pass) {
+        \\    const int half_m = pass >> 1;
+        \\    const int q_m = pass & 1;
+        \\    const int pass_m0 = m0 + pass * 16;
+        \\    if (pass_m0 < R) {
+        \\      if (sg_m == half_m) {
         \\        #pragma clang loop unroll(full)
-        \\        for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[mi][ni], sm + (mi * 8) * BN + sg_n * 32 + ni * 8, BN);
-        \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    for (int ri = 0; ri < 4; ++ri) {
-        \\      const int r = int(sg) * 4 + ri;
-        \\      const int mr = m0 + half_m * 32 + r;
-        \\      if (mr >= R) break;
-        \\      const size_t g_row = size_t(mr) * gs0;
-        \\      const float g0 = HY4P_GRD(g_row + (base_col + lane) * gs1);
-        \\      const float g1 = HY4P_GRD(g_row + (base_col + lane + 32u) * gs1);
-        \\      const float g2 = HY4P_GRD(g_row + (base_col + lane + 64u) * gs1);
-        \\      const float g3 = HY4P_GRD(g_row + (base_col + lane + 96u) * gs1);
-        \\      float4 v = float4(
-        \\        float(bfloat16_t(sm[r * BN + lane] * hy4_sigmoid(g0))) * s_0,
-        \\        float(bfloat16_t(sm[r * BN + lane + 32u] * hy4_sigmoid(g1))) * s_1,
-        \\        float(bfloat16_t(sm[r * BN + lane + 64u] * hy4_sigmoid(g2))) * s_2,
-        \\        float(bfloat16_t(sm[r * BN + lane + 96u] * hy4_sigmoid(g3))) * s_3);
-        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\        const float p0 = simd_shuffle_xor(v.x, bit);
-        \\        const float p1 = simd_shuffle_xor(v.y, bit);
-        \\        const float p2 = simd_shuffle_xor(v.z, bit);
-        \\        const float p3 = simd_shuffle_xor(v.w, bit);
-        \\        const bool lower = (lane & bit) == 0u;
-        \\        v.x = lower ? v.x + p0 : p0 - v.x;
-        \\        v.y = lower ? v.y + p1 : p1 - v.y;
-        \\        v.z = lower ? v.z + p2 : p2 - v.z;
-        \\        v.w = lower ? v.w + p3 : p3 - v.w;
+        \\        for (int mi = 0; mi < 2; ++mi)
+        \\          #pragma clang loop unroll(full)
+        \\          for (int ni = 0; ni < 4; ++ni) simdgroup_store(acc[q_m * 2 + mi][ni], sm + (mi * 8) * BN + sg_n * 32 + ni * 8, BN);
         \\      }
-        \\      const float s0 = v.x + v.y;
-        \\      const float s1 = v.x - v.y;
-        \\      const float s2 = v.z + v.w;
-        \\      const float s3 = v.z - v.w;
-        \\      const size_t yb = size_t(base_row + mr) * hv + base_col;
-        \\      out[yb + lane] = half((s0 + s2) * sc);
-        \\      out[yb + lane + 32u] = half((s1 + s3) * sc);
-        \\      out[yb + lane + 64u] = half((s0 - s2) * sc);
-        \\      out[yb + lane + 96u] = half((s1 - s3) * sc);
+        \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int ri = 0; ri < 2; ++ri) {
+        \\        const int r = int(sg) * 2 + ri;
+        \\        const int mr = pass_m0 + r;
+        \\        if (mr < R) {
+        \\          const size_t g_row = size_t(mr) * gs0;
+        \\          const float g0 = HY4P_GRD(g_row + (base_col + lane) * gs1);
+        \\          const float g1 = HY4P_GRD(g_row + (base_col + lane + 32u) * gs1);
+        \\          const float g2 = HY4P_GRD(g_row + (base_col + lane + 64u) * gs1);
+        \\          const float g3 = HY4P_GRD(g_row + (base_col + lane + 96u) * gs1);
+        \\          float4 v = float4(
+        \\            float(bfloat16_t(sm[r * BN + lane] * hy4_sigmoid(g0))) * s_0,
+        \\            float(bfloat16_t(sm[r * BN + lane + 32u] * hy4_sigmoid(g1))) * s_1,
+        \\            float(bfloat16_t(sm[r * BN + lane + 64u] * hy4_sigmoid(g2))) * s_2,
+        \\            float(bfloat16_t(sm[r * BN + lane + 96u] * hy4_sigmoid(g3))) * s_3);
+        \\          #pragma clang loop unroll(full)
+        \\          for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\            const float p0 = simd_shuffle_xor(v.x, bit);
+        \\            const float p1 = simd_shuffle_xor(v.y, bit);
+        \\            const float p2 = simd_shuffle_xor(v.z, bit);
+        \\            const float p3 = simd_shuffle_xor(v.w, bit);
+        \\            const bool lower = (lane & bit) == 0u;
+        \\            v.x = lower ? v.x + p0 : p0 - v.x;
+        \\            v.y = lower ? v.y + p1 : p1 - v.y;
+        \\            v.z = lower ? v.z + p2 : p2 - v.z;
+        \\            v.w = lower ? v.w + p3 : p3 - v.w;
+        \\          }
+        \\          const float s0 = v.x + v.y;
+        \\          const float s1 = v.x - v.y;
+        \\          const float s2 = v.z + v.w;
+        \\          const float s3 = v.z - v.w;
+        \\          const size_t yb = size_t(base_row + mr) * hv + base_col;
+        \\          out[yb + lane] = half((s0 + s2) * sc);
+        \\          out[yb + lane + 32u] = half((s1 + s3) * sc);
+        \\          out[yb + lane + 64u] = half((s0 - s2) * sc);
+        \\          out[yb + lane + 96u] = half((s1 - s3) * sc);
+        \\        }
+        \\      }
+        \\      if (pass < 3) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\    }
-        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  }
         \\}
         \\#undef HY4P_GRD

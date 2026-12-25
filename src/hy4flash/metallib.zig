@@ -543,7 +543,7 @@ const base_specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "TM", .kind = .ct_int, .ints = &.{2} },
+            .{ .name = "TM", .kind = .ct_int, .ints = &.{ 1, 2 } },
             .{ .name = "NSG", .kind = .ct_int, .ints = &.{2} },
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "K", .kind = .fc_int },

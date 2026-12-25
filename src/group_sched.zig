@@ -336,6 +336,14 @@ pub fn syncAndTrim() void {
     mlx.engine.trim();
 }
 
+/// Whether `parkState` should run a synchronous GPU drain + pool trim.
+/// Defers the drain while other active seats are still decoding unless memory pressure forced
+/// seat eviction (`released_seats`); always drains once the final active seat parks if anything
+/// was freed or remains in `pool_free`.
+pub fn parkStateShouldSync(other_active: bool, released_seats: bool, need_trim: bool, pool_free: u64) bool {
+    return (released_seats or !other_active) and (need_trim or pool_free > 0);
+}
+
 /// Speculative rows past `prompt + max_tokens` billed for `slot` on `xfm`.
 pub fn slotPastEnd(slot: *const Slot, xfm: *const Trunk) u64 {
     return bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.has_mtp });
@@ -969,6 +977,15 @@ pub fn SeatedPrefix(comptime H: type) type {
             return if (m.serves_requests) H.prefix.parkedBytes(m, null) else 0;
         }
 
+        fn anyActiveSeat(m: H.Model) bool {
+            const ModelT = @typeInfo(H.Model).pointer.child;
+            if (comptime !@hasField(ModelT, "seats")) return false;
+            for (m.seats) |*seat| {
+                if (seat.holder != null) return true;
+            }
+            return false;
+        }
+
         pub fn parkState(slot: *Slot) void {
             const xfm = slot.model.trunk orelse return;
             const m = H.modelOf(xfm) orelse return;
@@ -979,14 +996,14 @@ pub fn SeatedPrefix(comptime H: type) type {
                 if (!m.serves_requests) return;
                 const had_bytes = H.prefix.requestHeldBytes(r) > 0;
                 r.reset();
-                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                if (parkStateShouldSync(anyActiveSeat(m), false, had_bytes, mlx.engine.poolFree())) syncAndTrim();
                 return;
             };
             const hc = slot.model.prefix_cache orelse {
                 const had_bytes = H.prefix.requestHeldBytes(r) > 0;
                 r.reset();
                 m.parkSeat(r);
-                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                if (parkStateShouldSync(anyActiveSeat(m), false, had_bytes, mlx.engine.poolFree())) syncAndTrim();
                 return;
             };
             const live = H.liveRec(hc, seat_idx);
@@ -998,20 +1015,21 @@ pub fn SeatedPrefix(comptime H: type) type {
                 for (live.points.items) |*p| if (p.pos <= bound and r.holdsPoint(p)) break :blk true;
                 break :blk false;
             };
+            var need_trim = false;
             if (!reusable) {
-                const had_bytes = H.prefix.requestHeldBytes(r) > 0;
-                {
-                    const lent = m.lend(r);
-                    defer lent.end();
-                    live.clear(m);
-                    m.reset();
-                }
-                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                if (H.prefix.requestHeldBytes(r) > 0) need_trim = true;
+                const lent = m.lend(r);
+                defer lent.end();
+                live.clear(m);
+                m.reset();
             }
             m.parkSeat(r);
             const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
-            if (had_logits) r.freeLogits();
-            if (had_logits or mlx.engine.poolFree() > 0) syncAndTrim();
+            if (had_logits) {
+                r.freeLogits();
+                need_trim = true;
+            }
+            var released_seats = false;
             if (hc.seats_ram_enabled and hc.seat_ram_cap > 0) {
                 const parked = H.prefix.parkedBytes(m, hc);
                 if (parked > hc.seat_ram_cap) {
@@ -1022,11 +1040,15 @@ pub fn SeatedPrefix(comptime H: type) type {
                     };
                     const live_tokens = H.liveRec(hc, seat_idx).tokens.items;
                     if (H.prefix.releaseSeats(hc, m, parked - hc.seat_ram_cap, live_tokens, slot.has_tools, rule.limits(), slot.cache.config) > 0) {
-                        syncAndTrim();
-                        slot.model.syncParked();
+                        need_trim = true;
+                        released_seats = true;
                     }
                 }
             }
+            if (parkStateShouldSync(anyActiveSeat(m), released_seats, need_trim, mlx.engine.poolFree())) {
+                syncAndTrim();
+            }
+            if (released_seats) slot.model.syncParked();
         }
 
         pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
@@ -3093,4 +3115,13 @@ test "group_sched: resident eight-slot verify retains a profitable 65 percent ta
     allocateFreeWidths(&cost, 8, 64, &mins, &maxs, &probs, &rows, &census, curve);
     try std.testing.expectEqual(@as(usize, 2), rows[7]);
     try std.testing.expectEqual(@as(f64, 3.5), cost.wide_row_ms);
+}
+
+test "group_sched: parkStateShouldSync defers GPU drain while other seats decode unless memory pressure released seats" {
+    try testing.expect(!parkStateShouldSync(true, false, true, 8 << 20));
+    try testing.expect(!parkStateShouldSync(true, false, false, 8 << 20));
+    try testing.expect(parkStateShouldSync(true, true, true, 0));
+    try testing.expect(parkStateShouldSync(false, false, true, 0));
+    try testing.expect(parkStateShouldSync(false, false, false, 4096));
+    try testing.expect(!parkStateShouldSync(false, false, false, 0));
 }

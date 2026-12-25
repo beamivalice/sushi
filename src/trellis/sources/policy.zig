@@ -522,6 +522,13 @@ pub fn isWideSgsGeometry(geo: Geometry) bool {
     return geo.hidden == 5120 and (geo.inter == 2304 or geo.inter == 1152);
 }
 
+/// Square 1536x1536 routed MoE geometry (`hidden == 1536, inter == 1536`, 96 K-tiles):
+/// prepares inputs from `rows == 1` up and on non-NAX GPUs runs `NSG = 8` (256t/TG, contiguous
+/// `block2` loop) with `NSPLIT = 1` across `group <= 2` (`rg_pair_prepared{,_g2}`, `rg_down_prepared{,_g2}`).
+pub fn isSquare1536Geometry(geo: Geometry) bool {
+    return geo.hidden == 1536 and geo.inter == 1536;
+}
+
 /// Pair-GEMV K-split count for device-prepared `NSG` paths (no threadgroup `prepared[]` buffer):
 /// admits `NSPLIT=1` on 128-multiple `hidden` when `allow_split1` is set, falling back to `pairSplitCountForGeo`.
 pub fn pairSplitCountForPrepared(geo: Geometry, profile: device.Profile, allow_split1: bool, default_split1: bool, force: ?u32) u32 {
@@ -590,12 +597,14 @@ pub fn groupedMinRows(geo: Geometry) c_int {
 }
 
 /// Whether `(geo, rows)` falls inside the widened prepared-grouped `g2_2` window: uniform-rate
-/// `2048x512` at `2..32` rows (prepared-mid) or ragged `2560x640` `.none` at `9..32` rows.
+/// `2048x512` at `2..32` rows (prepared-mid), ragged `2560x640` `.none` at `9..32` rows, or
+/// ragged `1536x1536` (`experts >= 512`) `.none` at `2..32` rows.
 /// Gated-rider and shared-fused chains never enter this window (capped at `DECODE_ROWS_MAX`),
 /// and the wide `5120x*` `17..32` fallback keeps `group = 4`.
 pub fn preparedGroupedWindowOn(geo: Geometry, rows: c_int) bool {
     if (isNarrow2048Geometry(geo.hidden, geo.inter)) return rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
     if (isNarrowGatedGeometry(geo.hidden, geo.inter)) return rows >= ROUTED_NAX_MIN_ROWS and rows <= PREPARED_GROUPED_ROWS_MAX;
+    if (isSquare1536Geometry(geo) and geo.experts >= 512) return rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
     return false;
 }
 
@@ -612,6 +621,7 @@ pub fn standalonePrepared(geo: Geometry, rows: c_int, overrides: Overrides) bool
     if (overrides.prepared) |v| return v;
     if (isWidePreparedGeometry(geo.hidden, geo.inter)) return true;
     if (isNarrowGatedGeometry(geo.hidden, geo.inter)) return true;
+    if (isSquare1536Geometry(geo)) return true;
     return rows >= 2 and isLargeSquareScaleGeometry(geo.hidden, geo.inter);
 }
 
@@ -971,19 +981,24 @@ pub fn decodePolicy(
     const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
         geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     const final_group: c_int = if (wide_snax) 4 else group;
-    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or (mode == .none and final_group == 0));
-    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or (mode == .none and final_group == 0));
+    const none_pair_nsg = mode == .none and (final_group == 0 or (final_group == 2 and !lowRegPairG2(profile)));
+    const none_down_nsg = mode == .none and final_group <= 2;
+    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or none_pair_nsg);
+    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or none_down_nsg);
     const wide_sgs_pair_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 2 and isWideSgsGeometry(geo);
     const wide_sgs_down_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 4 and isWideSgsGeometry(geo);
-    const allow_split1 = eligible and pair_kind == .prepared and shared_nax and final_group <= 4 and isWideSgsGeometry(geo);
-    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default, overrides.pair_splits);
+    const non_nax_1536_default = mode == .none and !naxAvailable(profile, overrides) and final_group <= 2 and isSquare1536Geometry(geo);
+    const allow_split1 = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4 and isWideSgsGeometry(geo)) or non_nax_1536_default);
+    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default or non_nax_1536_default, overrides.pair_splits);
     const pair_k_tiles: c_int = if (geo.hidden > 0 and pair_nsplit > 0 and @rem(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16) == 0)
         @divExact(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16)
     else
         0;
     const down_k_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 0;
-    const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse if (wide_sgs_pair_default) 16 else 4) else 4;
-    const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse if (wide_sgs_down_default) 6 else 4) else 4;
+    const pair_sgs_default: u32 = if (wide_sgs_pair_default) 16 else if (non_nax_1536_default) 8 else 4;
+    const down_sgs_default: u32 = if (wide_sgs_down_default) 6 else if (non_nax_1536_default) 8 else 4;
+    const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse pair_sgs_default) else 4;
+    const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse down_sgs_default) else 4;
     const pair_sgs: u32 = if (nsg_pair_ok and validDecodeSgs(pair_sgs_ask, pair_k_tiles)) pair_sgs_ask else 4;
     const down_sgs: u32 = if (nsg_down_ok and validDecodeSgs(down_sgs_ask, down_k_tiles)) down_sgs_ask else 4;
     return .{
@@ -1274,8 +1289,8 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
         .{ .geo = .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 }, .want_uf_prep = false, .want_none_prep_1 = true, .want_none_prep_2 = true, .want_group_ok = false, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
         // 4096x2048 large square-scale geometry
         .{ .geo = .{ .hidden = 4096, .inter = 2048, .experts = 256, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
-        // 1536x1536 large square-scale threshold
-        .{ .geo = .{ .hidden = 1536, .inter = 1536, .experts = 64, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 1536x1536 large square-scale threshold (prepared from rows=1 up)
+        .{ .geo = .{ .hidden = 1536, .inter = 1536, .experts = 64, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = true, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
         // 256x128 small 128-multiple test geometry
         .{ .geo = .{ .hidden = 256, .inter = 128, .experts = 8, .topk = 2 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = false, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
         // 192x128 non-128-multiple hidden dim
@@ -2303,6 +2318,58 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
     try t.expectEqual(@as(u32, 4), p_bad.down_sgs);
     const p_tp2_bad = decodePolicy(.ungated_fused, g_tp2, 1, 6, prof_m5_ultra, true, .{ .down_sgs = 8 });
     try t.expectEqual(@as(u32, 4), p_tp2_bad.down_sgs);
+}
+
+test "exl3 policy: non-NAX 1536x1536 wide-SGS NSG=8, rows=1 prepared, and g2 window" {
+    const t = std.testing;
+    const g_hy4: Geometry = .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 16, .tile_major = true };
+    const g_hy4_e64: Geometry = .{ .hidden = 1536, .inter = 1536, .experts = 64, .topk = 8, .tile_major = true };
+
+    // Non-NAX (M4 Max, M1 Max): rows=1..32 run prepared, group=0 (r=1) or group=2 (r=2..32, OTPT=2),
+    // NSG=8 on both pair and down, and NSPLIT=1 on pair; rows=33 exceeds DECODE_GROUP_MAX_SLOTS (512 -> group=0).
+    for ([_]device.Profile{ prof_m4_max, prof_m1_max }) |prof| {
+        for ([_]c_int{ 1, 2, 4, 8, 16, 24, 32 }) |rows| {
+            const p = decodePolicy(.none, g_hy4, rows, rows * 16, prof, false, .{});
+            try t.expect(p.eligible and p.prepared);
+            try t.expectEqual(PairKind.prepared, p.pair_kind);
+            try t.expectEqual(DownKind.prepared, p.down_kind);
+            try t.expectEqual(@as(c_int, if (rows == 1) 0 else 2), p.group);
+            try t.expectEqual(@as(c_int, 2), p.pair_layout.tiles);
+            try t.expectEqual(@as(c_int, 2), p.down_layout.tiles);
+            try t.expectEqual(@as(u32, 1), p.pair_nsplit);
+            try t.expectEqual(@as(u32, 8), p.pair_sgs);
+            try t.expectEqual(@as(u32, 8), p.down_sgs);
+        }
+        // Overrides allow A/B sweeps on non-NAX (NSG=6/8, NSPLIT=1/2); group=4 disables wide-SGS cleanly.
+        const p_ov = decodePolicy(.none, g_hy4, 4, 64, prof, false, .{ .pair_splits = 2, .pair_sgs = 6, .down_sgs = 6 });
+        try t.expectEqual(@as(u32, 2), p_ov.pair_nsplit);
+        try t.expectEqual(@as(u32, 6), p_ov.pair_sgs);
+        try t.expectEqual(@as(u32, 6), p_ov.down_sgs);
+        const p_g4 = decodePolicy(.none, g_hy4, 4, 64, prof, false, .{ .group = 4 });
+        try t.expectEqual(@as(c_int, 4), p_g4.group);
+        try t.expectEqual(@as(c_int, 1), p_g4.pair_layout.tiles);
+        try t.expectEqual(@as(u32, 2), p_g4.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_g4.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_g4.down_sgs);
+    }
+
+    // preparedGroupedWindowOn admits 1536x1536 strictly when experts >= 512 and rows in 2..32.
+    try t.expect(!preparedGroupedWindowOn(g_hy4, 1));
+    try t.expect(preparedGroupedWindowOn(g_hy4, 2));
+    try t.expect(preparedGroupedWindowOn(g_hy4, 24));
+    try t.expect(preparedGroupedWindowOn(g_hy4, 32));
+    try t.expect(!preparedGroupedWindowOn(g_hy4, 33));
+    try t.expect(!preparedGroupedWindowOn(g_hy4_e64, 24));
+
+    // NAX (M5 Max, M5 Ultra) stays on legacy NSG=4, NSPLIT=2; group=2 lowreg rejects pair_sgs overrides.
+    for ([_]device.Profile{ prof_m5_max, prof_m5_ultra }) |prof| {
+        const p1 = decodePolicy(.none, g_hy4, 1, 16, prof, false, .{});
+        try t.expect(p1.prepared and p1.group == 0 and p1.pair_nsplit == 2 and p1.pair_sgs == 4 and p1.down_sgs == 4);
+        const p4 = decodePolicy(.none, g_hy4, 4, 64, prof, false, .{ .pair_sgs = 8, .down_sgs = 8 });
+        try t.expectEqual(@as(u32, 2), p4.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p4.pair_sgs);
+        try t.expectEqual(@as(u32, 8), p4.down_sgs);
+    }
 }
 
 test "exl3 policy: smatMinRows and sharedSmatMinRows defaults, overrides, clamping, and arm selection" {

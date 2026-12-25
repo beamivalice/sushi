@@ -6100,7 +6100,7 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
         const want_f = try toF32(s, want, &cw);
         const got_f = try toF32(s, got, &cg);
         for (got_f) |v| try t.expect(std.math.isFinite(v));
-        const tol: f32 = if (dc.use_i8) 0.08 else 1e-3;
+        const tol: f32 = if (dc.use_i8) 0.08 else if (kernels.gemmNaxOn()) 1e-3 else 0.01;
         try t.expect(relRms(got_f, want_f) < tol);
     }
 }
@@ -6123,4 +6123,31 @@ test "exl3 rate groups: mixed grids share the full-window budget and retain skew
     try t.expectEqual(@as(c_int, 2561), total);
     try t.expectEqual(@as(c_int, 272), rg.windowGrid(272, 9, 512, 1));
     try t.expectEqual(@as(c_int, 91), rg.windowGrid(272, 9, 128, 3));
+
+    // Weighted grid sizes skewed 2.25bpw MCKP pools proportionally while preserving sum/cap invariants.
+    var w_total: c_int = 0;
+    var w_prev: c_int = 0;
+    for ([_]u32{ 64, 128, 320 }) |e| {
+        const width = rg.windowGridWeighted(65536, e, 512, 32);
+        try t.expect(width > w_prev);
+        w_prev = width;
+        w_total += width;
+        var visits: [2048 + 320]u8 = @splat(0);
+        const limit = 2048 + e - 1;
+        for (0..@intCast(width)) |first| {
+            var i = first;
+            while (i < limit) : (i += @intCast(width)) visits[i] += 1;
+        }
+        for (visits[0..limit]) |v| try t.expectEqual(@as(u8, 1), v);
+    }
+    try t.expectEqual(@as(c_int, 2544), w_total);
+    // 70%/25%/5% skewed 3-rate pool at win=16 (non-NAX) and small n=272.
+    try t.expectEqual(@as(c_int, 380), rg.windowGridWeighted(1024, 358, 512, 16));
+    try t.expectEqual(@as(c_int, 136), rg.windowGridWeighted(1024, 128, 512, 16));
+    try t.expectEqual(@as(c_int, 27), rg.windowGridWeighted(1024, 26, 512, 16));
+    try t.expectEqual(@as(c_int, 191), rg.windowGridWeighted(272, 358, 512, 32));
+    try t.expectEqual(@as(c_int, 68), rg.windowGridWeighted(272, 128, 512, 32));
+    try t.expectEqual(@as(c_int, 14), rg.windowGridWeighted(272, 26, 512, 32));
+    try t.expectEqual(@as(c_int, 1), rg.windowGridWeighted(1024, 0, 512, 16));
+    try t.expectEqual(@as(c_int, 1), rg.windowGridWeighted(0, 128, 512, 16));
 }

@@ -2428,6 +2428,19 @@ pub fn windowGrid(n: c_int, per_all: c_int, experts: u32, groups: usize) c_int {
     return @min(@divTrunc(n - 1, g) + 1, @divTrunc(per_all - 1, g) + 1 + @as(c_int, @intCast(experts)));
 }
 
+/// Proportional launch width for a rate-group pool of `experts` out of `total_experts`:
+/// weights the slot budget by `experts / total_experts` and bounds windows via `packedWindowBound`.
+/// Launch width only: the kernel loops `win += stride` over `wnlive_shape[0]`, so arbitrary skew stays exact.
+pub fn windowGridWeighted(n: c_int, experts: u32, total_experts: u32, win: c_int) c_int {
+    if (n <= 0 or experts == 0 or total_experts == 0) return 1;
+    const eff_e = @min(experts, total_experts);
+    const share: c_int = @intCast(@max(
+        @as(u64, 1),
+        (@as(u64, @intCast(n)) * @as(u64, eff_e) + @as(u64, total_experts) - 1) / @as(u64, total_experts),
+    ));
+    return @max(@as(c_int, 1), packedWindowBound(share, eff_e, win));
+}
+
 const GroupWindows = struct {
     starts: mlx.mlx_array,
     nlives: mlx.mlx_array,
@@ -2893,7 +2906,7 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
         .starts = seg.starts,
         .nlives = seg.nlives,
         .nwin = if (w.non_nax) packedWindowBound(w.n, rb.experts_of[g], win) else seg.len,
-        .group_grid = if (rb.count == 1) seg.len else windowGrid(w.n, w.per_all, rb.experts_of[g], rb.count),
+        .group_grid = if (rb.count == 1) seg.len else @min(seg.len, windowGridWeighted(w.n, rb.experts_of[g], rb.experts, win)),
         .sparse_verify = w.sparse_verify,
         .f16_kpar = w.f16_kpar,
         .moe_i8_schedule = w.moe_i8_schedule,

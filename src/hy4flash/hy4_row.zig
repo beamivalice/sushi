@@ -76,10 +76,15 @@ pub fn bits(v: f32) c_int {
     return @bitCast(v);
 }
 
-/// Output rows a simdgroup sums, and simdgroups a threadgroup: a router's 512 rows are 256 simdgroups.
+/// Default output rows a simdgroup sums, and simdgroups a threadgroup; `rowTm` drops to `TM=1` for small `R`/`N`
+/// (e.g. router `512x3072` at `R <= 8`) to double threadgroups and halve register accumulators.
 const tm = 2;
 const nsg = 2;
 pub const max_rows: c_int = 16;
+
+fn rowTm(rows: c_int, n: c_int) c_int {
+    return if (rows <= 8 and n <= 512) 1 else tm;
+}
 
 const msl = @import("msl.zig").row;
 pub const source = msl.source;
@@ -135,9 +140,10 @@ fn build(key: Key) !Config {
         try cfg.addTemplate("R", .{ .int = key.rows });
         return cfg;
     }
-    cfg.grid = .{ 32 * @divExact(key.n, tm * nsg), nsg, 1 };
+    const row_tm = rowTm(key.rows, key.n);
+    cfg.grid = .{ 32 * @divExact(key.n, row_tm * nsg), nsg, 1 };
     cfg.group = .{ 32, nsg, 1 };
-    try cfg.addTemplate("TM", .{ .int = tm });
+    try cfg.addTemplate("TM", .{ .int = row_tm });
     try cfg.addTemplate("NSG", .{ .int = nsg });
     try cfg.addTemplate("K", .{ .int = key.k });
     try cfg.addTemplate("N", .{ .int = key.n });
