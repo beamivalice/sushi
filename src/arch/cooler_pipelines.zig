@@ -32,6 +32,7 @@ const recipe_env = [_]RecipeEnv{
     .{ .canonical = "SUSHI_TRELLIS_WIN_ALIGN", .legacy = "SUSHI_EXL3_WIN_ALIGN" },
     .{ .canonical = "SUSHI_TRELLIS_MOE_SHAPE_GRID", .legacy = "SUSHI_EXL3_MOE_SHAPE_GRID" },
     .{ .canonical = "SUSHI_TRELLIS_SWIGLU_MAXABS", .legacy = "SUSHI_EXL3_SWIGLU_MAXABS" },
+    .{ .canonical = "SUSHI_TRELLIS_INT8_MOE", .legacy = "SUSHI_EXL3_INT8_MOE" },
     .{ .canonical = "SUSHI_TRELLIS_ROUTED_NAX_OFF", .legacy = "SUSHI_EXL3_ROUTED_NAX_OFF" },
     .{ .canonical = "SUSHI_TRELLIS_M16_F16", .legacy = "SUSHI_EXL3_M16_F16" },
     .{ .canonical = "SUSHI_TRELLIS_PAIR_NSG", .legacy = "SUSHI_EXL3_PAIR_NSG" },
@@ -57,6 +58,7 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     if (device.gpuArchEnv()) |arch| d.add(gpu_arch_digest_key, arch);
     d.addInt("int8_prefill", @intFromBool(@import("sushi_trellis").kernels.int8PrefillActive()));
     d.addInt("int8_moe", @intFromBool(@import("sushi_trellis").kernels.int8MoeActive()));
+    d.addInt("int8_moe_override", if (@import("sushi_trellis").kernels.int8MoeOverride()) |v| @as(u64, if (v) 2 else 1) else 0);
     d.addInt("routed_nax_off", @intFromBool(@import("sushi_trellis").kernels.routedNaxOff()));
 }
 
@@ -2301,12 +2303,35 @@ test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
     try t.expect(kernels.routedNaxOffFor("1"));
     try t.expect(kernels.routedNaxOffFor("true"));
 
+    // Tri-state routed INT8 override (`null` auto vs `true` force vs `false` off) must produce three distinct digests
+    // so Class.s manifests never collide between default F16 gating and `SUSHI_TRELLIS_INT8_MOE=1`.
+    {
+        const prev_moe = kernels.int8MoeForcePtr().*;
+        defer kernels.int8MoeForcePtr().* = prev_moe;
+        kernels.int8MoeForcePtr().* = null;
+        var d_auto: manifest.Digest = .{};
+        addRecipeEnv(&d_auto);
+        const h_auto = d_auto.hex();
+        kernels.int8MoeForcePtr().* = true;
+        var d_force: manifest.Digest = .{};
+        addRecipeEnv(&d_force);
+        const h_force = d_force.hex();
+        kernels.int8MoeForcePtr().* = false;
+        var d_disable: manifest.Digest = .{};
+        addRecipeEnv(&d_disable);
+        const h_disable = d_disable.hex();
+        try t.expect(!std.mem.eql(u8, &h_auto, &h_force));
+        try t.expect(!std.mem.eql(u8, &h_auto, &h_disable));
+        try t.expect(!std.mem.eql(u8, &h_force, &h_disable));
+    }
+
     const env = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
     const Pair = struct { canon: [*:0]const u8, legacy: [*:0]const u8, a: [*:0]const u8, b: [*:0]const u8 };
     for ([_]Pair{
+        .{ .canon = "SUSHI_TRELLIS_INT8_MOE", .legacy = "SUSHI_EXL3_INT8_MOE", .a = "1", .b = "0" },
         .{ .canon = "SUSHI_TRELLIS_M16_F16", .legacy = "SUSHI_EXL3_M16_F16", .a = "1", .b = "8" },
         .{ .canon = "SUSHI_TRELLIS_PAIR_NSG", .legacy = "SUSHI_EXL3_PAIR_NSG", .a = "1", .b = "8" },
         .{ .canon = "SUSHI_TRELLIS_DOWN_NSG", .legacy = "SUSHI_EXL3_DOWN_NSG", .a = "1", .b = "8" },

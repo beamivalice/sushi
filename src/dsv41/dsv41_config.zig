@@ -494,6 +494,8 @@ pub const Config = struct {
     /// The most rate groups one layer's routed experts span in an STQ pack (`ModelConfig.expert_rate_groups`, set
     /// once the pack's layout is read); 1 for an ungrouped pack.
     rate_groups: u8 = 1,
+    /// The pack's routed-expert tile order (`ModelConfig.expert_tile_order`, propagated by `adoptLayout`).
+    expert_tile_order: sushi_trellis.format.TileOrder = .pack,
     /// Whether a routed chain can read a spill pool beside each rate group's cache pool (`Ragged.initSplit`): a streamed
     /// plan's route does when an expert misses the cache; a resident plan's cache holds every expert, so its route makes
     /// none. The shape sum bills the pools the route makes. True until the plan says resident (`adoptPlan`, and the load's
@@ -743,12 +745,31 @@ pub const Config = struct {
         return per_req;
     }
 
+    /// Widest lossless F16/bf16 prefill width (`floor - 1`) strictly below `rows` when `rows` crosses
+    /// `Class.s` pack-order's `32 * E` routed INT8 gate (`0` when unused).
+    pub fn routedGateBelow(self: *const Config, rows: u64) u64 {
+        if (self.expert_dec == null or !sushi_trellis.kernels.int8MoeActive()) return 0;
+        const rows_u: usize = @intCast(@min(rows, std.math.maxInt(usize)));
+        const topk_c: c_int = std.math.cast(c_int, self.top_k) orelse return 0;
+        return sushi_trellis.policy.routedInt8GateWarmRowsFor(
+            rows_u,
+            self.experts,
+            topk_c,
+            sushi_trellis.device.current().class,
+            self.expert_tile_order == .pair_major,
+            sushi_trellis.kernels.int8MoeOverride(),
+        )[0];
+    }
+
     /// `forwardCap` of the widest forward a prefill of `seq` tokens runs at `chunk`-row chunks with the flat tail merge
     /// (`prefill_plan.widestForward`): a served request's is `bills.requestForwardRows`.
     pub fn chunkCap(self: *const Config, chunk: u64, seq: u64) u64 {
         const prefill_plan = @import("../prefill_plan.zig");
         const widest = prefill_plan.widestForward(@intCast(seq -| 1), @intCast(@max(chunk, 1)), false);
-        return self.forwardCap(@max(@min(chunk, @max(seq, 1)), widest), seq);
+        const fwd = @max(@min(chunk, @max(seq, 1)), widest);
+        const base = self.forwardCap(fwd, seq);
+        const below = self.routedGateBelow(fwd);
+        return if (below > 0) @max(base, self.forwardCap(below, seq)) else base;
     }
 };
 
@@ -1091,6 +1112,7 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     c.wide_arms = .of(true, sushi_trellis.kernels.gemmNaxOn());
     config.model_type = "deepseek_v41";
     config.weight_prefix = "";
+    if (c.expert_dec != null) config.expert_tile_order = c.expert_tile_order else c.expert_tile_order = config.expert_tile_order;
     config.text_prompt_bos = config.bos_token_id;
     config.hidden_act = .silu;
     config.num_experts = c.experts;
@@ -1299,8 +1321,11 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if (field(root, "vision_config")) |v| if (v == .object and c.image_token_id != 0) {
         c.vision = try parseVision(v.object);
     };
-    if (field(root, "expert_quant")) |b| {
-        c.expert_dec = try stqDecode(b);
+    if (field(root, "expert_quant") != null) {
+        const spec = try sushi_trellis.parseExpertQuant(root);
+        if (!spec.codebook.hasTable()) return refuse("a quant block names {s}, not an STQ codebook", .{@tagName(spec.codebook)});
+        c.expert_dec = .{ .codebook = spec.codebook, .window = spec.window, .table = spec.table };
+        c.expert_tile_order = spec.tile_order;
         // The trellis chain clamps at a whole limit.
         if (c.swiglu_limit != @round(c.swiglu_limit) or c.swiglu_limit < 1 or c.swiglu_limit > 128)
             return refuse("swiglu_limit {d} is not a whole number in 1..128, which STQ experts need", .{c.swiglu_limit});
@@ -1521,6 +1546,7 @@ pub fn releaseStqForTest() !Config {
     c.expert_dec = try stqDecode(blocks.get("expert_quant").?);
     c.trunk_dec = try stqDecode(blocks.get("trunk_quant").?);
     c.rate_groups = 5;
+    c.expert_tile_order = .pair_major;
     return c;
 }
 

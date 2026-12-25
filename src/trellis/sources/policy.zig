@@ -87,6 +87,36 @@ pub fn preferM16F16Kpar(class: device.Class, is_pair1: bool, tile_major: bool, r
     return @as(i64, rows) * @as(i64, topk) <= 16 * @as(i64, experts);
 }
 
+/// Whether routed INT8 prefill runs for a ragged MoE bank on `class`. `Class.s` keeps lossless F16/bf16
+/// sorted GEMM on pair-major `tile_major` banks and below `32 * experts` slots (`nslots >= 32 * E` engages
+/// INT8, 32 tokens/expert); other classes keep their existing selection. Explicit `force`
+/// (`SUSHI_TRELLIS_INT8_MOE` / test seam) wins when set.
+pub fn routedInt8PrefillOn(class: device.Class, tile_major: bool, rows: c_int, experts: u32, topk: c_int, force: ?bool) bool {
+    if (rows <= 0 or experts == 0 or topk <= 0) return false;
+    if (force) |v| return v;
+    if (class != .s) return true;
+    if (tile_major) return false;
+    return @as(i64, rows) * @as(i64, topk) >= 32 * @as(i64, experts);
+}
+
+/// Boundary prefill row widths `{ floor - 1, floor }` strictly below `max_rows` (`0` when unused)
+/// whenever `max_rows` crosses `Class.s` pack-order's `32 * experts` routed INT8 gate:
+/// - `floor - 1`: widest lossless F16/bf16 prefill width below the gate (sizes D97 arenas and admission
+///   bills for the larger F16 activation scratch, and warms F16 `grid_yx` transitions).
+/// - `floor = ceil(32 * experts / topk)`: narrowest INT8 `.bm64_bn64_8sg` width at the gate (warms
+///   `grid_yx = true` / `WIN = 65600` when `max_rows` only hits `grid_yx = false` / `WIN = 64`).
+/// Returns `{ 0, 0 }` outside `Class.s` pack-order, under an explicit `force`, or when `max_rows < floor`.
+pub fn routedInt8GateWarmRowsFor(max_rows: usize, experts: u32, topk: c_int, class: device.Class, tile_major: bool, force: ?bool) [2]usize {
+    if (class != .s or tile_major or force != null or max_rows <= DECODE_ROWS_MAX + 1 or experts == 0 or topk <= 0) return .{ 0, 0 };
+    const k: u64 = @intCast(topk);
+    const e: u64 = experts;
+    const floor: u64 = (32 * e + k - 1) / k;
+    if (max_rows < floor) return .{ 0, 0 };
+    const lo: usize = if (floor > DECODE_ROWS_MAX + 1 and floor - 1 < max_rows) @intCast(floor - 1) else 0;
+    const hi: usize = if (floor > DECODE_ROWS_MAX and floor < max_rows) @intCast(floor) else 0;
+    return .{ lo, hi };
+}
+
 /// Representative mid-tier `rows` width in `[17 .. max_rows - 1]` that exercises `.bm32_bn64`
 /// whenever `max_rows` crosses past `.bm32_bn64` into `.bm64_bn64_8sg` on `class`.
 /// Returns `0` on `Class.d` (which skips `.bm32_bn64`) or when `max_rows` does not enter `.bm64_bn64_8sg`.
@@ -2262,6 +2292,77 @@ test "exl3 policy: routedNaxI8PrefillOn engages BM=16 INT8 NAX at M_expert>=5 or
     try t.expect(!routedNaxI8PrefillOn(.none, g_small, 8, 64, prof_m5_max, .{ .routed_nax_off = true }));
     try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_small, 8, 64, prof_m5_max, .{ .shared_nax_off = true }));
     try t.expect(!routedNaxI8PrefillOn(.gated_rider, g_small, 8, 64, prof_m5_max, .{}));
+}
+
+test "exl3 policy: routed INT8 prefill occupancy gate holds the 32*experts floor on Class.s and honors overrides" {
+    const t = std.testing;
+    // Class.s pack order keeps F16/bf16 below 32*E (E=384, k=6: 12288 slots -> rows 2047 F16, rows 2048 INT8).
+    try t.expect(!routedInt8PrefillOn(.s, false, 17, 384, 6, null));
+    // 16*E (rows 1024) and the row above it stay F16: measured INT8 is slower through 1792 rows.
+    try t.expect(!routedInt8PrefillOn(.s, false, 1024, 384, 6, null));
+    try t.expect(!routedInt8PrefillOn(.s, false, 1025, 384, 6, null));
+    try t.expect(!routedInt8PrefillOn(.s, false, 1536, 384, 6, null));
+    try t.expect(!routedInt8PrefillOn(.s, false, 2047, 384, 6, null));
+    try t.expect(routedInt8PrefillOn(.s, false, 2048, 384, 6, null));
+    try t.expect(routedInt8PrefillOn(.s, false, 3072, 384, 6, null));
+    // Exact floor boundaries across geometries: nslots == 32*E engages INT8, one row below stays F16.
+    for ([_]struct { e: u32, k: c_int, floor_rows: c_int }{
+        .{ .e = 8, .k = 8, .floor_rows = 32 },
+        .{ .e = 12, .k = 8, .floor_rows = 48 },
+        .{ .e = 384, .k = 6, .floor_rows = 2048 },
+    }) |c| {
+        try t.expect(!routedInt8PrefillOn(.s, false, c.floor_rows - 1, c.e, c.k, null));
+        try t.expect(routedInt8PrefillOn(.s, false, c.floor_rows, c.e, c.k, null));
+    }
+    // Non-divisible floor: E=512, k=10 -> 32*E = 16384 slots -> rows 1638 (16380) F16, rows 1639 (16390) INT8.
+    try t.expect(!routedInt8PrefillOn(.s, false, 1638, 512, 10, null));
+    try t.expect(routedInt8PrefillOn(.s, false, 1639, 512, 10, null));
+    // Pair-major Class.s banks keep F16/bf16 at every width; only an explicit force selects INT8.
+    try t.expect(!routedInt8PrefillOn(.s, true, 17, 384, 6, null));
+    try t.expect(!routedInt8PrefillOn(.s, true, 2048, 384, 6, null));
+    try t.expect(!routedInt8PrefillOn(.s, true, 8192, 384, 6, null));
+    try t.expect(routedInt8PrefillOn(.s, true, 17, 384, 6, true));
+    try t.expect(routedInt8PrefillOn(.s, true, 4096, 384, 6, true));
+    // Other classes keep their pre-gate selection (INT8) at any positive geometry and layout.
+    for ([_]device.Class{ .g, .c, .d, .p, .other }) |class| {
+        for ([_]bool{ false, true }) |tile_major| {
+            try t.expect(routedInt8PrefillOn(class, tile_major, 17, 384, 6, null));
+            try t.expect(routedInt8PrefillOn(class, tile_major, 2048, 384, 6, null));
+            try t.expect(!routedInt8PrefillOn(class, tile_major, 2048, 384, 6, false));
+        }
+    }
+    // Explicit force bypasses the floor (and explicit false disables above it).
+    try t.expect(routedInt8PrefillOn(.s, false, 17, 384, 6, true));
+    try t.expect(!routedInt8PrefillOn(.s, false, 4096, 384, 6, false));
+    // Invalid geometry refuses even under force.
+    try t.expect(!routedInt8PrefillOn(.s, false, 0, 384, 6, true));
+    try t.expect(!routedInt8PrefillOn(.s, false, 2049, 0, 6, true));
+    try t.expect(!routedInt8PrefillOn(.s, false, 2049, 384, 0, true));
+    try t.expect(routedInt8PrefillOn(.d, true, 2049, 384, 6, true));
+    try t.expect(!routedInt8PrefillOn(.d, true, 2049, 0, 6, true));
+}
+
+test "exl3 policy: routedInt8GateWarmRowsFor covers both sides of Class.s pack-order 32*E boundary" {
+    const t = std.testing;
+    // DSv4.1 (E=384, k=6): floor = 2048.
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(2047, 384, 6, .s, false, null));
+    try t.expectEqual([2]usize{ 2047, 0 }, routedInt8GateWarmRowsFor(2048, 384, 6, .s, false, null));
+    try t.expectEqual([2]usize{ 2047, 2048 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, false, null));
+    // Qwen4-35B (E=256, k=8): floor = 1024; Flash-Next (E=512, k=10): floor = 1639 (ceil(1638.4)).
+    try t.expectEqual([2]usize{ 1023, 1024 }, routedInt8GateWarmRowsFor(2048, 256, 8, .s, false, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(1638, 512, 10, .s, false, null));
+    try t.expectEqual([2]usize{ 1638, 0 }, routedInt8GateWarmRowsFor(1639, 512, 10, .s, false, null));
+    try t.expectEqual([2]usize{ 1638, 1639 }, routedInt8GateWarmRowsFor(2048, 512, 10, .s, false, null));
+    // Tiny DSv4.1 (E=8, k=3): floor = 86 (ceil(85.33)).
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(85, 8, 3, .s, false, null));
+    try t.expectEqual([2]usize{ 85, 0 }, routedInt8GateWarmRowsFor(86, 8, 3, .s, false, null));
+    try t.expectEqual([2]usize{ 85, 86 }, routedInt8GateWarmRowsFor(128, 8, 3, .s, false, null));
+    // Pair-major, non-Class.s, and explicit overrides never emit gate boundaries.
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, true, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .d, false, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .c, false, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, false, true));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, false, false));
 }
 
 test "exl3 policy: PAIR1 Ultra 5120x1536 prepared decode grid" {

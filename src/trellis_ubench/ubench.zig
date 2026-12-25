@@ -142,7 +142,8 @@ pub const dsv41_experts: report.Bench = .{
         .{ .name = "mode", .values = &.{ "uniform", "highest", "lowest", "shared" }, .numeric = false },
     },
     // chain: as served (prepared, rows paired); ungrouped: prepared, one threadgroup a slot; plain: the unprepared chain.
-    .arms = &.{ "chain", "ungrouped", "plain", "fused", "fused_ungrouped", "shared_per_row" },
+    // fused_f16/fused_i8 pin routed INT8 off/on on the tile-major fused chain to isolate the Class.s occupancy gate.
+    .arms = &.{ "chain", "ungrouped", "plain", "fused", "fused_ungrouped", "shared_per_row", "fused_f16", "fused_i8" },
     .ref = "chain",
     .opts = &.{
         .{ .name = "splits", .help = "the pair GEMV's k splits (2 as served): one value a run" },
@@ -158,6 +159,10 @@ const Sample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, c: Ctx, fused: Ctx
 
 /// Nanoseconds of one call: the chain less the link floor measured beside it.
 fn sampleChain(smp: Sample, arm: usize) anyerror!f64 {
+    const prev_i8 = kernels.int8MoeForcePtr().*;
+    defer kernels.int8MoeForcePtr().* = prev_i8;
+    if (arm == 6) kernels.int8MoeForcePtr().* = false;
+    if (arm == 7) kernels.int8MoeForcePtr().* = true;
     rate_groups.setGroupForce(if (arm == 1 or arm == 4) 0 else if (arm == 3 or arm == 5) smp.group else null);
     rate_groups.setPreparedForce(if (arm == 2) false else null);
     defer {
@@ -209,7 +214,8 @@ fn runExperts(run: *report.Run) anyerror!void {
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_eval(vec));
         for (banks[0..lay.groups.len]) |*b| bench.freeBank(b);
-        const fused = run.hasArm("fused") or run.hasArm("fused_ungrouped") or run.hasArm("shared_per_row");
+        const fused = run.hasArm("fused") or run.hasArm("fused_ungrouped") or run.hasArm("shared_per_row") or
+            run.hasArm("fused_f16") or run.hasArm("fused_i8");
         const shared_n: u32 = if (lay.key[0] == 'L' or std.mem.eql(u8, lay.key, "stage")) 64 else 80;
         var shared_prng = std.Random.DefaultPrng.init(0xd54f);
         var shared = if (fused) try bench.makeBank(shared_prng.random(), HIDDEN, inter, @splat(shared_n), 1, 0.02, 0.9) else null;
@@ -264,7 +270,7 @@ fn runExperts(run: *report.Run) anyerror!void {
                     fc.expand = expand;
                 }
                 try run.interleave(label, Sample{ .s = s, .x0 = x0, .c = c, .fused = fc, .group = group, .steps = run.steps(if (c.prefill) 4 else 16) }, sampleChain);
-                for ([_][]const u8{ "chain", "fused", "fused_ungrouped", "shared_per_row" }) |arm| {
+                for ([_][]const u8{ "chain", "fused", "fused_ungrouped", "shared_per_row", "fused_f16", "fused_i8" }) |arm| {
                     if (!run.hasArm(arm)) continue;
                     const shared_bytes = HIDDEN * inter * 3 / 128 * shared_n;
                     const read = bytes + if (!std.mem.eql(u8, arm, "chain")) @as(f64, @floatFromInt(shared_bytes)) else 0;

@@ -1568,11 +1568,15 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     const cliffs = wideProbeWidthsFor(xfm, wide_chunk, p.reach, &cliffs_buf);
     var wide_buf: [18]usize = undefined;
     const base_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
-    var wide_all: [20]usize = undefined;
+    var wide_all: [22]usize = undefined;
     var wide_len: usize = base_widths.len;
     @memcpy(wide_all[0..wide_len], base_widths);
     const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, cfg.num_experts, @intCast(cfg.num_experts_per_tok), exl3.device.current().class);
-    for (moe_cut) |rw| {
+    const gate_cut: [2]usize = if (cfg.expert_layout == .trellis_k4 and exl3.kernels.gemmNaxOn())
+        exl3.policy.routedInt8GateWarmRowsFor(wide_chunk, cfg.num_experts, @intCast(cfg.num_experts_per_tok), exl3.device.current().class, cfg.expert_tile_order == .pair_major, exl3.kernels.int8MoeOverride())
+    else
+        .{ 0, 0 };
+    for ([_]usize{ moe_cut[0], moe_cut[1], gate_cut[0], gate_cut[1] }) |rw| {
         if (rw <= narrow_cap or rw > wide_chunk) continue;
         if (std.mem.indexOfScalar(usize, wide_all[0..wide_len], rw) != null) continue;
         wide_all[wide_len] = rw;
@@ -2533,6 +2537,7 @@ const WideProbeContext = struct {
     fp8_block_on: bool,
     mxfp8_on: bool,
     moe_bm32_tail: usize,
+    moe_i8_gate_tail: usize,
 };
 
 fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeContext {
@@ -2555,6 +2560,10 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
         .fp8_block_on = !fp8_ref and fp8_int8.blockEnabled() and trunkHasFp8Block(xfm),
         .mxfp8_on = !fp8_ref and fp8_int8.mxfp8Enabled() and trunkHasMxfp8(xfm),
         .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRowsFor(r_use, xfm.config.num_experts, @intCast(xfm.config.num_experts_per_tok), exl3.device.current().class),
+        .moe_i8_gate_tail = if (xfm.config.expert_layout == .trellis_k4)
+            exl3.policy.routedInt8GateWarmRowsFor(r_use, xfm.config.num_experts, @intCast(xfm.config.num_experts_per_tok), exl3.device.current().class, xfm.config.expert_tile_order == .pair_major, exl3.kernels.int8MoeOverride())[0]
+        else
+            0,
     };
 }
 
@@ -2571,6 +2580,7 @@ fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: []usize
         .nax_avail = ctx.nax_avail,
         .pre_thresholds = pre_fixed,
         .moe_bm32_tail = ctx.moe_bm32_tail,
+        .moe_i8_gate_tail = ctx.moe_i8_gate_tail,
     }, buf);
 }
 

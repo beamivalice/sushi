@@ -1485,7 +1485,11 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         moeI8Bm32WarmEdges(rows, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class)
     else
         .{ 0, 0 };
-    const tails = [_]usize{ rows -| 1, span, bm64_tail, bm32_edges[0], bm32_edges[1] };
+    const gate_cut: [2]usize = if (m.cfg.expert_dec != null and exl3.kernels.gemmNaxOn())
+        exl3.policy.routedInt8GateWarmRowsFor(rows, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class, m.cfg.expert_tile_order == .pair_major, exl3.kernels.int8MoeOverride())
+    else
+        .{ 0, 0 };
+    const tails = [_]usize{ rows -| 1, span, bm64_tail, bm32_edges[0], bm32_edges[1], gate_cut[0] };
     for (tails, 0..) |extra_rows, ti| {
         if (extra_rows <= 16 or extra_rows >= rows) continue;
         var dup = false;
@@ -1497,7 +1501,7 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
         if (dup) continue;
         const p0 = p.reach -| extra_rows;
-        if (extra_rows == rows -| 1) {
+        if (extra_rows == rows -| 1 or extra_rows == gate_cut[0]) {
             inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
                 var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
                 defer passes.deinit();
@@ -3644,13 +3648,18 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     }
 
     // 2. Wide chunks: unaligned (`99`, `100`, `127`, `128`), Class.d MoE INT8 cutover edges,
-    // non-Ultra BM=32 BN=64 edges (`WIN=65600` & `WIN=64`), `beside`, and `wide_chunk` (including CED state-only).
+    // non-Ultra BM=32 BN=64 edges (`WIN=65600` & `WIN=64`), Class.s pack-order 32*E gate edges,
+    // `beside`, and `wide_chunk` (including CED state-only).
     const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class);
     const moe_bm32 = if (exl3.kernels.gemmNaxOn())
         moeI8Bm32WarmEdges(wide_chunk, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class)
     else
         [2]usize{ 0, 0 };
-    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, moe_cut[0], moe_cut[1], moe_bm32[0], moe_bm32[1], beside, wide_chunk };
+    const gate_cut: [2]usize = if (m.cfg.expert_dec != null and exl3.kernels.gemmNaxOn())
+        exl3.policy.routedInt8GateWarmRowsFor(wide_chunk, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class, m.cfg.expert_tile_order == .pair_major, exl3.kernels.int8MoeOverride())
+    else
+        .{ 0, 0 };
+    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, moe_cut[0], moe_cut[1], moe_bm32[0], moe_bm32[1], gate_cut[0], gate_cut[1], beside, wide_chunk };
     for (wide_cands, 0..) |rw, wi| {
         if (rw <= narrow_max or rw > wide_chunk) continue;
         var dup = false;
@@ -3890,6 +3899,7 @@ pub const EnvelopeKeyInput = struct {
     hoist_fp4_max_nc: u32 = dsv41_kernels.default_hoist_fp4_max_nc,
     index_wide: bool = true,
     int8_moe: bool = false,
+    int8_moe_override: u8 = 0,
     attn_smat: bool = false,
     index_smat: bool = false,
     loop: ?LoopKey = null,
@@ -4049,6 +4059,7 @@ pub fn envelopeKeyFor(
         .hoist_fp4_max_nc = @intCast(dsv41_kernels.hoistFp4MaxNc()),
         .index_wide = dsv41_kernels.indexWideOn(),
         .int8_moe = exl3.kernels.int8MoeActive(),
+        .int8_moe_override = if (exl3.kernels.int8MoeOverride()) |ov| (if (ov) 2 else 1) else 0,
         .attn_smat = !m.attn_nax and dsv41_kernels.attnSmatOn(),
         .index_smat = dsv41_kernels.indexSmatOn(),
         .loop = if (m.loop) |lp| .{
@@ -4270,6 +4281,21 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
 
     const k_base = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
+
+    // Tri-state routed INT8 override (`null` auto vs `true` force vs `false` off) invalidates envelopeKeyFor.
+    {
+        const prev_moe = exl3.kernels.int8MoeForcePtr().*;
+        defer exl3.kernels.int8MoeForcePtr().* = prev_moe;
+        exl3.kernels.int8MoeForcePtr().* = null;
+        const k_auto = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        exl3.kernels.int8MoeForcePtr().* = true;
+        const k_force = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        exl3.kernels.int8MoeForcePtr().* = false;
+        const k_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        try t.expect(!std.mem.eql(u8, &k_auto, &k_force));
+        try t.expect(!std.mem.eql(u8, &k_auto, &k_off));
+        try t.expect(!std.mem.eql(u8, &k_force, &k_off));
+    }
 
     m.adaptive_tp = true;
     try t.expect(!std.mem.eql(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
