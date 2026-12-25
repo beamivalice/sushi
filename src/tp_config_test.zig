@@ -250,6 +250,25 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
             const h1_b = tp.rpc.Handshake.init(1, 2, bad);
             try expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
         }
+
+        // 11. SUSHI_DSV41_VERIFY_MASK_TAU boolean activation must match across TP ranks (while distinct positive
+        // thresholds share the digest).
+        {
+            const test_seams = @import("test_seam_cells.zig");
+            const saved_vmt = test_seams.state().verify_mask_tau_override;
+            defer test_seams.state().verify_mask_tau_override = saved_vmt;
+            test_seams.state().verify_mask_tau_override = 0.0;
+            const d_vm_off = base.tpConfigDigest();
+            test_seams.state().verify_mask_tau_override = 0.12;
+            const d_vm_on1 = base.tpConfigDigest();
+            test_seams.state().verify_mask_tau_override = 0.25;
+            const d_vm_on2 = base.tpConfigDigest();
+            try t.expect(!std.mem.eql(u8, &d_vm_off, &d_vm_on1));
+            try t.expectEqualSlices(u8, &d_vm_on1, &d_vm_on2);
+            const h0_vm = tp.rpc.Handshake.init(0, 2, d_vm_off);
+            const h1_vm = tp.rpc.Handshake.init(1, 2, d_vm_on1);
+            try expectError(error.SushiTpConfigMismatch, h0_vm.verifyCluster(&(h0_vm.encode() ++ h1_vm.encode())));
+        }
     }
 }
 

@@ -39,6 +39,8 @@ const recipe_env = [_]RecipeEnv{
     .{ .canonical = "SUSHI_TRELLIS_PAIR_NSPLIT", .legacy = "SUSHI_EXL3_PAIR_NSPLIT" },
     .{ .canonical = "SUSHI_TRELLIS_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SMAT_MIN_ROWS" },
     .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
+    .{ .canonical = "SUSHI_M5U_KERNEL_OPT" },
+    .{ .canonical = "SUSHI_TRELLIS_M5U_K6_TRUNK" },
     .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
     .{ .canonical = "SUSHI_ROUTER_PF_NAX" },
     .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
@@ -980,8 +982,6 @@ pub const LoadPipelines = struct {
         self.rewriteLate();
     }
 };
-
-
 
 fn pruneOlder(p: *const Plan, root: std.Io.Dir) void {
     var removed: std.ArrayList([manifest.Key.dir_len]u8) = .empty;
