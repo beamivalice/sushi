@@ -2535,4 +2535,18 @@ test "bill: Class.s rate-grouped prefill bills the routed INT8 gate at its actua
             }
         }
     }
+    // Generic request billing (`prefillNeededAtChunk`) and chunk-ladder transient reserve (`prefillTransientReserve`)
+    // stay monotonic across Class.s pack-order 32*E gates (`1638 -> 1639` on E=512 k=10; `1023 -> 1024` on E=256 k=8).
+    {
+        const scope = device.withProfile(m5_max);
+        defer scope.end();
+        trellis.kernels.int8MoeForcePtr().* = null;
+        const cfg = rate.make(512, 10, 2560, 1024, .pack);
+        const bill_1638 = bills_ledger.prefillNeededAtChunk(&cfg, 1638, 16, 16, 2048, .{});
+        const bill_1639 = bills_ledger.prefillNeededAtChunk(&cfg, 1639, 16, 16, 2048, .{});
+        try t.expect(bill_1639 >= bill_1638);
+        const qwen35 = rate.make(256, 8, 2560, 1024, .pack);
+        try t.expect(bills_policy.prefillTransientReserveAtKv(&qwen35, 16, 1023, 1023) > bills_policy.prefillTransientReserveAtKv(&qwen35, 16, 1024, 1024));
+        try t.expect(bills_policy.prefillTransientReserve(&qwen35, 16, 1024) >= bills_policy.prefillTransientReserve(&qwen35, 16, 1023));
+    }
 }

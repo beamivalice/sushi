@@ -295,6 +295,12 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     return requestBillWith(config, seq, max_tokens, kv_bits, chunk, warm, warm.ablated);
 }
 
+fn requestForwardCapWith(c: *const dsv41_config.Config, rows: u64, seq: u64, ablated: bool) u64 {
+    const base = forwardCapWith(c, rows, seq, ablated);
+    const below = c.routedGateBelow(rows);
+    return if (below > 0) @max(base, forwardCapWith(c, below, seq, ablated)) else base;
+}
+
 pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix, ablated: bool) ?u64 {
     _ = kv_bits;
     const c = dsv41_config.ofPtr(config) orelse return null;
@@ -306,7 +312,7 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     // buffers are inside it).
     const verify_peak: u64 = if (dsv41_config.burstEditConfig().enabled) @max(@as(u64, dsv41_config.verify_rows), dsv41_config.verifySlack()) else dsv41_config.verify_rows;
     const decode_end = seq +| max_tokens +| verify_peak;
-    const capped = @max(forwardCapWith(c, verify_peak, decode_end, ablated), forwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
+    const capped = @max(forwardCapWith(c, verify_peak, decode_end, ablated), requestForwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
     const work = capped -| bills_policy.BILL_MARGIN_BYTES;
     const stored = held +| checkpointReserve(config, seq, chunk);
@@ -320,7 +326,7 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
     const verify: u64 = if (dsv41_config.burstEditConfig().enabled) @max(@as(u64, dsv41_config.verify_rows), dsv41_config.verifySlack()) else dsv41_config.verify_rows;
     const end = @as(u64, prompt_len) +| max_tokens +| verify;
-    const prefill = forwardCapWith(c, rows, prompt_len, true);
+    const prefill = requestForwardCapWith(c, rows, prompt_len, true);
     var peak = @max(prefill, forwardCapWith(c, verify, end, true));
 
     const row_cap = coolerJoinedMax(config);
@@ -385,7 +391,7 @@ pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chun
     _ = kv_bits;
     const c = dsv41_config.ofPtr(config) orelse return null;
     // `chunk` is one forward's rows at `seq` (the warm and the adaptive width price a tail the loop absorbs).
-    return c.forwardCap(@min(chunk, @max(seq, 1)), seq) +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
+    return requestForwardCapWith(c, @min(chunk, @max(seq, 1)), seq, false) +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
 }
 
 /// A forward's live price at `kv_len` (the width hook, the served warm), at the position it ends at: `width` is its rows,

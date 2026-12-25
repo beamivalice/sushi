@@ -99,6 +99,24 @@ pub fn routedInt8PrefillOn(class: device.Class, tile_major: bool, rows: c_int, e
     return @as(i64, rows) * @as(i64, topk) >= 32 * @as(i64, experts);
 }
 
+/// Boundary prefill row widths `{ floor - 1, floor }` strictly below `max_rows` (`0` when unused)
+/// whenever `max_rows` crosses `Class.s` pack-order's `32 * experts` routed INT8 gate:
+/// - `floor - 1`: widest lossless F16/bf16 prefill width below the gate (sizes D97 arenas and admission
+///   bills for the larger F16 activation scratch, and warms F16 `grid_yx` transitions).
+/// - `floor = ceil(32 * experts / topk)`: narrowest INT8 `.bm64_bn64_8sg` width at the gate (warms
+///   `grid_yx = true` / `WIN = 65600` when `max_rows` only hits `grid_yx = false` / `WIN = 64`).
+/// Returns `{ 0, 0 }` outside `Class.s` pack-order, under an explicit `force`, or when `max_rows < floor`.
+pub fn routedInt8GateWarmRowsFor(max_rows: usize, experts: u32, topk: c_int, class: device.Class, tile_major: bool, force: ?bool) [2]usize {
+    if (class != .s or tile_major or force != null or max_rows <= DECODE_ROWS_MAX + 1 or experts == 0 or topk <= 0) return .{ 0, 0 };
+    const k: u64 = @intCast(topk);
+    const e: u64 = experts;
+    const floor: u64 = (32 * e + k - 1) / k;
+    if (max_rows < floor) return .{ 0, 0 };
+    const lo: usize = if (floor > DECODE_ROWS_MAX + 1 and floor - 1 < max_rows) @intCast(floor - 1) else 0;
+    const hi: usize = if (floor > DECODE_ROWS_MAX and floor < max_rows) @intCast(floor) else 0;
+    return .{ lo, hi };
+}
+
 /// Representative mid-tier `rows` width in `[17 .. max_rows - 1]` that exercises `.bm32_bn64`
 /// whenever `max_rows` crosses past `.bm32_bn64` into `.bm64_bn64_8sg` on `class`.
 /// Returns `0` on `Class.d` (which skips `.bm32_bn64`) or when `max_rows` does not enter `.bm64_bn64_8sg`.
@@ -2322,6 +2340,29 @@ test "exl3 policy: routed INT8 prefill occupancy gate holds the 32*experts floor
     try t.expect(!routedInt8PrefillOn(.s, false, 2049, 384, 0, true));
     try t.expect(routedInt8PrefillOn(.d, true, 2049, 384, 6, true));
     try t.expect(!routedInt8PrefillOn(.d, true, 2049, 0, 6, true));
+}
+
+test "exl3 policy: routedInt8GateWarmRowsFor covers both sides of Class.s pack-order 32*E boundary" {
+    const t = std.testing;
+    // DSv4.1 (E=384, k=6): floor = 2048.
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(2047, 384, 6, .s, false, null));
+    try t.expectEqual([2]usize{ 2047, 0 }, routedInt8GateWarmRowsFor(2048, 384, 6, .s, false, null));
+    try t.expectEqual([2]usize{ 2047, 2048 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, false, null));
+    // Qwen4-35B (E=256, k=8): floor = 1024; Flash-Next (E=512, k=10): floor = 1639 (ceil(1638.4)).
+    try t.expectEqual([2]usize{ 1023, 1024 }, routedInt8GateWarmRowsFor(2048, 256, 8, .s, false, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(1638, 512, 10, .s, false, null));
+    try t.expectEqual([2]usize{ 1638, 0 }, routedInt8GateWarmRowsFor(1639, 512, 10, .s, false, null));
+    try t.expectEqual([2]usize{ 1638, 1639 }, routedInt8GateWarmRowsFor(2048, 512, 10, .s, false, null));
+    // Tiny DSv4.1 (E=8, k=3): floor = 86 (ceil(85.33)).
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(85, 8, 3, .s, false, null));
+    try t.expectEqual([2]usize{ 85, 0 }, routedInt8GateWarmRowsFor(86, 8, 3, .s, false, null));
+    try t.expectEqual([2]usize{ 85, 86 }, routedInt8GateWarmRowsFor(128, 8, 3, .s, false, null));
+    // Pair-major, non-Class.s, and explicit overrides never emit gate boundaries.
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, true, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .d, false, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .c, false, null));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, false, true));
+    try t.expectEqual([2]usize{ 0, 0 }, routedInt8GateWarmRowsFor(4096, 384, 6, .s, false, false));
 }
 
 test "exl3 policy: PAIR1 Ultra 5120x1536 prepared decode grid" {

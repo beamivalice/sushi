@@ -519,7 +519,11 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
     if (expert_trellis_kernels.gemmNaxOn()) {
         const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class);
-        for (moe_bm32) |bw| {
+        const gate_cut: [2]usize = if (m.cfg.expert_dec != null)
+            sushi_trellis.policy.routedInt8GateWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class, m.cfg.expert_tile_order == .pair_major, expert_trellis_kernels.int8MoeOverride())
+        else
+            .{ 0, 0 };
+        for ([_]usize{ moe_bm32[0], moe_bm32[1], gate_cut[0], gate_cut[1] }) |bw| {
             if (bw == 0) continue;
             var dup = false;
             for (plan_list.items) |prev| {

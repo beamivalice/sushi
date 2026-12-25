@@ -822,6 +822,26 @@ fn rateGroupedRoutedI8(config: *const model_mod.ModelConfig, rows: u64) bool {
     );
 }
 
+/// Widest lossless F16/bf16 prefill width (`floor - 1`) strictly below `rows` when `rows` crosses
+/// `Class.s` pack-order's `32 * E` routed INT8 gate (`0` when unused). Because F16 uses more transient
+/// bytes per row than INT8, a multi-chunk tail or `seq - 1` forward below the gate can peak higher than `rows`.
+pub fn routedInt8GateBelow(config: *const model_mod.ModelConfig, rows: u64) u64 {
+    if (config.expert_layout != .trellis_k4 or !sushi_trellis.kernels.int8MoeActive()) return 0;
+    const h: u64 = config.hidden_size;
+    const i: u64 = config.moe_intermediate_size;
+    if (@rem(h, 128) != 0 or @rem(i, 128) != 0) return 0;
+    const rows_u: usize = @intCast(@min(rows, std.math.maxInt(usize)));
+    const topk_c: c_int = std.math.cast(c_int, config.num_experts_per_tok) orelse return 0;
+    return sushi_trellis.policy.routedInt8GateWarmRowsFor(
+        rows_u,
+        config.num_experts,
+        topk_c,
+        sushi_trellis.device.current().class,
+        config.expert_tile_order == .pair_major,
+        sushi_trellis.kernels.int8MoeOverride(),
+    )[0];
+}
+
 /// Bytes per prefill row an EXL3 MoE layer holds at its down projection (`rate_groups.moePrefill`), f16 over every
 /// sorted row: the gate and up inputs, the gate, up and SwiGLU planes, and the down plane, each as tall as every
 /// sorted row. MLX, or a streamed bank, holds a down plane per pool and their combine where there is more than one;
@@ -1691,8 +1711,12 @@ pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, _: u64, fwd: u64,
 }
 
 /// The prefill working set that is not the KV cache, bounded by the prefill chunk.
+/// On `Class.s` pack-order STQ banks, crossing `32 * E` lowers per-row MoE scratch, so also bound
+/// by `floor - 1` right below the gate to keep chunk-ladder reservations monotonic with D97 arenas.
 pub fn prefillTransientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) u64 {
-    return prefillTransientReserveAtKv(config, kv_bits, chunk, chunk);
+    const base = prefillTransientReserveAtKv(config, kv_bits, chunk, chunk);
+    const below = routedInt8GateBelow(config, chunk);
+    return if (below > 0) @max(base, prefillTransientReserveAtKv(config, kv_bits, below, chunk)) else base;
 }
 
 /// `prefillTransientReserve` with the KV length made explicit.

@@ -144,8 +144,11 @@ Key policy constants and rules:
   sorted GEMM (`use_m16_f16=false`). Shared-expert INT8 stays capability-based, so a routed F16 fallback keeps shared
   INT8 when it serves. `force_bf16`/`SUSHI_TRELLIS_M16_F16` win; `SUSHI_TRELLIS_INT8_MOE=1` forces routed INT8 past the
   gate and `=0` disables it. The rate-grouped prefill bill (`billing.policy.rateGroupedPrefillBytesPerRow` via
-  `prefillStreamBytesPerToken(config, rows)`) follows the same gate at the actual forward width, so its bytes match
-  the selected storage. Measured on M5 Max (ReleaseFast, quiet `sushi-ubench`, `dsv41.experts` arms
+  `prefillStreamBytesPerToken(config, rows)`) follows the same gate at the actual forward width, while request-level
+  bills (`billing.ledger_plan`, `dsv41_bill`, `dsv41_config.chunkCap`), D97 arena cliffs/warmups
+  (`policy.routedInt8GateWarmRowsFor`), Cooler manifests (`cooler_pipelines.addRecipeEnv`), and macro MoE batching
+  (`dsv41_macro.moeMergeCount`) preserve monotonicity, bit-exactness, and zero-late-compile coverage across the
+  `32 * E` boundary. Measured on M5 Max (ReleaseFast, quiet `sushi-ubench`, `dsv41.experts` arms
   `fused`/`fused_f16`/`fused_i8`, M5/M30 layouts, base `181ca7c2f` + this change): pair-major F16 beat routed INT8 at
   rows 17..8192 (INT8 up to 33% slower on M5; M30 showed only narrow 3-13% wins at 2560..3072, 5-8% slower at 4096,
   and parity within noise at 6144..8192); pack-order `dsv41.shared_prefill` INT8 was slower at rows 1024..1792 (up to

@@ -60,7 +60,7 @@ pub fn minTailRows(window: usize) usize {
 
 /// Number of consecutive sub-batches starting at `sub_lens[0]` (`1..@min(sub_lens.len, 16)`)
 /// that may merge into one `stqRoutedEarly` dispatch up to `moe_batch_max` rows without
-/// crossing `policy.preferM16F16Kpar`'s FP16 KPAR <-> INT8 boundary.
+/// crossing either `policy.preferM16F16Kpar`'s or `policy.routedInt8PrefillOn`'s FP16 <-> INT8 boundary.
 /// When `sub_max` or `sub_lens[0]` triggers `preferM16F16Kpar`, returns `1` so FP16 KPAR
 /// sub-batches run unmerged and stay bit-exact with chunked prefill.
 pub fn moeMergeCount(
@@ -72,19 +72,23 @@ pub fn moeMergeCount(
     sub_max: usize,
     moe_batch_max: usize,
     sub_lens: []const usize,
-    force: ?bool,
+    f16_force: ?bool,
+    i8_force: ?bool,
 ) usize {
     if (sub_lens.len <= 1 or moe_batch_max <= sub_max) return 1;
-    if (exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(sub_max), experts, ci(top_k), force)) return 1;
-    const f16_0 = exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(sub_lens[0]), experts, ci(top_k), force);
+    if (exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(sub_max), experts, ci(top_k), f16_force)) return 1;
+    const f16_0 = exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(sub_lens[0]), experts, ci(top_k), f16_force);
     if (f16_0) return 1;
+    const i8_0 = exl3.policy.routedInt8PrefillOn(class, tile_major, ci(sub_lens[0]), experts, ci(top_k), i8_force);
     var count: usize = 1;
     var batch_rows: usize = sub_lens[0];
     while (count < sub_lens.len and count < 16 and batch_rows + sub_lens[count] <= moe_batch_max) : (count += 1) {
         const next_len = sub_lens[count];
         const next_rows = batch_rows + next_len;
-        if (exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(next_len), experts, ci(top_k), force) != f16_0 or
-            exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(next_rows), experts, ci(top_k), force) != f16_0)
+        if (exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(next_len), experts, ci(top_k), f16_force) != f16_0 or
+            exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(next_rows), experts, ci(top_k), f16_force) != f16_0 or
+            exl3.policy.routedInt8PrefillOn(class, tile_major, ci(next_len), experts, ci(top_k), i8_force) != i8_0 or
+            exl3.policy.routedInt8PrefillOn(class, tile_major, ci(next_rows), experts, ci(top_k), i8_force) != i8_0)
         {
             break;
         }
@@ -94,18 +98,25 @@ pub fn moeMergeCount(
 }
 
 /// Candidate merged-MoE batch widths strictly above `wide_chunk` (up to `moe_max`) that can enter a
-/// new `moeI8ScheduleFor` tier or flip `gemmGridYx` (`WIN = 65600` -> `WIN = 64`) on any rate group.
+/// new `moeI8ScheduleFor` tier, cross `Class.s` pack-order's `32 * E` gate, or flip `gemmGridYx`
+/// (`WIN = 65600` -> `WIN = 64`) on any rate group.
 pub fn mergedWarmWidths(
     wide_chunk: usize,
     moe_max: usize,
     experts: u32,
     top_k: usize,
     class: exl3.device.Class,
+    tile_major: bool,
     nax: bool,
-) [6]usize {
-    var out: [6]usize = @splat(0);
+    i8_force: ?bool,
+) [8]usize {
+    var out: [8]usize = @splat(0);
     if (moe_max <= wide_chunk or experts == 0 or top_k == 0) return out;
     const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(moe_max, experts, ci(top_k), class);
+    const gate_cut: [2]usize = if (nax)
+        exl3.policy.routedInt8GateWarmRowsFor(moe_max, experts, ci(top_k), class, tile_major, i8_force)
+    else
+        .{ 0, 0 };
     const k: u64 = top_k;
     const e: u64 = experts;
     const bm32_lo: usize = if (class != .d and nax) blk: {
@@ -121,7 +132,7 @@ pub fn mergedWarmWidths(
         const lo = (24 * e) / k + 1;
         break :blk if (lo <= moe_max) @intCast(lo) else 0;
     } else 0;
-    const raw = [_]usize{ moe_cut[0], moe_cut[1], bm32_lo, bm32_hi, bm64_8sg_lo, moe_max };
+    const raw = [_]usize{ moe_cut[0], moe_cut[1], bm32_lo, bm32_hi, bm64_8sg_lo, gate_cut[0], gate_cut[1], moe_max };
     var n_out: usize = 0;
     for (raw) |w| {
         if (w <= wide_chunk or w > moe_max) continue;
@@ -248,7 +259,16 @@ pub fn dryWarmMergedMoeAt(m: *Model, gpa: std.mem.Allocator, eng: *const expert_
     const class = exl3.device.current().class;
     const is_pair1 = c.expert_dec.?.codebook == .pair1;
     const f16_force = exl3.kernels.m16F16KparForce();
-    const widths = mergedWarmWidths(sub_max, moe_max, c.experts, top_k, class, exl3.kernels.gemmNaxOn());
+    const i8_force = exl3.kernels.int8MoeOverride();
+    var any_pack = false;
+    for (0..split) |li| {
+        if (eng.residentRoute(@intCast(li))) |rr| {
+            if (rr.bank.meta.ctx != null and !rr.bank.tile_major) any_pack = true;
+        } else if (eng.layers[li].grouped) |gl| {
+            if (gl.union_ragged.meta.ctx != null and !gl.union_ragged.tile_major) any_pack = true;
+        }
+    }
+    const widths = mergedWarmWidths(sub_max, moe_max, c.experts, top_k, class, !any_pack, exl3.kernels.gemmNaxOn(), i8_force);
     var probes: usize = 0;
     const Ctx = struct {
         m: *Model,
@@ -260,6 +280,7 @@ pub fn dryWarmMergedMoeAt(m: *Model, gpa: std.mem.Allocator, eng: *const expert_
         class: exl3.device.Class,
         is_pair1: bool,
         f16_force: ?bool,
+        i8_force: ?bool,
         warmed_any: bool = false,
     };
     for (widths) |rw| {
@@ -274,6 +295,7 @@ pub fn dryWarmMergedMoeAt(m: *Model, gpa: std.mem.Allocator, eng: *const expert_
             .class = class,
             .is_pair1 = is_pair1,
             .f16_force = f16_force,
+            .i8_force = i8_force,
         };
         _ = try stage.runDriven(&ctx, struct {
             fn f(c_in: *Ctx, stg: *plan.DryStage, drv: *plan.Driver) !void {
@@ -296,6 +318,8 @@ pub fn dryWarmMergedMoeAt(m: *Model, gpa: std.mem.Allocator, eng: *const expert_
                                 const rb = rr.bank;
                                 if (rb.meta.ctx == null) continue;
                                 if (exl3.policy.preferM16F16Kpar(x.class, x.is_pair1, rb.tile_major, ci(x.sub_max), rb.policyExperts(), ci(x.top_k), x.f16_force)) continue;
+                                if (exl3.policy.routedInt8PrefillOn(x.class, rb.tile_major, ci(x.rows), rb.policyExperts(), ci(x.top_k), x.i8_force) !=
+                                    exl3.policy.routedInt8PrefillOn(x.class, rb.tile_major, ci(x.sub_max), rb.policyExperts(), ci(x.top_k), x.i8_force)) continue;
                                 const sig = WarmLayerSig.of(&mdl.layers[li], rb, null, true);
                                 var dup = false;
                                 for (seen[0..n_seen]) |prev| if (std.meta.eql(prev, sig)) {
@@ -319,6 +343,8 @@ pub fn dryWarmMergedMoeAt(m: *Model, gpa: std.mem.Allocator, eng: *const expert_
                             const cache_rb = &gl.cache_ragged;
                             if (union_rb.meta.ctx == null or union_rb.count != cache_rb.count) continue;
                             if (exl3.policy.preferM16F16Kpar(x.class, x.is_pair1, union_rb.tile_major, ci(x.sub_max), union_rb.policyExperts(), ci(x.top_k), x.f16_force)) continue;
+                            if (exl3.policy.routedInt8PrefillOn(x.class, union_rb.tile_major, ci(x.rows), union_rb.policyExperts(), ci(x.top_k), x.i8_force) !=
+                                exl3.policy.routedInt8PrefillOn(x.class, union_rb.tile_major, ci(x.sub_max), union_rb.policyExperts(), ci(x.top_k), x.i8_force)) continue;
                             const sig = WarmLayerSig.of(&mdl.layers[li], union_rb, cache_rb, false);
                             var dup = false;
                             for (seen[0..n_seen]) |prev| if (std.meta.eql(prev, sig)) {
@@ -1072,12 +1098,13 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
 
         // Sub-Phase C: Routed MoE + hcExpand across `k = 0..K-1` against the pinned bank (no extra SSD I/O).
         // When `moe_batch_max > sub_max`, merges consecutive sub-batches into one `stqRoutedEarly` call
-        // without ever crossing `policy.preferM16F16Kpar`'s FP16 KPAR <-> INT8 boundary.
+        // without ever crossing `policy.preferM16F16Kpar`'s or `policy.routedInt8PrefillOn`'s FP16 <-> INT8 boundary.
         const t_moe = std.Io.Timestamp.now(io, .boot);
         const dev_class = exl3.device.current().class;
         const is_pair1 = c.expert_dec.?.codebook == .pair1;
         const policy_experts = rb.policyExperts();
         const f16_force = exl3.kernels.m16F16KparForce();
+        const i8_force = exl3.kernels.int8MoeOverride();
         var k0: usize = 0;
         while (k0 < K) {
             var k1: usize = k0 + 1;
@@ -1086,7 +1113,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                 var sub_lens_buf: [16]usize = undefined;
                 const avail_k = @min(K - k0, sub_lens_buf.len);
                 for (0..avail_k) |j| sub_lens_buf[j] = subs[k0 + j].len;
-                const merge_n = moeMergeCount(dev_class, is_pair1, rb.tile_major, policy_experts, top_k, sub_max, moe_batch_max, sub_lens_buf[0..avail_k], f16_force);
+                const merge_n = moeMergeCount(dev_class, is_pair1, rb.tile_major, policy_experts, top_k, sub_max, moe_batch_max, sub_lens_buf[0..avail_k], f16_force, i8_force);
                 k1 = k0 + merge_n;
                 batch_rows = 0;
                 for (subs[k0..k1]) |*sb| batch_rows += sb.len;
@@ -1656,39 +1683,57 @@ test "dsv41 macro: canRun rejects rem <= window (17..128 for window=128) and enf
     try t.expect(!staticEligible(&m, &eng));
 }
 
-test "dsv41 macro: moeMergeCount never merges across preferM16F16Kpar FP16/INT8 boundary" {
+test "dsv41 macro: moeMergeCount never merges across preferM16F16Kpar or routedInt8PrefillOn FP16/INT8 boundary" {
     const t = std.testing;
     // Class.d DSv4.1-Flash (E=384, k=6, tile_major=true, pair1): FP16 KPAR cut is 16*384/6 = 1024.
     // 1. All-INT8 sub-batches (> 1024) merge up to moe_batch_max.
-    try t.expectEqual(@as(usize, 4), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 2048, 2048 }, null));
-    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 1500 }, null));
+    try t.expectEqual(@as(usize, 4), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 2048, 2048 }, null, null));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 1500 }, null, null));
     // 2. Trailing sub-batch <= 1024 (FP16 KPAR) splits out to run unmerged.
-    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 1024 }, null));
-    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null));
-    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 500, 500 }, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 1024 }, null, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 500, 500 }, null, null));
     // 3. When sub_max itself triggers preferM16F16Kpar (<= 1024), merged MoE is disabled so every sub stays FP16 KPAR.
-    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 1024, 4096, &.{ 1024, 1024 }, null));
-    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 512, 4096, &.{ 512, 512 }, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 1024, 4096, &.{ 1024, 1024 }, null, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 512, 4096, &.{ 512, 512 }, null, null));
     // 4. Tiny pair_major fixture (E=8, k=3, cut=42): sub_max=24 stays unmerged in FP16 KPAR.
-    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 8, 3, 24, 96, &.{ 24, 24 }, null));
-    // 5. Explicit `force` env overrides match rate_groups.zig (`force=false` allows merging; `force=true` keeps FP16 KPAR unmerged).
-    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, false));
-    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 8, 3, 24, 96, &.{ 24, 24 }, false));
-    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048 }, true));
-    // 6. Pack-order (tile_major=false) or non-Class.d never triggers preferM16F16Kpar, so merging stays enabled.
-    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null));
-    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, false, 8, 3, 24, 96, &.{ 24, 24 }, null));
-    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 8, 3, 24, 96, &.{ 24, 24 }, null, null));
+    // 5. Explicit `f16_force` env overrides match rate_groups.zig (`false` allows merging; `true` keeps FP16 KPAR unmerged).
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, false, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 8, 3, 24, 96, &.{ 24, 24 }, false, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048 }, true, null));
+    // 6. Pack-order on Class.d or pair-major on Class.s never crosses an FP16/INT8 boundary, so merging stays enabled.
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, false, 8, 3, 24, 96, &.{ 24, 24 }, null, null));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null, null));
+    // 7. Class.s pack-order (E=384, k=6, floor=2048): never merges across the 32*E F16 <-> INT8 boundary.
+    try t.expectEqual(@as(usize, 4), moeMergeCount(.s, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 2048, 2048 }, null, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.s, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 1000 }, null, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.s, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 2047 }, null, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.s, true, false, 384, 6, 1024, 8192, &.{ 1024, 1024, 1024 }, null, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.s, true, false, 384, 6, 1024, 8192, &.{ 1024, 500 }, null, null));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, false, 384, 6, 512, 8192, &.{ 512, 512, 512, 512 }, null, null));
+    // Tiny pack-order fixture (E=8, k=3, floor=86): 24+24=48 stays F16, 48+48=96 stops before crossing 86.
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.s, true, false, 8, 3, 24, 96, &.{ 24, 24 }, null, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.s, true, false, 8, 3, 48, 96, &.{ 48, 48 }, null, null));
+    // Explicit `i8_force` (`SUSHI_TRELLIS_INT8_MOE=1|0`) keeps every width on one side so merging resumes.
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null, true));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, false, 384, 6, 1024, 8192, &.{ 1024, 1024, 1024 }, null, true));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, false, 384, 6, 1024, 8192, &.{ 1024, 1024, 1024 }, null, false));
 }
 
-test "dsv41 macro: mergedWarmWidths covers schedule tiers and grid_yx transitions above wide_chunk" {
+test "dsv41 macro: mergedWarmWidths covers schedule tiers, Class.s gate edges, and grid_yx transitions above wide_chunk" {
     const t = std.testing;
     // Class.d DSv4.1-Flash at wide_chunk=2048, moe_max=8192: cutover 1024/1025 already warmed, warms 8192 for grid_yx=false.
-    try t.expectEqual([6]usize{ 8192, 0, 0, 0, 0, 0 }, mergedWarmWidths(2048, 8192, 384, 6, .d, true));
+    try t.expectEqual([8]usize{ 8192, 0, 0, 0, 0, 0, 0, 0 }, mergedWarmWidths(2048, 8192, 384, 6, .d, true, true, null));
     // Class.d at wide_chunk=512, moe_max=8192: warms cutover 1024/1025 and 8192.
-    try t.expectEqual([6]usize{ 1024, 1025, 8192, 0, 0, 0 }, mergedWarmWidths(512, 8192, 384, 6, .d, true));
-    // Non-Ultra (Class.s) at wide_chunk=1024, moe_max=8192: warms bm32 edges (1025, 1536), bm64_8sg lo (1537), and 8192.
-    try t.expectEqual([6]usize{ 1025, 1536, 1537, 8192, 0, 0 }, mergedWarmWidths(1024, 8192, 384, 6, .s, true));
+    try t.expectEqual([8]usize{ 1024, 1025, 8192, 0, 0, 0, 0, 0 }, mergedWarmWidths(512, 8192, 384, 6, .d, true, true, null));
+    // Class.s pair-major at wide_chunk=1024, moe_max=8192: no 32*E pack gate edges.
+    try t.expectEqual([8]usize{ 1025, 1536, 1537, 8192, 0, 0, 0, 0 }, mergedWarmWidths(1024, 8192, 384, 6, .s, true, true, null));
+    // Class.s pack-order at wide_chunk=1024, moe_max=8192: also covers 32*E gate edges 2047 (F16) and 2048 (INT8).
+    try t.expectEqual([8]usize{ 1025, 1536, 1537, 2047, 2048, 8192, 0, 0 }, mergedWarmWidths(1024, 8192, 384, 6, .s, false, true, null));
+    // Explicit override suppresses pack gate edges.
+    try t.expectEqual([8]usize{ 1025, 1536, 1537, 8192, 0, 0, 0, 0 }, mergedWarmWidths(1024, 8192, 384, 6, .s, false, true, true));
     // No merge above wide_chunk: returns all zeros.
-    try t.expectEqual([6]usize{ 0, 0, 0, 0, 0, 0 }, mergedWarmWidths(2048, 2048, 384, 6, .d, true));
+    try t.expectEqual([8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 }, mergedWarmWidths(2048, 2048, 384, 6, .d, true, true, null));
 }

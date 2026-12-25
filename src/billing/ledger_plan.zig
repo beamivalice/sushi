@@ -1536,11 +1536,28 @@ fn requestPhasesWith(
     const hidden: u64 = config.hidden_size;
     const ffn: u64 = bills_policy.prefillFfnWidth(config);
     const rows = decodeForwardRows(past);
-    return bills_policy.requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(config, fwd), bills_policy.prefillDequantWeightBytes(config), terms, .{
+    const decode_extra = bills_policy.forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head);
+    const both_extra = if (config.expert_streaming) config.expert_fill_peak_bytes else 0;
+    const dq = bills_policy.prefillDequantWeightBytes(config);
+    const attn_keys = config.prefillAttnKeys(seq);
+    const base = bills_policy.requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, attn_keys, bills_policy.prefillStreamBytesPerToken(config, fwd), dq, terms, .{
         .prefill = bills_policy.forwardWidthBytes(config, kv_bits, fwd, seq, head),
-        .decode = bills_policy.forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head),
-        .both = if (config.expert_streaming) config.expert_fill_peak_bytes else 0,
+        .decode = decode_extra,
+        .both = both_extra,
     });
+    // On Class.s pack-order STQ banks, crossing the 32*E routed INT8 gate lowers per-row MoE scratch:
+    // keep the request bill monotonic and cover a `seq - 1` or trailing chunk right below the gate.
+    const gate_below = bills_policy.routedInt8GateBelow(config, fwd);
+    if (gate_below == 0) return base;
+    const below = bills_policy.requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, gate_below, attn_keys, bills_policy.prefillStreamBytesPerToken(config, gate_below), dq, terms, .{
+        .prefill = bills_policy.forwardWidthBytes(config, kv_bits, gate_below, seq, head),
+        .decode = decode_extra,
+        .both = both_extra,
+    });
+    return .{
+        .prefill = @max(base.prefill, below.prefill),
+        .decode = @max(base.decode, below.decode),
+    };
 }
 
 /// The full-context admission bill at the width a requested launch can run.
