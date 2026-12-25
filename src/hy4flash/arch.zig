@@ -20,7 +20,7 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
 /// The SSD namespace of Hy4.1's stored points (`sym_i8_gs16` / BF16, zero `c_biases` plane).
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     _ = config;
-    return "hy41-state-v1";
+    return "hy41-state-v2";
 }
 
 pub const Model = *Trunk;
@@ -423,6 +423,25 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
+    const c = hy4_state.ctxOfConst(ctx);
+    if (c.request) |r| {
+        try r.ensureMropeTable();
+    } else if (c.unbound_mrope) |positions| {
+        // Standalone warmup has no slot to end the borrow.
+        const m = hy4_state.ofConst(xfm).model orelse return error.Hy4ModelMissing;
+        const r = m.req();
+        const saved_ctx = r.mrope_ctx;
+        const saved_table = r.mrope_table;
+        r.mrope_ctx = positions;
+        r.mrope_table = null;
+        defer {
+            r.clearMrope();
+            r.mrope_ctx = saved_ctx;
+            r.mrope_table = saved_table;
+        }
+        try r.ensureMropeTable();
+        return planHost().forward(xfm, ctx, ids);
+    }
     return planHost().forward(xfm, ctx, ids);
 }
 

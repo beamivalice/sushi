@@ -158,7 +158,10 @@ fn heldRate(rate: u64) u64 {
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = hy4_config.ofPtr(config) orelse return null;
     const drafts = @import("arch.zig").drafterOn(config) and bills_policy.mtpHeadDefaultOn(config);
-    const rate = heldRate(stateBytesPerToken(c, kv_bits));
+    // One axis-major int32 position table for the full image prompt. Include
+    // pool rounding in the rate and its minimum allocation in the fixed part.
+    const thw = c.vision != null and config.keeps_tower;
+    const rate = heldRate(stateBytesPerToken(c, kv_bits)) +| if (thw) heldRate(3 * @sizeOf(i32)) else 0;
     const sparse: u64 = c.sparseCount();
     const floor_rows: u64 = 65 * @as(u64, c.indexer.group);
     const floors = heldRate(floor_rows *| stateBytesPerToken(c, kv_bits)) +| sparse * 4 * pool_class.page_bytes;
@@ -167,7 +170,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const handover = if (holds) pickBytes(c) +| hiddenBytes(c) +| markBytes(c, kv_bits) +| dflyLogitCorrectionBytes(c) else 0;
     return .{
         .per_token = rate,
-        .fixed = stateBytes(c, kv_bits, 0) +| floors +| rate *| spec_rows +| handover +| logitsBytes(c, @intCast(@import("hy4_plan.zig").joinedRows(config))),
+        .fixed = stateBytes(c, kv_bits, 0) +| (if (thw) @as(u64, pool_class.page_bytes) else 0) +| floors +| rate *| spec_rows +| handover +| logitsBytes(c, @intCast(@import("hy4_plan.zig").joinedRows(config))),
         .points = pointsBytes(c, kv_bits, holds),
         .copy_cap = checkpointCap(config, chunk),
     };

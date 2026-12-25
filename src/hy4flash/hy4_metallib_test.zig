@@ -1499,3 +1499,120 @@ test "hy4 hc metallib: all 14 narrow and wide forms specialize at TG=512 D=3072 
         }
     }
 }
+
+test "hy4 mrope metallib: rope_tail, front, front_into, front_into_kv8, and index_scores resolve with thw and specialize from sushi.metallib" {
+    try api.requireGpu();
+    const catalog = @import("../metallib_catalog.zig");
+    const metal = @import("../metal.zig");
+    const stock = @import("../tensor/stock.zig");
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+    const checkSpec = struct {
+        fn run(
+            d: anytype,
+            l: anytype,
+            name: []const u8,
+            ins: []const catalog.RuntimeInput,
+            outs: []const catalog.Dtype,
+            targs: []const catalog.RuntimeTarg,
+            min_threads: usize,
+        ) !void {
+            var res: catalog.Resolved = undefined;
+            try testing.expect(catalog.resolve(name, ins, outs, targs, &res));
+            var fbuf: [512]u8 = undefined;
+            const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res.fnName()}, 0);
+            var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+            for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+            var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+            for (res.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
+            const pso = try d.pipelineOfConstants(l, fname, flags[0..res.n_flags], ints[0..res.n_ints]);
+            try testing.expect(pso.max_threads >= min_threads);
+        }
+    }.run;
+
+    const base1e4 = kcfg.bits(std.math.log2(@as(f32, 1e4)));
+    const base1e7 = kcfg.bits(std.math.log2(@as(f32, 1e7)));
+    const eps = kcfg.bits(1e-5);
+    const sc1 = kcfg.bits(1.0);
+    const sc4 = kcfg.bits(4.0);
+
+    try checkSpec(dev, lib, "sushi_hy4_rope_tail", &.{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "pos", .dtype = .int32 },
+        .{ .name = "thw", .dtype = .int32 },
+    }, &.{.float32}, &.{
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+        .{ .name = "OT", .value = .{ .dtype = .float32 } },
+        .{ .name = "NOPE", .value = .{ .int = 192 } },
+        .{ .name = "HALF", .value = .{ .int = 32 } },
+        .{ .name = "BASE", .value = .{ .int = base1e7 } },
+        .{ .name = "SCALE", .value = .{ .int = sc1 } },
+        .{ .name = "ROW_MAJOR", .value = .{ .boolean = false } },
+        .{ .name = "PER_ROW", .value = .{ .boolean = false } },
+    }, 224);
+
+    try checkSpec(dev, lib, "sushi_hy4_front", &.{
+        .{ .name = "ckv", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "pos", .dtype = .int32 },
+        .{ .name = "thw", .dtype = .int32 },
+    }, &.{ .bfloat16, .bfloat16 }, &.{
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+        .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "LAT", .value = .{ .int = 512 } },
+        .{ .name = "CKW", .value = .{ .int = 576 } },
+        .{ .name = "HALF", .value = .{ .int = 32 } },
+        .{ .name = "BASE", .value = .{ .int = base1e4 } },
+        .{ .name = "EPS", .value = .{ .int = eps } },
+        .{ .name = "SCALE", .value = .{ .int = sc1 } },
+        .{ .name = "PER_ROW", .value = .{ .boolean = false } },
+    }, 128);
+
+    try checkSpec(dev, lib, "sushi_hy4_front_into", &.{
+        .{ .name = "ckv", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "thw", .dtype = .int32 },
+    }, &.{ .bfloat16, .bfloat16 }, &.{
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+        .{ .name = "LAT", .value = .{ .int = 512 } },
+        .{ .name = "CKW", .value = .{ .int = 576 } },
+        .{ .name = "HALF", .value = .{ .int = 32 } },
+        .{ .name = "BASE", .value = .{ .int = base1e4 } },
+        .{ .name = "EPS", .value = .{ .int = eps } },
+        .{ .name = "SCALE", .value = .{ .int = sc1 } },
+    }, 128);
+
+    try checkSpec(dev, lib, "sushi_hy4_front_into_kv8", &.{
+        .{ .name = "ckv", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "thw", .dtype = .int32 },
+    }, &.{ .uint8, .float16, .bfloat16 }, &.{
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+        .{ .name = "LAT", .value = .{ .int = 512 } },
+        .{ .name = "CKW", .value = .{ .int = 576 } },
+        .{ .name = "HALF", .value = .{ .int = 32 } },
+        .{ .name = "BASE", .value = .{ .int = base1e4 } },
+        .{ .name = "EPS", .value = .{ .int = eps } },
+        .{ .name = "SCALE", .value = .{ .int = sc1 } },
+    }, 128);
+
+    try checkSpec(dev, lib, "sushi_hy4_index_scores", &.{
+        .{ .name = "q", .dtype = .float32 },
+        .{ .name = "keys", .dtype = .float32 },
+        .{ .name = "w", .dtype = .float32 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "wsc", .dtype = .float32 },
+        .{ .name = "thw", .dtype = .int32 },
+    }, &.{.float32}, &.{
+        .{ .name = "TG", .value = .{ .int = 256 } },
+        .{ .name = "IH", .value = .{ .int = 16 } },
+        .{ .name = "IHD", .value = .{ .int = 128 } },
+        .{ .name = "NOPE", .value = .{ .int = 64 } },
+        .{ .name = "HALF", .value = .{ .int = 32 } },
+        .{ .name = "BASE", .value = .{ .int = base1e7 } },
+        .{ .name = "QSCALE", .value = .{ .int = sc1 } },
+        .{ .name = "KSCALE", .value = .{ .int = sc4 } },
+    }, 256);
+}

@@ -2127,9 +2127,17 @@ pub const norm = struct {
     ;
 };
 
+// Interleave [12,10,10] after scaling: pooled keys use their first token.
+// For text, n=0 and thw aliases metadata. Joined decode rows are already shifted.
+const mrope =
+    \\#define HY4_AXIS(i) ((i) < 30u ? int((i) % 3u) : 0)
+    \\#define HY4_POS(p, i, n, delta) ((p) < (n) ? thw[HY4_AXIS(i) * (n) + (p)] : (p) + (delta))
+    \\
+;
+
 // ── hy4_rope.zig ──
 pub const rope = struct {
-    pub const source: [:0]const u8 =
+    pub const source: [:0]const u8 = mrope ++
         \\#ifdef SUSHI_METALLIB
         \\#define HY4R_IN(idx) sushi_fc_ld(x, (size_t)a * (size_t)x_strides[0] + (size_t)t * (size_t)x_strides[1] + (idx), T_DT)
         \\#define HY4R_OUT(idx, val) sushi_fc_st(out, dst_base + (idx), (val), OT_DT)
@@ -2149,7 +2157,8 @@ pub const rope = struct {
         \\uint i = j - uint(NOPE);
         \\float d = static_cast<float>(i) / static_cast<float>(HALF);
         \\float inv_freq = metal::exp2(-d * as_type<float>(BASE));
-        \\float L = as_type<float>(SCALE) * static_cast<float>(PER_ROW ? pos[t] : (pos[0] + int(t)));
+        \\int physical = int(as_type<float>(SCALE)) * (PER_ROW ? pos[t] : (pos[0] + int(t)));
+        \\float L = float(PER_ROW ? physical : HY4_POS(physical, i, pos[1], pos[2]));
         \\float theta = L * inv_freq;
         \\float costheta = metal::fast::cos(theta);
         \\float sintheta = metal::fast::sin(theta);
@@ -2161,6 +2170,8 @@ pub const rope = struct {
         \\HY4R_OUT(NOPE + 2 * i + 1, rx2);
         \\#undef HY4R_IN
         \\#undef HY4R_OUT
+        \\#undef HY4_AXIS
+        \\#undef HY4_POS
     ;
 };
 
@@ -4275,7 +4286,7 @@ pub const chain = struct {
 
 // ── hy4_front.zig ──
 pub const front = struct {
-    pub const source: [:0]const u8 =
+    pub const source: [:0]const u8 = mrope ++
         \\#ifdef SUSHI_METALLIB
         \\#define HY4F_IN(idx) sushi_fc_ld(ckv, (size_t)gid * (size_t)CKW + (idx), T_DT)
         \\#define HY4F_W(idx) sushi_fc_ld(w, (idx), TW_DT)
@@ -4329,7 +4340,8 @@ pub const front = struct {
         \\    device bfloat16_t* dst = k_out + (size_t)t * (size_t)(2 * HALF);
         \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
         \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
-        \\    float L = as_type<float>(SCALE) * static_cast<float>(PER_ROW ? pos[t] : (pos[0] + int(t)));
+        \\    int physical = int(as_type<float>(SCALE)) * (PER_ROW ? pos[t] : (pos[0] + int(t)));
+        \\    float L = float(PER_ROW ? physical : HY4_POS(physical, i, pos[1], pos[2]));
         \\    float theta = L * inv_freq;
         \\    float costheta = metal::fast::cos(theta);
         \\    float sintheta = metal::fast::sin(theta);
@@ -4342,10 +4354,12 @@ pub const front = struct {
         \\#undef HY4F_IN
         \\#undef HY4F_W
         \\#undef HY4F_OUT
+        \\#undef HY4_AXIS
+        \\#undef HY4_POS
     ;
 
     /// Direct in-place BF16 store variant of `source`.
-    pub const into_source: [:0]const u8 =
+    pub const into_source: [:0]const u8 = mrope ++
         \\#ifdef SUSHI_METALLIB
         \\#define HY4I_IN(idx) sushi_fc_ld(ckv, (size_t)gid * (size_t)CKW + (idx), T_DT)
         \\#define HY4I_W(idx) sushi_fc_ld(w, (idx), TW_DT)
@@ -4399,7 +4413,7 @@ pub const front = struct {
         \\    device bfloat16_t* dst = k_dst + (size_t)dst_row * (size_t)(2 * HALF);
         \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
         \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
-        \\    float L = as_type<float>(SCALE) * static_cast<float>(meta[0] + int(gid));
+        \\    float L = as_type<float>(SCALE) * float(HY4_POS(meta[0] + int(gid), i, meta[3], meta[4]));
         \\    float theta = L * inv_freq;
         \\    float costheta = metal::fast::cos(theta);
         \\    float sintheta = metal::fast::sin(theta);
@@ -4411,13 +4425,15 @@ pub const front = struct {
         \\}
         \\#undef HY4I_IN
         \\#undef HY4I_W
+        \\#undef HY4_AXIS
+        \\#undef HY4_POS
     ;
 
     /// Direct in-place `sym_i8_gs16` variant of `into_source`: fuses RMSNorm, symmetric INT8 group-16 packing
     /// (exact `dsv41_pack_sym_i8.metal` scale clamp `[0x1p-24f, 515.5f]` and midpoint tie-break round-to-even),
     /// and RoPE into one launch writing `(c_dst: uint8, s_dst: float16, k_dst: bfloat16)`. Zero bias plane.
     /// Each thread handles 4 consecutive columns; 4 consecutive lanes = 16 elements = 1 group (2 xor shuffles).
-    pub const into_kv8_source: [:0]const u8 =
+    pub const into_kv8_source: [:0]const u8 = mrope ++
         \\#pragma clang fp contract(off)
         \\#ifdef SUSHI_METALLIB
         \\#define HY4I_IN(idx) sushi_fc_ld(ckv, (size_t)gid * (size_t)CKW + (idx), T_DT)
@@ -4491,7 +4507,7 @@ pub const front = struct {
         \\    device bfloat16_t* dst = k_dst + (size_t)dst_row * (size_t)(2 * HALF);
         \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
         \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
-        \\    float L = as_type<float>(SCALE) * static_cast<float>(meta[0] + int(gid));
+        \\    float L = as_type<float>(SCALE) * float(HY4_POS(meta[0] + int(gid), i, meta[3], meta[4]));
         \\    float theta = L * inv_freq;
         \\    float costheta = metal::fast::cos(theta);
         \\    float sintheta = metal::fast::sin(theta);
@@ -4503,12 +4519,14 @@ pub const front = struct {
         \\}
         \\#undef HY4I_IN
         \\#undef HY4I_W
+        \\#undef HY4_AXIS
+        \\#undef HY4_POS
     ;
 };
 
 // ── hy4_index.zig ──
 pub const index = struct {
-    pub const score_source: [:0]const u8 =
+    pub const score_source: [:0]const u8 = mrope ++
         \\const int L = q_shape[0];
         \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
         \\const int KPT = TG / IH, P = IHD + 1;
@@ -4549,7 +4567,7 @@ pub const index = struct {
         \\  }
         \\  uint i = j - uint(NOPE);
         \\  float inv_freq = use_inv ? inv_f[i] : metal::exp2(-(static_cast<float>(i) / static_cast<float>(HALF)) * as_type<float>(BASE));
-        \\  float Lpos = as_type<float>(KSCALE) * static_cast<float>(0 + ni);
+        \\  float Lpos = float(HY4_POS(int(as_type<float>(KSCALE)) * ni, i, meta[2], meta[3]));
         \\  float theta = Lpos * inv_freq;
         \\  float costheta = metal::fast::cos(theta);
         \\  float sintheta = metal::fast::sin(theta);
@@ -4576,7 +4594,7 @@ pub const index = struct {
         \\    }
         \\    uint i = j - uint(NOPE);
         \\    float inv_freq = use_inv ? inv_f[i] : metal::exp2(-(static_cast<float>(i) / static_cast<float>(HALF)) * as_type<float>(BASE));
-        \\    float Lpos = as_type<float>(QSCALE) * static_cast<float>(meta[0] + l);
+        \\    float Lpos = as_type<float>(QSCALE) * float(HY4_POS(meta[0] + l, i, meta[2], meta[3]));
         \\    float theta = Lpos * inv_freq;
         \\    float costheta = metal::fast::cos(theta);
         \\    float sintheta = metal::fast::sin(theta);
@@ -4601,6 +4619,8 @@ pub const index = struct {
         \\  const int seen = (meta[0] + l) / meta[1];
         \\  if (h == 0 && n < nb) scores[size_t(l) * nb + n] = n < seen ? s : -INFINITY;
         \\}
+        \\#undef HY4_AXIS
+        \\#undef HY4_POS
     ;
 
     pub const pick_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ sparse.TOPK_PRE ++
