@@ -4,13 +4,23 @@
 //!   - `hy4_dfly21_lc_swiglu_scale` (MODE 0/1/2, per-slot scaling s=0..6)
 //!   - `hy4_dfly21_lc_add_logits` (odd V/R tails, B>1, BF16 out_proj)
 //!   - `hy4_dfly21_lc_add_argmax` + `hy4_dfly21_lc_argmax_reduce` (parity + lowest-index tie break)
-//!   - `hy4_dfly21_confidence` (`[1, D+R]` = `[1, 3200]` sigmoid in `(0, 1)`)
+//!   - `hy4_dfly21_confidence` (`[1, D+R]` = `[1, 3200]` raw confidence logit `f32`)
 //!   - End-to-end 7-slot sequential DFly2.1 draft chain (host f64 + GPU kernel pipeline)
-//! Zero MLX imports; uses only `../tensor/api.zig`, `hy4_dfly.zig`, and `hy4_dfly_msl.zig`.
+//! Zero MLX imports; covers DFly2.1 kernels, raw-logit confidence contract, and config guards.
 const std = @import("std");
 const testing = std.testing;
 const api = @import("../tensor/api.zig");
+const cooler_kit = @import("../arch/cooler_kit.zig");
+const generate = @import("../generate.zig");
+const group_policy = @import("../group_spec_policy.zig");
+const group_sched = @import("../group_sched.zig");
+const hy4_config = @import("hy4_config.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
+const hy4_model = @import("hy4_model.zig");
+const model_weights = @import("../model_weights.zig");
+const planner = @import("../spec/planner.zig");
+const sched = @import("../arch/sched_types.zig");
+const trunk_mod = @import("../trunk.zig");
 
 const Arr = api.Arr;
 
@@ -141,7 +151,7 @@ test "hy4 dfly21: hostDraft validates null pointers and copies drafts + confiden
     ids[0] = 99;
     try @import("../test_expect.zig").expectError(error.HostRead, hy4_dfly.hostDraft(testing.allocator, ids, null, null));
     const best = [_]u32{ 10, 11, 12, 13, 14, 15, 16 };
-    const conf = [_]f32{ 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3 };
+    const conf = [_]f32{ 2.2, 1.4, 0.85, 0.4, 0.0, -0.4, -0.85 };
     const owned_ids = try testing.allocator.dupe(u32, ids);
     var dr = try hy4_dfly.hostDraft(testing.allocator, owned_ids, &best, &conf);
     defer dr.deinit();
@@ -268,8 +278,9 @@ test "hy4 dfly21: 7-slot sequential CPU f64 equation check (fuse012 + lc + confi
         var c_acc: f64 = b_conf;
         for (0..dim) |d| c_acc += @as(f64, w_conf[d]) * @as(f64, h_s[d]);
         for (0..rank) |r| c_acc += @as(f64, w_conf[dim + r]) * lc_low[r];
-        confs[s] = refSigmoid(c_acc);
-        try testing.expect(confs[s] > 0.0 and confs[s] < 1.0);
+        confs[s] = c_acc;
+        const p_conf = refSigmoid(confs[s]);
+        try testing.expect(p_conf > 0.0 and p_conf < 1.0);
         t_prev = refArgmax(logits_s);
         verify_ids[1 + s] = t_prev;
     }
@@ -588,9 +599,229 @@ test "hy4 dfly21 gpu: confidence_head_with_lc parity ([1, 3200] and batched B=4)
             var acc: f64 = bias_h[0];
             for (0..tc.d) |i| acc += @as(f64, w_u.quantized[i]) * @as(f64, h_h[b * tc.d + i]);
             for (0..tc.r) |i| acc += @as(f64, w_u.quantized[tc.d + i]) * @as(f64, x_h[b * tc.r + i]);
-            want[b] = refSigmoid(acc);
-            try testing.expect(got[b] > 0.0 and got[b] < 1.0);
+            want[b] = acc;
+            const p = refSigmoid(got[b]);
+            try testing.expect(p > 0.0 and p < 1.0);
         }
-        try expectClose(want, got[0..tc.b], 1e-5);
+        try expectClose(want, got[0..tc.b], 1e-4);
     }
+
+    // Explicit signed-logit check: raw outputs must exceed (0, 1) bounds (negative < -2.0 and positive > +2.0).
+    {
+        const d: usize = 64;
+        const r: usize = 16;
+        var h_sign: [2 * d]f32 = undefined;
+        var x_sign: [2 * r]f32 = undefined;
+        var w_sign: [d + r]f32 = undefined;
+        @memset(h_sign[0..d], -1.0);
+        @memset(h_sign[d .. 2 * d], 1.0);
+        @memset(x_sign[0..r], -1.0);
+        @memset(x_sign[r .. 2 * r], 1.0);
+        @memset(&w_sign, 0.05);
+        const bias_zero = [1]f32{0.0};
+        const h_a = try uploadF32(&h_sign, &.{ 2, @intCast(d) });
+        defer api.free(h_a);
+        const x_a = try uploadF32(&x_sign, &.{ 2, @intCast(r) });
+        defer api.free(x_a);
+        const w_a = try uploadF32(&w_sign, &.{ 1, @intCast(d + r) });
+        defer api.free(w_a);
+        const b_a = try uploadF32(&bias_zero, &.{1});
+        defer api.free(b_a);
+        const out = try hy4_dfly.confidenceLaunch(s, h_a, x_a, w_a, b_a);
+        defer api.free(out);
+        try api.eval(out);
+        const got = try api.hostResult(f32, out, null);
+        // dot = ±80 * 0.05 = ±4.0 (strictly outside sigmoid's (0, 1) range).
+        try testing.expect(got[0] < -2.0);
+        try testing.expect(got[1] > 2.0);
+        try expectClose(&.{ -4.0, 4.0 }, got[0..2], 1e-4);
+    }
+}
+
+test "hy4 dfly21: raw-logit confidence contract drives SoloPolicy.rows, blindZoneAssist, calibration bins 0..11, and grouped bounds" {
+    // Exact Hy4.1-flash resident soloCostPriors from src/hy4flash/hy4_drafter.zig.
+    var policy = planner.SoloPolicy.initWithPriors(.{}, 7, .{
+        .plain_ms = 12.4,
+        .step_ms = 2.5,
+        .draft_ms = 4.5,
+    });
+
+    // High-confidence raw logits (+6.9 -> sigmoid ≈ 0.999) select full 8 verify rows.
+    const high_logits = [_]f32{ 6.9, 6.9, 6.9, 6.9, 6.9, 6.9, 6.9 };
+    try testing.expectEqual(@as(u32, 8), policy.rows(&high_logits));
+
+    // Low-confidence raw logits (-6.9 -> sigmoid ≈ 0.001) prune to 1 row AND trigger blindZoneAssist (< 0.50).
+    const low_logits = [_]f32{ -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9 };
+    try testing.expectEqual(@as(u32, 1), policy.rows(&low_logits));
+    try testing.expect(planner.sigmoidF32(low_logits[0]) < 0.50);
+
+    // SoloPolicy.observeGroupedRound populates the full calibration range (bins 0 and 11, not crushed into 1..2).
+    const before_bin0 = policy.calib.seen[0];
+    const before_bin11 = policy.calib.seen[11];
+    policy.observeGroupedRound(&low_logits, 8, 0);
+    policy.observeGroupedRound(&high_logits, 8, 7);
+    try testing.expect(policy.calib.seen[0] > before_bin0);
+    try testing.expect(policy.calib.seen[11] > before_bin11);
+
+    // CoolerSched grouped calibration (`cooler_kit.observeVerifyConf`) converts raw logits before observing bins 0..11.
+    var gs: group_policy.GroupSchedState = .{};
+    gs.calib = group_policy.identityCalibration();
+    const gs_before_bin0 = gs.calib.seen[0];
+    const gs_before_bin11 = gs.calib.seen[11];
+    cooler_kit.observeVerifyConf(&gs, &low_logits, 0);
+    cooler_kit.observeVerifyConf(&gs, &high_logits, 7);
+    try testing.expect(gs.calib.seen[0] > gs_before_bin0);
+    try testing.expect(gs.calib.seen[11] > gs_before_bin11);
+
+    // Non-finite logits (`NaN` / `±Inf`) must not pollute `gs.calib` bins.
+    const seen_before_nonfinite = gs.calib.seen;
+    const hit_before_nonfinite = gs.calib.hit;
+    const nonfinite_logits = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    cooler_kit.observeVerifyConf(&gs, &nonfinite_logits, 3);
+    try testing.expectEqualSlices(f32, &seen_before_nonfinite, &gs.calib.seen);
+    try testing.expectEqualSlices(f32, &hit_before_nonfinite, &gs.calib.hit);
+
+    // Probe logit-to-probability conversion handles NaN, ±Inf, and huge finite logits without NaN poisoning.
+    try testing.expectEqual(@as(f32, 0.0), hy4_dfly.confidenceProb(std.math.nan(f32)));
+    try testing.expectEqual(@as(f32, 0.0), hy4_dfly.confidenceProb(-std.math.inf(f32)));
+    try testing.expectEqual(@as(f32, 1.0), hy4_dfly.confidenceProb(std.math.inf(f32)));
+    try testing.expectEqual(@as(f32, 0.0), hy4_dfly.confidenceProb(-1000.0));
+    try testing.expectEqual(@as(f32, 1.0), hy4_dfly.confidenceProb(1000.0));
+    try testing.expectApproxEqAbs(@as(f32, 0.5), hy4_dfly.confidenceProb(0.0), 1e-6);
+    var probe_tally: hy4_dfly.Tally = .{};
+    probe_tally.score(&.{ 1, 2 }, &.{ hy4_dfly.confidenceProb(std.math.nan(f32)), hy4_dfly.confidenceProb(6.9) }, &.{ 1, 2 });
+    try testing.expect(std.math.isFinite(probe_tally.conf[0]) and probe_tally.conf[0] == 0.0);
+    try testing.expect(std.math.isFinite(probe_tally.conf[1]) and probe_tally.conf[1] > 0.99);
+
+    // group_sched.fillTemplateSlotBounds turns raw logits into proper calibrated probabilities in (0, 1).
+    var cache: trunk_mod.KVCache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
+    var moe_off: usize = 0;
+    var req: ?sched.NativeRequest = null;
+    var ctx: trunk_mod.ForwardCtx = undefined;
+    var gen: generate.Generator = undefined;
+    gen.max_tokens = 32;
+    gen.completion_tokens = 0;
+    gen.eos_token_ids = &.{};
+    gen.drafter_diag = .off;
+    gen.drafter_policy = .{};
+    gen.drafter_policy.range.max_rows = 8;
+    var legacy_gen: ?generate.Generator = gen;
+    var err_code: ?[]const u8 = null;
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var slot: sched.SlotView = .{
+        .raw = @ptrCast(&cache),
+        .cache = &cache,
+        .moe_seq_offset = &moe_off,
+        .request = &req,
+        .ctx = &ctx,
+        .legacy_gen = &legacy_gen,
+        .error_code = &err_code,
+        .cancelled = &cancelled,
+    };
+
+    var gs_bounds: group_policy.GroupSchedState = .{};
+    gs_bounds.calib = group_policy.identityCalibration();
+    const batch = [_]*sched.SlotView{&slot};
+    const slot_draft_idx = [_]?usize{0};
+    const slot_max_d = [_]usize{7};
+    const ids_arr = [_]u32{ 42, 10, 11, 12, 13, 14, 15, 16 };
+    const mixed_logits = [_]f32{ 6.9, 0.0, -6.9, 3.0, -3.0, 1.5, -1.5 };
+    const draft_ids = [_][]const u32{&ids_arr};
+    const draft_confs = [_][]const f32{&mixed_logits};
+    var min_rows = [_]usize{1};
+    var max_rows_slot = [_]usize{1};
+    var prob_buf: [group_sched.max_rows][group_sched.max_rows]f32 = undefined;
+    var prob_slices = [_][]const f32{&.{}};
+    var desired = [_]usize{1};
+
+    group_sched.fillTemplateSlotBoundsMode(
+        false,
+        &gs_bounds,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &draft_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+    try testing.expectEqual(@as(usize, 7), prob_slices[0].len);
+    for (mixed_logits, prob_slices[0]) |logit, got_p| {
+        const want_p = group_policy.unitProbF32(group_policy.sigmoidF32(logit));
+        try testing.expect(got_p > 0.0 and got_p < 1.0);
+        try testing.expectApproxEqAbs(want_p, got_p, 1e-6);
+    }
+}
+
+test "hy4 dfly21: parseDfly and Drafter.init refuse slot0 and disabled confidence_head_with_lc" {
+    const expectError = @import("../test_expect.zig").expectError;
+    const edits = [_][2][]const u8{
+        .{ "\"dfly_num_hidden_layers\": 5", "\"dfly_num_hidden_layers\": 4" },
+        .{ "\"dfly_mtp_fusion\": \"fuse012\", \"dfly_use_mtp_fuse012\": true", "\"dfly_mtp_fusion\": \"slot0\", \"dfly_use_mtp_fuse012\": false" },
+        .{ "\"dfly_enable_confidence_head\": true, \"dfly_confidence_head_with_lc\": true", "\"dfly_enable_confidence_head\": false, \"dfly_confidence_head_with_lc\": false" },
+        .{ "\"dfly_enable_confidence_head\": true", "\"dfly_enable_confidence_head\": false" },
+        .{ "\"dfly_confidence_head_with_lc\": true", "\"dfly_confidence_head_with_lc\": false" },
+    };
+    for (edits) |e| {
+        const at = std.mem.indexOf(u8, hy4_config.release_config, e[0]) orelse return error.TestEditNotFound;
+        const text = try std.mem.concat(testing.allocator, u8, &.{ hy4_config.release_config[0..at], e[1], hy4_config.release_config[at + e[0].len ..] });
+        defer testing.allocator.free(text);
+        try expectError(error.UnsupportedHy4Config, hy4_config.parseText(text));
+    }
+
+    const base_cfg = try hy4_config.parseText(hy4_config.release_config);
+    var dummy_w: model_weights.Weights = undefined;
+    var m: hy4_model.Model = undefined;
+
+    m.config = base_cfg;
+    m.config.dfly.mtp_fusion = .slot0;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.use_mtp_fuse012 = false;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.enable_confidence_head = false;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.confidence_head_with_lc = false;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.layers = hy4_config.max_dfly_targets + 1;
+    m.config.dfly.n_targets = hy4_config.max_dfly_targets + 1;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.enable_logit_correction = false;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.attn_causal = false;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.attn_post_proj_norm = false;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.enable_hidden_correction = true;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.enable_ihc = true;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
+
+    m.config = base_cfg;
+    m.config.dfly.has_own_lm_head = true;
+    try expectError(error.Hy4DflyConfig, hy4_dfly.Drafter.init(testing.allocator, &m, &dummy_w));
 }

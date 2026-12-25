@@ -1095,6 +1095,19 @@ pub fn CoolerDrafter(comptime Spec: type) type {
     };
 }
 
+/// Feeds one verified grouped slot's raw confidence logits (`f32`) and accepted count into `gs.calib`.
+/// Non-finite logits (`NaN` / `±Inf`) are forwarded as `NaN` so `Calibration.observe` skips them
+/// instead of polluting bin 0 or bin 11.
+pub fn observeVerifyConf(gs: *group_policy.GroupSchedState, conf_slice: []const f32, accepted: u32) void {
+    const n_conf = @min(conf_slice.len, group_policy.max_rows);
+    if (n_conf == 0) return;
+    var probs: [group_policy.max_rows]f32 = undefined;
+    for (conf_slice[0..n_conf], probs[0..n_conf]) |c, *p| {
+        p.* = if (std.math.isFinite(c)) group_policy.sigmoidF32(c) else std.math.nan(f32);
+    }
+    gs.calib.observeRound(probs[0..n_conf], @intCast(n_conf), accepted);
+}
+
 /// Shared `*_sched.zig` mechanical glue for Cooler architectures with seated prefix records,
 /// joined plain decode, and grouped speculative verify via `group_sched.Runtime`.
 pub fn CoolerSched(comptime Spec: type) type {
@@ -1545,9 +1558,9 @@ pub fn CoolerSched(comptime Spec: type) type {
                 _: []const u32,
                 verdict: Rounds.Verdict,
             ) void {
-                if (comptime !build_options.test_seams) if (conf_slice.len > 0) {
-                    gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(verdict.accepted));
-                };
+                if (comptime !build_options.test_seams) {
+                    observeVerifyConf(gs, conf_slice, @intCast(verdict.accepted));
+                }
             }
         };
 

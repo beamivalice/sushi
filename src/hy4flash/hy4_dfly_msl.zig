@@ -300,7 +300,7 @@ pub const LC_ARGMAX_REDUCE_SOURCE: [:0]const u8 =
 ;
 
 // ── 6. hy4_dfly21_confidence ──
-// Fused sigmoid(dot(w_conf[0..D], H_draft[b]) + dot(w_conf[D..D+R], lc_low[b]) + b_conf) -> f32.
+// Fused raw confidence logit: dot(w_conf[0..D], H_draft[b]) + dot(w_conf[D..D+R], lc_low[b]) + b_conf -> f32.
 // Grid: (256, B, 1), TG: (256, 1, 1). TG SRAM: float sg_sum[8] (32 B).
 pub const CONFIDENCE_SOURCE: [:0]const u8 =
     \\threadgroup float sg_sum[8];
@@ -327,7 +327,7 @@ pub const CONFIDENCE_SOURCE: [:0]const u8 =
     \\  const float tot = metal::simd_sum(t);
     \\  if (lane == 0u) {
     \\    const float bias = dfly21_ld(b_conf, 0, TB_DT);
-    \\    out[b] = dfly21_sigmoid(tot + bias);
+    \\    out[b] = tot + bias;
     \\  }
     \\}
     \\
