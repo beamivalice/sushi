@@ -64,7 +64,7 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
     return true;
 }
 
-fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) !streaming_budget.SsdBudgetChoice {
+noinline fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) !streaming_budget.SsdBudgetChoice {
     cfg.engram_flags = opts.engram;
     model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
     const asked = try streaming_budget.resolveBudgetDual(opts.memory_budget_tenths, opts.weight_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.weight_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
@@ -114,7 +114,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
 }
 
 /// The longest window the prompts hold (in tokens), which a batch is billed by.
-fn longestWindow(
+noinline fn longestWindow(
     a: std.mem.Allocator,
     io: std.Io,
     opts: kld.Options,
@@ -127,7 +127,7 @@ fn longestWindow(
     return longestWindowFromPrompts(a, prompts.items, tok, vocab, max_pos);
 }
 
-fn longestWindowFromPrompts(
+noinline fn longestWindowFromPrompts(
     a: std.mem.Allocator,
     prompts: []const @import("../kld_fixture.zig").Prompt,
     tok: ?*const @import("../text_chat.zig").tokenizer.Tokenizer,
@@ -146,7 +146,7 @@ fn longestWindowFromPrompts(
 
 /// The cheapest `--ssd-budget-gb` the streamed load accepts with a layer's whole union pinned: the trunk it keeps, the
 /// expert pool, the union, one token's picks, the bounce buffers and two slots a layer.
-pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
+pub noinline fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
     const c = hy4_config.ofPtr(cfg) orelse return error.Hy4ConfigMissing;
     const split = try @import("hy4_load.zig").streamedSplit(io, a, model_dir, cfg);
     const expert_plan = @import("../expert_plan_types.zig");

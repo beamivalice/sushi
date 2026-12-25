@@ -96,7 +96,7 @@ fn checkDt(dt: api.Dtype) bool {
 /// Fused `mtp_fusion` injection into slots 0, 1, 2 across `[B * Q, D]`.
 /// `f` has shape `[B, D]`; `gate`, `gate1`, `gate2` have shape `[D]`.
 /// Caller owns the returned array.
-pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
+pub noinline fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(e);
     const fsh = api.getShape(f);
     if (sh.len != 2 or fsh.len != 2 or q == 0) return error.Hy4DflyShape;
@@ -129,7 +129,7 @@ pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2
 
 /// Fused `RMSNorm(h, h_norm) || RMSNorm(e, e_norm)` -> `[B, 2 * D]` (hidden FIRST, embed SECOND).
 /// Caller owns the returned array.
-pub fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps: f32, out_dt: api.Dtype) !Arr {
+pub noinline fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(h);
     const esh = api.getShape(e);
     if (sh.len != 2 or esh.len != 2 or sh[0] != esh[0] or sh[1] != esh[1]) return error.Hy4DflyShape;
@@ -163,7 +163,7 @@ pub fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps
 ///   - `mode == 1`: `out = a * slot_scale[slot]`
 ///   - `mode == 2`: `out = silu(a) * b * slot_scale[slot]`
 /// Caller owns the returned array.
-pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, mode: i32, out_dt: api.Dtype) !Arr {
+pub noinline fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, mode: i32, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(a);
     var n: usize = 1;
     for (sh) |d| n *= @intCast(d);
@@ -196,7 +196,7 @@ pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot:
 
 /// Rank-R vocab correction: `out[b, v] = base[b, v] + dot(out_proj[v, 0..R], lc_low[b, 0..R])`.
 /// Caller owns the returned array.
-pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, out_dt: api.Dtype) !Arr {
+pub noinline fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, out_dt: api.Dtype) !Arr {
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
     const xsh = api.getShape(lc_low);
@@ -233,7 +233,7 @@ pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, o
 /// Two-stage fused rank-R vocab correction + argmax (`[B]` `uint32`), avoiding writing/re-reading
 /// full `[B, V]` corrected logits during greedy drafting. Lowest-index tie breaking.
 /// Caller owns the returned array.
-pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, parts_override: ?usize) !Arr {
+pub noinline fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, parts_override: ?usize) !Arr {
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
     const xsh = api.getShape(lc_low);
@@ -288,7 +288,7 @@ pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, p
 
 /// Fused raw confidence logit `dot(w_conf[0..D], h) + dot(w_conf[D..D+R], lc_low) + b_conf` -> `[B]` `float32`.
 /// Caller owns the returned array.
-pub fn confidenceLaunch(s: api.Stream, h: Arr, lc_low: Arr, w_conf: Arr, b_conf: Arr) !Arr {
+pub noinline fn confidenceLaunch(s: api.Stream, h: Arr, lc_low: Arr, w_conf: Arr, b_conf: Arr) !Arr {
     const hsh = api.getShape(h);
     const xsh = api.getShape(lc_low);
     if (hsh.len != 2 or xsh.len != 2 or hsh[0] != xsh[0] or hsh[0] <= 0 or hsh[1] <= 0 or xsh[1] <= 0) return error.Hy4DflyShape;
@@ -1038,13 +1038,20 @@ pub fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
     return o.concat(&.{ target, try fwd.causalMask(o, t, t, 0, 0) }, 1);
 }
 
-fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
-    var buf: [160]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buf, fmt, args);
+noinline fn getByName(w: *const model_weights.Weights, name: []const u8) !Arr {
     return w.get(name) orelse {
         std.log.err("hy_v4_flash: the pack has no DFly2.1 tensor {s}", .{name});
         return error.Hy4TensorMissing;
     };
+}
+
+fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    if (args.len == 0) {
+        return getByName(w, fmt);
+    }
+    var buf: [160]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    return getByName(w, name);
 }
 
 test "hy4 dfly21 probe: tally counts accepted prefix, per-slot match, and confidence" {
