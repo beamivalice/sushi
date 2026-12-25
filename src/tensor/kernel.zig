@@ -680,6 +680,7 @@ fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int)
     if (threads > granted) {
         refused_limit = granted;
         refused_threads = threads;
+        log.err("[kernel] ThreadGroupTooLarge: {s} requested {d} threads/tg > max {d}\n", .{ name, threads, granted });
         return error.ThreadGroupTooLarge;
     }
 }

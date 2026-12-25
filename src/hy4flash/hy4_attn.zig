@@ -10,16 +10,16 @@ const nax_gate = @import("../nax_gate.zig");
 const kcfg = @import("hy4_row.zig");
 const Arr = api.Arr;
 
-/// Query columns of one matrix-unit fragment: the heads of a head block (padded past the layer's heads).
+/// Query columns of one matrix-unit fragment on NAX (`matrix_g17`).
 const hb = 16;
+/// Query columns per threadgroup on non-NAX SIMD (`simdgroup_float8x8`, 256 threads/TG at L=512).
+const simd_hb = 8;
 /// Keys a tile takes on NAX (`matrix_g17`).
 const kt = 32;
 /// Keys a tile takes on non-NAX SIMD (`simdgroup_float8x8`).
 const simd_kt = 16;
-/// Channels a latent simdgroup owns on NAX (one `sym_i8_gs16` group = 16 channels, or 4 groups = 64); the last simdgroup owns the rope channels.
+/// Channels a latent simdgroup owns (`DT=8` on SIMD, one `sym_i8_gs16` 4-group = 64 on NAX); NAX adds one simdgroup for rope.
 const slice = 64;
-/// Channels a latent simdgroup owns on non-NAX SIMD (`DT=4`, halving register footprint for high occupancy).
-const simd_slice = 32;
 const msl = @import("msl.zig").attn;
 pub const header = msl.header;
 pub const range_source = msl.range_source;
@@ -110,17 +110,18 @@ const Key = struct {
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
-    const nsg = if (k.nax) @divExact(k.latent, slice) + 1 else @divExact(k.latent, simd_slice);
-    const blocks = @divTrunc(k.heads + hb - 1, hb);
+    const nsg = if (k.nax) @divExact(k.latent, slice) + 1 else @divExact(k.latent, slice);
+    const head_block: c_int = if (k.nax) hb else simd_hb;
+    const blocks = @divTrunc(k.heads + head_block - 1, head_block);
     const tile_k: c_int = if (k.nax) kt else simd_kt;
     const cfg = try api.newKernelConfig();
     errdefer api.freeKernelConfig(cfg);
     try cfg.addOutput(&.{ k.heads, k.rows, k.latent }, .float32);
     // The softmax runs 16 threads a head of the block, so a narrow latent's few simdgroups are joined by idle ones.
-    const threads = @max(nsg * 32, hb * 16);
+    const threads = @max(nsg * 32, head_block * 16);
     cfg.grid = .{ blocks * threads, k.groupsY(), 1 };
     cfg.group = .{ threads, 1, 1 };
-    for ([_]struct { []const u8, c_int }{ .{ "L", k.latent }, .{ "R", k.rope }, .{ "HB", hb }, .{ "KT", tile_k }, .{ "NSG", nsg } }) |t|
+    for ([_]struct { []const u8, c_int }{ .{ "L", k.latent }, .{ "R", k.rope }, .{ "HB", head_block }, .{ "KT", tile_k }, .{ "NSG", nsg } }) |t|
         try cfg.addTemplate(t[0], .{ .int = t[1] });
     if (k.nax) switch (k.kind) {
         .range => try cfg.addTemplate("BQ", .{ .int = k.queryTile() }),

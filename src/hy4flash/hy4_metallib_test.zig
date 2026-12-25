@@ -105,7 +105,58 @@ test "hy4 norm: FC-folded sushi_hy4_rms resolves all 64 f32/bf16 combinations to
         var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
         for (res_b.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
         const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res_b.n_flags], ints[0..res_b.n_ints]);
-        try testing.expect(pso.max_threads >= 1024);
+        // `hy4_norm` launches `32 * ceil(ceil(D / 4) / 32)` threads (`768` at D=3072).
+        const required_tg_threads: usize = 32 * @divFloor(@divFloor(3072 + 4 - 1, 4) + 31, 32);
+        try testing.expect(pso.max_threads >= required_tg_threads);
+    }
+}
+
+test "hy4 attn simd: release L=512 non-NAX range and picks specialize with pso.max_threads >= 256" {
+    try api.requireGpu();
+    const catalog = @import("../metallib_catalog.zig");
+    const metal = @import("../metal.zig");
+    const stock = @import("../tensor/stock.zig");
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+
+    const targs = [_]catalog.RuntimeTarg{
+        .{ .name = "L", .value = .{ .int = 512 } },
+        .{ .name = "R", .value = .{ .int = 64 } },
+        .{ .name = "HB", .value = .{ .int = 8 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+    };
+    for ([_]catalog.Dtype{ .float32, .bfloat16 }) |sink_dt| {
+        const range_ins = [_]catalog.RuntimeInput{
+            .{ .name = "ql", .dtype = .float32 },
+            .{ .name = "qp", .dtype = .float32 },
+            .{ .name = "kc", .dtype = .bfloat16 },
+            .{ .name = "kp", .dtype = .bfloat16 },
+            .{ .name = "sink", .dtype = sink_dt },
+            .{ .name = "meta", .dtype = .int32 },
+        };
+        const picks_ins = [_]catalog.RuntimeInput{
+            .{ .name = "ql", .dtype = .float32 },
+            .{ .name = "qp", .dtype = .float32 },
+            .{ .name = "kc", .dtype = .bfloat16 },
+            .{ .name = "kp", .dtype = .bfloat16 },
+            .{ .name = "rows", .dtype = .uint32 },
+            .{ .name = "keep", .dtype = .bool_ },
+            .{ .name = "sink", .dtype = sink_dt },
+            .{ .name = "meta", .dtype = .int32 },
+        };
+        inline for (.{ .{ "sushi_hy4_attn_simd_range", range_ins[0..] }, .{ "sushi_hy4_attn_simd_picks", picks_ins[0..] } }) |entry| {
+            var res: catalog.Resolved = undefined;
+            try testing.expect(catalog.resolve(entry[0], entry[1], &.{.float32}, &targs, &res));
+            var fbuf: [512]u8 = undefined;
+            const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res.fnName()}, 0);
+            var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+            for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+            var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+            for (res.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
+            const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res.n_flags], ints[0..res.n_ints]);
+            try testing.expect(pso.max_threads >= 256);
+        }
     }
 }
 

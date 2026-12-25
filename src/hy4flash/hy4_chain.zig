@@ -51,7 +51,7 @@ var cfgs: kcfg.Cache(Key) = .{};
 
 fn sinkSoftmaxGroup(n: c_int) c_int {
     const axis = n + 1;
-    return 32 * @divTrunc(@divTrunc(axis + 3, 4) + 31, 32);
+    return @min(32 * @divTrunc(@divTrunc(axis + 3, 4) + 31, 32), 1024);
 }
 
 fn build(k: Key) !kcfg.Config {
