@@ -327,3 +327,274 @@ test "hy4 vision: linearProj FAST8 GPU parity on K=1152, N=4304, and padded K=43
         }
     }
 }
+
+/// Zig-spec-compliant Allocator wrapper that returns `addr % 4 == 1` for 1-byte-aligned requests
+/// (`alignment == .@"1"`, e.g. `allocator.alloc(u8, ...)`), while honoring all `alignment > 1` requests.
+const OddByteAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *OddByteAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        } };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OddByteAllocator = @ptrCast(@alignCast(ctx));
+        if (alignment == .@"1") {
+            const raw = self.child.rawAlloc(len + 1, .@"4", ret_addr) orelse return null;
+            return raw + 1;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remapFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OddByteAllocator = @ptrCast(@alignCast(ctx));
+        if (alignment == .@"1") {
+            const base = memory.ptr - 1;
+            self.child.rawFree(base[0 .. memory.len + 1], .@"4", ret_addr);
+            return;
+        }
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "hy4 vision: decodeImage handles 1-byte-aligned allocator and rejects truncated rgb slices" {
+    const a = testing.allocator;
+    const chat = @import("../text_chat.zig").chat;
+    const vp: chat.VisionPreproc = .{
+        .mode = .hy4flash,
+        .patch = 16,
+        .tps = 1,
+        .merge = 2,
+        .min_pixels = hy4_config.vision_min_pixels,
+        .max_pixels = hy4_config.vision_max_pixels,
+    };
+
+    const rgb = try a.alloc(u8, 32 * 32 * 3);
+    defer a.free(rgb);
+    for (rgb, 0..) |*px, i| px.* = @intCast((i * 37 + 13) & 0xff);
+
+    // 1-byte-aligned output buffer (addr % 4 == 1) must succeed without unaligned @alignCast UB/panic
+    // and match the reference normal-allocator byte payload identically.
+    var odd: OddByteAllocator = .{ .child = a };
+    const odd_alloc = odd.allocator();
+    const img_odd = hy4_media.decodeImage(odd_alloc, rgb, 32, 32, vp) orelse return error.DecodeFailed;
+    defer odd_alloc.free(img_odd.pixels);
+    try testing.expectEqual(@as(usize, 1), @intFromPtr(img_odd.pixels.ptr) % 4);
+
+    const img_ref = hy4_media.decodeImage(a, rgb, 32, 32, vp) orelse return error.DecodeFailed;
+    defer a.free(img_ref.pixels);
+    try testing.expectEqual(img_ref.width, img_odd.width);
+    try testing.expectEqual(img_ref.height, img_odd.height);
+    try testing.expectEqual(img_ref.grid_h, img_odd.grid_h);
+    try testing.expectEqual(img_ref.grid_w, img_odd.grid_w);
+    try testing.expectEqualSlices(u8, img_ref.pixels, img_odd.pixels);
+
+    // Truncated rgb slice (rgb.len < src_h * src_w * 3), zero dims, and dim overflow must return null cleanly.
+    try testing.expect(hy4_media.decodeImage(a, rgb[0 .. 32 * 32 * 3 - 1], 32, 32, vp) == null);
+    try testing.expect(hy4_media.decodeImage(a, &.{}, 32, 32, vp) == null);
+    try testing.expect(hy4_media.decodeImage(a, rgb, 0, 32, vp) == null);
+    try testing.expect(hy4_media.decodeImage(a, rgb, 32, 0, vp) == null);
+    try testing.expect(hy4_media.decodeImage(a, &.{}, std.math.maxInt(u32), std.math.maxInt(u32), vp) == null);
+}
+
+test "hy4 vision: towerForward VisionStages owns independent refs across o.deinit, reuse, and mid-block error" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const types = @import("hy4_forward_types.zig");
+    const a = testing.allocator;
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const v: hy4_config.Vision = .{
+        .hidden = 8,
+        .inter = 16,
+        .heads = 2,
+        .layers = 2,
+        .patch = 2,
+        .merge = 2,
+        .out_hidden = 4,
+    };
+
+    const ones_8: [8]f32 = @splat(1.0);
+    const zeros_8: [8]f32 = @splat(0.0);
+    const zeros_16: [16]f32 = @splat(0.0);
+    const zeros_32: [32]f32 = @splat(0.0);
+    const zeros_4: [4]f32 = @splat(0.0);
+    const pos_data: [5 * 8]f32 = @splat(0.01);
+    const patch_w_bf16: [8 * 12]u16 = @splat(0x3c00); // ~0.0078125 in bf16
+    const w8x8_bf16: [8 * 8]u16 = @splat(0x3c00);
+    const w16x8_bf16: [16 * 8]u16 = @splat(0x3c00);
+    const w8x16_bf16: [8 * 16]u16 = @splat(0x3c00);
+    const w32x32_bf16: [32 * 32]u16 = @splat(0x3c00);
+    const w4x32_bf16: [4 * 32]u16 = @splat(0x3c00);
+    const patches_data: [4 * 12]f32 = @splat(0.25);
+    const bad_i8_data: [8 * 128]i8 = @splat(0);
+
+    const norm_w = try api.newData(&ones_8, &.{8}, .float32);
+    defer api.free(norm_w);
+    const bias_8 = try api.newData(&zeros_8, &.{8}, .float32);
+    defer api.free(bias_8);
+    const bias_16 = try api.newData(&zeros_16, &.{16}, .float32);
+    defer api.free(bias_16);
+    const bias_32 = try api.newData(&zeros_32, &.{32}, .float32);
+    defer api.free(bias_32);
+    const bias_4 = try api.newData(&zeros_4, &.{4}, .float32);
+    defer api.free(bias_4);
+    const pos = try api.newData(&pos_data, &.{ 5, 8 }, .float32);
+    defer api.free(pos);
+    const patch_w = try api.newData(&patch_w_bf16, &.{ 8, 12 }, .bfloat16);
+    defer api.free(patch_w);
+    const w8x8 = try api.newData(&w8x8_bf16, &.{ 8, 8 }, .bfloat16);
+    defer api.free(w8x8);
+    const w16x8 = try api.newData(&w16x8_bf16, &.{ 16, 8 }, .bfloat16);
+    defer api.free(w16x8);
+    const w8x16 = try api.newData(&w8x16_bf16, &.{ 8, 16 }, .bfloat16);
+    defer api.free(w8x16);
+    const w32x32 = try api.newData(&w32x32_bf16, &.{ 32, 32 }, .bfloat16);
+    defer api.free(w32x32);
+    const w4x32 = try api.newData(&w4x32_bf16, &.{ 4, 32 }, .bfloat16);
+    defer api.free(w4x32);
+    const patches = try api.newData(&patches_data, &.{ 4, 12 }, .float32);
+    defer api.free(patches);
+    const bad_i8 = try api.newData(&bad_i8_data, &.{ 8, 128 }, .int8);
+    defer api.free(bad_i8);
+
+    const good_block: types.VisionBlock = .{
+        .norm1_w = norm_w,
+        .norm1_b = bias_8,
+        .q = .{ .w = w8x8 },
+        .q_b = bias_8,
+        .k = .{ .w = w8x8 },
+        .k_b = bias_8,
+        .v = .{ .w = w8x8 },
+        .v_b = bias_8,
+        .o = .{ .w = w8x8 },
+        .o_b = bias_8,
+        .norm2_w = norm_w,
+        .norm2_b = bias_8,
+        .fc1 = .{ .w = w16x8 },
+        .fc1_b = bias_16,
+        .fc2 = .{ .w = w8x16 },
+        .fc2_b = bias_8,
+    };
+    var blocks = [_]types.VisionBlock{ good_block, good_block };
+    var tower: hy4_vision.Tower = .{
+        .gpa = a,
+        .v = v,
+        .edge = 2,
+        .patch = patch_w,
+        .patch_b = bias_8,
+        .pos = pos,
+        .blocks = &blocks,
+        .merge_norm = norm_w,
+        .merge = w32x32,
+        .merge_b = bias_32,
+        .out = w4x32,
+        .out_b = bias_4,
+        .newline = bias_4,
+        .attn_rows = 4,
+    };
+
+    const dr0 = api.core_mod.double_releases;
+    var stage_slots = [_]api.Arr{ api.empty(), api.empty() };
+    var st: hy4_vision.Stages = .{ .blocks = &stage_slots };
+    defer st.deinit();
+
+    // 1. Run towerForward, then o.deinit() BEFORE reading & freeing st: zero UAF, zero double-releases.
+    {
+        var o: Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        const out = try hy4_vision.towerForward(&tower, &o, patches, 2, 2, &st);
+        try api.eval(out);
+    }
+    try testing.expect(st.embed != null and st.embed.?.ctx != null);
+    try testing.expect(st.blocks[0].ctx != null);
+    try testing.expect(st.blocks[1].ctx != null);
+    try testing.expect(api.core_mod.of(st.embed.?).live);
+    try testing.expect(api.core_mod.of(st.blocks[0]).live);
+    try testing.expect(api.core_mod.of(st.blocks[1]).live);
+    const embed_vals = try api.data(f32, st.embed.?);
+    const blk0_vals = try api.data(f32, st.blocks[0]);
+    const blk1_vals = try api.data(f32, st.blocks[1]);
+    try testing.expectEqual(@as(usize, 4 * 8), embed_vals.len);
+    try testing.expectEqual(@as(usize, 4 * 8), blk0_vals.len);
+    try testing.expectEqual(@as(usize, 4 * 8), blk1_vals.len);
+    for (embed_vals) |x| try testing.expect(std.math.isFinite(x));
+    for (blk0_vals) |x| try testing.expect(std.math.isFinite(x));
+    for (blk1_vals) |x| try testing.expect(std.math.isFinite(x));
+    try testing.expectEqual(dr0, api.core_mod.double_releases);
+
+    // 2. Reuse the populated Stages across a second towerForward without calling st.deinit() first.
+    {
+        var o2: Ops = .{ .s = api.stream() };
+        defer o2.deinit();
+        const out2 = try hy4_vision.towerForward(&tower, &o2, patches, 2, 2, &st);
+        try api.eval(out2);
+    }
+    try testing.expect(st.embed != null and st.embed.?.ctx != null);
+    try testing.expect(st.blocks[0].ctx != null);
+    try testing.expect(st.blocks[1].ctx != null);
+
+    // 2b. Reusing populated Stages into an early Hy4VisionGrid error releases old refs cleanly.
+    {
+        var o_grid: Ops = .{ .s = api.stream() };
+        defer o_grid.deinit();
+        try @import("../test_expect.zig").expectError(
+            error.Hy4VisionGrid,
+            hy4_vision.towerForward(&tower, &o_grid, patches, 0, 2, &st),
+        );
+    }
+    try testing.expect(st.embed == null);
+    try testing.expect(st.blocks[0].ctx == null);
+    try testing.expect(st.blocks[1].ctx == null);
+    try testing.expectEqual(dr0, api.core_mod.double_releases);
+
+    // 3. Mid-block error cleanup: block 0 populates st.embed & st.blocks[0], block 1 fails on missing FAST8 scales.
+    tower.blocks[1].q = .{ .w = bad_i8, .sc = api.none };
+    {
+        var o3: Ops = .{ .s = api.stream() };
+        defer o3.deinit();
+        try @import("../test_expect.zig").expectError(
+            error.Hy4VisionTensorFormat,
+            hy4_vision.towerForward(&tower, &o3, patches, 2, 2, &st),
+        );
+    }
+    try testing.expect(st.embed == null);
+    try testing.expect(st.blocks[0].ctx == null);
+    try testing.expect(st.blocks[1].ctx == null);
+    st.deinit();
+    try testing.expectEqual(dr0, api.core_mod.double_releases);
+
+    // 4. Merger error cleanup after ALL blocks populated st: towerMerger fails on bad FAST8 merge weight.
+    tower.blocks[1].q = .{ .w = w8x8 };
+    tower.merge = bad_i8;
+    {
+        var o4: Ops = .{ .s = api.stream() };
+        defer o4.deinit();
+        try @import("../test_expect.zig").expectError(
+            error.Hy4VisionTensorFormat,
+            hy4_vision.towerForward(&tower, &o4, patches, 2, 2, &st),
+        );
+    }
+    try testing.expect(st.embed == null);
+    try testing.expect(st.blocks[0].ctx == null);
+    try testing.expect(st.blocks[1].ctx == null);
+    st.deinit();
+    try testing.expectEqual(dr0, api.core_mod.double_releases);
+}

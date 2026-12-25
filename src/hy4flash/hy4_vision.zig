@@ -200,10 +200,10 @@ pub fn towerInit(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_w
 }
 
 /// Encodes patches `[N, 3·P·P]` into `[rowsOf, out_hidden]` f32.
-/// On error, any populated `stages` slots are cleared so callers never double-free or dangle (#1446).
+/// On entry and on error, any populated `stages` slots are released so callers never double-free, leak on reuse, or dangle (#1446).
 pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid_w: u32, stages: ?*Stages) !Arr {
-    if (stages) |st| st.clear();
-    errdefer if (stages) |st| st.clear();
+    if (stages) |st| st.deinit();
+    errdefer if (stages) |st| st.deinit();
     const host = api.enter(o.s);
     defer host.end();
     const v = self.v;
@@ -220,7 +220,7 @@ pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid
         errdefer api.free(x);
         try api.eval(x);
         try handOver();
-        if (stages) |st| st.embed = try o.own(try o.result(x));
+        if (stages) |st| st.embed = try api.retain(x);
     }
     for (self.blocks, 0..) |*b, i| {
         const next = blk: {
@@ -241,7 +241,7 @@ pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid
         errdefer api.free(x);
         try handOver();
         if (stages) |st| if (i < st.blocks.len) {
-            st.blocks[i] = try o.own(try o.result(x));
+            st.blocks[i] = try api.retain(x);
         };
     }
     return towerMerger(self, o, try o.own(x), grid_h, grid_w);

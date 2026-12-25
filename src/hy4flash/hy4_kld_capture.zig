@@ -28,19 +28,19 @@ pub fn refuse(config: *const model.ModelConfig, opts: kld.Options) !void {
     if (opts.drop_expert != 0) return error.Hy4DropExpertUnsupported;
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-
 /// What a run needs before its load plans.
-/// - The teacher carries no lossy step of its own: a capture's products are f32 (`hy4_forward.products`), and on a NAX
-///   GPU MLX and the engine run f32 products on TF32 tiles unless `MLX_ENABLE_TF32=0`, which MLX reads at its first
-///   product: it is set here and MLX's reading taken again (the CLI reads the GPU before any subcommand), and a process
-///   whose MLX already multiplied with it on is refused by name. A compare runs the student as it is served: BF16 products.
+/// - Teacher captures (window-major and `--layer-major`) enforce exact FP32 (`SUSHI_ENABLE_TF32=0`, legacy
+///   `MLX_ENABLE_TF32`) so f32 products stay full FP32 on NAX GPUs, refusing either var non-zero or a process that
+///   already read TF32 on. A compare runs the student as it is served and is left unrestricted.
 /// - A layer-major capture pins a layer's whole union, so its load keeps a union workspace beside the cache.
 pub fn beforeLoad(config: *model.ModelConfig, opts: kld.Options) !void {
-    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
-        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Hy4KldNeedsTf32Off;
-    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Hy4KldEnvironmentFailed;
-    if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Hy4KldTf32AlreadyRead;
+    if (opts.command != .capture) return;
+    @import("../tensor/matmul.zig").enforceExactF32ForKld() catch |e| return switch (e) {
+        error.KldNeedsTf32Off => error.Hy4KldNeedsTf32Off,
+        error.KldEnvironmentFailed => error.Hy4KldEnvironmentFailed,
+        error.KldTf32AlreadyRead => error.Hy4KldTf32AlreadyRead,
+        else => e,
+    };
     if (opts.layer_major) layerMajorLoad(config);
 }
 
@@ -100,11 +100,11 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     layerMajorLoad(&cfg);
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const chunk = kld.promptChunk(&cfg);
-    const rows: u64 = try longestWindow(a, io, opts);
     var settle: bills_machine.SettleBudget = .{};
     const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
     const loaded = try kld.loadModel(io, a, loadOptions(opts, floor, cfg.expert_memory_budget_tenths));
     defer loaded.deinit();
+    const rows: u64 = try longestWindow(a, io, opts, &loaded.tok, c.vocab, c.max_pos);
     // A window's pieces are measured on the load, dry (D104): the batch is what the budget holds beside it.
     const window = try layer_major.windowBytes(hy4_state.ofConst(&loaded.xfm).model orelse return error.Hy4ModelMissing, a, rows, chunk);
     const batch = if (opts.batch_windows != 0) opts.batch_windows else try layer_major.batchWindows(c, budget, floor, rows, window);
@@ -113,12 +113,33 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     return true;
 }
 
-/// The longest window the prompts hold, which a batch is billed by.
-fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options) !u64 {
+/// The longest window the prompts hold (in tokens), which a batch is billed by.
+fn longestWindow(
+    a: std.mem.Allocator,
+    io: std.Io,
+    opts: kld.Options,
+    tok: ?*const @import("../text_chat.zig").tokenizer.Tokenizer,
+    vocab: usize,
+    max_pos: usize,
+) !u64 {
     var prompts = try @import("../kld_fixture.zig").loadPrompts(a, io, opts.prompts, opts.limit);
     defer prompts.deinit();
+    return longestWindowFromPrompts(a, prompts.items, tok, vocab, max_pos);
+}
+
+fn longestWindowFromPrompts(
+    a: std.mem.Allocator,
+    prompts: []const @import("../kld_fixture.zig").Prompt,
+    tok: ?*const @import("../text_chat.zig").tokenizer.Tokenizer,
+    vocab: usize,
+    max_pos: usize,
+) !u64 {
+    if (prompts.len == 0) return error.NoPromptsFound;
+    const lm = @import("../kld_layer_major.zig");
+    const inputs = try lm.encodePrompts(a, prompts, tok, vocab, max_pos, error.InvalidHy4Prompt, error.Hy4ContextExceeded, error.InvalidHy4Prompt);
+    defer lm.freeInputs(a, inputs);
     var most: u64 = 0;
-    for (prompts.items) |p| most = @max(most, if (p.ids) |ids| ids.len else p.text.len);
+    for (inputs) |ids| most = @max(most, ids.len);
     if (most == 0) return error.NoPromptsFound;
     return most;
 }
@@ -139,3 +160,149 @@ fn servesKv(kv: kv_quant.KVQuantConfig) bool {
     return kv.scheme == .off or std.meta.eql(kv, kv_quant.KVQuantConfig.symI8());
 }
 
+test "hy4 kld_capture: beforeLoad leaves compare unrestricted and enforces exact FP32 on capture" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const matmul = @import("../tensor/matmul.zig");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const a = testing.allocator;
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_canon) |v| {
+        _ = env.setenv("SUSHI_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = env.unsetenv("SUSHI_ENABLE_TF32");
+    };
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_legacy) |v| {
+        _ = env.setenv("MLX_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = env.unsetenv("MLX_ENABLE_TF32");
+    };
+    defer {
+        matmul.cacheTf32ForTest(null);
+        matmul.testPtrs().mlx_tf32_for_test.* = null;
+    }
+
+    var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
+
+    // Compare must be a no-op even when SUSHI_ENABLE_TF32=1 or MLX_ENABLE_TF32=1.
+    _ = env.setenv("SUSHI_ENABLE_TF32", "1", 1);
+    _ = env.unsetenv("MLX_ENABLE_TF32");
+    config.expert_union_within_cache = true;
+    try beforeLoad(&config, .{ .command = .compare, .layer_major = true });
+    try testing.expect(config.expert_union_within_cache);
+    try expectError(error.Hy4KldNeedsTf32Off, beforeLoad(&config, .{ .command = .capture }));
+    try expectError(error.Hy4KldNeedsTf32Off, beforeLoad(&config, .{ .command = .capture, .layer_major = true }));
+
+    _ = env.unsetenv("SUSHI_ENABLE_TF32");
+    _ = env.setenv("MLX_ENABLE_TF32", "1", 1);
+    try beforeLoad(&config, .{ .command = .compare });
+    try expectError(error.Hy4KldNeedsTf32Off, beforeLoad(&config, .{ .command = .capture }));
+
+    // Conflicting canonical=0 + legacy=1 must still refuse capture.
+    _ = env.setenv("SUSHI_ENABLE_TF32", "0", 1);
+    try expectError(error.Hy4KldNeedsTf32Off, beforeLoad(&config, .{ .command = .capture }));
+
+    // Unset env vars: capture sets SUSHI_ENABLE_TF32=0, refreshes TF32 off, and toggles layer-major union setting.
+    _ = env.unsetenv("SUSHI_ENABLE_TF32");
+    _ = env.unsetenv("MLX_ENABLE_TF32");
+    matmul.cacheTf32ForTest(true);
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
+    config.expert_union_within_cache = true;
+    try beforeLoad(&config, .{ .command = .capture, .layer_major = false });
+    try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
+    try testing.expect(!(try matmul.gpu()).tf32);
+    try testing.expect(config.expert_union_within_cache);
+
+    try beforeLoad(&config, .{ .command = .capture, .layer_major = true });
+    try testing.expect(!config.expert_union_within_cache);
+
+    if ((try matmul.gpu()).nax) {
+        _ = env.unsetenv("SUSHI_ENABLE_TF32");
+        _ = env.unsetenv("MLX_ENABLE_TF32");
+        matmul.cacheTf32ForTest(true);
+        matmul.testPtrs().mlx_tf32_for_test.* = true;
+        try expectError(error.Hy4KldTf32AlreadyRead, beforeLoad(&config, .{ .command = .capture }));
+    }
+}
+
+test "hy4 kld_capture: longestWindow sizes raw-text prompts by token count, not UTF-8 byte length" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+    const fixture_mod = @import("../kld_fixture.zig");
+
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tok.addTestToken(300, "ab");
+    try tok.addTestMerge("a", "b", 0);
+    try tok.addTestToken(301, "abab");
+    try tok.addTestMerge("ab", "ab", 1);
+
+    // Empty prompt list preserves error.NoPromptsFound.
+    try expectError(error.NoPromptsFound, longestWindowFromPrompts(a, &.{}, &tok, 1024, 1024));
+
+    // "abababab" is 8 UTF-8 bytes, but merges to 2 tokens ([301, 301]).
+    // Even with max_pos = 4 (< 8 UTF-8 bytes, >= 2 tokens), encoding succeeds without false ContextExceeded.
+    var raw_id = "raw".*;
+    var raw_text = "abababab".*;
+    const raw_only = [_]fixture_mod.Prompt{
+        .{ .id = &raw_id, .text = &raw_text, .ids = null },
+    };
+    try testing.expectEqual(@as(u64, 2), try longestWindowFromPrompts(a, &raw_only, &tok, 1024, 4));
+
+    // Mixed raw-text (8 bytes -> 2 tokens) and pre-tokenized (3 tokens) selects max token count = 3 (not 8).
+    var ids_id = "ids".*;
+    var empty_text = "".*;
+    var pre_ids = [_]u32{ 10, 20, 30 };
+    const mixed = [_]fixture_mod.Prompt{
+        .{ .id = &raw_id, .text = &raw_text, .ids = null },
+        .{ .id = &ids_id, .text = &empty_text, .ids = &pre_ids },
+    };
+    try testing.expectEqual(@as(u64, 3), try longestWindowFromPrompts(a, &mixed, &tok, 1024, 4));
+
+    // Context exceeded on prompt 1 after prompt 0 succeeded must free prompt 0's encoded slice cleanly.
+    try expectError(error.Hy4ContextExceeded, longestWindowFromPrompts(a, &mixed, &tok, 1024, 2));
+
+    // Empty raw-text and empty pre-tokenized prompts return error.EmptyPrompt with zero leaks.
+    var empty_ids = [_]u32{};
+    const empty_raw = [_]fixture_mod.Prompt{
+        .{ .id = &raw_id, .text = &raw_text, .ids = null },
+        .{ .id = &ids_id, .text = &empty_text, .ids = null },
+    };
+    try expectError(error.EmptyPrompt, longestWindowFromPrompts(a, &empty_raw, &tok, 1024, 1024));
+    const empty_pre = [_]fixture_mod.Prompt{
+        .{ .id = &ids_id, .text = &empty_text, .ids = &empty_ids },
+    };
+    try expectError(error.EmptyPrompt, longestWindowFromPrompts(a, &empty_pre, null, 1024, 1024));
+
+    // Pre-tokenized prompts work without a tokenizer; raw-text without a tokenizer returns InvalidHy4Prompt.
+    const pre_only = [_]fixture_mod.Prompt{
+        .{ .id = &ids_id, .text = &empty_text, .ids = &pre_ids },
+    };
+    try testing.expectEqual(@as(u64, 3), try longestWindowFromPrompts(a, &pre_only, null, 1024, 1024));
+    try expectError(error.InvalidHy4Prompt, longestWindowFromPrompts(a, &raw_only, null, 1024, 1024));
+
+    // Also exercise longestWindow end-to-end through JSONL prompt loading.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "prompts.jsonl",
+        .data = "{\"id\":\"p0\",\"prompt\":\"abababab\"}\n",
+    });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const prompts_path = try std.fmt.allocPrint(a, "{s}/prompts.jsonl", .{dir_path});
+    defer a.free(prompts_path);
+    try testing.expectEqual(@as(u64, 2), try longestWindow(a, io, .{ .prompts = prompts_path }, &tok, 1024, 1024));
+}

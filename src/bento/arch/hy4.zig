@@ -863,6 +863,36 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     return runImpl(a, io, opts, sink);
 }
 
+fn layerClasses(a: std.mem.Allocator, layer: u32, experts: u32, opts: *const Options) !struct {
+    owned: ?[]convert.Class,
+    classes: []const convert.Class,
+
+    fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        if (self.owned) |oc| drv.freeClasses(alloc, oc);
+    }
+} {
+    const owned: ?[]convert.Class = if (opts.plan) |p|
+        if (p.classes(layer) != null) null else try drv.uniformClasses(a, experts, opts.rate)
+    else if (opts.use_default_3group)
+        try default3GroupClasses(a, experts)
+    else
+        try drv.uniformClasses(a, experts, opts.rate);
+    return .{
+        .owned = owned,
+        .classes = owned orelse opts.plan.?.classes(layer).?,
+    };
+}
+
+fn widestOfClasses(cur: format.Rate, classes: []const convert.Class) format.Rate {
+    var widest = cur;
+    for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
+    return widest;
+}
+
+fn widestMoeRate(widest: format.Rate, fallback: format.Rate) format.Rate {
+    return if (widest.n == 0) fallback else widest;
+}
+
 fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
     const prev_i8 = pair_search.getI8Aware();
     if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
@@ -929,7 +959,7 @@ fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
     defer pool.deinit();
 
-    var widest = opts.rate;
+    var widest = format.Rate{ .n = 0 };
     const perms = try a.alloc(?[]u32, layers.len);
     defer a.free(perms);
     @memset(perms, null);
@@ -937,19 +967,15 @@ fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 
     for (layers, perms) |layer, *perm_slot| {
         if (layer < cfg.dense_layers) continue;
-        const owned_classes: ?[]convert.Class = if (opts.plan) |p|
-            if (p.classes(layer) != null) null else try drv.uniformClasses(a, cfg.experts, opts.rate)
-        else if (opts.use_default_3group)
-            try default3GroupClasses(a, cfg.experts)
-        else
-            try drv.uniformClasses(a, cfg.experts, opts.rate);
-        defer if (owned_classes) |oc| drv.freeClasses(a, oc);
-        const classes: []const convert.Class = owned_classes orelse opts.plan.?.classes(layer).?;
-        for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
+        const resolved = try layerClasses(a, layer, cfg.experts, &opts);
+        defer resolved.deinit(a);
+        const classes = resolved.classes;
+        widest = widestOfClasses(widest, classes);
         perm_slot.* = try rate_plan.permutation(a, classes);
         drv.say(sink, "hy4.1 experts layer {d}/{d} ({d} groups)", .{ layer + 1, cfg.layers, classes.len });
         try convertExpertsLayer(a, io, out, &src, &cfg, layer, classes, &opts, revision, &summary);
     }
+    widest = widestMoeRate(widest, opts.rate);
 
     var nb: [std.fs.max_path_bytes]u8 = undefined;
     for (layers, perms) |layer, perm| {
@@ -1140,4 +1166,96 @@ test "hy4_bento: revision binds Hessian and codec overrides" {
         try t.expect(env.setenv(name, "1", 1) == 0);
         try t.expect(!std.mem.eql(u8, off, try revisionId(&b, &opts, "", "", "")));
     }
+}
+
+test "hy4_bento: widest rate tracks packed MoE classes rather than unused higher opts.rate" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 3-group MoE packing with default opts.rate = K4 (n=64) must report widest = 40 (2.5 bpw), not 64.
+    const opts_3group: Options = .{
+        .model_dir = "m",
+        .out_dir = "o",
+        .rate = default_expert_rate,
+        .use_default_3group = true,
+    };
+    try t.expectEqual(@as(u32, 64), opts_3group.rate.n);
+    var widest_3g = format.Rate{ .n = 0 };
+    for ([_]u32{ 0, 1, 2 }) |layer| {
+        if (layer < 1) continue;
+        const resolved = try layerClasses(a, layer, 512, &opts_3group);
+        defer resolved.deinit(a);
+        widest_3g = widestOfClasses(widest_3g, resolved.classes);
+    }
+    widest_3g = widestMoeRate(widest_3g, opts_3group.rate);
+    try t.expectEqual(@as(u32, 40), widest_3g.n);
+
+    var rev_buf: [64]u8 = undefined;
+    const rev = try revisionId(&rev_buf, &opts_3group, "{\"model_type\":\"hy_v4_flash\"}", "", "");
+    const cfg_json = try buildConfig(a, "{\"model_type\":\"hy_v4_flash\"}", widest_3g, &opts_3group, rev, &.{}, false);
+    defer a.free(cfg_json);
+    try t.expect(std.mem.indexOf(u8, cfg_json, "\"k\": 2.5") != null);
+
+    // Dense-only config (no MoE layers visited) falls back to opts.rate.
+    var widest_dense = format.Rate{ .n = 0 };
+    widest_dense = widestMoeRate(widest_dense, opts_3group.rate);
+    try t.expectEqual(opts_3group.rate.n, widest_dense.n);
+
+    // Mixed gate_up / down rates track the true max across both projections.
+    const custom_classes = [_]convert.Class{
+        .{ .ids = &.{}, .gate_up = .{ .n = 28 }, .down = .{ .n = 36 } },
+        .{ .ids = &.{}, .gate_up = .{ .n = 32 }, .down = .{ .n = 24 } },
+    };
+    const widest_custom = widestMoeRate(widestOfClasses(.{ .n = 0 }, &custom_classes), default_expert_rate);
+    try t.expectEqual(@as(u32, 36), widest_custom.n);
+
+    // Explicit --rate-plan covering all MoE layers with rates below opts.rate (64) reports the plan's
+    // MoE max (40), ignoring any higher rate on dense layer 0; an unplanned MoE layer falls back to opts.rate.
+    const plan_text =
+        \\{"format":"exls-rate-plan-1","experts":2,"layers":{
+        \\  "0":{"gate_up":[4,4],"down":[4,4]},
+        \\  "1":{"gate_up":[2.5,2.0],"down":[2.25,2.0]},
+        \\  "2":{"gate_up":[2.25,2.0],"down":[2.0,2.0]}
+        \\}}
+    ;
+    var full_plan = try rate_plan.parse(a, plan_text, 2, 3);
+    defer full_plan.deinit();
+    const opts_plan: Options = .{
+        .model_dir = "m",
+        .out_dir = "o",
+        .rate = default_expert_rate,
+        .plan = &full_plan,
+    };
+    var widest_plan = format.Rate{ .n = 0 };
+    for ([_]u32{ 0, 1, 2 }) |layer| {
+        if (layer < 1) continue; // dense layer 0 skipped
+        const resolved = try layerClasses(a, layer, 2, &opts_plan);
+        defer resolved.deinit(a);
+        widest_plan = widestOfClasses(widest_plan, resolved.classes);
+    }
+    widest_plan = widestMoeRate(widest_plan, opts_plan.rate);
+    try t.expectEqual(@as(u32, 40), widest_plan.n);
+
+    const partial_plan_text =
+        \\{"format":"exls-rate-plan-1","experts":2,"layers":{
+        \\  "1":{"gate_up":[2.5,2.0],"down":[2.25,2.0]}
+        \\}}
+    ;
+    var partial_plan = try rate_plan.parse(a, partial_plan_text, 2, 3);
+    defer partial_plan.deinit();
+    const opts_partial: Options = .{
+        .model_dir = "m",
+        .out_dir = "o",
+        .rate = .{ .n = 48 },
+        .plan = &partial_plan,
+    };
+    var widest_partial = format.Rate{ .n = 0 };
+    for ([_]u32{ 0, 1, 2 }) |layer| {
+        if (layer < 1) continue;
+        const resolved = try layerClasses(a, layer, 2, &opts_partial);
+        defer resolved.deinit(a);
+        widest_partial = widestOfClasses(widest_partial, resolved.classes);
+    }
+    widest_partial = widestMoeRate(widest_partial, opts_partial.rate);
+    try t.expectEqual(@as(u32, 48), widest_partial.n);
 }
