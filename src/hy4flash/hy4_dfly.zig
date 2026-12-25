@@ -26,8 +26,8 @@ pub const argmax_parts: usize = 256;
 // ── Cached Metal kernel defs (resolved from precompiled `sushi.metallib` via `hy4_dfly_msl`) ──
 
 const key_inputs = [_][*:0]const u8{
-    "c0", "s0", "r0", "c1", "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
-    "c4", "s4", "r4", "c5", "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
+    "c0",    "s0",  "r0",   "c1",    "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
+    "c4",    "s4",  "r4",   "c5",    "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
     "fresh", "rot", "meta", "picks",
 };
 var short_keys_def: metal_def.Def = .{
@@ -123,24 +123,6 @@ var confidence_def: metal_def.Def = .{
     .header = "",
 };
 
-/// Releases cached `metal_def.Def` configs and handles (used by teardown / tests).
-pub fn deinitKernels() void {
-    short_keys_def.deinit();
-    short_probs_def.deinit();
-    value_sum_def.deinit();
-    embed_tiles_def.deinit();
-    embed_rows_def.deinit();
-    fuse012_def.deinit();
-    lc_prep_def.deinit();
-    add_rms_def.deinit();
-    lc_swiglu_scale_def.deinit();
-    lc_add_logits_def.deinit();
-    lc_add_argmax_def.deinit();
-    add_argmax_def.deinit();
-    lc_argmax_reduce_def.deinit();
-    confidence_def.deinit();
-}
-
 // ── Direct Metal kernel launchers (shared by `Drafter`, `hy4_dfly21_test`, and `ubench`) ──
 
 fn ci(v: usize) c_int {
@@ -224,7 +206,7 @@ pub noinline fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm:
 /// Fused residual add + RMSNorm over `[M, D]`. When `write_sum` is false, `sum_out` is a 1-element dummy.
 /// When `transpose_n > 0`, `norm_out` is written in `[transpose_t, transpose_n, D]` flattened order.
 /// Caller owns both returned arrays.
-noinline fn addRmsLaunch(
+pub noinline fn addRmsLaunch(
     s: api.Stream,
     x: Arr,
     y: Arr,
@@ -272,18 +254,13 @@ noinline fn addRmsLaunch(
     return outs;
 }
 
-/// Fused SwiGLU / `slot_scale[slot]` kernel:
-///   - `mode == 0`: `out = silu(a) * b`
-///   - `mode == 1`: `out = a * slot_scale[slot]`
-///   - `mode == 2`: `out = silu(a) * b * slot_scale[slot]`
+/// Fused SwiGLU + `slot_scale[slot]` kernel: `out = silu(a) * b * slot_scale[slot]`.
 /// Caller owns the returned array.
-pub noinline fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, mode: i32, out_dt: api.Dtype) !Arr {
+pub noinline fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(a);
     var n: usize = 1;
     for (sh) |d| n *= @intCast(d);
-    if (n == 0) return error.Hy4DflyShape;
-    if (mode != 1 and api.size(b) != n) return error.Hy4DflyShape;
-    if (mode != 0 and slot >= api.size(slot_scale)) return error.Hy4DflyShape;
+    if (n == 0 or api.size(b) != n or slot >= api.size(slot_scale)) return error.Hy4DflyShape;
     const vec_n = (n + 3) / 4;
     var outs = [1]Arr{api.empty()};
     try metal_def.launch(
@@ -296,7 +273,6 @@ pub noinline fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: A
         &.{
             .{ .name = "N", .v = ci(n) },
             .{ .name = "SLOT", .v = ci(slot) },
-            .{ .name = "MODE", .v = mode },
         },
         &.{
             .{ .name = "TA", .dt = api.dtype(a) },
@@ -657,7 +633,7 @@ pub const Drafter = struct {
         defer o.deinit();
         const previous = Model.beginPass(.mtp_draft, 1, self.queryWidth(n_draft));
         defer _ = api.engine.setPassPhase(previous);
-        const out = try self.forwardBlockFor(&o, m, t1, n_draft, false);
+        const out = try self.forwardBlockFor(&o, m, t1, n_draft);
         const best = out.best;
         const conf = out.conf;
         try api.evalAll(&.{ best, conf });
@@ -672,14 +648,8 @@ pub const Drafter = struct {
         );
     }
 
-    /// One block's outputs in `o`: corrected `logits [n_draft, vocab] f32` (when `need_logits`),
-    /// `conf [n_draft] f32` (raw confidence logits), and greedy `best [n_draft] u32`.
-    pub const Block = struct { logits: Arr, conf: Arr, best: Arr };
-
-    /// `draft`'s forward returning corrected logits for oracle/parity tests.
-    pub fn forwardBlock(self: *const Drafter, o: *Ops, m: *Model, t1: u32) !Block {
-        return self.forwardBlockFor(o, m, t1, m.config.dfly.draft, true);
-    }
+    /// One block's outputs in `o`: `conf [n_draft] f32` (raw confidence logits) and greedy `best [n_draft] u32`.
+    pub const Block = struct { conf: Arr, best: Arr };
 
     fn applyFuse012(self: *const Drafter, o: *Ops, e: Arr, f: Arr, q: usize, dim: c_int) !Arr {
         if (api.streamIsGpu(o.s) and checkDt(api.dtype(e)) and checkDt(api.dtype(f)) and checkDt(api.dtype(self.fusion_gate)) and
@@ -748,7 +718,7 @@ pub const Drafter = struct {
         const g = try project(o, c_s, self.lc_gate);
         const u = try project(o, c_s, self.lc_up);
         if (api.streamIsGpu(o.s) and checkDt(api.dtype(g)) and checkDt(api.dtype(u)) and checkDt(api.dtype(self.lc_slot_scale))) {
-            const act = try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, 2, .float32));
+            const act = try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, .float32));
             return project(o, act, self.lc_down);
         }
         const act = try o.binary(.mul, try o.silu(g), u);
@@ -757,26 +727,20 @@ pub const Drafter = struct {
         return o.binary(.mul, down, sc);
     }
 
-    fn lcCorrectAndPick(self: *const Drafter, o: *Ops, base_s: Arr, lc_low_s: Arr, need_logits: bool) !struct { logits: Arr, best: Arr } {
-        const can_dense_msl = api.streamIsGpu(o.s) and self.lc_out.stq == null and
-            checkDt(api.dtype(base_s)) and checkDt(api.dtype(self.lc_out.w)) and checkDt(api.dtype(lc_low_s));
-        if (!need_logits and api.streamIsGpu(o.s) and self.lc_out.stq != null) {
+    fn lcCorrectAndPick(self: *const Drafter, o: *Ops, base_s: Arr, lc_low_s: Arr) !Arr {
+        if (api.streamIsGpu(o.s) and self.lc_out.stq != null) {
             const delta = try fwd.linearStored(o, lc_low_s, self.lc_out);
-            return .{ .logits = api.empty(), .best = try o.own(try addArgmaxLaunch(o.s, base_s, delta)) };
+            return o.own(try addArgmaxLaunch(o.s, base_s, delta));
         }
-        if (can_dense_msl and !need_logits) {
-            const best = try o.own(try lcAddArgmaxLaunch(o.s, base_s, self.lc_out.w, lc_low_s, null));
-            return .{ .logits = api.empty(), .best = best };
+        if (api.streamIsGpu(o.s) and self.lc_out.stq == null and
+            checkDt(api.dtype(base_s)) and checkDt(api.dtype(self.lc_out.w)) and checkDt(api.dtype(lc_low_s)))
+        {
+            return o.own(try lcAddArgmaxLaunch(o.s, base_s, self.lc_out.w, lc_low_s, null));
         }
-        const corrected = if (can_dense_msl)
-            try o.own(try lcAddLogitsLaunch(o.s, base_s, self.lc_out.w, lc_low_s, .float32))
-        else blk: {
-            const delta = try fwd.linear(o, lc_low_s, self.lc_out);
-            break :blk try o.binary(.add, base_s, delta);
-        };
+        const delta = try fwd.linear(o, lc_low_s, self.lc_out);
+        const corrected = try o.binary(.add, base_s, delta);
         const am = try o.own(try api.argmaxAxis(corrected, 1, false));
-        const best = try o.contiguous(try o.cast(am, .uint32));
-        return .{ .logits = if (need_logits) corrected else api.empty(), .best = best };
+        return o.contiguous(try o.cast(am, .uint32));
     }
 
     fn lcConf(self: *const Drafter, o: *Ops, h: Arr, lc_low_s: Arr) !Arr {
@@ -788,7 +752,7 @@ pub const Drafter = struct {
         return o.reshape(raw, &.{api.getShape(h)[0]});
     }
 
-    fn forwardBlockFor(self: *const Drafter, o: *Ops, m: *Model, t1: u32, n_draft: usize, need_logits: bool) !Block {
+    fn forwardBlockFor(self: *const Drafter, o: *Ops, m: *Model, t1: u32, n_draft: usize) !Block {
         const c = m.config;
         const q_len = self.queryWidth(n_draft);
         const t: c_int = @intCast(q_len);
@@ -830,7 +794,7 @@ pub const Drafter = struct {
                 break :blk owned;
             } else try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
             const pr = try fwd.project(&ol, a, ly.attn, ly.geometry, p0);
-            const packed_keys = if (!need_logits and BatchKeys.serves(o.s, ly.geometry, t))
+            const packed_keys = if (BatchKeys.serves(o.s, ly.geometry, t))
                 try BatchKeys.pack(&ol, &.{try PackedKeys.prefix(m, ly.target, req_)}, pr.c, pr.k_pe, 0, t)
             else
                 null;
@@ -839,10 +803,7 @@ pub const Drafter = struct {
             const keys_pe = if (packed_keys) |k| k.pe else try ol.concat(&.{ shared.?.k_pe, pr.k_pe }, 0);
             const keep = if (req_.last_picks[ly.target]) |pk| pk.keep else null;
             const mask = try masks.get(&ol, o, t, api.getShape(keys_c)[0] - t, keep);
-            const attn_y = if (need_logits)
-                try fwd.attend(&ol, a, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask, null)
-            else
-                try fwd.attendDrafter(&ol, .{ .gate = try fwd.linearStored(&ol, a, ly.attn.gate), .whole = true }, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask);
+            const attn_y = try fwd.attendDrafter(&ol, .{ .gate = try fwd.linearStored(&ol, a, ly.attn.gate), .whole = true }, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask);
             const post = try addRms(&ol, x, attn_y, ly.post_norm, dfly_eps, true, 0, 0);
             const ffn = try fwd.swiglu(&ol, post.norm, ly.mlp, null);
             if (li + 1 < self.layers.len) {
@@ -877,17 +838,17 @@ pub const Drafter = struct {
             break :blk h_out;
         };
 
-        return self.correctBlock(o, m, hf, &prev_e, 1, n_draft, need_logits);
+        return self.correctBlock(o, m, hf, &prev_e, 1, n_draft);
     }
 
     // Position-major rows keep each correction step contiguous. Only the next embedding
     // depends on the pick, so confidence can run once over the entire block.
-    fn correctBlock(self: *const Drafter, o: *Ops, m: *Model, hf_all: Arr, prev_e: *Arr, n: usize, n_use: usize, need_logits: bool) !Block {
+    fn correctBlock(self: *const Drafter, o: *Ops, m: *Model, hf_all: Arr, prev_e: *Arr, n: usize, n_use: usize) !Block {
         const base_all = blk: {
             const nax = draftHeadNax(n * n_use, trellis.kernels.gemmNaxOn());
             // Match stq_bank.apply's joined-row projection, leaving its BF16 result
             // stored until the greedy correction adds it in FP32.
-            if (!need_logits and self.lc_out.stq != null and api.streamIsGpu(o.s) and
+            if (self.lc_out.stq != null and api.streamIsGpu(o.s) and
                 trellis.stq_bank.joinedRow32(hf_all, fwd.joinedRowsMax()))
             {
                 if (m.lm_head_stq) |b| {
@@ -905,7 +866,6 @@ pub const Drafter = struct {
             break :blk try m.lmHead(o, hf_all);
         };
 
-        var logits: [max_probe_slots]Arr = undefined;
         var best_steps: [max_probe_slots]Arr = undefined;
         var low_steps: [max_probe_slots]Arr = undefined;
         for (0..n_use) |s| {
@@ -917,12 +877,11 @@ pub const Drafter = struct {
             const base_s = try os.slice(base_all, 0, r0, r1);
             const c_s = try self.lcPrep(&os, hs, prev_e.*, m.config.dfly.rms_norm_eps);
             const lc_low_s = try self.lcLow(&os, c_s, s);
-            const picked = try self.lcCorrectAndPick(&os, base_s, lc_low_s, need_logits);
-            if (need_logits) logits[s] = try o.own(try os.result(picked.logits));
-            best_steps[s] = try o.own(try os.result(picked.best));
+            const best_s = try self.lcCorrectAndPick(&os, base_s, lc_low_s);
+            best_steps[s] = try o.own(try os.result(best_s));
             low_steps[s] = try o.own(try os.result(lc_low_s));
             if (s + 1 < n_use) {
-                const next_e = try os.result(try embedRowIds(&os, m, picked.best, n));
+                const next_e = try os.result(try embedRowIds(&os, m, best_s, n));
                 api.free(prev_e.*);
                 prev_e.* = next_e;
             } else {
@@ -935,7 +894,6 @@ pub const Drafter = struct {
         const low_all = if (n_use == 1) low_steps[0] else try o.concat(low_steps[0..n_use], 0);
         const all_conf = try self.lcConf(o, hf_all, low_all);
         return .{
-            .logits = if (!need_logits) api.empty() else if (n_use == 1) logits[0] else try o.concat(logits[0..n_use], 0),
             .conf = all_conf,
             .best = all_best,
         };
@@ -1133,7 +1091,7 @@ pub const Drafter = struct {
             break :blk h_out;
         };
 
-        const block = try self.correctBlock(&o, m, hf_all, &prev_e, n, n_use, false);
+        const block = try self.correctBlock(&o, m, hf_all, &prev_e, n, n_use);
         const all_best = block.best;
         const all_conf = block.conf;
         try api.evalAll(&.{ all_best, all_conf });

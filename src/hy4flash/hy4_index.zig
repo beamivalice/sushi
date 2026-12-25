@@ -659,14 +659,16 @@ test "splithunt: hy4_index.pick with n == k must still emit own_group (sparse_se
     const order = try o.own(try sparse.topkIndicesSplit(es, scores_, @intCast(k), 1));
     const want_groups = try o.own(try hy4_chain.recallGroups(es, order, p0, ratio));
     const want = try hy4_chain.recalledRows(es, want_groups, p0, n_keys, ratio);
+    const want_r = try o.own(want.rows);
+    const want_k = try o.own(want.keep);
 
     const got = try pick(es, scores_, k, p0, n_keys, ratio);
     const got_g = try o.own(got.groups);
     const got_r = try o.own(got.rows);
     const got_k = try o.own(got.keep);
-    try api.evalAll(&.{ want_groups, want.rows, want.keep, got_g, got_r, got_k });
+    try api.evalAll(&.{ want_groups, want_r, want_k, got_g, got_r, got_k });
 
     try testing.expectEqualSlices(u8, try bytesOf(&o, want_groups), try bytesOf(&o, got_g));
-    try testing.expectEqualSlices(u8, try valueBytes(&o, try o.own(want.rows)), try valueBytes(&o, got_r));
-    try testing.expectEqualSlices(u8, try valueBytes(&o, try o.own(want.keep)), try valueBytes(&o, got_k));
+    try testing.expectEqualSlices(u8, try valueBytes(&o, want_r), try valueBytes(&o, got_r));
+    try testing.expectEqualSlices(u8, try valueBytes(&o, want_k), try valueBytes(&o, got_k));
 }

@@ -583,6 +583,7 @@ pub const VerifyCurve = struct {
     }
 
     fn extraMs(self: VerifyCurve, n: usize, total: usize) f64 {
+        if (total <= n) return 0;
         const narrow = self.at16_ms - self.plain_ms;
         if (total <= 16) return narrow * @as(f64, @floatFromInt(total - n)) / @as(f64, @floatFromInt(16 - n));
         if (total <= 24) return narrow + self.step_ms +
@@ -624,7 +625,7 @@ pub fn allocateFreeWidths(
     var survival: [max_rows]f64 = @splat(1);
     var total: usize = 0;
     for (0..n) |i| {
-        const room = cap - total - (n - i - 1);
+        const room = cap -| total -| (n - i - 1);
         trial[i] = @max(1, @min(mins[i], maxs[i], room));
         total += trial[i];
         for (0..trial[i] - 1) |j| {
@@ -646,7 +647,7 @@ pub fn allocateFreeWidths(
             best_total = total;
             @memcpy(rows[0..n], trial[0..n]);
         }
-        if (total == cap) break;
+        if (total >= cap) break;
         var next: ?usize = null;
         var gain: f64 = 0;
         for (0..n) |i| {

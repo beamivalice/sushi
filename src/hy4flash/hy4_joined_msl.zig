@@ -18,17 +18,6 @@ pub const copy_source: [:0]const u8 =
     \\if (lane < 64) rope[dst*64+lane] = pf[src*64+lane];
 ;
 
-pub const header: [:0]const u8 =
-    \\inline metal::vec<float, 4> hy4_kv8_unpack4(uint32_t word, half scale) {
-    \\  const float s = float(scale);
-    \\  return metal::vec<float, 4>(
-    \\    float(as_type<char>(uchar(word & 0xffu))) * s,
-    \\    float(as_type<char>(uchar((word >> 8) & 0xffu))) * s,
-    \\    float(as_type<char>(uchar((word >> 16) & 0xffu))) * s,
-    \\    float(as_type<char>(uchar((word >> 24) & 0xffu))) * s);
-    \\}
-;
-
 // Ragged wave offsets vary after pipeline warmup.
 pub const Meta = extern struct {
     offset: i32,

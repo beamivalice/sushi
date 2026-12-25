@@ -416,13 +416,6 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
     return p;
 }
 
-pub fn build(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const Drafter, kv: KVQuantConfig, wide_rows: usize) !*Plans {
-    const p = try record(m, gpa, reach, drafter, kv, null, 0);
-    errdefer p.deinit(gpa);
-    try makeArena(m, p, wide_rows);
-    return p;
-}
-
 noinline fn measureWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize, n: usize, readout: Readout, image_rows: u32) !void {
     if (rows == 0) return;
     var passes = try recordChecked(m, p.gpa, .{ .rows = rows, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide, .image_rows = image_rows }, p.reach);
@@ -457,6 +450,10 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
         if (m.config.vision != null and r > 0) {
             try measureWide(m, p, &most, r, p.reach -| r, .last, @intCast(r));
+            try measureWide(m, p, &most, r, 0, .last, @intCast(r));
+            if (straddleDepth(&m.config, p.reach, r)) |n| {
+                try measureWide(m, p, &most, r, n, .last, @intCast(r));
+            }
         }
     }
     try p.wide_cache.put(p.gpa, rows, most);
@@ -751,11 +748,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
 /// splices, or alternate KV widths use `.wide`.
 pub const run = Exec.run;
 
-pub fn runDraft(m: *Model, d: *const Drafter, t1: u32) !Drafter.Draft {
-    return runDraftLimit(m, d, t1, null);
-}
-
-/// `runDraft` capped to `max_drafts` slots (clamped to `m.config.dfly.draft`).
+/// Runs DFly2.1 capped to `max_drafts` slots (clamped to `m.config.dfly.draft`).
 pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) !Drafter.Draft {
     const cap: usize = m.config.dfly.draft;
     const n_draft: usize = @min(max_drafts orelse cap, cap);
@@ -970,7 +963,7 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
 
 pub const endJoinedGroups = Exec.endJoinedGroups;
 
-pub const envelope_arch = "hy4flash-v4";
+pub const envelope_arch = "hy4flash-v5";
 
 pub const DrafterKey = struct {
     draft: u32 = 0,
@@ -1027,7 +1020,6 @@ pub const EnvelopeKeyInput = struct {
     pick_tg: usize = 0,
     fwd_flags: u32 = 0,
     widen_block_bytes: u64 = 0,
-    products: u8 = 0,
     prefetch_lead_rows: u8 = 0,
     trunk_rates_hash: [16]u8 = @splat('0'),
     expert_rates_hash: [16]u8 = @splat('0'),
@@ -1196,7 +1188,6 @@ pub noinline fn envelopeKeyFor(
         .pick_tg = @import("hy4_forward_call.zig").index.pickTg() orelse 0,
         .fwd_flags = fwdFlagsMask(),
         .widen_block_bytes = fwd.widenBlockBytes(),
-        .products = 0,
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .trunk_rates_hash = trunkRatesHash(m),
         .expert_rates_hash = expertRatesHash(m),

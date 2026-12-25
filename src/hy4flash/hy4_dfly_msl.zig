@@ -73,9 +73,7 @@ pub const HEADER: [:0]const u8 =
     \\static inline float dfly21_dot_row(const device uint8_t* w_row, const device uint8_t* x_row, uint r, uint lane, int tw_dt, int tx_dt) {
     \\  float acc = 0.0f;
     \\  const uint r4 = r & ~3u;
-    \\  if (((reinterpret_cast<size_t>(w_row) & 7u) == 0u) && ((reinterpret_cast<size_t>(x_row) & 7u) == 0u) &&
-    \\      ((tw_dt != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(w_row) & 15u) == 0u)) &&
-    \\      ((tx_dt != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(x_row) & 15u) == 0u))) {
+    \\  if (dfly21_aligned4(w_row, tw_dt) && dfly21_aligned4(x_row, tx_dt)) {
     \\    for (uint c = lane * 4u; c < r4; c += 128u) {
     \\      const float4 wv = dfly21_ld4(w_row, c, tw_dt);
     \\      const float4 xv = dfly21_ld4(x_row, c, tx_dt);
@@ -271,38 +269,20 @@ pub const ADD_RMS_SOURCE: [:0]const u8 =
 
 // ── 3. hy4_dfly21_lc_swiglu_scale ──
 // Fused SwiGLU activation and slot_scale multiplication for logit_correction:
-//   MODE == 0: out[i] = silu(a[i]) * b[i]                        ([B, INTER])
-//   MODE == 1: out[i] = a[i] * slot_scale[SLOT]                  ([B, RANK] after down_proj)
-//   MODE == 2: out[i] = silu(a[i]) * b[i] * slot_scale[SLOT]     ([B, INTER] fused pre-down scaling)
+//   out[i] = silu(a[i]) * b[i] * slot_scale[SLOT]     ([B, INTER] fused pre-down scaling)
 // Grid: (ceil(N / 4), 1, 1), TG: (min(ceil(N / 4), 256), 1, 1). Zero TG SRAM.
 pub const LC_SWIGLU_SCALE_SOURCE: [:0]const u8 =
     \\const uint i0 = thread_position_in_grid.x * 4u;
     \\const uint n = uint(N);
     \\if (i0 >= n) return;
-    \\const float sc = (MODE != 0) ? dfly21_ld(slot_scale, uint(SLOT), TS_DT) : 1.0f;
-    \\if (i0 + 4u <= n && dfly21_aligned4(a, TA_DT) && dfly21_aligned4(out, OT_DT) && (MODE == 1 || dfly21_aligned4(b, TB_DT))) {
-    \\  const float4 av = dfly21_ld4(a, i0, TA_DT);
-    \\  float4 res;
-    \\  if (MODE == 1) {
-    \\    res = av * sc;
-    \\  } else {
-    \\    const float4 bv = dfly21_ld4(b, i0, TB_DT);
-    \\    res = dfly21_silu4(av) * bv;
-    \\    if (MODE == 2) res *= sc;
-    \\  }
+    \\const float sc = dfly21_ld(slot_scale, uint(SLOT), TS_DT);
+    \\if (i0 + 4u <= n && dfly21_aligned4(a, TA_DT) && dfly21_aligned4(b, TB_DT) && dfly21_aligned4(out, OT_DT)) {
+    \\  const float4 res = dfly21_silu4(dfly21_ld4(a, i0, TA_DT)) * dfly21_ld4(b, i0, TB_DT) * sc;
     \\  dfly21_st4(out, i0, res, OT_DT);
     \\} else {
     \\  const uint end = metal::min(i0 + 4u, n);
     \\  for (uint i = i0; i < end; ++i) {
-    \\    const float av = dfly21_ld(a, i, TA_DT);
-    \\    float res;
-    \\    if (MODE == 1) {
-    \\      res = av * sc;
-    \\    } else {
-    \\      const float bv = dfly21_ld(b, i, TB_DT);
-    \\      res = dfly21_silu(av) * bv;
-    \\      if (MODE == 2) res *= sc;
-    \\    }
+    \\    const float res = dfly21_silu(dfly21_ld(a, i, TA_DT)) * dfly21_ld(b, i, TB_DT) * sc;
     \\    dfly21_st(out, i, res, OT_DT);
     \\  }
     \\}
@@ -416,9 +396,7 @@ const ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\const device uint8_t* drow = delta + row * size_t(TW_DT == SUSHI_DT_F32 ? 4u : 2u);
     \\float bv = -INFINITY;
     \\uint bi = 0xFFFFFFFFu;
-    \\if (((reinterpret_cast<size_t>(brow) & 7u) == 0u) && ((reinterpret_cast<size_t>(drow) & 7u) == 0u) &&
-    \\    ((TL_DT != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(brow) & 15u) == 0u)) &&
-    \\    ((TW_DT != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(drow) & 15u) == 0u))) {
+    \\if (dfly21_aligned4(brow, TL_DT) && dfly21_aligned4(drow, TW_DT)) {
     \\  const uint v4 = vlen & ~3u;
     \\  const uint stride4 = parts * 512u;
     \\  for (uint i = (part * 128u + tid) * 4u; i < v4; i += stride4) {
@@ -586,9 +564,9 @@ const EMBED_ROWS_SOURCE: [:0]const u8 =
 ;
 
 // Fixed buffer signature keeps the pipeline independent of slot count and prefix lengths.
-pub const key_inputs = [_][*:0]const u8{
-    "c0", "s0", "r0", "c1", "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
-    "c4", "s4", "r4", "c5", "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
+const key_inputs = [_][*:0]const u8{
+    "c0",    "s0",  "r0",   "c1",    "s1", "r1", "c2", "s2", "r2", "c3", "s3", "r3",
+    "c4",    "s4",  "r4",   "c5",    "s5", "r5", "c6", "s6", "r6", "c7", "s7", "r7",
     "fresh", "rot", "meta", "picks",
 };
 
@@ -887,7 +865,6 @@ const specs_array = [_]KernelSpec{
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
             .{ .name = "N", .kind = .fc_int },
             .{ .name = "SLOT", .kind = .fc_int },
-            .{ .name = "MODE", .kind = .fc_int },
         },
     },
     .{

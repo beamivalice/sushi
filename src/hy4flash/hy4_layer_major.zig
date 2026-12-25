@@ -208,10 +208,6 @@ pub fn diskBytes(c: *const hy4_config.Config, tokens: u64, windows: u64, mlp_in_
 /// Capture output mode (`head_rows` is on by default; opt out via `SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows`).
 pub const Mode = lm.ModeWith(error.Hy4CaptureLeanNeedsHeadRows);
 
-pub fn modeFromEnv() !Mode {
-    return modeFromOpts(.{});
-}
-
 pub fn modeFromOpts(opts: kld.Options) !Mode {
     return Mode.fromEnvAndOpts("SUSHI_HY4_HEAD_ROWS", "SUSHI_HY4_CAPTURE_LEAN", opts);
 }
@@ -706,7 +702,7 @@ const Run = struct {
             }
             defer if (pin) m.unpin();
             self.capture.begin(li);
-            if (per_piece_for_test or !m.ffnBatched(li)) try self.passPieces(li, pieces.items, counts) else try self.passBatched(li, pieces.items, counts);
+            if (!m.ffnBatched(li)) try self.passPieces(li, pieces.items, counts) else try self.passBatched(li, pieces.items, counts);
             try self.capture.end(first, end);
         }
         self.capture.begin(c.layers);
@@ -729,7 +725,6 @@ const Run = struct {
         var k: usize = 0;
         for (counts) |n| {
             for (pieces[k .. k + n]) |*p| {
-                try interruptForTest();
                 const next = try m.passLayer(li, p.hs, p.rows, @intCast(p.t), @intCast(p.p0 + p.t), @intCast(p.p0));
                 api.free(p.hs);
                 p.hs = next;
@@ -758,7 +753,6 @@ const Run = struct {
             for (window) |p| window_rows += p.t;
             if (hy4_config.flushBeforeWindow(rows, window_rows)) try self.finishFfn(li, pieces, &fronts, first, &rows);
             for (window, k..) |*p, i| {
-                try interruptForTest();
                 try fronts.ensureUnusedCapacity(self.a, 1);
                 fronts.appendAssumeCapacity(try m.layerFront(li, p.hs, p.rows, @intCast(p.t), @intCast(p.p0 + p.t), @intCast(p.p0)));
                 first[fronts.items.len - 1] = i;
@@ -791,10 +785,6 @@ const Run = struct {
         fronts.clearRetainingCapacity();
         rows.* = 0;
     }
-
-    fn restoredPromptRecord(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: calib.WindowRecord, row: []f32) !fixture_mod.PromptRecord {
-        return lm.restoredPromptRecord(a, io, staging, r, row, error.CalibLogCorrupt, error.CalibWindowChanged);
-    }
 };
 
 /// The Engram history of a window's later chunk: its earlier ids as the model holds them (`Model.historyId`).
@@ -802,18 +792,6 @@ fn historyIds(a: std.mem.Allocator, m: *const hy4_model.Model, ids: []const u32)
     const out = try a.alloc(u32, ids.len);
     for (ids, out) |id, *d| d.* = m.historyId(id);
     return out;
-}
-
-var interrupt_layers_for_test: ?usize = null;
-
-/// A test's reference: every layer through `passLayer` a piece at a time, as the run did before the FFN was batched.
-var per_piece_for_test: bool = false;
-
-fn interruptForTest() !void {
-    if (@import("builtin").is_test) if (interrupt_layers_for_test) |*left| {
-        if (left.* == 0) return error.TestInterrupted;
-        left.* -= 1;
-    };
 }
 
 test "capture audit: oversized FFN window scales reservation and fits alone" {

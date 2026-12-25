@@ -525,7 +525,7 @@ pub fn build(b: *std.Build) void {
         null;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
-    const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, dsv41: test-deepseek, mistral5: test-mistral5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the trellis or encoder module's");
+    const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, dsv41: test-deepseek, mistral5: test-mistral5, hy4flash: test-hy4) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the trellis or encoder module's");
     const qwen_preprocess_fixture = b.option([]const u8, "qwen-preprocess-fixture", "CPU reference fixture for the gated Qwen preprocessing parity test");
     const test_log = b.option([]const u8, "test-log", "Append a line per test (UTC, step, PASS/SKIP/FAIL, ms, name) and each step's DONE totals to this absolute path");
     const test_cache = b.option(bool, "test-cache", "Reuse local .zig-cache/test-results/ stamps for unchanged unit test runs (default: true; false passes --no-test-cache)") orelse true;
@@ -1209,12 +1209,12 @@ fn addArchUnit(
     return b.addObject(.{ .name = name, .root_module = mod });
 }
 
-/// Builds all 22 shared compilation units (`shared_cells`, `host`, `server_api`, `engine`, `text_chat`,
-/// `engram`, `media`, `cooler`, `trellis`, `qwen4_forward`, `qwen4`, `dsv41_forward`, `dsv41`,
-/// `mistral5`, and 6 `bento*` units) with zero inter-unit dependencies so Zig compiles them
-/// concurrently in parallel alongside `metallib_resolve` (23 units total) and shares the exact `.o`
-/// objects across `sushi`, `bento`, `libsushi_engine.dylib`, `sushi-ubench`, and GPU test binaries.
-/// None attaches C/ObjC sources (linked once via `native_shims`).
+/// Builds all 35 `SharedUnits` compilation units (`shared_cells`, `host_*`, `mcp`, `server_api_*`,
+/// `scheduler`, `model_load_billing`, `trunk_kld`, `text_chat`, `engram`, `media`, `kv_cache_io`,
+/// `expert_io_tp`, `cooler`, `trellis`, 11 per-arch units, and 7 `bento*` units) with zero inter-unit
+/// dependencies so Zig compiles them concurrently alongside `metallib_resolve` (36 units total) and
+/// shares the exact `.o` objects across `sushi`, `bento`, `libsushi_engine.dylib`, `sushi-ubench`,
+/// and GPU test binaries. None attaches C/ObjC sources (linked once via `native_shims`).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     const unit_opts_mod = createUnitBuildOptions(b, cfg.strip);
 

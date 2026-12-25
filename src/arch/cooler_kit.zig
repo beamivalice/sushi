@@ -1098,6 +1098,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
 // Keep one draft beyond the uniform verify share. A longer prefix can
 // displace another slot's drafts while its estimated survival stays above 40%.
 fn residentDraftWidth(target_rows: usize, priors: []const f32, limits: []const usize) usize {
+    if (priors.len == 0) return 0;
     const share = target_rows / priors.len;
     var width: usize = 0;
     for (priors, limits) |prior, limit| {
@@ -1607,7 +1608,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 for (scope.slot_draft_idx[0..n], 0..) |idx, i| {
                     const d = idx orelse continue;
                     if (!scope.isCopy(d)) continue;
-                    const probs = prob_buf[i][0 .. max_rows_slot[i] - 1];
+                    const probs = prob_buf[i][0..@min(max_rows_slot[i] -| 1, max_rows)];
                     @memset(probs, gs.copy_accept.probability(scope.copy_strong[d]));
                     prob_slices[i] = probs;
                 }
@@ -1705,7 +1706,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 if (comptime build_options.test_seams) return;
                 // Every stage draft carries confidence. Copy drafts deliberately carry none.
                 if (conf_slice.len == 0) {
-                    gs.copy_accept.observe(ids.len - 1, verdict.accepted);
+                    if (ids.len > 1) gs.copy_accept.observe(ids.len - 1, verdict.accepted);
                     return;
                 }
                 observeVerifyConf(gs, conf_slice, @intCast(verdict.accepted));

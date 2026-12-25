@@ -6,7 +6,6 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
-const kv_quant = @import("../kv_quant.zig");
 const model_weights = @import("../model_weights.zig");
 const engram_mod = @import("../engram_types.zig");
 const trellis = @import("sushi_trellis");
@@ -31,26 +30,8 @@ const hy4_moe = @import("hy4_moe.zig");
 
 const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
-const sym_i8_gs: u64 = 16;
 
 pub const fns = struct {
-    // ── Geometry & KV summary helpers ──
-    pub fn dflyQueryWidth() u32 {
-        return hy4_config.verify_rows_max - 1;
-    }
-    pub fn dflyVerifyWidth() u32 {
-        return hy4_config.verify_rows_max;
-    }
-    pub fn kvBytesPerSparseToken(kv: kv_quant.KVQuantConfig) u64 {
-        const lat: u64 = 512;
-        const rope: u64 = 64;
-        const latent: u64 = switch (kv.scheme) {
-            .sym_i8 => lat + (lat / sym_i8_gs) * 2,
-            else => lat * 2,
-        };
-        return latent + rope * 2;
-    }
-
     // ── hy4_forward mutable policy readers ──
     pub fn fwdBackMixOn() bool {
         return hy4_forward.back_mix_on;
@@ -114,9 +95,6 @@ pub const fns = struct {
     pub fn fwdAttendStraddleGated(o: *Ops, in: types.SpanIn, q: Arr, cut: c_int, c: Arr, k_pe: Arr, p0: c_int, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: types.Attn, g: types.AttnGeometry, at: ?types.At) anyerror!Arr {
         return hy4_forward.attendStraddleGated(o, in, q, cut, c, k_pe, p0, c_g_flat, pe_g_flat, keep, w, g, at);
     }
-    pub fn fwdCacheBiased(o: *Ops, w: types.Router, pen: ?Arr) anyerror!types.Router {
-        return hy4_forward.cacheBiased(o, w, pen);
-    }
     pub fn fwdCausalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: types.Attn, g: types.AttnGeometry, mask_spec: types.MaskSpec) anyerror!Arr {
         return hy4_forward.causalLatent(o, q_lat, q_pe, c, k_pe, w, g, mask_spec);
     }
@@ -144,32 +122,14 @@ pub const fns = struct {
     pub fn fwdExpandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: types.OLeft, attn_w: types.Attn, o_eps: f32, w: types.Mix, hc_n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!types.Expanded {
         return hy4_forward.expandWhole(o, h, post, y, o_left, attn_w, o_eps, w, hc_n, magnitude, eps, norm_eps, norm_w);
     }
-    pub fn fwdExpertLatent(o: *Ops, x: Arr, w: types.Lin, at: ?types.At) anyerror!Arr {
-        return hy4_forward.expertLatent(o, x, w, at);
-    }
     pub fn fwdHead(o: *Ops, h: Arr, w: types.Mix, n: c_int, eps: f32, norm_eps: f32) anyerror!Arr {
         return hy4_forward.head(o, h, w, n, eps, norm_eps);
     }
     pub fn fwdHeadNorm(o: *Ops, h: Arr, w: types.Mix, n: c_int, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!Arr {
         return hy4_forward.headNorm(o, h, w, n, eps, norm_eps, norm_w);
     }
-    pub fn fwdHostPicks(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) anyerror![]u32 {
-        return hy4_forward.hostPicks(gpa, o, picks, result);
-    }
-    pub fn fwdHostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) anyerror![]u32 {
-        return hy4_forward.hostPicksAsyncInto(gpa, out, o, picks, result);
-    }
-    pub fn fwdHostPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) anyerror![]u32 {
-        return hy4_forward.hostPicksInto(gpa, out, o, picks, result);
-    }
     pub fn fwdIndexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: types.Indexer, g: types.IndexerGeometry, p0: c_int, r0: c_int, span: c_int) anyerror!?types.IndexIn {
         return hy4_forward.indexPrepare(o, x, q_resid, pooled, w, g, p0, r0, span);
-    }
-    pub fn fwdLandRows(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) anyerror!void {
-        return hy4_forward.landRows(o, sum, value, ids);
-    }
-    pub fn fwdLandRowsAsync(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) anyerror!void {
-        return hy4_forward.landRowsAsync(o, sum, value, ids);
     }
     pub fn fwdLinear(o: *Ops, x: Arr, lin: types.Lin) anyerror!Arr {
         return hy4_forward.linear(o, x, lin);
@@ -186,21 +146,6 @@ pub const fns = struct {
     pub fn fwdMixNorm(o: *Ops, h: Arr, w: types.Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!types.Mixed {
         return hy4_forward.mixNorm(o, h, w, n, magnitude, eps, norm_eps, norm_w);
     }
-    pub fn fwdMoe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: types.Moe, g: types.MoeGeometry, at: ?types.At) anyerror!types.MoeOut {
-        return hy4_forward.moe(gpa, o, x, w, g, at);
-    }
-    pub fn fwdMoeFinish(o: *Ops, x: Arr, w: types.Moe, g: types.MoeGeometry, routed: Arr, at: ?types.At) anyerror!Arr {
-        return hy4_forward.moeFinish(o, x, w, g, routed, at);
-    }
-    pub fn fwdMoeFinishBack(o: *Ops, x: Arr, w: types.Moe, g: types.MoeGeometry, routed: Arr, at: ?types.At, back: ?types.Back) anyerror!types.Fin {
-        return hy4_forward.moeFinishBack(o, x, w, g, routed, at, back);
-    }
-    pub fn fwdMoeFinishWithShared(o: *Ops, x: Arr, w: types.Moe, g: types.MoeGeometry, routed: Arr, shared: Arr, at: ?types.At) anyerror!Arr {
-        return hy4_forward.moeFinishWithShared(o, x, w, g, routed, shared, at);
-    }
-    pub fn fwdMoeShared(o: *Ops, x: Arr, w: types.Moe, at: ?types.At) anyerror!Arr {
-        return hy4_forward.moeShared(o, x, w, at);
-    }
     pub fn fwdNorm(o: *Ops, x: Arr, w: Arr, eps: f32) anyerror!Arr {
         return hy4_forward.norm(o, x, w, eps);
     }
@@ -212,12 +157,6 @@ pub const fns = struct {
     }
     pub fn fwdOutputWhole(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, o_left: ?*types.OLeft) anyerror!Arr {
         return hy4_forward.outputWhole(o, gated, w, g, o_left);
-    }
-    pub fn fwdPlaceExperts(gpa: std.mem.Allocator, s: api.Stream, placed: *Arr, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: types.MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?types.ExpertTap) anyerror!void {
-        return hy4_forward.placeExperts(gpa, s, placed, lat, weights, picks, rows, g, gate_up_bank, down_bank, tap);
-    }
-    pub fn fwdPlacedZeros(s: api.Stream, t: c_int, k: c_int, l: c_int) anyerror!Arr {
-        return hy4_forward.placedZeros(s, t, k, l);
     }
     pub fn fwdPool(o: *Ops, keys: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!Arr {
         return hy4_forward.pool(o, keys, w, g);
@@ -243,32 +182,14 @@ pub const fns = struct {
     pub fn fwdRecalledPrepared(o: *Ops, idx: types.IndexIn, r0: c_int, r1: c_int, pooled_groups: c_int, g: types.IndexerGeometry, p0: c_int, n: c_int) anyerror!types.Recalled {
         return hy4_forward.recalledPrepared(o, idx, r0, r1, pooled_groups, g, p0, n);
     }
-    pub fn fwdRoute(o: *Ops, x: Arr, w: types.Router, k: c_int, scale: f32) anyerror!types.Routed {
-        return hy4_forward.route(o, x, w, k, scale);
-    }
-    pub fn fwdRouteMapped(o: *Ops, x: Arr, w: types.Router, k: c_int, scale: f32, map: ?Arr) anyerror!types.MappedRoute {
-        return hy4_forward.routeMapped(o, x, w, k, scale, map);
-    }
-    pub fn fwdRoutedBatched(gpa: std.mem.Allocator, s: api.Stream, lat: []const Arr, weights: []const Arr, bank_rows: []const u32, experts: []const u32, g: types.MoeGeometry, gate_up_bank: Arr, down_bank: Arr, at: ?types.At, sums: []Arr) anyerror!void {
-        return hy4_forward.routedBatched(gpa, s, lat, weights, bank_rows, experts, g, gate_up_bank, down_bank, at, sums);
-    }
-    pub fn fwdRoutedExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: types.MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?types.ExpertTap) anyerror!Arr {
-        return hy4_forward.routedExperts(gpa, s, lat, weights, picks, rows, g, gate_up_bank, down_bank, tap);
-    }
     pub fn fwdRowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: types.Attn, g: types.AttnGeometry) anyerror!Arr {
         return hy4_forward.rowsLatent(o, q_lat_h, q_pe_h, c_g_flat, pe_g_flat, keep, w, g);
     }
     pub fn fwdSelectionSplits(g: types.IndexerGeometry, p0: c_int, t: c_int) bool {
         return hy4_forward.selectionSplits(g, p0, t);
     }
-    pub fn fwdSumPlaced(s: api.Stream, placed: Arr, t: c_int, k: c_int) anyerror!Arr {
-        return hy4_forward.sumPlaced(s, placed, t, k);
-    }
     pub fn fwdSwiglu(o: *Ops, x: Arr, w: types.Swiglu, at: ?types.At) anyerror!Arr {
         return hy4_forward.swiglu(o, x, w, at);
-    }
-    pub fn fwdSwigluNormed(o: *Ops, x: Arr, w: types.Swiglu, norm_w: Arr, eps: f32, at: ?types.At) anyerror!Arr {
-        return hy4_forward.swigluNormed(o, x, w, norm_w, eps, at);
     }
     pub fn fwdTokenKeys(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!Arr {
         return hy4_forward.tokenKeys(o, x, w, g);
@@ -281,23 +202,8 @@ pub const fns = struct {
     pub fn stqApplyWith(o: *Ops, x: Arr, b: types.Bank, lm_head_nax: bool) anyerror!Arr {
         return hy4_stq.applyWith(o, x, b, lm_head_nax);
     }
-    pub fn stqLoad(w: *const model_weights.Weights, base: []const u8, dec: ?trellis.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: api.Stream) anyerror!?types.Bank {
-        return hy4_stq.load(w, base, dec, owned, gpa, s);
-    }
-    pub fn stqLoadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.mem.Allocator) anyerror!?trellis.Ragged {
-        return hy4_stq.loadExperts(w, l, s, gpa);
-    }
-    pub fn stqMakeIdentityBf16(gpa: std.mem.Allocator, s: api.Stream, in: usize) anyerror!Arr {
-        return hy4_stq.makeIdentityBf16(gpa, s, in);
-    }
     pub fn stqReadQuant(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) anyerror!types.Quant {
         return hy4_stq.readQuant(io, gpa, dir);
-    }
-    pub fn stqRouted(s: api.Stream, dec: trellis.format.Decode, limit: f32, rb: *const trellis.Ragged, lat: Arr, picks: Arr, weights: Arr) anyerror!Arr {
-        return hy4_stq.routed(s, dec, limit, rb, lat, picks, weights);
-    }
-    pub fn stqRoutedAsWith(s: api.Stream, dec: trellis.format.Decode, limit: f32, rb: *const trellis.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: api.Dtype, routed_nax: bool) anyerror!Arr {
-        return hy4_stq.routedAsWith(s, dec, limit, rb, lat, picks, weights, out_dt, routed_nax);
     }
 
     // ── hy4_latent ──

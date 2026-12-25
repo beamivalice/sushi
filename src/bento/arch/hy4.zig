@@ -73,7 +73,7 @@ fn onGrid(shape: []const usize) bool {
 /// Maps every Hy4.1 census role to its pack storage form:
 /// - `routed_experts`: PAIR1 (or SPEC1) rate-group banks (`trellis_pm`)
 /// - `router`: rows permuted to match rate-group order
-/// - `engram_table`: zero-copy APFS `clonefile` BF16 shard
+/// - `engram_table`: `sym_i8_row` quantized shard (`--engram-codec sym_i8`, default) or APFS `clonefile` BF16 shard (`--engram-codec bf16`)
 /// - `embedding`, `lm_head`, `attention`, `dense_ffn`, `shared_experts`, `latent_proj`, `dfly2`:
 ///   SPEC1 bank when BF16 2D on the 128 grid (`logit_correction.{gate,up,down,out}_proj` are all on-grid;
 ///   `kv_a_proj_with_mqa` [576, 3072], norms, `slot_scale`, `mtp_fusion.gate*`, `confidence_head.*` stay BF16).
@@ -198,70 +198,6 @@ fn readConfig(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !struct { raw: 
     return .{ .raw = raw, .cfg = cfg };
 }
 
-fn rmsBf16(raw: []const u8) f32 {
-    if (raw.len < 2) return 0;
-    var sum: f64 = 0;
-    const n = raw.len / 2;
-    for (0..n) |i| {
-        const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-        const v: f32 = @bitCast(@as(u32, bits) << 16);
-        sum += @as(f64, v) * v;
-    }
-    return @floatCast(@sqrt(sum / @as(f64, @floatFromInt(n))));
-}
-
-fn fillSynthBank(a: std.mem.Allocator, seed_key: []const u8, seed: u64, in_dim: usize, out_dim: usize, rate: format.Rate, rms: f32) !drv.Dense {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var sb: [8]u8 = undefined;
-    std.mem.writeInt(u64, &sb, seed, .little);
-    h.update(&sb);
-    h.update(seed_key);
-    var dig: [32]u8 = undefined;
-    h.final(&dig);
-    var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, dig[0..8], .little));
-    const r = prng.random();
-    const tiles = (in_dim / 16) * (out_dim / 16) * rate.n;
-    const trellis = try a.alloc(u16, tiles);
-    errdefer a.free(trellis);
-    for (trellis) |*t| t.* = r.int(u16);
-    const suh = try a.alloc(u16, in_dim);
-    errdefer a.free(suh);
-    const svh = try a.alloc(u16, out_dim);
-    errdefer a.free(svh);
-    const f16_one = format.f32ToF16Bits(1.0);
-    const scale = if (rms > 0) format.f32ToF16Bits(rms) else f16_one;
-    @memset(suh, f16_one);
-    @memset(svh, scale);
-    return .{ .trellis = trellis, .suh = suh, .svh = svh };
-}
-
-const SynthExpertBank = struct { trellis: []u16, suh: []u16, svh: []u16 };
-
-fn fillSynthExpertBank(a: std.mem.Allocator, seed_key: []const u8, seed: u64, experts: usize, in_dim: usize, out_dim: usize, rate: format.Rate, rms: f32) !SynthExpertBank {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var sb: [8]u8 = undefined;
-    std.mem.writeInt(u64, &sb, seed, .little);
-    h.update(&sb);
-    h.update(seed_key);
-    var dig: [32]u8 = undefined;
-    h.final(&dig);
-    var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, dig[0..8], .little));
-    const r = prng.random();
-    const per_t = (in_dim / 16) * (out_dim / 16) * rate.n;
-    const trellis = try a.alloc(u16, experts * per_t);
-    errdefer a.free(trellis);
-    for (trellis) |*t| t.* = r.int(u16);
-    const suh = try a.alloc(u16, experts * in_dim);
-    errdefer a.free(suh);
-    const svh = try a.alloc(u16, experts * out_dim);
-    errdefer a.free(svh);
-    const f16_one = format.f32ToF16Bits(1.0);
-    const scale = if (rms > 0) format.f32ToF16Bits(rms) else f16_one;
-    @memset(suh, f16_one);
-    @memset(svh, scale);
-    return .{ .trellis = trellis, .suh = suh, .svh = svh };
-}
-
 fn captureRows(io: std.Io, dir: std.Io.Dir, layer: usize, buf: []u8) !struct { name: []const u8, bf16: bool } {
     var alt: [std.fs.max_path_bytes]u8 = undefined;
     const bf = try std.fmt.bufPrint(buf, "mlp-in-{d:0>2}.bf16", .{layer});
@@ -359,7 +295,7 @@ fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index:
     h.update(@tagName(opts.vision_codec));
     h.update("|engram:");
     h.update(@tagName(opts.engram_codec));
-    h.update(try std.fmt.bufPrint(&num_buf, "|{d}|{d}|{d}|", .{ opts.pin_pass, opts.min_rows, opts.seed }));
+    h.update(try std.fmt.bufPrint(&num_buf, "|{d}|{d}|", .{ opts.pin_pass, opts.min_rows }));
     if (opts.expert_dec.codebook == .pair1) h.update(@tagName(opts.pair1_i8_aware orelse pair_search.getI8Aware()));
     h.update(source_config);
     h.update(index);
@@ -431,7 +367,7 @@ fn buildConfig(
     }
     try root.put(ar, "engram_tables", .{ .string = if (opts.engram_codec == .sym_i8) hy4_engram_i8.FORMAT_TAG else "bf16" });
     try root.put(ar, "vision_codec", .{ .string = @tagName(opts.vision_codec) });
-    try root.put(ar, "synthetic", .{ .bool = opts.codes == .synthetic });
+    try root.put(ar, "synthetic", .{ .bool = false });
     var rev = std.json.ObjectMap.empty;
     try rev.put(ar, "id", .{ .string = revision });
     var list = std.json.Array.init(ar);
@@ -618,51 +554,6 @@ fn convertExpertsLayer(
         return;
     }
 
-    if (opts.codes == .synthetic) {
-        var groups = try a.alloc(shard.Group, classes.len);
-        defer a.free(groups);
-        const allocs = try a.alloc([3]SynthExpertBank, classes.len);
-        defer a.free(allocs);
-        var built: usize = 0;
-        defer for (allocs[0..built]) |triple| for (triple) |b| {
-            a.free(b.trellis);
-            a.free(b.suh);
-            a.free(b.svh);
-        };
-        for (classes, 0..) |cl, gi| {
-            const roles = [_]struct { role: []const u8, in_d: usize, out_d: usize, rate: format.Rate }{
-                .{ .role = "gate", .in_d = g.latent, .out_d = g.inter, .rate = cl.gate_up },
-                .{ .role = "up", .in_d = g.latent, .out_d = g.inter, .rate = cl.gate_up },
-                .{ .role = "down", .in_d = g.inter, .out_d = g.latent, .rate = cl.down },
-            };
-            var sb_buf: [96]u8 = undefined;
-            for (roles, 0..) |r, p| {
-                const key = try std.fmt.bufPrint(&sb_buf, "model.layers.{d}.mlp.experts.{s}.g{d}", .{ layer, r.role, gi });
-                const blk = try fillSynthExpertBank(a, key, opts.seed, cl.ids.len, r.in_d, r.out_d, r.rate, 0.02);
-                allocs[gi][p] = blk;
-            }
-            built += 1;
-            groups[gi] = .{
-                .banks = .{
-                    .{ .experts = cl.ids.len, .in_features = g.latent, .out_features = g.inter, .trellis = allocs[gi][0].trellis, .suh = allocs[gi][0].suh, .svh = allocs[gi][0].svh },
-                    .{ .experts = cl.ids.len, .in_features = g.latent, .out_features = g.inter, .trellis = allocs[gi][1].trellis, .suh = allocs[gi][1].suh, .svh = allocs[gi][1].svh },
-                    .{ .experts = cl.ids.len, .in_features = g.inter, .out_features = g.latent, .trellis = allocs[gi][2].trellis, .suh = allocs[gi][2].suh, .svh = allocs[gi][2].svh },
-                },
-                .rates = .{ cl.gate_up, cl.gate_up, cl.down },
-            };
-        }
-        const prov = [_][2][]const u8{
-            .{ "encoder", opts.version },
-            .{ "pack_revision", revision },
-            .{ "synthetic", "true" },
-            .{ "hessian", opts.codes.hessian() },
-        };
-        try shard.writeGroupsNamed(a, io, out, .{ .nest = nest, .file = file, .pair_major = true }, groups, opts.expert_dec, &prov);
-        summary.expert_layers += 1;
-        summary.expert_groups += classes.len;
-        return;
-    }
-
     const geom = convert.Geometry{ .experts = g.experts, .hidden = g.latent, .inter = g.inter };
     var widest = format.Rate{ .n = 0 };
     for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
@@ -810,28 +701,22 @@ fn writeUnitShard(
                 const out_dim = loc.shape[0];
                 const in_dim = loc.shape[1];
                 const rate = bankRate(name, opts);
-                var d = if (opts.codes == .synthetic) blk: {
-                    const raw = try src.readAllAlloc(a, name);
-                    defer a.free(raw);
-                    break :blk try fillSynthBank(a, name, opts.seed, in_dim, out_dim, rate, rmsBf16(raw));
-                } else blk: {
-                    const w = try a.alloc(f32, in_dim * out_dim);
-                    defer a.free(w);
-                    try src.readLinearPublic(a, base, out_dim, in_dim, w);
-                    var h_gram: ?[]const f32 = null;
-                    if (opts.codes == .capture) {
-                        if (tapKindOf(base)) |tk| {
-                            if (sums) |sm| {
-                                var kb: [128]u8 = undefined;
-                                const key = if (tk.layer) |kl| try std.fmt.bufPrint(&kb, "layers.{d}.{s}", .{ kl, tk.name }) else tk.name;
-                                if (try sm.get(key, in_dim * in_dim)) |g| {
-                                    if (g.rows >= opts.min_rows) h_gram = g.gram else summary.short_banks += 1;
-                                } else summary.untapped_banks += 1;
+                const w = try a.alloc(f32, in_dim * out_dim);
+                defer a.free(w);
+                try src.readLinearPublic(a, base, out_dim, in_dim, w);
+                var h_gram: ?[]const f32 = null;
+                if (opts.codes == .capture) {
+                    if (tapKindOf(base)) |tk| {
+                        if (sums) |sm| {
+                            var kb: [128]u8 = undefined;
+                            const key = if (tk.layer) |kl| try std.fmt.bufPrint(&kb, "layers.{d}.{s}", .{ kl, tk.name }) else tk.name;
+                            if (try sm.get(key, in_dim * in_dim)) |g| {
+                                if (g.rows >= opts.min_rows) h_gram = g.gram else summary.short_banks += 1;
                             } else summary.untapped_banks += 1;
                         } else summary.untapped_banks += 1;
-                    }
-                    break :blk try drv.quantizeDensePrec(a, pool, w, h_gram, in_dim, out_dim, rate, opts.pin_pass, base, &stages, opts.factor_precision);
-                };
+                    } else summary.untapped_banks += 1;
+                }
+                var d = try drv.quantizeDensePrec(a, pool, w, h_gram, in_dim, out_dim, rate, opts.pin_pass, base, &stages, opts.factor_precision);
                 defer d.deinit(a);
                 var nb: [224]u8 = undefined;
                 try builder.add(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), "U16", &.{ in_dim / 16, out_dim / 16, rate.n }, std.mem.sliceAsBytes(d.trellis));
@@ -849,7 +734,7 @@ fn writeUnitShard(
         .{ "codebook_table", "spec1-w15" },
         .{ "k", unitRate(unit, opts).kText(&k_buf) },
         .{ "pack_revision", revision },
-        .{ "synthetic", if (opts.codes == .synthetic) "true" else "false" },
+        .{ "synthetic", "false" },
         .{ "hessian", opts.codes.hessian() },
         .{ "encoder", opts.version },
     });
@@ -857,7 +742,8 @@ fn writeUnitShard(
 }
 
 /// Converts a `tencent/Hy4.1-flash` checkpoint into a pair-major STQ pack with FAST8 ViT
-/// (default; `--vision-codec bf16` opts out), BF16 Engram clones, and DFly2.1 `model-dfly.safetensors`.
+/// (default; `--vision-codec bf16` opts out), `sym_i8_row` Engram shards (default; `--engram-codec bf16` clones),
+/// and DFly2.1 `model-dfly.safetensors`.
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
     if (comptime !has_hy4) return error.ArchitectureNotConvertible;
     return runImpl(a, io, opts, sink);
@@ -956,7 +842,7 @@ fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     const revision = try revisionId(&summary.pack_revision, &opts, conf.raw, index_raw, if (cap_digest) |*digest| digest else "");
     summary.pack_revision_len = revision.len;
 
-    const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
+    const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) -| 1));
     defer pool.deinit();
 
     var widest = format.Rate{ .n = 0 };

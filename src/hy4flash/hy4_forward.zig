@@ -1065,6 +1065,7 @@ fn runExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, pic
         // The positions broadcast along the row: the engine's put takes indices of the values' shape.
         const at_rows = try ob.broadcast(try ob.reshape(at, &.{ pb, 1 }), &.{ pb, l });
         const next = try api.putAlongAxis(placed.?.*, at_rows, weighted, 0);
+        errdefer api.free(next);
         try api.eval(next);
         api.free(placed.?.*);
         placed.?.* = next;
@@ -1941,7 +1942,7 @@ var solo_kernels: [2]?api.Kernel = @splat(null);
 fn soloKernel(comptime ring: bool) !api.Kernel {
     const slot = &solo_kernels[@intFromBool(ring)];
     const names = comptime joined_msl.inputs(ring, true);
-    if (slot.* == null) slot.* = try api.createKernel(joined_msl.name(ring, true), names, &.{"out"}, comptime joined_msl.source(ring, true), joined_msl.header, true, false);
+    if (slot.* == null) slot.* = try api.createKernel(joined_msl.name(ring, true), names, &.{"out"}, comptime joined_msl.source(ring, true), "", true, false);
     return slot.*.?;
 }
 
@@ -2265,18 +2266,6 @@ pub fn causalMask(o: *Ops, t: c_int, n: c_int, p0: c_int, window: c_int) !Arr {
     return additive(o, keep);
 }
 
-/// Causal ∧ (key j's group, `j / ratio`, is among row i's recalled groups `recalled` [T, k]): the indexer's
-/// selection, rows at `p0..p0+T` over keys at `0..N`.
-pub fn selectedMask(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio: c_int) !Arr {
-    const k = api.getShape(recalled)[1];
-    const groups = try o.reshape(try o.binary(.floor_div, try arange(o, n), try o.scalar(@floatFromInt(ratio), .float32)), &.{ 1, 1, n });
-    const eq = try o.own(try api.binary(.equal, try o.reshape(try o.cast(recalled, .float32), &.{ t, k, 1 }), groups));
-    const any = try o.own(try api.binary(.greater, try o.reduce(try o.cast(eq, .float32), 1, false, false), try o.scalar(0, .float32)));
-    const rows = try o.reshape(try arangeFrom(o, p0, t), &.{ t, 1 });
-    const cols = try o.reshape(try arange(o, n), &.{ 1, n });
-    return additive(o, try o.binary(.land, any, try o.binary(.le, cols, rows)));
-}
-
 fn arange(o: *Ops, n: c_int) !Arr {
     return arangeFrom(o, 0, n);
 }
@@ -2335,11 +2324,6 @@ pub fn pool(o: *Ops, keys: Arr, w: Indexer, g: IndexerGeometry) !Arr {
     const gates = try o.binary(.add, try mmByRow(o, grouped, try o.transpose(try o.cast(w.key_gate, .float32), &.{ 1, 0 }), null), try o.cast(w.ape, .float32));
     const pooled = try o.reduce(try o.binary(.mul, values, try o.softmax(gates, 1)), 1, false, false);
     return norm(o, pooled, w.key_norm, g.eps);
-}
-
-/// `pool` over the token keys of the rows `x` themselves.
-pub fn pooledKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
-    return pool(o, try tokenKeys(o, x, w, g), w, g);
 }
 
 /// What the indexer gives: `groups` [T, group_topk] (f32 ids) and the `logits` [T, G] they were picked by (-inf at and

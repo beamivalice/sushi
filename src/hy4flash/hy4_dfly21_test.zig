@@ -1,7 +1,8 @@
 //! Comprehensive CPU f64 reference vs Metal kernel parity tests for Hy4.1-flash's DFly2.1 drafter:
 //!   - `hy4_dfly21_fuse012` (slots 0/1/2 gated injection, slots 3..6 identity, Q<3, B>1)
 //!   - `hy4_dfly21_lc_prep` (exact concat order: hidden_norm FIRST, embed_norm SECOND)
-//!   - `hy4_dfly21_lc_swiglu_scale` (MODE 0/1/2, per-slot scaling s=0..6)
+//!   - `hy4_dfly21_add_rms` (fused residual add + RMSNorm, `write_sum`, `[N, T, D] -> [T, N, D]` transpose)
+//!   - `hy4_dfly21_lc_swiglu_scale` (fused `silu(a) * b * slot_scale[slot]` across slots 0..6)
 //!   - `hy4_dfly21_lc_add_logits` (odd V/R tails, B>1, BF16 out_proj)
 //!   - `hy4_dfly21_lc_add_argmax` + `hy4_dfly21_lc_argmax_reduce` (parity + lowest-index tie break)
 //!   - `hy4_dfly21_confidence` (`[1, D+R]` = `[1, 3200]` raw confidence logit `f32`)
@@ -16,6 +17,7 @@ const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
+const hy4_drafter = @import("hy4_drafter.zig");
 const hy4_model = @import("hy4_model.zig");
 const model_weights = @import("../model_weights.zig");
 const planner = @import("../spec/planner.zig");
@@ -423,7 +425,75 @@ test "hy4 dfly21 gpu: lc_prep parity and concat order (hidden_norm FIRST, embed_
     }
 }
 
-test "hy4 dfly21 gpu: lc_swiglu_scale parity (modes 0, 1, 2 across slots 0..6)" {
+test "hy4 dfly21 gpu: add_rms parity (write_sum, transpose, odd tail, bf16)" {
+    const s = try gpuStream();
+    const scope = api.enter(s);
+    defer scope.end();
+    const a = testing.allocator;
+    const eps: f32 = 1e-5;
+    var prng = std.Random.DefaultPrng.init(0xadd9);
+    const rnd = prng.random();
+
+    for ([_]struct { n: usize, t: usize, d: usize, write_sum: bool, transpose: bool, bf16: bool }{
+        .{ .n = 1, .t = 7, .d = 3072, .write_sum = true, .transpose = false, .bf16 = false },
+        .{ .n = 3, .t = 5, .d = 128, .write_sum = false, .transpose = true, .bf16 = true },
+        .{ .n = 1, .t = 2, .d = 130, .write_sum = true, .transpose = false, .bf16 = false },
+    }) |tc| {
+        const rows = tc.n * tc.t;
+        const x_h = try a.alloc(f32, rows * tc.d);
+        defer a.free(x_h);
+        const y_h = try a.alloc(f32, rows * tc.d);
+        defer a.free(y_h);
+        const w_h = try a.alloc(f32, tc.d);
+        defer a.free(w_h);
+        randF32(rnd, x_h, 2.0);
+        randF32(rnd, y_h, 2.0);
+        randF32(rnd, w_h, 1.0);
+
+        const x_a = try uploadF32(x_h, &.{ @intCast(rows), @intCast(tc.d) });
+        defer api.free(x_a);
+        const y_a = try uploadF32(y_h, &.{ @intCast(rows), @intCast(tc.d) });
+        defer api.free(y_a);
+        const w_u = if (tc.bf16) try uploadBf16(a, w_h, &.{@intCast(tc.d)}) else null;
+        defer if (w_u) |u| {
+            api.free(u.arr);
+            a.free(u.quantized);
+        };
+        const w_a = if (w_u) |u| u.arr else try uploadF32(w_h, &.{@intCast(tc.d)});
+        defer if (w_u == null) api.free(w_a);
+        const w_ref = if (w_u) |u| u.quantized else w_h;
+
+        const pair = try hy4_dfly.addRmsLaunch(s, x_a, y_a, w_a, eps, tc.write_sum, if (tc.transpose) tc.n else 0, if (tc.transpose) tc.t else 0);
+        defer {
+            api.free(pair[0]);
+            api.free(pair[1]);
+        }
+        try api.evalAll(&pair);
+
+        const sum_f32 = try a.alloc(f32, rows * tc.d);
+        defer a.free(sum_f32);
+        const want_sum = try a.alloc(f64, rows * tc.d);
+        defer a.free(want_sum);
+        const want_norm = try a.alloc(f64, rows * tc.d);
+        defer a.free(want_norm);
+        for (0..rows * tc.d) |i| {
+            sum_f32[i] = x_h[i] + y_h[i];
+            want_sum[i] = @as(f64, x_h[i]) + @as(f64, y_h[i]);
+        }
+        for (0..rows) |row| {
+            const orow = if (tc.transpose) (row % tc.t) * tc.n + (row / tc.t) else row;
+            refRmsNorm(sum_f32[row * tc.d ..][0..tc.d], w_ref, eps, want_norm[orow * tc.d ..][0..tc.d]);
+        }
+        if (tc.write_sum) {
+            const got_sum = try api.hostResult(f32, pair[0], null);
+            try expectClose(want_sum, got_sum[0..want_sum.len], 1e-5);
+        }
+        const got_norm = try api.hostResult(f32, pair[1], null);
+        try expectClose(want_norm, got_norm[0..want_norm.len], 1e-4);
+    }
+}
+
+test "hy4 dfly21 gpu: lc_swiglu_scale parity (slots 0..6, odd tail, bf16)" {
     const s = try gpuStream();
     const scope = api.enter(s);
     defer scope.end();
@@ -431,40 +501,44 @@ test "hy4 dfly21 gpu: lc_swiglu_scale parity (modes 0, 1, 2 across slots 0..6)" 
     var prng = std.Random.DefaultPrng.init(0x5c19);
     const rnd = prng.random();
 
-    const n: usize = 3072;
-    const x_h = try a.alloc(f32, n);
-    defer a.free(x_h);
-    const y_h = try a.alloc(f32, n);
-    defer a.free(y_h);
-    var ss_h: [7]f32 = undefined;
-    randF32(rnd, x_h, 3.0);
-    randF32(rnd, y_h, 3.0);
-    randF32(rnd, &ss_h, 1.5);
+    for ([_]struct { n: usize, bf16: bool }{
+        .{ .n = 3072, .bf16 = false },
+        .{ .n = 131, .bf16 = true },
+    }) |tc| {
+        const x_h = try a.alloc(f32, tc.n);
+        defer a.free(x_h);
+        const y_h = try a.alloc(f32, tc.n);
+        defer a.free(y_h);
+        var ss_h: [7]f32 = undefined;
+        randF32(rnd, x_h, 3.0);
+        randF32(rnd, y_h, 3.0);
+        randF32(rnd, &ss_h, 1.5);
 
-    const x_a = try uploadF32(x_h, &.{ 1, @intCast(n) });
-    defer api.free(x_a);
-    const y_a = try uploadF32(y_h, &.{ 1, @intCast(n) });
-    defer api.free(y_a);
-    const ss_a = try uploadF32(&ss_h, &.{7});
-    defer api.free(ss_a);
-    const want = try a.alloc(f64, n);
-    defer a.free(want);
+        const x_u = if (tc.bf16) try uploadBf16(a, x_h, &.{ 1, @intCast(tc.n) }) else null;
+        defer if (x_u) |u| {
+            api.free(u.arr);
+            a.free(u.quantized);
+        };
+        const x_a = if (x_u) |u| u.arr else try uploadF32(x_h, &.{ 1, @intCast(tc.n) });
+        defer if (x_u == null) api.free(x_a);
+        const x_ref = if (x_u) |u| u.quantized else x_h;
+        const y_a = try uploadF32(y_h, &.{ 1, @intCast(tc.n) });
+        defer api.free(y_a);
+        const ss_a = try uploadF32(&ss_h, &.{7});
+        defer api.free(ss_a);
+        const want = try a.alloc(f64, tc.n);
+        defer a.free(want);
 
-    for ([_]i32{ 0, 1, 2 }) |mode| {
-        const slot: usize = @intCast(@mod(mode * 3 + 1, 7));
-        const out = try hy4_dfly.lcSwigluScaleLaunch(s, x_a, y_a, ss_a, slot, mode, .float32);
-        defer api.free(out);
-        try api.eval(out);
-        const got = try api.hostResult(f32, out, null);
-        for (0..n) |i| {
-            want[i] = switch (mode) {
-                0 => refSilu(x_h[i]) * @as(f64, y_h[i]),
-                1 => @as(f64, x_h[i]) * @as(f64, ss_h[slot]),
-                2 => refSilu(x_h[i]) * @as(f64, y_h[i]) * @as(f64, ss_h[slot]),
-                else => unreachable,
-            };
+        for (0..7) |slot| {
+            const out = try hy4_dfly.lcSwigluScaleLaunch(s, x_a, y_a, ss_a, slot, .float32);
+            defer api.free(out);
+            try api.eval(out);
+            const got = try api.hostResult(f32, out, null);
+            for (0..tc.n) |i| {
+                want[i] = refSilu(x_ref[i]) * @as(f64, y_h[i]) * @as(f64, ss_h[slot]);
+            }
+            try expectClose(want, got[0..tc.n], 1e-4);
         }
-        try expectClose(want, got[0..n], 1e-4);
     }
 }
 
@@ -640,11 +714,10 @@ test "hy4 dfly21 gpu: confidence_head_with_lc parity ([1, 3200] and batched B=4)
 
 test "hy4 dfly21: raw-logit confidence contract drives SoloPolicy.rows, blindZoneAssist, calibration bins 0..11, and grouped bounds" {
     // Exact Hy4.1-flash resident soloCostPriors from src/hy4flash/hy4_drafter.zig.
-    var policy = planner.SoloPolicy.initWithPriors(.{}, 7, .{
-        .plain_ms = 12.4,
-        .step_ms = 2.5,
-        .draft_ms = 4.5,
-    });
+    var resident_trunk: trunk_mod.Trunk = undefined;
+    resident_trunk.config = .{ .expert_resident = true };
+    const priors = hy4_drafter.soloCostPriors(&resident_trunk).?;
+    var policy = planner.SoloPolicy.initWithPriors(.{}, 7, priors);
 
     // High-confidence raw logits (+6.9 -> sigmoid ≈ 0.999) select full 8 verify rows.
     const high_logits = [_]f32{ 6.9, 6.9, 6.9, 6.9, 6.9, 6.9, 6.9 };
@@ -654,6 +727,12 @@ test "hy4 dfly21: raw-logit confidence contract drives SoloPolicy.rows, blindZon
     const low_logits = [_]f32{ -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9 };
     try testing.expectEqual(@as(u32, 1), policy.rows(&low_logits));
     try testing.expect(planner.sigmoidF32(low_logits[0]) < 0.50);
+
+    // Resident wide-block B=7 holds draft_ladder floor at 5 across misses (#1472/#1477).
+    var ladder_pol = planner.SoloPolicy.initWithPriors(.{}, 7, priors);
+    try testing.expectEqual(@as(?u32, 5), ladder_pol.draftLimit());
+    for (0..4) |_| ladder_pol.observeRound(low_logits[0..5], 6, 0, priors.draft_ms, priors.plain_ms + 5.0 * priors.step_ms);
+    try testing.expectEqual(@as(?u32, 5), ladder_pol.draftLimit());
 
     // SoloPolicy.observeGroupedRound populates the full calibration range (bins 0 and 11, not crushed into 1..2).
     const before_bin0 = policy.calib.seen[0];

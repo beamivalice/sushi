@@ -51,41 +51,8 @@ fn defOf(kind: Kind, nax: bool) *metal_def.Def {
 pub const Query = struct { lat: Arr, pe: Arr };
 
 /// A layer's key rows: the latent `c` [N, latent] and the rotated rope rows `k_pe` [N, rope], both bf16 (a `sym_i8_gs16`
-/// store is read to this width via `rangeSymI8`/`picksSymI8` or `hy4_latent.rangeBf16`).
+/// store is read to this width via `hy4_latent.rangeBf16`).
 pub const Keys = @import("hy4_forward_types.zig").AttnKeys;
-
-/// Two-plane `sym_i8_gs16` sparse/SWA keys (`codes`: uint8 [N, latent], `scales`: float16 [N, latent/16], zero bias)
-/// plus BF16 `k_pe` [N, rope].
-pub const SymI8Keys = struct {
-    codes: Arr,
-    scales: Arr,
-    k_pe: Arr,
-    group_size: u32 = 16,
-};
-
-fn unpackSymI8Keys(s: api.Stream, keys: SymI8Keys) !Keys {
-    const hy4_lat = @import("hy4_latent.zig");
-    return .{
-        .c = try hy4_lat.rangeBf16(s, keys.codes, keys.scales, keys.group_size),
-        .k_pe = keys.k_pe,
-    };
-}
-
-/// `range` directly over two-plane `sym_i8_gs16` keys (`char * f16_scale`, zero bias).
-pub fn rangeSymI8(s: api.Stream, q: Query, keys: SymI8Keys, sinks: Arr, scale: f32, p0: c_int, window: c_int, row0: c_int, rows: c_int) !Arr {
-    const u = try unpackSymI8Keys(s, keys);
-    defer api.free(u.c);
-    return range(s, q, u, sinks, scale, p0, window, row0, rows);
-}
-
-/// `picks` directly over two-plane `sym_i8_gs16` keys (`char * f16_scale`, zero bias).
-/// Supports DFly2.1 (`dfly_attn_causal = true`): callers pass target picks concatenated with draft rows `0..6`
-/// and causal `keep` bits without mutating committed target KV slots.
-pub fn picksSymI8(s: api.Stream, q: Query, keys: SymI8Keys, rows_idx: Arr, keep: Arr, sinks: Arr, scale: f32, row0: c_int) !Arr {
-    const u = try unpackSymI8Keys(s, keys);
-    defer api.free(u.c);
-    return picks(s, q, u, rows_idx, keep, sinks, scale, row0);
-}
 
 /// Whether the kernel serves a layer of `heads` heads with a `latent` and `rope` width and `sinks`, on stream `s`:
 /// GPU stream (NAX on `matrix_g17`, `simdgroup_float8x8` SIMD arm otherwise), a latent matching a compiled `NSG` bucket

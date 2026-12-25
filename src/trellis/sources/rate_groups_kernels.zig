@@ -144,42 +144,6 @@ pub fn residentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, patched, 0);
 }
 
-// Keep both output tiles live so each member loads its half4 once per K step.
-// The G2 ladder emits a singleton followed by a full group for each rate.
-fn foldPairTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
-    const start = "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc";
-    var singleton = true;
-    const end = "threadgroup_barrier(mem_flags::mem_threadgroup);";
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    var rest = body;
-    while (std.mem.indexOf(u8, rest, start)) |at| {
-        try out.appendSlice(a, rest[0..at]);
-        rest = rest[at + start.len ..];
-        const dims = if (singleton) "[1u][1u][4]" else "[uint(GROUP)][1u][4]";
-        if (!std.mem.startsWith(u8, rest, dims)) return error.RateGroupSourceAnchor;
-        rest = rest[dims.len..];
-        const stop = std.mem.indexOf(u8, rest, end) orelse return error.RateGroupSourceAnchor;
-        const rung = try replaceMatched(a, rest[0..stop], .{
-            .{ "merged[1][1u]", "merged[1][OTPT_CAP]" },
-            .{ "p2raw[2][1u]", "p2raw[2][OTPT_CAP]" },
-            .{ "o < 1u;", "o < OTPT_CAP;" },
-            .{ " + tile * PACKED_W", " + o * PACKED_W" },
-            .{ "  {\n    const uint o = tile;", "  #pragma clang loop unroll(full)\n  for (uint o = 0u; o < OTPT_CAP; o++) {\n    if (o >= uint(OTPT)) break;" },
-            .{ "acc[j][0]", "acc[j][o]" },
-        });
-        defer a.free(rung.text);
-        if (rung.hits != 0b111111) return error.RateGroupSourceAnchor;
-        try out.appendSlice(a, if (singleton) "{\nfloat acc[1u][OTPT_CAP][4]" else "{\nfloat acc[uint(GROUP)][OTPT_CAP][4]");
-        singleton = !singleton;
-        try out.appendSlice(a, rung.text);
-        rest = rest[stop..];
-    }
-    if (!singleton or rest.len == body.len) return error.RateGroupSourceAnchor;
-    try out.appendSlice(a, rest);
-    return out.toOwnedSliceSentinel(a, 0);
-}
-
 const OLD_G2_SELECT_LR =
     \\uint members[GROUP];
     \\#pragma clang loop unroll(full)
@@ -340,24 +304,14 @@ const NEW_LR_REDUCE_M2 =
     \\}
 ;
 
-const NEW_G2_SELECT_LR_TMPL = "uint members[GROUP];\nuint m = 0u;\nif constexpr (uint(GROUP) == 2u) {\nmembers[0] = first;\nmembers[1] = first;\nm = 1u;\n" ++
-    SELECT_G2_BODY[std.mem.indexOf(u8, SELECT_G2_BODY, "{\n").?..] ++
-    "} else {\n" ++
-    OLD_G2_SELECT_LR[std.mem.indexOf(u8, OLD_G2_SELECT_LR, "#pragma").?..] ++
-    "}\n";
-
 /// Ballot-parity G2 member selection: accumulates XOR parity before `first >> 5u`, single `popcount`
 /// at `first`'s word, and scans forward without `below` masking for `members[1]`.
-fn rewriteG2Select(a: std.mem.Allocator, text: []const u8, comptime template_guard: bool) ![]u8 {
+/// `match_lr` is true only on the JIT `group == 2` lowreg path where `OLD_G2_SELECT_LR` is known to be `GROUP == 2`.
+fn rewriteG2Select(a: std.mem.Allocator, text: []const u8, comptime match_lr: bool) ![]u8 {
     if (std.mem.indexOf(u8, text, OLD_G2_SELECT_REG) != null) {
         return replaceOnce(a, text, OLD_G2_SELECT_REG, NEW_G2_SELECT_REG);
     }
-    if (std.mem.indexOf(u8, text, OLD_G2_SELECT_LR) != null) {
-        if (template_guard) {
-            // `GROUP` is a template parameter in metallib sources; only specialize `GROUP == 2`.
-            if (std.mem.indexOf(u8, text, "if (m == 1u)") == null) return a.dupe(u8, text);
-            return replaceOnce(a, text, OLD_G2_SELECT_LR, NEW_G2_SELECT_LR_TMPL);
-        }
+    if (match_lr and std.mem.indexOf(u8, text, OLD_G2_SELECT_LR) != null) {
         return replaceOnce(a, text, OLD_G2_SELECT_LR, NEW_G2_SELECT_LR);
     }
     return a.dupe(u8, text);
@@ -511,27 +465,9 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     const patched = try patchResidentBody(a, body, rules, true);
     if (rules.mixed_kind == null) return patched;
     errdefer a.free(patched);
-    const barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);";
-    // Each grid-z projection owns its partials. Only the barrier before the reduction is needed.
-    if (rules.mixed_kind == .pair_prepared and std.mem.indexOf(u8, patched, "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;") != null and
-        std.mem.indexOf(u8, patched, "for (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]") != null)
-    {
-        const reduced = if (std.mem.indexOf(u8, patched, " = (trellis_out(sum));\n}\n" ++ barrier) != null)
-            try replaceEvery(a, patched, " = (trellis_out(sum));\n}\n" ++ barrier, " = (trellis_out(sum));\n}")
-        else
-            try a.dupe(u8, patched);
-        defer a.free(reduced);
-        const tiled = try foldPairTiles(a, reduced);
-        defer a.free(tiled);
-        const sel = try rewriteG2Select(a, tiled, true);
-        defer a.free(sel);
-        const result = try rewriteG2LrPartials(a, sel);
-        a.free(patched);
-        return result;
-    }
 
     if (rules.mixed_kind == .pair_prepared) {
-        const sel = try rewriteG2Select(a, patched, true);
+        const sel = try rewriteG2Select(a, patched, false);
         defer a.free(sel);
         const split_z = std.mem.indexOf(u8, sel, "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;") != null;
         const clean = if (split_z) try replaceMatched(a, sel, .{
@@ -570,7 +506,7 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     defer if (decode) |d| a.free(d.text);
     if (decode) |d| if (d.hits != 0b0111111 and d.hits != 0b1011111) return error.RateGroupSourceAnchor;
 
-    const sel_down = if (rules.mixed_kind == .down_prepared) try rewriteG2Select(a, if (decode) |d| d.text else patched, true) else null;
+    const sel_down = if (rules.mixed_kind == .down_prepared) try rewriteG2Select(a, if (decode) |d| d.text else patched, false) else null;
     defer if (sel_down) |sd| a.free(sd);
 
     // The FC selects one live allocation at PSO specialization, as in pair_split.
@@ -779,7 +715,7 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
     defer alloc.free(raw_base);
     const nsg_base = if (nsg) try src_fused.withNsgAlloc(alloc, raw_base) else null;
     defer if (nsg_base) |nb| alloc.free(nb);
-    const sel_base = if (group == 2) try rewriteG2Select(alloc, nsg_base orelse raw_base, false) else null;
+    const sel_base = if (group == 2) try rewriteG2Select(alloc, nsg_base orelse raw_base, true) else null;
     defer if (sel_base) |sb| alloc.free(sb);
     const base: []const u8 = sel_base orelse nsg_base orelse raw_base;
     const n_decl = "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\n";
@@ -1641,9 +1577,7 @@ pub fn combineSource(alloc: std.mem.Allocator, planes: usize, chained: bool) ![:
     try out.appendSlice(alloc, "switch (g - uint(FIRST)) {\n");
     for (0..planes) |p| try out.print(alloc, "case {d}u: ((device half4 *)y)[at] = ((const device half4 *)p{d})[at]; break;\n", .{ p, p });
     try out.appendSlice(alloc, "default: break;\n}\n");
-    const raw_down = try out.toOwnedSliceSentinel(alloc, 0);
-    defer alloc.free(raw_down);
-    return rewriteDownPreparedPartials(alloc, raw_down);
+    return out.toOwnedSliceSentinel(alloc, 0);
 }
 
 /// Assigns `ptr` the plane `name{pg}`: the first plane, then one override per further group.
@@ -2788,44 +2722,6 @@ test "mixedSourceNsg and mixedGroupedSourceNsg reject more than max_groups * 2 d
     } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
 }
 
-test "folded split projection refuses an incomplete low-register epilogue" {
-    const a = std.testing.allocator;
-    const broken = "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\n#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]";
-    if (foldResidentBody(a, broken, .mixed(.pair_prepared, 2, false, true))) |b| {
-        defer a.free(b);
-        return error.ExpectedMissingAnchor;
-    } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
-}
-
-test "folded split projection refuses a missing singleton K loop" {
-    const a = std.testing.allocator;
-    const broken = "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\n#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4] = {};\ny[0] = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);";
-    if (foldResidentBody(a, broken, .mixed(.pair_prepared, 2, false, true))) |b| {
-        defer a.free(b);
-        return error.ExpectedMissingAnchor;
-    } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
-}
-
-test "folded split projection handles multiple rates and both member counts" {
-    const a = std.testing.allocator;
-    const src = try mixedGroupedSource(a, .pair_prepared, &.{.{ .gate = 32, .up = 40 }}, 2, true, false, true);
-    defer a.free(src);
-    const folded = try foldResidentBody(a, src, .mixed(.pair_prepared, 2, false, true));
-    defer a.free(folded);
-}
-
-test "folded split projection rejects an incomplete two-member rung" {
-    const a = std.testing.allocator;
-    const src = try mixedGroupedSource(a, .pair_prepared, &.{.{ .gate = 32, .up = 32 }}, 2, true, false, true);
-    defer a.free(src);
-    const broken = try replaceOnce(a, src, "float acc[uint(GROUP)][1u][4]", "float acc[uint(GROUP)][2u][4]");
-    defer a.free(broken);
-    if (foldResidentBody(a, broken, .mixed(.pair_prepared, 2, false, true))) |b| {
-        defer a.free(b);
-        return error.ExpectedMissingAnchor;
-    } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
-}
-
 test "SELECT_G2, contiguous pair-partial layout, and prefill optimizations apply cleanly and are idempotent" {
     const a = std.testing.allocator;
     const classes = [_]RateClass{.{ .gate = 32, .up = 40 }};
@@ -2841,22 +2737,25 @@ test "SELECT_G2, contiguous pair-partial layout, and prefill optimizations apply
     try std.testing.expect(std.mem.indexOf(u8, lr, "partial[((j * uint(OTPT) + o) * SGS") == null);
     try std.testing.expect(std.mem.indexOf(u8, lr, OLD_G2_SELECT_LR) == null);
 
-    // Metallib path (foldResidentBody) on raw lowreg body matches and is idempotent on already-rewritten text.
-    const lr_raw = try src_fused.pairPreparedGroupedLowRegSourceAlloc(a, 2);
-    defer a.free(lr_raw);
-    const lr_raw_proj = try replaceOnce(a, lr_raw, "const uint split = uint(threadgroup_position_in_grid.z);", "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\nconst uint split = uint(threadgroup_position_in_grid.z) >> 1u;");
-    defer a.free(lr_raw_proj);
-    const lr_raw_loop = try replaceEvery(a, lr_raw_proj, PAIR_LOOP, "{\n");
-    defer a.free(lr_raw_loop);
-    const lr_folded = try foldResidentBody(a, lr_raw_loop, .mixed(.pair_prepared, 2, false, true));
-    defer a.free(lr_folded);
-    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "if constexpr (uint(GROUP) == 2u) {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "const uint first_w = first >> 5u;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "sum += p4[g * (PLANE / 4u)];") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "*(device float4 *)") != null);
-    const lr_folded2 = try foldResidentBody(a, lr_folded, .mixed(.pair_prepared, 2, false, true));
-    defer a.free(lr_folded2);
-    try std.testing.expectEqualStrings(lr_folded, lr_folded2);
+    // Metallib path (foldResidentBody) on g2 pair_prepared (2x PAIR1 + unified epilogue) rewrites SELECT_G2 and is idempotent.
+    const p_raw = try src_fused.pairPreparedGroupedSourceAlloc(a, 2);
+    defer a.free(p_raw);
+    const p_proj = try replaceOnce(a, p_raw, "const uint split = uint(threadgroup_position_in_grid.z);", "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\nconst uint split = uint(threadgroup_position_in_grid.z) >> 1u;");
+    defer a.free(p_proj);
+    const p_loop = try replaceEvery(a, p_proj, PAIR_LOOP, "{\n");
+    defer a.free(p_loop);
+    const p_stripped = try stripG2PerArmEpilogue(a, p_loop, true);
+    defer a.free(p_stripped);
+    const p_uni = try std.mem.concat(a, u8, &.{ p_stripped, g2UnifiedEpilogue(true, false) });
+    defer a.free(p_uni);
+    const p_folded = try foldResidentBody(a, p_uni, .mixed(.pair_prepared, 2, false, true));
+    defer a.free(p_folded);
+    try std.testing.expect(std.mem.indexOf(u8, p_folded, "const uint first_w = first >> 5u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_folded, OLD_G2_SELECT_REG) == null);
+    try std.testing.expect(std.mem.indexOf(u8, p_folded, "*(device float4 *)") != null);
+    const p_folded2 = try foldResidentBody(a, p_folded, .mixed(.pair_prepared, 2, false, true));
+    defer a.free(p_folded2);
+    try std.testing.expectEqualStrings(p_folded, p_folded2);
 
     // JIT + metallib path: pair_prepared g2 (non-lr) gets SELECT_G2 and part_s/part_l TG shrink.
     const g2 = try mixedGroupedSource(a, .pair_prepared, &classes, 2, true, true, false);

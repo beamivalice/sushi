@@ -3,7 +3,6 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
-const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const matmul = @import("../tensor/matmul.zig");
 const encode_media = @import("../tensor/plan/plan_host.zig").encode_media;
 const Ops = @import("../tensor_ops.zig").Ops;
@@ -12,27 +11,6 @@ const hy4_vision = @import("hy4_forward_call.zig").vision;
 const Tower = hy4_vision.Tower;
 const Plans = @import("hy4_plan.zig").Plans;
 const Arr = api.Arr;
-
-/// Structural class of a vision encode grid for static-bill probing.
-pub const Class = struct {
-    several: bool,
-    patches: u64,
-    cells: u64,
-    one_row: bool,
-    one_col: bool,
-
-    pub fn of(t: *const Tower, grid_h: u32, grid_w: u32) Class {
-        const n = @as(u64, grid_h) * grid_w;
-        const m = t.v.merge;
-        return .{
-            .several = n > t.attn_rows,
-            .patches = @min(n, vector_rows + 1),
-            .cells = @min(n / (@as(u64, m) * m), vector_rows + 1),
-            .one_row = grid_h / m == 1,
-            .one_col = grid_w / m == 1,
-        };
-    }
-};
 
 pub const vector_rows: u64 = 15;
 pub const Grid = encode_media.Grid;
@@ -120,10 +98,6 @@ fn specOf(t: *const Tower, grid: Grid) encode_media.Spec {
         .media_rows = t.rowsOf(grid.h, grid.w),
         .dtype = .float32,
     };
-}
-
-pub fn recordChecked(t: *const Tower, gpa: std.mem.Allocator, grid: Grid) ![]plan_trace.Trace {
-    return encode_media.recordChecked(gpa, specOf(t, grid), "[plan]", t, encodeInto);
 }
 
 pub fn need(t: *const Tower, gpa: std.mem.Allocator, max_patches: u64, alignment: u64, guard: u64) !plan.region.Need {

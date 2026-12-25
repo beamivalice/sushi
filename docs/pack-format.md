@@ -9,7 +9,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [encoder](encoder.md),
 
 Key readers: `src/expert_store.zig`, `src/pack_index.zig`, `src/pack_stamp.zig`, `src/trunk_stq.zig`,
 `src/trellis/{pack,root,codebook_tables,expert_trellis,layout}.zig`, `src/repack.zig`, `src/repack_stamp.zig`,
-`src/model_weights.zig`, and per-architecture loaders (`dsv41`, `qwen4`, `mistral5`).
+`src/model_weights.zig`, and per-architecture loaders (`dsv41`, `qwen4`, `mistral5`, `hy4flash`).
 
 ## Routed-expert tensors
 
@@ -23,7 +23,7 @@ axis 0:
 | `<prefix>.layers.{L}.mlp.switch_mlp.{P}.svh` | `F16` | `[E, out]` |
 
 - **Prefixes (`src/trellis/pack.zig` `TRELLIS_PREFIXES`):** `language_model.model` (`qwen4_exp`/`qwen4_moe`), `model`
-  (`deepseek_v41`).
+  (`deepseek_v41`, `hy_v4_flash`).
 - **Rate `K = n / 16`:** `n` is the packed halfwords per 256-weight tile; even `n ∈ [16, 128]` (`K1..K8`) admits.
   Weight `t`'s codeword is the configured window ending at `((t + 1) * n) >> 4`. Per-tensor rates are read from the
   trellis shape; a shard narrower than `expert_quant.k` is over-billed rather than refused, while a wider shard refuses.
@@ -51,8 +51,8 @@ axis 0:
   Header is space-padded to 16 KiB and each `trellis_pm` starts on a 16 KiB page (`layout.page = 16384`), filling gaps
   with zero-filled `U8` 1-D `__pad__.<stem>.<i>` tensors (`< 16384` bytes, listed in the index; skipped by the loader
   and excluded from `total_size`). Off-page starts still load (only losing direct page-aligned reads).
-- **Architecture admission:** `reads_pair_major` is true for `deepseek_v41` and `mistral5`.
-  `reads_pack_order` is false for `mistral5` (pack-order packs refuse with
+- **Architecture admission:** `reads_pair_major` is true for `deepseek_v41`, `mistral5`, and `hy_v4_flash`.
+  `reads_pack_order` is false for `mistral5` and `hy_v4_flash` (pack-order packs refuse with
   `TrellisTileOrderUnsupported`; migrate DeepSeek packs with `sushi repack`).
 - **Refusals (`pack_index.validateTileOrderCatalog`):** `TrellisTileOrderUnsupported`, `TrellisTileOrderMixed`,
   `TrellisTileOrderMismatch`, `TrellisGroupGeometry`, `TrellisShardStampMismatch`, `TrellisTileOrderNeedsGroups`.
@@ -61,7 +61,7 @@ axis 0:
 #### `sushi repack <pack>`
 
 In-place repacker (`src/repack.zig`) converting pack-order STQ packs of architectures declaring `pub const repack`
-(`deepseek_v41`) to `pair_major` (dense trunk/drafter shards stay byte-identical; Qwen4 STQ
+(`deepseek_v41`, `hy_v4_flash`) to `pair_major` (dense trunk/drafter shards stay byte-identical; Qwen4 STQ
 packs stay pack-order). Writes `<shard>.repack-tmp` in parallel, calls `F_FULLFSYNC`, re-reads with `F_NOCACHE` and
 verifies via `tileMajorInverse` + exact non-trellis/pad comparison before atomic rename + directory fsync, then updates
 the index and `config.json` last. Resumable on interruption; exits `0` if already `pair_major`.
@@ -97,7 +97,7 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 - **Refusals:** `TrellisGroupNameInvalid`, `TrellisGroupMissing`, `TrellisGroupGeometry`, `TrellisGroupDtype`,
   `TrellisMixedGroupLayout`, `TrellisGeometry`, `TrellisRouterWidthMismatch`, `TrellisTopKExceedsExperts`,
   `TrellisTopKExceedsReduceBank` (`top_k > 32`), `TrellisCodebookTableRateMissing`, `TrellisRaggedStreamingUnsupported`
-  (grouped SSD streaming serves Flash-Next and DeepSeek-V4.1; pruned layers require resident load),
+  (grouped SSD streaming serves Flash-Next, DeepSeek-V4.1, and Hy4.1-Flash; pruned layers require resident load),
   `TrellisRateGroupsUnsupported` (archs without group support).
 
 ## `config.json`
@@ -215,6 +215,21 @@ consolidated checkpoint.
   - Mode `2`: `U8 .row_base[R]` + `U8 .codes[R, ceil(C/4)]` + escapes.
   Modes 1–2 pack four 2-bit codes/byte (low first); code `3` reads `U32 .esc_idx[K]` (strictly ascending) and
   `U8 .esc_val[K]`.
+
+<a id="hy4flash-stq"></a>
+### Hy4.1-Flash STQ (`hy_v4_flash`)
+
+- `expert_quant` (STQ PAIR1, `pair_major` only): routed rate groups `model.layers.{L}.mlp.switch_mlp.{P}.gN.{trellis_pm,suh,svh}`
+  (uniform `4bpw` or 3-group Robust Fisher `2.0/2.25/2.5 bpw`); routers follow group order.
+- `trunk_quant` (STQ SPEC1 `spec1-w15`): 128-grid BF16 weights for trunk, embedding, `lm_head`, and DFly2.1 5-layer
+  drafter (`--drafter-k 4`, `model.dfly_layers.logit_correction.out_proj` kept at `K6`); off-grid tensors (`kv_a_proj_with_mqa`,
+  norms, HC mixes, indexer, `mtp_fusion.gate*`, `confidence_head.*`) stay BF16.
+- **Vision (`FAST8` default):** the 6 linear projections per `vit.layers.<L>.*` block (`q/k/v/o_proj`, `dense_h_to_4h`,
+  `dense_4h_to_h`) store `I8 [N, K_pad]` (`K_pad = alignUp(K, 128)`, `sm64_fwht128_v1`) + `F16 [K_pad/128, N]` `.scales`
+  (`--vision-codec bf16` keeps BF16); embeddings, norms, biases, and `vit.perceive.*` stay BF16.
+- **Engram (`sym_i8_row` default):** `model.layers.{L}.engram_layer.multi_head_embedding.*` shards store `U8 [rows, head_dim + 2]`
+  (`i8[head_dim]` codes + LE `f16` row scale; `98 B/row`, `__metadata__.engram_format = "sym_i8_row"`, `config.json`
+  `"engram_tables": "sym_i8_row"`), or BF16 clones (`--engram-codec bf16`).
 
 <a id="pack-revision"></a>
 ## Pack revision

@@ -231,7 +231,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 const q_lat_rows = try fwd.absorbQueryRows(&o, proj.q_raw.?, L.attn, L.geometry);
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
                 const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
-                const u_joined = if (fusedFits(self, l, n, n, same_kv))
+                const u_joined = if (fusedFits(self, l, n, n, same_kv, kv))
                     try fusedAttention(self, &o, &bindings, l, segs, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
                 else blk: {
                     var u_rows: [max_rows]Arr = @splat(none);
@@ -569,7 +569,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                 const q_lat_rows = try fwd.absorbQueryRows(&o, proj.q_raw.?, L.attn, L.geometry);
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
                 const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
-                const u_joined: Arr = if (fusedFits(self, l, n, total, same_kv))
+                const u_joined: Arr = if (fusedFits(self, l, n, total, same_kv, kv))
                     try fusedAttention(self, &o, &bindings, l, groups, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
                 else blk_attn: {
                     if (joined_attn) {
@@ -856,16 +856,17 @@ var joined_kernel: [2][2]?api.Kernel = @splat(@splat(null));
 fn joinedKernel(comptime ring: bool, comptime kv8: bool) !api.Kernel {
     const slot = &joined_kernel[@intFromBool(ring)][@intFromBool(kv8)];
     const names = comptime joined_msl.inputs(ring, kv8);
-    if (slot.* == null) slot.* = try api.createKernel(joined_msl.name(ring, kv8), names, &.{"out"}, comptime joined_msl.source(ring, kv8), joined_msl.header, true, false);
+    if (slot.* == null) slot.* = try api.createKernel(joined_msl.name(ring, kv8), names, &.{"out"}, comptime joined_msl.source(ring, kv8), "", true, false);
     return slot.*.?;
 }
 
-fn fusedFits(self: *Model, l: usize, n: usize, total: usize, same_kv: bool) bool {
+fn fusedFits(self: *Model, l: usize, n: usize, total: usize, same_kv: bool, kv: @import("../kv_quant.zig").KVQuantConfig) bool {
     const g = self.layers[l].geometry;
     const sinks = self.layers[l].attn.sinks;
+    const kv_ok = kv.scheme == .off or (kv.bits == 8 and kv.group_size == 16);
     // The vector tile owns 16 latent and two RoPE elements per lane.
     // The unabsorbed QK width fixes the score multiplier at 1/sqrt(256).
-    return n >= 2 and n <= 16 and total <= 64 and same_kv and api.isStream(self.s) and api.streamIsGpu(self.s) and
+    return n >= 2 and n <= 16 and total <= 64 and same_kv and kv_ok and api.isStream(self.s) and api.streamIsGpu(self.s) and
         g.latent == 512 and g.rope == 64 and g.nope == 192 and self.config.window > 0 and
         (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16) and std.mem.eql(c_int, api.getShape(sinks), &.{g.heads});
 }

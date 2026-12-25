@@ -28,12 +28,6 @@ pub const rows_grow_div: usize = 16;
 /// Exact `sym_i8_gs16` group size matching `src/kernels/dsv41/dsv41_pack_sym_i8.metal`.
 pub const sym_i8_group_size: u32 = hy4_latent.group_size;
 
-/// Bytes per token per sparse layer: BF16 `(latent + rope) * 2`, or `sym_i8_gs16` `latent + latent/16 * 2 + rope * 2` (`704 B/tok/L` at 512/64).
-pub fn bytesPerTokSparse(latent: usize, rope: usize, sym_i8: bool) usize {
-    if (!sym_i8) return (latent + rope) * 2;
-    return latent + (latent / sym_i8_group_size) * 2 + rope * 2;
-}
-
 /// The most arrays a layer's state holds (`stateArrays`).
 pub const max_state_arrays = 3 + 2 * row_store.max_parts + 1;
 
@@ -77,22 +71,6 @@ pub const LayerState = struct {
     ring: c_int = 0,
     unordered: bool = false,
 };
-
-/// Borrowed read-only view of a target sparse layer's committed `sym_i8_gs16` / BF16 KV planes and indexer picks
-/// for `DFly2.1` (`dfly_attn_causal = true`), never mutating committed target slots.
-pub const SparseShare = struct {
-    keys: LayerState,
-    pos: usize,
-    picks: ?Picks,
-};
-
-pub fn borrowSparseShare(kv: kv_quant.KVQuantConfig, st: *const LayerState, picks: ?Picks) SparseShare {
-    return .{
-        .keys = sparseKeys(kv, st),
-        .pos = if (st.rows) |r| r.used else 0,
-        .picks = picks,
-    };
-}
 
 pub const Picks = struct { rows: Arr, keep: Arr };
 

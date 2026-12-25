@@ -69,6 +69,8 @@ fn project(s: api.Stream, x: Arr, b: Bank) !Arr {
 
 fn timeSpan(s: api.Stream, x0: Arr, gate: Bank, o: Bank, span: usize, per_span: bool, steps: usize) !f64 {
     const t: usize = @intCast(api.getShape(x0)[0]);
+    const parts = if (per_span) try std.heap.page_allocator.alloc(Arr, @max(1, (t + span - 1) / span)) else &[_]Arr{};
+    defer if (per_span) std.heap.page_allocator.free(parts);
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
     for (0..steps) |_| {
@@ -79,7 +81,6 @@ fn timeSpan(s: api.Stream, x0: Arr, gate: Bank, o: Bank, span: usize, per_span: 
             defer api.free(y);
             try api.eval(y);
         } else {
-            var parts: [128]Arr = undefined;
             var n: usize = 0;
             defer for (parts[0..n]) |p| api.free(p);
             var r0: usize = 0;
@@ -181,11 +182,14 @@ fn runDfly21Lc(run: *report.Run) anyerror!void {
         defer api.free(lc_a);
 
         // Warmup.
-        const w0 = try hy4_dfly.lcAddLogitsLaunch(s, base_a, w_arr, lc_a, .float32);
-        api.free(w0);
-        const w1 = try hy4_dfly.lcAddArgmaxLaunch(s, base_a, w_arr, lc_a, null);
-        try api.eval(w1);
-        api.free(w1);
+        {
+            const w0 = try hy4_dfly.lcAddLogitsLaunch(s, base_a, w_arr, lc_a, .float32);
+            defer api.free(w0);
+            try api.eval(w0);
+            const w1 = try hy4_dfly.lcAddArgmaxLaunch(s, base_a, w_arr, lc_a, null);
+            defer api.free(w1);
+            try api.eval(w1);
+        }
 
         const steps = run.steps(dfly21_lc.steps);
         const label = try std.fmt.allocPrint(run.a, "batch={s}", .{b_text});

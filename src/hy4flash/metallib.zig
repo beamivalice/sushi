@@ -406,7 +406,7 @@ fn joinedSpec(comptime ring: bool, comptime kv8: bool) KernelSpec {
     const ins = slots;
     return .{
         .name = joined.name(ring, kv8),
-        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .header = "",
         .source = if (custom.is_codegen) joined.source(ring, kv8) else "",
         .inputs = &ins,
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},

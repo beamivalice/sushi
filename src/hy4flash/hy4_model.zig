@@ -1117,6 +1117,7 @@ pub const Model = struct {
                 .c_fresh = fresh.c,
                 .pe_fresh = fresh.k_pe,
                 .scales_fresh = fresh.c_scales,
+                .group_size = kv.group_size,
             };
             var mask: ?Arr = null;
             if (pooled) |all| {
@@ -1433,41 +1434,6 @@ pub const Model = struct {
         try hy4_kv.fillRestoredArrays(self.kvEnv(), req_.kvMut(), from, pos);
     }
 
-    /// How rows `p0..p0 + t` meet the edges where a layer's structure changes: a sparse layer's open group and pooled
-    /// keys before them, its groups closing and its selection threshold (`attendSpan`), a sliding layer's window filling
-    /// and its ring wrapping. A plan frame's key.
-    pub const LayerKey = struct { layer: usize, rows: c_int, open: bool, pooled: bool, closes: c_int, arm: enum { dense, straddle, selected }, cut: c_int, split: bool, lone: bool, first: bool, full: bool, wraps: bool, ring: bool, edge: c_int };
-
-    pub fn layerKey(self: *const Model, l: usize, p0: c_int, t: c_int) LayerKey {
-        const ig = self.indexerGeometry();
-        const thr = ig.group_topk * ig.ratio;
-        const w: c_int = @intCast(self.config.window);
-        const sparse = self.layers[l].indexer != null;
-        return .{
-            .layer = l,
-            .rows = t,
-            .open = sparse and @rem(p0, ig.ratio) != 0,
-            .pooled = sparse and p0 >= ig.ratio,
-            // How many groups close: the pool takes their rows one at a time from two (`fwd.mmByRow`).
-            .closes = if (sparse) @divFloor(p0 + t, ig.ratio) - @divFloor(p0, ig.ratio) else 0,
-            .arm = if (!sparse or p0 + t <= thr) .dense else if (p0 < thr) .straddle else .selected,
-            // A block across the threshold runs its rows before it dense and the rest selected: either part one row is
-            // a one-row operand, so where it cuts is the key.
-            .cut = if (sparse and p0 < thr and p0 + t > thr) thr - p0 else -1,
-            .split = sparse and p0 + t > thr and fwd.selectionSplits(ig, p0, t),
-            // One key, the row's own: an operand of one row is laid out as its transpose, which an op then never copies.
-            .lone = p0 + t == 1,
-            // No key before its rows: a block at the start reads none of the state, which a later one appends to.
-            .first = p0 == 0,
-            .full = !sparse and p0 + t > w,
-            .wraps = !sparse and @rem(p0, w) + t > w,
-            // A verify block reads its windows from the ring once a window precedes it (`ringKeysApplies`); before,
-            // each of its rows past the window's edge rotates its keys by its own slot, so the block's start decides.
-            .ring = !sparse and p0 >= w,
-            .edge = if (!sparse and p0 < w and p0 + t > w) p0 else -1,
-        };
-    }
-
     /// The rows a chunk's spans run at past its closed `groups` (`loop_span`): the widest halving of `span_rows` whose
     /// indexer scores stay under 32 MB, else `span`.
     fn spanWidth(self: *const Model, span: c_int, groups: c_int, p0: c_int) c_int {
@@ -1477,28 +1443,6 @@ pub const Model = struct {
         const thr = ig.group_topk * ig.ratio;
         if (ws > span and @rem(ws, span) == 0 and (p0 >= thr or @rem(thr - p0, ws) == 0)) return ws;
         return span;
-    }
-
-    /// What decides the structure of a wide forward of `t` rows at `p0` read out by `readout`, past the selection
-    /// threshold and the window (`hy4_plan`'s classes): how its rows meet each kind of layer's edges, its spans' width
-    /// and whether its window reads the ring in one run. Two forwards of one class ask alike, the deeper no less.
-    pub fn wideClass(self: *const Model, p0: c_int, t: c_int, readout: anytype) u64 {
-        var h = std.hash.Wyhash.init(0);
-        std.hash.autoHash(&h, t);
-        std.hash.autoHash(&h, readout);
-        var kinds: [2]bool = .{ false, false };
-        for (self.layers[0..self.config.layers], 0..) |L, l| {
-            const kind = @intFromBool(L.indexer != null);
-            if (kinds[kind]) continue;
-            kinds[kind] = true;
-            var k = self.layerKey(l, p0, t);
-            k.layer = 0;
-            std.hash.autoHash(&h, k);
-        }
-        const ig = self.indexerGeometry();
-        std.hash.autoHash(&h, self.spanWidth(@min(self.span_rows, gathered_span), @divFloor(p0 + t, ig.ratio), p0));
-        std.hash.autoHash(&h, @rem(p0 + 1, @as(c_int, @intCast(self.config.window))) == 0);
-        return h.final();
     }
 
     pub fn indexerGeometry(self: *const Model) fwd.IndexerGeometry {
@@ -1554,15 +1498,6 @@ pub const Model = struct {
             inline for (.{ self.mid, self.post, self.x }) |a| api.free(a);
         }
     };
-
-    pub fn rowFront(o: *Ops, m: Arr, post: Arr, x: Arr, ri: c_int) !Front {
-        var f: Front = .{ .mid = api.none, .post = api.none, .x = api.none };
-        errdefer f.deinit();
-        try api.set(&f.mid, try o.slice(m, 0, ri, ri + 1));
-        try api.set(&f.post, try o.slice(post, 0, ri, ri + 1));
-        try api.set(&f.x, try o.slice(x, 0, ri, ri + 1));
-        return f;
-    }
 
     /// `passLayer`'s phases 0 to 3: Engram, the attention and the FFN's mix and norm. A layer-major run takes the FFN of
     /// several pieces together (`ffnBatch`) between this and `layerBack`.

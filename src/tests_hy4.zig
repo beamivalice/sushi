@@ -17,8 +17,6 @@ pub const engram_backend = if (unit_split.call_engram_extern) struct {} else @im
 pub const kv_cache_io_backend = if (unit_split.call_kv_cache_io_extern) struct {} else @import("kv_cache_io_backend.zig");
 pub const expert_io_tp_backend = if (unit_split.call_expert_io_tp_extern) struct {} else @import("expert_io_tp_backend.zig");
 pub const media_backend = if (unit_split.call_media_extern) struct {} else @import("media_backend.zig");
-pub const has_hy4flash = true;
-pub const hy4_config = @import("hy4flash/hy4_config.zig");
 
 comptime {
     @import("engine_digest_root.zig").exportAlways("");

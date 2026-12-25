@@ -2421,13 +2421,6 @@ var sort_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var sort_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-/// Share the slot and full-window budgets across grids. These are launch widths
-/// only: both scans keep the worst-case segment for arbitrarily skewed routing.
-pub fn windowGrid(n: c_int, per_all: c_int, experts: u32, groups: usize) c_int {
-    const g: c_int = @intCast(groups);
-    return @min(@divTrunc(n - 1, g) + 1, @divTrunc(per_all - 1, g) + 1 + @as(c_int, @intCast(experts)));
-}
-
 /// Proportional launch width for a rate-group pool of `experts` out of `total_experts`:
 /// weights the slot budget by `experts / total_experts` and bounds windows via `packedWindowBound`.
 /// Launch width only: the kernel loops `win += stride` over `wnlive_shape[0]`, so arbitrary skew stays exact.
@@ -2905,7 +2898,7 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     const tab: kernels.WindowTable = .{
         .starts = seg.starts,
         .nlives = seg.nlives,
-        .nwin = if (w.non_nax) packedWindowBound(w.n, rb.experts_of[g], win) else seg.len,
+        .nwin = if (w.non_nax) @min(seg.len, packedWindowBound(w.n, rb.experts_of[g], win)) else seg.len,
         .group_grid = if (rb.count == 1) seg.len else @min(seg.len, windowGridWeighted(w.n, rb.experts_of[g], rb.experts, win)),
         .sparse_verify = w.sparse_verify,
         .f16_kpar = w.f16_kpar,

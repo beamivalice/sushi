@@ -47,7 +47,7 @@ Update with `brew upgrade sushi`.
 `sushibar` puts the server in the menu bar: the generation speed in tok/s as its title, and a menu with a live status card, Start/Stop and Load/Unload buttons (Start brings the server up empty; Load brings back the last model), a port switcher, its pages, and Log, Update and Quit buttons (Log follows the server log live; hold ⌥ for Quit & Stop).
 
 * The server listens on `127.0.0.1:12345` (Settings has a Default port).
-* Supports speculative decoding: MTP for Qwen and Mistral 5, and DSpark for DeepSeek.
+* Supports speculative decoding: MTP for Qwen and Mistral 5, DSpark for DeepSeek, and DFly2.1 for Hy4.1-Flash.
 * `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions and completions while the prefill runs.
 * 8-bit KV cache is on by default.
 

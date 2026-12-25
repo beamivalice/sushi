@@ -2204,8 +2204,11 @@ fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io,
     if (opts.hy4_range) |range| {
         for (range.lo..range.hi + 1) |l| try only.append(allocator, @intCast(l));
     } else if (std.c.getenv("SUSHI_ENCODER_HY4_LAYERS")) |raw| {
-        var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
-        while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (trimmed.len > 0) {
+            var it = std.mem.splitScalar(u8, trimmed, ',');
+            while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
+        }
     }
     pool.setCpuCap(opts.cpu_threads);
     const trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else hy4.default_trunk_rate;

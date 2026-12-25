@@ -60,7 +60,11 @@ pub fn ffnFor(ctx: MoeCtx, l: usize, x: Arr, back: ?fwd.Back) !fwd.Fin {
         .dense => |d| .{ .y = try fwd.swigluNormed(&o, x, d.sw, d.post_norm, ctx.config.eps, at), .expanded = false },
         .moe => |m| try moeLayerImpl(ctx, &o, l, x, m, at, back),
     };
-    const next: ?fwd.Mixed = if (fin.next) |nx| .{ .post = try o.result(nx.post), .x = try o.result(nx.x) } else null;
+    const next: ?fwd.Mixed = if (fin.next) |nx| blk: {
+        const post = try o.result(nx.post);
+        errdefer api.free(post);
+        break :blk .{ .post = post, .x = try o.result(nx.x) };
+    } else null;
     errdefer if (next) |v| inline for (.{ v.post, v.x }) |a| {
         api.free(a);
     };
@@ -291,10 +295,6 @@ pub fn prefillSplitKeepAccLive(use_split: bool, rows: c_int, on_engine: bool, ha
 
 pub fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: bool, has_drop: bool, warm_cache_only: bool) bool {
     return !dry and prefillSplitKeepAccLive(use_split, rows, on_engine, has_drop, warm_cache_only);
-}
-
-pub fn rankHy4Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-    expert_stream.rankPicks(.sigmoid, logits, bias, penalty, out, best);
 }
 
 fn issueHy4Prefetch(ctx: MoeCtx, engine: *expert_stream.Engine, pred_layer: usize, pred_logits: Arr, top_k: usize) void {

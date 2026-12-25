@@ -10,7 +10,6 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
-const kv_quant = @import("../kv_quant.zig");
 const model_weights = @import("../model_weights.zig");
 const engram_mod = @import("../engram_types.zig");
 const hy4_config = @import("hy4_config.zig");
@@ -31,11 +30,6 @@ pub const HostPolicySigs = struct {
 
 /// Hidden C-ABI surface exported by `hy4flash_forward.o` for `hy4flash.o`.
 pub const Sigs = struct {
-    // Geometry & KV summary helpers
-    pub const dflyQueryWidth = fn () u32;
-    pub const dflyVerifyWidth = fn () u32;
-    pub const kvBytesPerSparseToken = fn (kv_quant.KVQuantConfig) u64;
-
     // hy4_forward mutable policy readers
     pub const fwdBackMixOn = fn () bool;
     pub const fwdCoreKernelOn = fn () bool;
@@ -59,7 +53,6 @@ pub const Sigs = struct {
     pub const fwdAttendJoinedLatentStacked = fn (*Ops, Arr, Arr, Arr, Arr, types.Attn, types.AttnGeometry) anyerror!Arr;
     pub const fwdAttendRowsGated = fn (*Ops, types.SpanIn, Arr, Arr, Arr, Arr, types.Attn, types.AttnGeometry, ?types.At) anyerror!Arr;
     pub const fwdAttendStraddleGated = fn (*Ops, types.SpanIn, Arr, c_int, Arr, Arr, c_int, Arr, Arr, Arr, types.Attn, types.AttnGeometry, ?types.At) anyerror!Arr;
-    pub const fwdCacheBiased = fn (*Ops, types.Router, ?Arr) anyerror!types.Router;
     pub const fwdCausalLatent = fn (*Ops, Arr, Arr, Arr, Arr, types.Attn, types.AttnGeometry, types.MaskSpec) anyerror!Arr;
     pub const fwdCausalMask = fn (*Ops, c_int, c_int, c_int, c_int) anyerror!Arr;
     pub const fwdCoreAbsorbServes = fn (api.Stream, Arr, types.AttnGeometry, c_int) bool;
@@ -69,31 +62,18 @@ pub const Sigs = struct {
     pub const fwdExpand = fn (*Ops, Arr, Arr, Arr) anyerror!Arr;
     pub const fwdExpandNormMixNorm = fn (*Ops, Arr, Arr, Arr, Arr, f32, types.Mix, c_int, f32, f32, f32, Arr) anyerror!types.Expanded;
     pub const fwdExpandWhole = fn (*Ops, Arr, Arr, Arr, types.OLeft, types.Attn, f32, types.Mix, c_int, f32, f32, f32, Arr) anyerror!types.Expanded;
-    pub const fwdExpertLatent = fn (*Ops, Arr, types.Lin, ?types.At) anyerror!Arr;
     pub const fwdHead = fn (*Ops, Arr, types.Mix, c_int, f32, f32) anyerror!Arr;
     pub const fwdHeadNorm = fn (*Ops, Arr, types.Mix, c_int, f32, f32, Arr) anyerror!Arr;
-    pub const fwdHostPicks = fn (std.mem.Allocator, *Ops, Arr, ?u32) anyerror![]u32;
-    pub const fwdHostPicksAsyncInto = fn (std.mem.Allocator, *std.ArrayList(u32), *Ops, Arr, ?u32) anyerror![]u32;
-    pub const fwdHostPicksInto = fn (std.mem.Allocator, *std.ArrayList(u32), *Ops, Arr, ?u32) anyerror![]u32;
     pub const fwdIndexPrepare = fn (*Ops, Arr, Arr, Arr, types.Indexer, types.IndexerGeometry, c_int, c_int, c_int) anyerror!?types.IndexIn;
-    pub const fwdLandRows = fn (*Ops, *Arr, Arr, []const u32) anyerror!void;
-    pub const fwdLandRowsAsync = fn (*Ops, *Arr, Arr, []const u32) anyerror!void;
     pub const fwdLinear = fn (*Ops, Arr, types.Lin) anyerror!Arr;
     pub const fwdLinearF32 = fn (*Ops, Arr, Arr) anyerror!Arr;
     pub const fwdLinearSpans = fn (*Ops, Arr, types.Lin, c_int) anyerror!Arr;
     pub const fwdLinearStored = fn (*Ops, Arr, types.Lin) anyerror!Arr;
     pub const fwdMixNorm = fn (*Ops, Arr, types.Mix, c_int, f32, f32, f32, Arr) anyerror!types.Mixed;
-    pub const fwdMoe = fn (std.mem.Allocator, *Ops, Arr, types.Moe, types.MoeGeometry, ?types.At) anyerror!types.MoeOut;
-    pub const fwdMoeFinish = fn (*Ops, Arr, types.Moe, types.MoeGeometry, Arr, ?types.At) anyerror!Arr;
-    pub const fwdMoeFinishBack = fn (*Ops, Arr, types.Moe, types.MoeGeometry, Arr, ?types.At, ?types.Back) anyerror!types.Fin;
-    pub const fwdMoeFinishWithShared = fn (*Ops, Arr, types.Moe, types.MoeGeometry, Arr, Arr, ?types.At) anyerror!Arr;
-    pub const fwdMoeShared = fn (*Ops, Arr, types.Moe, ?types.At) anyerror!Arr;
     pub const fwdNorm = fn (*Ops, Arr, Arr, f32) anyerror!Arr;
     pub const fwdOPartsReady = fn (*Ops, Arr, types.Mix, types.Attn) bool;
     pub const fwdOutput = fn (*Ops, Arr, types.Attn, types.AttnGeometry, ?c_int) anyerror!Arr;
     pub const fwdOutputWhole = fn (*Ops, Arr, types.Attn, types.AttnGeometry, ?*types.OLeft) anyerror!Arr;
-    pub const fwdPlaceExperts = fn (std.mem.Allocator, api.Stream, *Arr, Arr, Arr, ?[]const u32, []const u32, types.MoeGeometry, Arr, Arr, ?types.ExpertTap) anyerror!void;
-    pub const fwdPlacedZeros = fn (api.Stream, c_int, c_int, c_int) anyerror!Arr;
     pub const fwdPool = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!Arr;
     pub const fwdProject = fn (*Ops, Arr, types.Attn, types.AttnGeometry, c_int) anyerror!types.Projected;
     pub const fwdProjectAsQInto = fn (*Ops, Arr, types.Attn, types.AttnGeometry, c_int, api.Dtype, api.Dtype, ?types.FrontInto) anyerror!types.Projected;
@@ -102,26 +82,15 @@ pub const Sigs = struct {
     pub const fwdRecalledAt = fn (*Ops, Arr, Arr, Arr, types.Indexer, types.IndexerGeometry, c_int, c_int) anyerror!types.Recalled;
     pub const fwdRecalledFromProjected = fn (*Ops, Arr, Arr, Arr, types.IndexerGeometry, c_int, c_int) anyerror!types.Recalled;
     pub const fwdRecalledPrepared = fn (*Ops, types.IndexIn, c_int, c_int, c_int, types.IndexerGeometry, c_int, c_int) anyerror!types.Recalled;
-    pub const fwdRoute = fn (*Ops, Arr, types.Router, c_int, f32) anyerror!types.Routed;
-    pub const fwdRouteMapped = fn (*Ops, Arr, types.Router, c_int, f32, ?Arr) anyerror!types.MappedRoute;
-    pub const fwdRoutedBatched = fn (std.mem.Allocator, api.Stream, []const Arr, []const Arr, []const u32, []const u32, types.MoeGeometry, Arr, Arr, ?types.At, []Arr) anyerror!void;
-    pub const fwdRoutedExperts = fn (std.mem.Allocator, api.Stream, Arr, Arr, ?[]const u32, []const u32, types.MoeGeometry, Arr, Arr, ?types.ExpertTap) anyerror!Arr;
     pub const fwdRowsLatent = fn (*Ops, Arr, Arr, Arr, Arr, Arr, types.Attn, types.AttnGeometry) anyerror!Arr;
     pub const fwdSelectionSplits = fn (types.IndexerGeometry, c_int, c_int) bool;
-    pub const fwdSumPlaced = fn (api.Stream, Arr, c_int, c_int) anyerror!Arr;
     pub const fwdSwiglu = fn (*Ops, Arr, types.Swiglu, ?types.At) anyerror!Arr;
-    pub const fwdSwigluNormed = fn (*Ops, Arr, types.Swiglu, Arr, f32, ?types.At) anyerror!Arr;
     pub const fwdTokenKeys = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!Arr;
 
     // hy4_stq
     pub const stqApplyPreparedStored = fn (*Ops, Arr, types.Bank) anyerror!Arr;
     pub const stqApplyWith = fn (*Ops, Arr, types.Bank, bool) anyerror!Arr;
-    pub const stqLoad = fn (*const model_weights.Weights, []const u8, ?trellis.format.Decode, *std.ArrayList(Arr), std.mem.Allocator, api.Stream) anyerror!?types.Bank;
-    pub const stqLoadExperts = fn (*model_weights.Weights, usize, api.Stream, std.mem.Allocator) anyerror!?trellis.Ragged;
-    pub const stqMakeIdentityBf16 = fn (std.mem.Allocator, api.Stream, usize) anyerror!Arr;
     pub const stqReadQuant = fn (std.Io, std.mem.Allocator, []const u8) anyerror!types.Quant;
-    pub const stqRouted = fn (api.Stream, trellis.format.Decode, f32, *const trellis.Ragged, Arr, Arr, Arr) anyerror!Arr;
-    pub const stqRoutedAsWith = fn (api.Stream, trellis.format.Decode, f32, *const trellis.Ragged, Arr, Arr, Arr, api.Dtype, bool) anyerror!Arr;
 
     // hy4_latent
     pub const latentAppend = fn (api.Stream, Arr, Arr, []const Arr, c_int, c_int) anyerror!void;
@@ -321,9 +290,6 @@ pub const fwd = struct {
     pub fn attendStraddleGated(o: *Ops, in: SpanIn, q: Arr, cut: c_int, c: Arr, k_pe: Arr, p0: c_int, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry, at: ?At) anyerror!Arr {
         return call("fwdAttendStraddleGated", .{ o, in, q, cut, c, k_pe, p0, c_g_flat, pe_g_flat, keep, w, g, at });
     }
-    pub fn cacheBiased(o: *Ops, w: Router, pen: ?Arr) anyerror!Router {
-        return call("fwdCacheBiased", .{ o, w, pen });
-    }
     pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask_spec: MaskSpec) anyerror!Arr {
         return call("fwdCausalLatent", .{ o, q_lat, q_pe, c, k_pe, w, g, mask_spec });
     }
@@ -351,35 +317,17 @@ pub const fwd = struct {
     pub fn expandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: OLeft, attn_w: Attn, o_eps: f32, w: Mix, hc_n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!Expanded {
         return call("fwdExpandWhole", .{ o, h, post, y, o_left, attn_w, o_eps, w, hc_n, magnitude, eps, norm_eps, norm_w });
     }
-    pub fn expertLatent(o: *Ops, x: Arr, w: Lin, at: ?At) anyerror!Arr {
-        return call("fwdExpertLatent", .{ o, x, w, at });
-    }
     pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) anyerror!Arr {
         return call("fwdHead", .{ o, h, w, n, eps, norm_eps });
     }
     pub fn headNorm(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!Arr {
         return call("fwdHeadNorm", .{ o, h, w, n, eps, norm_eps, norm_w });
     }
-    pub fn hostPicks(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) anyerror![]u32 {
-        return call("fwdHostPicks", .{ gpa, o, picks, result });
-    }
-    pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) anyerror![]u32 {
-        return call("fwdHostPicksAsyncInto", .{ gpa, out, o, picks, result });
-    }
-    pub fn hostPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) anyerror![]u32 {
-        return call("fwdHostPicksInto", .{ gpa, out, o, picks, result });
-    }
     pub fn indexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int, r0: c_int, span: c_int) anyerror!?IndexIn {
         return call("fwdIndexPrepare", .{ o, x, q_resid, pooled, w, g, p0, r0, span });
     }
     pub fn isVerifyBlock(rows: c_int) bool {
         return rows >= 2 and rows <= verify_rows_max;
-    }
-    pub fn landRows(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) anyerror!void {
-        return call("fwdLandRows", .{ o, sum, value, ids });
-    }
-    pub fn landRowsAsync(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) anyerror!void {
-        return call("fwdLandRowsAsync", .{ o, sum, value, ids });
     }
     pub fn linear(o: *Ops, x: Arr, lin: Lin) anyerror!Arr {
         return call("fwdLinear", .{ o, x, lin });
@@ -400,21 +348,6 @@ pub const fwd = struct {
     pub fn mixNorm(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!Mixed {
         return call("fwdMixNorm", .{ o, h, w, n, magnitude, eps, norm_eps, norm_w });
     }
-    pub fn moe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, at: ?At) anyerror!MoeOut {
-        return call("fwdMoe", .{ gpa, o, x, w, g, at });
-    }
-    pub fn moeFinish(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?At) anyerror!Arr {
-        return call("fwdMoeFinish", .{ o, x, w, g, routed, at });
-    }
-    pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?At, back: ?Back) anyerror!Fin {
-        return call("fwdMoeFinishBack", .{ o, x, w, g, routed, at, back });
-    }
-    pub fn moeFinishWithShared(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, shared: Arr, at: ?At) anyerror!Arr {
-        return call("fwdMoeFinishWithShared", .{ o, x, w, g, routed, shared, at });
-    }
-    pub fn moeShared(o: *Ops, x: Arr, w: Moe, at: ?At) anyerror!Arr {
-        return call("fwdMoeShared", .{ o, x, w, at });
-    }
     pub fn norm(o: *Ops, x: Arr, w: Arr, eps: f32) anyerror!Arr {
         return call("fwdNorm", .{ o, x, w, eps });
     }
@@ -426,12 +359,6 @@ pub const fwd = struct {
     }
     pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) anyerror!Arr {
         return call("fwdOutputWhole", .{ o, gated, w, g, o_left });
-    }
-    pub fn placeExperts(gpa: std.mem.Allocator, s: api.Stream, placed: *Arr, lat: Arr, wts: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) anyerror!void {
-        return call("fwdPlaceExperts", .{ gpa, s, placed, lat, wts, picks, rows, g, gate_up_bank, down_bank, tap });
-    }
-    pub fn placedZeros(s: api.Stream, t: c_int, k: c_int, l: c_int) anyerror!Arr {
-        return call("fwdPlacedZeros", .{ s, t, k, l });
     }
     pub fn pool(o: *Ops, keys: Arr, w: Indexer, g: IndexerGeometry) anyerror!Arr {
         return call("fwdPool", .{ o, keys, w, g });
@@ -457,18 +384,6 @@ pub const fwd = struct {
     pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_groups: c_int, g: IndexerGeometry, p0: c_int, n: c_int) anyerror!Recalled {
         return call("fwdRecalledPrepared", .{ o, idx, r0, r1, pooled_groups, g, p0, n });
     }
-    pub fn route(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32) anyerror!Routed {
-        return call("fwdRoute", .{ o, x, w, k, scale });
-    }
-    pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) anyerror!MappedRoute {
-        return call("fwdRouteMapped", .{ o, x, w, k, scale, map });
-    }
-    pub fn routedBatched(gpa: std.mem.Allocator, s: api.Stream, lat: []const Arr, wts: []const Arr, bank_rows: []const u32, experts: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, at: ?At, sums: []Arr) anyerror!void {
-        return call("fwdRoutedBatched", .{ gpa, s, lat, wts, bank_rows, experts, g, gate_up_bank, down_bank, at, sums });
-    }
-    pub fn routedExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, wts: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) anyerror!Arr {
-        return call("fwdRoutedExperts", .{ gpa, s, lat, wts, picks, rows, g, gate_up_bank, down_bank, tap });
-    }
     pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry) anyerror!Arr {
         return call("fwdRowsLatent", .{ o, q_lat_h, q_pe_h, c_g_flat, pe_g_flat, keep, w, g });
     }
@@ -478,14 +393,8 @@ pub const fwd = struct {
     pub fn selectionSplits(g: IndexerGeometry, p0: c_int, t: c_int) bool {
         return call("fwdSelectionSplits", .{ g, p0, t });
     }
-    pub fn sumPlaced(s: api.Stream, placed: Arr, t: c_int, k: c_int) anyerror!Arr {
-        return call("fwdSumPlaced", .{ s, placed, t, k });
-    }
     pub fn swiglu(o: *Ops, x: Arr, w: Swiglu, at: ?At) anyerror!Arr {
         return call("fwdSwiglu", .{ o, x, w, at });
-    }
-    pub fn swigluNormed(o: *Ops, x: Arr, w: Swiglu, norm_w: Arr, eps: f32, at: ?At) anyerror!Arr {
-        return call("fwdSwigluNormed", .{ o, x, w, norm_w, eps, at });
     }
     pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) anyerror!Arr {
         return call("fwdTokenKeys", .{ o, x, w, g });
@@ -505,23 +414,8 @@ pub const stq = struct {
     pub fn applyWith(o: *Ops, x: Arr, b: Bank, lm_head_nax: bool) anyerror!Arr {
         return call("stqApplyWith", .{ o, x, b, lm_head_nax });
     }
-    pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?trellis.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: api.Stream) anyerror!?Bank {
-        return call("stqLoad", .{ w, base, dec, owned, gpa, s });
-    }
-    pub fn loadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.mem.Allocator) anyerror!?trellis.Ragged {
-        return call("stqLoadExperts", .{ w, l, s, gpa });
-    }
-    pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: api.Stream, in: usize) anyerror!Arr {
-        return call("stqMakeIdentityBf16", .{ gpa, s, in });
-    }
     pub fn readQuant(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) anyerror!Quant {
         return call("stqReadQuant", .{ io, gpa, dir });
-    }
-    pub fn routed(s: api.Stream, dec: trellis.format.Decode, limit: f32, rb: *const trellis.Ragged, lat: Arr, picks: Arr, wts: Arr) anyerror!Arr {
-        return call("stqRouted", .{ s, dec, limit, rb, lat, picks, wts });
-    }
-    pub fn routedAsWith(s: api.Stream, dec: trellis.format.Decode, limit: f32, rb: *const trellis.Ragged, lat: Arr, picks: Arr, wts: Arr, out_dt: api.Dtype, routed_nax: bool) anyerror!Arr {
-        return call("stqRoutedAsWith", .{ s, dec, limit, rb, lat, picks, wts, out_dt, routed_nax });
     }
 };
 
@@ -700,7 +594,6 @@ pub const weights = struct {
     pub const Ffn = types.Ffn;
     pub const EngramW = types.EngramW;
     pub const Layer = types.Layer;
-    pub const DflyWeights = types.DflyWeights;
     pub const LoadCtx = types.LoadCtx;
     pub const EngramCtx = types.EngramCtx;
 

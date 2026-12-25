@@ -6107,25 +6107,8 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
     }
 }
 
-test "exl3 rate groups: mixed grids share the full-window budget and retain skew overflow" {
+test "exl3 rate groups: weighted mixed grids size pools proportionally and retain skew overflow" {
     const t = std.testing;
-    var total: c_int = 0;
-    for ([_]u32{ 64, 128, 320 }) |e| {
-        const width = rg.windowGrid(65536, 2048, e, 3);
-        total += width;
-        // All slots can route to this group, even if its grid is small.
-        var visits: [2048 + 320]u8 = @splat(0);
-        const limit = 2048 + e - 1;
-        for (0..@intCast(width)) |first| {
-            var i = first;
-            while (i < limit) : (i += @intCast(width)) visits[i] += 1;
-        }
-        for (visits[0..limit]) |v| try t.expectEqual(@as(u8, 1), v);
-    }
-    try t.expectEqual(@as(c_int, 2561), total);
-    try t.expectEqual(@as(c_int, 272), rg.windowGrid(272, 9, 512, 1));
-    try t.expectEqual(@as(c_int, 91), rg.windowGrid(272, 9, 128, 3));
-
     // Weighted grid sizes skewed 2.25bpw MCKP pools proportionally while preserving sum/cap invariants.
     var w_total: c_int = 0;
     var w_prev: c_int = 0;

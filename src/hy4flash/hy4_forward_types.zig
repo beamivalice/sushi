@@ -354,25 +354,6 @@ pub const Layer = struct {
     engram: ?*EngramW,
 };
 
-pub const DflyWeights = struct {
-    mtp_fusion_enorm: Arr,
-    mtp_fusion_hnorm: Arr,
-    mtp_fusion_eh_proj: Lin,
-    mtp_fusion_gate: Arr,
-    mtp_fusion_gate1: Arr,
-    mtp_fusion_gate2: Arr,
-    final_norm: Arr,
-    lc_embed_norm: Arr,
-    lc_hidden_norm: Arr,
-    lc_gate_proj: Lin,
-    lc_up_proj: Lin,
-    lc_down_proj: Lin,
-    lc_out_proj: Lin,
-    lc_slot_scale: Arr,
-    conf_proj_weight: Arr,
-    conf_proj_bias: Arr,
-};
-
 pub const LoadCtx = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,

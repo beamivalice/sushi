@@ -20,13 +20,11 @@ pub const VisionCodec = enum { fast8, bf16 };
 pub const EngramCodec = enum { sym_i8, bf16 };
 
 pub const Codes = enum {
-    synthetic,
     identity_hessian,
     capture,
 
     pub fn hessian(self: Codes) []const u8 {
         return switch (self) {
-            .synthetic => "none",
             .identity_hessian => "identity",
             .capture => "capture",
         };
@@ -84,7 +82,6 @@ pub const Options = struct {
     pin_pass: u32 = encode.default_pin_pass,
     pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
     resuming: bool = false,
-    seed: u64 = 0x4879_3431_5359_4e54,
     version: []const u8 = "sushi-encoder-1",
 
     pub fn drafterRate(self: *const Options) format.Rate {

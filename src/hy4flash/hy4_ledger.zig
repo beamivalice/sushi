@@ -276,11 +276,6 @@ pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n:
     return wide_bytes +| narrow_floor;
 }
 
-/// Pre-load closed-form D97 arena bound for Hy4.1's BF16 vision tower (`hy4_vision.Tower.forward`) over `n` patches.
-pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u64) u64 {
-    return encodeArenaBytesFor(c, v, n, .bf16);
-}
-
 pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
     if (!config.keeps_tower) return 0;
     const c = hy4_config.ofPtr(config) orelse return 0;

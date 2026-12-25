@@ -48,6 +48,7 @@ fn identityInts(z: Arr, hc: usize) [3]metal_def.Tmpl {
 pub fn normIdentity(s: api.Stream, z: Arr, x: Arr, norm_w: Arr, eps: Arr) !IdentityNormed {
     const L = dimOf(x, 0);
     const hc = dimOf(x, 1);
+    if (hc == 0 or hc > 8) return error.UnsupportedHcGeometry;
     const tg = hck.shared().hc_tg;
     var o: [3]Arr = undefined;
     try metal_def.launch(s, &hc_ident_norm_def, &.{ z, x, norm_w, eps }, &.{
@@ -61,6 +62,7 @@ pub fn normIdentity(s: api.Stream, z: Arr, x: Arr, norm_w: Arr, eps: Arr) !Ident
 pub fn headIdentity(s: api.Stream, z: Arr, x: Arr, norm_w: Arr, eps: Arr) !struct { pre: Arr, h: Arr } {
     const L = dimOf(x, 0);
     const hc = dimOf(x, 1);
+    if (hc == 0 or hc > 8) return error.UnsupportedHcGeometry;
     const tg = hck.shared().hc_tg;
     var o: [2]Arr = undefined;
     try metal_def.launch(s, &hc_ident_head_def, &.{ z, x, norm_w, eps }, &.{
@@ -117,13 +119,16 @@ fn probeIdentityOnce(s: api.Stream, hc: usize, d: usize) !void {
     const x = try api.newData(zeros.ptr, &.{ 1, ci(hc), ci(d) }, .float32);
     held[n] = x;
     n += 1;
-    const w: hck.HcWeights = .{
-        .fn_w = try api.newData(zeros.ptr, &.{ ci(2 * hc), ci(hc * d) }, .float32),
-        .scale = try api.newData(zeros.ptr, &.{2}, .float32),
-        .base = try api.newData(zeros.ptr, &.{ci(2 * hc)}, .float32),
-    };
-    held[n..][0..3].* = .{ w.fn_w, w.scale, w.base };
-    n += 3;
+    const fn_w = try api.newData(zeros.ptr, &.{ ci(2 * hc), ci(hc * d) }, .float32);
+    held[n] = fn_w;
+    n += 1;
+    const scale = try api.newData(zeros.ptr, &.{2}, .float32);
+    held[n] = scale;
+    n += 1;
+    const base = try api.newData(zeros.ptr, &.{ci(2 * hc)}, .float32);
+    held[n] = base;
+    n += 1;
+    const w: hck.HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
     const norm_w = try api.newData(zeros.ptr, &.{ci(d)}, .float32);
     held[n] = norm_w;
     n += 1;

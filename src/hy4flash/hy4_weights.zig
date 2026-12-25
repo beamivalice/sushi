@@ -1,4 +1,4 @@
-//! Hy4.1-Flash resident/STQ weight structures, DFly2.1 tensor resolution, Engram catalog table init,
+//! Hy4.1-Flash resident/STQ weight structures, Engram catalog table init,
 //! and prefetch router-bias host cache.
 //!
 //! Tier-0 leaf of the `src/hy4flash/` model split: imports only lower hy4 leaves (`hy4_config`, `hy4_forward`,
@@ -28,7 +28,6 @@ const none: Arr = api.none;
 pub const Ffn = types.Ffn;
 pub const EngramW = types.EngramW;
 pub const Layer = types.Layer;
-pub const DflyWeights = types.DflyWeights;
 pub const LoadCtx = types.LoadCtx;
 pub const EngramCtx = types.EngramCtx;
 
@@ -125,37 +124,6 @@ pub fn denseOfByName(ctx: LoadCtx, w: *model_weights.Weights, base: []const u8) 
 pub fn denseOf(ctx: LoadCtx, w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     return denseOfByName(ctx, w, try std.fmt.bufPrint(&buf, fmt, args));
-}
-
-/// Resolves all DFly2.1 non-layer tensors (supporting both BF16 and STQ-packed `eh_proj` / `logit_correction.*`).
-pub fn resolveDfly(ctx: LoadCtx, w: *const model_weights.Weights) !DflyWeights {
-    const p = "model.dfly_layers.";
-    const conf_w = try get(w, p ++ "confidence_head.proj.weight", .{});
-    const conf_b = try get(w, p ++ "confidence_head.proj.bias", .{});
-    const conf_sh = api.getShape(conf_w);
-    const expect_in: c_int = @intCast(ctx.config.dim + ctx.config.dfly.logit_correction_rank);
-    if (conf_sh.len != 2 or conf_sh[0] != 1 or conf_sh[1] != expect_in) {
-        std.log.err("hy_v4_flash: DFly2.1 confidence_head.proj.weight expected [1, {d}], got ndim={d}", .{ expect_in, conf_sh.len });
-        return error.Hy4TensorMismatch;
-    }
-    return .{
-        .mtp_fusion_enorm = try get(w, p ++ "mtp_fusion.enorm.weight", .{}),
-        .mtp_fusion_hnorm = try get(w, p ++ "mtp_fusion.hnorm.weight", .{}),
-        .mtp_fusion_eh_proj = try lin(ctx, w, p ++ "mtp_fusion.eh_proj", .{}),
-        .mtp_fusion_gate = try get(w, p ++ "mtp_fusion.gate", .{}),
-        .mtp_fusion_gate1 = try get(w, p ++ "mtp_fusion.gate1", .{}),
-        .mtp_fusion_gate2 = try get(w, p ++ "mtp_fusion.gate2", .{}),
-        .final_norm = try get(w, p ++ "final_norm.weight", .{}),
-        .lc_embed_norm = try get(w, p ++ "logit_correction.embed_norm.weight", .{}),
-        .lc_hidden_norm = try get(w, p ++ "logit_correction.hidden_norm.weight", .{}),
-        .lc_gate_proj = try lin(ctx, w, p ++ "logit_correction.gate_proj", .{}),
-        .lc_up_proj = try lin(ctx, w, p ++ "logit_correction.up_proj", .{}),
-        .lc_down_proj = try lin(ctx, w, p ++ "logit_correction.down_proj", .{}),
-        .lc_out_proj = try lin(ctx, w, p ++ "logit_correction.out_proj", .{}),
-        .lc_slot_scale = try get(w, p ++ "logit_correction.slot_scale", .{}),
-        .conf_proj_weight = conf_w,
-        .conf_proj_bias = conf_b,
-    };
 }
 
 pub fn freeStq(

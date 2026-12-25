@@ -8,7 +8,6 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const kcfg = @import("hy4_row.zig");
-const router_pf_nax = @import("../router_pf_nax.zig");
 
 /// The most experts one threadgroup ranks.
 pub const max_experts = 1024;
@@ -105,12 +104,6 @@ fn pickWith(_: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?A
     const out = try api.launch3(kern, &.{ logits, bias, map orelse bias }, cfg);
     if (map == null) api.free(out[2]);
     return .{ .picks = out[0], .weights = out[1], .slots = if (map != null) out[2] else null };
-}
-
-/// Prefill router GEMM (`L > 8`): delegates to shared Metal 4 NAX `router_pf_nax.matmulRowMajor` (`#1436`).
-/// Returns `null` when unavailable, disabled, or outside shape/dtype guards.
-pub fn prefillLogits(s: api.Stream, x: Arr, w_row_major: Arr) !?Arr {
-    return router_pf_nax.matmulRowMajor(s, x, w_row_major, max_rows + 1);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────

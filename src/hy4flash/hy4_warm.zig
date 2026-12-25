@@ -1,4 +1,4 @@
-//! Hy4.1-Flash Cooler kernel warmup (`warmKernels`, `warmJoined`, `warmDrafter`, `warmJoinedGroups`, `warmSpanTails`).
+//! Hy4.1-Flash Cooler kernel warmup (`warmAll` across kernels, joined decode, DFly2.1 drafter, joined groups, and span tails).
 //! Drops legacy affine `kv8` and `hidden_correction` warmups; adds `sym_i8_gs16` and `DFly2.1` warmups.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -109,20 +109,6 @@ pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: u
     }
 }
 
-pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
-    if (canDryWarm(self)) {
-        if (self.plans) |p| try p.host.releaseAliasLease();
-        _ = try plan_api.runDryPasses(self.gpa, JoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
-            fn run(c: JoinedCtx) !void {
-                defer hy4_moe.dropLastMoeAcc(&c.m.last_moe_acc);
-                try warmJoinedBody(c.m, c.rows, c.kv);
-            }
-        }.run);
-        return;
-    }
-    try warmJoinedBody(self, rows, kv);
-}
-
 noinline fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     const max_plain = @min(@as(usize, @intCast(fwd.joinedRowsMax())), @import("hy4_config.zig").max_concurrent_slots);
     const cap = @min(rows, max_plain);
@@ -161,28 +147,6 @@ noinline fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig
             }
         }
     }
-}
-
-pub fn warmDrafter(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
-    if (canDryWarm(self)) {
-        if (self.plans) |p| try p.host.releaseAliasLease();
-        const dry_guard = plan_api.DryMakesGuard.begin();
-        defer dry_guard.end();
-        var stage = plan_api.DryStage.init(self.gpa);
-        defer stage.deinit();
-        try runDryStage(self, &stage, DrafterCtx{ .m = self, .d = drafter, .kv = kv }, struct {
-            fn run(c: DrafterCtx) !void {
-                try warmDrafterDraftsBody(c.m, c.d, c.kv);
-            }
-        }.run);
-        try runDryStage(self, &stage, DrafterCtx{ .m = self, .d = drafter, .kv = kv }, struct {
-            fn run(c: DrafterCtx) !void {
-                try warmDrafterVerifyBody(c.m, c.kv);
-            }
-        }.run);
-        return;
-    }
-    try warmDrafterBody(self, drafter, kv);
 }
 
 noinline fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
@@ -259,28 +223,6 @@ noinline fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !voi
         const logits = try self.forwardReadout(zeros[0..w], .all);
         api.free(logits);
     }
-}
-
-pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
-    if (canDryWarm(self)) {
-        if (self.plans) |p| try p.host.releaseAliasLease();
-        const dry_guard = plan_api.DryMakesGuard.begin();
-        defer dry_guard.end();
-        var stage = plan_api.DryStage.init(self.gpa);
-        defer stage.deinit();
-        try runDryStage(self, &stage, GroupsDraftCtx{ .m = self, .d = drafter, .rows = rows, .kv = kv }, struct {
-            fn run(c: GroupsDraftCtx) !void {
-                try warmJoinedGroupsDraftBody(c.m, c.d, c.rows, c.kv);
-            }
-        }.run);
-        try runDryStage(self, &stage, JoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
-            fn run(c: JoinedCtx) !void {
-                try warmJoinedGroupsExtendBody(c.m, c.rows, c.kv);
-            }
-        }.run);
-        return;
-    }
-    try warmJoinedGroupsBody(self, drafter, rows, kv);
 }
 
 noinline fn warmJoinedGroupsDraftBody(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
@@ -406,20 +348,6 @@ noinline fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.K
 fn warmJoinedGroupsBody(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     try warmJoinedGroupsDraftBody(self, drafter, rows, kv);
     try warmJoinedGroupsExtendBody(self, rows, kv);
-}
-
-pub fn warmKernels(self: *Model) !void {
-    if (canDryWarm(self)) {
-        if (self.plans) |p| try p.host.releaseAliasLease();
-        _ = try plan_api.runDryPasses(self.gpa, self, struct {
-            fn run(m: *Model) !void {
-                defer hy4_moe.dropLastMoeAcc(&m.last_moe_acc);
-                try warmKernelsBody(m);
-            }
-        }.run);
-        return;
-    }
-    try warmKernelsBody(self);
 }
 
 noinline fn warmKernelsBody(self: *Model) !void {

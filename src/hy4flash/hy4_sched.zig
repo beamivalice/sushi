@@ -10,17 +10,10 @@ const hy4_state = @import("hy4_state.zig");
 const hy4_forward = @import("hy4_forward_call.zig").fwd;
 const hy4_config = @import("hy4_config.zig");
 const sched = @import("../arch/sched_types.zig");
-const Slot = sched.SlotView;
 const group_policy = @import("../group_spec_policy.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
-// Folded from legacy `hy4_sched_zig`.
 var groups_on_for_test: bool = false;
 var group_ticks_for_test: u64 = 0;
-var groups_refused_for_test: u64 = 0;
-const CopyStreamForTest = struct { request: *hy4_model.Request, tokens: []const u32 };
-var copy_streams_for_test: ?[]const CopyStreamForTest = null;
-var last_draft_w_for_test: usize = 0;
-var draft_batch_calls_for_test: u64 = 0;
 
 pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?hy4_model.Request {
     _ = config;
@@ -92,32 +85,10 @@ const SchedSpec = struct {
     }
 
     pub fn noteGroupsRefused(widths: []const u16) void {
-        groups_refused_for_test += 1;
         if (@import("builtin").is_test) return;
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "[hy4-groups] a group tick of widths {any} has no planned root; it decodes as plain rows\n", .{widths}) catch return;
         @import("../log.zig").info("{s}", .{text});
-    }
-
-    pub fn onTestDraftBatch(draft_w: usize) void {
-        last_draft_w_for_test = draft_w;
-        draft_batch_calls_for_test += 1;
-    }
-
-    pub fn afterTestDraftBatch(batch: []const *Slot, reqs: []const *hy4_model.Request, draft_slot_idx: []const usize, blocks: []@import("hy4_dfly.zig").Drafter.Draft) void {
-        if (copy_streams_for_test) |streams| {
-            for (draft_slot_idx, 0..) |i, di| {
-                const gen = batch[i].decodeState().?;
-                const req = reqs[i];
-                for (streams) |cs| if (cs.request == req) {
-                    const at = gen.generated_ids.items.len;
-                    for (1..blocks[di].ids.len) |j| {
-                        if (at + j < cs.tokens.len) blocks[di].ids[j] = cs.tokens[at + j];
-                    }
-                    break;
-                };
-            }
-        }
     }
 
     pub const extendRows = hy4_joined.extendRows;

@@ -40,9 +40,11 @@ pub fn applies(s: api.Stream, x: Arr, y: ?Arr, w: Arr) bool {
 /// `applies` for `rowsTimes`: `z` too has `x`'s shape.
 pub fn appliesTimes(s: api.Stream, x: Arr, y: ?Arr, z: ?Arr, w: Arr) bool {
     if (!api.streamIsGpu(s) or !floatRows(x)) return false;
-    const d = api.getShape(x)[1];
-    if (y) |b| if (!floatRows(b) or api.getShape(b)[1] != d or (api.getShape(b)[0] != 1 and api.getShape(b)[0] != api.getShape(x)[0])) return false;
-    if (z) |b| if (!floatRows(b) or !std.mem.eql(c_int, api.getShape(b), api.getShape(x))) return false;
+    const xs = api.getShape(x);
+    const d = xs[1];
+    if (xs[0] <= 0) return false;
+    if (y) |b| if (!floatRows(b) or api.getShape(b)[1] != d or (api.getShape(b)[0] != 1 and api.getShape(b)[0] != xs[0])) return false;
+    if (z) |b| if (!floatRows(b) or !std.mem.eql(c_int, api.getShape(b), xs)) return false;
     const wd = api.dtype(w);
     return d > 0 and d <= max_cols and api.getShape(w).len == 1 and api.getShape(w)[0] == d and (wd == .bfloat16 or wd == .float32);
 }
@@ -94,7 +96,7 @@ pub fn expandApplies(s: api.Stream, x: Arr, y: ?Arr, w: Arr, h: Arr, post: Arr) 
     const hs = api.getShape(h);
     const ps = api.getShape(post);
     return applies(s, x, y, w) and hs.len == 3 and ps.len == 2 and hs[0] == api.getShape(x)[0] and hs[2] == api.getShape(x)[1] and
-        ps[0] == hs[0] and ps[1] == hs[1] and hs[1] <= 8 and api.dtype(h) == .float32 and api.dtype(post) == .float32;
+        ps[0] == hs[0] and ps[1] == hs[1] and hs[1] > 0 and hs[1] <= 8 and api.dtype(h) == .float32 and api.dtype(post) == .float32;
 }
 
 const Expand = struct { h: Arr, post: Arr };
@@ -144,7 +146,7 @@ pub fn expandInnerApplies(s: api.Stream, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr,
     if (!api.streamIsGpu(s)) return false;
     const hs = api.getShape(h);
     const ps = api.getShape(post);
-    if (hs.len != 3 or ps.len != 2 or hs[1] > 8) return false;
+    if (hs.len != 3 or ps.len != 2 or hs[0] <= 0 or hs[1] <= 0 or hs[1] > 8) return false;
     const d = hs[2];
     const rsh = [_]c_int{ hs[0], d };
     const wd = api.dtype(w);

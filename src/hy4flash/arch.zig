@@ -3,7 +3,6 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
-const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
 const config_file = @import("hy4_config.zig");
@@ -460,7 +459,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
     .max = 1.00,
 };
 
-pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
+pub fn expertStream(config: *const Config) arch_config.ExpertStreamTraits {
     const stq = config.expert_layout == .trellis_k4;
     return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq };
 }
