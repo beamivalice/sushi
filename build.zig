@@ -124,6 +124,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .strip = strip,
         .folders = folders,
+        .archs = archs,
         .build_bento = bento_has_folders,
         .webui_mod = webui_mod,
         .stb_mod = stb_mod,
@@ -165,7 +166,6 @@ pub fn build(b: *std.Build) void {
     };
 
     const metallib_resolve_obj: ?*std.Build.Step.Compile = if (units) blk: {
-        const mr_opts_mod = if (archs.len == 0 or no_metallib) shared_units.?.unit_opts_mod else build_options_mod;
         const mr_mod = b.createModule(.{
             .root_source_file = b.path("src/metallib_resolve_unit.zig"),
             .target = target,
@@ -173,7 +173,7 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "build_options", .module = mr_opts_mod },
+                .{ .name = "build_options", .module = shared_units.?.unit_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_trellis_sources", .module = trellis_sources_mod },
             },
@@ -1078,8 +1078,8 @@ pub fn build(b: *std.Build) void {
         .folders = folders,
         .build_bento = bento_has_folders,
         .macos_sdk = macos_sdk,
-        .reuse_units = if (units and optimize == .debug and !strip) shared_units else null,
-        .reuse_metallib_resolve = if (units and optimize == .debug and !strip) metallib_resolve_obj else null,
+        .reuse_units = if (units and optimize == .debug and !strip and archs.len == 0) shared_units else null,
+        .reuse_metallib_resolve = if (units and optimize == .debug and !strip and archs.len == 0) metallib_resolve_obj else null,
     });
 }
 
@@ -1159,6 +1159,7 @@ const SharedUnitsCfg = struct {
     optimize: std.builtin.OptimizeMode,
     strip: bool,
     folders: []const []const u8,
+    archs: []const []const u8 = &.{},
     build_bento: bool,
     webui_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
@@ -1170,10 +1171,12 @@ const SharedUnitsCfg = struct {
     macos_sdk: ?[]const u8,
 };
 
-/// Minimal, arch-free/tool-free `build_options` for shared `.o` compilation units
-/// (`host.o`, `cooler.o`, `trellis.o`, per-arch `.o`, `bento.o`).
-fn createUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
+/// Minimal, tool-free `build_options` for shared `.o` compilation units
+/// (`host.o`, `cooler.o`, `trellis.o`, per-arch `.o`, `bento.o`). Carries `archs` so
+/// `arch/meta.zig` and `shared_cell` layout hashes match the linking root under `-Darchs=<subset>`.
+fn createUnitBuildOptions(b: *std.Build, archs: []const []const u8, strip: bool) *std.Build.Module {
     const opts = b.addOptions();
+    opts.addOption([]const []const u8, "archs", archs);
     opts.addOption(bool, "host_tier", false);
     opts.addOption(bool, "metallib_codegen", false);
     opts.addOption(bool, "include_test_kernels", false);
@@ -1216,7 +1219,7 @@ fn addArchUnit(
 /// shares the exact `.o` objects across `sushi`, `bento`, `libsushi_engine.dylib`, `sushi-ubench`,
 /// and GPU test binaries. None attaches C/ObjC sources (linked once via `native_shims`).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
-    const unit_opts_mod = createUnitBuildOptions(b, cfg.strip);
+    const unit_opts_mod = createUnitBuildOptions(b, cfg.archs, cfg.strip);
 
     const shared_cells_mod = b.createModule(.{
         .root_source_file = b.path("src/shared_cells_unit.zig"),
@@ -1498,47 +1501,47 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     _ = addTrellisClientModule(b, expert_io_tp_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp", .root_module = expert_io_tp_unit_mod });
 
-    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4"))
+    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(cfg.archs, "qwen4"))
         addArchUnit(b, "qwen4", "src/qwen4_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4"))
+    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(cfg.archs, "qwen4"))
         addArchUnit(b, "qwen4_forward", "src/qwen4_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const qwen4_attn_obj = if (hasFolder(cfg.folders, "qwen4"))
+    const qwen4_attn_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(cfg.archs, "qwen4"))
         addArchUnit(b, "qwen4_attn", "src/qwen4_attn_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41"))
+    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(cfg.archs, "dsv41"))
         addArchUnit(b, "dsv41", "src/dsv41_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41"))
+    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(cfg.archs, "dsv41"))
         addArchUnit(b, "dsv41_forward", "src/dsv41_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const dsv41_kld_aux_obj = if (hasFolder(cfg.folders, "dsv41"))
+    const dsv41_kld_aux_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(cfg.archs, "dsv41"))
         addArchUnit(b, "dsv41_kld_aux", "src/dsv41_kld_aux_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5"))
+    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(cfg.archs, "mistral5"))
         addArchUnit(b, "mistral5", "src/mistral5_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const mistral5_forward_obj = if (hasFolder(cfg.folders, "mistral5"))
+    const mistral5_forward_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(cfg.archs, "mistral5"))
         addArchUnit(b, "mistral5_forward", "src/mistral5_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash"))
+    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
         addArchUnit(b, "hy4flash", "src/hy4flash_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash"))
+    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
         addArchUnit(b, "hy4flash_forward", "src/hy4flash_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const hy4flash_aux_obj = if (hasFolder(cfg.folders, "hy4flash"))
+    const hy4flash_aux_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
         addArchUnit(b, "hy4flash_aux", "src/hy4flash_aux_unit.zig", unit_opts_mod, cfg)
     else
         null;
@@ -1551,7 +1554,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         bento_dsv41: ?*std.Build.Step.Compile,
         bento_mistral5: ?*std.Build.Step.Compile,
         bento_hy4: ?*std.Build.Step.Compile,
-    } = if (cfg.build_bento) blk: {
+    } = if (cfg.build_bento and bentoArchsSelected(cfg.archs)) blk: {
         const makeBentoObj = struct {
             fn f(
                 bld: *std.Build,
@@ -1600,11 +1603,11 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .bento_codecs = makeBentoObj(b, "bento_codecs", "src/bento/codecs_unit.zig", "src/bento_unit_host_core.zig", unit_opts_mod, cfg),
             .bento_qwen4 = makeBentoObj(b, "bento_qwen4", "src/bento/arch_qwen4_unit.zig", "src/bento_unit_host_qwen4.zig", unit_opts_mod, cfg),
             .bento_dsv41 = makeBentoObj(b, "bento_dsv41", "src/bento/arch_dsv41_unit.zig", "src/bento_unit_host_dsv41.zig", unit_opts_mod, cfg),
-            .bento_mistral5 = if (hasFolder(cfg.folders, "mistral5"))
+            .bento_mistral5 = if (hasFolder(cfg.folders, "mistral5") and archSelected(cfg.archs, "mistral5"))
                 makeBentoObj(b, "bento_mistral5", "src/bento/arch_mistral5_unit.zig", "src/bento_unit_host_mistral5.zig", unit_opts_mod, cfg)
             else
                 null,
-            .bento_hy4 = if (hasFolder(cfg.folders, "hy4flash"))
+            .bento_hy4 = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
                 makeBentoObj(b, "bento_hy4", "src/bento/arch_hy4_unit.zig", "src/bento_unit_host_hy4.zig", unit_opts_mod, cfg)
             else
                 null,
@@ -1695,8 +1698,9 @@ const TestSharedUnits = struct {
     metallib_resolve: *std.Build.Step.Compile,
 };
 
-fn createTestUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
+fn createTestUnitBuildOptions(b: *std.Build, archs: []const []const u8, strip: bool) *std.Build.Module {
     const opts = b.addOptions();
+    opts.addOption([]const []const u8, "archs", archs);
     opts.addOption(bool, "host_tier", false);
     opts.addOption(bool, "metallib_codegen", false);
     opts.addOption(bool, "include_test_kernels", true);
@@ -1711,7 +1715,7 @@ fn createTestUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
 /// CPU cores and shares those exact `.o` objects across all test binaries (keeping inline-tested
 /// domains local per binary).
 fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const u8) TestSharedUnits {
-    const unit_opts_mod = createTestUnitBuildOptions(b, cfg.strip);
+    const unit_opts_mod = createTestUnitBuildOptions(b, archs, cfg.strip);
 
     const shared_cells_mod = b.createModule(.{
         .root_source_file = b.path("src/shared_cells_unit.zig"),
@@ -1977,7 +1981,9 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     _ = addTrellisClientModule(b, server_api_admin_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin_test", .root_module = server_api_admin_unit_mod });
 
-    const bento_codecs_obj: ?*std.Build.Step.Compile = if (cfg.build_bento) blk: {
+    // `bento_codecs_test.o` has zero arch dependencies, so build it unconditionally even when
+    // `src/qwen4/` or `src/dsv41/` is dropped (`cfg.build_bento == false`).
+    const bento_codecs_obj: ?*std.Build.Step.Compile = blk: {
         const h_mod = b.createModule(.{
             .root_source_file = b.path("src/bento_unit_host_core.zig"),
             .target = cfg.target,
@@ -2009,62 +2015,53 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
             },
         });
         break :blk b.addObject(.{ .name = "bento_codecs_test", .root_module = m });
-    } else null;
+    };
 
-    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4"))
+    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(archs, "qwen4"))
         addArchUnit(b, "qwen4_test", "src/qwen4_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4"))
+    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(archs, "qwen4"))
         addArchUnit(b, "qwen4_forward_test", "src/qwen4_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const qwen4_attn_obj = if (hasFolder(cfg.folders, "qwen4"))
+    const qwen4_attn_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(archs, "qwen4"))
         addArchUnit(b, "qwen4_attn_test", "src/qwen4_attn_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41"))
+    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(archs, "dsv41"))
         addArchUnit(b, "dsv41_test", "src/dsv41_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41"))
+    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(archs, "dsv41"))
         addArchUnit(b, "dsv41_forward_test", "src/dsv41_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const dsv41_kld_aux_obj = if (hasFolder(cfg.folders, "dsv41"))
+    const dsv41_kld_aux_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(archs, "dsv41"))
         addArchUnit(b, "dsv41_kld_aux_test", "src/dsv41_kld_aux_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5"))
+    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(archs, "mistral5"))
         addArchUnit(b, "mistral5_test", "src/mistral5_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const mistral5_forward_obj = if (hasFolder(cfg.folders, "mistral5"))
+    const mistral5_forward_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(archs, "mistral5"))
         addArchUnit(b, "mistral5_forward_test", "src/mistral5_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash"))
+    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(archs, "hy4flash"))
         addArchUnit(b, "hy4flash_test", "src/hy4flash_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash"))
+    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(archs, "hy4flash"))
         addArchUnit(b, "hy4flash_forward_test", "src/hy4flash_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
-    const hy4flash_aux_obj = if (hasFolder(cfg.folders, "hy4flash"))
+    const hy4flash_aux_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(archs, "hy4flash"))
         addArchUnit(b, "hy4flash_aux_test", "src/hy4flash_aux_unit.zig", unit_opts_mod, cfg)
     else
         null;
 
-    const mr_test_opts = b.addOptions();
-    mr_test_opts.addOption([]const []const u8, "archs", archs);
-    mr_test_opts.addOption(bool, "host_tier", false);
-    mr_test_opts.addOption(bool, "metallib_codegen", false);
-    mr_test_opts.addOption(bool, "include_test_kernels", true);
-    mr_test_opts.addOption(bool, "test_seams", true);
-    mr_test_opts.addOption(bool, "units", true);
-    const mr_test_opts_mod = mr_test_opts.createModule();
-    mr_test_opts_mod.strip = cfg.strip;
     const mr_test_mod = b.createModule(.{
         .root_source_file = b.path("src/metallib_resolve_unit.zig"),
         .target = cfg.target,
@@ -2072,7 +2069,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .strip = cfg.strip,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "build_options", .module = mr_test_opts_mod },
+            .{ .name = "build_options", .module = unit_opts_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_sources", .module = trellis_unit_sources },
         },
@@ -2238,6 +2235,10 @@ fn hasFolder(folders: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+fn archSelected(archs: []const []const u8, name: []const u8) bool {
+    return archs.len == 0 or hasFolder(archs, name);
+}
+
 fn bentoArchsSelected(archs: []const []const u8) bool {
     if (archs.len == 0) return true;
     for ([_][]const u8{ "qwen4", "dsv41" }) |req| {
@@ -2270,9 +2271,10 @@ fn addBento(
     macos_sdk_frameworks: ?[]const u8,
 ) BentoBuild {
     if (shared_units) |su| {
-        const link_bento_mistral5 = su.bento_mistral5 != null and (archs.len == 0 or hasFolder(archs, "mistral5"));
-        const link_bento_hy4 = su.bento_hy4 != null and (archs.len == 0 or hasFolder(archs, "hy4flash"));
+        const link_bento_mistral5 = su.bento_mistral5 != null and archSelected(archs, "mistral5");
+        const link_bento_hy4 = su.bento_hy4 != null and archSelected(archs, "hy4flash");
         const bento_link_opts = b.addOptions();
+        bento_link_opts.addOption([]const []const u8, "archs", archs);
         bento_link_opts.addOption(bool, "host_tier", false);
         bento_link_opts.addOption(bool, "metallib_codegen", false);
         bento_link_opts.addOption(bool, "include_test_kernels", false);
@@ -2444,6 +2446,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .optimize = dbg_opt,
             .strip = dbg_strip,
             .folders = cfg.folders,
+            .archs = &.{},
             .build_bento = cfg.build_bento,
             .webui_mod = dbg_webui,
             .stb_mod = dbg_stb,
@@ -2536,6 +2539,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .optimize = dbg_opt,
             .strip = dbg_strip,
             .folders = cfg.folders,
+            .archs = &.{},
             .build_bento = cfg.build_bento,
             .webui_mod = dbg_webui,
             .stb_mod = dbg_stb,
@@ -2908,7 +2912,7 @@ fn makeTestModule(
         o.addOption(bool, "unit_local_media", local.media);
         o.addOption(bool, "unit_local_kv_cache_io", local.kv_cache_io);
         o.addOption(bool, "unit_local_expert_io_tp", local.expert_io_tp);
-        o.addOption(bool, "unit_local_bento_codecs", local.bento_codecs);
+        o.addOption(bool, "unit_local_bento_codecs", local.bento_codecs or env.test_shared_units.?.bento_codecs == null);
         o.addOption(bool, "unit_local_scheduler", local.scheduler);
         o.addOption(bool, "unit_local_model_load_billing", local.model_load_billing);
         o.addOption(bool, "unit_local_trunk_kld", local.trunk_kld);
