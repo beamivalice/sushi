@@ -1096,6 +1096,9 @@ pub const Shared = struct {
     visit: usize = 0,
     loop_window: u32 = 0,
     topk_windowed: []bool = &.{},
+    verify_mask_remap: A = none,
+    verify_mask_rows: usize = 0,
+    verify_mask_exact: usize = 0,
 
     pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
         try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
@@ -1211,6 +1214,7 @@ pub const Shared = struct {
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
         freeHandle(&self.bos.mask);
+        freeHandle(&self.verify_mask_remap);
         if (self.spec) |*u| u.deinit();
         for (self.index_arrays[0..self.index_len]) |a| _ = mlx.mlx_array_free(a);
         for (self.topk) |a| if (a.ctx != null) {
@@ -1467,6 +1471,9 @@ pub const MoeCtx = struct {
     profile: ?*Profile,
     loop_meta: ?loop_mod.Meta = null,
     loop_depth: usize = 1,
+    /// When `1 <= verify_mask_exact_rows < rows`, MoE routing copies row `verify_mask_exact_rows - 1`'s
+    /// expert picks onto tail rows `verify_mask_exact_rows..rows-1` (0 = disabled).
+    verify_mask_exact_rows: usize = 0,
 
     pub fn scope(self: MoeCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -2153,6 +2160,8 @@ pub const Model = struct {
     greedy_head: bool = false,
     use_suppress: bool = false,
     want_logprobs: bool = false,
+    /// Active verify-pass MoE routing mask boundary (`1 <= exact < rows`; 0 = disabled).
+    verify_mask_exact_rows: usize = 0,
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
     full_markov_head: ?A = null,
@@ -2343,6 +2352,7 @@ pub const Model = struct {
             .profile = self.profile,
             .loop_meta = if (self.loop) |lp| lp.meta else null,
             .loop_depth = if (self.loop) |lp| lp.depth else 1,
+            .verify_mask_exact_rows = self.verify_mask_exact_rows,
         };
     }
 

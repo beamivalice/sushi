@@ -76,6 +76,26 @@ pub const Hooks = struct {
         if (dsv41_state.stqExpertsOf(xfm)) |stq| return @min(rows, @import("dsv41_forward_call.zig").stqStreamEndVerifyRows(stq));
         return rows;
     }
+
+    /// Opt-in cumulative survival cutoff (`SUSHI_DSV41_SURV_CUTOFF`, default `0.0` = disabled).
+    pub fn survCutoff() f32 {
+        return dsv41_config.survCutoff();
+    }
+
+    /// Opt-in in-graph MoE routing mask cutoff (`SUSHI_DSV41_VERIFY_MASK_TAU`, default `0.0` = disabled).
+    pub fn verifyMaskTau() f32 {
+        return dsv41_config.verifyMaskTau();
+    }
+
+    /// Arms in-graph MoE routing masking for the upcoming verify pass (`1 <= exact_rows < rows`; works on TP1 and TP2).
+    pub fn beginVerifyMask(xfm: *Trunk, exact_rows: usize) void {
+        if (dsv41_state.modelOf(xfm)) |m| m.verify_mask_exact_rows = exact_rows;
+    }
+
+    /// Disarms in-graph MoE routing masking after the verify pass completes or fails.
+    pub fn endVerifyMask(xfm: *Trunk) void {
+        if (dsv41_state.modelOf(xfm)) |m| m.verify_mask_exact_rows = 0;
+    }
 };
 
 const R = drafter_round.Rounds(Hooks);

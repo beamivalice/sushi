@@ -222,6 +222,7 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
         ced_stride,
         logits_dt_code,
         composed_on,
+        @intFromBool(config_file.verifyMaskTau() > 0.0),
     };
     for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
 }
@@ -372,6 +373,7 @@ pub fn archWarmMarker(
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     if (m.cfg.non_bos_mask.has_any) d.addInt("non bos guard", 1);
+    if (config_file.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
     d.addInt("lent routes", @intFromBool(if (stq) |st| @import("dsv41_forward_call.zig").stqStreamHasBorrow(st) else false));
     const dsv41_kernels = @import("dsv41_forward_call.zig");
     if (m.fused) d.add("hc expand", @tagName(dsv41_kernels.hcExpandMode()));
@@ -653,6 +655,18 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     var m_guard = m;
     m_guard.cfg.non_bos_mask = config_file.NonBosMask.builtin1214();
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_guard, null, null, 2048)));
+    {
+        const prev_tau = config_file.verifyMaskTauForTestPtr().*;
+        defer config_file.verifyMaskTauForTestPtr().* = prev_tau;
+        config_file.verifyMaskTauForTestPtr().* = 0.0;
+        const mk_vm_off = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        config_file.verifyMaskTauForTestPtr().* = 0.12;
+        const mk_vm_on1 = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        config_file.verifyMaskTauForTestPtr().* = 0.25;
+        const mk_vm_on2 = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        try std.testing.expect(!std.mem.eql(u8, &mk_vm_off, &mk_vm_on1));
+        try std.testing.expectEqualSlices(u8, &mk_vm_on1, &mk_vm_on2);
+    }
     {
         const dsv41_kernels = @import("dsv41_forward_call.zig");
         const attn_override = dsv41_kernels.attnSmatOverridePtr();
