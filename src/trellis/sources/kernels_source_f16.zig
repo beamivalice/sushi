@@ -260,7 +260,7 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
     \\if (n == 0u || n > uint(WIN)) return;
-    \\const uint col0 = uint(threadgroup_position_in_grid.x) * 128u + sg * 32u;
+    \\const uint col0 = uint(threadgroup_position_in_grid.x) * 64u + sg * 16u;
     \\const ushort qid = lane >> 2;
     \\const ushort fm = (qid & 4) + ((lane >> 1) & 3);
     \\const ushort fn = (qid & 2) * 2 + (lane & 1) * 2;
@@ -270,38 +270,35 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\  const uint fn_off = uint(fn) * uint(IDIM); \
     \\  const uint r0_last = min(((MB_R) - 1u) * 8u + uint(fn), nlive - 1u) * uint(IDIM); \
     \\  const uint r1_last = min(((MB_R) - 1u) * 8u + uint(fn) + 1u, nlive - 1u) * uint(IDIM); \
-    \\  simdgroup_matrix<float, 8, 8> acc[4][(MB_R)]; \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\  simdgroup_matrix<float, 8, 8> acc[2][(MB_R)]; \
+    \\  SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     \\  } \
     \\  for (uint tk = 0u; tk < IT; tk++) { \
+    \\    const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W; \
+    \\    simdgroup_matrix<half, 8, 8> a[2][2]; \
+    \\    { \
+    \\      half2 p[4]; \
+    \\      smat_group<N>(words, g, p); \
+    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
+    \\        a[j >> 1u][j & 1u].thread_elements()[0] = p[j].x; \
+    \\        a[j >> 1u][j & 1u].thread_elements()[1] = p[j].y; \
+    \\      } \
+    \\    } \
     \\    const device half *xb = xrun + tk * TILE; \
-    \\    simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
     \\      const uint r0 = (mb + 1u < (MB_R)) ? (fn_off + (mb * 8u) * uint(IDIM)) : r0_last; \
     \\      const uint r1 = (mb + 1u < (MB_R)) ? (r0 + uint(IDIM)) : r1_last; \
-    \\      b[0][mb].thread_elements()[0] = xb[r0]; \
-    \\      b[0][mb].thread_elements()[1] = xb[r1]; \
-    \\      b[1][mb].thread_elements()[0] = xb[r0 + 8u]; \
-    \\      b[1][mb].thread_elements()[1] = xb[r1 + 8u]; \
-    \\    } \
-    \\    const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W; \
-    \\    simdgroup_matrix<half, 8, 8> a[4][2]; \
-    \\    SMAT_UNROLL for (uint t = 0u; t < 2u; t++) { \
-    \\      half2 p[4]; \
-    \\      smat_group<N>(words + t * PACKED_W, g, p); \
-    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
-    \\        a[2u * t + (j >> 1u)][j & 1u].thread_elements()[0] = p[j].x; \
-    \\        a[2u * t + (j >> 1u)][j & 1u].thread_elements()[1] = p[j].y; \
-    \\      } \
-    \\    } \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\      SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
-    \\        SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][kb], b[kb][mb], acc[nb][mb]); \
-    \\      } \
+    \\      simdgroup_matrix<half, 8, 8> b0, b1; \
+    \\      b0.thread_elements()[0] = xb[r0]; \
+    \\      b0.thread_elements()[1] = xb[r1]; \
+    \\      b1.thread_elements()[0] = xb[r0 + 8u]; \
+    \\      b1.thread_elements()[1] = xb[r1 + 8u]; \
+    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][0], b0, acc[nb][mb]); \
+    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][1], b1, acc[nb][mb]); \
     \\    } \
     \\  } \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\  SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
     \\    const size_t oc = (size_t)(col0 + nb * 8u + uint(fm)); \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
     \\      const uint m = mb * 8u + uint(fn); \
@@ -1168,7 +1165,7 @@ pub fn foldResidentGemm(comptime source: []const u8, comptime pair_major: bool) 
 }
 
 pub const GEMM_SIMDMAT_TM_SOURCE: [:0]const u8 = metalReplaceFound(
-    metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
+    metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (size_t)(col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W + (size_t)((col0 / TILE) & 1u) * PACKED_W;"),
     "tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;",
     "tiles + (size_t)tk * 2u * (size_t)PACKED_W;",
 );

@@ -1969,11 +1969,12 @@ fn gemmSortedInto(
         mlx.dropLatchedErrorUnless(had_error);
     }
     // x feeds `simdgroup_matrix<half>` as stored, so only f16 activations take the matrix body.
-    if ((gemm_simdmat_force orelse true) and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
+    if ((gemm_simdmat_force orelse true) and @rem(out_dim, 64) == 0 and mlx.mlx_array_dtype(x) == .float16) {
         const smat_win = simdmatWindowRows(n, win);
         const smat_key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = smat_win, .n = rate.n };
         const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, smat_key);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, tab.nwin, 1));
+        const gx = std.math.mul(c_int, @divExact(out_dim, 64), 128) catch return error.BadTrellisShape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, tab.nwin, 1));
         const out = try applySortedGemm(s, try getGemmSimdmatKernel(dec, order), cfg, x, trellis, eids, tab, into);
         if (!gemm_simdmat_engaged) {
             gemm_simdmat_engaged = true;

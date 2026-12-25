@@ -821,7 +821,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
 
             // 1. smat_group_fc (sushi_trellis_k4_gemm_simdmat): folded MMA + trellis_out matches decodeTile bit-for-bit.
             {
-                var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+                var cfg: kernel_mod.Config = .{ .grid = .{ 256, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 16, 128 }, .float16);
                 try cfg.addTemplate("NHW", .{ .int = n_c });
                 try cfg.addTemplate("IDIM", .{ .int = 16 });
