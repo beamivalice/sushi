@@ -454,11 +454,11 @@ const FinishKey = struct { dim: c_int, topk: c_int, out_dt: mlx.mlx_dtype };
 
 var finish_cfgs: kernel_src.CfgCache(FinishKey, 8) = .{};
 
-var gemm_sorted_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_sorted_cfgs: kernel_src.CfgCache(GemmSortedKey, 64) = .{};
 
-var gemm_simdmat_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_simdmat_cfgs: kernel_src.CfgCache(GemmSortedKey, 64) = .{};
 
-var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 64) = .{};
 
 const GemmNaxI8Key = struct { in_dim: c_int, out_dim: c_int, rows: c_int, win: c_int, n: u32, inv_sw_h_bits: u16 };
 
@@ -985,7 +985,15 @@ fn getGemmSimdmatKernel(dec: exl3.Decode, order: TileOrder) !mlx.mlx_fast_metal_
     };
 }
 
-fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 8), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
+/// Maps a sorted-GEMM window limit and row count to the tightest precompiled
+/// `k4_gemm_simdmat` / `_tm` `WIN` variant (`16` or `32` in `metallib_trellis_moe.zig`).
+/// `GEMM_SIMDMAT_SOURCE` drops any window with `wnlive > WIN` and caps its switch at 32 rows,
+/// so `16` is safe iff `win <= 16` or `n <= 16` (cutting EstRegs ~325->~281 and O2 stack 432B->168B).
+pub fn simdmatWindowRows(n: c_int, win: c_int) c_int {
+    return if (win <= 16 or n <= 16) 16 else 32;
+}
+
+fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 64), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
     if (cache.get(key)) |c| return c;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -1962,7 +1970,9 @@ fn gemmSortedInto(
     }
     // x feeds `simdgroup_matrix<half>` as stored, so only f16 activations take the matrix body.
     if ((gemm_simdmat_force orelse true) and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
-        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, key);
+        const smat_win = simdmatWindowRows(n, win);
+        const smat_key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = smat_win, .n = rate.n };
+        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, smat_key);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, tab.nwin, 1));
         const out = try applySortedGemm(s, try getGemmSimdmatKernel(dec, order), cfg, x, trellis, eids, tab, into);
         if (!gemm_simdmat_engaged) {

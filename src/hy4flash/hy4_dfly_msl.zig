@@ -253,19 +253,44 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
 const ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\threadgroup float values[4];
     \\threadgroup uint indices[4];
+    \\const uint tid = thread_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint b = threadgroup_position_in_grid.y;
     \\const uint part = threadgroup_position_in_grid.x;
     \\const uint parts = threadgroups_per_grid.x;
-    \\const size_t row = size_t(b) * uint(V);
+    \\const uint vlen = uint(V);
+    \\const size_t row = size_t(b) * size_t(vlen);
+    \\const device uint8_t* brow = base + row * size_t(TL_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\const device uint8_t* drow = delta + row * size_t(TW_DT == SUSHI_DT_F32 ? 4u : 2u);
     \\float bv = -INFINITY;
     \\uint bi = 0xFFFFFFFFu;
-    \\for (uint i = part * 128u + thread_index_in_threadgroup; i < uint(V); i += parts * 128u) {
-    \\  const float v = dfly21_ld(base, row + i, TL_DT) + dfly21_ld(delta, row + i, TW_DT);
-    \\  if (dfly21_better(v, i, bv, bi)) {
-    \\    bv = v;
-    \\    bi = i;
+    \\if (((reinterpret_cast<size_t>(brow) & 7u) == 0u) && ((reinterpret_cast<size_t>(drow) & 7u) == 0u) &&
+    \\    ((TL_DT != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(brow) & 15u) == 0u)) &&
+    \\    ((TW_DT != SUSHI_DT_F32) || ((reinterpret_cast<size_t>(drow) & 15u) == 0u))) {
+    \\  const uint v4 = vlen & ~3u;
+    \\  const uint stride4 = parts * 512u;
+    \\  for (uint i = (part * 128u + tid) * 4u; i < v4; i += stride4) {
+    \\    const float4 sv = dfly21_ld4(brow, i, TL_DT) + dfly21_ld4(drow, i, TW_DT);
+    \\    if (dfly21_better(sv.x, i + 0u, bv, bi)) { bv = sv.x; bi = i + 0u; }
+    \\    if (dfly21_better(sv.y, i + 1u, bv, bi)) { bv = sv.y; bi = i + 1u; }
+    \\    if (dfly21_better(sv.z, i + 2u, bv, bi)) { bv = sv.z; bi = i + 2u; }
+    \\    if (dfly21_better(sv.w, i + 3u, bv, bi)) { bv = sv.w; bi = i + 3u; }
+    \\  }
+    \\  for (uint i = v4 + part * 128u + tid; i < vlen; i += parts * 128u) {
+    \\    const float v = dfly21_ld(brow, i, TL_DT) + dfly21_ld(drow, i, TW_DT);
+    \\    if (dfly21_better(v, i, bv, bi)) {
+    \\      bv = v;
+    \\      bi = i;
+    \\    }
+    \\  }
+    \\} else {
+    \\  for (uint i = part * 128u + tid; i < vlen; i += parts * 128u) {
+    \\    const float v = dfly21_ld(brow, i, TL_DT) + dfly21_ld(drow, i, TW_DT);
+    \\    if (dfly21_better(v, i, bv, bi)) {
+    \\      bv = v;
+    \\      bi = i;
+    \\    }
     \\  }
     \\}
     \\const float mx = metal::simd_max(bv);
@@ -431,36 +456,39 @@ const key_slots = blk: {
 };
 
 const SHORT_KEYS: [:0]const u8 =
-    \\const uint x = thread_position_in_grid.x, row = thread_position_in_grid.y, b = thread_position_in_grid.z;
+    \\const uint x = thread_position_in_grid.x, row0 = threadgroup_position_in_grid.y * 4u, b = thread_position_in_grid.z;
     \\const uint t = uint(meta[0]), width = uint(meta[1]), prefix = uint(meta[4 + b]);
-    \\const uint dst = b * width + row;
-    \\float4 v = 0.0f;
-    \\float r = 0.0f;
-    \\if (row < prefix) {
-    \\  const device uchar* codes = c0;
-    \\  const device half* scales = s0;
-    \\  const device bfloat* ropes = r0;
-    \\  switch (b) {
-    \\    case 1: codes = c1; scales = s1; ropes = r1; break;
-    \\    case 2: codes = c2; scales = s2; ropes = r2; break;
-    \\    case 3: codes = c3; scales = s3; ropes = r3; break;
-    \\    case 4: codes = c4; scales = s4; ropes = r4; break;
-    \\    case 5: codes = c5; scales = s5; ropes = r5; break;
-    \\    case 6: codes = c6; scales = s6; ropes = r6; break;
-    \\    case 7: codes = c7; scales = s7; ropes = r7; break;
-    \\  }
-    \\  const uint offset = uint(meta[12 + b]);
-    \\  const uint src = offset ? picks[offset - 1 + row] : row;
-    \\  const char4 q = reinterpret_cast<const device char4*>(codes)[src * 128 + x];
-    \\  v = float4(q) * float(scales[src * 32 + x / 4]);
-    \\  if (x < 64) r = float(ropes[src * 64 + x]);
-    \\} else if (row < prefix + t) {
-    \\  const uint src = b * t + row - prefix;
-    \\  v = reinterpret_cast<const device float4*>(fresh)[src * 128 + x];
-    \\  if (x < 64) r = float(rot[src * 64 + x]);
+    \\const uint offset = uint(meta[12 + b]);
+    \\const device uchar* codes = c0;
+    \\const device half* scales = s0;
+    \\const device bfloat* ropes = r0;
+    \\switch (b) {
+    \\  case 1: codes = c1; scales = s1; ropes = r1; break;
+    \\  case 2: codes = c2; scales = s2; ropes = r2; break;
+    \\  case 3: codes = c3; scales = s3; ropes = r3; break;
+    \\  case 4: codes = c4; scales = s4; ropes = r4; break;
+    \\  case 5: codes = c5; scales = s5; ropes = r5; break;
+    \\  case 6: codes = c6; scales = s6; ropes = r6; break;
+    \\  case 7: codes = c7; scales = s7; ropes = r7; break;
     \\}
-    \\reinterpret_cast<device float4*>(kc)[dst * 128 + x] = v;
-    \\if (x < 64) kr[dst * 64 + x] = r;
+    \\const uint row_end = metal::min(row0 + 4u, width);
+    \\for (uint row = row0; row < row_end; ++row) {
+    \\  const uint dst = b * width + row;
+    \\  float4 v = 0.0f;
+    \\  float r = 0.0f;
+    \\  if (row < prefix) {
+    \\    const uint src = offset ? picks[offset - 1 + row] : row;
+    \\    const char4 q = reinterpret_cast<const device char4*>(codes)[src * 128 + x];
+    \\    v = float4(q) * float(scales[src * 32 + x / 4]);
+    \\    if (x < 64) r = float(ropes[src * 64 + x]);
+    \\  } else if (row < prefix + t) {
+    \\    const uint src = b * t + row - prefix;
+    \\    v = reinterpret_cast<const device float4*>(fresh)[src * 128 + x];
+    \\    if (x < 64) r = float(rot[src * 64 + x]);
+    \\  }
+    \\  reinterpret_cast<device float4*>(kc)[dst * 128 + x] = v;
+    \\  if (x < 64) kr[dst * 64 + x] = r;
+    \\}
 ;
 
 // Match sink_softmax_mask's four adjacent columns per lane and two-stage SIMD reductions.
@@ -475,44 +503,72 @@ const SHORT_PROBS: [:0]const u8 =
     \\const uint last = prefix + query % t;
     \\const uint half_stride = t * 32 * width;
     \\const uint base = gid * width + b * half_stride;
-    \\float v[4];
-    \\float mx = -metal::numeric_limits<float>::max();
-    \\#pragma clang loop unroll(full)
-    \\for (uint i = 0; i < 4; ++i) {
-    \\  const uint col = lid * 4 + i, idx = gid * width + col;
-    \\  if (col <= last && (col >= prefix || !offset || keep[offset - 1 + col])) {
-    \\    const float score = width < 256 ? parts[base + col] + parts[base + half_stride + col] : parts[idx];
-    \\    v[i] = (score + rope[idx]) * 0.0625f;
-    \\  } else {
-    \\    v[i] = col == end ? float(sinks[gid % 32]) : -INFINITY;
-    \\  }
-    \\  mx = mx < v[i] ? v[i] : mx;
+    \\const uint col0 = lid * 4u;
+    \\const float sink_val = float(sinks[gid % 32]);
+    \\float v0, v1, v2, v3;
+    \\const bool vec_in = (width >= 256u) && ((width & 3u) == 0u) && (col0 + 3u <= last);
+    \\if (vec_in && (col0 >= prefix || !offset)) {
+    \\  const uint idx0 = gid * width + col0;
+    \\  const float4 s4 = *reinterpret_cast<const device float4*>(parts + idx0);
+    \\  const float4 r4 = *reinterpret_cast<const device float4*>(rope + idx0);
+    \\  v0 = (s4.x + r4.x) * 0.0625f;
+    \\  v1 = (s4.y + r4.y) * 0.0625f;
+    \\  v2 = (s4.z + r4.z) * 0.0625f;
+    \\  v3 = (s4.w + r4.w) * 0.0625f;
+    \\} else if (vec_in) {
+    \\  const uint idx0 = gid * width + col0;
+    \\  const float4 s4 = *reinterpret_cast<const device float4*>(parts + idx0);
+    \\  const float4 r4 = *reinterpret_cast<const device float4*>(rope + idx0);
+    \\  v0 = (col0 + 0u >= prefix || keep[offset - 1 + col0 + 0u]) ? (s4.x + r4.x) * 0.0625f : -INFINITY;
+    \\  v1 = (col0 + 1u >= prefix || keep[offset - 1 + col0 + 1u]) ? (s4.y + r4.y) * 0.0625f : -INFINITY;
+    \\  v2 = (col0 + 2u >= prefix || keep[offset - 1 + col0 + 2u]) ? (s4.z + r4.z) * 0.0625f : -INFINITY;
+    \\  v3 = (col0 + 3u >= prefix || keep[offset - 1 + col0 + 3u]) ? (s4.w + r4.w) * 0.0625f : -INFINITY;
+    \\} else {
+    \\  const uint c0 = col0 + 0u, c1 = col0 + 1u, c2 = col0 + 2u, c3 = col0 + 3u;
+    \\  const uint i0 = gid * width + c0;
+    \\  const bool ok0 = c0 <= last && (c0 >= prefix || !offset || keep[offset - 1 + c0]);
+    \\  const bool ok1 = c1 <= last && (c1 >= prefix || !offset || keep[offset - 1 + c1]);
+    \\  const bool ok2 = c2 <= last && (c2 >= prefix || !offset || keep[offset - 1 + c2]);
+    \\  const bool ok3 = c3 <= last && (c3 >= prefix || !offset || keep[offset - 1 + c3]);
+    \\  v0 = ok0 ? ((width < 256 ? parts[base + c0] + parts[base + half_stride + c0] : parts[i0]) + rope[i0]) * 0.0625f : (c0 == end ? sink_val : -INFINITY);
+    \\  v1 = ok1 ? ((width < 256 ? parts[base + c1] + parts[base + half_stride + c1] : parts[i0 + 1u]) + rope[i0 + 1u]) * 0.0625f : (c1 == end ? sink_val : -INFINITY);
+    \\  v2 = ok2 ? ((width < 256 ? parts[base + c2] + parts[base + half_stride + c2] : parts[i0 + 2u]) + rope[i0 + 2u]) * 0.0625f : (c2 == end ? sink_val : -INFINITY);
+    \\  v3 = ok3 ? ((width < 256 ? parts[base + c3] + parts[base + half_stride + c3] : parts[i0 + 3u]) + rope[i0 + 3u]) * 0.0625f : (c3 == end ? sink_val : -INFINITY);
     \\}
+    \\float mx = -metal::numeric_limits<float>::max();
+    \\mx = mx < v0 ? v0 : mx;
+    \\mx = mx < v1 ? v1 : mx;
+    \\mx = mx < v2 ? v2 : mx;
+    \\mx = mx < v3 ? v3 : mx;
     \\const uint groups = width / 128 + 1;
     \\threadgroup float maxima[32], sums[32];
     \\mx = simd_max(mx);
     \\if (lane == 0) maxima[sg] = mx;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\mx = simd_max(lane < groups ? maxima[lane] : -INFINITY);
-    \\float sum = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (uint i = 0; i < 4; ++i) {
-    \\  v[i] = fast::exp(v[i] - mx);
-    \\  sum += v[i];
-    \\}
+    \\v0 = fast::exp(v0 - mx);
+    \\v1 = fast::exp(v1 - mx);
+    \\v2 = fast::exp(v2 - mx);
+    \\v3 = fast::exp(v3 - mx);
+    \\float sum = ((v0 + v1) + v2) + v3;
     \\sum = simd_sum(sum);
     \\if (lane == 0) sums[sg] = sum;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const float inv = 1.0f / simd_sum(lane < groups ? sums[lane] : 0.0f);
-    \\#pragma clang loop unroll(full)
-    \\for (uint i = 0; i < 4; ++i) {
-    \\  const uint col = lid * 4 + i;
-    \\  if (col < width) {
-    \\    const uint m = t * 32;
-    \\    const uint dst = split == width ? gid * width + col :
-    \\        b * m * width + ((col / split) * m + gid % m) * split + col % split;
-    \\    prob[dst] = col < end ? v[i] * inv : 0.0f;
-    \\  }
+    \\if (split == width && ((width & 3u) == 0u) && col0 + 3u < width) {
+    \\  float4 o4;
+    \\  o4.x = col0 + 0u < end ? v0 * inv : 0.0f;
+    \\  o4.y = col0 + 1u < end ? v1 * inv : 0.0f;
+    \\  o4.z = col0 + 2u < end ? v2 * inv : 0.0f;
+    \\  o4.w = col0 + 3u < end ? v3 * inv : 0.0f;
+    \\  *reinterpret_cast<device float4*>(prob + gid * width + col0) = o4;
+    \\} else {
+    \\  const uint m = t * 32;
+    \\  const uint c0 = col0 + 0u, c1 = col0 + 1u, c2 = col0 + 2u, c3 = col0 + 3u;
+    \\  if (c0 < width) prob[split == width ? gid * width + c0 : b * m * width + ((c0 / split) * m + gid % m) * split + c0 % split] = c0 < end ? v0 * inv : 0.0f;
+    \\  if (c1 < width) prob[split == width ? gid * width + c1 : b * m * width + ((c1 / split) * m + gid % m) * split + c1 % split] = c1 < end ? v1 * inv : 0.0f;
+    \\  if (c2 < width) prob[split == width ? gid * width + c2 : b * m * width + ((c2 / split) * m + gid % m) * split + c2 % split] = c2 < end ? v2 * inv : 0.0f;
+    \\  if (c3 < width) prob[split == width ? gid * width + c3 : b * m * width + ((c3 / split) * m + gid % m) * split + c3 % split] = c3 < end ? v3 * inv : 0.0f;
     \\}
 ;
 
@@ -543,17 +599,21 @@ const specs_array = [_]KernelSpec{
     .{
         .name = "hy4_dfly21_value_sum",
         .source = if (custom.is_codegen)
-            \\const uint m = uint(meta[0]) * 32, count = uint(meta[2]);
+            \\const uint m = uint(meta[0]) * 32u, count = uint(meta[2]);
             \\const uint b = thread_position_in_grid.z;
-            \\const uint idx = thread_position_in_grid.y * 512 + thread_position_in_grid.x;
-            \\if (count == 2) {
-            \\  const uint i = b * m * 512 + idx;
-            \\  out[i] = partial[i] + tail[i];
+            \\const uint idx4 = thread_position_in_grid.y * 128u + thread_position_in_grid.x;
+            \\const size_t stride4 = size_t(m) * 128u;
+            \\const size_t base4 = size_t(b) * stride4 + idx4;
+            \\device float4* out4 = reinterpret_cast<device float4*>(out);
+            \\const device float4* p4 = reinterpret_cast<const device float4*>(partial);
+            \\if (count == 2u) {
+            \\  const device float4* t4 = reinterpret_cast<const device float4*>(tail);
+            \\  out4[base4] = p4[base4] + t4[base4];
             \\  return;
             \\}
-            \\float sum = 0.0f;
-            \\for (uint p = 0; p < count; ++p) sum += partial[(b * count + p) * m * 512 + idx];
-            \\out[b * m * 512 + idx] = sum;
+            \\float4 sum = float4(0.0f);
+            \\for (uint p = 0u; p < count; ++p) sum += p4[(size_t(b) * count + p) * stride4 + idx4];
+            \\out4[base4] = sum;
         else
             "",
         .inputs = &.{

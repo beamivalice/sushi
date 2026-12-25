@@ -1193,6 +1193,7 @@ const PackedKeys = struct {
         fn partition(self: *const Prefix, t: c_int) c_int {
             const k = self.length() + t;
             if (k < 256) return -1;
+            if (!api.engine.tf32Units()) return 0;
             if (k >= 1024 and t <= 2 and trellis.device.current().class == .d) {
                 const parts = @min(16, @divTrunc(k, 256));
                 return @divTrunc(@divTrunc(k + parts - 1, parts) + 31, 32) * 32;
@@ -1277,7 +1278,7 @@ const BatchKeys = struct {
     width: c_int,
 
     fn serves(s: api.Stream, g: fwd.AttnGeometry, t: c_int) bool {
-        return g.latent == 512 and g.rope == 64 and g.heads == 32 and t <= 7 and api.streamIsGpu(s) and api.engine.tf32Units();
+        return g.latent == 512 and g.rope == 64 and g.heads == 32 and t <= 7 and api.streamIsGpu(s);
     }
 
     fn pack(o: *Ops, shares: []const PackedKeys.Prefix, fresh: Arr, rot: Arr, first: usize, t: c_int) !?BatchKeys {
@@ -1310,10 +1311,15 @@ const BatchKeys = struct {
         const parts = @divTrunc(meta[1] + split - 1, split);
         // A two-way split can have a tail as small as one key. Keep both
         // views strided rather than padding the tail to another full prefix.
-        const width = if (parts == 2) meta[1] else parts * split;
+        // On non-NAX multi-request batches (width >= 256), round up to 4 cols
+        // so short_probs and steel_gemm_fused get 16B-aligned float4 rows.
+        const raw_width = if (parts == 2) meta[1] else parts * split;
+        const align_nonnax = !api.engine.tf32Units() and groups > 1 and parts == 1 and raw_width >= 256;
+        const width = if (align_nonnax) (raw_width + 3) & ~@as(c_int, 3) else raw_width;
+        const out_split = if (parts == 1) width else split;
         meta[1] = width;
         meta[2] = parts;
-        meta[3] = if (parts == 2) width else split;
+        meta[3] = if (parts == 2) width else out_split;
         args[27] = switch (selected) {
             0 => try o.own(try api.newData(&[_]u32{0}, &.{1}, .uint32)),
             1 => ids[0],
@@ -1333,12 +1339,12 @@ const BatchKeys = struct {
         try metal_def.launch(o.s, &short_keys_def, &args, &.{
             .{ .shape = &.{ groups * width, 512 }, .dt = .float32 },
             .{ .shape = &.{ groups * width, 64 }, .dt = .float32 },
-        }, .{ 128, @intCast(width), shares.len }, .{ 128, 1, 1 }, &.{}, &.{}, &outs);
+        }, .{ 128, (@as(usize, @intCast(width)) + 3) / 4, shares.len }, .{ 128, 1, 1 }, &.{}, &.{}, &outs);
         const c = o.own(outs[0]) catch |err| {
             api.free(outs[1]);
             return err;
         };
-        return .{ .keep = keep, .split = split, .c = c, .pe = try o.own(outs[1]), .meta = args[26], .groups = groups, .t = t, .width = width };
+        return .{ .keep = keep, .split = out_split, .c = c, .pe = try o.own(outs[1]), .meta = args[26], .groups = groups, .t = t, .width = width };
     }
 
     fn attend(self: BatchKeys, o: *Ops, q: Arr, pe: Arr, sinks: Arr, dst: Arr, start: c_int) !void {
@@ -1380,7 +1386,7 @@ const BatchKeys = struct {
             partial;
         try metal_def.launch(o.s, &value_sum_def, &.{ partial, tail, self.meta }, &.{
             .{ .shape = &.{ n, m, 512 }, .dt = .float32, .into = u },
-        }, .{ 512, @intCast(m), @intCast(n) }, .{ 256, 1, 1 }, &.{}, &.{}, &out);
+        }, .{ 128, @intCast(m), @intCast(n) }, .{ 128, 1, 1 }, &.{}, &.{}, &out);
         api.free(out[0]);
     }
 };

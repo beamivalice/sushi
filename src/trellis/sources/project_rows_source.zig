@@ -100,17 +100,17 @@ pub const ROWS_X_PENDING: []const u8 =
     \\
 ;
 
-/// The multi-row kernels' k walk: KT k-tiles from tk0, CHUNK halves per row at a time, each chunk first
+/// Keep chunk bounds relative to the split so only device addresses depend on tk0. Each chunk is
 /// prepared (suh + H128) for every row into `prep`, element e of a 128-block at offset `PREP_SLOT`.
 pub const ROWS_CHUNK_OPEN: []const u8 =
-    \\for (uint c0 = tk0; c0 < tk0 + KT; c0 += CT) {
-    \\  const uint c1 = min(c0 + CT, tk0 + KT);
+    \\for (uint c0 = 0u; c0 < KT; c0 += CT) {
+    \\  const uint c1 = min(c0 + CT, KT);
     \\  const uint nb = (c1 - c0) / 8u;
-    \\  if (c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (c0 != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  for (uint item = sg; item < uint(ROWS) * nb; item += SGS) {
     \\    const uint r = item / nb;
     \\    const uint b = (item - r * nb) * 128u;
-    \\    const uint k = c0 * TILE + b;
+    \\    const uint k = (tk0 + c0) * TILE + b;
     \\
 ++ ROWS_X_PLAIN ++
     \\    threadgroup half *pw = prep + r * uint(CHUNK) + b + PREP_SLOT;
@@ -281,18 +281,13 @@ pub const ROWS_K_LOOP: []const u8 = rowsKLoop();
 fn rowsKLoop() []const u8 {
     comptime {
         var s: []const u8 =
-            \\  for (uint tk = c0 + kph; tk < c1; tk += 2u * uint(KPH)) {
-            \\    trellis_lane_bits<N> merged[2][2];
-            \\    for (uint u = 0u; u < 2u; u++) {
-            \\      for (uint o = 0u; o < 2u; o++) {
-            \\        merged[u][o] = trellis_lane<N>(wp + u * uint(KPH) * OT * PACKED_W + o * PACKED_W, lane);
-            \\      }
-            \\    }
+            \\  for (uint tk = 0u; tk < c1 - c0; tk += 2u * uint(KPH)) {
             \\    for (uint u = 0u; u < 2u; u++) {
             \\      float2 wd[2][4];
             \\      for (uint o = 0u; o < 2u; o++) {
+            \\        const trellis_lane_bits<N> merged = trellis_lane<N>(wp + u * uint(KPH) * OT * PACKED_W + o * PACKED_W, lane);
             \\        for (uint p = 0u; p < 4u; p++) {
-            \\          const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u]));
+            \\          const uint2 cw = uint2(trellis_lane_word(merged, sh[p * 2u]), trellis_lane_word(merged, sh[p * 2u + 1u]));
             \\          wd[o][p] = trellis_decode2(cw);
             \\        }
             \\      }
@@ -342,7 +337,7 @@ pub const ROWS_BODY: [:0]const u8 =
     \\const device uint *wt = (const device uint *)trellis + (size_t)(ot0 + 2u * tgp) * PACKED_W;
     \\
 ++ ROWS_CHUNK_OPEN ++
-    \\  const device uint *wp = wt + (size_t)(c0 + kph) * OT * PACKED_W;
+    \\  const device uint *wp = wt + (size_t)(tk0 + c0 + kph) * OT * PACKED_W;
     \\  const threadgroup half *pp = prep + kph * TILE + (lane & 3u) * 4u;
 ++ ROWS_K_LOOP ++
     \\}
@@ -418,88 +413,51 @@ const ROWS_SMAT_BODY: [:0]const u8 =
     \\  const threadgroup half *p01 = prep + r1_0 * uint(CHUNK) + uint(fm);
     \\  const threadgroup half *p10 = (MB > 1u && uint(ROWS) > 8u) ? (prep + r0_1 * uint(CHUNK) + uint(fm)) : p00;
     \\  const threadgroup half *p11 = (MB > 1u && uint(ROWS) > 8u) ? (prep + r1_1 * uint(CHUNK) + uint(fm)) : p01;
-    \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += 2u * uint(KPH)) {
-    \\    if constexpr (TRELLIS_LANE_FIRST == 0u) {
-    \\      trellis_lane_bits<N> merged[2][2];
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint u = 0u; u < 2u; u++) {
-    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
-    \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
-    \\          merged[u][t] = trellis_lane<N>(wp + t * PACKED_W, g);
+    \\  const device uint *wc = wcol + (size_t)(c0 + kslice) * OT * PACKED_W;
+    \\  for (uint tk = 0u; tk < c1 - c0; tk += 2u * uint(KPH)) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint u = 0u; u < 2u; u++) {
+    \\      const device uint *wp = wc + (size_t)(tk + u * uint(KPH)) * OT * PACKED_W;
+    \\      const uint koff = (tk + u * uint(KPH) + kslice) * TILE;
+    \\      simdgroup_matrix<half, 8, 8> b0[2];
+    \\      b0[0].thread_elements()[0] = p00[koff];
+    \\      b0[0].thread_elements()[1] = p01[koff];
+    \\      b0[1].thread_elements()[0] = p00[koff + 8u];
+    \\      b0[1].thread_elements()[1] = p01[koff + 8u];
+    \\      simdgroup_matrix<half, 8, 8> b1[2];
+    \\      if constexpr (MB > 1u) {
+    \\        if (uint(ROWS) > 8u) {
+    \\          b1[0].thread_elements()[0] = p10[koff];
+    \\          b1[0].thread_elements()[1] = p11[koff];
+    \\          b1[1].thread_elements()[0] = p10[koff + 8u];
+    \\          b1[1].thread_elements()[1] = p11[koff + 8u];
     \\        }
     \\      }
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint u = 0u; u < 2u; u++) {
-    \\        const uint koff = (tk + u * uint(KPH) - c0) * TILE;
-    \\        simdgroup_matrix<half, 8, 8> b0[2];
-    \\        b0[0].thread_elements()[0] = p00[koff];
-    \\        b0[0].thread_elements()[1] = p01[koff];
-    \\        b0[1].thread_elements()[0] = p00[koff + 8u];
-    \\        b0[1].thread_elements()[1] = p01[koff + 8u];
-    \\        simdgroup_matrix<half, 8, 8> b1[2];
-    \\        if constexpr (MB > 1u) {
-    \\          if (uint(ROWS) > 8u) {
-    \\            b1[0].thread_elements()[0] = p10[koff];
-    \\            b1[0].thread_elements()[1] = p11[koff];
-    \\            b1[1].thread_elements()[0] = p10[koff + 8u];
-    \\            b1[1].thread_elements()[1] = p11[koff + 8u];
-    \\          }
-    \\        }
-    \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
-    \\          simdgroup_matrix<half, 8, 8> a[2][2];
+    \\      SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\        simdgroup_matrix<half, 8, 8> a[2][2];
+    \\        if constexpr (TRELLIS_LANE_FIRST == 0u) {
+    \\          const trellis_lane_bits<N> merged = trellis_lane<N>(wp + t * PACKED_W, g);
     \\          SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\            const uint2 cw = uint2(trellis_lane_word(merged[u][t], sh[2u * j]), trellis_lane_word(merged[u][t], sh[2u * j + 1u]));
+    \\            const uint2 cw = uint2(trellis_lane_word(merged, sh[2u * j]), trellis_lane_word(merged, sh[2u * j + 1u]));
     \\            const half2 w = trellis_mma_pairh(cw);
     \\            a[j >> 1u][j & 1u].thread_elements()[0] = w.x;
     \\            a[j >> 1u][j & 1u].thread_elements()[1] = w.y;
     \\          }
-    \\          SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
-    \\            SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
-    \\          }
-    \\          if constexpr (MB > 1u) {
-    \\            if (uint(ROWS) > 8u) {
-    \\              SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
-    \\                SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
-    \\              }
-    \\            }
-    \\          }
-    \\        }
-    \\      }
-    \\    } else {
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint u = 0u; u < 2u; u++) {
-    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
-    \\        const uint koff = (tk + u * uint(KPH) - c0) * TILE;
-    \\        simdgroup_matrix<half, 8, 8> b0[2];
-    \\        b0[0].thread_elements()[0] = p00[koff];
-    \\        b0[0].thread_elements()[1] = p01[koff];
-    \\        b0[1].thread_elements()[0] = p00[koff + 8u];
-    \\        b0[1].thread_elements()[1] = p01[koff + 8u];
-    \\        simdgroup_matrix<half, 8, 8> b1[2];
-    \\        if constexpr (MB > 1u) {
-    \\          if (uint(ROWS) > 8u) {
-    \\            b1[0].thread_elements()[0] = p10[koff];
-    \\            b1[0].thread_elements()[1] = p11[koff];
-    \\            b1[1].thread_elements()[0] = p10[koff + 8u];
-    \\            b1[1].thread_elements()[1] = p11[koff + 8u];
-    \\          }
-    \\        }
-    \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\        } else {
     \\          half2 wf[4];
     \\          smat_group<N>(wp + t * PACKED_W, g, wf);
-    \\          simdgroup_matrix<half, 8, 8> a[2][2];
     \\          SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
     \\            a[j >> 1u][j & 1u].thread_elements()[0] = wf[j].x;
     \\            a[j >> 1u][j & 1u].thread_elements()[1] = wf[j].y;
     \\          }
-    \\          SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
-    \\            SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
-    \\          }
-    \\          if constexpr (MB > 1u) {
-    \\            if (uint(ROWS) > 8u) {
-    \\              SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
-    \\                SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
-    \\              }
+    \\        }
+    \\        SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\          SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
+    \\        }
+    \\        if constexpr (MB > 1u) {
+    \\          if (uint(ROWS) > 8u) {
+    \\            SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\              SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
     \\            }
     \\          }
     \\        }
@@ -507,7 +465,7 @@ const ROWS_SMAT_BODY: [:0]const u8 =
     \\    }
     \\  }
     \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (FOLD != 0 || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) {
     \\  if (mb == 0u || uint(ROWS) > 8u) {
     \\    const uint r0 = mb * 8u + uint(fn);
