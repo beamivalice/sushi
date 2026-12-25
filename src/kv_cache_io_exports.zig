@@ -761,7 +761,7 @@ pub const fns = struct {
             }
             fn decode(ctx: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
                 const u: *const @This() = @ptrCast(@alignCast(ctx));
-                return u.sp.decode(u.sp.ctx, alloc, ids, out).unwrap();
+                return u.sp.decode(u.sp.ctx, &alloc, ids.ptr, ids.len, out).unwrap();
             }
         };
         const uw: Unwrap = .{ .sp = &abi_sp };

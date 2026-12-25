@@ -50,6 +50,8 @@ pub const StreamJobParams = struct {
     keep_ids: bool = false,
     return_progress: bool = false,
     top_logprobs: ?u32 = null,
+    /// Optional tokenized OpenAI `prediction` content for lossless BurstEdit lookup drafting.
+    prediction_ids: []const u32 = &.{},
 };
 
 /// Shared monotonic `prompt_progress` tracker for the OpenAI generation streams.
@@ -147,6 +149,7 @@ pub fn submitSurfaceSlot(
         .cache_key = job.cache_key,
         .kv_quant_config = job.kv_quant_override,
         .top_logprobs = job.top_logprobs,
+        .prediction_ids = job.prediction_ids,
     }, stream_mode, job.eos_token_ids, job.thought);
 }
 

@@ -7,12 +7,12 @@ const shared_cell = @import("shared_cell.zig");
 pub const FillWaitHook = struct {
     ctx: *anyopaque,
     host_model: usize,
-    has_ready: *const fn (*anyopaque, usize) bool,
-    /// Runs one hosted narrow decode tick of another model and returns its wall-clock duration in nanoseconds,
-    /// or null if no eligible hosted slot ran.
-    yield_tick: *const fn (*anyopaque, usize) ?u64,
+    has_ready: *const fn (*anyopaque, usize) callconv(.c) bool,
+    /// Runs one hosted narrow decode tick of another model; writes its wall-clock duration in nanoseconds to `out_ns`
+    /// and returns true, or returns false if no eligible hosted slot ran.
+    yield_tick: *const fn (*anyopaque, usize, *u64) callconv(.c) bool,
     /// Reports wall-clock nanoseconds by which hosted ticks extended a fill wait past the background SSD read.
-    note_overshoot: ?*const fn (*anyopaque, u64) void = null,
+    note_overshoot: ?*const fn (*anyopaque, u64) callconv(.c) void = null,
 };
 
 pub const FillWaitGuard = struct {

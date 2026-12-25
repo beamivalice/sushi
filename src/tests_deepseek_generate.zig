@@ -29,7 +29,6 @@ pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
-pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const model_weights = @import("model_weights.zig");
 
 comptime {

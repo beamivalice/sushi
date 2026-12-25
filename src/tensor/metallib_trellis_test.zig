@@ -18,6 +18,112 @@ const Resolved = custom.Resolved;
 const resolve = mt.resolve;
 const lowRegPairG2 = mt.lowRegPairG2;
 
+fn buildRowsArgs(
+    buf: *[24]RuntimeTarg,
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    n: c_int,
+    g: trellis_mod.policy.RowsGeom,
+    out_t: Dtype,
+    fold: bool,
+) []const RuntimeTarg {
+    var k: usize = 0;
+    buf[k] = .{ .name = "OutT", .value = .{ .dtype = out_t } };
+    k += 1;
+    buf[k] = .{ .name = "IDIM", .value = .{ .int = in_dim } };
+    k += 1;
+    buf[k] = .{ .name = "ODIM", .value = .{ .int = out_dim } };
+    k += 1;
+    buf[k] = .{ .name = "ROWS", .value = .{ .int = rows } };
+    k += 1;
+    buf[k] = .{ .name = "GROUPS", .value = .{ .int = groups } };
+    k += 1;
+    buf[k] = .{ .name = "TGRP", .value = .{ .int = g.tgrp } };
+    k += 1;
+    buf[k] = .{ .name = "KPH", .value = .{ .int = g.kph } };
+    k += 1;
+    buf[k] = .{ .name = "NSPLIT", .value = .{ .int = g.nsplit } };
+    k += 1;
+    buf[k] = .{ .name = "CHUNK", .value = .{ .int = g.chunk } };
+    k += 1;
+    buf[k] = .{ .name = "FOLD", .value = .{ .int = @intFromBool(fold) } };
+    k += 1;
+    buf[k] = .{ .name = "NHW", .value = .{ .int = n } };
+    k += 1;
+    if (g.nax) {
+        buf[k] = .{ .name = "UNR", .value = .{ .int = g.unr } };
+        k += 1;
+        buf[k] = .{ .name = "R32", .value = .{ .int = @intFromBool(g.r32) } };
+        k += 1;
+        buf[k] = .{ .name = "SW", .value = .{ .int = @intFromBool(g.sw) } };
+        k += 1;
+    }
+    buf[k] = .{ .name = "SB1", .value = .{ .int = out_dim } };
+    k += 1;
+    buf[k] = .{ .name = "SB2", .value = .{ .int = out_dim } };
+    k += 1;
+    buf[k] = .{ .name = "SB3", .value = .{ .int = out_dim } };
+    k += 1;
+    return buf[0..k];
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "exl3 metallib contract: opt-in NAX_ULTRA_K6_WIDE schedules resolve on M5 Ultra" {
+    const testing = std.testing;
+    const pol = trellis_mod.policy;
+    const dev = trellis_mod.device;
+
+    var prev_buf: [64]u8 = undefined;
+    const prev_val: ?[:0]const u8 = if (std.c.getenv("SUSHI_TRELLIS_M5U_K6_TRUNK")) |p| blk: {
+        const s = std.mem.span(p);
+        if (s.len < prev_buf.len) {
+            @memcpy(prev_buf[0..s.len], s);
+            prev_buf[s.len] = 0;
+            break :blk prev_buf[0..s.len :0];
+        }
+        break :blk null;
+    } else null;
+    defer {
+        if (prev_val) |v| {
+            _ = setenv("SUSHI_TRELLIS_M5U_K6_TRUNK", v.ptr, 1);
+        } else {
+            _ = unsetenv("SUSHI_TRELLIS_M5U_K6_TRUNK");
+        }
+    }
+    _ = setenv("SUSHI_TRELLIS_M5U_K6_TRUNK", "1", 1);
+
+    const prof = dev.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    var name_buf: [128]u8 = undefined;
+    var args_buf: [24]RuntimeTarg = undefined;
+    var res: Resolved = .{};
+
+    for (pol.NAX_ULTRA_K6_WIDE) |t| {
+        for ([_]c_int{ 1, 2, 4, 5, 8, 9, 16 }) |rows| {
+            const mode: pol.RowsMode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+            const g = pol.rowsGeometry(t.in_dim, t.out_dim, rows, t.groups, 96, mode, prof, null, null, .{});
+            try testing.expect(g.nax);
+            try testing.expectEqual(t.nsplit, g.nsplit);
+            try testing.expectEqual(t.kph, g.kph);
+            if (rows > pol.geomRowsMax(g)) continue;
+            const fold = pol.rowsFolds(g);
+            const kname = try std.fmt.bufPrint(&name_buf, "sushi_trellis_rows_nax_spec1_w15_t37f72431", .{});
+            const ins = [_]RuntimeInput{
+                .{ .name = "x", .dtype = .bfloat16 },
+                .{ .name = "trellis", .dtype = .uint16 },
+                .{ .name = "suh", .dtype = .float16 },
+                .{ .name = "svh", .dtype = .float16 },
+            };
+            const y_dt: Dtype = if (fold) .bfloat16 else .float32;
+            const targs = buildRowsArgs(&args_buf, t.in_dim, t.out_dim, rows, t.groups, 96, g, .bfloat16, fold);
+            try testing.expect(resolve(kname, &ins, &.{y_dt}, targs, &res));
+        }
+    }
+}
+
 test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and ropeFits resolve across profiles and codebooks" {
     const testing = std.testing;
     const pol = trellis_mod.policy;
@@ -36,58 +142,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         }
     }.f;
 
-    const buildArgs = struct {
-        fn f(
-            buf: *[24]RuntimeTarg,
-            in_dim: c_int,
-            out_dim: c_int,
-            rows: c_int,
-            groups: c_int,
-            n: c_int,
-            g: pol.RowsGeom,
-            out_t: Dtype,
-            fold: bool,
-        ) []const RuntimeTarg {
-            var k: usize = 0;
-            buf[k] = .{ .name = "OutT", .value = .{ .dtype = out_t } };
-            k += 1;
-            buf[k] = .{ .name = "IDIM", .value = .{ .int = in_dim } };
-            k += 1;
-            buf[k] = .{ .name = "ODIM", .value = .{ .int = out_dim } };
-            k += 1;
-            buf[k] = .{ .name = "ROWS", .value = .{ .int = rows } };
-            k += 1;
-            buf[k] = .{ .name = "GROUPS", .value = .{ .int = groups } };
-            k += 1;
-            buf[k] = .{ .name = "TGRP", .value = .{ .int = g.tgrp } };
-            k += 1;
-            buf[k] = .{ .name = "KPH", .value = .{ .int = g.kph } };
-            k += 1;
-            buf[k] = .{ .name = "NSPLIT", .value = .{ .int = g.nsplit } };
-            k += 1;
-            buf[k] = .{ .name = "CHUNK", .value = .{ .int = g.chunk } };
-            k += 1;
-            buf[k] = .{ .name = "FOLD", .value = .{ .int = @intFromBool(fold) } };
-            k += 1;
-            buf[k] = .{ .name = "NHW", .value = .{ .int = n } };
-            k += 1;
-            if (g.nax) {
-                buf[k] = .{ .name = "UNR", .value = .{ .int = g.unr } };
-                k += 1;
-                buf[k] = .{ .name = "R32", .value = .{ .int = @intFromBool(g.r32) } };
-                k += 1;
-                buf[k] = .{ .name = "SW", .value = .{ .int = @intFromBool(g.sw) } };
-                k += 1;
-            }
-            buf[k] = .{ .name = "SB1", .value = .{ .int = out_dim } };
-            k += 1;
-            buf[k] = .{ .name = "SB2", .value = .{ .int = out_dim } };
-            k += 1;
-            buf[k] = .{ .name = "SB3", .value = .{ .int = out_dim } };
-            k += 1;
-            return buf[0..k];
-        }
-    }.f;
+    const buildArgs = buildRowsArgs;
 
     const Shape = struct { in_dim: c_int, out_dim: c_int, groups: c_int, n: c_int };
     const extra_shapes = [_]Shape{
@@ -104,7 +159,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .n = 80 },
         .{ .in_dim = 256, .out_dim = 256, .groups = 4, .n = 64 },
     };
-    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + extra_shapes.len]Shape = undefined;
+    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.NAX_ULTRA_K6_WIDE.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + extra_shapes.len]Shape = undefined;
     var n_shapes: usize = 0;
     for (pol.NAX_TUNED) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
@@ -115,6 +170,10 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         n_shapes += 1;
     }
     for (pol.NAX_ULTRA_K6) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
+        n_shapes += 1;
+    }
+    for (pol.NAX_ULTRA_K6_WIDE) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
         n_shapes += 1;
     }

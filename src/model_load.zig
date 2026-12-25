@@ -612,7 +612,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 min_want +| bills_ledger.ledgerBesideLoadBytes(params.config);
             _ = cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, target_want, min_want, true, donor_protect.hook());
         }
-        if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
+        if (params.expert_cache_fit_resolver) |fit| if (streaming_budget_mod.callFitResolver(fit, params.config, streaming_resident_bytes.?)) |refused| {
             // Static GPU working-set / declared wired-limit / SSD-budget refusals are unconditional.
             // Pure free-RAM refusals (`.check == .preflight`) wait for `settleAvailableBytes` and honor `--skip-mem-preflight`.
             if (refused.refusal.check == .preflight) {
@@ -765,7 +765,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
             return error.InsufficientMemory;
         }
-        if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
+        if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (streaming_budget_mod.callFitResolver(fit, params.config, streaming_resident_bytes.?)) |refused| {
             return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
         };
     } else if (params.config.kv_offload_active) {

@@ -55,12 +55,16 @@ DEFAULT_OWNERS = (
     "dsv41_kld_aux",
     "mistral5",
     "mistral5_forward",
+    "hy4flash",
+    "hy4flash_forward",
+    "hy4flash_aux",
     "bento",
     "bento_tune",
     "bento_codecs",
     "bento_qwen4",
     "bento_dsv41",
     "bento_mistral5",
+    "bento_hy4",
     "metallib_resolve",
 )
 

@@ -6822,7 +6822,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
 
-        const dr0 = core.double_releases;
+        const dr0 = core.doubleReleases();
         var hit_err = false;
         var step_n: u32 = 1;
         while (step_n <= 24) : (step_n += 1) {
@@ -6837,7 +6837,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             }
         }
         try testing.expect(hit_err);
-        try testing.expectEqual(dr0, core.double_releases);
+        try testing.expectEqual(dr0, core.doubleReleases());
         // Retry without fault must succeed cleanly via direct rollback with 0 copy_into even if a prior fault nulled ssm_state.
         try mlx.check(mlx.mlx_synchronize(s));
         core.resetKernelProfile();

@@ -6,21 +6,40 @@ function maskCodeSpans(src, codes) {
   // Content may span lines; a single space is stripped from each end when the span is not all spaces.
   let out = "";
   let i = 0;
+  let unclosed = null;
   while (i < src.length) {
     if (src[i] !== "`") { out += src[i]; i += 1; continue; }
     let j = i;
     while (j < src.length && src[j] === "`") j += 1;
-    const ticks = src.slice(i, j);
-    const closeAt = src.indexOf(ticks, j);
-    if (closeAt === -1) { out += ticks; i = j; continue; }
+    const count = j - i;
+    const closeAt = unclosed?.has(count) ? -1 : findClosingBackticks(src, j, count);
+    if (closeAt === -1) {
+      if (!unclosed) unclosed = new Set();
+      unclosed.add(count);
+      out += src.slice(i, j);
+      i = j;
+      continue;
+    }
     let code = src.slice(j, closeAt);
     if (code.length > 1 && code[0] === " " && code[code.length - 1] === " " && code.trim() !== "") {
       code = code.slice(1, -1);
     }
-    out += `${codes.push(code) - 1}`;
-    i = closeAt + ticks.length;
+    out += `\uE000${codes.push(code) - 1}\uE001`;
+    i = closeAt + count;
   }
   return out;
+}
+function findClosingBackticks(src, from, count) {
+  let k = from;
+  while (k < src.length) {
+    const pos = src.indexOf("`", k);
+    if (pos === -1) return -1;
+    let end = pos + 1;
+    while (end < src.length && src[end] === "`") end += 1;
+    if (end - pos === count) return pos;
+    k = end;
+  }
+  return -1;
 }
 function normalizeMarkdownNewlines(text) {
   const s = String(text ?? "");
@@ -37,8 +56,37 @@ function normalizeMarkdownNewlines(text) {
     /\\r\\n|\\n(?:\\n|\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|```|>))/.test(out)
   ) {
     const parts = [];
-    out = out.replace(/```[\s\S]*?(?:```|$)|`[^`]*`|[A-Za-z]:\\[^\s`'"()]+/g, (m) => `\uE002${parts.push(m) - 1}\uE003`);
-    out = out.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\r/g, "\n");
+    let masked = "";
+    let i = 0;
+    let unclosed = null;
+    while (i < out.length) {
+      if (out[i] === "`") {
+        let j = i;
+        while (j < out.length && out[j] === "`") j += 1;
+        const count = j - i;
+        const closeAt = unclosed?.has(count) ? -1 : findClosingBackticks(out, j, count);
+        if (closeAt !== -1) {
+          masked += `\uE002${parts.push(out.slice(i, closeAt + count)) - 1}\uE003`;
+          i = closeAt + count;
+          continue;
+        }
+        if (count >= 3) {
+          masked += `\uE002${parts.push(out.slice(i)) - 1}\uE003`;
+          i = out.length;
+          break;
+        }
+        if (!unclosed) unclosed = new Set();
+        unclosed.add(count);
+        masked += out.slice(i, j);
+        i = j;
+        continue;
+      }
+      const nextTick = out.indexOf("`", i);
+      const seg = nextTick === -1 ? out.slice(i) : out.slice(i, nextTick);
+      masked += seg.replace(/[A-Za-z]:\\[^\s`'"()]+/g, (m) => `\uE002${parts.push(m) - 1}\uE003`);
+      i = nextTick === -1 ? out.length : nextTick;
+    }
+    out = masked.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\r/g, "\n");
     out = out.replace(/\uE002(\d+)\uE003/g, (_, idx) => parts[Number(idx)]);
   }
   return out;
@@ -151,7 +199,7 @@ function inlineStyled(text, host, codes, opts = null) {
   let cursor = 0;
   let scan = 0;
   while (scan < len) {
-    const open = text.indexOf("[", scan);
+    let open = text.indexOf("[", scan);
     if (open === -1) break;
     const close = text.indexOf("]", open + 1);
     if (close === -1) break;
@@ -159,8 +207,11 @@ function inlineStyled(text, host, codes, opts = null) {
       scan = close + 1;
       continue;
     }
+    const innerOpen = text.lastIndexOf("[", close - 1);
+    if (innerOpen > open) open = innerOpen;
     const urlStart = close + 2;
-    const isHttp = text.startsWith("https://", urlStart) || text.startsWith("http://", urlStart);
+    const scheme = text.slice(urlStart, urlStart + 8).toLowerCase();
+    const isHttp = scheme.startsWith("https://") || scheme.startsWith("http://");
     if (!isHttp) {
       scan = close + 2;
       continue;
@@ -432,17 +483,34 @@ function tableCells(line) {
   // A pipe splits a cell unless it sits in a code span or is written \|.
   const cells = [];
   let cell = "";
-  let inCode = false;
+  let codeTicks = 0;
+  let unclosed = null;
   for (let i = 0; i < source.length; i += 1) {
     const char = source[i];
     if (char === "\\" && source[i + 1] === "|") {
       cell += "|";
       i += 1;
-    } else if (char === "|" && !inCode) {
+    } else if (char === "|" && codeTicks === 0) {
       cells.push(cell.trim());
       cell = "";
+    } else if (char === "`") {
+      let end = i + 1;
+      while (end < source.length && source[end] === "`") end += 1;
+      const runLen = end - i;
+      if (codeTicks === 0) {
+        if (!unclosed?.has(runLen)) {
+          if (findClosingBackticks(source, end, runLen) !== -1) codeTicks = runLen;
+          else {
+            if (!unclosed) unclosed = new Set();
+            unclosed.add(runLen);
+          }
+        }
+      } else if (runLen === codeTicks) {
+        codeTicks = 0;
+      }
+      cell += source.slice(i, end);
+      i = end - 1;
     } else {
-      if (char === "`") inCode = !inCode;
       cell += char;
     }
   }

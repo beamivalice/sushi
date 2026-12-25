@@ -102,6 +102,11 @@ pub const Hash = struct {
         return st.bitReinterpret(Hash, try localEngram().Hash.init(e, pad));
     }
 
+    pub fn initWithPrimes(e: Geometry, pad: u32, explicit_primes: ?*const [max_modules][MAX_COLS]u64) anyerror!Hash {
+        if (comptime split.call_engram_extern) return engram_call.hashInitWithPrimes(e, pad, explicit_primes);
+        return st.bitReinterpret(Hash, try localEngram().Hash.initWithPrimes(e, pad, explicit_primes));
+    }
+
     pub fn cols(self: *const Hash) u32 {
         return (self.max_ngram - 1) * self.heads;
     }
@@ -113,7 +118,10 @@ pub const Hash = struct {
     }
 };
 
+pub const Encoding = Table.Encoding;
+
 pub const Table = struct {
+    pub const Encoding = enum(u8) { fp8_e8m0, bf16, sym_i8_row };
     pub const WARM_HEADROOM_BYTES: u64 = st.WARM_HEADROOM_BYTES;
 
     pub const TensorAt = struct { file: []const u8, start: u64, shape: [2]u64, dtype: usize = 0 };
@@ -185,6 +193,12 @@ pub const Table = struct {
     row_cache_cap_rows: u64 = 0,
     cache_sdim: u32 = 0,
     had_cache: bool = false,
+
+    pub inline fn encoding(self: *const Table) Table.Encoding {
+        if (self.sdim > 0) return .fp8_e8m0;
+        if (self.head_dim != 2 and self.w_row == self.head_dim +| 2) return .sym_i8_row;
+        return .bf16;
+    }
 
     pub fn hasResidentScales(self: *const Table) bool {
         return self.scales_buf != null;
@@ -272,6 +286,26 @@ pub const Table = struct {
     pub fn openBf16(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!Table {
         if (comptime split.call_engram_extern) return engram_call.tableOpenBf16(gpa, dir_path, name, rows, head_dim);
         return st.bitReinterpret(Table, try localEngram().Table.openBf16(gpa, dir_path, name, rows, head_dim));
+    }
+
+    pub fn openSymI8RowFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) anyerror!Table {
+        if (comptime split.call_engram_extern) return engram_call.tableOpenSymI8RowFromCatalog(gpa, catalog, name, rows, head_dim);
+        return st.bitReinterpret(Table, try localEngram().Table.openSymI8RowFromCatalog(gpa, catalog, name, rows, head_dim));
+    }
+
+    pub fn openSymI8Row(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!Table {
+        if (comptime split.call_engram_extern) return engram_call.tableOpenSymI8Row(gpa, dir_path, name, rows, head_dim);
+        return st.bitReinterpret(Table, try localEngram().Table.openSymI8Row(gpa, dir_path, name, rows, head_dim));
+    }
+
+    pub fn openAutoFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) anyerror!Table {
+        if (comptime split.call_engram_extern) return engram_call.tableOpenAutoFromCatalog(gpa, catalog, name, rows, head_dim);
+        return st.bitReinterpret(Table, try localEngram().Table.openAutoFromCatalog(gpa, catalog, name, rows, head_dim));
+    }
+
+    pub fn openAuto(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!Table {
+        if (comptime split.call_engram_extern) return engram_call.tableOpenAuto(gpa, dir_path, name, rows, head_dim);
+        return st.bitReinterpret(Table, try localEngram().Table.openAuto(gpa, dir_path, name, rows, head_dim));
     }
 
     pub fn readSharded(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, ex: ShardExchange) anyerror!Raw {

@@ -1,13 +1,15 @@
 //! Shared STQ embedding gather on GPU (`sushi_trellis`), unified across STQ architectures.
 //!
-//! Decodes only the 128-id blocks touched by `ids` (`trunk_gemm.decodeDense` over each block's 8 output tiles),
-//! applies the 128-point Hadamard transform down every 128-row chunk and along each token's column, and scales by
-//! `suh` and `svh` into FP32 `[ids.len, dim]` — matching `stq_bank.EmbedGather.rows` bit-for-bit on `Gather.rows`,
-//! plus a fused single-token in-register Hadamard kernel (`Gather.rowFromId`, 64× less work and zero 64 KiB
-//! `had_table` upload). Uses ONE shared set of metallib PSOs (`sushi_trellis_stq_embed_*`) for all archs.
+//! For small batches (`1 <= ids.len <= group_blocks`, i.e. `<= 32` decode/batch-verify tokens) and single-token
+//! `Gather.rowFromId`, runs the fused in-register Hadamard-128 kernel (`sushi_trellis_stq_embed_row_from_id`,
+//! `grid.y = ids.len`): zero `gpa.alloc`, zero `had_table` upload, zero `stq_embed_cols`, zero permute `take`.
+//! For larger prefill batches (`ids.len > 32`), decodes only the touched 128-id blocks (`trunk_gemm.decodeDense`),
+//! applies the 128-point Hadamard transform via a process-cached `had_table` (`side_cache`), and scales by `suh`
+//! and `svh` into FP32 `[ids.len, dim]`. Uses ONE shared set of metallib PSOs (`sushi_trellis_stq_embed_*`).
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
+const side_cache = @import("side_cache.zig");
 const sources = @import("sushi_trellis_sources");
 const format = sources.format;
 const trunk_gemm = @import("trunk_gemm.zig");
@@ -55,6 +57,18 @@ const had_table: [block * block]f32 = blk: {
     };
     break :blk t;
 };
+
+/// Process-wide device cache for the 64 KiB `had_table` (prefill path `ids.len > group_blocks`),
+/// enrolled in `side_cache` so Cooler unloads reclaim it via `side_cache.dropAll(side)`.
+var had_table_cache: side_cache.SideCache(void, 1) = .{};
+
+fn hadTableArr(s: mlx.mlx_stream, outer: *Scope) !Arr {
+    const side = host_side.of(s);
+    if (had_table_cache.get(side, {})) |cached| return cached;
+    const made = try host_side.made(mlx.mlx_array_new_data(&had_table, &[_]c_int{block * block}, 1, .float32));
+    if (host_side.dry() or host_side.arenaActive()) return outer.own(made);
+    return had_table_cache.put(side, {}, made);
+}
 
 fn ci(v: usize) c_int {
     return @intCast(v);
@@ -257,6 +271,40 @@ pub const Gather = struct {
             try mlx.check(mlx.mlx_zeros(&none, &[_]c_int{ 0, @intCast(dim) }, 2, .float32, s));
             return none;
         }
+        // Small-batch fast path (`1 <= ids.len <= group_blocks`): decode one 128-row block per token
+        // (padded to a power-of-two `launchBlocks(ids.len)` matching the 6 warmed decode widths) and
+        // run fused in-register Hadamard-128 (`ROW_FROM_ID_SOURCE`) across `grid.y = ids.len`.
+        // Zero `gpa.alloc`, zero `had_table` upload, zero `stq_embed_cols`, zero permute `take`.
+        if (ids.len <= group_blocks) {
+            const nb = launchBlocks(ids.len);
+            var tiles: [group_blocks * 8]i32 = undefined;
+            for (0..nb) |q| {
+                const blk = ids[@min(q, ids.len - 1)] / @as(u32, block);
+                for (0..8) |r| tiles[q * 8 + r] = @intCast(blk * 8 + r);
+            }
+            var id_buf: [group_blocks]i32 = undefined;
+            for (ids, id_buf[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            const host = host_side.enter(s);
+            defer host.end();
+            var o: Scope = .{ .s = s };
+            defer o.deinit();
+            const idx = try o.own(try host_side.made(mlx.mlx_array_new_data(&tiles, &[_]c_int{ci(nb * 8)}, 1, .int32)));
+            const sub = try o.contiguous(try o.take(b.w, idx, 2));
+            const dense = try o.own(try trunk_gemm.decodeDenseFor(s, sub, b.dec));
+            const id_arr = try o.own(try host_side.made(mlx.mlx_array_new_data(&id_buf, &[_]c_int{ci(ids.len)}, 1, .int32)));
+            const part = try o.own(try launchOne(
+                s,
+                &row_from_id_def,
+                &.{ dense, b.suh, b.svh, id_arr },
+                &.{ ci(ids.len), ci(dim) },
+                .float32,
+                .{ dim, ids.len, 1 },
+                .{ block, 1, 1 },
+                ci(dim),
+            ));
+            if (!isEngineStream(s)) try mlx.check(mlx.mlx_array_eval(part));
+            return o.result(part);
+        }
         // The distinct blocks, ascending.
         const blocks = try gpa.alloc(u32, ids.len);
         defer gpa.free(blocks);
@@ -322,7 +370,7 @@ pub const Gather = struct {
         defer host.end();
         var outer: Scope = .{ .s = s };
         defer outer.deinit();
-        const had = try outer.own(try host_side.made(mlx.mlx_array_new_data(&had_table, &[_]c_int{block * block}, 1, .float32)));
+        const had = try hadTableArr(s, &outer);
         const pairs_all = try outer.own(try host_side.made(mlx.mlx_array_new_data(sel.ptr, &[_]c_int{ci(2 * ids.len)}, 1, .int32)));
         // On the engine every group's rows land in one block; MLX's stream joins them, where a write copies the block.
         var landed: ?Arr = null;
@@ -398,8 +446,6 @@ pub const Gather = struct {
             }
         }
         const all = if (landed) |l| l else if (parts.items.len == 1) parts.items[0] else try outer.concat(parts.items, 0);
-        // One row's order is its own whatever its id: a decode step takes no permutation.
-        if (ids.len == 1) return outer.result(all);
         const perm = try outer.own(try host_side.made(mlx.mlx_array_new_data(inv.ptr, &[_]c_int{ci(ids.len)}, 1, .int32)));
         const out = try outer.take(all, perm, 0);
         if (!isEngineStream(s)) try mlx.check(mlx.mlx_array_eval(out));
@@ -439,3 +485,41 @@ pub const Gather = struct {
         return o.result(part);
     }
 };
+
+const testing = std.testing;
+
+test "stq_embed: hadTableArr caches had_table per side and frees on side_cache.dropAll" {
+    const s = mlx.gpuStream();
+    const side = host_side.of(s);
+    side_cache.dropAll(side);
+    defer side_cache.dropAll(side);
+    const host = host_side.enter(s);
+    defer host.end();
+    var outer: Scope = .{ .s = s };
+    defer outer.deinit();
+
+    const first = try hadTableArr(s, &outer);
+    try testing.expect(first.ctx != null);
+    try testing.expectEqual(@as(usize, 0), outer.n);
+    try testing.expectEqual(@as(usize, block * block), mlx.mlx_array_size(first));
+    try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(first));
+
+    const second = try hadTableArr(s, &outer);
+    try testing.expectEqual(first.ctx, second.ctx);
+    try testing.expect(had_table_cache.get(side, {}) != null);
+
+    side_cache.dropAll(side);
+    try testing.expect(had_table_cache.get(side, {}) == null);
+}
+
+test "stq_embed: ROW_FROM_ID_SOURCE generalizes to grid.y rows and launchBlocks stays in warmed widths" {
+    try testing.expect(std.mem.indexOf(u8, ROW_FROM_ID_SOURCE, "threadgroup_position_in_grid.y") != null);
+    try testing.expect(std.mem.indexOf(u8, ROW_FROM_ID_SOURCE, "id_arr[row]") != null);
+    try testing.expect(std.mem.indexOf(u8, ROW_FROM_ID_SOURCE, "(size_t)row * 128u * uint(DIM)") != null);
+    try testing.expect(std.mem.indexOf(u8, ROW_FROM_ID_SOURCE, "e[(size_t)row * uint(DIM) + i]") != null);
+    for (1..group_blocks + 1) |t| {
+        const nb = launchBlocks(t);
+        try testing.expect(nb >= t and nb <= group_blocks);
+        try testing.expect(std.math.isPowerOfTwo(nb));
+    }
+}

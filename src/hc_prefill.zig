@@ -377,8 +377,7 @@ test "hc_prefill: sigmoidTable refuses active arena miss without double-free or 
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
     const side_cache = @import("sushi_trellis").side_cache;
-    const was = mlx.engine.enabled;
-    mlx.engine.enable();
+    const was = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -389,7 +388,7 @@ test "hc_prefill: sigmoidTable refuses active arena miss without double-free or 
     defer core.arenaRelease() catch {};
 
     side_cache.dropAll(1);
-    const dr0 = core.double_releases;
+    const dr0 = core.doubleReleases();
     {
         try core.beginNarrow();
         errdefer core.abortNarrow();
@@ -397,5 +396,5 @@ test "hc_prefill: sigmoidTable refuses active arena miss without double-free or 
         try testing.expect(side_cache.hc_sigmoid_cell.get().get(1, {}) == null);
         try core.endNarrow();
     }
-    try testing.expectEqual(dr0, core.double_releases);
+    try testing.expectEqual(dr0, core.doubleReleases());
 }

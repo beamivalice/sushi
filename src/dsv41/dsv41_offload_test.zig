@@ -257,7 +257,7 @@ test "dsv41 offload: Split-CB spillover round-trips cold evicted rows bit-exactl
 
     var released: u64 = 0;
     const unpin = struct {
-        fn call(ctx: ?*anyopaque, id: u64) void {
+        fn call(ctx: ?*anyopaque, id: u64) callconv(.c) void {
             const sum: *u64 = @ptrCast(@alignCast(ctx.?));
             sum.* += id;
         }

@@ -37,6 +37,7 @@ const hck = @import("../hc_kernels.zig");
 const sel = @import("../sparse_select.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
+pub const offload_max_kv_sources = dsv41_offload.max_kv_sources;
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -904,8 +905,9 @@ pub const Undo = struct {
             if (v) |vv| {
                 v_kv_rows = store_mod.rowsOf(vv.pend_kv[li]);
                 v_gate_rows = store_mod.rowsOf(vv.pend_gate[li]);
-                if (v_kv_rows > 0 and su.verify_kv_buf != null) try store_mod.writeFixed(&su.verify_kv_buf, vv.pend_kv[li], &.{ ci(su.max_ratio - 1 + cfg_mod.ring_slack), ci(hd) }, s);
-                if (v_gate_rows > 0 and su.verify_gate_buf != null) try store_mod.writeFixed(&su.verify_gate_buf, vv.pend_gate[li], &.{ ci(su.max_ratio - 1 + cfg_mod.ring_slack), ci(hd) }, s);
+                const vslack = cfg_mod.verifySlack();
+                if (v_kv_rows > 0 and su.verify_kv_buf != null) try store_mod.writeFixed(&su.verify_kv_buf, vv.pend_kv[li], &.{ ci(su.max_ratio - 1 + vslack), ci(hd) }, s);
+                if (v_gate_rows > 0 and su.verify_gate_buf != null) try store_mod.writeFixed(&su.verify_gate_buf, vv.pend_gate[li], &.{ ci(su.max_ratio - 1 + vslack), ci(hd) }, s);
             }
             return .{
                 .st = st,
@@ -1018,8 +1020,9 @@ pub const Undo = struct {
                 if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
                 if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
                 if (self.st.verify) |*v| {
-                    if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                    if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                    const vslack = cfg_mod.verifySlack();
+                    if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
+                    if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                 }
             }
             return;
@@ -1040,13 +1043,14 @@ pub const Undo = struct {
                     give(&ls.pend_gate, &self.pend_gate);
                 }
                 if (self.st.verify) |*v| {
+                    const vslack = cfg_mod.verifySlack();
                     if (self.st.verify_pend_kv[self.li] != null) {
-                        try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                        try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                     } else {
                         give(&v.pend_kv[self.li], &self.verify_kv);
                     }
                     if (self.st.verify_pend_gate[self.li] != null) {
-                        try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], self.verify_gate, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                        try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], self.verify_gate, self.verify_gate_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                     } else {
                         give(&v.pend_gate[self.li], &self.verify_gate);
                     }
@@ -1095,6 +1099,9 @@ pub const Shared = struct {
     visit: usize = 0,
     loop_window: u32 = 0,
     topk_windowed: []bool = &.{},
+    verify_mask_remap: A = none,
+    verify_mask_rows: usize = 0,
+    verify_mask_exact: usize = 0,
 
     pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
         try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
@@ -1210,6 +1217,7 @@ pub const Shared = struct {
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
         freeHandle(&self.bos.mask);
+        freeHandle(&self.verify_mask_remap);
         if (self.spec) |*u| u.deinit();
         for (self.index_arrays[0..self.index_len]) |a| _ = mlx.mlx_array_free(a);
         for (self.topk) |a| if (a.ctx != null) {
@@ -1466,6 +1474,9 @@ pub const MoeCtx = struct {
     profile: ?*Profile,
     loop_meta: ?loop_mod.Meta = null,
     loop_depth: usize = 1,
+    /// When `1 <= verify_mask_exact_rows < rows`, MoE routing copies row `verify_mask_exact_rows - 1`'s
+    /// expert picks onto tail rows `verify_mask_exact_rows..rows-1` (0 = disabled).
+    verify_mask_exact_rows: usize = 0,
 
     pub fn scope(self: MoeCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -1924,6 +1935,7 @@ pub const Loop = struct {
     folded_dspark_block_size: u32 = 0,
     folded_dspark_digest: u64 = 0,
     folded_dspark_rate_n: u32 = 0,
+    base_digest: u64 = 0,
     digest: u64,
     resident_bytes: u64 = 0,
     cd_omega: f32 = 0,
@@ -1974,6 +1986,16 @@ pub const Loop = struct {
 
     pub fn extraLayers(self: *const Loop) usize {
         return loop_mod.extraLayers(self.meta, self.depth);
+    }
+
+    pub fn computeDigest(self: *const Loop, depth_t: usize) u64 {
+        const base = if (self.base_digest != 0) self.base_digest else loop_mod.digestMeta(self.meta, null, null);
+        return loop_mod.digestFromBaseWithFoldedAll(
+            base,
+            depth_t,
+            if (self.folded_active) self.folded_digest else null,
+            if (self.folded_dspark_active) self.folded_dspark_digest else null,
+        );
     }
 };
 
@@ -2141,6 +2163,8 @@ pub const Model = struct {
     greedy_head: bool = false,
     use_suppress: bool = false,
     want_logprobs: bool = false,
+    /// Active verify-pass MoE routing mask boundary (`1 <= exact < rows`; 0 = disabled).
+    verify_mask_exact_rows: usize = 0,
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
     full_markov_head: ?A = null,
@@ -2331,6 +2355,7 @@ pub const Model = struct {
             .profile = self.profile,
             .loop_meta = if (self.loop) |lp| lp.meta else null,
             .loop_depth = if (self.loop) |lp| lp.depth else 1,
+            .verify_mask_exact_rows = self.verify_mask_exact_rows,
         };
     }
 

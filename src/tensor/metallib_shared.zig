@@ -2864,3 +2864,48 @@ test "trellis bench link resolves across input and output dtypes" {
     try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_bf }, &.{.bfloat16}, &.{len}, &out));
     try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_u32, d_bf }, &.{.uint32}, &.{len}, &out));
 }
+
+test "metallib stripComments and emitter ignore commented shape/attributes after C++14 digit separators" {
+    const a = std.testing.allocator;
+    const s1 = try custom.stripComments(a, "uint n = 1'000u; // x_shape thread_position_in_grid\n");
+    defer a.free(s1);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "x_shape") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "thread_position_in_grid") == null);
+
+    const s2 = try custom.stripComments(a, "uint m = 0x1'000u; char c = u8'a'; // x_strides\nconst char* u = \"unterminated\n// x_ndim\n");
+    defer a.free(s2);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "x_strides") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "x_ndim") == null);
+
+    const demo_specs = [_]KernelSpec{.{
+        .name = "digit_sep_comment_demo",
+        .source = "uint n = 1'000u; // x_shape thread_position_in_grid\ny[0] = x[0] + float(n);",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "y", .ty = fix(.float32) }},
+    }};
+    var emitted: std.ArrayList(u8) = .empty;
+    defer emitted.deinit(a);
+    try custom.emitSpecsUnitSharded(&emitted, a, &demo_specs, false, .by_spec, 0, 1);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "x_shape [[buffer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "thread_position_in_grid [[thread_position_in_grid]]") == null);
+}
+
+test "metallib stripComments and emitter splice backslash-newline continuations in line comments" {
+    const a = std.testing.allocator;
+    const s1 = try custom.stripComments(a, "// unused \\\n x_shape\n// crlf \\\r\n thread_position_in_grid\n");
+    defer a.free(s1);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "x_shape") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "thread_position_in_grid") == null);
+
+    const demo_specs = [_]KernelSpec{.{
+        .name = "line_splice_comment_demo",
+        .source = "// unused \\\n x_shape\n// crlf \\\r\n thread_position_in_grid\ny[0] = x[0];",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "y", .ty = fix(.float32) }},
+    }};
+    var emitted: std.ArrayList(u8) = .empty;
+    defer emitted.deinit(a);
+    try custom.emitSpecsUnitSharded(&emitted, a, &demo_specs, false, .by_spec, 0, 1);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "x_shape [[buffer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "thread_position_in_grid [[thread_position_in_grid]]") == null);
+}

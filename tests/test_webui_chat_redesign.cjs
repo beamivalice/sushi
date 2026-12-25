@@ -744,6 +744,60 @@ function main() {
 
     // Indented code blocks: 4 spaces / tab, blank lines kept inside, trailing blanks trimmed, prefix stripped
     const mdHost = (src) => { const h = sWin.el('div'); h.appendChild(sCtx.renderMarkdown(src)); return h; };
+
+    // V1-08: CommonMark exact-N backtick code spans in maskCodeSpans, normalizeMarkdownNewlines, and tableCells
+    {
+      const unclosed1 = mdHost('`a``');
+      assert.equal(unclosed1.querySelectorAll('code').length, 0, 'V1-08: `a`` has no exact-1 closing run');
+      assert.equal(unclosed1.textContent, '`a``');
+
+      const unclosed2 = mdHost('``a```');
+      assert.equal(unclosed2.querySelectorAll('code').length, 0, 'V1-08: ``a``` has no exact-2 closing run');
+      assert.equal(unclosed2.textContent, '``a```');
+
+      const nestedTicks = mdHost('``use ```js``');
+      assert.equal(nestedTicks.querySelectorAll('code').length, 1, 'V1-08: ``use ```js`` closes on exact-2 backticks');
+      assert.equal(nestedTicks.querySelector('code').textContent, 'use ```js');
+
+      const tblCode = mdHost('| ``a | b`` | c |\n| --- | --- |\n| ``x | y`` | z |');
+      assert.deepEqual([...tblCode.querySelectorAll('th')].map((n) => n.textContent), ['a | b', 'c'], 'V1-08: even-backtick pipe in table header');
+      assert.deepEqual([...tblCode.querySelectorAll('td')].map((n) => n.textContent), ['x | y', 'z'], 'V1-08: even-backtick pipe in table body');
+      assert.equal(tblCode.querySelector('th code')?.textContent, 'a | b');
+      assert.equal(tblCode.querySelector('td code')?.textContent, 'x | y');
+
+      const unclosedTbl = mdHost('| `a | b |\n| --- | --- |\n| `x`` | y |');
+      assert.deepEqual([...unclosedTbl.querySelectorAll('th')].map((n) => n.textContent), ['`a', 'b'], 'V1-08: unclosed backtick does not swallow table pipe');
+      assert.deepEqual([...unclosedTbl.querySelectorAll('td')].map((n) => n.textContent), ['`x``', 'y']);
+
+      const norm = sCtx.normalizeMarkdownNewlines('See ``a\\n\\nb`` and ``use ```js\\n\\nfoo``\\n\\n- item');
+      assert.equal(norm, 'See ``a\\n\\nb`` and ``use ```js\\n\\nfoo``\n\n- item', 'V1-08: normalizeMarkdownNewlines preserves exact-N multi-backtick spans');
+    }
+
+    // V1-26: stray [ must not hijack subsequent markdown link; http(s) scheme check is case-insensitive
+    {
+      const stray = mdHost('Note [1 [docs](https://example.com)');
+      const links = stray.querySelectorAll('a');
+      assert.equal(links.length, 1, 'V1-26: stray [ keeps following link intact');
+      assert.equal(links[0].textContent, 'docs', 'V1-26: link text is not hijacked by stray [');
+      assert.equal(links[0].href, 'https://example.com');
+      assert.equal(stray.textContent, 'Note [1 docs');
+
+      const upperHttps = mdHost('[docs](HTTPS://example.com/Path)');
+      assert.equal(upperHttps.querySelectorAll('a').length, 1, 'V1-26: uppercase HTTPS:// links render');
+      assert.equal(upperHttps.querySelector('a').textContent, 'docs');
+      assert.equal(upperHttps.querySelector('a').href, 'HTTPS://example.com/Path');
+
+      const mixedHttp = mdHost('[plain](Http://example.com)');
+      assert.equal(mixedHttp.querySelectorAll('a').length, 1, 'V1-26: mixed-case Http:// links render');
+      assert.equal(mixedHttp.querySelector('a').href, 'Http://example.com');
+
+      const strayImg = sWin.el('div');
+      strayImg.appendChild(sCtx.inlineNodes('Note [1 ![pic](HTTPS://example.com/a.png)', { allowImages: false }));
+      assert.equal(strayImg.querySelectorAll('a').length, 1, 'V1-26: stray [ before image does not hijack alt/text');
+      assert.equal(strayImg.querySelector('a').textContent, 'pic', 'V1-26: image label is not hijacked by stray [');
+      assert.equal(strayImg.querySelector('a').href, 'HTTPS://example.com/a.png');
+      assert.equal(strayImg.textContent, 'Note [1 pic', 'V1-26: text before ![ stays plain text');
+    }
     const indented = mdHost('Intro\n\n    const a = 1;\n\n      const b = 2;\n\n\nAfter');
     assert.equal(indented.querySelectorAll('pre code').length, 1, '4-space indented lines render one code block');
     assert.equal(indented.querySelector('pre code').textContent, 'const a = 1;\n\n  const b = 2;', 'prefix stripped, inner blanks kept, trailing blanks trimmed');

@@ -99,7 +99,7 @@ pub const Shared = struct {
     /// How the last check the user asked for ended, and when; shown on the Update button.
     manual_result: logic.CheckResult = .none,
     manual_at_ms: i64 = 0,
-    /// The key the watched server's argv gives it (`--api-key`, `--api-key-env`), sent only to `key_port`.
+    /// The key the watched server's argv gives it (`--admin-key`, `--admin-key-env`, `--api-key`, `--api-key-env`), sent only to `key_port`.
     api_key: Str(512) = .{},
     key_port: u16 = 0,
 };

@@ -44,6 +44,29 @@ pub const board_max_turns_max = settings_schema.board_max_turns_max;
 pub const board_access_choices = settings_schema.board_access_choices;
 pub const default_board_access = settings_schema.default_board_access;
 pub const SsdPrefetchMode = runtime_cells.SsdPrefetchMode;
+
+pub fn parseSsdPrefetchJson(v: std.json.Value) ?SsdPrefetchMode {
+    return switch (v) {
+        .string => |s| if (std.mem.eql(u8, s, "auto")) .auto else null,
+        .integer => |i| if (i >= 0 and i <= 100) .{ .pct = std.math.cast(u8, i) orelse return null } else null,
+        else => null,
+    };
+}
+
+pub fn ssdPrefetchJsonValue(mode: SsdPrefetchMode) std.json.Value {
+    return switch (mode) {
+        .auto => .{ .string = "auto" },
+        .pct => |p| .{ .integer = p },
+    };
+}
+
+pub fn formatSsdPrefetch(buf: []u8, mode: ?SsdPrefetchMode) []const u8 {
+    const m = mode orelse return "default";
+    return switch (m) {
+        .auto => "auto",
+        .pct => |p| std.fmt.bufPrint(buf, "{d}", .{p}) catch "default",
+    };
+}
 pub const CacheBiasPreset = expert_cache_bias.CacheBiasPreset;
 pub const CacheBiasScale = expert_cache_bias.CacheBiasScale;
 pub const ExpertCacheBias = expert_cache_bias.ExpertCacheBias;
@@ -253,7 +276,7 @@ pub const Override = struct {
     ssd_budget_gb: ?u32 = null,
     /// True when the file sets both `weight_budget_gb` and `ssd_budget_gb` on the same model.
     budget_conflict: bool = false,
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?SsdPrefetchMode = null,
     engram_cache_rows: ?@import("flag_value.zig").EngramRows = null,
     engram_resident_scales: ?bool = null,
     preserve_thinking: ?bool = null,
@@ -380,6 +403,8 @@ fn fromValue(v: std.json.Value) Override {
                     if (parsePrefixCacheMemJsonTenths(val)) |tenths| o.prefix_cache_mem_tenths = tenths;
                 } else if (comptime std.mem.eql(u8, spec.name, "loop_exit_cos")) {
                     if (parseExitCosJson(val)) |cos| o.loop_exit_cos = cos;
+                } else if (comptime FieldT == ?SsdPrefetchMode) {
+                    if (accepts(spec.name, val)) o.ssd_prefetch = parseSsdPrefetchJson(val);
                 } else if (comptime FieldT == ?@import("flag_value.zig").EngramRows) {
                     if (accepts(spec.name, val)) o.engram_cache_rows = @import("flag_value.zig").EngramRows.parse(val.string);
                 } else if (comptime FieldT == ?bool) {
@@ -435,8 +460,11 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
             std.fmt.bufPrint(buf, "{s}", .{if (std.mem.eql(u8, spec.name, "workspace_root")) "an absolute path or ~/... directory without '..'" else "an absolute path"})
         else blk: {
             var w = std.Io.Writer.fixed(buf);
-            w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
+            if (spec.choices.len > 1 or (!spec.allow_int and !spec.allow_number)) {
+                w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
+            }
             for (spec.choices, 0..) |c, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", c }) catch break :blk error.NoSpaceLeft;
+            if (spec.allow_int) w.print(", or a whole number from {d} to {d}", .{ spec.min, spec.max }) catch break :blk error.NoSpaceLeft;
             if (spec.allow_number) w.print(", or a number from {d} to {d}", .{ spec.min, spec.max }) catch break :blk error.NoSpaceLeft;
             break :blk w.buffered();
         },
@@ -692,7 +720,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} weight_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    var prefetch_buf: [16]u8 = undefined;
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} weight_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={s} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -702,7 +731,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         (o.weight_budget_gb orelse 0) / 10,
         (o.weight_budget_gb orelse 0) % 10,
         o.ssd_budget_gb orelse 0,
-        o.ssd_prefetch,
+        formatSsdPrefetch(&prefetch_buf, o.ssd_prefetch),
         if (o.engram_cache_rows) |r| @tagName(r) else "auto",
         o.engram_resident_scales,
         if (o.preserve_thinking) |p| (if (p) "on" else "off") else "default",
@@ -1218,6 +1247,14 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             if (!std.math.isFinite(x) or below_min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
+            if (spec.allow_int) switch (v) {
+                .integer => |i| {
+                    const x: f64 = @floatFromInt(i);
+                    if (x < spec.min or x > spec.max) return error.InvalidSetting;
+                    return;
+                },
+                else => {},
+            };
             if (spec.allow_number) switch (v) {
                 .integer => |i| {
                     const x: f64 = @floatFromInt(i);
@@ -1239,7 +1276,7 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                     if (!settings_schema.isValidWorkspaceRootSyntax(text)) return error.InvalidSetting;
                     return;
                 }
-                if (text.len == 0 or text.len > std.fs.max_path_bytes or !std.fs.path.isAbsolute(text)) return error.InvalidSetting;
+                if (!settings_schema.isValidAbsoluteDirSyntax(text)) return error.InvalidSetting;
                 return;
             }
             for (spec.choices) |c| if (std.mem.eql(u8, c, text)) return;
@@ -1498,7 +1535,7 @@ pub fn server(self: *const Settings) Server {
         if (comptime settings_schema.findByStructField(&server_keys, fname)) |spec| {
             if (sec.get(spec.name)) |val| {
                 if (comptime std.mem.eql(u8, spec.name, "models_dir")) {
-                    if (val == .string and std.fs.path.isAbsolute(val.string)) out.models_dir = val.string;
+                    if (val == .string and settings_schema.isValidAbsoluteDirSyntax(val.string)) out.models_dir = val.string;
                 } else if (comptime std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
                     if (parsePrefixCacheMemJsonTenths(val)) |tenths| out.prefix_cache_mem_tenths = tenths;
                 } else if (comptime std.mem.eql(u8, spec.name, "port")) {
@@ -1508,7 +1545,7 @@ pub fn server(self: *const Settings) Server {
                 } else if (comptime std.mem.eql(u8, spec.name, "kv_offload")) {
                     if (val == .string) out.kv_offload = settings_schema.parseKvOffloadMode(val.string);
                 } else if (comptime std.mem.eql(u8, spec.name, "kv_offload_dir")) {
-                    if (val == .string and std.fs.path.isAbsolute(val.string)) out.kv_offload_dir = val.string;
+                    if (val == .string and settings_schema.isValidAbsoluteDirSyntax(val.string)) out.kv_offload_dir = val.string;
                 } else if (comptime FieldT == ?bool) {
                     if (val == .bool) @field(out, fname) = val.bool;
                 } else {
@@ -1674,6 +1711,8 @@ test "model_settings: kv_quant is stored as its choice name whatever spelling th
     try t.expectEqualStrings("8", canonicalValue(spec, .{ .integer = 8 }).string);
     try t.expectEqualStrings("4", canonicalValue(spec, .{ .string = "4" }).string);
     try t.expectEqual(@as(i64, 5), canonicalValue(findKey(&model_keys, "ssd_prefetch").?, .{ .integer = 5 }).integer);
+    try t.expectEqual(@as(i64, 0), canonicalValue(findKey(&model_keys, "ssd_prefetch").?, .{ .integer = 0 }).integer);
+    try t.expectEqualStrings("auto", canonicalValue(findKey(&model_keys, "ssd_prefetch").?, .{ .string = "auto" }).string);
 }
 
 test "model_settings: a launch lock keeps a long path whole" {
@@ -1736,15 +1775,17 @@ test "model_settings: ssd_budget_gb rides the same file as the other keys" {
     try std.testing.expect(!s.lookup("/m/a").isEmpty());
 }
 
-test "model_settings: ssd_prefetch is 0..100, a zero is a setting" {
+test "model_settings: ssd_prefetch is 0..100 or auto, a zero is a setting" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"ssd_prefetch": 40}, "/m/b": {"ssd_prefetch": 0}, "/m/c": {"ssd_prefetch": 101}, "/m/d": {"ssd_prefetch": "40"}, "/m/e": {"ssd_prefetch": -1}}
+        \\{"/m/a": {"ssd_prefetch": 40}, "/m/b": {"ssd_prefetch": 0}, "/m/auto": {"ssd_prefetch": "auto"}, "/m/c": {"ssd_prefetch": 101}, "/m/d": {"ssd_prefetch": "40"}, "/m/e": {"ssd_prefetch": -1}, "/m/f": {"ssd_prefetch": 6.5}, "/m/g": {"ssd_prefetch": "auto65"}}
     );
     defer s.deinit();
-    try std.testing.expectEqual(@as(?u8, 40), s.lookup("/m/a").ssd_prefetch);
-    try std.testing.expectEqual(@as(?u8, 0), s.lookup("/m/b").ssd_prefetch);
+    try std.testing.expectEqual(@as(?SsdPrefetchMode, .{ .pct = 40 }), s.lookup("/m/a").ssd_prefetch);
+    try std.testing.expectEqual(@as(?SsdPrefetchMode, .{ .pct = 0 }), s.lookup("/m/b").ssd_prefetch);
     try std.testing.expect(!s.lookup("/m/b").isEmpty());
-    for ([_][]const u8{ "/m/c", "/m/d", "/m/e" }) |path| try std.testing.expect(s.lookup(path).isEmpty());
+    try std.testing.expectEqual(@as(?SsdPrefetchMode, .auto), s.lookup("/m/auto").ssd_prefetch);
+    try std.testing.expect(!s.lookup("/m/auto").isEmpty());
+    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/f", "/m/g" }) |path| try std.testing.expect(s.lookup(path).isEmpty());
 }
 
 test "an explicit --mtp / --no-mtp outranks the per-model mtp, which outranks the default" {
@@ -1897,6 +1938,7 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "kv_quant", .v = .{ .integer = 0 } },
         .{ .k = "mtp", .v = .{ .bool = false } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 0 } },
+        .{ .k = "ssd_prefetch", .v = .{ .string = "auto" } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "off" } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "low" } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "medium" } },
@@ -1912,6 +1954,12 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "mtp", .v = .{ .string = "on" } },
         .{ .k = "ssd_budget_gb", .v = .{ .integer = 513 } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 101 } },
+        .{ .k = "ssd_prefetch", .v = .{ .integer = -1 } },
+        .{ .k = "ssd_prefetch", .v = .{ .float = 6.5 } },
+        .{ .k = "ssd_prefetch", .v = .{ .string = "40" } },
+        .{ .k = "ssd_prefetch", .v = .{ .string = "AUTO" } },
+        .{ .k = "ssd_prefetch", .v = .{ .string = "" } },
+        .{ .k = "ssd_prefetch", .v = .{ .bool = true } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "med" } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "0.2" } },
         .{ .k = "expert_cache_bias", .v = .{ .float = 2.5 } },

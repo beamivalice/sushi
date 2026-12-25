@@ -1128,10 +1128,11 @@ pub const StqStream = struct {
                 r.held.* += mlx.engine.openDispatches();
                 try r.engine.stageGroup(r.prepared, g);
             }
-            fn scalesCb(ctx_: *anyopaque) exl3.rate_groups.CallbackResult(*const exl3.Ragged) {
-                return .from(scales(ctx_));
+            fn scalesCb(ctx_: *anyopaque, out: **const exl3.Ragged) callconv(.c) exl3.rate_groups.CallbackResult(void) {
+                out.* = scales(ctx_) catch |err| return .fail(err);
+                return .success();
             }
-            fn groupCb(ctx_: *anyopaque, g: usize) exl3.rate_groups.CallbackResult(void) {
+            fn groupCb(ctx_: *anyopaque, g: usize) callconv(.c) exl3.rate_groups.CallbackResult(void) {
                 return .from(group(ctx_, g));
             }
         };

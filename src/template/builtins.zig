@@ -1212,6 +1212,40 @@ fn attrPath(r: *Renderer, item: Value, path: Value) Failure!Value {
     return attrPathOr(r, item, path, null);
 }
 
+/// Parses a non-empty attribute path segment consisting solely of Unicode decimal digits (category Nd)
+/// into an integer index, matching Python/Jinja2's `str.isdecimal()` / `int()`.
+fn parseUnicodeDecimalIndex(r: *Renderer, part: []const u8) Failure!?i64 {
+    @setRuntimeSafety(true);
+    if (part.len == 0) return null;
+    var all_ascii = true;
+    for (part) |c| {
+        if (c >= 0x80) {
+            all_ascii = false;
+            break;
+        }
+        if (!std.ascii.isDigit(c)) return null;
+    }
+    if (all_ascii) {
+        return std.fmt.parseInt(i64, part, 10) catch return r.fail("index '{s}' is too large", .{part});
+    }
+    try r.scan(part.len);
+    var out = std.ArrayList(u8).empty;
+    var it = value.codepoints(part);
+    while (it.nextCodepointSlice()) |c| {
+        if (c.len == 1) {
+            if (!std.ascii.isDigit(c[0])) return null;
+            try out.append(r.arena, c[0]);
+            continue;
+        }
+        const cp = decode(c);
+        const digit = for (decimal_zeros) |z| {
+            if (cp >= z and cp < z + 10) break cp - z;
+        } else return null;
+        try out.append(r.arena, '0' + @as(u8, @intCast(digit)));
+    }
+    return std.fmt.parseInt(i64, out.items, 10) catch return r.fail("index '{s}' is too large", .{part});
+}
+
 /// `attrPath` with Jinja2's getter default: a step that reads undefined becomes `default`, and the walk goes on from it.
 fn attrPathOr(r: *Renderer, item: Value, path: Value, default: ?Value) Failure!Value {
     @setRuntimeSafety(true);
@@ -1221,10 +1255,7 @@ fn attrPathOr(r: *Renderer, item: Value, path: Value, default: ?Value) Failure!V
     var it = std.mem.splitScalar(u8, text, '.');
     while (it.next()) |part| {
         try r.tick(1);
-        const all_digits = part.len > 0 and for (part) |c| {
-            if (!std.ascii.isDigit(c)) break false;
-        } else true;
-        const key: Value = if (all_digits) .{ .int = std.fmt.parseInt(i64, part, 10) catch return r.fail("index '{s}' is too large", .{part}) } else .plain(part);
+        const key: Value = if (try parseUnicodeDecimalIndex(r, part)) |idx| .{ .int = idx } else .plain(part);
         v = orDefault(try r.getItem(v, key), default);
         if (v == .undefined) break;
     }

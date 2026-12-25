@@ -19,6 +19,16 @@ const SUFFIX_CAP: u32 = 64;
 const CANDIDATES: u32 = 8;
 /// Candidates this far forward of the last copy's end count as the same file occurrence.
 const CURSOR_WINDOW: usize = 512;
+/// Extended forward cursor window used by BurstEdit across multi-line edits.
+pub const BURST_CURSOR_WINDOW: usize = 2048;
+/// Forward window for 3-gram cursor resync after a short edit inside an active cursor.
+pub const BURST_RESYNC_3GRAM_WINDOW: usize = 512;
+/// Minimum suffix agreement for a direct high-precision BurstEdit match without a second occurrence.
+pub const BURST_LONG_SUFFIX: u32 = 8;
+/// Minimum suffix agreement to arm the warm forward cursor in BurstEdit mode.
+pub const BURST_LOCK_SUFFIX: u32 = 6;
+/// View ID reserved for the client-supplied OpenAI `prediction` buffer.
+pub const PREDICTION_VIEW_ID: u8 = 4;
 /// Effective suffix a candidate inside the cursor window gains over one outside it.
 const CURSOR_BONUS: u32 = 16;
 /// Agreement a copy needs to arm the cursor: a short coincidence never does.
@@ -66,10 +76,25 @@ pub const Match = struct {
     tail_len: u32 = 0,
     /// Found in a shadow view (JSON-escaped or diff-prefixed prompt text).
     shadow: bool = false,
-    /// The view it was found in: 0 the raw history, 1 the JSON-escaped view, 2 the `+`-prefixed, 3 the ` `-prefixed.
+    /// The view it was found in: 0 the raw history, 1 the JSON-escaped view, 2 the `+`-prefixed, 3 the ` `-prefixed, 4 the OpenAI prediction buffer.
     view: u8 = 0,
     /// The match sits inside the warm cursor's window: an edit's next hunk, not a stale duplicate copy.
     locked_cursor: bool = false,
+};
+
+pub const BurstTier = enum {
+    cursor_direct,
+    prediction,
+    cursor_resync,
+    long_ngram,
+    consensus,
+};
+
+pub const BurstMatch = struct {
+    match: Match,
+    tier: BurstTier,
+    available: usize,
+    from_prediction: bool = false,
 };
 
 /// Whether a copy round may verify past the narrow pass: a warm cursor backs it, or the agreement is a quoted span.
@@ -205,6 +230,8 @@ pub const Index = struct {
     /// The prompt's tail re-rendered as the model emits it inside tool calls: one index per view, so every view keeps its
     /// own `prev` chain and `CANDIDATES` budget.
     shadow: ?*Shadow = null,
+    /// Client-supplied OpenAI `prediction` token buffer indexed as its own view (`PREDICTION_VIEW_ID = 4`).
+    prediction: ?*Index = null,
     /// Set on a shadow view: the prompt token its text began at, the prompt's length, the pieces it holds, the position
     /// where each piece begins, and the prompt tokens that lie wholly after each piece. `view_id` is its `Match.view`.
     shadow_origin: ?usize = null,
@@ -224,6 +251,10 @@ pub const Index = struct {
     /// whose first token the source agrees with, so a copy that accepted nothing does not keep a stale lock.
     cursor_pending_prove: bool = false,
     cursor_idle: u32 = 0,
+    /// Active forward cursor window (default `CURSOR_WINDOW`; BurstEdit raises to `BURST_CURSOR_WINDOW`).
+    cursor_window: usize = CURSOR_WINDOW,
+    /// History length when `initPrediction` was called so 1-2 token prediction anchors fire on generation start.
+    prediction_origin: usize = 0,
 
     const none: u32 = std.math.maxInt(u32);
 
@@ -242,6 +273,24 @@ pub const Index = struct {
             for (&s.views) |*v| v.deinit();
             self.allocator.destroy(s);
         }
+        if (self.prediction) |pred| {
+            pred.deinit();
+            self.allocator.destroy(pred);
+        }
+    }
+
+    /// Indexes client-supplied OpenAI `prediction` tokens as a dedicated lookup view (`PREDICTION_VIEW_ID`).
+    /// Never modifies prompt tokens or KV/prefix state.
+    pub fn initPrediction(self: *Index, pred_ids: []const u32, lines: anytype) !void {
+        if (self.prediction != null or pred_ids.len == 0) return;
+        const pred = try self.allocator.create(Index);
+        errdefer self.allocator.destroy(pred);
+        pred.* = Index.init(self.allocator);
+        errdefer pred.deinit();
+        pred.view_id = PREDICTION_VIEW_ID;
+        try pred.extend(pred_ids, lines);
+        self.prediction = pred;
+        self.prediction_origin = self.toks.items.len;
     }
 
     /// `lines.hasNewline(id)` says which tokens carry a line break.
@@ -399,13 +448,27 @@ pub const Index = struct {
         self.cursor_proven = false;
         self.cursor_pending_prove = false;
         self.cursor_idle = 0;
+        self.cursor_window = CURSOR_WINDOW;
     }
 
     /// The tokens of the view the cursor stands in; `committed` bounds the raw history.
     fn cursorView(self: *const Index, committed: usize) []const u32 {
         if (self.last_match_view == 0) return self.toks.items[0..committed];
+        if (self.last_match_view == PREDICTION_VIEW_ID) {
+            const pred = self.prediction orelse return &.{};
+            return pred.toks.items;
+        }
         const shadow = self.shadow orelse return &.{};
+        if (self.last_match_view - 1 >= shadow.views.len) return &.{};
         return shadow.views[self.last_match_view - 1].toks.items;
+    }
+
+    fn cursorViewIndex(self: *const Index) ?*const Index {
+        if (self.last_match_view == 0) return self;
+        if (self.last_match_view == PREDICTION_VIEW_ID) return self.prediction;
+        const shadow = self.shadow orelse return null;
+        if (self.last_match_view - 1 >= shadow.views.len) return null;
+        return &shadow.views[self.last_match_view - 1];
     }
 
     /// A committed token `id` was just appended: the cursor steps over it while the source agrees.
@@ -426,7 +489,23 @@ pub const Index = struct {
             if (!self.cursor_proven) return self.clearCursor();
         }
         self.cursor_idle += 1;
-        if (self.cursor_idle > CURSOR_WINDOW) self.clearCursor();
+        if (self.cursor_idle > self.cursor_window) self.clearCursor();
+    }
+
+    /// BurstEdit cursor lock: arms at `BURST_LOCK_SUFFIX` (6), any prediction match, or a locked cursor hit,
+    /// and widens the idle cursor window to `BURST_CURSOR_WINDOW` (2048).
+    pub fn lockBurst(self: *Index, bm: BurstMatch) void {
+        const m = bm.match;
+        if (!bm.from_prediction and !m.locked_cursor and m.suffix < BURST_LOCK_SUFFIX) return;
+        const end = std.math.sub(usize, m.pos, m.tail_len) catch return;
+        self.cursor_proven = (self.cursor_proven and m.locked_cursor and self.last_match_view == m.view) or
+            bm.tier == .cursor_direct;
+        self.cursor_pending_prove = !self.cursor_proven;
+        self.last_match_end = end;
+        self.last_match_view = m.view;
+        self.cursor_lead = m.tail_len;
+        self.cursor_idle = 0;
+        self.cursor_window = BURST_CURSOR_WINDOW;
     }
 
     /// Continuation after the latest earlier occurrence of the last NGRAM-1
@@ -452,6 +531,12 @@ pub const Index = struct {
         if (tail.len == 0 or q.len() < NGRAM or max_draft == 0) return null;
         const cursor = self.activeCursor(tail);
         var best = self.search(q, if (self.last_match_view == 0) cursor else null, max_draft);
+        if (self.prediction) |pred| {
+            if (pred.search(q, if (self.last_match_view == PREDICTION_VIEW_ID) cursor else null, max_draft)) |pm| {
+                // Prediction content is an explicit client draft hint: prefer it over history matches of equal or shorter suffix.
+                if (best == null or effective(pm) + CURSOR_BONUS >= effective(best.?)) best = pm;
+            }
+        }
         const shadow = self.shadow orelse return best;
         for (&shadow.views) |*view| {
             const alt = view.search(q, if (self.last_match_view == view.view_id) cursor else null, max_draft) orelse continue;
@@ -494,14 +579,170 @@ pub const Index = struct {
         return best;
     }
 
+    /// The first position within `window` of `from` whose preceding n-gram is `gram`, in this view.
+    fn cursorCandidateWithin(self: *const Index, gram: []const u32, from: usize, window: usize) ?usize {
+        const toks = self.toks.items;
+        const k = gram.len;
+        if (k == 0 or toks.len <= k) return null;
+        const limit = @min(from +| window +| 1, toks.len);
+        var p = @max(from, k);
+        while (p < limit) : (p += 1) {
+            if (std.mem.eql(u32, toks[p - k .. p], gram)) return p;
+        }
+        return null;
+    }
+
     /// The first position within `CURSOR_WINDOW` of `from` whose preceding n-gram is `gram`, in this view.
     fn cursorCandidate(self: *const Index, gram: [NGRAM]u32, from: usize) ?usize {
-        const toks = self.toks.items;
-        if (toks.len <= NGRAM) return null;
-        const limit = @min(from + CURSOR_WINDOW + 1, toks.len);
-        var p = @max(from, NGRAM);
-        while (p < limit) : (p += 1) {
-            if (std.mem.eql(u32, toks[p - NGRAM .. p], &gram)) return p;
+        return self.cursorCandidateWithin(&gram, from, CURSOR_WINDOW);
+    }
+
+    /// Dual-order BurstEdit matcher:
+    /// 1. O(1) warm forward cursor direct continuation (`view[cursor] == t1`).
+    /// 2. Direct OpenAI `prediction` anchor (including generation-start prefix match and 3-gram cursor resync).
+    /// 3. Forward cursor resync within `BURST_CURSOR_WINDOW` (4-gram) or `BURST_RESYNC_3GRAM_WINDOW` (3-gram).
+    /// 4. High-precision 8-gram+ unambiguous match or 4-gram consensus across prediction, raw history, and shadow views.
+    pub fn matchBurst(self: *const Index, t1: u32, max_draft: u32, block: usize) ?BurstMatch {
+        if (max_draft == 0) return null;
+        const q = Query{ .head = self.toks.items, .tail = &.{t1} };
+
+        // 1. O(1) warm cursor direct hit: the newly committed token `t1` continues the locked stream verbatim.
+        if (self.activeCursor(&.{t1})) |end| {
+            if (self.cursorViewIndex()) |cview| {
+                const vtoks = cview.toks.items;
+                if (end < vtoks.len and vtoks[end] == t1 and end + 1 < vtoks.len) {
+                    var m = cview.matchAt(q, end + 1, max_draft);
+                    m.locked_cursor = true;
+                    if (m.draft.len > 0) {
+                        return .{
+                            .match = m,
+                            .tier = .cursor_direct,
+                            .available = m.draft.len,
+                            .from_prediction = cview.view_id == PREDICTION_VIEW_ID,
+                        };
+                    }
+                }
+            }
+        }
+
+        // 2. OpenAI `prediction` start/short anchor when cursor is not yet locked on prediction.
+        if (self.prediction) |pred| {
+            const ptoks = pred.toks.items;
+            if (ptoks.len > 1 and ptoks[0] == t1 and (self.last_match_end == null or self.last_match_view != PREDICTION_VIEW_ID)) {
+                // Only fire 1-token prefix prediction when we have just started or previous token matches nothing yet.
+                if (q.len() < 3 or self.cursorCandidateWithin(&.{ q.at(q.len() - 3), q.at(q.len() - 2), t1 }, 3, 64) == null) {
+                    const draft_end = @min(1 + @as(usize, max_draft), ptoks.len);
+                    if (draft_end > 1) {
+                        const m: Match = .{
+                            .draft = ptoks[1..draft_end],
+                            .suffix = 1,
+                            .crosses_line = true,
+                            .age = 0,
+                            .pos = 1,
+                            .tail_len = 1,
+                            .shadow = false,
+                            .view = PREDICTION_VIEW_ID,
+                            .locked_cursor = true,
+                        };
+                        const gen_len = q.len() -| self.prediction_origin;
+                        if (gen_len > 0 and gen_len < NGRAM) {
+                            return .{ .match = m, .tier = .prediction, .available = m.draft.len, .from_prediction = true };
+                        }
+                    }
+                }
+            }
+            // If prediction has a 3-gram match near the start (first 512 tokens) when generation is young, latch early.
+            if (q.len() >= 3 and self.last_match_end == null) {
+                const tri = [_]u32{ q.at(q.len() - 3), q.at(q.len() - 2), t1 };
+                if (pred.cursorCandidateWithin(&tri, 3, BURST_RESYNC_3GRAM_WINDOW)) |p| {
+                    var m = pred.matchAt(q, p, max_draft);
+                    m.locked_cursor = true;
+                    if (m.draft.len > 0) {
+                        return .{ .match = m, .tier = .prediction, .available = m.draft.len, .from_prediction = true };
+                    }
+                }
+            }
+        }
+
+        // 3. Forward cursor resync after a short edit hunk (4-gram within 2048, or 3-gram within 512 when proven).
+        if (self.activeCursor(&.{t1})) |end| {
+            if (self.cursorViewIndex()) |cview| {
+                const is_pred = cview.view_id == PREDICTION_VIEW_ID;
+                if (q.len() >= NGRAM) {
+                    const gram4 = [_]u32{ q.at(q.len() - 4), q.at(q.len() - 3), q.at(q.len() - 2), t1 };
+                    if (cview.cursorCandidateWithin(&gram4, end + 1, BURST_CURSOR_WINDOW)) |p| {
+                        var m = cview.matchAt(q, p, max_draft);
+                        m.locked_cursor = true;
+                        if (m.draft.len > 0 and (m.suffix >= CURSOR_MIN_SUFFIX or is_pred or self.cursor_proven)) {
+                            return .{
+                                .match = m,
+                                .tier = if (is_pred) .prediction else .cursor_resync,
+                                .available = m.draft.len,
+                                .from_prediction = is_pred,
+                            };
+                        }
+                    }
+                }
+                if (self.cursor_proven and q.len() >= 3) {
+                    const gram3 = [_]u32{ q.at(q.len() - 3), q.at(q.len() - 2), t1 };
+                    if (cview.cursorCandidateWithin(&gram3, end + 1, BURST_RESYNC_3GRAM_WINDOW)) |p| {
+                        var m = cview.matchAt(q, p, max_draft);
+                        m.locked_cursor = true;
+                        if (m.draft.len > 0) {
+                            return .{
+                                .match = m,
+                                .tier = if (is_pred) .prediction else .cursor_resync,
+                                .available = m.draft.len,
+                                .from_prediction = is_pred,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Global history / prediction / shadow 4-gram & 8-gram+ lookup.
+        if (q.len() < NGRAM) return null;
+        const best = self.matchTail(&.{t1}, max_draft) orelse return null;
+        if (best.draft.len == 0) return null;
+        const is_pred = best.view == PREDICTION_VIEW_ID;
+        if (is_pred and best.suffix >= NGRAM) {
+            return .{ .match = best, .tier = .prediction, .available = best.draft.len, .from_prediction = true };
+        }
+        if (best.locked_cursor and best.suffix >= CURSOR_MIN_SUFFIX) {
+            return .{ .match = best, .tier = .cursor_resync, .available = best.draft.len, .from_prediction = false };
+        }
+        // Check consensus & disambiguate against equally-long conflicting occurrences.
+        const view: *const Index = if (best.view == PREDICTION_VIEW_ID)
+            (self.prediction orelse return null)
+        else if (best.view > 0) blk: {
+            const sh = self.shadow orelse return null;
+            if (best.view - 1 >= sh.views.len) return null;
+            break :blk &sh.views[best.view - 1];
+        } else self;
+        const gram = [_]u32{ q.at(q.len() - 4), q.at(q.len() - 3), q.at(q.len() - 2), t1 };
+        var pos = view.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return null;
+        var unanimous = best.draft.len;
+        var second_supported: usize = 0;
+        for (0..CANDIDATES) |_| {
+            const other = view.matchAt(q, pos, @intCast(best.draft.len));
+            if (other.draft.ptr != best.draft.ptr and other.suffix >= @min(best.suffix, 6)) {
+                const shared = std.mem.findDiff(u32, best.draft, other.draft) orelse best.draft.len;
+                second_supported = @max(second_supported, shared);
+                if (other.suffix == best.suffix) unanimous = @min(unanimous, shared);
+            }
+            pos = view.prev.items[pos];
+            if (pos == none) break;
+        }
+        if (best.suffix >= BURST_LONG_SUFFIX) {
+            const avail = @min(best.draft.len, unanimous);
+            if (avail > block) {
+                return .{ .match = best, .tier = .long_ngram, .available = avail, .from_prediction = false };
+            }
+        }
+        const avail = @min(second_supported, unanimous);
+        if (avail > block) {
+            return .{ .match = best, .tier = .consensus, .available = avail, .from_prediction = false };
         }
         return null;
     }
@@ -514,7 +755,14 @@ pub const Index = struct {
         if (best.locked_cursor and best.suffix >= CURSOR_MIN_SUFFIX) return best.draft.len;
         const q = Query{ .head = self.toks.items, .tail = &.{t1} };
         if (q.len() < NGRAM) return 0;
-        const view = if (best.view > 0) &(self.shadow orelse return 0).views[best.view - 1] else self;
+        const view: *const Index = if (best.view == PREDICTION_VIEW_ID)
+            (self.prediction orelse return 0)
+        else if (best.view > 0) blk: {
+            const sh = self.shadow orelse return 0;
+            if (best.view - 1 >= sh.views.len) return 0;
+            break :blk &sh.views[best.view - 1];
+        } else self;
+        if (best.view == PREDICTION_VIEW_ID and best.suffix >= NGRAM) return best.draft.len;
         var gram: [NGRAM]u32 = undefined;
         for (&gram, q.len() - NGRAM..) |*v, i| v.* = q.at(i);
         var pos = view.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return 0;
@@ -697,6 +945,89 @@ pub const CopyBackoff = struct {
             self.owed = self.period;
             self.period = @min(self.period * 2, max_period);
         } else self.period = 1;
+    }
+};
+
+/// AIMD burst width controller for BurstEdit (`SUSHI_DSV41_BURST_EDIT=1`):
+/// ramps rapidly (`15 -> 31 -> 63` drafts = `16 -> 32 -> 64` verify rows) on resident hardware when a warm cursor,
+/// OpenAI prediction buffer, or long n-gram lands cleanly, trims gently at hunk boundaries, and backs off on cold misses.
+pub const BurstController = struct {
+    window: u16 = 15,
+    streak: u8 = 0,
+    cooldown: u8 = 0,
+    miss_period: u8 = 1,
+
+    pub const min_window: usize = 7;
+    pub const init_window: usize = 15;
+    pub const max_cooldown: u8 = 8;
+
+    /// Chooses draft count (`0` means fall back to DSpark stage drafting) for a `BurstMatch`.
+    pub fn propose(
+        self: *BurstController,
+        bm: BurstMatch,
+        cap: usize,
+        copy_floor: usize,
+        resident: bool,
+        narrow: usize,
+    ) usize {
+        if (cap == 0 or bm.available == 0) return 0;
+        const high_trust = bm.tier == .cursor_direct or bm.from_prediction;
+        if (self.cooldown > 0 and !(high_trust and self.miss_period <= 2)) {
+            self.cooldown -= 1;
+            return 0;
+        }
+        const eff_floor: usize = if (high_trust) @min(copy_floor, 3) else copy_floor;
+        if (bm.available <= eff_floor) return 0;
+
+        const base_win: usize = @intCast(self.window);
+        var tier_cap: usize = switch (bm.tier) {
+            .cursor_direct, .prediction => @min(cap, if (self.miss_period == 1) @max(base_win, init_window) else base_win),
+            .cursor_resync => if (self.streak >= 1) @min(cap, base_win) else @min(cap, @min(base_win, init_window)),
+            .long_ngram => blk: {
+                if (bm.match.suffix >= COPY_SUFFIX) {
+                    break :blk if (self.streak >= 1) @min(cap, base_win) else @min(cap, @min(base_win, init_window));
+                }
+                break :blk @min(cap, @min(base_win, 11));
+            },
+            .consensus => @min(cap, @min(base_win, @max(narrow, min_window))),
+        };
+        if (!resident and self.streak < 2 and !bm.from_prediction) {
+            tier_cap = @min(tier_cap, @max(narrow, 1));
+        }
+        const n = @min(bm.available, tier_cap);
+        return if (n > eff_floor) n else 0;
+    }
+
+    /// Updates AIMD burst sizing after a burst verify round that drafted `drafted` tokens and accepted `accepted`.
+    pub fn observe(self: *BurstController, drafted: usize, accepted: usize, cap: usize) void {
+        if (drafted == 0 or cap == 0) return;
+        const hi = @max(cap, min_window);
+        if (accepted >= drafted) {
+            self.streak = self.streak +| 1;
+            self.miss_period = 1;
+            self.cooldown = 0;
+            if (drafted >= self.window) {
+                const grown = @max(@as(usize, self.window) * 2 + 1, @as(usize, self.window) + 8);
+                self.window = @intCast(@min(hi, grown));
+            }
+        } else if (accepted * 4 >= drafted * 3 and accepted >= 6) {
+            // Hit the end of a verbatim hunk with >=75% acceptance: stay warm instead of crashing to narrow.
+            self.streak = 0;
+            self.miss_period = 1;
+            self.cooldown = 0;
+            self.window = @intCast(std.math.clamp(accepted + 4, min_window, hi));
+        } else if (accepted >= 4) {
+            self.streak = 0;
+            self.miss_period = 1;
+            self.cooldown = 0;
+            const next = @max(accepted + 2, @as(usize, self.window) / 2);
+            self.window = @intCast(std.math.clamp(next, min_window, hi));
+        } else {
+            self.streak = 0;
+            self.window = @intCast(std.math.clamp(@as(usize, self.window) / 2, min_window, init_window));
+            self.cooldown = self.miss_period;
+            self.miss_period = @min(self.miss_period * 2, max_cooldown);
+        }
     }
 };
 
@@ -1596,4 +1927,169 @@ test "drafter lookup: two proposed rows complete a gram only with enough history
     const m = idx.matchTail(&tail, 6) orelse return error.NoMatch;
     try testing.expectEqual(@as(u32, NGRAM), m.suffix);
     try testing.expectEqualSlices(u32, &.{ 10, 11 }, m.draft);
+}
+
+test "burst edit: 8-gram hit locks warm cursor, O(1) direct continuation, and 3-gram/4-gram resync after edit" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+
+    // Build a 160-token source file in prompt history: tokens 100..260.
+    var file_toks: [160]u32 = undefined;
+    for (&file_toks, 0..) |*v, i| v.* = @intCast(100 + i);
+    try idx.extend(&file_toks, TestLines{});
+
+    // Generation starts echoing from token 110 (8 tokens: 110..117 -> 7 committed + t1=117).
+    // Stock `copyAvailable` requires COPY_SUFFIX=16, so stock declines; BurstEdit hits on 8-gram!
+    try idx.extend(&.{ 999, 998, 110, 111, 112, 113, 114, 115, 116 }, TestLines{});
+    const m1 = idx.matchBurst(117, 63, 5) orelse return error.NoMatch;
+    try testing.expectEqual(BurstTier.long_ngram, m1.tier);
+    try testing.expectEqual(@as(u32, 8), m1.match.suffix);
+    try testing.expectEqual(@as(usize, 63), m1.available);
+    try testing.expectEqual(@as(u32, 118), m1.match.draft[0]);
+    idx.lockBurst(m1);
+
+    // Commit t1=117 and 11 accepted drafts (118..128): warm cursor advances to 129 (`pos=29`).
+    try idx.extend(&.{ 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128 }, TestLines{});
+    // Next token t1=129 hits O(1) cursor_direct!
+    const m2 = idx.matchBurst(129, 63, 5) orelse return error.NoMatch;
+    try testing.expectEqual(BurstTier.cursor_direct, m2.tier);
+    try testing.expect(m2.match.locked_cursor);
+    try testing.expectEqual(@as(u32, 130), m2.match.draft[0]);
+    try testing.expectEqual(@as(usize, 63), m2.available);
+    idx.lockBurst(m2);
+
+    // Now simulate a 5-token edit hunk (`900..904`) that skips 10 tokens in the file (to 140), then 3 matching tokens (140, 141, t1=142).
+    try idx.extend(&.{ 129, 900, 901, 902, 903, 904, 140, 141 }, TestLines{});
+    const m3 = idx.matchBurst(142, 63, 5) orelse return error.NoMatch;
+    try testing.expectEqual(BurstTier.cursor_resync, m3.tier);
+    try testing.expect(m3.match.locked_cursor);
+    try testing.expectEqual(@as(u32, 143), m3.match.draft[0]);
+}
+
+test "burst edit: OpenAI prediction view anchors early, wins over stale prompt, and progresses with cursor" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+
+    // Prompt has old content 10..40; prediction has updated content 500..580.
+    var prompt_toks: [32]u32 = undefined;
+    for (&prompt_toks, 0..) |*v, i| v.* = @intCast(10 + i);
+    try idx.extend(&prompt_toks, TestLines{});
+
+    var pred_toks: [80]u32 = undefined;
+    for (&pred_toks, 0..) |*v, i| v.* = @intCast(500 + i);
+    try idx.initPrediction(&pred_toks, TestLines{});
+
+    // Generation token 1 on a non-empty prompt immediately triggers the 1-token prediction start anchor!
+    const m0 = idx.matchBurst(500, 63, 5) orelse return error.NoMatch;
+    try testing.expect(m0.from_prediction);
+    try testing.expectEqual(BurstTier.prediction, m0.tier);
+    try testing.expectEqual(@as(u32, 501), m0.match.draft[0]);
+
+    // After 2 committed tokens from prediction (500, 501) + t1=502 -> 3-gram early latch on prediction!
+    try idx.extend(&.{ 500, 501 }, TestLines{});
+    const m1 = idx.matchBurst(502, 63, 5) orelse return error.NoMatch;
+    try testing.expect(m1.from_prediction);
+    try testing.expectEqual(BurstTier.prediction, m1.tier);
+    try testing.expectEqual(@as(u32, 503), m1.match.draft[0]);
+    idx.lockBurst(m1);
+
+    // Commit 502..517 -> cursor advances cleanly to 518 in prediction view!
+    var commit_slice: [16]u32 = undefined;
+    for (&commit_slice, 0..) |*v, i| v.* = @intCast(502 + i);
+    try idx.extend(&commit_slice, TestLines{});
+    const m2 = idx.matchBurst(518, 63, 5) orelse return error.NoMatch;
+    try testing.expect(m2.from_prediction);
+    try testing.expectEqual(BurstTier.cursor_direct, m2.tier);
+    try testing.expectEqual(@as(u32, 519), m2.match.draft[0]);
+}
+
+test "burst edit: AIMD BurstController ramps 15 -> 31 -> 63 on resident hardware, trims gently on hunk end, backs off on cold miss" {
+    var ctrl: BurstController = .{};
+    var dummy_draft: [63]u32 = undefined;
+    for (&dummy_draft, 0..) |*v, i| v.* = @intCast(i + 1);
+    const bm_direct: BurstMatch = .{
+        .match = .{ .draft = &dummy_draft, .suffix = 16, .locked_cursor = true },
+        .tier = .cursor_direct,
+        .available = 63,
+        .from_prediction = false,
+    };
+
+    // Resident hardware (e.g. 2x M5 Ultra TP2): bypasses copy_narrow=7 and starts at 15 drafts (16 rows).
+    const w1 = ctrl.propose(bm_direct, 63, 5, true, 7);
+    try testing.expectEqual(@as(usize, 15), w1);
+    ctrl.observe(w1, 15, 63); // 15/15 full hit -> grows to 31
+    const w2 = ctrl.propose(bm_direct, 63, 5, true, 7);
+    try testing.expectEqual(@as(usize, 31), w2);
+    ctrl.observe(w2, 31, 63); // 31/31 full hit -> grows to 63
+    const w3 = ctrl.propose(bm_direct, 63, 5, true, 7);
+    try testing.expectEqual(@as(usize, 63), w3);
+
+    // Hit hunk boundary with 48/63 (>=75%): gentle trim (52), zero cooldown!
+    ctrl.observe(63, 48, 63);
+    try testing.expectEqual(@as(u8, 0), ctrl.cooldown);
+    try testing.expectEqual(@as(u16, 52), ctrl.window);
+
+    // Cold miss on a non-cursor long_ngram: shrinks window and arms cooldown.
+    const bm_ngram: BurstMatch = .{
+        .match = .{ .draft = &dummy_draft, .suffix = 8, .locked_cursor = false },
+        .tier = .long_ngram,
+        .available = 63,
+        .from_prediction = false,
+    };
+    ctrl.observe(11, 1, 63);
+    try testing.expectEqual(@as(u8, 1), ctrl.cooldown);
+    try testing.expectEqual(@as(usize, 0), ctrl.propose(bm_ngram, 63, 5, true, 7));
+    // Next round after cooldown expires can probe again.
+    try testing.expect(ctrl.propose(bm_ngram, 63, 5, true, 7) > 5);
+
+    // Streamed (non-resident) hardware stays within narrow=7 until streak >= 2.
+    var streamed: BurstController = .{};
+    try testing.expectEqual(@as(usize, 7), streamed.propose(bm_direct, 63, 5, false, 7));
+    streamed.observe(7, 7, 63);
+    streamed.observe(7, 7, 63);
+    try testing.expect(streamed.propose(bm_direct, 63, 5, false, 7) > 7);
+
+    // Stale prediction thrash guard: repeated misses lower window below init_window and enforce cooldown.
+    var stale: BurstController = .{};
+    const bm_pred: BurstMatch = .{
+        .match = .{ .draft = &dummy_draft, .suffix = 4, .locked_cursor = true },
+        .tier = .prediction,
+        .available = 63,
+        .from_prediction = true,
+    };
+    stale.observe(15, 0, 63); // miss_period 1 -> 2, window 15 -> 7, cooldown 1 (bypassed once while miss_period <= 2)
+    try testing.expectEqual(@as(usize, 7), stale.propose(bm_pred, 63, 5, true, 7));
+    stale.observe(7, 0, 63); // miss_period 2 -> 4, cooldown 2 -> must now pause!
+    try testing.expectEqual(@as(usize, 0), stale.propose(bm_pred, 63, 5, true, 7));
+}
+
+test "burst edit: unproven prediction lock evicts immediately on 0-accept miss and 1-token prompt anchors prediction" {
+    // 1. Unproven prediction match: lockBurst must NOT mark cursor_proven, so a 0-accept miss clears cursor immediately.
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    var pred_toks: [32]u32 = undefined;
+    for (&pred_toks, 0..) |*v, i| v.* = @intCast(500 + i);
+    try idx.extend(&.{ 10, 11, 12, 13 }, TestLines{});
+    try idx.initPrediction(&pred_toks, TestLines{});
+
+    const m0 = idx.matchBurst(500, 15, 5) orelse return error.NoMatch;
+    try testing.expect(m0.from_prediction);
+    idx.lockBurst(m0);
+    try testing.expect(!idx.cursor_proven);
+    try testing.expect(idx.cursor_pending_prove);
+
+    // Commit only t1=500 (0 drafts accepted), then diverging token 999 -> cursor must clear immediately (not pin for 2048).
+    try idx.extend(&.{ 500, 999 }, TestLines{});
+    try testing.expectEqual(@as(?usize, null), idx.last_match_end);
+    try testing.expect(!idx.cursor_proven);
+
+    // 2. 1-token prompt (`q.head.len == 1, q.len() == 2 < 3`) still triggers 1-token prediction start anchor.
+    var short_idx = Index.init(testing.allocator);
+    defer short_idx.deinit();
+    try short_idx.extend(&.{42}, TestLines{});
+    try short_idx.initPrediction(&pred_toks, TestLines{});
+    const m_short = short_idx.matchBurst(500, 15, 5) orelse return error.NoMatch;
+    try testing.expect(m_short.from_prediction);
+    try testing.expectEqual(BurstTier.prediction, m_short.tier);
+    try testing.expectEqual(@as(u32, 501), m_short.match.draft[0]);
 }

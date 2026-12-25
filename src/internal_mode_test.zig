@@ -13,11 +13,11 @@ const WALL: i64 = 1_796_400_000_000;
 
 var mono_now: std.atomic.Value(i64) = .init(50_000);
 
-fn fakeMono(_: std.Io) i64 {
+fn fakeMono(_: *const std.Io) callconv(.c) i64 {
     return mono_now.load(.acquire);
 }
 
-fn fakeWall(_: std.Io) i64 {
+fn fakeWall(_: *const std.Io) callconv(.c) i64 {
     return WALL;
 }
 
@@ -103,12 +103,12 @@ const Rig = struct {
         }
     }
 
-    fn onForm(ctx: *anyopaque, spec: im.FormSpec) err_name.Result(void) {
-        return .from(me(ctx).start('F', spec));
+    fn onForm(ctx: *anyopaque, spec: *const im.FormSpec) callconv(.c) err_name.CResult {
+        return .from(me(ctx).start('F', spec.*));
     }
 
-    fn onJoin(ctx: *anyopaque, spec: im.FormSpec) err_name.Result(void) {
-        return .from(me(ctx).start('J', spec));
+    fn onJoin(ctx: *anyopaque, spec: *const im.FormSpec) callconv(.c) err_name.CResult {
+        return .from(me(ctx).start('J', spec.*));
     }
 
     fn teardown(r: *Rig, tag: u8) im.TeardownError!void {
@@ -121,28 +121,32 @@ const Rig = struct {
         if (r.teardown_fails) return error.TeardownFailed;
     }
 
-    fn onTp1(ctx: *anyopaque, _: u64) err_name.Result(void) {
+    fn onTp1(ctx: *anyopaque, _: u64) callconv(.c) err_name.CResult {
         return .from(me(ctx).teardown('1'));
     }
 
-    fn onAbort(ctx: *anyopaque, _: u64) err_name.Result(void) {
+    fn onAbort(ctx: *anyopaque, _: u64) callconv(.c) err_name.CResult {
         return .from(me(ctx).teardown('A'));
     }
 
-    fn inFlight(ctx: *anyopaque) u32 {
+    fn inFlight(ctx: *anyopaque) callconv(.c) u32 {
         return me(ctx).external_in_flight.load(.acquire);
     }
 
-    fn roomMib(ctx: *anyopaque) ?u64 {
-        return me(ctx).room;
+    fn roomMib(ctx: *anyopaque, out: *u64) callconv(.c) bool {
+        out.* = me(ctx).room orelse return false;
+        return true;
     }
 
-    fn buildId(ctx: *anyopaque) []const u8 {
-        return me(ctx).build;
+    fn buildId(ctx: *anyopaque, out_len: *usize) callconv(.c) [*]const u8 {
+        const b = me(ctx).build;
+        out_len.* = b.len;
+        return b.ptr;
     }
 
-    fn progress(ctx: *anyopaque) ?u64 {
-        return me(ctx).progress_sum;
+    fn progress(ctx: *anyopaque, out: *u64) callconv(.c) bool {
+        out.* = me(ctx).progress_sum orelse return false;
+        return true;
     }
 
     fn wire(r: *Rig) void {
@@ -159,8 +163,8 @@ const Rig = struct {
             .progress = progress,
         });
         r.ctl.key = im.digestKey(KEY);
-        r.ctl.now_fn = fakeMono;
-        r.ctl.wall_fn = fakeWall;
+        r.ctl.now_fn_c = fakeMono;
+        r.ctl.wall_fn_c = fakeWall;
         r.ctl.cache_rdma = true;
     }
 
@@ -1539,5 +1543,47 @@ test "HTTP form/join reject ibv_devices filesystem paths and non-private coordin
         "169.254.1.2:11444",
     }) |coord| {
         try t.expect(im.validCoordinator(coord));
+    }
+}
+
+test "repro: main API-key auth gate fails closed on duplicate credential headers and query params" {
+    const http_head = @import("http_head.zig");
+    const http_conn = @import("http_conn.zig");
+
+    const dup_heads = [_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\nAuthorization: Bearer wrong\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-api-key: s3cret\r\nx-api-key: wrong\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nX-API-KEY: s3cret\r\nx-api-key: s3cret\r\n\r\n",
+        "POST /v1beta/models/m:generateContent HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-goog-api-key: s3cret\r\nx-goog-api-key: wrong\r\n\r\n",
+        "GET /metrics?api_key=s3cret&api_key=wrong HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?api%5Fkey=wrong&api_key=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?key=s3cret&key=wrong HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?api_key=s3cret&api_key=wrong HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\n\r\n",
+    };
+    for (dup_heads) |h| {
+        const parsed = try http_head.parse(h);
+        const target = parsed.request_line.target;
+        try t.expect(!http_conn.keyMatches("s3cret", h, target));
+        try t.expect(!http_conn.keyMatchesParsed("s3cret", parsed, target));
+        try t.expect(!http_conn.requestAuthorized("s3cret", "adm-key", true, true, false, false, h, target));
+        try t.expect(!http_conn.requestAuthorizedParsed("s3cret", "adm-key", true, true, false, false, parsed, target));
+    }
+
+    const ok_heads = [_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-api-key: s3cret\r\n\r\n",
+        "POST /v1beta/models/m:generateContent HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-goog-api-key: s3cret\r\n\r\n",
+        "GET /metrics?api%5Fkey=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?key=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer wrong\r\nx-api-key: s3cret\r\n\r\n",
+    };
+    for (ok_heads) |h| {
+        const parsed = try http_head.parse(h);
+        const target = parsed.request_line.target;
+        try t.expect(http_conn.keyMatches("s3cret", h, target));
+        try t.expect(http_conn.keyMatchesParsed("s3cret", parsed, target));
+        try t.expect(http_conn.requestAuthorized("s3cret", "adm-key", true, true, false, false, h, target));
+        try t.expect(http_conn.requestAuthorizedParsed("s3cret", "adm-key", true, true, false, false, parsed, target));
     }
 }

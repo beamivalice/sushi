@@ -10,6 +10,7 @@ const disk = @import("../kv_disk_client.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const types = @import("mistral5_types.zig");
 const native = @import("mistral5_state.zig");
+const tp = @import("../tp_types.zig");
 const Allocator = std.mem.Allocator;
 const Checkpoint = trunk.SSMCheckpoint;
 const Hash = std.crypto.hash.sha2.Sha256;
@@ -73,7 +74,9 @@ pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !vo
     const s = fwd_call.modelStream(m);
     const scope = api.enter(s);
     defer scope.end();
-    if (ctx.cache.step == 0) r.reset();
+    if (ctx.cache.step == 0) {
+        if (r.cache.pos != 0 or r.verify != null or r.hidden.ctx != null) r.reset() else r.cache.reset();
+    }
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     try fwd_call.modelEnsureOffload(m, r);
     const target = @min(r.limit, end);
@@ -106,22 +109,30 @@ fn holdsRows(cp: *const Checkpoint) bool {
     return !cp.lean and !cp.isReleased() and cp.layers.len > 0;
 }
 
+/// Drops a checkpoint's growing DSA KV/index rows, keeping its fixed GDP state and MTP handover.
+/// Returns true if `cp` transitioned from full to lean.
+pub fn leanCheckpoint(cp: *Checkpoint) bool {
+    if (!holdsRows(cp)) return false;
+    for (cp.layers) |*l| {
+        if (l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) continue;
+        for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
+            if (arr.ctx != null) api.free(arr.*);
+            arr.* = api.none;
+        }
+        l.initialized = false;
+    }
+    cp.lean = true;
+    return true;
+}
+
 /// A point's rows are a prefix of every later point's on the same tokens, so an entry holds them once: every
 /// point below the newest row holder drops its attention rows and keeps the fixed GDP state and handover.
 pub fn leanPoints(cps: []Checkpoint) void {
     var i = cps.len;
     while (i > 0 and !holdsRows(&cps[i - 1])) i -= 1;
     for (cps[0..i -| 1]) |*cp| {
-        if (!holdsRows(cp)) continue;
-        for (cp.layers) |*l| {
-            if (l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) continue;
-            for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
-                if (arr.ctx != null) api.free(arr.*);
-                arr.* = api.none;
-            }
-            l.initialized = false;
-        }
-        cp.lean = true;
+        if (!leanCheckpoint(cp)) continue;
+        if (cp.tp_snap_id != 0) fwd_call.tpOnSnapLean(cp.tp_snap_id);
     }
 }
 
@@ -173,6 +184,144 @@ fn captureRows(a: api.Arr, n: usize) !api.Arr {
     return api.copyOwned(view);
 }
 
+fn takeOrCopyRows(src: *api.Arr, n: usize, capacity: usize, donate: bool) !api.Arr {
+    if (donate and n == capacity) {
+        const owned = src.*;
+        src.* = api.none;
+        return owned;
+    }
+    const copied = try captureRows(src.*, n);
+    if (donate) {
+        api.free(src.*);
+        src.* = api.none;
+    }
+    return copied;
+}
+
+/// Captures only fixed GDP state + MTP handover hidden (`cp.lean = true` when DSA layers exist),
+/// avoiding duplicating `r.cache`'s append-only DSA rows while the request stays live.
+pub fn captureLeanRequest(a: Allocator, r: State, pos: usize) !Checkpoint {
+    if (pos == 0 or r.cache.pos != pos or r.verify != null) return error.Mistral5CachePositionMismatch;
+    if (r.mtp_enabled and r.hidden.ctx == null) return error.Mistral5CheckpointMismatch;
+    const gdp_n: usize = r.spec.gdp_count;
+    var cp: Checkpoint = .{
+        .pos = pos,
+        .layers = try a.alloc(trunk.SSMCacheEntrySnapshot, count(r)),
+        .lean = r.spec.dsa_count > 0 or r.mtp_enabled,
+    };
+    @memset(cp.layers, .{ .conv_state = api.none, .ssm_state = api.none, .initialized = false });
+    errdefer cp.deinit(a);
+    for (r.cache.gdpConst(), cp.layers[0..gdp_n]) |g, *l| {
+        if (g.cold) return error.Mistral5ColdLayer;
+        l.conv_state = try api.copyOwned(g.hist);
+        l.ssm_state = try api.copyOwned(g.state);
+        l.initialized = true;
+    }
+    if (r.mtp_enabled) cp.layers[0].aux_state = try api.retain(r.hidden);
+    return cp;
+}
+
+/// Attaches DSA KV + index rows from `r.cache` onto a lean checkpoint `cp` (`cp.pos <= r.cache.pos`).
+/// When `donate` is true (end-of-request commit), moves full-capacity layers with zero copy or copies
+/// and immediately frees each source layer in `r.cache`, then clears `r.cache` buffers so peak memory
+/// never spikes to `2x` and `r.cache.residentBytes()` drops to 0.
+pub fn attachRowsFromRequest(a: Allocator, r: State, cp: *Checkpoint, include_offloaded_kv: bool, donate: bool) !void {
+    if (!cp.lean) return;
+    const gdp_n: usize = r.spec.gdp_count;
+    const dsa_n: usize = r.spec.dsa_count;
+    if (cp.pos == 0 or cp.pos > r.cache.pos or cp.layers.len != count(r) or r.cache.capacity == 0 or
+        r.cache.layerCount() != cp.layers.len - gdp_n or r.cache.offload_kv != (r.offload_rt != null))
+        return error.Mistral5CachePositionMismatch;
+    const cap = r.cache.capacity;
+    errdefer {
+        for (cp.layers[gdp_n..]) |*l| {
+            if (l.conv_state.ctx != null) api.free(l.conv_state);
+            if (l.ssm_state.ctx != null) api.free(l.ssm_state);
+            l.conv_state = api.none;
+            l.ssm_state = api.none;
+            l.initialized = false;
+        }
+        cp.lean = true;
+        if (donate) r.cache.releaseBuffersKeepPos();
+    }
+    for (cp.layers[gdp_n..], 0..) |*l, i| {
+        const n = committed(cp.pos, i, dsa_n);
+        if (n == 0) continue;
+        if (r.offload_rt) |rt| {
+            if (include_offloaded_kv) {
+                const slot = r.offload_slot orelse return error.InvalidSlot;
+                const width: usize = @intCast(r.cache.kvWidth(i));
+                const host_buf = try a.alloc(u8, n * width);
+                defer a.free(host_buf);
+                try fwd_call.offloadReadRowsHost(rt, slot, @intCast(i), n, host_buf);
+                l.conv_state = try api.newData(host_buf.ptr, &.{ @intCast(n), @intCast(width) }, .uint8);
+            } else {
+                l.conv_state = api.none;
+            }
+        } else {
+            l.conv_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].kv, n, cap, donate);
+        }
+        l.ssm_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].index, n, cap, donate);
+        l.initialized = true;
+    }
+    cp.lean = false;
+    if (donate) r.cache.releaseBuffersKeepPos();
+}
+
+/// Materializes/donates DSA rows from `r.cache` onto lean checkpoint `cp` right before prefix commit.
+pub fn attachRowsForCommit(a: Allocator, xfm: *trunk.Trunk, r: State, cp: *Checkpoint, to_ssd: bool) !void {
+    if (!cp.lean) return;
+    const m = try fwd_call.of(xfm);
+    const s = fwd_call.modelStream(m);
+    const scope = api.enter(s);
+    defer scope.end();
+    const cap = try ScopedLiveCap.enter(xfm, s, true);
+    defer cap.end();
+    const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
+    try attachRowsFromRequest(a, r, cp, !omit_offloaded_kv, true);
+}
+
+/// Temporarily lends zero-copy row views from `r.cache` onto lean checkpoint `cp` for SSD write-through.
+/// Caller MUST pair a `true` return with `dropLentRows(cp)` before the next forward mutates `r.cache`.
+pub fn lendRowsForWriteThrough(r: State, cp: *Checkpoint) !bool {
+    if (!cp.lean) return false;
+    const gdp_n: usize = r.spec.gdp_count;
+    const dsa_n: usize = r.spec.dsa_count;
+    if (cp.pos == 0 or cp.pos > r.cache.pos or cp.layers.len != count(r) or r.cache.capacity == 0 or
+        r.cache.layerCount() != cp.layers.len - gdp_n or r.cache.offload_kv != (r.offload_rt != null))
+        return error.Mistral5CachePositionMismatch;
+    errdefer dropLentRows(cp);
+    for (cp.layers[gdp_n..], 0..) |*l, i| {
+        const n = committed(cp.pos, i, dsa_n);
+        if (n == 0) continue;
+        if (r.offload_rt == null) {
+            l.conv_state = try types.rows(r.cache.dsaConst()[i].kv, 0, n);
+        } else {
+            l.conv_state = api.none;
+        }
+        l.ssm_state = try types.rows(r.cache.dsaConst()[i].index, 0, n);
+        l.initialized = true;
+    }
+    cp.lean = false;
+    return true;
+}
+
+/// Releases row views lent by `lendRowsForWriteThrough` and restores `cp.lean = true` unless already released.
+pub fn dropLentRows(cp: *Checkpoint) void {
+    if (cp.isReleased() or cp.layers.len == 0) return;
+    for (cp.layers) |*l| {
+        const is_u8_conv = l.conv_state.ctx != null and api.dtype(l.conv_state) == .uint8;
+        const is_u8_ssm = l.ssm_state.ctx != null and api.dtype(l.ssm_state) == .uint8;
+        if (!is_u8_conv and !is_u8_ssm) continue;
+        for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
+            if (arr.ctx != null) api.free(arr.*);
+            arr.* = api.none;
+        }
+        l.initialized = false;
+    }
+    cp.lean = true;
+}
+
 pub fn captureRequest(a: Allocator, r: State, pos: usize, s: api.Stream) !Checkpoint {
     return captureRequestWithKv(a, r, pos, s, true);
 }
@@ -183,7 +332,7 @@ pub fn captureRequestForDisk(a: Allocator, r: State, pos: usize, s: api.Stream) 
     return captureRequestWithKv(a, r, pos, s, r.offload_rt == null);
 }
 
-fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, include_offloaded_kv: bool) !Checkpoint {
+pub fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, include_offloaded_kv: bool) !Checkpoint {
     if (pos == 0 or r.cache.pos != pos or r.verify != null) return error.Mistral5CachePositionMismatch;
     if (r.mtp_enabled and r.hidden.ctx == null) return error.Mistral5CheckpointMismatch;
     const gdp_n: usize = r.spec.gdp_count;
@@ -225,17 +374,38 @@ pub fn omitOffloadedKv(config: *const @import("../model.zig").ModelConfig, to_ss
     return to_ssd or (config.kv_offload_active and !config.prefix_cache.isRamActive());
 }
 
+fn diskTierActive(config: *const @import("../model.zig").ModelConfig) bool {
+    return @import("../billing/policy.zig").diskAskFor(config).enabled();
+}
+
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
+    if (tp.isLost()) return error.TpLost;
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
     const s = fwd_call.modelStream(m);
     const scope = api.enter(s);
     defer scope.end();
+    if (r.defer_checkpoint_rows) {
+        const cp = try captureLeanRequest(a, r, pos);
+        fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
+        return cp;
+    }
     const cap = try ScopedLiveCap.enter(xfm, s, true);
     defer cap.end();
     const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
-    const cp = try captureRequestWithKv(a, r, pos, s, !omit_offloaded_kv);
+    var cp = try captureRequestWithKv(a, r, pos, s, !omit_offloaded_kv);
+    errdefer cp.deinit(a);
     fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
+    if (tp.canLeadLive()) {
+        const rid = fwd_call.tpReqIdOf(m, r);
+        if (rid == 0 or r.tp_led) {
+            const want_peer_gdp = (to_ssd or diskTierActive(&xfm.config)) and r.spec.gdp_count >= 2 and r.offload_rt == null;
+            const taken = try fwd_call.tpLeadSnapTakeWithPeerGdp(m, r, pos, !omit_offloaded_kv, want_peer_gdp);
+            cp.tp_snap_id = taken.snap_id;
+            cp.tp_snap_hooks = fwd_call.tpSnapHooks();
+            if (taken.peer_gdp) |pg| cp.layers[1].aux_state = pg;
+        }
+    }
     return cp;
 }
 
@@ -273,6 +443,8 @@ pub fn captureDecodeEndPoint(
         doomed.deinit(a);
         return .failed;
     };
+    // Drop duplicated DSA rows on earlier prefill checkpoints immediately so EOS never retains two full copies.
+    leanPoints(out.items);
     return .taken;
 }
 
@@ -297,7 +469,7 @@ fn checkRows(x: api.Arr, n: usize, width: c_int, borrowed: bool) !void {
 }
 
 /// Installs `cp`, its attention rows read from `rows`: `cp` itself, or for a lean point a later row holder.
-fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
+pub fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
     if (cp.isReleased() or cp.pos == 0 or cp.pos > r.limit or cp.layers.len != count(r) or r.verify != null) return error.Mistral5CheckpointMismatch;
     const borrowed = rows != cp;
     if (borrowed != cp.lean or !holdsRows(rows) or rows.pos < cp.pos or rows.layers.len != cp.layers.len) return error.Mistral5CheckpointMismatch;
@@ -339,10 +511,14 @@ fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
 }
 
 pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, prompt: []const u32) !usize {
+    if (tp.isLost()) return error.TpLost;
+    const tp_live = tp.on();
+    if (tp_live and !tp.canLeadLive()) return 0;
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(cap, prompt.len)) orelse return 0;
     if (cp.isReleased()) return 0;
     const rows = rowHolder(cps, cp) orelse return 0;
+    if (tp_live and (cp.tp_snap_id == 0 or rows.tp_snap_id == 0)) return 0;
     if (r.offload_rt != null) {
         const gdp_n: usize = r.spec.gdp_count;
         const dsa_n: usize = r.spec.dsa_count;
@@ -351,6 +527,10 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
         }
     }
     try install(r, cp, rows);
+    if (tp_live) {
+        errdefer r.reset();
+        try fwd_call.tpLeadSnapRestore(r, cp.tp_snap_id, rows.tp_snap_id);
+    }
     return cp.pos;
 }
 
@@ -358,12 +538,23 @@ const DiskInto = struct {
     r: State,
     pos: usize,
     kvp_required: bool = false,
+    allocator: ?Allocator = null,
+    peer_gdp_expected: usize = 0,
+    peer_gdp: ?[]u8 = null,
     gdp_hist: [native.max_gdp]bool = @splat(false),
     gdp_state: [native.max_gdp]bool = @splat(false),
     dsa_kv: [native.max_dsa + 1]usize = @splat(0),
     dsa_idx: [native.max_dsa + 1]usize = @splat(0),
     got_hidden: bool = false,
+    got_peer_gdp: bool = false,
     failed: ?anyerror = null,
+
+    fn deinitPeerGdp(self: *DiskInto) void {
+        if (self.peer_gdp) |buf| {
+            if (self.allocator) |a| a.free(buf);
+            self.peer_gdp = null;
+        }
+    }
 
     fn fail(self: *DiskInto, e: anyerror) anyerror {
         self.failed = e;
@@ -374,8 +565,18 @@ const DiskInto = struct {
         return t.dtype == dt and std.mem.eql(c_int, t.shape, api.getShape(arr));
     }
 
-    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) @import("../err_name.zig").Result(?[]u8) {
-        return .from(destInner(ctx, li, field, row, t));
+    fn dest(ctx: *anyopaque, li: usize, field: u8, row: usize, t: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("../err_name.zig").CResult {
+        const self: *DiskInto = @ptrCast(@alignCast(ctx));
+        if (field > 1) return .fail(self.fail(error.Mistral5CheckpointMismatch));
+        const res = destInner(ctx, li, @intCast(field), row, t.*) catch |e| return .fail(e);
+        if (res) |slice| {
+            out_ptr.* = slice.ptr;
+            out_len.* = slice.len;
+        } else {
+            out_ptr.* = null;
+            out_len.* = 0;
+        }
+        return .success();
     }
 
     fn destInner(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8 {
@@ -410,13 +611,30 @@ const DiskInto = struct {
         return raw[byte_off..][0..byte_len];
     }
 
-    fn auxDest(ctx: *anyopaque, li: usize, t: vt.Named) @import("../err_name.zig").Result(?[]u8) {
-        return .from(auxDestInner(ctx, li, t));
+    fn auxDest(ctx: *anyopaque, li: usize, t: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("../err_name.zig").CResult {
+        const res = auxDestInner(ctx, li, t.*) catch |e| return .fail(e);
+        if (res) |slice| {
+            out_ptr.* = slice.ptr;
+            out_len.* = slice.len;
+        } else {
+            out_ptr.* = null;
+            out_len.* = 0;
+        }
+        return .success();
     }
 
     fn auxDestInner(ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 {
         const self: *DiskInto = @ptrCast(@alignCast(ctx));
         const r = self.r;
+        if (li == 1 and self.peer_gdp_expected > 0) {
+            if (self.got_peer_gdp or t.dtype != .uint8 or t.shape.len != 1 or t.shape[0] != @as(c_int, @intCast(self.peer_gdp_expected)))
+                return self.fail(error.Mistral5CheckpointMismatch);
+            const a = self.allocator orelse return self.fail(error.Mistral5CheckpointMismatch);
+            const buf = a.alloc(u8, self.peer_gdp_expected) catch |e| return self.fail(e);
+            self.peer_gdp = buf;
+            self.got_peer_gdp = true;
+            return buf;
+        }
         if (li != 0 or !r.mtp_enabled or r.hidden.ctx == null) return self.fail(error.Mistral5CheckpointMismatch);
         if (!matches(r.hidden, .bfloat16, t)) return self.fail(error.Mistral5CheckpointMismatch);
         self.got_hidden = true;
@@ -435,6 +653,7 @@ const DiskInto = struct {
             if ((!self.kvp_required and self.dsa_kv[i] != expected_n) or self.dsa_idx[i] != expected_n) return error.Mistral5CheckpointMismatch;
         }
         if (r.mtp_enabled and !self.got_hidden) return error.Mistral5CheckpointMismatch;
+        if (self.peer_gdp_expected > 0 and !self.got_peer_gdp) return error.Mistral5CheckpointMismatch;
     }
 };
 
@@ -574,14 +793,16 @@ const DiskJob = struct {
     into: DiskInto,
     point: *disk.DiskTier.PointJob,
 
-    fn step(ctx: *anyopaque, max_bytes: u64) @import("../err_name.zig").Result(bool) {
+    fn step(ctx: *anyopaque, max_bytes: u64, more_out: *bool) callconv(.c) @import("../err_name.zig").CResult {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        return .from(job.point.step(max_bytes));
+        more_out.* = job.point.step(max_bytes) catch |e| return .fail(e);
+        return .success();
     }
 
-    fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").Result(void)) ?pc.LookupResult {
+    fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").CResult, out: *pc.LookupResult) callconv(.c) bool {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
         defer job.hc.allocator.destroy(job);
+        defer job.into.deinitPeerGdp();
         defer job.point.deinit();
         const scope = api.enter(job.s);
         defer scope.end();
@@ -593,22 +814,27 @@ const DiskJob = struct {
             failed.unwrap() catch |e| break :blk e;
             job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
             job.into.validate() catch |e| break :blk e;
-            if (job.d.kvp_required and job.r.offload_rt != null) {
+            if (job.d.kvp_required) {
+                if (job.r.offload_rt == null) break :blk error.Mistral5CheckpointMismatch;
                 restoreOffloadKvp(job.r, job.d, job.entry_id, job.point.pointPos()) catch |e| break :blk e;
             }
             for (job.r.cache.gdpSlice()) |*g| g.cold = false;
             job.r.cache.pos = job.point.pointPos();
+            if (job.into.peer_gdp) |pg| {
+                fwd_call.tpLeadDiskRestore(job.r, job.point.pointPos(), pg) catch |e| break :blk e;
+            }
             job.target.step = job.point.pointPos();
             job.hc.last_restored_disk_id = job.entry_id;
-            return .{
+            out.* = .{
                 .matched = job.point.pointPos(),
                 .full_match = false,
                 .slot_owned = true,
                 .disk_restore = .{ .id = job.entry_id, .rows = job.point.pointPos() },
             };
+            return true;
         };
         failDiskRestore(job.d, job.r, job.target, job.old_step, job.entry_id, err, refusals, had_error);
-        return null;
+        return false;
     }
 };
 
@@ -622,9 +848,13 @@ pub fn planDiskRestore(
     tools: bool,
     media: disk.MediaLimits,
 ) ?pc.LookupResult {
+    if (tp.isLost()) return null;
+    const tp_live = tp.on();
+    if (tp_live and (!tp.canLeadLive() or d.kvp_required or r.offload_rt != null or r.spec.gdp_count < 2)) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     if (r.verify != null or match.cp == 0 or match.cp > r.limit) return null;
+    if (d.kvp_required and r.offload_rt == null) return null;
     const s = d.arrays_on orelse hc.arrays_on orelse api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -639,6 +869,7 @@ pub fn planDiskRestore(
         failDiskRestore(d, r, target, old_step, entry_id, err, refusals, had_error);
         return null;
     };
+    const peer_gdp_expected: usize = if (tp_live) (@as(usize, tp.effSize()) - 1) * @as(usize, @intCast(r.spec.fixedBytes())) else 0;
     job.* = .{
         .hc = hc,
         .d = d,
@@ -647,7 +878,13 @@ pub fn planDiskRestore(
         .old_step = old_step,
         .entry_id = entry_id,
         .s = s,
-        .into = .{ .r = r, .pos = match.cp, .kvp_required = d.kvp_required },
+        .into = .{
+            .r = r,
+            .pos = match.cp,
+            .kvp_required = d.kvp_required,
+            .allocator = hc.allocator,
+            .peer_gdp_expected = peer_gdp_expected,
+        },
         .point = undefined,
     };
     r.reset();
@@ -667,6 +904,7 @@ pub fn planDiskRestore(
     const sink: disk.DiskTier.PointSink = .{ .ctx = &job.into, .dest = DiskInto.dest, .aux_dest = DiskInto.auxDest };
     job.point = d.beginPoint(match.idx, match.cp, count(r), sink, s) catch |err| {
         failDiskRestore(d, r, target, old_step, entry_id, job.into.failed orelse err, refusals, had_error);
+        job.into.deinitPeerGdp();
         hc.allocator.destroy(job);
         return null;
     };
@@ -675,6 +913,9 @@ pub fn planDiskRestore(
 }
 
 pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, s: api.Stream) ?pc.LookupResult {
+    if (tp.isLost()) return null;
+    const tp_live = tp.on();
+    if (tp_live and (!tp.canLeadLive() or d.kvp_required or r.offload_rt != null or r.spec.gdp_count < 2)) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     const old = target.step;
@@ -687,8 +928,32 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
         target.step = old;
         return null;
     };
+    if (tp_live) {
+        const expected: usize = (@as(usize, tp.effSize()) - 1) * @as(usize, @intCast(r.spec.fixedBytes()));
+        const pg = cp.layers[1].aux_state;
+        if (pg.ctx == null or api.dtype(pg) != .uint8 or api.size(pg) != expected) {
+            r.reset();
+            target.step = old;
+            return null;
+        }
+        const pg_bytes = api.core_mod.hostBytes(api.core_mod.of(pg)) catch {
+            r.reset();
+            target.step = old;
+            return null;
+        };
+        fwd_call.tpLeadDiskRestore(r, cp.pos, pg_bytes) catch {
+            r.reset();
+            target.step = old;
+            return null;
+        };
+    }
     const id = d.entries.items[match.idx].id;
-    if (d.kvp_required and r.offload_rt != null) {
+    if (d.kvp_required) {
+        if (r.offload_rt == null) {
+            r.reset();
+            target.step = old;
+            return null;
+        }
         restoreOffloadKvp(r, d, id, cp.pos) catch {
             r.reset();
             target.step = old;
@@ -765,7 +1030,7 @@ test "mistral5 prefix request hooks follow per-arch dispatch without GLM-5 fixed
         .tag = .mistral5,
         .ptr = &r,
         .position_fn = &struct {
-            fn f(p: *const anyopaque) usize {
+            fn f(p: *const anyopaque) callconv(.c) usize {
                 return @as(*const native.Request, @ptrCast(@alignCast(p))).cache.pos;
             }
         }.f,
@@ -1390,11 +1655,12 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
         try t.expect(pair[0].lean and !pair[1].lean);
         try t.expect(lean_560_bytes < full_560_bytes and full_560_bytes < full_680_bytes);
 
-        // Set budget strictly between `full_560_bytes` and `full_680_bytes` so `lean@560` would fit
-        // if erroneously chosen as trim tail, while `full@680` does not fit.
+        // Set budget strictly between `full_560_bytes` and `full_680_bytes`: `trimLenForRowHoldingBudget`
+        // prices sliced `lean@560` at `full_560_bytes <= max_kv_bytes`, so `tl = 560 <= resident (580)`
+        // returns `.kept_resident = 580` and leaves `[full@560]` intact without corrupting it.
         hc.max_kv_bytes = full_560_bytes + 1;
         empty_kv.step = 680;
-        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
+        try t.expectEqual(pc.CommitStatus{ .kept_resident = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
         try t.expectEqual(@as(usize, 1), hc.entryCount());
         try t.expectEqual(full_560_bytes, hc.entries.items[0].ssm_bytes);
         try t.expectEqual(full_560_bytes, hc.residentBytes());
@@ -1429,6 +1695,103 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 /// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
 /// raw scalar, and each auto-calibrated bracket stay strictly isolated.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
-    if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0) return null;
-    return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
+    const tp_size: u32 = if (tp.effSize() > 1)
+        tp.effSize()
+    else if (config.tpSlicePlan() catch null) |pl|
+        pl.size
+    else
+        1;
+    const base = if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0)
+        null
+    else
+        try @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
+    if (tp_size <= 1) return base;
+    defer if (base) |b| allocator.free(b);
+    if (base) |b| return try std.fmt.allocPrint(allocator, "{s}-tp{d}", .{ b, tp_size });
+    const ns = config.cacheLayoutNamespace() orelse "";
+    return if (ns.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}-tp{d}", .{ ns, tp_size })
+    else
+        try std.fmt.allocPrint(allocator, "tp{d}", .{tp_size});
+}
+
+test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and donates DSA rows once at commit" {
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: native.Spec = .{ .gdp_count = 1, .dsa_count = 2, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var r: native.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024, .defer_checkpoint_rows = true };
+    defer r.deinit();
+    try r.reserve(512);
+    r.cache.gdpSlice()[0].cold = false;
+    r.hidden = try api.zeros(&.{ 1, 4 }, .bfloat16);
+
+    // 1. Prefill prompt-end capture at pos=16 stays lean (GDP + hidden only, zero DSA row duplication).
+    r.cache.pos = 16;
+    const cp_prompt = try captureLeanRequest(a, &r, 16);
+    var cps: std.ArrayList(Checkpoint) = .empty;
+    defer {
+        for (cps.items) |*cp| cp.deinit(a);
+        cps.deinit(a);
+    }
+    try cps.append(a, cp_prompt);
+    try t.expect(cps.items[0].lean);
+    const fixed_plus_hid = spec.fixedBytes() + 4 * 2;
+    try t.expectEqual(fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]));
+    // During decode: live KV + checkpoints <= 1.05x single-copy KV (no 2x DSA amplification!).
+    const live_kv = r.cache.residentBytes();
+    try t.expect(trunk.ssmCheckpointBytes(&cps.items[0]) < live_kv / 4);
+
+    // 2. Write-through lends zero-copy views temporarily and drops them back to lean cleanly.
+    const lent = try lendRowsForWriteThrough(&r, &cps.items[0]);
+    try t.expect(lent);
+    try t.expect(!cps.items[0].lean);
+    const expected_16_rows: u64 = 2 * 16 * (native.fp8_kv_width + native.index_width) + 15 * (native.bf16_kv_width + native.index_width);
+    try t.expectEqual(fixed_plus_hid + expected_16_rows, trunk.ssmCheckpointBytes(&cps.items[0]));
+    dropLentRows(&cps.items[0]);
+    try t.expect(cps.items[0].lean);
+    try t.expectEqual(fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]));
+
+    // 3. EOS capture at pos=32 stays lean (no 3x EOS spike!).
+    r.cache.pos = 32;
+    try cps.append(a, try captureLeanRequest(a, &r, 32));
+    try t.expect(cps.items[0].lean and cps.items[1].lean);
+    try t.expectEqual(2 * fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]) + trunk.ssmCheckpointBytes(&cps.items[1]));
+
+    // 4. Commit handoff attaches/donates DSA rows onto newest checkpoint ONLY and clears Request.cache buffers.
+    try attachRowsFromRequest(a, &r, &cps.items[1], true, true);
+    try t.expect(cps.items[0].lean);
+    try t.expect(!cps.items[1].lean);
+    const expected_32_rows: u64 = 2 * 32 * (native.fp8_kv_width + native.index_width) + 31 * (native.bf16_kv_width + native.index_width);
+    try t.expectEqual(fixed_plus_hid + expected_32_rows, trunk.ssmCheckpointBytes(&cps.items[1]));
+    try t.expectEqual(@as(u64, 0), r.cache.residentBytes());
+    try t.expectEqual(@as(usize, 32), r.cache.pos);
+}
+
+test "mistral5 prefix: diskLayoutKey preserves cacheLayoutNamespace prefix under TP" {
+    const t = std.testing;
+    const a = t.allocator;
+    const m5c = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    var cfg: @import("../model.zig").ModelConfig = .{
+        .model_type = "mistral5",
+        .stream_mtp_head = true,
+        .tp = .{ .rank = 0, .size = 2 },
+    };
+    @import("mistral5_config.zig").Config.set(&cfg, m5c);
+    var dummy_xfm: trunk.Trunk = undefined;
+    const key = (try diskLayoutKey(a, &cfg, "", &dummy_xfm)).?;
+    defer a.free(key);
+    try t.expectEqualStrings("mistral5-gdp-dsa-mtp-i8gs16-v3-tp2", key);
+
+    cfg.stream_mtp_head = false;
+    const plain_key = (try diskLayoutKey(a, &cfg, "", &dummy_xfm)).?;
+    defer a.free(plain_key);
+    try t.expectEqualStrings("mistral5-gdp-dsa-v3-tp2", plain_key);
 }

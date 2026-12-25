@@ -87,6 +87,16 @@ pub fn verify(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, r
     return verifyCatalog(&cat, rev);
 }
 
+fn isSafeRelativePath(rel: []const u8) bool {
+    if (rel.len == 0 or rel[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, rel, "\\\x00") != null) return false;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
+    }
+    return true;
+}
+
 /// The index's shards (MTP included) when it names any on disk, else every `.safetensors` one folder deep.
 pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, out: *std.ArrayList([]u8)) !void {
     if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(16 * 1024 * 1024))) |raw| {
@@ -98,10 +108,11 @@ pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, out
                 var seen: std.StringHashMapUnmanaged(void) = .empty;
                 defer seen.deinit(allocator);
                 for (wm.object.values()) |v| {
-                    if (v != .string) continue;
+                    if (v != .string or !isSafeRelativePath(v.string)) continue;
                     const gop = try seen.getOrPut(allocator, v.string);
                     if (gop.found_existing) continue;
-                    _ = dir.statFile(io, v.string, .{}) catch continue;
+                    const st = dir.statFile(io, v.string, .{}) catch continue;
+                    if (st.kind != .file) continue;
                     try out.ensureUnusedCapacity(allocator, 1);
                     out.appendAssumeCapacity(try allocator.dupe(u8, v.string));
                 }
@@ -253,4 +264,27 @@ test "pack revision: the refusal names the file, both revisions and the fix" {
         describe(&buf, "model-trunk-03.safetensors", null, "2.0"),
     );
     try testing.expect(std.mem.indexOf(u8, describe(&buf, "a.safetensors", "1.5", "2.0"), "pack revision 1.5, the pack is 2.0") != null);
+}
+
+test "pack revision: shardNames ignores unsafe traversal paths in model.safetensors.index.json" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeShard(tmp.dir, "outside.safetensors", "2.0");
+    try tmp.dir.createDirPath(testing.io, "pack");
+    var pack = try tmp.dir.openDir(testing.io, "pack", .{ .iterate = true });
+    defer pack.close(testing.io);
+    try writeShard(pack, "inside.safetensors", "2.0");
+    try pack.writeFile(testing.io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"a\":\"../outside.safetensors\",\"b\":\"inside.safetensors\",\"c\":\"sub\\\\bad.safetensors\"}}",
+    });
+
+    var out: std.ArrayList([]u8) = .empty;
+    defer {
+        for (out.items) |s| testing.allocator.free(s);
+        out.deinit(testing.allocator);
+    }
+    try shardNames(testing.io, testing.allocator, pack, &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualStrings("inside.safetensors", out.items[0]);
 }

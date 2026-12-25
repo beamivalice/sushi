@@ -344,9 +344,34 @@ fn acceptsSuffix(grammar: *json_grammar.Grammar, suffix: []const u8) !bool {
     return true;
 }
 
+fn maskCloseCandidates(
+    p: *const Protocol,
+    state: *const State,
+    grammar: *json_grammar.Grammar,
+    tb: *const token_mask.TokenBytes,
+    mask: []bool,
+    candidates: []const u32,
+    n: *usize,
+) std.mem.Allocator.Error!void {
+    for (candidates) |id| {
+        if (id >= mask.len or (n.* > 0 and !mask[id])) continue;
+        const bytes = tb.bytes[id] orelse continue;
+        if (probeCloseCompletion(p, state, bytes) != null) {
+            var trial = state.*;
+            const payload = observeProtocolToken(p, &trial, id, bytes);
+            if (trial.invalid or (payload != null and !try acceptsSuffix(grammar, payload.?))) {
+                if (n.* == 0) @memset(mask, true);
+                mask[id] = false;
+                n.* += 1;
+            }
+        }
+    }
+}
+
 /// Mask boundary-crossing candidates in place, without a cap on exclusions.
-/// The model index covers whole closers; the first-byte bucket covers the
-/// remainder of a closer split across tokens. Both use the same recognizer.
+/// The model index covers whole closers; the first-byte buckets cover every
+/// remainder of a closer split across tokens, including KMP rollback borders.
+/// All buckets use the same recognizer.
 pub fn applyReasoningMask(
     p: *const Protocol,
     state: *const State,
@@ -356,22 +381,23 @@ pub fn applyReasoningMask(
 ) std.mem.Allocator.Error!usize {
     std.debug.assert(mask.len == tb.bytes.len);
     var n: usize = 0;
-    const rest = p.closerText()[state.close_match..];
-    const partial_single: []const u32 = if (state.close_match > 0) tb.by_first_single[rest[0]] else &.{};
-    const partial_multi: []const u32 = if (state.close_match > 0) tb.by_first_multi[rest[0]].items(.id) else &.{};
-    for ([_][]const u32{ p.closer_span_candidates, partial_single, partial_multi }) |candidates| {
-        for (candidates) |id| {
-            if (id >= mask.len or (n > 0 and !mask[id])) continue;
-            const bytes = tb.bytes[id] orelse continue;
-            if (probeCloseCompletion(p, state, bytes) != null) {
-                var trial = state.*;
-                const payload = observeProtocolToken(p, &trial, id, bytes);
-                if (trial.invalid or (payload != null and !try acceptsSuffix(grammar, payload.?))) {
-                    if (n == 0) @memset(mask, true);
-                    mask[id] = false;
-                    n += 1;
-                }
+    try maskCloseCandidates(p, state, grammar, tb, mask, p.closer_span_candidates, &n);
+    const closer = p.closerText();
+    if (state.close_match > 0 and state.close_match < closer.len) {
+        var first_bytes: [MAX_MARKER_BYTES]u8 = undefined;
+        var fb_len: usize = 0;
+        var k: usize = state.close_match;
+        while (k > 0) {
+            const b = closer[k];
+            if (std.mem.indexOfScalar(u8, first_bytes[0..fb_len], b) == null) {
+                first_bytes[fb_len] = b;
+                fb_len += 1;
             }
+            k = longestClosePrefix(closer[0..k], closer[0..k]);
+        }
+        for (first_bytes[0..fb_len]) |b| {
+            try maskCloseCandidates(p, state, grammar, tb, mask, tb.by_first_single[b], &n);
+            try maskCloseCandidates(p, state, grammar, tb, mask, tb.by_first_multi[b].items(.id), &n);
         }
     }
     return n;
@@ -1330,4 +1356,42 @@ test "delivery skips tag lead before Mistral [THINK] and [/THINK] while keeping 
         try testing.expectEqualStrings("plan \u{fffd} 中文", got_r.items);
         try testing.expectEqualStrings("{\"ok\":true}", got_c.items);
     }
+}
+
+test "repro: applyReasoningMask masks KMP rollback-prefix completion tokens" {
+    const a = testing.allocator;
+    const vocab = [_]?[]const u8{
+        "</<", // id 0: matches prefix of "</<think>>" (border "<" at len 1)
+        "/<think>>X", // id 1: starts with '/', completes via rollback to "<" + invalid JSON 'X'
+        "/<think>>{", // id 2: starts with '/', completes via rollback to "<" + valid JSON '{'
+        "think>>X", // id 3: starts with 't', direct completion + invalid JSON 'X'
+        "hello", // id 4: ordinary reasoning token
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const al = arena.allocator();
+    var list: std.ArrayList(?[]const u8) = .empty;
+    for (vocab) |w| try list.append(al, if (w) |s| try al.dupe(u8, s) else null);
+    var tb = try token_mask.TokenBytes.init(arena, try list.toOwnedSlice(al), null);
+    defer tb.deinit();
+
+    var p = makeProtocol(null, "</<think>>", &.{});
+    p.closer_atomic = null;
+
+    var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}");
+    defer schema.deinit();
+    var grammar = try json_grammar.Grammar.init(a, &schema);
+    defer grammar.deinit();
+
+    var state = State.initPromptOpened();
+    try testing.expect(observeProtocolToken(&p, &state, 0, vocab[0]) == null);
+    try testing.expectEqual(@as(u8, 3), state.close_match);
+
+    var mask: [vocab.len]bool = @splat(true);
+    const masked_out = try applyReasoningMask(&p, &state, &grammar, &tb, &mask);
+    try testing.expectEqual(@as(usize, 2), masked_out);
+    try testing.expect(!mask[1]); // rollback completion with invalid JSON 'X' MUST be masked
+    try testing.expect(mask[2]); // rollback completion with valid JSON '{' stays allowed
+    try testing.expect(!mask[3]); // direct completion with invalid JSON 'X' MUST be masked
+    try testing.expect(mask[4]); // ordinary reasoning stays allowed
 }

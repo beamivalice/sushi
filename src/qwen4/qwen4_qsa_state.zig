@@ -1852,6 +1852,14 @@ fn verifyQsaRestoreBase(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.ml
     if (acc.score_bank.ctx != null) _ = mlx.mlx_array_free(acc.score_bank);
     acc.score_bank = .{ .ctx = null };
     acc.score_blocks = 0;
+    acc.truncateOffload(@intCast(@max(entry.qsa_hist_rows, 0))) catch |err| {
+        log.warn("[qwen4] verify rollback offload truncate failed (slot={d} ord={d} keep={d}): {s}\n", .{
+            acc.offload_slot,
+            acc.offload_ord,
+            @max(entry.qsa_hist_rows, 0),
+            @errorName(err),
+        });
+    };
 }
 
 pub fn verifyQsaRestore(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.mlx_stream) void {

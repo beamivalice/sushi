@@ -303,6 +303,7 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
         pub fn prefetchTargets(self: *const Engine, lead: usize) usize {
             const sched = visitSchedule(self);
             if (sched.visit_layers == null) {
+                if (lead >= self.layers.len) return 0;
                 var count: usize = 0;
                 for (lead..self.layers.len) |layer| count += @intFromBool(prefetchable(self, @intCast(layer)));
                 return count;

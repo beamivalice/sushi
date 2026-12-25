@@ -8,6 +8,7 @@ const spec_cost_gate = @import("spec_cost_gate.zig");
 const spec_types = @import("spec/types.zig");
 
 pub const max_rows = spec_types.max_rows;
+pub const default_block = spec_types.default_block;
 pub const PlainReason = spec_types.PlainReason;
 pub const AllocCensus = spec_types.AllocCensus;
 pub const SlotDraftPolicy = spec_types.SlotDraftPolicy;
@@ -20,6 +21,7 @@ pub const GroupCost = cost_model.GroupCost;
 pub const unitProb = planner.unitProb;
 pub const unitProbF32 = planner.unitProbF32;
 pub const sigmoidF32 = planner.sigmoidF32;
+pub const survivalDraftCount = planner.survivalDraftCount;
 pub const classifyGroupPlain = planner.classifyGroupPlain;
 pub const expectedTemplateRate = planner.expectedTemplateRate;
 pub const pickPlannedTemplate = planner.pickPlannedTemplate;

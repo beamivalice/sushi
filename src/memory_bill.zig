@@ -1422,6 +1422,7 @@ pub fn compute(
         .strict_file_bounds = opts.mtp_flag orelse true,
     });
     defer catalog.deinit();
+    if (catalog.shards.len == 0) return error.NoWeightFiles;
     const cat_scope = catalog.enter();
     defer cat_scope.end();
 
@@ -2000,6 +2001,7 @@ pub fn cmdMemoryBill(allocator: std.mem.Allocator, io: std.Io, args: []const []c
 // strictly free of concrete architecture names and imports (enforced by `memory-bill-arch-seam`).
 
 const testing = std.testing;
+const expectError = @import("test_expect.zig").expectError;
 
 fn writeSyntheticSafetensors(
     allocator: std.mem.Allocator,
@@ -2241,4 +2243,29 @@ test "memory-bill: sizeOffLedgerAdmission includes kv_offload_slab_bytes in mode
     try sizeOffLedgerAdmission(a, &report, &cfg, .{ .ctx_size = 1024 }, 16, 32 * GiB, .{ .min = 512, .max = 512 }, &early);
     try testing.expectEqual(9 * GiB + report.wide_arena_bytes, report.model_bill_bytes);
     try testing.expectEqual(report.model_bill_bytes + report.kv_total_bytes, report.total_need_bytes);
+}
+
+test "memory-bill: compute rejects empty pack directory with error.NoWeightFiles" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg =
+        \\{
+        \\  "model_type": "llama",
+        \\  "vocab_size": 1024,
+        \\  "hidden_size": 256,
+        \\  "intermediate_size": 512,
+        \\  "num_hidden_layers": 4,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 64,
+        \\  "max_position_embeddings": 8192
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const mac = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    try expectError(error.NoWeightFiles, compute(a, io, dir_path, .{ .pack = dir_path }, mac));
 }

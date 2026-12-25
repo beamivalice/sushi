@@ -504,14 +504,14 @@ test "mlx.routed_ops and shared tensor/types ABI match across mlx, storage, and 
     }
 }
 
-test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (554 entries) and abiSigHex discrimination" {
+test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (556 entries) and abiSigHex discrimination" {
     const cooler_call = @import("cooler_call.zig");
     const cooler_unit = @import("cooler_unit.zig");
 
     comptime cooler_unit.verifyExports();
     const sym_decls = comptime std.meta.declarations(cooler_call.symbol_names);
     const fn_decls = comptime std.meta.declarations(cooler_unit.fns);
-    try std.testing.expectEqual(@as(usize, 554), sym_decls.len);
+    try std.testing.expectEqual(@as(usize, 556), sym_decls.len);
     try std.testing.expectEqual(sym_decls.len, fn_decls.len);
 
     // `unit_call.abiSigHex` is deterministic and discriminates param count, param layout, return
@@ -937,4 +937,256 @@ test "mcp ServerHooks.wrap copies static slices, handles overlap, and rejects ov
     wl(null, req.ptr, req.len, &id_buf, id_buf.len, &loaded_abi);
     try std.testing.expectEqual(@as(u8, 2), loaded_abi.tag);
     try std.testing.expectEqual(@as(usize, 0), loaded_abi.id_len);
+}
+
+const Slice3AbiCheck = struct {
+    const Report = struct { checked: usize = 0, violations: usize = 0 };
+
+    fn isFnPtr(comptime T: type) bool {
+        const inner = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        const p = @typeInfo(inner);
+        if (p != .pointer) return false;
+        return @typeInfo(p.pointer.child) == .@"fn";
+    }
+
+    fn isCabiFnPtr(comptime T: type) bool {
+        const inner = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        const p = @typeInfo(inner);
+        if (p != .pointer) return true;
+        const c = @typeInfo(p.pointer.child);
+        if (c != .@"fn") return true;
+        return c.@"fn".attrs.@"callconv".eql(.c);
+    }
+
+    fn returnsRawError(comptime T: type) bool {
+        const inner = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        const p = @typeInfo(inner);
+        if (p != .pointer) return false;
+        const c = @typeInfo(p.pointer.child);
+        if (c != .@"fn") return false;
+        const rt = c.@"fn".return_type orelse return false;
+        return @typeInfo(rt) == .error_union;
+    }
+
+    fn containsRawError(comptime T: type, comptime depth: usize) bool {
+        if (depth == 0) return false;
+        return switch (@typeInfo(T)) {
+            .error_set, .error_union => true,
+            .optional => |o| containsRawError(o.child, depth - 1),
+            .array => |a| containsRawError(a.child, depth - 1),
+            .@"struct" => |st| blk: {
+                inline for (st.field_types) |ft| {
+                    if (containsRawError(ft, depth - 1)) break :blk true;
+                }
+                break :blk false;
+            },
+            .@"union" => |un| blk: {
+                inline for (un.field_types) |ft| {
+                    if (containsRawError(ft, depth - 1)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn hasRawErrorInSig(comptime T: type) bool {
+        const inner = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        const p = @typeInfo(inner);
+        if (p != .pointer) return false;
+        const c = @typeInfo(p.pointer.child);
+        if (c != .@"fn") return false;
+        if (c.@"fn".return_type) |rt| {
+            if (containsRawError(rt, 4)) return true;
+        }
+        inline for (c.@"fn".param_types) |maybe_pt| {
+            const pt = maybe_pt orelse continue;
+            if (containsRawError(pt, 4)) return true;
+            if (@typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one) {
+                const child = @typeInfo(pt).pointer.child;
+                if (child != anyopaque and @typeInfo(child) != .@"opaque" and containsRawError(child, 3)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn checkStruct(comptime S: type) Report {
+        var rep: Report = .{};
+        const st = @typeInfo(S).@"struct";
+        inline for (st.field_types) |ftype| {
+            if (isFnPtr(ftype)) {
+                rep.checked += 1;
+                if (!isCabiFnPtr(ftype)) rep.violations += 1;
+                if (returnsRawError(ftype)) rep.violations += 1;
+                if (hasRawErrorInSig(ftype)) rep.violations += 1;
+            }
+        }
+        return rep;
+    }
+};
+
+test "S2-3: Scheduler.init with use_server_defaults=true applies defaults even when scheduler is local" {
+    const scheduler_state = @import("scheduler/state.zig");
+    const model_load_params = @import("model_load/params.zig");
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const reg = try model_registry.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("s2-3-stub", "/tmp/s2-3-stub", 1);
+
+    var stub_off = try model_load_params.headlessStubCpuState(a);
+    defer model_load_params.freeCpuState(a, &stub_off);
+
+    const sch_off = try scheduler_state.Scheduler.init(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub_off.config,
+        .tok = stub_off.tok,
+        .chat_config = stub_off.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .use_server_defaults = false,
+    }, 1);
+    defer sch_off.deinit();
+
+    try std.testing.expect(sch_off.prefix_cache_mem_resolver == null);
+    try std.testing.expect(sch_off.prefix_cache_disk_resolver == null);
+    try std.testing.expect(sch_off.expert_cache_fit_resolver == null);
+    try std.testing.expect(sch_off.services.admission.fits == null);
+    try std.testing.expect(sch_off.services.storage.disk_ask == null);
+
+    var stub = try model_load_params.headlessStubCpuState(a);
+    defer model_load_params.freeCpuState(a, &stub);
+
+    const sch = try scheduler_state.Scheduler.init(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .use_server_defaults = true,
+    }, 1);
+    defer sch.deinit();
+
+    // `LoadParams.use_server_defaults = true` promises Scheduler.init populates null resolvers & default services.
+    try std.testing.expect(sch.prefix_cache_mem_resolver != null);
+    try std.testing.expect(sch.prefix_cache_disk_resolver != null);
+    try std.testing.expect(sch.expert_cache_fit_resolver != null);
+    try std.testing.expect(sch.services.admission.fits != null);
+    try std.testing.expect(sch.services.admission.numbers != null);
+    try std.testing.expect(sch.services.vision.encode_available != null);
+    try std.testing.expect(sch.services.storage.disk_ask != null);
+    try std.testing.expect(sch.services.shutdown_flag != null);
+}
+
+test "S2-1d: ResidencyTarget and BudgetReviseTarget callbacks use callconv(.c) and zero raw errors" {
+    const r1 = Slice3AbiCheck.checkStruct(control_plane.ResidencyTarget);
+    const r2 = Slice3AbiCheck.checkStruct(control_plane.BudgetReviseTarget);
+    try std.testing.expectEqual(@as(usize, 4), r1.checked + r2.checked);
+    try std.testing.expectEqual(@as(usize, 0), r1.violations + r2.violations);
+}
+
+test "S3-1: adaptive_serving cross-unit callbacks (cache_transfer, cache_rdma, internal_mode) use callconv(.c) and zero raw errors" {
+    const cache_transfer = @import("cache_transfer.zig");
+    const cache_rdma = @import("cache_rdma.zig");
+    const internal_mode = @import("internal_mode.zig");
+
+    const reps = .{
+        Slice3AbiCheck.checkStruct(cache_transfer.Budget),
+        Slice3AbiCheck.checkStruct(cache_transfer.Service),
+        Slice3AbiCheck.checkStruct(cache_rdma.Transport),
+        Slice3AbiCheck.checkStruct(cache_rdma.Manager),
+        Slice3AbiCheck.checkStruct(internal_mode.Callbacks),
+        Slice3AbiCheck.checkStruct(internal_mode.InternalModeController),
+    };
+    var checked: usize = 0;
+    var violations: usize = 0;
+    inline for (reps) |r| {
+        checked += r.checked;
+        violations += r.violations;
+    }
+    try std.testing.expectEqual(@as(usize, 28), checked);
+    try std.testing.expectEqual(@as(usize, 0), violations);
+
+    // Runtime C-ABI sanity: default clock callbacks and `InternalModeController.now_fn` compatibility.
+    const mgr = cache_rdma.Manager.init(std.testing.allocator, cache_rdma.nativeTransport());
+    try std.testing.expect(mgr.clock_fn(&std.testing.io) >= 0);
+    const ctl = internal_mode.InternalModeController.init(std.testing.io, undefined);
+    try std.testing.expect(ctl.now_fn(std.testing.io) >= 0);
+    try std.testing.expect(ctl.wall_fn_c(&std.testing.io) > 0);
+}
+
+test "S3-2: InferenceWork and LoadParams resolver callbacks use callconv(.c) and zero raw errors" {
+    const load_params = @import("model_load/params.zig");
+    const budget = @import("billing/budget.zig");
+    const disk_placement = @import("disk_placement_client.zig");
+    const model_mod = @import("model.zig");
+
+    const w_rep = Slice3AbiCheck.checkStruct(control_plane.InferenceWork);
+    var checked: usize = w_rep.checked;
+    var violations: usize = w_rep.violations;
+    inline for (.{ "prefix_cache_mem_resolver", "prefix_cache_disk_resolver", "expert_cache_fit_resolver" }) |fname| {
+        const FT = @FieldType(load_params.LoadParams, fname);
+        try std.testing.expect(Slice3AbiCheck.isFnPtr(FT));
+        checked += 1;
+        if (!Slice3AbiCheck.isCabiFnPtr(FT)) violations += 1;
+        if (Slice3AbiCheck.returnsRawError(FT)) violations += 1;
+        if (Slice3AbiCheck.hasRawErrorInSig(FT)) violations += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 5), checked);
+    try std.testing.expectEqual(@as(usize, 0), violations);
+
+    // Runtime round-trip through C-ABI resolver wrappers (null & non-null paths).
+    const Stub = struct {
+        fn mem(_: *model_mod.ModelConfig, req: u64, rev: control_plane.BudgetRevise, idle: *u64) u64 {
+            idle.* = if (rev.quiet) 11 else 22;
+            return req -| rev.exclude_bytes;
+        }
+        fn disk(_: *model_mod.ModelConfig, base: []const u8, tier: u64, quiet: bool) ?disk_placement.DefaultDiskBudget {
+            if (base.len == 0) return null;
+            return .{ .bytes = tier + @as(u64, if (quiet) 1 else 2), .bound = .flag, .cap = tier };
+        }
+        fn fit(_: *const model_mod.ModelConfig, resident: u64) ?budget.ExpertCacheRefusal {
+            if (resident == 0) return null;
+            return .{
+                .err = if (resident == 1) error.SsdBudgetExceedsWiredLimit else error.ExpertCacheDoesNotFit,
+                .refusal = .{ .needed = resident, .avail = .{ .bytes = 1, .free = 1 }, .wired_beside = 0, .check = .preflight },
+                .readings = .{},
+            };
+        }
+    };
+    var cfg: model_mod.ModelConfig = .{};
+    var idle: u64 = 0;
+    const mem_fn = control_plane.wrapMemResolver(Stub.mem);
+    try std.testing.expectEqual(@as(u64, 70), control_plane.callMemResolver(mem_fn, &cfg, 100, .{ .exclude_bytes = 30, .quiet = true }, &idle));
+    try std.testing.expectEqual(@as(u64, 11), idle);
+
+    const disk_fn = control_plane.wrapDiskResolver(Stub.disk);
+    try std.testing.expectEqual(@as(?disk_placement.DefaultDiskBudget, null), control_plane.callDiskResolver(disk_fn, &cfg, "", 64, false));
+    const got_disk = control_plane.callDiskResolver(disk_fn, &cfg, "/tmp", 64, true).?;
+    try std.testing.expectEqual(@as(u64, 65), got_disk.bytes);
+
+    const fit_fn = budget.wrapFitResolver(Stub.fit);
+    try std.testing.expectEqual(@as(?budget.ExpertCacheRefusal, null), budget.callFitResolver(fit_fn, &cfg, 0));
+    const got_wired = budget.callFitResolver(fit_fn, &cfg, 1).?;
+    try std.testing.expectEqual(error.SsdBudgetExceedsWiredLimit, got_wired.err);
+    const got_fit = budget.callFitResolver(fit_fn, &cfg, 4096).?;
+    try std.testing.expectEqual(error.ExpertCacheDoesNotFit, got_fit.err);
+    try std.testing.expectEqual(@as(u64, 4096), got_fit.refusal.needed);
 }

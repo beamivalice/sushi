@@ -442,8 +442,7 @@ test "row store: an append on the engine lands at once: the rows it was handed d
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
     const plan = @import("tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -470,8 +469,7 @@ test "row store: an append on the engine lands at once: the rows it was handed d
 test "row store: a reserve and a grow on the engine fill no byte, and the rows held read back whole from a poisoned pool" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -507,13 +505,12 @@ test "row store: a reserve and a grow on the engine fill no byte, and the rows h
 test "row store: an append whose write fails to land leaves the store its buffer, released once by the store" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    const released_twice = core.double_releases;
+    const released_twice = core.doubleReleases();
     {
         var st = Store.init(&.{.{ .cols = 4, .dtype = .float32 }}, 16);
         defer st.deinit();
@@ -533,7 +530,7 @@ test "row store: an append whose write fails to land leaves the store its buffer
         _ = mlx.takeError(&buf);
         try std.testing.expectEqual(@as(usize, 0), st.used);
     }
-    try std.testing.expectEqual(released_twice, core.double_releases);
+    try std.testing.expectEqual(released_twice, core.doubleReleases());
     var buf: [256]u8 = undefined;
     _ = mlx.takeError(&buf);
 }
@@ -541,8 +538,7 @@ test "row store: an append whose write fails to land leaves the store its buffer
 test "issue #1053: row store refuses growth and non-sole append inside active arena without escaping" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);

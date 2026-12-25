@@ -1177,11 +1177,33 @@ pub fn engineDraws(rows2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_s
         _ = mlx.engine.refuse("sampler draw", "a draw on the engine needs the request's draw root for its key");
         return error.EngineDrawNeedsRoot;
     };
-    const n: usize = @intCast(mlx.getShape(rows2d)[0]);
+    const sh = mlx.getShape(rows2d);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.SamplerDrawUnsupported;
+    const n: usize = @intCast(sh[0]);
     var keys: [sampler_draw.max_rows][2]u32 = undefined;
-    if (n > keys.len) return error.SamplerDrawUnsupported;
-    for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root, sampling.draw +% j);
-    return sampler_draw.rows(rows2d, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..n], s);
+    if (n <= keys.len) {
+        for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root, sampling.draw +% j);
+        return sampler_draw.rows(rows2d, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..n], s);
+    }
+    const max_chunks = (trunk.MAX_BATCH_ROWS + sampler_draw.max_rows - 1) / sampler_draw.max_rows;
+    var chunks: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
+    var n_chunks: usize = 0;
+    defer for (chunks[0..n_chunks]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var off: usize = 0;
+    while (off < n) {
+        if (n_chunks >= chunks.len) return error.SamplerDrawUnsupported;
+        const len = @min(sampler_draw.max_rows, n - off);
+        var slice = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(slice);
+        try mlx.check(mlx.mlx_slice(&slice, rows2d, &[_]c_int{ @intCast(off), 0 }, 2, &[_]c_int{ @intCast(off + len), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        for (keys[0..len], 0..) |*k, j| k.* = random.drawKey(root, sampling.draw +% (off + j));
+        chunks[n_chunks] = try sampler_draw.rows(slice, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..len], s);
+        n_chunks += 1;
+        off += len;
+    }
+    return concatLogitRows(chunks[0..n_chunks], s);
 }
 
 /// The engine's draws of joined rows `rows2d` (`[rows, vocab]`, masked, before temperature), one request a row under

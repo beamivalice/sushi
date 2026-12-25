@@ -284,6 +284,9 @@ pub fn loadVisionEncoder(
     load_vision: bool,
 ) !?*VisionEncoder {
     if (!load_vision) return null;
+    if (arch_config.fact(config, "tp_vision_rank0_only")) {
+        if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return null;
+    }
     const v = try allocator.create(VisionEncoder);
     if (VisionEncoder.init(allocator, config.*, weights)) |encoder| {
         v.* = encoder;
@@ -393,7 +396,7 @@ test "issue #790: settleWiredPin retries failed regions/slabs and enforces --wir
     const Hook = struct {
         var fail: bool = true;
         fn lock(_: [*]const u8, _: usize) i32 {
-            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+            return if (fail) @intCast(@backingInt(std.c.E.AGAIN)) else 0;
         }
         fn unlock(_: [*]const u8, _: usize) void {}
     };

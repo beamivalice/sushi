@@ -1,6 +1,8 @@
 const std = @import("std");
 const store = @import("mistral5_store.zig");
 const schema = @import("mistral5_weights.zig");
+const tp_m5 = @import("mistral5_tp.zig");
+const trunk_mod = @import("../trunk.zig");
 const fixtures = @import("mistral5_fixtures.zig");
 const testing = std.testing;
 const Config = @import("mistral5_config.zig").Config;
@@ -28,19 +30,26 @@ fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
 }
 
 pub fn weights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?Weights {
-    const c = try selected(config, config.stream_mtp_head);
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const c = try selected(config, config.stream_mtp_head and !shard.isFollower());
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
-    var plan = try store.Plan.initWithOptions(&src, &c, load_vision, isStreamingActive(config));
+    var plan = try store.Plan.initWithShard(&src, &c, load_vision and !shard.isFollower(), isStreamingActive(config), shard);
     return try plan.load(allocator);
 }
 
 pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
-    const c = try selected(config, mtp_on);
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const c = try selected(config, mtp_on and !shard.isFollower());
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
-    const plan = try store.Plan.initWithOptions(&src, &c, load_vision, isStreamingActive(config));
-    return (try plan.residentBytes()) +| weight_bill.draftTableBytes(&c);
+    const plan = try store.Plan.initWithShard(&src, &c, load_vision and !shard.isFollower(), isStreamingActive(config), shard);
+    const draft_bytes: u64 = if (shard.isFollower()) 0 else weight_bill.draftTableBytes(&c);
+    return (try plan.residentBytes()) +| draft_bytes;
+}
+
+pub fn followUntilWarmDone(xfm: *trunk_mod.Trunk) !void {
+    return tp_m5.followUntilWarmDone(xfm);
 }
 
 const weight_bill = @import("mistral5_bill.zig");
@@ -93,12 +102,20 @@ const ArenaBill = struct {
 
     // The schema calls this hook for every packed bank, including hybrid layers.
     pub fn pair1Sizes(self: *ArenaBill, p: []const u8, experts: u32) !void {
+        return self.pair1SizesRange(p, experts, 0, experts);
+    }
+
+    pub fn pair1SizesRange(self: *ArenaBill, p: []const u8, experts: u32, e_lo: usize, e_hi: usize) !void {
         const routed = std.mem.startsWith(u8, p, "layers.");
+        const range: ?es_store.TpExpertRange = if (routed and (e_lo > 0 or e_hi < experts))
+            .{ .lo = @intCast(e_lo), .hi = @intCast(e_hi), .total = @intCast(experts) }
+        else
+            null;
         var buf: [192]u8 = undefined;
         if (weight_bill.isPair1(self.config)) {
             const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
             if (self.catalog.get(key)) |meta| {
-                const layer = try es_store.pair1Layer(self.catalog, meta, experts);
+                const layer = try es_store.pair1LayerRange(self.catalog, meta, experts, range);
                 for (layer.sizes) |size| try self.append(size, routed);
                 return;
             }
@@ -106,8 +123,9 @@ const ArenaBill = struct {
         }
         const key = try std.fmt.bufPrint(&buf, "{s}experts.expert_h", .{p});
         const heights = self.catalog.get(key) orelse return error.MissingWeight;
-        const e: u64 = experts;
-        if (heights.nbytes != 4 * e) return error.InvalidWeightShape;
+        const full_e: u64 = experts;
+        if (heights.nbytes != 4 * full_e) return error.InvalidWeightShape;
+        const e: u64 = if (range) |r| @as(u64, r.hi - r.lo) else full_e;
         const prefix = key[0 .. key.len - "expert_h".len];
         const Projection = struct {
             weights: u64 = 0,
@@ -120,6 +138,12 @@ const ArenaBill = struct {
         for (self.catalog.shardTensors(heights.shard_idx)) |*part| {
             const name = part.name;
             if (!std.mem.startsWith(u8, name, prefix) or self.catalog.get(name) != part) continue;
+            if (range) |r| {
+                const rest = name[prefix.len..];
+                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
+                const id = std.fmt.parseInt(u16, rest[0..dot], 10) catch continue;
+                if (id < r.lo or id >= r.hi) continue;
+            }
             const proj = &projections[@intFromBool(std.mem.indexOf(u8, name, ".w2.") != null)];
             if (std.mem.endsWith(u8, name, ".weight")) {
                 const neutral: u64 = if (part.nbytes == 0) self.config.moe.latent_dim else 0;
@@ -136,8 +160,8 @@ const ArenaBill = struct {
             }
         }
 
-        // Match planBank and Projection.finish order. Empty streams bind one element.
-        try self.append(heights.nbytes, routed);
+        // Match planBankRange and Projection.finish order. Empty streams bind one element.
+        try self.append(4 * e, routed);
         for (projections) |proj| {
             const vector = 4 * e;
             const escapes = @max(1, proj.escapes);
@@ -163,10 +187,10 @@ const ArenaBill = struct {
         return .{ self.partial.items.len, self.full.items.len };
     }
 
-    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool) !ResidentSplit {
-        _ = try schema.describe(self.a, self.config, reader, false);
+    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool, shard: tp_m5.ShardInfo) !ResidentSplit {
+        _ = try schema.describeWithShard(self.a, self.config, reader, false, shard);
         const end = self.lengths();
-        if (vision and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(self.config, reader);
+        if (vision and !shard.isFollower() and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(self.config, reader);
         return self.split(streamed, end);
     }
 
@@ -202,16 +226,17 @@ pub fn catalogResidentSplit(
     _: bool,
 ) !?ResidentSplit {
     var c = Config.of(config) orelse return null;
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    if (!mtp_on or !catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
+    if (!mtp_on or shard.isFollower() or !catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
     var bill = ArenaBill{ .a = a, .catalog = catalog, .config = &c };
     if (c.pack == null) {
         var raw = RawArenaBill{ .bill = &bill };
-        return try bill.describe(&raw, streamed, want_vision);
+        return try bill.describe(&raw, streamed, want_vision, shard);
     }
-    return try bill.describe(&bill, streamed and !c.hybridProbe(), want_vision);
+    return try bill.describe(&bill, streamed and !c.hybridProbe(), want_vision, shard);
 }
 
 pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !?ResidentSplit {

@@ -118,45 +118,98 @@ pub const Ragged = struct {
         return metaTable(s, words);
     }
 
+    fn tileDimsOf(order: exl3.TileOrder, shape: []const c_int) ?group_layout.TileDims {
+        if (shape.len > 5) return null;
+        var wide: [5]u64 = undefined;
+        for (shape, 0..) |d, i| {
+            if (d <= 0) return null;
+            wide[i] = @intCast(d);
+        }
+        return group_layout.tileDims(order, wide[0..shape.len]);
+    }
+
+    const InitMeta = struct {
+        order: exl3.TileOrder,
+        hidden: c_int,
+        inter: c_int,
+        count: usize,
+        experts: u32,
+        base: [max_groups]u32,
+        experts_of: [max_groups]u32,
+        rates: [max_groups][3]u32,
+    };
+
+    fn parseInitBanks(banks: []const root.Bank) !InitMeta {
+        if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
+        const g0 = mlx.getShape(banks[0].gate.trellis);
+        const order: exl3.TileOrder = if (g0.len == 5) .pair_major else if (g0.len == 4) .pack else return error.BadTrellisShape;
+        const dims0 = tileDimsOf(order, g0) orelse return error.BadTrellisShape;
+        const hidden_u64 = std.math.mul(u64, dims0.it, 16) catch return error.BadTrellisShape;
+        const inter_u64 = std.math.mul(u64, dims0.ot, 16) catch return error.BadTrellisShape;
+        var out: InitMeta = .{
+            .order = order,
+            .hidden = std.math.cast(c_int, hidden_u64) orelse return error.BadTrellisShape,
+            .inter = std.math.cast(c_int, inter_u64) orelse return error.BadTrellisShape,
+            .count = banks.len,
+            .experts = 0,
+            .base = @splat(0),
+            .experts_of = @splat(0),
+            .rates = @splat(@splat(0)),
+        };
+        for (banks, 0..) |bank, g| {
+            const projs = [3]root.Proj{ bank.gate, bank.up, bank.down };
+            const gsh = mlx.getShape(bank.gate.trellis);
+            if (gsh.len == 0 or gsh[0] <= 0) return error.BadTrellisShape;
+            const e = gsh[0];
+            for (projs, 0..) |p, pi| {
+                const sh = mlx.getShape(p.trellis);
+                const in_t: u64 = @intCast(if (pi == 2) out.inter else out.hidden);
+                const out_t: u64 = @intCast(if (pi == 2) out.hidden else out.inter);
+                const dims = tileDimsOf(order, sh) orelse return error.BadTrellisShape;
+                const d_in = std.math.mul(u64, dims.it, 16) catch return error.BadTrellisShape;
+                const d_out = std.math.mul(u64, dims.ot, 16) catch return error.BadTrellisShape;
+                if (sh[0] != e or d_in != in_t or d_out != out_t) return error.BadTrellisShape;
+                const n_usize = std.math.cast(usize, dims.n) orelse return error.BadTrellisShape;
+                const rate = exl3.kFromPackedDim(n_usize) orelse return error.BadTrellisShape;
+                out.rates[g][pi] = rate.n;
+            }
+            out.base[g] = out.experts;
+            out.experts_of[g] = @intCast(e);
+            out.experts = std.math.add(u32, out.experts, @intCast(e)) catch return error.ResidentBytesOverflow;
+        }
+        return out;
+    }
+
     /// Builds the ragged storage from per-group banks (lazy or evaluated); the banks stay the caller's.
     pub fn init(s: mlx.mlx_stream, banks: []const root.Bank) anyerror!Ragged {
-        if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
-        var self: Ragged = .{};
+        const parsed = try parseInitBanks(banks);
+        var self: Ragged = .{
+            .base = parsed.base,
+            .experts_of = parsed.experts_of,
+            .rates = parsed.rates,
+            .count = parsed.count,
+            .experts = parsed.experts,
+            .hidden = parsed.hidden,
+            .inter = parsed.inter,
+            .tile_major = parsed.order == .pair_major,
+        };
         errdefer self.deinit();
-        const g0 = mlx.getShape(banks[0].gate.trellis);
-        if (g0.len != 4) return error.BadTrellisShape;
-        self.hidden = g0[1] * 16;
-        self.inter = g0[2] * 16;
-        self.count = banks.len;
         var meta: std.ArrayList(u32) = .empty;
         defer meta.deinit(std.heap.page_allocator);
         var words: [3]u64 = @splat(0);
-        for (banks, 0..) |bank, g| {
-            const projs = [3]root.Proj{ bank.gate, bank.up, bank.down };
-            const e = mlx.getShape(bank.gate.trellis)[0];
-            for (projs, 0..) |p, pi| {
-                const sh = mlx.getShape(p.trellis);
-                const in_t = if (pi == 2) self.inter else self.hidden;
-                const out_t = if (pi == 2) self.hidden else self.inter;
-                if (sh.len != 4 or sh[0] != e or sh[1] * 16 != in_t or sh[2] * 16 != out_t) return error.BadTrellisShape;
-                const rate = exl3.kFromPackedDim(@intCast(sh[3])) orelse return error.BadTrellisShape;
-                self.rates[g][pi] = rate.n;
-            }
-            self.base[g] = self.experts;
-            self.experts_of[g] = @intCast(e);
-            for (0..@intCast(e)) |local| {
+        const tiles: u64 = @as(u64, @intCast(@divExact(self.hidden, 16))) * @as(u64, @intCast(@divExact(self.inter, 16)));
+        for (0..banks.len) |g| {
+            const e: usize = self.experts_of[g];
+            for (0..e) |local| {
                 try meta.appendSlice(std.heap.page_allocator, &.{ self.rates[g][0], self.rates[g][1], self.rates[g][2], @intCast(g) });
                 for (0..3) |pi| {
-                    const tiles: u64 = @intCast(@divExact(self.hidden, 16) * @divExact(self.inter, 16));
                     const at = words[pi] + local * tiles * self.rates[g][pi] / 2;
                     if (at > std.math.maxInt(u32)) return error.ResidentBytesOverflow;
                     try meta.append(std.heap.page_allocator, @intCast(at));
                 }
                 try meta.append(std.heap.page_allocator, @intCast(local));
             }
-            const tiles: u64 = @intCast(@divExact(self.hidden, 16) * @divExact(self.inter, 16));
-            for (0..3) |pi| words[pi] += @as(u64, @intCast(e)) * tiles * self.rates[g][pi] / 2;
-            self.experts += @intCast(e);
+            for (0..3) |pi| words[pi] += @as(u64, e) * tiles * self.rates[g][pi] / 2;
         }
         for (0..3) |pi| {
             var flat: [max_groups]mlx.mlx_array = undefined;
@@ -183,13 +236,16 @@ pub const Ragged = struct {
         var at: [3]u64 = @splat(0);
         for (banks, 0..) |bank, g| {
             const view = self.openView(g);
+            const slots: c_int = @intCast(self.experts_of[g]);
             for (0..3) |pi| {
                 const p = projOf(bank, pi);
+                const in_dim: c_int = if (pi == 2) self.inter else self.hidden;
+                const out_dim: c_int = if (pi == 2) self.hidden else self.inter;
                 const len: u64 = mlx.mlx_array_size(p.trellis);
                 const lo = std.math.cast(c_int, at[pi]) orelse return error.ResidentBytesOverflow;
                 const hi = std.math.cast(c_int, at[pi] + len) orelse return error.ResidentBytesOverflow;
                 const dst = projPtr(view, pi);
-                dst.trellis = try rowsView(s, self.trellis[pi], lo, hi, mlx.getShape(p.trellis));
+                dst.trellis = try rowsView(s, self.trellis[pi], lo, hi, &[_]c_int{ slots, @divExact(in_dim, 16), @divExact(out_dim, 16), @intCast(self.rates[g][pi]) });
                 dst.suh = try rowsView(s, self.suh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), mlx.getShape(p.suh));
                 dst.svh = try rowsView(s, self.svh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), mlx.getShape(p.svh));
                 at[pi] += len;
@@ -1519,7 +1575,8 @@ pub fn moeDecodeClampedSharedFused(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *con
 /// The routed and the shared expert's down planes of a queued chain, held for `moeDecodeClampedSharedRedo`. The holder frees them.
 pub const Kept = types.Kept;
 
-/// Cross-unit error-safe callback result (marshals errors by `@errorName` instead of CU-local `u16` error IDs).
+/// Cross-unit error-safe C-ABI callback result (marshals errors by `@errorName` instead of CU-local `u16` error IDs).
+pub const CabiResult = types.CabiResult;
 pub const CallbackResult = types.CallbackResult;
 
 /// Host-supplied low-rank down-projection `x @ a_t^T` (`[rows, K] @ [K, r] -> [rows, r]` f32).
@@ -1785,7 +1842,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         const sact = try getOut(mid_ov, 2);
         defer _ = mlx.mlx_array_free(sact);
         if (vl.has_d) {
-            mid_d = try sl.down_fn.?(s, sact, sl.a_t_down.?).unwrap();
+            var out_d: mlx.mlx_array = undefined;
+            try sl.down_fn.?(s, sact, sl.a_t_down.?, &out_d).unwrap();
+            mid_d = out_d;
         }
     } else {
         key.stage = .mid;
@@ -2421,6 +2480,19 @@ var sort_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var sort_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+/// Proportional launch width for a rate-group pool of `experts` out of `total_experts`:
+/// weights the slot budget by `experts / total_experts` and bounds windows via `packedWindowBound`.
+/// Launch width only: the kernel loops `win += stride` over `wnlive_shape[0]`, so arbitrary skew stays exact.
+pub fn windowGridWeighted(n: c_int, experts: u32, total_experts: u32, win: c_int) c_int {
+    if (n <= 0 or experts == 0 or total_experts == 0) return 1;
+    const eff_e = @min(experts, total_experts);
+    const share: c_int = @intCast(@max(
+        @as(u64, 1),
+        (@as(u64, @intCast(n)) * @as(u64, eff_e) + @as(u64, total_experts) - 1) / @as(u64, total_experts),
+    ));
+    return @max(@as(c_int, 1), packedWindowBound(share, eff_e, win));
+}
+
 const GroupWindows = struct {
     starts: mlx.mlx_array,
     nlives: mlx.mlx_array,
@@ -2428,6 +2500,7 @@ const GroupWindows = struct {
     local: mlx.mlx_array,
     per_all: c_int,
     n: c_int,
+    non_nax: bool = false,
     sparse_verify: bool = false,
     f16_kpar: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
@@ -2437,6 +2510,66 @@ const GroupWindows = struct {
         return @min(w.n, w.per_all + @as(c_int, @intCast(experts)));
     }
 };
+
+const WindowSeg = struct { starts: mlx.mlx_array, nlives: mlx.mlx_array, len: c_int };
+
+/// Per-group `(starts, nlives)` slice cache shared across a layer's `gate`, `up`, and `down` GEMMs.
+/// When a single-group bank's dispatch length covers the whole buffer, returns `w.starts`/`w.nlives`
+/// directly with zero `mlx_slice` ops.
+const WindowSlices = struct {
+    starts: [max_groups]mlx.mlx_array = @splat(.{ .ctx = null }),
+    nlives: [max_groups]mlx.mlx_array = @splat(.{ .ctx = null }),
+    lens: [max_groups]c_int = @splat(0),
+
+    fn deinit(self: *WindowSlices) void {
+        for (0..max_groups) |g| {
+            freeHandle(&self.starts[g]);
+            freeHandle(&self.nlives[g]);
+        }
+    }
+
+    fn get(self: *WindowSlices, s: mlx.mlx_stream, rb: *const Ragged, w: *const GroupWindows, g: usize) !WindowSeg {
+        if (self.starts[g].ctx != null) {
+            return .{ .starts = self.starts[g], .nlives = self.nlives[g], .len = self.lens[g] };
+        }
+        const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
+        const len = w.dispatchLen(rb.experts_of[g]);
+        if (lo == 0 and len == @as(c_int, @intCast(mlx.mlx_array_size(w.starts)))) {
+            return .{ .starts = w.starts, .nlives = w.nlives, .len = len };
+        }
+        var starts = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(starts);
+        try mlx.check(mlx.mlx_slice(&starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        var nlives = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(nlives);
+        try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        self.starts[g] = starts;
+        self.nlives[g] = nlives;
+        self.lens[g] = len;
+        return .{ .starts = starts, .nlives = nlives, .len = len };
+    }
+};
+
+/// Group dispatch order sorted by descending approximate weight bytes (`experts_of[g] * rates[g][pi]`),
+/// preserving group index order on ties so the heaviest group starts immediately in single-plane mode.
+fn singlePlaneGroupOrder(rb: *const Ragged, pi: usize, out: *[max_groups]u8) []const u8 {
+    for (0..rb.count) |i| out[i] = @intCast(i);
+    // Insertion sort preserves index order on ties and handles typical count=2..3 in a few compares.
+    var i: usize = 1;
+    while (i < rb.count) : (i += 1) {
+        const g = out[i];
+        const work = @as(u64, rb.experts_of[g]) * rb.rates[g][pi];
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const prev = out[j - 1];
+            const prev_work = @as(u64, rb.experts_of[prev]) * rb.rates[prev][pi];
+            if (prev_work >= work) break;
+            out[j] = prev;
+        }
+        out[j] = g;
+    }
+    return out[0..rb.count];
+}
 
 pub const SortedWindows = struct {
     sorted: mlx.mlx_array,
@@ -2793,25 +2926,43 @@ pub fn rateGroupsInt8Serves(rb: *const Ragged, dec: exl3.Decode) bool {
 }
 
 /// One pool's GEMM plane of projection `pi`, over the pool's own window segment and bank view.
-fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int) !mlx.mlx_array {
-    return gemmPlaneOn(s, x, rb, pi, g, w, win, null);
+fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !mlx.mlx_array {
+    return gemmPlaneOn(s, x, rb, pi, g, w, segs, win, null);
 }
 
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
-fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
+fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
     const policy_dec = kernels.activeDecode();
     kernels.setDecodeParams(policy_dec.effectiveForRate(.{ .n = rb.rates[g][pi] }));
     defer kernels.setDecodeParams(policy_dec);
-    const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
-    const len = w.dispatchLen(rb.experts_of[g]);
-    var starts = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(starts);
-    try mlx.check(mlx.mlx_slice(&starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
-    var nlives = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(nlives);
-    try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+    var local_starts: mlx.mlx_array = .{ .ctx = null };
+    var local_nlives: mlx.mlx_array = .{ .ctx = null };
+    defer freeHandle(&local_starts);
+    defer freeHandle(&local_nlives);
+    const seg: WindowSeg = if (segs) |cache|
+        try cache.get(s, rb, w, g)
+    else blk: {
+        const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
+        const len = w.dispatchLen(rb.experts_of[g]);
+        if (lo == 0 and len == @as(c_int, @intCast(mlx.mlx_array_size(w.starts)))) {
+            break :blk .{ .starts = w.starts, .nlives = w.nlives, .len = len };
+        }
+        local_starts = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&local_starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        local_nlives = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&local_nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+        break :blk .{ .starts = local_starts, .nlives = local_nlives, .len = len };
+    };
     const trellis = projOf(rb.views[g], pi).trellis;
-    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify, .f16_kpar = w.f16_kpar, .moe_i8_schedule = w.moe_i8_schedule };
+    const tab: kernels.WindowTable = .{
+        .starts = seg.starts,
+        .nlives = seg.nlives,
+        .nwin = if (w.non_nax) @min(seg.len, packedWindowBound(w.n, rb.experts_of[g], win)) else seg.len,
+        .group_grid = if (rb.count == 1) seg.len else @min(seg.len, windowGridWeighted(w.n, rb.experts_of[g], rb.experts, win)),
+        .sparse_verify = w.sparse_verify,
+        .f16_kpar = w.f16_kpar,
+        .moe_i8_schedule = w.moe_i8_schedule,
+    };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
     if (x == .i8 or rb.inter_lo != null or w.f16_kpar) {
         const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|
@@ -2898,27 +3049,35 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     };
 }
 
+/// Writes every group's disjoint rows into a single plane via `bindOutDisjoint` / `into`,
+/// starting with the heaviest group so its waves fill the GPU first.
+fn singlePlaneGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !mlx.mlx_array {
+    var order_buf: [max_groups]u8 = undefined;
+    const order = singlePlaneGroupOrder(rb, pi, &order_buf);
+    var plane = try gemmPlaneOn(s, x, rb, pi, order[0], w, segs, win, .{ .ctx = null });
+    errdefer _ = mlx.mlx_array_free(plane);
+    for (order[1..]) |g| {
+        const next = try gemmPlaneOn(s, x, rb, pi, g, w, segs, win, plane);
+        _ = mlx.mlx_array_free(plane);
+        plane = next;
+    }
+    return plane;
+}
+
 /// One projection's GEMM, once per group. `keep` takes a handle to each group's plane.
 /// When `keep == null`, `kernels.prefillFastOn()`, `rb.count > 1`, and `x` lives on the engine,
-/// all groups write their disjoint rows into a single plane via `gemmPlaneOn` (saving `rb.count - 1`
+/// all groups write their disjoint rows into a single plane via `singlePlaneGemm` (saving `rb.count - 1`
 /// full planes and letting downstream `mid`/`reduce` read one contiguous plane).
-fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
+fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
     var planes: GroupPlanes = .{};
     errdefer planes.deinit();
     if (keep == null and kernels.prefillFastOn() and rb.count > 1 and x.isOurs()) {
-        var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
-        errdefer _ = mlx.mlx_array_free(plane);
-        for (1..rb.count) |g| {
-            const next = try gemmPlaneOn(s, x, rb, pi, g, w, win, plane);
-            _ = mlx.mlx_array_free(plane);
-            plane = next;
-        }
-        planes.arr[0] = plane;
+        planes.arr[0] = try singlePlaneGemm(s, x, rb, pi, w, segs, win);
         planes.made = 1;
         return planes;
     }
     for (0..rb.count) |g| {
-        planes.arr[g] = try gemmPlaneOf(s, x, rb, pi, g, w, win);
+        planes.arr[g] = try gemmPlaneOf(s, x, rb, pi, g, w, segs, win);
         planes.made += 1;
         if (keep) |k| {
             k[g] = mlx.mlx_array_new();
@@ -2929,20 +3088,12 @@ fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *c
 }
 
 /// `gemmPlanes` combined into one plane. On the engine each group writes its own rows over the first group's plane, so
-/// one plane is held, never a plane a group and a combine of them (`gemmPlaneOn`); the bytes are the combine's.
-fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
+/// one plane is held, never a plane a group and a combine of them (`singlePlaneGemm`); the bytes are the combine's.
+fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
     if (keep == null and rb.count > 1 and x.isOurs()) {
-        // The first group's plane is made as the others write it, so the groups' GEMMs run side by side.
-        var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
-        errdefer _ = mlx.mlx_array_free(plane);
-        for (1..rb.count) |g| {
-            const next = try gemmPlaneOn(s, x, rb, pi, g, w, win, plane);
-            _ = mlx.mlx_array_free(plane);
-            plane = next;
-        }
-        return plane;
+        return singlePlaneGemm(s, x, rb, pi, w, segs, win);
     }
-    var planes = try gemmPlanes(s, x, rb, pi, w, win, keep);
+    var planes = try gemmPlanes(s, x, rb, pi, w, segs, win, keep);
     defer planes.deinit();
     return combinedPlane(s, &planes, sorted, rb);
 }
@@ -2965,25 +3116,29 @@ const PlaneSource = union(enum) {
     fn bank(self: PlaneSource) !*const Ragged {
         return switch (self) {
             .filled => |f| f.rb,
-            .staged => |st| st.scales(st.ctx).unwrap(),
+            .staged => |st| blk: {
+                var out_rb: *const Ragged = undefined;
+                try st.scales(st.ctx, &out_rb).unwrap();
+                break :blk out_rb;
+            },
         };
     }
 
     /// The gate and up planes of every pool, uncombined. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, w: *const GroupWindows, win: c_int) !GateUp {
+    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !GateUp {
         switch (self) {
             .filled => |f| {
-                var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, win, if (f.early) |e| &e.gate else null);
+                var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, segs, win, if (f.early) |e| &e.gate else null);
                 errdefer gate.deinit();
                 xg.*.?.deinit();
                 xg.* = null;
-                const up = try gemmPlanes(s, xu.*.?, rb, 1, w, win, if (f.early) |e| &e.up else null);
+                const up = try gemmPlanes(s, xu.*.?, rb, 1, w, segs, win, if (f.early) |e| &e.up else null);
                 xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = gate, .up = up };
             },
             .staged => |st| {
-                const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
+                const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, segs, win, st);
                 xg.*.?.deinit();
                 xg.* = null;
                 xu.*.?.deinit();
@@ -2994,20 +3149,20 @@ const PlaneSource = union(enum) {
     }
 
     /// The gate and up planes, each combined into one. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
+    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, sorted: mlx.mlx_array, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
         switch (self) {
             .filled => |f| {
-                const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, win, if (f.early) |e| &e.gate else null);
+                const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, segs, win, if (f.early) |e| &e.gate else null);
                 errdefer _ = mlx.mlx_array_free(g);
                 xg.*.?.deinit();
                 xg.* = null;
-                const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, win, if (f.early) |e| &e.up else null);
+                const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, segs, win, if (f.early) |e| &e.up else null);
                 xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = g, .up = u };
             },
             .staged => |st| {
-                var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
+                var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, segs, win, st);
                 xg.*.?.deinit();
                 xg.* = null;
                 xu.*.?.deinit();
@@ -3023,6 +3178,31 @@ const PlaneSource = union(enum) {
 };
 
 const GateUp = struct { gate: GroupPlanes, up: GroupPlanes };
+
+// Both scans pack live windows first. Each active expert costs one slot for its
+// first window and WIN more for each additional window, even under maximal skew.
+fn packedWindowBound(n: c_int, experts: u32, win: c_int) c_int {
+    if (n <= 0 or experts == 0 or win <= 0) return 1; // Empty pools still need a nonzero grid.
+    const active = @min(n, @as(c_int, @intCast(experts)));
+    return active + @divTrunc(n - active, win);
+}
+
+var gemm_win_pinned: ?bool = null;
+
+// Keep an explicit WIN=32 usable for parity runs even though it equals the default.
+fn prefillWindowRows(n: c_int, experts: u32, nax: bool, i8_act: bool) c_int {
+    if (i8_act) return kernels.GEMM_I8_WINDOW_MAX_ROWS;
+    const win = kernels.gemmWindowRows();
+    if (nax or win != kernels.GEMM_WINDOW_ROWS) return win;
+    if (gemm_win_pinned == null)
+        gemm_win_pinned = kernels.resolveGemmWindowRows(policy.trellisEnvSlice("GEMM_WIN")) != null;
+    return routedWindowRows(n, experts, gemm_win_pinned.?);
+}
+
+fn routedWindowRows(n: c_int, experts: u32, pinned: bool) c_int {
+    if (!pinned and n <= 16 * @as(i64, experts)) return 16;
+    return kernels.GEMM_WINDOW_ROWS;
+}
 
 /// Routed SwiGLU over prefill rows `x` [rows, hidden]: the served prefill chain (token prepare, gate
 /// and up GEMMs, SwiGLU mid, down GEMM, inverse-indexed finish) with each GEMM run once per group.
@@ -3071,10 +3251,12 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const active_dec = kernels.activeDecode();
     const policy_experts = rb.policyExperts();
     const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
-    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
+    const nax = kernels.gemmNaxOn();
+    const use_m16_f16 = !test_i8_pin and nax and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
-    const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
+    const win = prefillWindowRows(n, policy_experts, nax, use_i8);
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.non_nax = !nax;
     sw.w.f16_kpar = !use_i8 and use_m16_f16;
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, policy_experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, policy_experts, topk, rb.tile_major, device.current().class)) else null;
@@ -3092,7 +3274,9 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     }
     defer if (prep0) |*a| a.deinit();
     defer if (prep1) |*a| a.deinit();
-    const gu = try src.gateUpCombined(s, rb, &prep0, &prep1, sw.sorted, &sw.w, win);
+    var segs: WindowSlices = .{};
+    defer segs.deinit();
+    const gu = try src.gateUpCombined(s, rb, &prep0, &prep1, sw.sorted, &sw.w, &segs, win);
     var gu_gate: ?mlx.mlx_array = gu.gate;
     var gu_up: ?mlx.mlx_array = gu.up;
     defer if (gu_gate) |a| {
@@ -3110,7 +3294,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     _ = mlx.mlx_array_free(gu_up.?);
     gu_up = null;
     defer if (mid) |*a| a.deinit();
-    const d = try groupedGemm(s, mid.?, rb, 2, sw.sorted, &sw.w, win, null);
+    const d = try groupedGemm(s, mid.?, rb, 2, sw.sorted, &sw.w, &segs, win, null);
     mid.?.deinit();
     mid = null;
     defer _ = mlx.mlx_array_free(d);
@@ -3407,12 +3591,14 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const n = rows * topk;
     const policy_experts = rb.policyExperts();
     const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
-    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
+    const nax = kernels.gemmNaxOn();
+    const use_m16_f16 = !test_i8_pin and nax and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
     const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     logEngaged(.prefill, rb, 0, 0);
-    const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
+    const win = prefillWindowRows(n, policy_experts, nax, routed_i8);
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.non_nax = !nax;
     sw.w.f16_kpar = !routed_i8 and use_m16_f16;
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, policy_experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, policy_experts, topk, rb.tile_major, device.current().class)) else null;
@@ -3474,7 +3660,9 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
         _ = mlx.mlx_array_free(a);
     };
 
-    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, win);
+    var segs: WindowSlices = .{};
+    defer segs.deinit();
+    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, &segs, win);
     var planes_live = true;
     defer if (planes_live) {
         planes.gate.deinit();
@@ -3512,7 +3700,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     smid.?.deinit();
     smid = null;
     defer _ = mlx.mlx_array_free(sd);
-    var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, win, null);
+    var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, &segs, win, null);
     mid.?.deinit();
     mid = null;
     defer dp.deinit();
@@ -3561,8 +3749,8 @@ pub fn prefillReduceTo(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, in
 /// has landed, so the GPU runs one group while the host reads the next.
 pub const FillStages = struct {
     ctx: *anyopaque,
-    scales: *const fn (ctx: *anyopaque) CallbackResult(*const Ragged),
-    group: *const fn (ctx: *anyopaque, group: usize) CallbackResult(void),
+    scales: *const fn (ctx: *anyopaque, out: **const Ragged) callconv(.c) CabiResult,
+    group: *const fn (ctx: *anyopaque, group: usize) callconv(.c) CabiResult,
 };
 
 comptime {
@@ -3574,7 +3762,7 @@ comptime {
 
 /// The gate and up planes of every pool, rate group by rate group: group `g` is read (`stages.group`), its pools'
 /// planes encoded, and the pass handed to the GPU. The planes are indexed by pool, as `gemmPlanes` returns them.
-fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, w: *const GroupWindows, win: c_int, stages: FillStages) !GateUp {
+fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, w: *const GroupWindows, segs: ?*WindowSlices, win: c_int, stages: FillStages) !GateUp {
     var gate: GroupPlanes = .{};
     var up: GroupPlanes = .{};
     var made: [max_groups]bool = @splat(false);
@@ -3592,11 +3780,11 @@ fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, 
         var n: usize = 0;
         for (0..rb.count) |p| {
             if (rb.origin[p] != group) continue;
-            gate.arr[p] = try gemmPlaneOf(s, xg, rb, 0, p, w, win);
+            gate.arr[p] = try gemmPlaneOf(s, xg, rb, 0, p, w, segs, win);
             errdefer if (!made[p]) {
                 _ = mlx.mlx_array_free(gate.arr[p]);
             };
-            up.arr[p] = try gemmPlaneOf(s, xu, rb, 1, p, w, win);
+            up.arr[p] = try gemmPlaneOf(s, xu, rb, 1, p, w, segs, win);
             made[p] = true;
             pick[n] = gate.arr[p];
             pick[n + 1] = up.arr[p];
@@ -3698,6 +3886,34 @@ pub fn cast(s: mlx.mlx_stream, a: mlx.mlx_array, dtype: mlx.mlx_dtype) !mlx.mlx_
     return out;
 }
 
+test "exl3 rate groups: singlePlaneGroupOrder orders descending by experts*rate and ties stably" {
+    const t = std.testing;
+    var rb: Ragged = .{ .count = 3 };
+    rb.experts_of[0] = 64;
+    rb.experts_of[1] = 256;
+    rb.experts_of[2] = 192;
+    rb.rates[0] = .{ 40, 40, 40 };
+    rb.rates[1] = .{ 36, 36, 36 };
+    rb.rates[2] = .{ 32, 32, 32 };
+    var buf: [max_groups]u8 = undefined;
+    try t.expectEqualSlices(u8, &.{ 1, 2, 0 }, singlePlaneGroupOrder(&rb, 0, &buf));
+    // Equal work preserves index order stably.
+    rb.experts_of[0] = 100;
+    rb.experts_of[1] = 100;
+    rb.experts_of[2] = 100;
+    rb.rates[0] = .{ 32, 32, 32 };
+    rb.rates[1] = .{ 32, 32, 32 };
+    rb.rates[2] = .{ 32, 32, 32 };
+    try t.expectEqualSlices(u8, &.{ 0, 1, 2 }, singlePlaneGroupOrder(&rb, 0, &buf));
+    // Same expert count breaks by rate on projection `pi`.
+    rb.rates[0] = .{ 32, 32, 32 };
+    rb.rates[1] = .{ 36, 32, 40 };
+    rb.rates[2] = .{ 32, 40, 40 };
+    try t.expectEqualSlices(u8, &.{ 1, 0, 2 }, singlePlaneGroupOrder(&rb, 0, &buf));
+    try t.expectEqualSlices(u8, &.{ 2, 0, 1 }, singlePlaneGroupOrder(&rb, 1, &buf));
+    try t.expectEqualSlices(u8, &.{ 1, 2, 0 }, singlePlaneGroupOrder(&rb, 2, &buf));
+}
+
 test "exl3 rate groups: prefillReduceTo rejects out-of-range topk on non-fast path" {
     const expectError = sources.test_expect.expectError;
     const rb: Ragged = .{ .hidden = 128 };
@@ -3712,4 +3928,98 @@ test "exl3 rate groups: prefillReduceTo rejects out-of-range topk on non-fast pa
     defer _ = mlx.mlx_stream_free(s);
     try expectError(error.BadTrellisShape, prefillReduceTo(s, downs, nil, &rb, nil, nil, nil, se, 1, 0, .float32));
     try expectError(error.BadTrellisShape, prefillReduceTo(s, downs, nil, &rb, nil, nil, nil, se, 1, kernels.REDUCE_MAX_TOPK, .float32));
+}
+
+test "exl3 rate groups: sparse routed windows use slot density only off NAX" {
+    const t = std.testing;
+    try t.expectEqual(16, routedWindowRows(2336, 512, false));
+    try t.expectEqual(16, routedWindowRows(8192, 512, false));
+    try t.expectEqual(32, routedWindowRows(8193, 512, false));
+    try t.expectEqual(64, prefillWindowRows(2336, 512, true, true));
+    try t.expectEqual(32, routedWindowRows(2336, 512, true));
+}
+
+test "exl3 rate groups: packed window bound covers skew and short groups" {
+    const t = std.testing;
+    try t.expectEqual(1, packedWindowBound(8, 0, 16));
+    try t.expectEqual(1, packedWindowBound(0, 8, 16));
+    try t.expectEqual(1, packedWindowBound(8, 8, 0));
+    try t.expectEqual(32, packedWindowBound(32, 512, 16));
+    try t.expectEqual(626, packedWindowBound(2336, 512, 16));
+    try t.expectEqual(2, packedWindowBound(17, 1, 16));
+    try t.expectEqual(3, packedWindowBound(18, 2, 16));
+}
+
+test "exl3 rate groups: Ragged.parseInitBanks accepts 5-D pair_major banks and rejects mixed or malformed shapes" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const expectError = sources.test_expect.expectError;
+
+    const mk = struct {
+        fn make(a: std.mem.Allocator, shape: []const c_int) !mlx.mlx_array {
+            var elems: usize = 1;
+            for (shape) |d| elems *= @intCast(d);
+            const buf = try a.alloc(u16, elems);
+            defer a.free(buf);
+            @memset(buf, 0);
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .uint16);
+        }
+    }.make;
+
+    // 2-group 5-D pair_major banks: hidden=256 (IT=16), inter=128 (OT=8 -> OT/2=4; down: IT=8, OT=16 -> OT/2=8).
+    const g0_g = try mk(alloc, &.{ 1, 4, 16, 2, 32 });
+    defer _ = mlx.mlx_array_free(g0_g);
+    const g0_u = try mk(alloc, &.{ 1, 4, 16, 2, 48 });
+    defer _ = mlx.mlx_array_free(g0_u);
+    const g0_d = try mk(alloc, &.{ 1, 8, 8, 2, 64 });
+    defer _ = mlx.mlx_array_free(g0_d);
+    const g1_g = try mk(alloc, &.{ 2, 4, 16, 2, 48 });
+    defer _ = mlx.mlx_array_free(g1_g);
+    const g1_u = try mk(alloc, &.{ 2, 4, 16, 2, 64 });
+    defer _ = mlx.mlx_array_free(g1_u);
+    const g1_d = try mk(alloc, &.{ 2, 8, 8, 2, 32 });
+    defer _ = mlx.mlx_array_free(g1_d);
+
+    const nil: mlx.mlx_array = .{ .ctx = null };
+    const b0: root.Bank = .{
+        .gate = .{ .trellis = g0_g, .suh = nil, .svh = nil },
+        .up = .{ .trellis = g0_u, .suh = nil, .svh = nil },
+        .down = .{ .trellis = g0_d, .suh = nil, .svh = nil },
+    };
+    const b1: root.Bank = .{
+        .gate = .{ .trellis = g1_g, .suh = nil, .svh = nil },
+        .up = .{ .trellis = g1_u, .suh = nil, .svh = nil },
+        .down = .{ .trellis = g1_d, .suh = nil, .svh = nil },
+    };
+
+    const parsed = try Ragged.parseInitBanks(&.{ b0, b1 });
+    try t.expectEqual(exl3.TileOrder.pair_major, parsed.order);
+    try t.expectEqual(@as(c_int, 256), parsed.hidden);
+    try t.expectEqual(@as(c_int, 128), parsed.inter);
+    try t.expectEqual(@as(usize, 2), parsed.count);
+    try t.expectEqual(@as(u32, 3), parsed.experts);
+    try t.expectEqual(@as(u32, 0), parsed.base[0]);
+    try t.expectEqual(@as(u32, 1), parsed.base[1]);
+    try t.expectEqual(@as(u32, 1), parsed.experts_of[0]);
+    try t.expectEqual(@as(u32, 2), parsed.experts_of[1]);
+    try t.expectEqual([3]u32{ 32, 48, 64 }, parsed.rates[0]);
+    try t.expectEqual([3]u32{ 48, 64, 32 }, parsed.rates[1]);
+
+    // Rejects mixed 5-D / 4-D, wrong pair axis (!= 2), and mismatched down dims.
+    const pack_g = try mk(alloc, &.{ 1, 16, 8, 32 });
+    defer _ = mlx.mlx_array_free(pack_g);
+    const bad_axis = try mk(alloc, &.{ 1, 2, 16, 4, 32 });
+    defer _ = mlx.mlx_array_free(bad_axis);
+    const b_pack: root.Bank = .{
+        .gate = .{ .trellis = pack_g, .suh = nil, .svh = nil },
+        .up = .{ .trellis = pack_g, .suh = nil, .svh = nil },
+        .down = .{ .trellis = pack_g, .suh = nil, .svh = nil },
+    };
+    const b_bad: root.Bank = .{
+        .gate = .{ .trellis = bad_axis, .suh = nil, .svh = nil },
+        .up = .{ .trellis = g0_u, .suh = nil, .svh = nil },
+        .down = .{ .trellis = g0_d, .suh = nil, .svh = nil },
+    };
+    try expectError(error.BadTrellisShape, Ragged.parseInitBanks(&.{ b0, b_pack }));
+    try expectError(error.BadTrellisShape, Ragged.parseInitBanks(&.{b_bad}));
 }

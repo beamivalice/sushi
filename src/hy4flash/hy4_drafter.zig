@@ -1,0 +1,277 @@
+//! Hy4.1-flash's drafter slot: DFly2.1 (`hy4_dfly`) wired into shared `drafter_round.Rounds`.
+//! Folds legacy `hy4_drafter_head.zig` directly into this file.
+//! Block geometry on Hy4.1-flash: `dfly_block_size = 8`, `num_speculative_tokens = 7`,
+//! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const group_sched = @import("../group_sched.zig");
+const group_policy = @import("../group_spec_policy.zig");
+const drafter_rows = @import("../drafter_rows.zig");
+const spec_kind = @import("../spec_kind.zig");
+const trunk_mod = @import("../trunk.zig");
+const drafter_round = @import("../drafter_round.zig");
+const cooler_kit = @import("../arch/cooler_kit.zig");
+const hy4_config = @import("hy4_config.zig");
+const hy4_dfly = @import("hy4_dfly.zig");
+const hy4_plan = @import("hy4_plan.zig");
+const hy4_forward = @import("hy4_forward_call.zig").fwd;
+const hy4_model = @import("hy4_model.zig");
+const hy4_state = @import("hy4_state.zig");
+const hy4_kv = @import("hy4_kv.zig");
+const Trunk = trunk_mod.Trunk;
+
+/// Widest verify a round runs: anchor token plus drafts (verify_width = 8 on Hy4.1-flash, capped at 16).
+pub const max_rows: usize = 16;
+
+// ── Trunk-level drafter head surface (folded from deleted `hy4_drafter_head.zig`) ──
+
+const diag_env_name: [:0]const u8 = "SUSHI_HY4_DFLY2_ROWS";
+pub const diag_env: [:0]const u8 = diag_env_name;
+pub const max_verify_rows: u8 = 16;
+
+var diag_cache: ?drafter_rows.Diag = null;
+
+pub fn drafterDiag() drafter_rows.Diag {
+    if (diag_cache) |d| return d;
+    const d: drafter_rows.Diag = if (std.c.getenv(diag_env_name)) |r|
+        drafter_rows.parseDiag(std.mem.span(r), max_verify_rows)
+    else
+        .off;
+    diag_cache = d;
+    return d;
+}
+
+pub fn stageBlock(xfm: *const Trunk) u32 {
+    return if (hy4_state.ofConst(xfm).model) |m| m.config.dfly.draft else drafter_rows.default_block;
+}
+
+pub const group_resident: group_policy.CostPriors = .{
+    .base_ms = 20.0,
+    .row_ms = 0.7,
+    .draft_ms = 3.2,
+    .cliff_rows = 16,
+    .outlier_cap_mult = 1.5,
+    .plain_row_drift = 0.08,
+    .moe_row_decay = 496.0 / 512.0,
+};
+
+/// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    return drafter_rows.CostPriors{ .plain_ms = 13.3, .step_ms = 1.6, .draft_ms = 1.7 };
+}
+
+const HeadMod = struct {
+    pub const kinds = [_]spec_kind.Kind{.dfly2};
+    pub const head_kind: spec_kind.Kind = .dfly2;
+    pub const Head = *Trunk;
+    pub const diag_env: [:0]const u8 = diag_env_name;
+    pub const max_verify_rows: u8 = max_rows;
+    pub const drafterDiag = @import("hy4_drafter.zig").drafterDiag;
+    pub const stageBlock = @import("hy4_drafter.zig").stageBlock;
+    pub const soloCostPriors = @import("hy4_drafter.zig").soloCostPriors;
+
+    pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?*Trunk {
+        const st = hy4_state.ofConst(xfm);
+        return if (st.model != null and st.drafter != null) xfm else null;
+    }
+};
+
+// D97 guards joined groups by aggregate rows, independently of warm-up templates.
+pub const free_narrow_widths = true;
+
+/// Interpolate resident joined verify timings between four and eight slots.
+/// The wide kernels pay a fixed launch step before their per-row work.
+pub fn verifyCurve(n: usize) ?group_sched.VerifyCurve {
+    if (n < 4 or n > 8) return null;
+    const t = @as(f64, @floatFromInt(n - 4)) / 4;
+    return .{
+        .plain_ms = 21.4 + 9.8 * t,
+        .at16_ms = 33 + 4 * t,
+        .step_ms = 2 + t,
+        .at24_ms = 44 + 6 * t,
+        .at32_ms = 54 + 6 * t,
+    };
+}
+
+const Spec = struct {
+    pub const arch_field = "hy4flash";
+    pub const state_mod = hy4_state;
+    pub const plan_mod = hy4_plan;
+    pub const head_mod = HeadMod;
+    pub const Request = hy4_model.Request;
+    pub const Draft = hy4_dfly.Drafter.Draft;
+    pub const Verify = hy4_state.State.Verify;
+    pub const max_rows: usize = 16;
+    pub const max_batch_slots: usize = hy4_dfly.Drafter.max_batch_slots;
+    pub const max_verdict_rows: usize = 16;
+    pub const diag_env = "SUSHI_HY4_DFLY2_ROWS";
+    pub const copy_narrow: usize = @intCast(hy4_forward.verify_rows_max - 1);
+    pub const ModelMissingErr = error.Hy4ModelMissing;
+    pub const DrafterMissingErr = error.Hy4DflyMissing;
+    pub const RowsWidthErr = error.Hy4RowsWidth;
+    pub const NoRequestErr = error.Hy4NoRequest;
+    pub const CachePositionMismatchErr = error.Hy4CachePositionMismatch;
+    pub const VerifyOpenErr = error.Hy4VerifyOpen;
+    pub const VerifyNotOpenErr = error.Hy4VerifyNotOpen;
+
+    pub fn tryFastKeepRows(m: *hy4_model.Model, mk: *const hy4_kv.Mark, keep: usize) bool {
+        return m.keepRowsApplies(mk, keep);
+    }
+
+    pub fn widthExact(xfm: *Trunk) bool {
+        const m = hy4_state.ofConst(xfm).model orelse return false;
+        if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
+        if (m.quant.trunk == null or m.quant.expert == null) return false;
+        // DFly2.1: verify_width = draft + 1 (8 on Hy4.1-flash) must fit verify_rows_max.
+        if (m.config.dfly.draft + 1 > hy4_config.verify_rows_max) return false;
+        return true;
+    }
+
+    pub fn vocab(xfm: *Trunk) usize {
+        return if (hy4_state.ofConst(xfm).model) |m| m.config.vocab else 0;
+    }
+
+    pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {
+        const m = hy4_state.ofConst(xfm).model orelse return null;
+        if (!exact) return null;
+        return .{ .exact_rows = @intCast(hy4_forward.verify_rows_max), .block = m.config.dfly.draft };
+    }
+
+    pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
+        const m = hy4_state.ofConst(xfm).model orelse return null;
+        const p = m.plans orelse return null;
+        return if (p.drafter != null) @intCast(hy4_forward.verify_rows_max) else 1;
+    }
+};
+
+const Kit = cooler_kit.CoolerDrafter(Spec);
+
+pub const kinds = Kit.kinds;
+pub const head_kind = Kit.head_kind;
+pub const Head = Kit.Head;
+pub const headOf = Kit.headOf;
+pub const groupEligible = Kit.groupEligible;
+pub const copyArm = Kit.Hooks.copyArm;
+pub const copy_narrow = Kit.Hooks.copy_narrow;
+pub const draftBlock = Kit.draftBlock;
+pub const draftBatch = Kit.draftBatch;
+pub const beginGroupVerify = Kit.beginGroupVerify;
+pub const finishGroupVerify = Kit.finishGroupVerify;
+pub const rounds = Kit.rounds;
+pub const nextDrafterRound = Kit.nextDrafterRound;
+pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
+
+test "hy4 resident solo draft starts below the short-draft cost threshold" {
+    var trunk: Trunk = undefined;
+    trunk.config = .{ .expert_resident = true };
+    const priors = soloCostPriors(&trunk).?;
+    try std.testing.expect(priors.draft_ms < 0.20 * priors.plain_ms);
+    trunk.config.expert_resident = false;
+    try std.testing.expect(soloCostPriors(&trunk) == null);
+}
+
+pub const group_cost_policy: group_policy.CostPolicy = .{
+    .resident = group_resident,
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .stale_plain_rounds = group_policy.GroupSchedState.plain_gain_probe_interval,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+};
+
+test "hy4 grouped resident cold start admits three likely drafts at four and eight slots" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(group_cost_policy, true);
+    const confidence = [_]f32{ 0.80, 0.80, 0.80 };
+    const probs: [8][]const f32 = @splat(&confidence);
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    var perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var templates: [hy4_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
+    for ([_]usize{ 4, 8 }) |n| {
+        try std.testing.expectEqual(32 / n - 1, hy4_plan.groupDraftWidth(7, 32, n));
+        try std.testing.expectEqual(16 / n - 1, hy4_plan.groupDraftWidth(7, 16, n));
+        const count = hy4_plan.groupWidthTemplates(7, 32, n, &templates);
+        var rows: [8]usize = undefined;
+        const dec = group_sched.finalizeTemplateWidths(&gs, n, 32, false, true, templates[0..count], mins[0..n], maxs[0..n], probs[0..n], maxs[0..n], perm[0..n], rows[0..n], null);
+        try std.testing.expect(dec == .proceed);
+        for (rows[0..n]) |width| try std.testing.expectEqual(@as(usize, 4), width);
+    }
+}
+
+test "hy4 resident wide verify learns a cliff without repricing sixteen rows" {
+    var cost = group_policy.GroupCost.forLoad(group_cost_policy, true);
+    cost.observePlain(8, 26);
+    const narrow = cost.expectedMs(8, 16);
+    try std.testing.expect(narrow < 34);
+    cost.observeVerify(8, 17, 55, 0, 3.2);
+    try std.testing.expect(cost.cliff_ms > 0);
+    try std.testing.expectEqual(narrow, cost.expectedMs(8, 16));
+    try std.testing.expect(cost.expectedMs(8, 17) > narrow + 1);
+}
+
+test "hy4 grouped resident reprices stale rows after one gain probe interval" {
+    var cost = group_policy.GroupCost.forLoad(group_cost_policy, true);
+    const interval = group_policy.GroupSchedState.plain_gain_probe_interval;
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    const probs: [8][]const f32 = @splat(&.{ 0.75, 0.75, 0.75 });
+    var widths: [8]usize = undefined;
+    // Just above break-even at the eighth row after expert reuse.
+    cost.row_ms = 3.8;
+    cost.wide_row_ms = cost.row_ms;
+    for (0..interval - 1) |_| cost.observePlainWithFillOptDrift(8, 32, null, false);
+    try std.testing.expectEqual(@as(f64, 3.8), cost.row_ms);
+    group_policy.allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs, &widths);
+    try std.testing.expectEqual(mins, widths);
+    cost.observePlainWithFillOptDrift(8, 32, null, false);
+    group_policy.allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs, &widths);
+    for (widths) |width| try std.testing.expect(width >= 2);
+}
+
+test "hy4 grouped mixed batches fit planned widths at eight slots" {
+    var templates: [hy4_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
+    const count = hy4_plan.groupWidthTemplates(7, 32, 8, &templates);
+    for ([_][8]u16{
+        .{ 4, 4, 3, 3, 2, 2, 1, 1 },
+        .{ 3, 3, 3, 3, 2, 2, 2, 2 },
+        .{ 5, 4, 3, 3, 2, 2, 1, 1 },
+        .{ 6, 4, 3, 2, 2, 2, 1, 1 },
+        .{ 4, 3, 3, 2, 2, 2, 2, 1 },
+    }) |expected| {
+        for (templates[0..count]) |tpl| {
+            if (std.mem.eql(u16, tpl[0..8], &expected)) break;
+        } else return error.MissingMixedTemplate;
+    }
+    try std.testing.expectEqual(@as(f64, 496.0 / 512.0), group_resident.moe_row_decay);
+}
+
+test "hy4 free verify probes cover feasible totals and peak widths within each kernel arm" {
+    for ([_]usize{ 8, 16, 32 }) |cap| {
+        var buf: [group_policy.max_rows]usize = undefined;
+        for (hy4_plan.joinedGroupProbeSlots(cap, &buf)) |slots| {
+            const probes = hy4_plan.verifyProbes(slots, cap, 8);
+            for (probes.items[0..probes.len]) |item| {
+                var sum: usize = 0;
+                for (item.widths[0..slots]) |w| {
+                    try std.testing.expect(w >= 1 and w <= 8);
+                    sum += w;
+                }
+                try std.testing.expectEqual(item.total, sum);
+                try std.testing.expect(sum <= cap);
+            }
+            for (slots + 1..@min(cap, slots * 8) + 1) |total| {
+                const peak = @min(8, total - slots + 1);
+                for (probes.items[0..probes.len]) |item| {
+                    if (item.total < total or item.widths[0] < peak) continue;
+                    if (total <= 8 and item.total > 8) continue;
+                    if (total <= 16 and item.total > 16) continue;
+                    if (total == 17 and item.total != 17) continue;
+                    break;
+                } else return error.MissingVerifyProbe;
+            }
+        }
+    }
+}

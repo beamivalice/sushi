@@ -106,6 +106,7 @@ pub const excluded_top_files = [_][]const u8{
     "bento_unit_host_cli.zig",
     "bento_unit_host_core.zig",
     "bento_unit_host_dsv41.zig",
+    "bento_unit_host_hy4.zig",
     "bento_unit_host_mistral5.zig",
     "bento_unit_host_qwen4.zig",
     "bento_unit_host_tune.zig",
@@ -126,6 +127,7 @@ pub const excluded_top_files = [_][]const u8{
     "help.zig",
     "hf_pull.zig",
     "host_cli_ops_unit.zig",
+    "hy4flash_aux_unit.zig",
     "launch.zig",
     "loop_catalog.zig",
     "loop_download.zig",
@@ -179,6 +181,16 @@ pub const excluded_top_files = [_][]const u8{
     "ubench_main.zig",
     "ubench_report.zig",
     "ubench_shared.zig",
+};
+
+/// Explicitly audited offline-only files under `src/<arch>/` that are never executed in
+/// serving warm or plan paths (analogous to `kld*.zig` / `ubench_*.zig` in `excluded_top_files`).
+pub const excluded_rel_files = [_][]const u8{
+    "hy4flash/aux_exports.zig",
+    "hy4flash/aux_unit.zig",
+    "hy4flash/hy4_kld_capture.zig",
+    "hy4flash/hy4_layer_major.zig",
+    "hy4flash/ubench.zig",
 };
 
 pub const BuildKnobs = struct {
@@ -255,7 +267,22 @@ pub fn addOptionsModule(
     knobs: BuildKnobs,
     strip: bool,
 ) *std.Build.Module {
-    const resolved = resolve(b.allocator, tree, knobs) catch @panic("OOM");
+    return addOptionsModuleForArches(b, tree, knobs, strip, null);
+}
+
+/// Like `addOptionsModule`, but restricts `arch_names`, `arch_digests`, `plan_digests`, and
+/// the fallback `all` hash to `selected_arches` (when non-null). Individual arch and plan
+/// digests stay bit-for-bit identical to the full build so shared pipeline manifests match,
+/// while binaries that only link a subset of arches (e.g. `bento`) stay cache-warm when an
+/// unlinked arch changes.
+pub fn addOptionsModuleForArches(
+    b: *std.Build,
+    tree: *const TreeHashes,
+    knobs: BuildKnobs,
+    strip: bool,
+    selected_arches: ?[]const []const u8,
+) *std.Build.Module {
+    const resolved = resolveForArches(b.allocator, tree, knobs, selected_arches) catch @panic("OOM");
     const opts = b.addOptions();
     opts.addOption([]const u8, "common", b.dupe(&resolved.common));
     opts.addOption([]const u8, "all", b.dupe(&resolved.all));
@@ -263,11 +290,15 @@ pub fn addOptionsModule(
     const names = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
     const digests = b.allocator.alloc([]const u8, resolved.arch_digests.len) catch @panic("OOM");
     const plans = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
-    for (resolved.arch_names, resolved.arch_digests, 0..) |name, *digest, i| {
-        names[i] = b.dupe(name);
-        digests[i] = b.dupe(digest);
-        plans[i] = b.dupe(&planDigest(tree, knobs, i));
+    var out_i: usize = 0;
+    for (tree.arches, 0..) |entry, tree_i| {
+        if (!archSelected(entry.name, selected_arches)) continue;
+        names[out_i] = b.dupe(resolved.arch_names[out_i]);
+        digests[out_i] = b.dupe(&resolved.arch_digests[out_i]);
+        plans[out_i] = b.dupe(&planDigest(tree, knobs, tree_i));
+        out_i += 1;
     }
+    std.debug.assert(out_i == resolved.arch_names.len);
     opts.addOption([]const []const u8, "arch_names", names);
     opts.addOption([]const []const u8, "arch_digests", digests);
     opts.addOption([]const []const u8, "plan_digests", plans);
@@ -412,6 +443,17 @@ pub fn resolve(
     tree: *const TreeHashes,
     knobs: BuildKnobs,
 ) !ResolvedDigests {
+    return resolveForArches(allocator, tree, knobs, null);
+}
+
+/// Like `resolve`, but includes only arches in `selected_arches` (when non-null).
+/// `common` and each included arch's digest are identical to `resolve`.
+pub fn resolveForArches(
+    allocator: std.mem.Allocator,
+    tree: *const TreeHashes,
+    knobs: BuildKnobs,
+    selected_arches: ?[]const []const u8,
+) !ResolvedDigests {
     var common_raw: [Sha256.digest_length]u8 = undefined;
     {
         var h = Sha256.init(.{});
@@ -421,21 +463,28 @@ pub fn resolve(
         h.final(&common_raw);
     }
 
-    var arch_names = try allocator.alloc([]const u8, tree.arches.len);
+    var count: usize = 0;
+    for (tree.arches) |entry| {
+        if (archSelected(entry.name, selected_arches)) count += 1;
+    }
+
+    var arch_names = try allocator.alloc([]const u8, count);
     var names_init: usize = 0;
     errdefer {
         for (arch_names[0..names_init]) |n| allocator.free(n);
         allocator.free(arch_names);
     }
-    const arch_digests = try allocator.alloc([Sha256.digest_length * 2]u8, tree.arches.len);
+    const arch_digests = try allocator.alloc([Sha256.digest_length * 2]u8, count);
     errdefer allocator.free(arch_digests);
 
     var all_h = Sha256.init(.{});
     all_h.update(all_domain);
     all_h.update(&common_raw);
 
-    for (tree.arches, 0..) |entry, i| {
-        arch_names[i] = try allocator.dupe(u8, entry.name);
+    var out_i: usize = 0;
+    for (tree.arches) |entry| {
+        if (!archSelected(entry.name, selected_arches)) continue;
+        arch_names[out_i] = try allocator.dupe(u8, entry.name);
         names_init += 1;
 
         var ah = Sha256.init(.{});
@@ -447,7 +496,8 @@ pub fn resolve(
         var arch_raw: [Sha256.digest_length]u8 = undefined;
         ah.final(&arch_raw);
 
-        arch_digests[i] = std.fmt.bytesToHex(arch_raw, .lower);
+        arch_digests[out_i] = std.fmt.bytesToHex(arch_raw, .lower);
+        out_i += 1;
 
         all_h.update(entry.name);
         all_h.update("\x00");
@@ -463,6 +513,14 @@ pub fn resolve(
         .arch_names = arch_names,
         .arch_digests = arch_digests,
     };
+}
+
+fn archSelected(name: []const u8, selected_arches: ?[]const []const u8) bool {
+    const filter = selected_arches orelse return true;
+    for (filter) |want| {
+        if (std.mem.eql(u8, name, want)) return true;
+    }
+    return false;
 }
 
 fn updateKnobs(h: *Sha256, knobs: BuildKnobs) void {
@@ -546,6 +604,13 @@ fn isExcludedTopFile(name: []const u8) bool {
     return false;
 }
 
+fn isExcludedRelFile(rel_under_src: []const u8) bool {
+    for (excluded_rel_files) |f| {
+        if (std.mem.eql(u8, rel_under_src, f)) return true;
+    }
+    return false;
+}
+
 pub fn isSourceExtension(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".zig") or
         std.mem.endsWith(u8, name, ".metal") or
@@ -571,6 +636,8 @@ pub fn shouldHashFile(rel_under_src: []const u8) bool {
     if (isTestFile(rel_under_src)) return false;
     if (std.mem.indexOfScalar(u8, rel_under_src, '/') == null) {
         if (isExcludedTopFile(rel_under_src)) return false;
+    } else if (isExcludedRelFile(rel_under_src)) {
+        return false;
     }
     return true;
 }
@@ -610,10 +677,10 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // Pin the Zig surrounding the audited Metal runs. A new multiline host
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
-    .{ "trellis/sources/project_rows_source.zig", "555b3426f322c779681c9f600933553d224d8d8075a991dca9d3528d0f01b558" },
-    .{ "trellis/sources/kernels_source_i8.zig", "e2b40ac9923ae9081d0638e8dff21780a9cdd6f9750b6029f35bf90338d58ce5" },
-    .{ "trellis/sources/rate_groups_kernels.zig", "d23adc0fe7e21fd4668728aa134bdbd5c089bd6edfe08ccfa18c7850e49865ce" },
-    .{ "tensor/metallib_trellis_rg.zig", "53d2e07bf7d299a12494be49d95aaf7db228a625c586355bb584328967df396a" },
+    .{ "trellis/sources/project_rows_source.zig", "1127f173b71bf6ccb126d58d4d3090e690e392f2e10d6708fc91b688d0c83872" },
+    .{ "trellis/sources/kernels_source_i8.zig", "9fd5db0225c5801a6a52b0261e7625919f7c0b8fe85446e656bb2155fd1f9cd9" },
+    .{ "trellis/sources/rate_groups_kernels.zig", "eca946e2954b7c3cea1c5987a8ed77f96748abeaf1df7f94309b077c15253ff5" },
+    .{ "tensor/metallib_trellis_rg.zig", "4aae428c6a1cd1715a7f0df35697a9ed92ec7a8d92954e7b6f80e75897f080e8" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
@@ -875,6 +942,7 @@ test "engine digest: real repository src/ scans cleanly with expected arches and
     var saw_setting_source = false;
     var saw_model_settings = false;
     var saw_settings_schema = false;
+    var saw_hy4_model = false;
     var saw_excluded = false;
     for (tree.watched_files) |f| {
         if (std.mem.eql(u8, f, "src/tensor/kernel.zig")) saw_tensor = true;
@@ -882,9 +950,16 @@ test "engine digest: real repository src/ scans cleanly with expected arches and
         if (std.mem.eql(u8, f, "src/setting_source.zig")) saw_setting_source = true;
         if (std.mem.eql(u8, f, "src/model_settings.zig")) saw_model_settings = true;
         if (std.mem.eql(u8, f, "src/settings_schema.zig")) saw_settings_schema = true;
+        if (std.mem.eql(u8, f, "src/hy4flash/hy4_model.zig")) saw_hy4_model = true;
         if (std.mem.startsWith(u8, f, "src/webui/") or
             std.mem.startsWith(u8, f, "src/mcp/") or
             std.mem.eql(u8, f, "src/http.zig") or
+            std.mem.eql(u8, f, "src/hy4flash_aux_unit.zig") or
+            std.mem.eql(u8, f, "src/hy4flash/hy4_kld_capture.zig") or
+            std.mem.eql(u8, f, "src/hy4flash/hy4_layer_major.zig") or
+            std.mem.eql(u8, f, "src/hy4flash/aux_unit.zig") or
+            std.mem.eql(u8, f, "src/hy4flash/aux_exports.zig") or
+            std.mem.eql(u8, f, "src/hy4flash/ubench.zig") or
             std.mem.endsWith(u8, f, "_test.zig"))
         {
             saw_excluded = true;
@@ -895,7 +970,71 @@ test "engine digest: real repository src/ scans cleanly with expected arches and
     try std.testing.expect(saw_setting_source);
     try std.testing.expect(saw_model_settings);
     try std.testing.expect(saw_settings_schema);
+    try std.testing.expect(saw_hy4_model);
     try std.testing.expect(!saw_excluded);
+}
+
+test "engine digest: resolveForArches keeps selected digests identical and ignores unlinked arches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/dsv41/arch.zig", "pub const d = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/qwen4/arch.zig", "pub const q = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/arch.zig", "pub const h = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/hy4_model.zig", "pub const m = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/hy4_kld_capture.zig", "pub const c = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/hy4_layer_major.zig", "pub const l = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/aux_unit.zig", "pub const u = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/aux_exports.zig", "pub const e = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/ubench.zig", "pub const b = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash_aux_unit.zig", "pub const s = 1;\n");
+
+    const filter: []const []const u8 = &.{ "qwen4", "dsv41" };
+    var t0 = try computeTree(io, a, tmp.dir);
+    defer t0.deinit(a);
+    var full0 = try resolve(a, &t0, .{});
+    defer full0.deinit(a);
+    var bento0 = try resolveForArches(a, &t0, .{}, filter);
+    defer bento0.deinit(a);
+
+    try std.testing.expectEqual(@as(usize, 2), bento0.arch_names.len);
+    try std.testing.expectEqualStrings("dsv41", bento0.arch_names[0]);
+    try std.testing.expectEqualStrings("qwen4", bento0.arch_names[1]);
+    try std.testing.expectEqualStrings(&full0.common, &bento0.common);
+    try std.testing.expectEqualStrings(full0.forArch("dsv41"), bento0.forArch("dsv41"));
+    try std.testing.expectEqualStrings(full0.forArch("qwen4"), bento0.forArch("qwen4"));
+    try std.testing.expect(!std.mem.eql(u8, &full0.all, &bento0.all));
+
+    // Offline-only hy4flash files must NOT change full or hy4flash digests.
+    try writeTestFile(io, tmp.dir, "src/hy4flash/hy4_kld_capture.zig", "pub const c = 2;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/hy4_layer_major.zig", "pub const l = 2;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/aux_unit.zig", "pub const u = 2;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/aux_exports.zig", "pub const e = 2;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash/ubench.zig", "pub const b = 2;\n");
+    try writeTestFile(io, tmp.dir, "src/hy4flash_aux_unit.zig", "pub const s = 2;\n");
+    var t_off = try computeTree(io, a, tmp.dir);
+    defer t_off.deinit(a);
+    var full_off = try resolve(a, &t_off, .{});
+    defer full_off.deinit(a);
+    try std.testing.expectEqualStrings(&full0.all, &full_off.all);
+    try std.testing.expectEqualStrings(full0.forArch("hy4flash"), full_off.forArch("hy4flash"));
+
+    // Serving hy4flash edit changes full `all` and `hy4flash`, NOT bento's `all`, `dsv41`, or `qwen4`.
+    try writeTestFile(io, tmp.dir, "src/hy4flash/hy4_model.zig", "pub const m = 2;\n");
+    var t1 = try computeTree(io, a, tmp.dir);
+    defer t1.deinit(a);
+    var full1 = try resolve(a, &t1, .{});
+    defer full1.deinit(a);
+    var bento1 = try resolveForArches(a, &t1, .{}, filter);
+    defer bento1.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, &full0.all, &full1.all));
+    try std.testing.expect(!std.mem.eql(u8, full0.forArch("hy4flash"), full1.forArch("hy4flash")));
+    try std.testing.expectEqualStrings(&bento0.all, &bento1.all);
+    try std.testing.expectEqualStrings(bento0.forArch("dsv41"), bento1.forArch("dsv41"));
+    try std.testing.expectEqualStrings(bento0.forArch("qwen4"), bento1.forArch("qwen4"));
 }
 
 test "engine digest: symlinked arch dirs are hashed recursively and broken symlinks fail closed" {

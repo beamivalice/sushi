@@ -1,6 +1,6 @@
 # Engine: speculative decoding (MTP and block drafters)
 
-How Sushi runs speculative decoding across two strictly separated Cooler paradigms (`SpecParadigm`): autoregressive MTP heads (`qwen4`) and shared `drafter_round.Rounds` + `group_sched.Runtime` drafters (`dsv41` DSpark, `mistral5` MTP).
+How Sushi runs speculative decoding across two strictly separated Cooler paradigms (`SpecParadigm`): autoregressive MTP heads (`qwen4`) and shared `drafter_round.Rounds` + `group_sched.Runtime` drafters (`dsv41` DSpark, `mistral5` MTP, `hy4flash` DFly2.1).
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [mistral5-arch](mistral5-arch.md), [engine-prefix-cache](engine-prefix-cache.md#spec-state).
 
@@ -21,8 +21,8 @@ With stage timing or timeline tracing enabled, each request reports mean millise
 | `src/arch/spec_dispatch.zig` | Rank-6 speculation lifecycle dispatch keeping autoregressive MTP and `drafter_round` drafters strictly split (`nextMtp`, `nextDrafterRound`, think-bound resume/caps, stats) |
 | `src/mtp.zig`, `src/mtp_policy.zig`, `src/mtp_round.zig`, `src/mtp_tick.zig`, `src/mtp_plan.zig`, `src/mtp_depth_bounds.zig` | Autoregressive MTP machinery (`qwen4`): EV planning, adaptive serial, depth bounds, round build/verify, solo/grouped ticks |
 | `src/mtp_acceptance.zig`, `src/mtp_lookup.zig`, `src/mtp_qmv.zig`, `src/mtp_dense_rows.zig`, `src/mtp_group_planner.zig`, `src/mtp_group_cost.zig`, `src/round_cost.zig` | Host exact acceptance (`exactPrefix`), prompt-lookup index, M=1-exact qmv/dense rows, Qwen group verify planner, measured per-width/KV round-cost table |
-| `src/drafter_round.zig`, `src/drafter_rows.zig`, `src/group_sched.zig` | Shared `Rounds(A)` draft/verify/finish/rollback loop, solo width/cost policy, and grouped `Runtime(Traits)` for `dsv41`, `mistral5` |
-| `src/<arch>/*_{drafter,mtp,dspark}*.zig` | Per-arch drafters: `qwen4` (in-checkpoint MTP), `dsv41` (DSpark), `mistral5` (MTP) |
+| `src/drafter_round.zig`, `src/drafter_rows.zig`, `src/group_sched.zig` | Shared `Rounds(A)` draft/verify/finish/rollback loop, solo width/cost policy, and grouped `Runtime(Traits)` for `dsv41`, `mistral5`, `hy4flash` |
+| `src/<arch>/*_{drafter,mtp,dspark,dfly}*.zig` | Per-arch drafters: `qwen4` (in-checkpoint MTP), `dsv41` (DSpark), `mistral5` (MTP), `hy4flash` (DFly2.1) |
 
 ## Indirect draft dispatch
 
@@ -40,6 +40,7 @@ For resident solo drafts, Chonk gates each next step on the GPU and Qwen gates t
 | `qwen4` | In-checkpoint QSA+MoE MTP (`.mtp`) | `mtp_round` / `mtp_tick` | `MAX_DEPTH + 1` (9; 8 on non-NAX STQ) | On; streamed resident on `.trellis_k4` |
 | `dsv41` | DSpark block drafter (`.dspark`) | `drafter_round.Rounds` + `group_sched.Runtime` | `dsv41_config.ring_slack` | On; streamed resident on `.trellis_k4`, `.mxfp4_w123`; supports grammar |
 | `mistral5` | Native 1-MoE MTP (`.mtp`, `uses_drafter_rounds`) | `drafter_round.Rounds` + `group_sched.Runtime` | 8 (`exactVerifyRows`: 4 Flash PAIR1 G17; G17 ragged/hybrid capped by `exactLosslessRowsG17(naxMinRows(), top_k)`; 8 Nano/raw/SIMD; `checkpoint_depth = 3`, `depth = 7`; early-stop `cum_p < 0.20` / `step_p < 0.28` NAX, `0.30` / `0.38` off-NAX) | On; streamed resident on `.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12` |
+| `hy4flash` | DFly2.1 5-layer block drafter (`.dfly2`) | `drafter_round.Rounds` + `group_sched.Runtime` (`free_narrow_widths`) | 8 (`dfly_block_size = 8`, `draft = 7`, `sample_from_anchor = true`, rank-128 `logit_correction`) | On; streamed resident on `.trellis_k4`, `.bf16_fused` |
 
 <a id="the-drafter-seam"></a>
 ## The drafter seam
@@ -76,7 +77,7 @@ For resident solo drafts, Chonk gates each next step on the GPU and Qwen gates t
 - **Pricing & ceiling**: rounds are priced strictly by their own tick wall time (excluding scheduler gaps; `[mtp-planner-stats] max_gap_ms` is diagnostic `Slot.decode_ns` delta only). Any chosen shape whose `mean + 2σ` exceeds `sched_policy.STALL_CEILING_MS` (250 ms) is refused.
 - **Standing probes**: probes are refused only by standing prices (`MIN_SAMPLES` fresh rounds within `RESEED_GAP`), never by priors or single outliers; refused probes end calibration (`CALIBRATION_DONE`) to prevent prime-refuse loops. Fallback past `mtpCrowdThresholdFor` decodes plain (`mtp_plain_tick`).
 
-### Shared `drafter_round` & `group_sched` (`dsv41`, `mistral5`)
+### Shared `drafter_round` & `group_sched` (`dsv41`, `mistral5`, `hy4flash`)
 
 - **Solo policy (`src/spec/planner.zig`, `src/spec/cost_model.zig`)**: `Calibration` maintains 12 online bins over `-log10(1 - conf)` (decay `KEEP = 0.97`; `identityCalibration` at offset 0, `tailCalibration` for `k >= 1`); `chooseRows` / `chooseTreeRows` pick the verify width maximizing expected tokens/cost (2% tie preference to cheaper width). `SoloCost` (`default_plain_ms = 28`, `prior_step = 9`, `default_draft_ms = 6`) adjusts smoothed plain cost by `[1/8, 8]` on probes and resets marginal slope bias on `> 10%` shifts; `SoloCostPriors.streamed` explicitly distinguishes streamed backoff from high-`step_ms` non-NAX resident priors (`>= 5 ms`) so resident loads stay on `EpisodeGate` (`min_loss_streak = 3` losing rounds: 1 → 2 → 4 → 8 → 16, clearing on a paying block).
 - **Grouped runtime (`src/group_sched.zig`)**: `CostPriors` supports linear or piecewise kernel-cliff modeling (`cliff_rows`, e.g. `16` on Nano PAIR1 G17 / `4` on Flash PAIR1 G17 via `mistral5_sched.costPolicyFor`), 5-sample rolling-median upward outlier winsorization (`outlier_cap_mult`), and coupon-collector MoE bandwidth decay (`moe_row_decay`, `moe_floor_frac`). Mistral 5 adds `cliffAwareDraftWidth` (avoiding wasted drafts across a measured kernel cliff), `shouldSkipPredraft` (with periodic exploration probes and `DraftScope.predraftGated`), `verifyGreedyBatchEligible` (`.fast6_g1` all-verifying batches `2 <= total <= 8`, `scope_greedy_ok`, `greedyHeadSupported()` via `Model.forwardGroupsGreedy`), and aligns grouped copy-drafting with `copyArm` and `drafterFixedRows`. `batchAllowsLmHeadNax` opts joined forwards (`total_rows > PROJECT_ROWS_MAX`) into NAX LM-head projection only when all slots are unseeded and genuinely stochastic (`allSlotsUnseededNonGreedy`).

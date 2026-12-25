@@ -84,7 +84,8 @@ fn selects(patterns: []const []const u8, name: []const u8) bool {
 }
 
 fn contains(names: []const []const u8, name: []const u8) bool {
-    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    const base = std.fs.path.basename(name);
+    for (names) |n| if (std.mem.eql(u8, n, name) or std.mem.eql(u8, n, base)) return true;
     return false;
 }
 
@@ -99,17 +100,20 @@ pub fn stampedHead(a: std.mem.Allocator, header_json: []const u8, id: []const u8
     var json: std.ArrayList(u8) = .empty;
     try json.appendSlice(a, "{\"__metadata__\":{");
     var seen = false;
-    if (parsed.object.get("__metadata__")) |meta| {
-        if (meta != .object) return error.InvalidSafetensorsHeader;
-        for (meta.object.keys(), meta.object.values()) |k, v| {
-            if (v != .string) return error.InvalidSafetensorsHeader;
-            try repack.appendJsonString(a, &json, k);
-            try json.append(a, ':');
-            try repack.appendJsonString(a, &json, if (std.mem.eql(u8, k, key)) id else v.string);
-            try json.append(a, ',');
-            seen = seen or std.mem.eql(u8, k, key);
-        }
-    }
+    if (parsed.object.get("__metadata__")) |meta| switch (meta) {
+        .null => {},
+        .object => |obj| {
+            for (obj.keys(), obj.values()) |k, v| {
+                if (v != .string) return error.InvalidSafetensorsHeader;
+                try repack.appendJsonString(a, &json, k);
+                try json.append(a, ':');
+                try repack.appendJsonString(a, &json, if (std.mem.eql(u8, k, key)) id else v.string);
+                try json.append(a, ',');
+                seen = seen or std.mem.eql(u8, k, key);
+            }
+        },
+        else => return error.InvalidSafetensorsHeader,
+    };
     if (!seen) {
         try repack.appendJsonString(a, &json, key);
         try json.append(a, ':');
@@ -141,6 +145,36 @@ fn headerStamp(header: std.json.Value) ?[]const u8 {
     return if (v == .string) v.string else null;
 }
 
+fn jsonValueEqual(x: std.json.Value, y: std.json.Value) bool {
+    if (@as(std.meta.Tag(std.json.Value), x) != @as(std.meta.Tag(std.json.Value), y)) return false;
+    return switch (x) {
+        .null => true,
+        .bool => |xv| xv == y.bool,
+        .integer => |xv| xv == y.integer,
+        .float => |xv| xv == y.float,
+        .number_string => |xv| std.mem.eql(u8, xv, y.number_string),
+        .string => |xv| std.mem.eql(u8, xv, y.string),
+        .array => |xa| {
+            const ya = y.array;
+            if (xa.items.len != ya.items.len) return false;
+            for (xa.items, ya.items) |xi, yi| {
+                if (!jsonValueEqual(xi, yi)) return false;
+            }
+            return true;
+        },
+        .object => |xo| {
+            const yo = y.object;
+            if (xo.count() != yo.count()) return false;
+            var it = xo.iterator();
+            while (it.next()) |kv| {
+                const yv = yo.get(kv.key_ptr.*) orelse return false;
+                if (!jsonValueEqual(kv.value_ptr.*, yv)) return false;
+            }
+            return true;
+        },
+    };
+}
+
 /// Does `new_json` equal `old_json` plus the one stamp?
 fn equalExceptStamp(a: std.mem.Allocator, old_json: []const u8, new_json: []const u8, id: []const u8) !bool {
     var old = std.json.parseFromSliceLeaky(std.json.Value, a, old_json, .{}) catch return false;
@@ -151,12 +185,22 @@ fn equalExceptStamp(a: std.mem.Allocator, old_json: []const u8, new_json: []cons
     var new_meta = &new.object.getPtr("__metadata__").?.object;
     _ = new_meta.orderedRemove(key);
     if (old.object.getPtr("__metadata__")) |m| {
-        _ = m.object.orderedRemove(key);
+        switch (m.*) {
+            .null => {
+                if (new_meta.count() != 0) return false;
+                _ = new.object.orderedRemove("__metadata__");
+                _ = old.object.orderedRemove("__metadata__");
+            },
+            .object => {
+                _ = m.object.orderedRemove(key);
+            },
+            else => return false,
+        }
     } else {
         if (new_meta.count() != 0) return false;
         _ = new.object.orderedRemove("__metadata__");
     }
-    return std.mem.eql(u8, try std.json.Stringify.valueAlloc(a, old, .{}), try std.json.Stringify.valueAlloc(a, new, .{}));
+    return jsonValueEqual(old, new);
 }
 
 const Header = struct {
@@ -242,48 +286,10 @@ fn stampShard(gpa: std.mem.Allocator, dir: []const u8, name: []const u8, id: []c
 
     if (repack.inUse(final, opts.count_self)) return error.RepackPackInUse;
     if (std.c.rename(tmp.ptr, final.ptr) != 0) return error.RepackIoFailed;
-    try repack.syncDir(a, dir);
+    try repack.syncParentDir(a, final, dir);
 }
 
 // ── config.json ───────────────────────────────────────────────────────────
-
-fn skipWs(raw: []const u8, from: usize) usize {
-    var i = from;
-    while (i < raw.len and std.ascii.isWhitespace(raw[i])) i += 1;
-    return i;
-}
-
-fn skipString(raw: []const u8, from: usize) !usize {
-    var i = from + 1;
-    while (i < raw.len) : (i += 1) switch (raw[i]) {
-        '\\' => i += 1,
-        '"' => return i + 1,
-        else => {},
-    };
-    return error.InvalidConfig;
-}
-
-fn skipValue(raw: []const u8, from: usize) !usize {
-    if (from >= raw.len) return error.InvalidConfig;
-    if (raw[from] == '"') return skipString(raw, from);
-    if (raw[from] != '{' and raw[from] != '[') {
-        var i = from;
-        while (i < raw.len and !std.ascii.isWhitespace(raw[i]) and raw[i] != ',' and raw[i] != '}' and raw[i] != ']') i += 1;
-        return i;
-    }
-    var depth: usize = 0;
-    var i = from;
-    while (i < raw.len) : (i += 1) switch (raw[i]) {
-        '"' => i = (try skipString(raw, i)) - 1,
-        '{', '[' => depth += 1,
-        '}', ']' => {
-            depth -= 1;
-            if (depth == 0) return i + 1;
-        },
-        else => {},
-    };
-    return error.InvalidConfig;
-}
 
 /// `config.json` with a top-level `"pack_revision": {"id": ..., "unstamped": [...]}`: replaced where it stands, else the
 /// last member; every other byte unchanged.
@@ -298,26 +304,32 @@ pub fn stampedConfig(a: std.mem.Allocator, raw: []const u8, id: []const u8, unst
     }
     try value.appendSlice(a, "]}");
 
-    const open = skipWs(raw, 0);
+    const open = repack.skipWs(raw, 0);
     if (open >= raw.len or raw[open] != '{') return error.InvalidConfig;
     var j = open + 1;
     var lead: []const u8 = "";
     var last_end: ?usize = null;
     while (true) {
-        const at = skipWs(raw, j);
+        const at = repack.skipWs(raw, j);
         if (at >= raw.len) return error.InvalidConfig;
         if (raw[at] == '}') break;
         if (raw[at] != '"') return error.InvalidConfig;
         if (last_end == null and std.mem.indexOfScalar(u8, raw[open + 1 .. at], '\n') != null) lead = raw[open + 1 .. at];
-        const key_end = try skipString(raw, at);
-        const colon = skipWs(raw, key_end);
+        const key_end = try repack.skipString(raw, at);
+        const colon = repack.skipWs(raw, key_end);
         if (colon >= raw.len or raw[colon] != ':') return error.InvalidConfig;
-        const start = skipWs(raw, colon + 1);
-        const end = try skipValue(raw, start);
-        if (std.mem.eql(u8, raw[at + 1 .. key_end - 1], key)) return std.mem.concat(a, u8, &.{ raw[0..start], value.items, raw[end..] });
+        const start = repack.skipWs(raw, colon + 1);
+        const end = try repack.skipValue(raw, start);
+        if (try repack.jsonKeyEql(a, raw[at..key_end], key)) return std.mem.concat(a, u8, &.{ raw[0..start], value.items, raw[end..] });
         last_end = end;
-        j = skipWs(raw, end);
-        if (j < raw.len and raw[j] == ',') j += 1;
+        j = repack.skipWs(raw, end);
+        if (j < raw.len and raw[j] == ',') {
+            j += 1;
+        } else if (j < raw.len and raw[j] == '}') {
+            break;
+        } else {
+            return error.InvalidConfig;
+        }
     }
     var member: std.ArrayList(u8) = .empty;
     try member.appendSlice(a, if (last_end != null) "," else "");
@@ -334,8 +346,9 @@ fn configRevision(a: std.mem.Allocator, config: std.json.Value) !?Revision {
     const v = config.object.get(key) orelse return null;
     if (v != .object) return error.InvalidConfig;
     const id = v.object.get("id") orelse return error.InvalidConfig;
-    const un = v.object.get("unstamped") orelse return error.InvalidConfig;
-    if (id != .string or un != .array) return error.InvalidConfig;
+    if (id != .string or id.string.len == 0) return error.InvalidConfig;
+    const un = v.object.get("unstamped") orelse return .{ .id = id.string, .unstamped = &.{} };
+    if (un != .array) return error.InvalidConfig;
     const names = try a.alloc([]const u8, un.array.items.len);
     for (un.array.items, names) |item, *out| out.* = if (item == .string) item.string else return error.InvalidConfig;
     return .{ .id = id.string, .unstamped = names };
@@ -345,18 +358,65 @@ fn configRevision(a: std.mem.Allocator, config: std.json.Value) !?Revision {
 
 const Shard = struct { name: []const u8, link: bool, size: u64 };
 
+fn readIndexFile(a: std.mem.Allocator, io: std.Io, d: std.Io.Dir) !?[]u8 {
+    for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |name| {
+        return d.readFileAlloc(io, name, a, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+    }
+    return null;
+}
+
+fn appendShardIfExists(a: std.mem.Allocator, dir: []const u8, rel_name: []const u8, out: *std.ArrayList(Shard)) !void {
+    const path = try repack.pathZ(a, dir, rel_name);
+    var st: std.c.Stat = undefined;
+    if (repack.lstat(path.ptr, &st) != 0) return;
+    if (!std.c.S.ISREG(st.mode) and !std.c.S.ISLNK(st.mode)) return;
+    try out.ensureUnusedCapacity(a, 1);
+    out.appendAssumeCapacity(.{
+        .name = try a.dupe(u8, rel_name),
+        .link = std.c.S.ISLNK(st.mode),
+        .size = @intCast(@max(st.size, 0)),
+    });
+}
+
 fn listShards(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]Shard {
     var d = std.Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true }) catch return error.RepackNotAPack;
     defer d.close(io);
     var out: std.ArrayList(Shard) = .empty;
-    var it = d.iterate();
-    while (try it.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, shard_suffix)) continue;
-        const path = try repack.pathZ(a, dir, entry.name);
-        var st: std.c.Stat = undefined;
-        if (repack.lstat(path.ptr, &st) != 0) continue;
-        try out.ensureUnusedCapacity(a, 1);
-        out.appendAssumeCapacity(.{ .name = try a.dupe(u8, entry.name), .link = std.c.S.ISLNK(st.mode), .size = @intCast(@max(st.size, 0)) });
+    if (try readIndexFile(a, io, d)) |raw| {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch null;
+        if (parsed) |p| if (p == .object) if (p.object.get("weight_map")) |wm| if (wm == .object) {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (wm.object.values()) |v| {
+                if (v != .string or !repack.isSafeRelativePath(v.string)) return error.InvalidSafetensorsIndex;
+                const gop = try seen.getOrPut(a, v.string);
+                if (gop.found_existing) continue;
+                try appendShardIfExists(a, dir, v.string, &out);
+            }
+        };
+    }
+    if (out.items.len == 0) {
+        var it = d.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
+            if (!std.mem.endsWith(u8, entry.name, shard_suffix)) continue;
+            try appendShardIfExists(a, dir, entry.name, &out);
+        }
+        it = d.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            var sub = d.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+            defer sub.close(io);
+            var sit = sub.iterate();
+            while (try sit.next(io)) |se| {
+                if (se.kind != .file and se.kind != .sym_link) continue;
+                if (!std.mem.endsWith(u8, se.name, shard_suffix)) continue;
+                const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ entry.name, se.name });
+                try appendShardIfExists(a, dir, rel, &out);
+            }
+        }
     }
     std.mem.sortUnstable(Shard, out.items, {}, struct {
         fn lt(_: void, x: Shard, y: Shard) bool {
@@ -384,7 +444,7 @@ fn loadContext(a: std.mem.Allocator, io: std.Io, dir: []const u8) !Context {
 fn checkNames(shards: []const Shard, unstamped: []const []const u8, patterns: []const []const u8, report: *Report) !void {
     for (unstamped) |name| {
         var found = false;
-        for (shards) |s| found = found or std.mem.eql(u8, s.name, name);
+        for (shards) |s| found = found or std.mem.eql(u8, s.name, name) or std.mem.eql(u8, std.fs.path.basename(s.name), name);
         if (!found) {
             report.say("--unstamped {s}: no such shard in the pack", .{name});
             return error.RepackUnknownShard;

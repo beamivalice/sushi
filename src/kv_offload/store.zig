@@ -1060,6 +1060,21 @@ pub const Base = struct {
     pub inline fn layersCount(self: *const Base) u32 {
         return self.layers;
     }
+
+    pub fn chainDepth(self: *const Base) u32 {
+        var depth: u32 = 1;
+        var cur = self.parent;
+        while (cur) |p| : (cur = p.parent) depth += 1;
+        return depth;
+    }
+
+    pub fn hasEntry(self: *const Base, entry_id: u64) bool {
+        var cur: ?*const Base = self;
+        while (cur) |p| : (cur = p.parent) {
+            if (p.entry_id == entry_id) return true;
+        }
+        return false;
+    }
 };
 
 pub const WriteResult = types.StoreWriteResult;
@@ -1151,7 +1166,38 @@ pub const Delta = struct {
         const s = self.store;
         std.debug.assert(crc_out.len >= pages.len);
         var res: WriteResult = .{ .first_file_idx = self.file_pages };
-        const per_chunk: usize = @max(1, @min(64, governor_mod.max_pwrite_bytes / s.page_bytes));
+        if (s.page_bytes > governor_mod.max_pwrite_bytes) {
+            while (res.written < pages.len) {
+                const p = pages[res.written];
+                if (p.len != s.page_bytes) return error.InvalidArgument;
+                if (1 > std.math.maxInt(u32) - self.file_pages) return error.InvalidArgument;
+                const base_off = header_bytes + @as(u64, self.file_pages) * s.page_bytes;
+                var pos: usize = 0;
+                while (pos < p.len) {
+                    if (!force and !s.gov.canIssuePwrite()) {
+                        res.yielded = true;
+                        _ = s.pwrite_yields.fetchAdd(1, .monotonic);
+                        return res;
+                    }
+                    const chunk_len = @min(governor_mod.max_pwrite_bytes, p.len - pos);
+                    const single_iov = [_]c.iovec_const{.{ .base = p.ptr + pos, .len = chunk_len }};
+                    if (!self.writeChunk(&single_iov, base_off + pos, chunk_len)) {
+                        if (res.written > 0) return res;
+                        return error.IoFailed;
+                    }
+                    _ = s.bytes_written.fetchAdd(chunk_len, .monotonic);
+                    _ = s.pwrites.fetchAdd(1, .monotonic);
+                    var seen = s.max_chunk_bytes.load(.monotonic);
+                    while (chunk_len > seen) seen = s.max_chunk_bytes.cmpxchgWeak(seen, chunk_len, .monotonic, .monotonic) orelse break;
+                    pos += chunk_len;
+                }
+                crc_out[res.written] = crc32c(p);
+                res.written += 1;
+                self.file_pages += 1;
+            }
+            return res;
+        }
+        const per_chunk: usize = @min(64, governor_mod.max_pwrite_bytes / s.page_bytes);
         var iov: [64]c.iovec_const = undefined;
         while (res.written < pages.len) {
             if (!force and !s.gov.canIssuePwrite()) {
@@ -1335,12 +1381,54 @@ pub const Delta = struct {
         }
     }
 
+    /// Materializes every present inherited base page `[0, base_limits[layer])` into this delta and
+    /// detaches `self.base` so sealing produces a fresh depth-1 root entry (preventing chains from
+    /// exceeding `max_chain_depth` or self-referencing `entry_id`).
+    fn flattenBase(self: *Delta) Error!void {
+        const base = self.base orelse return;
+        const s = self.store;
+        var scratch: ?[]u8 = null;
+        defer if (scratch) |buf| s.gpa.free(buf);
+        for (self.base_limits, 0..) |*limit, layer| {
+            if (limit.* > s.max_pages) return error.InvalidArgument;
+            while (limit.* > 0) {
+                const page = limit.* - 1;
+                if (self.index[layer * s.max_pages + page] != 0) {
+                    limit.* = page;
+                    if (self.base_limit > page) self.base_limit = page;
+                    continue;
+                }
+                const loc = base.locate(@intCast(layer), page) orelse {
+                    limit.* = page;
+                    if (self.base_limit > page) self.base_limit = page;
+                    continue;
+                };
+                if (scratch == null) scratch = try s.gpa.alloc(u8, s.page_bytes);
+                try self.readAt(loc, scratch.?);
+                var crc: [1]u32 = undefined;
+                const w = try self.appendPages(&.{scratch.?}, &crc, true);
+                limit.* = page;
+                if (self.base_limit > page) self.base_limit = page;
+                self.commit(@intCast(layer), page, w.first_file_idx, crc[0]);
+            }
+        }
+        self.base_limit = 0;
+        base.close();
+        self.base = null;
+    }
+
     /// Promotes the delta to sealed entry `<entry_id>`: index file, footer, header, then `rename()`s. Returns the
     /// bytes the entry occupies. Afterwards the delta only needs `destroy`.
     pub fn seal(self: *Delta, entry_id: u64) Error!u64 {
         const s = self.store;
         std.debug.assert(!self.sealed);
-        try self.materializeBaseSuffixes();
+        if (self.base) |b| {
+            if (b.chainDepth() >= max_chain_depth or b.hasEntry(entry_id)) {
+                try self.flattenBase();
+            } else {
+                try self.materializeBaseSuffixes();
+            }
+        }
         const size = try indexSize(s.layers, s.max_pages, self.file_pages);
         const idx_bytes = size.bytes;
         const ilen = size.total;
@@ -2402,4 +2490,114 @@ test "store: liveOwns matches pid and instance_id when specified" {
     try testing.expect(!liveOwns(scoped, "live_r1_g2_p100_i8.kvp"));
     try testing.expect(!liveOwns(scoped, "live_r1_g2_p200_i7.kvp"));
     try testing.expect(!liveOwns(scoped, "live_r1_g2.kvp"));
+}
+
+test "store: chained Delta.seal past max_chain_depth flattens cleanly and reopens (V2-18)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov); // layers = 3 (layer 2 left sparse on purpose)
+    defer st.close();
+
+    // Build max_chain_depth + 2 = 10 chained turns, each adding 1 page on layers 0 and 1 (layer 2 sparse).
+    const total_turns: u32 = max_chain_depth + 2;
+    var turn: u32 = 0;
+    while (turn < total_turns) : (turn += 1) {
+        const prev_base: ?*Base = if (turn == 0) null else try st.openBase(turn);
+        const d = try st.createDelta(0, turn + 1, prev_base, turn);
+        defer d.destroy();
+        for (0..2) |l| _ = try writePages(d, @intCast(l), turn, 1, true);
+        _ = try d.seal(turn + 1);
+    }
+
+    // Turn 8 (id=8) sits at max_chain_depth, turn 9 (id=9) flattened to depth 1, turn 10 (id=10) chains at depth 2.
+    const b8 = try st.openBase(max_chain_depth);
+    defer b8.close();
+    try testing.expectEqual(max_chain_depth, b8.chainDepth());
+
+    const b9 = try st.openBase(max_chain_depth + 1);
+    defer b9.close();
+    try testing.expectEqual(@as(u32, 1), b9.chainDepth());
+    try testing.expectEqual(@as(u64, 0), b9.base_entry_id);
+    for (0..2) |l| {
+        for (0..max_chain_depth + 1) |p| try expectBasePage(b9, &st, @intCast(l), @intCast(p));
+    }
+    try testing.expect(b9.locate(2, 0) == null);
+
+    const b10 = try st.openBase(total_turns);
+    defer b10.close();
+    try testing.expectEqual(@as(u32, 2), b10.chainDepth());
+    for (0..2) |l| {
+        for (0..total_turns) |p| try expectBasePage(b10, &st, @intCast(l), @intCast(p));
+    }
+
+    // Reusing an ancestor's entry_id (depth-2 base `b10` -> parent `b9` has entry_id = max_chain_depth + 1)
+    // must flatten instead of writing a cyclic chain.
+    const ancestor_id: u64 = max_chain_depth + 1;
+    const reuse_base = try st.openBase(total_turns);
+    const d_reuse = try st.createDelta(0, total_turns + 1, reuse_base, total_turns);
+    defer d_reuse.destroy();
+    for (0..2) |l| _ = try writePages(d_reuse, @intCast(l), total_turns, 1, true);
+    _ = try d_reuse.seal(ancestor_id);
+    const b_reused = try st.openBase(ancestor_id);
+    defer b_reused.close();
+    try testing.expectEqual(@as(u32, 1), b_reused.chainDepth());
+    try testing.expectEqual(@as(u64, 0), b_reused.base_entry_id);
+    for (0..2) |l| {
+        for (0..total_turns + 1) |p| try expectBasePage(b_reused, &st, @intCast(l), @intCast(p));
+    }
+}
+
+test "store: Delta.appendPages respects 256 KiB pwrite cap when page_bytes > max_pwrite_bytes (V2-30)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+    const big_page_bytes: u32 = governor_mod.max_pwrite_bytes + 4096;
+    var st = try Store.open(testing.allocator, root, .{
+        .page_bytes = big_page_bytes,
+        .layers = 1,
+        .max_pages = 8,
+        .gov = &gov,
+        .verify_reads = true,
+    });
+    defer st.close();
+
+    const d = try st.createDelta(0, 1, null, 0);
+    defer d.destroy();
+    const p0 = try testing.allocator.alloc(u8, big_page_bytes);
+    defer testing.allocator.free(p0);
+    const p1 = try testing.allocator.alloc(u8, big_page_bytes);
+    defer testing.allocator.free(p1);
+    fillPage(p0, 0, 0);
+    fillPage(p1, 0, 1);
+
+    // Yield check while P0 is active.
+    gov.enterP0();
+    var crcs: [2]u32 = undefined;
+    const yr = try d.appendPages(&.{ p0, p1 }, &crcs, false);
+    try testing.expect(yr.yielded);
+    try testing.expectEqual(@as(usize, 0), yr.written);
+    try testing.expectEqual(@as(u32, 0), d.file_pages);
+    gov.exitP0();
+
+    // Non-forced write of two >256 KiB pages must split each write into <= 256 KiB chunks.
+    const wr = try d.appendPages(&.{ p0, p1 }, &crcs, false);
+    try testing.expectEqual(@as(usize, 2), wr.written);
+    try testing.expect(!wr.yielded);
+    try testing.expectEqual(@as(u64, governor_mod.max_pwrite_bytes), st.max_chunk_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 4), st.pwrites.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2 * @as(u64, big_page_bytes)), st.bytes_written.load(.monotonic));
+    d.commit(0, 0, wr.first_file_idx, crcs[0]);
+    d.commit(0, 1, wr.first_file_idx + 1, crcs[1]);
+
+    const got = try testing.allocator.alloc(u8, big_page_bytes);
+    defer testing.allocator.free(got);
+    try d.readAt(d.locate(0, 0).?, got);
+    try testing.expectEqualSlices(u8, p0, got);
+    try d.readAt(d.locate(0, 1).?, got);
+    try testing.expectEqualSlices(u8, p1, got);
 }

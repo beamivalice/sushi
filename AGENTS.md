@@ -2,18 +2,19 @@ The engine is your own code base and you will keep working on this, any defect y
 
 # Sushi — Agent & Project Guide
 
-A native Zig inference server for Apple Silicon (version `1.11.1` in `build.zig.zon`; Zig 0.17.1; macOS 26.2+, M1+),
+A native Zig inference server for Apple Silicon (version `2.0.0-preview2` in `build.zig.zon`; Zig 0.17.1; macOS 26.2+, M1+),
 OpenAI/Anthropic/Gemini HTTP, no serve-time Python; a detached fork of `ddalcu/mlx-serve`, and its guest engine
 (`libsushi_engine.dylib`). **Sushi Cooler** (`src/tensor/`, precompiled `sushi.metallib`) is the sole Metal engine
 (zero MLX).
 
-Three architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serve may route the model type here):
+Four architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serve may route the model type here):
 
 | arch | `model_type` | engine | speculative | status |
 |---|---|---|---|---|
 | `qwen4` | `qwen4_exp`, `qwen4_moe` | Cooler | MTP | shipped, guest |
 | `dsv41` | `deepseek_v41` | Cooler | DSpark | shipped, guest |
 | `mistral5` | `mistral5`, `mistral_large5` | Cooler | MTP | shipped (NemoChonk, 1.11.0+), guest |
+| `hy4flash` | `hy_v4_flash` | Cooler | DFly2.1 | shipped (Hy4.1-Flash), guest |
 
 - **sushi** is public code: every change ships with its license, NOTICE and docs story.
 - **sashimi** is the PRIVATE quant-creation stack. This repo keeps only the CONSUMER contract (`docs/pack-format.md`,
@@ -101,7 +102,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | static bill status note (points to bill_redesign) |
 | [docs/stage3prompt.md](docs/stage3prompt.md) | static arena stage 3 status note (points to bill_redesign) |
 | [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer SLRU, slab I/O, imatrix capture |
-| [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark), verify invariant |
+| [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark, DFly2.1), verify invariant |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, SSD tier, checkouts, spec state |
 | [docs/engine-trellis-experts.md](docs/engine-trellis-experts.md) | Trellis/STQ rate/codebook/window, prefill GEMM, decode chain, parity bars |
@@ -141,10 +142,10 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` → `.zig-toolchain/`), Sushi Cooler (`src/te
   `-Dstrip` defaults true on ReleaseFast/ReleaseSmall (`-Dstrip=false` for DWARF). `zig build test` does NOT refresh
   `zig-out/bin/sushi`: rebuild before live A/Bs.
 - `zig build` installs `sushi`, `sushibar`, `bento` (`src/bento/{core,codecs,pipeline,arch,tune}/`, 5-layer DAG checked
-  by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on, compiling 32
+  by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on, compiling 36
   parallel `.o` units (`shared_cells`, `host_http`, `host_net_tls`, `host_cli_ops`, `mcp`, `server_api_infer`,
   `server_api_admin`, `scheduler`, `model_load_billing`, `trunk_kld`, `text_chat`, `engram`, `media`, `kv_cache_io`,
-  `expert_io_tp`, `cooler`, `trellis`, 8 per-arch, 6 `bento*`, `metallib_resolve`) and 26 shared `*_test.o` units for
+  `expert_io_tp`, `cooler`, `trellis`, 11 per-arch, 7 `bento*`, `metallib_resolve`) and 29 shared `*_test.o` units for
   `test-build`. Narrower steps: `units`, `units-budget`, `units-check`, `test-units-check`, `unit-closure`, `bento`,
   `sushi-metallib`, `engine-dylib`, `ubench`, `arch-slice -Dslice-arch=<arch>`; `-Darchs=<a,b>` builds a subset.
 - `sushi.metallib` precompiles every Cooler kernel (stock, ops/chains, Trellis/shared/arch); Cooler never compiles Metal

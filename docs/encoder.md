@@ -14,7 +14,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.
 
 | Command | Purpose |
 |---|---|
-| `pack` | Convert a source checkpoint (`qwen4_exp`/`qwen4_moe`, `deepseek_v41`) into a Sushi STQ pack |
+| `pack` | Convert a source checkpoint (`qwen4_exp`/`qwen4_moe`, `deepseek_v41`, `hy_v4_flash`) into a Sushi STQ pack |
 | `quant` | Architecture-agnostic STQ quantizer for any 2D/3D `.safetensors` file or directory (`SPEC1` or `PAIR1`) |
 | `dequant` | Reconstruct STQ `.safetensors` back to `bf16`, `f16`, or `f32` |
 | `verify` | Measure per-tensor and element-weighted NMSE + compression ratio of STQ `.safetensors` vs source |
@@ -37,7 +37,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--model <dir>` | required | Source checkpoint (BF16, FP8 block, or MXFP4); `qwen4_exp`/`qwen4_moe`, `deepseek_v41` only (Mistral 5 uses `pack-mistral5*`) |
+| `--model <dir>` | required | Source checkpoint (BF16, FP8 block, or MXFP4); `qwen4_exp`/`qwen4_moe`, `deepseek_v41`, `hy_v4_flash` only (Mistral 5 uses `pack-mistral5*`) |
 | `--out <dir>` | required | New pack directory; refused if non-empty unless `--resume` |
 | `--experts-k <K>` | `2.5` | Routed-expert rate in bpw: `1.5..4` for `pair1`, `1.5..8` for `spec1`, in `0.125` steps; fallback rate for layers omitted by `--rate-plan` |
 | `--rate-plan <file>` | none | JSON (`exls-rate-plan-1`) per-expert `gate_up` and `down` rates per layer; writes [rate groups](#rate-groups) |
@@ -45,15 +45,15 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--expert-codebook-table <name>` | auto | `pair1-w16-v1` (default for `pair1`), `spec1-w16`, or `spec1-w15` |
 | `--trunk-codebook spec1` | `spec1` | With `--trunk stq`, trunk and `lm_head` codec (only `spec1` accepted) |
 | `--trunk-codebook-table <name>` | `spec1-w15` | With `--trunk stq`, trunk table (only `spec1-w15` accepted) |
-| `--trunk-k 4\|5\|6` | `4` | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` stays K6. Always requires `--trunk stq` |
-| `--drafter-k 4\|5\|6` | trunk's | DeepSeek-V4.1 (DSpark trunk) only (`DrafterKUnsupported` elsewhere) |
+| `--trunk-k 4\|5\|6` | `4` (`6` on Hy4.1) | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` stays K6. Always requires `--trunk stq` |
+| `--drafter-k 4\|5\|6` | arch default | DeepSeek-V4.1 (DSpark trunk, inherits trunk) or Hy4.1-Flash (DFly2.1, default `4`; `logit_correction.out_proj` stays `K6`) |
 | `--drafter-experts-k <K>` | `2` | DeepSeek-V4.1 only (`DrafterExpertsKDsv41Only`): DSpark routed experts on PAIR1 grid `1.5..4` in `0.125` steps |
 | `--window <12..16>` | `16` | SPEC1 trellis search window |
 | `--pair1-window <16\|18\|16+18\|auto>` | `16` | PAIR1 window (`18` requires `K2.75..4`; `16+18`/`auto` uses W16 through `K2.875` and W18 from `K3` per bank) |
 | `--calib <file>` | built-in mix | Calibration text (default: 64k tokens, half WikiText-103 raw, half `src/bento/calib/code.txt`) |
 | `--calib-tokens <n>` | `65536` | Calibration token count (`>= 2048`) |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | Pre-tokenized u32 LE ids + JSON `lengths` array; replaces `--calib` |
-| `--capture <dir>` | none | DeepSeek-V4.1 (required): `calib/` directory of a layer-major capture |
+| `--capture <dir>` | none | DeepSeek-V4.1 (required) or Hy4.1-Flash (optional with `--identity-hessian`): `calib/` directory of a layer-major capture |
 | `--embed-bits 4\|8` | `4` | DeepSeek-V4.1 only: affine embedding bits (group 64) |
 | `--fisher-dir <dir>` | none | Per-layer `fisher-LL.npz` output Fishers for [Fisher-weighted scales](#fisher-and-target) |
 | `--fisher-swiglu` | off | DeepSeek-V4.1 backbone only: local gate/up sensitivity from capture (with `--fisher-dir`, requires `--fisher-down-only`) |
@@ -72,6 +72,10 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--layer-cooldown <s>` | `0` | Generic driver only (Qwen): idle seconds after each written layer (does not affect bytes or resume key) |
 | `--cpu-threads <n>` | all cores | Cap on encoder CPU worker pools (`>= 1`; does not affect bytes) |
 | `--single-buffer` | off | DeepSeek-V4.1 only: disable inter-layer double-buffered trunk prep and async shard writes (lower RAM; same bytes) |
+| `--vision-codec fast8\|bf16` | `fast8` | Hy4.1-Flash only: quantize ViT transformer linears to FAST8 (`sm64_fwht128_v1`, `530 MB` vs `933 MB` BF16) or keep BF16 |
+| `--engram-codec sym_i8\|bf16` | `sym_i8` | Hy4.1-Flash only: transcode Engram tables to `sym_i8_row` (`98 B/row`, `60.24 GiB` vs `118.02 GiB` BF16) or clone BF16 |
+| `--layer-range <lo>-<hi>` / `<lo>..<hi>` | all | Hy4.1-Flash only: inclusive layer slice `0..41` (or `SUSHI_ENCODER_HY4_LAYERS=L,...`; omits DFly/globals/index/config for distributed runs) |
+| `--identity-hessian` | off | Hy4.1-Flash only: round against `H = I` without `--capture` |
 | `--resume` | off | Continue an interrupted conversion in `--out` |
 
 Invalid flags, unsearchable rates, missing `--rate-plan` (`RatePlanFileMissing`), or missing per-layer
@@ -178,6 +182,16 @@ banks (`model-trunk-LL.safetensors`, `--trunk-k 4|5|6`, default `4`; `wo_a` as 8
 embedding (`--embed-bits 4|8`, group 64), and DSpark stages from `dspark-in-37..39` (`--drafter-k`,
 `--drafter-experts-k` default `2`). Engram shards are copy-on-write cloned as `engram-model-*`. `convert-progress.json`
 and `.dspark/` are deleted after `config.json` publishes. `SUSHI_ENCODER_DSV41_LAYERS=0,5` converts a subset for timing.
+
+### Hy4.1-Flash (`src/bento/arch/hy4.zig`)
+
+Converts `hy_v4_flash` from a layer-major capture (`--capture <calib dir>`, or `--identity-hessian`). Writes pair-major
+routed experts (PAIR1 uniform `4bpw` or 3-group Robust Fisher `--rate-plan` `2.0/2.25/2.5 bpw`), SPEC1 `spec1-w15`
+trunk/embed/head (`--trunk-k 4|5|6`, default `6`), DFly2.1 5-layer drafter (`--drafter-k`, default `4`; `K6`
+`logit_correction.out_proj`), FAST8 ViT (`--vision-codec fast8|bf16`, default `fast8`,
+`src/bento/arch/hy4_vision_fast8.zig`), and 8-bit `sym_i8_row` Engram tables (`--engram-codec sym_i8|bf16`, default
+`sym_i8`, `src/bento/arch/hy4_engram_i8.zig`). Supports multi-host sharding via `--layer-range <lo>..<hi>` (or
+`SUSHI_ENCODER_HY4_LAYERS=0,5`) and `--resume`.
 
 ## Generic STQ (`bento quant`, `dequant`, `verify`) and `bento fold`
 

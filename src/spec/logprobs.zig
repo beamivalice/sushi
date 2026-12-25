@@ -170,12 +170,12 @@ pub fn computeTokenLogprobFromSlice(
     const valid_vocab: usize = if (defined_vocab > 0) @min(raw_logits.len, defined_vocab) else raw_logits.len;
     const max_val: f64 = rowMaxFinite(raw_logits[0..valid_vocab]);
     const sum_exp: f64 = sumExpFinite(raw_logits[0..valid_vocab], max_val);
-    const log_z: f64 = max_val + @log(@max(sum_exp, 1e-300));
+    const log_sum_exp: f64 = @log(@max(sum_exp, 1e-300));
 
-    const chosen_lp: f64 = if (chosen_id < raw_logits.len) blk: {
+    const chosen_lp: f64 = if (chosen_id < valid_vocab) blk: {
         const v: f64 = @floatCast(raw_logits[chosen_id]);
         if (!std.math.isFinite(v)) break :blk -1e9;
-        const lp = v - log_z;
+        const lp = (v - max_val) - log_sum_exp;
         break :blk if (lp == 0.0) 0.0 else lp;
     } else -1e9;
 
@@ -261,7 +261,7 @@ pub fn computeTokenLogprobFromSlice(
 
     for (heap, top) |c, *dst| {
         const lp = if (std.math.isFinite(c.val)) blk: {
-            const raw = c.val - log_z;
+            const raw = (c.val - max_val) - log_sum_exp;
             break :blk if (raw == 0.0) 0.0 else raw;
         } else -1e9;
         dst.* = .{ .token_id = c.id, .logprob = lp };
