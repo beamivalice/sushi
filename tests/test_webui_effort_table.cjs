@@ -25,13 +25,15 @@ const BUILTIN = {
   qwen4_exp: { def: 'medium', rows: { off: [true, null, null], low: [true, 'low', 2048], medium: [true, 'medium', 8192], high: [false, 'xhigh', null, 'xhigh'], xhigh: [true, 'xhigh', null], max: [false, 'xhigh', null, 'xhigh'] } },
   deepseek_v41: { def: 'high', rows: { off: [true, null, null], low: [true, 50, null], medium: [true, 62, null], high: [true, 75, null], xhigh: [true, 87, null], max: [true, 100, null] } },
   mistral5: { def: 'high', rows: { off: [false, null, null], low: [true, 'low', null], medium: [false, null, null], high: [true, 'high', null], xhigh: [false, null, null], max: [true, 'max', null] } },
+  hy_v4_flash: { def: 'high', rows: { off: [true, null, null], low: [true, 'high', 2048], medium: [true, 'high', 16384], high: [true, 'high', null], xhigh: [true, 'high', null], max: [true, 'high', null] } },
 };
 const SENDS = {
   qwen4_exp: { kind: 'word', choices: ['low', 'medium', 'xhigh'] },
   deepseek_v41: { kind: 'scale', min: 1, max: 100, presets: { low: 50, high: 75, max: 100 } },
   mistral5: { kind: 'word', choices: ['low', 'high', 'max'] },
+  hy_v4_flash: { kind: 'word', choices: ['high'] },
 };
-const ARCH = { 'Qwen-A': 'qwen4_exp', 'Deep-C': 'deepseek_v41', 'Mistral-B': 'mistral5', 'Plain-D': 'plain_chat' };
+const ARCH = { 'Qwen-A': 'qwen4_exp', 'Deep-C': 'deepseek_v41', 'Mistral-B': 'mistral5', 'Hy4-E': 'hy_v4_flash', 'Plain-D': 'plain_chat' };
 
 function makeServer(opts = {}) {
   const calls = [];
@@ -64,7 +66,7 @@ function makeServer(opts = {}) {
       default_reasoning_effort: m.def,
     };
   };
-  const models = ['Deep-C', 'Mistral-B', 'Plain-D', 'Qwen-A'];
+  const models = ['Deep-C', 'Hy4-E', 'Mistral-B', 'Plain-D', 'Qwen-A'];
   const modelsBody = () => ({ data: models.map((id, i) => ({ id, object: 'model', loaded: id === 'Qwen-A', state: id === 'Qwen-A' ? 'ready' : 'unloaded', bytes_resident: id === 'Qwen-A' ? 40 * GiB : 0, bytes_on_disk: (40 + i) * GiB, context_length: 262144, input_modalities: ['text'], capabilities: ['chat'], meta: { architecture: ARCH[id] }, ...modelRow(id) })) });
   const keyState = () => ({ file: null, flag: null, source: 'default', locked: false });
   const settingsBody = () => ({
@@ -96,7 +98,7 @@ function makeServer(opts = {}) {
             for (const [k, v] of Object.entries(edits)) { if (v === null) delete sec[k]; else sec[k] = v; }
             if (Object.keys(sec).length) state.file[fam] = sec; else delete state.file[fam];
           }
-          return route.fulfill(json({ ok: true, applied: { effort: 'applies at once, from the next request' }, model_loaded: false }));
+          return route.fulfill(json({ ok: true, applied: opts.emptyApplied ? {} : { effort: 'applies at once, from the next request' }, model_loaded: false }));
         }
         if (state.getDelay) await new Promise((r) => setTimeout(r, state.getDelay));
         return route.fulfill(json(settingsBody()));
@@ -147,7 +149,7 @@ async function main() {
     await scenario('the card sits under Inference with a tab per family, built-in values as placeholders and a Now badge', { server: { file: QWEN_FILE } }, async ({ page }) => {
       assert.equal(await page.isVisible('#secInference'), true);
       assert.equal(await page.evaluate(() => document.getElementById('secInference').nextElementSibling.id), 'effortCard');
-      assert.deepEqual(await page.$$eval('#effortTabs button', (b) => b.map((x) => x.textContent)), ['Qwen', 'DeepSeek', 'Mistral 5']);
+      assert.deepEqual(await page.$$eval('#effortTabs button', (b) => b.map((x) => x.textContent)), ['Qwen', 'DeepSeek', 'Mistral 5', 'Hy4.1 Flash']);
       assert.equal(await page.getAttribute(tab('qwen4_exp'), 'aria-selected'), 'true');
       assert.deepEqual(await page.$$eval('#effortRows tr', (r) => r.map((x) => x.dataset.word)), ['off', 'low', 'medium', 'high', 'xhigh', 'max']);
       assert.match(await page.innerText('#effortBadges'), /Saved/);
@@ -200,6 +202,13 @@ async function main() {
       await page.click(`${tr('off')} th`);
       assert.match(await preview(page), /off is not offered: a request for it is refused\./);
       assert.equal(await page.isDisabled(`${tr('off')} input[type=checkbox]`), true, "Mistral 5's off cannot be offered");
+      await page.click(tab('hy_v4_flash'));
+      await page.click(`${tr('low')} th`);
+      assert.match(await preview(page), /^low sends "high"; cap 2048, then the thought is closed\./);
+      assert.match(await preview(page), /<｜reasoning_mode:opensource｜>reasoning_effort:high$/m);
+      await page.click(`${tr('off')} th`);
+      assert.match(await preview(page), /thinking is off/);
+      assert.equal(await page.isDisabled(`${tr('off')} input[type=checkbox]`), false, "Hy4.1 Flash's off can be offered");
     });
 
     await scenario('a bad value stays on its row and blocks Save; a fix clears it', {}, async ({ page }) => {
@@ -293,7 +302,7 @@ async function main() {
       assert.equal(await page.getAttribute(tab('deepseek_v41'), 'aria-selected'), 'true');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'deepseek_v41');
       await page.keyboard.press('End');
-      assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'mistral5');
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'hy_v4_flash');
       await page.keyboard.press('ArrowRight');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'qwen4_exp', 'the arrows wrap');
       await page.focus(`${tr('max')} input[type=checkbox]`);
@@ -338,6 +347,32 @@ async function main() {
       await page.click(`${thinkLine}:not([hidden]) a`);
       await page.waitForSelector('#settingsPanel:not([hidden]) #effortRows tr');
       assert.equal(await page.getAttribute(tab('mistral5'), 'aria-selected'), 'true');
+      await page.goto(`${ORIGIN}/models#Hy4-E`);
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Hy4-E');
+      await page.waitForSelector(`${thinkLine}:not([hidden]) a`);
+      assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: high by default · low 2048 / medium 16384 tokens · Edit');
+      assert.match(await page.getAttribute(`${thinkLine}:not([hidden]) a`, 'data-tip'), /Edit the Hy4\.1 Flash thinking-effort table/);
+      await page.click(`${thinkLine}:not([hidden]) a`);
+      await page.waitForSelector('#settingsPanel:not([hidden]) #effortRows tr');
+      assert.equal(await page.getAttribute(tab('hy_v4_flash'), 'aria-selected'), 'true');
+    });
+
+    await scenario('Hy4.1 Flash reset button, confirm modal, and toast name Hy4.1 Flash with zero undefined', { server: { file: { hy_v4_flash: { low: { cap: 4096 } } }, emptyApplied: true } }, async ({ page, server }) => {
+      await page.click(tab('hy_v4_flash'));
+      assert.equal(await page.isVisible('#effortReset'), true);
+      assert.equal(await page.innerText('#effortReset'), 'Reset Hy4.1 Flash to defaults');
+      await page.click('#effortReset');
+      await page.waitForSelector('#confirmDialog[open]');
+      assert.equal(await page.innerText('#cdTitle'), 'Reset Hy4.1 Flash to defaults?');
+      assert.match(await page.innerText('#cdBody'), /Every Hy4\.1 Flash effort word goes back to its default/);
+      assert.doesNotMatch(await page.innerText('#confirmDialog'), /undefined/);
+      await page.click('#cdOk');
+      await settle(page);
+      assert.deepEqual(server.posts(), [{ effort: { hy_v4_flash: null } }]);
+      const toastText = await page.innerText('#toastHost');
+      assert.match(toastText, /Hy4\.1 Flash is back to its defaults\./);
+      assert.doesNotMatch(toastText, /undefined/);
+      assert.equal(await page.isVisible('#effortReset'), false);
     });
 
     const shots = process.env.SUSHI_EFFORT_SHOTS;

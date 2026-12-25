@@ -13,7 +13,7 @@ pub const pretokenizer = @import("../text/tokenizer_deepseek.zig").face;
 
 /// Hy4.1-Flash's template accepts only `no_think` and `high` (passing `max` triggers `raise_exception`).
 /// Map high/xhigh/max to `.high`, low and medium to `.high` under thinking budgets, and off/none to `.none` (`no_think`).
-pub const effort: eff.Offer = .{ .table = eff.makeSpec("hy_v4_flash", "Hy4", &.{.high}, &.{}, true, .{ .default = .high, .aliases = &.{ .{ .word = .minimal, .takes = .low }, .{ .word = .on, .takes = .high } }, .rows = .{
+pub const effort: eff.Offer = .{ .table = eff.makeSpec("hy_v4_flash", "Hy4.1 Flash", &.{.high}, &.{}, true, .{ .default = .high, .aliases = &.{ .{ .word = .minimal, .takes = .low }, .{ .word = .on, .takes = .high } }, .rows = .{
     .{ .offered = true },
     .{ .offered = true, .sends = .{ .word = .high }, .cap = 2048 },
     .{ .offered = true, .sends = .{ .word = .high }, .cap = 16384 },

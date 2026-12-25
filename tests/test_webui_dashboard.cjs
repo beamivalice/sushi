@@ -758,11 +758,53 @@ async function chartExtras(browser) {
   {
     // A server that drafted nothing says so.
     const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
-    const { page, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { speculative: { mtp: zero, dspark: zero } }, storage: ALL_ON });
+    const { page, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { speculative: { mtp: zero, dspark: zero, dfly2: zero } }, storage: ALL_ON });
     await page.waitForFunction(() => (window.__axis.dashCSpec ?? []).some((t) => /No request used speculative decoding/.test(t)));
     assert.equal(await textOf(page, 'dashSpecModes'), '', 'and draws no empty method rows');
     await page.click('#dashSpecRowsDetails > summary');
-    assert.match(await textOf(page, 'dashSpecRows'), /No DSpark round yet/);
+    assert.match(await textOf(page, 'dashSpecRows'), /No DSpark \/ DFly2\.1 round yet/);
+    await context.close();
+  }
+  {
+    // DFly2.1 alone and mixed DSpark + DFly2.1 sessions: DFly2.1 pill/mode/plain-rounds, merged verifier rows, and per-request mode label.
+    const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
+    const rows = (page, id) => page.evaluate((i) => [...document.querySelectorAll(`#${i} .hb`)].map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]), id);
+    const { page, errors, context } = await openPage(browser, '/dashboard', {
+      mode: 'advanced',
+      specData: {
+        speculative: {
+          mtp: zero,
+          dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } },
+          dfly2: { requests: 3, rounds: 12, drafted: 84, accepted: 42, plain_rounds: 3, rows: { 1: 2, 3: 4, 8: 6 } },
+        },
+        requests: [{ request_id: 9, model: 'org/Hy4.1-Flash', t_ms: Date.now() - 2000, prompt_tokens: 100, cached_tokens: 0, prefill_seconds: 0.1, generated_tokens: 40, decode_seconds: 1, outcome: 'ok', spec: { mode: 'dfly2', rounds: 12, drafted: 84, accepted: 42 } }],
+      },
+      storage: ALL_ON,
+    });
+    await page.waitForFunction(() => document.getElementById('dashSpecModes').textContent.includes('DFly2.1'), null, { timeout: 15000 });
+    assert.deepEqual(await rows(page, 'dashSpecModes'), [
+      ['DSpark', '60%, 3.0 per round'],
+      ['DFly2.1', '50%, 3.5 per round'],
+      ['DSpark rounds without a draft', '25%'],
+      ['DFly2.1 rounds without a draft', '25%'],
+    ], 'both DSpark and DFly2.1 mode and plain-round bars render');
+    assert.match(await textOf(page, 'dashCardPillSpec'), /55% avg · 3\.2 tok\/rd/);
+    await page.click('#dashSpecRowsDetails > summary');
+    assert.deepEqual(await rows(page, 'dashSpecRows'), [
+      ['1 token (no draft)', '7'],
+      ['3 tokens', '14'],
+      ['5 tokens', '5'],
+      ['8 tokens', '6'],
+    ], 'mixed DSpark + DFly2.1 session sums rows histograms instead of shadowing');
+    assert.match(await textOf(page, 'dashSpecRowsPill'), /32 rounds/);
+    await page.waitForFunction(() => (window.__dots.dashCSpec ?? []).length > 0, null, { timeout: 15000 });
+    await page.locator('#dashCSpec').scrollIntoViewIfNeeded();
+    const box = await page.locator('#dashCSpec').boundingBox();
+    const dots = await dotsOf(page, 'dashCSpec');
+    await page.mouse.move(box.x + dots[0].x, box.y + dots[0].y);
+    await page.waitForFunction(() => getComputedStyle(document.getElementById('dashTip')).display === 'block', null, { timeout: 5000 });
+    assert.match(await textOf(page, 'dashTip'), /Method\s*DFly2\.1/, 'per-request acceptance tooltip labels mode dfly2 as DFly2.1');
+    assert.deepEqual(errors, []);
     await context.close();
   }
 }

@@ -686,3 +686,48 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
     text: '',
   });
 }
+
+// Hy4.1-Flash thinking-effort family wiring (`hy_v4_flash`).
+{
+  const hy4 = {
+    reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    reasoning_effort_budgets: { low: 2048, medium: 16384 },
+    default_reasoning_effort: 'high',
+    meta: { architecture: 'hy_v4_flash' },
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortSummary(hy4))), {
+    text: 'Thinking: high by default · low 2048 / medium 16384 tokens',
+    family: 'hy_v4_flash',
+  });
+  assert.equal(
+    page.effortTemplateText('hy_v4_flash', 'high'),
+    '<｜reasoning_mode:opensource｜>reasoning_effort:high',
+  );
+  const fam = {
+    family: 'hy_v4_flash',
+    sends: { kind: 'word', choices: ['high'] },
+    off_offerable: true,
+    default: { locked: false, value: 'high' },
+    rows: [
+      { word: 'off', builtin: { offered: true, sends: null, cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'low', builtin: { offered: true, sends: 'high', cap: 2048, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'medium', builtin: { offered: true, sends: 'high', cap: 16384, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'high', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'xhigh', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'max', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+    ],
+  };
+  assert.match(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'max', cap: '' }, 'high'), /Hy4\.1 Flash takes high/);
+  assert.doesNotMatch(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'max', cap: '' }, 'high'), /undefined/);
+  assert.equal(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'high', cap: '' }, 'high'), null);
+  assert.equal(page.effortRowProblem(fam, 'off', { offered: true, own: true, sends: '', cap: '' }, 'high'), null);
+  const drafts = Object.fromEntries(fam.rows.map((r) => [r.word, { offered: true, own: false, sends: '', cap: '' }]));
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortPreview(fam, 'low', drafts))), {
+    head: 'low sends "high"; cap 2048, then the thought is closed.',
+    text: '<｜reasoning_mode:opensource｜>reasoning_effort:high',
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortPreview(fam, 'off', drafts))), {
+    head: 'off: thinking is off; the template closes the thought before the reply.',
+    text: '',
+  });
+}
