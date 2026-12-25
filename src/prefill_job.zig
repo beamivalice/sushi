@@ -887,14 +887,17 @@ pub const PrefillJob = struct {
             }
         }
         const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
+        // The next chunk's token ids are also what PLE prefill warming reads ahead of this chunk's eval.
+        const ahead_step = if (use_macro_host) step_chunk else base_step;
+        const ahead_end = if (end < self.loop_end)
+            prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+        else
+            self.prompt_ids.len;
+        ctx.ahead_ids = self.ids_i32[end..ahead_end];
+        ctx.ple_ahead_warmed = false;
+        defer ctx.ple_ahead_warmed = false;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
-            const ahead_step = if (use_macro_host) step_chunk else base_step;
-            const ahead_end = if (end < self.loop_end)
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
-            else
-                self.prompt_ids.len;
-            ctx.ahead_ids = self.ids_i32[end..ahead_end];
             ctx.prefill_rest = self.prompt_ids.len - end;
             // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
             const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);

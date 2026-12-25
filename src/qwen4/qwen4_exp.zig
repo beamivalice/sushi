@@ -1101,6 +1101,8 @@ pub const NgramTable = struct {
     };
 
     pub const MAX_WARM_ROWS: usize = 256;
+    /// Largest wide warm job (a prefill chunk's rows), heap-staged beyond `MAX_WARM_ROWS`.
+    pub const MAX_WARM_WIDE: usize = 65536;
 
     const WarmRowsJob = struct {
         gpa: std.mem.Allocator,
@@ -1113,8 +1115,9 @@ pub const NgramTable = struct {
         mu: std.Io.Mutex = .init,
         cv: std.Io.Condition = .init,
         n_miss: usize = 0,
-        miss_rows: [MAX_WARM_ROWS]i64 = undefined,
-        ready: [MAX_WARM_ROWS]std.atomic.Value(u8) = @splat(.init(0)),
+        wait_full: bool = false,
+        miss_rows: []i64 = &.{},
+        ready: []std.atomic.Value(u8) = &.{},
         raw: []u8 = &.{},
 
         const vtable: engram_store.PrefetchVTable = .{
@@ -1144,6 +1147,8 @@ pub const NgramTable = struct {
                 self.node.core = null;
                 const gpa = self.gpa;
                 if (self.raw.len > 0) gpa.free(self.raw);
+                if (self.miss_rows.len > 0) gpa.free(self.miss_rows);
+                if (self.ready.len > 0) gpa.free(self.ready);
                 gpa.destroy(self);
                 if (core) |c| c.release();
             }
@@ -1180,6 +1185,23 @@ pub const NgramTable = struct {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             while (!self.ended.load(.acquire)) self.cv.waitUncancelable(io, &self.mu);
+        }
+
+        fn waitEndedTimeout(self: *WarmRowsJob, timeout_ns: u64) bool {
+            if (self.ended.load(.acquire)) return true;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const start = std.Io.Timestamp.now(io, .awake);
+            while (!self.ended.load(.acquire)) {
+                const elapsed: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+                if (elapsed >= timeout_ns) return false;
+                self.cv.waitTimeout(io, &self.mu, .{ .duration = .{
+                    .raw = .fromNanoseconds(@intCast(timeout_ns - elapsed)),
+                    .clock = .awake,
+                } }) catch {};
+            }
+            return true;
         }
 
         fn stopAndWait(self: *WarmRowsJob, timeout_ns: u64) bool {
@@ -1296,7 +1318,11 @@ pub const NgramTable = struct {
             self.job = null;
             self.mu.unlock(io);
             if (j) |job| {
-                if (!job.stopAndWait(GATHER_TIMEOUT_NS)) {
+                const done = if (job.wait_full)
+                    job.waitEndedTimeout(GATHER_TIMEOUT_NS) or job.stopAndWait(GATHER_TIMEOUT_NS)
+                else
+                    job.stopAndWait(GATHER_TIMEOUT_NS);
+                if (!done) {
                     job.release();
                     return null;
                 }
@@ -1316,6 +1342,16 @@ pub const NgramTable = struct {
     /// and also inserted into `row_cache`; `gatherBf16Checked` harvests them in O(log N) and only
     /// reads remaining un-warmed rows from SSD.
     pub fn warmRowsAsync(self: *const NgramTable, row_ids: []const i64) bool {
+        return self.warmRowsAsyncMode(row_ids, false);
+    }
+
+    /// Like `warmRowsAsync`, but the next gather waits for the job to finish instead of cancelling
+    /// it: used for next-chunk prefill warming that overlaps the current chunk's GPU eval.
+    pub fn warmRowsAheadAsync(self: *const NgramTable, row_ids: []const i64) bool {
+        return self.warmRowsAsyncMode(row_ids, true);
+    }
+
+    fn warmRowsAsyncMode(self: *const NgramTable, row_ids: []const i64, wait_full: bool) bool {
         if (row_ids.len == 0 or plan_api.current().mode == .dry or self.isRamBacked() or self.bits != 16) return false;
         const p = self.pool orelse return false;
         const slot = self.warm_rows orelse return false;
@@ -1324,17 +1360,29 @@ pub const NgramTable = struct {
         if (self.bf16 == null and self.fd < 0) return false;
 
         // Deduplicate & sort valid in-range rows ascending so NVMe reads stream cleanly.
-        var sorted: [MAX_WARM_ROWS]i64 = undefined;
+        const wide_cap = @min(row_ids.len, MAX_WARM_WIDE);
+        const wide_heap = wide_cap > MAX_WARM_ROWS;
+        const wide_gpa = std.heap.c_allocator;
+        var sorted_stack: [MAX_WARM_ROWS]i64 = undefined;
+        var uniq_stack: [MAX_WARM_ROWS]i64 = undefined;
+        var miss_stack: [MAX_WARM_ROWS]i64 = undefined;
+        const sorted_heap: ?[]i64 = if (wide_heap) (wide_gpa.alloc(i64, wide_cap) catch return false) else null;
+        defer if (sorted_heap) |b| wide_gpa.free(b);
+        const uniq_heap: ?[]i64 = if (wide_heap) (wide_gpa.alloc(i64, wide_cap) catch return false) else null;
+        defer if (uniq_heap) |b| wide_gpa.free(b);
+        const miss_heap: ?[]i64 = if (wide_heap) (wide_gpa.alloc(i64, wide_cap) catch return false) else null;
+        defer if (miss_heap) |b| wide_gpa.free(b);
+        const sorted: []i64 = if (sorted_heap) |b| b else sorted_stack[0..];
+        const uniq: []i64 = if (uniq_heap) |b| b else uniq_stack[0..];
+        const miss: []i64 = if (miss_heap) |b| b else miss_stack[0..];
         var n_in: usize = 0;
-        for (row_ids) |r| {
-            if (n_in >= MAX_WARM_ROWS) break;
+        for (row_ids[0..wide_cap]) |r| {
             if (r < 0 or @as(u64, @intCast(r)) >= self.rows) continue;
             sorted[n_in] = r;
             n_in += 1;
         }
         if (n_in == 0) return false;
         std.mem.sortUnstable(i64, sorted[0..n_in], {}, std.sort.asc(i64));
-        var uniq: [MAX_WARM_ROWS]i64 = undefined;
         var n_uniq: usize = 0;
         for (sorted[0..n_in]) |r| {
             if (n_uniq == 0 or uniq[n_uniq - 1] != r) {
@@ -1343,7 +1391,6 @@ pub const NgramTable = struct {
             }
         }
         // Filter out rows already resident in RowCache without perturbing RowCache miss counters.
-        var miss: [MAX_WARM_ROWS]i64 = undefined;
         var n_miss: usize = 0;
         if (self.row_cache) |c| {
             if (c.sl == 0 and c.wl == need) {
@@ -1383,7 +1430,19 @@ pub const NgramTable = struct {
         if (finished_old) |old| old.release();
 
         const job = slot.gpa.create(WarmRowsJob) catch return false;
+        const miss_rows = slot.gpa.alloc(i64, n_miss) catch {
+            slot.gpa.destroy(job);
+            return false;
+        };
+        const ready = slot.gpa.alloc(std.atomic.Value(u8), n_miss) catch {
+            slot.gpa.free(miss_rows);
+            slot.gpa.destroy(job);
+            return false;
+        };
+        for (ready) |*r| r.* = .init(0);
         const raw = slot.gpa.alloc(u8, n_miss * need) catch {
+            slot.gpa.free(miss_rows);
+            slot.gpa.free(ready);
             slot.gpa.destroy(job);
             return false;
         };
@@ -1392,9 +1451,12 @@ pub const NgramTable = struct {
             .table = self,
             .row_bytes = need,
             .n_miss = n_miss,
+            .wait_full = wait_full,
+            .miss_rows = miss_rows,
+            .ready = ready,
             .raw = raw,
         };
-        @memcpy(job.miss_rows[0..n_miss], miss[0..n_miss]);
+        @memcpy(job.miss_rows, miss[0..n_miss]);
         engram_store.ReadPool.markPriority(&job.node);
         // Hold `slot.mu` across `submitPrefetch` and only publish `slot.job = job` on success so
         // no concurrent `takeForGather`/`drain` can steal an unsubmitted job and race with cleanup.
@@ -4482,6 +4544,16 @@ test "ngram warmRowsAsync harvests warmed rows bit-identically across partial, f
         try f.table.gatherBf16Checked(a, narrow_q, got_full);
         try testing.expectEqualSlices(u16, ref_u16[0 .. narrow_q.len * Bf16GatherFixture.DIM], got_full);
     }
+
+    // 5. Prefill-ahead warm: wide query (> MAX_WARM_ROWS, heap-staged) and the immediately following
+    // gather waits for completion and harvests every row instead of cancelling the job.
+    const runs_before_ahead = f.table.pool.?.runs.load(.monotonic);
+    const hits_before_ahead = f.table.warm_rows.?.hits.load(.monotonic);
+    try testing.expect(f.table.warmRowsAheadAsync(query));
+    try f.table.gatherBf16Checked(a, query, got_partial);
+    try testing.expectEqualSlices(u16, ref_u16, got_partial);
+    try testing.expect(f.table.warm_rows.?.hits.load(.monotonic) > hits_before_ahead);
+    try testing.expectEqual(runs_before_ahead, f.table.pool.?.runs.load(.monotonic));
 }
 
 test "qwen4 bounds: NgramHash rejects excessive prime searches and signed row overflow" {
