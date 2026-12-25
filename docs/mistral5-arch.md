@@ -48,7 +48,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 - Softplus log-decay `g = -exp(A_log) * softplus(decay + dt_bias)` clamped by optional `lower_bound` (`-20.0` on Flash); per-update `sigmoid(beta)`. Prefill (`gdp_step_prefill`) uses parallel preload, 16B guarded `conv_filter`, and hoisted `dt_bias`.
 - Mamba2-style gated RMSNorm (`norm_before_gate = false`: multiply by `silu(gate)` before RMSNorm).
 - State per GDP block: FP32 recurrent matrix `[n_heads, 64, 128]` + FP32 3-row conv history `[3, channels]` (`31.65 MB` total on Nano, `65.95 MB` on Flash).
-- Speculative verify trace (`mistral5_gdp_trace.zig`): fused `sushi_m5_gdp_step_trace_fused` writes a `T`-row `hist_seq` (`t=0..T-1`) plus a standalone `post_hist` (`t=T`) buffer and zero-copy swaps `post_hist` into `cache.hist` on full accept (`0` extra VRAM).
+- Speculative verify trace (`mistral5_gdp_trace.zig`): fused `sushi_m5_gdp_step_trace_fused` writes a `T`-row `hist_seq` (`t=0..T-1`) plus a standalone `post_hist` (`t=T`) buffer and zero-copy swaps `post_hist` into `cache.hist` on full accept (`0` extra VRAM); `rows = 1..4` uses the 4-token tile (`12.1 KiB` TG), while `rows = 5..16` uses the register-resident 8-token `TILE8` specialization (`24.1 KiB` TG, opt-out via `SUSHI_M5_GDP_TRACE_TILE8=0`).
 
 ### 1.3 NoPE MQA + DSA Sparse Attention (`mistral5_attn.zig`, `mistral5_index.zig`)
 - Pure NoPE MQA (`n_kv_heads = 1`, `head_dim = 256`, scale `1/16 = 0.0625`).
