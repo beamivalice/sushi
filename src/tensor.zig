@@ -1122,6 +1122,7 @@ pub fn dtypeTraceArm(path: []const u8) bool {
 }
 
 pub fn resetDtypeTraceForTest() void {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_resetDtypeTraceForTest", @TypeOf(resetDtypeTraceForTest), .{});
     dtype_trace_seen = @splat(null);
 }
 

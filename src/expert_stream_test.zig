@@ -2450,15 +2450,16 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     const IdleCtx = struct {
         has_calls: u64 = 0,
         yield_calls: u64 = 0,
-        fn hasReady(p: *anyopaque, _: usize) bool {
+        fn hasReady(p: *anyopaque, _: usize) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.has_calls += 1;
             return false;
         }
-        fn yieldTick(p: *anyopaque, _: usize) ?u64 {
+        fn yieldTick(p: *anyopaque, _: usize, out_ns: *u64) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.yield_calls += 1;
-            return 1_000_000;
+            out_ns.* = 1_000_000;
+            return true;
         }
     };
     {
@@ -2507,11 +2508,11 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
                 _ = std.c.nanosleep(&ts, null);
             }
         }
-        fn hasReady(p: *anyopaque, _: usize) bool {
+        fn hasReady(p: *anyopaque, _: usize) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             return self.ticks < self.max_ticks;
         }
-        fn yieldTick(p: *anyopaque, host_model: usize) ?u64 {
+        fn yieldTick(p: *anyopaque, host_model: usize, out_ns: *u64) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.host_model_seen = host_model;
             if (!core.isSuspended()) self.saw_suspended = false;
@@ -2529,12 +2530,14 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
             if (tick_sleep_ms > 0) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(tick_sleep_ms * std.time.ns_per_ms) };
                 _ = std.c.nanosleep(&ts, null);
-                return tick_sleep_ms * std.time.ns_per_ms;
+                out_ns.* = tick_sleep_ms * std.time.ns_per_ms;
+                return true;
             }
             // Report 5 ms hosted tick (independent of SSD fill_ns).
-            return 5 * std.time.ns_per_ms;
+            out_ns.* = 5 * std.time.ns_per_ms;
+            return true;
         }
-        fn noteOvershoot(p: *anyopaque, ns: u64) void {
+        fn noteOvershoot(p: *anyopaque, ns: u64) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.overshoot_ns +|= ns;
         }

@@ -1519,7 +1519,8 @@ pub fn moeDecodeClampedSharedFused(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *con
 /// The routed and the shared expert's down planes of a queued chain, held for `moeDecodeClampedSharedRedo`. The holder frees them.
 pub const Kept = types.Kept;
 
-/// Cross-unit error-safe callback result (marshals errors by `@errorName` instead of CU-local `u16` error IDs).
+/// Cross-unit error-safe C-ABI callback result (marshals errors by `@errorName` instead of CU-local `u16` error IDs).
+pub const CabiResult = types.CabiResult;
 pub const CallbackResult = types.CallbackResult;
 
 /// Host-supplied low-rank down-projection `x @ a_t^T` (`[rows, K] @ [K, r] -> [rows, r]` f32).
@@ -1785,7 +1786,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         const sact = try getOut(mid_ov, 2);
         defer _ = mlx.mlx_array_free(sact);
         if (vl.has_d) {
-            mid_d = try sl.down_fn.?(s, sact, sl.a_t_down.?).unwrap();
+            var out_d: mlx.mlx_array = undefined;
+            try sl.down_fn.?(s, sact, sl.a_t_down.?, &out_d).unwrap();
+            mid_d = out_d;
         }
     } else {
         key.stage = .mid;
@@ -3057,7 +3060,11 @@ const PlaneSource = union(enum) {
     fn bank(self: PlaneSource) !*const Ragged {
         return switch (self) {
             .filled => |f| f.rb,
-            .staged => |st| st.scales(st.ctx).unwrap(),
+            .staged => |st| blk: {
+                var out_rb: *const Ragged = undefined;
+                try st.scales(st.ctx, &out_rb).unwrap();
+                break :blk out_rb;
+            },
         };
     }
 
@@ -3686,8 +3693,8 @@ pub fn prefillReduceTo(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, in
 /// has landed, so the GPU runs one group while the host reads the next.
 pub const FillStages = struct {
     ctx: *anyopaque,
-    scales: *const fn (ctx: *anyopaque) CallbackResult(*const Ragged),
-    group: *const fn (ctx: *anyopaque, group: usize) CallbackResult(void),
+    scales: *const fn (ctx: *anyopaque, out: **const Ragged) callconv(.c) CabiResult,
+    group: *const fn (ctx: *anyopaque, group: usize) callconv(.c) CabiResult,
 };
 
 comptime {

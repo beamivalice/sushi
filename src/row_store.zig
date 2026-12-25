@@ -513,7 +513,7 @@ test "row store: an append whose write fails to land leaves the store its buffer
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    const released_twice = core.double_releases;
+    const released_twice = core.doubleReleases();
     {
         var st = Store.init(&.{.{ .cols = 4, .dtype = .float32 }}, 16);
         defer st.deinit();
@@ -533,7 +533,7 @@ test "row store: an append whose write fails to land leaves the store its buffer
         _ = mlx.takeError(&buf);
         try std.testing.expectEqual(@as(usize, 0), st.used);
     }
-    try std.testing.expectEqual(released_twice, core.double_releases);
+    try std.testing.expectEqual(released_twice, core.doubleReleases());
     var buf: [256]u8 = undefined;
     _ = mlx.takeError(&buf);
 }

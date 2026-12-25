@@ -137,11 +137,18 @@ pub const CheckpointCatalog = struct {
         };
     }
 
-    fn shardSizeForView(ctx: *const anyopaque, rel_name: []const u8) ?u64 {
+    fn shardSizeForView(ctx: *const anyopaque, name_ptr: [*]const u8, name_len: usize, out_size: *u64) callconv(.c) bool {
         const self: *const CheckpointCatalog = @ptrCast(@alignCast(ctx));
-        if (self.shardByName(rel_name)) |s| return s.file_size;
-        for (self.subdir_shards) |s| if (std.mem.eql(u8, s.name, rel_name)) return s.file_size;
-        return null;
+        const rel_name = name_ptr[0..name_len];
+        if (self.shardByName(rel_name)) |s| {
+            out_size.* = s.file_size;
+            return true;
+        }
+        for (self.subdir_shards) |s| if (std.mem.eql(u8, s.name, rel_name)) {
+            out_size.* = s.file_size;
+            return true;
+        };
+        return false;
     }
 
     pub fn enter(self: *const CheckpointCatalog) Scope {

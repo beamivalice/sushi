@@ -171,8 +171,7 @@ const Served = struct {
         const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.a = a;
-        self.was_enabled = mlx.engine.enabled;
-        mlx.engine.enabled = true;
+        self.was_enabled = mlx.engine.setEnabled(true);
         errdefer test_support.restoreEngine(self.was_enabled);
         var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx.deinit();
