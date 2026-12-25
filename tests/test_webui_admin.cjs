@@ -29,6 +29,15 @@ assert.equal(page.adminSizeLine(475 * GiB, 475 * GiB, true), '475 GiB total');
 assert.equal(page.adminSizeLine(null, null, false), '');
 assert.equal(page.adminSizeLine(76.1 * GiB, null, true), '');
 
+// Issue #1365: deduplicated content-addressed caches display a muted logical sub-line only when logical exceeds
+// physical and formats differently.
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 437 * GiB), '437 GiB logical');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 184 * GiB), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 184 * GiB + 1024), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 120 * GiB), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, null), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, undefined), '');
+
 const now = 1_700_000_000_000;
 assert.equal(page.adminAgo(0, now), '-');
 assert.equal(page.adminAgo(now / 1000 - 30, now), 'just now');

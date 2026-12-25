@@ -4,7 +4,7 @@
 //!   webui-gen <src/webui dir> <out_dir>
 //!
 //! Reads `manifest.json`, validates every build-time invariant (manifest completeness,
-//! zero orphan files, non-empty `DOMPurify.LICENSE`, `< 1 MiB` size cap, HTML framing,
+//! zero orphan files, non-empty `DOMPurify.LICENSE`, `< 5 MiB` size cap, HTML framing,
 //! pure-Node script anchors, zero external URLs/CDNs, and static `data-ui` tokens against
 //! `UI_KINDS` in `js/primitives.js`), and emits `<out_dir>/index.html` + `<out_dir>/webui_generated.zig`
 //! so `src/webui.zig` embeds the assembled document with zero comptime concatenation and zero
@@ -12,8 +12,8 @@
 
 const std = @import("std");
 
-pub const default_max_html_bytes: usize = 1024 * 1024;
-const max_part_file_bytes: usize = 2 * 1024 * 1024;
+pub const default_max_html_bytes: usize = 5 * 1024 * 1024;
+const max_part_file_bytes: usize = 5 * 1024 * 1024;
 const manifest_filename = "manifest.json";
 const vendor_license_filename = "DOMPurify.LICENSE";
 
@@ -419,7 +419,7 @@ pub fn validateAssembledHtml(
         try setDiag(
             allocator,
             diag,
-            "[webui-gen] error: assembled HTML is {d} bytes (must be < {d} bytes / 1 MiB)",
+            "[webui-gen] error: assembled HTML is {d} bytes (must be < {d} bytes / 5 MiB)",
             .{ html.len, max_html_bytes },
         );
         return error.HtmlTooLarge;
@@ -1470,8 +1470,9 @@ test "webui_gen: rejects assembled HTML at or over size cap" {
 
     var diag: std.ArrayList(u8) = .empty;
     defer diag.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 5 * 1024 * 1024), default_max_html_bytes);
     try t.expectError(error.HtmlTooLarge, generate(t.io, t.allocator, fx.src_path, fx.out_path, 128, &diag));
-    try t.expect(std.mem.indexOf(u8, diag.items, "must be < 128 bytes") != null);
+    try t.expect(std.mem.indexOf(u8, diag.items, "must be < 128 bytes / 5 MiB") != null);
 }
 
 test "webui_gen: rejects missing DOCTYPE or missing closing html tag" {

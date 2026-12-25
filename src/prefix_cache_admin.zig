@@ -60,6 +60,11 @@ fn ownerOf(loaded: []const Loaded, id: u64) ?Loaded {
     return null;
 }
 
+fn resolvedUsedBytes(n: Namespace, owner: ?Loaded) u64 {
+    const o = owner orelse return n.bytes;
+    return if (o.ready or o.snap.used > 0) o.snap.used else n.bytes;
+}
+
 pub fn renderList(
     allocator: std.mem.Allocator,
     root: []const u8,
@@ -84,23 +89,30 @@ pub fn renderList(
         try w.print("{{\"name\":{s},\"path\":{s},\"free_bytes\":{d},\"total_bytes\":{d}}}", .{ esc_name, esc_path, v.free, v.total });
     } else try w.writeAll("null");
     var total: u64 = 0;
+    var total_logical: u64 = 0;
     var total_kvp: u64 = 0;
     for (namespaces) |n| {
-        total +|= n.bytes;
+        const owner = ownerOf(loaded, n.id);
+        const used_bytes = resolvedUsedBytes(n, owner);
+        const logical_bytes = @max(n.logical_bytes, used_bytes);
+        total +|= used_bytes;
+        total_logical +|= logical_bytes;
         total_kvp +|= n.kvp_bytes;
     }
-    try w.print(",\"total_bytes\":{d},\"total_kvp_bytes\":{d},\"namespaces\":[", .{ total, total_kvp });
+    try w.print(",\"total_bytes\":{d},\"total_logical_bytes\":{d},\"total_kvp_bytes\":{d},\"namespaces\":[", .{ total, total_logical, total_kvp });
     for (namespaces, 0..) |n, i| {
         const owner = ownerOf(loaded, n.id);
+        const used_bytes = resolvedUsedBytes(n, owner);
+        const logical_bytes = @max(n.logical_bytes, used_bytes);
         const other = live_elsewhere[i] and owner == null;
-        try w.print("{s}{{\"id\":\"{s}\",\"bytes\":{d},\"kvp_bytes\":{d},\"entries\":{d},\"newest_mtime\":{d},", .{
-            if (i == 0) "" else ",", n.nameBuf(), n.bytes, n.kvp_bytes, n.entries, @divTrunc(n.newest_ns, std.time.ns_per_s),
+        try w.print("{s}{{\"id\":\"{s}\",\"bytes\":{d},\"logical_bytes\":{d},\"kvp_bytes\":{d},\"entries\":{d},\"newest_mtime\":{d},", .{
+            if (i == 0) "" else ",", n.nameBuf(), used_bytes, logical_bytes, n.kvp_bytes, n.entries, @divTrunc(n.newest_ns, std.time.ns_per_s),
         });
         if (owner) |o| {
             const esc_id = try http.jsonEscape(allocator, o.id);
             defer allocator.free(esc_id);
             try w.print("\"model\":{s},\"stale\":false,\"held_by_other_process\":false,\"tier\":{{\"used_bytes\":{d},\"cap_bytes\":{d},\"entries\":{d},\"written_bytes\":{d}}}}}", .{
-                esc_id, o.snap.used, o.snap.budget, o.snap.entries, o.snap.written,
+                esc_id, used_bytes, o.snap.budget, o.snap.entries, o.snap.written,
             });
         } else {
             try w.print("\"model\":null,\"stale\":{},\"held_by_other_process\":{},\"tier\":null}}", .{ !other, other });
@@ -416,7 +428,8 @@ test "prefix cache admin: scan lists a namespace's entries, bytes and newest man
     defer tier.deinit();
     const layer = scanNamespace(testing.allocator, io, base, 0xb2);
     try testing.expectEqual(@as(u32, 2), layer.entries);
-    try testing.expect(layer.bytes >= tier.total_bytes);
+    try testing.expectEqual(tier.diskBytes(), layer.bytes);
+    try testing.expect(layer.logical_bytes >= tier.total_bytes);
     try testing.expect(layer.newest_ns > 0);
 
     // The scan read the live layer without changing it: the tier keeps writing and reopens whole.
@@ -603,6 +616,73 @@ test "prefix cache admin: renderList: a loaded model's namespace carries its tie
     try testing.expect(rows[1].object.get("stale").?.bool);
     try testing.expect(!rows[2].object.get("stale").?.bool);
     try testing.expect(rows[2].object.get("held_by_other_process").?.bool);
+}
+
+test "prefix cache admin: renderList (#1365): physical tier.used_bytes backs bytes and total_bytes while preserving logical_bytes" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const ns = [_]Namespace{
+        // Loaded tier: content-addressed dedup holds 184 GiB physical vs 437 GiB logical on a 400 GiB cap.
+        .{ .id = 0xa1, .bytes = 190 * gib, .logical_bytes = 437 * gib, .entries = 12, .newest_ns = 9 * std.time.ns_per_s },
+        // Stale namespace: no loaded owner -> uses scanned physical bytes and preserves logical_bytes.
+        .{ .id = 0xb2, .bytes = 12 * gib, .logical_bytes = 28 * gib, .entries = 3 },
+        // Non-deduplicated stale namespace where logical_bytes was unset (0) -> floors at used_bytes.
+        .{ .id = 0xc3, .bytes = 4 * gib, .entries = 1 },
+    };
+    var entry: model_registry_mod.LoadedModel = undefined;
+    const loaded = [_]Loaded{.{
+        .id = "DeepSeek-V4.1",
+        .entry = &entry,
+        .snap = .{ .budget = 400 * gib, .used = 184 * gib, .entries = 12, .written = 500 * gib, .namespace = 0xa1 },
+        .ready = true,
+    }};
+    const body = try renderList(testing.allocator, "/cache", .{ .free = 1000 * gib, .total = 2000 * gib }, "Data", "/cache", &ns, &loaded, &.{ false, false, false });
+    defer testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try testing.expectEqual(@as(i64, @intCast((184 + 12 + 4) * gib)), root.get("total_bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast((437 + 28 + 4) * gib)), root.get("total_logical_bytes").?.integer);
+    const rows = root.get("namespaces").?.array.items;
+    try testing.expectEqual(@as(i64, @intCast(184 * gib)), rows[0].object.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(437 * gib)), rows[0].object.get("logical_bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(184 * gib)), rows[0].object.get("tier").?.object.get("used_bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(12 * gib)), rows[1].object.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(28 * gib)), rows[1].object.get("logical_bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(4 * gib)), rows[2].object.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(4 * gib)), rows[2].object.get("logical_bytes").?.integer);
+}
+
+test "prefix cache admin: renderList (#1365): loading owner falls back to scanned bytes when snap.used is 0, while empty ready owner stays 0" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const ns = [_]Namespace{
+        // Loading owner whose DiskStats snapshot has not yet published used bytes: fall back to scanned physical bytes.
+        .{ .id = 0xa1, .bytes = 50 * gib, .logical_bytes = 90 * gib, .entries = 4 },
+        // Loading owner whose DiskStats snapshot already published used bytes: prefer live snap.used.
+        .{ .id = 0xb2, .bytes = 35 * gib, .logical_bytes = 70 * gib, .entries = 3 },
+        // Ready owner whose cache is genuinely empty: stay 0 even if directory metadata scanned non-zero.
+        .{ .id = 0xc3, .bytes = 64, .logical_bytes = 64, .entries = 0 },
+    };
+    var e1: model_registry_mod.LoadedModel = undefined;
+    var e2: model_registry_mod.LoadedModel = undefined;
+    var e3: model_registry_mod.LoadedModel = undefined;
+    const loaded = [_]Loaded{
+        .{ .id = "loading-unpub", .entry = &e1, .snap = .{ .budget = 200 * gib, .used = 0, .entries = 0, .namespace = 0xa1 }, .ready = false },
+        .{ .id = "loading-pub", .entry = &e2, .snap = .{ .budget = 200 * gib, .used = 30 * gib, .entries = 3, .namespace = 0xb2 }, .ready = false },
+        .{ .id = "ready-empty", .entry = &e3, .snap = .{ .budget = 200 * gib, .used = 0, .entries = 0, .namespace = 0xc3 }, .ready = true },
+    };
+    const body = try renderList(testing.allocator, "/cache", null, null, "/cache", &ns, &loaded, &.{ false, false, false });
+    defer testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try testing.expectEqual(@as(i64, @intCast((50 + 30) * gib)), root.get("total_bytes").?.integer);
+    const rows = root.get("namespaces").?.array.items;
+    try testing.expectEqual(@as(i64, @intCast(50 * gib)), rows[0].object.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(50 * gib)), rows[0].object.get("tier").?.object.get("used_bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(30 * gib)), rows[1].object.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(30 * gib)), rows[1].object.get("tier").?.object.get("used_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 0), rows[2].object.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, 0), rows[2].object.get("tier").?.object.get("used_bytes").?.integer);
 }
 
 test "prefix cache admin: clearDisk: the index, the files and the budget agree, and the tier takes a new write afterwards" {
