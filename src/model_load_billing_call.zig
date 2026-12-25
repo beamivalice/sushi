@@ -13,6 +13,7 @@ const unit_call = @import("unit_call.zig");
 const state = @import("scheduler/state.zig");
 const control_plane = @import("scheduler/control_plane.zig");
 const model_mod = @import("model.zig");
+const model_settings = @import("model_settings.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_weights = @import("model_weights.zig");
 const tokenizer_mod = @import("text_chat.zig").tokenizer;
@@ -44,6 +45,7 @@ pub const Sigs = struct {
     pub const applyServerDefaults = fn (LoadParams) LoadParams;
     pub const cmd_memoryBill = fn (std.mem.Allocator, std.Io, []const []const u8) anyerror!void;
     pub const model_load_packShipsMtpHead = fn (std.Io, std.mem.Allocator, []const u8, []const u8) bool;
+    pub const model_load_visionModeFor = fn (*const ModelConfig, bool) model_settings.VisionModeChoice;
 
     pub const model_load_signalStarted = fn (*Scheduler) void;
     pub const model_load_doLoadStartup = fn (*Scheduler, LoadParams) anyerror!void;
@@ -117,6 +119,9 @@ pub fn cmdMemoryBill(allocator: std.mem.Allocator, io: std.Io, args: []const []c
 }
 pub fn modelLoadPackShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []const u8, model_dir: []const u8) bool {
     return call("model_load_packShipsMtpHead", .{ io, allocator, model_type, model_dir });
+}
+pub fn modelLoadVisionModeFor(config: *const ModelConfig, streamed: bool) model_settings.VisionModeChoice {
+    return call("model_load_visionModeFor", .{ config, streamed });
 }
 
 pub fn modelLoadSignalStarted(sch: *Scheduler) void {

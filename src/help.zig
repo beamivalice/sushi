@@ -151,6 +151,12 @@ const shared =
     \\  --vision            Load the vision tower on an SSD-streamed load too (off by
     \\                      default there, except for DeepSeek-V4.1:
     \\                      its weights come out of the expert cache)
+    \\  --vision-dynamic    Load the vision tower on demand from disk when an uncached
+    \\                      image or video arrives and detach after encoding (0 B at
+    \\                      rest; implies vision enabled; outranks model-settings.json)
+    \\  --no-vision-dynamic Keep the vision tower resident when vision is enabled
+    \\                      (disables on-demand dynamic attach; outranks
+    \\                      model-settings.json)
     \\  --no-prevent-sleep  Allow Mac idle sleep during inference and model
     \\                      loads. Display sleep is always allowed.
     \\  --no-continue-after-thought

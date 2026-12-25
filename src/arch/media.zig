@@ -3,6 +3,7 @@
 const std = @import("std");
 const mlx = @import("../tensor.zig");
 const chat = @import("../chat_types.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
@@ -39,6 +40,39 @@ pub fn claimed(config: *const model.ModelConfig) bool {
     return ofConfig(config) != null;
 }
 
+/// Zero-I/O check against the open `CheckpointCatalog` for whether the pack ships vision weights.
+/// Returns `true` when the arch has not yet implemented `has_vision_weights` so resident loads degrade via `init_tower`.
+pub fn hasVisionWeights(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig) bool {
+    const vt = ofConfig(config) orelse return false;
+    if (vt.media.has_vision_weights) |f| return f(catalog, config);
+    return true;
+}
+
+/// Peak attach bytes `B_attach` reported by the arch for dynamic vision mode (honoring `vision_bf16`), or null if unimplemented.
+pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig, vision_bf16: bool) ?u64 {
+    const vt = ofConfig(config) orelse return null;
+    if (vt.media.vision_attach_bytes) |f| return f(catalog, config, vision_bf16);
+    return null;
+}
+
+/// True when the arch claiming `config` implements `attach_tower` for on-demand dynamic vision.
+pub fn supportsDynamicVision(config: *const model.ModelConfig) bool {
+    const vt = ofConfig(config) orelse return false;
+    return vt.media.attach_tower != null;
+}
+
+/// True when the arch claiming `config` writes encoded image rows into a Cooler media buffer.
+pub fn writesMediaForConfig(config: *const model.ModelConfig) bool {
+    const vt = ofConfig(config) orelse return false;
+    return vt.media.tower_make_media != null and vt.media.tower_encode_into != null;
+}
+
+/// True when the arch claiming `config` implements a video forward path.
+pub fn supportsVideoForConfig(config: *const model.ModelConfig) bool {
+    const vt = ofConfig(config) orelse return false;
+    return vt.media.tower_forward_video != null;
+}
+
 /// Whether an enabled arch declares this processor mode.
 pub fn servesMode(mode: Mode) bool {
     return ofMode(mode) != null;
@@ -64,6 +98,24 @@ pub const Tower = struct {
     pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
         const vt = ofConfig(&config) orelse return error.MissingVisionWeights;
         const ptr = try vt.media.init_tower(allocator, config, weights.toOpaque()).unwrap();
+        return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
+    }
+
+    /// Dynamic on-demand attach: loads vision-only weights inside the arch unit and returns an owned `Tower`
+    /// whose `deinit()` frees both the tower and its backing weights.
+    pub fn attachDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
+        const vt = ofConfig(&config) orelse return error.MissingVisionWeights;
+        const f = vt.media.attach_tower orelse return error.DynamicVisionUnsupported;
+        const ptr = try f(io, allocator, model_dir, config).unwrap();
+        return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
+    }
+
+    /// Optional zero-weight dry tower for Cooler load-time encode-plan recording when dynamic vision is detached.
+    /// Returns null when the arch does not provide `init_dry_tower_for_plan`.
+    pub fn initDryForPlan(allocator: std.mem.Allocator, config: model.ModelConfig) !?Tower {
+        const vt = ofConfig(&config) orelse return null;
+        const f = vt.media.init_dry_tower_for_plan orelse return null;
+        const ptr = try f(allocator, config).unwrap();
         return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
     }
 

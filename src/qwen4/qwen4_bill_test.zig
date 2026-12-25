@@ -4954,3 +4954,249 @@ test "qwen4_bill: V3-28, V3-29, V3-35 config bounds reject invalid hc_count, PLE
     cfg.ngram_eos = cfg.vocab_size;
     try expectError(error.InvalidQwen4ConfigField, qcfg.validateQwen4Config(&cfg));
 }
+
+fn buildSyntheticQwenVisionCatalog(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    depth: u32,
+    hidden: u32,
+    inter: u32,
+    out_hidden: u32,
+    num_pos: u32,
+    channels_last: bool,
+) !@import("../checkpoint_catalog.zig").CheckpointCatalog {
+    const catalog_mod = @import("../checkpoint_catalog.zig");
+    var cat = catalog_mod.CheckpointCatalog{
+        .arena = std.heap.ArenaAllocator.init(allocator),
+        .dir_path = "/synthetic/qwen4",
+        .has_index = true,
+        .uses_index = true,
+    };
+    errdefer cat.deinit();
+    const aa = cat.arena.allocator();
+
+    var entries: std.ArrayList(catalog_mod.TensorEntry) = .empty;
+    const add = struct {
+        fn f(
+            a: std.mem.Allocator,
+            list: *std.ArrayList(catalog_mod.TensorEntry),
+            pre: []const u8,
+            tail: []const u8,
+            dims: []const u64,
+        ) !void {
+            const name = try std.fmt.allocPrint(a, "{s}{s}", .{ pre, tail });
+            var shape: [catalog_mod.MAX_DIMS]u64 = @splat(0);
+            var elems: u64 = 1;
+            for (dims, 0..) |d, i| {
+                shape[i] = d;
+                elems *= d;
+            }
+            try list.append(a, .{
+                .name = name,
+                .shard_idx = 0,
+                .wire_dtype = .bf16,
+                .dtype = .bfloat16,
+                .shape = shape,
+                .ndim = @intCast(dims.len),
+                .rel_offset = 0,
+                .file_offset = 0,
+                .nbytes = elems * 2,
+            });
+        }
+    }.f;
+
+    const m: u64 = @as(u64, hidden) * 4;
+    if (channels_last) {
+        try add(aa, &entries, prefix, "patch_embed.proj.weight", &.{ hidden, 2, 16, 16, 3 });
+    } else {
+        try add(aa, &entries, prefix, "patch_embed.proj.weight", &.{ hidden, 3, 2, 16, 16 });
+    }
+    try add(aa, &entries, prefix, "patch_embed.proj.bias", &.{hidden});
+    try add(aa, &entries, prefix, "pos_embed.weight", &.{ num_pos, hidden });
+    try add(aa, &entries, prefix, "merger.norm.weight", &.{hidden});
+    try add(aa, &entries, prefix, "merger.norm.bias", &.{hidden});
+    try add(aa, &entries, prefix, "merger.linear_fc1.weight", &.{ m, m });
+    try add(aa, &entries, prefix, "merger.linear_fc1.bias", &.{m});
+    try add(aa, &entries, prefix, "merger.linear_fc2.weight", &.{ out_hidden, m });
+    try add(aa, &entries, prefix, "merger.linear_fc2.bias", &.{out_hidden});
+
+    for (0..depth) |b| {
+        var bbuf: [96]u8 = undefined;
+        const specs = [_]struct { tail: []const u8, dims: []const u64 }{
+            .{ .tail = "norm1.weight", .dims = &.{hidden} },
+            .{ .tail = "norm1.bias", .dims = &.{hidden} },
+            .{ .tail = "norm2.weight", .dims = &.{hidden} },
+            .{ .tail = "norm2.bias", .dims = &.{hidden} },
+            .{ .tail = "attn.qkv.weight", .dims = &.{ 3 * @as(u64, hidden), hidden } },
+            .{ .tail = "attn.qkv.bias", .dims = &.{3 * @as(u64, hidden)} },
+            .{ .tail = "attn.proj.weight", .dims = &.{ hidden, hidden } },
+            .{ .tail = "attn.proj.bias", .dims = &.{hidden} },
+            .{ .tail = "mlp.linear_fc1.weight", .dims = &.{ inter, hidden } },
+            .{ .tail = "mlp.linear_fc1.bias", .dims = &.{inter} },
+            .{ .tail = "mlp.linear_fc2.weight", .dims = &.{ hidden, inter } },
+            .{ .tail = "mlp.linear_fc2.bias", .dims = &.{hidden} },
+        };
+        for (specs) |sp| {
+            const rel = try std.fmt.bufPrint(&bbuf, "blocks.{d}.{s}", .{ b, sp.tail });
+            try add(aa, &entries, prefix, rel, sp.dims);
+        }
+    }
+
+    const slice = try entries.toOwnedSlice(aa);
+    cat.tensors = slice;
+    try cat.by_name.ensureTotalCapacity(aa, @intCast(slice.len));
+    for (slice, 0..) |*e, i| {
+        cat.by_name.putAssumeCapacity(e.name, @intCast(i));
+    }
+    return cat;
+}
+
+test "qwen4 dynamic vision: hasVisionWeights, visionAttachBytes (affine-8 vs --vision-bf16), and qwen4_exp + qwen4_moe parity" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const arch_media = @import("../arch/media.zig");
+    const catalog_mod = @import("../checkpoint_catalog.zig");
+    const qmedia = @import("qwen4_media.zig");
+
+    const exp_json =
+        \\{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp",
+        \\ "vision_config":{"depth":27,"hidden_size":1152,"num_heads":16,"intermediate_size":4304,"patch_size":16,
+        \\   "temporal_patch_size":2,"spatial_merge_size":2,"num_position_embeddings":2304,"out_hidden_size":2560},
+        \\ "text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48,
+        \\   "num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\   "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,
+        \\   "ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,
+        \\   "make_ngram_vocab_size_divisible_by":128,"indexer_n_heads":4,"indexer_head_dim":128,
+        \\   "indexer_budget":2048,"indexer_compress_ratio":4,"vocab_size":151936,
+        \\   "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[11,11,10],"mrope_interleaved":true}},
+        \\ "image_token_id":151655,"video_token_id":151656,"vision_start_token_id":151652,"vision_end_token_id":151653}
+    ;
+    const moe_json =
+        \\{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe",
+        \\ "vision_config":{"depth":27,"hidden_size":1152,"num_heads":16,"intermediate_size":4304,"patch_size":16,
+        \\   "temporal_patch_size":2,"spatial_merge_size":2,"num_position_embeddings":2304,"out_hidden_size":2048},
+        \\ "text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,
+        \\   "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\   "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\   "ple_layer_ids":[],"indexer_n_heads":4,"indexer_head_dim":128,
+        \\   "indexer_budget":2048,"indexer_compress_ratio":4,"vocab_size":151936,
+        \\   "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[11,11,10],"mrope_interleaved":true}},
+        \\ "image_token_id":151655,"video_token_id":151656,"vision_start_token_id":151652,"vision_end_token_id":151653}
+    ;
+
+    const exp_cfg = try model_parse.parseConfigFromJson(a, exp_json);
+    const moe_cfg = try model_parse.parseConfigFromJson(a, moe_json);
+    try t.expectEqualStrings("qwen4_exp", exp_cfg.model_type);
+    try t.expectEqualStrings("qwen4_moe", moe_cfg.model_type);
+    try t.expect(exp_cfg.qwen_vision and exp_cfg.has_vision);
+    try t.expect(moe_cfg.qwen_vision and moe_cfg.has_vision);
+    try t.expect(arch_media.claimed(&exp_cfg) and arch_media.claimed(&moe_cfg));
+
+    // 1. Real CheckpointCatalog on disk: vision_tower., model.visual., and text-only missing vision weights.
+    inline for (.{ "vision_tower.", "model.visual." }) |prefix| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const hdr = "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]},\"" ++
+            prefix ++ "patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[4,3,2,2,2],\"data_offsets\":[32,224]}}";
+        const file_buf = try a.alloc(u8, 8 + hdr.len + 224);
+        defer a.free(file_buf);
+        std.mem.writeInt(u64, file_buf[0..8], hdr.len, .little);
+        @memcpy(file_buf[8 .. 8 + hdr.len], hdr);
+        @memset(file_buf[8 + hdr.len ..], 0);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_buf });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        var cat = try catalog_mod.CheckpointCatalog.open(a, io, dir);
+        defer cat.deinit();
+
+        for ([_]model_mod.ModelConfig{ exp_cfg, moe_cfg }) |cfg| {
+            try t.expect(qmedia.hasVisionWeights(&cat, &cfg));
+            try t.expect(arch_media.hasVisionWeights(&cat, &cfg));
+            try t.expect(qmedia.visionAttachBytes(&cat, &cfg, false) != null);
+            try t.expect(arch_media.visionAttachBytes(&cat, &cfg, false) != null);
+            try t.expectEqual(qmedia.visionAttachBytes(&cat, &cfg, false), arch_media.visionAttachBytes(&cat, &cfg, false));
+        }
+
+        var text_only_cfg = exp_cfg;
+        text_only_cfg.qwen_vision = false;
+        try t.expect(!qmedia.hasVisionWeights(&cat, &text_only_cfg));
+        try t.expectEqual(@as(?u64, null), qmedia.visionAttachBytes(&cat, &text_only_cfg, false));
+    }
+
+    // Text-only pack (no vision tensors on disk): hasVisionWeights == false, visionAttachBytes == null.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const hdr = "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}}";
+        var file_buf: [8 + hdr.len + 32]u8 = @splat(0);
+        std.mem.writeInt(u64, file_buf[0..8], hdr.len, .little);
+        @memcpy(file_buf[8 .. 8 + hdr.len], hdr);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file_buf });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        var cat = try catalog_mod.CheckpointCatalog.open(a, io, dir);
+        defer cat.deinit();
+
+        for ([_]model_mod.ModelConfig{ exp_cfg, moe_cfg }) |cfg| {
+            try t.expect(!qmedia.hasVisionWeights(&cat, &cfg));
+            try t.expect(!arch_media.hasVisionWeights(&cat, &cfg));
+            try t.expectEqual(@as(?u64, null), qmedia.visionAttachBytes(&cat, &cfg, false));
+            try t.expectEqual(@as(?u64, null), qmedia.visionAttachBytes(&cat, &cfg, true));
+            try t.expectEqual(@as(?u64, null), arch_media.visionAttachBytes(&cat, &cfg, false));
+        }
+    }
+
+    // 2. Full 27L Qwen3.8-Flash-Next (`qwen4_exp`, out_hidden=2560) & Qwen4-35B-A3B (`qwen4_moe`, out_hidden=2048):
+    //    exact peak attach bytes for affine-8 (~639 MB incl. transient merger.fc1) vs --vision-bf16 (~898 MB).
+    {
+        var cat_exp_cf = try buildSyntheticQwenVisionCatalog(a, "vision_tower.", 27, 1152, 4304, 2560, 2304, false);
+        defer cat_exp_cf.deinit();
+        var cat_exp_cl = try buildSyntheticQwenVisionCatalog(a, "model.visual.", 27, 1152, 4304, 2560, 2304, true);
+        defer cat_exp_cl.deinit();
+
+        const exp_q8_cf = qmedia.visionAttachBytes(&cat_exp_cf, &exp_cfg, false).?;
+        const exp_bf16_cf = qmedia.visionAttachBytes(&cat_exp_cf, &exp_cfg, true).?;
+        const exp_q8_cl = qmedia.visionAttachBytes(&cat_exp_cl, &exp_cfg, false).?;
+        const exp_bf16_cl = qmedia.visionAttachBytes(&cat_exp_cl, &exp_cfg, true).?;
+
+        // Affine-8 peak = ~597.5 MB Q8+kept slabs + 42.47 MB transient merger.fc1 = ~640 MB.
+        try t.expect(exp_q8_cf >= 635_000_000 and exp_q8_cf <= 645_000_000);
+        // BF16 peak = ~898 MB (channels_first); channels_last adds ~3.54 MB transient patch_embed transpose.
+        try t.expect(exp_bf16_cf >= 895_000_000 and exp_bf16_cf <= 901_000_000);
+        try t.expect(exp_bf16_cl > exp_bf16_cf);
+        try t.expectEqual(exp_q8_cf, exp_q8_cl); // merger.fc1 (42.5 MB) dominates patch_embed (3.5 MB) in affine-8
+        try t.expect(exp_q8_cf < exp_bf16_cf);
+        try t.expectEqual(exp_q8_cf, arch_media.visionAttachBytes(&cat_exp_cf, &exp_cfg, false).?);
+        try t.expectEqual(exp_bf16_cf, arch_media.visionAttachBytes(&cat_exp_cf, &exp_cfg, true).?);
+
+        // qwen4_moe (out_hidden=2048): smaller merger.fc2 -> slightly smaller attach bytes, same structure & parity.
+        var cat_moe = try buildSyntheticQwenVisionCatalog(a, "model.visual.", 27, 1152, 4304, 2048, 2304, false);
+        defer cat_moe.deinit();
+        const moe_q8 = qmedia.visionAttachBytes(&cat_moe, &moe_cfg, false).?;
+        const moe_bf16 = qmedia.visionAttachBytes(&cat_moe, &moe_cfg, true).?;
+        try t.expect(moe_q8 < moe_bf16);
+        try t.expect(moe_q8 < exp_q8_cf);
+        try t.expect(moe_bf16 < exp_bf16_cf);
+        try t.expectEqual(moe_q8, arch_media.visionAttachBytes(&cat_moe, &moe_cfg, false).?);
+        try t.expectEqual(moe_bf16, arch_media.visionAttachBytes(&cat_moe, &moe_cfg, true).?);
+    }
+
+    // 3. Logical vision capability (`visionEnabled()`) parity across resident, dynamic, and off for both model types.
+    for ([_]model_mod.ModelConfig{ exp_cfg, moe_cfg }) |base| {
+        var off = base;
+        off.keeps_tower = false;
+        off.vision_dynamic = false;
+        try t.expect(!off.visionEnabled());
+
+        var resident = base;
+        resident.keeps_tower = true;
+        resident.vision_dynamic = false;
+        try t.expect(resident.visionEnabled());
+
+        var dynamic = base;
+        dynamic.keeps_tower = false;
+        dynamic.vision_dynamic = true;
+        try t.expect(dynamic.visionEnabled());
+    }
+}

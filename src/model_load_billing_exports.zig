@@ -150,6 +150,9 @@ pub const fns = struct {
     pub fn model_load_packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []const u8, model_dir: []const u8) bool {
         return model_load.packShipsMtpHead(io, allocator, model_type, model_dir);
     }
+    pub fn model_load_visionModeFor(config: *const ModelConfig, streamed: bool) model_settings_mod.VisionModeChoice {
+        return load_settings.visionModeFor(config, streamed);
+    }
 
     pub fn model_load_signalStarted(sch: *Scheduler) void {
         return model_load.signalStarted(sch);

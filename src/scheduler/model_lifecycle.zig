@@ -8,6 +8,7 @@
 const load_settings = @import("../model_load/settings.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const model_load = @import("../model_load.zig");
+const arch_media = @import("../arch/media.zig");
 const sched = @import("../arch/sched.zig");
 const static_bill = @import("../billing/static_bill.zig");
 const build_options = @import("build_options");
@@ -195,10 +196,18 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 try load_streaming.computeStreamingGeometry(self.localIo(), self.allocator, c, owned_cfg)
             else
                 try load_streaming.computeStreamingGeometryForDir(self.localIo(), self.allocator, entry.path, owned_cfg);
-            const load_vision = load_settings.coldLoadVision(owned_cfg, true);
-            // Stamp `--memory-budget-gb` / `--weight-budget-gb` onto a planning copy BEFORE `packFromGeometry`
-            // so `admission.residentExtra` prices the exact host RowCache/scale tier runtime allocates.
+            const vision_mode = load_settings.visionModeFor(owned_cfg, true);
+            const load_vision = owned_cfg.has_vision and vision_mode.on();
+            // Stamp `--memory-budget-gb` / `--weight-budget-gb` and dynamic vision onto a planning copy BEFORE
+            // `packFromGeometry` so `admission.residentExtra` and `visionTransientFloorBytes` price what runtime uses.
             var plan_cfg = owned_cfg.*;
+            if (load_vision and vision_mode.isDynamic() and arch_media.supportsDynamicVision(owned_cfg)) {
+                plan_cfg.vision_dynamic = true;
+                plan_cfg.vision_attach_bytes = if (gate_catalog) |*c|
+                    arch_media.visionAttachBytes(c, owned_cfg, @import("../vision_common_types.zig").shared().vision_bf16) orelse geom.raw_split.vision
+                else
+                    geom.raw_split.vision;
+            }
             if (settings_choice.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = settings_choice.tenths;
             plan_cfg.expert_weight_budget_tenths = settings_choice.weight_cap_tenths;
             const gate_ram_def = if (settings_choice.mode == .total_memory or settings_budget > 0)
@@ -263,7 +272,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             .allocator = self.allocator,
             .config = owned_cfg,
             .path = entry.path,
-            .load_vision = load_settings.coldLoadVision(owned_cfg, false),
+            .load_vision = load_settings.coldLoadResidentVision(owned_cfg, false),
             .mtp_on = load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
             .load_serving_bill = self.services.storage.load_serving_bill,
         })) |bill|
@@ -274,7 +283,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 self.allocator,
                 owned_cfg,
                 entry.path,
-                load_settings.coldLoadVision(owned_cfg, false),
+                load_settings.coldLoadResidentVision(owned_cfg, false),
                 load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
                 self.services.storage.load_serving_bill,
             )

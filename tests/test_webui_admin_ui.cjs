@@ -27,7 +27,7 @@ const KEYS = [
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'weight_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true },
-  { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' },
+  { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'vision_dynamic', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2, reaches_load: false },
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true, reaches_load: false },
@@ -88,9 +88,9 @@ function makeServer(opts = {}) {
       ],
     },
   };
-  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ...(m.weight_budget_gb != null ? { weight_budget_gb: m.weight_budget_gb } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
+  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ...(m.weight_budget_gb != null ? { weight_budget_gb: m.weight_budget_gb } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, ...(m.vision ? { vision: m.vision } : {}), capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, from_hf_cache: Boolean(m.from_hf_cache), bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, ...(m.streaming_plan ? { streaming_plan: m.streaming_plan } : {}), kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, from_hf_cache: Boolean(m.from_hf_cache), bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, ...(m.streaming_plan ? { streaming_plan: m.streaming_plan } : {}), kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
     state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
@@ -1402,7 +1402,7 @@ async function main() {
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
     const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', weight_budget_gb: '--weight-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch', engram_cache_rows: '--engram-cache-rows', engram_resident_scales: '--engram-resident-scales',
-      preserve_thinking: '--preserve-thinking', vision: '--vision', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
+      preserve_thinking: '--preserve-thinking', vision: '--vision', vision_dynamic: '--vision-dynamic', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
     const WORDS = { memory_budget_gb: /total memory budget/, weight_budget_gb: /weight & expert cache budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
@@ -1458,7 +1458,7 @@ async function main() {
       assert.match(term(/in-memory size/), /bytes_on_disk/);
       assert.match(term(/in memory/), /bytes_resident/);
       assert.match(term(/max context/), /context_length/);
-      assert.match(term(/sees images/), /vision/);
+      assert.match(term(/Resident vision/), /vision/);
     });
     await scenario('a model that can stream from the SSD names expert streaming', { path: '/models#Deep-C' }, async ({ page }) => {
       await page.waitForSelector('.facts [data-tip]');
@@ -3545,6 +3545,101 @@ async function main() {
       await page.waitForFunction(() => ![...document.querySelectorAll('#modelsList .row')].some((n) => n.dataset.id === 'Deep-C'));
       assert.equal(await page.evaluate(() => [...document.querySelectorAll('#modelSelect option')].some((o) => o.value === 'Deep-C')), false);
       assert.match(await page.textContent('#modelsDetail'), /Model Deep-C was not found/);
+    });
+    await scenario('Dynamic vision checkbox, live Vision toggle, Remove saved value, and Models hero states', {
+      path: '/models#Qwen-A',
+      setup: (s) => {
+        const attachBytes = Math.round(1.72 * GiB);
+        s.state.models[0].keys = [...BASE_KEYS, 'vision', 'vision_dynamic'];
+        s.state.models[0].defaults = { vision: true, vision_dynamic: false };
+        s.state.models[0].limits = { vision_dynamic: { attach_bytes: attachBytes } };
+        s.state.models[0].input_modalities = ['text', 'image', 'video'];
+        s.state.models[0].vision = { mode: 'dynamic', dynamic: true, attached: false, tower_bytes: 0, attach_bytes: attachBytes };
+        s.state.models[1].limits = { vision_dynamic: { disabled: true, why: 'This model has no vision tower.' } };
+        s.state.models[2].keys = [...BASE_KEYS, 'vision', 'vision_dynamic'];
+        s.state.models[2].defaults = { vision: true, vision_dynamic: false };
+        s.state.models[2].input_modalities = ['text', 'image'];
+        s.state.models[2].vision = { mode: 'resident', dynamic: false, attached: true, tower_bytes: attachBytes, attach_bytes: 0 };
+        s.state.models[2].settings.vision = keyState({ file: false, source: 'file' });
+        s.state.models[2].settings.vision_dynamic = keyState({ file: true, source: 'file' });
+      },
+    }, async ({ page, server }) => {
+      // Open Capabilities & Engine domain and verify vision_dynamic checkbox sits directly under vision.
+      const runtimePane = '.ui-domain-pane[data-domain="runtime"]';
+      await page.waitForSelector(runtimePane);
+      if ((await page.getAttribute(runtimePane, 'data-state')) !== 'open') {
+        await page.click(`${runtimePane} .ui-domain-head`);
+      }
+      await page.waitForSelector('#set-vision_dynamic');
+      const runtimeKeys = await page.$$eval(`${runtimePane} .set`, (ns) => ns.map((n) => n.dataset.key));
+      assert.deepEqual(runtimeKeys, ['vision', 'vision_dynamic']);
+      assert.equal(await page.isChecked('#set-vision_dynamic'), false, 'unchecked by default');
+      assert.equal(await page.isDisabled('#set-vision_dynamic'), false);
+      assert.equal(await page.textContent(`${row('vision_dynamic')} .chk label`), 'Load vision tower on demand');
+      assert.equal(await page.$(`${row('vision_dynamic')} a.report`), null, 'no stray GitHub link on checkbox');
+
+      // Hero shows Dynamic at rest pill & image/video fact.
+      assert.match(await page.textContent('.model-hero-caps'), /Vision · Dynamic/);
+      assert.match(await page.textContent('.detail .facts'), /Dynamic vision \(0 B at rest, 1\.72 GiB on image\/video\)/);
+
+      // Check -> Save posts vision_dynamic: true; Uncheck -> Save posts vision_dynamic: null.
+      await page.check('#set-vision_dynamic');
+      await page.waitForSelector('.savebar:not([hidden])');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.savebar', { state: 'hidden' });
+      let post = server.calls.filter((r) => r.path === '/v1/settings' && r.method === 'POST').at(-1);
+      assert.deepEqual(post.body, { model: 'Qwen-A', set: { vision_dynamic: true } });
+
+      await page.uncheck('#set-vision_dynamic');
+      await page.waitForSelector('.savebar:not([hidden])');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.savebar', { state: 'hidden' });
+      post = server.calls.filter((r) => r.path === '/v1/settings' && r.method === 'POST').at(-1);
+      assert.deepEqual(post.body, { model: 'Qwen-A', set: { vision_dynamic: null } });
+
+      // Toggling Vision live to Off disables vision_dynamic immediately; toggling On re-enables it.
+      await page.click(`${row('vision')} .tri button:text-is("Off")`);
+      assert.equal(await page.isDisabled('#set-vision_dynamic'), true);
+      assert.equal(await page.evaluate(() => document.querySelector('.set[data-key="vision_dynamic"]').classList.contains('locked')), true);
+      assert.match(await page.textContent(`${row('vision_dynamic')} .help`), /Turn Vision on above/);
+      await page.click(`${row('vision')} .tri button:text-is("On")`);
+      assert.equal(await page.isDisabled('#set-vision_dynamic'), false);
+      await page.click('.savebar button:text-is("Discard")');
+
+      // Live /props dynamic attached=true updates hero pill & fact to active.
+      server.state.hooks['/props'] = () => ({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          settings: {
+            vision: { loaded: true, source: 'model', mode: 'dynamic', dynamic: true, attached: true, tower_bytes: 0, attach_bytes: Math.round(1.72 * GiB), encode_bytes: 0, streamed_tower_bytes: 0, streamed_encode_bytes: 0 },
+          },
+        }),
+      });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => /Vision · Dynamic \(active\)/.test(document.querySelector('.model-hero-caps')?.textContent ?? ''));
+      assert.match(await page.textContent('.detail .facts'), /Dynamic vision \(1\.72 GiB active\)/);
+      delete server.state.hooks['/props'];
+
+      // Text-only model (GLM-B) shows visible-but-disabled checkbox with contextual help.
+      await page.click('.list [data-id="GLM-B"]');
+      await page.waitForSelector(runtimePane);
+      if ((await page.getAttribute(runtimePane, 'data-state')) !== 'open') {
+        await page.click(`${runtimePane} .ui-domain-head`);
+      }
+      await page.waitForSelector('#set-vision_dynamic');
+      assert.equal(await page.isDisabled('#set-vision_dynamic'), true);
+      assert.match(await page.textContent(`${row('vision_dynamic')} .help`), /This model has no vision tower\./);
+
+      // Saved vision: false with saved vision_dynamic: true (Deep-C) disables checkbox while preserving Remove saved value.
+      await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector('#set-vision_dynamic');
+      assert.equal(await page.isDisabled('#set-vision_dynamic'), true);
+      assert.equal(await page.isVisible(`${row('vision_dynamic')} button:text-is("Remove saved value")`), true);
+      await page.click(`${row('vision_dynamic')} button:text-is("Remove saved value")`);
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="vision_dynamic"] button')?.offsetParent);
+      post = server.calls.filter((r) => r.path === '/v1/settings' && r.method === 'POST').at(-1);
+      assert.deepEqual(post.body, { model: 'Deep-C', set: { vision_dynamic: null } });
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

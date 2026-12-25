@@ -1,15 +1,31 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const mlx = @import("tensor.zig");
+const metal = @import("metal.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const arch_media = @import("arch/media.zig");
 const vision_emb_cache = @import("vision_emb_cache.zig");
+const log = @import("log.zig");
+const load_clock = @import("load_clock.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
 
-/// The resident image tower of a served model: exactly one patch-grid ViT of the arch that claims the config,
-/// owning its own weights and GPU stream.
+/// Test seam: overrides `arch_media.Tower.attachDynamic` and `detachTower` teardown for host-tier unit tests
+/// (zero GPU / disk I/O).
+pub const DynamicTestHooks = struct {
+    attach_calls: usize = 0,
+    detach_calls: usize = 0,
+    fail_attach: ?anyerror = null,
+    on_attach: ?*const fn (ctx: *DynamicTestHooks) anyerror!void = null,
+    on_detach: ?*const fn (ctx: *DynamicTestHooks) void = null,
+};
+pub var dynamic_test_hooks: ?*DynamicTestHooks = null;
+
+/// Resident or dynamic image tower of a served model: exactly one patch-grid ViT of the arch that claims the config,
+/// owning its own weights and GPU stream. When `dynamic != null`, the tower stays detached (0 B GPU RAM at rest) and
+/// attaches on demand for uncached images/videos, tearing down deterministically on detach.
 pub const VisionEncoder = struct {
     allocator: std.mem.Allocator,
     /// Stream the patch arrays are made for and the per-image embeddings are joined on: the tower's own when it
@@ -18,6 +34,24 @@ pub const VisionEncoder = struct {
     tower: ?arch_media.Tower = null,
     /// Per-model host-RAM LRU cache for encoded image soft-token rows (inference thread only; freed on unload).
     emb_cache: vision_emb_cache.VisionEmbCache = .{},
+    /// Heap-allocated dynamic attach state when loaded in `--vision-dynamic` mode; null for resident towers.
+    dynamic: ?*Dynamic = null,
+
+    pub const Dynamic = struct {
+        mutex: std.Io.Mutex = .init,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        model_dir: []u8,
+        config: ModelConfig,
+        /// Active `EncodeRun` leases sharing the currently attached tower.
+        active_leases: u32 = 0,
+        /// Lock-free status flag read by `/props` and `/v1/models` HTTP handlers.
+        attached: std.atomic.Value(bool) = .init(false),
+        /// Peak attach bytes billed on `Line.vision_attach`.
+        attach_bytes: u64 = 0,
+        /// True when `attachTower` acquired a `Line.vision_attach` hold on `config.static_ledger`.
+        ledger_reserved: bool = false,
+    };
 
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !VisionEncoder {
         const tower = try arch_media.Tower.init(allocator, config, weights);
@@ -28,12 +62,209 @@ pub const VisionEncoder = struct {
             .s = s,
             .tower = tower,
             .emb_cache = vision_emb_cache.VisionEmbCache.init(allocator, budget),
+            .dynamic = null,
+        };
+    }
+
+    /// Initializes a dynamic-vision encoder with `tower == null` (0 B resident vision weights at rest).
+    /// Owns a heap-allocated `Dynamic` state (including a copy of `model_dir`) freed in `deinit()`.
+    pub fn initDynamic(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        model_dir: []const u8,
+        config: ModelConfig,
+        attach_bytes: u64,
+    ) !VisionEncoder {
+        const dir_copy = try allocator.dupe(u8, model_dir);
+        errdefer allocator.free(dir_copy);
+        const dyn = try allocator.create(Dynamic);
+        errdefer allocator.destroy(dyn);
+        dyn.* = .{
+            .io = io,
+            .allocator = allocator,
+            .model_dir = dir_copy,
+            .config = config,
+            .attach_bytes = attach_bytes,
+        };
+        const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
+        return .{
+            .allocator = allocator,
+            .s = mlx.engine.stream(),
+            .tower = null,
+            .emb_cache = vision_emb_cache.VisionEmbCache.init(allocator, budget),
+            .dynamic = dyn,
         };
     }
 
     pub fn deinit(self: *VisionEncoder) void {
         self.emb_cache.deinit();
-        if (self.tower) |*t| t.deinit();
+        if (self.dynamic) |dyn| {
+            self.detachTower();
+            const a = dyn.allocator;
+            a.free(dyn.model_dir);
+            a.destroy(dyn);
+            self.dynamic = null;
+        }
+        if (self.tower) |*t| {
+            t.deinit();
+            self.tower = null;
+        }
+    }
+
+    pub fn isDynamic(self: *const VisionEncoder) bool {
+        return self.dynamic != null;
+    }
+
+    /// Lock-free attachment query safe from HTTP handler threads (`/props`, `/v1/models`).
+    pub fn isAttached(self: *const VisionEncoder) bool {
+        if (self.dynamic) |dyn| return dyn.attached.load(.acquire);
+        return self.tower != null;
+    }
+
+    pub fn attachBytes(self: *const VisionEncoder) u64 {
+        if (self.dynamic) |dyn| return dyn.attach_bytes;
+        return 0;
+    }
+
+    /// Updates `Dynamic.config.static_ledger` once `openLedger` installs the live ledger so
+    /// `attachTowerLocked` / `detachTowerLocked` also maintain `Line.vision_attach` refcounts directly.
+    pub fn setStaticLedger(self: *VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+        const dyn = self.dynamic orelse return;
+        dyn.mutex.lockUncancelable(dyn.io);
+        defer dyn.mutex.unlock(dyn.io);
+        dyn.config.static_ledger = ledger_ptr;
+    }
+
+    /// Attaches the dynamic vision tower on demand if not already attached. No-op for resident towers
+    /// or when already attached. Reserves `Line.vision_attach` on the static ledger if configured.
+    pub fn attachTower(self: *VisionEncoder) !void {
+        const dyn = self.dynamic orelse return;
+        dyn.mutex.lockUncancelable(dyn.io);
+        defer dyn.mutex.unlock(dyn.io);
+        if (dyn.attached.load(.acquire)) return;
+        if (self.tower != null) {
+            dyn.attached.store(true, .release);
+            return;
+        }
+        try self.attachTowerLocked(dyn);
+    }
+
+    fn attachTowerLocked(self: *VisionEncoder, dyn: *Dynamic) !void {
+        const t0 = load_clock.now();
+        var reserved_ledger = false;
+        if (dyn.config.static_ledger) |l| {
+            if (dyn.attach_bytes > 0) {
+                try l.acquireVisionAttach(dyn.attach_bytes, null);
+                reserved_ledger = true;
+            }
+        }
+        errdefer if (reserved_ledger) {
+            if (dyn.config.static_ledger) |l| {
+                l.releaseVisionAttach();
+                l.publish();
+            }
+        };
+
+        if (comptime build_options.test_seams) {
+            if (dynamic_test_hooks) |hooks| {
+                if (hooks.fail_attach) |err| return err;
+                if (hooks.on_attach) |cb| try cb(hooks);
+                hooks.attach_calls += 1;
+                dyn.ledger_reserved = reserved_ledger;
+                dyn.attached.store(true, .release);
+                return;
+            }
+        }
+
+        const tower = try arch_media.Tower.attachDynamic(dyn.io, dyn.allocator, dyn.model_dir, dyn.config);
+        self.tower = tower;
+        self.s = tower.ownStream() orelse mlx.engine.stream();
+        dyn.ledger_reserved = reserved_ledger;
+        dyn.attached.store(true, .release);
+        const ms = (load_clock.now() - t0) / std.time.ns_per_ms;
+        log.info("[vision] dynamic tower attached ({d} MB) in {d} ms\n", .{ dyn.attach_bytes >> 20, ms });
+    }
+
+    /// Deterministic zero-leak teardown of a dynamically attached tower:
+    /// 1. Clear lock-free `attached` flag.
+    /// 2. `mlx.engine.close()` FIRST so every vision tensor satisfies `store.seq <= s.sched.done` (zero stranded slabs).
+    /// 3. `tower.deinit()` (destroys ViT arrays + arch-owned backing `Weights` inside the arch unit).
+    /// 4. `metal.commitResident()` + `mlx.engine.trim()`.
+    /// 5. Release `Line.vision_attach` on `static_ledger` if held.
+    pub fn detachTower(self: *VisionEncoder) void {
+        const dyn = self.dynamic orelse return;
+        dyn.mutex.lockUncancelable(dyn.io);
+        defer dyn.mutex.unlock(dyn.io);
+        self.detachTowerLocked(dyn);
+    }
+
+    fn detachTowerLocked(self: *VisionEncoder, dyn: *Dynamic) void {
+        if (!dyn.attached.load(.acquire) and self.tower == null and !dyn.ledger_reserved) return;
+        dyn.attached.store(false, .release);
+
+        if (comptime build_options.test_seams) {
+            if (dynamic_test_hooks) |hooks| {
+                hooks.detach_calls += 1;
+                if (hooks.on_detach) |cb| cb(hooks);
+                if (dyn.ledger_reserved) {
+                    dyn.ledger_reserved = false;
+                    if (dyn.config.static_ledger) |l| {
+                        l.releaseVisionAttach();
+                        l.publish();
+                    }
+                }
+                return;
+            }
+        }
+
+        const had_tower = self.tower != null;
+        if (had_tower) {
+            if (metal.deviceInitialized()) mlx.engine.close();
+            if (self.tower) |*t| {
+                t.deinit();
+                self.tower = null;
+            }
+            if (metal.deviceInitialized()) {
+                metal.commitResident();
+                mlx.engine.trim();
+            }
+            self.s = mlx.engine.stream();
+        }
+        if (dyn.ledger_reserved) {
+            dyn.ledger_reserved = false;
+            if (dyn.config.static_ledger) |l| {
+                l.releaseVisionAttach();
+                l.publish();
+            }
+        }
+        if (had_tower) {
+            log.info("[vision] dynamic tower detached ({d} MB freed)\n", .{dyn.attach_bytes >> 20});
+        }
+    }
+
+    /// Acquires a refcounted dynamic attach lease for an in-flight `EncodeRun`.
+    /// Attaches the tower when `active_leases == 0`; concurrent runs reuse the attached tower.
+    /// No-op for resident towers (`dynamic == null`).
+    pub fn acquireLease(self: *VisionEncoder) !void {
+        const dyn = self.dynamic orelse return;
+        dyn.mutex.lockUncancelable(dyn.io);
+        defer dyn.mutex.unlock(dyn.io);
+        if (!dyn.attached.load(.acquire)) {
+            try self.attachTowerLocked(dyn);
+        }
+        dyn.active_leases += 1;
+    }
+
+    /// Releases a dynamic attach lease; detaches the tower deterministically when `active_leases` reaches 0.
+    /// No-op for resident towers (`dynamic == null`).
+    pub fn releaseLease(self: *VisionEncoder) void {
+        const dyn = self.dynamic orelse return;
+        dyn.mutex.lockUncancelable(dyn.io);
+        defer dyn.mutex.unlock(dyn.io);
+        if (dyn.active_leases > 0) dyn.active_leases -= 1;
+        if (dyn.active_leases == 0) {
+            self.detachTowerLocked(dyn);
+        }
     }
 
     /// Encode one image: `patches` is the processor's pixel_values [N, feat];
@@ -46,7 +277,9 @@ pub const VisionEncoder = struct {
 
     /// Whether the tower writes a request's image rows into the request's own buffer (`arch/media.zig` `writesMedia`).
     pub fn writesMedia(self: *const VisionEncoder) bool {
-        return if (self.tower) |*t| t.writesMedia() else false;
+        if (self.tower) |*t| return t.writesMedia();
+        if (self.dynamic) |dyn| return arch_media.writesMediaForConfig(&dyn.config);
+        return false;
     }
 
     /// Encode one VIDEO: `patches` holds `grid_t` temporal-patch groups'
@@ -59,7 +292,8 @@ pub const VisionEncoder = struct {
 
     /// Whether the loaded vision tower supports video inputs.
     pub fn supportsVideo(self: *const VisionEncoder) bool {
-        const t = &(self.tower orelse return false);
-        return t.supportsVideo();
+        if (self.tower) |*t| return t.supportsVideo();
+        if (self.dynamic) |dyn| return arch_media.supportsVideoForConfig(&dyn.config);
+        return false;
     }
 };

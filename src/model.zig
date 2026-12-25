@@ -114,6 +114,7 @@ pub const LoadOverrides = struct {
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
     expert_cache_bias: ?model_settings_mod.ExpertCacheBias = null,
     vision: ?bool = null,
+    vision_dynamic: ?bool = null,
     max_tokens: ?u32 = null,
     /// Per-model `temperature` sampling default (f64, cast to f32 at use); null = unset.
     temperature: ?f64 = null,
@@ -657,8 +658,12 @@ pub const ModelConfig = struct {
 
     // Vision encoder
     has_vision: bool = false,
-    /// Whether this load keeps the checkpoint's vision tower: set where the load decides (`--no-vision`, the planner).
+    /// Whether this load keeps the checkpoint's vision tower permanently resident (`mode == .resident`).
     keeps_tower: bool = false,
+    /// Whether this load attaches the vision tower on demand from disk (`mode == .dynamic`, 0 B at rest).
+    vision_dynamic: bool = false,
+    /// Exact peak GPU attach footprint in bytes when `vision_dynamic == true` (0 when `.off` or `.resident`).
+    vision_attach_bytes: u64 = 0,
     image_token_id: u32 = 0, // 0 = no image token
 
     // Flash-Next vision (Qwen3-VL ViT): a fused-qkv ViT with a patch merger, and
@@ -697,6 +702,23 @@ pub const ModelConfig = struct {
 
     // Tensor parallel CLI/env overrides (Cooler JACCL)
     tp: TpOverrides = .{},
+
+    /// True when this load can serve vision inputs (either permanently resident or dynamically attached on demand).
+    pub fn visionEnabled(self: *const ModelConfig) bool {
+        return self.keeps_tower or self.vision_dynamic;
+    }
+
+    /// Cluster-level vision policy for `tp_vision_rank0_only` arches (e.g. DSv4.1 `bias_vl` residency
+    /// and `tpConfigDigest` cross-rank handshake), honoring CLI `--no-vision`/`--vision`/`--vision-dynamic`
+    /// and per-model overrides even on TP follower ranks where rank 0 alone owns the tower.
+    pub fn clusterVisionEnabled(self: *const ModelConfig) bool {
+        if (!self.has_vision) return false;
+        const s = model_settings_mod.shared();
+        const eff_flag: ?bool = s.vision_flag orelse if (s.vision_dynamic_flag == true) true else null;
+        const eff_setting: ?bool = self.overrides.vision orelse if (self.overrides.vision_dynamic == true and s.vision_dynamic_flag != false) true else null;
+        const default_on = !self.expert_streaming or self.fact("vision_on_streamed");
+        return model_settings_mod.VisionChoice.resolve(eff_flag, eff_setting, default_on).on;
+    }
 
     /// Copies `ModelConfig` without racing non-atomic loads over fields mutated live via atomics
     /// (`prefix_cache`, `expert_borrow_bytes`, `expert_lent_bytes`).
@@ -1344,7 +1366,7 @@ pub const ModelConfig = struct {
             @backingInt(self.expert_quant_window),
             trunk_quant_rate_enc,
             self.drop_expert,
-            @intFromBool(if (self.fact("tp_vision_rank0_only")) (self.has_vision and (self.overrides.vision orelse true)) else self.keeps_tower),
+            @intFromBool(if (self.fact("tp_vision_rank0_only")) self.clusterVisionEnabled() else self.visionEnabled()),
             @intFromBool(self.drafterOn()),
             self.max_concurrent,
             @intFromBool(self.adaptive_tp),

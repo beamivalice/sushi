@@ -411,3 +411,45 @@ test "static bill: sealContext keeps serve_defaults.context for auto, admits exp
     try testing.expect(chk == .refused);
     try testing.expectEqual(@as(u32, 1_020_000), chk.refused.maximum);
 }
+
+test "static_bill: Line.vision_attach is excluded from modelBill, single-charged across concurrent media, and released immediately" {
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    const budget: u64 = 4 << 30;
+    const weights: u64 = 1 << 30;
+    const attach: u64 = 512 << 20;
+    const state_a: u64 = 256 << 20;
+    const state_b: u64 = 256 << 20;
+    l.setBudget(budget);
+    try l.reserve(.weights, weights, null);
+
+    var why: ledger.Refusal = undefined;
+    const r1: ledger.Reservation = .{ .reach = state_a, .vision_attach = attach };
+    const r2: ledger.Reservation = .{ .reach = state_b, .vision_attach = attach };
+    try testing.expectEqual(state_a + attach, r1.additionalNeed(l.snapshot()));
+    try r1.take(&l, &why);
+
+    // Excluded from modelBill, included in freeable(.running), and single-charged for r2.
+    const s1 = l.snapshot();
+    try testing.expectEqual(weights, s1.modelBill());
+    try testing.expectEqual(attach, s1.of(.vision_attach));
+    try testing.expectEqual(state_b, r2.additionalNeed(s1));
+    try r2.take(&l, &why);
+    try testing.expectEqual(attach, l.of(.vision_attach));
+    try testing.expectEqual(weights + state_a + state_b + attach, l.committed());
+
+    // First release keeps Line.vision_attach alive for r2; second release clears it immediately while .state stays.
+    l.releaseVisionAttach();
+    try testing.expectEqual(attach, l.of(.vision_attach));
+    l.releaseVisionAttach();
+    try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+    try testing.expectEqual(weights + state_a + state_b, l.committed());
+
+    // sealFloorBytes includes vision_attach_bytes when dynamic vision is enabled.
+    const terms: ledger.RequestTerms = .{ .per_token = 1024, .fixed = 64 << 20 };
+    var cfg_off: ModelConfig = .{ .has_vision = true, .keeps_tower = false, .vision_dynamic = false, .vision_attach_bytes = 0 };
+    var cfg_dyn: ModelConfig = .{ .has_vision = true, .keeps_tower = false, .vision_dynamic = true, .vision_attach_bytes = attach };
+    const floor_off = sealFloorBytes(&cfg_off, budget, weights, terms, 1024);
+    const floor_dyn = sealFloorBytes(&cfg_dyn, budget, weights, terms, 1024);
+    try testing.expect(floor_dyn >= floor_off + attach);
+}

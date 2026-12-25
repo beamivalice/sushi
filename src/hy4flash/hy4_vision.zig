@@ -360,6 +360,24 @@ pub fn towerCodecTag(self: *const Tower) []const u8 {
 }
 
 pub fn towerWarmEngine(self: *const Tower) !void {
+    return towerWarmEngineImpl(self, false, true);
+}
+
+/// Runtime dynamic-attach fallback warm: skips immediately if `warmed_vision_keys` already covers
+/// this tower, and on a miss records only into the process-wide set (never contaminating another
+/// model's published manifest).
+pub fn towerWarmEngineDynamic(self: *const Tower) !void {
+    return towerWarmEngineImpl(self, false, false);
+}
+
+/// Cold-boot dry PSO warmup over a zero-byte phantom tower (`initDryTowerForPlan`): compiles all
+/// vision Metal PSOs inside `DryStage` (`DryMakesGuard` + `.dry` recording) with zero GPU/pool
+/// allocation so the first dynamic image after `core.seal(true)` compiles 0 late PSOs.
+pub fn towerWarmEngineDry(self: *const Tower) !void {
+    return towerWarmEngineImpl(self, true, true);
+}
+
+fn towerWarmEngineImpl(self: *const Tower, dry: bool, record_in_manifest: bool) !void {
     if (self.blocks.len == 0) return;
     const v = self.v;
     var key_buf: [128]u8 = undefined;
@@ -372,43 +390,112 @@ pub fn towerWarmEngine(self: *const Tower) !void {
     defer making.end();
     var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const made_before = api.engine.pipelinesMade().count;
+    var rep_blocks: [2]Block = undefined;
+    var rep_n: usize = 0;
+    var seen_bf16 = false;
+    var seen_fast8 = false;
+    for (self.blocks) |b| {
+        const is_f8 = fast8_dense.isFast8(b.q.w);
+        if (is_f8 and !seen_fast8) {
+            seen_fast8 = true;
+            rep_blocks[rep_n] = b;
+            rep_n += 1;
+        } else if (!is_f8 and !seen_bf16) {
+            seen_bf16 = true;
+            rep_blocks[rep_n] = b;
+            rep_n += 1;
+        }
+        if (seen_bf16 and seen_fast8) break;
+    }
     var one = self.*;
-    one.blocks = self.blocks[0..1];
+    one.blocks = if (rep_n > 0) rep_blocks[0..rep_n] else self.blocks[0..1];
     const es = api.stream();
     const feat: usize = 3 * @as(usize, v.patch) * v.patch;
     const cell = v.merge * v.merge;
     const gemv_cells: u32 = @intCast(fwd.joinedRowsMax());
-    for (0..gemv_cells + warm_patches.len) |i| {
-        const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
-        const cells = n / cell;
-        const zeros = try self.gpa.alloc(f32, n * feat);
-        defer self.gpa.free(zeros);
-        @memset(zeros, 0);
-        api.engine.room(&.{zeros.len * @sizeOf(f32)});
-        const patches = blk: {
-            const scope = api.enter(es);
-            defer scope.end();
-            break :blk try api.newData(zeros.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
+    if (dry) {
+        const plan = @import("../tensor/plan/plan_api.zig");
+        const mlx = @import("../tensor.zig");
+        var stage = plan.DryStage.init(self.gpa);
+        defer stage.deinit();
+        const PatchCtx = struct {
+            one: *const Tower,
+            es: api.Stream,
+            v: hy4_config.Vision,
+            n: u32,
+            cells: u32,
+            feat: usize,
         };
-        defer api.free(patches);
-        var o: Ops = .{ .s = es };
-        defer o.deinit();
-        const rows = try towerForward(&one, &o, patches, cells * v.merge, v.merge, null);
-        try api.eval(rows);
+        for (0..gemv_cells + warm_patches.len) |i| {
+            const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
+            const cells = n / cell;
+            _ = try stage.run(PatchCtx{
+                .one = &one,
+                .es = es,
+                .v = v,
+                .n = n,
+                .cells = cells,
+                .feat = feat,
+            }, struct {
+                fn run(c: PatchCtx) !void {
+                    var patches = api.empty();
+                    try mlx.check(mlx.engine.freshArray(&patches, &.{ @intCast(c.n), @intCast(c.feat) }, .float32));
+                    defer api.free(patches);
+                    var o: Ops = .{ .s = c.es };
+                    defer o.deinit();
+                    const rows = try towerForward(c.one, &o, patches, c.cells * c.v.merge, c.v.merge, null);
+                    try api.eval(rows);
+                }
+            }.run);
+        }
+        _ = try stage.run(self, struct {
+            fn run(t: *const Tower) !void {
+                try towerWarmContextImpl(t, context_keys, true);
+            }
+        }.run);
+    } else {
+        for (0..gemv_cells + warm_patches.len) |i| {
+            const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
+            const cells = n / cell;
+            const zeros = try self.gpa.alloc(f32, n * feat);
+            defer self.gpa.free(zeros);
+            @memset(zeros, 0);
+            api.engine.room(&.{zeros.len * @sizeOf(f32)});
+            const patches = blk: {
+                const scope = api.enter(es);
+                defer scope.end();
+                break :blk try api.newData(zeros.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
+            };
+            defer api.free(patches);
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const rows = try towerForward(&one, &o, patches, cells * v.merge, v.merge, null);
+            try api.eval(rows);
+        }
+        try towerWarmContextImpl(self, context_keys, false);
+        api.engine.trim();
     }
-    try towerWarmContext(self, context_keys);
-    api.engine.trim();
-    log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-    cooler_pipelines.recordVisionWarmMarker(key);
+    log.info("[vision] engine tower warmed{s}: {d} pipelines, {d} ms\n", .{
+        if (dry) " (dry)" else "",
+        api.engine.pipelinesMade().count - made_before,
+        clock.read() / std.time.ns_per_ms,
+    });
+    if (record_in_manifest) {
+        cooler_pipelines.recordVisionWarmMarker(key);
+    } else {
+        cooler_pipelines.markWarmedVisionKey(key);
+    }
 }
 
-fn towerWarmContext(self: *const Tower, keys: u32) !void {
+fn towerWarmContextImpl(self: *const Tower, keys: u32, dry: bool) !void {
     const heads: c_int = @intCast(self.v.heads);
     const hd: c_int = @intCast(self.v.hidden / self.v.heads);
     const n: c_int = @intCast(keys);
     const es = api.stream();
     const width: usize = self.v.hidden;
-    api.engine.room(&.{ 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, @intCast(heads)) * 4 * keys });
+    if (!dry) {
+        api.engine.room(&.{ 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, @intCast(heads)) * 4 * keys });
+    }
     const scope = api.enter(es);
     defer scope.end();
     var o: Ops = .{ .s = es };

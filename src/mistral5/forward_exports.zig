@@ -241,6 +241,15 @@ pub const fns = struct {
         t.* = try m5_vision.Tower.init(a, v, w);
         return @ptrCast(t);
     }
+    pub fn visionTowerInitDynamic(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
+        const t = try a.create(m5_vision.Tower);
+        errdefer a.destroy(t);
+        t.* = try m5_vision.Tower.initDynamic(a, v, w);
+        return @ptrCast(t);
+    }
+    pub fn visionTowerWarmDry(a: std.mem.Allocator, v: VisionConfig, use_fast8: bool) anyerror!void {
+        return m5_vision.Tower.warmEngineDry(a, v, use_fast8);
+    }
     pub fn visionTowerDeinit(op: *TowerOpaque) void {
         const t = asTower(op);
         const a = t.a;
@@ -282,6 +291,9 @@ pub const fns = struct {
     // ── Load ──
     pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) anyerror!?model_weights.Weights {
         return m5_load.weights(io_util.local(io), allocator, model_dir, config, load_vision);
+    }
+    pub fn loadVisionWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) anyerror!model_weights.Weights {
+        return m5_load.visionWeights(io_util.local(io), allocator, model_dir, config);
     }
     pub fn loadResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) anyerror!?u64 {
         return m5_load.residentLoadBytes(io_util.local(io), allocator, model_dir, config, load_vision, mtp_on);

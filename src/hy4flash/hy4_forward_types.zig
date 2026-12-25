@@ -336,6 +336,14 @@ pub const VisionTower = struct {
     pub fn warmEngine(self: *const VisionTower) anyerror!void {
         return unit_call.callTyped("sushi_hy4flash_forward_visionTowerWarmEngine", fn (*const VisionTower) anyerror!void, .{self});
     }
+
+    pub fn warmEngineDynamic(self: *const VisionTower) anyerror!void {
+        return unit_call.callTyped("sushi_hy4flash_forward_visionTowerWarmEngineDynamic", fn (*const VisionTower) anyerror!void, .{self});
+    }
+
+    pub fn warmEngineDry(self: *const VisionTower) anyerror!void {
+        return unit_call.callTyped("sushi_hy4flash_forward_visionTowerWarmEngineDry", fn (*const VisionTower) anyerror!void, .{self});
+    }
 };
 
 // ── hy4_weights types ──

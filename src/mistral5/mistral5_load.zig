@@ -2,8 +2,11 @@ const std = @import("std");
 const store = @import("mistral5_store.zig");
 const schema = @import("mistral5_weights.zig");
 const tp_m5 = @import("mistral5_tp.zig");
+const types = @import("mistral5_types.zig");
 const trunk_mod = @import("../trunk.zig");
 const fixtures = @import("mistral5_fixtures.zig");
+const safetensors = @import("../safetensors.zig");
+const expert_io = @import("../expert_io_types.zig");
 const testing = std.testing;
 const Config = @import("mistral5_config.zig").Config;
 const ModelConfig = @import("../model.zig").ModelConfig;
@@ -50,6 +53,515 @@ pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8
 
 pub fn followUntilWarmDone(xfm: *trunk_mod.Trunk) !void {
     return tp_m5.followUntilWarmDone(xfm);
+}
+
+// ── Dynamic Vision Manifest & Unpinned F_NOCACHE Loader ──────────────────────────────────────────
+
+const VisionManifest = struct {
+    dir_path: []u8,
+    dim: u32,
+    shards: []ShardEntry,
+    tensors: []TensorRead,
+
+    const ShardEntry = struct {
+        name: []u8,
+        file_size: u64,
+    };
+
+    const TensorRead = struct {
+        name: []u8,
+        shard_idx: u16,
+        file_offset: u64,
+        nbytes: usize,
+        shape: [4]c_int,
+        ndim: u8,
+        dtype: api.Dtype,
+    };
+
+    fn deinit(self: *VisionManifest, a: Allocator) void {
+        a.free(self.dir_path);
+        for (self.shards) |s| a.free(s.name);
+        a.free(self.shards);
+        for (self.tensors) |t| a.free(t.name);
+        a.free(self.tensors);
+        self.* = undefined;
+    }
+
+    fn clone(self: *const VisionManifest, a: Allocator) !VisionManifest {
+        const dir_copy = try a.dupe(u8, self.dir_path);
+        errdefer a.free(dir_copy);
+        const shards = try a.alloc(ShardEntry, self.shards.len);
+        var shards_done: usize = 0;
+        errdefer {
+            for (shards[0..shards_done]) |s| a.free(s.name);
+            a.free(shards);
+        }
+        for (self.shards, shards) |src, *dst| {
+            dst.* = .{ .name = try a.dupe(u8, src.name), .file_size = src.file_size };
+            shards_done += 1;
+        }
+        const tensors = try a.alloc(TensorRead, self.tensors.len);
+        var tensors_done: usize = 0;
+        errdefer {
+            for (tensors[0..tensors_done]) |t| a.free(t.name);
+            a.free(tensors);
+        }
+        for (self.tensors, tensors) |src, *dst| {
+            dst.* = src;
+            dst.name = try a.dupe(u8, src.name);
+            tensors_done += 1;
+        }
+        return .{ .dir_path = dir_copy, .dim = self.dim, .shards = shards, .tensors = tensors };
+    }
+};
+
+var vision_manifest_mu: std.Io.Mutex = .init;
+var vision_manifest_cache: [4]?VisionManifest = @splat(null);
+var vision_manifest_next_slot: usize = 0;
+
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') end -= 1;
+    return path[0..end];
+}
+
+fn isSafeShardName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".safetensors") and std.mem.indexOfAny(u8, name, "/\\\x00") == null;
+}
+
+fn cacheGetVisionManifest(a: Allocator, model_dir: []const u8, dim: u32) !?VisionManifest {
+    const key = trimTrailingSlashes(model_dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    vision_manifest_mu.lockUncancelable(io);
+    defer vision_manifest_mu.unlock(io);
+    for (vision_manifest_cache) |maybe| {
+        if (maybe) |m| {
+            if (m.dim == dim and std.mem.eql(u8, m.dir_path, key)) {
+                return try m.clone(a);
+            }
+        }
+    }
+    return null;
+}
+
+fn cachePutVisionManifest(src: *const VisionManifest) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const copy = src.clone(std.heap.c_allocator) catch return;
+    vision_manifest_mu.lockUncancelable(io);
+    defer vision_manifest_mu.unlock(io);
+    for (&vision_manifest_cache) |*slot| {
+        if (slot.*) |*m| {
+            if (m.dim == copy.dim and std.mem.eql(u8, m.dir_path, copy.dir_path)) {
+                m.deinit(std.heap.c_allocator);
+                slot.* = copy;
+                return;
+            }
+        }
+    }
+    for (&vision_manifest_cache) |*slot| {
+        if (slot.* == null) {
+            slot.* = copy;
+            return;
+        }
+    }
+    const idx = vision_manifest_next_slot % vision_manifest_cache.len;
+    vision_manifest_next_slot +%= 1;
+    if (vision_manifest_cache[idx]) |*old| old.deinit(std.heap.c_allocator);
+    vision_manifest_cache[idx] = copy;
+}
+
+fn cacheInvalidateVisionManifest(model_dir: []const u8, dim: u32) void {
+    const key = trimTrailingSlashes(model_dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    vision_manifest_mu.lockUncancelable(io);
+    defer vision_manifest_mu.unlock(io);
+    for (&vision_manifest_cache) |*slot| {
+        if (slot.*) |*m| {
+            if (m.dim == dim and std.mem.eql(u8, m.dir_path, key)) {
+                m.deinit(std.heap.c_allocator);
+                slot.* = null;
+            }
+        }
+    }
+}
+
+fn visionExpectedBytes(shape: []const c_int, elem: usize) !usize {
+    var total: usize = elem;
+    for (shape) |d| {
+        if (d <= 0) return error.InvalidVisionWeight;
+        total = std.math.mul(usize, total, @intCast(d)) catch return error.InvalidVisionWeight;
+    }
+    return total;
+}
+
+fn shapeMatchesU64(entry_dims: []const u64, expected: []const c_int) bool {
+    if (entry_dims.len != expected.len) return false;
+    for (entry_dims, expected) |got, want| {
+        if (want <= 0 or got != @as(u64, @intCast(want))) return false;
+    }
+    return true;
+}
+
+fn shapeToArray4(dims: []const c_int) [4]c_int {
+    var out: [4]c_int = .{ 0, 0, 0, 0 };
+    for (dims, 0..) |d, i| out[i] = d;
+    return out;
+}
+
+const CatalogVisionBuilder = struct {
+    a: Allocator,
+    catalog: *const CheckpointCatalog,
+    shard_map: std.StringHashMapUnmanaged(u16) = .empty,
+    shards: std.ArrayList(VisionManifest.ShardEntry) = .empty,
+    tensors: std.ArrayList(VisionManifest.TensorRead) = .empty,
+
+    fn internShard(self: *CatalogVisionBuilder, shard_name: []const u8, file_size: u64) !u16 {
+        if (!isSafeShardName(shard_name)) return error.InvalidShardName;
+        if (self.shard_map.get(shard_name)) |idx| return idx;
+        const idx: u16 = std.math.cast(u16, self.shards.items.len) orelse return error.InvalidVisionWeight;
+        const owned = try self.a.dupe(u8, shard_name);
+        try self.shards.append(self.a, .{ .name = owned, .file_size = file_size });
+        try self.shard_map.put(self.a, owned, idx);
+        return idx;
+    }
+
+    pub fn get(self: *CatalogVisionBuilder, prefix: []const u8, suffix: []const u8, shape: []const c_int, _: schema.Kind) !api.Arr {
+        const name = try std.mem.concat(self.a, u8, &.{ prefix, suffix });
+        const e = self.catalog.get(name) orelse return error.MissingVisionWeights;
+        const is_linear = shape.len == 2 and @rem(shape[1], 128) == 0;
+        const quantized = is_linear and e.wire_dtype == .i8;
+        const want_wire: safetensors.WireDtype = if (quantized) .i8 else .bf16;
+        const want_bytes = try visionExpectedBytes(shape, if (quantized) 1 else 2);
+        if (e.wire_dtype != want_wire or !shapeMatchesU64(e.shapeSlice(), shape) or e.nbytes != want_bytes)
+            return error.InvalidVisionWeight;
+        const shard = self.catalog.shardOf(e);
+        if (shard.file_size > 0 and e.file_offset + e.nbytes > shard.file_size) return error.TruncatedVisionWeight;
+        const shard_idx = try self.internShard(shard.name, shard.file_size);
+        try self.tensors.append(self.a, .{
+            .name = name,
+            .shard_idx = shard_idx,
+            .file_offset = e.file_offset,
+            .nbytes = want_bytes,
+            .shape = shapeToArray4(shape),
+            .ndim = @intCast(shape.len),
+            .dtype = want_wire.toTensor(),
+        });
+        if (quantized) {
+            if (!std.mem.endsWith(u8, name, ".weight")) return error.InvalidVisionWeight;
+            const sname = try std.mem.concat(self.a, u8, &.{ name[0 .. name.len - ".weight".len], ".scales" });
+            const se = self.catalog.get(sname) orelse return error.MissingVisionWeights;
+            const sshape = [_]c_int{ @divExact(shape[1], 128), shape[0] };
+            const sbytes = try visionExpectedBytes(&sshape, 2);
+            if (se.wire_dtype != .f16 or !shapeMatchesU64(se.shapeSlice(), &sshape) or se.nbytes != sbytes)
+                return error.InvalidVisionWeight;
+            const sshard = self.catalog.shardOf(se);
+            if (sshard.file_size > 0 and se.file_offset + se.nbytes > sshard.file_size) return error.TruncatedVisionWeight;
+            const sshard_idx = try self.internShard(sshard.name, sshard.file_size);
+            try self.tensors.append(self.a, .{
+                .name = sname,
+                .shard_idx = sshard_idx,
+                .file_offset = se.file_offset,
+                .nbytes = sbytes,
+                .shape = shapeToArray4(&sshape),
+                .ndim = 2,
+                .dtype = .float16,
+            });
+        }
+        return api.none;
+    }
+};
+
+fn buildVisionManifestFromCatalog(a: Allocator, catalog: *const CheckpointCatalog, c: *const Config) !VisionManifest {
+    var vc = c.*;
+    vc.pack = null;
+    var b: CatalogVisionBuilder = .{ .a = a, .catalog = catalog };
+    try schema.describeVision(&vc, &b);
+    return .{
+        .dir_path = try a.dupe(u8, trimTrailingSlashes(catalog.dir_path)),
+        .dim = c.dim,
+        .shards = try b.shards.toOwnedSlice(a),
+        .tensors = try b.tensors.toOwnedSlice(a),
+    };
+}
+
+const DiskVisionBuilder = struct {
+    a: Allocator,
+    model_dir: []const u8,
+    weight_map: std.json.ObjectMap,
+    shard_map: std.StringHashMapUnmanaged(u16) = .empty,
+    shards: std.ArrayList(OpenedShard) = .empty,
+    tensors: std.ArrayList(VisionManifest.TensorRead) = .empty,
+
+    const OpenedShard = struct {
+        name: []u8,
+        fd: std.c.fd_t,
+        file_size: u64,
+        header: safetensors.ParsedHeader,
+    };
+
+    fn deinitFds(self: *DiskVisionBuilder) void {
+        for (self.shards.items) |s| _ = std.c.close(s.fd);
+    }
+
+    fn openShard(self: *DiskVisionBuilder, shard_name: []const u8) !u16 {
+        if (!isSafeShardName(shard_name)) return error.InvalidShardName;
+        if (self.shard_map.get(shard_name)) |idx| return idx;
+        const idx: u16 = std.math.cast(u16, self.shards.items.len) orelse return error.InvalidVisionWeight;
+        const path_z = try std.fs.path.joinZ(self.a, &.{ self.model_dir, shard_name });
+        const fd = try expert_io.openHinted(path_z, .{ .nocache = true, .readahead_off = false });
+        errdefer _ = std.c.close(fd);
+        const hdr = try safetensors.readHeaderFd(self.a, fd);
+        const owned = try self.a.dupe(u8, shard_name);
+        try self.shards.append(self.a, .{
+            .name = owned,
+            .fd = fd,
+            .file_size = hdr.file_size,
+            .header = hdr,
+        });
+        try self.shard_map.put(self.a, owned, idx);
+        return idx;
+    }
+
+    pub fn get(self: *DiskVisionBuilder, prefix: []const u8, suffix: []const u8, shape: []const c_int, _: schema.Kind) !api.Arr {
+        const name = try std.mem.concat(self.a, u8, &.{ prefix, suffix });
+        const shard_val = self.weight_map.get(name) orelse return error.MissingVisionWeights;
+        if (shard_val != .string) return error.InvalidShardName;
+        const shard_idx = try self.openShard(shard_val.string);
+        const shard = &self.shards.items[shard_idx];
+        const e = shard.header.find(name) orelse return error.MissingVisionWeights;
+        const is_linear = shape.len == 2 and @rem(shape[1], 128) == 0;
+        const quantized = is_linear and e.wire_dtype == .i8;
+        const want_wire: safetensors.WireDtype = if (quantized) .i8 else .bf16;
+        const want_bytes = try visionExpectedBytes(shape, if (quantized) 1 else 2);
+        if (e.wire_dtype != want_wire or !std.mem.eql(c_int, e.shape, shape) or e.nbytes != want_bytes)
+            return error.InvalidVisionWeight;
+        const file_off = std.math.add(u64, shard.header.data_start, e.offset) catch return error.TruncatedVisionWeight;
+        const file_end = std.math.add(u64, file_off, want_bytes) catch return error.TruncatedVisionWeight;
+        if (shard.file_size > 0 and file_end > shard.file_size) return error.TruncatedVisionWeight;
+        try self.tensors.append(self.a, .{
+            .name = name,
+            .shard_idx = shard_idx,
+            .file_offset = file_off,
+            .nbytes = want_bytes,
+            .shape = shapeToArray4(shape),
+            .ndim = @intCast(shape.len),
+            .dtype = want_wire.toTensor(),
+        });
+        if (quantized) {
+            if (!std.mem.endsWith(u8, name, ".weight")) return error.InvalidVisionWeight;
+            const sname = try std.mem.concat(self.a, u8, &.{ name[0 .. name.len - ".weight".len], ".scales" });
+            const sval = self.weight_map.get(sname) orelse return error.MissingVisionWeights;
+            if (sval != .string) return error.InvalidShardName;
+            const sshard_idx = try self.openShard(sval.string);
+            const sshard = &self.shards.items[sshard_idx];
+            const se = sshard.header.find(sname) orelse return error.MissingVisionWeights;
+            const sshape = [_]c_int{ @divExact(shape[1], 128), shape[0] };
+            const sbytes = try visionExpectedBytes(&sshape, 2);
+            if (se.wire_dtype != .f16 or !std.mem.eql(c_int, se.shape, &sshape) or se.nbytes != sbytes)
+                return error.InvalidVisionWeight;
+            const sfile_off = std.math.add(u64, sshard.header.data_start, se.offset) catch return error.TruncatedVisionWeight;
+            const sfile_end = std.math.add(u64, sfile_off, sbytes) catch return error.TruncatedVisionWeight;
+            if (sshard.file_size > 0 and sfile_end > sshard.file_size) return error.TruncatedVisionWeight;
+            try self.tensors.append(self.a, .{
+                .name = sname,
+                .shard_idx = sshard_idx,
+                .file_offset = sfile_off,
+                .nbytes = sbytes,
+                .shape = shapeToArray4(&sshape),
+                .ndim = 2,
+                .dtype = .float16,
+            });
+        }
+        return api.none;
+    }
+};
+
+fn loadVisionWithFds(
+    allocator: Allocator,
+    aa: Allocator,
+    tensors: []const VisionManifest.TensorRead,
+    fds: []const std.c.fd_t,
+) !Weights {
+    const slots = try aa.alloc(model_weights.WeightArena.Slot, tensors.len);
+    var arena = model_weights.WeightArena.init(allocator);
+    defer arena.deinit();
+    for (tensors, slots) |t, *slot| {
+        slot.* = try arena.reserve(t.nbytes);
+    }
+    try arena.allocateRegionsUnpinned();
+    const ops = try aa.alloc(store.ReadOp, tensors.len);
+    for (tensors, slots, ops) |t, slot, *op| {
+        op.* = .{
+            .fd = fds[t.shard_idx],
+            .offset = t.file_offset,
+            .dst = arena.sliceBytes(slot, t.nbytes),
+        };
+    }
+    if (ops.len > 0) try store.readBatch(allocator, ops);
+    try arena.commitToEngine();
+    var out = Weights.init(allocator);
+    errdefer out.deinit();
+    try out.map.ensureTotalCapacity(@intCast(tensors.len));
+    for (tensors, slots) |t, slot| {
+        const key = try allocator.dupe(u8, t.name);
+        errdefer allocator.free(key);
+        const arr = try arena.wrapSlot(slot, t.nbytes, t.shape[0..t.ndim], t.dtype);
+        errdefer api.free(arr.array);
+        out.map.putAssumeCapacityNoClobber(key, arr.array);
+    }
+    return out;
+}
+
+fn loadVisionFromManifest(allocator: Allocator, aa: Allocator, model_dir: []const u8, m: *const VisionManifest) !Weights {
+    const fds = try aa.alloc(std.c.fd_t, m.shards.len);
+    var opened: usize = 0;
+    defer for (fds[0..opened]) |fd| {
+        _ = std.c.close(fd);
+    };
+    const stat_sizes = try aa.alloc(u64, m.shards.len);
+    for (m.shards, 0..) |sh, i| {
+        if (!isSafeShardName(sh.name)) return error.InvalidShardName;
+        const path_z = try std.fs.path.joinZ(aa, &.{ model_dir, sh.name });
+        const fd = try expert_io.openHinted(path_z, .{ .nocache = true, .readahead_off = false });
+        fds[i] = fd;
+        opened = i + 1;
+        var st_buf: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st_buf) != 0 or st_buf.size < 0) return error.TruncatedVisionWeight;
+        const sz: u64 = @intCast(st_buf.size);
+        if (sh.file_size > 0 and sz != sh.file_size) return error.StaleVisionManifest;
+        stat_sizes[i] = sz;
+    }
+    for (m.tensors) |t| {
+        const end = std.math.add(u64, t.file_offset, t.nbytes) catch return error.TruncatedVisionWeight;
+        if (end > stat_sizes[t.shard_idx]) return error.TruncatedVisionWeight;
+    }
+    return loadVisionWithFds(allocator, aa, m.tensors, fds);
+}
+
+/// Loads ONLY the Pixtral vision tower weights directly from the 1–3 vision shards using `F_NOCACHE=1`
+/// and parallel `IoPool.readBatch` into unpinned `WeightArena` slabs (zero `mlock`, zero 77K index re-parse
+/// when cached from `CheckpointCatalog` or a prior attach). Maps `error.MissingWeight` -> `error.MissingVisionWeights`.
+pub fn visionWeights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !Weights {
+    return visionWeightsInner(io, allocator, model_dir, config) catch |err| switch (err) {
+        error.MissingWeight => return error.MissingVisionWeights,
+        else => return err,
+    };
+}
+
+fn visionWeightsInner(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !Weights {
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    if (shard.isFollower()) return error.MissingVisionWeights;
+    const c = Config.of(config) orelse return error.Mistral5ConfigMissing;
+    if (c.vision == null) return error.MissingVisionWeights;
+    _ = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
+
+    var tmp = std.heap.ArenaAllocator.init(allocator);
+    defer tmp.deinit();
+    const aa = tmp.allocator();
+
+    // Fast path: cached `VisionManifest` (populated during load-time `visionAttachBytes` or prior attach).
+    if (try cacheGetVisionManifest(aa, model_dir, c.dim)) |cached| {
+        if (loadVisionFromManifest(allocator, aa, model_dir, &cached)) |w| {
+            return w;
+        } else |err| switch (err) {
+            error.StaleVisionManifest, error.FileNotFound, error.TruncatedVisionWeight => cacheInvalidateVisionManifest(model_dir, c.dim),
+            else => return err,
+        }
+    }
+
+    // Second path: reuse active TLS `CheckpointCatalog` if open for this `model_dir` (zero index parse).
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        if (cat.tensors.len > 0) {
+            const m = try buildVisionManifestFromCatalog(aa, cat, &c);
+            cachePutVisionManifest(&m);
+            return loadVisionFromManifest(allocator, aa, model_dir, &m);
+        }
+    }
+
+    // Cold fallback: parse index once, open ONLY vision shards with F_NOCACHE=1, cache manifest, and read.
+    var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
+    defer dir.close(io);
+    const raw = try dir.readFileAlloc(io, store.index_name, aa, .limited(64 << 20));
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{});
+    if (root != .object) return error.InvalidSafetensorsIndex;
+    const wm = root.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
+    if (wm != .object) return error.InvalidSafetensorsIndex;
+
+    var vc = c;
+    vc.pack = null;
+    var db: DiskVisionBuilder = .{ .a = aa, .model_dir = model_dir, .weight_map = wm.object };
+    defer db.deinitFds();
+    try schema.describeVision(&vc, &db);
+
+    const shard_entries = try aa.alloc(VisionManifest.ShardEntry, db.shards.items.len);
+    const fds = try aa.alloc(std.c.fd_t, db.shards.items.len);
+    for (db.shards.items, shard_entries, fds) |sh, *dst, *fd_dst| {
+        dst.* = .{ .name = sh.name, .file_size = sh.file_size };
+        fd_dst.* = sh.fd;
+    }
+    const m = VisionManifest{
+        .dir_path = try aa.dupe(u8, trimTrailingSlashes(model_dir)),
+        .dim = c.dim,
+        .shards = shard_entries,
+        .tensors = db.tensors.items,
+    };
+    cachePutVisionManifest(&m);
+    return loadVisionWithFds(allocator, aa, m.tensors, fds);
+}
+
+const VisionSizeCollector = struct {
+    sizes: [600]u64 = undefined,
+    len: usize = 0,
+
+    pub fn get(self: *VisionSizeCollector, _: []const u8, _: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+        if (self.len >= self.sizes.len) return error.OutOfMemory;
+        self.sizes[self.len] = try store.outputBytes(shape, kind);
+        self.len += 1;
+        return api.none;
+    }
+};
+
+/// Zero-I/O exact peak attach bytes `B_attach` (`WeightArena.plannedMappedBytes`) for Pixtral vision weights
+/// from the open `CheckpointCatalog` (`~1.70–1.72 GB` FAST8 or `~3.34–3.39 GB` BF16; `0` on TP follower rank;
+/// `null` when vision weights are absent). Opportunistically snapshots `VisionManifest` when `catalog` holds
+/// parsed shard headers so subsequent dynamic attaches perform 0 index parses and 0 header reads.
+pub fn visionAttachBytes(catalog: *const CheckpointCatalog, config: *const ModelConfig, vision_bf16: bool) ?u64 {
+    _ = vision_bf16;
+    if (!catalog.hasWeight("vision_encoder.patch_conv.weight")) return null;
+    const c = Config.of(config) orelse return null;
+    if (c.vision == null) return null;
+    const shard = tp_m5.ShardInfo.fromModelConfig(config) catch return null;
+    if (shard.isFollower()) return 0;
+
+    if (catalog.dir_path.len > 0 and catalog.tensors.len > 0) {
+        var tmp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer tmp.deinit();
+        if (buildVisionManifestFromCatalog(tmp.allocator(), catalog, &c)) |m| {
+            cachePutVisionManifest(&m);
+            var sizes_buf: [600]u64 = undefined;
+            if (m.tensors.len <= sizes_buf.len) {
+                for (m.tensors, sizes_buf[0..m.tensors.len]) |t, *dst| dst.* = t.nbytes;
+                return model_weights.WeightArena.plannedMappedBytes(sizes_buf[0..m.tensors.len]);
+            }
+        } else |_| {}
+    }
+
+    const is_fast8: bool = if (catalog.get("vision_encoder.transformer.layers.0.attention.wq.weight")) |e|
+        e.wire_dtype == .i8
+    else if (catalog.hasWeight("vision_encoder.transformer.layers.0.attention.wq.scales"))
+        true
+    else if (c.pack) |meta|
+        meta.vision_codec == .fast8
+    else
+        false;
+
+    var vc = c;
+    var pk = vc.pack orelse @import("mistral5_config.zig").PackConfig{};
+    pk.vision_codec = if (is_fast8) .fast8 else .bf16;
+    vc.pack = pk;
+    var col: VisionSizeCollector = .{};
+    schema.describeVision(&vc, &col) catch return null;
+    return model_weights.WeightArena.plannedMappedBytes(col.sizes[0..col.len]);
 }
 
 const weight_bill = @import("mistral5_bill.zig");

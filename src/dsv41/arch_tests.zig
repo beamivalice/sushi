@@ -62,4 +62,5 @@ pub const host_tests = .{
     @import("dsv41_replay_test.zig"),
     @import("dsv41_chat.zig"),
     @import("dsv41_slab_layout.zig"),
+    @import("dsv41_dynamic_vision_test.zig"),
 };

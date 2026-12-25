@@ -63,6 +63,7 @@ pub const HostPolicySigs = struct {
     pub const modelStreamCacheBias = fn (*const ModelOpaque) f32;
     pub const loadCatalogResidentSplit = fn (std.mem.Allocator, *const CheckpointCatalog, *const ModelConfig, bool, bool, bool, bool) anyerror!?model_weights.ResidentSplit;
     pub const loadStreamedSplit = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig) anyerror!?model_weights.ResidentSplit;
+    pub const loadVisionAttachBytes = fn (*const CheckpointCatalog, *const ModelConfig, bool) ?u64;
 };
 
 pub const Sigs = struct {
@@ -125,6 +126,8 @@ pub const Sigs = struct {
 
     // Vision tower
     pub const visionTowerInit = fn (std.mem.Allocator, VisionConfig, *model_weights.Weights) anyerror!*TowerOpaque;
+    pub const visionTowerInitDynamic = fn (std.mem.Allocator, VisionConfig, *model_weights.Weights) anyerror!*TowerOpaque;
+    pub const visionTowerWarmDry = fn (std.mem.Allocator, VisionConfig, bool) anyerror!void;
     pub const visionTowerDeinit = fn (*TowerOpaque) void;
     pub const visionTowerEncode = fn (*TowerOpaque, Arr, u32, u32) anyerror!Arr;
 
@@ -139,6 +142,7 @@ pub const Sigs = struct {
 
     // Load
     pub const loadWeights = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool) anyerror!?model_weights.Weights;
+    pub const loadVisionWeights = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig) anyerror!model_weights.Weights;
     pub const loadResidentLoadBytes = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool, bool) anyerror!?u64;
     pub const loadFollowUntilWarmDone = fn (*Trunk) anyerror!void;
 
@@ -299,6 +303,12 @@ pub fn warmHeadRows() anyerror!void {
 pub fn visionTowerInit(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
     return call("visionTowerInit", .{ a, v, w });
 }
+pub fn visionTowerInitDynamic(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
+    return call("visionTowerInitDynamic", .{ a, v, w });
+}
+pub fn visionTowerWarmDry(a: std.mem.Allocator, v: VisionConfig, use_fast8: bool) anyerror!void {
+    return call("visionTowerWarmDry", .{ a, v, use_fast8 });
+}
 pub fn visionTowerDeinit(t: *TowerOpaque) void {
     call("visionTowerDeinit", .{t});
 }
@@ -416,6 +426,14 @@ pub const load = struct {
 
     pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) anyerror!?model_weights.Weights {
         return call("loadWeights", .{ io, allocator, model_dir, config, load_vision });
+    }
+
+    pub fn visionWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) anyerror!model_weights.Weights {
+        return call("loadVisionWeights", .{ io, allocator, model_dir, config });
+    }
+
+    pub fn visionAttachBytes(catalog: *const CheckpointCatalog, config: *const ModelConfig, vision_bf16: bool) ?u64 {
+        return callPolicy("loadVisionAttachBytes", .{ catalog, config, vision_bf16 });
     }
 
     pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) anyerror!?u64 {

@@ -409,6 +409,11 @@ const ModelRowSnapshot = union(enum) {
         caps: []const u8,
         efforts_part: []const u8,
         mods: []const u8,
+        vision_mode: []const u8,
+        vision_dynamic: bool,
+        vision_attached: bool,
+        vision_tower_bytes: u64,
+        vision_attach_bytes: u64,
         drafter_loaded: bool,
         drafter_path_json: []const u8,
         mtp_loaded: bool,
@@ -463,7 +468,18 @@ const ModelRowSnapshot = union(enum) {
                 try arena.dupe(u8, "null");
 
             const has_chat = chat_config.chat_template.len > 0;
-            const has_vision = entry.vision_encoder != null;
+            const has_vision = entry.vision_encoder != null or config.visionEnabled();
+            const vision_dynamic = has_vision and config.vision_dynamic;
+            const vision_mode: []const u8 = if (!has_vision) "off" else if (vision_dynamic) "dynamic" else "resident";
+            const vision_attached = if (vision_dynamic)
+                (if (entry.vision_encoder) |v| v.isAttached() else false)
+            else
+                entry.vision_encoder != null;
+            const vision_tower_bytes: u64 = if (has_vision and !vision_dynamic) config.expert_vision_tower_bytes else 0;
+            const vision_attach_bytes: u64 = if (vision_dynamic)
+                (if (entry.vision_encoder) |v| @max(config.vision_attach_bytes, v.attachBytes()) else config.vision_attach_bytes)
+            else
+                0;
             var caps = try readyCapsJson(arena, .{
                 .has_chat = has_chat,
                 .has_vision = has_vision,
@@ -521,6 +537,11 @@ const ModelRowSnapshot = union(enum) {
                 .caps = try caps.toOwnedSlice(arena),
                 .efforts_part = efforts_part,
                 .mods = try mods.toOwnedSlice(arena),
+                .vision_mode = vision_mode,
+                .vision_dynamic = vision_dynamic,
+                .vision_attached = vision_attached,
+                .vision_tower_bytes = vision_tower_bytes,
+                .vision_attach_bytes = vision_attach_bytes,
                 .drafter_loaded = drafter_loaded,
                 .drafter_path_json = drafter_path_json,
                 .mtp_loaded = mtp_loaded,
@@ -600,6 +621,18 @@ fn renderModelSnapshot(
             // Only a row that has not loaded its MTP head asks the disk whether the pack ships one.
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
+            var vision_buf: [192]u8 = undefined;
+            const mods_and_vision = try std.fmt.allocPrint(allocator, "{s},\"vision\":{s}", .{
+                s.mods,
+                std.fmt.bufPrint(&vision_buf, "{{\"mode\":\"{s}\",\"dynamic\":{s},\"attached\":{s},\"tower_bytes\":{d},\"attach_bytes\":{d}}}", .{
+                    s.vision_mode,
+                    if (s.vision_dynamic) "true" else "false",
+                    if (s.vision_attached) "true" else "false",
+                    s.vision_tower_bytes,
+                    s.vision_attach_bytes,
+                }) catch "{}",
+            });
+            defer allocator.free(mods_and_vision);
             return std.fmt.allocPrint(allocator,
                 \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
             , .{
@@ -614,7 +647,7 @@ fn renderModelSnapshot(
                 if (s.batched_decode) "true" else "false",
                 s.caps,
                 s.efforts_part,
-                s.mods,
+                mods_and_vision,
                 json_text.Str{ .s = s.model_type },
                 s.engine,
                 s.vocab_size,
@@ -1583,8 +1616,17 @@ const PropsSettings = struct {
     prefix_cache_disk_written_bytes: u64 = 0,
     prefix_cache_volume_json: []const u8 = "",
     prefix_cache_ram_enabled: bool = true,
-    /// The byte figures are a streamed load's (0 resident or off).
-    vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0 } = .{},
+    /// Vision tower status and byte figures (`streamed_*` kept for backward compatibility).
+    vision: struct {
+        loaded: bool = false,
+        source: []const u8 = "default",
+        mode: ?[]const u8 = null,
+        dynamic: bool = false,
+        attached: bool = false,
+        tower_bytes: u64 = 0,
+        attach_bytes: u64 = 0,
+        encode_bytes: u64 = 0,
+    } = .{},
     memory_budget_tenths: u32 = 0,
     weight_budget_tenths: u32 = 0,
     loop: LoopProps = .{},
@@ -1620,11 +1662,24 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
         .prefix_cache_disk_used_bytes = disk.used,
         .prefix_cache_disk_entries = disk.entries,
         .prefix_cache_disk_written_bytes = disk.written,
-        .vision = .{
-            .loaded = lm.vision_encoder != null,
-            .source = model_load.visionChoiceFor(config, config.expert_streaming).sourceName(),
-            .tower_bytes = config.expert_vision_tower_bytes,
-            .encode_bytes = config.expert_vision_encode_bytes,
+        .vision = blk: {
+            const loaded = lm.vision_encoder != null;
+            const dyn = loaded and config.vision_dynamic;
+            const mode_choice = model_load.visionModeFor(config, config.expert_streaming);
+            const attach_b: u64 = if (dyn)
+                (if (lm.vision_encoder) |v| @max(config.vision_attach_bytes, v.attachBytes()) else config.vision_attach_bytes)
+            else
+                0;
+            break :blk .{
+                .loaded = loaded,
+                .source = mode_choice.sourceName(),
+                .mode = if (!loaded) "off" else if (dyn) "dynamic" else "resident",
+                .dynamic = dyn,
+                .attached = if (dyn) (if (lm.vision_encoder) |v| v.isAttached() else false) else loaded,
+                .tower_bytes = if (loaded and !dyn) config.expert_vision_tower_bytes else 0,
+                .attach_bytes = attach_b,
+                .encode_bytes = config.expert_vision_encode_bytes,
+            };
         },
         .memory_budget_tenths = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths,
         .weight_budget_tenths = if (config.expert_weight_budget_tenths > 0) config.expert_weight_budget_tenths else config.overrides.weight_budget_tenths,
@@ -1652,7 +1707,21 @@ fn js(s: []const u8) json_text.Str {
 
 /// The /props "settings" object: leading-comma fragment spliced before the props root close.
 pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
-    const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d}}}", .{ st.vision.loaded, json_text.Str{ .s = st.vision.source }, st.vision.tower_bytes, st.vision.encode_bytes });
+    const v_mode = st.vision.mode orelse if (!st.vision.loaded) "off" else if (st.vision.dynamic) "dynamic" else "resident";
+    const v_tower_bytes: u64 = if (!st.vision.loaded or st.vision.dynamic) 0 else st.vision.tower_bytes;
+    const v_attach_bytes: u64 = if (st.vision.dynamic) st.vision.attach_bytes else 0;
+    const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"mode\":\"{s}\",\"dynamic\":{},\"attached\":{},\"tower_bytes\":{d},\"attach_bytes\":{d},\"encode_bytes\":{d},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d}}}", .{
+        st.vision.loaded,
+        json_text.Str{ .s = st.vision.source },
+        v_mode,
+        st.vision.dynamic,
+        st.vision.attached,
+        v_tower_bytes,
+        v_attach_bytes,
+        st.vision.encode_bytes,
+        v_tower_bytes,
+        st.vision.encode_bytes,
+    });
     defer allocator.free(vision);
     const loop_json = try loopPropsJson(allocator, st.loop);
     defer allocator.free(loop_json);
@@ -2011,6 +2080,50 @@ test "settingsPropsJson: /props names the vision choice and a streamed tower's b
     try testing.expectEqualStrings("--vision", vision.get("source").?.string);
     try testing.expectEqual(@as(i64, 493_389_824), vision.get("streamed_tower_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5_000_000_000), vision.get("streamed_encode_bytes").?.integer);
+    try testing.expectEqualStrings("resident", vision.get("mode").?.string);
+    try testing.expect(!vision.get("dynamic").?.bool);
+    try testing.expectEqual(@as(i64, 493_389_824), vision.get("tower_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 0), vision.get("attach_bytes").?.integer);
+
+    // Dynamic vision mode emits loaded=true, mode="dynamic", tower_bytes=0, streamed_tower_bytes=0, and attach_bytes.
+    const dyn_frag = try settingsPropsJson(testing.allocator, .{
+        .engine = "sushi-cooler",
+        .kv_quant = "8",
+        .prefill_chunk = 2048,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = 0,
+        .drafter = "none",
+        .max_concurrent = 1,
+        .prefix_cache_mem_bytes = 0,
+        .prefix_cache_disk_bytes = 0,
+        .vision = .{
+            .loaded = true,
+            .source = "--vision-dynamic",
+            .mode = "dynamic",
+            .dynamic = true,
+            .attached = false,
+            .tower_bytes = 493_389_824,
+            .attach_bytes = 600_000_000,
+            .encode_bytes = 2_000_000_000,
+        },
+    });
+    defer testing.allocator.free(dyn_frag);
+    const dyn_body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", dyn_frag);
+    defer testing.allocator.free(dyn_body);
+    var dyn_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, dyn_body, .{});
+    defer dyn_parsed.deinit();
+    const dyn_v = dyn_parsed.value.object.get("settings").?.object.get("vision").?.object;
+    try testing.expect(dyn_v.get("loaded").?.bool);
+    try testing.expectEqualStrings("dynamic", dyn_v.get("mode").?.string);
+    try testing.expect(dyn_v.get("dynamic").?.bool);
+    try testing.expect(!dyn_v.get("attached").?.bool);
+    try testing.expectEqual(@as(i64, 0), dyn_v.get("tower_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 0), dyn_v.get("streamed_tower_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 600_000_000), dyn_v.get("attach_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 2_000_000_000), dyn_v.get("encode_bytes").?.integer);
 }
 
 test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls when it is unavailable" {

@@ -2,18 +2,71 @@
 //! Images only, no M-RoPE. The rows are spliced inside the model's own pass.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
 const chat = @import("../text_chat.zig").chat;
 const log = @import("../log.zig");
+const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const arch_media = @import("../arch/media.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_source = @import("dsv41_source.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 
 pub const mode = .dsv41;
-pub const Tower = dsv41_vision.Dsv41Vision;
+
+/// Type-erased media tower wrapper for DeepSeek-V4.1: owns `Dsv41Vision` and, for dynamically
+/// attached towers, the backing unpinned `model_weights.Weights` so `deinit` frees both inside `dsv41.o`.
+pub const MediaTower = struct {
+    inner: dsv41_vision.Dsv41Vision,
+    owned_weights: ?model_weights.Weights = null,
+
+    pub fn deinit(self: *MediaTower) void {
+        self.inner.deinit();
+        if (self.owned_weights) |*w| {
+            w.deinit();
+            self.owned_weights = null;
+        }
+    }
+
+    pub fn ownStream(self: *const MediaTower) ?mlx.mlx_stream {
+        return self.inner.ownStream();
+    }
+
+    pub fn writesMedia(self: *const MediaTower) bool {
+        return self.inner.writesMedia();
+    }
+
+    pub fn makeMedia(self: *MediaTower, rows: usize) !mlx.mlx_array {
+        return self.inner.makeMedia(rows);
+    }
+
+    pub fn encodeInto(self: *MediaTower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        return self.inner.encodeInto(xfm, media, row0, pixels, grid_h, grid_w);
+    }
+
+    pub fn forward(self: *MediaTower, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
+        return self.inner.forward(patches, grid_h, grid_w);
+    }
+};
+
+pub const Tower = MediaTower;
 pub const scratchBytes = dsv41_vision.encodeScratchBytes;
+
+/// Zero-I/O check against the open `CheckpointCatalog` for whether the pack ships DSv4.1 vision weights.
+pub fn hasVisionWeights(catalog: *const catalog_mod.CheckpointCatalog, _: *const model.ModelConfig) bool {
+    return dsv41_source.hasVisionWeightsFromCatalog(catalog);
+}
+
+/// Zero-I/O peak attach bytes `B_attach` (`~595 MB` affine-8 including transient `aligner.w1` or
+/// `~970 MB` `--vision-bf16`), `0` on TP follower ranks (`tp_vision_rank0_only = true`), or `null`
+/// if vision weights are absent from `catalog`.
+pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig, vision_bf16: bool) ?u64 {
+    if (!dsv41_source.hasVisionWeightsFromCatalog(catalog)) return null;
+    if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return 0;
+    return dsv41_source.visionAttachBytesFromCatalog(catalog, vision_bf16);
+}
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
     const c = dsv41_config.ofPtr(config) orelse return null;
@@ -40,7 +93,16 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
 }
 
 pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
-    return Tower.init(allocator, config, weights);
+    return .{ .inner = try dsv41_vision.Dsv41Vision.init(allocator, config, weights) };
+}
+
+pub fn attachTower(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
+    const res = try dsv41_vision.Dsv41Vision.attachDynamic(io, allocator, model_dir, config);
+    return .{ .inner = res.tower, .owned_weights = res.owned_weights };
+}
+
+pub fn initDryTowerForPlan(allocator: std.mem.Allocator, config: model.ModelConfig) !Tower {
+    return .{ .inner = try dsv41_vision.Dsv41Vision.initDryForPlan(allocator, config) };
 }
 
 fn processor(vp: chat.VisionPreproc) dsv41_vision.Processor {

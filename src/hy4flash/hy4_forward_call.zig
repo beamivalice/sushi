@@ -152,6 +152,8 @@ pub const Sigs = struct {
     pub const visionTowerEncodeHost = fn (*const types.VisionTower, *Ops, []const u8, u32, u32) anyerror!Arr;
     pub const visionTowerCodecTag = fn (*const types.VisionTower) []const u8;
     pub const visionTowerWarmEngine = fn (*const types.VisionTower) anyerror!void;
+    pub const visionTowerWarmEngineDynamic = fn (*const types.VisionTower) anyerror!void;
+    pub const visionTowerWarmEngineDry = fn (*const types.VisionTower) anyerror!void;
 
     // hy4_weights
     pub const weightsGetByName = fn (*const model_weights.Weights, []const u8) anyerror!Arr;

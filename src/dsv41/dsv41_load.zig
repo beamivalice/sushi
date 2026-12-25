@@ -9,14 +9,42 @@ const dsv41_config = @import("dsv41_config.zig");
 const trunk = @import("../trunk.zig");
 const ModelConfig = model.ModelConfig;
 
-/// The resident trunk, and the vision tower when asked for; the routed experts stream.
+/// Resolves the resident trunk/vision parts for `config` and `load_vision`.
+/// Under TP2 (`tp_vision_rank0_only = true`), follower ranks (`rank > 0`) never load the vision tower
+/// (`vision_tower = false`) but STILL keep per-layer `bias_vl` (`vision_bias = config.clusterVisionEnabled()`)
+/// so `hasVisionRows` / `follower_media` / `warmOwnImages` match rank 0 across both resident and dynamic modes.
+pub fn partsFor(config: *const ModelConfig, load_vision: bool) !source.Parts {
+    const tp_plan = try config.tpSlicePlan();
+    const is_tp_follower = if (tp_plan) |pl| pl.rank > 0 else false;
+    const want_bias = if (is_tp_follower)
+        config.clusterVisionEnabled()
+    else
+        config.has_vision and (load_vision or config.visionEnabled());
+    const load_tower = load_vision and config.has_vision and !config.vision_dynamic and !is_tp_follower;
+    return .{
+        .dspark = dsv41_config.drafterOn(config),
+        .vision_tower = load_tower,
+        .vision_bias = want_bias,
+    };
+}
+
+/// The resident trunk, per-layer `bias_vl` (whenever vision is enabled on any TP rank), and the vision tower
+/// (on TP rank 0 / TP1 when resident); routed experts stream and dynamic towers attach on demand.
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
     const stq = dsv41_config.ofPtr(config).?.expert_dec != null;
     if (config.expert_layout != (if (stq) expert_quant.Layout.trellis_k4 else .mxfp4_w123)) {
         log.err("deepseek_v41: model.safetensors.index.json does not list every routed expert (layout {s}); the download is incomplete\n", .{@tagName(config.expert_layout)});
         return error.ExpertLayoutUnsupported;
     }
-    return try source.loadResidentSliced(io, allocator, model_dir, .{ .dspark = dsv41_config.drafterOn(config), .vision = load_vision and config.has_vision }, try config.tpSlicePlan());
+    const tp_plan = try config.tpSlicePlan();
+    const parts = try partsFor(config, load_vision);
+    return try source.loadResidentSliced(
+        io,
+        allocator,
+        model_dir,
+        parts,
+        tp_plan,
+    );
 }
 
 /// Whether the pack ships the DSpark stages its drafter runs on.

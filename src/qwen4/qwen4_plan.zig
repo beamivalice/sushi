@@ -1791,8 +1791,8 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
         }
     }
 
-    // 5. Vision image splice + M-RoPE prefill/decode/verify/MTP paths when the pack carries a vision tower.
-    if ((cfg.qwen_vision or cfg.keeps_tower) and cfg.image_token_id != 0 and cfg.image_token_id < cfg.vocab_size) {
+    // 5. Vision image splice + M-RoPE prefill/decode/verify/MTP paths when vision is enabled (resident or dynamic).
+    if (cfg.qwen_vision and cfg.visionEnabled() and cfg.image_token_id != 0 and cfg.image_token_id < cfg.vocab_size) {
         const use_mrope = cfg.mrope_section[0] != 0;
         const img_narrow: usize = @min(wide_chunk, @as(usize, 8));
         if (img_narrow > 4) {
@@ -2717,7 +2717,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         }
     }
     const use_mrope = cfg.mrope_section[0] != 0;
-    const probe_img = cfg.qwen_vision and cfg.image_token_id != 0 and r_use > 4;
+    const probe_img = cfg.qwen_vision and cfg.visionEnabled() and cfg.image_token_id != 0 and r_use > 4;
     {
         const qsa_select = qwen4_forward;
         const qsa_fused = cfg.indexer_budget > 0 and
@@ -3018,7 +3018,7 @@ pub fn envelopeKeyForOffload(
         .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else null,
         .max_concurrent = cfg.max_concurrent,
         .sched_batches = @import("qwen4_sched.zig").batches(cfg) and !loop_active,
-        .has_vision = cfg.qwen_vision,
+        .has_vision = cfg.qwen_vision and cfg.visionEnabled(),
         .has_mrope = cfg.mrope_section[0] != 0,
         .encode = if (tower) |t| .{
             .quantized = t.merger_fc1_q != null,

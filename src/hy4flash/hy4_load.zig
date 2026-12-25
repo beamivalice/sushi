@@ -106,6 +106,341 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
     return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weights(io, allocator, model_dir, config, load_vision);
 }
 
+pub const canonical_vision_weight = "vit.embeddings.patch_embedding.weight";
+
+fn isVisionPrefix(key: []const u8, _: void) bool {
+    return std.mem.startsWith(u8, key, "vit.");
+}
+
+/// Zero-I/O check against the open `CheckpointCatalog` for whether the pack ships Hy4.1 vision weights.
+pub fn hasVisionWeights(catalog: *const CheckpointCatalog, config: *const ModelConfig) bool {
+    const c = @import("hy4_config.zig").ofPtr(config) orelse return false;
+    if (c.vision == null) return false;
+    return catalog.get(canonical_vision_weight) != null;
+}
+
+/// Zero-I/O exact peak attach bytes `B_attach` for Hy4.1 dynamic vision mode (`~530 MB` FAST8 or `~933 MB` BF16
+/// summed directly from the pack's `vit.*` catalog entries), or `null` when vision weights are absent.
+pub fn visionAttachBytes(catalog: *const CheckpointCatalog, config: *const ModelConfig, _: bool) ?u64 {
+    const c = @import("hy4_config.zig").ofPtr(config) orelse return null;
+    if (c.vision == null) return null;
+    if (!hasVisionWeights(catalog, config)) return null;
+    var total: u64 = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
+            if (!std.mem.startsWith(u8, entry.name, "vit.")) continue;
+            const role = census.roleOf(c, entry.name) catch continue;
+            if (role.role == .vision) total +|= entry.nbytes;
+        }
+    }
+    return if (total > 0) total else null;
+}
+
+/// Returns the thread-local active `CheckpointCatalog` for `config` (zero disk I/O), or null when none is open.
+pub fn activeCatalogFor(config: *const ModelConfig) ?*const CheckpointCatalog {
+    if (config.expert_source_dir) |dir| {
+        if (CheckpointCatalog.currentFor(dir)) |cat| return cat;
+    }
+    if (catalog_mod.active_catalog_tls.get().*) |raw| {
+        return @ptrCast(@alignCast(raw));
+    }
+    return null;
+}
+
+/// Loads ONLY Hy4.1 vision tower & merger (`vit.*`) tensors from `catalog` into unpinned
+/// `WeightArena.allocateRegionsUnpinned()` slabs (and unpinned dedicated regions for large tensors),
+/// with zero `mlock(2)` calls and zero `scheduleAsyncPin()`, so `deinit_tower` returns 100% of pages immediately.
+pub fn loadVisionWeightsUnpinnedFromCatalog(
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+) !model_weights.Weights {
+    const c = @import("hy4_config.zig").ofPtr(config) orelse return error.MissingVisionWeights;
+    if (c.vision == null) return error.MissingVisionWeights;
+    if (!hasVisionWeights(catalog, config)) return error.MissingVisionWeights;
+
+    const expert_io = @import("../expert_io_types.zig");
+    const mlx = @import("../tensor.zig");
+    const load_clock = @import("../load_clock.zig");
+
+    var w = model_weights.Weights.init(allocator);
+    errdefer w.deinit();
+
+    const Pending = struct {
+        fd_idx: u32,
+        entry: catalog_mod.TensorEntry,
+        slot: ?model_weights.WeightArena.Slot = null,
+        region: ?*model_weights.MappedRegion = null,
+        host: ?[]u8 = null,
+    };
+
+    var open_fds: std.ArrayList(std.c.fd_t) = .empty;
+    defer {
+        for (open_fds.items) |fd| _ = std.c.close(fd);
+        open_fds.deinit(allocator);
+    }
+    var pending: std.ArrayList(Pending) = .empty;
+    defer {
+        for (pending.items) |*p| {
+            if (p.region) |r| model_weights.destroyRegion(r);
+            if (p.host) |h| allocator.free(h);
+        }
+        pending.deinit(allocator);
+    }
+
+    var unknown: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        const tensors = catalog.shardTensors(@intCast(si));
+        var fd_idx: ?u32 = null;
+        for (tensors) |*orig_entry| {
+            if (catalog.get(orig_entry.name) != orig_entry) continue;
+            if (!std.mem.startsWith(u8, orig_entry.name, "vit.")) continue;
+            const role = census.roleOf(c, orig_entry.name) catch {
+                log.err("hy_v4_flash: the pack holds {s}, a tensor the release does not ship\n", .{orig_entry.name});
+                unknown += 1;
+                continue;
+            };
+            if (role.role != .vision) continue;
+            if (fd_idx == null) {
+                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
+                defer allocator.free(path);
+                const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+                errdefer _ = std.c.close(fd);
+                const next_idx: u32 = @intCast(open_fds.items.len);
+                try open_fds.append(allocator, fd);
+                fd_idx = next_idx;
+            }
+            try pending.append(allocator, .{ .fd_idx = fd_idx.?, .entry = orig_entry.* });
+        }
+    }
+    if (unknown > 0) return error.Hy4TensorUnknown;
+    if (pending.items.len == 0) return error.MissingVisionWeights;
+
+    std.mem.sortUnstable(Pending, pending.items, {}, struct {
+        fn lt(_: void, a: Pending, b: Pending) bool {
+            if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
+            if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
+            return std.mem.lessThan(u8, a.entry.name, b.entry.name);
+        }
+    }.lt);
+
+    // Dynamic attach runs after model load (when `mlx.engine.ownWeights()` is false and D97 has closed
+    // Cooler's buffer pool with `.refuse`): always pack all non-empty tensors into unpinned `WeightArena`
+    // slabs (or dedicated unpinned regions) so zero tensors fall through to pool-allocated `wrapSmallHostBytes`.
+    const own = true;
+    const floor = model_weights.importFloor(own);
+    var arena = model_weights.WeightArena.init(allocator);
+    defer arena.deinit();
+
+    var total_bytes: u64 = 0;
+    for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        if (nbytes == 0 or nbytes < floor) {
+            p.host = try allocator.alloc(u8, @max(nbytes, 1));
+        } else if (own and model_weights.WeightArena.packsSize(nbytes)) {
+            p.slot = try arena.reserve(nbytes);
+        } else {
+            p.region = try model_weights.ownedRegionUnpinned(nbytes);
+        }
+        total_bytes += nbytes;
+    }
+
+    try arena.allocateRegionsUnpinned();
+
+    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+    defer reads.deinit(allocator);
+    try reads.ensureTotalCapacity(allocator, pending.items.len);
+    for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        if (nbytes == 0) continue;
+        const dst: []u8 = if (p.slot) |slot|
+            arena.sliceBytes(slot, nbytes)
+        else if (p.region) |region|
+            region.ptr[0..nbytes]
+        else
+            p.host.?[0..nbytes];
+        try reads.append(allocator, .{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = dst });
+    }
+
+    const read_t0 = load_clock.now();
+    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+    defer io_pool.deinit();
+    try io_pool.readBatch(reads.items);
+    load_clock.readDone(read_t0, total_bytes);
+
+    try arena.commitToEngine();
+
+    for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+        const shape = p.entry.shapeCInt(&shape_buf);
+        const read = if (p.slot) |slot|
+            try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
+        else if (p.region) |region| blk: {
+            p.region = null;
+            break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
+        } else blk: {
+            const host = p.host.?;
+            break :blk try model_weights.wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
+        };
+        const value = read.array;
+        var value_owned = true;
+        defer if (value_owned) {
+            _ = mlx.mlx_array_free(value);
+        };
+        if (read.bytes.len >= model.shared().import_min_bytes and read.mapped == null) {
+            log.err("[hy4-mem] {s}: MLX refused the no-copy import of its {d} bytes\n", .{ p.entry.name, read.bytes.len });
+            return error.OwnedImportCopied;
+        }
+        const owned = try allocator.dupe(u8, p.entry.name);
+        var key_owned = true;
+        defer if (key_owned) allocator.free(owned);
+        const gop = try w.map.getOrPut(owned);
+        if (gop.found_existing) return error.DuplicateTensor;
+        gop.value_ptr.* = value;
+        value_owned = false;
+        key_owned = false;
+    }
+
+    log.info("[hy4-vision] attached {d} unpinned vision tensors ({d} MB) from {d} shards\n", .{ w.count(), total_bytes >> 20, open_fds.items.len });
+    return w;
+}
+
+/// Loads ONLY Hy4.1 `vit.*` vision shards from `model_dir` into unpinned `WeightArena` slabs.
+/// Uses the active `CheckpointCatalog` if open, otherwise opens only the vision shard(s) via `openSelected`.
+pub fn loadVisionWeightsUnpinned(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    config: *const ModelConfig,
+) !model_weights.Weights {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadVisionWeightsUnpinnedFromCatalog(allocator, cat, config);
+    }
+    var cat = try CheckpointCatalog.openSelected(allocator, io, model_dir, {}, isVisionPrefix);
+    defer cat.deinit();
+    return loadVisionWeightsUnpinnedFromCatalog(allocator, &cat, config);
+}
+
+fn putDryVisionTensor(
+    allocator: std.mem.Allocator,
+    w: *model_weights.Weights,
+    catalog: ?*const CheckpointCatalog,
+    name: []const u8,
+    default_shape: []const c_int,
+    default_dtype: @import("../tensor/api.zig").Dtype,
+) !struct { dtype: @import("../tensor/api.zig").Dtype, dims: [catalog_mod.MAX_DIMS]c_int, ndim: usize } {
+    const mlx = @import("../tensor.zig");
+    var shape_buf: [catalog_mod.MAX_DIMS]c_int = @splat(0);
+    var dtype = default_dtype;
+    var ndim: usize = default_shape.len;
+    @memcpy(shape_buf[0..ndim], default_shape);
+    if (catalog) |cat| {
+        if (cat.get(name)) |entry| {
+            dtype = entry.dtype;
+            const sh = entry.shapeCInt(&shape_buf);
+            ndim = sh.len;
+        }
+    }
+    var arr = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(arr);
+    try mlx.check(mlx.engine.freshArray(&arr, shape_buf[0..ndim], dtype));
+    const owned = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned);
+    const gop = try w.map.getOrPut(owned);
+    if (gop.found_existing) return error.DuplicateTensor;
+    gop.value_ptr.* = arr;
+    return .{ .dtype = dtype, .dims = shape_buf, .ndim = ndim };
+}
+
+/// Synthesizes zero-byte Cooler `.dry` phantom vision weights matching `catalog`'s exact FAST8 vs BF16
+/// shapes and dtypes (with canonical BF16 fallback if no catalog is open). Zero SSD I/O and zero GPU RAM.
+pub fn initDryVisionWeights(
+    allocator: std.mem.Allocator,
+    config: *const ModelConfig,
+    catalog: ?*const CheckpointCatalog,
+) !model_weights.Weights {
+    const c = @import("hy4_config.zig").ofPtr(config) orelse return error.MissingVisionWeights;
+    const v = c.vision orelse return error.MissingVisionWeights;
+    if (catalog) |cat| {
+        if (!hasVisionWeights(cat, config)) return error.MissingVisionWeights;
+    }
+
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const ledger = @import("hy4_ledger.zig");
+
+    var w = model_weights.Weights.init(allocator);
+    errdefer w.deinit();
+
+    var rec = plan.Recorder.begin(allocator);
+    defer rec.deinit();
+    var driver: plan.Driver = .{ .gpa = allocator };
+    defer driver.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+
+    const d: c_int = @intCast(v.hidden);
+    const inter: c_int = @intCast(v.inter);
+    const patch: c_int = @intCast(v.patch);
+    const dm: c_int = @intCast(@as(u64, v.hidden) * v.merge * v.merge);
+    const out_h: c_int = @intCast(v.out_hidden);
+    const pos_rows: c_int = @intCast(ledger.default_vision_pos_rows);
+
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.embeddings.patch_embedding.weight", &.{ d, 3, patch, patch }, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.embeddings.patch_embedding.bias", &.{d}, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.embeddings.position_embedding.weight", &.{ pos_rows, d }, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.perceive.norm.weight", &.{d}, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.perceive.proj.0.weight", &.{ dm, dm }, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.perceive.proj.0.bias", &.{dm}, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.perceive.proj.2.weight", &.{ out_h, dm }, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.perceive.proj.2.bias", &.{out_h}, .bfloat16);
+    _ = try putDryVisionTensor(allocator, &w, catalog, "vit.perceive.image_newline", &.{out_h}, .bfloat16);
+
+    const ProjSpec = struct { stem: []const u8, out_dim: c_int, in_dim: c_int };
+    const projs = [_]ProjSpec{
+        .{ .stem = "self_attn.q_proj", .out_dim = d, .in_dim = d },
+        .{ .stem = "self_attn.k_proj", .out_dim = d, .in_dim = d },
+        .{ .stem = "self_attn.v_proj", .out_dim = d, .in_dim = d },
+        .{ .stem = "self_attn.o_proj", .out_dim = d, .in_dim = d },
+        .{ .stem = "mlp.dense_h_to_4h", .out_dim = inter, .in_dim = d },
+        .{ .stem = "mlp.dense_4h_to_h", .out_dim = d, .in_dim = inter },
+    };
+
+    var name_buf: [160]u8 = undefined;
+    for (0..v.layers) |i| {
+        const ln_names = [_][]const u8{
+            "input_layernorm.weight",
+            "input_layernorm.bias",
+            "post_attention_layernorm.weight",
+            "post_attention_layernorm.bias",
+        };
+        for (ln_names) |ln| {
+            const k = try std.fmt.bufPrint(&name_buf, "vit.layers.{d}.{s}", .{ i, ln });
+            _ = try putDryVisionTensor(allocator, &w, catalog, k, &.{d}, .bfloat16);
+        }
+        for (projs) |pr| {
+            const wk = try std.fmt.bufPrint(&name_buf, "vit.layers.{d}.{s}.weight", .{ i, pr.stem });
+            const info = try putDryVisionTensor(allocator, &w, catalog, wk, &.{ pr.out_dim, pr.in_dim }, .bfloat16);
+            if (info.dtype == .int8) {
+                const groups: c_int = if (info.ndim >= 2 and info.dims[1] > 0) @divTrunc(info.dims[1], 128) else @divTrunc(pr.in_dim + 127, 128);
+                const rows: c_int = if (info.ndim >= 1 and info.dims[0] > 0) info.dims[0] else pr.out_dim;
+                const sk = try std.fmt.bufPrint(&name_buf, "vit.layers.{d}.{s}.scales", .{ i, pr.stem });
+                _ = try putDryVisionTensor(allocator, &w, catalog, sk, &.{ groups, rows }, .float16);
+            }
+            const bk = try std.fmt.bufPrint(&name_buf, "vit.layers.{d}.{s}.bias", .{ i, pr.stem });
+            _ = try putDryVisionTensor(allocator, &w, catalog, bk, &.{pr.out_dim}, .bfloat16);
+        }
+    }
+
+    return w;
+}
+
 /// DIAGNOSTIC (`SUSHI_HY4_DFLY_PROBE=<tokens>[,<every>]`, `SUSHI_HY4_DFLY_PROBE_TEXT=<abs path>`, read once at load):
 /// DFly2.1's teacher-forced acceptance on a load that keeps its drafter (`hy4_dfly.probe`), logged as `[dfly-probe]`.
 pub fn warmUbench(allocator: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, tok: *@import("../text/tokenizer_types.zig").TokenizerOpaque) void {

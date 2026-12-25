@@ -83,7 +83,7 @@ pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
     if (A == B) return true;
     const ta = @typeInfo(A);
     const tb = @typeInfo(B);
-    if (@intFromEnum(ta) != @intFromEnum(tb)) return false;
+    if (@backingInt(ta) != @backingInt(tb)) return false;
     if (ta == .@"fn") {
         const af = ta.@"fn";
         const bf = tb.@"fn";
@@ -497,22 +497,67 @@ pub fn freeVisionArray(ve: mlx.mlx_array) void {
     _ = mlx.mlx_array_free(ve);
 }
 
-/// Resident image tower of a served model (layout comptime-checked against `vision.VisionEncoder`).
+/// Opaque heap-allocated dynamic vision attach state owned inside `media.o` (`vision.VisionEncoder.Dynamic`).
+pub const DynamicVisionOpaque = opaque {};
+
+/// Resident or dynamic image tower of a served model (layout comptime-checked against `vision.VisionEncoder`).
 pub const VisionEncoder = struct {
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
     tower: ?arch_media.Tower = null,
     emb_cache: vision_emb_cache.VisionEmbCache = .{},
+    dynamic: ?*DynamicVisionOpaque = null,
 
     pub fn init(allocator: std.mem.Allocator, config: model_mod.ModelConfig, weights: *model_weights.Weights) anyerror!VisionEncoder {
         if (comptime split.call_media_extern) return media_call.visionEncoderInit(allocator, config, weights);
         return bitReinterpret(VisionEncoder, try localMedia().vision.VisionEncoder.init(allocator, config, weights));
     }
 
+    pub fn initDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model_mod.ModelConfig, attach_bytes: u64) anyerror!VisionEncoder {
+        if (comptime split.call_media_extern) return media_call.visionInitDynamic(io, allocator, model_dir, config, attach_bytes);
+        return bitReinterpret(VisionEncoder, try localMedia().vision.VisionEncoder.initDynamic(io, allocator, model_dir, config, attach_bytes));
+    }
+
     pub fn deinit(self: *VisionEncoder) void {
         if (comptime split.call_media_extern) return media_call.visionEncoderDeinit(self);
         const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
         impl.deinit();
+    }
+
+    pub fn attach(self: *VisionEncoder) anyerror!void {
+        if (comptime split.call_media_extern) return media_call.visionAttach(self);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.attachTower();
+    }
+
+    pub fn detach(self: *VisionEncoder) void {
+        if (comptime split.call_media_extern) return media_call.visionDetach(self);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.detachTower();
+    }
+
+    pub fn isDynamic(self: *const VisionEncoder) bool {
+        if (comptime split.call_media_extern) return media_call.visionIsDynamic(self);
+        const impl: *const localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.isDynamic();
+    }
+
+    pub fn isAttached(self: *const VisionEncoder) bool {
+        if (comptime split.call_media_extern) return media_call.visionIsAttached(self);
+        const impl: *const localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.isAttached();
+    }
+
+    pub fn attachBytes(self: *const VisionEncoder) u64 {
+        if (comptime split.call_media_extern) return media_call.visionAttachBytes(self);
+        const impl: *const localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.attachBytes();
+    }
+
+    pub fn setStaticLedger(self: *VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+        if (comptime split.call_media_extern) return media_call.visionSetStaticLedger(self, ledger_ptr);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.setStaticLedger(ledger_ptr);
     }
 
     pub fn forwardPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {

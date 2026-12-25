@@ -294,7 +294,10 @@ pub fn sealFloorBytesImpl(
     terms: ledger.RequestTerms,
     served_ctx: u32,
 ) u64 {
-    const vision_headroom: u64 = if (config.keeps_tower) arch_media.largestImageEncodeBytes(config) else 0;
+    const vision_headroom: u64 = if (config.visionEnabled())
+        arch_media.largestImageEncodeBytes(config) +| config.vision_attach_bytes
+    else
+        0;
     return @min(budget, model_bill_bytes +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(served_ctx) +| vision_headroom);
 }
 
@@ -347,6 +350,7 @@ pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u3
         for (d.blocks) |b| rows += b.rows;
         r.encode = arch_media.mediaBill(config, in.worst, 0, rows) orelse 0;
         r.media = in.input_bytes;
+        if (config.vision_dynamic) r.vision_attach = config.vision_attach_bytes;
     }
     return r;
 }
@@ -377,8 +381,8 @@ pub fn checkImpl(config: *const ModelConfig, prompt_len: usize, max_tokens: u32,
     const s = l.snapshot();
     if (ledger.decide(s, r.total()) != .refuse) return .proceed;
     const room = s.roomAfter(.running);
-    // The reach that fits is what the room leaves past the encode's rows and the pixels.
-    const maximum = ledger.contextFor(room -| r.encode -| r.media -| r.projection, l.terms.?, bills_ledger.ledgerWindow(config));
+    // The reach that fits is what the room leaves past the encode's rows, pixels, and transient dynamic attach.
+    const maximum = ledger.contextFor(room -| r.encode -| r.media -| r.projection -| r.vision_attach, l.terms.?, bills_ledger.ledgerWindow(config));
     const prompt: u64 = prompt_len;
     log.warn("  prompt {d} tokens needs {d} MB, {d} MB is free once the running request ends and the parked state is released - rejecting\n", .{ prompt_len, r.total() / mb, room / mb });
     return .{ .refused = .{
@@ -432,8 +436,10 @@ pub fn holdBillProtectingImpl(
 ) ?services_mod.MemoryBill {
     const l = config.static_ledger orelse return null;
     const r = reservation(config, prompt_len, max_tokens, media);
+    const snap = l.snapshot();
+    const need = r.additionalNeed(snap);
     const protected = if (model) |m| protectedParkedBytes(m, protect_ids) else 0;
-    return .{ .needed = r.total(), .available = l.snapshot().roomAfter(.parked) -| protected, .held = r.total() };
+    return .{ .needed = need, .available = snap.roomAfter(.parked) -| protected, .held = need };
 }
 
 pub const too_big = "This request does not fit in this model's memory budget; nothing ran.\nTo serve it:\n- Lower max_tokens, shorten the prompt or send fewer or smaller images.";
@@ -486,7 +492,7 @@ fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void 
 /// once running ends refuses with `must_wait` instead of `too_big`.
 pub fn postReleaseRefusal(after: ledger.Snapshot, need: u64) ?[]const u8 {
     if (after.committed +| need <= after.budget) return null;
-    if (after.of(.state) > 0 and (after.committed -| after.freeable(.running)) +| need <= after.budget) return must_wait;
+    if ((after.of(.state) > 0 or after.of(.vision_attach) > 0) and (after.committed -| after.freeable(.running)) +| need <= after.budget) return must_wait;
     return too_big;
 }
 
@@ -597,8 +603,9 @@ pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoe
     // The parked line as held now: a release is sized from it, so one that lags would leave the request short.
     syncParked(slot.model);
     const s = l.snapshot();
-    const verdict = ledger.decide(s, r.total());
-    log.info("[admission] needed={d} MB committed={d} MB budget={d} MB verdict={t} req={d}\n", .{ r.total() / mb, s.committed / mb, s.budget / mb, verdict, slot.request_id });
+    const need = r.additionalNeed(s);
+    const verdict = ledger.decide(s, need);
+    log.info("[admission] needed={d} MB committed={d} MB budget={d} MB verdict={t} req={d}\n", .{ need / mb, s.committed / mb, s.budget / mb, verdict, slot.request_id });
     switch (verdict) {
         .admit => {},
         .release_parked => {
@@ -608,7 +615,7 @@ pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoe
                 .chain = slot.media_chain,
             };
             releaseParked(slot.model, .{
-                .bytes = (s.committed +| r.total()) -| s.budget,
+                .bytes = (s.committed +| need) -| s.budget,
                 .prompt = slot.full_prompt,
                 .has_tools = slot.has_tools,
                 .media_limits = media_rule.limits(),
@@ -616,7 +623,8 @@ pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoe
                 .protect_ids = protect_ids,
             });
             syncParked(slot.model);
-            if (postReleaseRefusal(l.snapshot(), r.total())) |why_text| return refuse(why_text);
+            const after = l.snapshot();
+            if (postReleaseRefusal(after, r.additionalNeed(after))) |why_text| return refuse(why_text);
         },
         // The scheduler holds a request the lines would make wait (`slot_admission.memoryAdmitCount`), so a wait here
         // is a request the ledger cannot cover while another still holds its reservation.
@@ -624,10 +632,13 @@ pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoe
         .refuse => return refuse(too_big),
     }
     var why: ledger.Refusal = undefined;
-    r.take(l, &why) catch return refuse(postReleaseRefusal(l.snapshot(), r.total()) orelse too_big);
+    r.take(l, &why) catch {
+        const after = l.snapshot();
+        return refuse(postReleaseRefusal(after, r.additionalNeed(after)) orelse too_big);
+    };
     const free_ram = metrics.getAvailableMemBytes();
-    if (ledger.freeRamBelowNeed(free_ram, r.total())) {
-        log.warn("[admission] free RAM {d} MB is below the {d} MB reservation; admitting within budget (macOS may compress/swap other apps) req={d}\n", .{ free_ram / mb, r.total() / mb, slot.request_id });
+    if (ledger.freeRamBelowNeed(free_ram, need)) {
+        log.warn("[admission] free RAM {d} MB is below the {d} MB reservation; admitting within budget (macOS may compress/swap other apps) req={d}\n", .{ free_ram / mb, need / mb, slot.request_id });
     }
     slot.ledger = r;
 }
@@ -664,6 +675,7 @@ pub fn requestEnded(slot: anytype) void {
         log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
     }
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
+    if (r.vision_attach > 0) l.releaseVisionAttach();
     const committed = l.snapshot().committed;
     l.publish();
     log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB req={d}\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(), slot.request_id });

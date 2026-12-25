@@ -135,6 +135,40 @@ pub const VisionChoice = struct {
     }
 };
 
+/// 3-state vision tower residency mode resolved from CLI flags, `model-settings.json`, and arch defaults.
+pub const VisionMode = enum(u8) { off = 0, resident = 1, dynamic = 2 };
+
+pub const VisionModeChoice = struct {
+    mode: VisionMode,
+    source: Source,
+    /// When `source == .flag` and `mode == .resident`, distinguishes `--no-vision-dynamic` from `--vision`.
+    negated_dynamic_flag: bool = false,
+
+    pub fn on(self: VisionModeChoice) bool {
+        return self.mode != .off;
+    }
+
+    pub fn isDynamic(self: VisionModeChoice) bool {
+        return self.mode == .dynamic;
+    }
+
+    pub fn modeName(self: VisionModeChoice) []const u8 {
+        return @tagName(self.mode);
+    }
+
+    pub fn sourceName(self: VisionModeChoice) []const u8 {
+        return switch (self.source) {
+            .flag => switch (self.mode) {
+                .off => "--no-vision",
+                .dynamic => "--vision-dynamic",
+                .resident => if (self.negated_dynamic_flag) "--no-vision-dynamic" else "--vision",
+            },
+            .model_settings => "model-settings.json",
+            .default => "default",
+        };
+    }
+};
+
 test "model_settings: a Hugging Face snapshot reads the section keyed by its repo id, at any revision; its own path's section first" {
     const t = std.testing;
     var s = try parse(t.allocator,
@@ -281,6 +315,7 @@ pub const Override = struct {
     engram_resident_scales: ?bool = null,
     preserve_thinking: ?bool = null,
     vision: ?bool = null,
+    vision_dynamic: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
     /// The omitted-`temperature` sampling default (`0` = greedy, stored as f64 to avoid f32->f64 JSON drift).
@@ -721,7 +756,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
     }
     var bias_buf: [32]u8 = undefined;
     var prefetch_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} weight_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={s} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} weight_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={s} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} vision_dynamic={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -736,6 +771,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.engram_resident_scales,
         if (o.preserve_thinking) |p| (if (p) "on" else "off") else "default",
         if (o.vision) |v| (if (v) "on" else "off") else "default",
+        if (o.vision_dynamic) |vd| (if (vd) "on" else "off") else "default",
         o.max_tokens orelse 0,
         o.temperature,
         o.top_p,
@@ -909,7 +945,7 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         if (!special) return "This model has no expert prefetcher.";
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
     }
-    if (eql(u8, key, "vision")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
+    if (eql(u8, key, "vision") or eql(u8, key, "vision_dynamic")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
     if (eql(u8, key, "kv_quant")) return if (special and fit.kv_choices.len == 0) "This model keeps no KV cache to quantize." else null;
     if (eql(u8, key, "mtp")) {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";

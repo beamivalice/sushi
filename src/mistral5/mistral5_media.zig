@@ -1,9 +1,12 @@
 //! Tekken v15 image processing and prompt placement. Shared request code decodes files to RGB8.
 const std = @import("std");
 const types = @import("mistral5_types.zig");
+const cfg_mod = @import("mistral5_config.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const api = @import("../tensor/api.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
 const chat = @import("../text_chat.zig").chat;
 const arch_media = @import("../arch/media.zig");
 const buffers = @import("../tensor/plan/encode_media.zig");
@@ -15,6 +18,14 @@ pub const mode = .mistral5;
 
 pub fn claims(config: *const model.ModelConfig) bool {
     return config.has_vision and @import("../arch/config.zig").isOf(config, "mistral5");
+}
+pub fn hasVisionWeights(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig) bool {
+    if (!claims(config)) return false;
+    return catalog.hasWeight("vision_encoder.patch_conv.weight");
+}
+pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig, vision_bf16: bool) ?u64 {
+    if (!claims(config)) return null;
+    return fwd_call.load.visionAttachBytes(catalog, config, vision_bf16);
 }
 pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     if (!claims(config)) return .{};
@@ -122,10 +133,48 @@ pub fn expandImage(a: Allocator, out: *std.ArrayList(u32), items: anytype, _: *c
     return rows;
 }
 
-pub fn initTower(a: Allocator, config: model.ModelConfig, weights: *@import("../model_weights.zig").Weights) !Tower {
+pub fn initTower(a: Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     if (!claims(&config)) return error.MissingVisionWeights;
     const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
     return .{ .encoder = try fwd_call.visionTowerInit(a, v, weights), .dim = v.dim };
+}
+
+pub fn attachTower(io: std.Io, a: Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
+    if (!claims(&config)) return error.MissingVisionWeights;
+    if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return error.MissingVisionWeights;
+    const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
+    var owned = try fwd_call.load.visionWeights(io, a, model_dir, &config);
+    errdefer owned.deinit();
+    const enc = try fwd_call.visionTowerInitDynamic(a, v, &owned);
+    return .{ .encoder = enc, .dim = v.dim, .owned_weights = owned };
+}
+
+pub fn initDryTowerForPlan(a: Allocator, config: model.ModelConfig) !Tower {
+    if (!claims(&config)) return error.MissingVisionWeights;
+    if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return error.MissingVisionWeights;
+    const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
+    const active_cat: ?*const catalog_mod.CheckpointCatalog = blk: {
+        if (config.expert_source_dir) |dir| {
+            if (catalog_mod.CheckpointCatalog.currentFor(dir)) |cat| break :blk cat;
+        }
+        if (catalog_mod.active_catalog_tls.get().*) |raw| break :blk @ptrCast(@alignCast(raw));
+        break :blk null;
+    };
+    const is_fast8: bool = if (active_cat) |cat|
+        (if (cat.get("vision_encoder.transformer.layers.0.attention.wq.weight")) |e|
+            e.wire_dtype == .i8
+        else if (cat.hasWeight("vision_encoder.transformer.layers.0.attention.wq.scales"))
+            true
+        else if (cfg_mod.Config.ofPtr(&config)) |c|
+            (if (c.pack) |pk| pk.vision_codec == .fast8 else false)
+        else
+            false)
+    else if (cfg_mod.Config.ofPtr(&config)) |c|
+        (if (c.pack) |pk| pk.vision_codec == .fast8 else false)
+    else
+        false;
+    try fwd_call.visionTowerWarmDry(a, v, is_fast8);
+    return .{ .encoder = null, .dim = v.dim, .owned_weights = null };
 }
 
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
@@ -137,10 +186,18 @@ pub fn mediaBill(config: *const model.ModelConfig, worst: u64, input_bytes: u64,
 }
 
 pub const Tower = struct {
-    encoder: *fwd_call.TowerOpaque,
+    encoder: ?*fwd_call.TowerOpaque,
     dim: u32,
+    owned_weights: ?model_weights.Weights = null,
     pub fn deinit(self: *Tower) void {
-        fwd_call.visionTowerDeinit(self.encoder);
+        if (self.encoder) |enc| {
+            fwd_call.visionTowerDeinit(enc);
+            self.encoder = null;
+        }
+        if (self.owned_weights) |*w| {
+            w.deinit();
+            self.owned_weights = null;
+        }
     }
     pub fn ownStream(_: *const Tower) ?api.Stream {
         return api.stream();
@@ -149,11 +206,13 @@ pub const Tower = struct {
         return buffers.makeMedia(self.dim, rows, .bfloat16);
     }
     pub fn forward(self: *Tower, patches: api.Arr, h: u32, w: u32) !api.Arr {
-        const rows = try fwd_call.visionTowerEncode(self.encoder, patches, h, w);
+        const enc = self.encoder orelse return error.MissingVisionWeights;
+        const rows = try fwd_call.visionTowerEncode(enc, patches, h, w);
         defer api.free(rows);
         return api.reshape(rows, &.{ 1, -1, @intCast(self.dim) });
     }
     pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, h: u32, w: u32) !void {
+        if (self.encoder == null) return error.MissingVisionWeights;
         const n = try types.visionRowsOf(h, w);
         if (pixels.len != n * 4 * types.vision_features * 4) return error.InvalidVisionPatches;
         const s = api.stream();

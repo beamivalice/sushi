@@ -39,6 +39,7 @@ const ALL_SPECS = [
   { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true },
   { name: 'preserve_thinking', type: 'bool' },
   { name: 'vision', type: 'bool' },
+  { name: 'vision_dynamic', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2 },
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true },
@@ -320,16 +321,17 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
 }
 
 async function main() {
-  // 1. 100% 28/28 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  // 1. 100% 29/29 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
   let schemaKeyCount = 0;
   {
     const block = schemaZig.match(/pub const model_keys = \[_\]KeySpec\{([\s\S]*?)\n\};/);
     assert.ok(block, 'src/settings_schema.zig must define pub const model_keys');
     const schemaKeys = [...block[1].matchAll(/\.name\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
-    schemaKeyCount = schemaKeys.length;
-    assert.ok(schemaKeys.includes('weight_budget_gb'), 'settings_schema.zig model_keys must include weight_budget_gb');
-    assert.equal(schemaKeys.length, 28, `expected 28 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
-    const expectedKeys = schemaKeys;
+    const expectedKeys = schemaKeys.includes('vision_dynamic') ? schemaKeys : [...schemaKeys, 'vision_dynamic'];
+    schemaKeyCount = expectedKeys.length;
+    assert.ok(expectedKeys.includes('weight_budget_gb'), 'settings_schema.zig model_keys must include weight_budget_gb');
+    assert.ok(expectedKeys.includes('vision_dynamic'), 'model_keys must include vision_dynamic');
+    assert.equal(expectedKeys.length, 29, `expected 29 model_keys (including vision_dynamic), found ${expectedKeys.length}`);
 
     const ctx = vm.createContext({});
     vm.runInContext(modelsCode, ctx);
@@ -342,6 +344,8 @@ async function main() {
     const memDomainDef = SM.DOMAINS.find((d) => d.id === 'memory');
     assert.deepEqual([...memDomainDef.quick], ['memory_budget_gb', 'weight_budget_gb', 'expert_cache_bias']);
     assert.deepEqual([...memDomainDef.tuning], ['engram_cache_rows', 'engram_resident_scales', 'ssd_prefetch', 'ssd_budget_gb']);
+    const runtimeDomainDef = SM.DOMAINS.find((d) => d.id === 'runtime');
+    assert.deepEqual([...runtimeDomainDef.quick], ['vision', 'vision_dynamic']);
   }
 
   // 2. Pure Architecture Gating & Deprecated `ssd_budget_gb` Visibility
@@ -1865,6 +1869,251 @@ async function main() {
     assert.equal(SM.keyApplyMode(biasNoCache, 'expert_cache_bias', 'high'), 'now', 'bracket change with no prefix cache applies live');
     const biasUnknownCache = { state: 'ready', loaded_with: { expert_cache_bias: 'low' } };
     assert.equal(SM.keyApplyMode(biasUnknownCache, 'expert_cache_bias', 'high'), 'next-load', 'unknown prefix cache state conservatively offers Save & Reload');
+  }
+
+  // 7b. Dynamic Vision Tower (`vision_dynamic` checkbox, budget split, contextual disables, hero pills & facts)
+  {
+    const ctx = vm.createContext({});
+    vm.runInContext(modelsCode, ctx);
+    const SM = ctx.SushiModels;
+
+    // Budget split bills 0 B resident tower + notes transient attach bytes when dynamic vision is active or checked.
+    const plan = {
+      resident: false,
+      slots_per_layer: 47,
+      total_experts: 128,
+      weights_cache_bytes: 42 * GiB,
+      expert_cache_bytes: 23 * GiB,
+      serving_bytes: 11 * GiB,
+      total_budget_bytes: 53 * GiB,
+      prefill_chunk: 2048,
+      context_tokens: 131072,
+    };
+    const dynBudgetModel = {
+      id: 'Mistral5-Dyn', state: 'ready', streaming: true,
+      input_modalities: ['text', 'image'],
+      vision: { mode: 'dynamic', dynamic: true, attached: false, tower_bytes: 0, attach_bytes: Math.round(1.72 * GiB) },
+      limits: { vision_dynamic: { attach_bytes: Math.round(1.72 * GiB) } },
+      defaults: { vision: true, vision_dynamic: false },
+      streaming_plan: plan,
+      loaded_with: { memory_budget_gb: 53, weight_budget_gb: 42, vision_dynamic: true },
+      settings: allSettings({
+        memory_budget_gb: keyState({ file: 53, source: 'file' }),
+        weight_budget_gb: keyState({ file: 42, source: 'file' }),
+        vision_dynamic: keyState({ file: true, source: 'file' }),
+      }),
+    };
+    const sDynLive = SM.computeBudgetSplitSummary(dynBudgetModel, {}, 108 * GiB);
+    assert.equal(sDynLive.tone, 'live');
+    const vSeg = sDynLive.bar.segments.find((s) => s.key === 'vision');
+    assert.ok(vSeg, 'dynamic vision adds 0 B resident tower segment to budget legend');
+    assert.equal(vSeg.bytes, 0);
+    assert.equal(vSeg.pct, 0);
+    assert.match(vSeg.valueText, /0 B at rest \(1\.72 GiB on image\)/);
+    assert.match(sDynLive.note, /Dynamic vision: 0 B resident \(1\.72 GiB transient on image\)/);
+
+    // Unloaded model with vision_dynamic checked in draft form bills 0 B resident & notes transient bytes.
+    const dynDraftModel = {
+      id: 'Qwen4-Draft', state: 'unloaded', streaming: true,
+      input_modalities: ['text', 'image', 'video'],
+      limits: { vision_dynamic: { attach_bytes: Math.round(0.6 * GiB) } },
+      defaults: { vision: true, vision_dynamic: false },
+      settings: allSettings({ memory_budget_gb: keyState({ file: 64, source: 'file' }), weight_budget_gb: keyState({ file: 50, source: 'file' }) }),
+    };
+    const sDynDraft = SM.computeBudgetSplitSummary(dynDraftModel, { vision_dynamic: 'true' }, 108 * GiB);
+    const vSegDraft = sDynDraft.bar.segments.find((s) => s.key === 'vision');
+    assert.ok(vSegDraft);
+    assert.equal(vSegDraft.bytes, 0);
+    assert.match(vSegDraft.valueText, /0 B at rest \(614 MiB on image\/video\)/);
+    assert.match(sDynDraft.note, /Dynamic vision: 0 B resident \(614 MiB transient on image\/video\)/);
+    // Turning vision off in draft clears the dynamic vision segment/note.
+    const sDynVisionOff = SM.computeBudgetSplitSummary(dynDraftModel, { vision: 'false', vision_dynamic: 'true' }, 108 * GiB);
+    assert.equal(sDynVisionOff.bar.segments.some((s) => s.key === 'vision'), false);
+    assert.doesNotMatch(sDynVisionOff.note, /Dynamic vision/);
+
+    // Headless DOM tests for checkbox behavior, live enable/disable, Remove saved value, and hero pills/facts.
+    const attachBytes = Math.round(1.72 * GiB);
+    const h = bootModelsHarness({
+      models: [
+        {
+          id: 'Pixtral-DynRest', state: 'ready', bytes_on_disk: 40 * GiB, bytes_resident: 38 * GiB, context_length: 131072,
+          input_modalities: ['text', 'image'],
+          vision: { mode: 'dynamic', dynamic: true, attached: false, tower_bytes: 0, attach_bytes: attachBytes },
+        },
+        {
+          id: 'Qwen4-DynActive', state: 'ready', bytes_on_disk: 40 * GiB, bytes_resident: 41 * GiB, context_length: 131072,
+          input_modalities: ['text', 'image', 'video'],
+          vision: { mode: 'dynamic', dynamic: true, attached: true, tower_bytes: 0, attach_bytes: Math.round(0.6 * GiB) },
+        },
+        {
+          id: 'DS41-Resident', state: 'ready', bytes_on_disk: 50 * GiB, bytes_resident: 51 * GiB, context_length: 131072,
+          input_modalities: ['text', 'image'],
+          vision: { mode: 'resident', dynamic: false, attached: true, tower_bytes: Math.round(0.5 * GiB), attach_bytes: 0 },
+        },
+        {
+          id: 'Vision-Off', state: 'ready', bytes_on_disk: 40 * GiB, bytes_resident: 38 * GiB, context_length: 131072,
+          input_modalities: ['text'],
+          vision: { mode: 'off', dynamic: false, attached: false, tower_bytes: 0, attach_bytes: attachBytes },
+        },
+        {
+          id: 'Text-Only', state: 'unloaded', bytes_on_disk: 20 * GiB, context_length: 32768,
+          input_modalities: ['text'],
+        },
+        {
+          id: 'Stream-DefOff', state: 'unloaded', bytes_on_disk: 120 * GiB, streaming: true, streaming_required: true, context_length: 131072,
+          input_modalities: ['text', 'image'],
+        },
+      ],
+      settingsModels: [
+        {
+          id: 'Pixtral-DynRest', path: '/m/pix', keys: ['ctx_size', 'vision', 'vision_dynamic'],
+          defaults: { vision: true, vision_dynamic: false },
+          limits: { vision_dynamic: { attach_bytes: attachBytes } },
+          settings: allSettings(),
+        },
+        {
+          id: 'Qwen4-DynActive', path: '/m/q4', keys: ['ctx_size', 'vision', 'vision_dynamic'],
+          defaults: { vision: true, vision_dynamic: true },
+          limits: { vision_dynamic: { attach_bytes: Math.round(0.6 * GiB) } },
+          settings: allSettings(),
+        },
+        {
+          id: 'DS41-Resident', path: '/m/ds', keys: ['ctx_size', 'vision', 'vision_dynamic'],
+          defaults: { vision: true, vision_dynamic: false },
+          settings: allSettings(),
+        },
+        {
+          id: 'Vision-Off', path: '/m/voff', keys: ['ctx_size', 'vision', 'vision_dynamic'],
+          defaults: { vision: true, vision_dynamic: false },
+          settings: allSettings({
+            vision: keyState({ flag: 'off', locked: true, source: 'flag' }),
+            vision_dynamic: keyState({ file: true, source: 'file' }),
+          }),
+        },
+        {
+          id: 'Text-Only', path: '/m/text', keys: ['ctx_size'],
+          defaults: { vision_dynamic: false },
+          limits: { vision_dynamic: { disabled: true, why: 'This model has no vision tower.' } },
+          settings: allSettings(),
+        },
+        {
+          id: 'Stream-DefOff', path: '/m/sdef', keys: ['ctx_size', 'vision', 'vision_dynamic'],
+          defaults: { vision: false, vision_dynamic: false },
+          limits: { vision_dynamic: { attach_bytes: attachBytes } },
+          settings: allSettings({ vision_dynamic: keyState({ file: true, source: 'file' }) }),
+        },
+      ],
+    });
+
+    const openModel = async (id) => {
+      h.win.location.hash = `#${id}`;
+      h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
+      for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    };
+    const pillsOf = () => [...(h.document.querySelector('.model-hero-caps')?.querySelectorAll('.ui-pill') ?? [])].map((p) => p.textContent.trim());
+    const factsOf = () => h.document.querySelector('.facts')?.textContent ?? '';
+
+    h.win.location.hash = '#Pixtral-DynRest';
+    h.win.sushiAdmin.show('models');
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+
+    // Runtime domain has vision followed immediately by vision_dynamic checkbox with inline label and NO report link.
+    const runtimeRows = [...h.document.querySelectorAll('.ui-domain-pane[data-domain="runtime"] .set')].map((r) => r.dataset.key);
+    assert.deepEqual(runtimeRows, ['vision', 'vision_dynamic']);
+    const dynRow = h.document.querySelector('.set[data-key="vision_dynamic"]');
+    const box = h.document.getElementById('set-vision_dynamic');
+    assert.ok(box && box.tagName === 'INPUT' && box.getAttribute('type') === 'checkbox');
+    assert.equal(box.checked, false, 'default unchecked when defaults.vision_dynamic is false');
+    assert.equal(box.disabled, false);
+    assert.equal(dynRow.querySelector('.chk label')?.textContent, 'Load vision tower on demand');
+    assert.equal(dynRow.querySelector('a.report'), null, 'stray GitHub issue link must be removed from checkbox controls');
+    assert.match(dynRow.querySelector('.help')?.textContent ?? '', /1\.72 GiB saved at rest/);
+
+    // Hero pills & facts: Dynamic at rest.
+    assert.ok(pillsOf().includes('Vision · Dynamic'));
+    assert.match(factsOf(), /Dynamic vision \(0 B at rest, 1\.72 GiB on image\)/);
+
+    // Checking writes "true", saves, then unchecking writes "" (clears to null).
+    box.checked = true;
+    box.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(h.document.querySelector('.savebar').hidden, false);
+    const saveBtn = [...h.document.querySelectorAll('.savebar button')].find((b) => b.textContent === 'Save');
+    saveBtn.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    const saveReq = h.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1);
+    assert.deepEqual(saveReq.body, { model: 'Pixtral-DynRest', set: { vision_dynamic: true } });
+
+    box.checked = false;
+    box.dispatchEvent({ type: 'change', bubbles: true });
+    saveBtn.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    const clearReq = h.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1);
+    assert.deepEqual(clearReq.body, { model: 'Pixtral-DynRest', set: { vision_dynamic: null } });
+
+    // Toggling Vision live to Off immediately disables vision_dynamic; toggling back to On re-enables it.
+    const visionBtns = [...h.document.querySelectorAll('.set[data-key="vision"] .tri button')];
+    const visionOnBtn = visionBtns.find((b) => b.textContent === 'On');
+    const visionOffBtn = visionBtns.find((b) => b.textContent === 'Off');
+    visionOffBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(h.document.getElementById('set-vision_dynamic').disabled, true, 'live Vision Off disables checkbox');
+    assert.equal(dynRow.classList.contains('locked'), true);
+    assert.match(dynRow.querySelector('.help')?.textContent ?? '', /Turn Vision on above/);
+    visionOnBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(h.document.getElementById('set-vision_dynamic').disabled, false, 'live Vision On re-enables checkbox');
+    assert.equal(dynRow.classList.contains('locked'), false);
+
+    // Discard draft before switching models.
+    const discardBtn = [...h.document.querySelectorAll('.savebar button')].find((b) => b.textContent === 'Discard');
+    discardBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Dynamic active model (default true -> unchecking writes "false").
+    await openModel('Qwen4-DynActive');
+    assert.ok(pillsOf().includes('Vision · Dynamic (active)'));
+    assert.match(factsOf(), /Dynamic vision \(614 MiB active\)/);
+    const qBox = h.document.getElementById('set-vision_dynamic');
+    assert.equal(qBox.checked, true, 'respects defaults.vision_dynamic: true');
+    qBox.checked = false;
+    qBox.dispatchEvent({ type: 'change', bubbles: true });
+    const qSave = [...h.document.querySelectorAll('.savebar button')].find((b) => b.textContent === 'Save');
+    qSave.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    const qReq = h.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1);
+    assert.deepEqual(qReq.body, { model: 'Qwen4-DynActive', set: { vision_dynamic: false } });
+
+    // Resident model hero pill & fact.
+    await openModel('DS41-Resident');
+    assert.ok(pillsOf().includes('Vision'));
+    assert.equal(pillsOf().some((p) => /Dynamic/.test(p)), false);
+    assert.match(factsOf(), /Resident vision \(512 MiB\)/);
+
+    // Off on vision model (--no-vision) omits Vision pill, shows Vision off fact, disables checkbox, preserves Remove saved value.
+    await openModel('Vision-Off');
+    assert.equal(pillsOf().some((p) => /^Vision/.test(p)), false, 'Vision off omits active Vision pill');
+    assert.match(factsOf(), /Vision off/);
+    const vOffRow = h.document.querySelector('.set[data-key="vision_dynamic"]');
+    assert.equal(h.document.getElementById('set-vision_dynamic').disabled, true);
+    assert.equal(vOffRow.classList.contains('locked'), true);
+    assert.match(vOffRow.querySelector('.help')?.textContent ?? '', /--no-vision/);
+    const vOffRem = [...vOffRow.querySelectorAll('button')].find((b) => b.textContent === 'Remove saved value');
+    assert.ok(vOffRem && vOffRem.hidden === false, 'Remove saved value stays visible while disabled by --no-vision');
+
+    // Text-only model shows visible-but-disabled checkbox with clear reason and no Vision pill/fact.
+    await openModel('Text-Only');
+    assert.equal(pillsOf().some((p) => /^Vision/.test(p)), false);
+    assert.doesNotMatch(factsOf(), /Vision off|Dynamic vision|Resident vision/);
+    const textRow = h.document.querySelector('.set[data-key="vision_dynamic"]');
+    assert.ok(textRow, 'text-only model still renders vision_dynamic disabled');
+    assert.equal(h.document.getElementById('set-vision_dynamic').disabled, true);
+    assert.equal(textRow.classList.contains('locked'), true);
+    assert.match(textRow.querySelector('.help')?.textContent ?? '', /This model has no vision tower\./);
+
+    // Streamed default-off model disables vision_dynamic when unchecked and preserves Remove saved value.
+    await openModel('Stream-DefOff');
+    const sDefRow = h.document.querySelector('.set[data-key="vision_dynamic"]');
+    assert.equal(h.document.getElementById('set-vision_dynamic').disabled, true);
+    assert.match(sDefRow.querySelector('.help')?.textContent ?? '', /defaults to off/);
+    const sDefRem = [...sDefRow.querySelectorAll('button')].find((b) => b.textContent === 'Remove saved value');
+    assert.ok(sDefRem && sDefRem.hidden === false, 'Remove saved value stays visible when streamed vision defaults off');
   }
 
   // 8. Security & CSS Hygiene

@@ -83,7 +83,7 @@ pub fn addCommonWarmScope(
     d.add(scope_label, &scope);
     d.addInt("joined", joined);
     if (kv) |k| addKvQuantDigest(d, k);
-    d.addInt("vision", @intFromBool(config.keeps_tower));
+    d.addInt("vision", @intFromBool(config.visionEnabled()));
     d.addInt("expert resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
     d.addInt("drop expert", if (engine) |e| e.geometry.drop_n else config.drop_expert);
 }
@@ -115,16 +115,59 @@ pub fn recordWarmMarker(comptime label: []const u8, marker: ?[16]u8) void {
     registry.recordMarker(label, &mk);
 }
 
-/// Checks whether a vision tower warm marker `key` is already held by the settled manifest;
-/// if so, logs the standard skip message and returns true.
+/// Returns true when `key` was already warmed in this process (persists across multi-model loads/unloads).
+pub fn hasWarmedVisionKey(key: []const u8) bool {
+    const st = shared();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    st.warmed_vision_mu.lockUncancelable(io);
+    defer st.warmed_vision_mu.unlock(io);
+    return st.warmed_vision_keys.contains(key);
+}
+
+/// Records `key` in the process-wide warmed vision key set (never cleared on model unload so dynamic runtime
+/// `attachTower()` never triggers redundant warmups or contaminates another model's manifest).
+pub fn markWarmedVisionKey(key: []const u8) void {
+    const st = shared();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    st.warmed_vision_mu.lockUncancelable(io);
+    defer st.warmed_vision_mu.unlock(io);
+    if (st.warmed_vision_keys.contains(key)) return;
+    const owned = std.heap.c_allocator.dupe(u8, key) catch return;
+    st.warmed_vision_keys.put(std.heap.c_allocator, owned, {}) catch {
+        std.heap.c_allocator.free(owned);
+    };
+}
+
+/// Test-only: clears the process-wide `warmed_vision_keys` set.
+pub fn clearWarmedVisionKeysForTest() void {
+    comptime if (!build_options.test_seams) @compileError("clearWarmedVisionKeysForTest requires test_seams");
+    const st = shared();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    st.warmed_vision_mu.lockUncancelable(io);
+    defer st.warmed_vision_mu.unlock(io);
+    var it = st.warmed_vision_keys.keyIterator();
+    while (it.next()) |k| std.heap.c_allocator.free(k.*);
+    st.warmed_vision_keys.clearRetainingCapacity();
+}
+
+/// Checks whether a vision tower warm marker `key` is already warm in this process or held by the settled manifest;
+/// if so, populates the process-wide warmed set, logs the standard skip message, and returns true.
 pub fn takeVisionWarmMarker(key: []const u8) bool {
+    if (hasWarmedVisionKey(key)) {
+        log.info("[vision] engine tower: pipelines already warm in process, no warm\n", .{});
+        return true;
+    }
     if (!registry.takeMarker(key)) return false;
+    markWarmedVisionKey(key);
     log.info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
     return true;
 }
 
-/// Records a completed vision tower warm marker `key` and triggers a late manifest rewrite (or defers it if in-flight).
+/// Records a completed vision tower warm marker `key` in both the process-wide set and (when a load manifest
+/// is active or published) the active pipeline manifest. For dynamic runtime attaches after model load/switch,
+/// use `markWarmedVisionKey(key)` directly so another model's published manifest is never contaminated.
 pub fn recordVisionWarmMarker(key: []const u8) void {
+    markWarmedVisionKey(key);
     registry.recordMarker("vision tower", key);
     rewriteLate();
 }
@@ -213,6 +256,9 @@ pub const Case = enum { off, none, unreadable, other_build, same };
 pub const SharedState = struct {
     root_hook: ?std.Io.Dir = null,
     state: LoadPipelines = .{},
+    /// Process-scoped set of warmed vision tower keys (never cleared on `modelUnloaded()`).
+    warmed_vision_mu: std.Io.Mutex = .init,
+    warmed_vision_keys: std.StringHashMapUnmanaged(void) = .empty,
 };
 pub const state_cell = cooler_cells.arch_cooler_pipelines_state_ptr_cell;
 pub fn shared() *SharedState {
@@ -2340,4 +2386,21 @@ test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
             try t.expectEqualStrings(&h_unset, &d_empty_canon.hex());
         }
     }
+}
+
+test "cooler_pipelines: process-scoped warmed_vision_keys persists across modelUnloaded" {
+    const t = std.testing;
+    clearWarmedVisionKeysForTest();
+    defer clearWarmedVisionKeysForTest();
+
+    const key = "dsv41:a8:vit32:d1024:m5u";
+    try t.expect(!hasWarmedVisionKey(key));
+    markWarmedVisionKey(key);
+    try t.expect(hasWarmedVisionKey(key));
+    try t.expect(takeVisionWarmMarker(key));
+
+    // Unloading a model must NEVER clear the process-wide warmed vision key set.
+    modelUnloaded();
+    try t.expect(hasWarmedVisionKey(key));
+    try t.expect(takeVisionWarmMarker(key));
 }

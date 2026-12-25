@@ -322,6 +322,7 @@ pub const Known = error{
     ExpertStreamingRequired,
     LaunchFlagUnsupported,
     MissingVisionWeights,
+    DynamicVisionUnsupported,
     NoVisionEncoder,
     VideoUnsupported,
     PromptLogprobsUnavailable,

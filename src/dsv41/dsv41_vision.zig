@@ -28,7 +28,10 @@ const attention_plan = @import("../tensor/attention.zig");
 const metal = @import("../metal.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const io_util = @import("../io_util.zig");
+const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const probe_driver = @import("../tensor/plan/probe_driver.zig");
+const source = @import("dsv41_source.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const A = sc_mod.A;
@@ -356,6 +359,11 @@ const Load = struct {
     s: mlx.mlx_stream,
     quantize: bool,
     consume: bool = true,
+    /// Dynamic attach mode: never mutates `pool_limit` via `mlx.engine.room(...)`; records all
+    /// requantized arrays in `quant_arrays` so the caller packs them via `ownInPlaceBatchUnpinned`.
+    dynamic: bool = false,
+    quant_arrays: ?*std.ArrayList(A) = null,
+    allocator: ?std.mem.Allocator = null,
     linears: u32 = 0,
     bf16_bytes: u64 = 0,
     quant_bytes: u64 = 0,
@@ -376,20 +384,34 @@ fn lin(ld: *Load, comptime fmt: []const u8, args: anytype, out_dim: usize, in_di
         ld.bf16_bytes += 2 * out_dim * in_dim;
         return l;
     }
-    if (ld.consume) {
-        // The codes, scales and biases outlive every forward: the pool's cap rises by them.
+    if (ld.consume and !ld.dynamic) {
+        // Resident path: the codes, scales and biases outlive every forward so the pool's cap rises by them.
         const groups = 2 * out_dim * (in_dim / QUANT_GROUP);
         mlx.engine.room(&.{ out_dim * in_dim * common.QUANT_BITS / 8, groups, groups });
     }
     // The bf16 copy goes as soon as its codes exist: the load holds one linear's worth of both.
-    const q = try common.requantize(l.w, QUANT_GROUP, ld.s);
+    var q = try common.requantize(l.w, QUANT_GROUP, ld.s);
+    errdefer q.deinit();
     if (ld.consume) _ = mlx.mlx_array_free(ld.weights.take(name).?);
+    if (ld.quant_arrays) |list| {
+        const a = ld.allocator.?;
+        try list.appendSlice(a, &.{ q.w, q.scales, q.biases });
+    }
     ld.linears += 1;
     ld.bf16_bytes += 2 * out_dim * in_dim;
     ld.quant_bytes += quantizedBytes(out_dim, in_dim);
     l.w = none;
     l.q = q;
     return l;
+}
+
+/// Validates `[out_dim, in_dim]` bf16 shape/dtype and returns `error.InvalidVisionWeights` on mismatch.
+fn validateBf16Matrix(w: A, name: []const u8, out_dim: usize, in_dim: usize) !void {
+    const shape = mlx.getShape(w);
+    if (shape.len != 2 or shape[0] != ci(out_dim) or shape[1] != ci(in_dim) or mlx.mlx_array_dtype(w) != .bfloat16) {
+        log.warn("DEEPSEEK VISION: {s} is not a bf16 [{d}, {d}] weight\n", .{ name, out_dim, in_dim });
+        return error.InvalidVisionWeights;
+    }
 }
 
 pub const Dsv41Vision = struct {
@@ -407,6 +429,15 @@ pub const Dsv41Vision = struct {
     image_start: A,
     image_end: A,
     image_newline: A,
+    /// Non-`Lin.q` dry phantom arrays owned by `initDryForPlan` and freed in `deinit()`.
+    dry_arrays: std.ArrayList(A) = .empty,
+
+    /// Result of dynamic on-demand attach: the initialized tower plus the unpinned backing `Weights`
+    /// that must outlive borrowed non-requantized / BF16 tensor handles (freed inside `MediaTower.deinit`).
+    pub const Attached = struct {
+        tower: Dsv41Vision,
+        owned_weights: model_weights.Weights,
+    };
 
     /// The serving tower: its block and aligner matrices are requantized to affine 8-bit and their bf16 copies leave
     /// `weights`. The tower's other handles are borrowed from `weights`, which outlives it.
@@ -417,6 +448,317 @@ pub const Dsv41Vision = struct {
     /// Builds a temporary tower to record encode plans without removing bf16 weights or double-billing `mlx.engine.room`.
     pub fn initForPlan(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Dsv41Vision {
         return initOpts(allocator, config, weights, false);
+    }
+
+    /// Dynamic attach from already-loaded unpinned weights: wraps `common.requantize` in `core.widePhase()` +
+    /// `core.uncapped()`, never calls `mlx.engine.room(...)`, frees each BF16 source immediately after requantizing,
+    /// and packs all requantized tensors into unpinned slab(s) via `model_weights.ownInPlaceBatchUnpinned(...)`
+    /// so 0 B of tower weights remain in Cooler's buffer pool.
+    pub fn initDynamic(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Dsv41Vision {
+        const quantize_at_load = !common.shared().vision_bf16;
+        const c = cfg_mod.ofPtr(&config) orelse return error.MissingVisionWeights;
+        const v = c.vision orelse return error.MissingVisionWeights;
+        if (engineGap(v)) |g| {
+            log.err("[vision] Sushi Cooler does not support this vision tower: an image of {d} rows reaches {s}\n", .{ g.rows, g.what });
+            return error.VisionTowerNotPorted;
+        }
+        var quant_arrays: std.ArrayList(A) = .empty;
+        defer quant_arrays.deinit(allocator);
+        const wide = core.widePhase();
+        defer wide.end();
+        const was_uncapped = core.uncapped();
+        defer core.capped(was_uncapped);
+        var self = try loadOpts(allocator, config, weights, quantize_at_load, true, true, &quant_arrays);
+        errdefer self.deinit();
+        if (quant_arrays.items.len > 0) {
+            try model_weights.ownInPlaceBatchUnpinned(allocator, quant_arrays.items);
+            mlx.engine.trim();
+        }
+        return self;
+    }
+
+    /// Dynamic on-demand attach from `model_dir`: opens ONLY `.vision_tower` shards (`F_NOCACHE=1`, unpinned
+    /// `WeightArena.allocateRegionsUnpinned`), and in affine-8 mode streams & requantizes BF16 matrices in bounded
+    /// batches (`<= 64 MiB` BF16; `aligner.w1` solo first) inside `core.widePhase()` + `core.uncapped()` with
+    /// immediate BF16 free and `model_weights.ownInPlaceBatchUnpinned(...)` so peak DRAM stays within
+    /// `vision_attach_bytes` (~595 MB) and 0 B remain in Cooler's buffer pool.
+    pub fn attachDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model.ModelConfig) !Attached {
+        const quantize_at_load = !common.shared().vision_bf16;
+        const c = cfg_mod.ofPtr(&config) orelse return error.MissingVisionWeights;
+        const v = c.vision orelse return error.MissingVisionWeights;
+        if (engineGap(v)) |g| {
+            log.err("[vision] Sushi Cooler does not support this vision tower: an image of {d} rows reaches {s}\n", .{ g.rows, g.what });
+            return error.VisionTowerNotPorted;
+        }
+
+        var shards = try source.VisionTowerShards.open(io, allocator, model_dir);
+        defer shards.deinit();
+
+        var owned_weights = try shards.loadBaseUnpinned(!quantize_at_load);
+        errdefer owned_weights.deinit();
+
+        if (!quantize_at_load) {
+            var self = try loadOpts(allocator, config, &owned_weights, false, false, true, null);
+            errdefer self.deinit();
+            return .{ .tower = self, .owned_weights = owned_weights };
+        }
+
+        const d = v.hidden;
+        const feat = std.math.mul(u32, 3, std.math.mul(u32, v.patch, v.patch) catch return error.TensorShape) catch return error.TensorShape;
+        const fold = std.math.mul(u32, d, std.math.mul(u32, v.downsample, v.downsample) catch return error.TensorShape) catch return error.TensorShape;
+        const qkv_dim = std.math.mul(u32, 3, d) catch return error.TensorShape;
+        const gate_up_dim = std.math.mul(u32, 2, v.inter) catch return error.TensorShape;
+        const blocks = try allocator.alloc(Block, v.layers);
+        for (blocks) |*b| b.* = .{};
+        var self: Dsv41Vision = .{
+            .allocator = allocator,
+            .s = mlx.engine.stream(),
+            .v = v,
+            .out_dim = c.dim,
+            .patch = .{},
+            .blocks = blocks,
+            .norm = none,
+            .a_w1 = .{},
+            .a_w2 = .{},
+            .image_start = none,
+            .image_end = none,
+            .image_newline = none,
+        };
+        errdefer self.deinit();
+
+        const RequantTarget = struct {
+            name: []const u8,
+            entry: *const source.VisionTowerShards.Entry,
+            dst: *Lin,
+            out_dim: usize,
+            in_dim: usize,
+        };
+        var targets: std.ArrayList(RequantTarget) = .empty;
+        defer targets.deinit(allocator);
+
+        const bindLinear = struct {
+            fn f(
+                sh: *const source.VisionTowerShards,
+                base_w: *const model_weights.Weights,
+                list: *std.ArrayList(RequantTarget),
+                alloc: std.mem.Allocator,
+                dst: *Lin,
+                comptime fmt: []const u8,
+                args: anytype,
+                out_dim: usize,
+                in_dim: usize,
+                with_bias: bool,
+            ) !void {
+                if (with_bias) dst.bias = try tensor(base_w, fmt ++ ".bias", args);
+                var name_buf: [128]u8 = undefined;
+                const name = try std.fmt.bufPrint(&name_buf, fmt ++ ".weight", args);
+                if (quantizesAtLoad(name, true, &.{ out_dim, in_dim })) {
+                    if (sh.get(name)) |entry| {
+                        if (entry.isRequantized()) {
+                            if (entry.ndim != 2 or entry.shape[0] != out_dim or entry.shape[1] != in_dim or entry.wire_dtype != .bf16) {
+                                log.warn("DEEPSEEK VISION: {s} is not a bf16 [{d}, {d}] weight\n", .{ name, out_dim, in_dim });
+                                return error.InvalidVisionWeights;
+                            }
+                            try list.append(alloc, .{
+                                .name = entry.name,
+                                .entry = entry,
+                                .dst = dst,
+                                .out_dim = out_dim,
+                                .in_dim = in_dim,
+                            });
+                            return;
+                        }
+                    }
+                }
+                dst.w = try tensor(base_w, fmt ++ ".weight", args);
+                try validateBf16Matrix(dst.w, name, out_dim, in_dim);
+            }
+        }.f;
+
+        // Bind aligner first so the largest transient BF16 matrices (`aligner.w1`, `aligner.w2`)
+        // are requantized while held slabs are near 0 MB, keeping peak attach memory well below B_attach.
+        try bindLinear(&shards, &owned_weights, &targets, allocator, &self.a_w1, "aligner.w1", .{}, c.dim, fold, true);
+        try bindLinear(&shards, &owned_weights, &targets, allocator, &self.a_w2, "aligner.w2", .{}, c.dim, c.dim, true);
+        try bindLinear(&shards, &owned_weights, &targets, allocator, &self.patch, "vision.patch_embed.proj", .{}, d, feat, true);
+        for (blocks, 0..) |*b, i| {
+            b.norm1 = try tensor(&owned_weights, "vision.blocks.{d}.norm1.weight", .{i});
+            b.norm2 = try tensor(&owned_weights, "vision.blocks.{d}.norm2.weight", .{i});
+            try bindLinear(&shards, &owned_weights, &targets, allocator, &b.wqkv, "vision.blocks.{d}.attn.wqkv", .{i}, qkv_dim, d, true);
+            try bindLinear(&shards, &owned_weights, &targets, allocator, &b.wo, "vision.blocks.{d}.attn.wo", .{i}, d, d, true);
+            try bindLinear(&shards, &owned_weights, &targets, allocator, &b.w1, "vision.blocks.{d}.mlp.w1", .{i}, gate_up_dim, d, false);
+            try bindLinear(&shards, &owned_weights, &targets, allocator, &b.w2, "vision.blocks.{d}.mlp.w2", .{i}, d, v.inter, false);
+        }
+        self.norm = try tensor(&owned_weights, "vision.norm.weight", .{});
+        self.image_start = try tensor(&owned_weights, "image_start", .{});
+        self.image_end = try tensor(&owned_weights, "image_end", .{});
+        self.image_newline = try tensor(&owned_weights, "image_newline", .{});
+
+        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        var bf16_bytes: u64 = 0;
+        var quant_bytes: u64 = 0;
+        const max_batch_bf16: u64 = 64 << 20;
+
+        const wide = core.widePhase();
+        defer wide.end();
+        const was_uncapped = core.uncapped();
+        defer core.capped(was_uncapped);
+
+        var batch_entries: std.ArrayList(*const source.VisionTowerShards.Entry) = .empty;
+        defer batch_entries.deinit(allocator);
+        var batch_q8: std.ArrayList(A) = .empty;
+        defer batch_q8.deinit(allocator);
+
+        var idx: usize = 0;
+        while (idx < targets.items.len) {
+            batch_entries.clearRetainingCapacity();
+            batch_q8.clearRetainingCapacity();
+            const start_idx = idx;
+            var batch_bytes: u64 = 0;
+            while (idx < targets.items.len) {
+                const nbytes = targets.items[idx].entry.nbytes;
+                if (batch_entries.items.len > 0 and batch_bytes +| nbytes > max_batch_bf16) break;
+                try batch_entries.append(allocator, targets.items[idx].entry);
+                batch_bytes +|= nbytes;
+                idx += 1;
+            }
+
+            var batch_w = try shards.loadEntriesUnpinned(batch_entries.items, false);
+            defer batch_w.deinit();
+
+            const makers = mlx.engine.makers(true);
+            defer makers.end();
+            for (targets.items[start_idx..idx]) |tgt| {
+                const raw = batch_w.get(tgt.name) orelse return error.MissingVisionWeights;
+                try validateBf16Matrix(raw, tgt.name, tgt.out_dim, tgt.in_dim);
+                const q = try common.requantize(raw, QUANT_GROUP, self.s);
+                // Immediately unmap the BF16 source tensor before moving to the next matrix.
+                _ = mlx.mlx_array_free(batch_w.take(tgt.name).?);
+                tgt.dst.q = q;
+                try batch_q8.appendSlice(allocator, &.{ q.w, q.scales, q.biases });
+                bf16_bytes += 2 * tgt.out_dim * tgt.in_dim;
+                quant_bytes += quantizedBytes(tgt.out_dim, tgt.in_dim);
+            }
+            if (batch_q8.items.len > 0) {
+                try model_weights.ownInPlaceBatchUnpinned(allocator, batch_q8.items);
+                mlx.engine.trim();
+            }
+        }
+
+        log.info("Vision encoder: DeepSeek-V4.1 ViT dynamic (depth={d}, hidden={d}, heads={d}, patch={d}, downsample={d})\n", .{ v.layers, d, v.heads, v.patch, v.downsample });
+        if (targets.items.len > 0) log.info("[vision] dynamic tower requantized: bf16 {d:.2} GB -> affine{d} g{d} {d:.2} GB ({d} linears, {d} ms)\n", .{
+            @as(f64, @floatFromInt(bf16_bytes)) / 1e9,
+            common.QUANT_BITS,
+            QUANT_GROUP,
+            @as(f64, @floatFromInt(quant_bytes)) / 1e9,
+            targets.items.len,
+            clock.read() / std.time.ns_per_ms,
+        });
+        return .{ .tower = self, .owned_weights = owned_weights };
+    }
+
+    /// Zero-SSD-I/O, zero-GPU-RAM dry phantom tower for load-time `planRecord` (`p.encode`) and cold PSO warmup
+    /// (including pre-seal dummy `[128, 128]` `common.requantize(..., g=128)` warmup so `mlx_quantize` compiles
+    /// before `core.seal(true)` with 0 late PSOs on the first dynamic attach).
+    pub fn initDryForPlan(allocator: std.mem.Allocator, config: model.ModelConfig) !Dsv41Vision {
+        const quantize_at_load = !common.shared().vision_bf16;
+        const c = cfg_mod.ofPtr(&config) orelse return error.MissingVisionWeights;
+        const v = c.vision orelse return error.MissingVisionWeights;
+        if (engineGap(v)) |g| {
+            log.err("[vision] Sushi Cooler does not support this vision tower: an image of {d} rows reaches {s}\n", .{ g.rows, g.what });
+            return error.VisionTowerNotPorted;
+        }
+        const d = v.hidden;
+        const feat = std.math.mul(u32, 3, std.math.mul(u32, v.patch, v.patch) catch return error.TensorShape) catch return error.TensorShape;
+        const fold = std.math.mul(u32, d, std.math.mul(u32, v.downsample, v.downsample) catch return error.TensorShape) catch return error.TensorShape;
+        const qkv_dim = std.math.mul(u32, 3, d) catch return error.TensorShape;
+        const gate_up_dim = std.math.mul(u32, 2, v.inter) catch return error.TensorShape;
+        const blocks = try allocator.alloc(Block, v.layers);
+        for (blocks) |*b| b.* = .{};
+        var self: Dsv41Vision = .{
+            .allocator = allocator,
+            .s = mlx.engine.stream(),
+            .v = v,
+            .out_dim = c.dim,
+            .patch = .{},
+            .blocks = blocks,
+            .norm = none,
+            .a_w1 = .{},
+            .a_w2 = .{},
+            .image_start = none,
+            .image_end = none,
+            .image_newline = none,
+        };
+        errdefer self.deinit();
+
+        const dryFresh = struct {
+            fn owned(dst: *Dsv41Vision, dims: []const c_int, dtype: mlx.mlx_dtype) !A {
+                var arr = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(arr);
+                try mlx.check(mlx.engine.freshArray(&arr, dims, dtype));
+                try dst.dry_arrays.append(dst.allocator, arr);
+                return arr;
+            }
+            fn raw(dims: []const c_int, dtype: mlx.mlx_dtype) !A {
+                var arr = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(arr);
+                try mlx.check(mlx.engine.freshArray(&arr, dims, dtype));
+                return arr;
+            }
+            fn makeLin(dst: *Dsv41Vision, comptime fmt: []const u8, args: anytype, out_dim: usize, in_dim: usize, with_bias: bool, quantize: bool) !Lin {
+                var l: Lin = .{};
+                if (with_bias) l.bias = try owned(dst, &.{ci(out_dim)}, .bfloat16);
+                var name_buf: [128]u8 = undefined;
+                const name = try std.fmt.bufPrint(&name_buf, fmt ++ ".weight", args);
+                if (quantize and quantizesAtLoad(name, true, &.{ out_dim, in_dim })) {
+                    const packed_cols = (in_dim * common.QUANT_BITS) / 32;
+                    const groups = in_dim / QUANT_GROUP;
+                    var q = common.AffineLinear{
+                        .w = try raw(&.{ ci(out_dim), ci(packed_cols) }, .uint32),
+                        .scales = none,
+                        .biases = none,
+                        .bits = common.QUANT_BITS,
+                        .group_size = QUANT_GROUP,
+                    };
+                    errdefer q.deinit();
+                    q.scales = try raw(&.{ ci(out_dim), ci(groups) }, .bfloat16);
+                    q.biases = try raw(&.{ ci(out_dim), ci(groups) }, .bfloat16);
+                    l.q = q;
+                } else {
+                    l.w = try owned(dst, &.{ ci(out_dim), ci(in_dim) }, .bfloat16);
+                }
+                return l;
+            }
+        };
+
+        {
+            const scope = mlx.engine.enter(self.s);
+            defer scope.end();
+            var rec = plan_api.Recorder.begin(allocator);
+            defer rec.deinit();
+            var driver: plan_api.Driver = .{ .gpa = allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer core.endRecording() catch {};
+
+            self.patch = try dryFresh.makeLin(&self, "vision.patch_embed.proj", .{}, d, feat, true, quantize_at_load);
+            for (blocks, 0..) |*b, i| {
+                b.norm1 = try dryFresh.owned(&self, &.{ci(d)}, .bfloat16);
+                b.norm2 = try dryFresh.owned(&self, &.{ci(d)}, .bfloat16);
+                b.wqkv = try dryFresh.makeLin(&self, "vision.blocks.{d}.attn.wqkv", .{i}, qkv_dim, d, true, quantize_at_load);
+                b.wo = try dryFresh.makeLin(&self, "vision.blocks.{d}.attn.wo", .{i}, d, d, true, quantize_at_load);
+                b.w1 = try dryFresh.makeLin(&self, "vision.blocks.{d}.mlp.w1", .{i}, gate_up_dim, d, false, quantize_at_load);
+                b.w2 = try dryFresh.makeLin(&self, "vision.blocks.{d}.mlp.w2", .{i}, d, v.inter, false, quantize_at_load);
+            }
+            self.norm = try dryFresh.owned(&self, &.{ci(d)}, .bfloat16);
+            self.a_w1 = try dryFresh.makeLin(&self, "aligner.w1", .{}, c.dim, fold, true, quantize_at_load);
+            self.a_w2 = try dryFresh.makeLin(&self, "aligner.w2", .{}, c.dim, c.dim, true, quantize_at_load);
+            self.image_start = try dryFresh.owned(&self, &.{ci(c.dim)}, .bfloat16);
+            self.image_end = try dryFresh.owned(&self, &.{ci(c.dim)}, .bfloat16);
+            self.image_newline = try dryFresh.owned(&self, &.{ci(c.dim)}, .bfloat16);
+        }
+
+        try self.warmEngineDry(quantize_at_load);
+        return self;
     }
 
     fn initOpts(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, consume: bool) !Dsv41Vision {
@@ -504,6 +846,18 @@ pub const Dsv41Vision = struct {
     }
 
     fn load(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, quantize: bool, consume: bool) !Dsv41Vision {
+        return loadOpts(allocator, config, weights, quantize, consume, false, null);
+    }
+
+    fn loadOpts(
+        allocator: std.mem.Allocator,
+        config: model.ModelConfig,
+        weights: *model_weights.Weights,
+        quantize: bool,
+        consume: bool,
+        dynamic: bool,
+        quant_arrays: ?*std.ArrayList(A),
+    ) !Dsv41Vision {
         const c = cfg_mod.ofPtr(&config) orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
         const d = v.hidden;
@@ -532,7 +886,15 @@ pub const Dsv41Vision = struct {
             self.release();
             _ = mlx.mlx_stream_free(self.s);
         }
-        var ld: Load = .{ .weights = weights, .s = mlx.engine.stream(), .quantize = quantize, .consume = consume };
+        var ld: Load = .{
+            .weights = weights,
+            .s = mlx.engine.stream(),
+            .quantize = quantize,
+            .consume = consume,
+            .dynamic = dynamic,
+            .quant_arrays = quant_arrays,
+            .allocator = allocator,
+        };
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         self.patch = try lin(&ld, "vision.patch_embed.proj", .{}, d, feat, true);
         for (blocks, 0..) |*b, i| {
@@ -571,6 +933,10 @@ pub const Dsv41Vision = struct {
 
     pub fn deinit(self: *Dsv41Vision) void {
         self.release();
+        for (self.dry_arrays.items) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+        self.dry_arrays.deinit(self.allocator);
         self.allocator.free(self.blocks);
         _ = mlx.mlx_stream_free(self.s);
     }
@@ -613,6 +979,71 @@ pub const Dsv41Vision = struct {
 
     /// Warms that ran in this process: tests read it to see that a load from a manifest ran none.
     pub var warms: u32 = 0;
+
+    /// Dry PSO warmup for `initDryForPlan`: compiles all ViT/aligner/span PSOs (and dummy `[128, 128]`
+    /// `common.requantize(..., g=128)` when quantized) under `core.dry_makes = true` with 0 B GPU RAM and
+    /// 0 SSD I/O before `core.seal(true)`. Skips immediately when the manifest/process already warmed `key`.
+    fn warmEngineDry(self: *Dsv41Vision, quantize: bool) !void {
+        var key_buf: [96]u8 = undefined;
+        const v = self.v;
+        const key = std.fmt.bufPrint(&key_buf, "{s}/{d}.{d}.{d}.{d}.{d}.{d}/w1", .{
+            if (quantize) "q8" else "bf16",
+            v.hidden,
+            v.heads,
+            v.inter,
+            v.patch,
+            v.downsample,
+            self.out_dim,
+        }) catch return error.TensorShape;
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
+        warms += 1;
+        const making = @import("../arch/handle.zig").making(true);
+        defer if (making) |seal| seal.end();
+        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        const made_before = mlx.engine.pipelinesMade().count;
+        const scope = mlx.engine.enter(self.stream());
+        defer scope.end();
+
+        var stage = probe_driver.DryStage.init(self.allocator);
+        defer stage.deinit();
+
+        if (quantize) {
+            const QuantCtx = struct { s: mlx.mlx_stream };
+            _ = try stage.run(QuantCtx{ .s = self.stream() }, struct {
+                fn body(ctx: QuantCtx) !void {
+                    const makers = mlx.engine.makers(true);
+                    defer makers.end();
+                    var dummy = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(dummy);
+                    try mlx.check(mlx.engine.freshArray(&dummy, &[_]c_int{ 128, 128 }, .bfloat16));
+                    var q = try common.requantize(dummy, QUANT_GROUP, ctx.s);
+                    q.deinit();
+                }
+            }.body);
+        }
+
+        const feat: usize = 3 * self.v.patch * self.v.patch;
+        const PatchCtx = struct { tower: *Dsv41Vision, n: usize, feat: usize };
+        for (warm_patches) |n| {
+            _ = try stage.run(PatchCtx{ .tower = self, .n = n, .feat = feat }, struct {
+                fn body(ctx: PatchCtx) !void {
+                    var patches = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(patches);
+                    try mlx.check(mlx.engine.freshArray(&patches, &[_]c_int{ ci(ctx.n), ci(ctx.feat) }, .float32));
+                    const run = try ctx.tower.engage(ctx.n);
+                    defer run.end();
+                    const hidden = try ctx.tower.towerAfter(patches, 1, @intCast(ctx.n), 1);
+                    defer _ = mlx.mlx_array_free(hidden);
+                    _ = mlx.mlx_array_free(try ctx.tower.tail(hidden, 1, @intCast(ctx.n)));
+                }
+            }.body);
+        }
+        log.info("[vision] engine tower dry-warmed: {d} pipelines, {d} ms\n", .{
+            mlx.engine.pipelinesMade().count - made_before,
+            clock.read() / std.time.ns_per_ms,
+        });
+        cooler_pipelines.recordVisionWarmMarker(key);
+    }
 
     fn warmEngine(self: *Dsv41Vision) !void {
         var key_buf: [96]u8 = undefined;
@@ -1631,6 +2062,7 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     errdefer mlx.dropLatchedErrorUnless(had_error);
     defer mlx.engine.seal(false);
     defer cooler_pipelines.forget();
+    defer cooler_pipelines.clearWarmedVisionKeysForTest();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1643,6 +2075,7 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
 
     // First load: no manifest, the load stores its own after its warm, then the tower warms and the manifest is
     // written again with the warm's marker.
+    cooler_pipelines.clearWarmedVisionKeysForTest();
     pipelines_registry.resetForTest();
     var first = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     defer first.deinit();
@@ -1662,6 +2095,7 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     try testing.expectEqual(@as(usize, 1), markers);
 
     // Same-key load, as a new process: the manifest's recipes make, the marker is trusted, and the tower runs no warm.
+    cooler_pipelines.clearWarmedVisionKeysForTest();
     pipelines_registry.resetForTest();
     var second = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     defer second.deinit();
@@ -1894,5 +2328,183 @@ test "dsv41 vision: fillRopeTablesHost matches scalar bit-for-bit across empty, 
         try Dsv41Vision.fillRopeTablesHost(testing.allocator, c.half, 10000.0, c.gh, c.gw, got_c, got_s);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_s), std.mem.sliceAsBytes(got_s));
+    }
+}
+
+test "dsv41 vision: dynamic attach/encode/detach 3x loop (affine-8 & bf16) is zero-leak, bit-exact with resident, and compiles 0 late PSOs" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    defer mlx.engine.seal(false);
+    defer mlx.engine.budget(1 << 62) catch {};
+
+    const a = testing.allocator;
+    const io = testing.io;
+    const prev_bf16 = common.shared().vision_bf16;
+    defer common.shared().vision_bf16 = prev_bf16;
+
+    // Write a compact safetensors shard matching `engine_vision` + `tiny_dim` (plus trunk `bias_vl` to verify split).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const v = engine_vision;
+    const d: u64 = v.hidden;
+    const inter: u64 = v.inter;
+    const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
+    const fold: u64 = d * v.downsample * v.downsample;
+    const out_d: u64 = tiny_dim;
+
+    var name_arena = std.heap.ArenaAllocator.init(a);
+    defer name_arena.deinit();
+    const na = name_arena.allocator();
+    const TSpec = struct { name: []const u8, shape: []const u64 };
+    var specs: std.ArrayList(TSpec) = .empty;
+    defer specs.deinit(a);
+    try specs.appendSlice(a, &.{
+        .{ .name = "vision.patch_embed.proj.weight", .shape = &.{ d, feat } },
+        .{ .name = "vision.patch_embed.proj.bias", .shape = &.{d} },
+    });
+    for (0..v.layers) |i| {
+        try specs.appendSlice(a, &.{
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.norm1.weight", .{i}), .shape = &.{d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.norm2.weight", .{i}), .shape = &.{d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wqkv.weight", .{i}), .shape = &.{ 3 * d, d } },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wqkv.bias", .{i}), .shape = &.{3 * d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wo.weight", .{i}), .shape = &.{ d, d } },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.attn.wo.bias", .{i}), .shape = &.{d} },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.mlp.w1.weight", .{i}), .shape = &.{ 2 * inter, d } },
+            .{ .name = try std.fmt.allocPrint(na, "vision.blocks.{d}.mlp.w2.weight", .{i}), .shape = &.{ d, inter } },
+        });
+    }
+    try specs.appendSlice(a, &.{
+        .{ .name = "vision.norm.weight", .shape = &.{d} },
+        .{ .name = "aligner.w1.weight", .shape = &.{ out_d, fold } },
+        .{ .name = "aligner.w1.bias", .shape = &.{out_d} },
+        .{ .name = "aligner.w2.weight", .shape = &.{ out_d, out_d } },
+        .{ .name = "aligner.w2.bias", .shape = &.{out_d} },
+        .{ .name = "image_start", .shape = &.{out_d} },
+        .{ .name = "image_end", .shape = &.{out_d} },
+        .{ .name = "image_newline", .shape = &.{out_d} },
+        .{ .name = "layers.0.ffn.gate.bias_vl", .shape = &.{64} },
+    });
+
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try hdr.append(a, '{');
+    for (specs.items, 0..) |sp, idx| {
+        if (idx > 0) try hdr.append(a, ',');
+        var elems: usize = 1;
+        for (sp.shape) |dim_v| elems *= @intCast(dim_v);
+        const start = payload.items.len;
+        const is_norm = std.mem.indexOf(u8, sp.name, "norm") != null;
+        for (0..elems) |ei| {
+            const f: f32 = if (is_norm) 1.0 else @as(f32, @floatFromInt(@as(i32, @intCast((ei + idx * 5) % 13)) - 6)) * 0.02;
+            const b: u16 = @truncate(@as(u32, @bitCast(f)) >> 16);
+            try payload.appendSlice(a, std.mem.asBytes(&b));
+        }
+        const end = payload.items.len;
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[", .{sp.name}));
+        for (sp.shape, 0..) |dim_v, di| {
+            if (di > 0) try hdr.append(a, ',');
+            try hdr.appendSlice(a, try std.fmt.allocPrint(na, "{d}", .{dim_v}));
+        }
+        try hdr.appendSlice(a, try std.fmt.allocPrint(na, "],\"data_offsets\":[{d},{d}]}}", .{ start, end }));
+    }
+    try hdr.append(a, '}');
+    const shard = try a.alloc(u8, 8 + hdr.items.len + payload.items.len);
+    defer a.free(shard);
+    std.mem.writeInt(u64, shard[0..8], hdr.items.len, .little);
+    @memcpy(shard[8..][0..hdr.items.len], hdr.items);
+    @memcpy(shard[8 + hdr.items.len ..], payload.items);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = shard });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const cfg = configOf(v, tiny_dim);
+    const grid_h: u32 = 3;
+    const grid_w: u32 = 3;
+    const n_patches: usize = @as(usize, grid_h) * grid_w;
+    const patch_f32 = try a.alloc(f32, n_patches * @as(usize, @intCast(feat)));
+    defer a.free(patch_f32);
+    for (patch_f32, 0..) |*p, i| p.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.05;
+
+    for ([_]bool{ false, true }) |vision_bf16| {
+        common.shared().vision_bf16 = vision_bf16;
+        cooler_pipelines.clearWarmedVisionKeysForTest();
+        defer cooler_pipelines.clearWarmedVisionKeysForTest();
+
+        // 1. Cold dry PSO warmup (includes dummy requantize when affine-8) before seal.
+        mlx.engine.seal(false);
+        {
+            var dry = try Dsv41Vision.initDryForPlan(a, cfg);
+            dry.deinit();
+        }
+
+        // 2. Resident reference encode (loaded from the same safetensors shard).
+        const ref_bytes: []u8 = blk: {
+            var shards = try source.VisionTowerShards.open(io, a, model_dir);
+            defer shards.deinit();
+            var res_w = try shards.loadBaseUnpinned(true);
+            defer res_w.deinit();
+            var res_tower = try Dsv41Vision.init(a, cfg, &res_w);
+            defer res_tower.deinit();
+            const scope = mlx.engine.enter(res_tower.stream());
+            defer scope.end();
+            const p_arr = try mlx.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+            defer _ = mlx.mlx_array_free(p_arr);
+            const out = try res_tower.forward(p_arr, grid_h, grid_w);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            const raw = mlx.mlx_array_data_uint8(out).?;
+            break :blk try a.dupe(u8, raw[0 .. mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out)]);
+        };
+        defer a.free(ref_bytes);
+
+        mlx.engine.close();
+        metal.commitResident();
+        mlx.engine.trim();
+
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
+
+        const regions0 = model_weights.ownedRegionCount();
+        const owned0 = model.shared().owned_bytes.load(.monotonic);
+        const mapped0 = core.mappedTotal();
+        const pool0 = core.poolTotal();
+        const late0 = mlx.engine.latePipelines();
+
+        // 3. 3x dynamic attach (with D97 pool closed `.refuse`!) -> encode -> bit-exact parity -> zero-leak detach -> 0 late PSOs!
+        for (0..3) |_| {
+            try core.closePool(.refuse);
+            var attached = Dsv41Vision.attachDynamic(io, a, model_dir, cfg) catch |err| {
+                core.closePool(.open) catch {};
+                return err;
+            };
+            try core.closePool(.open);
+            {
+                const scope = mlx.engine.enter(attached.tower.stream());
+                defer scope.end();
+                const p_arr = try mlx.newData(patch_f32.ptr, &.{ @intCast(n_patches), @intCast(feat) }, .float32);
+                defer _ = mlx.mlx_array_free(p_arr);
+                const out = try attached.tower.forward(p_arr, grid_h, grid_w);
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_eval(out));
+                const raw = mlx.mlx_array_data_uint8(out).?;
+                try testing.expectEqualSlices(u8, ref_bytes, raw[0 .. mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out)]);
+            }
+            mlx.engine.close();
+            attached.tower.deinit();
+            attached.owned_weights.deinit();
+            metal.commitResident();
+            mlx.engine.trim();
+
+            try testing.expectEqual(regions0, model_weights.ownedRegionCount());
+            try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+            try testing.expectEqual(mapped0, core.mappedTotal());
+            try testing.expectEqual(pool0, core.poolTotal());
+            try testing.expectEqual(late0, mlx.engine.latePipelines());
+        }
     }
 }

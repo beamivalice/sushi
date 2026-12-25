@@ -2387,6 +2387,92 @@ async function main() {
       assert.deepEqual(errors, []);
       await context.close();
     }
+    {
+      // Dynamic vision status surfaces cleanly in Dashboard TILE_TIPS.mem and compact #dashCmModel tooltip.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      const GiB = 1024 ** 3;
+      const attachBytes = Math.round(1.72 * GiB);
+      let visionState = { mode: 'dynamic', dynamic: true, attached: false, tower_bytes: 0, attach_bytes: attachBytes };
+      const baseT = Date.now();
+      await page.route(`${ORIGIN}/**`, (route) => {
+        const p = new URL(route.request().url()).pathname;
+        if (p === '/v1/models') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              data: [{ id: 'org/Mistral-5', state: 'ready', loaded: true, context_length: 131072, input_modalities: ['text', 'image'], vision: visionState }],
+            }),
+          });
+        }
+        if (p === '/props') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              settings: {
+                vision: { loaded: visionState.mode !== 'off', source: 'model', ...visionState, encode_bytes: 0, streamed_tower_bytes: 0, streamed_encode_bytes: 0 },
+              },
+              memory: { total_bytes: 128 * GiB, available_bytes: 64 * GiB, peak_bytes: 40 * GiB },
+            }),
+          });
+        }
+        if (p === '/metrics.json') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              history: { started_ms: baseT - 30_000, fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz'], samples: [[baseT, 10, 0, 0, 0, 0, 0, 5, 32 * 1024, 24 * GiB, 2 * GiB, 1200]] },
+              gauges: { memory_mb: 32 * 1024, gpu_active_bytes: 24 * GiB, gpu_cache_bytes: 2 * GiB, gpu_utilization_pct: 5 },
+              counters: {}, histograms: {}, requests: [], sessions: [],
+            }),
+          });
+        }
+        return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+      });
+      await page.addInitScript(() => { localStorage.setItem('sushi-ui-mode', 'advanced'); });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => /Vision: Dynamic \(0 B at rest, 1\.72 GiB on image\)/.test(document.getElementById('dashCmModel')?.title ?? ''), null, { timeout: 8000 });
+      assert.equal(await page.getAttribute('#dashCmModel', 'title'), 'Mistral-5 · Vision: Dynamic (0 B at rest, 1.72 GiB on image)');
+
+      await page.locator('[data-tile="mem"]').focus();
+      await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block', null, { timeout: 5000 });
+      let memTip = await page.textContent('#dashTip');
+      assert.match(memTip, /Vision.*Dynamic \(0 B at rest, 1\.72 GiB on image\)/);
+
+      // Dynamic active state
+      visionState = { mode: 'dynamic', dynamic: true, attached: true, tower_bytes: 0, attach_bytes: attachBytes };
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => /Vision: Dynamic \(1\.72 GiB active\)/.test(document.getElementById('dashCmModel')?.title ?? ''), null, { timeout: 8000 });
+      await page.locator('[data-tile="mem"]').focus();
+      await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block', null, { timeout: 5000 });
+      memTip = await page.textContent('#dashTip');
+      assert.match(memTip, /Vision.*Dynamic \(1\.72 GiB active\)/);
+
+      // Resident state
+      visionState = { mode: 'resident', dynamic: false, attached: true, tower_bytes: attachBytes, attach_bytes: 0 };
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => /Vision: Resident \(1\.72 GiB\)/.test(document.getElementById('dashCmModel')?.title ?? ''), null, { timeout: 8000 });
+      await page.locator('[data-tile="mem"]').focus();
+      await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block', null, { timeout: 5000 });
+      memTip = await page.textContent('#dashTip');
+      assert.match(memTip, /Vision.*Resident \(1\.72 GiB\)/);
+
+      // Off state omits Vision row and keeps plain model name in #dashCmModel title
+      visionState = { mode: 'off', dynamic: false, attached: false, tower_bytes: 0, attach_bytes: 0 };
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.getElementById('dashCmModel')?.title === 'Mistral-5', null, { timeout: 8000 });
+      await page.locator('[data-tile="mem"]').focus();
+      await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block', null, { timeout: 5000 });
+      memTip = await page.textContent('#dashTip');
+      assert.doesNotMatch(memTip, /\bVision\b/);
+
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
     console.log('Web UI dashboard: passed');
   } finally {
     await browser.close();

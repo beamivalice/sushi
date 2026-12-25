@@ -121,6 +121,7 @@ pub const PrefillSlot = struct {
     set_skip_prefix_cache: *const fn (*anyopaque, bool) void = noopSetBool,
     cancelled_prefill_sink: *const fn (*anyopaque) ?*Generator.CancelledCheckpointSink = noopSink,
     note_prefill_progress: *const fn (*anyopaque) void = noopUnary,
+    release_vision_attach: *const fn (*anyopaque) void = noopUnary,
     push_token: *const fn (*anyopaque, u32) void = noopPushToken,
     mark_error: *const fn (*anyopaque, []const u8) void = noopMarkError,
     prefix_view: *const fn (*anyopaque) prefix_ops.PrefixSlot,
@@ -858,9 +859,11 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             }
             if (sp.phase == .encode) {
                 if (slot.deferred_media) |d| return sp.encode(host, slot, d);
+                slot.release_vision_attach(slot.raw);
                 sp.phase = .plan;
             }
             if (sp.phase == .plan) {
+                slot.release_vision_attach(slot.raw);
                 try sp.plan(host, slot);
                 sp.phase = .chunks;
             }
@@ -884,6 +887,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             defer {
                 sp.media.?.end();
                 sp.media = null;
+                slot.release_vision_attach(slot.raw);
             }
             const encoded = sp.media.?.finish(slot.media_refusal) catch |err| {
                 if (err == error.MediaRefused) log.warn("[scheduler] media refused: {s}\n", .{if (slot.media_refusal.*) |*r| r.text() else "no text"});

@@ -74,6 +74,7 @@ pub fn applyWithKv(config: *ModelConfig, o: model_settings.Override, flag: ?KVQu
     applyTableCacheSettings(config, config.engram_flags, o);
     config.overrides.preserve_thinking = o.preserve_thinking;
     config.overrides.vision = o.vision;
+    config.overrides.vision_dynamic = o.vision_dynamic;
     config.overrides.max_tokens = o.max_tokens;
     config.overrides.temperature = o.temperature;
     config.overrides.top_p = o.top_p;
@@ -372,27 +373,97 @@ pub fn ssdHoldStride(config: *const ModelConfig, stride: u32) u32 {
     return @intCast(prefill_plan.effectiveSsmCheckpointStride(stride, bills_ledger.checkpointStrideBase(config)));
 }
 
-/// The load's vision choice: `--vision`/`--no-vision` (process-wide, so cold loads honour it
-/// too) > the per-model `vision` > on, except off on a streamed load that is not DeepSeek-V4.1
-/// (its tower comes out of the expert cache; DeepSeek-V4.1 always streams and keeps images on).
+pub const VisionMode = model_settings.VisionMode;
+pub const VisionModeChoice = model_settings.VisionModeChoice;
+
+/// Pure 3-state vision mode resolver with exact precedence:
+/// `--no-vision` > `--vision-dynamic` (implies vision ON) / `--vision` > `model-settings.json` `vision`
+/// > `model-settings.json` `vision_dynamic` > arch default (`Facts.vision_dynamic_default`).
+/// `--no-vision-dynamic` forces `.resident` whenever vision is enabled (overriding file `vision_dynamic: true` and arch default).
+pub fn visionModeForFlags(
+    config: *const ModelConfig,
+    streamed: bool,
+    vision_flag: ?bool,
+    vision_dynamic_flag: ?bool,
+) VisionModeChoice {
+    if (!config.has_vision) return .{ .mode = .off, .source = .default };
+    const dyn_default = arch_config.fact(config, "vision_dynamic_default");
+    if (vision_flag == false) return .{ .mode = .off, .source = .flag };
+    if (vision_dynamic_flag == true) return .{ .mode = .dynamic, .source = .flag };
+    if (vision_flag == true) {
+        if (vision_dynamic_flag == false) return .{ .mode = .resident, .source = .flag, .negated_dynamic_flag = true };
+        if (config.overrides.vision_dynamic) |vd| {
+            return .{ .mode = if (vd) .dynamic else .resident, .source = if (vd) .model_settings else .flag };
+        }
+        return .{ .mode = if (dyn_default) .dynamic else .resident, .source = .flag };
+    }
+    if (config.overrides.vision) |file_v| {
+        if (!file_v) return .{ .mode = .off, .source = .model_settings };
+        if (vision_dynamic_flag == false) return .{ .mode = .resident, .source = .flag, .negated_dynamic_flag = true };
+        if (config.overrides.vision_dynamic) |vd| {
+            return .{ .mode = if (vd) .dynamic else .resident, .source = .model_settings };
+        }
+        return .{ .mode = if (dyn_default) .dynamic else .resident, .source = .model_settings };
+    }
+    if (config.overrides.vision_dynamic) |vd| {
+        if (vd) {
+            if (vision_dynamic_flag == false) {
+                return if (visionDefaultOn(config, streamed))
+                    .{ .mode = .resident, .source = .flag, .negated_dynamic_flag = true }
+                else
+                    .{ .mode = .off, .source = .default };
+            }
+            return .{ .mode = .dynamic, .source = .model_settings };
+        }
+        return if (visionDefaultOn(config, streamed))
+            .{ .mode = .resident, .source = .model_settings }
+        else
+            .{ .mode = .off, .source = .default };
+    }
+    if (!visionDefaultOn(config, streamed)) return .{ .mode = .off, .source = .default };
+    if (vision_dynamic_flag == false) return .{ .mode = .resident, .source = .flag, .negated_dynamic_flag = true };
+    return .{ .mode = if (dyn_default) .dynamic else .resident, .source = .default };
+}
+
+/// Process-wide 3-state vision mode resolver reading launch flags (`--vision`/`--no-vision`,
+/// `--vision-dynamic`/`--no-vision-dynamic`), `model-settings.json`, and arch defaults.
+pub fn visionModeFor(config: *const ModelConfig, streamed: bool) VisionModeChoice {
+    const s = model_settings.shared();
+    return visionModeForFlags(config, streamed, s.vision_flag, s.vision_dynamic_flag);
+}
+
+/// The load's vision choice: `--vision`/`--no-vision` (and `--vision-dynamic` implying vision ON) >
+/// the per-model `vision` > `vision_dynamic` > on, except off on a streamed load without `vision_on_streamed`.
 pub fn visionChoiceFor(config: *const ModelConfig, streamed: bool) model_settings.VisionChoice {
-    return model_settings.VisionChoice.resolve(model_settings.shared().vision_flag, config.overrides.vision, visionDefaultOn(config, streamed));
+    const s = model_settings.shared();
+    const eff_flag: ?bool = s.vision_flag orelse if (s.vision_dynamic_flag == true) true else null;
+    const eff_setting: ?bool = config.overrides.vision orelse if (config.overrides.vision_dynamic == true and s.vision_dynamic_flag != false) true else null;
+    return model_settings.VisionChoice.resolve(eff_flag, eff_setting, visionDefaultOn(config, streamed));
 }
 
 pub fn visionDefaultOn(config: *const ModelConfig, streamed: bool) bool {
     return !streamed or arch_config.fact(config, "vision_on_streamed");
 }
 
-/// Should a cold load bring up the checkpoint's vision tower?
+/// Should a cold load enable the checkpoint's vision tower (either resident or dynamic)?
 pub fn coldLoadVision(config: *const ModelConfig, streamed: bool) bool {
-    return config.has_vision and visionChoiceFor(config, streamed).on;
+    return config.has_vision and visionModeFor(config, streamed).on();
 }
 
-/// Clears `keeps_tower` across the load's live `ModelConfig` copies when `VisionEncoder.init` degrades on
-/// `error.MissingVisionWeights` so ledger planning and tower billing match `vision_ptr == null`.
+/// Should a cold load hold the vision tower weights permanently resident (false for `.off` and `.dynamic`)?
+pub fn coldLoadResidentVision(config: *const ModelConfig, streamed: bool) bool {
+    return config.has_vision and visionModeFor(config, streamed).mode == .resident;
+}
+
+/// Clears vision tower residency and dynamic-attach state across the load's live `ModelConfig` copies when
+/// vision weights are missing so ledger planning and tower billing match `vision_ptr == null`.
 pub fn clearMissingVisionTower(config: *ModelConfig, trunk_config: *ModelConfig) void {
     config.keeps_tower = false;
+    config.vision_dynamic = false;
+    config.vision_attach_bytes = 0;
     trunk_config.keeps_tower = false;
+    trunk_config.vision_dynamic = false;
+    trunk_config.vision_attach_bytes = 0;
 }
 
 pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, needed: u64 };
@@ -1480,4 +1551,50 @@ test "modelDiskBytes fallback includes indexed subdirectory shards and skips str
         .data = "{\"weight_map\":{\"a\":\"model-00001.safetensors\",\"b\":\"mtp/weights.safetensors\",\"c\":\"../outside.safetensors\"}}",
     });
     try testing.expectEqual(expected, modelDiskBytes(io, pack_dir));
+}
+
+test "visionModeForFlags enforces exact precedence and clearMissingVisionTower resets all vision fields" {
+    var cfg = ModelConfig{ .has_vision = true };
+
+    // Default resident -> .resident; default streamed (non-vision_on_streamed) -> .off.
+    try testing.expectEqual(VisionMode.resident, visionModeForFlags(&cfg, false, null, null).mode);
+    try testing.expectEqual(VisionMode.off, visionModeForFlags(&cfg, true, null, null).mode);
+
+    // --vision-dynamic implies vision ON even on streamed default-off models.
+    const dyn_flag = visionModeForFlags(&cfg, true, null, true);
+    try testing.expectEqual(VisionMode.dynamic, dyn_flag.mode);
+    try testing.expectEqualStrings("--vision-dynamic", dyn_flag.sourceName());
+
+    // --no-vision outranks everything including --vision-dynamic and file settings.
+    cfg.overrides.vision = true;
+    cfg.overrides.vision_dynamic = true;
+    const no_vis = visionModeForFlags(&cfg, false, false, true);
+    try testing.expectEqual(VisionMode.off, no_vis.mode);
+    try testing.expectEqualStrings("--no-vision", no_vis.sourceName());
+
+    // File vision=false outranks file vision_dynamic=true.
+    cfg.overrides.vision = false;
+    cfg.overrides.vision_dynamic = true;
+    const file_off = visionModeForFlags(&cfg, false, null, null);
+    try testing.expectEqual(VisionMode.off, file_off.mode);
+    try testing.expectEqualStrings("model-settings.json", file_off.sourceName());
+
+    // File vision=null + vision_dynamic=true enables dynamic mode; --no-vision-dynamic forces resident.
+    cfg.overrides.vision = null;
+    cfg.overrides.vision_dynamic = true;
+    try testing.expectEqual(VisionMode.dynamic, visionModeForFlags(&cfg, false, null, null).mode);
+    const neg_dyn = visionModeForFlags(&cfg, false, null, false);
+    try testing.expectEqual(VisionMode.resident, neg_dyn.mode);
+    try testing.expectEqualStrings("--no-vision-dynamic", neg_dyn.sourceName());
+
+    // Text-only checkpoint always resolves to .off.
+    const text_only = ModelConfig{ .has_vision = false };
+    try testing.expectEqual(VisionMode.off, visionModeForFlags(&text_only, false, true, true).mode);
+
+    // clearMissingVisionTower clears keeps_tower, vision_dynamic, and vision_attach_bytes on both copies.
+    var c1 = ModelConfig{ .has_vision = true, .keeps_tower = true, .vision_dynamic = true, .vision_attach_bytes = 1 << 30 };
+    var c2 = c1;
+    clearMissingVisionTower(&c1, &c2);
+    try testing.expect(!c1.visionEnabled() and c1.vision_attach_bytes == 0);
+    try testing.expect(!c2.visionEnabled() and c2.vision_attach_bytes == 0);
 }
