@@ -7,19 +7,20 @@ pub const Arch = enum {
     qwen4_exp,
     deepseek_v41,
     mistral5,
+    hy_v4_flash,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp => 8,
             .deepseek_v41 => 4,
-            .mistral5 => 6,
+            .mistral5, .hy_v4_flash => 6,
         };
     }
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp => 64,
-            .deepseek_v41, .mistral5 => 128,
+            .deepseek_v41, .mistral5, .hy_v4_flash => 128,
         };
     }
 };
@@ -85,6 +86,7 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     if (std.mem.eql(u8, mt, "qwen4_exp") or std.mem.eql(u8, mt, "qwen4_exp_text") or
         std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) return .qwen4_exp;
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
+    if (std.mem.eql(u8, mt, "hy_v4_flash")) return .hy_v4_flash;
     return error.ArchitectureUnsupported;
 }
 
@@ -392,7 +394,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             const gs: u32 = if (shape[1] % trunk_group == 0) trunk_group else 64;
             return .{ .affine = .{ .bits = trunk_bits, .group_size = gs, .override_in_config = gs != trunk_group } };
         },
-        .deepseek_v41, .mistral5 => return .retain_source,
+        .deepseek_v41, .mistral5, .hy_v4_flash => return .retain_source,
     }
 }
 
@@ -562,6 +564,22 @@ pub const SafetensorsSource = struct {
                 const pfx = if (mtp) "mtp.layers" else "model.language_model.layers";
                 const leaf = if (role == .down) "down_proj" else "gate_up_proj";
                 const key = try std.fmt.bufPrint(&key_buf, "{s}.{d}.mlp.experts.{s}", .{ pfx, layer, leaf });
+                const loc = self.tensors.get(key) orelse return error.MissingTensor;
+                if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 3) return error.UnknownDtype;
+                const exp_rows: usize = if (role == .down) out_dim else out_dim * 2;
+                if (expert >= loc.shape[0] or loc.shape[1] != exp_rows or loc.shape[2] != in_dim) return error.BadShape;
+                const row_offset: usize = if (role == .up) out_dim else 0;
+                const byte_offset: u64 = @intCast(((expert * exp_rows) + row_offset) * in_dim * 2);
+                const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
+                defer allocator.free(raw_u16);
+                try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
+                try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
+            },
+            .hy_v4_flash => {
+                // Hy4.1-flash fused BF16 banks: `gate_up_proj` [E, 2I, L] (gate 0..I, up I..2I), `down_proj` [E, L, I].
+                if (mtp) return error.ArchitectureUnsupported;
+                const leaf = if (role == .down) "down_proj" else "gate_up_proj";
+                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{s}", .{ layer, leaf });
                 const loc = self.tensors.get(key) orelse return error.MissingTensor;
                 if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 3) return error.UnknownDtype;
                 const exp_rows: usize = if (role == .down) out_dim else out_dim * 2;
@@ -777,6 +795,7 @@ test "source: architecture identification and per-tensor trunk rules match serve
     const t = std.testing;
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_exp\"}"));
     try t.expectEqual(Arch.deepseek_v41, try identifyConfigJson(t.allocator, "{\"model_type\":\"deepseek_v41\"}"));
+    try t.expectEqual(Arch.hy_v4_flash, try identifyConfigJson(t.allocator, "{\"model_type\":\"hy_v4_flash\"}"));
     try expectError(error.ArchitectureUnsupported, identifyConfigJson(t.allocator, "{\"model_type\":\"llama\"}"));
     try expectError(error.UnknownSourceFormat, identifyConfigJson(t.allocator, "{}"));
 

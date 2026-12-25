@@ -74,7 +74,7 @@ COMMON_LEAVES = (
     "src/kv_offload/types.zig",
 )
 
-ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "mistral5")
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "mistral5", "hy4flash")
 ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
 ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
 
@@ -651,6 +651,65 @@ MISTRAL5_UPPER_FILES = {
     "src/mistral5_unit.zig",
 }
 
+HY4FLASH_FORWARD_FILES = {
+    "src/hy4flash/forward_unit.zig",
+    "src/hy4flash/forward_exports.zig",
+    "src/hy4flash/forward_host_policy_exports.zig",
+    "src/hy4flash/hy4_forward.zig",
+    "src/hy4flash/hy4_weights.zig",
+    "src/hy4flash/hy4_moe.zig",
+    "src/hy4flash/hy4_vision.zig",
+    "src/hy4flash/hy4_stq.zig",
+    "src/hy4flash/hy4_latent.zig",
+    "src/hy4flash/hy4_front.zig",
+    "src/hy4flash/hy4_attn.zig",
+    "src/hy4flash/hy4_absorb.zig",
+    "src/hy4flash/hy4_absorb_nax_msl.zig",
+    "src/hy4flash/hy4_index.zig",
+    "src/hy4flash/hy4_rope.zig",
+    "src/hy4flash/hy4_hc.zig",
+    "src/hy4flash/hy4_engram_gate.zig",
+    "src/hy4flash/hy4_chain.zig",
+    "src/hy4flash/hy4_norm.zig",
+    "src/hy4flash/hy4_route.zig",
+    "src/hy4flash/hy4_row.zig",
+    "src/hy4flash/msl.zig",
+    "src/hy4flash/hy4_dfly_msl.zig",
+    "src/hy4flash_forward_unit.zig",
+}
+
+HY4FLASH_AUX_FILES = {
+    "src/hy4flash/aux_unit.zig",
+    "src/hy4flash/aux_exports.zig",
+    "src/hy4flash/hy4_kld_capture.zig",
+    "src/hy4flash/hy4_layer_major.zig",
+    "src/hy4flash_aux_unit.zig",
+}
+
+HY4FLASH_UPPER_FILES = {
+    "src/hy4flash/unit.zig",
+    "src/hy4flash/arch.zig",
+    "src/hy4flash/hy4_model.zig",
+    "src/hy4flash/hy4_kv.zig",
+    "src/hy4flash/hy4_joined.zig",
+    "src/hy4flash/hy4_warm.zig",
+    "src/hy4flash/hy4_dfly.zig",
+    "src/hy4flash/hy4_encode_plan.zig",
+    "src/hy4flash/hy4_flags.zig",
+    "src/hy4flash/hy4_chat.zig",
+    "src/hy4flash/hy4_ledger.zig",
+    "src/hy4flash/hy4_load.zig",
+    "src/hy4flash/hy4_state.zig",
+    "src/hy4flash/hy4_sched.zig",
+    "src/hy4flash/hy4_prefix.zig",
+    "src/hy4flash/hy4_plan.zig",
+    "src/hy4flash/hy4_sample_plan.zig",
+    "src/hy4flash/hy4_drafter.zig",
+    "src/hy4flash/hy4_media.zig",
+    "src/hy4flash/hy4_contract.zig",
+    "src/hy4flash_unit.zig",
+}
+
 
 def _make_arch_allow(arch, forbidden_own=()):
     other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
@@ -676,7 +735,7 @@ def _make_arch_allow(arch, forbidden_own=()):
     return _allow
 
 
-BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5")
+BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5", "hy4")
 BENTO_ARCH_CLI_ALLOW = {
     "src/bento/arch/qwen4_types.zig",
     "src/bento/arch/qwen4_sigs.zig",
@@ -688,6 +747,9 @@ BENTO_ARCH_CLI_ALLOW = {
     "src/bento/arch/mistral5_sigs.zig",
     "src/bento/arch/mistral5_call.zig",
     "src/bento/arch/mistral5_stq_plan.zig",
+    "src/bento/arch/hy4_types.zig",
+    "src/bento/arch/hy4_sigs.zig",
+    "src/bento/arch/hy4_call.zig",
 }
 
 
@@ -717,6 +779,7 @@ def _allow_bento(path):
         "src/bento/arch_qwen4_unit.zig",
         "src/bento/arch_dsv41_unit.zig",
         "src/bento/arch_mistral5_unit.zig",
+        "src/bento/arch_hy4_unit.zig",
     ):
         return False
     return True
@@ -758,6 +821,7 @@ def _allow_bento_codecs(path):
         "src/bento/arch_qwen4_unit.zig",
         "src/bento/arch_dsv41_unit.zig",
         "src/bento/arch_mistral5_unit.zig",
+        "src/bento/arch_hy4_unit.zig",
     ):
         return False
     return True
@@ -1154,8 +1218,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 70,
-        "target_note": "<= 70 files (zero-host MSL + trellis/sources)",
+        "max_files": 74,
+        "target_note": "<= 74 files (zero-host MSL + trellis/sources)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",
@@ -1237,6 +1301,24 @@ UNITS = {
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch forward compute unit (Wave C3b)",
     },
+    "hy4flash": {
+        "root": "src/hy4flash/unit.zig",
+        "allow": _make_arch_allow("hy4flash", HY4FLASH_FORWARD_FILES | HY4FLASH_AUX_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch model/serving unit (Hy4.1-Flash)",
+    },
+    "hy4flash_forward": {
+        "root": "src/hy4flash/forward_unit.zig",
+        "allow": _make_arch_allow("hy4flash", HY4FLASH_UPPER_FILES | HY4FLASH_AUX_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch forward compute unit (Hy4.1-Flash)",
+    },
+    "hy4flash_aux": {
+        "root": "src/hy4flash/aux_unit.zig",
+        "allow": _make_arch_allow("hy4flash", HY4FLASH_FORWARD_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch KLD capture + layer-major calibration unit (Hy4.1-Flash)",
+    },
     "bento": {
         "root": "src/bento/unit.zig",
         "allow": _allow_bento,
@@ -1272,6 +1354,12 @@ UNITS = {
         "allow": _make_bento_arch_allow("mistral5"),
         "tensor_host": "src/bento_unit_host_mistral5.zig",
         "target_note": "isolated bento Mistral-5 converter unit",
+    },
+    "bento_hy4": {
+        "root": "src/bento/arch_hy4_unit.zig",
+        "allow": _make_bento_arch_allow("hy4"),
+        "tensor_host": "src/bento_unit_host_hy4.zig",
+        "target_note": "isolated bento Hy4.1-Flash converter unit",
     },
     "engram": {
         "root": "src/engram_unit.zig",
@@ -1348,12 +1436,16 @@ UNIT_ORDER = (
     "dsv41_kld_aux",
     "mistral5",
     "mistral5_forward",
+    "hy4flash",
+    "hy4flash_forward",
+    "hy4flash_aux",
     "bento",
     "bento_tune",
     "bento_codecs",
     "bento_qwen4",
     "bento_dsv41",
     "bento_mistral5",
+    "bento_hy4",
     "engram",
     "media",
     "server_api_infer",
@@ -1622,7 +1714,7 @@ def _bento_layer(path):
         return ("top", None)
     sub, base = rel.split("/", 1)
     if sub == "arch":
-        for fam in ("qwen4", "dsv41", "mistral5"):
+        for fam in ("qwen4", "dsv41", "mistral5", "hy4"):
             if base == f"{fam}.zig" or base.startswith(f"{fam}_"):
                 return ("arch", fam)
         return ("arch", base)
@@ -1670,7 +1762,7 @@ def run_self_test():
     # 4. Multiline @import(\n "foo.zig" \n) is extracted with correct line number.
     assert extract_imports_from_source('const a = 1;\nconst x = @import(\n    "foo.zig"\n);\n') == [("foo.zig", 2)]
     # 5. Boundary predicates block text_chat_impl in bento_<arch> and arch/registry.zig in engine/host_http units.
-    for u in ("bento_qwen4", "bento_dsv41", "bento_mistral5"):
+    for u in ("bento_qwen4", "bento_dsv41", "bento_mistral5", "bento_hy4"):
         assert not UNITS[u]["allow"]("src/chat.zig"), f"{u} must forbid src/chat.zig"
     for u in ("scheduler", "model_load_billing", "trunk_kld", "host_http"):
         assert not UNITS[u]["allow"]("src/arch/registry.zig"), f"{u} must forbid src/arch/registry.zig"

@@ -534,7 +534,7 @@ pub const Generator = struct {
         }
         return switch (mode) {
             .none => .{},
-            .dspark => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
+            .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
             // A prompt-lookup round is a verify forward too; `[spec-stats]` prints it apart, as `lookup=`.
             .mtp => .{
                 .rounds = self.mtp_attempted + self.mtp_lookup.rounds,

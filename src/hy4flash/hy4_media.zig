@@ -1,0 +1,147 @@
+//! Hy4.1-flash's media slot (`arch/media.zig`): BF16/F32 ViT tower + merger (`hy4_vision.zig`)
+//! over smart-resized bicubic raster patches `(C, P, P)`, zero-MLX Cooler `tensor_ops.zig`,
+//! static-bill wide encoding (`hy4_encode_plan.zig`), and automatic host-RAM `vision_emb_cache`
+//! reuse via `vision_queue.zig`.
+const std = @import("std");
+const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
+const api = @import("../tensor/api.zig");
+const chat = @import("../text_chat.zig").chat;
+const log = @import("../log.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
+const vision_common = @import("../vision_common.zig");
+const arch_media = @import("../arch/media.zig");
+const hy4_config = @import("hy4_config.zig");
+const hy4_vision = @import("hy4_forward_call.zig").vision;
+const hy4_encode_plan = @import("hy4_encode_plan.zig");
+
+pub const mode = .hy4flash;
+
+const min_pixels: u32 = hy4_config.vision_min_pixels;
+const max_pixels: u32 = hy4_config.vision_max_pixels;
+
+pub const Tower = struct {
+    tower: hy4_vision.Tower,
+    out_hidden: u32,
+
+    pub fn deinit(self: *Tower) void {
+        self.tower.deinit();
+    }
+
+    pub fn ownStream(_: *const Tower) ?api.Stream {
+        return api.stream();
+    }
+
+    pub fn makeMedia(self: *Tower, rows: usize) !api.Arr {
+        return hy4_encode_plan.makeMedia(self.tower.v, rows);
+    }
+
+    /// Writes one image's encoded rows into `media` starting at `row0`.
+    /// Content-addressed repeat images are served from `vision_emb_cache` automatically by `vision_queue.zig`.
+    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        const m = @import("hy4_state.zig").ofConst(xfm).model orelse return error.Hy4ModelMissing;
+        return hy4_encode_plan.run(m.plans, &self.tower, media, row0, pixels, grid_h, grid_w);
+    }
+
+    pub fn forward(self: *Tower, patches: api.Arr, grid_h: u32, grid_w: u32) !api.Arr {
+        var o: Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        const rows = try self.tower.forward(&o, patches, grid_h, grid_w, null);
+        const out = try o.result(try o.reshape(rows, &.{ 1, -1, @intCast(self.out_hidden) }));
+        errdefer api.free(out);
+        try api.eval(out);
+        return out;
+    }
+};
+
+pub fn claims(config: *const model.ModelConfig) bool {
+    const c = hy4_config.ofPtr(config) orelse return false;
+    return c.vision != null;
+}
+
+pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
+    const v = (hy4_config.ofPtr(config) orelse return .{}).vision orelse return .{};
+    return .{ .mode = .hy4flash, .patch = v.patch, .tps = 1, .merge = v.merge, .min_pixels = min_pixels, .max_pixels = max_pixels };
+}
+
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
+    const v = (hy4_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
+    if (weights.get("vit.embeddings.patch_embedding.weight") == null) return error.MissingVisionWeights;
+    var tower = try hy4_vision.Tower.init(allocator, v, weights);
+    errdefer tower.deinit();
+    try tower.warmEngine();
+    log.info("Vision encoder: Hy4.1-flash ViT (depth={d}, hidden={d}, heads={d}, merge={d}, out_hidden={d})\n", .{ v.layers, v.hidden, v.heads, v.merge, v.out_hidden });
+    return .{ .tower = tower, .out_hidden = v.out_hidden };
+}
+
+pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
+    const v = (hy4_config.ofPtr(config) orelse return 0).vision orelse return 0;
+    if (patches == 0) return 0;
+    const m: u64 = v.merge;
+    const held = hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, @max(patches / m, m), m) catch |e| {
+        log.err("hy_v4_flash: the vision encode's bill: {t}\n", .{e});
+        return std.math.maxInt(u64);
+    };
+    return held + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
+}
+
+pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) u64 {
+    const v = (hy4_config.ofPtr(config) orelse return 0).vision orelse return 0;
+    return hy4_encode_plan.mediaBytes(v, rows) +| input_bytes;
+}
+
+fn bounds(vp: chat.VisionPreproc) vision_common.PixelBounds {
+    return vision_common.effectivePixelBounds(vp.min_pixels, vp.max_pixels);
+}
+
+pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
+    return bounds(vp).max / @max(@as(u64, vp.patch) * vp.patch, 1);
+}
+
+pub fn maxImageRows(vp: chat.VisionPreproc) usize {
+    const merge: u64 = @max(vp.merge, 1);
+    return @intCast(2 * (maxImagePatches(vp) / (merge * merge)));
+}
+
+pub fn imageRows(merge: u32, grid_h: u32, grid_w: u32) usize {
+    return @as(usize, grid_h / merge) * (grid_w / merge + 1);
+}
+
+pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.ImagePlan {
+    const factor = std.math.mul(u32, vp.patch, vp.merge) catch return null;
+    if (factor == 0 or src_w == 0 or src_h == 0) return null;
+    const b = bounds(vp);
+    const r = vision_common.smartResizeImage(src_h, src_w, factor, b.min, b.max);
+    return .{ .width = r.w, .height = r.h, .grid_h = r.h / vp.patch, .grid_w = r.w / vp.patch };
+}
+
+pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
+    const plan = planImage(vp, src_w, src_h) orelse return null;
+    const rgb_pixels = std.math.mul(usize, src_h, src_w) catch return null;
+    const rgb_len = std.math.mul(usize, rgb_pixels, 3) catch return null;
+    if (rgb.len < rgb_len) return null;
+    const h: usize = plan.height;
+    const w: usize = plan.width;
+    const p: usize = vp.patch;
+    const hw = std.math.mul(usize, h, w) catch return null;
+    const chw_len = std.math.mul(usize, 3, hw) catch return null;
+    const chw = allocator.alloc(f32, chw_len) catch return null;
+    defer allocator.free(chw);
+    vision_common.resizeRgbNormalizedChw(allocator, chw, rgb[0..rgb_len], src_h, src_w, plan.height, plan.width, .bicubic) catch return null;
+    const p2 = std.math.mul(usize, p, p) catch return null;
+    const feat = std.math.mul(usize, 3, p2) catch return null;
+    const grid_n = std.math.mul(usize, plan.grid_h, plan.grid_w) catch return null;
+    const total_floats = std.math.mul(usize, grid_n, feat) catch return null;
+    const total_bytes = std.math.mul(usize, total_floats, @sizeOf(f32)) catch return null;
+    const bytes = allocator.alloc(u8, total_bytes) catch return null;
+    for (0..plan.grid_h) |pi| for (0..plan.grid_w) |pj| {
+        const base = (pi * plan.grid_w + pj) * feat;
+        for (0..3) |c| for (0..p) |y| {
+            const src = chw[c * hw + (pi * p + y) * w + pj * p ..][0..p];
+            const dst_byte_off = (base + c * p2 + y * p) * @sizeOf(f32);
+            @memcpy(bytes[dst_byte_off..][0 .. p * @sizeOf(f32)], std.mem.sliceAsBytes(src));
+        };
+    };
+    log.info("  Decoded {d}x{d} image → hy4 grid {d}x{d} ({d} tokens)\n", .{ src_w, src_h, plan.grid_h, plan.grid_w, imageRows(vp.merge, plan.grid_h, plan.grid_w) });
+    return .{ .pixels = bytes, .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w };
+}

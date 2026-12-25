@@ -1,6 +1,6 @@
 # Test suite
 
-A test earns its place by catching a failure nothing else catches, on code a served model reaches. Supported models are Flash-Next (`qwen4`), DeepSeek (`dsv41`), and Mistral 5 (`mistral5`). TDD order and change classes: [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); script matrix: [tests/AGENTS.md](../tests/AGENTS.md).
+A test earns its place by catching a failure nothing else catches, on code a served model reaches. Supported models are Flash-Next (`qwen4`), DeepSeek (`dsv41`), Mistral 5 (`mistral5`), and Hy4.1-Flash (`hy4flash`). TDD order and change classes: [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); script matrix: [tests/AGENTS.md](../tests/AGENTS.md).
 
 ## What a test may be
 
@@ -39,22 +39,22 @@ Every test has exactly one purpose; anything else is deleted.
 
 Builds with `build_options.host_tier = true` (host-only, no GPU runtime: live GPU reads in `src/gpu_mem.zig` panic; `src/nax_gate.zig` NAX probes return false) and runs `zig build lint` first:
 
-- **3 shared host buckets** (`host_buckets` in `build/test_plan.zig`, also run in `zig build test` and listed in `zig-out/test-plan.json`): `test-host-text` (`src/tests_host_text.zig`), `test-host-bills` (`src/tests_host_bills.zig`, carries each arch's `pub const host_tests` from `src/<arch>/arch_tests.zig` plus every `*_bill.zig` via `*_bill.test.`), and `test-host-core` (`src/tests_host_core.zig`). Selected by exact `<dotPrefix>test.` prefixes (`buildHostSelection`). Live-GPU bill tests live in `src/billing/bills_live_test.zig` (or `<arch>_bill_test.zig`) in the GPU tier.
+- **7 shared host buckets** (`host_buckets` in `build/test_plan.zig`, also run in `zig build test` and listed in `zig-out/test-plan.json`): `test-host-text` (`src/tests_host_text.zig`), `test-host-mcp` (`src/tests_host_mcp.zig`), `test-host-bills` (`src/tests_host_bills.zig`), `test-host-bills-dsv41` (`src/tests_host_bills_dsv41.zig`, `dsv41` `host_tests`), `test-host-bills-arch` (`src/tests_host_bills_arch.zig`, other archs' `pub const host_tests` from `src/<arch>/arch_tests.zig` plus every `*_bill.zig` via `*_bill.test.`), `test-host-core` (`src/tests_host_core.zig`), and `test-host-net` (`src/tests_host_net.zig`). Selected by exact `<dotPrefix>test.` prefixes (`buildHostSelection`). Live-GPU bill tests live in `src/billing/bills_live_test.zig` (or `<arch>_bill_test.zig`) in the GPU tier.
 - **3 standalone host binaries** (also in `zig build test` and `test-plan.json`): `test-host-device` (`src/device.zig`), `test-host-webp` (`src/webp/root.zig`), and `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`, `sushi_mxfp8` leaf module).
 - **2 host-only binaries** (run in `test-host`, not duplicated in `test` because `test-encoder` and `test-trellis-format` cover them): `test-host-encoder` (explicit CPU-only `cpu_filters` subset of `src/bento`, keeping `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian/Fisher/embedding/tune/PAIR1/Mistral 5 dead-bank CLI checks CPU-only) and `test-trellis-policy-host` (`src/trellis/sources/policy.zig`).
 
 ### Full suite (`zig build test`)
 
-Runs `lint`, the 6 shared host binaries, the **11 domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 Trellis binaries** (`trellis_test_bins`), `test-encoder` (print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views) — **69 run steps** in `zig-out/test-plan.json`:
+Runs `lint`, the 10 shared host binaries, the **15 domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 Trellis binaries** (`trellis_test_bins`), `test-encoder` (print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views) — **75 run steps** in `zig-out/test-plan.json`:
 
 | binary | root / scope | run steps (`SUSHI_TEST_SELECT` splits) |
 |---|---|---|
 | `test-cooler`, `test-cooler-requests` | `src/tests_cooler.zig`, `src/tests_cooler_requests.zig` (both selected by `-Dtest-step=test-cooler`) | `cooler-{pool,manifest,load-fault-tensor,load-fault-pool,load,prefill-bill}`, `cooler-{held-requests,held-restore,requests-fault-spec,requests-fault-rows,requests,restore}`, plus late `alone_tests` (`cooler-late-*`) |
-| `test-deepseek`, `test-qwen`, `test-mistral5` | `src/tests_<domain>.zig`, auto-scoped to their `src/<arch>/` when `-Darchs` is unset | `deepseek` (6 steps + 5 late), `qwen` (4 steps + 5 late), `mistral5` (1) |
-| `test-kernels` | `src/tests_kernels.zig` (`src/tensor/` and shared kernels) | `test-kernels-{stock,nax,core,affine-f16,affine-bf16,route}`, `test-kv-offload-gpu`, plus 3 `kernels-late-*` steps |
-| `test-generate`, `test-load`, `test-server`, `test-prefix-cache` | `src/tests_{generate,server,prefix_cache}.zig` and `src/tests.zig` (`load`) | 1 step each: scheduler/spec/caches/trunk, `src/arch/`+loader+live bills+Cooler side, HTTP/CLI/launch, prefix cache + CAS SSD |
-| `test-trellis-{experts,trunk,format}` | `trellis_test_bins` (`src/tests_trellis_host.zig`) | `experts` (`groups`, `groups-rows`, `kernels`, `kernels-nax`), `trunk` (`linear`, `trunk`, `trunk_gemm`), `format` (`root`, `policy`, `kernel_source`, `codebook_tables`, `side_cache`, `layout`, `pack`, `stq_bank`) |
-| `test-encoder`, `test-sushibar` | `src/tests_encoder_host.zig`, `src/sushibar_main.zig` | 1 step each; built only if `-Dtest-filter` matches (or is unset) |
+| `test-deepseek`, `test-deepseek-generate`, `test-qwen`, `test-qwen-ext`, `test-mistral5`, `test-hy4` | `src/tests_<domain>.zig`, auto-scoped to their `src/<arch>/` when `-Darchs` is unset | `deepseek` (7 steps + 5 late), `qwen` (6 steps + 5 late), `mistral5` (1), `hy4` (1) |
+| `test-kernels` | `src/tests_kernels.zig` (`src/tensor/` and shared kernels) | `test-kernels-{stock,nax,route,core}`, `test-kv-offload-gpu`, plus 3 `kernels-late-*` steps |
+| `test-generate`, `test-load`, `test-load-expert`, `test-server`, `test-server-cli`, `test-prefix-cache` | `src/tests_{generate,load_expert,server,server_cli,prefix_cache}.zig` and `src/tests.zig` (`load`) | 1 step each: scheduler/spec/caches/trunk, `src/arch/`+loader+live bills+Cooler side, expert streaming load, HTTP/launch, CLI/settings, prefix cache + CAS SSD |
+| `test-trellis-{experts,trunk,format}` | `trellis_test_bins` (`src/tests_trellis_host.zig`) | `experts` (4 steps: `groups`, `groups-rows`, `kernels`, `kernels-nax`), `trunk` (1 step: `linear`, `trunk`, `trunk_gemm`), `format` (1 step: `root`, `policy`, `kernel_source`, `kernels_source_fused`, `rate_groups_kernels`, `codebook_tables`, `side_cache`, `layout`, `pack`, `stq_bank`) |
+| `test-encoder`, `test-sushibar` | `src/tests_bento_host.zig`, `src/sushibar_main.zig` | 1 step each; built only if `-Dtest-filter` matches (or is unset) |
 
 - **Manifest-driven configure & filters:** Unfiltered configures never scrape implementation files; `build/test_plan.zig` reads only `src/tests*.zig` and `src/<arch>/arch_tests.zig` (`dependOnFileContents`), keeping compile-time `.filters` static. When `-Dtest-filter=<substr>` (repeatable, OR semantics) is passed, configure scans matching files on demand to prune unrelated binaries/steps and passes the substrings at runtime via `SUSHI_TEST_FILTER` (reusing compiled binaries and handling quotes/apostrophes natively). Duplicate host-bucket entries and unknown `-Dtest-step` / `-Dtest-skip-step` names fail configure; unlisted or unrooted test files fail `zig build lint` (`arch-test-unlisted`, `test-unrooted`).
 - **Empty-binary guard (`scripts/test_count_guard.zig`):** Queries each scanned binary's test list over the Zig server protocol without running tests and fails by binary name if zero named tests remain (anonymous `test { ... }` blocks do not count). Skipped on host binaries when `-Dtest-filter=` is set. Pinned by `tests/test_test_count_guard.sh`.
@@ -88,7 +88,7 @@ Tiny fixtures live under `${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/`
   - Encoder capture: `SUSHI_ENCODER_REAL_MODEL=1 SUSHI_MODELS_DIR=<root> zig build test -Doptimize=ReleaseFast -Dmodel=enc`
   - Qwen real-pack MTP verify: `QWEN4_TEST_MODEL=<pack> zig build test -Doptimize=ReleaseFast -Dfixture-cut=true -Dmodel=qwen4` with `-Dtest-filter=` `qwen4 checkpoint affine8 and dense projections`, `qwen4 verify history row and cache identity`, `qwen4 MTP verify token values`, `qwen4 deferred PLE: the captured hidden`
   - Decoded trunk GEMM (GPU lock): `QWEN4_TEST_MODEL=<pack> zig build test -Doptimize=ReleaseFast -Dfixture-cut=true -Dtest-filter="trunk gemm: real pack trunk banks"`
-- **Model scopes (`-Dmodel=`):** `qwen4`, `dsv41`, `mistral5`, `trellis`, `enc`.
+- **Model scopes (`-Dmodel=`):** `qwen4`, `dsv41`, `mistral5`, `hy4flash`, `trellis`, `enc`.
 
 ## Folder map and scope guards
 
@@ -96,15 +96,16 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 
 | folder | model | test files | host | gpu | pack | cpu | tests |
 |---|---|---|---|---|---|---|---|
-| `src/` | shared (every model) | 263 | 1870 | 394 | 295 | 2861 | 5420 |
-| `src/trellis/` | shared (the sushi_trellis module) | 20 | 0 | 54 | 100 | 230 | 384 |
-| `src/bento/` | shared (the encoder, `-Dmodel=enc`) | 61 | 33 | 88 | 53 | 492 | 666 |
-| `src/dsv41/` | dsv41 | 52 | 173 | 313 | 204 | 262 | 952 |
-| `src/mistral5/` | mistral5 | 31 | 77 | 56 | 2 | 128 | 263 |
-| `src/qwen4/` | qwen4 | 50 | 128 | 284 | 133 | 365 | 910 |
-| total | | 510 | 2312 | 1251 | 800 | 4400 | 8763 |
+| `src/` | shared (every model) | 272 | 1937 | 387 | 290 | 2857 | 5471 |
+| `src/trellis/` | shared (the sushi_trellis module) | 24 | 0 | 54 | 105 | 257 | 416 |
+| `src/bento/` | shared (bento, `-Dmodel=enc`) | 62 | 34 | 88 | 22 | 513 | 657 |
+| `src/dsv41/` | dsv41 | 55 | 177 | 315 | 206 | 268 | 966 |
+| `src/hy4flash/` | hy4flash | 25 | 19 | 79 | 11 | 53 | 162 |
+| `src/mistral5/` | mistral5 | 33 | 85 | 71 | 5 | 140 | 301 |
+| `src/qwen4/` | qwen4 | 53 | 138 | 289 | 130 | 361 | 918 |
+| total | | 524 | 2390 | 1283 | 769 | 4449 | 8891 |
 
-- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `dsv41`/`deepseek`, `mistral5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
+- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `dsv41`/`deepseek`, `mistral5`, `hy4flash`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
 - **Bento 5-layer DAG (`scripts/bento_dag.py --bento-dag`):** Statically checks `src/bento/{core,codecs,pipeline,arch,tune}/` for zero cycles (SCCs `> 1`), zero upward layer edges, zero cross-arch imports, and `tune_unit.zig` closure within `core/` + `tune/`.
 - **Shell guard (`tests/shell_guards.py`, tested by `tests/test_shell_guards.py`):** Refuses early-exit pipe readers (`grep -q`/`-m N`, `head`, `sed` `q`, `awk` `exit`) under `set -o pipefail` in `tests/` and `scripts/` (and `tests/lib/`) to avoid SIGPIPE 141 failures, and refuses shebang scripts not committed as `100755` (sourced files carry `# sushi-test: tier=lib`).
 - **Arch seam:** Enforced by the type system via `tests/test_arch_drop.sh` ([engine-arch-seam](engine-arch-seam.md)).
@@ -133,7 +134,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 ## Where a test lives
 
 - Beside the code it tests, at the bottom of that file; cross-module scenarios or capture tables use `<topic>_test.zig`. Test-only helpers never live outside `test` blocks in shared production files.
-- Arch tests live in `src/{qwen4,dsv41,mistral5}/` and are listed in that folder's `arch_tests.zig` (`pub const tests` or `host_tests`, never in a root file; lint `arch-test-unlisted`). Shared tests are imported from their domain root (`src/tests_<domain>.zig`, `src/tests.zig` for `load`, or `src/tests_host_{text,bills,core}.zig`; lint `test-unrooted`).
+- Arch tests live in `src/{qwen4,dsv41,mistral5,hy4flash}/` and are listed in that folder's `arch_tests.zig` (`pub const tests` or `host_tests`, never in a root file; lint `arch-test-unlisted`). Shared tests are imported from their domain root (`src/tests_<domain>.zig`, `src/tests.zig` for `load`, or `src/tests_host_{text,bills,core}.zig`; lint `test-unrooted`).
 - `-Dmodel=<arch>` builds one arch's step plus shared steps; `-Dtest-step=<step>` (repeatable) runs only the named step/group/alias from `zig-out/test-plan.json` (unknown names fail configure).
 - **In-process server concurrency (`src/server_test.zig`):** Embedded client over socketpairs on each arch's servable tiny (`cooler_contract.serverDir`), poisoning allocator, `test_skip_warm`, skipped `unwire_wait_max_ms`. Wait on events (`PrefillHold`, state/connection hooks), never fixed sleeps. Declare needs via `Needs.{cold,tiny2,loads,decodes}`, wired limits via `setWiredFloor`, and streamed SSD budgets via `cooler_contract.server_ssd_budget_gb`. A failure with live connection threads (`ConnectionsOutliveShutdown`) prints and exits immediately without tearing down active threads.
 - Integration scripts in `tests/` cover only HTTP/process behaviour unit tests cannot reach.
@@ -152,7 +153,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 | change | runs before commit |
 |---|---|
 | host files only (chat, parsers, grammar, tokenizer, pure planners) | `zig build test-host` |
-| one arch's product code | `zig build test -Dmodel=<qwen4\|dsv41\|mistral5>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
+| one arch's product code | `zig build test -Dmodel=<qwen4\|dsv41\|mistral5\|hy4flash>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
 | one arch's test files only | `zig build test -Dmodel=<arch> -Dtest-step=test-<step>` (`test-deepseek` for `dsv41`), plus `-Dtest-filter=` for one test |
 | `src/trellis` or `src/bento` only | `zig build test -Dmodel=trellis` or `-Dmodel=enc` |
 | broad shared area | `-Dmodel=` or `-Dtest-filter=` (stays parallel) |

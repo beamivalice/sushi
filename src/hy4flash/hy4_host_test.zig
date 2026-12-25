@@ -1,0 +1,238 @@
+//! Zero-MLX host unit tests for Hy4.1-Flash config, census, flags, and Engram RowCache sizing.
+const std = @import("std");
+const testing = std.testing;
+const hy4_config = @import("hy4_config.zig");
+const hy4_census = @import("hy4_census.zig");
+const hy4_flags = @import("hy4_flags.zig");
+const kv_quant = @import("../kv_quant_config.zig");
+const model = @import("../model.zig");
+const flags = @import("../arch/flags.zig");
+const engram_store = @import("../engram_store_types.zig");
+const expectError = @import("../test_expect.zig").expectError;
+
+const release_tensors = @embedFile("fixtures/hy4_tensors.txt");
+
+fn parseEdited(old: []const u8, new: []const u8) !hy4_config.Config {
+    const at = std.mem.indexOf(u8, hy4_config.release_config, old) orelse return error.TestEditNotFound;
+    const text = try std.mem.concat(testing.allocator, u8, &.{ hy4_config.release_config[0..at], new, hy4_config.release_config[at + old.len ..] });
+    defer testing.allocator.free(text);
+    return hy4_config.parseText(text);
+}
+
+fn dtypeBytes(d: []const u8) !u64 {
+    if (std.mem.eql(u8, d, "BF16")) return 2;
+    if (std.mem.eql(u8, d, "F32") or std.mem.eql(u8, d, "I32")) return 4;
+    return error.TestUnknownDtype;
+}
+
+test "hy4.1 config: release parses to verified backbone and DFly2.1 geometry" {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    try testing.expectEqual(@as(u32, 42), c.layers);
+    try testing.expectEqual(@as(u32, 3072), c.dim);
+    try testing.expectEqual(@as(u32, 120832), c.vocab);
+    try testing.expectEqual(@as(u32, 12), c.sparseCount());
+    for ([_]usize{ 0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41 }) |l| try testing.expectEqual(hy4_config.LayerKind.sparse, c.kinds[l]);
+    for ([_]usize{ 2, 3, 4, 6, 40 }) |l| try testing.expectEqual(hy4_config.LayerKind.sliding, c.kinds[l]);
+    try testing.expectEqual(@as(u32, 32), c.heads(0));
+    try testing.expectEqual(@as(u32, 64), c.heads(2));
+    try testing.expectEqual(@as(u32, 256), c.qkDim());
+    try testing.expectEqual(@as(u32, 512), c.kv_lora);
+    try testing.expectEqual(@as(u32, 256), c.v_dim);
+    try testing.expectEqual(@as(u32, 512), c.window);
+    try testing.expectEqual(@as(f64, 1e7), c.sparse_rope.theta);
+    try testing.expectEqual(@as(f64, 1e4), c.sliding_rope.theta);
+    try testing.expectEqual(@as(u32, 1), c.dense_layers);
+    try testing.expectEqual(@as(u32, 13824), c.dense_inter);
+    try testing.expectEqual(@as(u32, 512), c.experts);
+    try testing.expectEqual(@as(u32, 16), c.top_k);
+    try testing.expectEqual(@as(u32, 1536), c.moe_inter);
+    try testing.expectEqual(@as(f32, 3.998), c.route_scale);
+    try testing.expectEqual(hy4_config.Indexer{ .heads = 16, .head_dim = 128, .group = 4, .group_topk = 512 }, c.indexer);
+    try testing.expectEqual(@as(u32, 4), c.hc_mult);
+    try testing.expectEqual(@as(f32, 2.0), c.hc_magnitude);
+    try testing.expectEqual(@as(u32, 120025), c.eos);
+    try testing.expectEqual(@as(u32, 120120), c.image_id);
+    try testing.expect(!c.engram.fp8_embedding);
+    try testing.expectEqual(@as(u64, 660_006_416), c.engram.totalRows());
+    try testing.expectEqualSlices(u32, &.{ 1, 11, 21, 31 }, c.engram.layers[0..4]);
+
+    // DFly2.1 contract
+    try testing.expectEqual(@as(u32, 5), c.dfly.layers);
+    try testing.expectEqual(@as(u32, 8), c.dfly.block_size);
+    try testing.expectEqual(@as(u32, 7), c.dfly.draft);
+    try testing.expectEqual(@as(u32, 7), c.dfly.queryWidth());
+    try testing.expectEqual(@as(u32, 0), c.dfly.slotOffset());
+    try testing.expectEqual(@as(u32, 8), c.dfly.verifyWidth());
+    try testing.expect(c.dfly.sample_from_anchor);
+    try testing.expectEqual(hy4_config.MtpFusion.fuse012, c.dfly.mtp_fusion);
+    try testing.expect(c.dfly.use_mtp_fuse012);
+    try testing.expect(c.dfly.attn_causal);
+    try testing.expect(c.dfly.attn_post_proj_norm);
+    try testing.expect(c.dfly.enable_confidence_head);
+    try testing.expect(c.dfly.confidence_head_with_lc);
+    try testing.expect(c.dfly.enable_logit_correction);
+    try testing.expectEqual(@as(u32, 128), c.dfly.logit_correction_rank);
+    try testing.expectEqual(@as(u32, 3072), c.dfly.logit_correction_intermediate_size);
+    try testing.expectEqual(@as(u32, 7), c.dfly.logit_correction_num_slots);
+    try testing.expect(!c.dfly.enable_lm_head_fp32);
+    try testing.expect(!c.dfly.has_own_lm_head);
+    try testing.expect(!c.dfly.enable_ihc);
+    try testing.expect(!c.dfly.enable_hidden_correction);
+    try testing.expectEqual(@as(u32, 9216), c.dfly.intermediate_size);
+    try testing.expectEqual(@as(u32, 41), c.dfly.targets[4]);
+    try testing.expectEqual(@as(u32, 1152), c.vision.?.hidden);
+    try testing.expectEqual(@as(u32, 3072), c.vision.?.out_hidden);
+}
+
+test "hy4.1 config: edit base matches live tencent/Hy4.1-flash config.json" {
+    try testing.expectEqualDeep(try hy4_config.parseText(hy4_config.release_file), try hy4_config.parseText(hy4_config.release_config));
+}
+
+test "hy4.1 config: invalid forms are refused by name" {
+    const edits = [_][2][]const u8{
+        .{ "\"engram_fp8_embedding\": false", "\"engram_fp8_embedding\": true" },
+        .{ "\"dfly_block_size\": 8", "\"dfly_block_size\": 9" },
+        .{ "\"dfly_block_size\": 8", "\"dfly_block_size\": 1" },
+        .{ "\"dfly_num_hidden_layers\": 5", "\"dfly_num_hidden_layers\": 4" },
+        .{ "\"dfly_sample_from_anchor\": true", "\"dfly_sample_from_anchor\": false" },
+        .{ "\"dfly_mtp_fusion\": \"fuse012\", \"dfly_use_mtp_fuse012\": true", "\"dfly_mtp_fusion\": \"slot0\", \"dfly_use_mtp_fuse012\": false" },
+        .{ "\"dfly_mtp_fusion\": \"fuse012\"", "\"dfly_mtp_fusion\": \"slot0\"" },
+        .{ "\"dfly_use_mtp_fuse012\": true", "\"dfly_use_mtp_fuse012\": false" },
+        .{ "\"dfly_attn_causal\": true", "\"dfly_attn_causal\": false" },
+        .{ "\"dfly_attn_post_proj_norm\": true", "\"dfly_attn_post_proj_norm\": false" },
+        .{ "\"dfly_enable_confidence_head\": true, \"dfly_confidence_head_with_lc\": true", "\"dfly_enable_confidence_head\": false, \"dfly_confidence_head_with_lc\": false" },
+        .{ "\"dfly_enable_confidence_head\": true", "\"dfly_enable_confidence_head\": false" },
+        .{ "\"dfly_confidence_head_with_lc\": true", "\"dfly_confidence_head_with_lc\": false" },
+        .{ "\"dfly_enable_logit_correction\": true", "\"dfly_enable_logit_correction\": false" },
+        .{ "\"dfly_logit_correction_num_slots\": 7", "\"dfly_logit_correction_num_slots\": 5" },
+        .{ "\"dfly_enable_lm_head_fp32\": false", "\"dfly_enable_lm_head_fp32\": true" },
+        .{ "\"dfly_enable_hidden_correction\": false", "\"dfly_enable_hidden_correction\": true" },
+        .{ "\"dfly_enable_ihc\": false", "\"dfly_enable_ihc\": true" },
+        .{ "\"dfly_has_own_lm_head\": false", "\"dfly_has_own_lm_head\": true" },
+        .{ "\"swiglu_limit\": 10.0", "\"swiglu_limit\": 1e30" },
+        .{ "\"num_nextn_predict_layers\": 0", "\"num_nextn_predict_layers\": 1" },
+        .{ "\"dfly_target_kv_layers\": [25, 29, 33, 37, 41]", "\"dfly_target_kv_layers\": [25, 29, 33, 37, 42]" },
+        .{ "\"swa_pattern\": [0, 0, 1", "\"swa_pattern\": [1, 0, 1" },
+    };
+    for (edits) |e| try expectError(error.UnsupportedHy4Config, parseEdited(e[0], e[1]));
+}
+
+test "hy4.1 config: Engram RowCache row cap and byte bill gate on RAM headroom" {
+    const owners = 4 * @sizeOf(engram_store.RowCache);
+    const gib: u64 = 1 << 30;
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    for ([_]u64{ 16 * gib, 32 * gib, 47 * gib }) |ram| {
+        try testing.expectEqual(@as(u64, 0), hy4_config.engramCacheRowsCap(ram));
+        try testing.expectEqual(@as(u64, 0), hy4_config.engramCacheBytesForRam(c.engram, ram));
+    }
+    for ([_]u64{ 0, 48 * gib, 128 * gib, 512 * gib }) |ram| {
+        try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCap(ram));
+        try testing.expectEqual((@as(u64, 802) << 20) + owners, hy4_config.engramCacheBytesForRam(c.engram, ram));
+    }
+
+    // sym_i8_row Engram pack bills 98 B/row (vs 192 B/row BF16) and census validates U8 [rows, 98].
+    const c_i8 = try parseEdited("\"dtype\": \"bfloat16\",", "\"dtype\": \"bfloat16\", \"engram_tables\": \"sym_i8_row\",");
+    try testing.expect(c_i8.engram.sym_i8_row);
+    try testing.expectEqual(@as(u32, 98), c_i8.engram.rowBytes());
+    try testing.expectEqual(@as(u32, 192), c.engram.rowBytes());
+    const bf16_bytes = hy4_config.engramCacheBytesForRam(c.engram, 128 * gib);
+    const i8_bytes = hy4_config.engramCacheBytesForRam(c_i8.engram, 128 * gib);
+    try testing.expect(i8_bytes < bf16_bytes);
+    try testing.expectEqual(4 * engram_store.RowCache.bytesFor(1 << 20, 98, 0), i8_bytes);
+    try testing.expect(hy4_census.isEngramTableShape(&c_i8, c_i8.engram.layers[0], "U8", &.{ c_i8.engram.rows[0], 98 }));
+    try testing.expect(hy4_census.isEngramTableShape(&c_i8, c_i8.engram.layers[0], "BF16", &.{ c_i8.engram.rows[0], 96 }));
+    try testing.expect(!hy4_census.isEngramTableShape(&c_i8, c_i8.engram.layers[0], "U8", &.{ c_i8.engram.rows[0], 96 }));
+    try testing.expect(!hy4_census.isEngramTableShape(&c_i8, 0, "U8", &.{ c_i8.engram.rows[0], 98 }));
+}
+
+test "hy4.1 census: all 1,968 tensors map to their roles and exact byte totals" {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var bytes: std.EnumArray(hy4_census.Part, u64) = .initFill(0);
+    var roles: std.EnumArray(hy4_census.Role, u32) = .initFill(0);
+    var count: u32 = 0;
+    var lines = std.mem.tokenizeScalar(u8, release_tensors, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        const name = f.next().?;
+        var n = try dtypeBytes(f.next().?);
+        var dims = std.mem.tokenizeScalar(u8, f.next().?, ',');
+        while (dims.next()) |d| n *= try std.fmt.parseInt(u64, d, 10);
+        const e = try hy4_census.roleOf(&c, name);
+        bytes.getPtr(e.part(&c)).* += n;
+        roles.getPtr(e.role).* += 1;
+        count += 1;
+    }
+    try testing.expectEqual(@as(u32, 1968), count);
+    for (std.enums.values(hy4_census.Role)) |r| try testing.expect(roles.get(r) > 0);
+    const want = [_]struct { hy4_census.Part, u64 }{
+        .{ .routed, 297_158_049_792 },    .{ .engram_table, 126_721_231_872 }, .{ .sliding_attn, 8_222_430_720 },
+        .{ .sparse_attn, 1_703_523_840 }, .{ .dfly2, 1_704_230_480 },          .{ .shared, 1_160_773_632 },
+        .{ .vision, 933_258_720 },        .{ .latent, 773_849_088 },           .{ .embedding, 742_391_808 },
+        .{ .lm_head, 742_391_808 },       .{ .dense, 254_803_968 },            .{ .small, 416_755_796 },
+    };
+    var total: u64 = 0;
+    for (want) |w| {
+        try testing.expectEqual(w[1], bytes.get(w[0]));
+        total += w[1];
+    }
+    try testing.expectEqual(@as(u64, 440_533_691_524), total);
+}
+
+test "hy4.1 census: DFly2.1 rejects hidden_correction and accepts STQ banks" {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const refused = [_][]const u8{
+        "model.dfly_layers.hidden_correction.gate_proj.weight",
+        "model.dfly_layers.hidden_correction.embed_norm.weight",
+        "model.layers.42.input_layernorm.weight",
+        "model.layers.2.self_attn.compressed_indexer.query_projection.weight",
+        "model.layers.0.mlp.experts.down_proj",
+        "model.layers.3.mlp.switch_mlp.gate_proj.g0.trellis",
+        "model.dfly_layers.5.input_layernorm.weight",
+        "model.mtp.0.eh_proj.weight",
+    };
+    for (refused) |name| try expectError(error.UnknownHy4Tensor, hy4_census.roleOf(&c, name));
+
+    const took = [_]struct { []const u8, hy4_census.Role }{
+        .{ "model.dfly_layers.logit_correction.out_proj.trellis", .dfly2 },
+        .{ "model.dfly_layers.logit_correction.gate_proj.suh", .dfly2 },
+        .{ "model.dfly_layers.logit_correction.slot_scale", .dfly2 },
+        .{ "model.dfly_layers.mtp_fusion.gate1", .dfly2 },
+        .{ "model.dfly_layers.mtp_fusion.gate2", .dfly2 },
+        .{ "model.layers.3.mlp.switch_mlp.gate_proj.g0.trellis_pm", .routed_experts },
+        .{ "model.layers.3.mlp.switch_mlp.down_proj.g2.svh", .routed_experts },
+        .{ "lm_head.trellis", .lm_head },
+    };
+    for (took) |t| try testing.expectEqual(t[1], (try hy4_census.roleOf(&c, t[0])).role);
+}
+
+test "hy4.1 flags: kv_quant accepts sym_i8 gs=16 (8) and off, rejects affine 4/6/8" {
+    try testing.expect(hy4_flags.storesKv(kv_quant.KVQuantConfig.symI8()));
+    try testing.expect(hy4_flags.storesKv(kv_quant.KVQuantConfig.dense));
+    try testing.expect(!hy4_flags.storesKv(kv_quant.KVQuantConfig.affine(4)));
+    try testing.expect(!hy4_flags.storesKv(kv_quant.KVQuantConfig.affine(6)));
+    try testing.expect(!hy4_flags.storesKv(kv_quant.KVQuantConfig.affine(8)));
+    for ([_][]const u8{ "off", "0", "16", "4", "6", "8", "affine8" }) |spelling| {
+        const kv = kv_quant.KVQuantConfig.fromJsonValue(.{ .string = spelling }).?;
+        var listed = false;
+        for (hy4_flags.kv_quant_choices) |c| listed = listed or std.mem.eql(u8, c, spelling);
+        try testing.expectEqual(hy4_flags.storesKv(kv), listed);
+        try testing.expectEqual(hy4_flags.storesKv(kv), hy4_flags.kvQuantRequestRefusal(kv) == null);
+    }
+}
+
+test "hy4.1 flags: mtpDepthCap enforces DFly2.1 draft=7 and verify window=8" {
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash" };
+    try testing.expect(hy4_flags.mtpDepthCap(&cfg) == null);
+
+    hy4_config.set(&cfg, .{ .dfly = .{ .draft = 7, .block_size = 8 } });
+    const rel = hy4_flags.mtpDepthCap(&cfg).?;
+    try testing.expectEqual(@as(u32, 7), rel.max_depth);
+    try testing.expectEqualStrings("hy_v4_flash's DFly2.1 block", rel.label);
+    try testing.expect(flags.archFlagRefusal(&cfg, .{ .mtp_max_depth = 8 }) != null);
+    try testing.expect(flags.archFlagRefusal(&cfg, .{ .mtp_min_depth = 7, .mtp_max_depth = 7 }) == null);
+
+    hy4_config.set(&cfg, .{ .dfly = .{ .draft = 10, .block_size = 11 } });
+    const capped = hy4_flags.mtpDepthCap(&cfg).?;
+    try testing.expectEqual(@as(u32, 7), capped.max_depth);
+    try testing.expectEqualStrings("hy_v4_flash's verify window", capped.label);
+}

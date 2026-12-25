@@ -336,6 +336,14 @@ pub fn syncAndTrim() void {
     mlx.engine.trim();
 }
 
+/// Whether `parkState` should run a synchronous GPU drain + pool trim.
+/// Defers the drain while other active seats are still decoding unless memory pressure forced
+/// seat eviction (`released_seats`); always drains once the final active seat parks if anything
+/// was freed or remains in `pool_free`.
+pub fn parkStateShouldSync(other_active: bool, released_seats: bool, need_trim: bool, pool_free: u64) bool {
+    return (released_seats or !other_active) and (need_trim or pool_free > 0);
+}
+
 /// Speculative rows past `prompt + max_tokens` billed for `slot` on `xfm`.
 pub fn slotPastEnd(slot: *const Slot, xfm: *const Trunk) u64 {
     return bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.has_mtp });
@@ -439,30 +447,91 @@ fn slotMaxDraftsWithLimit(
 /// Shared draft-block scope for uniform-width batched block drafters.
 pub fn BlockDraftScope(comptime Draft: type) type {
     return struct {
+        // Copy candidates occupy the prefix. Only the stage suffix owns Draft allocations.
         blocks: [max_rows]Draft = undefined,
+        copy_ids: [max_rows][1 + @import("drafter_rows.zig").max_drafts]u32 = undefined,
+        copy_len: [max_rows]usize = undefined,
+        copy_strong: [max_rows]bool = undefined,
+        n_copy: usize = 0,
+        predraft_gated: [max_rows]bool = @splat(false),
         slot_max_d: [max_rows]usize = @splat(0),
         slot_draft_idx: [max_rows]?usize = @splat(null),
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
 
         pub fn deinit(self: *@This()) void {
-            for (self.blocks[0..self.n_drafting]) |*b| b.deinit();
+            for (self.blocks[self.n_copy..self.n_drafting]) |*b| b.deinit();
             self.n_drafting = 0;
+            self.n_copy = 0;
+        }
+
+        pub fn predraftGated(self: *const @This(), i: usize) bool {
+            return self.predraft_gated[i];
+        }
+
+        pub fn isCopy(self: *const @This(), d: usize) bool {
+            return d < self.n_copy;
+        }
+
+        pub fn allCopy(self: *const @This()) bool {
+            return self.n_copy > 0 and self.n_copy == self.n_drafting;
         }
 
         pub fn idsFor(self: *const @This(), d: usize) []const u32 {
+            if (self.isCopy(d)) return self.copy_ids[d][0..self.copy_len[d]];
             return self.blocks[d].ids;
         }
 
         pub fn confFor(self: *const @This(), d: usize) []const f32 {
+            if (self.isCopy(d)) return &.{};
             return self.blocks[d].conf;
         }
     };
 }
 
 /// Shared `fillSlotBounds` implementation for template-planned grouped block drafters whose
-/// draft confidences are already sigmoid probabilities in `(0, 1)`.
+/// draft confidences are raw confidence logits `f32`.
 pub fn fillTemplateSlotBounds(
+    gs: *const group_policy.GroupSchedState,
+    batch: []const *Slot,
+    slot_draft_idx: []const ?usize,
+    slot_max_d: []const usize,
+    draft_ids: []const []const u32,
+    draft_confs: []const []const f32,
+    budget: usize,
+    cap: usize,
+    use_narrow: bool,
+    narrow_templates: []const [max_rows]u16,
+    min_rows_slot: []usize,
+    max_rows_slot: []usize,
+    prob_buf: *[max_rows][max_rows]f32,
+    prob_slices: [][]const f32,
+    desired_rows: []usize,
+) void {
+    fillTemplateSlotBoundsMode(
+        build_options.test_seams,
+        gs,
+        batch,
+        slot_draft_idx,
+        slot_max_d,
+        draft_ids,
+        draft_confs,
+        budget,
+        cap,
+        use_narrow,
+        narrow_templates,
+        min_rows_slot,
+        max_rows_slot,
+        prob_buf,
+        prob_slices,
+        desired_rows,
+    );
+}
+
+/// Implementation of `fillTemplateSlotBounds` parameterized by `uniform_test_widths` so unit tests
+/// can exercise the production raw-logit calibration path even under `test_seams = true`.
+pub fn fillTemplateSlotBoundsMode(
+    comptime uniform_test_widths: bool,
     gs: *const group_policy.GroupSchedState,
     batch: []const *Slot,
     slot_draft_idx: []const ?usize,
@@ -489,7 +558,7 @@ pub fn fillTemplateSlotBounds(
         const gen = slot.decodeState().?;
         const ids = draft_ids[di];
         const conf = draft_confs[di];
-        if (comptime build_options.test_seams) {
+        if (comptime uniform_test_widths) {
             const w = @min(ids.len, @min(budget, slot_max_d[i] + 1));
             min_rows_slot[i] = w;
             max_rows_slot[i] = w;
@@ -506,38 +575,201 @@ pub fn fillTemplateSlotBounds(
             if (use_narrow) max_w = @min(max_w, cap_w);
             max_rows_slot[i] = @max(@as(usize, 1), max_w);
             min_rows_slot[i] = minRowsForDiag(gen, max_rows_slot[i], budget);
-            const n_conf = @min(max_rows_slot[i] -| 1, conf.len);
+            const n_conf = @min(@min(max_rows_slot[i] -| 1, conf.len), max_rows);
             for (0..n_conf) |j| {
-                prob_buf[i][j] = gs.calib.probability(group_policy.unitProbF32(conf[j]));
+                prob_buf[i][j] = group_policy.unitProbF32(gs.calib.probability(group_policy.sigmoidF32(conf[j])));
             }
             prob_slices[i] = prob_buf[i][0..n_conf];
         }
     }
 }
 
-fn pickProbeTemplate(
+// A completed draft is paid on both the plain and verify paths. Keep observations pristine.
+fn allocationCost(cost: *const group_policy.GroupCost, n: usize) group_policy.GroupCost {
+    var priced = cost.*;
+    if (n > 0 and n < priced.plain_ms.len and std.math.isFinite(cost.sunk_draft_ms) and cost.sunk_draft_ms > 0)
+        priced.plain_ms[n] = cost.plainAt(n) + cost.sunk_draft_ms;
+    return priced;
+}
+
+/// Resident verify latency anchors in milliseconds, excluding the paid draft.
+pub const VerifyCurve = struct {
+    plain_ms: f64,
+    at16_ms: f64,
+    step_ms: f64,
+    at24_ms: f64,
+    at32_ms: f64,
+    spill16_ms: f64 = 0,
+    spill32_ms: f64 = 0,
+
+    pub fn narrowSlope(row_ms: f64) f64 {
+        return @min(row_ms, 2.1);
+    }
+
+    fn spillMs(self: VerifyCurve, total: usize) f64 {
+        if (total <= 16) return 0;
+        return self.spill16_ms + if (total > 32) self.spill32_ms else 0;
+    }
+
+    fn extraMs(self: VerifyCurve, n: usize, total: usize) f64 {
+        if (total <= n) return 0;
+        const narrow = self.at16_ms - self.plain_ms;
+        if (total <= 16) return narrow * @as(f64, @floatFromInt(total - n)) / @as(f64, @floatFromInt(16 - n));
+        if (total <= 24) return narrow + self.step_ms +
+            (self.at24_ms - self.at16_ms - self.step_ms) * @as(f64, @floatFromInt(total - 16)) / 8;
+        return self.at24_ms - self.plain_ms +
+            (self.at32_ms - self.at24_ms) * @as(f64, @floatFromInt(total - 24)) / 8;
+    }
+};
+
+// Survival is non-increasing per slot, so the largest next marginal gives the
+// best allocation at each total. Compare every total across the kernel cliff.
+pub fn allocateFreeWidths(
+    cost: *const group_policy.GroupCost,
+    n: usize,
+    cap: usize,
+    mins: []const usize,
+    maxs: []const usize,
+    probs: []const []const f32,
+    rows: []usize,
+    census: *group_policy.AllocCensus,
+    curve: ?VerifyCurve,
+) void {
+    census.* = .{};
+    if (n == 0 or n > max_rows) return;
+    var priced = allocationCost(cost, n);
+    if (curve) |c| {
+        priced.row_ms = VerifyCurve.narrowSlope(priced.row_ms);
+        // Before a wide fit, the cost model copies the narrow slope into both
+        // regimes. Keep that same bound across sixteen rows for large groups.
+        if (n >= 5 and n <= 8 and priced.wide_slope_samples == 0)
+            priced.wide_row_ms = VerifyCurve.narrowSlope(priced.wide_row_ms);
+        if (!(cost.plain_ms[n] > 0)) {
+            const paid = cost.sunk_draft_ms;
+            priced.plain_ms[n] = c.plain_ms + if (std.math.isFinite(paid) and paid > 0) paid else 0;
+        }
+    }
+    const base = priced.plainAt(n);
+    var tokens: f64 = @floatFromInt(n);
+    var trial: [max_rows]usize = undefined;
+    var survival: [max_rows]f64 = @splat(1);
+    var total: usize = 0;
+    for (0..n) |i| {
+        const room = cap -| total -| (n - i - 1);
+        trial[i] = @max(1, @min(mins[i], maxs[i], room));
+        total += trial[i];
+        for (0..trial[i] - 1) |j| {
+            survival[i] *= if (j < probs[i].len) group_policy.unitProb(probs[i][j]) else 0;
+            tokens += survival[i];
+        }
+    }
+    @memcpy(rows[0..n], trial[0..n]);
+    var best_rate: f64 = -1;
+    var best_total: usize = total;
+    while (true) {
+        // The learned wide slope includes all rows since plain. Floor the
+        // whole prediction so the cliff is never charged twice.
+        const rate = if (curve) |c| blk: {
+            const est_ms = priced.expectedMs(n, total);
+            const curve_ms = base + c.extraMs(n, total) + c.spillMs(total);
+            const denom = @max(
+                if (std.math.isFinite(est_ms)) est_ms else 0,
+                if (std.math.isFinite(curve_ms)) curve_ms else 0,
+                @as(f64, 1e-3),
+            );
+            break :blk tokens / denom;
+        } else group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
+        if (std.math.isFinite(rate) and rate > best_rate) {
+            best_rate = rate;
+            best_total = total;
+            @memcpy(rows[0..n], trial[0..n]);
+        }
+        if (total >= cap) break;
+        var next: ?usize = null;
+        var gain: f64 = 0;
+        for (0..n) |i| {
+            const j = trial[i] - 1;
+            if (trial[i] >= maxs[i] or j >= probs[i].len) continue;
+            const q = survival[i] * group_policy.unitProb(probs[i][j]);
+            if (q > gain) {
+                next = i;
+                gain = q;
+            }
+        }
+        const i = next orelse break;
+        tokens += gain;
+        survival[i] = gain;
+        trial[i] += 1;
+        total += 1;
+    }
+    // Pin the winning widths when replaying the physical-cap census.
+    if (best_total == cap) allocateTemplateWidths(cost, n, cap, rows, maxs, probs, trial[0..n], census);
+}
+
+pub fn allocateTemplateWidths(
+    cost: *const group_policy.GroupCost,
+    n: usize,
+    cap: usize,
+    mins: []const usize,
+    maxs: []const usize,
+    probs: []const []const f32,
+    rows: []usize,
+    census: *group_policy.AllocCensus,
+) void {
+    census.* = .{};
+    const priced = allocationCost(cost, n);
+    const crosses = n <= priced.cliff_rows and cap > priced.cliff_rows;
+    if (crosses) {
+        group_policy.allocateGroupWidthsPiecewise(&priced, n, cap, mins, maxs, probs, rows);
+        var sum: usize = 0;
+        for (rows) |w| sum += w;
+        if (sum < cap) return;
+    }
+    // Only a full physical cap can refuse drafts. Replay the winning wide curve
+    // for its census, or run the single curve once when no cliff is reachable.
+    @import("spec/planner.zig").allocateGroupWidthsCurve(
+        n,
+        cap,
+        priced.plainAt(n) + if (crosses) priced.cliff_ms else 0,
+        if (crosses) priced.wide_row_ms else priced.row_ms,
+        priced.moe_row_decay,
+        priced.moe_floor_frac,
+        mins,
+        maxs,
+        probs,
+        rows,
+        census,
+    );
+}
+
+const TemplatePick = struct { index: ?usize = null, fits: bool = false };
+
+fn pickTemplate(
     n: usize,
     cap: usize,
     templates: []const [max_rows]u16,
     perm: []const usize,
     max_rows_slot: []const usize,
     probs: []const []const f32,
-    base_ms: f64,
-    row_ms: f64,
-    probe_rows: []const usize,
-) ?usize {
+    cost: *const group_policy.GroupCost,
+    target: []const usize,
+    probe: bool,
+    allow_plain: bool,
+) TemplatePick {
+    if (n == 0 or n > max_rows) return .{};
     var probe_extra: usize = 0;
-    for (probe_rows[0..n]) |w| probe_extra += w -| 1;
+    for (target[0..n]) |w| probe_extra += w -| 1;
     const min_dense_extra = @min(probe_extra, group_policy.GroupCost.minDenseExtraRows(n));
 
-    var best_ti: ?usize = null;
+    const min_rate = if (allow_plain) 1.01 * @as(f64, @floatFromInt(n)) / @max(cost.plainAt(n), 1e-3) else 0;
+    var pick: TemplatePick = .{};
     var best_tier: u8 = 3;
     var best_extra_match: usize = 0;
     var best_rate: f64 = 0.0;
     for (templates, 0..) |tpl, ti| {
         var sum: usize = 0;
         var fits = true;
-        var covers_probe = true;
+        var covers_target = true;
         for (0..n) |k| {
             const orig = perm[k];
             const w: usize = tpl[k];
@@ -545,20 +777,22 @@ fn pickProbeTemplate(
                 fits = false;
                 break;
             }
-            if (w < probe_rows[orig]) covers_probe = false;
+            if (w < target[orig]) covers_target = false;
             sum += w;
         }
         if (!fits or sum > cap or sum <= n) continue;
+        pick.fits = true;
         const tpl_extra = sum - n;
-        const tier: u8 = if (covers_probe)
+        const tier: u8 = if (covers_target)
             0
-        else if (tpl_extra >= min_dense_extra)
+        else if (!probe or tpl_extra >= min_dense_extra)
             1
         else
             2;
         const extra_match = @min(tpl_extra, probe_extra);
-        const rate = group_policy.expectedTemplateRate(n, tpl[0..n], perm, probs, base_ms, row_ms);
-        const better = if (best_ti == null)
+        const rate = group_policy.expectedTemplateRate(n, tpl[0..n], perm, probs, cost.expectedMs(n, sum), 0);
+        if (!(rate > min_rate)) continue;
+        const better = if (pick.index == null)
             true
         else if (tier != best_tier)
             tier < best_tier
@@ -567,13 +801,13 @@ fn pickProbeTemplate(
         else
             rate > best_rate;
         if (better) {
-            best_ti = ti;
+            pick.index = ti;
             best_tier = tier;
             best_extra_match = extra_match;
             best_rate = rate;
         }
     }
-    return best_ti;
+    return pick;
 }
 
 fn tryProbeTemplateWidths(
@@ -595,17 +829,19 @@ fn tryProbeTemplateWidths(
     }
     group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
     if (!use_narrow) return .probed;
-    if (pickProbeTemplate(
+    const priced = allocationCost(&gs.cost, n);
+    if (pickTemplate(
         n,
         cap,
         narrow_templates,
         perm,
         max_rows_slot,
         prob_slices,
-        gs.cost.plainAt(n),
-        gs.cost.row_ms,
+        &priced,
         final_rows,
-    )) |probe_ti| {
+        true,
+        false,
+    ).index) |probe_ti| {
         for (0..n) |k| final_rows[perm[k]] = narrow_templates[probe_ti][k];
         return .probed;
     }
@@ -651,20 +887,10 @@ pub fn finalizeTemplateWidths(
         } };
     }
     if (use_narrow) {
-        const base_ms = gs.cost.plainAt(n);
+        const priced = allocationCost(&gs.cost, n);
         const allow_plain = !build_options.test_seams and !any_forced;
-        if (group_policy.pickPlannedTemplate(
-            n,
-            narrow_templates,
-            null,
-            perm,
-            min_rows_slot,
-            max_rows_slot,
-            prob_slices,
-            base_ms,
-            gs.cost.row_ms,
-            allow_plain,
-        )) |best_ti| {
+        const pick = pickTemplate(n, cap, narrow_templates, perm, max_rows_slot, prob_slices, &priced, min_rows_slot, false, allow_plain);
+        if (pick.index) |best_ti| {
             for (0..n) |k| final_rows[perm[k]] = narrow_templates[best_ti][k];
             gs.resetPlainGain();
         } else {
@@ -673,18 +899,7 @@ pub fn finalizeTemplateWidths(
                 for (0..n) |k| sorted_w[k] = @intCast(desired_rows[perm[k]]);
                 f(sorted_w[0..n]);
             };
-            const no_template_fit = !allow_plain or group_policy.pickPlannedTemplate(
-                n,
-                narrow_templates,
-                null,
-                perm,
-                min_rows_slot,
-                max_rows_slot,
-                prob_slices,
-                base_ms,
-                gs.cost.row_ms,
-                false,
-            ) == null;
+            const no_template_fit = !pick.fits;
             if (!no_template_fit and !any_forced) {
                 if (tryProbeTemplateWidths(gs, n, cap, true, narrow_templates, max_rows_slot, prob_slices, desired_rows, perm, final_rows) == .probed) {
                     return .proceed;
@@ -698,6 +913,7 @@ pub fn finalizeTemplateWidths(
             } };
         }
     } else {
+        @memcpy(final_rows[0..n], desired_rows[0..n]);
         gs.resetPlainGain();
     }
     return .proceed;
@@ -840,6 +1056,15 @@ pub fn SeatedPrefix(comptime H: type) type {
             return if (m.serves_requests) H.prefix.parkedBytes(m, null) else 0;
         }
 
+        fn anyActiveSeat(m: H.Model) bool {
+            const ModelT = @typeInfo(H.Model).pointer.child;
+            if (comptime !@hasField(ModelT, "seats")) return false;
+            for (m.seats) |*seat| {
+                if (seat.holder != null) return true;
+            }
+            return false;
+        }
+
         pub fn parkState(slot: *Slot) void {
             const xfm = slot.model.trunk orelse return;
             const m = H.modelOf(xfm) orelse return;
@@ -850,14 +1075,14 @@ pub fn SeatedPrefix(comptime H: type) type {
                 if (!m.serves_requests) return;
                 const had_bytes = H.prefix.requestHeldBytes(r) > 0;
                 r.reset();
-                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                if (parkStateShouldSync(anyActiveSeat(m), false, had_bytes, mlx.engine.poolFree())) syncAndTrim();
                 return;
             };
             const hc = slot.model.prefix_cache orelse {
                 const had_bytes = H.prefix.requestHeldBytes(r) > 0;
                 r.reset();
                 m.parkSeat(r);
-                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                if (parkStateShouldSync(anyActiveSeat(m), false, had_bytes, mlx.engine.poolFree())) syncAndTrim();
                 return;
             };
             const live = H.liveRec(hc, seat_idx);
@@ -869,20 +1094,21 @@ pub fn SeatedPrefix(comptime H: type) type {
                 for (live.points.items) |*p| if (p.pos <= bound and r.holdsPoint(p)) break :blk true;
                 break :blk false;
             };
+            var need_trim = false;
             if (!reusable) {
-                const had_bytes = H.prefix.requestHeldBytes(r) > 0;
-                {
-                    const lent = m.lend(r);
-                    defer lent.end();
-                    live.clear(m);
-                    m.reset();
-                }
-                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                if (H.prefix.requestHeldBytes(r) > 0) need_trim = true;
+                const lent = m.lend(r);
+                defer lent.end();
+                live.clear(m);
+                m.reset();
             }
             m.parkSeat(r);
             const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
-            if (had_logits) r.freeLogits();
-            if (had_logits or mlx.engine.poolFree() > 0) syncAndTrim();
+            if (had_logits) {
+                r.freeLogits();
+                need_trim = true;
+            }
+            var released_seats = false;
             if (hc.seats_ram_enabled and hc.seat_ram_cap > 0) {
                 const parked = H.prefix.parkedBytes(m, hc);
                 if (parked > hc.seat_ram_cap) {
@@ -893,11 +1119,15 @@ pub fn SeatedPrefix(comptime H: type) type {
                     };
                     const live_tokens = H.liveRec(hc, seat_idx).tokens.items;
                     if (H.prefix.releaseSeats(hc, m, parked - hc.seat_ram_cap, live_tokens, slot.has_tools, rule.limits(), slot.cache.config) > 0) {
-                        syncAndTrim();
-                        slot.model.syncParked();
+                        need_trim = true;
+                        released_seats = true;
                     }
                 }
             }
+            if (parkStateShouldSync(anyActiveSeat(m), released_seats, need_trim, mlx.engine.poolFree())) {
+                syncAndTrim();
+            }
+            if (released_seats) slot.model.syncParked();
         }
 
         pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
@@ -1641,11 +1871,11 @@ pub fn Runtime(comptime Traits: type) type {
                 desired_rows[0..n],
             );
 
-            // Price marginal verify rows against true plain tick latency (`plainAt(n)`, excluding sunk `draft_ms`)
-            // so we only spend extra verify rows whose marginal tokens/ms beat plain joined decode.
             var alloc_census: group_policy.AllocCensus = .{};
             if (comptime !(Traits.uniform_widths_in_test and build_options.test_seams)) {
-                group_policy.allocateGroupWidthsWithCensus(
+                if (comptime @hasDecl(Traits, "allocateWidths")) {
+                    Traits.allocateWidths(&gs.cost, n, cap, min_rows_slot[0..n], max_rows_slot[0..n], prob_slices[0..n], desired_rows[0..n], &alloc_census);
+                } else group_policy.allocateGroupWidthsWithCensus(
                     n,
                     cap,
                     gs.cost.plainAt(n),
@@ -1690,7 +1920,7 @@ pub fn Runtime(comptime Traits: type) type {
                                     if (draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
                                         gen.drafter_policy.observeGroupPlainPrune();
                                     }
-                                    if (gs.cost.stream_mode) {
+                                    if (gs.cost.stream_mode or (comptime @hasDecl(Traits, "resident_predraft") and Traits.resident_predraft)) {
                                         if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
                                             Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
                                         }
@@ -2900,4 +3130,311 @@ test "group_sched: forced zero-verify tick skips plain_ms/gate observation and c
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "group_sched: template pricing respects the cliff and paid draft time" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.plain_ms[2] = 10;
+    gs.cost.row_ms = 1;
+    gs.cost.wide_row_ms = 2;
+    gs.cost.cliff_rows = 4;
+    gs.cost.cliff_ms = 5;
+    var templates: [2][max_rows]u16 = @splat(@splat(2));
+    templates[1][0] = 3;
+    const probs: [2][]const f32 = @splat(&.{ 1, 0.95 });
+    var perm = [_]usize{ 0, 1 };
+    var rows: [2]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]f64{ 0, 30 }, [_]usize{ 2, 3 }) |paid, first| {
+        gs.cost.sunk_draft_ms = paid;
+        var desired: [2]usize = undefined;
+        allocateTemplateWidths(&gs.cost, 2, 5, &.{ 1, 1 }, &.{ 3, 3 }, &probs, &desired, &census);
+        try std.testing.expectEqual([2]usize{ first, 2 }, desired);
+        try std.testing.expectEqual(@as(u32, @intFromBool(paid > 0)), census.refused_drafts[1]);
+        const decision = finalizeTemplateWidths(&gs, 2, 5, false, true, &templates, &.{ 1, 1 }, &.{ 3, 3 }, &probs, &desired, &perm, &rows, null);
+        try std.testing.expect(decision == .proceed);
+        try std.testing.expectEqual([2]usize{ first, 2 }, rows);
+        try std.testing.expectEqual(@as(f64, 10), gs.cost.plainAt(2));
+    }
+}
+
+test "group_sched: mixed copy and stage drafts keep ownership and confidence separate" {
+    const Draft = struct {
+        ids: []const u32,
+        conf: []const f32,
+        freed: *bool,
+        pub fn deinit(self: *@This()) void {
+            self.freed.* = true;
+        }
+    };
+    var freed = false;
+    var scope: BlockDraftScope(Draft) = .{};
+    scope.copy_ids[0][0..2].* = .{ 8, 9 };
+    scope.copy_len[0] = 2;
+    scope.n_copy = 1;
+    scope.blocks[1] = .{ .ids = &.{ 6, 7 }, .conf = &.{0.8}, .freed = &freed };
+    scope.n_drafting = 2;
+    try std.testing.expect(scope.isCopy(0) and !scope.allCopy());
+    try std.testing.expectEqualSlices(u32, &.{ 8, 9 }, scope.idsFor(0));
+    try std.testing.expectEqual(@as(usize, 0), scope.confFor(0).len);
+    try std.testing.expectEqualSlices(f32, &.{0.8}, scope.confFor(1));
+    scope.deinit();
+    try std.testing.expect(freed);
+}
+
+test "group_sched: free widths preserve the piecewise allocation without template loss" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.plain_ms[8] = 100;
+    gs.cost.row_ms = 1;
+    gs.cost.wide_row_ms = 1;
+    gs.cost.cliff_rows = 16;
+    gs.cost.cliff_ms = 1;
+    const mins: [8]usize = @splat(1);
+    const probs: [8][]const f32 = @splat(&.{ 1, 1, 1, 1, 1, 1, 1 });
+    const maxs = [_]usize{ 1, 8, 2, 7, 3, 6, 1, 4 };
+    for ([_]usize{ 16, 32 }) |cap| {
+        var desired: [8]usize = undefined;
+        var census: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&gs.cost, 8, cap, &mins, &maxs, &probs, &desired, &census, null);
+        var perm = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        var rows: [8]usize = @splat(1);
+        const decision = finalizeTemplateWidths(&gs, 8, cap, false, false, &.{}, &mins, &maxs, &probs, &desired, &perm, &rows, null);
+        try std.testing.expect(decision == .proceed);
+        try std.testing.expectEqual(desired, rows);
+        var total: usize = 0;
+        for (rows, maxs, 0..) |w, limit, i| {
+            try std.testing.expect(w >= 1 and w <= limit);
+            total += w;
+            if (cap == 32) try std.testing.expectEqual(@as(u32, 0), census.refused_drafts[i]);
+        }
+        try std.testing.expectEqual(cap, total);
+    }
+}
+
+test "group_sched: free widths prioritize survival over equal shares" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.plain_ms[2] = 100;
+    gs.cost.row_ms = 1;
+    const probs = [_][]const f32{ &.{ 0.5, 0.5 }, &.{ 1, 1, 1, 1 } };
+    var rows: [2]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    allocateFreeWidths(&gs.cost, 2, 6, &.{ 1, 1 }, &.{ 3, 5 }, &probs, &rows, &census, null);
+    try std.testing.expectEqual([2]usize{ 1, 5 }, rows);
+    try std.testing.expectEqual(@as(u32, 2), census.refused_drafts[0]);
+}
+
+test "group_sched: free widths charge the whole batch for crossing the verify cliff" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 0.7, .wide_row_ms = 0.7, .cliff_rows = 16, .sunk_draft_ms = 3.2 };
+    const curve: VerifyCurve = .{ .plain_ms = 31.2, .at16_ms = 37, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]f32{ 0.45, 0.75 }, [_]usize{ 2, 3 }) |p, width| {
+        const tail = [_]f32{ 1, p, 0.4 };
+        const probs: [8][]const f32 = @splat(&tail);
+        allocateFreeWidths(&cost, 8, 32, &mins, &maxs, &probs, &rows, &census, curve);
+        try std.testing.expectEqual(@as([8]usize, @splat(width)), rows);
+        for (census.refused_drafts[0..8]) |count| try std.testing.expectEqual(@as(u32, 0), count);
+    }
+    cost.cliff_ms = 30;
+    const strong: [8][]const f32 = @splat(&.{ 1, 0.75, 0.4 });
+    allocateFreeWidths(&cost, 8, 32, &mins, &maxs, &strong, &rows, &census, curve);
+    try std.testing.expectEqual(@as([8]usize, @splat(2)), rows);
+}
+
+test "group_sched: four slots amortize paid draft time across a profitable wide block" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 0.7, .wide_row_ms = 0.7, .cliff_rows = 16 };
+    const curve: VerifyCurve = .{ .plain_ms = 21.4, .at16_ms = 33, .step_ms = 2, .at24_ms = 44, .at32_ms = 54 };
+    const probs: [4][]const f32 = @splat(&.{ 1, 1, 1, 0.64, 1, 0.5, 1 });
+    var rows: [4]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]f64{ 0, 3.2 }, [_]usize{ 4, 6 }) |paid, width| {
+        cost.sunk_draft_ms = paid;
+        allocateFreeWidths(&cost, 4, 32, &.{ 1, 1, 1, 1 }, &.{ 8, 8, 8, 8 }, &probs, &rows, &census, curve);
+        try std.testing.expectEqual(@as([4]usize, @splat(width)), rows);
+    }
+}
+
+test "group_sched: resident narrow price keeps profitable first drafts at four and eight slots" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 6, .cliff_rows = 16 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(2);
+    const probs: [8][]const f32 = @splat(&.{0.75});
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    for ([_]usize{ 4, 8 }) |n| {
+        cost.plain_ms[n] = 30;
+        const curve: VerifyCurve = .{ .plain_ms = 30, .at16_ms = 40, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+        allocateFreeWidths(&cost, n, 64, mins[0..n], maxs[0..n], probs[0..n], rows[0..n], &census, curve);
+        try std.testing.expectEqualSlices(usize, maxs[0..n], rows[0..n]);
+        try std.testing.expectEqual(@as(f64, 6), cost.row_ms);
+    }
+}
+
+test "group_sched: resident eight-slot verify retains a profitable 65 percent tail across sixteen rows" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 3.5, .wide_row_ms = 3.5, .cliff_rows = 16, .sunk_draft_ms = 4.6 };
+    cost.plain_ms[8] = 41.2;
+    const curve: VerifyCurve = .{ .plain_ms = 31.2, .at16_ms = 37, .step_ms = 3, .at24_ms = 50, .at32_ms = 60 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(3);
+    var probs: [8][]const f32 = @splat(&.{ 0.95, 0.95 });
+    probs[7] = &.{0.65};
+    var rows: [8]usize = undefined;
+    var census: group_policy.AllocCensus = .{};
+    allocateFreeWidths(&cost, 8, 64, &mins, &maxs, &probs, &rows, &census, curve);
+    try std.testing.expectEqual(@as(usize, 2), rows[7]);
+    try std.testing.expectEqual(@as(f64, 3.5), cost.wide_row_ms);
+}
+
+test "group_sched: parkStateShouldSync defers GPU drain while other seats decode unless memory pressure released seats" {
+    try testing.expect(!parkStateShouldSync(true, false, true, 8 << 20));
+    try testing.expect(!parkStateShouldSync(true, false, false, 8 << 20));
+    try testing.expect(parkStateShouldSync(true, true, true, 0));
+    try testing.expect(parkStateShouldSync(false, false, true, 0));
+    try testing.expect(parkStateShouldSync(false, false, false, 4096));
+    try testing.expect(!parkStateShouldSync(false, false, false, 0));
+}
+
+test "group_sched: fillTemplateSlotBounds converts raw confidence logits via sigmoid into (0, 1) probabilities" {
+    var box: TestSlotBox = .{};
+    var slot = box.view();
+    var gen: Generator = undefined;
+    gen.max_tokens = 32;
+    gen.completion_tokens = 0;
+    gen.eos_token_ids = &.{};
+    gen.drafter_diag = .off;
+    gen.drafter_policy = .{};
+    gen.drafter_policy.range.max_rows = 8;
+    slot.legacy_gen.* = gen;
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.calib = group_policy.identityCalibration();
+
+    const batch = [_]*Slot{&slot};
+    const slot_draft_idx = [_]?usize{0};
+    const slot_max_d = [_]usize{7};
+    const ids_arr = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    const raw_logits = [_]f32{ 6.9, 0.0, -6.9, 2.0, -2.0, 4.0, -4.0 };
+    const draft_ids = [_][]const u32{&ids_arr};
+    const draft_confs = [_][]const f32{&raw_logits};
+    var min_rows = [_]usize{1};
+    var max_rows_slot = [_]usize{1};
+    var prob_buf: [max_rows][max_rows]f32 = undefined;
+    var prob_slices = [_][]const f32{&.{}};
+    var desired = [_]usize{1};
+
+    fillTemplateSlotBoundsMode(
+        false,
+        &gs,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &draft_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+
+    try testing.expectEqual(@as(usize, 8), max_rows_slot[0]);
+    try testing.expectEqual(@as(usize, 7), prob_slices[0].len);
+    for (raw_logits, prob_slices[0]) |logit, got_p| {
+        const want_p = group_policy.unitProbF32(group_policy.sigmoidF32(logit));
+        try testing.expect(got_p > 0.0 and got_p < 1.0);
+        try testing.expectApproxEqAbs(want_p, got_p, 1e-6);
+    }
+    try testing.expect(prob_slices[0][0] > 0.99);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), prob_slices[0][1], 1e-6);
+    try testing.expect(prob_slices[0][2] < 0.01);
+
+    // Non-finite and extreme logits: NaN must map to exact 0.0 even when bin 0 has positive hits
+    // or non-identity prior, while ±Inf and ±1000.0 stay finite in [0, 1].
+    var gs_edge: group_policy.GroupSchedState = .{};
+    gs_edge.calib = group_policy.identityCalibration();
+    gs_edge.calib.observe(0.0, true);
+    const edge_logits = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1000.0, -1000.0, 0.0, 6.9 };
+    const edge_confs = [_][]const f32{&edge_logits};
+    fillTemplateSlotBoundsMode(
+        false,
+        &gs_edge,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &edge_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+    try testing.expectEqual(@as(f32, 0.0), prob_slices[0][0]);
+    for (prob_slices[0]) |p| try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
+    try testing.expect(prob_slices[0][1] > 0.99);
+    try testing.expect(prob_slices[0][3] > 0.99);
+
+    var gs_logistic: group_policy.GroupSchedState = .{};
+    gs_logistic.calib = .{};
+    fillTemplateSlotBoundsMode(
+        false,
+        &gs_logistic,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &edge_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+    try testing.expectEqual(@as(f32, 0.0), prob_slices[0][0]);
+    for (prob_slices[0]) |p| try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
+}
+
+test "group_sched: allocateFreeWidths and allocationCost guard n bounds and non-finite curve terms" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 1.0, .wide_row_ms = 1.0, .sunk_draft_ms = 3.0 };
+    _ = allocationCost(&cost, 0);
+    _ = allocationCost(&cost, max_rows + 1);
+
+    var census: group_policy.AllocCensus = .{};
+    var empty_rows: [0]usize = .{};
+    allocateFreeWidths(&cost, 0, 16, &.{}, &.{}, &.{}, &empty_rows, &census, null);
+    var big_rows: [1]usize = .{99};
+    allocateFreeWidths(&cost, max_rows + 1, 64, &.{}, &.{}, &.{}, &big_rows, &census, null);
+    try testing.expectEqual(@as(usize, 99), big_rows[0]);
+
+    // NaN plain_ms and degenerate/NaN VerifyCurve must never divide by <=0 or leave rows uninitialized.
+    cost.plain_ms[2] = std.math.nan(f64);
+    const bad_curve: VerifyCurve = .{
+        .plain_ms = -5.0,
+        .at16_ms = std.math.nan(f64),
+        .step_ms = std.math.nan(f64),
+        .at24_ms = -10.0,
+        .at32_ms = -20.0,
+    };
+    const probs = [_][]const f32{ &.{ 0.8, 0.7 }, &.{ 0.8, 0.7 } };
+    var rows: [2]usize = undefined;
+    allocateFreeWidths(&cost, 2, 16, &.{ 1, 1 }, &.{ 3, 3 }, &probs, &rows, &census, bad_curve);
+    for (rows) |w| try testing.expect(w >= 1 and w <= 3);
+
+    const empty_tpls: [0][max_rows]u16 = .{};
+    try testing.expect(pickTemplate(0, 16, &empty_tpls, &.{}, &.{}, &.{}, &cost, &.{}, false, true).index == null);
+    try testing.expect(pickTemplate(max_rows + 1, 16, &empty_tpls, &.{}, &.{}, &.{}, &cost, &.{}, false, true).index == null);
 }

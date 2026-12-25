@@ -260,7 +260,7 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
     \\if (n == 0u || n > uint(WIN)) return;
-    \\const uint col0 = uint(threadgroup_position_in_grid.x) * 128u + sg * 32u;
+    \\const uint col0 = uint(threadgroup_position_in_grid.x) * 64u + sg * 16u;
     \\const ushort qid = lane >> 2;
     \\const ushort fm = (qid & 4) + ((lane >> 1) & 3);
     \\const ushort fn = (qid & 2) * 2 + (lane & 1) * 2;
@@ -270,38 +270,35 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\  const uint fn_off = uint(fn) * uint(IDIM); \
     \\  const uint r0_last = min(((MB_R) - 1u) * 8u + uint(fn), nlive - 1u) * uint(IDIM); \
     \\  const uint r1_last = min(((MB_R) - 1u) * 8u + uint(fn) + 1u, nlive - 1u) * uint(IDIM); \
-    \\  simdgroup_matrix<float, 8, 8> acc[4][(MB_R)]; \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\  simdgroup_matrix<float, 8, 8> acc[2][(MB_R)]; \
+    \\  SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     \\  } \
     \\  for (uint tk = 0u; tk < IT; tk++) { \
+    \\    const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W; \
+    \\    simdgroup_matrix<half, 8, 8> a[2][2]; \
+    \\    { \
+    \\      half2 p[4]; \
+    \\      smat_group<N>(words, g, p); \
+    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
+    \\        a[j >> 1u][j & 1u].thread_elements()[0] = p[j].x; \
+    \\        a[j >> 1u][j & 1u].thread_elements()[1] = p[j].y; \
+    \\      } \
+    \\    } \
     \\    const device half *xb = xrun + tk * TILE; \
-    \\    simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
     \\      const uint r0 = (mb + 1u < (MB_R)) ? (fn_off + (mb * 8u) * uint(IDIM)) : r0_last; \
     \\      const uint r1 = (mb + 1u < (MB_R)) ? (r0 + uint(IDIM)) : r1_last; \
-    \\      b[0][mb].thread_elements()[0] = xb[r0]; \
-    \\      b[0][mb].thread_elements()[1] = xb[r1]; \
-    \\      b[1][mb].thread_elements()[0] = xb[r0 + 8u]; \
-    \\      b[1][mb].thread_elements()[1] = xb[r1 + 8u]; \
-    \\    } \
-    \\    const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W; \
-    \\    simdgroup_matrix<half, 8, 8> a[4][2]; \
-    \\    SMAT_UNROLL for (uint t = 0u; t < 2u; t++) { \
-    \\      half2 p[4]; \
-    \\      smat_group<N>(words + t * PACKED_W, g, p); \
-    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
-    \\        a[2u * t + (j >> 1u)][j & 1u].thread_elements()[0] = p[j].x; \
-    \\        a[2u * t + (j >> 1u)][j & 1u].thread_elements()[1] = p[j].y; \
-    \\      } \
-    \\    } \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\      SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
-    \\        SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][kb], b[kb][mb], acc[nb][mb]); \
-    \\      } \
+    \\      simdgroup_matrix<half, 8, 8> b0, b1; \
+    \\      b0.thread_elements()[0] = xb[r0]; \
+    \\      b0.thread_elements()[1] = xb[r1]; \
+    \\      b1.thread_elements()[0] = xb[r0 + 8u]; \
+    \\      b1.thread_elements()[1] = xb[r1 + 8u]; \
+    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][0], b0, acc[nb][mb]); \
+    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][1], b1, acc[nb][mb]); \
     \\    } \
     \\  } \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\  SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
     \\    const size_t oc = (size_t)(col0 + nb * 8u + uint(fm)); \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
     \\      const uint m = mb * 8u + uint(fn); \
@@ -939,13 +936,65 @@ pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     "const size_t k_step = 2u * PACKED_W;",
 );
 
+const kpar_step =
+    \\      const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+    \\      const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+    \\      const nfrag w10 = nax_wfrag_k<N>(wp + k_step, lane);
+    \\      const nfrag w11 = nax_wfrag_k<N>(wp + k_step + PACKED_W, lane);
+    \\      wp += wp_stride;
+    \\      for (short s = 0; s < 8; s++) {
+    \\        right[s] = w00[s];
+    \\        right[8 + s] = w01[s];
+    \\        right[16 + s] = w10[s];
+    \\        right[24 + s] = w11[s];
+    \\      }
+    \\      const half4 a0 = *(const device half4 *)(x0 + kbase);
+    \\      const half4 a1 = short_rows ? a0 : *(const device half4 *)(x1 + kbase);
+    \\      const half4 a2 = *(const device half4 *)(x0 + kbase + TILE);
+    \\      const half4 a3 = short_rows ? a2 : *(const device half4 *)(x1 + kbase + TILE);
+    \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
+    \\      op.run(left, right, d);
+    \\
+;
+
+const kpar_loop =
+    \\    const size_t wp_stride = (size_t)(2u * P) * k_step;
+    \\    const bool short_rows = chunk <= 8u;
+    \\    #pragma clang loop unroll(disable)
+    \\    for (uint tk = k; tk < pairs; tk += P) {
+    \\      const uint kbase = tk * 32u;
+    \\
+++ kpar_step ++
+    \\    }
+;
+
+// A short run consumes only the first eight MMA rows. Keep the second row
+// load and the dynamic K split out of the loop on full pairs of KPAR=8 steps.
+const kpar_short_loop =
+    \\    if (k8 && chunk <= 8u && (IT & 31u) == 0u) {
+    \\      const size_t wp_stride = 16u * k_step;
+    \\      constexpr bool short_rows = true;
+    \\      #pragma clang loop unroll_count(2)
+    \\      for (uint t = 0u; t < IT / 16u; t++) {
+    \\        const uint kbase = (sg + t * 8u) * 32u;
+    \\
+++ kpar_step ++
+    \\      }
+    \\    } else {
+    \\
+++ kpar_loop ++
+    \\
+    \\    }
+;
+
 /// Narrow-TG K-parallel lossless F16 NAX MoE GEMM (`BN=32`, `256t` = 8 SGs, `8 KiB` TG reduction):
 /// uses native `16x32x32` MMA, dynamically selecting `KPAR=8` (`1M x 8K`) when a run chunk has `<= 16`
 /// rows and `KPAR=4` (`2M x 4K`) when `> 16` rows, avoiding INT8 quantization on low-M expert runs.
 pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
-    \\const bool grid_yx = (WIN >= 65536);
+    \\const bool grid_yx = (WIN & 65536) != 0;
+    \\const bool grouped = (WIN & 131072) != 0;
     \\const uint max_win = uint(WIN & 65535);
-    \\const uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
+    \\const uint first_win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -954,29 +1003,33 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\constexpr uint PACKED_W = N / 2u;
     \\constexpr uint IT = uint(IDIM) / TILE;
     \\constexpr uint OT = uint(ODIM) / TILE;
-    \\const uint start = wstarts[win];
-    \\const uint n = wnlive[win];
-    \\if (n == 0u || n > max_win) return;
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 32u;
     \\if (output_base >= uint(ODIM)) return;
     \\const short2 origin = nax_origin(lane);
-    \\const uint last_row = uint(x_shape[0]) - 1u;
     \\const size_t k_step = (size_t)OT * PACKED_W;
     \\const uint pairs = IT >> 1u;
     \\threadgroup float4 scratch[512];
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
+    \\const uint stride = grid_yx ? threadgroups_per_grid.x : threadgroups_per_grid.y;
+    \\const uint limit = grouped ? uint(wnlive_shape[0]) : stride;
+    \\for (uint win = first_win; win < limit; win += stride) {
+    \\const uint n = wnlive[win];
+    \\if (n == 0u || n > max_win) return;
+    \\const uint start = wstarts[win];
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
     \\  const uint run0 = row;
     \\  const uint eid = uint(eids[row]);
-    \\  uint run_end = row + 1u;
+    \\  uint run_end = grouped ? end : row + 1u;
     \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\  const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;
-    \\  const bool is_cont = (win > 0u && run0 == start && wnlive[win - 1u] > 0u && (wstarts[win - 1u] + wnlive[win - 1u]) == start && uint(eids[run0 - 1u]) == eid);
+    \\  const bool is_cont = (win > 0u && run0 == start && (grouped || (wnlive[win - 1u] > 0u && (wstarts[win - 1u] + wnlive[win - 1u]) == start)) && uint(eids[run0 - 1u]) == eid);
     \\  const bool k8 = (max_win <= 16u) || (!is_cont && (run_end - run0) <= 16u);
+    \\  // Reuse the final live activation for padding instead of fetching later experts.
+    \\  const uint last_row = min(run_end, uint(x_shape[0])) - 1u;
     \\  uint base_r = run0;
     \\  while (base_r < run_end) {
     \\    const uint chunk = run_end - base_r;
@@ -993,28 +1046,9 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\    const device auto *x0 = x + nax_row(m_base + uint(origin.y), last_row, uint(IDIM), origin);
     \\    const device auto *x1 = x + nax_row(m_base + uint(origin.y) + 8u, last_row, uint(IDIM), origin);
     \\    const device uint *wp = wp_base + (size_t)(2u * k) * k_step;
-    \\    const size_t wp_stride = (size_t)(2u * P) * k_step;
-    \\    #pragma clang loop unroll(disable)
-    \\    for (uint tk = k; tk < pairs; tk += P) {
-    \\      const uint kbase = tk * 32u;
-    \\      const nfrag w00 = nax_wfrag_k<N>(wp, lane);
-    \\      const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
-    \\      const nfrag w10 = nax_wfrag_k<N>(wp + k_step, lane);
-    \\      const nfrag w11 = nax_wfrag_k<N>(wp + k_step + PACKED_W, lane);
-    \\      wp += wp_stride;
-    \\      for (short s = 0; s < 8; s++) {
-    \\        right[s] = w00[s];
-    \\        right[8 + s] = w01[s];
-    \\        right[16 + s] = w10[s];
-    \\        right[24 + s] = w11[s];
-    \\      }
-    \\      const half4 a0 = *(const device half4 *)(x0 + kbase);
-    \\      const half4 a1 = *(const device half4 *)(x1 + kbase);
-    \\      const half4 a2 = *(const device half4 *)(x0 + kbase + TILE);
-    \\      const half4 a3 = *(const device half4 *)(x1 + kbase + TILE);
-    \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
-    \\      op.run(left, right, d);
-    \\    }
+    \\
+++ kpar_loop ++
+    \\
     \\    if ((IT & 1u) != 0u && k == 0u) {
     \\      const uint ktail = (IT - 1u) * TILE;
     \\      const device uint *wt = wp_base + (size_t)(IT - 1u) * k_step;
@@ -1030,6 +1064,28 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\      const half4 a1 = *(const device half4 *)(x1 + ktail);
     \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = half(0.0h); left[12u + c] = half(0.0h); }
     \\      op.run(left, right, d);
+    \\    }
+    \\    // SG 0 and SG 4 each finish 16 columns. Keep their own quarter in
+    \\    // registers and publish the other one, preserving the (s, s+4) sum order.
+    \\    if (k8 && chunk <= 8u) {
+    \\      const bool live_lane = uint(origin.y) < chunk;
+    \\      const uint slot = k * 64u + lane;
+    \\      if (k != 0u && live_lane) scratch[slot] = float4(d[0], d[1], d[2], d[3]);
+    \\      if (k != 4u && live_lane) scratch[slot + 32u] = float4(d[8], d[9], d[10], d[11]);
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if ((k == 0u || k == 4u) && live_lane) {
+    \\        const uint off = k * 8u + lane;
+    \\        float4 v = k == 0u ? float4(d[0], d[1], d[2], d[3]) + scratch[256u + off]
+    \\                           : scratch[off] + float4(d[8], d[9], d[10], d[11]);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint s = 1u; s < 4u; s++)
+    \\          v += scratch[s * 64u + off] + scratch[(s + 4u) * 64u + off];
+    \\        const uint col = output_base + k * 4u + uint(origin.x);
+    \\        const size_t dst = (size_t)(m_base + uint(origin.y)) * uint(ODIM) + col;
+    \\        *(device half4 *)(y + dst) = half4(trellis_out(v.x), trellis_out(v.y), trellis_out(v.z), trellis_out(v.w));
+    \\      }
+    \\      if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      break;
     \\    }
     \\    const uint sbase = tile * R * 128u + lane;
     \\    if (k >= R) {
@@ -1068,10 +1124,12 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\  }
     \\  row = run_end;
     \\}
+    \\if (win + stride < limit) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
 ;
 
 pub const GEMM_NAX_KPAR_TM_SOURCE: [:0]const u8 = metalReplaceFound(
-    metalReplaceFound(GEMM_NAX_KPAR_SOURCE, "const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;", "const device uint *wp_base = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
+    metalReplaceFound(metalReplaceFound(GEMM_NAX_KPAR_SOURCE, kpar_loop, kpar_short_loop), "const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;", "const device uint *wp_base = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
     "const size_t k_step = (size_t)OT * PACKED_W;",
     "const size_t k_step = 2u * PACKED_W;",
 );
@@ -1107,7 +1165,7 @@ pub fn foldResidentGemm(comptime source: []const u8, comptime pair_major: bool) 
 }
 
 pub const GEMM_SIMDMAT_TM_SOURCE: [:0]const u8 = metalReplaceFound(
-    metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
+    metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (size_t)(col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W + (size_t)((col0 / TILE) & 1u) * PACKED_W;"),
     "tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;",
     "tiles + (size_t)tk * 2u * (size_t)PACKED_W;",
 );
@@ -1448,66 +1506,41 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
-    \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint base = block * 128u + uint(lane) * 4u;
+    \\const uint slot0 = (uint(threadgroup_position_in_grid.y) * 4u + sg) * 8u;
     \\const float sc = 0.08838834764831845f;
+    \\// Adjacent components cover bits 0 and 1 before the five lane butterflies.
+    \\const auto h128 = [lane](float4 v) {
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 p = simd_shuffle_xor(v, bit);
+    \\    v = (lane & bit) == 0u ? (v + p) : (p - v);
+    \\  }
+    \\  return v;
+    \\};
     \\uint prev_eid = 0xffffffffu;
     \\float4 shg = 0.0f;
     \\float4 shu = 0.0f;
     \\float4 shd = 0.0f;
     \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
+    \\  const uint slot = slot0 + r;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid >= uint(svhg_shape[0])) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
-    \\    shg = float4(float(svhg[sb + lane]), float(svhg[sb + lane + 32u]), float(svhg[sb + lane + 64u]), float(svhg[sb + lane + 96u]));
-    \\    shu = float4(float(svhu[sb + lane]), float(svhu[sb + lane + 32u]), float(svhu[sb + lane + 64u]), float(svhu[sb + lane + 96u]));
-    \\    shd = float4(float(suhd[sb + lane]), float(suhd[sb + lane + 32u]), float(suhd[sb + lane + 64u]), float(suhd[sb + lane + 96u]));
+    \\    // Resident views can offset the scale row in half elements.
+    \\    shg = float4(*(const device packed_half4 *)(svhg + sb));
+    \\    shu = float4(*(const device packed_half4 *)(svhu + sb));
+    \\    shd = float4(*(const device packed_half4 *)(suhd + sb));
     \\  }
     \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
-    \\  float4 v = float4(float(ig[xb + lane]), float(ig[xb + lane + 32u]), float(ig[xb + lane + 64u]), float(ig[xb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  float s0 = v.x + v.y;
-    \\  float s1 = v.x - v.y;
-    \\  float s2 = v.z + v.w;
-    \\  float s3 = v.z - v.w;
-    \\  float g0 = (s0 + s2) * sc * shg.x;
-    \\  float g1 = (s1 + s3) * sc * shg.y;
-    \\  float g2 = (s0 - s2) * sc * shg.z;
-    \\  float g3 = (s1 - s3) * sc * shg.w;
-    \\  v = float4(float(iu[xb + lane]), float(iu[xb + lane + 32u]), float(iu[xb + lane + 64u]), float(iu[xb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  float u0 = (s0 + s2) * sc * shu.x;
-    \\  float u1 = (s1 + s3) * sc * shu.y;
-    \\  float u2 = (s0 - s2) * sc * shu.z;
-    \\  float u3 = (s1 - s3) * sc * shu.w;
+    \\  const float4 g = h128(float4(*(const device half4 *)(ig + xb))) * sc * shg;
+    \\  const float4 u = h128(float4(*(const device half4 *)(iu + xb))) * sc * shu;
+    \\  float g0 = g.x, g1 = g.y, g2 = g.z, g3 = g.w;
+    \\  float u0 = u.x, u1 = u.y, u2 = u.z, u3 = u.w;
     \\  if constexpr (CLAMP_LIMIT > 0) {
     \\    if constexpr (CLAMP_LIMIT <= 128) {
     \\      g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
@@ -1543,26 +1576,8 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\  const float h1 = silu1 * u1;
     \\  const float h2 = silu2 * u2;
     \\  const float h3 = silu3 * u3;
-    \\  v = float4(h0 * shd.x, h1 * shd.y, h2 * shd.z, h3 * shd.w);
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  yd[xb + lane] = half((s0 + s2) * sc);
-    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\  const float4 v = h128(float4(h0, h1, h2, h3) * shd);
+    \\  *(device half4 *)(yd + xb) = half4(v * sc);
     \\}
 ;
 
@@ -1649,8 +1664,7 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
     );
 };
 
-pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(
-    REDUCE_SHARED_SOURCE,
+pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(REDUCE_SHARED_SOURCE,
     \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
     \\const float scv = 0.08838834764831845f;

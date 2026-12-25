@@ -1,0 +1,1010 @@
+//! Hy4.1-Flash (`hy_v4_flash`) as the registry sees it: its one public face on Sushi 2.0 Cooler.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const trunk = @import("../trunk.zig");
+const arch_host = @import("../arch/host.zig");
+const arch_config = @import("../arch/config.zig");
+const traits = @import("../arch/traits.zig");
+const config_file = @import("hy4_config.zig");
+const hy4_state = @import("hy4_state.zig");
+const Trunk = trunk.Trunk;
+
+pub const model_types = @import("../arch/meta.zig").archs.hy4flash.model_types;
+pub const Config = @import("../model.zig").ModelConfig;
+
+pub fn kvBytesPerToken(config: *const Config) ?u64 {
+    const c = config_file.ofPtr(config) orelse return null;
+    return bill.latentBytesPerToken(c);
+}
+
+/// The SSD namespace of Hy4.1's stored points (`sym_i8_gs16` / BF16, zero `c_biases` plane).
+pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
+    _ = config;
+    return "hy41-state-v1";
+}
+
+pub const Model = *Trunk;
+pub const State = @import("hy4_state.zig").State;
+pub const Ctx = @import("hy4_state.zig").Ctx;
+
+pub const packs = struct { // slot:packs
+    pub const product = "Hy4.1-Flash";
+    pub const aliases = [_]@import("../arch/config.zig").Alias{
+        .{ .name = "hy4.1-flash", .tag = "2.25bpw", .repo = "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw", .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
+        .{ .name = "hy4.1-flash", .tag = "4bpw", .repo = "beamster/Hy4.1-Flash-Sushi-STQ", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams_experts = true },
+    };
+};
+
+pub const flags = @import("hy4_flags.zig"); // slot:flags
+pub const sched = @import("hy4_sched.zig"); // slot:sched
+pub const prefix = @import("hy4_prefix.zig"); // slot:prefix
+pub const bill = @import("hy4_ledger.zig"); // slot:bill
+/// DFly2.1 drafter metadata & Generator-level rounds (folded into `hy4_drafter.zig`).
+pub const drafter = @import("hy4_drafter.zig"); // slot:drafter
+pub const spec_rounds = @import("hy4_drafter.zig");
+pub const media = @import("hy4_media.zig"); // slot:media
+pub const load = @import("hy4_load.zig");
+pub const kld = @import("hy4_aux_call.zig");
+pub const repack: arch_config.Repack = .{ .hidden_key = "routed_expert_hidden_size" };
+
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
+    return try load.streamedSplit(io, allocator, model_dir, config);
+}
+
+pub fn residentExtra(config: *const Config) u64 {
+    return bill.engramCacheBytes(config);
+}
+
+pub const cooler: arch_config.Cooler = .{ .opt_out = null };
+pub const cooler_contract = @import("hy4_contract.zig");
+
+pub const config_types = model_types;
+pub const discovery_types = model_types;
+pub const samplingDefaults = @import("hy4_config.zig").samplingDefaults;
+pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model", .head = .none, .streams_groups = true };
+pub const config_facts: arch_config.Facts = .{
+    .interleave_chunk = 2048,
+    .thinks_by_default = true,
+    .streams_experts = true,
+    .vision_on_streamed = true,
+    .expert_source = .fused_banks,
+    .prefill_start_width = 4096,
+    .static_chunk_max = @import("hy4_config.zig").widest_chunk,
+    .static_chunk_default = @import("hy4_config.zig").default_chunk,
+    .streams_rate_groups = true,
+    .reads_pair_major = true,
+    .reads_pack_order = false,
+    .fills_slabs_in_place = true,
+    .exclusive_decode_of = joinsNoRows,
+    .state_beside_kv = true,
+    .scores_picked_keys = true,
+    .ssd_first_capable = true,
+    .ssd_tables = &.{".engram_layer.multi_head_embedding."},
+    .mtp_head_markers = &.{"\"model.dfly_layers.0."},
+};
+
+fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {
+    return @import("hy4_plan.zig").joinedRows(config) <= 1;
+}
+
+pub const OwnConfig = config_file.Config;
+pub const serveDefaults = config_file.Config.serveDefaults;
+
+pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
+    try config_file.parseFamily(config, root, cfg_obj);
+    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try @import("sushi_trellis").parseQuantBlock(b)).rate;
+}
+
+pub fn releaseOwn() !OwnConfig {
+    return config_file.parseTextWith(std.heap.page_allocator, config_file.release_file);
+}
+
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
+    const own = (config_file.ofPtr(&config) orelse return error.Hy4ConfigMissing).*;
+    const model_stream = s;
+    var shell = try arch_host.initHost(allocator, config, model_stream);
+    errdefer arch_host.deinitHost(&shell);
+    const st = hy4_state.of(&shell);
+    errdefer st.deinit(allocator);
+    errdefer {
+        if (st.model) |m| m.experts = null;
+        arch_host.destroyExpertEngine(allocator, &shell.expert_stream);
+    }
+    shell.expert_stream = try arch_host.startStreamedExperts(allocator, &config, model_stream, prefetch_lead_rows);
+    st.weights = try hy4_state.takeWeights(allocator, weights, &own);
+    st.loader_weights = weights;
+    const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
+    const quant = try @import("hy4_forward_call.zig").stq.readQuant(io, allocator, dir);
+    try arch_host.prepareStqNax(&config, quant.expert, if (config.expert_tile_order == .pair_major) .tile_major else .pack, quant.trunk, model_stream);
+    st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{
+        .experts = shell.expert_stream,
+        .dir = dir,
+        .quant = quant,
+        .served = true,
+        .engram_cache_rows = bill.engramCacheRows(&config),
+        .engram_source = config.engramOptions().rows_source,
+    });
+    try st.model.?.setSeats(config.max_concurrent);
+    if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
+    if (shell.expert_stream) |eng| {
+        try arch_host.awaitStreamedExperts(eng);
+        try arch_host.startExpertPrefetch("[hy4]", eng, st.model.?, config.ssdPrefetchPct(), config.ssdPrefetchAuto(), prefetch_lead_rows);
+    }
+    arch_host.finishCoolerBoot(&config);
+    return shell;
+}
+
+const prefetch_lead_rows: u8 = 1;
+
+pub const streamed_mtp_head = struct {
+    pub const phrase = "a Hy4.1-Flash pack that ships DFly2.1";
+    pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
+        return layout == .bf16_fused or layout == .trellis_k4;
+    }
+};
+
+pub fn drafterOn(config: *const Config) bool {
+    const c = config_file.ofPtr(config) orelse return false;
+    return config.stream_mtp_head and c.dfly.layers > 0;
+}
+
+const HostSpec = struct {
+    pub const arch_field = "hy4flash";
+    pub const Model = @import("hy4_model.zig").Model;
+    pub const plan_mod = @import("hy4_plan.zig");
+    pub const sample_plan = @import("hy4_sample_plan.zig");
+    pub const state_mod = @import("hy4_state.zig");
+    pub const ModelMissingErr = error.Hy4ModelMissing;
+    pub const CachePositionMismatchErr = error.Hy4CachePositionMismatch;
+    pub const InvalidInputErr = error.InvalidHy4Input;
+
+    pub fn saveEnvelope(m: *@This().Model, p: *plan_mod.Plans) void {
+        plan_mod.saveEnvelope(m, p);
+    }
+
+    pub fn resetColdRequest(m: *@This().Model, r: *@import("hy4_model.zig").Request, kv: @import("../kv_quant.zig").KVQuantConfig) !void {
+        m.reset();
+        m.dropLive();
+        r.kv = try kvWidth(kv);
+    }
+
+    pub fn imageTokenId(m: *const @This().Model) u32 {
+        return m.config.image_id;
+    }
+};
+
+fn planHost() type {
+    return @import("../arch/cooler_kit.zig").PlanHost(HostSpec);
+}
+
+pub fn deinit(xfm: Model) void {
+    planHost().deinit(xfm);
+}
+
+pub fn resetCache(xfm: Model) !void {
+    return planHost().resetCache(xfm);
+}
+
+pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const c = config_file.ofPtr(config) orelse return @splat('0');
+    var d: manifest.Digest = .{};
+    d.add("model type", config.model_type);
+    for ([_]struct { []const u8, u64 }{
+        .{ "layers", c.layers },                                 .{ "dim", c.dim },
+        .{ "vocab", config.vocab_size },                         .{ "hc mult", c.hc_mult },
+        .{ "sparse heads", c.sparse_heads },                     .{ "sliding heads", c.sliding_heads },
+        .{ "kv lora", c.kv_lora },                               .{ "q lora", c.q_lora },
+        .{ "rope", c.rope_dim },                                 .{ "window", c.window },
+        .{ "index group", c.indexer.group },                     .{ "index topk", c.indexer.group_topk },
+        .{ "index heads", c.indexer.heads },                     .{ "experts", c.experts },
+        .{ "top k", c.top_k },                                   .{ "expert width", c.moe_inter },
+        .{ "expert layout", @backingInt(config.expert_layout) }, .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "streamed", @intFromBool(config.expert_streaming) },  .{ "dfly21", @intFromBool(drafterOn(config)) },
+        .{ "engram n", c.engram.n },                             .{ "engram sym_i8_row", @intFromBool(c.engram.sym_i8_row) },
+        .{ "start width", config.prefillStartWidth() },
+    }) |f| d.addInt(f[0], f[1]);
+    if (drafterOn(config)) {
+        d.addInt("dfly layers", c.dfly.layers);
+        d.addInt("dfly draft", c.dfly.draft);
+        d.addInt("dfly inter", c.dfly.intermediate_size);
+        d.addInt("dfly lc rank", c.dfly.logit_correction_rank);
+        d.addInt("dfly lc inter", c.dfly.logit_correction_intermediate_size);
+        d.addInt("dfly fusion", @backingInt(c.dfly.mtp_fusion));
+        d.addInt("dfly conf", @intFromBool(c.dfly.enable_confidence_head));
+        d.addInt("dfly anchor", @intFromBool(c.dfly.sample_from_anchor));
+    }
+    cooler_pipelines.addQuantConfigDigest(&d, config);
+    cooler_pipelines.addRecipeEnv(&d);
+    return d.hex();
+}
+
+fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @import("../kv_quant.zig").KVQuantConfig, rates: []const u64) [16]u8 {
+    return archWarmMarkerFor(scope, config, null, joined, kv, rates, null);
+}
+
+fn archWarmMarkerFor(
+    scope: [16]u8,
+    config: *const Config,
+    engine: ?*const @import("../expert_stream_types.zig").Engine,
+    joined: usize,
+    kv: @import("../kv_quant.zig").KVQuantConfig,
+    rates: []const u64,
+    drafter_banks: ?[16]u8,
+) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    var d: manifest.Digest = .{};
+    @import("../arch/cooler_pipelines.zig").addCommonWarmScope(&d, "scope", scope, joined, kv, engine, config);
+    const dfly_on = drafterOn(config);
+    d.addInt("dfly21", @intFromBool(dfly_on));
+    d.addInt("drafts", if (dfly_on) config_file.ofPtr(config).?.dfly.draft else 0);
+    if (dfly_on) if (drafter_banks) |h| d.add("dfly banks", &h);
+    for (rates) |r| d.addInt("trunk bank", r);
+    return d.hex();
+}
+
+fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.max_layers]u64) []const u64 {
+    var n: usize = 0;
+    for (m.layers[0..m.config.layers]) |*layer| for ([_]@import("hy4_forward_call.zig").stq.Lin{ layer.attn.gate, layer.attn.o }) |lin| {
+        const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
+        out[n] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
+        n += 1;
+    };
+    return out[0..n];
+}
+
+pub fn warmup(xfm: Model) !void {
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const joined = hy4_plan.joinedRows(&xfm.config);
+    const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
+    var rates_buf: [2 * config_file.max_layers]u64 = undefined;
+    const st = hy4_state.of(xfm);
+    const rates = if (st.model) |m| trunkRates(m, &rates_buf) else &.{};
+    const dfly_banks: ?[16]u8 = if (st.drafter) |*d| hy4_plan.drafterBanksHash(d) else null;
+    const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
+        archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates, dfly_banks)
+    else
+        null;
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
+    const hy4_warm = @import("hy4_warm.zig");
+    if (st.model) |m| {
+        const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (st.drafter) |*d| d else null;
+        try hy4_warm.warmAll(m, dfly, joined, kv);
+    }
+    try arch_host.warmupHost(xfm);
+    cooler_pipelines.recordWarmMarker("hy4 arch warm", marker);
+}
+
+noinline fn visionCodecOfBlocks(blocks: []const @import("hy4_forward_types.zig").VisionBlock) u8 {
+    var fast8_n: usize = 0;
+    var total_n: usize = 0;
+    for (blocks) |b| {
+        for ([_]@import("hy4_forward_types.zig").VisionProj{ b.q, b.k, b.v, b.o, b.fc1, b.fc2 }) |p| {
+            total_n += 1;
+            if (p.w.ctx != null and api.dtype(p.w) == .int8) fast8_n += 1;
+        }
+    }
+    if (fast8_n == 0) return 0;
+    if (fast8_n == total_n) return 1;
+    return 2;
+}
+
+noinline fn visionCodecOfWeights(layers: u32, weights: ?*const trunk.Weights) u8 {
+    const w = weights orelse return 0;
+    const suffixes = [_][]const u8{
+        ".self_attn.q_proj.weight",
+        ".self_attn.k_proj.weight",
+        ".self_attn.v_proj.weight",
+        ".self_attn.o_proj.weight",
+        ".mlp.dense_h_to_4h.weight",
+        ".mlp.dense_4h_to_h.weight",
+    };
+    const vit_prefix = "vit.layers.";
+    var fast8_n: usize = 0;
+    var total_n: usize = 0;
+    var name_buf: [96]u8 = undefined;
+    @memcpy(name_buf[0..vit_prefix.len], vit_prefix);
+    for (0..layers) |i| {
+        var digits: [16]u8 = undefined;
+        var v = i;
+        var dn: usize = 0;
+        while (true) {
+            digits[dn] = '0' + @as(u8, @intCast(v % 10));
+            dn += 1;
+            v /= 10;
+            if (v == 0) break;
+        }
+        var p = vit_prefix.len;
+        while (dn > 0) {
+            dn -= 1;
+            name_buf[p] = digits[dn];
+            p += 1;
+        }
+        for (suffixes) |sfx| {
+            if (p + sfx.len > name_buf.len) continue;
+            @memcpy(name_buf[p .. p + sfx.len], sfx);
+            total_n += 1;
+            if (w.get(name_buf[0 .. p + sfx.len])) |arr| {
+                if (arr.ctx != null and api.dtype(arr) == .int8) fast8_n += 1;
+            }
+        }
+    }
+    if (fast8_n == 0) return 0;
+    if (fast8_n == total_n) return 1;
+    return 2;
+}
+
+pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
+    const st = hy4_state.ofConst(xfm);
+    const m = st.model orelse return error.Hy4ModelMissing;
+    if (m.plans != null or m.recorded != null) return;
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (st.drafter) |*d| d else null;
+    const v = m.config.vision;
+    const tower_ptr: ?*const @import("hy4_forward_call.zig").vision.Tower = if (loaded_tower) |lt|
+        (if (lt.as(.hy4flash, media.Tower)) |t| &t.tower else null)
+    else
+        null;
+    const has_tower_weight = tower_ptr != null or (v != null and if (st.loader_weights) |w| w.get("vit.embeddings.patch_embedding.weight") != null else false);
+    if (has_tower_weight != xfm.config.keeps_tower) return error.Hy4TowerUnbilled;
+    const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
+    const reach = bills_ledger.planReach(&xfm.config);
+    const kv = bills_policy.configuredKvQuantFor(&xfm.config);
+    const joined = hy4_plan.joinedRows(&xfm.config);
+    const masks: @import("hy4_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
+    const vision_attn_rows: u64 = if (tower_ptr) |tp| tp.attn_rows else if (has_tower_weight) @import("hy4_forward_call.zig").vision.attn_query_rows else 0;
+    const vision_codec: u8 = if (!has_tower_weight)
+        0
+    else if (tower_ptr) |tp|
+        visionCodecOfBlocks(tp.blocks)
+    else if (v) |vc|
+        visionCodecOfWeights(vc.layers, st.loader_weights)
+    else
+        0;
+
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+        hy4_plan.envelopeKeyFor(mk, m, reach, dfly, kv, has_tower_weight, max_patches, vision_attn_rows, vision_codec, joined, masks.suppress != null)
+    else
+        null;
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, hy4_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        if (try hy4_plan.restoreFromEnvelope(m, xfm.allocator, reach, dfly, kv, joined, masks, &loaded)) |restored| {
+            m.recorded = restored;
+            return;
+        }
+    }
+
+    var temp_tower: ?@import("hy4_forward_call.zig").vision.Tower = null;
+    defer if (temp_tower) |*t| t.deinit();
+    const encode_tower: ?*const @import("hy4_forward_call.zig").vision.Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
+        temp_tower = try @import("hy4_forward_call.zig").vision.Tower.init(xfm.allocator, v.?, st.loader_weights.?);
+        break :blk &temp_tower.?;
+    } else null;
+    const encode: ?hy4_plan.Encode = if (encode_tower) |t| .{ .tower = t, .max_patches = max_patches } else null;
+    const p = try hy4_plan.record(m, xfm.allocator, reach, dfly, kv, encode, joined);
+    errdefer p.deinit(xfm.allocator);
+    try @import("hy4_sample_plan.zig").record(m, p, masks);
+    p.envelope_key = env_key;
+    p.envelope_dirty = env_key != null;
+    m.recorded = p;
+}
+
+pub fn planArena(xfm: Model, chunk: u32) !?u64 {
+    return planHost().planArena(xfm, chunk);
+}
+
+pub fn planBuild(xfm: Model) !void {
+    return planHost().planBuild(xfm, planRecord);
+}
+
+pub const warm_logits_dtypes: []const api.Dtype = &.{.float32};
+
+pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
+    return planHost().warmDryPipelines(xfm, chunk, beside);
+}
+
+pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
+    return planHost().sampleBegin(xfm, mix);
+}
+
+pub fn sampleToken(xfm: Model, lazy: api.Arr) !api.Arr {
+    return planHost().sampleToken(xfm, lazy);
+}
+
+pub fn sampleForced(xfm: Model, id: u32) !?api.Arr {
+    return planHost().sampleForced(xfm, id);
+}
+
+pub fn sampleEnd(xfm: Model) !void {
+    return planHost().sampleEnd(xfm);
+}
+
+pub fn sampleFail(xfm: Model) void {
+    planHost().sampleFail(xfm);
+}
+
+pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
+    return planHost().forwardIds(xfm, ids);
+}
+
+pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
+    return planHost().forward(xfm, ctx, ids);
+}
+
+/// The latent rows' width a request's cache names: `sym_i8_gs16` (default) or BF16 (16-bit).
+fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig) !@import("../kv_quant.zig").KVQuantConfig {
+    if (flags.storesKv(kv)) return kv;
+    @import("../log.zig").err("hy_v4_flash: KV at {s} {d} bits is not served: sym_i8 gs16 (the default) or 16 (BF16)\n", .{ @tagName(kv.scheme), kv.bits });
+    return error.Hy4KvWidthUnsupported;
+}
+
+pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
+    return planHost().lmHeadForDraft(xfm, x);
+}
+
+pub fn ownsModuleDecodeState(xfm: Model) bool {
+    return planHost().ownsModuleDecodeState(xfm);
+}
+
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.05,
+    .medium = 0.15,
+    .high = 0.35,
+    .max = 1.00,
+};
+
+pub fn expertStream(config: *const Config) arch_config.ExpertStreamTraits {
+    const stq = config.expert_layout == .trellis_k4;
+    return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq };
+}
+
+pub const memory_bill = struct {
+    pub const envelope_arch: []const u8 = @import("hy4_plan.zig").envelope_arch;
+
+    pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+        return load.shipsHeadFromCatalog(catalog);
+    }
+
+    pub fn disableDrafter(config: *Config) void {
+        config.stream_mtp_head = false;
+    }
+
+    pub const catalogResidentSplit = load.catalogResidentSplit;
+};
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .checkpoints_required = prefix.checkpointsRequired,
+    .chunk_transient_floor = bill.chunkTransientFloor,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .ledger_terms = bill.ledgerTerms,
+    .load_ships_head = load.shipsHead,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    if (n == 0 or n > config_file.max_concurrent_slots) return false;
+    const m = hy4_state.ofConst(xfm).model orelse return true;
+    if (m.plans orelse m.recorded) |p| {
+        const cap: u32 = if (p.joined == 0) 1 else @intCast(@min(p.joined, config_file.max_concurrent_slots));
+        if (n > cap) return false;
+    }
+    m.setSeats(n) catch return false;
+    return true;
+}
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .warm_dry_pipelines = warmDryPipelines,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .serve_load_lines = flags.serve.loadLines,
+    .load_weights = load.weights,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_warm_ubench = load.warmUbench,
+    .load_ubench_mark = load.ubenchMark,
+    .load_ubench_rollback = load.ubenchRollback,
+    .load_ubench_drop_mark = load.ubenchDropMark,
+    .reconfig_seats = reconfigSeats,
+    .prefetch_lead_rows = prefetch_lead_rows,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.CacheState);
+pub const host_prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .disk_layout_key = prefix.diskLayoutKey,
+    },
+);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .restore_point_model = prefix.restorePointModel,
+        .ram_backing = prefix.ramBacking,
+        .parked_seat_bytes = prefix.parkedSeatBytes,
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .reset = prefix.reset,
+        .state_digest = prefix.stateDigest,
+        .check_lent = prefix.checkLent,
+        .handover = prefix.handover,
+        .rollback_live = prefix.rollbackLive,
+        .plan_disk_restore = prefix.planDiskRestore,
+        .restore_disk = prefix.restoreDisk,
+        .restore_entry = prefix.restoreEntry,
+        .live_record = prefix.liveRecord,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const host_spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .solo_cost_priors = drafter.soloCostPriors,
+    },
+);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .head_of = drafter.headOf,
+        .drafter_diag = drafter.drafterDiag,
+        .stage_block = drafter.stageBlock,
+        .solo_cost_priors = drafter.soloCostPriors,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_drafter_round = spec_rounds.nextDrafterRound,
+    .drafter_resume_after_forced = spec_rounds.drafterResumeAfterForced,
+});
+
+fn testReleaseModelConfig(json: []const u8) !Config {
+    const c = try config_file.parseText(json);
+    var mc: Config = .{};
+    mc.model_type = "hy_v4_flash";
+    mc.vocab_size = c.vocab;
+    mc.stream_mtp_head = true;
+    config_file.set(&mc, c);
+    return mc;
+}
+
+fn testDummyModel(c: config_file.Config) @import("hy4_model.zig").Model {
+    const hy4_types = @import("hy4_forward_types.zig");
+    const empty_lin: hy4_types.Lin = .{ .w = api.none, .stq = null };
+    const empty_mix: hy4_types.Mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none };
+    var m: @import("hy4_model.zig").Model = .{
+        .gpa = std.testing.allocator,
+        .config = c,
+        .s = .{ .ctx = null },
+        .embed = api.none,
+        .lm_head = api.none,
+        .final_norm = api.none,
+        .head_mix = empty_mix,
+    };
+    for (m.layers[0..c.layers]) |*L| {
+        L.attn.gate = empty_lin;
+        L.attn.o = empty_lin;
+    }
+    return m;
+}
+
+fn testDummyDrafter(stq_lc_out: bool) @import("hy4_dfly.zig").Drafter {
+    const hy4_types = @import("hy4_forward_types.zig");
+    const empty_lin: hy4_types.Lin = .{ .w = api.none, .stq = null };
+    var lc_out = empty_lin;
+    if (stq_lc_out) lc_out.stq = std.mem.zeroes(hy4_types.Bank);
+    return .{
+        .gpa = std.testing.allocator,
+        .layers = &.{},
+        .enorm = api.none,
+        .hnorm = api.none,
+        .eh_proj = empty_lin,
+        .fusion_gate = api.none,
+        .fusion_gate1 = api.none,
+        .fusion_gate2 = api.none,
+        .lc_embed_norm = api.none,
+        .lc_hidden_norm = api.none,
+        .lc_gate = empty_lin,
+        .lc_up = empty_lin,
+        .lc_down = empty_lin,
+        .lc_out = lc_out,
+        .lc_slot_scale = api.none,
+        .lc_rank = 128,
+        .conf_w = api.none,
+        .conf_b = api.none,
+        .final_norm = api.none,
+        .sample_from_anchor = true,
+    };
+}
+
+test "arch: memory_bill.disableDrafter preserves dfly.layers for --no-mtp skip and gates warm drafts (H2-1)" {
+    const testing = std.testing;
+    const kv_quant = @import("../kv_quant_config.zig");
+    var mc = try testReleaseModelConfig(config_file.release_config);
+    try testing.expect(try load.keptWith(config_file.ofPtr(&mc).?, false, false, true, "model.dfly_layers.0.self_attn.q_a_proj.weight"));
+
+    const terms_on = bill.ledgerTerms(&mc, 8, 4096).?;
+    mc.stream_mtp_head = true;
+    memory_bill.disableDrafter(&mc);
+    try testing.expect(!mc.stream_mtp_head);
+    try testing.expect(!drafterOn(&mc));
+    try testing.expectEqual(@as(u32, 5), config_file.ofPtr(&mc).?.dfly.layers);
+    const terms_off = bill.ledgerTerms(&mc, 8, 4096).?;
+    try testing.expect(terms_off.fixed < terms_on.fixed);
+    try testing.expect(terms_off.points < terms_on.points);
+
+    const kept = try load.keptWith(config_file.ofPtr(&mc).?, false, false, false, "model.dfly_layers.0.self_attn.q_a_proj.weight");
+    try testing.expect(!kept);
+
+    // Warm marker and pipeline scope must ignore `dfly.*` when drafter is disabled.
+    const scope0 = coolerPipelineScope(&mc);
+    const m0 = archWarmMarker(scope0, &mc, 16, kv_quant.KVQuantConfig.symI8(), &.{});
+    config_file.ofMut(&mc).?.dfly.draft = 3;
+    config_file.ofMut(&mc).?.dfly.logit_correction_rank = 64;
+    const scope1 = coolerPipelineScope(&mc);
+    const m1 = archWarmMarker(scope1, &mc, 16, kv_quant.KVQuantConfig.symI8(), &.{});
+    try testing.expectEqualSlices(u8, &scope0, &scope1);
+    try testing.expectEqualSlices(u8, &m0, &m1);
+}
+
+test "arch: VisionEncodeKey, visionCodecOfBlocks/Weights, and envelopeKeyFor differentiate BF16 vs FAST8 vs mixed vision codec (H2-2a)" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    const v = c.vision.?;
+    const max_patches: u64 = config_file.vision_max_pixels / (v.patch * v.patch);
+    const bf16_arena = bill.encodeArenaBytesFor(&c, v, max_patches, .bf16);
+    const fast8_arena = bill.encodeArenaBytesFor(&c, v, max_patches, .fast8);
+    try testing.expect(bf16_arena != fast8_arena);
+    try testing.expect(@hasField(hy4_plan.VisionEncodeKey, "codec"));
+
+    // Verify both pre-load (`visionCodecOfWeights`) and post-load (`visionCodecOfBlocks`) codec derivation.
+    try testing.expectEqual(@as(u8, 0), visionCodecOfWeights(2, null));
+    try testing.expectEqual(@as(u8, 0), visionCodecOfBlocks(&.{}));
+    const s = api.stream();
+    const enter = api.enter(s);
+    defer enter.end();
+    const a_bf16 = try api.zeros(&.{ 1, 1 }, .bfloat16);
+    defer api.free(a_bf16);
+    const a_i8 = try api.zeros(&.{ 1, 1 }, .int8);
+    defer api.free(a_i8);
+    const makeBlock = struct {
+        fn f(q: api.Arr, other: api.Arr) hy4_types.VisionBlock {
+            var b = std.mem.zeroes(hy4_types.VisionBlock);
+            b.q = .{ .w = q };
+            b.k = .{ .w = other };
+            b.v = .{ .w = other };
+            b.o = .{ .w = other };
+            b.fc1 = .{ .w = other };
+            b.fc2 = .{ .w = other };
+            return b;
+        }
+    }.f;
+    try testing.expectEqual(@as(u8, 0), visionCodecOfBlocks(&.{makeBlock(a_bf16, a_bf16)}));
+    try testing.expectEqual(@as(u8, 1), visionCodecOfBlocks(&.{makeBlock(a_i8, a_i8)}));
+    try testing.expectEqual(@as(u8, 2), visionCodecOfBlocks(&.{makeBlock(a_i8, a_bf16)}));
+
+    const suffixes = [_][]const u8{
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "mlp.dense_h_to_4h.weight",
+        "mlp.dense_4h_to_h.weight",
+    };
+    for ([_]u8{ 0, 1, 2 }) |want| {
+        var w = trunk.Weights.init(testing.allocator);
+        defer w.deinit();
+        var nbuf: [96]u8 = undefined;
+        for (0..2) |li| {
+            for (suffixes, 0..) |sfx, si| {
+                const name = try std.fmt.bufPrint(&nbuf, "vit.layers.{d}.{s}", .{ li, sfx });
+                const key = try testing.allocator.dupe(u8, name);
+                errdefer testing.allocator.free(key);
+                const dt: api.Dtype = if (want == 1 or (want == 2 and li == 1 and si == 0)) .int8 else .bfloat16;
+                const arr = try api.zeros(&.{ 1, 1 }, dt);
+                errdefer api.free(arr);
+                try w.map.put(key, arr);
+            }
+        }
+        try testing.expectEqual(want, visionCodecOfWeights(2, &w));
+    }
+
+    var m = testDummyModel(c);
+    const mk: manifest.Key = .{ .build = @splat('a'), .scope = @splat('b') };
+    const k_bf16 = hy4_plan.envelopeKeyFor(mk, &m, 4096, null, kv_quant.KVQuantConfig.symI8(), true, max_patches, 512, 0, 16, false);
+    const k_fast8 = hy4_plan.envelopeKeyFor(mk, &m, 4096, null, kv_quant.KVQuantConfig.symI8(), true, max_patches, 512, 1, 16, false);
+    const k_mixed = hy4_plan.envelopeKeyFor(mk, &m, 4096, null, kv_quant.KVQuantConfig.symI8(), true, max_patches, 512, 2, 16, false);
+    try testing.expect(!std.mem.eql(u8, &k_bf16, &k_fast8));
+    try testing.expect(!std.mem.eql(u8, &k_bf16, &k_mixed));
+    try testing.expect(!std.mem.eql(u8, &k_fast8, &k_mixed));
+}
+
+test "arch: coolerPipelineScope differentiates BF16 vs sym_i8_row Engram and active DFly2.1 geometry (H2-2b-scope)" {
+    const testing = std.testing;
+    const mc_bf16 = try testReleaseModelConfig(config_file.release_config);
+    const mc_i8 = try testReleaseModelConfig("{\"engram_tables\":\"sym_i8_row\"," ++ config_file.release_config[1..]);
+    try testing.expect(!config_file.ofPtr(&mc_bf16).?.engram.sym_i8_row);
+    try testing.expect(config_file.ofPtr(&mc_i8).?.engram.sym_i8_row);
+
+    const scope_bf16 = coolerPipelineScope(&mc_bf16);
+    const scope_i8 = coolerPipelineScope(&mc_i8);
+    try testing.expect(!std.mem.eql(u8, &scope_bf16, &scope_i8));
+
+    var mc_rank = mc_bf16;
+    config_file.ofMut(&mc_rank).?.dfly.logit_correction_rank = 64;
+    try testing.expect(!std.mem.eql(u8, &scope_bf16, &coolerPipelineScope(&mc_rank)));
+
+    var mc_lc_inter = mc_bf16;
+    config_file.ofMut(&mc_lc_inter).?.dfly.logit_correction_intermediate_size = 1536;
+    try testing.expect(!std.mem.eql(u8, &scope_bf16, &coolerPipelineScope(&mc_lc_inter)));
+
+    var mc_anchor = mc_bf16;
+    config_file.ofMut(&mc_anchor).?.dfly.sample_from_anchor = false;
+    try testing.expect(!std.mem.eql(u8, &scope_bf16, &coolerPipelineScope(&mc_anchor)));
+}
+
+test "arch: hy4_plan.envelopeKeyFor differentiates BF16 vs sym_i8_row and disk vs resident Engram (H2-2b-env)" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const engram_types = @import("../engram_types.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const c_bf16 = try config_file.parseText(config_file.release_config);
+    const c_i8 = try config_file.parseText("{\"engram_tables\":\"sym_i8_row\"," ++ config_file.release_config[1..]);
+
+    var m_bf16 = testDummyModel(c_bf16);
+    m_bf16.hash = std.mem.zeroes(engram_types.Hash);
+    var m_i8 = testDummyModel(c_i8);
+    m_i8.hash = std.mem.zeroes(engram_types.Hash);
+
+    const mk: manifest.Key = .{ .build = @splat('a'), .scope = @splat('b') };
+    const k_bf16 = hy4_plan.envelopeKeyFor(mk, &m_bf16, 4096, null, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    const k_i8 = hy4_plan.envelopeKeyFor(mk, &m_i8, 4096, null, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    try testing.expect(!std.mem.eql(u8, &k_bf16, &k_i8));
+
+    // Disk-backed vs resident Engram store must also produce distinct keys.
+    var store_res = [_]hy4_types.EngramW{std.mem.zeroes(hy4_types.EngramW)};
+    store_res[0].disk = null;
+    var store_disk = [_]hy4_types.EngramW{std.mem.zeroes(hy4_types.EngramW)};
+    store_disk[0].disk = .{
+        .fd = -1,
+        .rows = 16,
+        .head_dim = 96,
+        .w_off = 0,
+        .s_off = 0,
+        .sdim = 0,
+        .w_row = 192,
+    };
+    m_bf16.engram_store = &store_res;
+    const k_res = hy4_plan.envelopeKeyFor(mk, &m_bf16, 4096, null, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    m_bf16.engram_store = &store_disk;
+    const k_disk_bf16 = hy4_plan.envelopeKeyFor(mk, &m_bf16, 4096, null, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    store_disk[0].disk.?.w_row = 98; // sym_i8_row encoding
+    const k_disk_i8 = hy4_plan.envelopeKeyFor(mk, &m_bf16, 4096, null, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    try testing.expect(!std.mem.eql(u8, &k_res, &k_disk_bf16));
+    try testing.expect(!std.mem.eql(u8, &k_disk_bf16, &k_disk_i8));
+}
+
+test "arch: hy4_plan.envelopeKeyFor and warm marker differentiate BF16 fused vs STQ materialized DFly2.1 lc_out (H2-2c)" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    var m = testDummyModel(c);
+
+    const d_bf16 = testDummyDrafter(false);
+    const d_stq = testDummyDrafter(true);
+
+    const mk: manifest.Key = .{ .build = @splat('a'), .scope = @splat('b') };
+    const k_bf16 = hy4_plan.envelopeKeyFor(mk, &m, 4096, &d_bf16, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    const k_stq = hy4_plan.envelopeKeyFor(mk, &m, 4096, &d_stq, kv_quant.KVQuantConfig.symI8(), false, 0, 0, 0, 16, false);
+    try testing.expect(!std.mem.eql(u8, &k_bf16, &k_stq));
+
+    const mc = try testReleaseModelConfig(config_file.release_config);
+    const scope = coolerPipelineScope(&mc);
+    const wm_bf16 = archWarmMarkerFor(scope, &mc, null, 16, kv_quant.KVQuantConfig.symI8(), &.{}, hy4_plan.drafterBanksHash(&d_bf16));
+    const wm_stq = archWarmMarkerFor(scope, &mc, null, 16, kv_quant.KVQuantConfig.symI8(), &.{}, hy4_plan.drafterBanksHash(&d_stq));
+    try testing.expect(!std.mem.eql(u8, &wm_bf16, &wm_stq));
+}
+
+test "arch: hy4_plan.groupWidthTemplates reaches DFly2.1 width 8 without truncating across all (slots, draft, joined) (H2-3b)" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const planner = @import("../spec/planner.zig");
+    var templates: [hy4_plan.max_group_templates][planner.max_rows]u16 = undefined;
+    const n_tpl = hy4_plan.groupWidthTemplates(7, 16, 2, &templates);
+    const hi = [_]f32{ 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99 };
+    const none = [_]f32{};
+    var perm = [_]usize{ 0, 1 };
+    const picked = planner.pickPlannedTemplate(
+        2,
+        templates[0..n_tpl],
+        null,
+        &perm,
+        &.{ 1, 1 },
+        &.{ 8, 1 },
+        &.{ &hi, &none },
+        20.0,
+        2.5,
+        true,
+    ) orelse return error.NoTemplatePicked;
+    try testing.expectEqual(@as(u16, 8), templates[picked][0]);
+
+    // Verify 4-slot joined=32 includes `{8, 8, 8, 1}` (sum=25 <= 32).
+    const n4 = hy4_plan.groupWidthTemplates(7, 32, 4, &templates);
+    var found_8881 = false;
+    for (templates[0..n4]) |tpl| {
+        if (std.mem.eql(u16, tpl[0..4], &.{ 8, 8, 8, 1 })) {
+            found_8881 = true;
+            break;
+        }
+    }
+    try testing.expect(found_8881);
+
+    // Exhaustive sweep: every slots=1..16, draft=1..7, joined=1..64 stays strictly below
+    // `max_group_templates` (proving zero silent truncation in `TemplateList.add`) and valid.
+    for (1..8) |draft| {
+        const cap_w = @min(draft + 1, 8);
+        for (1..65) |joined| {
+            for (1..17) |slots| {
+                const count = hy4_plan.groupWidthTemplates(draft, joined, slots, &templates);
+                try testing.expect(count < hy4_plan.max_group_templates);
+                for (templates[0..count]) |tpl| {
+                    var sum: usize = 0;
+                    var any_multi = false;
+                    for (0..slots) |k| {
+                        const w = tpl[k];
+                        try testing.expect(w >= 1 and w <= cap_w);
+                        if (k > 0) try testing.expect(w <= tpl[k - 1]);
+                        if (w >= 2) any_multi = true;
+                        sum += w;
+                    }
+                    try testing.expect(any_multi);
+                    try testing.expect(sum <= joined);
+                }
+            }
+        }
+    }
+}
+
+test "arch: hy4_model.Model.snapshotKvQuant scans all layers for sym_i8_gs16 scales (H2-4)" {
+    const testing = std.testing;
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_kv = @import("hy4_kv.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    try testing.expectEqual(config_file.LayerKind.sparse, c.kinds[0]);
+    try testing.expectEqual(config_file.LayerKind.sliding, c.kinds[2]);
+
+    const sentinel: api.Arr = .{ .ctx = @ptrFromInt(0x10) };
+
+    // 1. At pos == 0 under sym_i8_gs16, sparse layer 0 has null arrays while sliding layers hold c_scales (`row[2]`).
+    var sym_pos0: [config_file.max_layers][hy4_kv.point_arrays]?api.Arr = @splat(@splat(null));
+    for (0..c.layers) |l| if (c.kinds[l] == .sliding) {
+        sym_pos0[l][0] = sentinel;
+        sym_pos0[l][2] = sentinel;
+    };
+    try testing.expectEqual(kv_quant.KVQuantConfig.symI8(), hy4_model.Model.snapshotKvQuant(sym_pos0[0..c.layers], .dense));
+
+    // 2. At pos == 0 with all-sparse layers (all null), falls back to caller's fallback config.
+    const empty_snap: [config_file.max_layers][hy4_kv.point_arrays]?api.Arr = @splat(@splat(null));
+    try testing.expectEqual(kv_quant.KVQuantConfig.symI8(), hy4_model.Model.snapshotKvQuant(empty_snap[0..c.layers], .engine_default));
+    try testing.expectEqual(kv_quant.KVQuantConfig.dense, hy4_model.Model.snapshotKvQuant(empty_snap[0..c.layers], .dense));
+
+    // 3. At pos > 0 under sym_i8_gs16, sparse layer 0 holds `row[0]` and `row[2]`.
+    var sym_posn: [config_file.max_layers][hy4_kv.point_arrays]?api.Arr = @splat(@splat(null));
+    sym_posn[0][0] = sentinel;
+    sym_posn[0][2] = sentinel;
+    try testing.expectEqual(kv_quant.KVQuantConfig.symI8(), hy4_model.Model.snapshotKvQuant(sym_posn[0..c.layers], .dense));
+
+    // 4. At pos > 0 under dense BF16: `row[0] != null`, all `row[2] == null`.
+    var dense_snap: [config_file.max_layers][hy4_kv.point_arrays]?api.Arr = @splat(@splat(null));
+    dense_snap[0][0] = sentinel;
+    dense_snap[2][0] = sentinel;
+    try testing.expectEqual(kv_quant.KVQuantConfig.dense, hy4_model.Model.snapshotKvQuant(dense_snap[0..c.layers], .engine_default));
+
+    // 5. Empty slice returns fallback.
+    try testing.expectEqual(kv_quant.KVQuantConfig.symI8(), hy4_model.Model.snapshotKvQuant(&.{}, .engine_default));
+    try testing.expectEqual(kv_quant.KVQuantConfig.dense, hy4_model.Model.snapshotKvQuant(&.{}, .dense));
+}
+
+test "arch: reconfigSeats enforces 1..max_concurrent_slots, joined plan bounds, and seats-in-use guard" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    var m = testDummyModel(c);
+    defer {
+        for (m.seats) |*seat| seat.req.deinit();
+        if (m.seats.len > 0) testing.allocator.free(m.seats);
+    }
+
+    var xfm: Trunk = .{
+        .allocator = testing.allocator,
+        .config = .{ .model_type = "hy_v4_flash" },
+        .cache = undefined,
+        .s = .{ .ctx = null },
+    };
+    hy4_state.of(&xfm).model = &m;
+    defer hy4_state.of(&xfm).model = null;
+
+    // Zero and past max_concurrent_slots are always rejected.
+    try testing.expect(!reconfigSeats(&xfm, 0));
+    try testing.expect(!reconfigSeats(&xfm, config_file.max_concurrent_slots + 1));
+
+    // Unplanned model allows 1..max_concurrent_slots.
+    try testing.expect(reconfigSeats(&xfm, 4));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+    try testing.expect(reconfigSeats(&xfm, config_file.max_concurrent_slots));
+    try testing.expectEqual(config_file.max_concurrent_slots, m.seats.len);
+
+    // Solo plan (joined == 0) permits only 1 seat and rejects >= 2.
+    var plan: hy4_plan.Plans = .{ .gpa = testing.allocator, .reach = 4096, .joined = 0, .kv = kv_quant.KVQuantConfig.symI8() };
+    m.plans = &plan;
+    try testing.expect(reconfigSeats(&xfm, 1));
+    try testing.expectEqual(@as(usize, 1), m.seats.len);
+    try testing.expect(!reconfigSeats(&xfm, 2));
+    try testing.expectEqual(@as(usize, 1), m.seats.len);
+
+    // Joined plan capped at 8 rows allows up to 8 and rejects 9.
+    plan.joined = 8;
+    try testing.expect(reconfigSeats(&xfm, 8));
+    try testing.expectEqual(@as(usize, 8), m.seats.len);
+    try testing.expect(!reconfigSeats(&xfm, 9));
+    try testing.expectEqual(@as(usize, 8), m.seats.len);
+
+    // Joined plan > max_concurrent_slots (e.g. 32 on NAX) clamps seat cap to max_concurrent_slots (16).
+    plan.joined = 32;
+    try testing.expect(reconfigSeats(&xfm, config_file.max_concurrent_slots));
+    try testing.expectEqual(config_file.max_concurrent_slots, m.seats.len);
+    try testing.expect(!reconfigSeats(&xfm, config_file.max_concurrent_slots + 1));
+
+    // Also enforced when only `recorded` is populated (pre-planBuild).
+    m.plans = null;
+    m.recorded = &plan;
+    plan.joined = 4;
+    try testing.expect(!reconfigSeats(&xfm, 5));
+    try testing.expect(reconfigSeats(&xfm, 4));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+
+    // Parked conversation on any seat refuses refit without dropping existing seats.
+    m.seats[0].req.pos = 1;
+    try testing.expect(!reconfigSeats(&xfm, 2));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+    m.seats[0].req.pos = 0;
+}

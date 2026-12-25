@@ -1008,11 +1008,11 @@ pub fn gemmTile(g: Gpu, dtype: core.Dtype, transpose_a: bool, transpose_b: bool,
         if (nt) t = nt_tile else if (half) t = half_tile;
     } else if (g.class == .d) {
         if (batch_out * m * n >= 1 << 20) {
-            if (half) {
-                t = if (2 * @max(m, n) > k) half_tile else if (nt) nt_tile else .{ .bm = 32, .bn = 64, .bk = 16, .wm = 1, .wn = 2 };
+            if (half and 2 * @max(m, n) <= k) {
+                t = if (nt) nt_tile else .{ .bm = 32, .bn = 64, .bk = 16, .wm = 1, .wn = 2 };
             }
         } else if (half) {
-            t = if (nt) nt_tile else half_tile;
+            if (nt) t = nt_tile;
         } else {
             t = if (nt) .{ .bm = 32, .bn = 64, .bk = 16, .wm = 1, .wn = 2 } else nt_tile;
         }
