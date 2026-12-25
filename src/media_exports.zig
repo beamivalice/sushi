@@ -140,6 +140,11 @@ pub const fns = struct {
         return impl.attachBytes();
     }
 
+    pub fn visionSetStaticLedger(self: *mt.VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+        const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.setStaticLedger(ledger_ptr);
+    }
+
     pub fn visionEncoder_deinit(self: *mt.VisionEncoder) void {
         const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
         impl.deinit();

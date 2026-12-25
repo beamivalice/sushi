@@ -322,10 +322,98 @@ test "dsv41 dynamic vision: tp_vision_rank0_only is enabled and keeps TP2 rank0/
     try testing.expectEqualSlices(u8, &d_res, &d_dyn);
     try testing.expectEqualSlices(u8, &d_res, &d_fol);
 
-    // Explicit --no-vision changes the TP config digest so mismatched ranks fail handshake.
+    // Explicit --no-vision via overrides or CLI flag changes the TP config digest so mismatched ranks fail handshake.
     var no_vision = base;
     no_vision.overrides.vision = false;
     no_vision.keeps_tower = false;
     no_vision.vision_dynamic = false;
     try testing.expect(!std.mem.eql(u8, &d_res, &no_vision.tpConfigDigest()));
+
+    const model_settings = @import("../model_settings.zig");
+    const saved_vis_flag = model_settings.shared().vision_flag;
+    defer model_settings.shared().vision_flag = saved_vis_flag;
+    model_settings.shared().vision_flag = false;
+    try testing.expect(!std.mem.eql(u8, &d_res, &rank1_follower.tpConfigDigest()));
+}
+
+test "dsv41 dynamic vision: TP2 rank 1 keeps bias_vl through streamedResidentSplit -> resolveStreamedVision -> applyStreamingPlan -> dsv41_load.partsFor" {
+    const budget = @import("../billing/budget.zig");
+    const model_settings = @import("../model_settings.zig");
+    const dsv41_arch = @import("arch.zig");
+    const dsv41_load = @import("dsv41_load.zig");
+    const saved_vis_flag = model_settings.shared().vision_flag;
+    const saved_dyn_flag = model_settings.shared().vision_dynamic_flag;
+    defer {
+        model_settings.shared().vision_flag = saved_vis_flag;
+        model_settings.shared().vision_dynamic_flag = saved_dyn_flag;
+    }
+
+    // 1. Non-indexed `vision.safetensors` parity between hasVisionWeights and visionAttachBytes.
+    {
+        var tmp_vis = testing.tmpDir(.{});
+        defer tmp_vis.cleanup();
+        try writeSafetensorsShard(tmp_vis.dir, "vision.safetensors", &.{
+            .{ .key = "vision.patch_embed.proj.weight", .dtype = "BF16", .shape = &.{ 16, 588 }, .nbytes = 16 * 588 * 2 },
+            .{ .key = "aligner.w1.weight", .dtype = "BF16", .shape = &.{ 128, 256 }, .nbytes = 128 * 256 * 2 },
+        });
+        var vis_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const vis_root = vis_buf[0..try tmp_vis.dir.realPath(testing.io, &vis_buf)];
+        var cat = try catalog_mod.CheckpointCatalog.open(testing.allocator, testing.io, vis_root);
+        defer cat.deinit();
+        const cfg_base = try makeReleaseConfig();
+        try testing.expect(dsv41_media.hasVisionWeights(&cat, &cfg_base));
+        try testing.expect(dsv41_media.visionAttachBytes(&cat, &cfg_base, false) != null);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSafetensorsShard(tmp.dir, "model-00001-of-00001.safetensors", &.{
+        .{ .key = "embed.weight", .dtype = "U8", .shape = &.{20_000}, .nbytes = 20_000 },
+        .{ .key = "layers.0.ffn.gate.bias_vl", .dtype = "F32", .shape = &.{384}, .nbytes = 1536 },
+        .{ .key = "vision.patch_embed.proj.weight", .dtype = "BF16", .shape = &.{ 16, 588 }, .nbytes = 16 * 588 * 2 },
+        .{ .key = "aligner.w1.weight", .dtype = "BF16", .shape = &.{ 128, 256 }, .nbytes = 128 * 256 * 2 },
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    // Trace TP2 rank 1 in both resident and --vision-dynamic modes.
+    for ([_]bool{ false, true }) |is_dyn| {
+        model_settings.shared().vision_flag = null;
+        model_settings.shared().vision_dynamic_flag = if (is_dyn) true else null;
+        var rank1 = try makeReleaseConfig();
+        rank1.expert_streaming = true;
+        rank1.tp = .{ .rank = 1, .size = 2 };
+        rank1.vision_dynamic = is_dyn;
+        rank1.vision_attach_bytes = 0; // rank 1 bills 0 B attach
+
+        const split = (try dsv41_arch.streamedResidentSplit(testing.io, testing.allocator, root, &rank1)).?;
+        // Rank 1 excludes the detachable vision tower (`split.vision == 0`) while keeping `bias_vl` in `split.trunk`.
+        try testing.expectEqual(@as(u64, 0), split.vision);
+        try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{ 20_000, 1536 }), split.trunk);
+
+        // `resolveStreamedVision` sees `split.vision == 0` and returns `cost.on == false`, clearing `load_vision` / `keeps_tower` / `vision_dynamic`.
+        const rv = try budget.resolveStreamedVision(64 << 30, &rank1, split, 8 << 20, true);
+        try testing.expect(!rv.cost.on);
+        const load_vision = rv.cost.on;
+        rank1.keeps_tower = load_vision and !rv.cost.dynamic;
+        rank1.vision_dynamic = load_vision and rv.cost.dynamic;
+
+        // `dsv41_load.partsFor` MUST still load `bias_vl` on rank 1 while skipping the vision tower!
+        const parts = try dsv41_load.partsFor(&rank1, load_vision);
+        try testing.expect(!parts.vision_tower);
+        try testing.expect(parts.vision_bias);
+    }
+
+    // Under CLI `--no-vision`, TP2 rank 1 drops BOTH `vision_tower` and `vision_bias` (and excludes bias_vl from split.trunk).
+    model_settings.shared().vision_flag = false;
+    model_settings.shared().vision_dynamic_flag = null;
+    var rank1_off = try makeReleaseConfig();
+    rank1_off.expert_streaming = true;
+    rank1_off.tp = .{ .rank = 1, .size = 2 };
+    const split_off = (try dsv41_arch.streamedResidentSplit(testing.io, testing.allocator, root, &rank1_off)).?;
+    try testing.expectEqual(@as(u64, 0), split_off.vision);
+    try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{20_000}), split_off.trunk);
+    const parts_off = try dsv41_load.partsFor(&rank1_off, false);
+    try testing.expect(!parts_off.vision_tower);
+    try testing.expect(!parts_off.vision_bias);
 }

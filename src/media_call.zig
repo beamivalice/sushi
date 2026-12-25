@@ -37,6 +37,7 @@ pub const Sigs = struct {
     pub const visionIsDynamic = fn (*const mt.VisionEncoder) bool;
     pub const visionIsAttached = fn (*const mt.VisionEncoder) bool;
     pub const visionAttachBytes = fn (*const mt.VisionEncoder) u64;
+    pub const visionSetStaticLedger = fn (*mt.VisionEncoder, ?*@import("billing/ledger.zig").Ledger) void;
     pub const visionEncoder_deinit = fn (*mt.VisionEncoder) void;
     pub const visionEncoder_forwardPatches = fn (*mt.VisionEncoder, mlx.mlx_array, u32, u32) anyerror!mlx.mlx_array;
     pub const visionEncoder_writesMedia = fn (*const mt.VisionEncoder) bool;
@@ -141,6 +142,10 @@ pub fn visionIsAttached(self: *const mt.VisionEncoder) bool {
 
 pub fn visionAttachBytes(self: *const mt.VisionEncoder) u64 {
     return call("visionAttachBytes", .{self});
+}
+
+pub fn visionSetStaticLedger(self: *mt.VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+    return call("visionSetStaticLedger", .{ self, ledger_ptr });
 }
 
 pub fn visionEncoderDeinit(self: *mt.VisionEncoder) void {

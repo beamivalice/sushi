@@ -240,7 +240,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
     const source = @import("dsv41_source.zig");
     const tp_plan = try config.tpSlicePlan();
     const is_tp_follower = if (tp_plan) |pl| pl.rank > 0 else false;
-    const want_bias = config.has_vision and (config.visionEnabled() or (config.overrides.vision orelse true));
+    const want_bias = config.clusterVisionEnabled();
     return try source.streamedSplitWithParts(
         io,
         allocator,

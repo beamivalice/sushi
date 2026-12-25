@@ -573,7 +573,14 @@ pub const EncodeRun = struct {
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         if (self.state == .opening) {
             if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
-            const extra_attach: u64 = if (req.model.config) |cfg| if (cfg.vision_dynamic) cfg.vision_attach_bytes else 0 else 0;
+            // When the dynamic tower is already attached (interleaved multi-slot encode), live GPU headroom
+            // (`available_fn`) already deducts it; only charge `vision_attach_bytes` when detached.
+            const allow_dyn_check = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
+            const already_attached = allow_dyn_check and vision_enc.isAttached();
+            const extra_attach: u64 = if (req.model.config) |cfg|
+                if (cfg.vision_dynamic and !already_attached) cfg.vision_attach_bytes else 0
+            else
+                0;
             self.effective_bill = req.bill_bytes +| extra_attach;
             if (self.effective_bill > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
                 const available = available_fn(cfg);
@@ -1270,15 +1277,17 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
         try enc_d.begin(&sch, &model, &media_d, 0, .{});
         defer enc_d.end();
 
-        // Slot C step 1 attaches once.
+        // Slot C step 1 attaches once (off-ledger bill includes B_attach when detached).
         try testing.expectEqual(EncodeRun.Step.more, enc_c.step());
         try testing.expectEqual(@as(usize, 2), hooks.attach_calls);
         try testing.expect(encoder.isAttached());
+        try testing.expectEqual(cfg.vision_attach_bytes, enc_c.run.?.effective_bill);
 
-        // Slot D step 1 reuses the SAME attached tower (0 extra attaches).
+        // Slot D step 1 opens while already attached: reuses tower (0 extra attaches) and does NOT double-charge B_attach.
         try testing.expectEqual(EncodeRun.Step.more, enc_d.step());
         try testing.expectEqual(@as(usize, 2), hooks.attach_calls);
         try testing.expect(encoder.isAttached());
+        try testing.expectEqual(@as(u64, 0), enc_d.run.?.effective_bill);
 
         // Slot C finishes: active_leases drops 2 -> 1, tower MUST stay attached for Slot D.
         try testing.expectEqual(EncodeRun.Step.done, enc_c.step());

@@ -447,6 +447,13 @@ pub const QwenVision = struct {
                 try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "attn.proj.weight"), &blk.proj_w, &blk.proj_q);
                 try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc1.weight"), &blk.fc1_w, &blk.fc1_q);
                 try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc2.weight"), &blk.fc2_w, &blk.fc2_q);
+                // On resident loads, flush requantized tensors into slabs in bounded batches (~6 blocks) so
+                // pool copies and slab copies never double the load-time memory peak.
+                if (!opts.unpinned and to_own.items.len >= 72) {
+                    try model_weights.ownInPlaceBatch(allocator, to_own.items);
+                    to_own.clearRetainingCapacity();
+                    mlx.engine.trim();
+                }
             }
             try ld.requantize(weights, fmtKey(&kbuf, prefix, "merger.linear_fc1.weight"), &self.merger_fc1_w, &self.merger_fc1_q);
             try ld.requantize(weights, fmtKey(&kbuf, prefix, "merger.linear_fc2.weight"), &self.merger_fc2_w, &self.merger_fc2_q);
@@ -559,8 +566,13 @@ pub const QwenVision = struct {
                 return std.mem.lessThan(u8, a.entry.name, b.entry.name);
             }
         }.lt);
+        // Requantize the largest matrix (`merger.linear_fc1.weight`, ~42 MB BF16) FIRST while held memory
+        // is minimal so physical peak stays strictly inside `visionAttachBytes`, then sort sequentially by (fd, offset).
         std.mem.sortUnstable(RequantItem, requant_items.items, {}, struct {
             fn lt(_: void, a: RequantItem, b: RequantItem) bool {
+                const a_fc1 = std.mem.endsWith(u8, a.entry.name, "merger.linear_fc1.weight");
+                const b_fc1 = std.mem.endsWith(u8, b.entry.name, "merger.linear_fc1.weight");
+                if (a_fc1 != b_fc1) return a_fc1;
                 if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
                 if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
                 return std.mem.lessThan(u8, a.entry.name, b.entry.name);
@@ -629,12 +641,14 @@ pub const QwenVision = struct {
                 var arr = wrapped.array;
                 errdefer _ = mlx.mlx_array_free(arr);
                 if (model_weights.narrowsLoadedF16(it.entry.name, it.entry.ndim, it.entry.dtype)) {
+                    try narrowed_to_own.ensureUnusedCapacity(allocator, 1);
                     const cast = try common.astype(arr, .bfloat16, s);
                     errdefer _ = mlx.mlx_array_free(cast);
                     try mlx.check(mlx.mlx_array_eval(cast));
-                    _ = mlx.mlx_array_free(arr);
+                    const old = arr;
                     arr = cast;
-                    try narrowed_to_own.append(allocator, arr);
+                    _ = mlx.mlx_array_free(old);
+                    narrowed_to_own.appendAssumeCapacity(arr);
                 }
                 const key_owned = try allocator.dupe(u8, it.entry.name);
                 errdefer allocator.free(key_owned);

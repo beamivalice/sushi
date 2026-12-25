@@ -708,6 +708,18 @@ pub const ModelConfig = struct {
         return self.keeps_tower or self.vision_dynamic;
     }
 
+    /// Cluster-level vision policy for `tp_vision_rank0_only` arches (e.g. DSv4.1 `bias_vl` residency
+    /// and `tpConfigDigest` cross-rank handshake), honoring CLI `--no-vision`/`--vision`/`--vision-dynamic`
+    /// and per-model overrides even on TP follower ranks where rank 0 alone owns the tower.
+    pub fn clusterVisionEnabled(self: *const ModelConfig) bool {
+        if (!self.has_vision) return false;
+        const s = model_settings_mod.shared();
+        const eff_flag: ?bool = s.vision_flag orelse if (s.vision_dynamic_flag == true) true else null;
+        const eff_setting: ?bool = self.overrides.vision orelse if (self.overrides.vision_dynamic == true and s.vision_dynamic_flag != false) true else null;
+        const default_on = !self.expert_streaming or self.fact("vision_on_streamed");
+        return model_settings_mod.VisionChoice.resolve(eff_flag, eff_setting, default_on).on;
+    }
+
     /// Copies `ModelConfig` without racing non-atomic loads over fields mutated live via atomics
     /// (`prefix_cache`, `expert_borrow_bytes`, `expert_lent_bytes`).
     pub fn snapshot(self: *const ModelConfig) ModelConfig {
@@ -1354,7 +1366,7 @@ pub const ModelConfig = struct {
             @backingInt(self.expert_quant_window),
             trunk_quant_rate_enc,
             self.drop_expert,
-            @intFromBool(if (self.fact("tp_vision_rank0_only")) (self.has_vision and (self.overrides.vision orelse true)) else self.visionEnabled()),
+            @intFromBool(if (self.fact("tp_vision_rank0_only")) self.clusterVisionEnabled() else self.visionEnabled()),
             @intFromBool(self.drafterOn()),
             self.max_concurrent,
             @intFromBool(self.adaptive_tp),

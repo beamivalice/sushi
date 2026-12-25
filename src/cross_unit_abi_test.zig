@@ -1242,4 +1242,16 @@ test "VisionEncoder dynamic lease refcounting shares one attach and detaches cle
     try expectError(error.MissingVisionWeights, enc.acquireLease());
     try std.testing.expect(!enc.isAttached());
     try std.testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+
+    // Late ledger binding via `setStaticLedger` (matching `model_load`: `loadVisionEncoder` before `openLedger`).
+    hooks.fail_attach = null;
+    var cfg_late = cfg;
+    cfg_late.static_ledger = null;
+    var enc_late = try vision.VisionEncoder.initDynamic(std.testing.io, std.testing.allocator, "/tmp/fake-model", cfg_late, 512 << 20);
+    defer enc_late.deinit();
+    enc_late.setStaticLedger(&l);
+    try enc_late.acquireLease();
+    try std.testing.expectEqual(@as(u64, 512 << 20), l.of(.vision_attach));
+    enc_late.releaseLease();
+    try std.testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
 }

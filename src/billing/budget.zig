@@ -1863,8 +1863,9 @@ pub fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: 
     const encode = @as(f64, @floatFromInt(cost.encode_bytes)) / 1e9;
     if (cost.dynamic and cost.on) {
         const attach = @as(f64, @floatFromInt(cost.attach_bytes)) / 1e9;
+        const src: []const u8 = if (choice.source == .flag) "--vision-dynamic" else choice.sourceName();
         return std.fmt.bufPrint(buf, "[vision] dynamic ({s}): 0 B resident at rest, ~{d:.2} GB on demand (encode up to {d:.2} GB)", .{
-            choice.sourceName(), attach, encode,
+            src, attach, encode,
         }) catch "[vision] dynamic";
     }
     if (!streamed or (!choice.on and choice.source != .default))

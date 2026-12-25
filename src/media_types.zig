@@ -83,7 +83,7 @@ pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
     if (A == B) return true;
     const ta = @typeInfo(A);
     const tb = @typeInfo(B);
-    if (@intFromEnum(ta) != @intFromEnum(tb)) return false;
+    if (@backingInt(ta) != @backingInt(tb)) return false;
     if (ta == .@"fn") {
         const af = ta.@"fn";
         const bf = tb.@"fn";
@@ -552,6 +552,12 @@ pub const VisionEncoder = struct {
         if (comptime split.call_media_extern) return media_call.visionAttachBytes(self);
         const impl: *const localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
         return impl.attachBytes();
+    }
+
+    pub fn setStaticLedger(self: *VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+        if (comptime split.call_media_extern) return media_call.visionSetStaticLedger(self, ledger_ptr);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.setStaticLedger(ledger_ptr);
     }
 
     pub fn forwardPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {

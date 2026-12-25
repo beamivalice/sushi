@@ -100,9 +100,7 @@ pub fn visionAttachBytesFromCatalog(catalog: *const CheckpointCatalog, keep_bf16
     var max_transient_bf16: u64 = 0;
     var found_any = false;
 
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
+    for (catalog.shards, 0..) |_, si| {
         for (catalog.shardTensors(@intCast(si))) |*entry| {
             if (catalog.get(entry.name) != entry) continue;
             if (roleOf(entry.name) != .vision_tower) continue;
@@ -329,9 +327,7 @@ pub fn streamedSplitFromCatalogWithParts(
     var totals: [3]u64 = .{ 0, 0, 0 };
     var ragged: [3][ragged_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
     var banks: [3][bank_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
+    for (catalog.shards, 0..) |_, si| {
         for (catalog.shardTensors(@intCast(si))) |*entry| {
             const key = entry.name;
             const role = roleOf(key);
@@ -519,8 +515,6 @@ pub const VisionTowerShards = struct {
     fn populateFromCatalog(self: *VisionTowerShards, catalog: *const CheckpointCatalog) !void {
         const aa = self.arena.allocator();
         for (catalog.shards, 0..) |shard, si| {
-            if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-                continue;
             var fd_idx: ?u32 = null;
             for (catalog.shardTensors(@intCast(si))) |*entry| {
                 if (catalog.get(entry.name) != entry) continue;
@@ -585,12 +579,16 @@ pub const VisionTowerShards = struct {
         var parse_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer parse_arena.deinit();
         for (shard_names.keys()) |shard| {
-            const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ dir_path, shard }, 0);
-            defer self.allocator.free(path);
-            const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
-            errdefer _ = std.c.close(fd);
-            const fd_idx: u32 = @intCast(self.fds.items.len);
-            try self.fds.append(self.allocator, fd);
+            const fd_idx: u32 = blk: {
+                const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ dir_path, shard }, 0);
+                defer self.allocator.free(path);
+                const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+                errdefer _ = std.c.close(fd);
+                const idx: u32 = @intCast(self.fds.items.len);
+                try self.fds.append(self.allocator, fd);
+                break :blk idx;
+            };
+            const fd = self.fds.items[fd_idx];
 
             _ = parse_arena.reset(.retain_capacity);
             const hdr = try safetensors.readHeaderFd(parse_arena.allocator(), fd);

@@ -464,7 +464,7 @@ fn visionWeightsInner(io: std.Io, allocator: Allocator, model_dir: []const u8, c
         if (loadVisionFromManifest(allocator, aa, model_dir, &cached)) |w| {
             return w;
         } else |err| switch (err) {
-            error.StaleVisionManifest => cacheInvalidateVisionManifest(model_dir, c.dim),
+            error.StaleVisionManifest, error.FileNotFound, error.TruncatedVisionWeight => cacheInvalidateVisionManifest(model_dir, c.dim),
             else => return err,
         }
     }

@@ -153,7 +153,23 @@ pub fn initDryTowerForPlan(a: Allocator, config: model.ModelConfig) !Tower {
     if (!claims(&config)) return error.MissingVisionWeights;
     if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return error.MissingVisionWeights;
     const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
-    const is_fast8 = if (cfg_mod.Config.ofPtr(&config)) |c|
+    const active_cat: ?*const catalog_mod.CheckpointCatalog = blk: {
+        if (config.expert_source_dir) |dir| {
+            if (catalog_mod.CheckpointCatalog.currentFor(dir)) |cat| break :blk cat;
+        }
+        if (catalog_mod.active_catalog_tls.get().*) |raw| break :blk @ptrCast(@alignCast(raw));
+        break :blk null;
+    };
+    const is_fast8: bool = if (active_cat) |cat|
+        (if (cat.get("vision_encoder.transformer.layers.0.attention.wq.weight")) |e|
+            e.wire_dtype == .i8
+        else if (cat.hasWeight("vision_encoder.transformer.layers.0.attention.wq.scales"))
+            true
+        else if (cfg_mod.Config.ofPtr(&config)) |c|
+            (if (c.pack) |pk| pk.vision_codec == .fast8 else false)
+        else
+            false)
+    else if (cfg_mod.Config.ofPtr(&config)) |c|
         (if (c.pack) |pk| pk.vision_codec == .fast8 else false)
     else
         false;

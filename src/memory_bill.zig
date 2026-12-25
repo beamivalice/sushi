@@ -1510,6 +1510,9 @@ pub fn compute(
         vision_on = false;
         vision_dynamic = false;
     }
+    if (vision_dynamic and !arch_media.supportsDynamicVision(&config)) {
+        vision_dynamic = false;
+    }
     var vision_attach_bytes: u64 = 0;
     if (vision_dynamic) {
         vision_attach_bytes = arch_media.visionAttachBytes(&catalog, &config, opts.vision_bf16) orelse blk: {

@@ -543,12 +543,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const vision_choice = settings.visionChoiceFor(params.config, streamed);
     var load_vision = params.load_vision and params.config.has_vision and vision_mode.on();
     var vision_dynamic = load_vision and vision_mode.isDynamic();
+    var vision_missing_weights = false;
     // Zero-I/O missing-vision-weights check right after `CheckpointCatalog` opens (before planning/ledger/init).
     if (load_vision) if (load_catalog) |cat| {
         if (!arch_media.hasVisionWeights(cat, params.config)) {
             log.warn("[vision] vision weights missing in checkpoint — vision disabled\n", .{});
             load_vision = false;
             vision_dynamic = false;
+            vision_missing_weights = true;
         }
     };
     if (vision_dynamic and !arch_media.supportsDynamicVision(params.config)) {
@@ -563,9 +565,29 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 const split_est = model_weights.residentWeightBytesFromCatalog(cat, true, false, true) catch null;
                 break :blk if (split_est) |sp| sp.vision else 0;
             };
+        } else if (!streamed) {
+            const mtp_on_est = settings.mtpChoiceFor(params.mtp, params.config).on;
+            const res_with = (arch_load.residentLoadBytes(sch.localIo(), sch.allocator, params.model_dir, params.config, true, mtp_on_est) catch null) orelse
+                (if (model_weights.usesSushiQuantMemoryBill(params.config))
+                    (streaming.sushiResidentLoadBytes(sch.localIo(), sch.allocator, params.model_dir, params.config, true, mtp_on_est) catch null)
+                else
+                    null);
+            const res_without = (arch_load.residentLoadBytes(sch.localIo(), sch.allocator, params.model_dir, params.config, false, mtp_on_est) catch null) orelse
+                (if (model_weights.usesSushiQuantMemoryBill(params.config))
+                    (streaming.sushiResidentLoadBytes(sch.localIo(), sch.allocator, params.model_dir, params.config, false, mtp_on_est) catch null)
+                else
+                    null);
+            if (res_with != null and res_without != null) {
+                vision_attach_bytes = res_with.? -| res_without.?;
+            }
+            const is_tp_follower = if (params.config.tpSlicePlan() catch null) |pl| pl.rank > 0 else false;
+            if (vision_attach_bytes == 0 and !is_tp_follower) {
+                log.warn("[vision] dynamic vision attach footprint unavailable without checkpoint catalog; falling back to resident tower\n", .{});
+                vision_dynamic = false;
+            }
         }
-        params.config.vision_dynamic = true;
-        params.config.vision_attach_bytes = vision_attach_bytes;
+        params.config.vision_dynamic = vision_dynamic;
+        params.config.vision_attach_bytes = if (vision_dynamic) vision_attach_bytes else 0;
     } else {
         params.config.vision_dynamic = false;
         params.config.vision_attach_bytes = 0;
@@ -678,7 +700,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     if (params.config.has_vision) {
         var line_buf: [256]u8 = undefined;
-        log.info("{s}\n", .{streaming_budget_mod.visionLoadLine(&line_buf, vision_choice, streamed, vision_cost)});
+        if (vision_missing_weights) {
+            log.info("[vision] off: this checkpoint ships no vision tower weights\n", .{});
+        } else {
+            log.info("{s}\n", .{streaming_budget_mod.visionLoadLine(&line_buf, vision_choice, streamed, vision_cost)});
+        }
     } else if (model_settings.shared().vision_flag == true or model_settings.shared().vision_dynamic_flag == true) log.warn("[vision] --vision/--vision-dynamic ignored: this checkpoint has no vision tower\n", .{});
 
     params.config.keeps_tower = load_vision and !vision_dynamic and params.config.has_vision;
@@ -953,6 +979,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         else
             null;
         try cooler_lifecycle.openLedger(params.config, xfm_ptr, txn.engine_before, params.warmup_eager, plan_tower);
+        if (txn.vision_ptr) |v| v.setStaticLedger(params.config.static_ledger);
     }
 
     try tp.setConfig(sch.allocator, .{

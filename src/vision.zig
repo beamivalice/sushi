@@ -126,6 +126,15 @@ pub const VisionEncoder = struct {
         return 0;
     }
 
+    /// Updates `Dynamic.config.static_ledger` once `openLedger` installs the live ledger so
+    /// `attachTowerLocked` / `detachTowerLocked` also maintain `Line.vision_attach` refcounts directly.
+    pub fn setStaticLedger(self: *VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+        const dyn = self.dynamic orelse return;
+        dyn.mutex.lockUncancelable(dyn.io);
+        defer dyn.mutex.unlock(dyn.io);
+        dyn.config.static_ledger = ledger_ptr;
+    }
+
     /// Attaches the dynamic vision tower on demand if not already attached. No-op for resident towers
     /// or when already attached. Reserves `Line.vision_attach` on the static ledger if configured.
     pub fn attachTower(self: *VisionEncoder) !void {
@@ -240,7 +249,7 @@ pub const VisionEncoder = struct {
         const dyn = self.dynamic orelse return;
         dyn.mutex.lockUncancelable(dyn.io);
         defer dyn.mutex.unlock(dyn.io);
-        if (dyn.active_leases == 0 and !dyn.attached.load(.acquire)) {
+        if (!dyn.attached.load(.acquire)) {
             try self.attachTowerLocked(dyn);
         }
         dyn.active_leases += 1;
