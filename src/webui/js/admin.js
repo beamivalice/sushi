@@ -117,6 +117,15 @@ function adminSizeLine(memory, total, streams) {
   return total > memory * 1.05 ? `${adminBytes(memory)} in memory · ${adminBytes(total)} total` : `${adminBytes(memory)} in memory`;
 }
 
+// Secondary logical-size note for deduplicated content-addressed caches: shown only when logical exceeds physical
+// and their formatted strings differ, so non-deduplicated caches stay single-line.
+function adminCacheLogicalNote(bytes, logicalBytes) {
+  const phys = Number(bytes) || 0, log = Number(logicalBytes) || 0;
+  if (log <= phys) return "";
+  const physStr = adminBytes(phys), logStr = adminBytes(log);
+  return logStr !== physStr ? `${logStr} logical` : "";
+}
+
 // Pre-load residency summary from `/v1/models/load-preview` (unloads, donor cedes, co-residence, or pinned blockers).
 // Falls back to the coarse ready-list hint when the server has not returned a preview row.
 function adminLoadPreviewNote(preview, otherReadyIds) {
@@ -2456,8 +2465,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     toast("Saved in this browser.", "ok");
     renderWired();
   } });
-  const wiredDefaultNote = h("span", { class: "muted" });
-  wiredRow.ctl.append(h("div", { class: "row-in" }, wiredIn, wiredSave, wiredDefaultNote), wiredRow.bad);
+  wiredRow.ctl.append(h("div", { class: "row-in" }, wiredIn, wiredSave), wiredRow.hint, wiredRow.bad);
   q("wiredSet").replaceWith(wiredRow.row);
   q("wiredCopy").append(icon("copy", 14));
   q("wiredCopy").addEventListener("click", () => copyText(q("wiredCmd").textContent));
@@ -2490,7 +2498,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     setText(wiredRow.bad, text !== "" && !parsed.ok ? "Enter a whole number of MB." : "");
     wiredIn.setAttribute("aria-invalid", String(!!wiredRow.bad.textContent));
     syncFieldRowState(wiredRow.row, { source: saved ? "file" : "default", applyMode: "next-start", dirty, invalid: !!wiredRow.bad.textContent, locked: false });
-    setText(wiredDefaultNote, `Default ${def} (Mac memory ${Math.round(A.settings.gpu_limit.total_ram_bytes / 2 ** 30)} GB less 4)`);
+    setText(wiredRow.hint, `Default ${def} (Mac memory ${Math.round(A.settings.gpu_limit.total_ram_bytes / 2 ** 30)} GB less 4)`);
     // The three wire limits as they read now, and whether sushi started under another one.
     const g = A.settings.gpu_limit, mbText = (n) => n ? adminBytes(n * 2 ** 20) : "macOS default";
     const kv = [["iogpu.wired_limit_mb", mbText(g.iogpu_mb)], ["vm.global_user_wire_limit", adminBytes(g.global_user_wire_bytes)], ["vm.user_wire_limit", adminBytes(g.user_wire_bytes)]];
@@ -3260,9 +3268,17 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const act = (n) => n.model ? clear(() => clearModel(n.model), reqModel(n.model)) : n.held_by_other_process ? h("span", { class: "muted", text: "kept: in use" })
         : clear(() => clearNamespace(n), { scope: "namespace", id: n.id });
       const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
+      const nsSizeCell = (n) => {
+        const phys = adminBytes(n.bytes);
+        const subs = [];
+        const logNote = adminCacheLogicalNote(n.bytes, n.logical_bytes);
+        if (logNote) subs.push(h("span", { class: "muted", style: "display:block;font-size:var(--fs-xs)", text: logNote }));
+        if ((Number(n.kvp_bytes) || 0) > 0) subs.push(h("span", { class: "muted", style: "display:block;font-size:var(--fs-xs)", text: `${adminBytes(n.kvp_bytes)} .kvp` }));
+        return subs.length ? h("td", { class: "n" }, phys, ...subs) : td(phys, "n");
+      };
       const nsRow = (n) => h("tr", {},
         h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
-        (Number(n.kvp_bytes) || 0) > 0 ? h("td", { class: "n" }, adminBytes(n.bytes), h("span", { class: "muted", style: "display:block;font-size:var(--fs-xs)", text: `${adminBytes(n.kvp_bytes)} .kvp` })) : td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
+        nsSizeCell(n), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
         td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
         h("td", { class: "n" }, act(n)));
       // Many unused namespaces would make the page grow without bound: collapse them behind one summary row.

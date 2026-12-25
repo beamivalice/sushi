@@ -2712,6 +2712,13 @@ pub const Store = struct {
             }
             p.on_disk = true;
             p.size = if (ro) size else @min(size, refd);
+            if (ro) {
+                var st: std.c.Stat = undefined;
+                if (std.c.fstat(f.handle, &st) == 0 and st.blocks >= 0) {
+                    const alloc_bytes = @as(u64, @intCast(st.blocks)) * 512;
+                    p.holes = p.size -| @min(p.size, alloc_bytes);
+                }
+            }
         }
         if (ro) return;
         for (stray.items) |id| {

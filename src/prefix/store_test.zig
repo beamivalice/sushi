@@ -1302,3 +1302,50 @@ test "prefix/store: F_NOCACHE=1 and F_RDAHEAD=0 applied on pack create, LRU reop
         try testing.expectEqual(nc_after_ro_read - nc_after_ro_attach, ra_after_ro_read - ra_after_ro_attach);
     }
 }
+
+test "prefix/store: read-only bytesBeyondEmpty reflects F_PUNCHHOLE-reclaimed pack holes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    var b1: [8192]u8 = undefined;
+    var b2: [65536]u8 = undefined;
+    var b3: [8192]u8 = undefined;
+    fillPattern(&b1, 11);
+    fillPattern(&b2, 22);
+    fillPattern(&b3, 33);
+
+    var rw_after: u64 = 0;
+    var punched: bool = false;
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/k1", .kv, &b1);
+        try s.writeBytes("e1/k2", .kv, &b2);
+        try s.writeBytes("e1/k3", .kv, &b3);
+        const before = s.bytesBeyondEmpty();
+        try s.delete("e1/k2");
+        const freed = s.reclaim();
+        try s.compact();
+        rw_after = s.bytesBeyondEmpty();
+        punched = !s.holes_refused and freed >= 65536 - 4096;
+        if (punched) {
+            try testing.expect(rw_after + 32768 < before);
+        }
+    }
+
+    const ro = try Store.open(ta, tio, root, .{ .read_only = true });
+    defer ro.close();
+    const ro_after = ro.bytesBeyondEmpty();
+    if (punched) {
+        // Read-only stat accounts for punched holes via st_blocks*512 rather than full logical pack st_size.
+        const pack_alloc = try packAllocatedBytes(root, 0);
+        try testing.expect(pack_alloc < b1.len + b2.len + b3.len);
+        try testing.expect(ro_after <= rw_after + 8192);
+        try testing.expect(ro_after + 32768 < b1.len + b2.len + b3.len);
+    } else {
+        try testing.expectEqual(rw_after, ro_after);
+    }
+}
