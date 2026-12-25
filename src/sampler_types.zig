@@ -74,6 +74,8 @@ pub const Mix = struct {
     entry: Entry,
     /// A verdict's rows; 1 for every other entry.
     rows: u8 = 1,
+    /// True for multi-slot grouped verdicts (`group_sched`), which run against `State.rows_max` rather than `State.solo_rows_max`.
+    grouped: bool = false,
     suppress: bool = false,
     greedy: bool = false,
     /// The repeat penalty, and the presence and frequency penalties, which apply as one sum (`seen_penalty.apply`).

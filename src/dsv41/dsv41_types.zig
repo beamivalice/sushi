@@ -905,8 +905,9 @@ pub const Undo = struct {
             if (v) |vv| {
                 v_kv_rows = store_mod.rowsOf(vv.pend_kv[li]);
                 v_gate_rows = store_mod.rowsOf(vv.pend_gate[li]);
-                if (v_kv_rows > 0 and su.verify_kv_buf != null) try store_mod.writeFixed(&su.verify_kv_buf, vv.pend_kv[li], &.{ ci(su.max_ratio - 1 + cfg_mod.ring_slack), ci(hd) }, s);
-                if (v_gate_rows > 0 and su.verify_gate_buf != null) try store_mod.writeFixed(&su.verify_gate_buf, vv.pend_gate[li], &.{ ci(su.max_ratio - 1 + cfg_mod.ring_slack), ci(hd) }, s);
+                const vslack = cfg_mod.verifySlack();
+                if (v_kv_rows > 0 and su.verify_kv_buf != null) try store_mod.writeFixed(&su.verify_kv_buf, vv.pend_kv[li], &.{ ci(su.max_ratio - 1 + vslack), ci(hd) }, s);
+                if (v_gate_rows > 0 and su.verify_gate_buf != null) try store_mod.writeFixed(&su.verify_gate_buf, vv.pend_gate[li], &.{ ci(su.max_ratio - 1 + vslack), ci(hd) }, s);
             }
             return .{
                 .st = st,
@@ -1019,8 +1020,9 @@ pub const Undo = struct {
                 if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
                 if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
                 if (self.st.verify) |*v| {
-                    if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                    if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                    const vslack = cfg_mod.verifySlack();
+                    if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
+                    if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                 }
             }
             return;
@@ -1041,13 +1043,14 @@ pub const Undo = struct {
                     give(&ls.pend_gate, &self.pend_gate);
                 }
                 if (self.st.verify) |*v| {
+                    const vslack = cfg_mod.verifySlack();
                     if (self.st.verify_pend_kv[self.li] != null) {
-                        try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                        try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                     } else {
                         give(&v.pend_kv[self.li], &self.verify_kv);
                     }
                     if (self.st.verify_pend_gate[self.li] != null) {
-                        try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], self.verify_gate, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                        try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], self.verify_gate, self.verify_gate_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                     } else {
                         give(&v.pend_gate[self.li], &self.verify_gate);
                     }

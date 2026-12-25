@@ -181,20 +181,22 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
             if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
             v.pend_kv[li] = .{ .ctx = null };
             v.pend_gate[li] = .{ .ctx = null };
+            const vslack = cfg_mod.verifySlack();
             if (st.verify_pend_kv[li] == null) {
-                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
             if (st.verify_pend_gate[li] == null) {
-                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
             v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, s);
             v.pend_gate[li] = try store_mod.headRows(st.verify_pend_gate[li].?, total, s);
         }
         if (m.drafting(st)) {
+            const vslack = cfg_mod.verifySlack();
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = .{ .ctx = null };
             if (st.verify_mh == null) {
-                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(cfg_mod.ring_slack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
+                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(vslack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
             }
             v.mh = try store_mod.headRows(st.verify_mh.?, rows, s);
         }
@@ -418,7 +420,7 @@ const PrepState = struct {
     own_seeded: *bool,
     probe_suppress: *?mlx.mlx_array,
     make_fixed_blocks: bool,
-    seg_ids: *[store_mod.max_joined_slots][cfg_mod.ring_slack]u32,
+    seg_ids: *[store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32,
     segs: *[store_mod.max_joined_slots]dsv41_forward.Seg,
     rptrs: *[store_mod.max_joined_slots]*dsv41_model.Request,
     t1s: *[store_mod.max_joined_slots]u32,
@@ -649,7 +651,7 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
     const own_seeded: *bool = if (opts.cache) |c| &c.own_seeded else &local_own_seeded;
     const probe_suppress: *?mlx.mlx_array = if (opts.cache) |c| &c.probe_suppress else &local_probe_suppress;
 
-    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
+    var seg_ids: [store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32 = undefined;
     var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
     var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
     var t1s: [store_mod.max_joined_slots]u32 = undefined;
@@ -1561,6 +1563,36 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
                 var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
                 defer passes.deinit();
                 try foldWide(p, &most, &passes);
+            }
+        }
+    }
+
+    // Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
+    // fold full-vocab wide verify (`want = .all, verify = true`) and rollback/commit `finish_verify` into
+    // `wideNeed` so wide solo verify rounds never overflow the wide arena.
+    if (cfg_mod.burstEditConfig().enabled and m.hasVerifySlack()) {
+        const burst_v: usize = @min(@as(usize, cfg_mod.verifySlack()), p.reach);
+        if (burst_v > cfg_mod.ring_slack) {
+            const bv_hi = p.reach -| burst_v;
+            const bv_pend = pendPos(bv_hi, max_r);
+            inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = burst_v, .n = bv_hi, .want = .all, .verify = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+            if (bv_pend != bv_hi) {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = burst_v, .n = bv_pend, .want = .all, .verify = true, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+            const fv_pos = [_]usize{ bv_pend, bv_hi };
+            for (fv_pos, 0..) |p0, pi| {
+                if (pi > 0 and p0 == fv_pos[0]) continue;
+                for ([_]usize{ 1, burst_v }) |keep| {
+                    var passes = try recordPassesCached(m, gpa, .{ .phase = .finish_verify, .rows = burst_v, .n = p0, .keep = keep, .verify = true }, p.reach, .zeros, .zeros, &cache);
+                    defer passes.deinit();
+                    try foldWide(p, &most, &passes);
+                }
             }
         }
     }
@@ -2946,7 +2978,7 @@ pub const DrySession = struct {
             s: *DrySession,
             probe: Probe,
             ids_kind: Ids,
-            seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined,
+            seg_ids: [store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32 = undefined,
             segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined,
             rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined,
             t1s: [store_mod.max_joined_slots]u32 = undefined,
@@ -3640,6 +3672,43 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
     }
 
+    // 2b. Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
+    // dry-discover Metal pipelines for wide verify (`want = .all, verify = true`) and rollback/commit `finish_verify`.
+    if (cfg_mod.burstEditConfig().enabled and m.hasVerifySlack()) {
+        const burst_v: usize = @min(@as(usize, cfg_mod.verifySlack()), p.reach);
+        if (burst_v > cfg_mod.ring_slack) {
+            const n_deep = p.reach -| burst_v;
+            const n_short = @min(@as(usize, 1), n_deep);
+            try session.runProbe(.{ .phase = .wide, .rows = burst_v, .n = n_short, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+            probes += 1;
+            if (n_deep != n_short) {
+                try session.runProbe(.{ .phase = .wide, .rows = burst_v, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+            }
+            const pend_v = pendPos(n_deep, max_r);
+            if (pend_v != n_deep and pend_v != n_short) {
+                try session.runProbe(.{ .phase = .wide, .rows = burst_v, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+            }
+            for ([_]usize{ 1, burst_v }) |keep| {
+                try session.runProbe(.{ .phase = .finish_verify, .rows = burst_v, .n = n_deep, .keep = keep, .verify = true }, .spread);
+                probes += 1;
+            }
+            if (pend_v != n_deep) {
+                try session.runProbe(.{ .phase = .finish_verify, .rows = burst_v, .n = pend_v, .keep = 1, .verify = true }, .spread);
+                probes += 1;
+            }
+            if (burst_v > cfg_mod.ring_slack + 1) {
+                const unaligned_v: usize = cfg_mod.ring_slack + 1;
+                const n_unaligned = p.reach -| unaligned_v;
+                try session.runProbe(.{ .phase = .wide, .rows = unaligned_v, .n = n_unaligned, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+                try session.runProbe(.{ .phase = .finish_verify, .rows = unaligned_v, .n = n_unaligned, .keep = 2, .verify = true }, .spread);
+                probes += 1;
+            }
+        }
+    }
+
     // 3. Vision image-splice paths when the pack carries image bias weights.
     if (m.cfg.vision != null and m.cfg.image_token_id != 0 and m.cfg.layers > 0) {
         var has_vl_bias = true;
@@ -4038,6 +4107,7 @@ pub fn restoreFromEnvelope(
         masks,
         rows_max,
     );
+    p.sample.solo_rows_max = @min(rows_max, @as(u8, @intCast(cfg_mod.ring_slack)));
 
     cooler_pipelines.logEnvelopeRestored("[dsv41-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped dry probes");
     return p;

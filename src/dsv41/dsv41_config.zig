@@ -203,9 +203,158 @@ pub const max_ngram = engram.max_ngram;
 pub const max_heads = engram.max_heads;
 pub const max_targets = 8;
 pub const max_block = 16;
-/// Rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows and
-/// still rolls back to any accepted prefix.
+/// Default rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows
+/// and still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
+/// Maximum runtime verify slack when `SUSHI_DSV41_BURST_EDIT=1` widens verify passes (matches `NAX_ROWS_MAX`).
+pub const max_verify_slack: u32 = 64;
+
+/// Runtime BurstEdit & wide-verify configuration (`SUSHI_DSV41_BURST_EDIT=1`, optional `SUSHI_DSV41_BURST_MAX_ROWS`,
+/// optional `SUSHI_DSV41_BURST_EXACT_T0`). Off by default so baseline control runs stay bit-identical.
+pub const BurstEditConfig = struct {
+    enabled: bool = false,
+    max_rows: u32 = ring_slack,
+    exact_t0: bool = true,
+};
+
+fn parseEnvToggle(raw_opt: ?[]const u8, default: bool) bool {
+    const raw = raw_opt orelse return default;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return default;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    return default;
+}
+
+pub fn parseBurstEditConfig(raw_on: ?[]const u8, raw_max_rows: ?[]const u8, raw_exact_t0: ?[]const u8) BurstEditConfig {
+    const enabled = parseEnvToggle(raw_on, false);
+    if (!enabled) return .{};
+    const requested_rows: u32 = if (raw_max_rows) |r| blk: {
+        const s = std.mem.trim(u8, r, " \t\r\n");
+        break :blk std.fmt.parseInt(u32, s, 10) catch max_verify_slack;
+    } else max_verify_slack;
+    return .{
+        .enabled = true,
+        .max_rows = std.math.clamp(requested_rows, ring_slack, max_verify_slack),
+        .exact_t0 = parseEnvToggle(raw_exact_t0, true),
+    };
+}
+
+pub fn burstEditConfig() BurstEditConfig {
+    if (comptime @import("build_options").test_seams) {
+        if (@import("../test_seam_cells.zig").state().burst_edit_override) |ov| {
+            return .{
+                .enabled = ov.enabled,
+                .max_rows = if (ov.enabled) std.math.clamp(ov.max_rows, ring_slack, max_verify_slack) else ring_slack,
+                .exact_t0 = ov.exact_t0,
+            };
+        }
+    }
+    const raw_on: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_EDIT")) |p| std.mem.span(p) else null;
+    const raw_max: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_MAX_ROWS")) |p| std.mem.span(p) else null;
+    const raw_exact: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_EXACT_T0")) |p| std.mem.span(p) else null;
+    return parseBurstEditConfig(raw_on, raw_max, raw_exact);
+}
+
+/// Active verify ring slack (`16` when BurstEdit is off; up to `64` when `SUSHI_DSV41_BURST_EDIT=1`).
+pub fn verifySlack() u32 {
+    return burstEditConfig().max_rows;
+}
+
+/// True when `slack` is a valid verify rollback slack: `0` (no verify slack) or `ring_slack..=max_verify_slack`.
+pub fn isValidVerifySlackCap(slack: usize) bool {
+    return slack == 0 or (slack >= ring_slack and slack <= max_verify_slack);
+}
+
+/// True when `cap` is a valid window ring row capacity for `base_window`: `base_window + slack` for a valid verify slack.
+pub fn isValidWindowCap(cap: usize, base_window: usize) bool {
+    if (cap < base_window) return false;
+    return isValidVerifySlackCap(cap - base_window);
+}
+
+/// Self-identifying footer appended by `dsv41_snapshot.packState` whenever `slack > ring_slack` so
+/// `unpackRestoredState` never suffers byte-length collisions across `(has_ds, slack)` pairs (e.g.
+/// `stq_tiny_config` where `layers=8, window=8, n_mtp=3` makes `(true, 16)` and `(false, 19)` identical
+/// in raw byte length). Legacy `slack in {0, ring_slack}` buffers stay untagged and wire-compatible.
+pub const packed_slack_footer_magic = "DS41SLK1";
+pub const packed_slack_footer_bytes: usize = packed_slack_footer_magic.len + 2;
+
+pub const PackedStateLayout = struct {
+    has_ds: bool,
+    slack: usize,
+    payload_len: usize,
+};
+
+pub fn packedStateTotalBytes(c: *const Config, base_non_win_bytes: usize, win_row_bytes: usize, has_ds: bool, slack: usize) usize {
+    const win_rows: usize = @as(usize, c.layers) * (@as(usize, c.window) + slack) +
+        (if (has_ds) @as(usize, c.n_mtp) * @as(usize, c.window) else 0);
+    return base_non_win_bytes + win_rows * win_row_bytes;
+}
+
+/// Unambiguously resolves `(has_ds, slack, payload_len)` for a packed state buffer:
+/// 1. Explicit `DS41SLK1` footer (`slack > ring_slack`, or any tagged buffer) verified against expected length.
+/// 2. Legacy untagged standard layouts `{(false, 0), (false, ring_slack), (true, ring_slack)}` (strictly
+///    ordered in byte length on every valid config, so `(true, 16)` never mis-matches `(false, 19)`).
+/// 3. Fallback untagged wider slacks `ring_slack + 1 ..= max_verify_slack`, accepted only when unique
+///    across all `(cand_ds, sl)` pairs (multi-match ambiguity returns `error.Dsv41CheckpointMismatch`).
+pub fn resolvePackedStateLayout(
+    c: *const Config,
+    base_non_win_bytes: usize,
+    win_row_bytes: usize,
+    dst_has_ds: bool,
+    dst_slack: usize,
+    src: []const u8,
+) error{Dsv41CheckpointMismatch}!PackedStateLayout {
+    if (src.len >= packed_slack_footer_bytes and
+        std.mem.eql(u8, src[src.len - packed_slack_footer_bytes ..][0..packed_slack_footer_magic.len], packed_slack_footer_magic))
+    {
+        const ds_byte = src[src.len - 2];
+        const sl_byte = src[src.len - 1];
+        const payload_len = src.len - packed_slack_footer_bytes;
+        if (ds_byte <= 1 and isValidVerifySlackCap(sl_byte)) {
+            const has_ds = ds_byte == 1;
+            if (!has_ds or c.n_mtp > 0) {
+                if (payload_len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, has_ds, sl_byte)) {
+                    return .{ .has_ds = has_ds, .slack = sl_byte, .payload_len = payload_len };
+                }
+            }
+        }
+    }
+
+    // Legacy standard layouts (`slack in {0, ring_slack}`): strictly distinct in byte length whenever
+    // `layers > 0`, `ring_slack > 0`, and (`n_mtp == 0` or `window > 0`). Check these before wider slacks
+    // so an untagged `(true, 16)` never collides with `(false, 19)` even when `dst` uses wider slack.
+    const legacy = [_]struct { has_ds: bool, slack: usize }{
+        .{ .has_ds = false, .slack = 0 },
+        .{ .has_ds = false, .slack = ring_slack },
+        .{ .has_ds = true, .slack = ring_slack },
+    };
+    for (legacy) |cand| {
+        if (cand.has_ds and c.n_mtp == 0) continue;
+        if (src.len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, cand.has_ds, cand.slack)) {
+            return .{ .has_ds = cand.has_ds, .slack = cand.slack, .payload_len = src.len };
+        }
+    }
+
+    // Untagged wider slacks (`17..=max_verify_slack`): scan all candidates and reject multi-match ambiguity.
+    // Check `(dst_has_ds, dst_slack)` only as part of the full uniqueness scan so colliding configs reject
+    // untagged ambiguous buffers instead of guessing.
+    _ = dst_has_ds;
+    _ = dst_slack;
+    var found: ?PackedStateLayout = null;
+    inline for ([_]bool{ false, true }) |cand_ds| {
+        if (!cand_ds or c.n_mtp > 0) {
+            var sl: usize = ring_slack + 1;
+            while (sl <= max_verify_slack) : (sl += 1) {
+                if (src.len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, cand_ds, sl)) {
+                    if (found != null) return error.Dsv41CheckpointMismatch;
+                    found = .{ .has_ds = cand_ds, .slack = sl, .payload_len = src.len };
+                }
+            }
+        }
+    }
+    return found orelse error.Dsv41CheckpointMismatch;
+}
 /// The exclusive upper bound of a `swiglu_limit`: the STQ paths narrow it to `c_int`, and the largest `f32` below
 /// `maxInt(c_int)` is the last value that narrowing takes.
 pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));
@@ -494,7 +643,7 @@ pub const Config = struct {
         const slack_on = has_dspark or has_verify_slack;
         if (!slack_on) return base;
         const ds_rows: u64 = if (has_dspark) @as(u64, self.n_mtp) *| self.window else 0;
-        const slack_rows: u64 = @as(u64, self.layers) *| ring_slack;
+        const slack_rows: u64 = @as(u64, self.layers) *| verifySlack();
         return base +| (ds_rows +| slack_rows) *| self.head_dim *| act_bytes;
     }
 
@@ -1376,7 +1525,7 @@ pub fn releaseStqForTest() !Config {
 }
 
 /// `DSV41_STQ_TINY`'s config: the release's layout of layers at a tiny width, three rate groups a layer.
-const stq_tiny_config =
+pub const stq_tiny_config =
     \\{"model_type": "deepseek_v41", "image_token_id": 129264,
     \\ "text_config": {"vocab_size": 256, "hidden_size": 256, "moe_intermediate_size": 128, "num_hidden_layers": 8,
     \\  "num_attention_heads": 2, "num_key_value_heads": 1, "hidden_act": "silu", "head_dim": 128, "qk_rope_head_dim": 16,
@@ -1828,6 +1977,43 @@ test "dsv41 config: layer 20 cannot borrow ratio-2 picks for ratio-1 rows" {
     _ = try parse(text, root);
     text.get("index_source_layer_ids").?.array.items[3].integer = 21;
     try expectError(error.UnsupportedDsv41Config, parse(text, root));
+}
+
+test "dsv41 config: BurstEdit env parsing defaults off, clamps max_rows to [16..64], and respects test_seam_cells override" {
+    // Off by default: ring_slack=16, exact_t0=true.
+    const off = parseBurstEditConfig(null, "64", "0");
+    try testing.expect(!off.enabled);
+    try testing.expectEqual(ring_slack, off.max_rows);
+    try testing.expect(off.exact_t0);
+
+    // Enabled default: max_rows=64, exact_t0=true.
+    const on = parseBurstEditConfig("1", null, null);
+    try testing.expect(on.enabled);
+    try testing.expectEqual(max_verify_slack, on.max_rows);
+    try testing.expect(on.exact_t0);
+
+    // Clamping and exact_t0=0.
+    const lo = parseBurstEditConfig("true", "8", "false");
+    try testing.expect(lo.enabled);
+    try testing.expectEqual(ring_slack, lo.max_rows);
+    try testing.expect(!lo.exact_t0);
+
+    const hi = parseBurstEditConfig("on", "128", "1");
+    try testing.expect(hi.enabled);
+    try testing.expectEqual(max_verify_slack, hi.max_rows);
+    try testing.expect(hi.exact_t0);
+
+    const mid = parseBurstEditConfig("1", "32", null);
+    try testing.expectEqual(@as(u32, 32), mid.max_rows);
+
+    // Test seam override controls verifySlack() cleanly.
+    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
+    const saved = seam.*;
+    defer seam.* = saved;
+    seam.* = .{ .enabled = true, .max_rows = 48, .exact_t0 = true };
+    try testing.expectEqual(@as(u32, 48), verifySlack());
+    seam.* = .{ .enabled = false, .max_rows = 64, .exact_t0 = true };
+    try testing.expectEqual(ring_slack, verifySlack());
 }
 
 test "dsv41 config: parseCutoffTau and survCutoff/verifyMaskTau test overrides" {

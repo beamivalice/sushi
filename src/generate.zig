@@ -243,6 +243,8 @@ pub const Generator = struct {
     // `init` returns. `generated_ids` (above) tracks post-prefill tokens; `prompt_ids_owned` is the
     // immutable prefix.
     prompt_ids_owned: []u32 = &.{},
+    /// Optional client-supplied OpenAI `prediction` token buffer for lossless BurstEdit lookup drafting.
+    prediction_ids_owned: []u32 = &.{},
     /// Allocator that owns `prompt_ids_owned`. Stored so `deinit` can free it
     /// without requiring callers to thread the allocator a second time. (Other
     /// owned slices are freed via the `allocator` argument to `deinit` for
@@ -285,6 +287,7 @@ pub const Generator = struct {
     /// Null: the widest exactly verified block.
     drafter_copy_rows: ?usize = null,
     drafter_copy_backoff: mtp_lookup.CopyBackoff = .{},
+    drafter_burst: mtp_lookup.BurstController = .{},
     /// A head-less lookup round ran for this request (`lookup_spec`): its output joins the cross-request index at `deinit`.
     lookup_spec_used: bool = false,
 
@@ -727,6 +730,8 @@ pub const Generator = struct {
         /// server's KV-cache-reuse path to forward only the trailing tokens
         /// while still giving the lookup the full prompt for matching.
         lookup_prompt: ?[]const u32 = null,
+        /// Optional tokenized OpenAI `prediction` content for lossless BurstEdit drafting.
+        prediction_ids: []const u32 = &.{},
         /// Per-slot forward context (Phase 2 concurrent batching). When null,
         /// `initWithOptions` builds one from `xfm.defaultCtx()` so the legacy
         /// single-slot path is unchanged. Phase 2 callers pass a ForwardCtx
@@ -1096,6 +1101,10 @@ pub const Generator = struct {
         if (self.prompt_ids_alloc) |a| {
             a.free(self.prompt_ids_owned);
             self.prompt_ids_owned = &.{};
+            if (self.prediction_ids_owned.len > 0) {
+                a.free(self.prediction_ids_owned);
+                self.prediction_ids_owned = &.{};
+            }
             self.prompt_ids_alloc = null;
         }
         arch_state.markTablesStale(self.xfm);
@@ -1628,8 +1637,15 @@ pub const Generator = struct {
             self.generated_ids.items,
             allocator,
         );
-        if (fresh) idx.buildShadow(self.tok, spec_commit.LookupLines{ .tok = self.tok }, self.prompt_ids_owned) catch
-            log.debug("[lookup] shadow views skipped\n", .{});
+        if (fresh) {
+            const lines = spec_commit.LookupLines{ .tok = self.tok };
+            idx.buildShadow(self.tok, lines, self.prompt_ids_owned) catch
+                log.debug("[lookup] shadow views skipped\n", .{});
+            if (self.prediction_ids_owned.len > 0) {
+                idx.initPrediction(self.prediction_ids_owned, lines) catch
+                    log.debug("[lookup] prediction view skipped\n", .{});
+            }
+        }
         return idx;
     }
 

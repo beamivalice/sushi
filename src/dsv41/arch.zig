@@ -124,7 +124,6 @@ pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     return dsv41_prefix.namespaceTag(drafterOn(config));
 }
 
-
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
 pub const cooler_contract = @import("dsv41_contract.zig");
 
@@ -177,6 +176,10 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
     const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
     const logits_dt_raw = if (ov) |o| o.logits_dtype else if (std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE")) |p| std.mem.sliceTo(p, 0) else null;
     const composed_raw = if (ov) |o| o.composed else if (std.c.getenv("SUSHI_DSV41_COMPOSED")) |p| std.mem.sliceTo(p, 0) else null;
+    const burst_on_raw = if (ov) |o| o.burst_edit else if (std.c.getenv("SUSHI_DSV41_BURST_EDIT")) |p| std.mem.sliceTo(p, 0) else null;
+    const burst_rows_raw = if (ov) |o| o.burst_max_rows else if (std.c.getenv("SUSHI_DSV41_BURST_MAX_ROWS")) |p| std.mem.sliceTo(p, 0) else null;
+    const burst_cfg = config_file.parseBurstEditConfig(burst_on_raw, burst_rows_raw, null);
+    const burst_slack: u64 = if (burst_cfg.enabled) burst_cfg.max_rows else 0;
     const p_raw = if (ov) |o| o.prof else if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
     const v_raw = if (ov) |o| o.vprof else if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
     const p_on = if (p_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
@@ -222,6 +225,7 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
         ced_stride,
         logits_dt_code,
         composed_on,
+        burst_slack,
         @intFromBool(config_file.verifyMaskTau() > 0.0),
     };
     for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
@@ -257,7 +261,6 @@ pub const kld = struct {
 };
 
 /// The arch's microbenches, which `sushi-ubench` lists; nothing else reads them.
-
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     _ = io;
     return serving.initDsv41(allocator, config, weights, s);
@@ -387,6 +390,7 @@ pub fn archWarmMarker(
         d.addInt("tp rank", tp.shared().rank);
         d.addInt("tp world_size", tp.shared().size);
     }
+    if (config_file.burstEditConfig().enabled and m.hasVerifySlack()) d.addInt("burst edit slack", config_file.verifySlack());
     if (m.loop) |lp| {
         d.addInt("loop active", 1);
         d.addInt("loop core start", lp.meta.core_start);

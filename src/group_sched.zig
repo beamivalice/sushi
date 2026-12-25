@@ -1443,6 +1443,7 @@ pub fn Runtime(comptime Traits: type) type {
                 break :blk try arch_cooler.beginSample(xfm, .{
                     .entry = .verdict,
                     .rows = @intCast(total_sample_rows),
+                    .grouped = true,
                     .suppress = any_suppress,
                     .greedy = !any_sampled,
                 });

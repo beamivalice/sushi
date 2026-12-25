@@ -321,6 +321,7 @@ pub const PrefillJob = struct {
     ids_i32: []i32,
     /// The Generator's from `finish` on.
     prompt_owned: ?[]u32,
+    prediction_owned: []u32 = &.{},
 
     prefill_chunk: usize,
     has_vision: bool,
@@ -439,6 +440,8 @@ pub const PrefillJob = struct {
         const owned_src = Generator.pickLookupPromptSource(prompt_ids, options.lookup_prompt);
         const prompt_owned = try allocator.dupe(u32, owned_src);
         errdefer allocator.free(prompt_owned);
+        const prediction_owned: []u32 = if (options.prediction_ids.len > 0) try allocator.dupe(u32, options.prediction_ids) else &.{};
+        errdefer if (prediction_owned.len > 0) allocator.free(prediction_owned);
 
         // Split prefill: process first N-1 tokens (cache-only, skip lm_head eval),
         // then the last token (produces logits for sampling). This mirrors mlx-lm's
@@ -673,6 +676,7 @@ pub const PrefillJob = struct {
         }
         // Clear consumed borrows so `self.options` holds no stale inputs.
         options.lookup_prompt = null;
+        options.prediction_ids = &.{};
         options.ctx = null;
         return .{
             .io = io,
@@ -688,6 +692,7 @@ pub const PrefillJob = struct {
             .ctx = ctx,
             .ids_i32 = ids_i32,
             .prompt_owned = prompt_owned,
+            .prediction_owned = prediction_owned,
             .prefill_chunk = PREFILL_CHUNK,
             .has_vision = has_vision,
             .vision_chunked = vision_chunked,
@@ -1521,6 +1526,8 @@ pub const PrefillJob = struct {
         g.ssm_cp_peak = self.ssm_cp_peak;
         g.ssm_checkpoint_alloc = self.allocator;
         self.ssm_checkpoints = .empty;
+        g.prediction_ids_owned = self.prediction_owned;
+        self.prediction_owned = &.{};
         self.prompt_owned = null;
         self.phase = .finished;
     }
@@ -1549,6 +1556,10 @@ pub const PrefillJob = struct {
         if (self.prompt_owned) |owned| {
             allocator.free(owned);
             self.prompt_owned = null;
+        }
+        if (self.prediction_owned.len > 0) {
+            allocator.free(self.prediction_owned);
+            self.prediction_owned = &.{};
         }
         if (self.ids_i32.len > 0) {
             allocator.free(self.ids_i32);

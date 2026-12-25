@@ -542,6 +542,8 @@ pub const SubmitParams = struct {
     prompt_ids: []const u32,
     /// Full original prompt for lookup/prefill; defaults to `prompt_ids` when null.
     full_prompt: ?[]const u32 = null,
+    /// Optional tokenized OpenAI `prediction` content for lossless BurstEdit lookup drafting.
+    prediction_ids: []const u32 = &.{},
     cached_tokens: u32 = 0,
     has_tools: bool = false,
     /// Final resolved thinking mode after request overrides and model defaults.
@@ -678,6 +680,7 @@ pub const Slot = struct {
 
     // ── Submission config (owned slices freed in `deinit`) ──
     full_prompt: []u32,
+    prediction_ids: []u32 = &.{},
     sampling: SamplingParams,
     eos_token_ids: []u32,
     max_tokens: u32,
@@ -794,6 +797,8 @@ pub const Slot = struct {
         const full_prompt_src = params.full_prompt orelse params.prompt_ids;
         const full_prompt_owned = try allocator.dupe(u32, full_prompt_src);
         errdefer allocator.free(full_prompt_owned);
+        const prediction_owned: []u32 = if (params.prediction_ids.len > 0) try allocator.dupe(u32, params.prediction_ids) else &.{};
+        errdefer if (prediction_owned.len > 0) allocator.free(prediction_owned);
         const media_chain_owned = try allocator.dupe(prefix_policy.MediaSpan, params.media_chain);
         errdefer allocator.free(media_chain_owned);
         const media_start = firstMediaPlaceholder(
@@ -830,6 +835,7 @@ pub const Slot = struct {
             .ctx = undefined, // bound below once slot is in stable heap storage
             .legacy_gen = null,
             .full_prompt = full_prompt_owned,
+            .prediction_ids = prediction_owned,
             .sampling = params.sampling,
             .eos_token_ids = eos_owned,
             .max_tokens = params.max_tokens,
@@ -904,6 +910,7 @@ pub const Slot = struct {
         if (self.deferred_media) |d| d.deinit();
         if (self.mrope.pos) |mp| self.allocator.free(mp);
         self.allocator.free(self.full_prompt);
+        if (self.prediction_ids.len > 0) self.allocator.free(self.prediction_ids);
         self.allocator.free(self.media_chain);
         self.allocator.free(self.eos_token_ids);
         if (self.error_code) |code| {

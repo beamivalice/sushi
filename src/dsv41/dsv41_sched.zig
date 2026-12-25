@@ -339,7 +339,10 @@ fn slotCopyVerifyMax(
     planned: bool,
 ) usize {
     const dsv41_dspark = @import("dsv41_dspark.zig");
-    var v_max: usize = @min(@as(usize, dsv41_config.ring_slack), arm.exact_rows);
+    var v_max: usize = if (dsv41_dspark.Hooks.burstArm(xfm, gen.sampling)) |ba|
+        ba.max_rows
+    else
+        @min(@as(usize, dsv41_config.ring_slack), arm.exact_rows);
     if (planned) v_max = @min(v_max, dsv41_plan.groupVerifyMax(m));
     if (mlx.engine.isSuspended()) {
         if (dsv41_dspark.Hooks.narrowVerifyMax(xfm)) |nv| v_max = @min(v_max, nv);
@@ -622,7 +625,7 @@ const GroupTraits = struct {
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
             const gen = slot.decodeState().?;
-            const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else dsv41_config.ring_slack;
+            const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else dsv41_config.verifySlack();
             const max_d = group_sched.slotMaxDraftsForGroup(gen, m.cfg.dspark.block, verify_rows_max, cap, n, &gs.cost);
             var min_d: usize = 1;
             switch (gen.drafter_diag) {
@@ -637,32 +640,55 @@ const GroupTraits = struct {
                 const arm = copy_arm.?;
                 const copy_v_max = slotCopyVerifyMax(xfm, m, gen, arm, planned);
                 const idx = try gen.ensureLookupIndex(allocator);
-                const res = group_policy.probeGroupCopy(
-                    idx,
-                    gen.next_token_id,
-                    &gen.drafter_copy_backoff,
-                    .{
-                        .verify_rows_cap = copy_v_max,
-                        .rem_tokens = gen.max_tokens -| gen.completion_tokens,
-                        .cap = cap,
-                        .n = n,
-                        .stage_max_d = max_d,
-                        .min_d = min_d,
-                        .copy_narrow = Rounds.Hooks.copy_narrow,
-                        .max_drafts_cap = drafter_rows.max_drafts,
-                        .copy_only = copy_only,
-                    },
-                    scope.ids_buf[n_copy][1..],
-                );
-                if (res.len > 0) {
+                var copy_len: usize = 0;
+                var copy_strong: bool = false;
+                if (Rounds.Hooks.burstArm(xfm, gen.sampling)) |ba| {
+                    const b_cap = @min(
+                        @min(scope.ids_buf[n_copy][1..].len, drafter_rows.max_drafts),
+                        @min((gen.max_tokens -| gen.completion_tokens) -| 1, @min(copy_v_max -| 1, cap -| n)),
+                    );
+                    const b_floor: usize = if (copy_only) @max(@min(b_cap, 2), min_d) -| 1 else @max(@min(max_d, 3), min_d) -| 1;
+                    if (b_cap > 0) {
+                        if (idx.matchBurst(gen.next_token_id, @intCast(b_cap), b_floor)) |bm| {
+                            const proposed = gen.drafter_burst.propose(bm, b_cap, b_floor, ba.resident, Rounds.Hooks.copy_narrow);
+                            if (proposed > 0) {
+                                @memcpy(scope.ids_buf[n_copy][1 .. 1 + proposed], bm.match.draft[0..proposed]);
+                                idx.lockBurst(bm);
+                                copy_len = proposed;
+                                copy_strong = bm.from_prediction or bm.tier == .cursor_direct or bm.match.suffix >= @import("../mtp_lookup.zig").STRONG_SUFFIX;
+                            }
+                        }
+                    }
+                } else {
+                    const res = group_policy.probeGroupCopy(
+                        idx,
+                        gen.next_token_id,
+                        &gen.drafter_copy_backoff,
+                        .{
+                            .verify_rows_cap = copy_v_max,
+                            .rem_tokens = gen.max_tokens -| gen.completion_tokens,
+                            .cap = cap,
+                            .n = n,
+                            .stage_max_d = max_d,
+                            .min_d = min_d,
+                            .copy_narrow = Rounds.Hooks.copy_narrow,
+                            .max_drafts_cap = drafter_rows.max_drafts,
+                            .copy_only = copy_only,
+                        },
+                        scope.ids_buf[n_copy][1..],
+                    );
+                    copy_len = res.len;
+                    copy_strong = res.strong;
+                }
+                if (copy_len > 0) {
                     scope.ids_buf[n_copy][0] = gen.next_token_id;
-                    scope.ids_len[n_copy] = 1 + res.len;
+                    scope.ids_len[n_copy] = 1 + copy_len;
                     scope.dspark_drafts[n_copy] = 0;
                     scope.block_idx[n_copy] = null;
                     scope.is_copy[n_copy] = true;
-                    scope.copy_strong[n_copy] = res.strong;
+                    scope.copy_strong[n_copy] = copy_strong;
                     scope.slot_draft_idx[i] = n_copy;
-                    copy_draft_lens[n_copy] = res.len;
+                    copy_draft_lens[n_copy] = copy_len;
                     n_copy += 1;
                     continue;
                 }
@@ -853,7 +879,7 @@ const GroupTraits = struct {
             const ids = scope.idsFor(d);
             var cut = Rounds.roundRows(gen, ids, ids.len);
             cut = @import("../mtp_plan.zig").rowsThroughId(ids[0..cut], gen.drafter_round_ends_at);
-            const max_verify: usize = if (scope.planned) dsv41_plan.groupVerifyMax(m) else @as(usize, dsv41_config.ring_slack);
+            const max_verify: usize = if (scope.planned) dsv41_plan.groupVerifyMax(m) else @as(usize, dsv41_config.verifySlack());
             cut = @min(cut, max_verify);
             max_rows_slot[i] = cut;
             min_rows_slot[i] = group_sched.minRowsForDiag(gen, cut, fair_budget);

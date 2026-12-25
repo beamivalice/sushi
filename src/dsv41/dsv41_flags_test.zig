@@ -261,3 +261,110 @@ test "dsv41 config host: parse rejects oversized c_int dimensions and u16 routed
         try expectError(error.UnsupportedDsv41Config, cfg.parseText(json));
     }
 }
+
+test "dsv41 config host: BurstEdit env parsing and isValidWindowCap cover [0, 16..64]" {
+    const cfg = @import("dsv41_config.zig");
+    const t = std.testing;
+
+    const off = cfg.parseBurstEditConfig(null, "64", "0");
+    try t.expect(!off.enabled);
+    try t.expectEqual(cfg.ring_slack, off.max_rows);
+    try t.expect(off.exact_t0);
+
+    const on = cfg.parseBurstEditConfig("1", null, null);
+    try t.expect(on.enabled);
+    try t.expectEqual(cfg.max_verify_slack, on.max_rows);
+    try t.expect(on.exact_t0);
+
+    const clamped_lo = cfg.parseBurstEditConfig("true", "8", "false");
+    try t.expectEqual(cfg.ring_slack, clamped_lo.max_rows);
+    try t.expect(!clamped_lo.exact_t0);
+
+    const clamped_hi = cfg.parseBurstEditConfig("on", "128", "1");
+    try t.expectEqual(cfg.max_verify_slack, clamped_hi.max_rows);
+
+    try t.expect(cfg.isValidWindowCap(128, 128));
+    try t.expect(!cfg.isValidWindowCap(129, 128));
+    try t.expect(!cfg.isValidWindowCap(143, 128));
+    try t.expect(cfg.isValidWindowCap(128 + 16, 128));
+    try t.expect(cfg.isValidWindowCap(128 + 48, 128));
+    try t.expect(cfg.isValidWindowCap(128 + 64, 128));
+    try t.expect(!cfg.isValidWindowCap(128 + 65, 128));
+}
+
+test "unpackRestoredState: stq_tiny_config (true, 16) never collides with (false, 19) and explicit footer resolves wide slacks" {
+    const cfg = @import("dsv41_config.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+    const t = std.testing;
+    const a = t.allocator;
+
+    const tiny = try cfg.parseText(cfg.stq_tiny_config);
+    try t.expectEqual(@as(u32, 8), tiny.layers);
+    try t.expectEqual(@as(u32, 8), tiny.window);
+    try t.expectEqual(@as(u32, 3), tiny.n_mtp);
+
+    const win_row_bytes: usize = tiny.head_dim * 2;
+    const base_non_win: usize = 512;
+
+    // Confirm the raw-length collision on stq_tiny_config: (true, 16) and (false, 19) have identical raw byte length.
+    const len_ds16 = cfg.packedStateTotalBytes(&tiny, base_non_win, win_row_bytes, true, 16);
+    const len_nods19 = cfg.packedStateTotalBytes(&tiny, base_non_win, win_row_bytes, false, 19);
+    try t.expectEqual(len_ds16, len_nods19);
+
+    // 1. Untagged legacy `(true, 16)` MUST resolve to `(true, 16)` regardless of dst `(has_ds, slack)` — even `(false, 0)` or `(false, 19)`.
+    const raw_ds16 = try a.alloc(u8, len_ds16);
+    defer a.free(raw_ds16);
+    @memset(raw_ds16, 0xaa);
+    for ([_]struct { ds: bool, sl: usize }{
+        .{ .ds = false, .sl = 0 },
+        .{ .ds = false, .sl = 16 },
+        .{ .ds = true, .sl = 16 },
+        .{ .ds = false, .sl = 19 },
+        .{ .ds = true, .sl = 64 },
+    }) |dst| {
+        const got = try cfg.resolvePackedStateLayout(&tiny, base_non_win, win_row_bytes, dst.ds, dst.sl, raw_ds16);
+        try t.expect(got.has_ds);
+        try t.expectEqual(@as(usize, 16), got.slack);
+        try t.expectEqual(len_ds16, got.payload_len);
+    }
+
+    // 2. Tagged `(false, 19)` (explicit `DS41SLK1` footer appended by `packState` for `slack > 16`) resolves unambiguously to `(false, 19)`.
+    const tagged_nods19 = try a.alloc(u8, len_nods19 + cfg.packed_slack_footer_bytes);
+    defer a.free(tagged_nods19);
+    @memset(tagged_nods19[0..len_nods19], 0xbb);
+    @memcpy(tagged_nods19[len_nods19..][0..cfg.packed_slack_footer_magic.len], cfg.packed_slack_footer_magic);
+    tagged_nods19[tagged_nods19.len - 2] = 0;
+    tagged_nods19[tagged_nods19.len - 1] = 19;
+    for ([_]struct { ds: bool, sl: usize }{
+        .{ .ds = false, .sl = 0 },
+        .{ .ds = true, .sl = 16 },
+        .{ .ds = false, .sl = 19 },
+        .{ .ds = true, .sl = 64 },
+    }) |dst| {
+        const got = try cfg.resolvePackedStateLayout(&tiny, base_non_win, win_row_bytes, dst.ds, dst.sl, tagged_nods19);
+        try t.expect(!got.has_ds);
+        try t.expectEqual(@as(usize, 19), got.slack);
+        try t.expectEqual(len_nods19, got.payload_len);
+    }
+
+    // 3. Tagged `(true, 64)` resolves unambiguously across 64->64, 64->16, and 64->0.
+    const len_ds64 = cfg.packedStateTotalBytes(&tiny, base_non_win, win_row_bytes, true, 64);
+    const tagged_ds64 = try a.alloc(u8, len_ds64 + cfg.packed_slack_footer_bytes);
+    defer a.free(tagged_ds64);
+    @memset(tagged_ds64[0..len_ds64], 0xcc);
+    @memcpy(tagged_ds64[len_ds64..][0..cfg.packed_slack_footer_magic.len], cfg.packed_slack_footer_magic);
+    tagged_ds64[tagged_ds64.len - 2] = 1;
+    tagged_ds64[tagged_ds64.len - 1] = 64;
+    const got64 = try cfg.resolvePackedStateLayout(&tiny, base_non_win, win_row_bytes, true, 16, tagged_ds64);
+    try t.expect(got64.has_ds);
+    try t.expectEqual(@as(usize, 64), got64.slack);
+    try t.expectEqual(len_ds64, got64.payload_len);
+
+    // 4. Untagged ambiguous wider buffer (`(true, 20)` == `(false, 23)` on stq_tiny_config) is rejected instead of mis-matched.
+    const len_ds20 = cfg.packedStateTotalBytes(&tiny, base_non_win, win_row_bytes, true, 20);
+    try t.expectEqual(len_ds20, cfg.packedStateTotalBytes(&tiny, base_non_win, win_row_bytes, false, 23));
+    const ambig = try a.alloc(u8, len_ds20);
+    defer a.free(ambig);
+    @memset(ambig, 0xdd);
+    try expectError(error.Dsv41CheckpointMismatch, cfg.resolvePackedStateLayout(&tiny, base_non_win, win_row_bytes, false, 0, ambig));
+}
