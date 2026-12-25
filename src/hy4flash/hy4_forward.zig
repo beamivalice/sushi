@@ -2358,7 +2358,7 @@ fn indexQueryRows(o: *Ops, q_rows: Arr, g: IndexerGeometry, p0: c_int) !Arr {
     const q = try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 });
     if (hy4_rope.applies(o.s, q, g.rope))
         return o.own(try hy4_rope.mapped(o.s, q, g.rope, g.theta, p0, 1, .float32, true, g.rotary));
-    return o.contiguous(try o.transpose(try rope(o, q, g.rope, g.theta, p0), &.{ 1, 0, 2 }));
+    return o.contiguous(try o.transpose(try ropeScaledAs(o, q, g.rope, g.theta, p0, 1, .float32, g.rotary), &.{ 1, 0, 2 }));
 }
 
 /// `recallAt`'s scores on a GPU stream over pre-projected `q_rows` [T, H·d] f32 and `hw` [T, H] f32.

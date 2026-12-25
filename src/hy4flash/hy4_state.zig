@@ -26,7 +26,7 @@ pub const Ctx = struct {
         if (self.request) |r| {
             // A slot rebinds the same immutable table on each ForwardCtx refresh.
             if (r.mrope_ctx) |prev| {
-                if (pos == null or prev.pos.ptr != pos.?.ptr or prev.pos.len != pos.?.len or prev.total != total) r.clearMrope();
+                if (pos == null or prev.pos.ptr != pos.?.ptr or prev.pos.len != pos.?.len or prev.total != total or prev.delta != delta) r.clearMrope();
             }
             r.mrope_ctx = next;
         } else self.unbound_mrope = next;

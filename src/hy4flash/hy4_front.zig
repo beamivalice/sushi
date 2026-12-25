@@ -213,3 +213,71 @@ test "hy4 front into sym_i8_gs16: matches run + hy4_latent.packSymI8 byte for by
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f16, ref_q.scales)), std.mem.sliceAsBytes(try api.data(f16, s_dst)));
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, ref.k_pe)), std.mem.sliceAsBytes(try api.data(u16, k_dst)));
 }
+
+test "hy4 front M-RoPE: run, runInto BF16, and runInto sym_i8_gs16 match hy4_rope.mapped across image and post-table rows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+
+    const hy4_rope = @import("hy4_rope.zig");
+    const rows: c_int = 4;
+    const lat: c_int = 512;
+    const rope: c_int = 64;
+    const groups: c_int = @divExact(lat, 16);
+    var rng = std.Random.DefaultPrng.init(4242);
+    const ckv_h = try testing.allocator.alloc(f32, @intCast(rows * (lat + rope)));
+    defer testing.allocator.free(ckv_h);
+    for (ckv_h) |*v| v.* = @floatCast(rng.random().floatNorm(f64));
+    const w_h = try testing.allocator.alloc(f32, @intCast(lat));
+    defer testing.allocator.free(w_h);
+    for (w_h) |*v| v.* = @floatCast(0.5 + rng.random().float(f64));
+
+    const coords = [3][8]i32{
+        .{ 0, 1, 1, 1, 1, 1, 1, 4 },
+        .{ 0, 1, 1, 1, 2, 2, 2, 4 },
+        .{ 0, 1, 2, 3, 1, 2, 3, 4 },
+    };
+    const rotary: Rotary = .{ .table = try o.own(try api.newData(&coords, &.{ 3, 8 }, .int32)), .delta = -3 };
+    const pos0: c_int = 6; // spans prompt indices 6, 7 and post-table decode indices 8, 9 (shifted by -3)
+
+    const ckv = try o.own(try api.newData(ckv_h.ptr, &.{ rows, lat + rope }, .float32));
+    const w = try o.own(try api.newData(w_h.ptr, &.{lat}, .float32));
+    const k_in = try o.reshape(try o.slice(ckv, 1, lat, lat + rope), &.{ 1, rows, rope });
+    const want_pe = try o.reshape(try o.own(try hy4_rope.mapped(es, k_in, rope, 1e4, pos0, 1, .bfloat16, false, rotary)), &.{ rows, rope });
+    try api.eval(want_pe);
+    const want_pe_bytes = std.mem.sliceAsBytes(try api.data(u16, want_pe));
+
+    const got_run = try run(es, ckv, w, lat, rope, 1e4, 1e-5, pos0, .bfloat16, rotary);
+    defer api.free(got_run.c);
+    defer api.free(got_run.k_pe);
+    try api.eval(got_run.c);
+    try api.eval(got_run.k_pe);
+    try testing.expectEqualSlices(u8, want_pe_bytes, std.mem.sliceAsBytes(try api.data(u16, got_run.k_pe)));
+
+    const c_bf = (try tensor_pages.ringBuffer(&.{ rows, lat }, .bfloat16, es)).array;
+    defer api.free(c_bf);
+    const k_bf = (try tensor_pages.ringBuffer(&.{ rows, rope }, .bfloat16, es)).array;
+    defer api.free(k_bf);
+    try runInto(es, ckv, w, lat, rope, 1e4, 1e-5, pos0, .{ .c_dst = c_bf, .k_dst = k_bf, .start_row = 0, .ring_len = 0 }, rotary);
+    try api.eval(c_bf);
+    try api.eval(k_bf);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, got_run.c)), std.mem.sliceAsBytes(try api.data(u16, c_bf)));
+    try testing.expectEqualSlices(u8, want_pe_bytes, std.mem.sliceAsBytes(try api.data(u16, k_bf)));
+
+    const c_u8 = (try tensor_pages.ringBuffer(&.{ rows, lat }, .uint8, es)).array;
+    defer api.free(c_u8);
+    const s_f16 = (try tensor_pages.ringBuffer(&.{ rows, groups }, .float16, es)).array;
+    defer api.free(s_f16);
+    const k_kv8 = (try tensor_pages.ringBuffer(&.{ rows, rope }, .bfloat16, es)).array;
+    defer api.free(k_kv8);
+    try runInto(es, ckv, w, lat, rope, 1e4, 1e-5, pos0, .{ .c_dst = c_u8, .s_dst = s_f16, .k_dst = k_kv8, .start_row = 0, .ring_len = rows }, rotary);
+    try api.eval(k_kv8);
+    // `start_row = 0, ring_len = rows`: dst_row == (0 + gid) % rows == gid.
+    try testing.expectEqualSlices(u8, want_pe_bytes, std.mem.sliceAsBytes(try api.data(u16, k_kv8)));
+}

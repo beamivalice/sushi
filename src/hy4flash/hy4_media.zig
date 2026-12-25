@@ -113,7 +113,7 @@ pub fn imageRows(merge: u32, grid_h: u32, grid_w: u32) usize {
 pub fn mropePositions(allocator: std.mem.Allocator, prompt_ids: []const u32, images: []const chat.ImageData, _: []const chat.VideoData, config: *const model.ModelConfig) !arch_media.Mrope {
     if (images.len == 0) return .{};
     const merge = config.qv_merge;
-    if (merge == 0) return error.MalformedVisionSequence;
+    if (merge == 0 or config.vision_start_token_id == config.image_token_id) return error.MalformedVisionSequence;
     const grids = try allocator.alloc(mrope.ImageGrid, images.len);
     defer allocator.free(grids);
     var cursor: usize = 0;
@@ -131,7 +131,9 @@ pub fn mropePositions(allocator: std.mem.Allocator, prompt_ids: []const u32, ima
         grid.* = .{ .t = 1, .h = im.grid_h / merge, .w = im.grid_w / merge + 1 };
     }
     if (std.mem.indexOfScalar(u32, prompt_ids[cursor..], config.image_token_id) != null) return error.MalformedVisionSequence;
-    var ri = try mrope.getRopeIndex(allocator, prompt_ids, grids, &.{}, config.image_token_id, config.video_token_id, config.vision_start_token_id, 1);
+    // Video grids are not populated here; pass an unreachable sentinel so a literal
+    // `[vision_start, video_token_id]` (or default `video_token_id == 0`) never fails with MissingVideoGrid.
+    var ri = try mrope.getRopeIndex(allocator, prompt_ids, grids, &.{}, config.image_token_id, std.math.maxInt(u32), config.vision_start_token_id, 1);
     defer ri.deinit();
     const total = prompt_ids.len;
     const flat = try allocator.alloc(i32, 3 * total);
@@ -205,4 +207,16 @@ test "Hy4 M-RoPE: text alone needs no table and a truncated image cannot overrun
     try std.testing.expect(text.pos == null);
     const image = chat.ImageData{ .pixels = "", .width = 32, .height = 32, .grid_h = 2, .grid_w = 2 };
     try @import("../test_expect.zig").expectError(error.MalformedVisionSequence, mropePositions(a, &.{ 7, 9 }, &.{image}, &.{}, &config));
+    // A literal `[vision_start, 0]` in surrounding text must not trip video_token_id (default 0).
+    const ids_with_zero = [_]u32{ 7, 0, 7, 9, 9, 8 };
+    const with_zero = try mropePositions(a, &ids_with_zero, &.{image}, &.{}, &config);
+    const zpos = with_zero.pos orelse return error.MissingPositions;
+    defer a.free(zpos);
+    try std.testing.expectEqual(ids_with_zero.len, with_zero.total);
+    try std.testing.expectEqual(@as(i32, 0), with_zero.delta);
+    try std.testing.expectEqualSlices(i32, &.{
+        0, 1, 2, 3, 3, 5,
+        0, 1, 2, 3, 3, 5,
+        0, 1, 2, 3, 4, 5,
+    }, zpos);
 }
