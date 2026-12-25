@@ -255,12 +255,24 @@ fn chatTemplateKwargEffort(root: std.json.ObjectMap) ?std.json.Value {
 }
 
 /// The effort word a `/v1/chat/completions` body named: top-level `reasoning_effort`,
-/// else vLLM's `chat_template_kwargs.reasoning_effort`; null when absent or not a string.
+/// else `reasoning.effort` (unless `reasoning.enabled` is false), else vLLM's
+/// `chat_template_kwargs.reasoning_effort`; null when absent or not a string.
 pub fn chatReasoningEffortWord(root: std.json.ObjectMap) ?[]const u8 {
     if (root.get("reasoning_effort")) |v| switch (v) {
         .string => |s| return s,
         .null => {},
         else => return null,
+    };
+    if (root.get("reasoning")) |r| if (r == .object) {
+        if (r.object.get("enabled")) |en| switch (en) {
+            .bool => |b| if (!b) return null,
+            else => {},
+        };
+        if (r.object.get("effort")) |v| switch (v) {
+            .string => |s| return s,
+            .null => {},
+            else => return null,
+        };
     };
     if (chatTemplateKwargEffort(root)) |v| if (v == .string) return v.string;
     return null;
@@ -292,7 +304,7 @@ pub fn reasoningEffortFromWord(word: []const u8, template_consumes_effort: bool,
         const budget = if (template_consumes_effort and !cap_is_lever) -1 else arm.budget orelse -1;
         return .{ .enable = true, .budget = budget, .effort = @tagName(arm.effort), .rerouted_from = from, .sends = effort_mod.templateValue(arm) };
     }
-    if (std.mem.eql(u8, word, "none")) return .{ .enable = false, .budget = -1, .effort = word, .sends = word };
+    if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "off")) return .{ .enable = false, .budget = -1, .effort = word, .sends = word };
     // Where the TEMPLATE reads the effort word, the word is the behavioral
     // lever and a budget derived from the same string is pure display
     // truncation on top of it (`chat.templateConsumesEffort`).
@@ -445,6 +457,10 @@ pub fn nonWordEffort(root: std.json.ObjectMap, spelling: EffortSpelling) ?std.js
             .string, .null => {},
             else => return v,
         };
+        if (root.get("reasoning")) |r| if (r == .object) if (r.object.get("effort")) |v| switch (v) {
+            .string, .null => {},
+            else => return v,
+        };
         if (chatTemplateKwargEffort(root)) |v| switch (v) {
             .string, .null => {},
             else => return v,
@@ -586,7 +602,8 @@ pub fn anthropicThinking(req: request_fields.Checked(.messages), effort_cfg: ?Re
 /// `reasoning` or one that turns thinking on.
 pub fn responsesEffortWord(root: std.json.ObjectMap, parsed: responses_mod.ReasoningConfig, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) ?[]const u8 {
     if (parsed.effort) |w| return w;
-    if (root.get("reasoning") == null or parsed.enable) return model_mod.defaultEffortWordIn(config, snap);
+    const has_reasoning = if (root.get("reasoning")) |r| r != .null else false;
+    if (!has_reasoning or parsed.enable) return model_mod.defaultEffortWordIn(config, snap);
     return null;
 }
 
@@ -595,12 +612,16 @@ pub fn responsesEffortWord(root: std.json.ObjectMap, parsed: responses_mod.Reaso
 pub fn responsesThinking(req: request_fields.Checked(.responses), reasoning_enable: bool, word_cfg: ?ReasoningEffort, named: bool, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
     const tr = ThinkRequest.fromResponses(req);
     const effort_budget = if (word_cfg) |c| c.budget else model_mod.defaultThinkBudgetIn(config, snap);
+    const from_reasoning = if (req.reasoningEnabled()) |en|
+        (if (named and word_cfg != null) en and word_cfg.?.enable else en)
+    else
+        (if (word_cfg) |c| c.enable else reasoning_enable);
     var t: Thinking = .{
-        .enable = responsesEnableThinking(req, if (word_cfg) |c| c.enable else reasoning_enable, config.defaultEnableThinkingIn(snap)),
+        .enable = responsesEnableThinking(req, from_reasoning, config.defaultEnableThinkingIn(snap)),
         .budget = requestThinkBudget(tr, effort_budget),
         .template = if (word_cfg) |c| c.sends else null,
     };
-    holdOffDefault(&t, config, snap, named, namesThinkBudget(tr), tr.enable_thinking == false);
+    holdOffDefault(&t, config, snap, named, namesThinkBudget(tr), tr.enable_thinking == false or req.reasoningEnabled() == false);
     return t;
 }
 
@@ -1896,4 +1917,168 @@ test "samplingMinP applies model gen_min_p default and honors explicit 0 overrid
     try testing.expectEqual(@as(f32, 0.1), samplingMinP(&cfg, 0.1));
     var plain = model_mod.ModelConfig{};
     try testing.expectEqual(@as(f32, 0.0), samplingMinP(&plain, null));
+}
+
+test "issue #1502: chat and responses resolve thinking and reasoning fields consistently" {
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "mistral5" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    defer effort_mod.publish(.qwen4_exp, .{});
+    defer effort_mod.publish(.deepseek_v41, .{});
+    effort_mod.shared().think_effort_flag = null;
+
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    const dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    const m5 = model_mod.ModelConfig{ .model_type = "mistral5" };
+    const plain_off = model_mod.ModelConfig{ .model_type = "not_a_served_arch", .gen_enable_thinking = false };
+    const plain_on = model_mod.ModelConfig{ .model_type = "not_a_served_arch", .gen_enable_thinking = true };
+
+    // 1. All thinking-enable spellings keep the model's default effort and enable on thinking-off models.
+    const enable_bodies = [_][]const u8{
+        "{\"thinking\":true}",
+        "{\"thinking\":\"enabled\"}",
+        "{\"thinking\":\"adaptive\"}",
+        "{\"thinking\":{\"type\":\"enabled\"}}",
+        "{\"thinking\":{\"type\":\"adaptive\"}}",
+        "{\"thinking\":{\"enabled\":true}}",
+        "{\"reasoning\":{\"enabled\":true}}",
+    };
+    for ([_]OffSurface{ .chat, .responses }) |surface| {
+        for (enable_bodies) |body| {
+            const q = try surfaceThinking(a, surface, &qwen, body);
+            try testing.expect(q.enable);
+            try testing.expectEqual(@as(i32, 8192), q.budget);
+            try testing.expectEqualStrings("medium", q.template.?);
+
+            const d = try surfaceThinking(a, surface, &dsv, body);
+            try testing.expect(d.enable);
+            try testing.expectEqual(@as(i32, -1), d.budget);
+            try testing.expectEqualStrings("75", d.template.?);
+
+            const off_m = try surfaceThinking(a, surface, &plain_off, body);
+            try testing.expect(off_m.enable);
+        }
+    }
+
+    // 2. All thinking-disable spellings turn thinking off on thinking-on models, and trip Mistral 5's 400 refusal.
+    const disable_bodies = [_][]const u8{
+        "{\"thinking\":false}",
+        "{\"thinking\":\"disabled\"}",
+        "{\"thinking\":{\"type\":\"disabled\"}}",
+        "{\"thinking\":{\"enabled\":false}}",
+        "{\"reasoning\":{\"enabled\":false}}",
+        "{\"reasoning\":{\"enabled\":false,\"effort\":\"high\"}}",
+        "{\"reasoning\":{\"effort\":\"off\"}}",
+        "{\"reasoning\":{\"effort\":\"none\"}}",
+        "{\"reasoning\":{\"enabled\":true,\"effort\":\"off\"}}",
+        "{\"reasoning\":{\"enabled\":true,\"effort\":\"none\"}}",
+    };
+    const snap = effort_mod.snapshot();
+    for ([_]OffSurface{ .chat, .responses }) |surface| {
+        for (disable_bodies) |body| {
+            try testing.expect(!(try surfaceThinking(a, surface, &qwen, body)).enable);
+            try testing.expect(!(try surfaceThinking(a, surface, &dsv, body)).enable);
+            try testing.expect(!(try surfaceThinking(a, surface, &plain_on, body)).enable);
+            // Mistral 5 refuses all disable spellings (either EffortRefused for effort:off/none or thinkingOffRefused).
+            const m5_res = surfaceThinking(a, surface, &m5, body);
+            if (m5_res) |t| {
+                try testing.expect(thinkingOffRefused(&m5, &snap, t.enable));
+            } else |err| {
+                try testing.expectEqual(error.EffortRefused, err);
+            }
+        }
+    }
+
+    // 3. `reasoning.effort` on /v1/chat/completions resolves identically to top-level `reasoning_effort`.
+    {
+        const q_low = try surfaceThinking(a, .chat, &qwen, "{\"reasoning\":{\"effort\":\"low\"}}");
+        try testing.expect(q_low.enable);
+        try testing.expectEqual(@as(i32, 2048), q_low.budget);
+        try testing.expectEqualStrings("low", q_low.template.?);
+
+        // Qwen folds `high` -> `xhigh` with rerouted_from notice.
+        const q_arms = effort_mod.servedArms("qwen4_exp").?;
+        const p_high = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning\":{\"effort\":\"high\"}}", .{});
+        const got_high = (try parseReasoningEffort(p_high.value.object, false, q_arms.slice())).?;
+        try testing.expect(got_high.enable);
+        try testing.expectEqualStrings("xhigh", got_high.effort.?);
+        try testing.expectEqualStrings("high", got_high.rerouted_from.?);
+
+        // Unknown effort word in `reasoning.effort` is refused on served arch.
+        const p_bad = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning\":{\"effort\":\"ultra\"}}", .{});
+        try expectError(error.EffortRefused, parseReasoningEffort(p_bad.value.object, false, q_arms.slice()));
+
+        // Non-word `reasoning.effort` is caught by `nonWordEffort` on chat.
+        const p_num = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning\":{\"effort\":40}}", .{});
+        try testing.expect(nonWordEffort(p_num.value.object, .chat) != null);
+        const p_dis_num = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning\":{\"enabled\":false,\"effort\":40}}", .{});
+        try testing.expect(nonWordEffort(p_dis_num.value.object, .chat) != null);
+
+        // DeepSeek scale effort via `reasoning.effort`.
+        const ds_max = try surfaceThinking(a, .chat, &dsv, "{\"reasoning\":{\"effort\":\"max\"}}");
+        try testing.expect(ds_max.enable);
+        try testing.expectEqualStrings("100", ds_max.template.?);
+    }
+
+    // 4. Precedence: reasoning_effort > reasoning.effort > chat_template_kwargs.reasoning_effort;
+    //    reasoning_budget_tokens > thinking.budget_tokens > effort cap; null falls back cleanly.
+    {
+        const p1 = try surfaceThinking(a, .chat, &qwen, "{\"reasoning_effort\":\"low\",\"reasoning\":{\"effort\":\"xhigh\"}}");
+        try testing.expectEqualStrings("low", p1.template.?);
+        try testing.expectEqual(@as(i32, 2048), p1.budget);
+
+        const p2 = try surfaceThinking(a, .chat, &qwen, "{\"reasoning_effort\":null,\"reasoning\":{\"effort\":\"xhigh\"}}");
+        try testing.expectEqualStrings("xhigh", p2.template.?);
+        try testing.expectEqual(@as(i32, -1), p2.budget);
+
+        const p3 = try surfaceThinking(a, .chat, &qwen, "{\"reasoning\":{\"effort\":\"low\"},\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
+        try testing.expectEqualStrings("low", p3.template.?);
+
+        const p4 = try surfaceThinking(a, .chat, &qwen, "{\"reasoning\":{\"enabled\":false},\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
+        try testing.expect(!p4.enable);
+
+        const p5 = try surfaceThinking(a, .chat, &qwen, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512}}");
+        try testing.expect(p5.enable);
+        try testing.expectEqual(@as(i32, 512), p5.budget);
+
+        const p6 = try surfaceThinking(a, .chat, &qwen, "{\"reasoning_budget_tokens\":256,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512}}");
+        try testing.expect(p6.enable);
+        try testing.expectEqual(@as(i32, 256), p6.budget);
+
+        // Responses: `reasoning` object decides alone over `thinking`; `reasoning: null` falls back to `thinking`.
+        const r1 = try surfaceThinking(a, .responses, &qwen, "{\"reasoning\":{\"effort\":\"none\"},\"thinking\":true}");
+        try testing.expect(!r1.enable);
+        const r2 = try surfaceThinking(a, .responses, &qwen, "{\"reasoning\":{\"effort\":\"low\"},\"thinking\":false}");
+        try testing.expect(r2.enable);
+        try testing.expectEqualStrings("low", r2.template.?);
+        const r3 = try surfaceThinking(a, .responses, &qwen, "{\"reasoning\":null,\"thinking\":false}");
+        try testing.expect(!r3.enable);
+        const r4 = try surfaceThinking(a, .responses, &qwen, "{\"reasoning\":null}");
+        try testing.expect(r4.enable);
+        try testing.expectEqualStrings("medium", r4.template.?);
+    }
+
+    // 5. Under `--think off`: Qwen holds off bare switches and respects explicit budgets/efforts; DeepSeek enables explicit switches.
+    effort_mod.shared().think_effort_flag = .off;
+    for ([_]OffSurface{ .chat, .responses }) |surface| {
+        try testing.expect(!(try surfaceThinking(a, surface, &qwen, "{\"thinking\":true}")).enable);
+        try testing.expect(!(try surfaceThinking(a, surface, &qwen, "{\"reasoning\":{\"enabled\":true}}")).enable);
+        try testing.expect(!(try surfaceThinking(a, surface, &qwen, "{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":512}}")).enable);
+        try testing.expect(!(try surfaceThinking(a, surface, &qwen, "{\"reasoning\":{\"enabled\":false},\"reasoning_budget_tokens\":512}")).enable);
+
+        const q_bud = try surfaceThinking(a, surface, &qwen, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512}}");
+        try testing.expect(q_bud.enable);
+        try testing.expectEqual(@as(i32, 512), q_bud.budget);
+
+        const q_eff = try surfaceThinking(a, surface, &qwen, "{\"reasoning\":{\"effort\":\"low\"}}");
+        try testing.expect(q_eff.enable);
+        try testing.expectEqual(@as(i32, 2048), q_eff.budget);
+
+        try testing.expect((try surfaceThinking(a, surface, &dsv, "{\"thinking\":true}")).enable);
+        try testing.expect((try surfaceThinking(a, surface, &dsv, "{\"reasoning\":{\"enabled\":true}}")).enable);
+        try testing.expect(!(try surfaceThinking(a, surface, &dsv, "{\"reasoning\":{\"enabled\":false}}")).enable);
+    }
 }

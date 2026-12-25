@@ -2310,7 +2310,9 @@ test "server: request fields: chat and completions refuse a field of the wrong s
         const cases = [_]FieldCase{
             .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"top_k\":2.5," ++ msg ++ "}", .field = "top_k" },
             .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"top_k\":2.5,\"prompt\":\"hi\"}", .field = "top_k" },
-            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":5}," ++ msg ++ "}", .field = "thinking" },
+            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"thinking\":{\"type\":\"bogus\"}," ++ msg ++ "}", .field = "thinking.type" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"thinking\":true,\"prompt\":\"hi\"}", .field = "thinking" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"reasoning\":{\"effort\":\"low\"},\"prompt\":\"hi\"}", .field = "reasoning" },
             .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"stop_sequences\":[\"a\"]," ++ msg ++ "}", .field = "stop_sequences" },
             .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"enable_thinking\":false,\"prompt\":\"hi\"}", .field = "enable_thinking" },
             .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"tools\":[],\"prompt\":\"hi\"}", .field = "tools" },

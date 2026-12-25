@@ -138,8 +138,8 @@ pub const rows = [_]Row{
     .{ .key = "reasoning_effort", .kind = .{ .shaped = anyShape }, .on = &.{.chat} },
     .{ .key = "chat_template_kwargs", .kind = .{ .shaped = templateKwargsFault }, .on = &chat_messages_responses },
     .{ .key = "continue_final_message", .kind = .flag, .on = &.{.chat} },
-    .{ .key = "thinking", .kind = .{ .shaped = thinkingFault }, .on = &.{.messages} },
-    .{ .key = "reasoning", .kind = .{ .shaped = reasoningFault }, .on = &.{.responses} },
+    .{ .key = "thinking", .kind = .{ .shaped = thinkingFault }, .on = &chat_messages_responses },
+    .{ .key = "reasoning", .kind = .{ .shaped = reasoningFault }, .on = &chat_responses },
     .{ .key = "output_config", .kind = .{ .shaped = outputConfigFault }, .on = &.{.messages} },
     .{ .key = "tools", .kind = .{ .shaped = toolsShape }, .on = &chat_messages_responses },
     .{ .key = "tool_choice", .kind = .{ .shaped = toolChoiceFault }, .on = &chat_messages_responses },
@@ -404,6 +404,7 @@ pub fn Checked(comptime surface: Surface) type {
 
         /// Anthropic's `thinking` object; null when absent or null.
         pub fn thinking(self: Self) ?AnthropicThinking {
+            comptime if (surface != .messages) @compileError("request_fields: Anthropic thinking() is /v1/messages only");
             comptime _ = rowFor(surface, "thinking");
             const v = self.root.get("thinking") orelse return null;
             if (v == .null) return null;
@@ -418,6 +419,59 @@ pub fn Checked(comptime surface: Surface) type {
             return .{ .kind = kind, .budget_tokens = budget };
         }
 
+        /// Chat/Responses `thinking` control (`true`/`false`, `"enabled"`/`"disabled"`/`"adaptive"`,
+        /// or `{type?, enabled?, budget_tokens?}`); null when absent or null.
+        pub fn thinkingControl(self: Self) ?ThinkingControl {
+            comptime if (surface != .chat and surface != .responses) @compileError("request_fields: thinkingControl() is chat/responses only");
+            comptime _ = rowFor(surface, "thinking");
+            const v = self.root.get("thinking") orelse return null;
+            return switch (v) {
+                .null => null,
+                .bool => |b| .{ .enable = b },
+                .string => |s| .{ .enable = !std.mem.eql(u8, s, "disabled") },
+                .object => |obj| blk: {
+                    const enable: bool = if (obj.get("type")) |t| switch (t) {
+                        .string => |s| !std.mem.eql(u8, s, "disabled"),
+                        .null => switch (obj.get("enabled") orelse unreachable) {
+                            .bool => |b| b,
+                            else => unreachable,
+                        },
+                        else => unreachable,
+                    } else switch (obj.get("enabled") orelse unreachable) {
+                        .bool => |b| b,
+                        else => unreachable,
+                    };
+                    const budget: ?i32 = if (obj.get("budget_tokens")) |b| switch (b) {
+                        .null => null,
+                        else => @intCast(wholeNumber(b) orelse unreachable),
+                    } else null;
+                    break :blk .{ .enable = enable, .budget_tokens = budget };
+                },
+                else => unreachable,
+            };
+        }
+
+        /// `reasoning.enabled` bool on Chat and Responses; null when absent or null.
+        pub fn reasoningEnabled(self: Self) ?bool {
+            comptime _ = rowFor(surface, "reasoning");
+            const r = self.root.get("reasoning") orelse return null;
+            if (r == .null) return null;
+            if (r != .object) unreachable;
+            const en = r.object.get("enabled") orelse return null;
+            return switch (en) {
+                .null => null,
+                .bool => |b| b,
+                else => unreachable,
+            };
+        }
+
+        fn reasoningHasEffort(self: Self) bool {
+            const r = self.root.get("reasoning") orelse return false;
+            if (r != .object) return false;
+            const e = r.object.get("effort") orelse return false;
+            return e != .null;
+        }
+
         /// Responses' `truncation` (auto or disabled, the default).
         pub fn truncation(self: Self) []const u8 {
             comptime _ = rowFor(surface, "truncation");
@@ -429,15 +483,29 @@ pub fn Checked(comptime surface: Surface) type {
             };
         }
 
-        /// The thinking switch the client set: top-level `enable_thinking`, else the vLLM `chat_template_kwargs` one.
+        /// The thinking switch the client set: top-level `enable_thinking`, else `thinking`,
+        /// else (on Chat) `reasoning.enabled` when false or when `reasoning.effort` is unset,
+        /// else the vLLM `chat_template_kwargs` one.
         pub fn enableThinking(self: Self) ?bool {
-            return self.flag("enable_thinking") orelse self.templateKwarg("enable_thinking");
+            if (self.flag("enable_thinking")) |b| return b;
+            if (comptime surface == .chat or surface == .responses) {
+                if (self.thinkingControl()) |tc| return tc.enable;
+            }
+            if (comptime surface == .chat) {
+                if (self.reasoningEnabled()) |en| {
+                    if (!en or !self.reasoningHasEffort()) return en;
+                }
+            }
+            return self.templateKwarg("enable_thinking");
         }
 
-        /// A `reasoning_budget_tokens` the client set; null when absent.
+        /// A `reasoning_budget_tokens` (else `thinking.budget_tokens`) the client set; null when absent.
         pub fn reasoningBudget(self: Self) ?i32 {
-            const n = self.whole("reasoning_budget_tokens") orelse return null;
-            return @intCast(n);
+            if (self.whole("reasoning_budget_tokens")) |n| return @intCast(n);
+            if (comptime surface == .chat or surface == .responses) {
+                if (self.thinkingControl()) |tc| if (tc.budget_tokens) |b| return b;
+            }
+            return null;
         }
     };
 }
@@ -461,6 +529,7 @@ fn wholeValue(v: std.json.Value) ?i64 {
 
 pub const ThinkingKind = enum { enabled, disabled, adaptive };
 pub const AnthropicThinking = struct { kind: ThinkingKind, budget_tokens: ?i32 };
+pub const ThinkingControl = struct { enable: bool, budget_tokens: ?i32 = null };
 
 pub fn CheckResult(comptime surface: Surface) type {
     return union(enum) { fault: []const u8, ok: Checked(surface) };
@@ -507,23 +576,62 @@ fn templateKwargsFault(buf: []u8, s: Surface, v: std.json.Value) ?[]const u8 {
     return null;
 }
 
-/// Anthropic's `thinking`: `{type: enabled | disabled | adaptive, budget_tokens}`.
-fn thinkingFault(_: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
-    if (v != .object) return "'thinking' must be an object typed enabled, disabled or adaptive";
-    const t = v.object.get("type") orelse return "'thinking.type' is required: enabled, disabled or adaptive";
-    const ok = t == .string and (std.mem.eql(u8, t.string, "enabled") or std.mem.eql(u8, t.string, "disabled") or std.mem.eql(u8, t.string, "adaptive"));
-    if (!ok) return "'thinking.type' must be enabled, disabled or adaptive";
-    if (v.object.get("budget_tokens")) |b| if (b != .null) {
-        const i = request_parse.exactInt(b) orelse return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
-        if (i < std.math.minInt(i32) or i > std.math.maxInt(i32)) return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
-    };
-    return null;
+fn isThinkingKindWord(s: []const u8) bool {
+    return std.mem.eql(u8, s, "enabled") or std.mem.eql(u8, s, "disabled") or std.mem.eql(u8, s, "adaptive");
 }
 
-/// Responses' `reasoning`: an object whose `effort` is a word (`request_policy.nonWordEffort` names a non-word) and
-/// whose `summary` is one of the three the envelope echoes.
+/// `thinking`:
+/// - `/v1/messages`: strictly Anthropic's `{type: enabled | disabled | adaptive, budget_tokens}`.
+/// - `/v1/chat/completions` & `/v1/responses`: bool, `"enabled"|"disabled"|"adaptive"`, or an object
+///   setting `type` (`enabled|disabled|adaptive`) and/or `enabled` (bool), with optional `budget_tokens`.
+fn thinkingFault(_: []u8, s: Surface, v: std.json.Value) ?[]const u8 {
+    if (s == .messages) {
+        if (v != .object) return "'thinking' must be an object typed enabled, disabled or adaptive";
+        const t = v.object.get("type") orelse return "'thinking.type' is required: enabled, disabled or adaptive";
+        if (t != .string or !isThinkingKindWord(t.string)) return "'thinking.type' must be enabled, disabled or adaptive";
+        if (v.object.get("budget_tokens")) |b| if (b != .null) {
+            const i = request_parse.exactInt(b) orelse return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
+            if (i < std.math.minInt(i32) or i > std.math.maxInt(i32)) return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
+        };
+        return null;
+    }
+    return switch (v) {
+        .bool => null,
+        .string => |str| if (isThinkingKindWord(str)) null else "'thinking' must be true, false, \"enabled\", \"disabled\", \"adaptive\", or an object with 'type' or 'enabled'",
+        .object => |obj| blk: {
+            var from_type: ?bool = null;
+            if (obj.get("type")) |t| if (t != .null) {
+                if (t != .string or !isThinkingKindWord(t.string)) break :blk "'thinking.type' must be enabled, disabled or adaptive";
+                from_type = !std.mem.eql(u8, t.string, "disabled");
+            };
+            var from_enabled: ?bool = null;
+            if (obj.get("enabled")) |e| if (e != .null) {
+                if (e != .bool) break :blk "'thinking.enabled' must be true or false";
+                from_enabled = e.bool;
+            };
+            if (from_type == null and from_enabled == null) {
+                break :blk "'thinking' object must set 'type' (enabled, disabled or adaptive) or 'enabled' (true or false)";
+            }
+            if (from_type != null and from_enabled != null and from_type.? != from_enabled.?) {
+                break :blk "'thinking.type' and 'thinking.enabled' must agree";
+            }
+            if (obj.get("budget_tokens")) |b| if (b != .null) {
+                const i = wholeNumber(b) orelse break :blk "'thinking.budget_tokens' must be a whole number from -1 to 2147483647";
+                if (i < -1 or i > std.math.maxInt(i32)) break :blk "'thinking.budget_tokens' must be a whole number from -1 to 2147483647";
+            };
+            break :blk null;
+        },
+        else => "'thinking' must be true, false, \"enabled\", \"disabled\", \"adaptive\", or an object with 'type' or 'enabled'",
+    };
+}
+
+/// Chat/Responses `reasoning`: an object whose `effort` is a word (`request_policy.nonWordEffort` names a non-word),
+/// whose `enabled` is a bool, and whose `summary` is one of the three the envelope echoes.
 fn reasoningFault(_: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
     if (v != .object) return "'reasoning' must be an object";
+    if (v.object.get("enabled")) |en| if (en != .null and en != .bool) {
+        return "'reasoning.enabled' must be true or false";
+    };
     if (v.object.get("summary")) |sv| if (sv != .null) {
         const ok = sv == .string and (std.mem.eql(u8, sv.string, "auto") or std.mem.eql(u8, sv.string, "concise") or std.mem.eql(u8, sv.string, "detailed"));
         if (!ok) return "'reasoning.summary' must be auto, concise or detailed";
@@ -940,7 +1048,9 @@ test "a field a surface does not read is refused by name, never dropped" {
         .{ .surface = .messages, .body = "{\"continue_final_message\":true}", .field = "continue_final_message" },
         .{ .surface = .messages, .body = "{\"stream_options\":{\"include_usage\":true}}", .field = "stream_options" },
         .{ .surface = .messages, .body = "{\"reasoning_effort\":\"low\"}", .field = "reasoning_effort" },
-        .{ .surface = .chat, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":5}}", .field = "thinking" },
+        .{ .surface = .messages, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .field = "reasoning" },
+        .{ .surface = .completions, .body = "{\"thinking\":true}", .field = "thinking" },
+        .{ .surface = .completions, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .field = "reasoning" },
         .{ .surface = .chat, .body = "{\"output_config\":{}}", .field = "output_config" },
         .{ .surface = .chat, .body = "{\"echo\":true}", .field = "echo" },
         .{ .surface = .responses, .body = "{\"stream_options\":{\"include_usage\":true}}", .field = null },
@@ -1633,4 +1743,135 @@ test "parseWholeNumberString validates zero exponents without bounding their mag
         try testing.expectEqual(@as(?i64, 0), wholeNumber(.{ .number_string = s }));
     for ([_][]const u8{ "0e+", "0e1_0" }) |s|
         try testing.expectEqual(@as(?i64, null), wholeNumber(.{ .number_string = s }));
+}
+
+test "issue #1502: chat and responses validate thinking and reasoning shapes while preserving surface isolation" {
+    for ([_]Surface{ .chat, .responses }) |s| {
+        try expectCases(&.{
+            // thinking valid shapes: null, bool, string, object(type|enabled, optional budget_tokens)
+            .{ .surface = s, .body = "{\"thinking\":null}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":true}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":false}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":\"enabled\"}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":\"disabled\"}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":\"adaptive\"}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\"}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"disabled\"}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"adaptive\"}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":-1}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":null}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"enabled\":true}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"enabled\":false}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"enabled\":true,\"budget_tokens\":512}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"enabled\":true}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"adaptive\",\"enabled\":true}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"disabled\",\"enabled\":false}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":null,\"enabled\":true}}", .field = null },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"enabled\":null}}", .field = null },
+            // thinking invalid shapes refused by name
+            .{ .surface = s, .body = "{\"thinking\":1}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":[]}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":\"on\"}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":\"\"}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":{}}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":{\"mode\":\"enabled\"}}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":null,\"enabled\":null}}", .field = "thinking" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"on\"}}", .field = "thinking.type" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":7}}", .field = "thinking.type" },
+            .{ .surface = s, .body = "{\"thinking\":{\"enabled\":\"true\"}}", .field = "thinking.enabled" },
+            .{ .surface = s, .body = "{\"thinking\":{\"enabled\":1}}", .field = "thinking.enabled" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"enabled\":false}}", .field = "thinking.type" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"disabled\",\"enabled\":true}}", .field = "thinking.type" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":-2}}", .field = "thinking.budget_tokens" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":\"many\"}}", .field = "thinking.budget_tokens" },
+            .{ .surface = s, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":99999999999}}", .field = "thinking.budget_tokens" },
+            // reasoning valid shapes
+            .{ .surface = s, .body = "{\"reasoning\":null}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"effort\":\"high\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"effort\":\"medium\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"effort\":\"off\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"effort\":\"none\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"effort\":null}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":true}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":false}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":null}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":true,\"effort\":\"low\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":false,\"effort\":\"high\"}}", .field = null },
+            .{ .surface = s, .body = "{\"reasoning\":{\"summary\":\"concise\"}}", .field = null },
+            // reasoning invalid shapes refused by name
+            .{ .surface = s, .body = "{\"reasoning\":\"high\"}", .field = "reasoning" },
+            .{ .surface = s, .body = "{\"reasoning\":true}", .field = "reasoning" },
+            .{ .surface = s, .body = "{\"reasoning\":5}", .field = "reasoning" },
+            .{ .surface = s, .body = "{\"reasoning\":[]}", .field = "reasoning" },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":\"false\"}}", .field = "reasoning.enabled" },
+            .{ .surface = s, .body = "{\"reasoning\":{\"enabled\":0}}", .field = "reasoning.enabled" },
+            .{ .surface = s, .body = "{\"reasoning\":{\"summary\":\"verbose\"}}", .field = "reasoning.summary" },
+            // other surfaces' unread fields remain refused
+            .{ .surface = s, .body = "{\"output_config\":{}}", .field = "output_config" },
+            .{ .surface = s, .body = "{\"stop_sequences\":[\"a\"]}", .field = "stop_sequences" },
+            .{ .surface = s, .body = "{\"grammar\":\"root ::= x\"}", .field = "grammar" },
+        });
+    }
+
+    // /v1/messages stays strictly Anthropic for `thinking` and still refuses `reasoning`.
+    // /v1/completions still refuses both `thinking` and `reasoning`.
+    try expectCases(&.{
+        .{ .surface = .messages, .body = "{\"thinking\":true}", .field = "thinking" },
+        .{ .surface = .messages, .body = "{\"thinking\":false}", .field = "thinking" },
+        .{ .surface = .messages, .body = "{\"thinking\":\"enabled\"}", .field = "thinking" },
+        .{ .surface = .messages, .body = "{\"thinking\":{\"enabled\":true}}", .field = "thinking.type" },
+        .{ .surface = .messages, .body = "{\"reasoning\":{\"effort\":\"high\"}}", .field = "reasoning" },
+        .{ .surface = .messages, .body = "{\"reasoning\":{\"enabled\":false}}", .field = "reasoning" },
+        .{ .surface = .completions, .body = "{\"thinking\":true}", .field = "thinking" },
+        .{ .surface = .completions, .body = "{\"thinking\":{\"type\":\"enabled\"}}", .field = "thinking" },
+        .{ .surface = .completions, .body = "{\"reasoning\":{\"effort\":\"high\"}}", .field = "reasoning" },
+        .{ .surface = .completions, .body = "{\"reasoning\":{\"enabled\":false}}", .field = "reasoning" },
+    });
+}
+
+test "issue #1502: Checked readers decode thinking and reasoning on chat and responses, including spelled numbers" {
+    var buf: [320]u8 = undefined;
+    const cases = [_]struct { body: []const u8, enable: ?bool, budget: ?i32 }{
+        .{ .body = "{\"thinking\":true}", .enable = true, .budget = null },
+        .{ .body = "{\"thinking\":false}", .enable = false, .budget = null },
+        .{ .body = "{\"thinking\":\"enabled\"}", .enable = true, .budget = null },
+        .{ .body = "{\"thinking\":\"adaptive\"}", .enable = true, .budget = null },
+        .{ .body = "{\"thinking\":\"disabled\"}", .enable = false, .budget = null },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}}", .enable = true, .budget = 1024 },
+        .{ .body = "{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":1024}}", .enable = false, .budget = 1024 },
+        .{ .body = "{\"thinking\":{\"enabled\":true,\"budget_tokens\":256}}", .enable = true, .budget = 256 },
+        .{ .body = "{\"thinking\":{\"enabled\":false}}", .enable = false, .budget = null },
+        .{ .body = "{\"reasoning_budget_tokens\":512,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}}", .enable = true, .budget = 512 },
+        .{ .body = "{\"enable_thinking\":false,\"thinking\":true}", .enable = false, .budget = null },
+        .{ .body = "{\"thinking\":false,\"chat_template_kwargs\":{\"enable_thinking\":true}}", .enable = false, .budget = null },
+        .{ .body = "{\"thinking\":null}", .enable = null, .budget = null },
+    };
+    inline for (.{ Surface.chat, Surface.responses }) |s| {
+        for (cases) |c| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{ .parse_numbers = false });
+            defer parsed.deinit();
+            const req = check(s, &buf, parsed.value.object).ok;
+            try testing.expectEqual(c.enable, req.enableThinking());
+            try testing.expectEqual(c.budget, req.reasoningBudget());
+        }
+    }
+
+    // Chat reasoning.enabled reader & precedence
+    for ([_]struct { body: []const u8, en_field: ?bool, eff_enable: ?bool }{
+        .{ .body = "{\"reasoning\":{\"enabled\":true}}", .en_field = true, .eff_enable = true },
+        .{ .body = "{\"reasoning\":{\"enabled\":false}}", .en_field = false, .eff_enable = false },
+        .{ .body = "{\"reasoning\":{\"enabled\":false,\"effort\":\"high\"}}", .en_field = false, .eff_enable = false },
+        .{ .body = "{\"reasoning\":{\"enabled\":true,\"effort\":\"low\"}}", .en_field = true, .eff_enable = null },
+        .{ .body = "{\"reasoning\":{\"effort\":\"low\"}}", .en_field = null, .eff_enable = null },
+        .{ .body = "{\"reasoning\":null}", .en_field = null, .eff_enable = null },
+    }) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        const req = check(.chat, &buf, parsed.value.object).ok;
+        try testing.expectEqual(c.en_field, req.reasoningEnabled());
+        try testing.expectEqual(c.eff_enable, req.enableThinking());
+    }
 }

@@ -106,7 +106,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
 
 ## Reasoning effort and budgets
 
-- **Vocabulary**: `off`, `on`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (`none` = `off`). Request thinking opt-ins: `reasoning_effort` (Chat top-level or `chat_template_kwargs.reasoning_effort`; refused on Messages/Responses in favor of `output_config.effort`/`reasoning.effort`), `enable_thinking` (top-level or `chat_template_kwargs.enable_thinking`), Anthropic `thinking`, Responses `reasoning`, or `reasoning_budget_tokens` / `budget_tokens`. Non-word effort values return 400 (`request_policy.nonWordEffort`).
+- **Vocabulary**: `off`, `on`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (`none` = `off`). Request thinking opt-ins: `reasoning_effort` (Chat top-level, `reasoning.effort`, or `chat_template_kwargs.reasoning_effort`; refused on Messages/Responses in favor of `output_config.effort`/`reasoning.effort`), `enable_thinking` (Chat/Responses top-level or `chat_template_kwargs.enable_thinking`), `thinking` (Anthropic `{type, budget_tokens}` on Messages; `bool`, `"enabled"|"disabled"|"adaptive"`, or `{type?, enabled?, budget_tokens?}` on Chat/Responses), `reasoning` (`{effort?, enabled?, summary?}` on Chat/Responses), or `reasoning_budget_tokens` / `thinking.budget_tokens`. Non-word effort values return 400 (`request_policy.nonWordEffort`).
 - **Built-in effort tables (`src/<arch>/<arch>_chat.zig`, `src/effort.zig`)**:
 
   | Family (`effort:<family>`) | Offered words (built-in) | Default | Template `sends` | Caps / folds / notes |

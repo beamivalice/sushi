@@ -475,7 +475,7 @@ fn resolveResponsesReasoning(
     const tok = lm.tokenizer.?;
     const config = lm.config.?;
     const root = req.root;
-    // Budget precedence as on chat: reasoning_budget_tokens > the effort word's cap.
+    // Budget precedence as on chat: reasoning_budget_tokens > thinking.budget_tokens > the effort word's cap.
     var reasoning_cfg = responses_mod.parseReasoning(root.get("reasoning"));
     const effort_named = reasoning_cfg.effort != null;
     if (request_policy.nonWordEffort(root, .responses)) |v| {
