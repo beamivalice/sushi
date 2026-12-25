@@ -286,7 +286,7 @@ pub fn selectWave(
         try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
         const scores_all = try api.launch1(try mlp.kernel(specs[6]), &inputs, &cfg);
         defer api.free(scores_all);
-        const picks_all = try sparse.topkIndicesWith(s, scores_all, topk, waveBatchLoad(load, use_batch_score, &is_cand, positions, row_counts));
+        const picks_all = try sparse.topkIndicesWith(s, scores_all, topk, waveBatchLoad(load, use_batch_score, is_cand[0..caches.len], positions, row_counts));
         defer api.free(picks_all);
         const view = @import("mistral5_model.zig").rows;
         for (0..caches.len) |i| {
@@ -524,6 +524,11 @@ test "mistral5_index wave batch top-k is solo only when no fallback top-k shares
     const dense_rc = [_]c_int{ 4, 4, 1 };
     try std.testing.expectEqual(TopkLoad.solo, waveBatchLoad(.solo, true, &cand, &dense_pos, &dense_rc));
     try std.testing.expectEqual(TopkLoad.shared, waveBatchLoad(.solo, false, &all_cand, &pos, &rc));
+    // Partial wave (< batch_wave): fixed [batch_wave]bool buffer must be sliced to active count.
+    var full_cand: [batch_wave]bool = @splat(false);
+    full_cand[0] = true;
+    full_cand[1] = true;
+    try std.testing.expectEqual(TopkLoad.solo, waveBatchLoad(.solo, true, full_cand[0..2], pos[0..2], rc[0..2]));
 }
 
 test "mistral5_index joined projections match serial dense, crossing and decode slots" {
