@@ -146,11 +146,11 @@ fn checkDt(dt: api.Dtype) bool {
 /// Fused `mtp_fusion` injection into slots 0, 1, 2 across `[B * Q, D]`.
 /// `f` has shape `[B, D]`; `gate`, `gate1`, `gate2` have shape `[D]`.
 /// Caller owns the returned array.
-pub fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
+pub noinline fn fuse012Launch(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype) !Arr {
     return fuseRows(s, e, f, gate, gate1, gate2, q, out_dt, false);
 }
 
-fn fuseRows(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype, compact: bool) !Arr {
+noinline fn fuseRows(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q: usize, out_dt: api.Dtype, compact: bool) !Arr {
     const sh = api.getShape(e);
     const fsh = api.getShape(f);
     if (sh.len != 2 or fsh.len != 2 or q == 0 or fsh[0] <= 0 or sh[1] <= 0 or fsh[1] != sh[1]) return error.Hy4DflyShape;
@@ -183,7 +183,7 @@ fn fuseRows(s: api.Stream, e: Arr, f: Arr, gate: Arr, gate1: Arr, gate2: Arr, q:
 
 /// Fused `RMSNorm(h, h_norm) || RMSNorm(e, e_norm)` -> `[B, 2 * D]` (hidden FIRST, embed SECOND).
 /// Caller owns the returned array.
-pub fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps: f32, out_dt: api.Dtype) !Arr {
+pub noinline fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(h);
     const esh = api.getShape(e);
     if (sh.len != 2 or esh.len != 2 or sh[0] != esh[0] or sh[1] != esh[1]) return error.Hy4DflyShape;
@@ -217,7 +217,7 @@ pub fn lcPrepLaunch(s: api.Stream, h: Arr, e: Arr, h_norm: Arr, e_norm: Arr, eps
 ///   - `mode == 1`: `out = a * slot_scale[slot]`
 ///   - `mode == 2`: `out = silu(a) * b * slot_scale[slot]`
 /// Caller owns the returned array.
-pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, mode: i32, out_dt: api.Dtype) !Arr {
+pub noinline fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot: usize, mode: i32, out_dt: api.Dtype) !Arr {
     const sh = api.getShape(a);
     var n: usize = 1;
     for (sh) |d| n *= @intCast(d);
@@ -250,7 +250,7 @@ pub fn lcSwigluScaleLaunch(s: api.Stream, a: Arr, b: Arr, slot_scale: Arr, slot:
 
 /// Rank-R vocab correction: `out[b, v] = base[b, v] + dot(out_proj[v, 0..R], lc_low[b, 0..R])`.
 /// Caller owns the returned array.
-pub fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, out_dt: api.Dtype) !Arr {
+pub noinline fn lcAddLogitsLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: Arr, out_dt: api.Dtype) !Arr {
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
     const xsh = api.getShape(lc_low);
@@ -291,7 +291,7 @@ fn draftHeadNax(rows: usize, available: bool) bool {
 /// Two-stage fused rank-R vocab correction + argmax (`[B]` `uint32`), avoiding writing/re-reading
 /// full `[B, V]` corrected logits during greedy drafting. Lowest-index tie breaking.
 /// Caller owns the returned array.
-pub fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: ?Arr, parts_override: ?usize) !Arr {
+pub noinline fn lcAddArgmaxLaunch(s: api.Stream, base: Arr, out_proj: Arr, lc_low: ?Arr, parts_override: ?usize) !Arr {
     const x = lc_low orelse return addArgmaxLaunch(s, base, out_proj);
     const bsh = api.getShape(base);
     const wsh = api.getShape(out_proj);
@@ -351,7 +351,7 @@ fn reduceArgmax(s: api.Stream, stage1: [2]Arr, bs: usize, parts: usize) !Arr {
 }
 
 /// Spread even a single STQ row across the GPU, then reuse the dense correction reducer.
-fn addArgmaxLaunch(s: api.Stream, base: Arr, delta: Arr) !Arr {
+noinline fn addArgmaxLaunch(s: api.Stream, base: Arr, delta: Arr) !Arr {
     const sh = api.getShape(base);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or !std.mem.eql(c_int, sh, api.getShape(delta)) or
         !checkDt(api.dtype(base)) or !checkDt(api.dtype(delta))) return error.Hy4DflyShape;
@@ -378,9 +378,9 @@ fn addArgmaxLaunch(s: api.Stream, base: Arr, delta: Arr) !Arr {
     return reduceArgmax(s, out, bs, parts);
 }
 
-/// Fused `sigmoid(dot(w_conf[0..D], h) + dot(w_conf[D..D+R], lc_low) + b_conf)` -> `[B]` `float32`.
+/// Fused raw confidence logit `dot(w_conf[0..D], h) + dot(w_conf[D..D+R], lc_low) + b_conf` -> `[B]` `float32`.
 /// Caller owns the returned array.
-pub fn confidenceLaunch(s: api.Stream, h: Arr, lc_low: Arr, w_conf: Arr, b_conf: Arr) !Arr {
+pub noinline fn confidenceLaunch(s: api.Stream, h: Arr, lc_low: Arr, w_conf: Arr, b_conf: Arr) !Arr {
     const hsh = api.getShape(h);
     const xsh = api.getShape(lc_low);
     if (hsh.len != 2 or xsh.len != 2 or hsh[0] != xsh[0] or hsh[0] <= 0 or hsh[1] <= 0 or xsh[1] <= 0) return error.Hy4DflyShape;
@@ -451,8 +451,15 @@ pub const Drafter = struct {
     pub fn init(gpa: std.mem.Allocator, m: *Model, w: *model_weights.Weights) !Drafter {
         const c = m.config;
         const d = c.dfly;
-        if (d.layers == 0 or d.n_targets != d.layers) return error.Hy4DflyConfig;
+        if (d.layers == 0 or d.n_targets != d.layers or d.layers > d.targets.len) return error.Hy4DflyConfig;
         if (d.draft == 0 or d.draft > max_probe_slots) return error.Hy4DflyConfig;
+        if (!d.use_mtp_fuse012 or d.mtp_fusion != .fuse012 or
+            !d.enable_confidence_head or !d.confidence_head_with_lc or
+            !d.enable_logit_correction or !d.attn_causal or !d.attn_post_proj_norm or
+            d.enable_hidden_correction or d.enable_ihc or d.has_own_lm_head)
+        {
+            return error.Hy4DflyConfig;
+        }
         defer m.freeDecodeEye();
 
         const layers = try gpa.alloc(Layer, d.layers);
@@ -515,7 +522,10 @@ pub const Drafter = struct {
         const conf_w = try get(w, p ++ "confidence_head.proj.weight", .{});
         const cw_sh = api.getShape(conf_w);
         const cw_last: usize = if (cw_sh.len >= 1) @intCast(cw_sh[cw_sh.len - 1]) else 0;
-        if (cw_last != @as(usize, c.dim) + lc_rank) return error.Hy4DflyConfig;
+        const expect_conf_in: usize = @as(usize, c.dim) + lc_rank;
+        if (cw_last != expect_conf_in or api.size(conf_w) != expect_conf_in) return error.Hy4DflyConfig;
+        const conf_b = try get(w, p ++ "confidence_head.proj.bias", .{});
+        if (api.size(conf_b) < 1) return error.Hy4DflyConfig;
 
         const out: Drafter = .{
             .gpa = gpa,
@@ -535,7 +545,7 @@ pub const Drafter = struct {
             .lc_slot_scale = slot_scale,
             .lc_rank = lc_rank,
             .conf_w = conf_w,
-            .conf_b = try get(w, p ++ "confidence_head.proj.bias", .{}),
+            .conf_b = conf_b,
             .final_norm = try get(w, p ++ "final_norm.weight", .{}),
             .sample_from_anchor = d.sample_from_anchor,
         };
@@ -560,7 +570,7 @@ pub const Drafter = struct {
     }
 
     /// A drafted block: `ids` is `[t_bonus, d_0, ..., d_{n_draft-1}]` (length `verify_width`),
-    /// `conf` is each draft's confidence in `(0, 1)` (length `n_draft`).
+    /// `conf` is each draft's raw confidence logit `f32` (length `n_draft`).
     pub const Draft = struct {
         gpa: std.mem.Allocator,
         ids: []u32,
@@ -602,7 +612,7 @@ pub const Drafter = struct {
     }
 
     /// One block's outputs in `o`: corrected `logits [n_draft, vocab] f32` (when `need_logits`),
-    /// `conf [n_draft] f32` in `(0, 1)`, and greedy `best [n_draft] u32`.
+    /// `conf [n_draft] f32` (raw confidence logits), and greedy `best [n_draft] u32`.
     pub const Block = struct { logits: Arr, conf: Arr, best: Arr };
 
     /// `draft`'s forward returning corrected logits for oracle/parity tests.
@@ -693,7 +703,7 @@ pub const Drafter = struct {
         }
         const z = try o.concat(&.{ h, lc_low_s }, 1);
         const raw = try o.binary(.add, try fwd.linearF32(o, z, self.conf_w), try o.cast(self.conf_b, .float32));
-        return o.reshape(try o.unary(.sigmoid, raw), &.{api.getShape(h)[0]});
+        return o.reshape(raw, &.{api.getShape(h)[0]});
     }
 
     fn forwardBlockFor(self: *const Drafter, o: *Ops, m: *Model, t1: u32, n_draft: usize, need_logits: bool) !Block {
@@ -1019,6 +1029,13 @@ pub fn hostDraft(gpa: std.mem.Allocator, ids: []u32, best: ?[*]const u32, conf: 
     return .{ .gpa = gpa, .ids = ids, .conf = conf_out };
 }
 
+/// Converts a raw DFly2.1 confidence logit (`f32`) to a finite probability in `[0, 1]`.
+/// Maps `NaN` to `0.0`, `-inf` / large negative logits to `0.0`, and `+inf` / large positive logits to `1.0`.
+pub fn confidenceProb(logit: f32) f32 {
+    const p = 1.0 / (1.0 + @exp(-logit));
+    return if (std.math.isFinite(p)) std.math.clamp(p, 0.0, 1.0) else 0.0;
+}
+
 /// Acceptance probe tally over drafted blocks.
 pub const Tally = struct {
     blocks: usize = 0,
@@ -1035,7 +1052,7 @@ pub const Tally = struct {
             run = run and id == w;
             if (run) self.accepted[k] += 1;
             if (id == w) self.alone[k] += 1;
-            self.conf[k] += cf;
+            if (std.math.isFinite(cf)) self.conf[k] += cf;
         }
     }
 
@@ -1100,10 +1117,15 @@ pub fn probe(d: *const Drafter, m: *Model, prompt: []const u32, tokens: usize, e
         if (next == m.config.eos) break;
         next = try greedy(m, &.{next});
     }
+    var probs: [max_probe_slots]f32 = undefined;
     for (at[0..n], 0..) |b, i| {
         const blk = b orelse continue;
         if (i + slots >= n) break;
-        tally.score(blk.ids[1..], blk.conf, out[i + 1 ..][0..slots]);
+        const n_conf = @min(blk.conf.len, @min(blk.ids.len -| 1, slots));
+        for (blk.conf[0..n_conf], probs[0..n_conf]) |logit, *p| {
+            p.* = confidenceProb(logit);
+        }
+        tally.score(blk.ids[1..][0..n_conf], probs[0..n_conf], out[i + 1 ..][0..n_conf]);
     }
 }
 
@@ -1421,13 +1443,20 @@ pub fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
     return o.concat(&.{ target, try fwd.causalMask(o, t, t, 0, 0) }, 1);
 }
 
-fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
-    var buf: [160]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buf, fmt, args);
+noinline fn getByName(w: *const model_weights.Weights, name: []const u8) !Arr {
     return w.get(name) orelse {
         std.log.err("hy_v4_flash: the pack has no DFly2.1 tensor {s}", .{name});
         return error.Hy4TensorMissing;
     };
+}
+
+fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    if (args.len == 0) {
+        return getByName(w, fmt);
+    }
+    var buf: [160]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    return getByName(w, name);
 }
 
 test "hy4 dfly21 probe: tally counts accepted prefix, per-slot match, and confidence" {

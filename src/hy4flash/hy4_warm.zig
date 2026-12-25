@@ -60,7 +60,7 @@ const GroupsDraftCtx = struct { m: *Model, d: *const hy4_dfly.Drafter, rows: usi
 
 /// Runs all Hy4.1-Flash warmup stages (`warmKernels`, `warmJoined`, and when present DFly2.1 `warmDrafter` +
 /// `warmJoinedGroups`) under `sym_i8_gs16` or BF16 KV.
-pub fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     if (canDryWarm(self)) {
         if (self.plans) |p| try p.host.releaseAliasLease();
         const dry_guard = plan_api.DryMakesGuard.begin();
@@ -123,7 +123,7 @@ pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     try warmJoinedBody(self, rows, kv);
 }
 
-fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     const max_plain = @min(@as(usize, @intCast(fwd.joinedRowsMax())), @import("hy4_config.zig").max_concurrent_slots);
     const cap = @min(rows, max_plain);
     if (cap < 2) return;
@@ -185,7 +185,7 @@ pub fn warmDrafter(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.
     try warmDrafterBody(self, drafter, kv);
 }
 
-fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
     var req_ = try Request.init(self.gpa, 0);
     defer req_.deinit();
     req_.kv = kv;
@@ -219,7 +219,7 @@ fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.
     }
 }
 
-fn warmDrafterDraftsBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmDrafterDraftsBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
     if (self.config.dfly.draft == 0) return;
     var req_ = try Request.init(self.gpa, 0);
     defer req_.deinit();
@@ -238,7 +238,7 @@ fn warmDrafterDraftsBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_
     d_full.deinit();
 }
 
-fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
     const verify_max: usize = @intCast(fwd.verify_rows_max);
     const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, verify_max + 1);
     if (start_w > verify_max) return;
@@ -283,7 +283,7 @@ pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
     try warmJoinedGroupsBody(self, drafter, rows, kv);
 }
 
-fn warmJoinedGroupsDraftBody(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmJoinedGroupsDraftBody(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
     if (cap < 4) return;
     const Drafter = hy4_dfly.Drafter;
@@ -311,7 +311,7 @@ fn warmJoinedGroupsDraftBody(self: *Model, drafter: *const hy4_dfly.Drafter, row
         if (max_n_use == 0) continue;
         for (0..slots) |i| req_ptrs[i] = &reqs[i];
         for (1..max_n_use + 1) |n_use| {
-            if (slots * (n_use + 1) > 64) continue;
+            if (slots * drafter.queryWidth(n_use) > 64) continue;
             const scope = try GemmScope.begin();
             defer scope.end();
             try drafter.draftBatch(self, req_ptrs[0..slots], t1s[0..slots], n_use, drafts[0..slots]);
@@ -320,13 +320,27 @@ fn warmJoinedGroupsDraftBody(self: *Model, drafter: *const hy4_dfly.Drafter, row
     }
 }
 
-fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmExtendGroups(self: *Model, groups: []const hy4_joined.Group, total_rows: usize, dry: bool) !void {
+    const grouped_arms: []const bool = if (dry) &.{false} else &.{ false, true };
+    const GemmScope = trellis.linear.GemmScope;
+    for (grouped_arms) |grouped| {
+        self.warm_grouped = grouped;
+        defer self.warm_grouped = false;
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        if (!dry) if (self.experts) |e| e.beginForward();
+        defer if (!dry) if (self.experts) |e| e.finishForward(total_rows);
+        const out = try hy4_joined.extendGroups(self, groups);
+        defer api.free(out);
+        try api.eval(out);
+    }
+}
+
+noinline fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
     if (cap < 4) return;
     const dry = core.dryOn();
-    const grouped_arms: []const bool = if (dry) &.{false} else &.{ false, true };
     const Drafter = hy4_dfly.Drafter;
-    const GemmScope = trellis.linear.GemmScope;
     const max_g: usize = @intCast(trellis.project_rows.NAX_ROWS_MAX);
     const max_slots = @min(cap / 2, Drafter.max_batch_slots);
     if (max_slots < 2) return;
@@ -357,34 +371,14 @@ fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantCon
         if (w < 2 or slots * w > cap) continue;
         warmed_w |= @as(u32, 1) << @intCast(w);
         for (0..slots) |i| groups[i] = .{ .request = &reqs[i], .ids = zeros[0..w] };
-        const scope = try GemmScope.begin();
-        defer scope.end();
-        for (grouped_arms) |grouped| {
-            self.warm_grouped = grouped;
-            defer self.warm_grouped = false;
-            if (!dry) if (self.experts) |e| e.beginForward();
-            defer if (!dry) if (self.experts) |e| e.finishForward(slots * w);
-            const out = try hy4_joined.extendGroups(self, groups[0..slots]);
-            defer api.free(out);
-            try api.eval(out);
-        }
+        try warmExtendGroups(self, groups[0..slots], slots * w, dry);
     }
     for (2..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |w| {
         const bit = @as(u32, 1) << @intCast(w);
         if ((seen_w & bit) == 0 or (warmed_w & bit) != 0 or w + 1 > cap) continue;
         groups[0] = .{ .request = &reqs[0], .ids = zeros[0..w] };
         groups[1] = .{ .request = &reqs[1], .ids = zeros[0..1] };
-        const scope = try GemmScope.begin();
-        defer scope.end();
-        for (grouped_arms) |grouped| {
-            self.warm_grouped = grouped;
-            defer self.warm_grouped = false;
-            if (!dry) if (self.experts) |e| e.beginForward();
-            defer if (!dry) if (self.experts) |e| e.finishForward(w + 1);
-            const out = try hy4_joined.extendGroups(self, groups[0..2]);
-            defer api.free(out);
-            try api.eval(out);
-        }
+        try warmExtendGroups(self, groups[0..2], w + 1, dry);
     }
     const row_lo: usize = @import("hy4_config.zig").max_concurrent_slots;
     const v_max = @min(@as(usize, self.config.dfly.draft) + 1, @as(usize, @intCast(fwd.verify_rows_max)));
@@ -403,17 +397,7 @@ fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantCon
                 if (nax and !trellis.kernels.gemmNaxOn()) continue;
                 const push = self.pushRowsLmHeadNax(if (nax) true else null);
                 defer push.end();
-                for (grouped_arms) |grouped| {
-                    self.warm_grouped = grouped;
-                    defer self.warm_grouped = false;
-                    const scope = try GemmScope.begin();
-                    defer scope.end();
-                    if (!dry) if (self.experts) |e| e.beginForward();
-                    defer if (!dry) if (self.experts) |e| e.finishForward(total_rows);
-                    const out = try hy4_joined.extendGroups(self, groups[0..k]);
-                    defer api.free(out);
-                    try api.eval(out);
-                }
+                try warmExtendGroups(self, groups[0..k], total_rows, dry);
             }
         }
     }
@@ -438,7 +422,7 @@ pub fn warmKernels(self: *Model) !void {
     try warmKernelsBody(self);
 }
 
-fn warmKernelsBody(self: *Model) !void {
+noinline fn warmKernelsBody(self: *Model) !void {
     if (self.embed_gpu) |g| {
         var ids: [stq_embed.group_blocks]u32 = undefined;
         for (&ids, 0..) |*id, b| id.* = @intCast(b * 128);
@@ -497,7 +481,7 @@ fn warmKernelsBody(self: *Model) !void {
     }
 }
 
-fn warmSpanTails(self: *Model) !void {
+noinline fn warmSpanTails(self: *Model) !void {
     const exact = api.engine.exactF32();
     defer exact.end();
     const TailKey = struct { in_dim: c_int, out_dim: c_int, packed_n: c_int, dtype: api.Dtype };

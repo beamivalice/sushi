@@ -224,8 +224,8 @@ pub const test_domains = [_]TestDomain{
             .{
                 .name = "test-qwen-qsa",
                 .files = &.{
-                    "qwen4/qwen4_qsa",       "qwen4/qwen4_qsa_attn",  "qwen4/qwen4_qsa_gather", "qwen4/qwen4_qsa_select",
-                    "qwen4/qwen4_qsa_state", "qwen4/qwen4_qsa_test",  "qwen4/qwen4_gdn",        "qwen4/gdn_decode",
+                    "qwen4/qwen4_qsa",       "qwen4/qwen4_qsa_attn",    "qwen4/qwen4_qsa_gather", "qwen4/qwen4_qsa_select",
+                    "qwen4/qwen4_qsa_state", "qwen4/qwen4_qsa_test",    "qwen4/qwen4_gdn",        "qwen4/gdn_decode",
                     "qwen4/qwen_vision",     "qwen4/qwen4_encode_plan", "qwen4/qwen4_ssm_group",
                 },
                 .holds_cut = false,
@@ -1090,6 +1090,8 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "qwen4"
         else if (std.mem.eql(u8, d.name, "mistral5"))
             "mistral5"
+        else if (std.mem.eql(u8, d.name, "hy4"))
+            "hy4flash"
         else
             null;
         if (expected) |want| {

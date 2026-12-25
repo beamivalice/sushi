@@ -265,8 +265,7 @@ pub const VisionStages = struct {
     blocks: []Arr = &.{},
 
     pub fn clear(self: *VisionStages) void {
-        self.embed = null;
-        for (self.blocks) |*slot| slot.* = api.empty();
+        self.deinit();
     }
 
     pub fn deinit(self: *VisionStages) void {

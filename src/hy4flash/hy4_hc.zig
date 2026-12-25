@@ -186,15 +186,27 @@ fn kernel(form: Form, wide: bool) !api.Kernel {
 /// The most rows a wide decode launch takes.
 pub const rows_max = 8;
 
-/// Whether the launch serves `x` [L, HC, D] (f32) with mixes `fn` [2·HC, HC·D] f32 (no comb), `scale` [2] and `w`
-/// [D] on a GPU stream.
+pub fn f32OrBf16(a: Arr) bool {
+    const dt = api.dtype(a);
+    return dt == .float32 or dt == .bfloat16;
+}
+
+/// Whether the launch serves `x` [L, 4, D] (f32) with mixes `fn` [8, 4·D] f32 (no comb) and `scale` [2] f32 on a GPU stream.
 pub fn applies(s: api.Stream, x: Arr, fn_w: Arr, scale: Arr) bool {
     const xs = api.getShape(x);
     const fs = api.getShape(fn_w);
     if (xs.len != 3 or fs.len != 2) return false;
-    return api.streamIsGpu(s) and xs[0] >= 1 and xs[1] <= 8 and fs[0] == 2 * xs[1] and
+    return api.streamIsGpu(s) and xs[0] >= 1 and xs[1] == 4 and xs[2] >= 1 and fs[0] == 2 * xs[1] and
         fs[1] == xs[1] * xs[2] and api.size(scale) >= 2 and api.dtype(x) == .float32 and
         api.dtype(fn_w) == .float32 and api.dtype(scale) == .float32;
+}
+
+/// Whether the fused `mixNorm` / `mixExpandNorm` launches accept `hw.base` and `norm_w` (f32 or BF16).
+pub fn fusedApplies(s: api.Stream, x: Arr, hw: hck.HcWeights, norm_w: Arr) bool {
+    if (!applies(s, x, hw.fn_w, hw.scale)) return false;
+    const xs = api.getShape(x);
+    return f32OrBf16(hw.base) and api.size(hw.base) >= @as(usize, @intCast(2 * xs[1])) and
+        f32OrBf16(norm_w) and api.size(norm_w) == @as(usize, @intCast(xs[2]));
 }
 
 /// Whether the engine's stream `s` runs the wide launch of `rows` rows of `hc` streams: its partials, `2·hc + 1` simd
@@ -354,8 +366,15 @@ pub fn probeNoted(s: api.Stream, c: *const Census) !void {
             x.* = try o.contiguous(try o.zeros(sh[0..dims], @fromBackingInt(@intCast(dt))));
         // Every form's inputs end with the mix's base, its eps and the norm weight.
         const r = try runSplit(s, ins[0..n.n], ins[0], ins[n.n - 1], ins[n.n - 3], n.pipe.form, n.pipe.eps, n.pipe.osplit);
-        _ = try o.own(r.post);
-        _ = try o.own(r.h);
+        _ = o.own(r.post) catch |e| {
+            api.free(r.h);
+            if (r.m) |m| api.free(m);
+            return e;
+        };
+        _ = o.own(r.h) catch |e| {
+            if (r.m) |m| api.free(m);
+            return e;
+        };
         if (r.m) |m| _ = try o.own(m);
     }
     try api.synchronize(s);
@@ -628,9 +647,9 @@ pub fn backMixNormInner(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr,
 }
 
 /// Whether `backMixNormInner` serves: `backMixNorm`'s shapes, `a` and `b` as [rows, D] unfinished rows with a D-wide
-/// `svh`.
-pub fn backInnerApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
-    if (!applies(s, h, fn_w, scale)) return false;
+/// `svh`, and `wn`/`norm_w` sharing a f32/BF16 dtype.
+pub fn backInnerApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr, wn: Arr, hw: hck.HcWeights, norm_w: Arr) bool {
+    if (!fusedApplies(s, h, hw, norm_w)) return false;
     const hs = api.getShape(h);
     const d = hs[2];
     const rows = [_]c_int{ hs[0], d };
@@ -641,9 +660,8 @@ pub fn backInnerApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr,
     inline for (.{ a_svh, b_svh }) |sv| {
         if (api.dtype(sv) != .float16 or api.size(sv) != @as(usize, @intCast(d))) return false;
     }
-    const wd = api.dtype(wn);
     return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
-        api.getShape(wn).len == 1 and api.getShape(wn)[0] == d and (wd == .float32 or wd == .bfloat16);
+        api.getShape(wn).len == 1 and api.getShape(wn)[0] == d and api.dtype(wn) == api.dtype(norm_w);
 }
 
 /// The expand of `h` by the post mix and `a` normed by `wn`, then the next mix and its norm, in one launch: `a`'s norm
@@ -652,78 +670,72 @@ pub fn expandNormMixNorm(s: api.Stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, n
     return run(s, &.{ h, post_in, a, wn, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand_norm, kcfg.bits(norm_eps));
 }
 
-/// Whether `expandNormMixNorm` takes these operands: `applies`' shapes, the attention rows `a` [T, d] f32 or BF16 with
-/// their norm weight, the post mix [T, n] f32.
-pub fn expandNormApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
-    if (!applies(s, h, fn_w, scale)) return false;
+/// Whether `expandNormMixNorm` takes these operands: `fusedApplies`' shapes, the attention rows `a` [T, d] f32 or BF16
+/// with their norm weight matching `norm_w`'s dtype, and the post mix [T, n] f32.
+pub fn expandNormApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, hw: hck.HcWeights, norm_w: Arr) bool {
+    if (!fusedApplies(s, h, hw, norm_w)) return false;
     const hs = api.getShape(h);
     const rows = [_]c_int{ hs[0], hs[2] };
     const lanes = [_]c_int{ hs[0], hs[1] };
-    const ad = api.dtype(a);
-    const wd = api.dtype(wn);
-    return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(a), &rows) and (ad == .float32 or ad == .bfloat16) and
+    return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(a), &rows) and f32OrBf16(a) and
         std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
-        api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and (wd == .float32 or wd == .bfloat16);
+        api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and api.dtype(wn) == api.dtype(norm_w);
 }
 
 /// `mixExpandNorm(h, y, post_in)` of `y = RMSNorm_ow(W_o's rows)` finished in the launch from that launch's k-split
 /// partials `op` [L * osplit, D] f32 and its `osvh` [D] (f16), the norm over `ow` [D] with `o_eps` as
 /// `rows_finish_rms_thru` takes it: the bytes of that finish and `mixExpandNorm`. The caller frees all three.
 pub fn mixExpandNormParts(s: api.Stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, o_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
-    if (!expandPartsApplies(s, h, post_in, op, osvh, osplit, ow, hw.fn_w, hw.scale)) return error.Hy4HcPartsShape;
+    if (!expandPartsApplies(s, h, post_in, op, osvh, osplit, ow, hw, norm_w)) return error.Hy4HcPartsShape;
     return runSplit(s, &.{ h, op, osvh, ow, post_in, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand_parts, kcfg.bits(o_eps), osplit);
 }
 
 /// `mixExpandNormParts` of W_o's finished rows `oy` [L, D] f32 (the bytes its finish gives) in place of its partials:
 /// the bytes of `rows_finish_rms_thru`'s norm over `ow` with `o_eps` and `mixExpandNorm`. The caller frees all three.
 pub fn mixExpandNormRows(s: api.Stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, o_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
-    if (!expandRowsApplies(s, h, post_in, oy, ow, hw.fn_w, hw.scale)) return error.Hy4HcPartsShape;
+    if (!expandRowsApplies(s, h, post_in, oy, ow, hw, norm_w)) return error.Hy4HcPartsShape;
     return run(s, &.{ h, oy, ow, post_in, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand_rows, kcfg.bits(o_eps));
 }
 
-/// Whether `mixExpandNormRows` takes `h` [L, HC, D] (`applies`), `post_in` [L, HC] f32, `oy` [L, D] f32 and `ow` [D]
-/// (f32 or BF16), D on the 128 grid within `t_y`'s 3,072-float cap.
-pub fn expandRowsApplies(s: api.Stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, fn_w: Arr, scale: Arr) bool {
-    if (!applies(s, h, fn_w, scale)) return false;
+/// Whether `mixExpandNormRows` takes `h` [L, 4, D] (`fusedApplies`), `post_in` [L, 4] f32, `oy` [L, D] f32 and `ow` [D]
+/// matching `norm_w`'s f32/BF16 dtype, D on the 128 grid within `t_y`'s 3,072-float cap.
+pub fn expandRowsApplies(s: api.Stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, hw: hck.HcWeights, norm_w: Arr) bool {
+    if (!fusedApplies(s, h, hw, norm_w)) return false;
     const hs = api.getShape(h);
     const d = hs[2];
     const lanes = [_]c_int{ hs[0], hs[1] };
     const rows = [_]c_int{ hs[0], d };
-    const od = api.dtype(ow);
     return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(oy), &rows) and api.dtype(oy) == .float32 and
-        api.size(ow) == @as(usize, @intCast(d)) and (od == .float32 or od == .bfloat16) and
+        api.size(ow) == @as(usize, @intCast(d)) and api.dtype(ow) == api.dtype(norm_w) and
         std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32;
 }
 
-/// Whether `mixExpandNormParts` takes `h` [L, HC, D] (`applies`), `post_in` [L, HC] f32, `op` [L * osplit, D] f32,
-/// `osvh` [D] f16 and `ow` [D] (f32 or BF16), D on the 128 grid within `t_y`'s 3,072-float cap.
-pub fn expandPartsApplies(s: api.Stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, fn_w: Arr, scale: Arr) bool {
-    if (!applies(s, h, fn_w, scale) or osplit < 1) return false;
+/// Whether `mixExpandNormParts` takes `h` [L, 4, D] (`fusedApplies`), `post_in` [L, 4] f32, `op` [L * osplit, D] f32,
+/// `osvh` [D] f16 and `ow` [D] matching `norm_w`'s f32/BF16 dtype, D on the 128 grid within `t_y`'s 3,072-float cap.
+pub fn expandPartsApplies(s: api.Stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, hw: hck.HcWeights, norm_w: Arr) bool {
+    if (!fusedApplies(s, h, hw, norm_w) or osplit < 1) return false;
     const hs = api.getShape(h);
     const d = hs[2];
     const lanes = [_]c_int{ hs[0], hs[1] };
     const parts = [_]c_int{ hs[0] * osplit, d };
-    const od = api.dtype(ow);
     return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(op), &parts) and api.dtype(op) == .float32 and
         api.size(osvh) == @as(usize, @intCast(d)) and api.dtype(osvh) == .float16 and
-        api.size(ow) == @as(usize, @intCast(d)) and (od == .float32 or od == .bfloat16) and
+        api.size(ow) == @as(usize, @intCast(d)) and api.dtype(ow) == api.dtype(norm_w) and
         std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32;
 }
 
-/// Whether `backMixNorm` takes `h` [L, HC, D] (`applies`), `post_in` [L, HC] f32, the rows `a` and `b` [L, D] and the
-/// norm weight `wn` [D] (f32 or BF16, D within `t_y`'s 3,072-float cap).
-pub fn backApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
-    if (!applies(s, h, fn_w, scale)) return false;
+/// Whether `backMixNorm` takes `h` [L, 4, D] (`fusedApplies`), `post_in` [L, 4] f32, the rows `a` and `b` [L, D] and
+/// the norm weight `wn` [D] matching `norm_w`'s f32/BF16 dtype (D within `t_y`'s 3,072-float cap).
+pub fn backApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr, hw: hck.HcWeights, norm_w: Arr) bool {
+    if (!fusedApplies(s, h, hw, norm_w)) return false;
     const hs = api.getShape(h);
     const rows = [_]c_int{ hs[0], hs[2] };
     const lanes = [_]c_int{ hs[0], hs[1] };
     inline for (.{ a, b }) |r| {
-        const dt = api.dtype(r);
-        if (!std.mem.eql(c_int, api.getShape(r), &rows) or (dt != .float32 and dt != .bfloat16)) return false;
+        if (!std.mem.eql(c_int, api.getShape(r), &rows) or !f32OrBf16(r)) return false;
     }
-    const wd = api.dtype(wn);
     return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
-        api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and (wd == .float32 or wd == .bfloat16);
+        api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and api.dtype(wn) == api.dtype(norm_w);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -901,7 +913,7 @@ test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and
             };
             const w = try randomArr(&o, &.{d}, .bfloat16, seed + 8, 0.3);
             const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
-            try testing.expect(backApplies(es, h, pin, up, shared, wn, hw.fn_w, hw.scale));
+            try testing.expect(backApplies(es, h, pin, up, shared, wn, hw, w));
             const m = try o.own(try hy4_norm.rowsExpand(es, up, shared, wn, 1e-5, h, pin));
             const want = try mixNorm(es, m, hw, eps, w);
             const wp = try o.own(want.post);
@@ -1367,7 +1379,7 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         const w = try o.contiguous(try randomArr(&o, &.{cs.d}, .bfloat16, seed + 9, 0.3));
         const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
         try testing.expect(applies(es, h, hw.fn_w, hw.scale));
-        try testing.expect(backApplies(es, h, pin, up, shared, wn, hw.fn_w, hw.scale));
+        try testing.expect(backApplies(es, h, pin, up, shared, wn, hw, w));
 
         const z = try o.own(try hck.mixTiled(es, h, hw, eps, hck.shared().hc_mix_tile));
         const want = try normIdentity(es, z, h, w, eps);
@@ -1477,7 +1489,7 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
     };
     const w = try o.contiguous(try randomArr(&o, &.{d}, .bfloat16, 308, 0.3));
     const eps = try o.own(try identityEps(1e-5, 1e-6, 2.0));
-    try testing.expect(expandNormApplies(es, h, pin, y_raw, wn, hw.fn_w, hw.scale));
+    try testing.expect(expandNormApplies(es, h, pin, y_raw, wn, hw, w));
 
     const y_norm = try o.own(try hy4_norm.rows(es, y_raw, null, wn, 1e-5, .float32));
     const want = try mixExpandNorm(es, h, y_norm, pin, hw, eps, w);

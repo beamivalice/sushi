@@ -117,20 +117,29 @@ pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.Ima
 
 pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
     const plan = planImage(vp, src_w, src_h) orelse return null;
+    const rgb_pixels = std.math.mul(usize, src_h, src_w) catch return null;
+    const rgb_len = std.math.mul(usize, rgb_pixels, 3) catch return null;
+    if (rgb.len < rgb_len) return null;
     const h: usize = plan.height;
     const w: usize = plan.width;
     const p: usize = vp.patch;
-    const chw = allocator.alloc(f32, 3 * h * w) catch return null;
+    const hw = std.math.mul(usize, h, w) catch return null;
+    const chw_len = std.math.mul(usize, 3, hw) catch return null;
+    const chw = allocator.alloc(f32, chw_len) catch return null;
     defer allocator.free(chw);
-    vision_common.resizeRgbNormalizedChw(allocator, chw, rgb[0 .. @as(usize, src_h) * src_w * 3], src_h, src_w, plan.height, plan.width, .bicubic) catch return null;
-    const feat = 3 * p * p;
-    const bytes = allocator.alloc(u8, @as(usize, plan.grid_h) * plan.grid_w * feat * 4) catch return null;
-    const out = @as([*]f32, @ptrCast(@alignCast(bytes.ptr)))[0 .. bytes.len / 4];
+    vision_common.resizeRgbNormalizedChw(allocator, chw, rgb[0..rgb_len], src_h, src_w, plan.height, plan.width, .bicubic) catch return null;
+    const p2 = std.math.mul(usize, p, p) catch return null;
+    const feat = std.math.mul(usize, 3, p2) catch return null;
+    const grid_n = std.math.mul(usize, plan.grid_h, plan.grid_w) catch return null;
+    const total_floats = std.math.mul(usize, grid_n, feat) catch return null;
+    const total_bytes = std.math.mul(usize, total_floats, @sizeOf(f32)) catch return null;
+    const bytes = allocator.alloc(u8, total_bytes) catch return null;
     for (0..plan.grid_h) |pi| for (0..plan.grid_w) |pj| {
         const base = (pi * plan.grid_w + pj) * feat;
         for (0..3) |c| for (0..p) |y| {
-            const src = chw[c * h * w + (pi * p + y) * w + pj * p ..][0..p];
-            @memcpy(out[base + c * p * p + y * p ..][0..p], src);
+            const src = chw[c * hw + (pi * p + y) * w + pj * p ..][0..p];
+            const dst_byte_off = (base + c * p2 + y * p) * @sizeOf(f32);
+            @memcpy(bytes[dst_byte_off..][0 .. p * @sizeOf(f32)], std.mem.sliceAsBytes(src));
         };
     };
     log.info("  Decoded {d}x{d} image → hy4 grid {d}x{d} ({d} tokens)\n", .{ src_w, src_h, plan.grid_h, plan.grid_w, imageRows(vp.merge, plan.grid_h, plan.grid_w) });

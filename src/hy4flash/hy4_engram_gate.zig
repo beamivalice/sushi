@@ -97,20 +97,22 @@ fn numberedKernel(slot: *Made, name: []const u8, fixed: []const []const u8, stem
     return k;
 }
 
-/// Whether the launches take a forward's Engram: a GPU stream, f32 rows [T, H, hd] and streams [T, C, D], H and C in
-/// range, every width within the single-row norm.
+/// Whether the launches take a forward's Engram: a GPU stream, f32 rows [T, H, hd] and streams [T, C, D], with
+/// precompiled head/stream counts (H ∈ {4, 16}, C = 4) and widths within the single-row norm.
 pub fn applies(s: api.Stream, h: Arr, rows: Arr, heads: usize, streams: usize) bool {
     const hs = api.getShape(h);
     const rs = api.getShape(rows);
-    return api.streamIsGpu(s) and hs.len == 3 and rs.len == 3 and api.dtype(rows) == .float32 and
-        (api.dtype(h) == .float32 or api.dtype(h) == .bfloat16) and heads >= 1 and heads <= max_heads and
-        streams >= 1 and streams <= max_streams and rs[1] == heads and hs[1] == streams and rs[2] <= 4096 and hs[2] <= 4096;
+    return api.streamIsGpu(s) and hs.len == 3 and rs.len == 3 and hs[0] > 0 and rs[0] == hs[0] and
+        api.dtype(rows) == .float32 and (api.dtype(h) == .float32 or api.dtype(h) == .bfloat16) and
+        (heads == 4 or heads == 16) and streams == 4 and rs[1] == heads and hs[1] == streams and
+        rs[2] > 0 and rs[2] <= 4096 and hs[2] > 0 and hs[2] <= 4096;
 }
 
 /// Each head's rows normed by its own weight (`norm(r_j, w_j, eps)`), joined: `rows` [T, H, hd] → [T, H·hd] f32.
 pub fn headNorms(_: api.Stream, rows: Arr, weights: []const Arr, eps: f32) !Arr {
     const sh = api.getShape(rows);
     const nh = weights.len;
+    if (nh != 4 and nh != 16) return error.InvalidShape;
     const k = try numberedKernel(&heads_kernels[nh], "sushi_hy4_engram_heads", &.{"x"}, &.{"w"}, &.{"hw"}, "(threadgroup_position_in_grid.x % uint(NH))", nh, heads_body, false);
     const cfg = try cfgs.get(.{ .kind = .heads, .a = sh[0], .b = sh[1], .c = sh[2], .dt = api.dtype(rows), .f = kcfg.bits(eps) }, build);
     var ins: [1 + max_heads]Arr = undefined;
@@ -133,6 +135,7 @@ pub fn valueSq(_: api.Stream, lin: Arr, b: Arr) !struct { v: Arr, sq: Arr } {
 pub fn delta(_: api.Stream, h: Arr, v: Arr, vsum: Arr, gamma: Arr, dsums: []const Arr, scales: []const Arr, live: Arr, eps: f32) !Arr {
     const sh = api.getShape(h);
     const nc = dsums.len;
+    if (nc != 4 or scales.len != nc) return error.InvalidShape;
     const k = try numberedKernel(&delta_kernels[nc], "sushi_hy4_engram_delta", &.{ "h", "v", "vsum", "gamma", "live" }, &.{ "d", "s" }, &.{ "ds", "sc" }, "thread_position_in_grid.y", nc, delta_body, true);
     const d = sh[2];
     const cfg = try cfgs.get(.{ .kind = .delta, .a = sh[0], .b = sh[1], .c = d, .f = kcfg.bits(eps) }, build);

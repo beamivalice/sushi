@@ -28,9 +28,9 @@ pub const tests = .{
     @import("hy4_route.zig"),
     @import("hy4_row.zig"),
     @import("hy4_vision_test.zig"),
-    @import("hy4_stq_pack_test.zig"),
     @import("hy4_drafter.zig"),
     @import("hy4_layer_major.zig"),
+    @import("hy4_kld_capture.zig"),
 };
 
 /// Host-only (zero-GPU, zero-MLX) test files run by `src/tests_host.zig`.

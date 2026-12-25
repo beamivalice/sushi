@@ -1407,12 +1407,24 @@ pub const Model = struct {
         return hy4_kv.keepRows(self.kvEnv(), req_.kvMut(), mk, keep);
     }
 
+    /// Infers the KV quantization scheme of a point snapshot across all layers:
+    /// under `sym_i8_gs16` at `pos == 0`, sparse layers (such as layer 0 on Hy4.1-Flash) have
+    /// null arrays while sliding layers retain their `c_scales` ring (`row[2] != null`).
+    pub fn snapshotKvQuant(from: []const [hy4_kv.point_arrays]?Arr, fallback: kv_quant.KVQuantConfig) kv_quant.KVQuantConfig {
+        var has_dense = false;
+        for (from) |row| {
+            if (row[2] != null) return kv_quant.KVQuantConfig.symI8();
+            if (row[0] != null) has_dense = true;
+        }
+        return if (has_dense) .dense else fallback;
+    }
+
     fn restoreArrays(self: *Model, from: []const [hy4_kv.point_arrays]?Arr, pos: usize) !void {
         const req_ = try self.liveReq();
         const n = self.config.layers;
         if (from.len != n) return error.Hy4PointMismatch;
         // The latent's width is the point's: scales are kept only at the 8-bit width.
-        const kv: kv_quant.KVQuantConfig = if (from.len > 0 and from[0][2] != null) .engine_default else .dense;
+        const kv = snapshotKvQuant(from, req_.kv);
         const reach = req_.reach;
         if (std.meta.eql(kv, req_.kv)) hy4_kv.empty(n, req_.kvMut()) else self.reset();
         errdefer self.reset();

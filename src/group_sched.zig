@@ -461,8 +461,48 @@ pub fn BlockDraftScope(comptime Draft: type) type {
 }
 
 /// Shared `fillSlotBounds` implementation for template-planned grouped block drafters whose
-/// draft confidences are already sigmoid probabilities in `(0, 1)`.
+/// draft confidences are raw confidence logits `f32`.
 pub fn fillTemplateSlotBounds(
+    gs: *const group_policy.GroupSchedState,
+    batch: []const *Slot,
+    slot_draft_idx: []const ?usize,
+    slot_max_d: []const usize,
+    draft_ids: []const []const u32,
+    draft_confs: []const []const f32,
+    budget: usize,
+    cap: usize,
+    use_narrow: bool,
+    narrow_templates: []const [max_rows]u16,
+    min_rows_slot: []usize,
+    max_rows_slot: []usize,
+    prob_buf: *[max_rows][max_rows]f32,
+    prob_slices: [][]const f32,
+    desired_rows: []usize,
+) void {
+    fillTemplateSlotBoundsMode(
+        build_options.test_seams,
+        gs,
+        batch,
+        slot_draft_idx,
+        slot_max_d,
+        draft_ids,
+        draft_confs,
+        budget,
+        cap,
+        use_narrow,
+        narrow_templates,
+        min_rows_slot,
+        max_rows_slot,
+        prob_buf,
+        prob_slices,
+        desired_rows,
+    );
+}
+
+/// Implementation of `fillTemplateSlotBounds` parameterized by `uniform_test_widths` so unit tests
+/// can exercise the production raw-logit calibration path even under `test_seams = true`.
+pub fn fillTemplateSlotBoundsMode(
+    comptime uniform_test_widths: bool,
     gs: *const group_policy.GroupSchedState,
     batch: []const *Slot,
     slot_draft_idx: []const ?usize,
@@ -489,7 +529,7 @@ pub fn fillTemplateSlotBounds(
         const gen = slot.decodeState().?;
         const ids = draft_ids[di];
         const conf = draft_confs[di];
-        if (comptime build_options.test_seams) {
+        if (comptime uniform_test_widths) {
             const w = @min(ids.len, @min(budget, slot_max_d[i] + 1));
             min_rows_slot[i] = w;
             max_rows_slot[i] = w;
@@ -506,9 +546,9 @@ pub fn fillTemplateSlotBounds(
             if (use_narrow) max_w = @min(max_w, cap_w);
             max_rows_slot[i] = @max(@as(usize, 1), max_w);
             min_rows_slot[i] = minRowsForDiag(gen, max_rows_slot[i], budget);
-            const n_conf = @min(max_rows_slot[i] -| 1, conf.len);
+            const n_conf = @min(@min(max_rows_slot[i] -| 1, conf.len), max_rows);
             for (0..n_conf) |j| {
-                prob_buf[i][j] = gs.calib.probability(group_policy.unitProbF32(conf[j]));
+                prob_buf[i][j] = group_policy.unitProbF32(gs.calib.probability(group_policy.sigmoidF32(conf[j])));
             }
             prob_slices[i] = prob_buf[i][0..n_conf];
         }
@@ -3124,4 +3164,116 @@ test "group_sched: parkStateShouldSync defers GPU drain while other seats decode
     try testing.expect(parkStateShouldSync(false, false, true, 0));
     try testing.expect(parkStateShouldSync(false, false, false, 4096));
     try testing.expect(!parkStateShouldSync(false, false, false, 0));
+}
+
+test "group_sched: fillTemplateSlotBounds converts raw confidence logits via sigmoid into (0, 1) probabilities" {
+    var box: TestSlotBox = .{};
+    var slot = box.view();
+    var gen: Generator = undefined;
+    gen.max_tokens = 32;
+    gen.completion_tokens = 0;
+    gen.eos_token_ids = &.{};
+    gen.drafter_diag = .off;
+    gen.drafter_policy = .{};
+    gen.drafter_policy.range.max_rows = 8;
+    slot.legacy_gen.* = gen;
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.calib = group_policy.identityCalibration();
+
+    const batch = [_]*Slot{&slot};
+    const slot_draft_idx = [_]?usize{0};
+    const slot_max_d = [_]usize{7};
+    const ids_arr = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    const raw_logits = [_]f32{ 6.9, 0.0, -6.9, 2.0, -2.0, 4.0, -4.0 };
+    const draft_ids = [_][]const u32{&ids_arr};
+    const draft_confs = [_][]const f32{&raw_logits};
+    var min_rows = [_]usize{1};
+    var max_rows_slot = [_]usize{1};
+    var prob_buf: [max_rows][max_rows]f32 = undefined;
+    var prob_slices = [_][]const f32{&.{}};
+    var desired = [_]usize{1};
+
+    fillTemplateSlotBoundsMode(
+        false,
+        &gs,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &draft_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+
+    try testing.expectEqual(@as(usize, 8), max_rows_slot[0]);
+    try testing.expectEqual(@as(usize, 7), prob_slices[0].len);
+    for (raw_logits, prob_slices[0]) |logit, got_p| {
+        const want_p = group_policy.unitProbF32(group_policy.sigmoidF32(logit));
+        try testing.expect(got_p > 0.0 and got_p < 1.0);
+        try testing.expectApproxEqAbs(want_p, got_p, 1e-6);
+    }
+    try testing.expect(prob_slices[0][0] > 0.99);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), prob_slices[0][1], 1e-6);
+    try testing.expect(prob_slices[0][2] < 0.01);
+
+    // Non-finite and extreme logits: NaN must map to exact 0.0 even when bin 0 has positive hits
+    // or non-identity prior, while ±Inf and ±1000.0 stay finite in [0, 1].
+    var gs_edge: group_policy.GroupSchedState = .{};
+    gs_edge.calib = group_policy.identityCalibration();
+    gs_edge.calib.observe(0.0, true);
+    const edge_logits = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1000.0, -1000.0, 0.0, 6.9 };
+    const edge_confs = [_][]const f32{&edge_logits};
+    fillTemplateSlotBoundsMode(
+        false,
+        &gs_edge,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &edge_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+    try testing.expectEqual(@as(f32, 0.0), prob_slices[0][0]);
+    for (prob_slices[0]) |p| try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
+    try testing.expect(prob_slices[0][1] > 0.99);
+    try testing.expect(prob_slices[0][3] > 0.99);
+
+    var gs_logistic: group_policy.GroupSchedState = .{};
+    gs_logistic.calib = .{};
+    fillTemplateSlotBoundsMode(
+        false,
+        &gs_logistic,
+        &batch,
+        &slot_draft_idx,
+        &slot_max_d,
+        &draft_ids,
+        &edge_confs,
+        8,
+        16,
+        false,
+        &.{},
+        &min_rows,
+        &max_rows_slot,
+        &prob_buf,
+        &prob_slices,
+        &desired,
+    );
+    try testing.expectEqual(@as(f32, 0.0), prob_slices[0][0]);
+    for (prob_slices[0]) |p| try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
 }

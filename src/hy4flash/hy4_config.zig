@@ -493,6 +493,7 @@ fn parseDfly(root: std.json.ObjectMap, c: Config) Error!Dfly {
         d.targets[i] = @intCast(k.integer);
     }
     d.n_targets = @intCast(kv.len);
+    if (d.n_targets != d.layers) return refuse("dfly_target_kv_layers len {d} != dfly_num_hidden_layers {d}", .{ d.n_targets, d.layers });
     d.block_size = try uint(u32, root, "dfly_block_size");
     if (d.block_size < 2 or d.block_size > verify_rows_max) return refuse("dfly_block_size {d} out of [2, {d}]", .{ d.block_size, verify_rows_max });
     d.draft = d.block_size - 1;
@@ -507,6 +508,7 @@ fn parseDfly(root: std.json.ObjectMap, c: Config) Error!Dfly {
     } else if (std.mem.eql(u8, fusion, "slot0")) {
         d.mtp_fusion = .slot0;
     } else return refuse("dfly_mtp_fusion {s} is unsupported", .{fusion});
+    if (d.mtp_fusion != .fuse012) return refuse("dfly_mtp_fusion must be fuse012 for DFly2.1", .{});
     d.use_mtp_fuse012 = try reqBool(root, "dfly_use_mtp_fuse012");
     if (d.use_mtp_fuse012 != (d.mtp_fusion == .fuse012)) return refuse("dfly_use_mtp_fuse012 disagrees with dfly_mtp_fusion", .{});
     d.attn_causal = try reqBool(root, "dfly_attn_causal");
@@ -514,7 +516,9 @@ fn parseDfly(root: std.json.ObjectMap, c: Config) Error!Dfly {
     d.attn_post_proj_norm = try reqBool(root, "dfly_attn_post_proj_norm");
     if (!d.attn_post_proj_norm) return refuse("dfly_attn_post_proj_norm must be true for DFly2.1", .{});
     d.enable_confidence_head = try reqBool(root, "dfly_enable_confidence_head");
+    if (!d.enable_confidence_head) return refuse("dfly_enable_confidence_head must be true for DFly2.1", .{});
     d.confidence_head_with_lc = try reqBool(root, "dfly_confidence_head_with_lc");
+    if (!d.confidence_head_with_lc) return refuse("dfly_confidence_head_with_lc must be true for DFly2.1", .{});
     d.enable_logit_correction = try reqBool(root, "dfly_enable_logit_correction");
     if (!d.enable_logit_correction) return refuse("dfly_enable_logit_correction must be true for DFly2.1", .{});
     d.logit_correction_rank = try uint(u32, root, "dfly_logit_correction_rank");
@@ -522,7 +526,6 @@ fn parseDfly(root: std.json.ObjectMap, c: Config) Error!Dfly {
     d.logit_correction_num_slots = try uint(u32, root, "dfly_logit_correction_num_slots");
     if (d.logit_correction_rank == 0 or d.logit_correction_intermediate_size == 0) return refuse("DFly2.1 logit_correction dims must be positive", .{});
     if (d.logit_correction_num_slots != d.draft) return refuse("dfly_logit_correction_num_slots {d} != draft {d}", .{ d.logit_correction_num_slots, d.draft });
-    if (d.confidence_head_with_lc and !d.enable_confidence_head) return refuse("dfly_confidence_head_with_lc requires dfly_enable_confidence_head", .{});
     d.enable_lm_head_fp32 = try reqBool(root, "dfly_enable_lm_head_fp32");
     if (d.enable_lm_head_fp32) return refuse("dfly_enable_lm_head_fp32 must be false for DFly2.1", .{});
     d.has_own_lm_head = try reqBool(root, "dfly_has_own_lm_head");
