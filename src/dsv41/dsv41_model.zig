@@ -1896,6 +1896,7 @@ pub fn attachLoopWithFolded(
         },
     };
 
+    const base_digest = ex.digest();
     lp.* = .{
         .meta = mt,
         .depth = depth,
@@ -1913,7 +1914,9 @@ pub fn attachLoopWithFolded(
         .folded_dspark_block_size = folded_dspark_block_size,
         .folded_dspark_digest = folded_dspark_digest,
         .folded_dspark_rate_n = folded_dspark_rate_n,
-        .digest = ex.digestWithFoldedAll(
+        .base_digest = base_digest,
+        .digest = loop_mod.digestFromBaseWithFoldedAll(
+            base_digest,
             depth,
             if (folded_active) folded_digest else null,
             if (folded_dspark_active) folded_dspark_digest else null,
@@ -1948,6 +1951,7 @@ pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.Cd
     if (m.dec_state != null) return error.LoopAttachLate;
     restoreLoopStock(m, lp);
     lp.depth = depth;
+    lp.digest = lp.computeDigest(depth);
     lp.cd_omega = if (depth > 1) cd_omega else 0;
     lp.cd_ref = cd_ref;
     lp.early_exit_cos = if (depth >= 3 and !tp.on() and std.math.isFinite(exit_cos) and exit_cos > 0.0 and exit_cos < default_exit)

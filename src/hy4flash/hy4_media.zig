@@ -78,11 +78,12 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     const v = (hy4_config.ofPtr(config) orelse return 0).vision orelse return 0;
     if (patches == 0) return 0;
     const m: u64 = v.merge;
+    if (m == 0) return std.math.maxInt(u64);
     const held = hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, @max(patches / m, m), m) catch |e| {
         log.err("hy_v4_flash: the vision encode's bill: {t}\n", .{e});
         return std.math.maxInt(u64);
     };
-    return held + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
+    return held +| @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) u64 {
@@ -104,7 +105,8 @@ pub fn maxImageRows(vp: chat.VisionPreproc) usize {
 }
 
 pub fn imageRows(merge: u32, grid_h: u32, grid_w: u32) usize {
-    return @as(usize, grid_h / merge) * (grid_w / merge + 1);
+    const m: usize = @max(merge, 1);
+    return (@as(usize, grid_h) / m) * (@as(usize, grid_w) / m + 1);
 }
 
 pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.ImagePlan {

@@ -597,18 +597,20 @@ pub const Collector = struct {
                 try self.appendArrayEntry(&entries, key, "F32", entry[1].*);
             }
         }
-        const tok_name = try self.allocator.dupe(u8, "tokens");
-        errdefer self.allocator.free(tok_name);
-        const tok_bytes = try self.allocator.dupe(u8, std.mem.sliceAsBytes(tokens));
-        errdefer self.allocator.free(tok_bytes);
-        try entries.ensureUnusedCapacity(self.allocator, 1);
-        entries.appendAssumeCapacity(.{
-            .name = tok_name,
-            .dtype = "U32",
-            .shape = .{ tokens.len, 0 },
-            .ndim = 1,
-            .bytes = tok_bytes,
-        });
+        {
+            const tok_name = try self.allocator.dupe(u8, "tokens");
+            errdefer self.allocator.free(tok_name);
+            const tok_bytes = try self.allocator.dupe(u8, std.mem.sliceAsBytes(tokens));
+            errdefer self.allocator.free(tok_bytes);
+            try entries.ensureUnusedCapacity(self.allocator, 1);
+            entries.appendAssumeCapacity(.{
+                .name = tok_name,
+                .dtype = "U32",
+                .shape = .{ tokens.len, 0 },
+                .ndim = 1,
+                .bytes = tok_bytes,
+            });
+        }
         try writeSafetensors(self.allocator, path, entries.items, &.{});
     }
 
@@ -1102,4 +1104,28 @@ test "imatrix: the eight-lane LE f32 decode keeps NaN, Inf, subnormals and signe
         if (std.math.isNan(x) and std.math.isNan(y)) continue;
         try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
+}
+
+test "imatrix: saveState to a missing parent returns ImatrixWriteFailed without double-free" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const bad_path = try std.fs.path.join(t.allocator, &.{ dir, "no_such_parent", "state.safetensors" });
+    defer t.allocator.free(bad_path);
+
+    var layers = [_]Layer{.{}};
+    var col = Collector{
+        .allocator = t.allocator,
+        .s = .{ .ctx = null },
+        .path = &.{},
+        .experts = 2,
+        .naming = fused,
+        .axis = .{ .ctx = null },
+        .layers = &layers,
+        .o_proj = &.{},
+    };
+    try expectError(error.ImatrixWriteFailed, col.saveState(bad_path));
 }

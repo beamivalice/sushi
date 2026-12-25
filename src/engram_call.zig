@@ -17,6 +17,7 @@ pub const Sigs = struct {
     pub const tpShardExchange = fn () ?et.ShardExchange;
 
     pub const hash_init = fn (st.Geometry, u32) anyerror!et.Hash;
+    pub const hash_initWithPrimes = fn (st.Geometry, u32, ?*const [st.max_modules][st.MAX_COLS]u64) anyerror!et.Hash;
     pub const hash_rows = fn (*const et.Hash, []const u32, []const u32, []u32) void;
 
     pub const table_loadResidentScales = fn (*et.Table, std.mem.Allocator) anyerror!void;
@@ -75,6 +76,9 @@ pub fn tpShardExchange() ?et.ShardExchange {
 
 pub fn hashInit(e: st.Geometry, pad: u32) anyerror!et.Hash {
     return call("hash_init", .{ e, pad });
+}
+pub fn hashInitWithPrimes(e: st.Geometry, pad: u32, explicit_primes: ?*const [st.max_modules][st.MAX_COLS]u64) anyerror!et.Hash {
+    return call("hash_initWithPrimes", .{ e, pad, explicit_primes });
 }
 pub fn hashRows(self: *const et.Hash, hist: []const u32, ids: []const u32, out: []u32) void {
     return call("hash_rows", .{ self, hist, ids, out });

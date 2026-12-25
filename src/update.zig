@@ -292,8 +292,16 @@ pub const Cache = struct {
     @"error": []const u8 = "",
 };
 
+/// Seconds remaining before a cached check at `checked_at` expires, or null when a fresh check is due.
+fn remainingWait(checked_at: i64, now: i64) ?i64 {
+    if (now < checked_at) return null;
+    const age: u64 = @as(u64, @bitCast(now)) -% @as(u64, @bitCast(checked_at));
+    if (age >= @as(u64, @intCast(day_s))) return null;
+    return day_s - @as(i64, @intCast(age));
+}
+
 pub fn due(c: Cache, now: i64) bool {
-    return now < c.checked_at or now - c.checked_at >= day_s;
+    return remainingWait(c.checked_at, now) == null;
 }
 
 /// Folds one answer from the releases endpoint into the cache: 200 takes the newest release and its ETag, 304 keeps
@@ -434,7 +442,10 @@ pub fn autoCheckOn() bool {
 
 /// Whether a loop wakes into a look; a `next_at` more than a day ahead is a clock set back.
 fn looksNow(on: bool, now: i64, next_at: i64) bool {
-    return on and (now >= next_at or next_at - now > day_s);
+    if (!on) return false;
+    if (now >= next_at) return true;
+    const rem: u64 = @as(u64, @bitCast(next_at)) -% @as(u64, @bitCast(now));
+    return rem > @as(u64, @intCast(day_s));
 }
 
 /// Seconds until the next wake, or null to park while automatic checks are off.
@@ -442,7 +453,8 @@ fn looksNow(on: bool, now: i64, next_at: i64) bool {
 fn nextCheckSleepSecs(on: bool, now: i64, next_at: i64) ?i64 {
     if (!on) return null;
     if (looksNow(true, now, next_at)) return 0;
-    return std.math.clamp(next_at - now, 1, max_sleep_s);
+    const rem: u64 = @as(u64, @bitCast(next_at)) -% @as(u64, @bitCast(now));
+    return std.math.clamp(@as(i64, @intCast(rem)), 1, max_sleep_s);
 }
 
 /// Logs the resolved choice once and checks on a detached thread: never the inference thread, never in the way of
@@ -469,7 +481,7 @@ fn checkLoop(io: std.Io) void {
     var next_at: i64 = 0;
     while (true) {
         const now = std.Io.Timestamp.now(io, .real).toSeconds();
-        if (looksNow(autoCheckOn(), now, next_at)) next_at = now + @max(checkOnce(io), 60);
+        if (looksNow(autoCheckOn(), now, next_at)) next_at = now +| @max(checkOnce(io), 60);
         wake_mu.lockUncancelable(io);
         const sleep_s = nextCheckSleepSecs(autoCheckOn(), std.Io.Timestamp.now(io, .real).toSeconds(), next_at);
         if (sleep_s) |s| {
@@ -490,16 +502,16 @@ fn checkOnce(io: std.Io) i64 {
     const path = cachePath(&pbuf) orelse return day_s;
     var c = readCache(arena, io, path);
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
-    var wait = c.checked_at + day_s - now;
-    if (due(c, now)) {
-        wait = retry_s;
+    const wait: i64 = if (remainingWait(c.checked_at, now)) |rem| rem else blk: {
+        var w: i64 = retry_s;
         if (fetchReleases(arena, io, c.etag)) |f| {
             if (applyFetch(&c, arena, f.status, f.body, f.etag, now) catch false) {
                 writeCache(arena, io, path, c) catch |err| log.debug("[update] cache write: {t}\n", .{err});
-                wait = day_s;
+                w = day_s;
             } else log.debug("[update] check: HTTP {d}\n", .{f.status});
         } else |err| log.debug("[update] check failed: {t}\n", .{err});
-    }
+        break :blk w;
+    };
     publish(c);
     if (isNewer(c.latest, version())) log.info("sushi {s} is available: run `{s}`\n", .{ c.latest, upgradeCommand() });
     return wait;
@@ -1733,4 +1745,32 @@ test "update: runsAs verifies bento --version when present, strayEntry allows be
     try tmp.dir.writeFile(io, .{ .sub_path = "inst/bento", .data = good_bento });
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(bento_bin.ptr, 0o755));
     try testing.expect((try runsAs(arena, io, inst, "9.9.9")) == null);
+}
+
+test "update: due, remainingWait, looksNow, and nextCheckSleepSecs do not overflow on extreme i64 timestamps" {
+    const min_i64 = std.math.minInt(i64);
+    const max_i64 = std.math.maxInt(i64);
+
+    // Malformed checked_at from update-check.json must never panic.
+    try testing.expect(due(.{ .checked_at = min_i64 }, 1_700_000_000));
+    try testing.expect(due(.{ .checked_at = max_i64 }, 1_700_000_000));
+    try testing.expect(due(.{ .checked_at = min_i64 }, max_i64));
+    try testing.expect(remainingWait(min_i64, 1_700_000_000) == null);
+    try testing.expect(remainingWait(max_i64, 1_700_000_000) == null);
+
+    // Near-maxInt fresh timestamp must not overflow `checked_at + day_s`.
+    try testing.expect(!due(.{ .checked_at = max_i64 - 100 }, max_i64));
+    try testing.expectEqual(@as(?i64, day_s - 100), remainingWait(max_i64 - 100, max_i64));
+    try testing.expectEqual(@as(?i64, day_s), remainingWait(max_i64, max_i64));
+
+    // Negative checked_at crossing 0 within a day stays non-due without overflow.
+    try testing.expect(!due(.{ .checked_at = -100 }, 100));
+    try testing.expectEqual(@as(?i64, day_s - 200), remainingWait(-100, 100));
+
+    // looksNow and nextCheckSleepSecs handle extreme next_at / now without signed overflow.
+    try testing.expect(looksNow(true, min_i64, max_i64));
+    try testing.expect(looksNow(true, max_i64, min_i64));
+    try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, min_i64, max_i64));
+    try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, max_i64, min_i64));
+    try testing.expectEqual(@as(?i64, 100), nextCheckSleepSecs(true, max_i64 - 100, max_i64));
 }

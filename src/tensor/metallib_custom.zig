@@ -793,39 +793,78 @@ pub fn writeUnitPreamble(out: *std.ArrayList(u8), a: std.mem.Allocator, is_nax: 
     try out.appendSlice(a, "\n");
 }
 
+fn isIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn isDigitSeparator(buf: []const u8, next_ch: ?u8) bool {
+    if (buf.len == 0) return false;
+    const next = next_ch orelse return false;
+    if (!std.ascii.isHex(next)) return false;
+    if (!std.ascii.isHex(buf[buf.len - 1])) return false;
+    var start = buf.len;
+    while (start > 0 and (isIdentChar(buf[start - 1]) or buf[start - 1] == '\'' or buf[start - 1] == '.')) {
+        start -= 1;
+    }
+    if (buf[start] == '.') return start + 1 < buf.len and std.ascii.isDigit(buf[start + 1]);
+    return std.ascii.isDigit(buf[start]);
+}
+
 /// Strips `//` and `/* ... */` comments so `_shape`/`_strides`/`_ndim` and attribute scanning
 /// matches `metal_minify.minify` identically.
 pub fn stripComments(a: std.mem.Allocator, src: []const u8) ![]u8 {
+    var spliced: std.ArrayList(u8) = .empty;
+    defer spliced.deinit(a);
+    try spliced.ensureTotalCapacity(a, src.len);
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        if (src[i] == '\\') {
+            if (i + 1 < src.len and src[i + 1] == '\n') {
+                i += 1;
+                continue;
+            }
+            if (i + 2 < src.len and src[i + 1] == '\r' and src[i + 2] == '\n') {
+                i += 2;
+                continue;
+            }
+        }
+        spliced.appendAssumeCapacity(src[i]);
+    }
+    const s = spliced.items;
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.ensureTotalCapacity(a, src.len);
-    var i: usize = 0;
-    while (i < src.len) {
-        if (src[i] == '"' or src[i] == '\'') {
-            const q = src[i];
+    try out.ensureTotalCapacity(a, s.len);
+    i = 0;
+    while (i < s.len) {
+        if (s[i] == '"' or s[i] == '\'') {
+            const q = s[i];
+            const next_ch: ?u8 = if (i + 1 < s.len) s[i + 1] else null;
+            const separator = q == '\'' and isDigitSeparator(out.items, next_ch);
             out.appendAssumeCapacity(q);
             i += 1;
-            while (i < src.len) {
-                if (src[i] == '\\' and i + 1 < src.len) {
-                    out.appendAssumeCapacity(src[i]);
-                    out.appendAssumeCapacity(src[i + 1]);
+            if (separator) continue;
+            while (i < s.len and s[i] != q and s[i] != '\n') {
+                if (s[i] == '\\' and i + 1 < s.len and s[i + 1] != '\n') {
+                    out.appendAssumeCapacity(s[i]);
+                    out.appendAssumeCapacity(s[i + 1]);
                     i += 2;
                     continue;
                 }
-                out.appendAssumeCapacity(src[i]);
-                if (src[i] == q) {
-                    i += 1;
-                    break;
-                }
+                out.appendAssumeCapacity(s[i]);
                 i += 1;
             }
-        } else if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
-            while (i < src.len and src[i] != '\n') i += 1;
-        } else if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
-            i = if (std.mem.indexOfPos(u8, src, i + 2, "*/")) |e| e + 2 else src.len;
+            if (i < s.len and s[i] == q) {
+                out.appendAssumeCapacity(q);
+                i += 1;
+            }
+        } else if (s[i] == '/' and i + 1 < s.len and s[i + 1] == '/') {
+            while (i < s.len and s[i] != '\n') i += 1;
+        } else if (s[i] == '/' and i + 1 < s.len and s[i + 1] == '*') {
+            i = if (std.mem.indexOfPos(u8, s, i + 2, "*/")) |e| e + 2 else s.len;
             out.appendAssumeCapacity(' ');
         } else {
-            out.appendAssumeCapacity(src[i]);
+            out.appendAssumeCapacity(s[i]);
             i += 1;
         }
     }
@@ -1048,6 +1087,11 @@ fn emitSpecShardedCached(
         .cursor = inst_cursor,
         .only_fname = only_fname,
     };
+    defer {
+        for (col.insts.items) |inst| a.free(inst.fname);
+        col.insts.deinit(a);
+        col.sigs.deinit(a);
+    }
     try visitSpec(ks, &col, Collect.cb);
     if (col.insts.items.len == 0) return false;
 

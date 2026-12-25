@@ -1894,7 +1894,41 @@ fn basicAuthMatches(enc: []const u8, key: []const u8) bool {
     return constTimeEql(pass, key);
 }
 
+const UniqueParam = union(enum) {
+    absent,
+    unique: []const u8,
+    duplicate,
+};
+
+fn queryParamUnique(raw_path: []const u8, name: []const u8) UniqueParam {
+    const qpos = std.mem.indexOfScalar(u8, raw_path, '?') orelse return .absent;
+    var it = std.mem.splitScalar(u8, raw_path[qpos + 1 ..], '&');
+    var count: usize = 0;
+    var found: ?[]const u8 = null;
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=');
+        const key_part = if (eq) |e| pair[0..e] else pair;
+        if (http.queryNameEql(key_part, name)) {
+            count += 1;
+            if (count > 1) return .duplicate;
+            if (eq) |e| found = pair[e + 1 ..];
+        }
+    }
+    return if (found) |v| .{ .unique = v } else .absent;
+}
+
+fn singleHeaderValue(raw_headers: []const u8, name: []const u8) error{Duplicate}!?[]const u8 {
+    var it = http_head.fields(raw_headers, name);
+    const first = it.next() orelse return null;
+    if (it.next() != null) return error.Duplicate;
+    return first;
+}
+
 fn keyMatchesValues(expected: []const u8, auth_opt: ?[]const u8, x_api_key_opt: ?[]const u8, x_goog_api_key_opt: ?[]const u8, raw_path: []const u8) bool {
+    const q_api_key = queryParamUnique(raw_path, "api_key");
+    if (q_api_key == .duplicate) return false;
+    const q_key = queryParamUnique(raw_path, "key");
+    if (q_key == .duplicate) return false;
     if (auth_opt) |auth| {
         if (std.ascii.startsWithIgnoreCase(auth, "Bearer ")) {
             if (constTimeEql(std.mem.trim(u8, auth["Bearer ".len..], " \t"), expected)) return true;
@@ -1908,31 +1942,33 @@ fn keyMatchesValues(expected: []const u8, auth_opt: ?[]const u8, x_api_key_opt: 
     if (x_goog_api_key_opt) |gk| {
         if (constTimeEql(gk, expected)) return true;
     }
-    if (queryParamValue(raw_path, "api_key")) |q| {
-        if (constTimeEql(q, expected)) return true;
+    switch (q_api_key) {
+        .unique => |q| if (constTimeEql(q, expected)) return true,
+        .absent, .duplicate => {},
     }
-    if (queryParamValue(raw_path, "key")) |q| {
-        if (constTimeEql(q, expected)) return true;
+    switch (q_key) {
+        .unique => |q| if (constTimeEql(q, expected)) return true,
+        .absent, .duplicate => {},
     }
     return false;
 }
 
 /// True if the pre-parsed request carries `expected` in any supported credential slot (O(1), zero header rescans).
+/// Fails closed if any credential header or query parameter is duplicated.
 pub fn keyMatchesParsed(expected: []const u8, parsed: http_head.ParsedHead, raw_path: []const u8) bool {
+    if (parsed.authorization_multi or parsed.x_api_key_multi or parsed.x_goog_api_key_multi) return false;
     return keyMatchesValues(expected, parsed.authorization, parsed.x_api_key, parsed.x_goog_api_key, raw_path);
 }
 
 /// True if the request carries `expected` in any supported credential slot (constant-time compare):
 /// `Authorization: Bearer <key>`, HTTP Basic (key as the password), `x-api-key: <key>` (Anthropic),
 /// `x-goog-api-key: <key>` (Gemini), and `?api_key=` / `?key=`.
+/// Fails closed if any credential header or query parameter is duplicated.
 pub fn keyMatches(expected: []const u8, raw_headers: []const u8, raw_path: []const u8) bool {
-    return keyMatchesValues(
-        expected,
-        http_head.value(raw_headers, "authorization"),
-        http_head.value(raw_headers, "x-api-key"),
-        http_head.value(raw_headers, "x-goog-api-key"),
-        raw_path,
-    );
+    const auth = singleHeaderValue(raw_headers, "authorization") catch return false;
+    const x_api_key = singleHeaderValue(raw_headers, "x-api-key") catch return false;
+    const x_goog_api_key = singleHeaderValue(raw_headers, "x-goog-api-key") catch return false;
+    return keyMatchesValues(expected, auth, x_api_key, x_goog_api_key, raw_path);
 }
 
 /// Request-level authorization decision using a pre-parsed `http_head.ParsedHead` (O(1), zero header rescans).

@@ -90,6 +90,68 @@ pub fn syncDir(a: std.mem.Allocator, dir: []const u8) !void {
     try fullSync(fd);
 }
 
+pub fn syncParentDir(a: std.mem.Allocator, final_path: []const u8, fallback_dir: []const u8) !void {
+    try syncDir(a, std.fs.path.dirname(final_path) orelse fallback_dir);
+}
+
+pub fn isSafeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, path, "\\\x00") != null) return false;
+    var segs = std.mem.splitScalar(u8, path, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+pub fn skipWs(raw: []const u8, from: usize) usize {
+    var i = from;
+    while (i < raw.len and std.ascii.isWhitespace(raw[i])) i += 1;
+    return i;
+}
+
+pub fn skipString(raw: []const u8, from: usize) !usize {
+    if (from >= raw.len or raw[from] != '"') return error.InvalidConfig;
+    var i = from + 1;
+    while (i < raw.len) : (i += 1) switch (raw[i]) {
+        '\\' => i += 1,
+        '"' => return i + 1,
+        else => {},
+    };
+    return error.InvalidConfig;
+}
+
+pub fn skipValue(raw: []const u8, from: usize) !usize {
+    if (from >= raw.len) return error.InvalidConfig;
+    if (raw[from] == '"') return skipString(raw, from);
+    if (raw[from] != '{' and raw[from] != '[') {
+        var i = from;
+        while (i < raw.len and !std.ascii.isWhitespace(raw[i]) and raw[i] != ',' and raw[i] != '}' and raw[i] != ']') i += 1;
+        if (i == from) return error.InvalidConfig;
+        return i;
+    }
+    var depth: usize = 0;
+    var i = from;
+    while (i < raw.len) : (i += 1) switch (raw[i]) {
+        '"' => i = (try skipString(raw, i)) - 1,
+        '{', '[' => depth += 1,
+        '}', ']' => {
+            depth -= 1;
+            if (depth == 0) return i + 1;
+        },
+        else => {},
+    };
+    return error.InvalidConfig;
+}
+
+pub fn jsonKeyEql(a: std.mem.Allocator, raw_token: []const u8, target: []const u8) !bool {
+    if (raw_token.len < 2 or raw_token[0] != '"' or raw_token[raw_token.len - 1] != '"') return error.InvalidConfig;
+    const inner = raw_token[1 .. raw_token.len - 1];
+    if (std.mem.indexOfScalar(u8, inner, '\\') == null) return std.mem.eql(u8, inner, target);
+    const decoded = std.json.parseFromSliceLeaky([]const u8, a, raw_token, .{}) catch return error.InvalidConfig;
+    return std.mem.eql(u8, decoded, target);
+}
+
 pub fn unlinkQuiet(path: [:0]const u8) void {
     _ = std.c.unlink(path.ptr);
 }
@@ -146,14 +208,16 @@ const Info = struct {
         var entries: std.ArrayList(Entry) = .empty;
         const object = header.parsed.value.object;
         for (object.keys(), object.values()) |key, value| {
-            if (value != .object) return error.InvalidSafetensorsHeader;
             if (std.mem.eql(u8, key, "__metadata__")) {
+                if (value == .null) continue;
+                if (value != .object) return error.InvalidSafetensorsHeader;
                 for (value.object.keys(), value.object.values()) |k, v| {
                     if (v != .string) return error.InvalidSafetensorsHeader;
                     try meta.append(a, .{ k, v.string });
                 }
                 continue;
             }
+            if (value != .object) return error.InvalidSafetensorsHeader;
             const dtype = value.object.get("dtype") orelse return error.InvalidSafetensorsHeader;
             const shape = value.object.get("shape") orelse return error.InvalidSafetensorsHeader;
             const offsets = value.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
@@ -540,17 +604,30 @@ fn indexShards(a: std.mem.Allocator, index: std.json.ObjectMap) ![][]const u8 {
     if (map != .object) return error.InvalidSafetensorsIndex;
     var names: std.ArrayList([]const u8) = .empty;
     for (map.object.values()) |v| {
-        if (v != .string or std.mem.indexOfScalar(u8, v.string, '/') != null) return error.InvalidSafetensorsIndex;
+        if (v != .string or !isSafeRelativePath(v.string)) return error.InvalidSafetensorsIndex;
         var known = false;
         for (names.items) |n| known = known or std.mem.eql(u8, n, v.string);
         if (!known) try names.append(a, v.string);
     }
+    if (names.items.len == 0) return error.InvalidSafetensorsIndex;
     std.mem.sortUnstable([]const u8, names.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
     }.lt);
     return names.items;
+}
+
+fn padStem(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const base = if (std.mem.endsWith(u8, name, ".safetensors"))
+        name[0 .. name.len - ".safetensors".len]
+    else
+        name;
+    const out = try a.dupe(u8, base);
+    for (out) |*c| {
+        if (c.* == '/') c.* = '_';
+    }
+    return out;
 }
 
 /// The index with trellis keys renamed and every shard's pads listed after the tensors.
@@ -587,7 +664,8 @@ fn newIndex(a: std.mem.Allocator, marker: []const u8, index: std.json.ObjectMap,
             defer _ = std.c.close(fd);
             const info = try Info.read(a, fd);
             for (info.entries) |e| if (std.mem.startsWith(u8, e.key, pad_prefix)) {
-                try out.appendSlice(a, ",\n  ");
+                if (n > 0) try out.appendSlice(a, ",\n  ") else try out.appendSlice(a, "  ");
+                n += 1;
                 try appendJsonString(a, &out, e.key);
                 try out.appendSlice(a, ": ");
                 try appendJsonString(a, &out, s.name);
@@ -599,24 +677,40 @@ fn newIndex(a: std.mem.Allocator, marker: []const u8, index: std.json.ObjectMap,
     return out.items;
 }
 
-/// `config.json` with `"tile_order": "pair_major"` as the first member of `expert_quant`; every other byte unchanged.
-fn newConfig(a: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, raw, from, "\"expert_quant\"")) |at| {
-        from = at + 1;
-        var i = at + "\"expert_quant\"".len;
-        while (i < raw.len and std.ascii.isWhitespace(raw[i])) i += 1;
-        if (i >= raw.len or raw[i] != ':') continue;
-        i += 1;
-        while (i < raw.len and std.ascii.isWhitespace(raw[i])) i += 1;
-        if (i >= raw.len or raw[i] != '{') continue;
-        const open = i + 1;
-        var j = open;
-        while (j < raw.len and std.ascii.isWhitespace(raw[j])) j += 1;
-        const gap = raw[open..j];
-        const member = "\"tile_order\": \"pair_major\",";
-        const lead = if (std.mem.indexOfScalar(u8, gap, '\n') != null) gap else "";
-        return std.mem.concat(a, u8, &.{ raw[0..open], lead, member, raw[open..] });
+/// `config.json` with `"tile_order": "pair_major"` as the first member of top-level `expert_quant`; every other byte unchanged.
+pub fn newConfig(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const root_open = skipWs(raw, 0);
+    if (root_open >= raw.len or raw[root_open] != '{') return error.InvalidConfig;
+    var pos = root_open + 1;
+    while (true) {
+        const at = skipWs(raw, pos);
+        if (at >= raw.len) return error.InvalidConfig;
+        if (raw[at] == '}') break;
+        if (raw[at] != '"') return error.InvalidConfig;
+        const key_end = try skipString(raw, at);
+        const colon = skipWs(raw, key_end);
+        if (colon >= raw.len or raw[colon] != ':') return error.InvalidConfig;
+        const val_start = skipWs(raw, colon + 1);
+        const val_end = try skipValue(raw, val_start);
+        if (try jsonKeyEql(a, raw[at..key_end], "expert_quant")) {
+            if (val_start >= raw.len or raw[val_start] != '{') return error.InvalidConfig;
+            const open = val_start + 1;
+            const j = skipWs(raw, open);
+            if (j >= raw.len) return error.InvalidConfig;
+            const empty = raw[j] == '}';
+            const gap = raw[open..j];
+            const member = if (empty) "\"tile_order\": \"pair_major\"" else "\"tile_order\": \"pair_major\",";
+            const lead = if (!empty and std.mem.indexOfScalar(u8, gap, '\n') != null) gap else "";
+            return std.mem.concat(a, u8, &.{ raw[0..open], lead, member, raw[open..] });
+        }
+        pos = skipWs(raw, val_end);
+        if (pos < raw.len and raw[pos] == ',') {
+            pos += 1;
+        } else if (pos < raw.len and raw[pos] == '}') {
+            break;
+        } else {
+            return error.InvalidConfig;
+        }
     }
     return error.InvalidConfig;
 }
@@ -685,8 +779,25 @@ pub fn repackPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opt
         if (inUse(path, opts.count_self)) return error.RepackPackInUse;
     }
 
+    const updated_config = try newConfig(a, config_raw);
+    const parsed_updated = std.json.parseFromSliceLeaky(std.json.Value, a, updated_config, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidConfig;
+    if (parsed_updated != .object or (try exl3.parseExpertQuant(parsed_updated.object)).tile_order != .pair_major) return error.InvalidConfig;
+
+    var stems = try a.alloc([]const u8, shards.items.len);
+    var stem_seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (shards.items, 0..) |s, idx| {
+        const base = try padStem(a, s.name);
+        var candidate = base;
+        var suffix: usize = 0;
+        while (stem_seen.contains(candidate)) : (suffix += 1) {
+            candidate = try std.fmt.allocPrint(a, "{s}_s{d}_{d}", .{ base, idx, suffix });
+        }
+        try stem_seen.put(a, candidate, {});
+        stems[idx] = candidate;
+    }
+
     var done: usize = 0;
-    for (shards.items) |*s| {
+    for (shards.items, 0..) |*s, idx| {
         if (s.state == .plain) continue;
         const final = try pathZ(a, dir, s.name);
         const tmp = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ final, tmp_suffix }, 0);
@@ -700,13 +811,13 @@ pub fn repackPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opt
         const src_fd = try openFd(final, false);
         defer _ = std.c.close(src_fd);
         const info = try Info.read(sa, src_fd);
-        const stem = std.mem.trimEnd(u8, s.name, ".safetensors");
+        const stem = stems[idx];
         const plan = try buildPlan(sa, marker, info, stem, geometry.hidden, geometry.inter);
         errdefer unlinkQuiet(tmp);
         try writeShard(sa, marker, src_fd, info, plan, tmp, spec, opts.workers);
         if (inUse(final, opts.count_self)) return error.RepackPackInUse;
         if (std.c.rename(tmp.ptr, final.ptr) != 0) return error.RepackIoFailed;
-        try syncDir(a, dir);
+        try syncParentDir(a, final, dir);
         s.state = .pair_major;
         done += 1;
         const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
@@ -714,8 +825,10 @@ pub fn repackPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opt
         if (opts.fail_after_shards == done) return error.RepackInterrupted;
     }
 
-    try replaceFile(a, dir, index_name, try newIndex(a, marker, index.object, shards.items, dir));
-    try replaceFile(a, dir, "config.json", try newConfig(a, config_raw));
+    const updated_index = try newIndex(a, marker, index.object, shards.items, dir);
+    _ = std.json.parseFromSliceLeaky(std.json.Value, a, updated_index, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidSafetensorsIndex;
+    try replaceFile(a, dir, index_name, updated_index);
+    try replaceFile(a, dir, "config.json", updated_config);
 
     try validateRepacked(gpa, io, dir, marker, spec, shards.items, geometry);
     return .repacked;
@@ -727,9 +840,9 @@ fn validateRepacked(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, marker:
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const config = std.json.parseFromSliceLeaky(std.json.Value, a, try readSmall(io, a, dir, "config.json"), .{}) catch return error.InvalidConfig;
+    const config = std.json.parseFromSliceLeaky(std.json.Value, a, try readSmall(io, a, dir, "config.json"), .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidConfig;
     if (config != .object or (try exl3.parseExpertQuant(config.object)).tile_order != .pair_major) return error.TrellisTileOrderMismatch;
-    const index = std.json.parseFromSliceLeaky(std.json.Value, a, try readSmall(io, a, dir, index_name), .{}) catch return error.InvalidSafetensorsIndex;
+    const index = std.json.parseFromSliceLeaky(std.json.Value, a, try readSmall(io, a, dir, index_name), .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidSafetensorsIndex;
     const map = if (index == .object) index.object.get("weight_map") orelse return error.InvalidSafetensorsIndex else return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     for (map.object.keys()) |key| if (routedOf(marker, key)) |r| {

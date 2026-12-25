@@ -118,45 +118,98 @@ pub const Ragged = struct {
         return metaTable(s, words);
     }
 
+    fn tileDimsOf(order: exl3.TileOrder, shape: []const c_int) ?group_layout.TileDims {
+        if (shape.len > 5) return null;
+        var wide: [5]u64 = undefined;
+        for (shape, 0..) |d, i| {
+            if (d <= 0) return null;
+            wide[i] = @intCast(d);
+        }
+        return group_layout.tileDims(order, wide[0..shape.len]);
+    }
+
+    const InitMeta = struct {
+        order: exl3.TileOrder,
+        hidden: c_int,
+        inter: c_int,
+        count: usize,
+        experts: u32,
+        base: [max_groups]u32,
+        experts_of: [max_groups]u32,
+        rates: [max_groups][3]u32,
+    };
+
+    fn parseInitBanks(banks: []const root.Bank) !InitMeta {
+        if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
+        const g0 = mlx.getShape(banks[0].gate.trellis);
+        const order: exl3.TileOrder = if (g0.len == 5) .pair_major else if (g0.len == 4) .pack else return error.BadTrellisShape;
+        const dims0 = tileDimsOf(order, g0) orelse return error.BadTrellisShape;
+        const hidden_u64 = std.math.mul(u64, dims0.it, 16) catch return error.BadTrellisShape;
+        const inter_u64 = std.math.mul(u64, dims0.ot, 16) catch return error.BadTrellisShape;
+        var out: InitMeta = .{
+            .order = order,
+            .hidden = std.math.cast(c_int, hidden_u64) orelse return error.BadTrellisShape,
+            .inter = std.math.cast(c_int, inter_u64) orelse return error.BadTrellisShape,
+            .count = banks.len,
+            .experts = 0,
+            .base = @splat(0),
+            .experts_of = @splat(0),
+            .rates = @splat(@splat(0)),
+        };
+        for (banks, 0..) |bank, g| {
+            const projs = [3]root.Proj{ bank.gate, bank.up, bank.down };
+            const gsh = mlx.getShape(bank.gate.trellis);
+            if (gsh.len == 0 or gsh[0] <= 0) return error.BadTrellisShape;
+            const e = gsh[0];
+            for (projs, 0..) |p, pi| {
+                const sh = mlx.getShape(p.trellis);
+                const in_t: u64 = @intCast(if (pi == 2) out.inter else out.hidden);
+                const out_t: u64 = @intCast(if (pi == 2) out.hidden else out.inter);
+                const dims = tileDimsOf(order, sh) orelse return error.BadTrellisShape;
+                const d_in = std.math.mul(u64, dims.it, 16) catch return error.BadTrellisShape;
+                const d_out = std.math.mul(u64, dims.ot, 16) catch return error.BadTrellisShape;
+                if (sh[0] != e or d_in != in_t or d_out != out_t) return error.BadTrellisShape;
+                const n_usize = std.math.cast(usize, dims.n) orelse return error.BadTrellisShape;
+                const rate = exl3.kFromPackedDim(n_usize) orelse return error.BadTrellisShape;
+                out.rates[g][pi] = rate.n;
+            }
+            out.base[g] = out.experts;
+            out.experts_of[g] = @intCast(e);
+            out.experts = std.math.add(u32, out.experts, @intCast(e)) catch return error.ResidentBytesOverflow;
+        }
+        return out;
+    }
+
     /// Builds the ragged storage from per-group banks (lazy or evaluated); the banks stay the caller's.
     pub fn init(s: mlx.mlx_stream, banks: []const root.Bank) anyerror!Ragged {
-        if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
-        var self: Ragged = .{};
+        const parsed = try parseInitBanks(banks);
+        var self: Ragged = .{
+            .base = parsed.base,
+            .experts_of = parsed.experts_of,
+            .rates = parsed.rates,
+            .count = parsed.count,
+            .experts = parsed.experts,
+            .hidden = parsed.hidden,
+            .inter = parsed.inter,
+            .tile_major = parsed.order == .pair_major,
+        };
         errdefer self.deinit();
-        const g0 = mlx.getShape(banks[0].gate.trellis);
-        if (g0.len != 4) return error.BadTrellisShape;
-        self.hidden = g0[1] * 16;
-        self.inter = g0[2] * 16;
-        self.count = banks.len;
         var meta: std.ArrayList(u32) = .empty;
         defer meta.deinit(std.heap.page_allocator);
         var words: [3]u64 = @splat(0);
-        for (banks, 0..) |bank, g| {
-            const projs = [3]root.Proj{ bank.gate, bank.up, bank.down };
-            const e = mlx.getShape(bank.gate.trellis)[0];
-            for (projs, 0..) |p, pi| {
-                const sh = mlx.getShape(p.trellis);
-                const in_t = if (pi == 2) self.inter else self.hidden;
-                const out_t = if (pi == 2) self.hidden else self.inter;
-                if (sh.len != 4 or sh[0] != e or sh[1] * 16 != in_t or sh[2] * 16 != out_t) return error.BadTrellisShape;
-                const rate = exl3.kFromPackedDim(@intCast(sh[3])) orelse return error.BadTrellisShape;
-                self.rates[g][pi] = rate.n;
-            }
-            self.base[g] = self.experts;
-            self.experts_of[g] = @intCast(e);
-            for (0..@intCast(e)) |local| {
+        const tiles: u64 = @as(u64, @intCast(@divExact(self.hidden, 16))) * @as(u64, @intCast(@divExact(self.inter, 16)));
+        for (0..banks.len) |g| {
+            const e: usize = self.experts_of[g];
+            for (0..e) |local| {
                 try meta.appendSlice(std.heap.page_allocator, &.{ self.rates[g][0], self.rates[g][1], self.rates[g][2], @intCast(g) });
                 for (0..3) |pi| {
-                    const tiles: u64 = @intCast(@divExact(self.hidden, 16) * @divExact(self.inter, 16));
                     const at = words[pi] + local * tiles * self.rates[g][pi] / 2;
                     if (at > std.math.maxInt(u32)) return error.ResidentBytesOverflow;
                     try meta.append(std.heap.page_allocator, @intCast(at));
                 }
                 try meta.append(std.heap.page_allocator, @intCast(local));
             }
-            const tiles: u64 = @intCast(@divExact(self.hidden, 16) * @divExact(self.inter, 16));
-            for (0..3) |pi| words[pi] += @as(u64, @intCast(e)) * tiles * self.rates[g][pi] / 2;
-            self.experts += @intCast(e);
+            for (0..3) |pi| words[pi] += @as(u64, e) * tiles * self.rates[g][pi] / 2;
         }
         for (0..3) |pi| {
             var flat: [max_groups]mlx.mlx_array = undefined;
@@ -183,13 +236,16 @@ pub const Ragged = struct {
         var at: [3]u64 = @splat(0);
         for (banks, 0..) |bank, g| {
             const view = self.openView(g);
+            const slots: c_int = @intCast(self.experts_of[g]);
             for (0..3) |pi| {
                 const p = projOf(bank, pi);
+                const in_dim: c_int = if (pi == 2) self.inter else self.hidden;
+                const out_dim: c_int = if (pi == 2) self.hidden else self.inter;
                 const len: u64 = mlx.mlx_array_size(p.trellis);
                 const lo = std.math.cast(c_int, at[pi]) orelse return error.ResidentBytesOverflow;
                 const hi = std.math.cast(c_int, at[pi] + len) orelse return error.ResidentBytesOverflow;
                 const dst = projPtr(view, pi);
-                dst.trellis = try rowsView(s, self.trellis[pi], lo, hi, mlx.getShape(p.trellis));
+                dst.trellis = try rowsView(s, self.trellis[pi], lo, hi, &[_]c_int{ slots, @divExact(in_dim, 16), @divExact(out_dim, 16), @intCast(self.rates[g][pi]) });
                 dst.suh = try rowsView(s, self.suh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), mlx.getShape(p.suh));
                 dst.svh = try rowsView(s, self.svh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), mlx.getShape(p.svh));
                 at[pi] += len;
@@ -3892,4 +3948,78 @@ test "exl3 rate groups: packed window bound covers skew and short groups" {
     try t.expectEqual(626, packedWindowBound(2336, 512, 16));
     try t.expectEqual(2, packedWindowBound(17, 1, 16));
     try t.expectEqual(3, packedWindowBound(18, 2, 16));
+}
+
+test "exl3 rate groups: Ragged.parseInitBanks accepts 5-D pair_major banks and rejects mixed or malformed shapes" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const expectError = sources.test_expect.expectError;
+
+    const mk = struct {
+        fn make(a: std.mem.Allocator, shape: []const c_int) !mlx.mlx_array {
+            var elems: usize = 1;
+            for (shape) |d| elems *= @intCast(d);
+            const buf = try a.alloc(u16, elems);
+            defer a.free(buf);
+            @memset(buf, 0);
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .uint16);
+        }
+    }.make;
+
+    // 2-group 5-D pair_major banks: hidden=256 (IT=16), inter=128 (OT=8 -> OT/2=4; down: IT=8, OT=16 -> OT/2=8).
+    const g0_g = try mk(alloc, &.{ 1, 4, 16, 2, 32 });
+    defer _ = mlx.mlx_array_free(g0_g);
+    const g0_u = try mk(alloc, &.{ 1, 4, 16, 2, 48 });
+    defer _ = mlx.mlx_array_free(g0_u);
+    const g0_d = try mk(alloc, &.{ 1, 8, 8, 2, 64 });
+    defer _ = mlx.mlx_array_free(g0_d);
+    const g1_g = try mk(alloc, &.{ 2, 4, 16, 2, 48 });
+    defer _ = mlx.mlx_array_free(g1_g);
+    const g1_u = try mk(alloc, &.{ 2, 4, 16, 2, 64 });
+    defer _ = mlx.mlx_array_free(g1_u);
+    const g1_d = try mk(alloc, &.{ 2, 8, 8, 2, 32 });
+    defer _ = mlx.mlx_array_free(g1_d);
+
+    const nil: mlx.mlx_array = .{ .ctx = null };
+    const b0: root.Bank = .{
+        .gate = .{ .trellis = g0_g, .suh = nil, .svh = nil },
+        .up = .{ .trellis = g0_u, .suh = nil, .svh = nil },
+        .down = .{ .trellis = g0_d, .suh = nil, .svh = nil },
+    };
+    const b1: root.Bank = .{
+        .gate = .{ .trellis = g1_g, .suh = nil, .svh = nil },
+        .up = .{ .trellis = g1_u, .suh = nil, .svh = nil },
+        .down = .{ .trellis = g1_d, .suh = nil, .svh = nil },
+    };
+
+    const parsed = try Ragged.parseInitBanks(&.{ b0, b1 });
+    try t.expectEqual(exl3.TileOrder.pair_major, parsed.order);
+    try t.expectEqual(@as(c_int, 256), parsed.hidden);
+    try t.expectEqual(@as(c_int, 128), parsed.inter);
+    try t.expectEqual(@as(usize, 2), parsed.count);
+    try t.expectEqual(@as(u32, 3), parsed.experts);
+    try t.expectEqual(@as(u32, 0), parsed.base[0]);
+    try t.expectEqual(@as(u32, 1), parsed.base[1]);
+    try t.expectEqual(@as(u32, 1), parsed.experts_of[0]);
+    try t.expectEqual(@as(u32, 2), parsed.experts_of[1]);
+    try t.expectEqual([3]u32{ 32, 48, 64 }, parsed.rates[0]);
+    try t.expectEqual([3]u32{ 48, 64, 32 }, parsed.rates[1]);
+
+    // Rejects mixed 5-D / 4-D, wrong pair axis (!= 2), and mismatched down dims.
+    const pack_g = try mk(alloc, &.{ 1, 16, 8, 32 });
+    defer _ = mlx.mlx_array_free(pack_g);
+    const bad_axis = try mk(alloc, &.{ 1, 2, 16, 4, 32 });
+    defer _ = mlx.mlx_array_free(bad_axis);
+    const b_pack: root.Bank = .{
+        .gate = .{ .trellis = pack_g, .suh = nil, .svh = nil },
+        .up = .{ .trellis = pack_g, .suh = nil, .svh = nil },
+        .down = .{ .trellis = pack_g, .suh = nil, .svh = nil },
+    };
+    const b_bad: root.Bank = .{
+        .gate = .{ .trellis = bad_axis, .suh = nil, .svh = nil },
+        .up = .{ .trellis = g0_u, .suh = nil, .svh = nil },
+        .down = .{ .trellis = g0_d, .suh = nil, .svh = nil },
+    };
+    try expectError(error.BadTrellisShape, Ragged.parseInitBanks(&.{ b0, b_pack }));
+    try expectError(error.BadTrellisShape, Ragged.parseInitBanks(&.{b_bad}));
 }

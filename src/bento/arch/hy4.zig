@@ -122,7 +122,10 @@ pub fn tapKindOf(base: []const u8) ?TapKind {
     const pre = "model.layers.";
     if (!std.mem.startsWith(u8, base, pre)) return null;
     const dot = std.mem.indexOfScalarPos(u8, base, pre.len, '.') orelse return null;
-    const layer = std.fmt.parseInt(u32, base[pre.len..dot], 10) catch return null;
+    const idx_str = base[pre.len..dot];
+    if (idx_str.len == 0) return null;
+    for (idx_str) |ch| if (ch < '0' or ch > '9') return null;
+    const layer = std.fmt.parseUnsigned(u32, idx_str, 10) catch return null;
     const leaf = base[dot + 1 ..];
     const table = [_]struct { []const u8, []const u8 }{
         .{ "self_attn.q_a_proj", "attn_in" },
@@ -440,12 +443,12 @@ fn transcodeEngramSymI8(
         errdefer a.free(dst_name);
 
         const rows: u64 = loc.shape[0];
-        const w_row: u64 = loc.shape[1] + 2;
-        const expected_bytes = rows * w_row;
+        const w_row: u64 = std.math.add(u64, loc.shape[1], 2) catch return error.InvalidGeometry;
+        const expected_bytes = std.math.mul(u64, rows, w_row) catch return error.InvalidGeometry;
         const reusable = opts.resuming and try checkEngramI8Reusable(a, io, out_dir, dst_name, tensor_name, rows, w_row, summary.revision());
         if (reusable) {
             summary.units_resumed += 1;
-            extra_bytes += expected_bytes;
+            extra_bytes = std.math.add(u64, extra_bytes, expected_bytes) catch return error.InvalidGeometry;
         } else {
             const src_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ opts.model_dir, shard_name });
             defer a.free(src_path);
@@ -498,7 +501,8 @@ fn cloneEngram(
         const file = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
         errdefer a.free(file);
         try extra.append(a, .{ .tensor = tensor, .file = file });
-        extra_bytes += loc.end - loc.start;
+        if (loc.end < loc.start) return error.InvalidGeometry;
+        extra_bytes = std.math.add(u64, extra_bytes, loc.end - loc.start) catch return error.InvalidGeometry;
         summary.engram_tables += 1;
     }
     return extra_bytes;
@@ -511,7 +515,9 @@ fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.Safetensors
         var h_sums = try drv.Sums.open(a, io, hp);
         defer h_sums.deinit(a);
         const loc = src.tensors.get("lm_head.weight") orelse return error.SourceTensorMissing;
-        if ((try h_sums.get("head_in", loc.shape[1] * loc.shape[1])) == null) return error.CaptureSumMissing;
+        if (loc.shape.len != 2 or loc.shape[0] == 0 or loc.shape[1] == 0) return error.InvalidGeometry;
+        const head_elems = std.math.mul(usize, loc.shape[1], loc.shape[1]) catch return error.InvalidGeometry;
+        if ((try h_sums.get("head_in", head_elems)) == null) return error.CaptureSumMissing;
     }
     for (layers) |l| {
         const tp = try std.fmt.bufPrint(&nb, "{s}/trunk-{d:0>2}.safetensors", .{ capture_dir, l });
@@ -526,7 +532,9 @@ fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.Safetensors
             var kb: [128]u8 = undefined;
             const key = try std.fmt.bufPrint(&kb, "layers.{d}.{s}", .{ l, kind.name });
             const in_dim = e.value_ptr.shape[1];
-            if ((try sums.get(key, in_dim * in_dim)) == null) return error.CaptureSumMissing;
+            if (e.value_ptr.shape[0] == 0 or in_dim == 0) return error.InvalidGeometry;
+            const gram_elems = std.math.mul(usize, in_dim, in_dim) catch return error.InvalidGeometry;
+            if ((try sums.get(key, gram_elems)) == null) return error.CaptureSumMissing;
         }
     }
 }
@@ -688,6 +696,7 @@ fn writeUnitShard(
                 const raw = try src.readAllAlloc(a, name);
                 defer a.free(raw);
                 if (perm) |p| {
+                    if (loc.shape.len < 1) return error.InvalidGeometry;
                     const reordered = try drv.permuteRows(a, raw, loc.shape[0], p);
                     defer a.free(reordered);
                     try builder.add(name, loc.dtype, loc.shape, reordered);
@@ -697,11 +706,14 @@ fn writeUnitShard(
                 summary.stored += 1;
             },
             .trunk_bank => {
+                if (loc.shape.len != 2) return error.InvalidGeometry;
                 const base = name[0 .. name.len - ".weight".len];
                 const out_dim = loc.shape[0];
                 const in_dim = loc.shape[1];
+                if (out_dim == 0 or in_dim == 0 or out_dim % 16 != 0 or in_dim % 16 != 0) return error.InvalidGeometry;
                 const rate = bankRate(name, opts);
-                const w = try a.alloc(f32, in_dim * out_dim);
+                const weight_elems = std.math.mul(usize, in_dim, out_dim) catch return error.InvalidGeometry;
+                const w = try a.alloc(f32, weight_elems);
                 defer a.free(w);
                 try src.readLinearPublic(a, base, out_dim, in_dim, w);
                 var h_gram: ?[]const f32 = null;
@@ -710,7 +722,8 @@ fn writeUnitShard(
                         if (sums) |sm| {
                             var kb: [128]u8 = undefined;
                             const key = if (tk.layer) |kl| try std.fmt.bufPrint(&kb, "layers.{d}.{s}", .{ kl, tk.name }) else tk.name;
-                            if (try sm.get(key, in_dim * in_dim)) |g| {
+                            const gram_elems = std.math.mul(usize, in_dim, in_dim) catch return error.InvalidGeometry;
+                            if (try sm.get(key, gram_elems)) |g| {
                                 if (g.rows >= opts.min_rows) h_gram = g.gram else summary.short_banks += 1;
                             } else summary.untapped_banks += 1;
                         } else summary.untapped_banks += 1;
@@ -785,8 +798,14 @@ fn runImpl(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
     defer pair_search.setI8Aware(prev_i8);
 
-    if (!encode.searchable(opts.expert_dec, opts.rate) or
-        !encode.searchable(trunk_dec, opts.trunk_rate) or
+    if (opts.plan == null and opts.use_default_3group) {
+        for (fisher_3group_rates) |r| {
+            if (!encode.pairSearchable(opts.expert_dec, r)) return error.RateUnsupported;
+        }
+    } else if (!encode.searchable(opts.expert_dec, opts.rate)) {
+        return error.RateUnsupported;
+    }
+    if (!encode.searchable(trunk_dec, opts.trunk_rate) or
         !encode.searchable(trunk_dec, opts.drafterRate()) or
         !encode.searchable(trunk_dec, opts.drafter_out_proj_rate))
     {
@@ -1191,4 +1210,115 @@ test "hy4_bento: writeUnitShard records written payload bytes before flush clear
     try writeUnitShard(a, io, out_dir, pool, &src, &entries, .globals, globals_file, null, &opts, "rev-test", &resumed);
     try t.expectEqual(@as(usize, 1), resumed.units_resumed);
     try t.expectEqual(@as(u64, 0), resumed.bytes_written);
+}
+
+test "hy4_bento: run rejects spec1 and pair1-w18 with use_default_3group before opening model_dir" {
+    if (comptime !has_hy4) return;
+    const t = std.testing;
+    const expectError = @import("../core/test_expect.zig").expectError;
+    const opts_spec1: Options = .{
+        .model_dir = "/nonexistent-hy4-model-dir-for-rate-check",
+        .out_dir = "/nonexistent-hy4-out-dir-for-rate-check",
+        .rate = default_expert_rate,
+        .expert_dec = trunk_dec, // SPEC1 is not valid for PAIR1-only 3-group rates 40/36/32
+        .use_default_3group = true,
+        .codes = .identity_hessian,
+    };
+    try expectError(error.RateUnsupported, run(t.allocator, t.io, opts_spec1, null));
+
+    const opts_pair1_w18: Options = .{
+        .model_dir = "/nonexistent-hy4-model-dir-for-rate-check",
+        .out_dir = "/nonexistent-hy4-out-dir-for-rate-check",
+        .rate = default_expert_rate, // K4 (n=64) is valid for w18, but 3-group rates 40/36/32 are < 44
+        .expert_dec = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w16-v1") },
+        .use_default_3group = true,
+        .codes = .identity_hessian,
+    };
+    try expectError(error.RateUnsupported, run(t.allocator, t.io, opts_pair1_w18, null));
+}
+
+test "hy4_bento: checkCapture and writeUnitShard reject invalid tensor shapes and overflows without panicking" {
+    if (comptime !has_hy4) return;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const expectError = @import("../core/test_expect.zig").expectError;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "cap", .default_dir);
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.createDir(io, "out", .default_dir);
+    var cap_dir = try tmp.dir.openDir(io, "cap", .{ .iterate = true });
+    defer cap_dir.close(io);
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var out_dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out_dir.close(io);
+
+    var cap_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cap_path = cap_path_buf[0..try cap_dir.realPath(io, &cap_path_buf)];
+
+    // Minimal valid trunk-head.safetensors and trunk-00.safetensors capture files.
+    {
+        var sb = pack.ShardBuilder.init(a);
+        defer sb.deinit();
+        const f32_zero: [4]u8 = @splat(0);
+        try sb.add("head_in", "F32", &.{ 1, 1 }, &f32_zero);
+        try sb.flush(io, cap_dir, "trunk-head.safetensors", &.{});
+    }
+    {
+        var sb = pack.ShardBuilder.init(a);
+        defer sb.deinit();
+        const f32_zero: [4]u8 = @splat(0);
+        try sb.add("layers.0.attn_in", "F32", &.{ 1, 1 }, &f32_zero);
+        try sb.flush(io, cap_dir, "trunk-00.safetensors", &.{});
+    }
+
+    // Build a synthetic source with a 1D lm_head.weight.
+    {
+        var sb = pack.ShardBuilder.init(a);
+        defer sb.deinit();
+        const payload: [8]u8 = @splat(0);
+        try sb.add("lm_head.weight", "BF16", &.{4}, &payload);
+        try sb.add("model.layers.1.mlp.gate.weight", "BF16", &.{}, &.{});
+        try sb.flush(io, src_dir, "model.safetensors", &.{});
+    }
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+
+    // 1. 1D lm_head.weight returns InvalidGeometry instead of OOB shape[1] panic.
+    try expectError(error.InvalidGeometry, checkCapture(a, io, &src, cap_path, &.{}, true));
+
+    // 2. Overflowing lm_head.weight shape[1] * shape[1] returns InvalidGeometry.
+    var ov_shape = [_]usize{ 128, (@as(usize, 1) << 33) };
+    const lm_loc = src.tensors.getPtr("lm_head.weight").?;
+    const orig_shape = lm_loc.shape;
+    lm_loc.shape = &ov_shape;
+    defer lm_loc.shape = orig_shape;
+    try expectError(error.InvalidGeometry, checkCapture(a, io, &src, cap_path, &.{}, true));
+
+    // 3. Overflowing layer linear in_dim * in_dim returns InvalidGeometry.
+    var q_loc = lm_loc.*;
+    q_loc.shape = &ov_shape;
+    const q_name = "model.layers.0.self_attn.q_a_proj.weight";
+    try src.tensors.put(q_name, q_loc);
+    defer _ = src.tensors.remove(q_name);
+    try expectError(error.InvalidGeometry, checkCapture(a, io, &src, cap_path, &.{0}, false));
+
+    // 4. 0D router tensor with permutation returns InvalidGeometry instead of OOB shape[0] panic.
+    var entries = std.StringHashMap(census.Entry).init(a);
+    defer entries.deinit();
+    try entries.put("model.layers.1.mlp.gate.weight", .{ .role = .router, .layer = 1 });
+    const pool = try pool_mod.Pool.init(a, 1);
+    defer pool.deinit();
+    const opts: Options = .{ .model_dir = "src", .out_dir = "out", .codes = .identity_hessian };
+    var summary: Summary = .{};
+    const perm = [_]u32{0};
+    try expectError(error.InvalidGeometry, writeUnitShard(a, io, out_dir, pool, &src, &entries, .{ .layer = 1 }, "layer-01.safetensors", &perm, &opts, "rev", &summary));
+
+    // 5. tapKindOf rejects signed "+0" layer index.
+    try t.expect(tapKindOf("model.layers.+0.self_attn.q_a_proj") == null);
+    try t.expect(tapKindOf("model.layers.0.self_attn.q_a_proj") != null);
 }

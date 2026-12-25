@@ -27,11 +27,39 @@ pub const NoteSink = struct {
     fn noopNamed(_: []const u8) void {}
 };
 
-/// The value of a depth-1 `"name"` key in an UNBALANCED JSON object (a tool
-/// call truncated mid-body). String-aware, so a `"name"` inside a nested
-/// value or a string never counts. Null when the text is not an object or
-/// carries no complete top-level name.
-pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
+fn jsonKeyEqlName(quoted: []const u8) bool {
+    std.debug.assert(quoted.len >= 2 and quoted[0] == '"' and quoted[quoted.len - 1] == '"');
+    const raw = quoted[1 .. quoted.len - 1];
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return std.mem.eql(u8, raw, "name");
+    if (raw.len > 24) return false; // 4 ASCII chars in "name" take at most 4 * 6 = 24 bytes escaped
+    var fba_buf: [256]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const parsed = std.json.parseFromSliceLeaky([]const u8, fba.allocator(), quoted, .{}) catch return false;
+    return std.mem.eql(u8, parsed, "name");
+}
+
+fn decodeJsonStringAlloc(allocator: std.mem.Allocator, quoted: []const u8) std.mem.Allocator.Error!?[]u8 {
+    std.debug.assert(quoted.len >= 2 and quoted[0] == '"' and quoted[quoted.len - 1] == '"');
+    const raw = quoted[1 .. quoted.len - 1];
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) {
+        if (raw.len == 0) return null;
+        return try allocator.dupe(u8, raw);
+    }
+    const parsed = std.json.parseFromSlice([]u8, allocator, quoted, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value.len == 0) return null;
+    return try allocator.dupe(u8, parsed.value);
+}
+
+/// The decoded value of a depth-1 `"name"` key in an UNBALANCED JSON object (a tool
+/// call truncated mid-body). String-aware and JSON-escape-aware, so a `"name"` inside a
+/// nested value or string never counts, and escaped keys/values like `"r\u0065ad"` decode
+/// identically to complete JSON parsing. Null when the text is not an object or carries no
+/// valid non-empty top-level name.
+pub fn truncatedJsonCallName(allocator: std.mem.Allocator, content: []const u8) std.mem.Allocator.Error!?[]u8 {
     const t = std.mem.trimStart(u8, content, " \t\n\r");
     if (!std.mem.startsWith(u8, t, "{")) return null;
     const v_quote: Vec16 = @splat('"');
@@ -44,7 +72,7 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
     const v_comma: Vec16 = @splat(',');
     var depth: usize = 0;
     var i: usize = 0;
-    var last_str: ?[]const u8 = null; // most recent complete string at depth 1
+    var last_str: ?[]const u8 = null; // most recent complete quoted string at depth 1
     var after_name_colon = false;
     while (i < t.len) {
         if (!after_name_colon) {
@@ -96,10 +124,10 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
                 }
             }
             if (j >= t.len) return null; // unterminated string = the cut
-            const str = t[start..j];
+            const quoted = t[i .. j + 1];
             if (depth == 1) {
-                if (after_name_colon) return if (str.len > 0) str else null;
-                last_str = str;
+                if (after_name_colon) return decodeJsonStringAlloc(allocator, quoted);
+                last_str = quoted;
             }
             i = j + 1;
             continue;
@@ -114,7 +142,7 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
                 depth -= 1;
             },
             ':' => if (depth == 1) {
-                if (last_str) |k| after_name_colon = std.mem.eql(u8, k, "name");
+                if (last_str) |k| after_name_colon = jsonKeyEqlName(k);
             },
             ',' => {
                 after_name_colon = false;
@@ -423,7 +451,8 @@ pub fn balancedJsonArray(content: []const u8) ?[]const u8 {
     const v_lbrack: Vec16 = @splat('[');
     const v_rbrace: Vec16 = @splat('}');
     const v_rbrack: Vec16 = @splat(']');
-    var depth: i32 = 0;
+    var stack: [64]u8 = undefined;
+    var depth: usize = 0;
     var i: usize = start;
     sw: switch (JsonScanState.normal) {
         .normal => {
@@ -444,11 +473,15 @@ pub fn balancedJsonArray(content: []const u8) ?[]const u8 {
                         i += 1;
                         continue :sw .in_string;
                     },
-                    '[', '{' => depth += 1,
-                    ']', '}' => {
+                    '[', '{' => |c| {
+                        if (depth == stack.len) return null;
+                        stack[depth] = if (c == '[') ']' else '}';
+                        depth += 1;
+                    },
+                    ']', '}' => |c| {
+                        if (depth == 0 or stack[depth - 1] != c) return null;
                         depth -= 1;
                         if (depth == 0) return trimmed[start .. i + 1];
-                        if (depth < 0) return null; // mismatched — give up
                     },
                     else => {},
                 }
@@ -1298,7 +1331,7 @@ test "appendBareJsonCalls leaks zero memory on OOM across single object and arra
     }
 }
 
-fn truncatedJsonCallNameScalarRef(content: []const u8) ?[]const u8 {
+fn truncatedJsonCallNameScalarRef(allocator: std.mem.Allocator, content: []const u8) std.mem.Allocator.Error!?[]u8 {
     const t = std.mem.trimStart(u8, content, " \t\n\r");
     if (!std.mem.startsWith(u8, t, "{")) return null;
     var depth: usize = 0;
@@ -1314,10 +1347,10 @@ fn truncatedJsonCallNameScalarRef(content: []const u8) ?[]const u8 {
                 if (t[j] == '\\') j += 1;
             }
             if (j >= t.len) return null;
-            const str = t[start..j];
+            const quoted = t[i .. j + 1];
             if (depth == 1) {
-                if (after_name_colon) return if (str.len > 0) str else null;
-                last_str = str;
+                if (after_name_colon) return decodeJsonStringAlloc(allocator, quoted);
+                last_str = quoted;
             }
             i = j;
             continue;
@@ -1332,7 +1365,7 @@ fn truncatedJsonCallNameScalarRef(content: []const u8) ?[]const u8 {
                 depth -= 1;
             },
             ':' => if (depth == 1) {
-                if (last_str) |k| after_name_colon = std.mem.eql(u8, k, "name");
+                if (last_str) |k| after_name_colon = jsonKeyEqlName(k);
             },
             ',' => {
                 after_name_colon = false;
@@ -1465,7 +1498,8 @@ fn completeUnbalancedJsonObjectScalarRef(allocator: std.mem.Allocator, content: 
 fn balancedJsonArrayScalarRef(content: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, content, " \t\n\r");
     const start = std.mem.indexOfScalar(u8, trimmed, '[') orelse return null;
-    var depth: i32 = 0;
+    var stack: [64]u8 = undefined;
+    var depth: usize = 0;
     var i: usize = start;
     sw: switch (JsonScanState.normal) {
         .normal => {
@@ -1475,11 +1509,15 @@ fn balancedJsonArrayScalarRef(content: []const u8) ?[]const u8 {
                         i += 1;
                         continue :sw .in_string;
                     },
-                    '[', '{' => depth += 1,
-                    ']', '}' => {
+                    '[', '{' => |c| {
+                        if (depth == stack.len) return null;
+                        stack[depth] = if (c == '[') ']' else '}';
+                        depth += 1;
+                    },
+                    ']', '}' => |c| {
+                        if (depth == 0 or stack[depth - 1] != c) return null;
                         depth -= 1;
                         if (depth == 0) return trimmed[start .. i + 1];
-                        if (depth < 0) return null;
                     },
                     else => {},
                 }
@@ -1516,8 +1554,10 @@ test "TC6 parity: SIMD JSON scanners in json_repair match scalar references acro
 
     const checkAll = struct {
         fn run(allocator: std.mem.Allocator, s: []const u8) !void {
-            const want_name = truncatedJsonCallNameScalarRef(s);
-            const got_name = truncatedJsonCallName(s);
+            const want_name = try truncatedJsonCallNameScalarRef(allocator, s);
+            defer if (want_name) |w| allocator.free(w);
+            const got_name = try truncatedJsonCallName(allocator, s);
+            defer if (got_name) |g| allocator.free(g);
             try testing.expectEqual(want_name != null, got_name != null);
             if (want_name) |w| try testing.expectEqualStrings(w, got_name.?);
 
@@ -1555,6 +1595,10 @@ test "TC6 parity: SIMD JSON scanners in json_repair match scalar references acro
         "[{\"name\":\"a\",\"arguments\":{\"x\":\"0123456789abcdef\"}},{\"name\":\"b\"",
         "[[[[[[[[[[[[[[[[[",
         "{]}",
+        "[{]}",
+        "[}",
+        "{\"name\":\"r\\u0065ad\",\"arguments\":{\"path\":\"unfin",
+        "{\"n\\u0061me\":\"r\\u0065ad\",\"arguments\":{\"path\":\"unfin",
     };
     for (samples) |s| try checkAll(a, s);
 
@@ -1603,4 +1647,26 @@ test "TC6 parity: SIMD JSON scanners in json_repair match scalar references acro
         try checkAll(a, arr.items);
         try checkAll(a, arr.items[0 .. arr.items.len - 5]);
     }
+}
+
+test "repro: balancedJsonArray rejects mismatched closers" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?[]const u8, null), balancedJsonArray("[{]}"));
+    try testing.expectEqual(@as(?[]const u8, null), balancedJsonArray("[}"));
+    try testing.expectEqual(@as(?[]const u8, null), balancedJsonArray("[{\"a\":[1,2}]"));
+    try testing.expectEqualStrings("[{\"a\":[1,2]}]", balancedJsonArray("[{\"a\":[1,2]}] tail").?);
+}
+
+test "repro: truncatedJsonCallName unescapes JSON-escaped tool names and keys" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const n1 = (try truncatedJsonCallName(a, "{\"name\":\"r\\u0065ad\",\"arguments\":{\"path\":\"unfin")).?;
+    defer a.free(n1);
+    try testing.expectEqualStrings("read", n1);
+
+    const n2 = (try truncatedJsonCallName(a, "{\"n\\u0061me\":\"a\\/b\",\"arguments\":{\"x\":\"unfin")).?;
+    defer a.free(n2);
+    try testing.expectEqualStrings("a/b", n2);
+
+    try testing.expectEqual(@as(?[]u8, null), try truncatedJsonCallName(a, "{\"name\":\"bad\\qescape\",\"x\":\"unfin"));
 }

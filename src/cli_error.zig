@@ -8,6 +8,7 @@ const err_name = @import("err_name.zig");
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.PromptHttpStatus => "the server refused the prompt",
+        error.ReplServerError => "the server returned an error during the reply",
         error.LoadFailed => "the model did not load",
         error.LaunchFlagUnsupported => "a launch flag has no effect on this model: drop it",
         error.KvOffloadSymI8Unsupported => "--kv-offload does not yet support sym_i8 KV8: pass --kv-quant 4|6|off or drop --kv-offload",
@@ -72,4 +73,5 @@ test "cli error: every error a command returns prints a line naming the fix, non
     try t.expect(std.mem.indexOf(u8, describe(error.WeightBudgetExceedsMemoryBudget), "--memory-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.LaunchFlagUnsupported), "drop") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.KvOffloadSymI8Unsupported), "--kv-quant 4|6|off") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.ReplServerError), "error") != null);
 }

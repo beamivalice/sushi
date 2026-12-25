@@ -497,7 +497,7 @@ pub fn fallbackTruncateHistory(
     force: bool,
 ) error{OutOfMemory}!bool {
     var changed = false;
-    const target_tokens: u64 = (max_context_tokens * 65) / 100;
+    const target_tokens: u64 = @intCast((@as(u128, max_context_tokens) * 65) / 100);
     // Running history-token estimate: computed once, then adjusted in O(1) per truncation instead
     // of re-walking the whole history after every single truncated body.
     var total_tokens: u64 = estimateHistoryTokens(history.items);
@@ -548,7 +548,7 @@ pub fn fallbackTruncateHistory(
         // Pass 3: If still >= 80% of context (by estimated tokens OR by server-observed `before_tokens`
         // when Passes 1-2 found nothing oversized to truncate), collapse `middle` into a deterministic
         // structured fallback summary (preserving prefix + recent tail).
-        const high_water: u64 = (max_context_tokens * 80) / 100;
+        const high_water: u64 = @intCast((@as(u128, max_context_tokens) * 80) / 100);
         const est_now = total_tokens;
         const effective_tokens = if (!changed) @max(est_now, before_tokens) else est_now;
         const can_collapse_middle = (tail_start - prefix_end > 1) or
@@ -1168,4 +1168,24 @@ test "compactor: empty assistant content and oversized UTF-8 tool names" {
     try expectTranscript(&middle, retained.len, retained);
     const both = retained ++ "\n[... 1 additional earlier message(s) omitted for transcript budget ...]\n";
     try expectTranscript(&.{ middle[0], middle[0] }, both.len, both);
+}
+
+test "compactor: V1-27 fallbackTruncateHistory handles huge max_context_tokens without u64 overflow" {
+    const a = std.testing.allocator;
+    var history: std.ArrayList(HistoryMsg) = .empty;
+    defer {
+        for (history.items) |m| m.deinit(a);
+        history.deinit(a);
+    }
+    try history.append(a, .{ .system = try a.dupe(u8, "sys") });
+    try history.append(a, .{ .user = try a.dupe(u8, "goal") });
+    try history.append(a, .{ .user = try a.dupe(u8, "middle-1") });
+    try history.append(a, .{ .user = try a.dupe(u8, "middle-2") });
+    try history.append(a, .{ .user = try a.dupe(u8, "recent") });
+
+    const max_ctx: u64 = @intCast(std.math.maxInt(i64));
+    const before = estimateHistoryTokens(history.items);
+    // Must not panic on `(max_context_tokens * 65) / 100` or `(max_context_tokens * 80) / 100`.
+    _ = try fallbackTruncateHistory(a, &history, 2, 4, max_ctx, before, true);
+    _ = try fallbackTruncateHistory(a, &history, 2, 4, std.math.maxInt(u64), before, false);
 }

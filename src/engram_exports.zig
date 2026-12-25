@@ -286,6 +286,9 @@ pub const engram_fns = struct {
     pub fn hash_init(e: st.Geometry, pad: u32) anyerror!et.Hash {
         return st.bitReinterpret(et.Hash, try engram.Hash.init(e, pad));
     }
+    pub fn hash_initWithPrimes(e: st.Geometry, pad: u32, explicit_primes: ?*const [st.max_modules][st.MAX_COLS]u64) anyerror!et.Hash {
+        return st.bitReinterpret(et.Hash, try engram.Hash.initWithPrimes(e, pad, explicit_primes));
+    }
     pub fn hash_rows(self: *const et.Hash, hist: []const u32, ids: []const u32, out: []u32) void {
         const impl: *const engram.Hash = @ptrCast(@alignCast(self));
         impl.rows(hist, ids, out);

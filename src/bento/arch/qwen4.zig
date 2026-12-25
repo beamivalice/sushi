@@ -174,16 +174,16 @@ pub const Geometry = struct { layers: u32, experts: usize, hidden: usize, inter:
 fn textConfigInt(obj: std.json.ObjectMap, key: []const u8) !usize {
     const v = obj.get(key) orelse return error.SourceConfigInvalid;
     if (v != .integer or v.integer <= 0) return error.SourceConfigInvalid;
-    return @intCast(v.integer);
+    return std.math.cast(usize, v.integer) orelse error.SourceConfigInvalid;
 }
 
 /// The routed experts per layer and the layer count a source config states, for reading a rate plan.
 pub const planShape = rate_plan.planShape;
 
-fn pleLayer(text: std.json.ObjectMap) u32 {
+fn pleLayer(text: std.json.ObjectMap) error{SourceConfigInvalid}!u32 {
     const v = text.get("ple_layer_ids") orelse return 0;
     if (v != .array or v.array.items.len == 0 or v.array.items[0] != .integer or v.array.items[0].integer < 1) return 0;
-    return @intCast(v.array.items[0].integer - 1);
+    return std.math.cast(u32, v.array.items[0].integer - 1) orelse return error.SourceConfigInvalid;
 }
 
 pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers: u32) ![]bool {
@@ -218,12 +218,12 @@ pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: 
     var key: [128]u8 = undefined;
     const has_mtp = mtp_layers > 0 and src.tensors.contains(try std.fmt.bufPrint(&key, "mtp.layers.0.mlp.experts.gate_up_proj", .{}));
     return .{
-        .layers = @intCast(try textConfigInt(text, "num_hidden_layers")),
+        .layers = std.math.cast(u32, try textConfigInt(text, "num_hidden_layers")) orelse return error.SourceConfigInvalid,
         .experts = try textConfigInt(text, "num_experts"),
         .hidden = try textConfigInt(text, "hidden_size"),
         .inter = try textConfigInt(text, "moe_intermediate_size"),
         .mtp = has_mtp,
-        .ple_layer = pleLayer(text),
+        .ple_layer = try pleLayer(text),
     };
 }
 
@@ -2874,5 +2874,38 @@ test "pack: an n-gram table write that fails removes its temp file" {
 
     try expectError(error.FileTooBig, writeNgramTable(t.allocator, io, out_dir.dir, &src, .{}));
     try expectError(error.FileNotFound, out_dir.dir.access(io, ".ngram_table.bin.tmp", .{}));
+}
+
+test "source: qwen4 readGeometry rejects u32 overflow in num_hidden_layers and ple_layer_ids with SourceConfigInvalid" {
+    const t = std.testing;
+    const empty = source.SafetensorsSource{
+        .allocator = t.allocator,
+        .root_path = &.{},
+        .shards = &.{},
+        .tensors = .init(t.allocator),
+    };
+    try expectError(
+        error.SourceConfigInvalid,
+        readGeometry(
+            t.allocator,
+            "{\"num_hidden_layers\":5000000000,\"num_experts\":8,\"hidden_size\":64,\"moe_intermediate_size\":64}",
+            &empty,
+        ),
+    );
+    try expectError(
+        error.SourceConfigInvalid,
+        readGeometry(
+            t.allocator,
+            "{\"num_hidden_layers\":2,\"num_experts\":8,\"hidden_size\":64,\"moe_intermediate_size\":64,\"ple_layer_ids\":[5000000000]}",
+            &empty,
+        ),
+    );
+    const ok = try readGeometry(
+        t.allocator,
+        "{\"num_hidden_layers\":2,\"num_experts\":8,\"hidden_size\":64,\"moe_intermediate_size\":64,\"ple_layer_ids\":[2]}",
+        &empty,
+    );
+    try t.expectEqual(@as(u32, 2), ok.layers);
+    try t.expectEqual(@as(u32, 1), ok.ple_layer);
 }
 

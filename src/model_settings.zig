@@ -1276,7 +1276,7 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                     if (!settings_schema.isValidWorkspaceRootSyntax(text)) return error.InvalidSetting;
                     return;
                 }
-                if (text.len == 0 or text.len > std.fs.max_path_bytes or !std.fs.path.isAbsolute(text)) return error.InvalidSetting;
+                if (!settings_schema.isValidAbsoluteDirSyntax(text)) return error.InvalidSetting;
                 return;
             }
             for (spec.choices) |c| if (std.mem.eql(u8, c, text)) return;
@@ -1535,7 +1535,7 @@ pub fn server(self: *const Settings) Server {
         if (comptime settings_schema.findByStructField(&server_keys, fname)) |spec| {
             if (sec.get(spec.name)) |val| {
                 if (comptime std.mem.eql(u8, spec.name, "models_dir")) {
-                    if (val == .string and std.fs.path.isAbsolute(val.string)) out.models_dir = val.string;
+                    if (val == .string and settings_schema.isValidAbsoluteDirSyntax(val.string)) out.models_dir = val.string;
                 } else if (comptime std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
                     if (parsePrefixCacheMemJsonTenths(val)) |tenths| out.prefix_cache_mem_tenths = tenths;
                 } else if (comptime std.mem.eql(u8, spec.name, "port")) {
@@ -1545,7 +1545,7 @@ pub fn server(self: *const Settings) Server {
                 } else if (comptime std.mem.eql(u8, spec.name, "kv_offload")) {
                     if (val == .string) out.kv_offload = settings_schema.parseKvOffloadMode(val.string);
                 } else if (comptime std.mem.eql(u8, spec.name, "kv_offload_dir")) {
-                    if (val == .string and std.fs.path.isAbsolute(val.string)) out.kv_offload_dir = val.string;
+                    if (val == .string and settings_schema.isValidAbsoluteDirSyntax(val.string)) out.kv_offload_dir = val.string;
                 } else if (comptime FieldT == ?bool) {
                     if (val == .bool) @field(out, fname) = val.bool;
                 } else {

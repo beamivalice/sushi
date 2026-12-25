@@ -21,62 +21,88 @@ const Arr = api.Arr;
 const eps: f32 = 1e-5;
 pub const attn_query_rows: u32 = hy4_config.vision_attn_query_rows;
 
+fn mulU64(a: u64, b: u64) !u64 {
+    return std.math.mul(u64, a, b);
+}
+
+fn addU64(a: u64, b: u64) !u64 {
+    return std.math.add(u64, a, b);
+}
+
+fn mul3(a: u64, b: u64, c: u64) !u64 {
+    return mulU64(try mulU64(a, b), c);
+}
+
+fn mul4(a: u64, b: u64, c: u64, d: u64) !u64 {
+    return mulU64(try mul3(a, b, c), d);
+}
+
 /// Engine pool bytes an encode of a `grid_h` x `grid_w` image holds beyond the resident tower,
 /// attention by `attn_rows` query rows (BF16/F32 path only; affine `vision_quant` removed).
 pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w: u64) !u64 {
-    const n = grid_h * grid_w;
+    const n = try mulU64(grid_h, grid_w);
     if (n == 0) return 0;
+    if (v.heads == 0 or v.merge == 0 or attn_rows == 0) return error.Overflow;
     const d: u64 = v.hidden;
     const i: u64 = v.inter;
     const h: u64 = v.heads;
     const hd = d / h;
-    const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
-    const cells = n / (@as(u64, v.merge) * v.merge);
-    const dm = d * v.merge * v.merge;
+    const feat: u64 = try mul3(3, v.patch, v.patch);
+    const merge2 = try mulU64(v.merge, v.merge);
+    const cells = n / merge2;
+    const dm = try mulU64(d, merge2);
     const out: u64 = v.out_hidden;
+    const nd = try mulU64(n, d);
+    const nd4 = try mulU64(4, nd);
+    const nd8 = try mulU64(8, nd);
+    const nd16 = try mulU64(16, nd);
     var r: Replay = .{};
     // Embedding: patch linear, four position taps, their sum; stream x stays.
     var e = r.mark();
-    r.affine(n, feat, d);
-    r.make(16 * n, 2);
-    r.make(8 * n * d, 1);
-    r.make(16 * n * d, 2);
-    r.make(4 * n * d, 1);
-    r.make(4 * n * d, 1);
+    try r.affine(n, feat, d);
+    try r.make(try mulU64(16, n), 2);
+    try r.make(nd8, 1);
+    try r.make(nd16, 2);
+    try r.make(nd4, 1);
+    try r.make(nd4, 1);
     r.release(&e);
     // Block: everything stays until its scope ends except each attention chunk's score sheets.
     var b = r.mark();
-    r.make(4 * d, 2);
-    r.make(4 * n * d, 1);
-    for (0..3) |_| r.affine(n, d, d);
-    r.make(4, 1);
+    try r.make(try mulU64(4, d), 2);
+    try r.make(nd4, 1);
+    for (0..3) |_| try r.affine(n, d, d);
+    try r.make(4, 1);
     const rows = @min(attn_rows, n);
-    const chunks = (n + rows - 1) / rows;
     const full = n / rows;
     const rem = n % rows;
-    if (full > 0) r.repeatScratchAndKeep(4 * h * rows * n, 3, 4 * h * rows * hd, @intCast(full));
-    if (rem > 0) r.repeatScratchAndKeep(4 * h * rem * n, 3, 4 * h * rem * hd, 1);
-    if (chunks > 1) r.make(4 * n * d, 1);
-    r.make(4 * n * d, 1);
-    r.affine(n, d, d);
-    r.make(4 * n * d, 1);
-    r.make(4 * d, 2);
-    r.make(4 * n * d, 1);
-    r.affine(n, d, i);
-    r.gelu(n * i);
-    r.affine(n, i, d);
-    r.make(4 * n * d, 1);
+    const chunks = full + @intFromBool(rem > 0);
+    if (full > 0) {
+        const full_u32 = std.math.cast(u32, full) orelse return error.Overflow;
+        try r.repeatScratchAndKeep(try mul4(4, h, rows, n), 3, try mul4(4, h, rows, hd), full_u32);
+    }
+    if (rem > 0) try r.repeatScratchAndKeep(try mul4(4, h, rem, n), 3, try mul4(4, h, rem, hd), 1);
+    if (chunks > 1) try r.make(nd4, 1);
+    try r.make(nd4, 1);
+    try r.affine(n, d, d);
+    try r.make(nd4, 1);
+    try r.make(try mulU64(4, d), 2);
+    try r.make(nd4, 1);
+    try r.affine(n, d, i);
+    try r.gelu(try mulU64(n, i));
+    try r.affine(n, i, d);
+    try r.make(nd4, 1);
     r.release(&b);
-    r.drop(4 * n * d);
+    try r.drop(nd4);
     // Merger, in the forward's scope beside x.
-    r.make(4 * d, 1);
-    r.make(4 * n * d, 2);
-    r.affine(cells, dm, dm);
-    r.gelu(cells * dm);
-    r.affine(cells, dm, out);
-    r.make(4 * out, 1);
-    r.make(4 * (grid_h / v.merge) * (grid_w / v.merge + 1) * out, 1);
-    return r.held();
+    try r.make(try mulU64(4, d), 1);
+    try r.make(nd4, 2);
+    try r.affine(cells, dm, dm);
+    try r.gelu(try mulU64(cells, dm));
+    try r.affine(cells, dm, out);
+    try r.make(try mulU64(4, out), 1);
+    const merged_cols = try addU64(grid_w / v.merge, 1);
+    try r.make(try mul4(4, grid_h / v.merge, merged_cols, out), 1);
+    return try r.held();
 }
 
 /// Pool buffer high-water mark replay by size class across an encode.
@@ -86,30 +112,43 @@ const Replay = struct {
     made: [64]struct { bytes: u64, k: u32 } = undefined,
     count: usize = 0,
 
-    fn make(r: *Replay, bytes: u64, k: u32) void {
+    fn classOfChecked(bytes: u64) !usize {
+        const len = std.math.cast(usize, bytes) orelse return error.Overflow;
+        const c = pool_class.classOf(len);
+        if (c >= pool_class.classes) return error.Overflow;
+        return c;
+    }
+
+    fn make(r: *Replay, bytes: u64, k: u32) !void {
         std.debug.assert(r.count < r.made.len);
-        const c = pool_class.classOf(bytes);
-        r.now[c] += k;
+        const c = try classOfChecked(bytes);
+        r.now[c] = try std.math.add(u32, r.now[c], k);
         r.most[c] = @max(r.most[c], r.now[c]);
         r.made[r.count] = .{ .bytes = bytes, .k = k };
         r.count += 1;
     }
 
-    fn repeatScratchAndKeep(r: *Replay, scratch_bytes: u64, scratch_k: u32, keep_bytes: u64, count: u32) void {
+    fn repeatScratchAndKeep(r: *Replay, scratch_bytes: u64, scratch_k: u32, keep_bytes: u64, count: u32) !void {
         if (count == 0) return;
-        const cs = pool_class.classOf(scratch_bytes);
-        const ck = pool_class.classOf(keep_bytes);
-        r.most[cs] = @max(r.most[cs], r.now[cs] + scratch_k + if (cs == ck) count - 1 else 0);
-        r.make(keep_bytes, count);
+        const cs = try classOfChecked(scratch_bytes);
+        const ck = try classOfChecked(keep_bytes);
+        const extra: u32 = if (cs == ck) count - 1 else 0;
+        const peak = try std.math.add(u32, try std.math.add(u32, r.now[cs], scratch_k), extra);
+        r.most[cs] = @max(r.most[cs], peak);
+        try r.make(keep_bytes, count);
     }
 
     fn free(r: *Replay, bytes: u64, k: u32) void {
-        r.now[pool_class.classOf(bytes)] -= k;
+        const c = pool_class.classOf(@intCast(bytes));
+        std.debug.assert(c < pool_class.classes);
+        r.now[c] -= k;
         r.count -= 1;
     }
 
-    fn drop(r: *Replay, bytes: u64) void {
-        r.now[pool_class.classOf(bytes)] -= 1;
+    fn drop(r: *Replay, bytes: u64) !void {
+        const c = try classOfChecked(bytes);
+        std.debug.assert(r.now[c] >= 1);
+        r.now[c] -= 1;
     }
 
     fn mark(r: *const Replay) usize {
@@ -122,29 +161,41 @@ const Replay = struct {
             const m = r.made[r.count - 1];
             r.free(m.bytes, m.k);
         }
-        r.now[pool_class.classOf(last.bytes)] += last.k;
+        const c = pool_class.classOf(@intCast(last.bytes));
+        std.debug.assert(c < pool_class.classes);
+        r.now[c] += last.k;
         r.made[r.count] = last;
         r.count += 1;
     }
 
-    fn affine(r: *Replay, rows: u64, in: u64, out: u64) void {
-        r.make(2 * rows * in, 1);
-        r.make(2 * rows * out, 1);
-        const parts = matmul.splitKNaxPartialsBytesMost(@intCast(rows), @intCast(out), @intCast(in));
-        if (parts > 0) r.make(parts, 1);
-        r.make(4 * rows * out, 1);
-        r.make(4 * out, 1);
-        r.make(4 * rows * out, 1);
+    fn affine(r: *Replay, rows: u64, in: u64, out: u64) !void {
+        try r.make(try mul3(2, rows, in), 1);
+        try r.make(try mul3(2, rows, out), 1);
+        const rows_u = std.math.cast(usize, rows) orelse return error.Overflow;
+        const out_u = std.math.cast(usize, out) orelse return error.Overflow;
+        const in_u = std.math.cast(usize, in) orelse return error.Overflow;
+        if (rows_u >= 4 and out_u > 0 and in_u > 0) {
+            if (out_u > std.math.maxInt(usize) - 63 or in_u > std.math.maxInt(usize) - 1024) return error.Overflow;
+            _ = try mulU64(@max(in_u, 3), try mul3(4, rows, out));
+        }
+        const parts = matmul.splitKNaxPartialsBytesMost(rows_u, out_u, in_u);
+        if (parts > 0) try r.make(parts, 1);
+        try r.make(try mul3(4, rows, out), 1);
+        try r.make(try mulU64(4, out), 1);
+        try r.make(try mul3(4, rows, out), 1);
     }
 
-    fn gelu(r: *Replay, len: u64) void {
-        r.make(4 * len, 7);
-        r.make(4, 2);
+    fn gelu(r: *Replay, len: u64) !void {
+        try r.make(try mulU64(4, len), 7);
+        try r.make(4, 2);
     }
 
-    fn held(r: *const Replay) u64 {
+    fn held(r: *const Replay) !u64 {
         var sum: u64 = 0;
-        for (r.most, 0..) |k, c| sum += @as(u64, k) * pool_class.classBytes(c);
+        for (r.most, 0..) |k, c| {
+            const term = try std.math.mul(u64, k, pool_class.classBytes(c));
+            sum = try std.math.add(u64, sum, term);
+        }
         return sum;
     }
 };
@@ -207,8 +258,9 @@ pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid
     const host = api.enter(o.s);
     defer host.end();
     const v = self.v;
-    const n: c_int = @intCast(grid_h * grid_w);
-    if (grid_h == 0 or grid_w == 0 or grid_h % v.merge != 0 or grid_w % v.merge != 0) return error.Hy4VisionGrid;
+    if (v.merge == 0 or grid_h == 0 or grid_w == 0 or grid_h % v.merge != 0 or grid_w % v.merge != 0) return error.Hy4VisionGrid;
+    const patches_u64 = std.math.mul(u64, grid_h, grid_w) catch return error.Hy4VisionGrid;
+    const n = std.math.cast(c_int, patches_u64) orelse return error.Hy4VisionGrid;
 
     var x = blk: {
         var eo: Ops = .{ .s = o.s };
@@ -248,13 +300,18 @@ pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid
 }
 
 pub fn towerEncodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {
-    const n: usize = @as(usize, grid_h) * grid_w;
-    const feat: usize = 3 * @as(usize, self.v.patch) * self.v.patch;
-    if (pixels.len != n * feat * @sizeOf(f32)) return error.Hy4VisionPatches;
+    const n = std.math.mul(usize, grid_h, grid_w) catch return error.Hy4VisionPatches;
+    const p2 = std.math.mul(usize, self.v.patch, self.v.patch) catch return error.Hy4VisionPatches;
+    const feat = std.math.mul(usize, 3, p2) catch return error.Hy4VisionPatches;
+    const floats = std.math.mul(usize, n, feat) catch return error.Hy4VisionPatches;
+    const need_bytes = std.math.mul(usize, floats, @sizeOf(f32)) catch return error.Hy4VisionPatches;
+    if (pixels.len != need_bytes) return error.Hy4VisionPatches;
+    const n_ci = std.math.cast(c_int, n) orelse return error.Hy4VisionGrid;
+    const feat_ci = std.math.cast(c_int, feat) orelse return error.Hy4VisionPatches;
     const patches = blk: {
         const scope = api.enter(o.s);
         defer scope.end();
-        break :blk try api.newData(pixels.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
+        break :blk try api.newData(pixels.ptr, &.{ n_ci, feat_ci }, .float32);
     };
     defer api.free(patches);
     return towerForward(self, o, patches, grid_h, grid_w, null);
@@ -369,7 +426,7 @@ fn towerWarmContext(self: *const Tower, keys: u32) !void {
 
 fn towerPositions(self: *const Tower, o: *Ops, grid_h: u32, grid_w: u32) !Arr {
     const a = self.gpa;
-    const n: usize = grid_h * grid_w;
+    const n: usize = @as(usize, grid_h) * grid_w;
     const idx = try a.alloc(u32, 4 * n);
     defer a.free(idx);
     const wts = try a.alloc(f32, 4 * n);

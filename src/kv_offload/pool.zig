@@ -1415,6 +1415,31 @@ pub const Pool = struct {
         return self.invalidateLocked(req_slot, req_gen, layer, first_page, false);
     }
 
+    /// Single-page variant of `invalidateFromPageLayer`: drops ONLY `page_id` of `(req_slot, req_gen, layer)`
+    /// (pinned tail frames survive), leaving pages `< page_id` and `> page_id` (including dirty unflushed pages)
+    /// untouched.
+    pub fn invalidatePage(self: *Pool, req_slot: u8, req_gen: u32, layer: u8, page_id: u32) u32 {
+        self.lock();
+        defer self.unlock();
+        const oi = (@as(usize, req_slot) << 8) | layer;
+        if (page_id >= self.owners[oi].hi) return 0;
+        var n: u32 = 0;
+        var cur = self.owners[oi].head;
+        while (cur != nil) {
+            const id = cur;
+            const s = &self.slabs[id];
+            cur = s.onext;
+            if (s.state == .free or s.stale) continue;
+            if (s.key.req_gen != req_gen or s.key.page_id != page_id) continue;
+            if (s.state == .pinned_tail) continue;
+            if (s.speculative) self.counters.spec_rejected_bytes += self.page_bytes;
+            self.dropLocked(id);
+            n += 1;
+        }
+        self.counters.invalidated += n;
+        return n;
+    }
+
     /// Drops every page of `(req_slot, req_gen)`, tail frames included (request end, or a bumped generation).
     pub fn invalidateRequest(self: *Pool, req_slot: u8, req_gen: u32) u32 {
         self.lock();
@@ -2499,5 +2524,36 @@ test "pool: per-layer protected fairness cap prevents one hot layer from starvin
     }
     for (0..9) |l| try testing.expectEqual(@as(u32, 80), p.layer_prot_n[l]);
     try testing.expect(p.layer_prot_n[9] <= p.layer_prot_cap);
+    try p.verify();
+}
+
+test "pool: invalidatePage drops only target page and preserves dirty neighbors and tails" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 16, .page_bytes = 4096 });
+    defer p.deinit();
+
+    // Seed sealed dirty pages 0, 1, 2 on (slot=0, layer=0, gen=1) and page 1 on layer 1.
+    for (0..3) |pg| {
+        const s = try p.allocTail(pk(0, 0, 1, @intCast(pg)));
+        p.sealTail(s);
+    }
+    const other_layer = try p.allocTail(pk(0, 1, 1, 1));
+    p.sealTail(other_layer);
+    // Keep a pinned tail at page 3 on layer 0.
+    const pinned_tail = try p.allocTail(pk(0, 0, 1, 3));
+    defer p.releaseTail(pinned_tail);
+
+    // Wrong gen drops nothing.
+    try testing.expectEqual(@as(u32, 0), p.invalidatePage(0, 99, 0, 1));
+    // Target page 1 on layer 0 drops only page 1; pages 0, 2 (dirty), tail 3, and layer 1 page 1 survive.
+    try testing.expectEqual(@as(u32, 1), p.invalidatePage(0, 1, 0, 1));
+    try testing.expect(p.isResident(pk(0, 0, 1, 0)));
+    try testing.expect(!p.isResident(pk(0, 0, 1, 1)));
+    try testing.expect(p.isResident(pk(0, 0, 1, 2)));
+    try testing.expect(p.isResident(pk(0, 0, 1, 3)));
+    try testing.expect(p.isResident(pk(0, 1, 1, 1)));
+    try testing.expectEqual(@as(u32, 3), p.dirtyCount());
+    // Pinned tail is never dropped by invalidatePage.
+    try testing.expectEqual(@as(u32, 0), p.invalidatePage(0, 1, 0, 3));
+    try testing.expect(p.isResident(pk(0, 0, 1, 3)));
     try p.verify();
 }

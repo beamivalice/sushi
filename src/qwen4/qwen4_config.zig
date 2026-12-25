@@ -6,6 +6,7 @@ const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
+const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
 const sushi_trellis = @import("sushi_trellis");
 const qwen4_exp = @import("qwen4_exp.zig");
 const ModelConfig = model_mod.ModelConfig;
@@ -160,6 +161,7 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
         for (tokens) |item| {
             if (item != .integer) continue;
             const tok = try cfgInt(u32, item);
+            if (config.vocab_size == 0 or tok >= config.vocab_size) return error.InvalidQwen4ConfigField;
             if (!parsed_first) config.ngram_eos = tok;
             parsed_first = true;
             if (!had_root_eos) config.addEosToken(tok);
@@ -206,13 +208,24 @@ pub fn samplingDefaults(config: *ModelConfig) void {
 /// Range-check every qwen4_exp bound the forward indexes a fixed array with or divides by.
 /// Names travel to the client as "Model load failed: <name>".
 pub fn validateQwen4Config(config: *const ModelConfig) !void {
+    const max_c_int: u64 = std.math.maxInt(c_int);
     if (config.num_hidden_layers == 0 or config.num_hidden_layers > std.math.maxInt(u16) or
-        config.hidden_size == 0 or config.head_dim == 0 or config.full_attention_interval == 0 or
+        config.vocab_size == 0 or config.vocab_size > max_c_int or
+        config.hidden_size == 0 or config.hidden_size > max_c_int or
+        config.hc_count == 0 or config.hc_count > max_c_int or
+        config.head_dim == 0 or config.full_attention_interval == 0 or
         config.num_attention_heads == 0 or config.num_key_value_heads == 0 or
         config.num_attention_heads % config.num_key_value_heads != 0 or
         config.num_experts_per_tok == 0 or config.num_experts_per_tok > config.num_experts)
     {
         return error.InvalidQwen4Geometry;
+    }
+    const hc_hidden = std.math.mul(u64, config.hc_count, config.hidden_size) catch return error.InvalidQwen4Geometry;
+    if (hc_hidden > max_c_int) return error.InvalidQwen4Geometry;
+    const ple_plan_len = std.math.mul(u64, config.ple_conv_kernel -| 1, config.ngram_size) catch return error.InvalidQwen4Geometry;
+    if (ple_plan_len > max_c_int) return error.InvalidQwen4Geometry;
+    for (config.eosTokenSlice()) |tok| {
+        if (tok >= config.vocab_size) return error.InvalidQwen4ConfigField;
     }
     const hk = config.linear_num_key_heads;
     const hv = config.linear_num_value_heads;
@@ -230,6 +243,19 @@ pub fn validateQwen4Config(config: *const ModelConfig) !void {
         // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
         if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
             return error.InvalidQwen4NgramSize;
+        }
+        if (config.ple_conv_kernel == 0 or config.ple_conv_kernel > max_c_int) {
+            return error.InvalidQwen4Geometry;
+        }
+        const ple_state_len = std.math.mul(u64, config.ple_conv_kernel - 1, config.ngram_size) catch return error.InvalidQwen4Geometry;
+        const max_verify: u64 = @as(u64, mtp_depth_bounds.MAX_DEPTH) + 1;
+        const spec_ple_rows = std.math.add(u64, ple_state_len, max_verify) catch return error.InvalidQwen4Geometry;
+        const spec_ple_elems = std.math.mul(u64, spec_ple_rows, hc_hidden) catch return error.InvalidQwen4Geometry;
+        if (ple_state_len > max_c_int or spec_ple_elems > max_c_int) {
+            return error.InvalidQwen4Geometry;
+        }
+        if (config.ngram_eos >= config.vocab_size) {
+            return error.InvalidQwen4ConfigField;
         }
         // `vocab`/`offsets` are [MAX_HEADS]i64, written n_heads deep.
         if (config.heads_per_ngram == 0) return error.InvalidQwen4NgramHeads;

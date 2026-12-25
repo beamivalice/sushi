@@ -1127,9 +1127,15 @@ pub fn rowsChunk(in_dim: c_int, rows: c_int, nsplit: c_int) c_int {
 }
 
 /// Maximum rows whose dense trellis arithmetic stays bit-identical to a 1-row decode step:
-/// `16` on matrix-unit GPUs (`ROWS_NAX` BF16), `8` on non-NAX SIMD (`ROWS_SOURCE` scalar; `9..16` switch to `ROWS_SMAT`).
+/// `16` on matrix-unit GPUs (`ROWS_NAX` BF16), and on non-NAX SIMD either `ROWS_SMAT_MAX` (`16`) when
+/// `ROWS_SMAT` already runs at row 1 (`smat_force = true` or `smatMinRows() <= 1`), or
+/// `min(PROJECT_ROWS_MAX, smatMinRows() - 1)` (`8` by default, capped below any lowered SMAT crossover).
 pub fn exactRowsMax(profile: device.Profile, overrides: Overrides) c_int {
-    return if (naxAvailable(profile, overrides)) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+    if (naxAvailable(profile, overrides)) return ROWS_NAX_BF16_MAX;
+    if (overrides.smat_force) |forced| return if (forced) ROWS_SMAT_MAX else PROJECT_ROWS_MAX;
+    const smat_min = smatMinRows();
+    if (smat_min <= 1) return ROWS_SMAT_MAX;
+    return @min(PROJECT_ROWS_MAX, smat_min - 1);
 }
 
 pub fn rowsMax(mode: RowsMode, profile: device.Profile, overrides: Overrides) c_int {
@@ -2522,6 +2528,41 @@ test "exl3 policy: smatMinRows and sharedSmatMinRows defaults, overrides, clampi
     sharedSmatMinRowsOverridePtr().* = ROWS_SMAT_MAX + 2;
     try t.expectEqual(PROJECT_ROWS_MAX + 1, smatMinRows());
     try t.expectEqual(PROJECT_ROWS_MAX + 1, sharedSmatMinRows());
+}
+
+test "exl3 policy: exactRowsMax respects lowered SMAT crossover and smat_force overrides" {
+    const t = std.testing;
+    const prev_smat = smatMinRowsOverridePtr().*;
+    defer smatMinRowsOverridePtr().* = prev_smat;
+
+    // Lowered threshold (5): row 1..4 stay scalar SIMD, row 5 switches to ROWS_SMAT -> exact cap is 4.
+    smatMinRowsOverridePtr().* = 5;
+    const cap_5 = exactRowsMax(prof_m4_max, .{});
+    try t.expectEqual(@as(c_int, 4), cap_5);
+    const g1 = rowsGeometry(2560, 16384, 1, 1, 64, .{ .exact = true }, prof_m4_max, null, null, .{});
+    var r: c_int = 1;
+    while (r <= cap_5) : (r += 1) {
+        const gr = rowsGeometry(2560, 16384, r, 1, 64, .{ .exact = true }, prof_m4_max, null, null, .{});
+        try t.expectEqual(g1.smat, gr.smat);
+    }
+    const g5 = rowsGeometry(2560, 16384, 5, 1, 64, .{ .exact = true }, prof_m4_max, null, null, .{});
+    try t.expect(!g1.smat and g5.smat);
+
+    // Threshold 1: row 1 itself runs ROWS_SMAT, so 1..16 share identical SMAT arithmetic.
+    smatMinRowsOverridePtr().* = 1;
+    try t.expectEqual(ROWS_SMAT_MAX, exactRowsMax(prof_m4_max, .{}));
+    try t.expect(rowsGeometry(2560, 16384, 1, 1, 64, .{ .exact = true }, prof_m4_max, null, null, .{}).smat);
+
+    // Default threshold (9): exact cap stays PROJECT_ROWS_MAX (8).
+    smatMinRowsOverridePtr().* = PROJECT_ROWS_MAX + 1;
+    try t.expectEqual(PROJECT_ROWS_MAX, exactRowsMax(prof_m4_max, .{}));
+
+    // Explicit smat_force overrides threshold on non-NAX; NAX always stays ROWS_NAX_BF16_MAX (16).
+    smatMinRowsOverridePtr().* = 5;
+    try t.expectEqual(PROJECT_ROWS_MAX, exactRowsMax(prof_m4_max, .{ .smat_force = false }));
+    try t.expectEqual(ROWS_SMAT_MAX, exactRowsMax(prof_m4_max, .{ .smat_force = true }));
+    try t.expectEqual(ROWS_NAX_BF16_MAX, exactRowsMax(prof_m5_max, .{}));
+    try t.expectEqual(ROWS_NAX_BF16_MAX, exactRowsMax(prof_m5_max, .{ .smat_force = false }));
 }
 
 test "trellisEnv reads SUSHI_TRELLIS_* with SUSHI_EXL3_* fallback and canonical precedence" {

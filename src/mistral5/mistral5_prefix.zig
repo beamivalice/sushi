@@ -73,7 +73,9 @@ pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !vo
     const s = fwd_call.modelStream(m);
     const scope = api.enter(s);
     defer scope.end();
-    if (ctx.cache.step == 0) r.reset();
+    if (ctx.cache.step == 0) {
+        if (r.cache.pos != 0 or r.verify != null or r.hidden.ctx != null) r.reset() else r.cache.reset();
+    }
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     try fwd_call.modelEnsureOffload(m, r);
     const target = @min(r.limit, end);
@@ -173,6 +175,144 @@ fn captureRows(a: api.Arr, n: usize) !api.Arr {
     return api.copyOwned(view);
 }
 
+fn takeOrCopyRows(src: *api.Arr, n: usize, capacity: usize, donate: bool) !api.Arr {
+    if (donate and n == capacity) {
+        const owned = src.*;
+        src.* = api.none;
+        return owned;
+    }
+    const copied = try captureRows(src.*, n);
+    if (donate) {
+        api.free(src.*);
+        src.* = api.none;
+    }
+    return copied;
+}
+
+/// Captures only fixed GDP state + MTP handover hidden (`cp.lean = true` when DSA layers exist),
+/// avoiding duplicating `r.cache`'s append-only DSA rows while the request stays live.
+pub fn captureLeanRequest(a: Allocator, r: State, pos: usize) !Checkpoint {
+    if (pos == 0 or r.cache.pos != pos or r.verify != null) return error.Mistral5CachePositionMismatch;
+    if (r.mtp_enabled and r.hidden.ctx == null) return error.Mistral5CheckpointMismatch;
+    const gdp_n: usize = r.spec.gdp_count;
+    var cp: Checkpoint = .{
+        .pos = pos,
+        .layers = try a.alloc(trunk.SSMCacheEntrySnapshot, count(r)),
+        .lean = r.spec.dsa_count > 0 or r.mtp_enabled,
+    };
+    @memset(cp.layers, .{ .conv_state = api.none, .ssm_state = api.none, .initialized = false });
+    errdefer cp.deinit(a);
+    for (r.cache.gdpConst(), cp.layers[0..gdp_n]) |g, *l| {
+        if (g.cold) return error.Mistral5ColdLayer;
+        l.conv_state = try api.copyOwned(g.hist);
+        l.ssm_state = try api.copyOwned(g.state);
+        l.initialized = true;
+    }
+    if (r.mtp_enabled) cp.layers[0].aux_state = try api.retain(r.hidden);
+    return cp;
+}
+
+/// Attaches DSA KV + index rows from `r.cache` onto a lean checkpoint `cp` (`cp.pos <= r.cache.pos`).
+/// When `donate` is true (end-of-request commit), moves full-capacity layers with zero copy or copies
+/// and immediately frees each source layer in `r.cache`, then clears `r.cache` buffers so peak memory
+/// never spikes to `2x` and `r.cache.residentBytes()` drops to 0.
+pub fn attachRowsFromRequest(a: Allocator, r: State, cp: *Checkpoint, include_offloaded_kv: bool, donate: bool) !void {
+    if (!cp.lean) return;
+    const gdp_n: usize = r.spec.gdp_count;
+    const dsa_n: usize = r.spec.dsa_count;
+    if (cp.pos == 0 or cp.pos > r.cache.pos or cp.layers.len != count(r) or r.cache.capacity == 0 or
+        r.cache.layerCount() != cp.layers.len - gdp_n or r.cache.offload_kv != (r.offload_rt != null))
+        return error.Mistral5CachePositionMismatch;
+    const cap = r.cache.capacity;
+    errdefer {
+        for (cp.layers[gdp_n..]) |*l| {
+            if (l.conv_state.ctx != null) api.free(l.conv_state);
+            if (l.ssm_state.ctx != null) api.free(l.ssm_state);
+            l.conv_state = api.none;
+            l.ssm_state = api.none;
+            l.initialized = false;
+        }
+        cp.lean = true;
+        if (donate) r.cache.releaseBuffersKeepPos();
+    }
+    for (cp.layers[gdp_n..], 0..) |*l, i| {
+        const n = committed(cp.pos, i, dsa_n);
+        if (n == 0) continue;
+        if (r.offload_rt) |rt| {
+            if (include_offloaded_kv) {
+                const slot = r.offload_slot orelse return error.InvalidSlot;
+                const width: usize = @intCast(r.cache.kvWidth(i));
+                const host_buf = try a.alloc(u8, n * width);
+                defer a.free(host_buf);
+                try fwd_call.offloadReadRowsHost(rt, slot, @intCast(i), n, host_buf);
+                l.conv_state = try api.newData(host_buf.ptr, &.{ @intCast(n), @intCast(width) }, .uint8);
+            } else {
+                l.conv_state = api.none;
+            }
+        } else {
+            l.conv_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].kv, n, cap, donate);
+        }
+        l.ssm_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].index, n, cap, donate);
+        l.initialized = true;
+    }
+    cp.lean = false;
+    if (donate) r.cache.releaseBuffersKeepPos();
+}
+
+/// Materializes/donates DSA rows from `r.cache` onto lean checkpoint `cp` right before prefix commit.
+pub fn attachRowsForCommit(a: Allocator, xfm: *trunk.Trunk, r: State, cp: *Checkpoint, to_ssd: bool) !void {
+    if (!cp.lean) return;
+    const m = try fwd_call.of(xfm);
+    const s = fwd_call.modelStream(m);
+    const scope = api.enter(s);
+    defer scope.end();
+    const cap = try ScopedLiveCap.enter(xfm, s, true);
+    defer cap.end();
+    const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
+    try attachRowsFromRequest(a, r, cp, !omit_offloaded_kv, true);
+}
+
+/// Temporarily lends zero-copy row views from `r.cache` onto lean checkpoint `cp` for SSD write-through.
+/// Caller MUST pair a `true` return with `dropLentRows(cp)` before the next forward mutates `r.cache`.
+pub fn lendRowsForWriteThrough(r: State, cp: *Checkpoint) !bool {
+    if (!cp.lean) return false;
+    const gdp_n: usize = r.spec.gdp_count;
+    const dsa_n: usize = r.spec.dsa_count;
+    if (cp.pos == 0 or cp.pos > r.cache.pos or cp.layers.len != count(r) or r.cache.capacity == 0 or
+        r.cache.layerCount() != cp.layers.len - gdp_n or r.cache.offload_kv != (r.offload_rt != null))
+        return error.Mistral5CachePositionMismatch;
+    errdefer dropLentRows(cp);
+    for (cp.layers[gdp_n..], 0..) |*l, i| {
+        const n = committed(cp.pos, i, dsa_n);
+        if (n == 0) continue;
+        if (r.offload_rt == null) {
+            l.conv_state = try types.rows(r.cache.dsaConst()[i].kv, 0, n);
+        } else {
+            l.conv_state = api.none;
+        }
+        l.ssm_state = try types.rows(r.cache.dsaConst()[i].index, 0, n);
+        l.initialized = true;
+    }
+    cp.lean = false;
+    return true;
+}
+
+/// Releases row views lent by `lendRowsForWriteThrough` and restores `cp.lean = true` unless already released.
+pub fn dropLentRows(cp: *Checkpoint) void {
+    if (cp.isReleased() or cp.layers.len == 0) return;
+    for (cp.layers) |*l| {
+        const is_u8_conv = l.conv_state.ctx != null and api.dtype(l.conv_state) == .uint8;
+        const is_u8_ssm = l.ssm_state.ctx != null and api.dtype(l.ssm_state) == .uint8;
+        if (!is_u8_conv and !is_u8_ssm) continue;
+        for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
+            if (arr.ctx != null) api.free(arr.*);
+            arr.* = api.none;
+        }
+        l.initialized = false;
+    }
+    cp.lean = true;
+}
+
 pub fn captureRequest(a: Allocator, r: State, pos: usize, s: api.Stream) !Checkpoint {
     return captureRequestWithKv(a, r, pos, s, true);
 }
@@ -231,6 +371,11 @@ pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.Forw
     const s = fwd_call.modelStream(m);
     const scope = api.enter(s);
     defer scope.end();
+    if (r.defer_checkpoint_rows) {
+        const cp = try captureLeanRequest(a, r, pos);
+        fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
+        return cp;
+    }
     const cap = try ScopedLiveCap.enter(xfm, s, true);
     defer cap.end();
     const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
@@ -273,6 +418,8 @@ pub fn captureDecodeEndPoint(
         doomed.deinit(a);
         return .failed;
     };
+    // Drop duplicated DSA rows on earlier prefill checkpoints immediately so EOS never retains two full copies.
+    leanPoints(out.items);
     return .taken;
 }
 
@@ -612,7 +759,8 @@ const DiskJob = struct {
             failed.unwrap() catch |e| break :blk e;
             job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
             job.into.validate() catch |e| break :blk e;
-            if (job.d.kvp_required and job.r.offload_rt != null) {
+            if (job.d.kvp_required) {
+                if (job.r.offload_rt == null) break :blk error.Mistral5CheckpointMismatch;
                 restoreOffloadKvp(job.r, job.d, job.entry_id, job.point.pointPos()) catch |e| break :blk e;
             }
             for (job.r.cache.gdpSlice()) |*g| g.cold = false;
@@ -645,6 +793,7 @@ pub fn planDiskRestore(
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     if (r.verify != null or match.cp == 0 or match.cp > r.limit) return null;
+    if (d.kvp_required and r.offload_rt == null) return null;
     const s = d.arrays_on orelse hc.arrays_on orelse api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -708,7 +857,12 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
         return null;
     };
     const id = d.entries.items[match.idx].id;
-    if (d.kvp_required and r.offload_rt != null) {
+    if (d.kvp_required) {
+        if (r.offload_rt == null) {
+            r.reset();
+            target.step = old;
+            return null;
+        }
         restoreOffloadKvp(r, d, id, cp.pos) catch {
             r.reset();
             target.step = old;
@@ -1410,11 +1564,12 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
         try t.expect(pair[0].lean and !pair[1].lean);
         try t.expect(lean_560_bytes < full_560_bytes and full_560_bytes < full_680_bytes);
 
-        // Set budget strictly between `full_560_bytes` and `full_680_bytes` so `lean@560` would fit
-        // if erroneously chosen as trim tail, while `full@680` does not fit.
+        // Set budget strictly between `full_560_bytes` and `full_680_bytes`: `trimLenForRowHoldingBudget`
+        // prices sliced `lean@560` at `full_560_bytes <= max_kv_bytes`, so `tl = 560 <= resident (580)`
+        // returns `.kept_resident = 580` and leaves `[full@560]` intact without corrupting it.
         hc.max_kv_bytes = full_560_bytes + 1;
         empty_kv.step = 680;
-        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
+        try t.expectEqual(pc.CommitStatus{ .kept_resident = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
         try t.expectEqual(@as(usize, 1), hc.entryCount());
         try t.expectEqual(full_560_bytes, hc.entries.items[0].ssm_bytes);
         try t.expectEqual(full_560_bytes, hc.residentBytes());
@@ -1451,4 +1606,64 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
     if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0) return null;
     return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
+}
+
+test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and donates DSA rows once at commit" {
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: native.Spec = .{ .gdp_count = 1, .dsa_count = 2, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var r: native.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024, .defer_checkpoint_rows = true };
+    defer r.deinit();
+    try r.reserve(512);
+    r.cache.gdpSlice()[0].cold = false;
+    r.hidden = try api.zeros(&.{ 1, 4 }, .bfloat16);
+
+    // 1. Prefill prompt-end capture at pos=16 stays lean (GDP + hidden only, zero DSA row duplication).
+    r.cache.pos = 16;
+    const cp_prompt = try captureLeanRequest(a, &r, 16);
+    var cps: std.ArrayList(Checkpoint) = .empty;
+    defer {
+        for (cps.items) |*cp| cp.deinit(a);
+        cps.deinit(a);
+    }
+    try cps.append(a, cp_prompt);
+    try t.expect(cps.items[0].lean);
+    const fixed_plus_hid = spec.fixedBytes() + 4 * 2;
+    try t.expectEqual(fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]));
+    // During decode: live KV + checkpoints <= 1.05x single-copy KV (no 2x DSA amplification!).
+    const live_kv = r.cache.residentBytes();
+    try t.expect(trunk.ssmCheckpointBytes(&cps.items[0]) < live_kv / 4);
+
+    // 2. Write-through lends zero-copy views temporarily and drops them back to lean cleanly.
+    const lent = try lendRowsForWriteThrough(&r, &cps.items[0]);
+    try t.expect(lent);
+    try t.expect(!cps.items[0].lean);
+    const expected_16_rows: u64 = 2 * 16 * (native.fp8_kv_width + native.index_width) + 15 * (native.bf16_kv_width + native.index_width);
+    try t.expectEqual(fixed_plus_hid + expected_16_rows, trunk.ssmCheckpointBytes(&cps.items[0]));
+    dropLentRows(&cps.items[0]);
+    try t.expect(cps.items[0].lean);
+    try t.expectEqual(fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]));
+
+    // 3. EOS capture at pos=32 stays lean (no 3x EOS spike!).
+    r.cache.pos = 32;
+    try cps.append(a, try captureLeanRequest(a, &r, 32));
+    try t.expect(cps.items[0].lean and cps.items[1].lean);
+    try t.expectEqual(2 * fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]) + trunk.ssmCheckpointBytes(&cps.items[1]));
+
+    // 4. Commit handoff attaches/donates DSA rows onto newest checkpoint ONLY and clears Request.cache buffers.
+    try attachRowsFromRequest(a, &r, &cps.items[1], true, true);
+    try t.expect(cps.items[0].lean);
+    try t.expect(!cps.items[1].lean);
+    const expected_32_rows: u64 = 2 * 32 * (native.fp8_kv_width + native.index_width) + 31 * (native.bf16_kv_width + native.index_width);
+    try t.expectEqual(fixed_plus_hid + expected_32_rows, trunk.ssmCheckpointBytes(&cps.items[1]));
+    try t.expectEqual(@as(u64, 0), r.cache.residentBytes());
+    try t.expectEqual(@as(usize, 32), r.cache.pos);
 }

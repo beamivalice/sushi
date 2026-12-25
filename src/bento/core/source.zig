@@ -663,8 +663,21 @@ pub const SafetensorsSource = struct {
         if (!std.mem.eql(u8, sloc.dtype, "F8_E8M0") or sloc.shape.len != 2) return error.UnknownDtype;
         const s_rows = sloc.shape[0];
         const s_cols = sloc.shape[1];
-        const block = (out_dim + s_rows - 1) / s_rows;
-        if ((in_dim + block - 1) / block != s_cols) return error.BadShape;
+        if (out_dim == 0 or in_dim == 0 or s_rows == 0 or s_cols == 0) return error.BadShape;
+        const lo = @max(
+            std.math.divCeil(usize, out_dim, s_rows) catch return error.BadShape,
+            std.math.divCeil(usize, in_dim, s_cols) catch return error.BadShape,
+        );
+        const hi_r: usize = if (s_rows > 1) (out_dim - 1) / (s_rows - 1) else std.math.maxInt(usize);
+        const hi_c: usize = if (s_cols > 1) (in_dim - 1) / (s_cols - 1) else std.math.maxInt(usize);
+        const hi = @min(hi_r, hi_c);
+        if (lo == 0 or lo > hi) return error.BadShape;
+        const block: usize = if (lo == hi) lo else blk: {
+            const p2 = std.math.ceilPowerOfTwo(usize, lo) catch break :blk lo;
+            break :blk if (p2 <= hi) p2 else lo;
+        };
+        if ((std.math.divCeil(usize, out_dim, block) catch return error.BadShape) != s_rows or
+            (std.math.divCeil(usize, in_dim, block) catch return error.BadShape) != s_cols) return error.BadShape;
         const codes = try allocator.alloc(u8, out_dim * in_dim);
         defer allocator.free(codes);
         const scale_codes = try allocator.alloc(u8, s_rows * s_cols);
@@ -1167,4 +1180,87 @@ test "tune_host: Mistral 5 native source detection respects HF precedence" {
         \\{"model_type":"deepseek_v41"}
     });
     try t.expectEqual(Arch.deepseek_v41, try identifySourceDir(t.allocator, t.io, tmp.dir));
+}
+
+test "source: FP8 readLinearPublic infers partial square tile blocks and refuses zero or impossible scale shapes" {
+    const t = std.testing;
+    const io = t.io;
+    const writeFp8 = struct {
+        fn run(allocator: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, out_dim: usize, in_dim: usize, s_rows: usize, s_cols: usize, codes: []const u8, scales: []const u8) !void {
+            const hdr = try std.fmt.allocPrint(
+                allocator,
+                "{{\"{s}.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
+                .{ name, out_dim, in_dim, codes.len, name, s_rows, s_cols, codes.len, codes.len + scales.len },
+            );
+            defer allocator.free(hdr);
+            var raw = std.ArrayList(u8).empty;
+            defer raw.deinit(allocator);
+            var len_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_buf, hdr.len, .little);
+            try raw.appendSlice(allocator, &len_buf);
+            try raw.appendSlice(allocator, hdr);
+            try raw.appendSlice(allocator, codes);
+            try raw.appendSlice(allocator, scales);
+            try dir.writeFile(io_, .{ .sub_path = "model.safetensors", .data = raw.items });
+        }
+    }.run;
+
+    // 1. Partial final row tile [33, 32] with [2, 1] scales -> uniquely block = 32.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const codes: [33 * 32]u8 = @splat(0x38); // 1.0 in E4M3
+        const scales = [_]u8{ 127, 128 }; // 1.0 for rows 0..31, 2.0 for row 32
+        try writeFp8(t.allocator, io, tmp.dir, "p", 33, 32, 2, 1, &codes, &scales);
+        var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+        defer src.deinit();
+        var got: [33 * 32]f32 = undefined;
+        try src.readLinearPublic(t.allocator, "p", 33, 32, &got);
+        for (0..33) |r| for (0..32) |c| {
+            const want: f32 = if (r < 32) 1.0 else 2.0;
+            try t.expectEqual(want, got[c * 33 + r]);
+        };
+    }
+
+    // 2. Symmetric partial tile [33, 33] with [2, 2] scales -> power-of-two block = 32 (not 17).
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const codes: [33 * 33]u8 = @splat(0x38); // 1.0
+        const scales = [_]u8{ 127, 128, 129, 130 }; // 1, 2, 4, 8
+        try writeFp8(t.allocator, io, tmp.dir, "s", 33, 33, 2, 2, &codes, &scales);
+        var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+        defer src.deinit();
+        var got: [33 * 33]f32 = undefined;
+        try src.readLinearPublic(t.allocator, "s", 33, 33, &got);
+        try t.expectEqual(@as(f32, 1.0), got[31 * 33 + 31]);
+        try t.expectEqual(@as(f32, 2.0), got[32 * 33 + 31]);
+        try t.expectEqual(@as(f32, 4.0), got[31 * 33 + 32]);
+        try t.expectEqual(@as(f32, 8.0), got[32 * 33 + 32]);
+    }
+
+    // 3. Zero scale dimensions [0, 1] / [1, 0] and impossible [3, 1] on [33, 32] return BadShape without dividing by zero.
+    {
+        const bad_cases = [_][4]usize{
+            .{ 4, 4, 0, 1 },
+            .{ 4, 4, 1, 0 },
+            .{ 33, 32, 3, 1 },
+        };
+        for (bad_cases) |bc| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const codes = try t.allocator.alloc(u8, bc[0] * bc[1]);
+            defer t.allocator.free(codes);
+            @memset(codes, 0x38);
+            const scales = try t.allocator.alloc(u8, bc[2] * bc[3]);
+            defer t.allocator.free(scales);
+            @memset(scales, 127);
+            try writeFp8(t.allocator, io, tmp.dir, "bad", bc[0], bc[1], bc[2], bc[3], codes, scales);
+            var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+            defer src.deinit();
+            const got = try t.allocator.alloc(f32, bc[0] * bc[1]);
+            defer t.allocator.free(got);
+            try expectError(error.BadShape, src.readLinearPublic(t.allocator, "bad", bc[0], bc[1], got));
+        }
+    }
 }

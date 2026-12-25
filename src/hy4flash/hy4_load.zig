@@ -27,9 +27,11 @@ pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
     if (decodedAtLoad(entry.name)) |part| {
         if (part == .trellis) {
             if (entry.ndim != 3) return error.InvalidSafetensorsHeader;
-            const in = 16 * entry.shape[0];
-            const out = 16 * entry.shape[1];
-            return in * out * 2;
+            if (entry.shape[0] == 0 or entry.shape[1] == 0 or entry.shape[2] == 0) return error.InvalidSafetensorsHeader;
+            const in = std.math.mul(u64, 16, entry.shape[0]) catch return error.InvalidSafetensorsHeader;
+            const out = std.math.mul(u64, 16, entry.shape[1]) catch return error.InvalidSafetensorsHeader;
+            const elems = std.math.mul(u64, in, out) catch return error.InvalidSafetensorsHeader;
+            return std.math.mul(u64, elems, 2) catch return error.InvalidSafetensorsHeader;
         }
         return 0;
     }
@@ -160,4 +162,54 @@ fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @i
         all.add(&tally);
     }
     all.log("all", slots);
+}
+
+test "hy4 load: V3-16 entryHeldBytes rejects overflow and zero dimensions on kv_b_proj.trellis" {
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+
+    var base: catalog_mod.TensorEntry = .{
+        .name = "model.layers.0.self_attn.kv_b_proj.trellis",
+        .shard_idx = 0,
+        .wire_dtype = .u16,
+        .dtype = .uint16,
+        .shape = .{ 32, 64, 4, 0, 0, 0, 0, 0 },
+        .ndim = 3,
+        .rel_offset = 0,
+        .file_offset = 0,
+        .nbytes = 0,
+    };
+    try t.expectEqual(@as(u64, (16 * 32) * (16 * 64) * 2), try entryHeldBytes(&base));
+
+    // Zero in any of shape[0..3] must be rejected.
+    for ([_][3]u64{ .{ 0, 1, 1 }, .{ 1, 0, 1 }, .{ 1, 1, 0 } }) |sh| {
+        var e = base;
+        e.shape[0] = sh[0];
+        e.shape[1] = sh[1];
+        e.shape[2] = sh[2];
+        try expectError(error.InvalidSafetensorsHeader, entryHeldBytes(&e));
+    }
+
+    // Overflowing products must return InvalidSafetensorsHeader without panicking.
+    for ([_][3]u64{
+        .{ @as(u64, 1) << 60, 1, 1 },
+        .{ 1, @as(u64, 1) << 60, 1 },
+        .{ @as(u64, 1) << 30, @as(u64, 1) << 30, 1 },
+        .{ @as(u64, 1) << 28, @as(u64, 1) << 28, 1 },
+    }) |sh| {
+        var e = base;
+        e.shape[0] = sh[0];
+        e.shape[1] = sh[1];
+        e.shape[2] = sh[2];
+        try expectError(error.InvalidSafetensorsHeader, entryHeldBytes(&e));
+    }
+
+    // Scales stay 0 and regular weights return nbytes.
+    var suh = base;
+    suh.name = "model.layers.0.self_attn.kv_b_proj.suh";
+    try t.expectEqual(@as(u64, 0), try entryHeldBytes(&suh));
+    var other = base;
+    other.name = "model.layers.0.self_attn.q_a_proj.weight";
+    other.nbytes = 4096;
+    try t.expectEqual(@as(u64, 4096), try entryHeldBytes(&other));
 }
