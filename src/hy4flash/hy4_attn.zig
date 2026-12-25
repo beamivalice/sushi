@@ -695,6 +695,9 @@ fn rangeCells(es: api.Stream, check_simd: bool) !void {
         // The STQ tiny: 8 heads, latent 128 (two 64-channel groups), rope 16.
         .{ .h = 8, .latent = 128, .rope = 16, .t = 20, .n = 27, .p0 = 7, .window = 8 },
         .{ .h = 8, .latent = 128, .rope = 16, .t = 50, .n = 50, .p0 = 0, .window = 0 },
+        // Mid-width NSG=4 (L=256), odd head count > HB=8 (H=11), non-multiple-of-8 rope (R=12), non-multiple-of-16 keys.
+        .{ .h = 11, .latent = 256, .rope = 12, .t = 9, .n = 17, .p0 = 8, .window = 0 },
+        .{ .h = 11, .latent = 256, .rope = 64, .t = 7, .n = 35, .p0 = 28, .window = 19 },
     }, 0..) |c, ci| {
         var o: Ops = .{ .s = es };
         defer o.deinit();
@@ -768,6 +771,9 @@ fn picksCells(es: api.Stream, check_simd: bool) !void {
         .{ .h = 8, .latent = 128, .rope = 16, .t = 16, .n = 60, .s = 16, .kv8 = true },
         .{ .h = 8, .latent = 128, .rope = 16, .t = 16, .n = 60, .s = 16, .kv8 = false },
         .{ .h = 16, .latent = 128, .rope = 32, .t = 5, .n = 50, .s = 37, .kv8 = false },
+        // Mid-width NSG=4 (L=256), odd head count > HB=8 (H=11), non-multiple-of-8 rope (R=12), odd S=17.
+        .{ .h = 11, .latent = 256, .rope = 12, .t = 5, .n = 29, .s = 17, .kv8 = false },
+        .{ .h = 11, .latent = 256, .rope = 64, .t = 5, .n = 41, .s = 35, .kv8 = true },
     }, 0..) |c, ci| {
         var o: Ops = .{ .s = es };
         defer o.deinit();
@@ -1113,4 +1119,102 @@ test "hy4 attn wide NAX: sliding and picked one-hot values isolate both window e
             try testing.expectApproxEqAbs(uniform / (w + 1), data[(t + i) * 512 + j], 1e-6);
         };
     }
+}
+
+test "hy4 attn simd: non-zero row0 and bfloat16 sinks match f64 truth on range and picks" {
+    try api.requireGpu();
+    const device = @import("sushi_trellis").device;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    const simd = device.withProfile(device.simdOnly());
+    defer simd.end();
+
+    var prng = std.Random.DefaultPrng.init(0x51ad_b16);
+    const rnd = prng.random();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const h: c_int = 11;
+    const lat: c_int = 256;
+    const rope_d: c_int = 12;
+    const row0: c_int = 3;
+    const rows_n: c_int = 5;
+    const total_t: c_int = row0 + rows_n;
+    const n: c_int = 23;
+    const x = try Host.init(rnd, h, lat, rope_d, total_t, n, 2.0, false);
+    defer x.deinit();
+    for (x.sinks) |*sv| sv.* = bf16Round(sv.*);
+    const a = try x.arrays(&o, true);
+    const sinks_bf = try Host.uploadBf16(&o, x.sinks, &.{h});
+    const scale: f32 = 1.0 / 16.0;
+
+    // Range with row0 = 3 and sliding window 11.
+    const got_r = try o.own(try range(es, a.q, a.keys, sinks_bf, scale, 10, 11, row0, rows_n));
+    // Picks with row0 = 3 and S = 19 (non-multiple of KT=16).
+    const s_w: c_int = 19;
+    var idx: [rows_n * s_w]u32 = undefined;
+    var kept: [rows_n * s_w]bool = undefined;
+    for (&idx, &kept) |*d, *k| {
+        d.* = rnd.uintLessThan(u32, @intCast(n));
+        k.* = rnd.uintLessThan(u32, 4) != 0;
+    }
+    const rows_idx = try o.own(try api.newData(&idx, &.{ rows_n, s_w }, .uint32));
+    const keep_arr = try o.own(try api.newData(&kept, &.{ rows_n, s_w }, .bool_));
+    const got_p = try o.own(try picks(es, a.q, a.keys, rows_idx, keep_arr, sinks_bf, scale, row0));
+    try api.evalAll(&.{ got_r, got_p });
+
+    // Build f64 truth for the `row0..row0+rows_n` slice by projecting `x`'s query rows.
+    const sub: Host = .{
+        .h = x.h,
+        .t = @intCast(rows_n),
+        .latent = x.latent,
+        .rope = x.rope,
+        .ql = try testing.allocator.alloc(f32, x.h * @as(usize, @intCast(rows_n)) * x.latent),
+        .qp = try testing.allocator.alloc(f32, x.h * @as(usize, @intCast(rows_n)) * x.rope),
+        .kc = x.kc,
+        .kp = x.kp,
+        .sinks = x.sinks,
+    };
+    defer {
+        testing.allocator.free(sub.ql);
+        testing.allocator.free(sub.qp);
+    }
+    for (0..x.h) |hi| {
+        for (0..@as(usize, @intCast(rows_n))) |ri| {
+            @memcpy(sub.ql[(hi * sub.t + ri) * x.latent ..][0..x.latent], x.ql[(hi * x.t + @as(usize, @intCast(row0)) + ri) * x.latent ..][0..x.latent]);
+            @memcpy(sub.qp[(hi * sub.t + ri) * x.rope ..][0..x.rope], x.qp[(hi * x.t + @as(usize, @intCast(row0)) + ri) * x.rope ..][0..x.rope]);
+        }
+    }
+    const r_lists = try testing.allocator.alloc([]u32, sub.t);
+    defer freeLists(r_lists);
+    for (r_lists, 0..) |*l, i| {
+        const pos = 10 + i;
+        const c0 = if (pos + 1 > 11) pos + 1 - 11 else 0;
+        const c1 = @min(pos, @as(usize, @intCast(n)) - 1);
+        l.* = try testing.allocator.alloc(u32, c1 + 1 - c0);
+        for (l.*, 0..) |*e, j| e.* = @intCast(c0 + j);
+    }
+    const want_r = try sub.truth(scale, r_lists);
+    defer testing.allocator.free(want_r);
+    try testing.expect(drift(try api.data(f32, got_r), want_r) <= bar);
+
+    const p_lists = try testing.allocator.alloc([]u32, sub.t);
+    defer freeLists(p_lists);
+    for (p_lists, 0..) |*l, i| {
+        var k: usize = 0;
+        l.* = try testing.allocator.alloc(u32, @intCast(s_w));
+        for (0..@as(usize, @intCast(s_w))) |j| if (kept[i * @as(usize, @intCast(s_w)) + j]) {
+            l.*[k] = idx[i * @as(usize, @intCast(s_w)) + j];
+            k += 1;
+        };
+        l.* = try testing.allocator.realloc(l.*, k);
+    }
+    const want_p = try sub.truth(scale, p_lists);
+    defer testing.allocator.free(want_p);
+    try testing.expect(drift(try api.data(f32, got_p), want_p) <= bar);
 }
