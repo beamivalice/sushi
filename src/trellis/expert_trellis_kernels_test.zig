@@ -8299,7 +8299,7 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
         // One expert per window, including a continuation on the next grid pass.
         .{ .it = 16, .ot = 8, .rate_n = 64, .runs = &.{ 1, 2, 37, 8 }, .grid = 2 },
         // Two K steps per SG. Cross the short-run boundary and retain KPAR=4 on the continuation.
-        .{ .it = 32, .ot = 2, .rate_n = 64, .runs = &.{ 1, 8, 9, 33 }, .grid = 2 },
+        .{ .it = 32, .ot = 8, .rate_n = 64, .runs = &.{ 1, 8, 9, 33 }, .grid = 2 },
     };
 
     {
@@ -8515,11 +8515,13 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
                 \\constant constexpr int ODIM = {d};
                 \\constant constexpr int WIN = 32;
                 \\constant constexpr int x_shape[2] = {{ {d}, {d} }};
+                \\constant constexpr int wnlive_shape[1] = {{ {d} }};
                 \\kernel void {s}(
                 \\  const device half *x [[buffer(0)]], const device ushort *trellis [[buffer(1)]],
                 \\  const device uint *eids [[buffer(2)]], const device uint *wstarts [[buffer(3)]],
                 \\  const device uint *wnlive [[buffer(4)]], device half *y [[buffer(5)]],
                 \\  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+                \\  uint3 threadgroups_per_grid [[threadgroups_per_grid]],
                 \\  uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
                 \\  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
                 \\  uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]) {{
@@ -8527,7 +8529,7 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
                 \\}}
                 \\
             ,
-                .{ header, rate_n, in_dim, out_dim, total_rows, in_dim, spec[0], spec[1] },
+                .{ header, rate_n, in_dim, out_dim, total_rows, in_dim, nlives_h.len, spec[0], spec[1] },
                 0,
             );
             defer alloc.free(full_src);

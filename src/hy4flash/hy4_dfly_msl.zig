@@ -34,6 +34,10 @@ pub const HEADER: [:0]const u8 =
     \\  }
     \\  return *reinterpret_cast<const device float4*>(reinterpret_cast<const device float*>(p) + idx);
     \\}
+    \\static inline bool dfly21_aligned4(const device uint8_t* p, int dt) {
+    \\  const size_t mask = (dt == SUSHI_DT_F32) ? 15u : 7u;
+    \\  return (reinterpret_cast<size_t>(p) & mask) == 0u;
+    \\}
     \\static inline void dfly21_st(device uint8_t* p, size_t idx, float v, int dt) {
     \\  if (dt == SUSHI_DT_BF16) {
     \\    reinterpret_cast<device bfloat16_t*>(p)[idx] = bfloat16_t(v);
@@ -43,12 +47,28 @@ pub const HEADER: [:0]const u8 =
     \\    reinterpret_cast<device float*>(p)[idx] = v;
     \\  }
     \\}
+    \\static inline void dfly21_st4(device uint8_t* p, size_t idx, float4 v, int dt) {
+    \\  if (dt == SUSHI_DT_BF16) {
+    \\    *reinterpret_cast<device metal::vec<bfloat16_t, 4>*>(reinterpret_cast<device bfloat16_t*>(p) + idx) = metal::vec<bfloat16_t, 4>(v);
+    \\  } else if (dt == SUSHI_DT_F16) {
+    \\    *reinterpret_cast<device metal::vec<float16_t, 4>*>(reinterpret_cast<device float16_t*>(p) + idx) = metal::vec<float16_t, 4>(v);
+    \\  } else {
+    \\    *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(p) + idx) = v;
+    \\  }
+    \\}
     \\static inline float dfly21_sigmoid(float x) {
     \\  const float y = 1.0f / (1.0f + metal::exp(metal::fabs(x)));
     \\  return (x < 0.0f) ? y : (1.0f - y);
     \\}
     \\static inline float dfly21_silu(float x) {
     \\  return x * dfly21_sigmoid(x);
+    \\}
+    \\static inline float4 dfly21_sigmoid4(float4 x) {
+    \\  const float4 y = 1.0f / (1.0f + metal::exp(metal::fabs(x)));
+    \\  return metal::select(1.0f - y, y, x < 0.0f);
+    \\}
+    \\static inline float4 dfly21_silu4(float4 x) {
+    \\  return x * dfly21_sigmoid4(x);
     \\}
     \\static inline float dfly21_dot_row(const device uint8_t* w_row, const device uint8_t* x_row, uint r, uint lane, int tw_dt, int tx_dt) {
     \\  float acc = 0.0f;
@@ -84,25 +104,41 @@ pub const HEADER: [:0]const u8 =
 //   H0[b, 1, d] = E[b, 1, d] + gate1[d] * f[b, d]
 //   H0[b, 2, d] = E[b, 2, d] + gate2[d] * f[b, d]
 //   H0[b, s, d] = E[b, s, d]                       for s >= 3
-// Grid: (D, B * Q, 1), TG: (min(D, 256), 1, 1).
+// Grid: (ceil(D / 4), B * Q, 1), TG: (min(ceil(D / 4), 256), 1, 1).
 pub const FUSE012_SOURCE: [:0]const u8 =
-    \\const uint d = thread_position_in_grid.x;
+    \\const uint d0 = thread_position_in_grid.x * 4u;
     \\const uint row = thread_position_in_grid.y;
-    \\if (d >= uint(D)) return;
+    \\const uint dim = uint(D);
+    \\if (d0 >= dim) return;
     \\const uint q = uint(Q);
     \\const uint slot = row % q;
     \\const uint b = row / q;
-    \\const size_t off = size_t(row) * size_t(D) + size_t(d);
     \\const uint erow = MASK_ROW == 0 ? row : (slot == 0u ? b : uint(MASK_ROW));
-    \\float val = dfly21_ld(e, size_t(erow) * size_t(D) + d, T_DT);
-    \\if (slot < 3u) {
-    \\  const float fv = dfly21_ld(f, size_t(b) * size_t(D) + size_t(d), TF_DT);
-    \\  const float g = (slot == 0u) ? dfly21_ld(gate, d, TG_DT)
-    \\                : (slot == 1u) ? dfly21_ld(gate1, d, TG_DT)
-    \\                               : dfly21_ld(gate2, d, TG_DT);
-    \\  val += g * fv;
+    \\if (d0 + 4u <= dim && (dim & 3u) == 0u && dfly21_aligned4(e, T_DT) && dfly21_aligned4(out, OT_DT) &&
+    \\    (slot >= 3u || (dfly21_aligned4(f, TF_DT) && dfly21_aligned4(gate, TG_DT) && dfly21_aligned4(gate1, TG_DT) && dfly21_aligned4(gate2, TG_DT)))) {
+    \\  float4 val = dfly21_ld4(e, size_t(erow) * size_t(dim) + size_t(d0), T_DT);
+    \\  if (slot < 3u) {
+    \\    const float4 fv = dfly21_ld4(f, size_t(b) * size_t(dim) + size_t(d0), TF_DT);
+    \\    const float4 g = (slot == 0u) ? dfly21_ld4(gate, d0, TG_DT)
+    \\                   : (slot == 1u) ? dfly21_ld4(gate1, d0, TG_DT)
+    \\                                  : dfly21_ld4(gate2, d0, TG_DT);
+    \\    val += g * fv;
+    \\  }
+    \\  dfly21_st4(out, size_t(row) * size_t(dim) + size_t(d0), val, OT_DT);
+    \\} else {
+    \\  const uint end = metal::min(d0 + 4u, dim);
+    \\  for (uint d = d0; d < end; ++d) {
+    \\    float val = dfly21_ld(e, size_t(erow) * size_t(dim) + size_t(d), T_DT);
+    \\    if (slot < 3u) {
+    \\      const float fv = dfly21_ld(f, size_t(b) * size_t(dim) + size_t(d), TF_DT);
+    \\      const float g = (slot == 0u) ? dfly21_ld(gate, d, TG_DT)
+    \\                    : (slot == 1u) ? dfly21_ld(gate1, d, TG_DT)
+    \\                                   : dfly21_ld(gate2, d, TG_DT);
+    \\      val += g * fv;
+    \\    }
+    \\    dfly21_st(out, size_t(row) * size_t(dim) + size_t(d), val, OT_DT);
+    \\  }
     \\}
-    \\dfly21_st(out, off, val, OT_DT);
     \\
 ;
 
@@ -110,7 +146,7 @@ pub const FUSE012_SOURCE: [:0]const u8 =
 // Fused RMSNorm(H_draft[s], h_norm) || RMSNorm(embed(t_prev), e_norm) -> [B, 2*D] in one dispatch.
 // Exact SGLang PR #61121 concat order: hidden_norm FIRST [0..D), embed_norm SECOND [D..2*D).
 // Grid: (512, B, 1) -> tg_x=0 normalizes h -> out[:, 0..D), tg_x=1 normalizes e -> out[:, D..2*D).
-// TG: (256, 1, 1). TG SRAM: float sg_sum[8] (32 B).
+// TG: (256, 1, 1). TG SRAM: float sg_sum[8] (32 B). Single barrier, register-cached float4 for D <= 4096.
 pub const LC_PREP_SOURCE: [:0]const u8 =
     \\threadgroup float sg_sum[8];
     \\const uint lid = thread_index_in_threadgroup;
@@ -125,6 +161,25 @@ pub const LC_PREP_SOURCE: [:0]const u8 =
     \\const int src_dt = (which == 0u) ? TH_DT : TE_DT;
     \\const size_t src_base = size_t(b) * size_t(dim);
     \\const size_t dst_base = size_t(b) * size_t(dim) * 2u + (which == 0u ? 0u : size_t(dim));
+    \\if (dim <= 4096u && (dim & 3u) == 0u && dfly21_aligned4(src, src_dt) && dfly21_aligned4(wt, TW_DT) && dfly21_aligned4(out, OT_DT)) {
+    \\  const uint n4 = dim >> 2u;
+    \\  float4 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    \\  float sum = 0.0f;
+    \\  if (lid < n4) { c0 = dfly21_ld4(src, src_base + lid * 4u, src_dt); sum += metal::dot(c0, c0); }
+    \\  if (lid + 256u < n4) { c1 = dfly21_ld4(src, src_base + (lid + 256u) * 4u, src_dt); sum += metal::dot(c1, c1); }
+    \\  if (lid + 512u < n4) { c2 = dfly21_ld4(src, src_base + (lid + 512u) * 4u, src_dt); sum += metal::dot(c2, c2); }
+    \\  if (lid + 768u < n4) { c3 = dfly21_ld4(src, src_base + (lid + 768u) * 4u, src_dt); sum += metal::dot(c3, c3); }
+    \\  sum = metal::simd_sum(sum);
+    \\  if (lane == 0u) sg_sum[sg] = sum;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float tot = metal::simd_sum(lane < 8u ? sg_sum[lane] : 0.0f);
+    \\  const float rrms = metal::precise::rsqrt(tot / float(dim) + eps);
+    \\  if (lid < n4) dfly21_st4(out, dst_base + lid * 4u, (c0 * rrms) * dfly21_ld4(wt, lid * 4u, TW_DT), OT_DT);
+    \\  if (lid + 256u < n4) dfly21_st4(out, dst_base + (lid + 256u) * 4u, (c1 * rrms) * dfly21_ld4(wt, (lid + 256u) * 4u, TW_DT), OT_DT);
+    \\  if (lid + 512u < n4) dfly21_st4(out, dst_base + (lid + 512u) * 4u, (c2 * rrms) * dfly21_ld4(wt, (lid + 512u) * 4u, TW_DT), OT_DT);
+    \\  if (lid + 768u < n4) dfly21_st4(out, dst_base + (lid + 768u) * 4u, (c3 * rrms) * dfly21_ld4(wt, (lid + 768u) * 4u, TW_DT), OT_DT);
+    \\  return;
+    \\}
     \\float sum = 0.0f;
     \\for (uint d = lid; d < dim; d += 256u) {
     \\  const float v = dfly21_ld(src, src_base + d, src_dt);
@@ -133,17 +188,83 @@ pub const LC_PREP_SOURCE: [:0]const u8 =
     \\sum = metal::simd_sum(sum);
     \\if (lane == 0u) sg_sum[sg] = sum;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0u) {
-    \\  const float t = (lane < 8u) ? sg_sum[lane] : 0.0f;
-    \\  const float tot = metal::simd_sum(t);
-    \\  if (lane == 0u) sg_sum[0] = metal::precise::rsqrt(tot / float(dim) + eps);
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const float rrms = sg_sum[0];
+    \\const float tot = metal::simd_sum(lane < 8u ? sg_sum[lane] : 0.0f);
+    \\const float rrms = metal::precise::rsqrt(tot / float(dim) + eps);
     \\for (uint d = lid; d < dim; d += 256u) {
     \\  const float v = dfly21_ld(src, src_base + d, src_dt);
     \\  const float w = dfly21_ld(wt, d, TW_DT);
     \\  dfly21_st(out, dst_base + d, (v * rrms) * w, OT_DT);
+    \\}
+    \\
+;
+
+// ── 2b. hy4_dfly21_add_rms ──
+// Fused residual add + RMSNorm across [M, D]:
+//   sum_out[row, :]  = x[row, :] + y[row, :]              (when WRITE_SUM != 0)
+//   norm_out[orow,:] = RMSNorm(x[row, :] + y[row, :], w)  (with optional [N, T, D] -> [T, N, D] transpose)
+// Grid: (256, M, 1), TG: (256, 1, 1). TG SRAM: float sg_sum[8] (32 B). Single barrier, register-cached float4.
+pub const ADD_RMS_SOURCE: [:0]const u8 =
+    \\threadgroup float sg_sum[8];
+    \\const uint lid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint dim = uint(D);
+    \\const float eps = as_type<float>(EPS_BITS);
+    \\const size_t row_off = size_t(row) * size_t(dim);
+    \\const uint orow = (TRANSPOSE_N > 0) ? ((row % uint(TRANSPOSE_T)) * uint(TRANSPOSE_N) + (row / uint(TRANSPOSE_T))) : row;
+    \\const size_t out_off = size_t(orow) * size_t(dim);
+    \\if (dim <= 4096u && (dim & 3u) == 0u && dfly21_aligned4(x, T_DT) && dfly21_aligned4(y, TY_DT) && dfly21_aligned4(w, TW_DT) &&
+    \\    dfly21_aligned4(norm_out, OT_DT) && (WRITE_SUM == 0 || (reinterpret_cast<size_t>(sum_out) & 15u) == 0u)) {
+    \\  const uint n4 = dim >> 2u;
+    \\  float4 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    \\  float sum = 0.0f;
+    \\  if (lid < n4) {
+    \\    c0 = dfly21_ld4(x, row_off + lid * 4u, T_DT) + dfly21_ld4(y, row_off + lid * 4u, TY_DT);
+    \\    sum += metal::dot(c0, c0);
+    \\    if (WRITE_SUM != 0) *reinterpret_cast<device float4*>(sum_out + row_off + lid * 4u) = c0;
+    \\  }
+    \\  if (lid + 256u < n4) {
+    \\    c1 = dfly21_ld4(x, row_off + (lid + 256u) * 4u, T_DT) + dfly21_ld4(y, row_off + (lid + 256u) * 4u, TY_DT);
+    \\    sum += metal::dot(c1, c1);
+    \\    if (WRITE_SUM != 0) *reinterpret_cast<device float4*>(sum_out + row_off + (lid + 256u) * 4u) = c1;
+    \\  }
+    \\  if (lid + 512u < n4) {
+    \\    c2 = dfly21_ld4(x, row_off + (lid + 512u) * 4u, T_DT) + dfly21_ld4(y, row_off + (lid + 512u) * 4u, TY_DT);
+    \\    sum += metal::dot(c2, c2);
+    \\    if (WRITE_SUM != 0) *reinterpret_cast<device float4*>(sum_out + row_off + (lid + 512u) * 4u) = c2;
+    \\  }
+    \\  if (lid + 768u < n4) {
+    \\    c3 = dfly21_ld4(x, row_off + (lid + 768u) * 4u, T_DT) + dfly21_ld4(y, row_off + (lid + 768u) * 4u, TY_DT);
+    \\    sum += metal::dot(c3, c3);
+    \\    if (WRITE_SUM != 0) *reinterpret_cast<device float4*>(sum_out + row_off + (lid + 768u) * 4u) = c3;
+    \\  }
+    \\  sum = metal::simd_sum(sum);
+    \\  if (lane == 0u) sg_sum[sg] = sum;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float tot = metal::simd_sum(lane < 8u ? sg_sum[lane] : 0.0f);
+    \\  const float rrms = metal::precise::rsqrt(tot / float(dim) + eps);
+    \\  if (lid < n4) dfly21_st4(norm_out, out_off + lid * 4u, (c0 * rrms) * dfly21_ld4(w, lid * 4u, TW_DT), OT_DT);
+    \\  if (lid + 256u < n4) dfly21_st4(norm_out, out_off + (lid + 256u) * 4u, (c1 * rrms) * dfly21_ld4(w, (lid + 256u) * 4u, TW_DT), OT_DT);
+    \\  if (lid + 512u < n4) dfly21_st4(norm_out, out_off + (lid + 512u) * 4u, (c2 * rrms) * dfly21_ld4(w, (lid + 512u) * 4u, TW_DT), OT_DT);
+    \\  if (lid + 768u < n4) dfly21_st4(norm_out, out_off + (lid + 768u) * 4u, (c3 * rrms) * dfly21_ld4(w, (lid + 768u) * 4u, TW_DT), OT_DT);
+    \\  return;
+    \\}
+    \\float sum = 0.0f;
+    \\for (uint d = lid; d < dim; d += 256u) {
+    \\  const float v = dfly21_ld(x, row_off + d, T_DT) + dfly21_ld(y, row_off + d, TY_DT);
+    \\  sum += v * v;
+    \\  if (WRITE_SUM != 0) sum_out[row_off + d] = v;
+    \\}
+    \\sum = metal::simd_sum(sum);
+    \\if (lane == 0u) sg_sum[sg] = sum;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float tot = metal::simd_sum(lane < 8u ? sg_sum[lane] : 0.0f);
+    \\const float rrms = metal::precise::rsqrt(tot / float(dim) + eps);
+    \\for (uint d = lid; d < dim; d += 256u) {
+    \\  const float v = (WRITE_SUM != 0) ? sum_out[row_off + d] : (dfly21_ld(x, row_off + d, T_DT) + dfly21_ld(y, row_off + d, TY_DT));
+    \\  const float wt = dfly21_ld(w, d, TW_DT);
+    \\  dfly21_st(norm_out, out_off + d, (v * rrms) * wt, OT_DT);
     \\}
     \\
 ;
@@ -153,23 +274,38 @@ pub const LC_PREP_SOURCE: [:0]const u8 =
 //   MODE == 0: out[i] = silu(a[i]) * b[i]                        ([B, INTER])
 //   MODE == 1: out[i] = a[i] * slot_scale[SLOT]                  ([B, RANK] after down_proj)
 //   MODE == 2: out[i] = silu(a[i]) * b[i] * slot_scale[SLOT]     ([B, INTER] fused pre-down scaling)
-// Grid: (N, 1, 1), TG: (min(N, 256), 1, 1). Zero TG SRAM.
+// Grid: (ceil(N / 4), 1, 1), TG: (min(ceil(N / 4), 256), 1, 1). Zero TG SRAM.
 pub const LC_SWIGLU_SCALE_SOURCE: [:0]const u8 =
-    \\const uint i = thread_position_in_grid.x;
-    \\if (i >= uint(N)) return;
-    \\const float av = dfly21_ld(a, i, TA_DT);
-    \\float res;
-    \\if (MODE == 1) {
-    \\  const float sc = dfly21_ld(slot_scale, uint(SLOT), TS_DT);
-    \\  res = av * sc;
+    \\const uint i0 = thread_position_in_grid.x * 4u;
+    \\const uint n = uint(N);
+    \\if (i0 >= n) return;
+    \\const float sc = (MODE != 0) ? dfly21_ld(slot_scale, uint(SLOT), TS_DT) : 1.0f;
+    \\if (i0 + 4u <= n && dfly21_aligned4(a, TA_DT) && dfly21_aligned4(out, OT_DT) && (MODE == 1 || dfly21_aligned4(b, TB_DT))) {
+    \\  const float4 av = dfly21_ld4(a, i0, TA_DT);
+    \\  float4 res;
+    \\  if (MODE == 1) {
+    \\    res = av * sc;
+    \\  } else {
+    \\    const float4 bv = dfly21_ld4(b, i0, TB_DT);
+    \\    res = dfly21_silu4(av) * bv;
+    \\    if (MODE == 2) res *= sc;
+    \\  }
+    \\  dfly21_st4(out, i0, res, OT_DT);
     \\} else {
-    \\  const float bv = dfly21_ld(b, i, TB_DT);
-    \\  res = dfly21_silu(av) * bv;
-    \\  if (MODE == 2) {
-    \\    res *= dfly21_ld(slot_scale, uint(SLOT), TS_DT);
+    \\  const uint end = metal::min(i0 + 4u, n);
+    \\  for (uint i = i0; i < end; ++i) {
+    \\    const float av = dfly21_ld(a, i, TA_DT);
+    \\    float res;
+    \\    if (MODE == 1) {
+    \\      res = av * sc;
+    \\    } else {
+    \\      const float bv = dfly21_ld(b, i, TB_DT);
+    \\      res = dfly21_silu(av) * bv;
+    \\      if (MODE == 2) res *= sc;
+    \\    }
+    \\    dfly21_st(out, i, res, OT_DT);
     \\  }
     \\}
-    \\dfly21_st(out, i, res, OT_DT);
     \\
 ;
 
@@ -217,14 +353,31 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\float best_v = -INFINITY;
     \\uint best_i = 0xFFFFFFFFu;
     \\const uint stride = parts * 8u;
-    \\for (uint v = part * 8u + sg; v < vocab; v += stride) {
-    \\  const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
-    \\  const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
-    \\  if (lane == 0u) {
-    \\    const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
-    \\    if (dfly21_better(val, v, best_v, best_i)) {
-    \\      best_v = val;
-    \\      best_i = v;
+    \\if (r <= 128u && (r & 3u) == 0u && dfly21_aligned4(x_row, TX_DT) && dfly21_aligned4(out_proj, TW_DT)) {
+    \\  const bool active = (lane * 4u) < r;
+    \\  const float4 xv = active ? dfly21_ld4(x_row, lane * 4u, TX_DT) : float4(0.0f);
+    \\  for (uint v = part * 8u + sg; v < vocab; v += stride) {
+    \\    const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
+    \\    const float prod = active ? metal::dot(dfly21_ld4(w_row, lane * 4u, TW_DT), xv) : 0.0f;
+    \\    const float delta = metal::simd_sum(prod);
+    \\    if (lane == 0u) {
+    \\      const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
+    \\      if (dfly21_better(val, v, best_v, best_i)) {
+    \\        best_v = val;
+    \\        best_i = v;
+    \\      }
+    \\    }
+    \\  }
+    \\} else {
+    \\  for (uint v = part * 8u + sg; v < vocab; v += stride) {
+    \\    const device uint8_t* w_row = out_proj + size_t(v) * size_t(r) * w_elem_bytes;
+    \\    const float delta = dfly21_dot_row(w_row, x_row, r, lane, TW_DT, TX_DT);
+    \\    if (lane == 0u) {
+    \\      const float val = dfly21_ld(base, base_off + v, TL_DT) + delta;
+    \\      if (dfly21_better(val, v, best_v, best_i)) {
+    \\        best_v = val;
+    \\        best_i = v;
+    \\      }
     \\    }
     \\  }
     \\}
@@ -233,18 +386,16 @@ pub const LC_ADD_ARGMAX_SOURCE: [:0]const u8 =
     \\  sg_idx[sg] = best_i;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0u && lane == 0u) {
-    \\  float bv = sg_val[0];
-    \\  uint bi = sg_idx[0];
-    \\  for (uint s = 1u; s < 8u; ++s) {
-    \\    if (dfly21_better(sg_val[s], sg_idx[s], bv, bi)) {
-    \\      bv = sg_val[s];
-    \\      bi = sg_idx[s];
-    \\    }
+    \\if (sg == 0u) {
+    \\  const float sv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+    \\  const uint si = (lane < 8u) ? sg_idx[lane] : 0xFFFFFFFFu;
+    \\  const float bv = metal::simd_max(sv);
+    \\  const uint bi = metal::simd_min((si != 0xFFFFFFFFu && sv == bv) ? si : 0xFFFFFFFFu);
+    \\  if (lane == 0u) {
+    \\    const size_t po = size_t(b) * size_t(parts) + size_t(part);
+    \\    part_val[po] = bv;
+    \\    part_idx[po] = bi;
     \\  }
-    \\  const size_t po = size_t(b) * size_t(parts) + size_t(part);
-    \\  part_val[po] = bv;
-    \\  part_idx[po] = bi;
     \\}
     \\
 ;
@@ -335,30 +486,21 @@ pub const LC_ARGMAX_REDUCE_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\}
-    \\for (ushort off = 16u; off > 0u; off >>= 1u) {
-    \\  const float ov = metal::simd_shuffle_down(bv, off);
-    \\  const uint oi = metal::simd_shuffle_down(bi, off);
-    \\  if (oi != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || dfly21_better(ov, oi, bv, bi))) {
-    \\    bv = ov;
-    \\    bi = oi;
-    \\  }
-    \\}
+    \\const float mx = metal::simd_max(bv);
+    \\const uint idx = metal::simd_min((bi != 0xFFFFFFFFu && bv == mx) ? bi : 0xFFFFFFFFu);
     \\if (lane == 0u) {
-    \\  sg_val[sg] = bv;
-    \\  sg_idx[sg] = bi;
+    \\  sg_val[sg] = mx;
+    \\  sg_idx[sg] = idx;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0u && lane == 0u) {
-    \\  float fv = -INFINITY;
-    \\  uint fi = 0xFFFFFFFFu;
-    \\  for (uint s = 0u; s < 8u; ++s) {
-    \\    const uint si = sg_idx[s];
-    \\    if (si != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || dfly21_better(sg_val[s], si, fv, fi))) {
-    \\      fv = sg_val[s];
-    \\      fi = si;
-    \\    }
+    \\if (sg == 0u) {
+    \\  const float sv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+    \\  const uint si = (lane < 8u) ? sg_idx[lane] : 0xFFFFFFFFu;
+    \\  const float fv = metal::simd_max(sv);
+    \\  const uint fi = metal::simd_min((si != 0xFFFFFFFFu && sv == fv) ? si : 0xFFFFFFFFu);
+    \\  if (lane == 0u) {
+    \\    best_id[b] = (fi == 0xFFFFFFFFu) ? 0u : fi;
     \\  }
-    \\  best_id[b] = (fi == 0xFFFFFFFFu) ? 0u : fi;
     \\}
     \\
 ;
@@ -374,14 +516,27 @@ pub const CONFIDENCE_SOURCE: [:0]const u8 =
     \\const uint b = threadgroup_position_in_grid.y;
     \\const uint dim = uint(D);
     \\const uint r = uint(R);
-    \\const size_t h_off = size_t(b) * size_t(dim);
-    \\const size_t x_off = size_t(b) * size_t(r);
+    \\const device uint8_t* h_row = h + size_t(b) * size_t(dim) * size_t(TH_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\const device uint8_t* x_row = lc_low + size_t(b) * size_t(r) * size_t(TX_DT == SUSHI_DT_F32 ? 4u : 2u);
+    \\const device uint8_t* w_x = w_conf + size_t(dim) * size_t(TW_DT == SUSHI_DT_F32 ? 4u : 2u);
     \\float acc = 0.0f;
-    \\for (uint i = lid; i < dim; i += 256u) {
-    \\  acc += dfly21_ld(w_conf, i, TW_DT) * dfly21_ld(h, h_off + i, TH_DT);
+    \\if ((dim & 3u) == 0u && dfly21_aligned4(w_conf, TW_DT) && dfly21_aligned4(h_row, TH_DT)) {
+    \\  for (uint i = lid * 4u; i < dim; i += 1024u) {
+    \\    acc += metal::dot(dfly21_ld4(w_conf, i, TW_DT), dfly21_ld4(h_row, i, TH_DT));
+    \\  }
+    \\} else {
+    \\  for (uint i = lid; i < dim; i += 256u) {
+    \\    acc += dfly21_ld(w_conf, i, TW_DT) * dfly21_ld(h_row, i, TH_DT);
+    \\  }
     \\}
-    \\for (uint i = lid; i < r; i += 256u) {
-    \\  acc += dfly21_ld(w_conf, dim + i, TW_DT) * dfly21_ld(lc_low, x_off + i, TX_DT);
+    \\if ((r & 3u) == 0u && dfly21_aligned4(w_x, TW_DT) && dfly21_aligned4(x_row, TX_DT)) {
+    \\  for (uint i = lid * 4u; i < r; i += 1024u) {
+    \\    acc += metal::dot(dfly21_ld4(w_x, i, TW_DT), dfly21_ld4(x_row, i, TX_DT));
+    \\  }
+    \\} else {
+    \\  for (uint i = lid; i < r; i += 256u) {
+    \\    acc += dfly21_ld(w_x, i, TW_DT) * dfly21_ld(x_row, i, TX_DT);
+    \\  }
     \\}
     \\acc = metal::simd_sum(acc);
     \\if (lane == 0u) sg_sum[sg] = acc;
@@ -475,19 +630,22 @@ const SHORT_KEYS: [:0]const u8 =
     \\for (uint row = row0; row < row_end; ++row) {
     \\  const uint dst = b * width + row;
     \\  float4 v = 0.0f;
-    \\  float r = 0.0f;
+    \\  float4 r4 = 0.0f;
     \\  if (row < prefix) {
     \\    const uint src = offset ? picks[offset - 1 + row] : row;
     \\    const char4 q = reinterpret_cast<const device char4*>(codes)[src * 128 + x];
     \\    v = float4(q) * float(scales[src * 32 + x / 4]);
-    \\    if (x < 64) r = float(ropes[src * 64 + x]);
+    \\    if (x < 16u) r4 = float4(reinterpret_cast<const device metal::vec<bfloat16_t, 4>*>(ropes)[src * 16u + x]);
     \\  } else if (row < prefix + t) {
     \\    const uint src = b * t + row - prefix;
     \\    v = reinterpret_cast<const device float4*>(fresh)[src * 128 + x];
-    \\    if (x < 64) r = float(rot[src * 64 + x]);
+    \\    if (x < 16u) {
+    \\      const uint roff = src * 64u + x * 4u;
+    \\      r4 = float4(float(rot[roff + 0u]), float(rot[roff + 1u]), float(rot[roff + 2u]), float(rot[roff + 3u]));
+    \\    }
     \\  }
     \\  reinterpret_cast<device float4*>(kc)[dst * 128 + x] = v;
-    \\  if (x < 64) kr[dst * 64 + x] = r;
+    \\  if (x < 16u) reinterpret_cast<device float4*>(kr)[dst * 16u + x] = r4;
     \\}
 ;
 
@@ -685,6 +843,31 @@ const specs_array = [_]KernelSpec{
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
             .{ .name = "D", .kind = .fc_int },
             .{ .name = "EPS_BITS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "hy4_dfly21_add_rms",
+        .header = if (custom.is_codegen) HEADER else "",
+        .source = if (custom.is_codegen) ADD_RMS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "y", .ty = .{ .param = "TY" } },
+            .{ .name = "w", .ty = .{ .param = "TW" } },
+        },
+        .outputs = &.{
+            .{ .name = "sum_out", .ty = .{ .fixed = .float32 } },
+            .{ .name = "norm_out", .ty = .{ .param = "OT" } },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TY", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "TW", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &f32_bf16 },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "EPS_BITS", .kind = .fc_int },
+            .{ .name = "WRITE_SUM", .kind = .fc_int },
+            .{ .name = "TRANSPOSE_N", .kind = .fc_int },
+            .{ .name = "TRANSPOSE_T", .kind = .fc_int },
         },
     },
     .{

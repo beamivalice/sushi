@@ -81,6 +81,7 @@ pub const config_facts: arch_config.Facts = .{
     .scores_picked_keys = true,
     .ssd_first_capable = true,
     .ssd_tables = &.{".engram_layer.multi_head_embedding."},
+    .mtp_head_markers = &.{"\"model.dfly_layers.0."},
 };
 
 fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {

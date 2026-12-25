@@ -2286,7 +2286,7 @@ test "exl3 rate groups: rg_windows fans inverse and local scatter across threadg
     }
 }
 
-test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing byte for byte" {
+test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing" {
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
@@ -2312,14 +2312,16 @@ test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and m
         defer _ = mlx.mlx_array_free(want);
         var cw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cw);
-        const want_bytes = try bytesOf(s, want, &cw);
+        const want_f = try toF32(s, want, &cw);
 
         rg.preparedForcePtr().* = null;
         const got = try rg.moeDecodeClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 10);
         defer _ = mlx.mlx_array_free(got);
         var cg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg);
-        try t.expectEqualSlices(u8, want_bytes, try bytesOf(s, got, &cg));
+        const got_f = try toF32(s, got, &cg);
+        // Prepared 1536x1536 uses NSG=8/NSPLIT=1 (different FP32 reduction tree into f16 down vs NSG=4/NSPLIT=2 self-preparing; rows=1 relRms ~5.8e-5).
+        try t.expect(relRms(got_f, want_f) < 1e-4);
     }
 }
 
