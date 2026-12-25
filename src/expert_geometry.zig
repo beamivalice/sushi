@@ -30,6 +30,12 @@ pub const StoreShape = struct {
 
 pub const TpMoeSlice = struct { lo: u32, hi: u32, grains: u32 };
 
+pub const TpExpertRange = struct {
+    lo: u16,
+    hi: u16,
+    total: u16,
+};
+
 pub const Geometry = struct {
     layers: u16,
     experts: u16,
@@ -59,6 +65,8 @@ pub const Geometry = struct {
     tile_order: expert_trellis.TileOrder = .pack,
     /// When set, the shard holds unsplit routed experts and the store slices `[lo, hi)` of `grains` on the fly.
     tp_moe_slice: ?TpMoeSlice = null,
+    /// When set, routed experts are sharded by expert ID `[lo, hi)` out of `total` (full intermediate width).
+    tp_expert_range: ?TpExpertRange = null,
 
     /// Exclusive upper bound on routed MoE layers (`last_moe_layer_excl orelse layers`).
     pub fn moeEnd(self: Geometry) u16 {

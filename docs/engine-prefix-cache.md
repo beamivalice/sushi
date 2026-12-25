@@ -12,7 +12,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_cache_index.zig`, `src/prefix_cache_evict.zig`, `src/prefix_cache_commit.zig` | RAM lookup/restore & digests; takeover/checkout, trim math & eviction; commit, SSD spill/flush & donors |
 | `src/prefix_policy.zig` | Pure host-tier rules: 4-tier settings resolution, `ThinPolicy`, `specAdoptPlan`, `ringMarkPositions`, `BestMatch`, `lruIndexExcluding`, `respellMatch`, restore lien |
 | `src/scheduler/prefix_ops.zig` | Scheduler-level commit, `shrinkForCommit` (`hc.ram_enabled`), `finalizeSlotOnce`, state release |
-| `src/ssm_cache.zig` | Shared GDN/SSM checkpoint capture/retention and type-erased `ReplaySlot`/`AuxSlot`/`AuxHooks` seams |
+| `src/ssm_cache.zig` | Shared GDN/SSM checkpoint capture/retention, type-erased `ReplaySlot`/`AuxSlot`/`AuxHooks`, and `SSMCheckpoint.TpSnapHooks` (`callconv(.c)`) mirror lifecycle hooks |
 | `src/live_points.zig` | Live restore-point tracking (`onDisk`, `markOnDisk`, `anyUnflushedFrom`, `write`, `releaseOffGrid`, `flush`) |
 | `src/arch/prefix.zig`, `src/arch/prefix_controller.zig` | Arch dispatch seam and unified restore-point/seat controller (`Lives`, `Seat`, `take`/`release`, write-through, flush, rollback, whole/stepped `DiskJob`) |
 | `src/kv_disk_cache.zig`, `src/kv_disk_types.zig` | SSD tier struct, public types/constants, lifecycle, and delegations |

@@ -37,4 +37,5 @@ pub const host_tests = .{
     @import("mistral5_flags.zig"),
     @import("mistral5_slab_layout.zig"),
     @import("mistral5_bill.zig"),
+    @import("mistral5_tp.zig"),
 };

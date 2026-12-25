@@ -54,10 +54,11 @@ pub const mix_source = msl.mix_source;
 pub const smat_source = msl.smat_source;
 pub const specs = msl.specs;
 
-fn groupSmall(ids: Arr, count: c_int) !Arr {
+fn groupSmall(ids: Arr, count: c_int, experts: c_int) !Arr {
     std.debug.assert(count > 0 and count <= 512);
     const threads = @divTrunc(count + 31, 32) * 32;
     var cfg: api.KernelConfig = .{ .grid = .{ threads, 1, 1 }, .group = .{ threads, 1, 1 } };
+    try cfg.addTemplate("EXPERTS", .{ .int = experts });
     try cfg.addOutput(&.{ count, 6 }, .uint32);
     return api.launch1(try kernel(specs[6]), &.{ids}, &cfg);
 }
@@ -211,7 +212,7 @@ pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank,
     const count = t * topk;
     var p = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = count, .limit = clamp_scale };
     const sorted = needsSort(@intCast(t), @intCast(count), @intCast(naxMinRows()));
-    if (t >= 2 and !sorted) p.groups = try groupSmall(ids, count);
+    if (t >= 2 and !sorted) p.groups = try groupSmall(ids, count, @intCast(e));
     defer if (p.groups) |g| api.free(g);
     const nax = sorted and @import("sushi_device").current().has(.matrix_g17);
     if (sorted) p.routes = try mxfp4_nax.sortRoutes(specs[4], ids, @intCast(e));
@@ -572,7 +573,7 @@ test "mistral5 grouped routes compact first occurrences and split every fourth h
         const count: c_int = @intCast(t * 16);
         const ids = try api.newData(&routes, &.{count}, .uint32);
         defer api.free(ids);
-        const groups = try groupSmall(ids, count);
+        const groups = try groupSmall(ids, count, 512);
         defer api.free(groups);
         const data = try api.data(u32, groups);
         var g: usize = 0;
@@ -633,7 +634,7 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         defer api.free(x);
         const p = Plan{ .bank = bank, .ids = ids, .l = n, .topk = 3, .rows = t * 3, .limit = 16 };
         var grouped = p;
-        grouped.groups = try groupSmall(ids, p.rows);
+        grouped.groups = try groupSmall(ids, p.rows, 3);
         defer api.free(grouped.groups.?);
         // Compare four live slots against the former widened-input path.
         const narrow = if (i == 4) try api.astype(x, .bfloat16) else null;
@@ -836,7 +837,7 @@ test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5
         defer api.free(x_ref_f32);
         const p = Plan{ .bank = bank, .ids = ids, .l = n, .topk = 1, .rows = count, .limit = 16 };
         var grouped = p;
-        grouped.groups = try groupSmall(ids, count);
+        grouped.groups = try groupSmall(ids, count, 3);
         defer api.free(grouped.groups.?);
 
         // W1 (bfloat16 input, FUSE_ACT=1) and W2 (float32 input, FUSE_ACT=0).
@@ -1002,7 +1003,7 @@ test "mistral5 lossless K=768 LANES=8 W1 and singleton/multi-hit grouped decode 
             try std.testing.expectEqual(@as(c_int, 8), p.decodeLanes(true));
             try std.testing.expectEqual(@as(c_int, 16), p.decodeLanes(false));
             var grouped = p;
-            grouped.groups = try groupSmall(ids, p.rows);
+            grouped.groups = try groupSmall(ids, p.rows, 3);
             defer api.free(grouped.groups.?);
 
             const h_ref = try p.project(x_t, true);

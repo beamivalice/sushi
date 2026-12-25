@@ -50,6 +50,8 @@ pub const Request = struct {
     offload_rt: ?*OffloadRuntimeOpaque = null,
     offload_slot: ?u8 = null,
     last_kvp_restored_entry: u64 = 0,
+    tp_led: bool = false,
+    is_own: bool = false,
     /// When true (scheduler-managed slots), prefill/EOS checkpoints stay lean (GDP + hidden only)
     /// while `cache` holds the append-only DSA rows, avoiding `2x` active KV amplification during
     /// decode and `3x` EOS copy spikes; rows are attached/donated once at commit or lent for write-through.
@@ -149,6 +151,10 @@ pub const Request = struct {
     }
 
     pub fn deinit(self: *Request) void {
+        if (self.tp_led and !self.is_own) {
+            types.callCore("tpLeadDropReq", .{@intFromPtr(self)});
+            self.tp_led = false;
+        }
         self.reset();
         self.cache.deinit();
     }

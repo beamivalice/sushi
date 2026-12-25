@@ -16,6 +16,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const mlx = @import("../tensor.zig");
 const ForwardCtx = @import("../trunk.zig").ForwardCtx;
+const tp = @import("../tp_types.zig");
 const Config = @import("../model.zig").ModelConfig;
 const M5Config = @import("mistral5_config.zig").Config;
 const sched = @import("../arch/sched_types.zig");
@@ -26,12 +27,14 @@ const Trunk = @import("../trunk.zig").Trunk;
 
 pub fn initRequest(_: std.mem.Allocator, config: *const Config) !?state.Request {
     const c = M5Config.ofPtr(config) orelse return error.Mistral5ConfigMissing;
+    const shard = try types.ShardInfo.fromModelConfig(config);
+    const c_local = shard.localConfig(c.*);
     return .{
-        .spec = state.Spec.fromConfig(c),
-        .dim = c.dim,
-        .limit = c.max_pos,
-        .mtp_enabled = config.stream_mtp_head and c.mtp != null,
-        .defer_checkpoint_rows = true,
+        .spec = state.Spec.fromConfig(&c_local),
+        .dim = c_local.dim,
+        .limit = c_local.max_pos,
+        .mtp_enabled = !shard.isFollower() and config.stream_mtp_head and c.mtp != null,
+        .defer_checkpoint_rows = !shard.isActive(),
     };
 }
 
@@ -180,6 +183,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         @memcpy(ids[start..layout.total], try api.hostResult(u32, a, m_cfg.vocab_size));
     }
 
+    if (tp.isLost()) return error.TpLost;
     const groups = layout.groups[0..n];
     const total = layout.total;
     const prev = mlx.engine.setPassPhase(.{ .kind = .prefill, .active_slots = @intCast(n), .total_rows = @intCast(total) });
@@ -188,9 +192,13 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         g.req.reset();
         ctx.cache.step = 0;
     };
+    var goals: [types.max_batch]usize = undefined;
+    var resets: [types.max_batch]bool = undefined;
     var will_reserve = false;
-    for (groups, ctxs) |g, ctx| {
-        if (ctx.cache.step == 0) {
+    for (groups, ctxs, 0..) |g, ctx, i| {
+        resets[i] = ctx.cache.step == 0;
+        goals[i] = ctx.cache.end_tokens;
+        if (resets[i]) {
             if (g.req.cache.pos != 0 or g.req.verify != null or g.req.hidden.ctx != null) g.req.reset() else g.req.cache.reset();
         }
         try fwd_call.modelEnsureOffload(m, g.req);
@@ -202,6 +210,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     for (groups, ctxs) |g, ctx| {
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
+    if (tp.canLeadLive()) try fwd_call.tpLeadForwardPrefillGroups(m, groups, goals[0..n], resets[0..n], ids[0..total]);
     const emb = try fwd_call.modelEmbed(m, ids[0..total]);
     defer api.free(emb);
     const h = try fwd_call.forwardGroupsRaw(m, groups, emb);
