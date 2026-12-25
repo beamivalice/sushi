@@ -999,8 +999,8 @@ pub const Impl = struct {
         asEng(eng).stopPrefetcher();
     }
 
-    pub fn es_setPrefetchCredit(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) void {
-        asEng(eng).setPrefetchCredit(credit);
+    pub fn es_setPrefetchCredit(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) bool {
+        return asEng(eng).setPrefetchCredit(credit);
     }
 };
 

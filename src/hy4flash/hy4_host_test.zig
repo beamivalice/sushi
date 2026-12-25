@@ -236,3 +236,14 @@ test "hy4.1 flags: mtpDepthCap enforces DFly2.1 draft=7 and verify window=8" {
     try testing.expectEqual(@as(u32, 7), capped.max_depth);
     try testing.expectEqualStrings("hy_v4_flash's verify window", capped.label);
 }
+
+test "hy4.1 flags: cacheGeometry exposes 256K..8M bounds while Auto stays 1M on >=48 GiB" {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash" };
+    hy4_config.set(&cfg, c);
+    const geo = hy4_flags.cacheGeometry(&cfg);
+    try testing.expectEqual(@as(u64, 256 << 10), geo.min_rows);
+    try testing.expectEqual(@as(u64, 8 << 20), geo.max_rows);
+    try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c.engram, 256 << 10), geo.bytes(256 << 10, true));
+    try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c.engram, 512 << 10), geo.bytes(512 << 10, true));
+}

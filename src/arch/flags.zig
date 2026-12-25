@@ -537,7 +537,7 @@ test "settingsFit: qwen4 and dsv41 fit flags and ssd_prefetch applicability" {
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(settingsFit(&qwen4).kv_choices.len == 0 and settingsFit(&qwen4).serves_mtp);
     // A DSpark pack without STQ experts has no prefetcher, and says so at its own load.
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = 30 } };
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = .{ .pct = 30 } } };
     try testing.expect(!model_settings.applies("ssd_prefetch", settingsFit(&dsv41)));
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
 }
@@ -566,7 +566,7 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
     for ([_]@import("../model_settings.zig").SsdPrefetchMode{ .{ .pct = 50 }, .auto }) |mode| {
         const use = LaunchFlagUse{ .ssd_prefetch = true };
         var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch = mode };
-        dsv41.overrides.ssd_prefetch = 30;
+        dsv41.overrides.ssd_prefetch = .{ .pct = 30 };
         try testing.expect(archFlagRefusal(&dsv41, use) == null);
         try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
         for ([_][]const u8{"qwen4_exp"}) |arch| {
@@ -575,7 +575,7 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
             try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, .{ .ssd_prefetch = cfg.ssd_prefetch != null }) orelse return error.TestExpectedRefusal);
             try testing.expect(archFlagRefusal(&cfg, .{}) == null);
             try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
-            cfg.overrides.ssd_prefetch = 30;
+            cfg.overrides.ssd_prefetch = .{ .pct = 30 };
             try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
         }
     }

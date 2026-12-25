@@ -226,7 +226,7 @@ pub const Sigs = struct {
     pub const es_warmCache = fn (*anyopaque) anyerror!void;
     pub const es_logPrefetchStats = fn (*const anyopaque) void;
     pub const es_stopPrefetcher = fn (*anyopaque) void;
-    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) void;
+    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) bool;
 };
 
 pub inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {

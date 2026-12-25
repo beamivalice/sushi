@@ -12,7 +12,7 @@ const log = @import("../log.zig");
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
     const c = hy4_config.ofPtr(config) orelse return .{};
     const ram = @import("hy4_ledger.zig").engramCacheRamBytes(config);
-    return .{ .rows = c.engram.rows, .width = c.engram.rowBytes(), .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
+    return .{ .rows = c.engram.rows, .width = c.engram.rowBytes(), .min_rows = hy4_config.engram_cache_rows_min, .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
 }
 
 pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
