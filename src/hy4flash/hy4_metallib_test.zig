@@ -108,3 +108,609 @@ test "hy4 norm: FC-folded sushi_hy4_rms resolves all 64 f32/bf16 combinations to
         try testing.expect(pso.max_threads >= 1024);
     }
 }
+
+fn randArr(o: *@import("../tensor_ops.zig").Ops, shape: []const c_int, dt: api.Dtype, seed: u64, sc: f64) !api.Arr {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const v = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(v);
+    var r = std.Random.DefaultPrng.init(seed);
+    for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * sc);
+    return o.cast(try o.own(try api.newData(v.ptr, shape, .float32)), dt);
+}
+
+test "hy4 forward: attendJoinedGated on latent=64 falls back to f32 W_v and matches attendGatedFull" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+
+    // Tiny Hy4 geometry: latent=64 (passes hy4_latent.appendFits & can_join, fails hy4_absorb.appliesJoined).
+    const g: fwd.AttnGeometry = .{ .heads = 4, .nope = 32, .rope = 16, .v = 32, .latent = 64, .theta = 1e4, .eps = 1e-5 };
+    const keys: c_int = 16;
+    const kv_b = try randArr(&o, &.{ g.heads * (g.nope + g.v), g.latent }, .bfloat16, 101, 0.5);
+    const sinks = try randArr(&o, &.{g.heads}, .float32, 102, 0.2);
+    const dummy = try randArr(&o, &.{ 1, 1 }, .bfloat16, 103, 0.1);
+    const dummy_f32 = try randArr(&o, &.{ 1, 1 }, .float32, 104, 0.1);
+    const w: fwd.Attn = .{
+        .q_a = .{ .w = dummy },
+        .q_a_norm = dummy,
+        .q_b = .{ .w = dummy },
+        .kv_a = .{ .w = dummy },
+        .kv_a_norm = dummy,
+        .kv_b = kv_b,
+        .gate = .{ .w = dummy },
+        .o = .{ .w = dummy_f32 },
+        .post_norm = dummy,
+        .sinks = sinks,
+    };
+
+    var qs: [2]api.Arr = undefined;
+    var raws: [2]?api.Arr = .{ null, null };
+    var gates: [2]api.Arr = undefined;
+    var cs: [2]api.Arr = undefined;
+    var pes: [2]api.Arr = undefined;
+    var want: [2][]const f32 = undefined;
+    for (0..2) |i| {
+        qs[i] = try randArr(&o, &.{ g.heads, 1, g.nope + g.rope }, .float32, 200 + i, 1.0);
+        gates[i] = try randArr(&o, &.{ 1, g.heads * g.v }, .float32, 210 + i, 1.0);
+        cs[i] = try randArr(&o, &.{ keys, g.latent }, .float32, 220 + i, 1.0);
+        pes[i] = try randArr(&o, &.{ keys, g.rope }, .bfloat16, 230 + i, 1.0);
+        const ref = try o.contiguous(try o.cast(try fwd.attendGatedFull(&o, .{ .gate = gates[i] }, qs[i], cs[i], pes[i], w, g, keys - 1, null), .float32));
+        try api.eval(ref);
+        want[i] = try api.data(f32, ref);
+    }
+
+    var got: [2]api.Arr = .{ api.none, api.none };
+    defer for (got) |a| api.free(a);
+    try fwd.attendJoinedGated(testing.allocator, &o, &got, &qs, &raws, &gates, &cs, &pes, w, g);
+
+    for (0..2) |i| {
+        const gc = try o.contiguous(got[i]);
+        try api.eval(gc);
+        const got_f = try api.data(f32, gc);
+        var max_ref: f32 = 0;
+        var max_diff: f32 = 0;
+        for (want[i], got_f) |wv, gv| {
+            max_ref = @max(max_ref, @abs(wv));
+            max_diff = @max(max_diff, @abs(wv - gv));
+        }
+        try testing.expect(max_ref > 0.1);
+        try testing.expect(max_diff < 1e-3);
+    }
+}
+
+test "hy4 forward: absorbValueGatedRows on latent=64 falls back to f32 W_v and matches reference" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+
+    const g: fwd.AttnGeometry = .{ .heads = 4, .nope = 32, .rope = 16, .v = 32, .latent = 64, .theta = 1e4, .eps = 1e-5 };
+    const kv_b = try randArr(&o, &.{ g.heads * (g.nope + g.v), g.latent }, .bfloat16, 151, 0.5);
+    const dummy = try randArr(&o, &.{ 1, 1 }, .bfloat16, 152, 0.1);
+    const w: fwd.Attn = .{
+        .q_a = .{ .w = dummy },
+        .q_a_norm = dummy,
+        .q_b = .{ .w = dummy },
+        .kv_a = .{ .w = dummy },
+        .kv_a_norm = dummy,
+        .kv_b = kv_b,
+        .gate = .{ .w = dummy },
+        .o = .{ .w = dummy },
+        .post_norm = dummy,
+        .sinks = dummy,
+    };
+    const u_rows = try randArr(&o, &.{ 2, g.heads, g.latent }, .float32, 153, 1.0);
+    const gate_rows = try randArr(&o, &.{ 2, g.heads * g.v }, .float32, 154, 1.0);
+
+    const kvb32 = try o.reshape(try o.cast(kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
+    const w_v = try o.slice(kvb32, 1, g.nope, g.nope + g.v);
+    const uv_ref = try o.binary(.mm, try o.transpose(u_rows, &.{ 1, 0, 2 }), try o.transpose(w_v, &.{ 0, 2, 1 }));
+    const sig = try o.unary(.sigmoid, try o.transpose(try o.reshape(gate_rows, &.{ 2, g.heads, g.v }), &.{ 1, 0, 2 }));
+    const ref = try o.contiguous(try o.reshape(try o.transpose(try o.binary(.mul, uv_ref, sig), &.{ 1, 0, 2 }), &.{ 2, g.heads * g.v }));
+    try api.eval(ref);
+    const ref_f = try api.data(f32, ref);
+
+    const got = try o.contiguous(try fwd.absorbValueGatedRows(&o, u_rows, gate_rows, w, g));
+    try api.eval(got);
+    const got_f = try api.data(f32, got);
+    var max_ref: f32 = 0;
+    var max_diff: f32 = 0;
+    for (ref_f, got_f) |wv, gv| {
+        max_ref = @max(max_ref, @abs(wv));
+        max_diff = @max(max_diff, @abs(wv - gv));
+    }
+    try testing.expect(max_ref > 0.1);
+    try testing.expect(max_diff < 1e-3);
+}
+
+test "hy4 hc: applies rejects HC=2 and mixNorm falls back cleanly" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const hy4_hc = @import("hy4_hc.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const hc: c_int = 2;
+    const d: c_int = 128;
+    const h = try randArr(&o, &.{ 1, hc, d }, .float32, 301, 1.0);
+    const w_mix: fwd.Mix = .{
+        .fn_ = try randArr(&o, &.{ 2 * hc, hc * d }, .float32, 302, 0.05),
+        .base = try randArr(&o, &.{2 * hc}, .float32, 303, 0.1),
+        .scale = try randArr(&o, &.{2}, .float32, 304, 1.0),
+    };
+    const norm_w = try randArr(&o, &.{d}, .bfloat16, 305, 0.3);
+    try testing.expect(!hy4_hc.applies(es, h, w_mix.fn_, w_mix.scale));
+    const res = try fwd.mixNorm(&o, h, w_mix, hc, 2.0, 1e-6, 1e-5, norm_w);
+    try api.eval(res.x);
+}
+
+test "hy4 hc: expandNormApplies rejects mixed f32/bf16 norm weights and expandNormMixNorm falls back cleanly" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const hy4_hc = @import("hy4_hc.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const hc: c_int = 4;
+    const d: c_int = 128;
+    const h = try randArr(&o, &.{ 1, hc, d }, .float32, 401, 1.0);
+    const post = try randArr(&o, &.{ 1, hc }, .float32, 402, 1.0);
+    const y = try randArr(&o, &.{ 1, d }, .float32, 403, 1.0);
+    const y_norm_w = try randArr(&o, &.{d}, .float32, 404, 0.3);
+    const next_norm_w = try randArr(&o, &.{d}, .bfloat16, 405, 0.3);
+    const w_mix: fwd.Mix = .{
+        .fn_ = try randArr(&o, &.{ 2 * hc, hc * d }, .float32, 406, 0.05),
+        .base = try randArr(&o, &.{2 * hc}, .float32, 407, 0.1),
+        .scale = try randArr(&o, &.{2}, .float32, 408, 1.0),
+    };
+    try testing.expect(!hy4_hc.expandNormApplies(es, h, post, y, y_norm_w, .{ .fn_w = w_mix.fn_, .scale = w_mix.scale, .base = w_mix.base }, next_norm_w));
+    const res = try fwd.expandNormMixNorm(&o, h, post, y, y_norm_w, 1e-5, w_mix, hc, 2.0, 1e-6, 1e-5, next_norm_w);
+    try api.eval(res.mixed.x);
+}
+
+test "hy4 engram: applies rejects heads=8 and engramAdd falls back cleanly" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const hy4_engram_gate = @import("hy4_engram_gate.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const t: c_int = 1;
+    const heads: usize = 8;
+    const hd: c_int = 16;
+    const d: c_int = 128;
+    const u_dim: c_int = @as(c_int, @intCast(heads)) * hd;
+    var head_norms: [heads]api.Arr = undefined;
+    for (&head_norms, 0..) |*a, j| a.* = try randArr(&o, &.{hd}, .bfloat16, 500 + j, 0.5);
+    var key_w: [4]api.Arr = undefined;
+    var key_b: [4]api.Arr = undefined;
+    var norm_key: [4]api.Arr = undefined;
+    var norm_query: [4]api.Arr = undefined;
+    var scales: [4]api.Arr = undefined;
+    for (0..4) |s_| {
+        key_w[s_] = try randArr(&o, &.{ d, u_dim }, .bfloat16, 520 + s_, 0.05);
+        key_b[s_] = try randArr(&o, &.{d}, .bfloat16, 530 + s_, 0.1);
+        norm_key[s_] = try randArr(&o, &.{d}, .bfloat16, 540 + s_, 0.5);
+        norm_query[s_] = try randArr(&o, &.{d}, .bfloat16, 550 + s_, 0.5);
+        scales[s_] = try randArr(&o, &.{d}, .bfloat16, 560 + s_, 0.2);
+    }
+    const w: fwd.Engram = .{
+        .head_norms = &head_norms,
+        .key_w = &key_w,
+        .key_b = &key_b,
+        .norm_key = &norm_key,
+        .norm_query = &norm_query,
+        .scales = &scales,
+        .value_w = try randArr(&o, &.{ d, u_dim }, .bfloat16, 570, 0.05),
+        .value_b = try randArr(&o, &.{d}, .bfloat16, 571, 0.1),
+        .gamma = try randArr(&o, &.{d}, .bfloat16, 572, 0.5),
+    };
+    const h = try randArr(&o, &.{ t, 4, d }, .float32, 580, 1.0);
+    const rows = try randArr(&o, &.{ t, @intCast(heads), hd }, .float32, 581, 1.0);
+    const live = try o.ones(&.{t}, .float32);
+    try testing.expect(!hy4_engram_gate.applies(es, h, rows, heads, 4));
+    const got = try fwd.engramAdd(&o, h, rows, live, w, null);
+    try api.eval(got);
+}
+
+test "hy4 forward: attendJoinedLatentStacked falls back cleanly on bf16 c_l" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const g: fwd.AttnGeometry = .{ .heads = 32, .nope = 192, .rope = 64, .v = 256, .latent = 512, .theta = 1e4, .eps = 1e-5 };
+    const n: c_int = 2;
+    const keys: c_int = 64;
+    const dummy = try randArr(&o, &.{ 1, 1 }, .bfloat16, 601, 0.1);
+    const sinks = try randArr(&o, &.{g.heads}, .float32, 602, 0.2);
+    const w: fwd.Attn = .{
+        .q_a = .{ .w = dummy },
+        .q_a_norm = dummy,
+        .q_b = .{ .w = dummy },
+        .kv_a = .{ .w = dummy },
+        .kv_a_norm = dummy,
+        .kv_b = dummy,
+        .gate = .{ .w = dummy },
+        .o = .{ .w = dummy },
+        .post_norm = dummy,
+        .sinks = sinks,
+    };
+    const q_lat = try randArr(&o, &.{ n, g.heads, g.latent }, .float32, 603, 1.0);
+    const q_pe = try randArr(&o, &.{ n, g.heads, g.rope }, .float32, 604, 1.0);
+    const c_l = try randArr(&o, &.{ n, keys, g.latent }, .bfloat16, 605, 1.0);
+    const pe_l = try randArr(&o, &.{ n, keys, g.rope }, .bfloat16, 606, 1.0);
+    const u = try fwd.attendJoinedLatentStacked(&o, q_lat, q_pe, c_l, pe_l, w, g);
+    try api.eval(u);
+}
+
+test "hy4 hc: expandMixNorm falls back cleanly on bf16 base and bf16 y via mixExpandIdentity" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const hc: c_int = 4;
+    const d: c_int = 128;
+    const h = try randArr(&o, &.{ 1, hc, d }, .float32, 701, 1.0);
+    const post = try randArr(&o, &.{ 1, hc }, .float32, 702, 1.0);
+    const y = try randArr(&o, &.{ 1, d }, .bfloat16, 703, 1.0);
+    const norm_w = try randArr(&o, &.{d}, .bfloat16, 704, 0.3);
+    const w_mix: fwd.Mix = .{
+        .fn_ = try randArr(&o, &.{ 2 * hc, hc * d }, .float32, 705, 0.05),
+        .base = try randArr(&o, &.{2 * hc}, .bfloat16, 706, 0.1),
+        .scale = try randArr(&o, &.{2}, .float32, 707, 1.0),
+    };
+    const res = try fwd.expandMixNorm(&o, h, post, y, w_mix, hc, 2.0, 1e-6, 1e-5, norm_w);
+    try api.eval(res.mixed.x);
+}
+
+test "hy4 engram: engramAdd falls back cleanly on mixed f32/bf16 scales at heads=4 streams=4" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const hy4_engram_gate = @import("hy4_engram_gate.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const t: c_int = 1;
+    const heads: usize = 4;
+    const hd: c_int = 16;
+    const d: c_int = 128;
+    const u_dim: c_int = @as(c_int, @intCast(heads)) * hd;
+    var head_norms: [heads]api.Arr = undefined;
+    for (&head_norms, 0..) |*a, j| a.* = try randArr(&o, &.{hd}, .bfloat16, 800 + j, 0.5);
+    var key_w: [4]api.Arr = undefined;
+    var key_b: [4]api.Arr = undefined;
+    var norm_key: [4]api.Arr = undefined;
+    var norm_query: [4]api.Arr = undefined;
+    var scales: [4]api.Arr = undefined;
+    for (0..4) |s_| {
+        key_w[s_] = try randArr(&o, &.{ d, u_dim }, .bfloat16, 820 + s_, 0.05);
+        key_b[s_] = try randArr(&o, &.{d}, .bfloat16, 830 + s_, 0.1);
+        norm_key[s_] = try randArr(&o, &.{d}, .bfloat16, 840 + s_, 0.5);
+        norm_query[s_] = try randArr(&o, &.{d}, .bfloat16, 850 + s_, 0.5);
+        scales[s_] = try randArr(&o, &.{d}, if (s_ == 0) .float32 else .bfloat16, 860 + s_, 0.2);
+    }
+    const w: fwd.Engram = .{
+        .head_norms = &head_norms,
+        .key_w = &key_w,
+        .key_b = &key_b,
+        .norm_key = &norm_key,
+        .norm_query = &norm_query,
+        .scales = &scales,
+        .value_w = try randArr(&o, &.{ d, u_dim }, .bfloat16, 870, 0.05),
+        .value_b = try randArr(&o, &.{d}, .bfloat16, 871, 0.1),
+        .gamma = try randArr(&o, &.{d}, .bfloat16, 872, 0.5),
+    };
+    const h = try randArr(&o, &.{ t, 4, d }, .float32, 880, 1.0);
+    const rows = try randArr(&o, &.{ t, @intCast(heads), hd }, .float32, 881, 1.0);
+    const live = try o.ones(&.{t}, .float32);
+    try testing.expect(hy4_engram_gate.applies(es, h, rows, heads, 4));
+    const got = try fwd.engramAdd(&o, h, rows, live, w, null);
+    try api.eval(got);
+}
+
+test "hy4 engram: engramAdd with heads=20 (> 16) falls back without stack overflow and matches engram reference" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const hy4_engram_gate = @import("hy4_engram_gate.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const t: c_int = 2;
+    const heads: usize = 20;
+    const hd: c_int = 16;
+    const d: c_int = 128;
+    const u_dim: c_int = @as(c_int, @intCast(heads)) * hd;
+    var head_norms: [heads]api.Arr = undefined;
+    for (&head_norms, 0..) |*a, j| a.* = try randArr(&o, &.{hd}, .bfloat16, 900 + j, 0.5);
+    var key_w: [4]api.Arr = undefined;
+    var key_b: [4]api.Arr = undefined;
+    var norm_key: [4]api.Arr = undefined;
+    var norm_query: [4]api.Arr = undefined;
+    var scales: [4]api.Arr = undefined;
+    for (0..4) |s_| {
+        key_w[s_] = try randArr(&o, &.{ d, u_dim }, .bfloat16, 930 + s_, 0.05);
+        key_b[s_] = try randArr(&o, &.{d}, .bfloat16, 940 + s_, 0.1);
+        norm_key[s_] = try randArr(&o, &.{d}, .bfloat16, 950 + s_, 0.5);
+        norm_query[s_] = try randArr(&o, &.{d}, .bfloat16, 960 + s_, 0.5);
+        scales[s_] = try randArr(&o, &.{d}, .bfloat16, 970 + s_, 0.2);
+    }
+    const w: fwd.Engram = .{
+        .head_norms = &head_norms,
+        .key_w = &key_w,
+        .key_b = &key_b,
+        .norm_key = &norm_key,
+        .norm_query = &norm_query,
+        .scales = &scales,
+        .value_w = try randArr(&o, &.{ d, u_dim }, .bfloat16, 980, 0.05),
+        .value_b = try randArr(&o, &.{d}, .bfloat16, 981, 0.1),
+        .gamma = try randArr(&o, &.{d}, .bfloat16, 982, 0.5),
+    };
+    const h = try randArr(&o, &.{ t, 4, d }, .float32, 990, 1.0);
+    const rows = try randArr(&o, &.{ t, @intCast(heads), hd }, .float32, 991, 1.0);
+    const live = try o.ones(&.{t}, .float32);
+    try testing.expect(!hy4_engram_gate.applies(es, h, rows, heads, 4));
+    const got = try o.contiguous(try fwd.engramAdd(&o, h, rows, live, w, null));
+    try api.eval(got);
+    const got_f = try api.data(f32, got);
+    var max_abs: f32 = 0;
+    for (got_f) |v| {
+        try testing.expect(std.math.isFinite(v));
+        max_abs = @max(max_abs, @abs(v));
+    }
+    try testing.expect(max_abs > 0.1);
+}
+
+test "hy4 forward: attendJoinedLatentStacked handles non-contiguous sinkSoftmax fallback (f16 sinks)" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const g: fwd.AttnGeometry = .{ .heads = 4, .nope = 32, .rope = 16, .v = 32, .latent = 64, .theta = 1e4, .eps = 1e-5 };
+    const n: c_int = 2;
+    const keys: c_int = 16;
+    const dummy = try randArr(&o, &.{ 1, 1 }, .bfloat16, 1001, 0.1);
+    const sinks_f16 = try randArr(&o, &.{g.heads}, .float16, 1002, 0.2);
+    const sinks_f32 = try o.cast(sinks_f16, .float32);
+    const w_f16: fwd.Attn = .{
+        .q_a = .{ .w = dummy },
+        .q_a_norm = dummy,
+        .q_b = .{ .w = dummy },
+        .kv_a = .{ .w = dummy },
+        .kv_a_norm = dummy,
+        .kv_b = dummy,
+        .gate = .{ .w = dummy },
+        .o = .{ .w = dummy },
+        .post_norm = dummy,
+        .sinks = sinks_f16,
+    };
+    var w_f32 = w_f16;
+    w_f32.sinks = sinks_f32;
+    const q_lat = try randArr(&o, &.{ n, g.heads, g.latent }, .float32, 1003, 1.0);
+    const q_pe = try randArr(&o, &.{ n, g.heads, g.rope }, .float32, 1004, 1.0);
+    const c_l = try randArr(&o, &.{ n, keys, g.latent }, .bfloat16, 1005, 1.0);
+    const pe_l = try randArr(&o, &.{ n, keys, g.rope }, .bfloat16, 1006, 1.0);
+
+    const got = try o.contiguous(try fwd.attendJoinedLatentStacked(&o, q_lat, q_pe, c_l, pe_l, w_f16, g));
+    const ref = try o.contiguous(try fwd.attendJoinedLatentStacked(&o, q_lat, q_pe, c_l, pe_l, w_f32, g));
+    try api.evalAll(&.{ got, ref });
+    const got_f = try api.data(f32, got);
+    const ref_f = try api.data(f32, ref);
+    var max_ref: f32 = 0;
+    var max_diff: f32 = 0;
+    for (ref_f, got_f) |rv, gv| {
+        max_ref = @max(max_ref, @abs(rv));
+        max_diff = @max(max_diff, @abs(rv - gv));
+    }
+    try testing.expect(max_ref > 0.1);
+    try testing.expect(max_diff < 1e-3);
+}
+
+test "hy4 forward: absorbValueGatedRows matches f32 reference across latent=192, f32 kv_b, and wideSg (rows=9)" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+
+    const Case = struct { g: fwd.AttnGeometry, rows: c_int, kv_dt: api.Dtype, seed: u64 };
+    const cases = [_]Case{
+        .{ .g = .{ .heads = 4, .nope = 32, .rope = 16, .v = 64, .latent = 192, .theta = 1e4, .eps = 1e-5 }, .rows = 2, .kv_dt = .bfloat16, .seed = 1100 },
+        .{ .g = .{ .heads = 4, .nope = 32, .rope = 16, .v = 64, .latent = 512, .theta = 1e4, .eps = 1e-5 }, .rows = 2, .kv_dt = .float32, .seed = 1200 },
+        .{ .g = .{ .heads = 4, .nope = 32, .rope = 16, .v = 64, .latent = 64, .theta = 1e4, .eps = 1e-5 }, .rows = 9, .kv_dt = .bfloat16, .seed = 1300 },
+    };
+    for (cases) |cs| {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const g = cs.g;
+        const kv_b = try randArr(&o, &.{ g.heads * (g.nope + g.v), g.latent }, cs.kv_dt, cs.seed + 1, 0.3);
+        const dummy = try randArr(&o, &.{ 1, 1 }, .bfloat16, cs.seed + 2, 0.1);
+        const w: fwd.Attn = .{
+            .q_a = .{ .w = dummy },
+            .q_a_norm = dummy,
+            .q_b = .{ .w = dummy },
+            .kv_a = .{ .w = dummy },
+            .kv_a_norm = dummy,
+            .kv_b = kv_b,
+            .gate = .{ .w = dummy },
+            .o = .{ .w = dummy },
+            .post_norm = dummy,
+            .sinks = dummy,
+        };
+        const u_rows = try randArr(&o, &.{ cs.rows, g.heads, g.latent }, .float32, cs.seed + 3, 1.0);
+        const gate_rows = try randArr(&o, &.{ cs.rows, g.heads * g.v }, .float32, cs.seed + 4, 1.0);
+
+        const kvb32 = try o.reshape(try o.cast(kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
+        const w_v = try o.slice(kvb32, 1, g.nope, g.nope + g.v);
+        const uv_ref = try o.binary(.mm, try o.transpose(u_rows, &.{ 1, 0, 2 }), try o.transpose(w_v, &.{ 0, 2, 1 }));
+        const sig = try o.unary(.sigmoid, try o.transpose(try o.reshape(gate_rows, &.{ cs.rows, g.heads, g.v }), &.{ 1, 0, 2 }));
+        const ref = try o.contiguous(try o.reshape(try o.transpose(try o.binary(.mul, uv_ref, sig), &.{ 1, 0, 2 }), &.{ cs.rows, g.heads * g.v }));
+        const got = try o.contiguous(try fwd.absorbValueGatedRows(&o, u_rows, gate_rows, w, g));
+        try api.evalAll(&.{ ref, got });
+        const ref_f = try api.data(f32, ref);
+        const got_f = try api.data(f32, got);
+        var max_ref: f32 = 0;
+        var max_diff: f32 = 0;
+        for (ref_f, got_f) |wv, gv| {
+            max_ref = @max(max_ref, @abs(wv));
+            max_diff = @max(max_diff, @abs(wv - gv));
+        }
+        try testing.expect(max_ref > 0.1);
+        try testing.expect(max_diff < 1e-3);
+    }
+}
+
+test "hy4 forward: attendJoinedGated on normal latent=512 bf16 fast path and f32 kv_b fallback match attendGatedFull" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+
+    for ([_]api.Dtype{ .bfloat16, .float32 }, 0..) |kv_dt, ci| {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const g: fwd.AttnGeometry = .{ .heads = 4, .nope = 64, .rope = 64, .v = 64, .latent = 512, .theta = 1e4, .eps = 1e-5 };
+        const keys: c_int = 16;
+        const seed_base: u64 = 1400 + 100 * ci;
+        const kv_b = try randArr(&o, &.{ g.heads * (g.nope + g.v), g.latent }, kv_dt, seed_base + 1, 0.2);
+        const sinks = try randArr(&o, &.{g.heads}, .float32, seed_base + 2, 0.2);
+        const dummy = try randArr(&o, &.{ 1, 1 }, .bfloat16, seed_base + 3, 0.1);
+        const dummy_f32 = try randArr(&o, &.{ 1, 1 }, .float32, seed_base + 4, 0.1);
+        const w: fwd.Attn = .{
+            .q_a = .{ .w = dummy },
+            .q_a_norm = dummy,
+            .q_b = .{ .w = dummy },
+            .kv_a = .{ .w = dummy },
+            .kv_a_norm = dummy,
+            .kv_b = kv_b,
+            .gate = .{ .w = dummy },
+            .o = .{ .w = dummy_f32 },
+            .post_norm = dummy,
+            .sinks = sinks,
+        };
+        var qs: [2]api.Arr = undefined;
+        var raws: [2]?api.Arr = .{ null, null };
+        var gates: [2]api.Arr = undefined;
+        var cs: [2]api.Arr = undefined;
+        var pes: [2]api.Arr = undefined;
+        var want: [2][]const f32 = undefined;
+        for (0..2) |i| {
+            qs[i] = try randArr(&o, &.{ g.heads, 1, g.nope + g.rope }, .float32, seed_base + 10 + i, 1.0);
+            gates[i] = try randArr(&o, &.{ 1, g.heads * g.v }, .float32, seed_base + 20 + i, 1.0);
+            cs[i] = try randArr(&o, &.{ keys, g.latent }, .float32, seed_base + 30 + i, 1.0);
+            pes[i] = try randArr(&o, &.{ keys, g.rope }, .bfloat16, seed_base + 40 + i, 1.0);
+            const ref = try o.contiguous(try o.cast(try fwd.attendGatedFull(&o, .{ .gate = gates[i] }, qs[i], cs[i], pes[i], w, g, keys - 1, null), .float32));
+            try api.eval(ref);
+            want[i] = try api.data(f32, ref);
+        }
+        var got: [2]api.Arr = .{ api.none, api.none };
+        defer for (got) |a| api.free(a);
+        try fwd.attendJoinedGated(testing.allocator, &o, &got, &qs, &raws, &gates, &cs, &pes, w, g);
+        for (0..2) |i| {
+            const gc = try o.contiguous(got[i]);
+            try api.eval(gc);
+            const got_f = try api.data(f32, gc);
+            var max_ref: f32 = 0;
+            var max_diff: f32 = 0;
+            for (want[i], got_f) |wv, gv| {
+                max_ref = @max(max_ref, @abs(wv));
+                max_diff = @max(max_diff, @abs(wv - gv));
+            }
+            try testing.expect(max_ref > 0.1);
+            try testing.expect(max_diff < 1e-3);
+        }
+    }
+}

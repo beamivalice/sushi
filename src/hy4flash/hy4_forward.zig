@@ -60,34 +60,65 @@ pub fn mix(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps
     return .{ .post = post, .x = try collapse(o, h, pre) };
 }
 
-
-
 fn hcKernels(o: *Ops) bool {
     return api.streamIsGpu(o.s);
+}
+
+fn isFloat(a: Arr) bool {
+    return switch (api.dtype(a)) {
+        .float32, .bfloat16, .float16 => true,
+        else => false,
+    };
+}
+
+fn hcTiledApplies(hc: c_int, norm_w: Arr) bool {
+    return (hc == 2 or hc == 4 or hc == 8) and isFloat(norm_w);
+}
+
+fn hcWeightsF32(o: *Ops, w: Mix) !hck.HcWeights {
+    return .{ .fn_w = try o.cast(w.fn_, .float32), .scale = try o.cast(w.scale, .float32), .base = try o.cast(w.base, .float32) };
+}
+
+fn ownAll(o: *Ops, arrs: []const Arr) !void {
+    for (arrs, 0..) |a, i| {
+        _ = o.own(a) catch |e| {
+            for (arrs[i + 1 ..]) |rem| api.free(rem);
+            return e;
+        };
+    }
+}
+
+fn ownExpanded(o: *Ops, r: hy4_hc.Normed) !Expanded {
+    try ownAll(o, &.{ r.m.?, r.post, r.h });
+    return .{ .m = r.m.?, .mixed = .{ .post = r.post, .x = r.h } };
+}
+
+fn ownIdentityMixed(o: *Ops, r: hy4_hc.IdentityNormed) !Mixed {
+    try ownAll(o, &.{ r.pre, r.post, r.h });
+    return .{ .post = r.post, .x = r.h };
 }
 
 /// `mix`, then the collapsed row rms-normed by `norm_w`: on a GPU stream one mix kernel and one split, collapse and
 /// norm kernel, else the op chain.
 pub fn mixNorm(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Mixed {
-    if (!hcKernels(o)) {
-        const m = try mix(o, h, w, n, magnitude, eps, norm_eps);
-        return .{ .post = m.post, .x = try norm(o, m.x, norm_w, norm_eps) };
+    if (hcKernels(o)) {
+        const hf = try o.cast(h, .float32);
+        const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+        if (hy4_hc.fusedApplies(o.s, hf, hw, norm_w)) {
+            const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
+            const r = try hy4_hc.mixNorm(o.s, try o.contiguous(hf), hw, k, norm_w);
+            try ownAll(o, &.{ r.post, r.h });
+            return .{ .post = r.post, .x = r.h };
+        }
+        if (hcTiledApplies(api.getShape(hf)[1], norm_w)) {
+            const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
+            const z = try o.own(try hck.mixTiled(o.s, hf, try hcWeightsF32(o, w), k, hck.shared().hc_mix_tile));
+            return ownIdentityMixed(o, try hy4_hc.normIdentity(o.s, z, hf, norm_w, k));
+        }
     }
-    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
-    const hf = try o.cast(h, .float32);
-    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
-    if (hy4_hc.applies(o.s, hf, w.fn_, w.scale)) {
-        const r = try hy4_hc.mixNorm(o.s, try o.contiguous(hf), hw, k, norm_w);
-        return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
-    }
-    const z = try o.own(try hck.mixTiled(o.s, hf, hw, k, hck.shared().hc_mix_tile));
-    const r = try hy4_hc.normIdentity(o.s, z, hf, norm_w, k);
-    _ = try o.own(r.pre);
-    return .{ .post = try o.own(r.post), .x = try o.own(r.h) };
+    const m = try mix(o, h, w, n, magnitude, eps, norm_eps);
+    return .{ .post = m.post, .x = try norm(o, m.x, norm_w, norm_eps) };
 }
-
-
-
 
 /// The most rows W_o finishes its own partials for: a block's last threadgroup to count in finishes every row alone, a
 /// tail that past three rows outweighs the partials the mix's threadgroups no longer re-read (hy4-flash-arch.md).
@@ -98,28 +129,38 @@ pub const o_rows_max: c_int = 3;
 pub fn oPartsReady(o: *Ops, h: Arr, w: Mix, attn: Attn) bool {
     if (!hcKernels(o)) return false;
     const b = attn.o.stq orelse return false;
-    const d = api.getShape(h)[api.getShape(h).len - 1];
-    const nd = api.dtype(attn.post_norm);
-    return hy4_hc.applies(o.s, h, w.fn_, w.scale) and @rem(d, 128) == 0 and d <= 3072 and b.outDim() == d and
-        api.size(attn.post_norm) == @as(usize, @intCast(d)) and (nd == .float32 or nd == .bfloat16);
+    if (!hy4_hc.applies(o.s, h, w.fn_, w.scale)) return false;
+    const hs = api.getShape(h);
+    const d = hs[2];
+    return hy4_hc.f32OrBf16(w.base) and api.size(w.base) >= @as(usize, @intCast(2 * hs[1])) and
+        @rem(d, 128) == 0 and d <= 3072 and b.outDim() == d and
+        api.size(attn.post_norm) == @as(usize, @intCast(d)) and hy4_hc.f32OrBf16(attn.post_norm);
 }
 
 /// `expandMixNorm(h, post, norm(W_o's rows))` from W_o's k-split partials `op` (`osplit` of them a row, `oPartsReady`),
 /// the finish and `attn.post_norm` in the mix's launch (`hy4_hc.mixExpandNormParts`): the same bytes, one launch fewer.
 pub fn expandMixNormParts(o: *Ops, h: Arr, post: Arr, op: Arr, osplit: c_int, attn: Attn, o_eps: f32, w: Mix, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
     const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
-    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
-    const r = try hy4_hc.mixExpandNormParts(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), op, attn.o.stq.?.svh, osplit, attn.post_norm, o_eps, hw, k, norm_w);
-    return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+    const base = if (hy4_hc.f32OrBf16(w.base)) w.base else try o.cast(w.base, .float32);
+    const same_w = api.dtype(attn.post_norm) == api.dtype(norm_w) and hy4_hc.f32OrBf16(attn.post_norm);
+    const ow = if (same_w) attn.post_norm else try o.cast(attn.post_norm, .float32);
+    const nw = if (same_w) norm_w else try o.cast(norm_w, .float32);
+    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = base };
+    const r = try hy4_hc.mixExpandNormParts(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), op, attn.o.stq.?.svh, osplit, ow, o_eps, hw, k, nw);
+    return ownExpanded(o, r);
 }
 
 /// `expandMixNormParts` from W_o's finished rows `y` [T, D] f32 (`OLeft.rows`), their norm in the mix's launch
 /// (`hy4_hc.mixExpandNormRows`): the same bytes.
 pub fn expandMixNormRows(o: *Ops, h: Arr, post: Arr, y: Arr, attn: Attn, o_eps: f32, w: Mix, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
     const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
-    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
-    const r = try hy4_hc.mixExpandNormRows(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), y, attn.post_norm, o_eps, hw, k, norm_w);
-    return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+    const base = if (hy4_hc.f32OrBf16(w.base)) w.base else try o.cast(w.base, .float32);
+    const same_w = api.dtype(attn.post_norm) == api.dtype(norm_w) and hy4_hc.f32OrBf16(attn.post_norm);
+    const ow = if (same_w) attn.post_norm else try o.cast(attn.post_norm, .float32);
+    const nw = if (same_w) norm_w else try o.cast(norm_w, .float32);
+    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = base };
+    const r = try hy4_hc.mixExpandNormRows(o.s, try o.contiguous(h), try o.contiguous(try o.cast(post, .float32)), y, ow, o_eps, hw, k, nw);
+    return ownExpanded(o, r);
 }
 
 /// `expandMixNorm` with the attention's `post_proj_norm` of `y` in the same launch on a GPU stream (`hy4_hc.expandNormMixNorm`).
@@ -127,11 +168,10 @@ pub fn expandNormMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, y_norm_w: Arr, y_ep
     if (hcKernels(o)) {
         const hf = try o.contiguous(try o.cast(h, .float32));
         const pf = try o.contiguous(try o.cast(post, .float32));
-        if (hy4_hc.expandNormApplies(o.s, hf, pf, y, y_norm_w, w.fn_, w.scale)) {
+        const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+        if (hy4_hc.expandNormApplies(o.s, hf, pf, y, y_norm_w, hw, norm_w)) {
             const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
-            const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
-            const r = try hy4_hc.expandNormMixNorm(o.s, hf, pf, try o.contiguous(y), y_norm_w, y_eps, hw, k, norm_w);
-            return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
+            return ownExpanded(o, try hy4_hc.expandNormMixNorm(o.s, hf, pf, try o.contiguous(y), y_norm_w, y_eps, hw, k, norm_w));
         }
     }
     return expandMixNorm(o, h, post, try norm(o, y, y_norm_w, y_eps), w, n, magnitude, eps, norm_eps, norm_w);
@@ -150,34 +190,37 @@ pub fn expandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: OLeft, attn: Attn
 
 /// `expand(h, post, y)`, then `mixNorm` of it: on a GPU stream the expand rides the mix's launch.
 pub fn expandMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) !Expanded {
-    if (!hcKernels(o)) {
-        const m = try expand(o, h, post, y);
-        return .{ .m = m, .mixed = try mixNorm(o, m, w, n, magnitude, eps, norm_eps, norm_w) };
+    if (hcKernels(o)) {
+        const hf = try o.cast(h, .float32);
+        const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
+        if (hy4_hc.fusedApplies(o.s, hf, hw, norm_w) and api.dtype(y) == .float32) {
+            const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
+            return ownExpanded(o, try hy4_hc.mixExpandNorm(o.s, try o.contiguous(hf), try o.contiguous(y), try o.contiguous(try o.cast(post, .float32)), hw, k, norm_w));
+        }
+        if (hcTiledApplies(api.getShape(hf)[1], norm_w) and isFloat(y)) {
+            const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
+            const r = try hy4_hc.mixExpandIdentity(o.s, hf, y, try o.cast(post, .float32), try hcWeightsF32(o, w), k, hck.shared().hc_mix_tile);
+            try ownAll(o, &.{ r.m, r.z });
+            return .{ .m = r.m, .mixed = try ownIdentityMixed(o, try hy4_hc.normIdentity(o.s, r.z, r.m, norm_w, k)) };
+        }
     }
-    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
-    const hf = try o.cast(h, .float32);
-    const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
-    if (hy4_hc.applies(o.s, hf, w.fn_, w.scale) and api.dtype(y) == .float32) {
-        const r = try hy4_hc.mixExpandNorm(o.s, try o.contiguous(hf), try o.contiguous(y), try o.contiguous(try o.cast(post, .float32)), hw, k, norm_w);
-        return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
-    }
-    const r = try hy4_hc.mixExpandIdentity(o.s, hf, y, try o.cast(post, .float32), hw, k, hck.shared().hc_mix_tile);
-    const m = try o.own(r.m);
-    const z = try o.own(r.z);
-    const nr = try hy4_hc.normIdentity(o.s, z, m, norm_w, k);
-    _ = try o.own(nr.pre);
-    return .{ .m = m, .mixed = .{ .post = try o.own(nr.post), .x = try o.own(nr.h) } };
+    const m = try expand(o, h, post, y);
+    return .{ .m = m, .mixed = try mixNorm(o, m, w, n, magnitude, eps, norm_eps, norm_w) };
 }
 
 /// `head`, then the collapsed row rms-normed by `norm_w` (the final norm), as `mixNorm` runs it.
 pub fn headNorm(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32, norm_w: Arr) !Arr {
-    if (!hcKernels(o)) return norm(o, try head(o, h, w, n, eps, norm_eps), norm_w, norm_eps);
-    const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, 1.0));
-    const hf = try o.cast(h, .float32);
-    const z = try o.own(try hck.mixTiled(o.s, hf, .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base }, k, hck.shared().hc_mix_tile));
-    const r = try hy4_hc.headIdentity(o.s, z, hf, norm_w, k);
-    _ = try o.own(r.pre);
-    return o.own(r.h);
+    if (hcKernels(o)) {
+        const hf = try o.cast(h, .float32);
+        if (hcTiledApplies(api.getShape(hf)[1], norm_w)) {
+            const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, 1.0));
+            const z = try o.own(try hck.mixTiled(o.s, hf, try hcWeightsF32(o, w), k, hck.shared().hc_mix_tile));
+            const r = try hy4_hc.headIdentity(o.s, z, hf, norm_w, k);
+            try ownAll(o, &.{ r.pre, r.h });
+            return r.h;
+        }
+    }
+    return norm(o, try head(o, h, w, n, eps, norm_eps), norm_w, norm_eps);
 }
 
 /// The head's collapse (`HYV4HyperHead`): one weight a stream, `pre = σ(m·s + b) + ε`, `x = Σ_c pre_c · h_c`; `hc_fn`
@@ -194,7 +237,7 @@ pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) !Arr {
 /// A sublayer's output `y` [T, D] written back into the streams: `h'_c = post_c · y + h_c`, in f32 (llama.cpp keeps
 /// the streams f32; transformers computes this sum in f32 too).
 pub fn expand(o: *Ops, h: Arr, post: Arr, y: Arr) !Arr {
-    if (hcKernels(o)) return o.own(try hy4_hc.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
+    if (hcKernels(o) and isFloat(y)) return o.own(try hy4_hc.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
     const shape = api.getShape(post);
     const yd = api.getShape(y);
     const weighted = try o.binary(.mul, try o.reshape(post, &.{ shape[0], shape[1], 1 }), try o.reshape(try o.cast(y, .float32), &.{ yd[0], 1, yd[1] }));
@@ -221,7 +264,6 @@ pub fn norm(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
     return normAs(o, x, null, w, eps, .float32);
 }
 
-
 /// `norm(x + y, w, eps)` (`y` absent: of `x`; the add in f32) cast to `out_dt`.
 pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     if (hy4_norm.applies(o.s, x, y, w)) return o.own(try hy4_norm.rows(o.s, x, y, w, eps, out_dt));
@@ -232,7 +274,6 @@ pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !Ar
 /// The most of a weight a linear widens to f32 at once.
 pub var widen_block_bytes: u64 = default_widen_block_bytes;
 pub const default_widen_block_bytes: u64 = 64 << 20;
-
 
 /// `x · Wᵀ` for a linear's weight `W` [out, in], as f32. At `products` .bf16 a BF16 weight multiplies as stored: the rows rounded to BF16,
 /// the sums in f32 (MLX's BF16 product, as transformers' BF16 forward and llama.cpp's BF16 kernels take it), the result
@@ -473,7 +514,6 @@ fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
 
 /// Whether a GPU stream runs Hy4's small f32 chains as `hy4_chain`'s one launch each rather than the ops. A test seam:
 /// both give the same bytes.
-
 /// A SwiGLU block's three linears.
 pub const Swiglu = types.Swiglu;
 
@@ -578,7 +618,8 @@ pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) 
         try linearF32(o, x, w.weight);
     if (hy4_route.applies(o.s, logits, w.bias, k)) {
         const p = try hy4_route.pick(o.s, logits, w.bias, k, scale, map);
-        return .{ .routed = .{ .picks = try o.own(p.picks), .weights = try o.own(p.weights) }, .slots = if (p.slots) |sl| try o.own(sl) else null };
+        if (p.slots) |sl| try ownAll(o, &.{ p.picks, p.weights, sl }) else try ownAll(o, &.{ p.picks, p.weights });
+        return .{ .routed = .{ .picks = p.picks, .weights = p.weights }, .slots = p.slots };
     }
     const r = try routeFrom(o, logits, w, k, scale);
     return .{ .routed = r, .slots = if (map) |m| try o.cast(try o.take(m, try o.cast(r.picks, .int32), 0), .uint32) else null };
@@ -720,12 +761,14 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
                 const up_in = if (hy4_stq.bankInt8Serves(ub)) try hy4_stq.applyInnerI8(o, routed, ub) else try hy4_stq.applyInner(o, routed, ub);
                 const h = try o.contiguous(try o.cast(b.h, .float32));
                 const post = try o.contiguous(try o.cast(b.post, .float32));
-                if (b.next) |nx| if (back_mix_on and hy4_hc.backInnerApplies(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, nx.mix.fn_, nx.mix.scale)) {
-                    const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+                if (b.next) |nx| {
                     const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
-                    const r = try hy4_hc.backMixNormInner(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, g.eps, hw, k, nx.norm_w);
-                    return .{ .y = try o.own(r.m.?), .expanded = true, .next = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
-                };
+                    if (back_mix_on and hy4_hc.backInnerApplies(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, hw, nx.norm_w)) {
+                        const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+                        const ex = try ownExpanded(o, try hy4_hc.backMixNormInner(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, g.eps, hw, k, nx.norm_w));
+                        return .{ .y = ex.m, .expanded = true, .next = ex.mixed };
+                    }
+                }
                 if (hy4_norm.expandInnerApplies(o.s, up_in, ub.svh, shared_in, db.svh, w.combine, h, post))
                     return .{ .y = try o.own(try hy4_norm.rowsExpandInner(o.s, up_in, ub.svh, shared_in, db.svh, w.combine, g.eps, h, post)), .expanded = true };
             }
@@ -736,12 +779,14 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
     if (back) |b| if (hcKernels(o)) {
         const h = try o.contiguous(try o.cast(b.h, .float32));
         const post = try o.contiguous(try o.cast(b.post, .float32));
-        if (b.next) |nx| if (back_mix_on and hy4_hc.backApplies(o.s, h, post, up, shared, w.combine, nx.mix.fn_, nx.mix.scale)) {
-            const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+        if (b.next) |nx| {
             const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
-            const r = try hy4_hc.backMixNorm(o.s, h, post, up, shared, w.combine, g.eps, hw, k, nx.norm_w);
-            return .{ .y = try o.own(r.m.?), .expanded = true, .next = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
-        };
+            if (back_mix_on and hy4_hc.backApplies(o.s, h, post, up, shared, w.combine, hw, nx.norm_w)) {
+                const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+                const ex = try ownExpanded(o, try hy4_hc.backMixNorm(o.s, h, post, up, shared, w.combine, g.eps, hw, k, nx.norm_w));
+                return .{ .y = ex.m, .expanded = true, .next = ex.mixed };
+            }
+        }
         if (hy4_norm.expandApplies(o.s, up, shared, w.combine, h, post))
             return .{ .y = try o.own(try hy4_norm.rowsExpand(o.s, up, shared, w.combine, g.eps, h, post)), .expanded = true };
     };
@@ -1022,7 +1067,6 @@ pub fn ropeScaled(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, st
 
 /// Whether a GPU stream rotates through `hy4_rope.tail`'s one launch rather than the slice, rope and concat. A test
 /// seam: both give the same bytes.
-
 /// `ropeScaled` cast to `out_dt` (the kernel writes it so).
 fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
     if (hy4_rope.applies(o.s, x, rope_dims)) return o.own(try hy4_rope.tail(o.s, x, rope_dims, theta, pos0, step, out_dt));
@@ -1445,8 +1489,9 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
         var s2: Arr = undefined;
         if (steel) {
             const sc = try hy4_chain.steelScores(o.s, q_lat, q_pe, c32, k_pe);
-            s1 = try o.own(sc.s1);
-            s2 = try o.own(sc.s2);
+            try ownAll(o, &.{ sc.s1, sc.s2 });
+            s1 = sc.s1;
+            s2 = sc.s2;
         } else {
             const pe32 = try o.cast(k_pe, .float32);
             s1 = try o.binary(.mm, q_lat, try o.transpose(c32, &.{ 1, 0 }));
@@ -1576,8 +1621,9 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
         var s2: Arr = undefined;
         if (steel) {
             const sc = try hy4_chain.steelScores(o.s, q_lat, q_pe, c_g, pe_g_bf);
-            s1 = try o.own(sc.s1);
-            s2 = try o.own(sc.s2);
+            try ownAll(o, &.{ sc.s1, sc.s2 });
+            s1 = sc.s1;
+            s2 = sc.s2;
         } else {
             s1 = try o.binary(.mm, q_lat, c_g_t);
             s2 = try o.binary(.mm, q_pe, pe_g_t);
@@ -1597,7 +1643,7 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
 fn mmGrouped(o: *Ops, a: Arr, b: Arr, transposed_b: bool) !Arr {
     var res = api.none;
     errdefer api.free(res);
-    try api.check(api.engine.matmulGrouped(&res, a, b, transposed_b));
+    try api.check(api.engine.matmulGrouped(&res, try o.contiguous(a), try o.contiguous(b), transposed_b));
     return o.own(res);
 }
 
@@ -1617,7 +1663,6 @@ fn stackRows(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
 
 /// Whether a joined decode tick runs its sliding layers' attention as one grouped chain over every row
 /// (`attendJoinedGated`) rather than each row's own: read only by a test build, the bytes are the same either way.
-
 /// Grouped chains run (`attendJoinedGated` calls): counted and read only by a test build.
 pub var grouped_chains_for_test: u64 = 0;
 
@@ -1637,32 +1682,30 @@ pub fn attendJoinedLatentStacked(o: *Ops, q_lat_rows: Arr, q_pe_rows: Arr, c_l: 
     if (n_i < 2) return error.Hy4JoinedWidth;
     var work: Ops = .{ .s = o.s };
     defer work.deinit();
-    const steel = api.isStream(o.s) and
-        api.dtype(q_lat_rows) == .float32 and api.dtype(q_pe_rows) == .float32 and
-        hy4_chain.steelScoresGroupsFits(g.heads, keys, g.latent, g.rope);
-    if (steel) {
-        const ql4 = try work.reshape(q_lat_rows, &.{ n_i, g.heads, 1, g.latent });
-        const qp4 = try work.reshape(q_pe_rows, &.{ n_i, g.heads, 1, g.rope });
+    const ql4 = try work.reshape(q_lat_rows, &.{ n_i, g.heads, 1, g.latent });
+    const qp4 = try work.reshape(q_pe_rows, &.{ n_i, g.heads, 1, g.rope });
+    if (hy4_chain.steelScoresGroupsApplies(o.s, n_i, ql4, qp4, c_l, pe_l)) {
         const sc = try hy4_chain.steelScoresGroups(o.s, n_i, ql4, qp4, c_l, pe_l);
-        const s1 = try work.own(sc.s1);
-        const s2 = try work.own(sc.s2);
-        const p = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1, s2, w.sinks, false))
-            try work.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1, s2, w.sinks, scaleOf(g), keys - 1, 0, false))
+        try ownAll(&work, &.{ sc.s1, sc.s2 });
+        const p = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, sc.s1, sc.s2, w.sinks, false))
+            try work.own(try hy4_chain.sinkSoftmaxCausal(o.s, sc.s1, sc.s2, w.sinks, scaleOf(g), keys - 1, 0, false))
         else
-            try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, try work.binary(.add, s1, s2), try work.scalar(scaleOf(g), .float32)), try causalMask(&work, 1, keys, keys - 1, 0)), w.sinks, g.heads, n_i, keys, false);
-        const u = if (hy4_chain.steelValuesGroupsFits(g.heads, keys, g.latent))
-            try work.own(try hy4_chain.steelValuesGroups(o.s, n_i, try work.reshape(p, &.{ n_i, g.heads, 1, keys }), c_l))
+            try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, try work.binary(.add, sc.s1, sc.s2), try work.scalar(scaleOf(g), .float32)), try causalMask(&work, 1, keys, keys - 1, 0)), w.sinks, g.heads, n_i, keys, false);
+        const p4 = try work.reshape(p, &.{ n_i, g.heads, 1, keys });
+        const u = if (hy4_chain.steelValuesGroupsApplies(o.s, n_i, p4, c_l))
+            try work.own(try hy4_chain.steelValuesGroups(o.s, n_i, p4, c_l))
         else
             try mmGrouped(&work, p, c_l, false);
         return o.own(try work.result(u));
     }
-    const s1 = try mmGrouped(&work, q_lat_rows, c_l, true);
-    const s2 = try mmGrouped(&work, q_pe_rows, try work.cast(pe_l, .float32), true);
+    const c32 = try work.cast(c_l, .float32);
+    const s1 = try mmGrouped(&work, try work.cast(q_lat_rows, .float32), c32, true);
+    const s2 = try mmGrouped(&work, try work.cast(q_pe_rows, .float32), try work.cast(pe_l, .float32), true);
     const p = if (hy4_chain.sinkSoftmaxCausalApplies(o.s, s1, s2, w.sinks, false))
         try work.own(try hy4_chain.sinkSoftmaxCausal(o.s, s1, s2, w.sinks, scaleOf(g), keys - 1, 0, false))
     else
         try sinkSoftmax(&work, try work.binary(.add, try work.binary(.mul, try work.binary(.add, s1, s2), try work.scalar(scaleOf(g), .float32)), try causalMask(&work, 1, keys, keys - 1, 0)), w.sinks, g.heads, n_i, keys, false);
-    const u = try mmGrouped(&work, p, c_l, false);
+    const u = try mmGrouped(&work, p, c32, false);
     return o.own(try work.result(u));
 }
 
@@ -1702,7 +1745,7 @@ pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []cons
         defer gpa.free(pe_parts);
         for (0..n) |j| {
             const q32 = try work.cast(qs[j], .float32);
-            raw_parts[j] = if (q_raws[j]) |r| r else q32;
+            raw_parts[j] = if (q_raws[j]) |r| try work.cast(r, .float32) else q32;
             pe_parts[j] = try work.transpose(try work.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 });
         }
         const q_raw_all = try work.concat(raw_parts, 1);
@@ -1732,17 +1775,17 @@ pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []cons
         }
         return;
     }
+    const uv_all = try valueOutChecked(&work, u_h, w, g);
     for (0..n) |j| {
         const ji: c_int = @intCast(j);
-        const u_j = try work.reshape(try work.contiguous(try work.slice(u, 0, ji, ji + 1)), &.{ g.heads, 1, g.latent });
-        const uv = try work.own(try hy4_absorb.valueOut(o.s, u_j, w.kv_b, absorbGeometry(g)));
+        const uv = try work.slice(uv_all, 1, ji, ji + 1);
         const gated_row = if (hy4_chain.gatedApplies(o.s, uv, gates[j]))
             try work.own(try hy4_chain.gated(o.s, uv, gates[j]))
         else blk: {
             const gate = try work.unary(.sigmoid, try work.transpose(try work.reshape(try work.cast(gates[j], .float32), &.{ 1, g.heads, g.v }), &.{ 1, 0, 2 }));
             break :blk try work.reshape(try work.transpose(try work.binary(.mul, uv, gate), &.{ 1, 0, 2 }), &.{ 1, g.heads * g.v });
         };
-        try api.set(&out[j], gated_row);
+        try api.set(&out[j], try work.contiguous(gated_row));
     }
 }
 
@@ -1884,16 +1927,36 @@ pub fn absorbServes(s: api.Stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool
 }
 
 pub fn absorbQueryRows(o: *Ops, q_raw: Arr, w: Attn, g: AttnGeometry) !Arr {
-    return o.own(try hy4_absorb.queryLatentRows(o.s, q_raw, w.kv_b, absorbGeometry(g)));
+    const ag = absorbGeometry(g);
+    const qf = try o.cast(q_raw, .float32);
+    const rows = api.getShape(qf)[1];
+    if (hy4_absorb.appliesJoined(o.s, w.kv_b, ag, rows))
+        return o.own(try hy4_absorb.queryLatentRows(o.s, qf, w.kv_b, ag));
+    const kvb = try o.reshape(try o.cast(w.kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
+    const w_k = try o.slice(kvb, 1, 0, g.nope);
+    return o.transpose(try mmHeadsAs(o, try o.slice(qf, 2, 0, g.nope), w_k, null), &.{ 1, 0, 2 });
+}
+
+fn valueOutChecked(o: *Ops, u_h: Arr, w: Attn, g: AttnGeometry) !Arr {
+    const ag = absorbGeometry(g);
+    const uf = try o.cast(u_h, .float32);
+    const rows = api.getShape(uf)[1];
+    if (hy4_absorb.appliesJoined(o.s, w.kv_b, ag, rows))
+        return o.own(try hy4_absorb.valueOut(o.s, uf, w.kv_b, ag));
+    if (hy4_absorb.wideSgApplies(o.s, w.kv_b, ag, rows))
+        return o.own(try hy4_absorb.valueOutWideSg(o.s, uf, w.kv_b, ag));
+    const kvb = try o.reshape(try o.cast(w.kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
+    const w_v = try o.slice(kvb, 1, g.nope, g.nope + g.v);
+    return mmHeadsAs(o, uf, try o.transpose(w_v, &.{ 0, 2, 1 }), null);
 }
 
 /// Attended latents `u_rows` `[T, H, latent]` f32 out through `W_v` and gated by `gate_rows` `[T, H·v]`: `[T, H·v]` f32.
 pub fn absorbValueGatedRows(o: *Ops, u_rows: Arr, gate_rows: Arr, w: Attn, g: AttnGeometry) !Arr {
-    const u_h = try o.transpose(u_rows, &.{ 1, 0, 2 });
+    const u_h = try o.transpose(try o.cast(u_rows, .float32), &.{ 1, 0, 2 });
     if (hy4_absorb.valueOutGatedJoinedApplies(o.s, u_h, w.kv_b, absorbGeometry(g), gate_rows)) {
         return o.own(try hy4_absorb.valueOutGated(o.s, u_h, w.kv_b, absorbGeometry(g), gate_rows));
     }
-    const uv = try o.own(try hy4_absorb.valueOut(o.s, u_h, w.kv_b, absorbGeometry(g)));
+    const uv = try valueOutChecked(o, u_h, w, g);
     if (hy4_chain.gatedApplies(o.s, uv, gate_rows)) return o.own(try hy4_chain.gated(o.s, uv, gate_rows));
     const t = api.getShape(u_rows)[0];
     const gate = try o.unary(.sigmoid, try o.transpose(try o.reshape(try o.cast(gate_rows, .float32), &.{ t, g.heads, g.v }), &.{ 1, 0, 2 }));
@@ -1975,7 +2038,8 @@ pub fn recalledRows(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio
     if (n <= 0 or ratio <= 0) return error.Hy4RowsWidth;
     if (api.streamIsGpu(o.s) and api.dtype(recalled) == .float32) {
         const r = try hy4_chain.recalledRows(o.s, recalled, p0, n, ratio);
-        return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+        try ownAll(o, &.{ r.rows, r.keep });
+        return .{ .rows = r.rows, .keep = r.keep };
     }
     const k = api.getShape(recalled)[1];
     const groups = try o.cast(recalled, .float32);
@@ -2130,8 +2194,8 @@ pub fn recalledFromProjected(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: Inde
         const logits = try indexLogitsFrom(o, q_rows, hw, pooled, g, p0);
         if (hy4_index.pickApplies(o.s, logits, take)) {
             const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
-            _ = try o.own(r.groups);
-            return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+            try ownAll(o, &.{ r.groups, r.rows, r.keep });
+            return .{ .rows = r.rows, .keep = r.keep };
         }
         const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
         const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
@@ -2175,8 +2239,8 @@ pub fn recalledAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Ind
         const logits = try indexLogits(o, x, try linearF32Prefill(o, q_resid, w.query), pooled, w, g, p0);
         if (hy4_index.pickApplies(o.s, logits, take)) {
             const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
-            _ = try o.own(r.groups);
-            return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+            try ownAll(o, &.{ r.groups, r.rows, r.keep });
+            return .{ .rows = r.rows, .keep = r.keep };
         }
         const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
         const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
@@ -2231,15 +2295,13 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
         try o.own(try sparse.indexScores(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
     if (hy4_index.pickApplies(o.s, logits, take)) {
         const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
-        _ = try o.own(r.groups);
-        return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
+        try ownAll(o, &.{ r.groups, r.rows, r.keep });
+        return .{ .rows = r.rows, .keep = r.keep };
     }
     const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
     const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
     return .{ .rows = sel.rows, .keep = sel.keep };
 }
-
-
 
 /// Pooled keys [G, d] rotated at their groups' first positions (`g · ratio`), on the trailing `rope` dims.
 fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
@@ -2264,21 +2326,28 @@ pub const engram_eps: f32 = std.math.floatEps(f32);
 /// gate `σ(sign(d)·√max(|d|, 1e-6))`; `y = γ ⊙ RMS(W_v·u + b_v)`, and the delta `(gate_c + scale_c) ⊙ y`.
 pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
     const hs = api.getShape(h);
+    const rs = api.getShape(rows);
+    if (hs.len != 3 or rs.len != 3) return error.InvalidShape;
     const t = hs[0];
     const d = hs[2];
-    const rs = api.getShape(rows);
-    var heads: [16]Arr = undefined;
+    const n_heads = w.head_norms.len;
+    const n_streams = w.key_w.len;
+    var heads: [32]Arr = undefined;
+    var streams: [16]Arr = undefined;
+    if (n_heads == 0 or n_heads > heads.len or rs[1] != @as(c_int, @intCast(n_heads)) or
+        n_streams == 0 or n_streams > streams.len or hs[1] != @as(c_int, @intCast(n_streams)) or
+        w.key_b.len != n_streams or w.norm_key.len != n_streams or
+        w.norm_query.len != n_streams or w.scales.len != n_streams) return error.InvalidShape;
     for (w.head_norms, 0..) |nw, j| {
         const r = try o.reshape(try o.slice(rows, 1, @intCast(j), @intCast(j + 1)), &.{ t, rs[2] });
         heads[j] = try norm(o, r, nw, engram_eps);
     }
-    const u = try o.concat(heads[0..w.head_norms.len], 1);
+    const u = try o.concat(heads[0..n_heads], 1);
     try At.input(at, .engram_in, u);
     const v = try o.binary(.add, try linearF32(o, u, w.value_w), try o.cast(w.value_b, .float32));
     const y = try o.binary(.mul, try o.binary(.mul, v, try rowRsqrt(o, v, engram_eps)), try o.cast(w.gamma, .float32));
     const inv_sqrt_d = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(d))), .float32);
-    var streams: [8]Arr = undefined;
-    for (0..w.key_w.len) |c| {
+    for (0..n_streams) |c| {
         const k = try norm(o, try o.binary(.add, try linearF32(o, u, w.key_w[c]), try o.cast(w.key_b[c], .float32)), w.norm_key[c], engram_eps);
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
         const q = try norm(o, hc, w.norm_query[c], engram_eps);
@@ -2288,26 +2357,40 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
         const delta = try o.binary(.mul, try o.binary(.add, gate, try o.cast(w.scales[c], .float32)), y);
         streams[c] = try o.reshape(delta, &.{ t, 1, d });
     }
-    const all = try o.concat(streams[0..w.key_w.len], 1);
+    const all = try o.concat(streams[0..n_streams], 1);
     return o.binary(.mul, all, try o.reshape(try o.cast(live, .float32), &.{ t, 1, 1 }));
+}
+
+fn engramGateReady(o: *Ops, h: Arr, rows: Arr, w: Engram) bool {
+    const heads = w.head_norms.len;
+    const streams = w.key_w.len;
+    if (heads == 0 or streams == 0 or !hy4_engram_gate.applies(o.s, h, rows, heads, streams)) return false;
+    if (w.key_b.len != streams or w.norm_key.len != streams or w.norm_query.len != streams or w.scales.len != streams) return false;
+    const hdt = api.dtype(w.head_norms[0]);
+    const sdt = api.dtype(w.scales[0]);
+    if (!hy4_hc.f32OrBf16(w.head_norms[0]) or !hy4_hc.f32OrBf16(w.scales[0]) or
+        !hy4_hc.f32OrBf16(w.value_b) or !hy4_hc.f32OrBf16(w.gamma)) return false;
+    for (w.head_norms) |nw| if (api.dtype(nw) != hdt) return false;
+    for (0..streams) |c| {
+        if (api.dtype(w.scales[c]) != sdt or !hy4_hc.f32OrBf16(w.key_b[c]) or
+            !hy4_hc.f32OrBf16(w.norm_key[c]) or !hy4_hc.f32OrBf16(w.norm_query[c])) return false;
+    }
+    return true;
 }
 
 /// The streams after Engram, `h` widened plus `engram(h, rows, live, w)`: on a GPU stream the head norms, the value's
 /// bias and square, and the gates' write into the streams are a launch each (`hy4_engram_gate`), the key and query
 /// norms `hy4_norm`'s, with the ops' bytes.
 pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
-    const heads = w.head_norms.len;
-    var same = true;
-    for (w.head_norms) |nw| same = same and api.dtype(nw) == api.dtype(w.head_norms[0]);
-    if (!same or !hy4_engram_gate.applies(o.s, h, rows, heads, w.key_w.len))
+    if (!engramGateReady(o, h, rows, w))
         return o.binary(.add, try o.cast(h, .float32), try engram(o, h, rows, live, w, at));
     const t = api.getShape(h)[0];
     const d = api.getShape(h)[2];
     const u = try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps));
     try At.input(at, .engram_in, u);
     const vs = try hy4_engram_gate.valueSq(o.s, try linearF32(o, u, w.value_w), w.value_b);
-    const v = try o.own(vs.v);
-    const vsum = try o.reduce(try o.own(vs.sq), -1, false, true);
+    try ownAll(o, &.{ vs.v, vs.sq });
+    const vsum = try o.reduce(vs.sq, -1, false, true);
     var dsums: [8]Arr = undefined;
     for (0..w.key_w.len) |c| {
         const bias = try o.reshape(w.key_b[c], &.{ 1, d });
@@ -2316,6 +2399,37 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
         const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
         dsums[c] = try o.reduce(kq, -1, false, true);
     }
-    return o.own(try hy4_engram_gate.delta(o.s, h, v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
+    return o.own(try hy4_engram_gate.delta(o.s, h, vs.v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
 }
 
+test "hy4_forward: ownAll frees remaining handles without double-free on GraphTooLarge" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    for ([_]usize{ 0, 1, 2 }) |free_slots| {
+        const dr_before = api.core_mod.double_releases;
+        var arrs: [3]Arr = undefined;
+        {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const cap = o.values.len - free_slots;
+            for (0..cap) |_| _ = try o.own(try api.newFloat(0.0));
+            for (&arrs, 0..) |*a, idx| a.* = try api.newFloat(@floatFromInt(idx + 1));
+
+            try expectError(error.GraphTooLarge, ownAll(&o, &arrs));
+            try testing.expectEqual(dr_before, api.core_mod.double_releases);
+            try testing.expectEqual(o.values.len, o.count);
+            for (arrs[0..free_slots]) |a| try testing.expect(api.core_mod.of(a).live);
+            for (arrs[free_slots..]) |a| try testing.expect(!api.core_mod.of(a).live);
+        }
+        try testing.expectEqual(dr_before, api.core_mod.double_releases);
+        for (arrs) |a| try testing.expect(!api.core_mod.of(a).live);
+    }
+}
