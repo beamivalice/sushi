@@ -401,6 +401,35 @@ pub fn slotMaxDrafts(
     cap: usize,
     n: usize,
 ) usize {
+    return slotMaxDraftsWithLimit(gen, block_drafts, verify_rows_max, cap, n, gen.drafter_policy.draftLimit());
+}
+
+/// Like `slotMaxDrafts`, using the grouped wide-block burst ladder (`groupDraftLimit`) priced
+/// against `cost.allowShortDraftClamp(n)`. Strictly identical to `slotMaxDrafts` when
+/// `block_drafts <= 5` or `gen.drafter_policy.range.max_rows <= 6`.
+pub fn slotMaxDraftsForGroup(
+    gen: *const Generator,
+    block_drafts: usize,
+    verify_rows_max: usize,
+    cap: usize,
+    n: usize,
+    cost: *const group_policy.GroupCost,
+) usize {
+    const policy_limit: ?u32 = if (block_drafts <= group_policy.default_block)
+        gen.drafter_policy.draftLimit()
+    else
+        gen.drafter_policy.groupDraftLimit(cost.allowShortDraftClamp(n));
+    return slotMaxDraftsWithLimit(gen, block_drafts, verify_rows_max, cap, n, policy_limit);
+}
+
+fn slotMaxDraftsWithLimit(
+    gen: *const Generator,
+    block_drafts: usize,
+    verify_rows_max: usize,
+    cap: usize,
+    n: usize,
+    policy_limit: ?u32,
+) usize {
     const verify_drafts_max = verify_rows_max -| 1;
     const rem = gen.max_tokens -| gen.completion_tokens;
     var max_d: usize = @min(@min(block_drafts, verify_drafts_max), @min(cap -| n, rem -| 1));
@@ -408,7 +437,7 @@ pub fn slotMaxDrafts(
         .rows => |r| max_d = @min(max_d, r -| 1),
         .off, .log => {
             max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
-            if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
+            if (policy_limit) |lim| max_d = @min(max_d, lim);
         },
         .sweep => {},
     }
@@ -1881,18 +1910,23 @@ pub fn Runtime(comptime Traits: type) type {
                 )) {
                     .proceed => {},
                     .plain_fallback => |fb| {
-                        if (gs.cost.stream_mode or (comptime @hasDecl(Traits, "resident_predraft") and Traits.resident_predraft)) {
-                            if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                                for (batch.*, 0..) |slot, i| {
-                                    if (slot.decodeState()) |gen| if (gen.drafter_on) {
-                                        const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
-                                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
-                                        else
-                                            false;
-                                        if (!slot_is_copy) Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
-                                    };
+                        for (batch.*, 0..) |slot, i| {
+                            if (slot.decodeState()) |gen| if (gen.drafter_on) {
+                                const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
+                                    (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                                else
+                                    false;
+                                if (!slot_is_copy) {
+                                    if (draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+                                        gen.drafter_policy.observeGroupPlainPrune();
+                                    }
+                                    if (gs.cost.stream_mode or (comptime @hasDecl(Traits, "resident_predraft") and Traits.resident_predraft)) {
+                                        if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
+                                            Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
+                                        }
+                                    }
                                 }
-                            }
+                            };
                         }
                         const lookup_plain = all_copy and !copy_only_gate;
                         const res = try plainBatchedForwardTimedWithKind(
@@ -2040,12 +2074,17 @@ pub fn Runtime(comptime Traits: type) type {
                     out[i] = views[i];
                     views[i] = mlx.mlx_array_new();
                     if (slot.decodeState()) |gen| if (gen.drafter_on) {
-                        if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                            const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
-                                (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
-                            else
-                                false;
-                            if (!slot_is_copy) Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
+                        const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
+                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                        else
+                            false;
+                        if (!slot_is_copy) {
+                            if (draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+                                gen.drafter_policy.observeGroupPlainPrune();
+                            }
+                            if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
+                                Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
+                            }
                         }
                         gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
                         gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
@@ -2220,18 +2259,35 @@ pub fn Runtime(comptime Traits: type) type {
                     if (comptime @hasDecl(Traits, "afterPublishVerifySlot")) {
                         Traits.afterPublishVerifySlot(gs, slot, gen, result.tokens, committed_confs[vi], verify_ids[vi], verdicts[vi]);
                     }
+                    if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
+                        const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
+                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                        else
+                            false;
+                        if (!slot_is_copy and committed_confs[vi].len > 0) {
+                            const stage_verified = @min(verify_ids[vi].len -| 1, committed_confs[vi].len);
+                            const stage_accepted: u32 = @min(verdicts[vi].accepted, @as(u32, @intCast(stage_verified)));
+                            const pld_extended_full = verify_ids[vi].len > 1 + committed_confs[vi].len and verdicts[vi].accepted >= stage_verified;
+                            gen.drafter_policy.observeGroupDraftOutcome(stage_accepted, pld_extended_full, gs.cost.allowShortDraftClamp(n));
+                        }
+                    }
                     _ = mlx.mlx_array_free(views[orig]);
                     views[orig] = mlx.mlx_array_new();
                 } else {
-                    if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                        if (slot.decodeState()) |gen| if (gen.drafter_on) {
-                            const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
-                                (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
-                            else
-                                false;
-                            if (!slot_is_copy) Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[orig], prob_slices[orig]);
-                        };
-                    }
+                    if (slot.decodeState()) |gen| if (gen.drafter_on) {
+                        const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
+                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                        else
+                            false;
+                        if (!slot_is_copy) {
+                            if (draft_scope.slot_draft_idx[orig] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+                                gen.drafter_policy.observeGroupPlainPrune();
+                            }
+                            if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
+                                Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[orig], prob_slices[orig]);
+                            }
+                        }
+                    };
                     if (slot_plain_idx[orig]) |pi| slot.setFusedSample(plain_tokens[pi]);
                     out[kept] = views[orig];
                     views[orig] = mlx.mlx_array_new();
@@ -2247,11 +2303,22 @@ pub fn Runtime(comptime Traits: type) type {
                 // `finish_ms` and advance `EpisodeGate` clocks via `observeLookup` (without distorting DSpark's
                 // `EpisodeGate.ms`/`tokens`/`window` or `cost.draft_ms`).
                 const lookup_only = all_copy or copy_only_gate;
+                var wide_draft = false;
+                if (!lookup_only) {
+                    for (0..n) |i| {
+                        const d = draft_scope.slot_draft_idx[i] orelse continue;
+                        const slot_is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false;
+                        if (!slot_is_copy and draft_scope.confFor(d).len > group_policy.default_block) {
+                            wide_draft = true;
+                            break;
+                        }
+                    }
+                }
                 if (comptime Traits.deferred_tick_obs) {
                     // Any kept plain slot emits its row in `decode_tick` after this tick: defer the observation
                     // through `pending_tick_obs` so the whole-tick wall time includes that emit.
                     if (verifyTickObsImmediate(kept)) {
-                        gs.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
+                        gs.observeVerifyWithLookupFillWide(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, wide_draft, post_epoch_moved);
                     } else {
                         gs.pending_tick_obs = .{ .verify = .{
                             .n = n,
@@ -2264,11 +2331,12 @@ pub fn Runtime(comptime Traits: type) type {
                             .total_tokens = total_tokens,
                             .any_forced = any_forced,
                             .lookup_only = lookup_only,
+                            .wide_draft = wide_draft,
                             .epoch_moved = post_epoch_moved,
                         } };
                     }
                 } else {
-                    gs.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
+                    gs.observeVerifyWithLookupFillWide(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, wide_draft, post_epoch_moved);
                 }
             }
             batch.* = batch.*[0..kept];
@@ -2646,6 +2714,58 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
     try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 6, 4, 2)); // cap-n=2
     gen.drafter_diag = .{ .rows = 3 };
     try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 6, 16, 2)); // diag.rows=3 -> 2
+
+    // slotMaxDraftsForGroup holds B=8 at 5 by default, widens to 8 on sustained bursts, honors diag/min_rows
+    // overrides, and keeps B=5 unchanged.
+    {
+        var g8 = gen;
+        g8.max_tokens = 256;
+        g8.completion_tokens = 0;
+        g8.drafter_diag = .off;
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.initWithPriors(.{}, 8, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        const cost_res = group_policy.GroupCost.forLoad(.{
+            .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
+            .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        }, true);
+        // Default starts capped at 5 even when cap=64, block=8.
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // Repeated misses never clamp resident B=8 down to 2 despite stale solo priors (3.0/14.5 >= 0.20).
+        for (0..4) |_| g8.drafter_policy.observeGroupDraftOutcome(0, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // Single 5-accept stays at 5; 2nd consecutive 5-accept widens to 8.
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 8), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // Plain pruning drops back to 5 immediately.
+        g8.drafter_policy.observeGroupPlainPrune();
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // Explicit diag .rows=9 and .sweep bypass grouped ladder cap.
+        g8.drafter_diag = .{ .rows = 9 };
+        try testing.expectEqual(@as(usize, 8), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        g8.drafter_diag = .sweep;
+        try testing.expectEqual(@as(usize, 8), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // Explicit --mtp-max-depth 4 caps at 4; --mtp-min-depth 2 unlocks full 8.
+        g8.drafter_diag = .off;
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.init(.{ .max = 4 }, 8);
+        try testing.expectEqual(@as(usize, 4), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.init(.{ .min = 2, .max = 8 }, 8);
+        try testing.expectEqual(@as(usize, 8), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // B=7 wide-block pack starts at 5, widens to 7 on 2x 5-accept, sustains on 6, drops on 5.
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.initWithPriors(.{}, 7, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 7), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(6, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 7), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        // block_drafts <= 5 strictly matches slotMaxDrafts even when drafter_policy carries a wider range.
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.initWithPriors(.{}, 8, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        g8.drafter_policy.draft_rung = 0;
+        try testing.expectEqual(slotMaxDrafts(&g8, 5, 6, 16, 2), slotMaxDraftsForGroup(&g8, 5, 6, 16, 2, &cost_res));
+    }
 
     // finalizeTemplateWidths snaps narrow widths onto the best template and falls back when none fits.
     var gs: group_policy.GroupSchedState = .{};
