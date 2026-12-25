@@ -1457,6 +1457,9 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
 pub const LiveModelApply = struct {
     applied_count: usize = 0,
     disk_resized: bool = false,
+    /// True when a per-model `prefix_cache_disk_gb` edit was applied synchronously on the running
+    /// model (`disk_resized` or live `0` detach/decline-clear), so `save()` skips waking `rearmDisk()`.
+    disk_settled: bool = false,
 };
 
 fn modelApplyMessage(loaded: bool, model_apply: LiveModelApply, edit_count: usize) []const u8 {
@@ -1704,7 +1707,8 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
             break;
         }
     }
-    if (savesSsdTier(plan)) host.rearmDisk();
+    const model_disk_settled = if (comptime @hasField(@TypeOf(host.*), "model_apply")) host.model_apply.disk_settled else false;
+    if (savesSsdTier(plan, model_disk_settled)) host.rearmDisk();
     return .{ .saved = messages };
 }
 
@@ -1712,9 +1716,13 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
 pub const reachesSsdTier = settings_schema.reachesSsdTier;
 
 /// Runs after the save is applied, so the re-arm reads the new ask.
-fn savesSsdTier(plan: Plan) bool {
+/// Skips waking `rearmDisk` for a per-model `prefix_cache_disk_gb` edit that already settled synchronously.
+fn savesSsdTier(plan: Plan, model_disk_settled: bool) bool {
     for (plan.server_edits) |e| if (reachesSsdTier(e.key)) return true;
-    for (plan.model_edits) |e| if (reachesSsdTier(e.key)) return true;
+    for (plan.model_edits) |e| {
+        if (model_disk_settled and std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) continue;
+        if (reachesSsdTier(e.key)) return true;
+    }
     return false;
 }
 
@@ -1861,6 +1869,7 @@ fn applyModelCacheBudget(sch: *scheduler.Scheduler, entry: *model_registry_mod.L
 /// applied live without requiring a model reload, plus any detached `DiskTier` to deinit outside locks.
 pub const EntryReconfigResult = struct {
     applied: usize = 0,
+    disk_settled: bool = false,
     detached_disk: ?kv_disk_cache.DiskTier = null,
 };
 
@@ -2466,6 +2475,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 }
                 x.config.overrides.prefix_cache_disk_gb = 0;
             }
+            out.disk_settled = true;
             out.applied += 1;
         } else if (eql(u8, e.key, "max_concurrent")) {
             if (isLocked(locks, e.key) or !idle) continue;
@@ -2569,6 +2579,7 @@ const ReconfigWork = struct {
     entry: *model_registry_mod.LoadedModel,
     edits: []const Edit,
     applied: usize = 0,
+    disk_settled: bool = false,
     done: std.Io.Event = .unset,
 
     fn run(ctx: *anyopaque) callconv(.c) void {
@@ -2583,7 +2594,20 @@ const ReconfigWork = struct {
                 defer turn.end();
                 const res = applyModelEditsOnEntryWithResolver(w.sch.allocator, w.entry, w.edits, &model_settings.shared().launch_locks, w.sch.prefix_cache_mem_resolver);
                 w.applied = res.applied;
+                w.disk_settled = res.disk_settled;
                 detached = res.detached_disk;
+                if (res.disk_settled) {
+                    var declined: u32 = 0;
+                    var it = w.sch.registry.entries.valueIterator();
+                    while (it.next()) |p| {
+                        const e = p.*;
+                        if (e.state != .ready) continue;
+                        if (e.config) |c| {
+                            if (c.prefix_cache.diskDeclined() and bills_policy.diskAskFor(c).enabled()) declined += 1;
+                        }
+                    }
+                    w.sch.tiers_declined.store(declined, .release);
+                }
             }
         }
         if (detached) |*d| d.deinit();
@@ -2613,6 +2637,7 @@ fn applyModelEditsLive(sch: *scheduler.Scheduler, entry: *model_registry_mod.Loa
         if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
             if (applyModelCacheBudget(sch, entry, e.value)) {
                 result.disk_resized = true;
+                result.disk_settled = true;
                 result.applied_count += 1;
                 continue;
             }
@@ -2629,6 +2654,7 @@ fn applyModelEditsLive(sch: *scheduler.Scheduler, entry: *model_registry_mod.Loa
     sch.postAdmin(.{ .inference_work = .{ .ctx = &work, .run = ReconfigWork.run, .cancel = ReconfigWork.cancel } }) catch return result;
     work.done.waitUncancelable(io);
     result.applied_count += work.applied;
+    result.disk_settled = result.disk_settled or work.disk_settled;
     return result;
 }
 
@@ -7485,5 +7511,42 @@ test "settings api: Live save hot-swaps ssd_prefetch auto -> 50 -> 0 via postAdm
         try testing.expectEqual(@as(?u32, 24), loadedWith(entry.config.?).prefix_cache_disk_gb);
         try testing.expectEqual(@as(?f64, 0.4), loadedWith(entry.config.?).temperature);
         try testing.expectEqual(@as(u64, 24 << 30), entry.disk_stats.snapshot().budget);
+    }
+
+    // 6. Live `prefix_cache_disk_gb: 0` on a declined tier clears decline synchronously without
+    //    leaving a stale `rearm.forced = true`, while a subsequent positive cap still wakes rearm.
+    entry.disk_stats.publish(.{});
+    entry.config.?.prefix_cache.setModelDiskGb(500);
+    entry.config.?.prefix_cache.setDiskAsk(.{ .mode = .cap, .bytes = 500 << 30, .source = .model_key });
+    entry.config.?.prefix_cache.setDiskDeclined(true);
+    sch.tiers_declined.store(1, .release);
+    sch.rearm.forced.store(false, .release);
+    {
+        const plan = switch (parseRequest(arena, "{\"model\":\"hy4\",\"set\":{\"prefix_cache_disk_gb\":0}}")) {
+            .ok => |p| p,
+            .rejected => return error.TestUnexpectedResult,
+        };
+        var live: Live = .{ .sch = &sch, .io = io, .path = settings_path, .model = entry };
+        const saved = try save(&live, arena, io, settings_path, plan, entry.path, fit);
+        try testing.expect(saved == .saved);
+        try testing.expect(live.model_apply.disk_settled);
+        try testing.expect(!entry.config.?.prefix_cache.diskDeclined());
+        try testing.expectEqual(@as(u32, 0), sch.tiers_declined.load(.acquire));
+        try testing.expect(!sch.rearm.forced.load(.acquire));
+    }
+    entry.config.?.prefix_cache.setModelDiskGb(null);
+    entry.config.?.prefix_cache.setDiskAsk(.{ .mode = .auto, .bytes = disk_placement.DEFAULT_DISK_CAP, .source = .default });
+    entry.config.?.prefix_cache.setDiskDeclined(true);
+    {
+        const plan = switch (parseRequest(arena, "{\"model\":\"hy4\",\"set\":{\"prefix_cache_disk_gb\":4}}")) {
+            .ok => |p| p,
+            .rejected => return error.TestUnexpectedResult,
+        };
+        var live: Live = .{ .sch = &sch, .io = io, .path = settings_path, .model = entry };
+        const saved = try save(&live, arena, io, settings_path, plan, entry.path, fit);
+        try testing.expect(saved == .saved);
+        try testing.expect(!live.model_apply.disk_settled);
+        try testing.expectEqual(@as(?u32, 4), entry.config.?.prefix_cache.modelDiskGbOr(entry.config.?.overrides.prefix_cache_disk_gb));
+        try testing.expect(sch.rearm.forced.load(.acquire));
     }
 }

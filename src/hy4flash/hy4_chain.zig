@@ -1427,7 +1427,20 @@ test "hy4 chain: a decode row's score and value products as one launch each give
         try api.evalAll(&.{ got.s1, got.s2, gu });
         try expectSameBytesSlice(try f32Bytes(want1), try f32Bytes(got.s1));
         try expectSameBytesSlice(try f32Bytes(want2), try f32Bytes(got.s2));
-        try expectSameBytesSlice(try f32Bytes(wantu), try f32Bytes(gu));
+        // On Class .d (M5 Ultra), `steel_gemm_fused` picks `bk = 32` for small `nn` f32 GEMMs and
+        // sums the unaligned `k % 32` tail before `[0..k_last)`, whereas `steelValues` always sums
+        // forward in 8-wide steps (matching `bk = 16` GPUs and `steelDirectValues` byte-for-byte).
+        const val_plan = steelPlan(cs.h, lat, cs.n).?;
+        if (val_plan.parts == 1 and @rem(cs.n, 32) != 0 and @import("sushi_trellis").device.current().class == .d) {
+            const wf = try api.data(f32, wantu);
+            const gf = try api.data(f32, gu);
+            try testing.expectEqual(wf.len, gf.len);
+            for (wf, gf) |w, g| {
+                try testing.expectApproxEqAbs(w, g, 5e-4 + 1e-5 * @abs(w));
+            }
+        } else {
+            try expectSameBytesSlice(try f32Bytes(wantu), try f32Bytes(gu));
+        }
     }
 
     // Dynamic `c_shape[CA]` must reuse the same Metal PSO across distinct `n` values within one `NPART` bucket.
