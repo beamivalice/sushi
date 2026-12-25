@@ -499,11 +499,11 @@ pub fn Checked(comptime surface: Surface) type {
             return self.templateKwarg("enable_thinking");
         }
 
-        /// A `reasoning_budget_tokens` (else `thinking.budget_tokens`) the client set; null when absent.
+        /// A `reasoning_budget_tokens` (else `thinking.budget_tokens` when `thinking` is enabled) the client set; null when absent.
         pub fn reasoningBudget(self: Self) ?i32 {
             if (self.whole("reasoning_budget_tokens")) |n| return @intCast(n);
             if (comptime surface == .chat or surface == .responses) {
-                if (self.thinkingControl()) |tc| if (tc.budget_tokens) |b| return b;
+                if (self.thinkingControl()) |tc| if (tc.enable) if (tc.budget_tokens) |b| return b;
             }
             return null;
         }
@@ -1841,7 +1841,7 @@ test "issue #1502: Checked readers decode thinking and reasoning on chat and res
         .{ .body = "{\"thinking\":\"adaptive\"}", .enable = true, .budget = null },
         .{ .body = "{\"thinking\":\"disabled\"}", .enable = false, .budget = null },
         .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}}", .enable = true, .budget = 1024 },
-        .{ .body = "{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":1024}}", .enable = false, .budget = 1024 },
+        .{ .body = "{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":1024}}", .enable = false, .budget = null },
         .{ .body = "{\"thinking\":{\"enabled\":true,\"budget_tokens\":256}}", .enable = true, .budget = 256 },
         .{ .body = "{\"thinking\":{\"enabled\":false}}", .enable = false, .budget = null },
         .{ .body = "{\"reasoning_budget_tokens\":512,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}}", .enable = true, .budget = 512 },

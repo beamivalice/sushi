@@ -12,6 +12,7 @@ fn declOf(comptime name: []const u8, comptime decl: []const u8) ?[]const u8 {
 
 pub const qwen_template = declOf("qwen4", "template");
 pub const qwen_model_type = arch_chat.modelTypeOf("qwen4");
+pub const hy4_template = declOf("hy4flash", "template");
 
 /// The Flash-Next teacher fixture of `sushi kld`, under the models root.
 pub const qwen_teacher_pack = declOf("qwen4", "teacher_pack");

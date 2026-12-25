@@ -3,3 +3,6 @@
 
 /// The checkpoint's `config.json`.
 pub const config = @embedFile("fixtures/hy_v4_flash.json");
+
+/// The release's `chat_template.jinja`.
+pub const template = @embedFile("fixtures/hy4_chat_template.jinja");

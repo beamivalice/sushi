@@ -561,10 +561,15 @@ fn namesThinkBudget(req: ThinkRequest) bool {
 pub fn chatThinking(req: request_fields.Checked(.chat), effort_cfg: ?ReasoningEffort, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
     const tr = ThinkRequest.fromChat(req);
     const effort_budget = if (effort_cfg) |e| e.budget else model_mod.defaultThinkBudgetIn(config, snap);
+    const enable = resolveEnableThinking(tr, effort_cfg, config.defaultEnableThinkingIn(snap));
+    const template = if (effort_cfg) |e|
+        (if (enable and !e.enable) model_mod.defaultTemplateEffortIn(config, snap) else e.sends)
+    else
+        model_mod.defaultTemplateEffortIn(config, snap);
     var t: Thinking = .{
-        .enable = resolveEnableThinking(tr, effort_cfg, config.defaultEnableThinkingIn(snap)),
+        .enable = enable,
         .budget = requestThinkBudget(tr, effort_budget),
-        .template = if (effort_cfg) |e| e.sends else model_mod.defaultTemplateEffortIn(config, snap),
+        .template = template,
     };
     holdOffDefault(&t, config, snap, effort_cfg != null, namesThinkBudget(tr), tr.enable_thinking == false);
     return t;
@@ -590,9 +595,9 @@ pub fn anthropicThinking(req: request_fields.Checked(.messages), effort_cfg: ?Re
         }
     }
     if (effort_cfg) |cfg| {
-        t.template = cfg.sends;
         if (!budget_explicit) t.budget = cfg.budget;
         t.enable = if (asked == null) cfg.enable else (t.enable or cfg.enable);
+        t.template = if (t.enable and !cfg.enable) model_mod.defaultTemplateEffortIn(config, snap) else cfg.sends;
     }
     holdOffDefault(&t, config, snap, effort_cfg != null, budget_explicit, disabled);
     return t;
@@ -616,10 +621,15 @@ pub fn responsesThinking(req: request_fields.Checked(.responses), reasoning_enab
         (if (named and word_cfg != null) en and word_cfg.?.enable else en)
     else
         (if (word_cfg) |c| c.enable else reasoning_enable);
+    const enable = responsesEnableThinking(req, from_reasoning, config.defaultEnableThinkingIn(snap));
+    const template = if (named)
+        (if (word_cfg) |c| (if (enable and !c.enable) model_mod.defaultTemplateEffortIn(config, snap) else c.sends) else null)
+    else
+        model_mod.defaultTemplateEffortIn(config, snap);
     var t: Thinking = .{
-        .enable = responsesEnableThinking(req, from_reasoning, config.defaultEnableThinkingIn(snap)),
+        .enable = enable,
         .budget = requestThinkBudget(tr, effort_budget),
-        .template = if (word_cfg) |c| c.sends else null,
+        .template = template,
     };
     holdOffDefault(&t, config, snap, named, namesThinkBudget(tr), tr.enable_thinking == false or req.reasoningEnabled() == false);
     return t;
@@ -2080,5 +2090,77 @@ test "issue #1502: chat and responses resolve thinking and reasoning fields cons
         try testing.expect((try surfaceThinking(a, surface, &dsv, "{\"thinking\":true}")).enable);
         try testing.expect((try surfaceThinking(a, surface, &dsv, "{\"reasoning\":{\"enabled\":true}}")).enable);
         try testing.expect(!(try surfaceThinking(a, surface, &dsv, "{\"reasoning\":{\"enabled\":false}}")).enable);
+        // DeepSeek under --think off: Responses matches Chat's null template effort (identical TokenizeCache keys).
+        try testing.expectEqual(@as(?[]const u8, null), (try surfaceThinking(a, surface, &dsv, "{\"thinking\":true}")).template);
+        try testing.expectEqual(@as(?[]const u8, null), (try surfaceThinking(a, surface, &dsv, "{\"reasoning\":{\"enabled\":true}}")).template);
+    }
+
+    // 6. Disabled `thinking` with `budget_tokens: 0` does not clobber active `reasoning.effort`.
+    effort_mod.shared().think_effort_flag = null;
+    for ([_]OffSurface{ .chat, .responses }) |surface| {
+        const t = try surfaceThinking(a, surface, &dsv, "{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":0},\"reasoning\":{\"effort\":\"high\"}}");
+        try testing.expect(t.enable);
+        try testing.expectEqual(@as(i32, -1), t.budget);
+    }
+}
+
+test "issue #1502: no_think_word template never receives effort 'off' with enable=true across chat, responses, and messages" {
+    const hy4_tpl = @import("arch_fixtures_test.zig").hy4_template orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    defer effort_mod.publish(.hy_v4_flash, .{});
+
+    const hy4 = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
+    const high_marker = "reasoning_effort:high";
+    const off_marker = "reasoning_effort:no_think";
+
+    // Both default (`high`) and `--think off` must render cleanly through hy4_chat_template.jinja without raising.
+    for ([_]?effort_mod.Effort{ null, .off }) |flag| {
+        effort_mod.shared().think_effort_flag = flag;
+        // Enable switches on Chat & Responses (including OR with effort:off/none on Chat and Messages).
+        for ([_]struct { OffSurface, []const u8 }{
+            .{ .chat, "{\"thinking\":true}" },
+            .{ .chat, "{\"thinking\":\"enabled\"}" },
+            .{ .chat, "{\"thinking\":\"adaptive\"}" },
+            .{ .chat, "{\"thinking\":{\"type\":\"enabled\"}}" },
+            .{ .chat, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512}}" },
+            .{ .chat, "{\"thinking\":{\"enabled\":true}}" },
+            .{ .chat, "{\"reasoning\":{\"enabled\":true}}" },
+            .{ .chat, "{\"thinking\":true,\"reasoning_effort\":\"off\"}" },
+            .{ .chat, "{\"thinking\":true,\"reasoning\":{\"effort\":\"off\"}}" },
+            .{ .chat, "{\"reasoning\":{\"enabled\":true},\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}" },
+            .{ .responses, "{\"thinking\":true}" },
+            .{ .responses, "{\"thinking\":\"enabled\"}" },
+            .{ .responses, "{\"thinking\":\"adaptive\"}" },
+            .{ .responses, "{\"thinking\":{\"type\":\"enabled\"}}" },
+            .{ .responses, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512}}" },
+            .{ .responses, "{\"thinking\":{\"enabled\":true}}" },
+            .{ .responses, "{\"reasoning\":{\"enabled\":true}}" },
+            .{ .anthropic, "{\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"off\"}}" },
+        }) |c| {
+            const t = try surfaceThinking(a, c[0], &hy4, c[1]);
+            try testing.expect(t.enable);
+            if (t.template) |w| try testing.expect(!std.mem.eql(u8, w, "off") and !std.mem.eql(u8, w, "none"));
+            const rendered = try renderHi(a, hy4_tpl, t.enable, t.template);
+            try testing.expect(std.mem.indexOf(u8, rendered, high_marker) != null);
+        }
+
+        // Disable switches on Chat & Responses render no_think cleanly.
+        for ([_]struct { OffSurface, []const u8 }{
+            .{ .chat, "{\"thinking\":false}" },
+            .{ .chat, "{\"reasoning\":{\"enabled\":false}}" },
+            .{ .chat, "{\"reasoning\":{\"effort\":\"off\"}}" },
+            .{ .responses, "{\"thinking\":false}" },
+            .{ .responses, "{\"reasoning\":{\"enabled\":false}}" },
+            .{ .responses, "{\"reasoning\":{\"effort\":\"off\"}}" },
+        }) |c| {
+            const t = try surfaceThinking(a, c[0], &hy4, c[1]);
+            try testing.expect(!t.enable);
+            const rendered = try renderHi(a, hy4_tpl, t.enable, t.template);
+            try testing.expect(std.mem.indexOf(u8, rendered, off_marker) != null);
+        }
     }
 }
