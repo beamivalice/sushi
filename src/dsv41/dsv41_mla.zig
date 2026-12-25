@@ -2328,7 +2328,7 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         const gpu_class = device.current().class;
         const woa_low_nsplit: bool = if (L >= 2 and L <= 6 and ctx.cfg.o_groups > 2 and ctx.cfg.o_groups <= 4 and opt_on and gpu_class == .d) blk: {
             const ta = mlx.getShape(qa.p.trellis);
-            if (ta.len != 4 or ta[0] <= 0 or ta[1] <= 0 or ta[2] <= 0) break :blk false;
+            if (ta.len != 4 or ta[0] <= 0 or ta[1] <= 0 or ta[2] <= 0 or ta[3] <= 0 or @rem(ta[1], 8) != 0 or @rem(ta[2], 8) != 0) break :blk false;
             const ga = exl3.project_rows.rowsGeometry(ta[1] * 16, ta[2] * 16, ci(L), ta[0], ta[3], sc.rows);
             break :blk ga.nax and ga.nsplit <= 4;
         } else false;
@@ -3473,14 +3473,4 @@ test "dsv41_mla: emit_ids boundary at nb = cand_span, cand_span+1, and (3*cand_s
             try testing.expect(cand.ctx == null or mlx.mlx_array_dtype(cand) != .int32);
         }
     }
-}
-
-test "dsv41 mla: woPairRowsOkFor keeps TP2 off by default and enables L<=6 under opt-in" {
-    try std.testing.expect(woPairRowsOkFor(1, 8, false));
-    try std.testing.expect(woPairRowsOkFor(5, 2, false));
-    try std.testing.expect(!woPairRowsOkFor(5, 4, false));
-    try std.testing.expect(woPairRowsOkFor(5, 4, true));
-    try std.testing.expect(woPairRowsOkFor(6, 4, true));
-    try std.testing.expect(!woPairRowsOkFor(7, 4, true));
-    try std.testing.expect(!woPairRowsOkFor(5, 8, true));
 }

@@ -440,7 +440,7 @@ pub const NAX_ULTRA_K6_WIDE = [_]NaxTuned{
 
 fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
     const p = raw orelse return null;
-    const s = std.mem.span(p);
+    const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
     if (s.len == 0) return null;
     if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
     if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
