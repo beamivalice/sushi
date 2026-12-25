@@ -281,26 +281,40 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
 
 pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
     const s = api.stream();
-    var shell = try host.initHost(a, config, s);
+    var cfg = config;
+    if (cfg.tpSlicePlan() catch null) |pl| if (pl.rank > 0) {
+        cfg.keeps_tower = false;
+        cfg.vision_dynamic = false;
+        cfg.vision_attach_bytes = 0;
+    };
+    var shell = try host.initHost(a, cfg, s);
     errdefer host.deinitHost(&shell);
-    const m = try fwd_call.modelInit(a, &config, weights, s);
+    const m = try fwd_call.modelInit(a, &cfg, weights, s);
     errdefer fwd_call.modelDeinit(m);
-    const st = expertStream(&config);
+    const st = expertStream(&cfg);
     const tp_on = @import("../tp_types.zig").on();
-    const want_adaptive = st.cache_bias_auto and config.expertCacheBiasAdaptive();
+    const want_adaptive = st.cache_bias_auto and cfg.expertCacheBiasAdaptive();
     if (want_adaptive and tp_on and fwd_call.modelHasStream(m)) {
-        @import("../log.zig").warn("[mistral5-stream] cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{config.effectiveExpertCacheBias()});
+        @import("../log.zig").warn("[mistral5-stream] cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{cfg.effectiveExpertCacheBias()});
     }
     if (!fwd_call.modelConfigureStream(
         m,
-        config.effectiveExpertCacheBias(),
-        if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
-        st.cache_bias_auto and config.expertCacheBiasAuto(),
+        cfg.effectiveExpertCacheBias(),
+        if (st.cache_bias) cfg.expertCacheBiasSetting().presetName() else null,
+        st.cache_bias_auto and cfg.expertCacheBiasAuto(),
         want_adaptive and !tp_on,
     )) return error.OutOfMemory;
     native.of(&shell).* = .{ .model = m, .weights = fwd_call.modelStorage(m) };
-    host.finishCoolerBoot(&config);
+    host.finishCoolerBoot(&cfg);
     return shell;
+}
+
+pub fn adoptLoaded(dst: *Config, loaded: *const Config) void {
+    if (!loaded.keeps_tower) dst.keeps_tower = false;
+    if (!loaded.vision_dynamic) {
+        dst.vision_dynamic = false;
+        dst.vision_attach_bytes = 0;
+    }
 }
 
 pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) bool {
@@ -437,7 +451,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "mtp dsa norm eps", if (mtp_on) @as(u32, @bitCast(c.mtp.?.dsa.norm_eps)) else 0 },
         .{ "mtp dsa fp8 idx", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_indexer) else 0 },
         .{ "mtp dsa fp8 kv", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_kv_cache) else 0 },
-        .{ "keeps tower", @intFromBool(config.keeps_tower) },
+        .{ "keeps tower", @intFromBool(config.visionEnabled()) },
         .{ "vision", @intFromBool(c.vision != null) },
         .{ "vision hidden", if (c.vision) |v| v.hidden_size else 0 },
         .{ "vision inter", if (c.vision) |v| v.intermediate_size else 0 },
@@ -780,6 +794,10 @@ test "mistral5 coolerPipelineScope distinguishes geometry, codecs, MTP, streamin
     var tower = base;
     tower.keeps_tower = true;
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&tower)));
+
+    var dyn_tower = base;
+    dyn_tower.vision_dynamic = true;
+    try std.testing.expectEqualSlices(u8, &coolerPipelineScope(&tower), &coolerPipelineScope(&dyn_tower));
 
     var mtp_bf16_kv = base;
     OwnConfig.ofMut(&mtp_bf16_kv).?.mtp.?.dsa.fp8_kv_cache = false;

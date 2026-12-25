@@ -67,6 +67,9 @@ pub const fns = struct {
     pub fn loadStreamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) anyerror!?model_weights.ResidentSplit {
         return m5_load.streamedSplit(io_util.local(io), allocator, model_dir, config);
     }
+    pub fn loadVisionAttachBytes(catalog: *const CheckpointCatalog, config: *const ModelConfig, vision_bf16: bool) ?u64 {
+        return m5_load.visionAttachBytes(catalog, config, vision_bf16);
+    }
 };
 
 pub fn exportAll() void {
