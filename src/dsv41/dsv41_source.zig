@@ -12,6 +12,7 @@ const exl3 = @import("sushi_trellis");
 const weights_where = @import("../weights_where.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
+const safetensors = @import("../safetensors.zig");
 const slice_plan = @import("../tp/slice_plan.zig");
 
 pub const Parts = struct {
@@ -19,8 +20,10 @@ pub const Parts = struct {
     experts: bool = false,
     /// The DSpark drafter's stages with their own routed experts, always resident.
     dspark: bool = false,
-    /// The vision tower, the aligner, the span delimiters and each backbone layer's image routing bias.
-    vision: bool = false,
+    /// The vision tower, the aligner, and the span delimiters (`vision.*`, `aligner.*`, `image_*`).
+    vision_tower: bool = false,
+    /// Each backbone layer's image routing bias (`layers.*.ffn.gate.bias_vl`, ~60 KB total; resident on all TP ranks whenever vision is enabled).
+    vision_bias: bool = false,
 };
 
 /// Key prefix of the zero pad tensors a repacked shard carries.
@@ -58,12 +61,75 @@ pub fn roleOf(key: []const u8) Role {
     return .trunk;
 }
 
-/// A tensor only an image request reads.
+/// A tensor only an image request reads (either detachable tower weights or resident trunk router `bias_vl`).
 pub fn isVisionKey(key: []const u8) bool {
     return switch (roleOf(key)) {
         .vision_tower, .vision_bias => true,
         else => false,
     };
+}
+
+/// True for detachable vision tower tensors (`vision.*`, `aligner.*`, `image_*`).
+pub fn isVisionTowerKey(key: []const u8) bool {
+    return roleOf(key) == .vision_tower;
+}
+
+/// True for per-layer backbone image routing biases (`layers.*.ffn.gate.bias_vl`).
+pub fn isVisionBiasKey(key: []const u8) bool {
+    return roleOf(key) == .vision_bias;
+}
+
+/// Zero-I/O check against an open `CheckpointCatalog` for whether the pack ships vision tower weights.
+pub fn hasVisionWeightsFromCatalog(catalog: *const CheckpointCatalog) bool {
+    return catalog.hasWeight("vision.patch_embed.proj.weight");
+}
+
+/// Zero-I/O peak dynamic attach footprint `B_attach` computed purely from `catalog`:
+/// - `keep_bf16 == true`: unpinned slab-packed + page-rounded BF16 `.vision_tower` weights (~970 MB on release).
+/// - `keep_bf16 == false`: held affine-8 g128 + unquantized `.vision_tower` weights plus the largest single
+///   transient BF16 source matrix (`aligner.w1.weight`, ~94 MB -> ~595 MB peak on release).
+/// Returns `null` when the pack does not ship vision tower weights.
+pub fn visionAttachBytesFromCatalog(catalog: *const CheckpointCatalog, keep_bf16: bool) ?u64 {
+    if (!hasVisionWeightsFromCatalog(catalog)) return null;
+    const suballoc_align: u64 = model_weights.WeightArena.suballoc_align;
+    const max_slab: u64 = model_weights.WeightArena.max_slab_bytes;
+    const large_thresh: u64 = model_weights.WeightArena.large_threshold;
+
+    var slab_cur: u64 = 0;
+    var held_total: u64 = 0;
+    var max_transient_bf16: u64 = 0;
+    var found_any = false;
+
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
+            if (roleOf(entry.name) != .vision_tower) continue;
+            found_any = true;
+            if (!keep_bf16) {
+                if (requantizedShapeEntry(entry)) |shape| {
+                    held_total +|= cfg_mod.visionQuantizedHeldBytes(shape[0], shape[1]);
+                    max_transient_bf16 = @max(max_transient_bf16, expert_io.pageRoundUp(entry.nbytes));
+                    continue;
+                }
+            }
+            const stored = entry.nbytes;
+            if (stored > 0 and stored < large_thresh) {
+                const aligned = std.mem.alignForward(u64, stored, suballoc_align);
+                if (slab_cur > 0 and (slab_cur > max_slab or aligned > max_slab - slab_cur)) {
+                    held_total +|= expert_io.pageRoundUp(slab_cur);
+                    slab_cur = 0;
+                }
+                slab_cur +|= aligned;
+            } else if (stored > 0) {
+                held_total +|= expert_io.pageRoundUp(stored);
+            }
+        }
+    }
+    if (!found_any) return null;
+    if (slab_cur > 0) held_total +|= expert_io.pageRoundUp(slab_cur);
+    return held_total +| max_transient_bf16;
 }
 
 /// Does the resident load keep `key`?
@@ -72,7 +138,8 @@ pub fn keeps(key: []const u8, parts: Parts) bool {
         .trunk => true,
         .routed_expert => parts.experts,
         .dspark => parts.dspark,
-        .vision_tower, .vision_bias => parts.vision,
+        .vision_tower => parts.vision_tower,
+        .vision_bias => parts.vision_bias,
         .engram_table, .pad, .dspark_vision_bias => false,
     };
 }
@@ -227,11 +294,27 @@ pub fn dsparkBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u
 const Section = enum { trunk, stages, vision };
 
 /// Computes `(trunk, mtp, vision)` resident bytes purely in memory from `catalog` (zero syscalls).
+/// `.vision_tower` bills into `vision`; `.vision_bias` bills into `trunk` when `want_vision` is true.
 pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool) !model_weights.ResidentSplit {
-    return streamedSplitFromCatalogWithPlan(allocator, catalog, want_stages, want_vision, keep_bf16, null);
+    return streamedSplitFromCatalogWithParts(allocator, catalog, want_stages, want_vision, want_vision, keep_bf16, null);
 }
 
 pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
+    return streamedSplitFromCatalogWithParts(allocator, catalog, want_stages, want_vision, want_vision, keep_bf16, tp_plan);
+}
+
+/// Computes `(trunk, mtp, vision)` resident bytes from `catalog` with independent control over
+/// detachable `want_vision_tower` (`vision.*`, `aligner.*`, `image_*`, billed in `split.vision`)
+/// and permanently resident `want_vision_bias` (`layers.*.ffn.gate.bias_vl`, billed in `split.trunk`).
+pub fn streamedSplitFromCatalogWithParts(
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    want_stages: bool,
+    want_vision_tower: bool,
+    want_vision_bias: bool,
+    keep_bf16: bool,
+    tp_plan: ?slice_plan.SlicePlan,
+) !model_weights.ResidentSplit {
     const floor = model_weights.importFloor(true);
 
     var pooled: std.ArrayList(u8) = .empty;
@@ -254,12 +337,13 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
             const role = roleOf(key);
             const mine: Section = switch (role) {
                 .trunk => .trunk,
+                .vision_bias => if (want_vision_bias) .trunk else continue,
                 .dspark => .stages,
-                .vision_tower, .vision_bias => .vision,
+                .vision_tower => .vision,
                 .routed_expert, .engram_table, .pad, .dspark_vision_bias => continue,
             };
             if (mine == .stages and !want_stages) continue;
-            if (mine == .vision and !want_vision) continue;
+            if (mine == .vision and !want_vision_tower) continue;
             const si_idx: usize = @backingInt(mine);
             var stored: u64 = entry.nbytes;
             if (tp_plan) |pl| if (try pl.sliceFor(key)) |sl| {
@@ -333,23 +417,324 @@ pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const
 }
 
 pub fn streamedSplitWithPlan(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
+    return streamedSplitWithParts(io, allocator, dir_path, want_stages, want_vision, want_vision, keep_bf16, tp_plan);
+}
+
+pub fn streamedSplitWithParts(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    want_stages: bool,
+    want_vision_tower: bool,
+    want_vision_bias: bool,
+    keep_bf16: bool,
+    tp_plan: ?slice_plan.SlicePlan,
+) !model_weights.ResidentSplit {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return streamedSplitFromCatalogWithPlan(allocator, cat, want_stages, want_vision, keep_bf16, tp_plan);
+        return streamedSplitFromCatalogWithParts(allocator, cat, want_stages, want_vision_tower, want_vision_bias, keep_bf16, tp_plan);
     }
     var cat = try CheckpointCatalog.open(allocator, io, dir_path);
     defer cat.deinit();
-    return streamedSplitFromCatalogWithPlan(allocator, &cat, want_stages, want_vision, keep_bf16, tp_plan);
+    return streamedSplitFromCatalogWithParts(allocator, &cat, want_stages, want_vision_tower, want_vision_bias, keep_bf16, tp_plan);
 }
 
 /// `keeps`' bytes as built, over the trunk, only the DSpark stages, or only the vision tower.
 fn sumBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, section: Section, keep_bf16: bool) !u64 {
-    const split = try streamedSplit(io, allocator, dir_path, section == .stages, section == .vision, keep_bf16);
+    const split = try streamedSplitWithParts(io, allocator, dir_path, section == .stages, section == .vision, false, keep_bf16, null);
     return switch (section) {
         .trunk => split.trunk,
         .stages => split.mtp,
         .vision => split.vision,
     };
 }
+
+/// On-demand unpinned `.vision_tower` shard reader for dynamic vision attach:
+/// opens ONLY the 1–2 shards containing `Role.vision_tower` keys with `F_NOCACHE=1`
+/// (avoiding full-checkpoint index/header scans and UBC page-cache bloat) and loads
+/// requested tensors into unpinned `WeightArena` slabs (`allocateRegionsUnpinned`) or
+/// dedicated unpinned regions (`ownedRegionUnpinned`) with zero `mlock(2)` calls.
+pub const VisionTowerShards = struct {
+    pub const Entry = struct {
+        name: []const u8,
+        fd_idx: u32,
+        file_offset: u64,
+        nbytes: u64,
+        wire_dtype: safetensors.WireDtype,
+        dtype: mlx.mlx_dtype,
+        shape: [catalog_mod.MAX_DIMS]u64 = @splat(0),
+        ndim: u8 = 0,
+
+        pub fn shapeCInt(self: *const Entry, out: *[catalog_mod.MAX_DIMS]c_int) []const c_int {
+            for (0..self.ndim) |i| out[i] = @intCast(self.shape[i]);
+            return out[0..self.ndim];
+        }
+
+        pub fn isRequantized(self: *const Entry) bool {
+            if (self.ndim != 2) return false;
+            const dims = [2]u64{ self.shape[0], self.shape[1] };
+            return cfg_mod.visionQuantizesAtLoad(self.name, self.wire_dtype == .bf16, &dims);
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    fds: std.ArrayList(std.c.fd_t) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    by_name: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn open(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !VisionTowerShards {
+        var self: VisionTowerShards = .{
+            .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
+        };
+        errdefer self.deinit();
+
+        if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+            try self.populateFromCatalog(cat);
+        } else {
+            const opened_indexed = try self.tryPopulateFromIndex(io, dir_path);
+            if (!opened_indexed) {
+                var cat = try CheckpointCatalog.open(allocator, io, dir_path);
+                defer cat.deinit();
+                try self.populateFromCatalog(&cat);
+            }
+        }
+        if (self.by_name.get("vision.patch_embed.proj.weight") == null) return error.MissingVisionWeights;
+        return self;
+    }
+
+    pub fn deinit(self: *VisionTowerShards) void {
+        for (self.fds.items) |fd| _ = std.c.close(fd);
+        self.fds.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
+        self.by_name.deinit(self.allocator);
+        self.arena.deinit();
+    }
+
+    pub fn get(self: *const VisionTowerShards, name: []const u8) ?*const Entry {
+        const idx = self.by_name.get(name) orelse return null;
+        return &self.entries.items[idx];
+    }
+
+    fn populateFromCatalog(self: *VisionTowerShards, catalog: *const CheckpointCatalog) !void {
+        const aa = self.arena.allocator();
+        for (catalog.shards, 0..) |shard, si| {
+            if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+                continue;
+            var fd_idx: ?u32 = null;
+            for (catalog.shardTensors(@intCast(si))) |*entry| {
+                if (catalog.get(entry.name) != entry) continue;
+                if (roleOf(entry.name) != .vision_tower) continue;
+                if (fd_idx == null) {
+                    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
+                    defer self.allocator.free(path);
+                    const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+                    errdefer _ = std.c.close(fd);
+                    const idx: u32 = @intCast(self.fds.items.len);
+                    try self.fds.append(self.allocator, fd);
+                    fd_idx = idx;
+                }
+                const dup_name = try aa.dupe(u8, entry.name);
+                const eidx: u32 = @intCast(self.entries.items.len);
+                try self.entries.append(self.allocator, .{
+                    .name = dup_name,
+                    .fd_idx = fd_idx.?,
+                    .file_offset = entry.file_offset,
+                    .nbytes = entry.nbytes,
+                    .wire_dtype = entry.wire_dtype,
+                    .dtype = entry.dtype,
+                    .shape = entry.shape,
+                    .ndim = entry.ndim,
+                });
+                try self.by_name.put(self.allocator, dup_name, eidx);
+            }
+        }
+    }
+
+    fn tryPopulateFromIndex(self: *VisionTowerShards, io: std.Io, dir_path: []const u8) !bool {
+        var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return false;
+        defer dir.close(io);
+        const raw = dir.readFileAlloc(io, "model.safetensors.index.json", self.allocator, .limited(catalog_mod.MAX_INDEX_BYTES)) catch return false;
+        defer self.allocator.free(raw);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const wm_val = parsed.value.object.get("weight_map") orelse return false;
+        if (wm_val != .object) return false;
+
+        // Collect ONLY distinct shard filenames referenced by `Role.vision_tower` keys.
+        const aa = self.arena.allocator();
+        var shard_names: std.StringArrayHashMapUnmanaged(void) = .empty;
+        defer shard_names.deinit(self.allocator);
+        var vision_shard_of: std.StringHashMapUnmanaged([]const u8) = .empty;
+        defer vision_shard_of.deinit(self.allocator);
+
+        var it = wm_val.object.iterator();
+        while (it.next()) |kv| {
+            const key = kv.key_ptr.*;
+            if (roleOf(key) != .vision_tower) continue;
+            if (kv.value_ptr.* != .string) continue;
+            const shard = kv.value_ptr.string;
+            if (shard.len == 0 or std.mem.indexOf(u8, shard, "..") != null or shard[0] == '/') return error.InvalidShardName;
+            try shard_names.put(self.allocator, shard, {});
+            try vision_shard_of.put(self.allocator, key, shard);
+        }
+        if (shard_names.count() == 0) return true;
+
+        var parse_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer parse_arena.deinit();
+        for (shard_names.keys()) |shard| {
+            const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ dir_path, shard }, 0);
+            defer self.allocator.free(path);
+            const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+            errdefer _ = std.c.close(fd);
+            const fd_idx: u32 = @intCast(self.fds.items.len);
+            try self.fds.append(self.allocator, fd);
+
+            _ = parse_arena.reset(.retain_capacity);
+            const hdr = try safetensors.readHeaderFd(parse_arena.allocator(), fd);
+            for (hdr.entries) |he| {
+                const want_shard = vision_shard_of.get(he.key) orelse continue;
+                if (!std.mem.eql(u8, want_shard, shard)) continue;
+                if (he.shape.len > catalog_mod.MAX_DIMS) return error.InvalidSafetensorsTensor;
+                const file_off = std.math.add(u64, hdr.data_start, he.offset) catch return error.InvalidSafetensorsTensor;
+                var shape: [catalog_mod.MAX_DIMS]u64 = @splat(0);
+                for (he.shape, 0..) |d, di| shape[di] = @intCast(d);
+                const dup_name = try aa.dupe(u8, he.key);
+                const eidx: u32 = @intCast(self.entries.items.len);
+                try self.entries.append(self.allocator, .{
+                    .name = dup_name,
+                    .fd_idx = fd_idx,
+                    .file_offset = file_off,
+                    .nbytes = he.nbytes,
+                    .wire_dtype = he.wire_dtype,
+                    .dtype = he.dtype,
+                    .shape = shape,
+                    .ndim = @intCast(he.shape.len),
+                });
+                try self.by_name.put(self.allocator, dup_name, eidx);
+            }
+        }
+        return true;
+    }
+
+    /// Loads `selected` entries into unpinned `WeightArena` slabs (`pack_in_arena == true`, zero `mlock(2)`)
+    /// or dedicated unpinned regions (`pack_in_arena == false`, for transient BF16 matrices freed immediately
+    /// after requantization).
+    pub fn loadEntriesUnpinned(self: *const VisionTowerShards, selected: []const *const Entry, pack_in_arena: bool) !model_weights.Weights {
+        var weights = model_weights.Weights.init(self.allocator);
+        errdefer weights.deinit();
+        if (selected.len == 0) return weights;
+
+        const Pending = struct {
+            entry: *const Entry,
+            slot: ?model_weights.WeightArena.Slot = null,
+            region: ?*model_weights.MappedRegion = null,
+            host: ?[]u8 = null,
+        };
+        var pending = try self.allocator.alloc(Pending, selected.len);
+        defer {
+            for (pending) |*p| {
+                if (p.region) |r| model_weights.destroyRegion(r);
+                if (p.host) |h| self.allocator.free(h);
+            }
+            self.allocator.free(pending);
+        }
+        for (selected, 0..) |e, i| pending[i] = .{ .entry = e };
+
+        // Sort strictly sequentially per shard FD.
+        std.mem.sortUnstable(Pending, pending, {}, struct {
+            fn lt(_: void, a: Pending, b: Pending) bool {
+                if (a.entry.fd_idx != b.entry.fd_idx) return a.entry.fd_idx < b.entry.fd_idx;
+                if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
+                return std.mem.lessThan(u8, a.entry.name, b.entry.name);
+            }
+        }.lt);
+
+        const own = mlx.engine.ownWeights();
+        const floor = model_weights.importFloor(own);
+        var arena = model_weights.WeightArena.init(self.allocator);
+        defer arena.deinit();
+
+        for (pending) |*p| {
+            const nbytes: usize = @intCast(p.entry.nbytes);
+            if (nbytes == 0 or nbytes < floor) {
+                p.host = try self.allocator.alloc(u8, @max(nbytes, 1));
+            } else if (own and pack_in_arena and model_weights.WeightArena.packsSize(nbytes)) {
+                p.slot = try arena.reserve(nbytes);
+            } else {
+                p.region = try model_weights.ownedRegionUnpinned(nbytes);
+            }
+        }
+        try arena.allocateRegionsUnpinned();
+
+        var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+        defer reads.deinit(self.allocator);
+        try reads.ensureTotalCapacity(self.allocator, pending.len);
+        for (pending) |*p| {
+            const nbytes: usize = @intCast(p.entry.nbytes);
+            if (nbytes == 0) continue;
+            const dst: []u8 = if (p.slot) |slot|
+                arena.sliceBytes(slot, nbytes)
+            else if (p.region) |region|
+                region.ptr[0..nbytes]
+            else
+                p.host.?[0..nbytes];
+            try reads.append(self.allocator, .{
+                .fd = self.fds.items[p.entry.fd_idx],
+                .offset = p.entry.file_offset,
+                .dst = dst,
+            });
+        }
+
+        var io_pool = expert_io.IoPool.init(self.allocator, expert_io.IoPool.default_workers);
+        defer io_pool.deinit();
+        try io_pool.readBatch(reads.items);
+
+        try arena.commitToEngine();
+
+        for (pending) |*p| {
+            const nbytes: usize = @intCast(p.entry.nbytes);
+            var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+            const shape = p.entry.shapeCInt(&shape_buf);
+            const read = if (p.slot) |slot|
+                try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
+            else if (p.region) |region| blk: {
+                p.region = null;
+                break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
+            } else blk: {
+                const host = p.host.?;
+                break :blk try model_weights.wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
+            };
+            const value = read.array;
+            var value_owned = true;
+            defer if (value_owned) {
+                _ = mlx.mlx_array_free(value);
+            };
+            const owned_key = try self.allocator.dupe(u8, p.entry.name);
+            var key_owned = true;
+            defer if (key_owned) self.allocator.free(owned_key);
+            const gop = try weights.map.getOrPut(owned_key);
+            if (gop.found_existing) return error.DuplicateTensor;
+            gop.value_ptr.* = value;
+            value_owned = false;
+            key_owned = false;
+        }
+        return weights;
+    }
+
+    /// Loads all `.vision_tower` entries when `keep_bf16 == true`, or only non-requantized entries
+    /// (patch_embed, norms, biases, delimiters) when `keep_bf16 == false`, into unpinned slabs.
+    pub fn loadBaseUnpinned(self: *const VisionTowerShards, keep_bf16: bool) !model_weights.Weights {
+        var selected: std.ArrayList(*const Entry) = .empty;
+        defer selected.deinit(self.allocator);
+        for (self.entries.items) |*e| {
+            if (keep_bf16 or !e.isRequantized()) try selected.append(self.allocator, e);
+        }
+        return self.loadEntriesUnpinned(selected.items, true);
+    }
+};
 
 /// The `[out, in]` of a catalog tensor entry the tower requantizes at load (`dsv41_vision.quantizesAtLoad`), else null.
 fn requantizedShapeEntry(entry: *const catalog_mod.TensorEntry) ?[2]u64 {
@@ -450,10 +835,14 @@ test "dsv41 source: the resident filter keeps the trunk and drops experts, Engra
         "aligner.w1.weight",                "image_start",                       "layers.3.ffn.gate.bias_vl",
     };
     for (drop_keys) |k| try testing.expect(!keeps(k, .{}));
-    for ([_][]const u8{ "vision.blocks.0.attn.wo.weight", "aligner.w1.weight", "image_start", "image_newline", "layers.3.ffn.gate.bias_vl" }) |k| {
-        try testing.expect(isVisionKey(k) and keeps(k, .{ .vision = true }));
-        try testing.expect(!keeps(k, .{ .dspark = true, .experts = true }));
+    for ([_][]const u8{ "vision.blocks.0.attn.wo.weight", "aligner.w1.weight", "image_start", "image_newline" }) |k| {
+        try testing.expect(isVisionKey(k) and isVisionTowerKey(k) and !isVisionBiasKey(k));
+        try testing.expect(keeps(k, .{ .vision_tower = true }));
+        try testing.expect(!keeps(k, .{ .vision_bias = true, .dspark = true, .experts = true }));
     }
+    try testing.expect(isVisionKey("layers.3.ffn.gate.bias_vl") and isVisionBiasKey("layers.3.ffn.gate.bias_vl") and !isVisionTowerKey("layers.3.ffn.gate.bias_vl"));
+    try testing.expect(keeps("layers.3.ffn.gate.bias_vl", .{ .vision_bias = true }));
+    try testing.expect(!keeps("layers.3.ffn.gate.bias_vl", .{ .vision_tower = true, .dspark = true, .experts = true }));
     try testing.expect(!isVisionKey("layers.3.ffn.gate.bias") and !isVisionKey("embed.weight") and !isVisionKey("mtp.0.ffn.gate.bias_vl"));
     try testing.expect(keeps("layers.3.ffn.experts.0.w1.weight", .{ .experts = true }));
     try testing.expect(!keeps("layers.1.engram.embed.weight", .{ .experts = true }));
@@ -517,17 +906,20 @@ test "dsv41 source: the tower bytes are the vision section, the trunk bytes excl
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try testing.expectEqual(expert_io.pageRoundUp(40) + expert_io.pageRoundUp(300) + expert_io.pageRoundUp(500) + expert_io.pageRoundUp(20), try visionBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(expert_io.pageRoundUp(300) + expert_io.pageRoundUp(500) + expert_io.pageRoundUp(20), try visionBytes(testing.io, testing.allocator, root, false));
     try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{ 1000, 40 }), try residentBytes(testing.io, testing.allocator, root));
     try testing.expectEqual(expert_io.pageRoundUp(7000), try dsparkBytes(testing.io, testing.allocator, root));
     try testing.expectEqual(Role.vision_tower, roleOf("image_start"));
     try testing.expectEqual(Role.vision_bias, roleOf("layers.3.ffn.gate.bias_vl"));
-    var all = try loadResident(testing.io, testing.allocator, root, .{ .vision = true });
+    var all = try loadResident(testing.io, testing.allocator, root, .{ .vision_tower = true, .vision_bias = true });
     defer all.deinit();
-    try testing.expect(all.get("layers.3.ffn.gate.bias_vl") != null and all.get("mtp.0.ffn.gate.bias_vl") == null and all.get("mtp.0.attn.wq_a.weight") == null);
+    try testing.expect(all.get("layers.3.ffn.gate.bias_vl") != null and all.get("vision.blocks.0.attn.wo.weight") != null and all.get("mtp.0.ffn.gate.bias_vl") == null and all.get("mtp.0.attn.wq_a.weight") == null);
+    var bias_only = try loadResident(testing.io, testing.allocator, root, .{ .vision_bias = true });
+    defer bias_only.deinit();
+    try testing.expect(bias_only.get("layers.3.ffn.gate.bias_vl") != null and bias_only.get("vision.blocks.0.attn.wo.weight") == null and bias_only.get("aligner.w1.weight") == null);
     var text = try loadResident(testing.io, testing.allocator, root, .{});
     defer text.deinit();
-    try testing.expect(text.get("vision.blocks.0.attn.wo.weight") == null and text.get("layers.3.ffn.gate.bias") != null);
+    try testing.expect(text.get("vision.blocks.0.attn.wo.weight") == null and text.get("layers.3.ffn.gate.bias_vl") == null and text.get("layers.3.ffn.gate.bias") != null);
 }
 
 test "dsv41 source: the tower's bill counts the matrices the load requantizes as their affine 8-bit codes" {
@@ -646,10 +1038,10 @@ test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    for ([_]Parts{ .{}, .{ .dspark = true }, .{ .experts = true }, .{ .vision = true } }) |p| try testing.expect(!keeps("__pad__.model-00001-of-00002.0", p));
+    for ([_]Parts{ .{}, .{ .dspark = true }, .{ .experts = true }, .{ .vision_tower = true }, .{ .vision_bias = true } }) |p| try testing.expect(!keeps("__pad__.model-00001-of-00002.0", p));
     try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{1000}), try residentBytes(testing.io, testing.allocator, root));
     try testing.expectEqual(expert_io.pageRoundUp(7000), try dsparkBytes(testing.io, testing.allocator, root));
-    var all = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
+    var all = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision_tower = true, .vision_bias = true });
     defer all.deinit();
     try testing.expectEqual(@as(usize, 2), all.count());
 }
@@ -683,7 +1075,7 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
 
     const owned0 = model.shared().owned_bytes.load(.monotonic);
     const regions0 = model_weights.ownedRegionCount();
-    var w = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
+    var w = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision_tower = true, .vision_bias = true });
     defer {
         w.deinit();
         mlx.engine.close();

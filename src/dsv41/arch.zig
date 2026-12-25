@@ -98,6 +98,7 @@ pub const config_facts: arch_config.Facts = .{
     .state_beside_kv = true,
     .no_mtp_head = true,
     .vision_on_streamed = true,
+    .tp_vision_rank0_only = true,
     .own_kv_state = true,
     .scores_picked_keys = true,
     .fills_slabs_in_place = true,
@@ -233,14 +234,18 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
 
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     const source = @import("dsv41_source.zig");
-    return try source.streamedSplitWithPlan(
+    const tp_plan = try config.tpSlicePlan();
+    const is_tp_follower = if (tp_plan) |pl| pl.rank > 0 else false;
+    const want_bias = config.has_vision and (config.visionEnabled() or (config.overrides.vision orelse true));
+    return try source.streamedSplitWithParts(
         io,
         allocator,
         model_dir,
         config_file.ofPtr(config).?.dspark.block > 0,
-        config.has_vision,
+        config.has_vision and !is_tp_follower,
+        want_bias,
         @import("../vision_common_types.zig").shared().vision_bf16,
-        try config.tpSlicePlan(),
+        tp_plan,
     );
 }
 
@@ -443,15 +448,16 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const reach: usize = bills_ledger.recordReach(&xfm.config);
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
+    const is_tp_follower = if (xfm.config.tpSlicePlan() catch null) |pl| pl.rank > 0 else false;
     const loaded_dsv41_tower: ?*const dsv41_vision.Dsv41Vision = if (loaded_tower) |t|
-        t.asConst(.dsv41, dsv41_vision.Dsv41Vision)
+        if (t.asConst(.dsv41, media.Tower)) |mt| &mt.inner else null
     else
         null;
-    const vision_tower_ready = m.cfg.vision != null and xfm.config.keeps_tower and
+    const vision_tower_ready = m.cfg.vision != null and xfm.config.visionEnabled() and !is_tp_follower and
         if (loaded_tower != null)
             loaded_dsv41_tower != null
         else
-            (ds.loader_weights != null and ds.loader_weights.?.get("vision.patch_embed.proj.weight") != null);
+            (xfm.config.vision_dynamic or (ds.loader_weights != null and ds.loader_weights.?.get("vision.patch_embed.proj.weight") != null));
     const vision_quantized = if (!vision_tower_ready)
         false
     else if (loaded_dsv41_tower) |t|
@@ -479,11 +485,15 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         xfm.allocator.destroy(p);
     }
     try dsv41_sample_plan.record(m, p, masks);
-    if (m.cfg.vision != null and xfm.config.keeps_tower) {
+    if (vision_tower_ready) {
         if (loaded_tower) |t| {
-            if (t.as(.dsv41, dsv41_vision.Dsv41Vision)) |vt| {
-                try dsv41_plan.recordEncode(p, .{ .tower = vt, .max_patches = max_patches });
+            if (t.as(.dsv41, media.Tower)) |mt| {
+                try dsv41_plan.recordEncode(p, .{ .tower = &mt.inner, .max_patches = max_patches });
             }
+        } else if (xfm.config.vision_dynamic) {
+            var dry = try dsv41_vision.Dsv41Vision.initDryForPlan(xfm.allocator, xfm.config);
+            defer dry.deinit();
+            try dsv41_plan.recordEncode(p, .{ .tower = &dry, .max_patches = max_patches });
         } else if (ds.loader_weights) |w| if (w.get("vision.patch_embed.proj.weight") != null) {
             var tower = try dsv41_vision.Dsv41Vision.initForPlan(xfm.allocator, xfm.config, w);
             defer tower.deinit();
@@ -591,7 +601,7 @@ pub const memory_bill = struct {
     pub fn catalogResidentSplit(
         allocator: std.mem.Allocator,
         catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
-        _: *const Config,
+        config: *const Config,
         _: bool,
         want_vision: bool,
         mtp_on: bool,
@@ -599,12 +609,16 @@ pub const memory_bill = struct {
     ) !?@import("../model_weights.zig").ResidentSplit {
         const dsv41_source = @import("dsv41_source.zig");
         const want_stages = mtp_on and dsv41_source.shipsDsparkFromCatalog(catalog);
-        return try dsv41_source.streamedSplitFromCatalog(
+        const tp_plan = try config.tpSlicePlan();
+        const is_tp_follower = if (tp_plan) |pl| pl.rank > 0 else false;
+        return try dsv41_source.streamedSplitFromCatalogWithParts(
             allocator,
             catalog,
             want_stages,
-            want_vision,
+            want_vision and !is_tp_follower,
+            want_vision or config.visionEnabled(),
             @import("../vision_common_types.zig").shared().vision_bf16,
+            tp_plan,
         );
     }
 };
