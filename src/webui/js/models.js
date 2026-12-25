@@ -46,7 +46,7 @@
       id: "runtime",
       legacyGroup: null,
       title: "Capabilities & Engine",
-      quick: ["vision"],
+      quick: ["vision", "vision_dynamic"],
       tuning: [],
     },
   ];
@@ -188,9 +188,66 @@
     };
   }
 
+  function resolveDynamicVision(m, draftTexts = {}) {
+    if (!m) return { active: false, attachBytes: 0, towerBytes: 0, hasVideo: false };
+    const visionDisabled = Boolean(m.limits?.vision?.disabled);
+    const dynDisabled = Boolean(m.limits?.vision_dynamic?.disabled);
+    const hasVideo = Array.isArray(m.input_modalities) && m.input_modalities.includes("video");
+    const attachBytes = Math.max(
+      0,
+      Number(m.vision?.attach_bytes) || Number(m.limits?.vision_dynamic?.attach_bytes) || Number(m.streaming_plan?.vision_attach_bytes) || 0,
+    );
+    const towerBytes = Math.max(
+      0,
+      Number(m.vision?.tower_bytes) || Number(m.streaming_plan?.vision_tower_bytes) || 0,
+    );
+    if (visionDisabled || dynDisabled) {
+      return { active: false, attachBytes, towerBytes, hasVideo };
+    }
+    const visionDefault = m.defaults?.vision !== undefined
+      ? Boolean(m.defaults.vision)
+      : (m.vision ? m.vision.mode !== "off" : true);
+    const dynDefault = m.defaults?.vision_dynamic !== undefined
+      ? Boolean(m.defaults.vision_dynamic)
+      : Boolean(m.vision?.mode === "dynamic" || m.vision?.dynamic);
+    const visionSetting = m.settings?.vision;
+    const dynSetting = m.settings?.vision_dynamic;
+    const visionLockedOff = Boolean(visionSetting?.locked && isOffFlag(visionSetting.flag));
+    const dynLockedOn = Boolean(dynSetting?.locked && !isOffFlag(dynSetting.flag));
+    const visionOn = visionLockedOff
+      ? false
+      : dynLockedOn
+        ? true
+        : effectiveBool(m, "vision", draftTexts, visionDefault);
+    const dynOn = visionOn && effectiveBool(m, "vision_dynamic", draftTexts, dynDefault);
+    return { active: Boolean(dynOn), attachBytes, towerBytes, hasVideo };
+  }
+
   function computeBudgetSplitSummary(m, draftTexts = {}, gpuLimitBytes = 0) {
     const { memGb, effWtGb, effWtSource } = resolveEffectiveBudgets(m, draftTexts);
     const gpuLimit = Math.max(0, Number(gpuLimitBytes) || 0);
+    const dynVision = resolveDynamicVision(m, draftTexts);
+    const mediaWord = dynVision.hasVideo ? "image/video" : "image";
+    const visionSeg = dynVision.active
+      ? {
+          key: "vision",
+          label: "Vision tower (dynamic)",
+          valueText: dynVision.attachBytes > 0
+            ? `0 B at rest (${formatBytesCompact(dynVision.attachBytes)} on ${mediaWord})`
+            : "0 B at rest",
+          bytes: 0,
+          tone: "free",
+        }
+      : null;
+    const visionNote = dynVision.active
+      ? (dynVision.attachBytes > 0
+          ? `Dynamic vision: 0 B resident (${formatBytesCompact(dynVision.attachBytes)} transient on ${mediaWord}).`
+          : `Dynamic vision: 0 B resident (attaches on ${mediaWord}).`)
+      : "";
+    const withVisionNote = (base) => {
+      if (!visionNote) return base;
+      return base ? `${base} ${visionNote}` : visionNote;
+    };
     const livePlan = m?.state === "ready" && m?.streaming_plan && typeof m.streaming_plan === "object" ? m.streaming_plan : null;
     const loadedM = m?.loaded_with?.memory_budget_gb != null ? Number(m.loaded_with.memory_budget_gb) : null;
     const loadedW = m?.loaded_with?.weight_budget_gb != null
@@ -236,7 +293,10 @@
       const weightsCacheBytes = Math.max(0, Number(livePlan.weights_cache_bytes) || 0);
       const hasExpertCache = !livePlan.resident && (Number(livePlan.expert_cache_bytes) || 0) > 0;
       const expertCacheBytes = hasExpertCache ? Math.max(0, Number(livePlan.expert_cache_bytes) || 0) : 0;
-      const residentBytes = hasExpertCache ? Math.max(0, weightsCacheBytes - expertCacheBytes) : weightsCacheBytes;
+      let residentBytes = hasExpertCache ? Math.max(0, weightsCacheBytes - expertCacheBytes) : weightsCacheBytes;
+      if (dynVision.active && m?.vision?.mode === "resident" && dynVision.towerBytes > 0) {
+        residentBytes = Math.max(0, residentBytes - dynVision.towerBytes);
+      }
       const servingBytes = Math.max(0, Number(livePlan.serving_bytes) || 0);
       const totalBudgetBytes = Math.max(0, Number(livePlan.total_budget_bytes) || 0);
       const usedBytes = residentBytes + expertCacheBytes + servingBytes;
@@ -290,17 +350,19 @@
           tone: "free",
         });
       }
+      if (visionSeg) rawSegments.push(visionSeg);
 
       const belowGpuLimit = totalBudgetBytes > 0 && gpuLimit > 0 && totalBudgetBytes < gpuLimit * 0.995;
       const totalStr = formatBytesCompact(totalBudgetBytes || usedBytes);
       const scaleLabel = belowGpuLimit
         ? `${totalStr} budget of ${formatBytesCompact(gpuLimit)} GPU limit`
         : `${totalStr} budget`;
-      const note = belowGpuLimit
+      const baseNote = belowGpuLimit
         ? `${totalStr} budget of ${formatBytesCompact(gpuLimit)} GPU limit`
         : totalBudgetBytes > 0
           ? `Loaded under ${totalStr} budget`
           : "";
+      const note = withVisionNote(baseNote);
       const ariaParts = rawSegments.map((s) => `${s.label} ${s.valueText}`);
       return {
         hidden: false,
@@ -331,16 +393,18 @@
       const exceedsGpu = gpuLimit > 0 && memBytes > gpuLimit;
       const overflowBytes = exceedsGpu ? memBytes - gpuLimit : 0;
       const belowGpuLimit = gpuLimit > 0 && memBytes < gpuLimit * 0.995;
-      const note = exceedsGpu
+      const baseNote = exceedsGpu
         ? `Exceeds GPU limit (${formatBytesCompact(gpuLimit)}). Lower Memory budget or raise the GPU wired limit.`
         : servingBytes === 0
           ? "Weight budget equals Memory budget (0 GiB reserved for KV & prefill chunks)."
           : belowGpuLimit
             ? `${memShort} GiB budget of ${formatBytesCompact(gpuLimit)} GPU limit.`
             : "";
+      const note = withVisionNote(baseNote);
       const rawSegments = [
         { key: "weights", label: "Weights + expert cache", valueText: `≤ ${wtShort} GiB`, bytes: wtBytes, tone: "weights" },
         { key: "serving", label: "Reserved for KV & prefill chunks", valueText: servingBytes > 0 ? `≥ ${headShort} GiB` : "0 GiB", bytes: servingBytes, tone: "serving" },
+        ...(visionSeg ? [visionSeg] : []),
       ];
       return {
         hidden: false,
@@ -381,10 +445,11 @@
           tone: "free",
         });
       }
+      if (visionSeg) rawSegments.push(visionSeg);
       const tip = "Set Weight budget below Memory budget to reserve dedicated KV & prefill chunk room.";
-      const note = exceedsGpu
+      const note = withVisionNote(exceedsGpu
         ? `Exceeds GPU limit (${formatBytesCompact(gpuLimit)}). ${tip}`
-        : tip;
+        : tip);
       return {
         hidden: false,
         tone: "plan",
@@ -425,18 +490,19 @@
               tone: "serving",
             },
           ];
+      if (visionSeg) rawSegments.push(visionSeg);
       const detail = livePlan
         ? "Planned · Applies on reload"
         : effWtSource === "ssd_budget_gb"
           ? "Legacy alias · Applies on next load"
           : "Planned · Applies on next load";
-      const note = exceedsGpu
+      const note = withVisionNote(exceedsGpu
         ? `Exceeds GPU limit (${formatBytesCompact(gpuLimit)}). Lower Weight budget below the GPU limit.`
         : effWtSource === "ssd_budget_gb"
           ? "Using legacy ssd_budget_gb alias. Set Memory budget to cap total RAM."
           : hasGpu
             ? `KV & prefill chunks grow beside weights up to ${formatBytesCompact(gpuLimit)} GPU limit.`
-            : "KV & prefill chunks sit beside weights up to the GPU limit.";
+            : "KV & prefill chunks sit beside weights up to the GPU limit.");
       return {
         hidden: false,
         tone: "plan",
@@ -469,6 +535,7 @@
             rawSegments: [
               { key: "weights", label: "GPU RAM limit", valueText: formatBytesCompact(gpuLimit), bytes: gpuLimit, tone: "weights" },
               { key: "free", label: "Streams from SSD", valueText: `+${formatBytesCompact(spillBytes)}`, bytes: spillBytes, tone: "free" },
+              ...(visionSeg ? [visionSeg] : []),
             ],
           });
         } else {
@@ -481,6 +548,7 @@
             rawSegments: [
               { key: "weights", label: "Pack on disk", valueText: formatBytesCompact(packBytes), bytes: packBytes, tone: "weights" },
               { key: "free", label: "Headroom to GPU limit", valueText: formatBytesCompact(headroom), bytes: headroom, tone: "free" },
+              ...(visionSeg ? [visionSeg] : []),
             ],
           });
         }
@@ -491,7 +559,7 @@
         invalidWeightAboveMemory: false,
         headline: m?.streaming_required ? "Auto streaming budget" : "Optional SSD streaming budgets",
         detail: livePlan ? "Auto · Applies on reload" : (m?.streaming_required ? "Auto · Streams from SSD" : "Auto · Optional streaming"),
-        note: "Memory budget caps total RAM; Weight budget caps weights + expert cache so the gap stays free for KV & prefill chunks.",
+        note: withVisionNote("Memory budget caps total RAM; Weight budget caps weights + expert cache so the gap stays free for KV & prefill chunks."),
         bar,
       };
     }
@@ -554,6 +622,10 @@
         );
       } else if (LOOP_KEY_SET.has(name)) {
         visible = Boolean(loopControlsVisible);
+      } else if (name === "vision_dynamic") {
+        visible = Boolean(
+          s?.file != null || s?.flag != null || s?.invalid != null || keySet.has(name) || limits?.[name]?.disabled
+        );
       } else {
         visible = Boolean(
           s?.file != null || s?.flag != null || s?.invalid != null || keySet.has(name) || (advMode && limits?.[name]?.disabled)
@@ -845,8 +917,16 @@
     if (domainId === "runtime") {
       const parts = [];
       if (ctx.specMap.has("vision")) {
-        const on = effectiveBool(m, "vision", draft, m.defaults?.vision !== false);
-        parts.push(`Vision: ${on ? "On" : "Off"}`);
+        const visionDefault = m.defaults?.vision !== undefined ? Boolean(m.defaults.vision) : true;
+        const visionLockedOff = Boolean(m.settings?.vision?.locked && isOffFlag(m.settings.vision.flag));
+        const dynLockedOn = Boolean(m.settings?.vision_dynamic?.locked && !isOffFlag(m.settings.vision_dynamic.flag));
+        const on = visionLockedOff ? false : dynLockedOn ? true : effectiveBool(m, "vision", draft, visionDefault);
+        if (on && ctx.specMap.has("vision_dynamic")) {
+          const dyn = resolveDynamicVision(m, draft);
+          parts.push(dyn.active ? "Vision: Dynamic" : "Vision: On");
+        } else {
+          parts.push(`Vision: ${on ? "On" : "Off"}`);
+        }
       }
       return parts.join(" · ") || "Capabilities";
     }
@@ -1068,6 +1148,7 @@
     isCrossLockedSsdFlag,
     isCrossLockedWeightFlag,
     computeBudgetSplitSummary,
+    resolveDynamicVision,
     formatGiBShort,
     effectiveBool,
     formatCacheCapSummary,

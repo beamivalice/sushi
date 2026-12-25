@@ -426,6 +426,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Can help long, multi-step tasks, but fills the context faster. The default follows the model's own chat format.", ""],
     vision: ["Vision (image input)", "Loads the part of the model that reads images. Off saves its memory.", "--vision",
       "Turn it off if you only chat in text and want the memory back.", ""],
+    vision_dynamic: ["Dynamic vision tower", "Loads the vision tower from SSD only when a request includes an image, then frees it when done. Saves its RAM at rest.", "--vision-dynamic",
+      "Keeps the vision encoder out of unified memory until an uncached image arrives, freeing its RAM for KV context or expert cache at rest. Cached repeat images take 0 ms. Takes effect the next time the model loads.", "on-demand vision tower"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
     temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",
@@ -533,7 +535,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script", kv_offload: "--kv-offload" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
-  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
+  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "vision_dynamic" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
     if (spec.type !== "choice") return PCT_KEYS[spec.name] ? adminFileText(flag, spec.name) : String(flag);
@@ -690,7 +692,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       if (mine < (A.propsApplied.get(id) ?? 0)) return;
       if (!body || typeof body !== "object" || info(id)?.state !== "ready") return;
       A.propsApplied.set(id, mine);
-      const sig = JSON.stringify(body.settings?.loop ?? null);
+      const sig = JSON.stringify([body.settings?.loop ?? null, body.settings?.vision ?? null]);
       A.props.set(id, body);
       if (sig !== A.propsSig.get(id)) {
         A.propsSig.set(id, sig);
@@ -734,6 +736,25 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const lim = m.limits?.[key];
     if (lim?.disabled) return lim.why || "Not available for this model.";
     if (lim?.unset?.some((k) => isSet(m, k))) return lim.why || "Not used with the settings above.";
+    if (key === "vision_dynamic") {
+      if (m.limits?.vision?.disabled) return m.limits.vision.why || "This model has no vision tower.";
+      const P = per(m.id);
+      const vSet = m.settings?.vision;
+      const visionDefault = m.defaults?.vision !== undefined ? Boolean(m.defaults.vision) : true;
+      const visionOn = SM.effectiveBool(m, "vision", P.texts, visionDefault);
+      if (!visionOn) {
+        if (vSet?.locked && isOff(vSet.flag)) {
+          return "Vision is turned off by --no-vision at launch. Start sushi without --no-vision to use dynamic vision.";
+        }
+        if ("vision" in P.texts && P.texts.vision === "false") {
+          return "Turn Vision on above to use dynamic vision.";
+        }
+        if (vSet?.file === false && !("vision" in P.texts)) {
+          return "Vision is off in saved settings. Turn Vision on above to use dynamic vision.";
+        }
+        return "Vision defaults to off for this model. Turn Vision on above to use dynamic vision.";
+      }
+    }
     return "";
   };
   // The unsaved values worth sending: valid, for a key that is not locked or switched off
@@ -1081,25 +1102,53 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     }, h("div", { class: "lab ui-field-lab" }, forId ? h("label", { for: forId, ...name }) : h("span", name), badgeEl), help, ctl);
     return { row, badge: badgeEl, help, ctl, hint, bad };
   }
-  // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
-  const CHECKBOX_KEYS = [];
+  // Keys whose bool control is a checkbox rather than the Default/On/Off segments.
+  // Maps key -> { inlineLabel, defaultOn }.
+  const CHECKBOX_KEYS = {
+    vision_dynamic: { inlineLabel: "Load vision tower on demand", defaultOn: false },
+  };
   // Keys whose choice control is a horizontal segmented button bar rather than a dropdown.
   const SEGMENTED_KEYS = ["expert_cache_bias"];
-  // The page that takes a report of a breaking bug.
-  const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
   const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1", temperature: "0.05", top_p: "0.05" };
-  // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
-  // value when it has one); `allow` limits a select to the choices this model supports.
+  // A control for one key: a checkbox, segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the
+  // launch flag's value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
     const key = spec.name, label = KEY[key][0];
-    if (spec.type === "bool" && CHECKBOX_KEYS.includes(key)) {
-      // Ticked is the default: a tick saves nothing, or keeps an explicit true; unticked saves false.
-      let cur = "", base = "";
-      const box = h("input", { type: "checkbox", id: `set-${key}`, "aria-label": label, onchange: () => { cur = box.checked ? (base === "true" ? "true" : "") : "false"; onChange(); } });
-      return { node: h("div", { class: "chk" }, box), get: () => cur, set: (v) => { cur = v; base = v; box.checked = v !== "false"; }, focused: () => document.activeElement === box,
+    if (spec.type === "bool" && Object.prototype.hasOwnProperty.call(CHECKBOX_KEYS, key)) {
+      const cfg = CHECKBOX_KEYS[key];
+      let cur = "", saved = "", defOn = Boolean(cfg.defaultOn), locked = false, lockFlag;
+      const checkedOf = (v) => (v === "true" ? true : v === "false" ? false : defOn);
+      const paint = () => { box.checked = locked && lockFlag !== undefined ? !isOff(lockFlag) : checkedOf(cur); };
+      const box = h("input", {
+        type: "checkbox",
+        id: `set-${key}`,
+        onchange: () => {
+          const want = box.checked;
+          cur = want === defOn ? (saved === String(want) ? saved : "") : String(want);
+          onChange();
+        },
+      });
+      const inlineLabel = h("label", { for: `set-${key}`, text: cfg.inlineLabel });
+      const node = h("div", { class: "chk" }, box, inlineLabel);
+      paint();
+      return {
+        node,
+        input: box,
+        get: () => cur,
+        set: (v) => { cur = v; paint(); },
+        saved: (v) => { saved = v; },
+        defaultBool: (on) => { defOn = Boolean(on); paint(); },
+        focused: () => document.activeElement === box,
         def: () => {},
-        lock: (on, flag) => { box.disabled = on; box.checked = on ? flag !== undefined && !isOff(flag) : cur !== "false"; } };
+        lock: (on, flag) => {
+          locked = Boolean(on);
+          lockFlag = flag;
+          box.disabled = locked;
+          node.classList.toggle("locked", locked);
+          paint();
+        },
+      };
     }
     const rows = key === "engram_cache_rows", scales = key === "engram_resident_scales";
     if (rows) {
@@ -1358,8 +1407,98 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     S.control = control(spec, onChange);
     S.remove = h("button", { class: "btn sm", type: "button", text: "Remove saved value", hidden: true, onclick: () => removeSaved(F, key) });
     S.ctl.append(S.control.node, S.hint, S.bad, S.remove);
-    if (CHECKBOX_KEYS.includes(key)) S.ctl.append(h("a", { class: "report", href: ISSUES_URL, target: "_blank", rel: "noopener noreferrer", text: "Report an issue on GitHub" }));
     return S;
+  }
+  function visionMeta(m) {
+    if (!m) return null;
+    const p = m.state === "ready" ? A.props.get(m.id)?.settings?.vision : null;
+    const v = m.vision ?? null;
+    if (!p && !v) return null;
+    return { ...(v ?? {}), ...(p ?? {}) };
+  }
+  function visionHeroState(m, P) {
+    const vMeta = visionMeta(m);
+    const hasImageMod = (m.input_modalities ?? []).includes("image");
+    const hasVideoMod = (m.input_modalities ?? []).includes("video");
+    const mediaWord = hasVideoMod ? "image/video" : "image";
+    const textOnly = Boolean(m.limits?.vision?.disabled || m.limits?.vision_dynamic?.disabled);
+    const isVisionCapable = !textOnly && Boolean(
+      hasImageMod
+      || (vMeta && (vMeta.mode === "dynamic" || vMeta.mode === "resident" || vMeta.mode === "off"))
+      || ((m.keys ?? []).includes("vision") || m.settings?.vision?.file != null || m.settings?.vision?.flag != null)
+    );
+    if (!isVisionCapable) return { pill: null, fact: null };
+
+    const attachBytes = Math.max(0, Number(vMeta?.attach_bytes) || Number(m.limits?.vision_dynamic?.attach_bytes) || 0);
+    const towerBytes = Math.max(0, Number(vMeta?.tower_bytes) || 0);
+    const attachStr = attachBytes > 0 ? adminBytes(attachBytes) : "";
+    const towerStr = towerBytes > 0 ? adminBytes(towerBytes) : "";
+
+    let mode = null;
+    let attached = false;
+    if (vMeta) {
+      if (vMeta.mode === "dynamic" || vMeta.mode === "resident" || vMeta.mode === "off") {
+        mode = vMeta.mode;
+      } else if (vMeta.dynamic) {
+        mode = "dynamic";
+      } else if (vMeta.loaded === false) {
+        mode = "off";
+      } else {
+        mode = "resident";
+      }
+      attached = Boolean(vMeta.attached);
+    } else {
+      const visionDefault = m.defaults?.vision !== undefined ? Boolean(m.defaults.vision) : hasImageMod;
+      const dynLockedOn = Boolean(m.settings?.vision_dynamic?.locked && !isOff(m.settings.vision_dynamic.flag));
+      const visionLockedOff = Boolean(m.settings?.vision?.locked && isOff(m.settings.vision.flag));
+      const visionOn = visionLockedOff ? false : dynLockedOn ? true : SM.effectiveBool(m, "vision", P?.texts, visionDefault);
+      if (!visionOn) {
+        mode = "off";
+      } else {
+        const dynOn = SM.effectiveBool(m, "vision_dynamic", P?.texts, Boolean(m.defaults?.vision_dynamic));
+        mode = dynOn ? "dynamic" : "resident";
+      }
+    }
+
+    if (mode === "dynamic") {
+      if (attached) {
+        const sizePart = attachStr || towerStr;
+        return {
+          pill: ["Vision · Dynamic (active)", "info", null],
+          fact: [
+            sizePart ? `Dynamic vision (${sizePart} active)` : "Dynamic vision (active)",
+            "Vision tower is currently attached in memory for an active image request and frees automatically when done.",
+            "vision (mode: dynamic, attached: true, attach_bytes)",
+          ],
+        };
+      }
+      return {
+        pill: ["Vision · Dynamic", "info", null],
+        fact: [
+          attachStr ? `Dynamic vision (0 B at rest, ${attachStr} on ${mediaWord})` : "Dynamic vision (0 B at rest)",
+          `Vision tower stays on SSD (0 B in memory at rest) and attaches on demand when an uncached ${mediaWord} arrives.`,
+          "vision (mode: dynamic, attached: false, attach_bytes)",
+        ],
+      };
+    }
+    if (mode === "off") {
+      return {
+        pill: null,
+        fact: [
+          "Vision off",
+          "This model has a vision tower, but vision is currently disabled.",
+          "vision (mode: off)",
+        ],
+      };
+    }
+    return {
+      pill: ["Vision", "info", null],
+      fact: [
+        towerStr ? `Resident vision (${towerStr})` : "Resident vision",
+        "Vision tower stays loaded in memory for instant image encoding.",
+        "vision (mode: resident, input_modalities: image, tower_bytes)",
+      ],
+    };
   }
   function patchSet(F, S, m) {
     const key = S.spec.name, s = m.settings[key] ?? { file: null, flag: null, locked: false }, P = per(F.id), lim = m.limits?.[key];
@@ -1371,6 +1510,12 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (fixed && !fixedSaved) S.control.set(String(lim.max));
     const isLocked = locked || !!why || fixed;
     S.row.classList.toggle("locked", isLocked);
+    if (S.control.defaultBool) {
+      const defBool = m.defaults?.[key] ?? CHECKBOX_KEYS[key]?.defaultOn ?? false;
+      S.control.defaultBool(defBool);
+    }
+    S.control.saved?.(adminFileText(s.file, key));
+    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file, key); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
     S.control.lock(isLocked, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     if (S.control.costs) {
@@ -1379,9 +1524,15 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       S.control.costs(m.limits || {}, mode === "auto" ? "" : mode, pick("engram_cache_rows"));
     }
     S.control.def(defaultLabel(m, S.spec));
-    S.control.saved?.(adminFileText(s.file, key));
-    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file, key); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
-    setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
+    let defaultHelp = KEY[key][1];
+    if (key === "vision_dynamic") {
+      const attachBytes = Math.max(0, Number(lim?.attach_bytes) || Number(visionMeta(m)?.attach_bytes) || 0);
+      if (attachBytes > 0) {
+        const mediaWord = (m.input_modalities ?? []).includes("video") ? "image or video" : "image";
+        defaultHelp = `Loads the vision tower from SSD only when a request includes an ${mediaWord}, then frees it when done (~${adminBytes(attachBytes)} saved at rest).`;
+      }
+    }
+    setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || defaultHelp);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
     S.remove.disabled = A.deleting.has(m.id) || Boolean(F.saving) || S.remove.getAttribute("aria-busy") === "true";
     const text = S.control.get(), saved = adminFileText(s.file, key), parsed = adminControlValue(S.spec, text, P.badInput[key]);
@@ -1947,13 +2098,13 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const words = pend ? (pend === "unload" ? "Unloading…" : "Loading…") : { ready: "Loaded", loading: "Loading…", error: "Load failed" }[m.state] ?? "Not loaded";
     const stateTone = pend || m.state === "loading" ? "info" : m.state === "ready" ? "ok" : m.state === "error" ? "err" : "neutral";
     const lMeta = loopMeta(m);
-    const hasVision = (m.input_modalities ?? []).includes("image");
+    const visionHero = visionHeroState(m, P);
     const loopReady = Boolean(lMeta?.supported && (lMeta.baked_available || lMeta.active));
     const loopOn = Boolean(loopReady && SM.effectiveBool(m, "loop", P.texts, Boolean(lMeta.active)));
     const loopDepthLabel = SM.effectiveRaw(m, "loop_depth", P.texts) || lMeta?.default_depth || lMeta?.trained_passes || lMeta?.depth || "";
     const capsSpec = [
       [words, stateTone, dotOf(m)],
-      hasVision ? ["Vision", "info", null] : null,
+      visionHero.pill,
       streamsExperts(m) ? ["SSD Streaming", "warn", null] : m.streaming ? ["Streaming-capable", "neutral", null] : null,
       loopReady ? [loopOn ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
     ].filter(Boolean);
@@ -1968,7 +2119,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       F.ctxMeter.update({ hidden: !meters.context.visible, value: meters.context.value, max: meters.context.max, tone: meters.context.tone, captionLeft: meters.context.captionLeft, captionRight: meters.context.captionRight });
     }
 
-    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (GPU weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], hasVision && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, weight_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) or Weight budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, weight_budget_gb, ssd_budget_gb)"]].filter(Boolean);
+    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (GPU weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], visionHero.fact, streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, weight_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) or Weight budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, weight_budget_gb, ssd_budget_gb)"]].filter(Boolean);
     fill(F.facts, [dotOf(m), words, ...facts.map(([t]) => t), m.path].join("|"), () => [h("span", {}, h("span", { class: `dot ${dotOf(m)}` }), words), ...facts.map(([t, tip, term]) => h("span", { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: t })), ...(m.path ? [h("span", { class: "adv mono", text: m.path })] : [])]);
 
     const stale = needsReload(m);

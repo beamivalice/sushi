@@ -1466,9 +1466,35 @@ function cacheTiers() {
  return t;
 }
 
+function modelVisionStatus(m) {
+ if (!m || m.state !== 'ready') return '';
+ const p = modelProps.get(m.id);
+ const pv = p && typeof p === 'object' ? p.settings?.vision : null;
+ const mv = m.vision && typeof m.vision === 'object' ? m.vision : null;
+ if (!pv && !mv) return '';
+ const v = { ...(mv || {}), ...(pv || {}) };
+ const mode = v.mode || (v.dynamic ? 'dynamic' : v.loaded === false ? 'off' : 'resident');
+ if (mode === 'off') return '';
+ const hasVideo = Array.isArray(m.input_modalities) && m.input_modalities.includes('video');
+ const mediaWord = hasVideo ? 'image/video' : 'image';
+ const attach = Math.max(0, Number(v.attach_bytes) || 0);
+ const tower = Math.max(0, Number(v.tower_bytes) || 0);
+ if (mode === 'dynamic') {
+  if (v.attached) return attach || tower ? `Dynamic (${bytes(attach || tower)} active)` : 'Dynamic (active)';
+  return attach ? `Dynamic (0 B at rest, ${bytes(attach)} on ${mediaWord})` : 'Dynamic (0 B at rest)';
+ }
+ return tower ? `Resident (${bytes(tower)})` : 'Resident';
+}
+
 function renderCompact() {
  const { d, now, gen, pre } = lastData ?? { d: {}, now: Date.now() }, g = d.gauges || {}, c = d.counters || {}, h = d.histograms || {};
- const ready = modelList.filter(m => m.state === 'ready').map(m => shortName(m.id));
+ const readyModels = modelList.filter(m => m.state === 'ready');
+ const ready = readyModels.map(m => shortName(m.id));
+ const modelTitle = readyModels.map(m => {
+  const name = shortName(m.id);
+  const vs = modelVisionStatus(m);
+  return vs ? `${name} · Vision: ${vs}` : name;
+ }).join('\n');
  const busy = (g.requests_running || 0) + (g.requests_waiting || 0) > 0;
  const [state, cls, tone] = feedOffline || modelStore.online === false ? ['Offline', 'err', 'err'] : !modelsKnown ? ['Connecting', '', 'neutral'] : modelList.some(m => m.state === 'loading') ? ['Loading', 'busy', 'info']
   : !ready.length ? ['Not loaded', '', 'neutral'] : metricsOff ? ['Ready', '', 'ok'] : !busy ? ['Idle', 'idle', 'ok'] : g.requests_prefilling ? ['Reading prompt', 'busy', 'info']
@@ -1477,7 +1503,7 @@ function renderCompact() {
  const stateTitle = metricsOff && cls === '' && state === 'Ready' ? 'Live statistics are off, so idle or busy is unknown' : '';
  if ($('cm-state').title !== stateTitle) $('cm-state').title = stateTitle;
  put($('cm-model'), ready.length ? ready[0] + (ready.length > 1 ? ` +${ready.length - 1}` : '') : modelsKnown ? 'No model loaded' : '-');
- if ($('cm-model').title !== ready.join('\n')) $('cm-model').title = ready.join('\n');
+ if ($('cm-model').title !== modelTitle) $('cm-model').title = modelTitle;
  put($('cm-up'), startedMs ? 'up ' + upFor((srvNow || now) - startedMs) : '');
  setOffline(feedOffline);
  if (!lastData) return;
@@ -2448,10 +2474,19 @@ function renderServer(p) {
 var lastGauges = {};
 const TILE_TIPS = {
  mem: () => {
-  const g = lastGauges, rows = [
+  const g = lastGauges;
+  const visionEntries = modelList
+   .filter(m => m.state === 'ready')
+   .map(m => [shortName(m.id), modelVisionStatus(m)])
+   .filter(([, s]) => Boolean(s));
+  const visionRows = visionEntries.length === 1
+   ? [['Vision', visionEntries[0][1]]]
+   : visionEntries.map(([name, s]) => [`Vision (${name})`, s]);
+  const rows = [
    ['Used by sushi', bytes((g.memory_mb || 0) * 1048576)],
    ['In use', bytes(g.gpu_active_bytes || 0)],
    ['Reusable cache', bytes(g.gpu_cache_bytes || 0)],
+   ...visionRows,
    ...(serverInfo.free != null ? [['Free for the GPU', bytes(serverInfo.free)]] : []),
    ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : []),
   ];

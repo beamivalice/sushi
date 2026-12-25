@@ -766,3 +766,25 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
     text: '',
   });
 }
+
+// Dynamic vision tower (`vision_dynamic`) boolean control value and change diffing.
+{
+  const visionDynamic = { name: 'vision_dynamic', type: 'bool' };
+  assert.deepEqual(value(visionDynamic, 'true'), { ok: true, value: true });
+  assert.deepEqual(value(visionDynamic, 'false'), { ok: true, value: false });
+  assert.deepEqual(value(visionDynamic, ''), { ok: true, value: null });
+  assert.equal(value(visionDynamic, 'dynamic').ok, false);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.adminChanges([visionDynamic], { vision_dynamic: { file: null, locked: false } }, { vision_dynamic: 'true' }))),
+    { set: { vision_dynamic: true }, bad: null },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.adminChanges([visionDynamic], { vision_dynamic: { file: true, locked: false } }, { vision_dynamic: '' }))),
+    { set: { vision_dynamic: null }, bad: null },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.adminChanges([visionDynamic], { vision_dynamic: { file: null, locked: true, flag: '--vision-dynamic' } }, { vision_dynamic: 'false' }))),
+    { set: {}, bad: null },
+    'launch-locked --vision-dynamic is skipped on save',
+  );
+}
