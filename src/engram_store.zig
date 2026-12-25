@@ -3710,15 +3710,15 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
         fn fromNode(n: *PrefetchNode) *@This() {
             return @fieldParentPtr("node", n);
         }
-        fn runBody(n: *PrefetchNode, core: *store_types.PoolCore) void {
+        fn runBody(n: *PrefetchNode, core: *store_types.PoolCore) callconv(.c) void {
             const self = fromNode(n);
             self.ran_core = PoolCore.fromHandle(core);
             _ = self.ran.fetchAdd(1, .acq_rel);
         }
-        fn retain(n: *PrefetchNode) void {
+        fn retain(n: *PrefetchNode) callconv(.c) void {
             _ = fromNode(n).refs.fetchAdd(1, .monotonic);
         }
-        fn release(n: *PrefetchNode) void {
+        fn release(n: *PrefetchNode) callconv(.c) void {
             const self = fromNode(n);
             if (self.refs.fetchSub(1, .acq_rel) == 1) {
                 if (self.node.core) |c| {
@@ -3727,7 +3727,7 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
                 }
             }
         }
-        fn markEnded(n: *PrefetchNode) void {
+        fn markEnded(n: *PrefetchNode) callconv(.c) void {
             const io = std.Io.Threaded.global_single_threaded.io();
             const self = fromNode(n);
             self.mu.lockUncancelable(io);
@@ -3735,10 +3735,10 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
             self.cv.broadcast(io);
             self.mu.unlock(io);
         }
-        fn requestStop(n: *PrefetchNode) void {
+        fn requestStop(n: *PrefetchNode) callconv(.c) void {
             fromNode(n).stopped.store(true, .release);
         }
-        fn isEnded(n: *const PrefetchNode) bool {
+        fn isEnded(n: *const PrefetchNode) callconv(.c) bool {
             const self: *const @This() = @fieldParentPtr("node", n);
             return self.ended;
         }
@@ -4543,16 +4543,16 @@ test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=
         fn fromNode(n: *PrefetchNode) *@This() {
             return @fieldParentPtr("node", n);
         }
-        fn runBody(n: *PrefetchNode, _: *store_types.PoolCore) void {
+        fn runBody(n: *PrefetchNode, _: *store_types.PoolCore) callconv(.c) void {
             const self = fromNode(n);
             _ = self.ran.fetchAdd(1, .acq_rel);
             while (!self.gate.load(.acquire)) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
             _ = self.released.fetchAdd(1, .acq_rel);
         }
-        fn retain(n: *PrefetchNode) void {
+        fn retain(n: *PrefetchNode) callconv(.c) void {
             _ = fromNode(n).refs.fetchAdd(1, .monotonic);
         }
-        fn release(n: *PrefetchNode) void {
+        fn release(n: *PrefetchNode) callconv(.c) void {
             const self = fromNode(n);
             if (self.refs.fetchSub(1, .acq_rel) == 1) {
                 if (self.node.core) |c| {
@@ -4561,13 +4561,13 @@ test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=
                 }
             }
         }
-        fn markEnded(n: *PrefetchNode) void {
+        fn markEnded(n: *PrefetchNode) callconv(.c) void {
             fromNode(n).ended.store(true, .release);
         }
-        fn requestStop(n: *PrefetchNode) void {
+        fn requestStop(n: *PrefetchNode) callconv(.c) void {
             _ = n;
         }
-        fn isEnded(n: *const PrefetchNode) bool {
+        fn isEnded(n: *const PrefetchNode) callconv(.c) bool {
             const self: *const @This() = @fieldParentPtr("node", n);
             return self.ended.load(.acquire);
         }

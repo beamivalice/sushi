@@ -186,7 +186,7 @@ pub inline fn atomicFetchMax(atom: *std.atomic.Value(u64), val: u64) void {
 pub const KvpPinGuard = struct {
     ctx: ?*anyopaque,
     entry_id: u64,
-    unpin_fn: *const fn (?*anyopaque, u64) void,
+    unpin_fn: *const fn (?*anyopaque, u64) callconv(.c) void,
 };
 
 pub const TailFrame = struct {

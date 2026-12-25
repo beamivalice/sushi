@@ -582,8 +582,7 @@ fn eachOf(comptime which: Which, comptime body: fn (comptime C: type, dir: []con
     const sel = selection();
     var set_buf: [16]bool = undefined;
     if (skipsUpFront(sel, fixturesSet(which, &set_buf))) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer test_support.restoreEngine(was_enabled);
     var tally: Tally = .{};
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
@@ -1102,8 +1101,7 @@ fn qwenServedOn(envs: []const [:0]const u8, comptime body: fn (comptime Q: type,
 
 pub fn servedOn(comptime arch: []const u8, envs: []const [:0]const u8, comptime body: fn (comptime Q: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer test_support.restoreEngine(was_enabled);
     defer mlx.engine.fault.disarm();
     const Q = ContractOf(arch);
@@ -1416,4 +1414,42 @@ pub fn inUsePeak(ctx: anytype, comptime body: fn (@TypeOf(ctx)) anyerror!void) !
     try body(ctx);
     mlx.engine.close();
     return mlx.engine.poolPeak(.process) -| in0;
+}
+
+test "S4-3: mlx.resetDtypeTraceForTest trampolines across cooler_call" {
+    const tag = "s4_3_dtype_trace_cross_unit";
+    mlx.resetDtypeTraceForTest();
+    defer mlx.resetDtypeTraceForTest();
+    try testing.expect(mlx.dtypeTraceArm(tag));
+    try testing.expect(!mlx.dtypeTraceArm(tag));
+    mlx.resetDtypeTraceForTest();
+    try testing.expect(mlx.dtypeTraceArm(tag));
+}
+
+test "S4-4: core.doubleReleases trampolines across cooler_call and double_releases is private" {
+    const core = @import("tensor/core.zig");
+    comptime std.debug.assert(!@hasDecl(core, "double_releases"));
+    const before = core.doubleReleases();
+    var fake: core.Tensor = undefined;
+    fake.live = false;
+    core.release(&fake);
+    try testing.expect(mlx.takeErrorIf("released twice"));
+    try testing.expectEqual(before + 1, core.doubleReleases());
+}
+
+test "S4-5: core.rdma_cb_stride is private and route.setEnabled trampolines across cooler_call" {
+    const core = @import("tensor/core.zig");
+    const route = @import("tensor/route.zig");
+    comptime std.debug.assert(!@hasDecl(core, "rdma_cb_stride"));
+    const prev_stride = core.rdmaCbStride();
+    defer core.setRdmaCbStride(prev_stride);
+    core.setRdmaCbStride(2);
+    try testing.expectEqual(@as(u32, 2), core.rdmaCbStride());
+    const prev_enabled = route.setEnabled(true);
+    defer _ = route.setEnabled(prev_enabled);
+    try testing.expect(route.isEnabled());
+    try testing.expect(mlx.engine.isEnabled());
+    _ = mlx.engine.setEnabled(false);
+    try testing.expect(!route.isEnabled());
+    try testing.expect(!mlx.engine.isEnabled());
 }

@@ -372,10 +372,12 @@ pub const PackCatalogView = struct {
     ctx: *const anyopaque,
     dir_path: []const u8,
     index_raw: ?[]const u8,
-    shardSizeFn: *const fn (ctx: *const anyopaque, rel_name: []const u8) ?u64,
+    shardSizeFn: *const fn (ctx: *const anyopaque, name_ptr: [*]const u8, name_len: usize, out_size: *u64) callconv(.c) bool,
 
     pub fn shardSize(self: PackCatalogView, rel_name: []const u8) ?u64 {
-        return self.shardSizeFn(self.ctx, rel_name);
+        var size: u64 = 0;
+        if (!self.shardSizeFn(self.ctx, rel_name.ptr, rel_name.len, &size)) return null;
+        return size;
     }
 };
 

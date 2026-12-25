@@ -54,12 +54,8 @@ fn indexedParityStatsOn(use_cooler: bool, rate: exl3.Rate, in_dim: usize, out_di
     for (slots_h, 0..) |*v, i| v.* = @intCast(i % e);
     const got_copy = blk: {
         const prev_eng = mlx.engine.isEnabled();
-        defer {
-            _ = mlx.engine.setEnabled(prev_eng);
-            mlx.engine.enabled = prev_eng;
-        }
+        defer _ = mlx.engine.setEnabled(prev_eng);
         _ = mlx.engine.setEnabled(use_cooler);
-        mlx.engine.enabled = use_cooler;
         const s = if (use_cooler) mlx.engine.stream() else ms;
         const scope = if (use_cooler) mlx.engine.enter(s) else null;
         defer if (scope) |sc| sc.end();
@@ -1607,9 +1603,9 @@ fn sortedGemmParityArms(rate: exl3.Rate, dec: exl3.Decode, win: c_int, seed: u64
     var got_slices: [4][]const f16 = undefined;
     var made: usize = 0;
     {
-        const prev_eng = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng;
-        mlx.engine.enabled = true;
+        const prev_eng = mlx.engine.isEnabled();
+        defer _ = mlx.engine.setEnabled(prev_eng);
+        _ = mlx.engine.setEnabled(true);
         const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
@@ -1765,9 +1761,9 @@ test "exl3 sorted GEMM: the simdgroup-matrix body and the scalar body both match
 test "exl3 sorted GEMM: tile-major tiles write the pack order's bytes in the NAX, simdgroup-matrix and scalar bodies" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -1861,9 +1857,9 @@ fn moePrefillMatchesHost(c: kernels.MoeCase) !void {
     defer kernels.setDecodeParams(.mul1);
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2207,9 +2203,9 @@ fn moeArmMatchesF32(c: kernels.MoeCase) !void {
     defer kernels.setDecodeParams(.mul1);
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2327,9 +2323,9 @@ test "EXL3 prefill layers built lazily keep their own window count and rate" {
     defer kernels.setDecodeParams(.mul1);
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3026,9 +3022,9 @@ const Bf16RowRun = struct {
 fn bf16TruthCaseMultiRows(base_c: kernels.MoeCase, win: c_int, require_nax: bool, runs: []const Bf16RowRun) !void {
     if (require_nax and !kernels.gemmNaxOn()) return error.SkipZigTest;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3462,9 +3458,9 @@ test "exl3 every admitted rate reads exactly on every reader, and the sorted GEM
 /// GLM's fast paths serve, and the bytes are the staged chain's.
 fn laneChainBytesMatch(n: u32, dec: exl3.Decode, rows: usize, seed: u64) !void {
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3703,9 +3699,9 @@ fn bf16Bytes(s: mlx.mlx_stream, a: mlx.mlx_array, out: *mlx.mlx_array) ![]const 
 /// the rows share most experts: every row's bytes must be its tick's (greedy MTP == serial).
 fn verifyRowsMatchDecodeTicks(c: kernels.MoeCase) !void {
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3804,9 +3800,9 @@ fn plantedExperts(route: GroupRoute, rows: usize, topk: usize) usize {
 /// every row's bytes must be its tick's.
 fn groupedRowsMatchTicks(c: kernels.MoeCase, route: GroupRoute, bucket: c_int, selfprep: bool) !void {
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4272,9 +4268,9 @@ fn clampedSortedReference(
 test "exl3 clamped routing takes the lane kernels and preserves staged bytes at each reader class's rate" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4357,9 +4353,9 @@ test "exl3 clamped routing takes the lane kernels and preserves staged bytes at 
 
 test "exl3 clamped routing preserves GLM production width bytes" {
     try mlx.requireGpu();
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4535,9 +4531,9 @@ fn clampedWindowBytes(hidden: usize, inter: usize, n: u32, aligned: bool) !void 
     const prior = kernels.gemm_align_cached;
     kernels.gemm_align_cached = aligned;
     defer kernels.gemm_align_cached = prior;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4731,9 +4727,9 @@ fn lanePairChain(s: mlx.mlx_stream, v: [10]mlx.mlx_array, x: mlx.mlx_array, hidd
 }
 
 fn lanePairCase(hidden: usize, inter: usize, rows: usize, rate: u32) !void {
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4789,9 +4785,9 @@ test "exl3 GLM lane half4 pair exact bytes" {
 }
 
 fn downLaneCase(hidden: usize, inter: usize, rows: usize, rate: u32) !void {
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -5009,8 +5005,8 @@ test "exl3 multi-row token_pair_prepare and mid_swiglu match single-row referenc
     try mlx.requireGpu();
     const t = std.testing;
     const alloc = t.allocator;
-    const was = mlx.engine.enabled;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was);
 
     var prng = std.Random.DefaultPrng.init(0x3a00_cafe);
     const rnd = prng.random();
@@ -5162,7 +5158,7 @@ test "exl3 multi-row token_pair_prepare and mid_swiglu match single-row referenc
 
         // 1. Batched Cooler pass: all multi-row outputs evaluated in ONE sync.
         {
-            mlx.engine.enabled = true;
+            _ = mlx.engine.setEnabled(true);
             const s = mlx.engine.stream();
             const scope = host_side.enter(s);
             defer scope.end();
@@ -5289,8 +5285,8 @@ test "exl3 4-SG reduce matches 1-SG reference across topk 1..10, odd dim, sentin
     try mlx.requireGpu();
     const t = std.testing;
     const alloc = t.allocator;
-    const was = mlx.engine.enabled;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was);
 
     // Single runtime-TOPK/mode 1-SG Metal reference covering all 4 reduce variants in 3 compiles (one per dtype),
     // preserving exact GPU FMA/exp/bf16/f16 rounding.
@@ -5452,7 +5448,7 @@ test "exl3 4-SG reduce matches 1-SG reference across topk 1..10, odd dim, sentin
             // Upload Cooler inputs ONCE per (topk, rows) and evaluate all 3 dtypes x 4 kernels in ONE Cooler eval,
             // then compare bit-exact against the 1-SG direct Metal reference.
             {
-                mlx.engine.enabled = true;
+                _ = mlx.engine.setEnabled(true);
                 const es = mlx.engine.stream();
                 const eng_scope = host_side.enter(es);
                 defer eng_scope.end();
@@ -5580,8 +5576,8 @@ test "exl3 pairSplitCountFor preserves shipped geometries and enforces pair_prep
 test "exl3 downFinishReduce guards zero-weight infinite slots against NaN poisoning" {
     try mlx.requireGpu();
     const t = std.testing;
-    const was = mlx.engine.enabled;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was);
 
     const dim: c_int = 256;
     const rows: c_int = 1;
@@ -5600,7 +5596,7 @@ test "exl3 downFinishReduce guards zero-weight infinite slots against NaN poison
     var sh_h: [n_el]f32 = @splat(0.25);
 
     {
-        mlx.engine.enabled = true;
+        _ = mlx.engine.setEnabled(true);
         const s = mlx.engine.stream();
         const scope = host_side.enter(s);
         defer scope.end();
@@ -5646,8 +5642,8 @@ test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and 
     try mlx.requireGpu();
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const t = std.testing;
-    const was_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = was_eng;
+    const was_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was_eng);
     const was_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(was_dec);
     const was_simdmat = kernels.gemm_simdmat_force;
@@ -5772,9 +5768,9 @@ test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and 
             // Cooler full matrix (non-nested scope): compute f16 NAX reference ONCE (tr_major is identical
             // weights to tr_pack), then check both .pack and .tile_major INT8 NAX against it.
             {
-                const prev_eng_rate = mlx.engine.enabled;
-                defer mlx.engine.enabled = prev_eng_rate;
-                mlx.engine.enabled = true;
+                const prev_eng_rate = mlx.engine.isEnabled();
+                defer _ = mlx.engine.setEnabled(prev_eng_rate);
+                _ = mlx.engine.setEnabled(true);
                 const es = mlx.engine.stream();
                 const es_scope = mlx.engine.enter(es);
                 defer es_scope.end();
@@ -6463,8 +6459,8 @@ test "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates
     if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
     const t = std.testing;
     const alloc = t.allocator;
-    const was_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = was_eng;
+    const was_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was_eng);
     const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
 
@@ -6504,9 +6500,9 @@ test "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates
 
         // Full 8 rows x 3 nsplits Cartesian sweep on Cooler (precompiled sushi.metallib).
         {
-            const prev_eng = mlx.engine.enabled;
-            defer mlx.engine.enabled = prev_eng;
-            mlx.engine.enabled = true;
+            const prev_eng = mlx.engine.isEnabled();
+            defer _ = mlx.engine.setEnabled(prev_eng);
+            _ = mlx.engine.setEnabled(true);
             const es = mlx.engine.stream();
             const scope = mlx.engine.enter(es);
             defer scope.end();
@@ -6622,9 +6618,9 @@ test "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates
 
                 // Cooler (non-nested scope): runs all 22 (codebook, rate) x dtype combos via sushi.metallib.
                 {
-                    const prev_eng = mlx.engine.enabled;
-                    defer mlx.engine.enabled = prev_eng;
-                    mlx.engine.enabled = true;
+                    const prev_eng = mlx.engine.isEnabled();
+                    defer _ = mlx.engine.setEnabled(prev_eng);
+                    _ = mlx.engine.setEnabled(true);
                     const es = mlx.engine.stream();
                     const scope = mlx.engine.enter(es);
                     defer scope.end();
@@ -6675,9 +6671,9 @@ test "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates
         const x_u16 = try alloc.alloc(u16, 32 * in_dim);
         defer alloc.free(x_u16);
 
-        const prev_eng_c = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng_c;
-        mlx.engine.enabled = true;
+        const prev_eng_c = mlx.engine.isEnabled();
+        defer _ = mlx.engine.setEnabled(prev_eng_c);
+        _ = mlx.engine.setEnabled(true);
         const es = mlx.engine.stream();
         const scope = mlx.engine.enter(es);
         defer scope.end();
@@ -6747,8 +6743,8 @@ test "exl3 row32 i8 & bf16: groups > 1 (4 and 8) batched dense parity across tai
     const out_dim: usize = 256;
     const rate_n: u32 = 48;
 
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
 
     for ([_]usize{ 4, 8 }) |groups| {
         const tr_h = try alloc.alloc(u16, groups * (in_dim / 16) * (out_dim / 16) * rate_n);
@@ -6784,7 +6780,7 @@ test "exl3 row32 i8 & bf16: groups > 1 (4 and 8) batched dense parity across tai
         const want_buf = try alloc.alloc(f32, groups * 32 * out_dim);
         defer alloc.free(want_buf);
         {
-            mlx.engine.enabled = true;
+            _ = mlx.engine.setEnabled(true);
             const s = mlx.engine.stream();
             const scope = mlx.engine.enter(s);
             defer scope.end();
@@ -6868,8 +6864,8 @@ test "exl3 row32 i8: zero, bf16 tiny/subnormal, huge finite, NaN/Inf, and zero c
     if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
     const t = std.testing;
     const alloc = t.allocator;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
     const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
     try kernels.SPEC1_W15.requireTable();
@@ -6948,7 +6944,7 @@ test "exl3 row32 i8: zero, bf16 tiny/subnormal, huge finite, NaN/Inf, and zero c
 
         // 1. projectRowsI8 (nsplit=1, 2) on Cooler (sushi.metallib) in one eval.
         {
-            mlx.engine.enabled = true;
+            _ = mlx.engine.setEnabled(true);
             const s = mlx.engine.stream();
             const scope = mlx.engine.enter(s);
             defer scope.end();
@@ -7005,7 +7001,7 @@ test "exl3 row32 i8: zero, bf16 tiny/subnormal, huge finite, NaN/Inf, and zero c
 
         // projectRowsI8 on Cooler
         {
-            mlx.engine.enabled = true;
+            _ = mlx.engine.setEnabled(true);
             const s = mlx.engine.stream();
             const scope = mlx.engine.enter(s);
             defer scope.end();
@@ -7146,9 +7142,9 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     const x_src: [*]const u16 = @ptrCast(@alignCast(mlx.mlx_array_data_bfloat16(x).?));
     @memcpy(x_u16, x_src[0 .. rows * in_dim]);
 
-    const was_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = was_eng;
-    mlx.engine.enabled = true;
+    const was_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was_eng);
+    _ = mlx.engine.setEnabled(true);
     const es = mlx.engine.stream();
     // Allocate Cooler inputs inside a temporary scope, then exit it so `host_side.making() == 0`.
     var trellis_e: mlx.mlx_array = .{};
@@ -7231,9 +7227,9 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
 
     // 2. Cooler-stream NAX probe and window-table builders enter host_side.enter(es) themselves so calls without an
     // outer mlx.engine.enter(es) scope stay on the engine side.
-    const was_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = was_eng;
-    mlx.engine.enabled = true;
+    const was_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was_eng);
+    _ = mlx.engine.setEnabled(true);
     const es = mlx.engine.stream();
     var eids_e: mlx.mlx_array = .{};
     defer if (eids_e.ctx != null) {
@@ -7450,7 +7446,7 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
     if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
     const t = std.testing;
     const alloc = t.allocator;
-    const prev_eng = mlx.engine.enabled;
+    const prev_eng = mlx.engine.isEnabled();
     const prev_poison = mlx.engine.poison.bytePtr().*;
     const prev_dec = kernels.activeDecode();
     const prev_fast = kernels.denseI8FastForcePtr().*;
@@ -7458,7 +7454,7 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
         kernels.setDecodeParams(prev_dec);
         kernels.denseI8FastForcePtr().* = prev_fast;
         mlx.engine.poison.bytePtr().* = prev_poison;
-        mlx.engine.enabled = prev_eng;
+        _ = mlx.engine.setEnabled(prev_eng);
     }
     const dec = exl3.Decode.tabled(.spec1, .w15);
     kernels.setDecodeParams(dec);
@@ -7475,7 +7471,7 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
 
     var prng = std.Random.DefaultPrng.init(0x7e57_d180);
     const rnd = prng.random();
-    mlx.engine.enabled = true;
+    _ = mlx.engine.setEnabled(true);
     mlx.engine.poison.bytePtr().* = 0xFF;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
@@ -7646,20 +7642,20 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
     const t = std.testing;
     const alloc = t.allocator;
     const moe_i8_bn64 = @import("moe_i8_bn64.zig");
-    const prev_eng = mlx.engine.enabled;
+    const prev_eng = mlx.engine.isEnabled();
     const prev_poison = mlx.engine.poison.bytePtr().*;
     const prev_dec = kernels.activeDecode();
     defer {
         kernels.setDecodeParams(prev_dec);
         mlx.engine.poison.bytePtr().* = prev_poison;
-        mlx.engine.enabled = prev_eng;
+        _ = mlx.engine.setEnabled(prev_eng);
     }
     const dec = exl3.Decode.tabled(.spec1, .w15);
     kernels.setDecodeParams(dec);
     try dec.requireTable();
     if (!kernels.int8NaxServes(dec, .{ .n = 48 }, 128)) return error.SkipZigTest;
 
-    mlx.engine.enabled = true;
+    _ = mlx.engine.setEnabled(true);
     mlx.engine.poison.bytePtr().* = 0xFF;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
@@ -7768,15 +7764,15 @@ test "exl3 moe_i8_bn128 matches BN32 on sliced pack and pair-major runs of 1 7 1
     try mlx.requireGpu();
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const t = std.testing;
-    const prev_eng = mlx.engine.enabled;
+    const prev_eng = mlx.engine.isEnabled();
     const prev_dec = kernels.activeDecode();
     const prev_grid = kernels.prefill_fast_override;
     defer {
         kernels.prefill_fast_override = prev_grid;
         kernels.setDecodeParams(prev_dec);
-        mlx.engine.enabled = prev_eng;
+        _ = mlx.engine.setEnabled(prev_eng);
     }
-    mlx.engine.enabled = true;
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = host_side.enter(s);
     defer scope.end();
@@ -7870,7 +7866,7 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
     const bm32 = @import("moe_i8_bm32.zig");
     const bn64 = @import("moe_i8_bn64.zig");
     const bn128 = @import("moe_i8_bn128.zig");
-    const prev_eng = mlx.engine.enabled;
+    const prev_eng = mlx.engine.isEnabled();
     const prev_poison = mlx.engine.poison.bytePtr().*;
     const prev_dec = kernels.activeDecode();
     const prev_fast = kernels.prefill_fast_override;
@@ -7878,7 +7874,7 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
         kernels.prefill_fast_override = prev_fast;
         kernels.setDecodeParams(prev_dec);
         mlx.engine.poison.bytePtr().* = prev_poison;
-        mlx.engine.enabled = prev_eng;
+        _ = mlx.engine.setEnabled(prev_eng);
     }
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     kernels.setDecodeParams(dec);
@@ -7890,7 +7886,7 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
         try t.expect(exl3.int8WeightScale(dec, .{ .n = r_n }) != null);
     }
 
-    mlx.engine.enabled = true;
+    _ = mlx.engine.setEnabled(true);
     mlx.engine.poison.bytePtr().* = 0xFF;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -8303,9 +8299,9 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
     };
 
     {
-        const prev_eng = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng;
-        mlx.engine.enabled = true;
+        const prev_eng = mlx.engine.isEnabled();
+        defer _ = mlx.engine.setEnabled(prev_eng);
+        _ = mlx.engine.setEnabled(true);
         const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();

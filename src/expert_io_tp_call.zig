@@ -21,7 +21,7 @@ const Stream = tensor_types.Stream;
 const DType = tensor_types.Dtype;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
-pub const StagedReadyAbiFn = *const fn (ctx: *anyopaque, group: usize) err_name.Result(void);
+pub const StagedReadyAbiFn = *const fn (ctx: *anyopaque, group: usize) callconv(.c) err_name.CResult;
 
 pub const Sigs = struct {
     // ── TP runtime (`tp.zig`) ──────────────────────────────────────────────

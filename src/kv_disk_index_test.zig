@@ -183,8 +183,9 @@ test "DiskTier: a media record is never matched on token equality alone" {
 
     // A rule that bounds this record at its first image row holds the match there...
     const Bound = struct {
-        fn limitFor(_: *const anyopaque, _: u64, start: ?u32) ?u32 {
-            return start orelse MediaLimits.UNBOUNDED;
+        fn limitFor(_: *const anyopaque, _: u64, has_start: bool, start: u32, out: *u32) callconv(.c) bool {
+            out.* = if (has_start) start else MediaLimits.UNBOUNDED;
+            return true;
         }
     };
     const rule: MediaLimits = .{ .rule = .{ .ctx = &tier, .limitFor = Bound.limitFor } };
@@ -192,8 +193,8 @@ test "DiskTier: a media record is never matched on token equality alone" {
 
     // ...and one that allows nothing drops the candidate entirely, rather than matching at 0.
     const Never = struct {
-        fn limitFor(_: *const anyopaque, _: u64, _: ?u32) ?u32 {
-            return null;
+        fn limitFor(_: *const anyopaque, _: u64, _: bool, _: u32, _: *u32) callconv(.c) bool {
+            return false;
         }
     };
     try t.expect(tier.bestMatch(&toks, false, kv_quant.KVQuantConfig.dense, .{ .rule = .{ .ctx = &tier, .limitFor = Never.limitFor } }) == null);
@@ -2383,8 +2384,10 @@ test "DiskTier: enforceBudget spares both restoring and newest entries while evi
     @memcpy(point_img[0..head.len], head);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     var dummy: u8 = 0;
@@ -2580,8 +2583,10 @@ test "DiskTier: thinOffGridPoints spares restoring entry in both multi-entry and
     tier.total_bytes += e2_bytes;
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     var dummy: u8 = 0;

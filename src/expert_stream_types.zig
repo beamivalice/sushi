@@ -1045,7 +1045,7 @@ pub const EngineClient = struct {
         const Wrap = struct {
             ctx: *anyopaque,
             ready: *const fn (*anyopaque, usize) anyerror!void,
-            fn trampoline(raw: *anyopaque, group: usize) err_name.Result(void) {
+            fn trampoline(raw: *anyopaque, group: usize) callconv(.c) err_name.CResult {
                 const w: *@This() = @ptrCast(@alignCast(raw));
                 return .from(w.ready(w.ctx, group));
             }

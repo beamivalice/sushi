@@ -2766,12 +2766,12 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     try live.publish(testing.allocator, m, &ids, false, 0, null);
     std.crypto.hash.sha2.Sha256.hash("source", &live.session_tag, .{});
     const Counter = struct {
-        fn acquire(ctx: *anyopaque, n: u64) @import("../err_name.zig").Result(void) {
+        fn acquire(ctx: *anyopaque, n: u64) callconv(.c) @import("../err_name.zig").CResult {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* += n;
-            return .of({});
+            return .success();
         }
-        fn release(ctx: *anyopaque, n: u64) void {
+        fn release(ctx: *anyopaque, n: u64) callconv(.c) void {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* -= n;
         }
@@ -2838,12 +2838,12 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     try live.publishWithChain(testing.allocator, m, &ids, true, chain[1].key, 1, &chain);
     std.crypto.hash.sha2.Sha256.hash("source-media", &live.session_tag, .{});
     const Counter = struct {
-        fn acquire(ctx: *anyopaque, n: u64) @import("../err_name.zig").Result(void) {
+        fn acquire(ctx: *anyopaque, n: u64) callconv(.c) @import("../err_name.zig").CResult {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* += n;
-            return .of({});
+            return .success();
         }
-        fn release(ctx: *anyopaque, n: u64) void {
+        fn release(ctx: *anyopaque, n: u64) callconv(.c) void {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* -= n;
         }
@@ -2970,10 +2970,15 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
     sch.registry.finalizeEvictionLocked(model_a);
     sch.registry.mutex.unlock(testing.io);
 
+    const transfer = @import("../cache_transfer.zig");
     const svc = adaptive.service(&rt);
-    try testing.expectEqualDeep(cfg.cache_identity.?, try svc.export_identity.?(svc.ctx).unwrap());
+    var export_id: transfer.Identity = undefined;
+    try svc.export_identity.?(svc.ctx, &export_id).unwrap();
+    try testing.expectEqualDeep(cfg.cache_identity.?, export_id);
+    const alloc = testing.allocator;
     for (sessions) |sess| {
-        const snap = try svc.export_session(svc.ctx, testing.allocator, sess.name, 5000).unwrap();
+        var snap: transfer.Snapshot = undefined;
+        try svc.export_session(svc.ctx, &alloc, sess.name.ptr, sess.name.len, true, 5000, &snap).unwrap();
         defer {
             snap.lease.release();
             testing.allocator.free(snap.ids);

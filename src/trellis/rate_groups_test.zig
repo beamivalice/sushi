@@ -4240,8 +4240,9 @@ fn loraDownTestMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) a
     return out;
 }
 
-fn loraDownTestMatmulCb(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) rg.CallbackResult(mlx.mlx_array) {
-    return .from(loraDownTestMatmul(s, x, a_t));
+fn loraDownTestMatmulCb(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array, out: *mlx.mlx_array) callconv(.c) rg.CabiResult {
+    out.* = loraDownTestMatmul(s, x, a_t) catch |err| return .fail(err);
+    return .success();
 }
 
 fn hostLoraAddRoundBf16(base: f32, dv: f32, active: bool, is_sushi: bool) f32 {

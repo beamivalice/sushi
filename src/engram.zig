@@ -1888,27 +1888,27 @@ pub const Prefetch = struct {
         return @alignCast(@fieldParentPtr("pf_node", node));
     }
 
-    fn vtRunBody(node: *engram_store.PrefetchNode, core: *store_types.PoolCore) void {
+    fn vtRunBody(node: *engram_store.PrefetchNode, core: *store_types.PoolCore) callconv(.c) void {
         fromNode(node).runBody(PoolCore.fromHandle(core));
     }
 
-    fn vtRetain(node: *engram_store.PrefetchNode) void {
+    fn vtRetain(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).retain();
     }
 
-    fn vtRelease(node: *engram_store.PrefetchNode) void {
+    fn vtRelease(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).release();
     }
 
-    fn vtMarkEnded(node: *engram_store.PrefetchNode) void {
+    fn vtMarkEnded(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).markEnded();
     }
 
-    fn vtRequestStop(node: *engram_store.PrefetchNode) void {
+    fn vtRequestStop(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).requestStop();
     }
 
-    fn vtIsEnded(node: *const engram_store.PrefetchNode) bool {
+    fn vtIsEnded(node: *const engram_store.PrefetchNode) callconv(.c) bool {
         return fromNodeConst(node).ended.load(.acquire);
     }
 

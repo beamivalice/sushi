@@ -1541,9 +1541,8 @@ test "tp: dryOn sum and allGather record host asks and split passes without hard
     const t = std.testing;
     const plan_api = @import("tensor/plan/plan_api.zig");
     try mlx.requireGpu();
-    const was_enabled = route.enabled;
-    route.enabled = true;
-    defer route.enabled = was_enabled;
+    const was_enabled = route.setEnabled(true);
+    defer _ = route.setEnabled(was_enabled);
 
     shared().planned_size = 2;
     defer shared().planned_size = 1;
@@ -2754,9 +2753,8 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         deinit();
         const plan_api = @import("tensor/plan/plan_api.zig");
         try mlx.requireGpu();
-        const was_enabled = route.enabled;
-        route.enabled = true;
-        defer route.enabled = was_enabled;
+        const was_enabled = route.setEnabled(true);
+        defer _ = route.setEnabled(was_enabled);
         shared().planned_size = 2;
         defer shared().planned_size = 1;
 
@@ -2794,12 +2792,11 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
     {
         deinit();
         try mlx.requireGpu();
-        const was_enabled = route.enabled;
-        route.enabled = true;
-        defer route.enabled = was_enabled;
-        const prev_stride = core.rdma_cb_stride;
-        core.rdma_cb_stride = 2;
-        defer core.rdma_cb_stride = prev_stride;
+        const was_enabled = route.setEnabled(true);
+        defer _ = route.setEnabled(was_enabled);
+        const prev_stride = core.rdmaCbStride();
+        core.setRdmaCbStride(2);
+        defer core.setRdmaCbStride(prev_stride);
 
         const dev = try metal.device();
         const gbuf = try dev.alloc(64);
@@ -2866,9 +2863,8 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
     {
         deinit();
         try mlx.requireGpu();
-        const was_enabled = route.enabled;
-        route.enabled = true;
-        defer route.enabled = was_enabled;
+        const was_enabled = route.setEnabled(true);
+        defer _ = route.setEnabled(was_enabled);
 
         const dev = try metal.device();
         const gbuf = try dev.alloc(64);

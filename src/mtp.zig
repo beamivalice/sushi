@@ -1797,8 +1797,7 @@ test "mtp: on the engine's stream a coarse build or a shortlist refused at any c
     // A launch there is never refused for the GPU's sake: declining would serve the load or every later request on
     // the full readout, a different load from the one that was asked for.
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.setEnabled(true);
     defer @import("tensor_helpers_test.zig").restoreEngine(was);
     defer mlx.fault.disarm();
     const es = mlx.engine.stream();
@@ -2169,8 +2168,7 @@ test "rerankCoarseRows: 2-bit batched readout matches per-row qmm" {
     for (x_f32) |*v| v.* = rand.float(f32) * 2.0 - 1.0;
 
     for ([_]bool{true}) |on_engine| {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = on_engine;
+        const was = mlx.engine.setEnabled(on_engine);
         defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
         const scope = mlx.engine.enter(s);
@@ -2332,8 +2330,7 @@ test "mtp: dense BF16 lm_head coarse rerank matches exact top-32 logits and argm
     for (buf) |*v| v.* = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -128, 127))) * 0.0078125;
 
     for ([_]bool{true}) |on_engine| {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = on_engine;
+        const was = mlx.engine.setEnabled(on_engine);
         defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
 
@@ -2483,8 +2480,7 @@ test "mtp: 4D STQ trellis lm_head coarse rerank matches exact top-32 logits and 
         const no_nax_scope = if (tc.force_no_nax) sushi_trellis.device.forceMatrix(false) else null;
         defer if (no_nax_scope) |sc| sc.end();
 
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = tc.on_engine;
+        const was = mlx.engine.setEnabled(tc.on_engine);
         defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const s = if (tc.on_engine) mlx.engine.stream() else mlx.gpuStream();
 
