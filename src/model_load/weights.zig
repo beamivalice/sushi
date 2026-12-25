@@ -274,10 +274,13 @@ pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
     if (args.compile_closures) compileClosures(args.xfm, compileSetFor(args.profile));
 }
 
-/// Initializes the checkpoint's vision tower when requested. `error.MissingVisionWeights` degrades cleanly
-/// (clearing `keeps_tower` across both live config copies); any other error aborts the load.
+/// Initializes the checkpoint's vision tower when requested (resident or dynamic on-demand).
+/// `error.MissingVisionWeights` degrades cleanly (clearing `keeps_tower`, `vision_dynamic`, and `vision_attach_bytes`
+/// across both live config copies); any other error aborts the load.
 pub fn loadVisionEncoder(
+    io: std.Io,
     allocator: std.mem.Allocator,
+    model_dir: []const u8,
     config: *ModelConfig,
     xfm: *Trunk,
     weights: *Weights,
@@ -288,7 +291,11 @@ pub fn loadVisionEncoder(
         if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return null;
     }
     const v = try allocator.create(VisionEncoder);
-    if (VisionEncoder.init(allocator, config.*, weights)) |encoder| {
+    const init_res = if (config.vision_dynamic)
+        VisionEncoder.initDynamic(io, allocator, model_dir, config.*, config.vision_attach_bytes)
+    else
+        VisionEncoder.init(allocator, config.*, weights);
+    if (init_res) |encoder| {
         v.* = encoder;
         return v;
     } else |err| {

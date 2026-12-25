@@ -26,6 +26,8 @@ pub const Line = enum {
     host,
     /// A request's decoded pixels, host memory that follows the request: given back when it ends.
     media,
+    /// Dynamic vision tower weights transiently attached during image/video encoding (single-charged, released on detach).
+    vision_attach,
 };
 
 const lines = std.enums.values(Line).len;
@@ -49,22 +51,31 @@ pub const Reservation = struct {
     encode: u64 = 0,
     /// Its images' decoded pixels, host.
     media: u64 = 0,
+    /// Dynamic vision tower peak attach bytes when `media != null and config.vision_dynamic`, single-charged on `Line.vision_attach`.
+    vision_attach: u64 = 0,
 
     /// What goes on the ledger's `state` line.
     pub fn state(r: Reservation) u64 {
         return r.reach +| r.encode +| r.projection;
     }
 
+    /// Full single-request need assuming `vision_attach` is not yet held (used by worst-case `roomAfter(.running)` checks).
     pub fn total(r: Reservation) u64 {
-        return r.state() +| r.media;
+        return r.state() +| r.media +| r.vision_attach;
+    }
+
+    /// Incremental bytes needed against live snapshot `s` (single-charges `vision_attach` when already held on `Line.vision_attach`).
+    pub fn additionalNeed(r: Reservation, s: Snapshot) u64 {
+        const attach_need: u64 = if (r.vision_attach > 0 and s.of(.vision_attach) == 0) r.vision_attach else 0;
+        return r.state() +| r.media +| attach_need;
     }
 
     pub fn take(r: Reservation, l: *Ledger, why: *Refusal) error{OverBudget}!void {
-        try l.reserveMany(&.{ .{ .state, r.state() }, .{ .media, r.media } }, why);
+        try l.takeReservation(r, why);
     }
 
     pub fn give(r: Reservation, l: *Ledger) void {
-        l.releaseMany(&.{ .{ .state, r.state() }, .{ .media, r.media } });
+        l.giveReservation(r);
     }
 };
 
@@ -77,19 +88,19 @@ pub const Snapshot = struct {
         return s.by_line[@backingInt(line)];
     }
 
-    /// What the load holds whatever its requests: every line but `state`, `media` and `parked`.
+    /// What the load holds whatever its requests: every line but `state`, `media`, `parked`, and transient `vision_attach`.
     pub fn modelBill(s: Snapshot) u64 {
-        return s.committed -| s.of(.state) -| s.of(.media) -| s.of(.parked);
+        return s.committed -| s.of(.state) -| s.of(.media) -| s.of(.parked) -| s.of(.vision_attach);
     }
 
     /// What admission may take back, by what it waits for.
     pub const Freed = enum { parked, running };
 
-    /// The bytes `freed` gives back: the parked state, and with the running requests' their `state` and `media`.
+    /// The bytes `freed` gives back: the parked state, and with the running requests' their `state`, `media`, and transient `vision_attach`.
     pub fn freeable(s: Snapshot, freed: Freed) u64 {
         return switch (freed) {
             .parked => s.of(.parked),
-            .running => s.of(.parked) +| s.of(.state) +| s.of(.media),
+            .running => s.of(.parked) +| s.of(.state) +| s.of(.media) +| s.of(.vision_attach),
         };
     }
 
@@ -126,6 +137,8 @@ pub const Ledger = struct {
         /// Count of `release` calls that asked for more bytes than their line held. Each is clamped to what the line
         /// held, so a mis-sized release can never wrap `total` or `by_line` and brick admission.
         release_underflows: std.atomic.Value(u64) = .init(0),
+        /// Reference count of active admission / attach holders sharing `Line.vision_attach` (protected by `writeLock`).
+        vision_attach_holders: std.atomic.Value(u32) = .init(0),
     };
 
     mut: Mutable align(2 * std.atomic.cache_line) = .{},
@@ -235,6 +248,114 @@ pub const Ledger = struct {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(have);
+    }
+
+    /// Atomically reserves a `Reservation` (`.state`, `.media`, and single-charged `.vision_attach` when `r.vision_attach > 0`).
+    fn takeReservation(l: *Ledger, r: Reservation, refused: ?*Refusal) error{OverBudget}!void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        var vals: [lines]u64 = undefined;
+        for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        const limit = l.mut.limit.load(.monotonic);
+        var have = l.mut.total.load(.monotonic);
+        const holders = l.mut.vision_attach_holders.load(.monotonic);
+        const attach_add: u64 = if (r.vision_attach > 0 and holders == 0 and vals[@backingInt(Line.vision_attach)] == 0) r.vision_attach else 0;
+        const items = [_]struct { Line, u64 }{
+            .{ .state, r.state() },
+            .{ .media, r.media },
+            .{ .vision_attach, attach_add },
+        };
+        for (items) |it| {
+            if (it[1] == 0) continue;
+            if (have > limit or it[1] > limit - have) {
+                if (refused) |out| out.* = .{ .line = it[0], .asked = it[1], .committed = have, .budget = limit };
+                return error.OverBudget;
+            }
+            have += it[1];
+            vals[@backingInt(it[0])] += it[1];
+        }
+        for (vals, &l.mut.by_line) |v, *line| {
+            if (line.load(.monotonic) != v) line.store(v, .seq_cst);
+        }
+        if (r.vision_attach > 0) l.mut.vision_attach_holders.store(holders + 1, .seq_cst);
+        l.storeTotal(have);
+    }
+
+    /// Atomically releases a `Reservation` (`.state`, `.media`, and decrements the shared `vision_attach` holder count).
+    fn giveReservation(l: *Ledger, r: Reservation) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        var vals: [lines]u64 = undefined;
+        for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        var tot = l.mut.total.load(.monotonic);
+        var dropped_state: u64 = 0;
+        for ([_]struct { Line, u64 }{ .{ .state, r.state() }, .{ .media, r.media } }) |it| {
+            const idx = @backingInt(it[0]);
+            const prev_line = vals[idx];
+            const actual = @min(prev_line, it[1]);
+            if (actual != it[1]) _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
+            vals[idx] = prev_line - actual;
+            tot -|= actual;
+            if (it[0] == .state) dropped_state +|= actual;
+        }
+        if (r.vision_attach > 0) {
+            const holders = l.mut.vision_attach_holders.load(.monotonic);
+            if (holders > 0) {
+                const next = holders - 1;
+                l.mut.vision_attach_holders.store(next, .seq_cst);
+                if (next == 0) {
+                    const vidx = @backingInt(Line.vision_attach);
+                    tot -|= vals[vidx];
+                    vals[vidx] = 0;
+                }
+            }
+        }
+        for (vals, &l.mut.by_line) |v, *line| {
+            if (line.load(.monotonic) != v) line.store(v, .seq_cst);
+        }
+        l.storeTotal(tot);
+        if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
+    }
+
+    /// Single-charged dynamic vision attach reservation: charges `bytes` on `Line.vision_attach` only when no
+    /// holder is active (`holders == 0`); concurrent callers increment the refcount at 0 extra charge.
+    pub fn acquireVisionAttach(l: *Ledger, bytes: u64, refused: ?*Refusal) error{OverBudget}!void {
+        if (bytes == 0) return;
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        const holders = l.mut.vision_attach_holders.load(.monotonic);
+        const vidx = @backingInt(Line.vision_attach);
+        if (holders > 0 or l.mut.by_line[vidx].load(.monotonic) > 0) {
+            l.mut.vision_attach_holders.store(holders + 1, .seq_cst);
+            return;
+        }
+        const limit = l.mut.limit.load(.monotonic);
+        const have = l.mut.total.load(.monotonic);
+        if (have > limit or bytes > limit - have) {
+            if (refused) |out| out.* = .{ .line = .vision_attach, .asked = bytes, .committed = have, .budget = limit };
+            return error.OverBudget;
+        }
+        l.mut.by_line[vidx].store(bytes, .seq_cst);
+        l.mut.vision_attach_holders.store(1, .seq_cst);
+        l.storeTotal(have + bytes);
+    }
+
+    /// Releases one dynamic vision attach hold; clears `Line.vision_attach` down to 0 when the last holder exits.
+    pub fn releaseVisionAttach(l: *Ledger) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        const holders = l.mut.vision_attach_holders.load(.monotonic);
+        if (holders == 0) return;
+        const next = holders - 1;
+        l.mut.vision_attach_holders.store(next, .seq_cst);
+        if (next == 0) {
+            const vidx = @backingInt(Line.vision_attach);
+            const prev = l.mut.by_line[vidx].load(.monotonic);
+            if (prev > 0) {
+                l.mut.by_line[vidx].store(0, .seq_cst);
+                l.storeTotal(l.mut.total.load(.monotonic) -| prev);
+            }
+        }
     }
 
     /// Gives back what a `reserve` committed, once the owner has freed it. A release larger than the line holds is
@@ -720,7 +841,7 @@ pub fn decide(s: Snapshot, need: u64) Verdict {
     }.without;
     if (fits(s, need, 0)) return .admit;
     if (s.of(.parked) > 0 and fits(s, need, s.freeable(.parked))) return .release_parked;
-    if ((s.of(.state) > 0 or s.of(.media) > 0) and fits(s, need, s.freeable(.running))) return .wait;
+    if ((s.of(.state) > 0 or s.of(.media) > 0 or s.of(.vision_attach) > 0) and fits(s, need, s.freeable(.running))) return .wait;
     return .refuse;
 }
 

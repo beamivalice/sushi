@@ -111,6 +111,35 @@ pub const fns = struct {
         return mt.bitReinterpret(mt.VisionEncoder, try vision.VisionEncoder.init(allocator, config, weights));
     }
 
+    pub fn visionInitDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model_mod.ModelConfig, attach_bytes: u64) anyerror!mt.VisionEncoder {
+        return mt.bitReinterpret(mt.VisionEncoder, try vision.VisionEncoder.initDynamic(io_util.local(io), allocator, model_dir, config, attach_bytes));
+    }
+
+    pub fn visionAttach(self: *mt.VisionEncoder) anyerror!void {
+        const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.attachTower();
+    }
+
+    pub fn visionDetach(self: *mt.VisionEncoder) void {
+        const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.detachTower();
+    }
+
+    pub fn visionIsDynamic(self: *const mt.VisionEncoder) bool {
+        const impl: *const vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.isDynamic();
+    }
+
+    pub fn visionIsAttached(self: *const mt.VisionEncoder) bool {
+        const impl: *const vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.isAttached();
+    }
+
+    pub fn visionAttachBytes(self: *const mt.VisionEncoder) u64 {
+        const impl: *const vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.attachBytes();
+    }
+
     pub fn visionEncoder_deinit(self: *mt.VisionEncoder) void {
         const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
         impl.deinit();

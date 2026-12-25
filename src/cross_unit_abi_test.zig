@@ -274,6 +274,7 @@ test "media cross-unit ABI: verifySigs, layout parity, and media/vision/WebP err
         .{ .name = "NoPatchGridEncoder", .err = error.NoPatchGridEncoder },
         .{ .name = "NoVideoEncoder", .err = error.NoVideoEncoder },
         .{ .name = "MissingVisionWeights", .err = error.MissingVisionWeights },
+        .{ .name = "DynamicVisionUnsupported", .err = error.DynamicVisionUnsupported },
         .{ .name = "UnexpectedQuantizeOutput", .err = error.UnexpectedQuantizeOutput },
         .{ .name = "InvalidResampleCoefficients", .err = error.InvalidResampleCoefficients },
         .{ .name = "InvalidImageDimensions", .err = error.InvalidImageDimensions },
@@ -1189,4 +1190,56 @@ test "S3-2: InferenceWork and LoadParams resolver callbacks use callconv(.c) and
     const got_fit = budget.callFitResolver(fit_fn, &cfg, 4096).?;
     try std.testing.expectEqual(error.ExpertCacheDoesNotFit, got_fit.err);
     try std.testing.expectEqual(@as(u64, 4096), got_fit.refusal.needed);
+}
+
+test "VisionEncoder dynamic lease refcounting shares one attach and detaches cleanly at zero" {
+    const vision = @import("vision.zig");
+    const ledger_mod = @import("billing/ledger.zig");
+    const model_mod_local = @import("model.zig");
+    var l: ledger_mod.Ledger = .{};
+    l.setBudget(4 << 30);
+
+    var hooks: vision.DynamicTestHooks = .{};
+    vision.dynamic_test_hooks = &hooks;
+    defer vision.dynamic_test_hooks = null;
+
+    const cfg: model_mod_local.ModelConfig = .{
+        .has_vision = true,
+        .vision_dynamic = true,
+        .vision_attach_bytes = 512 << 20,
+        .static_ledger = &l,
+    };
+    var enc = try vision.VisionEncoder.initDynamic(std.testing.io, std.testing.allocator, "/tmp/fake-model", cfg, 512 << 20);
+    defer enc.deinit();
+
+    try std.testing.expect(enc.isDynamic());
+    try std.testing.expect(!enc.isAttached());
+    try std.testing.expectEqual(@as(u64, 512 << 20), enc.attachBytes());
+    try std.testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+
+    // Concurrent leases share ONE attach and ONE Line.vision_attach charge.
+    try enc.acquireLease();
+    try std.testing.expect(enc.isAttached());
+    try std.testing.expectEqual(@as(usize, 1), hooks.attach_calls);
+    try std.testing.expectEqual(@as(u64, 512 << 20), l.of(.vision_attach));
+
+    try enc.acquireLease();
+    try std.testing.expectEqual(@as(usize, 1), hooks.attach_calls);
+    try std.testing.expectEqual(@as(u64, 512 << 20), l.of(.vision_attach));
+
+    enc.releaseLease();
+    try std.testing.expect(enc.isAttached());
+    try std.testing.expectEqual(@as(usize, 0), hooks.detach_calls);
+    try std.testing.expectEqual(@as(u64, 512 << 20), l.of(.vision_attach));
+
+    enc.releaseLease();
+    try std.testing.expect(!enc.isAttached());
+    try std.testing.expectEqual(@as(usize, 1), hooks.detach_calls);
+    try std.testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+
+    // Failed attach cleans up Line.vision_attach without leaking.
+    hooks.fail_attach = error.MissingVisionWeights;
+    try expectError(error.MissingVisionWeights, enc.acquireLease());
+    try std.testing.expect(!enc.isAttached());
+    try std.testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
 }

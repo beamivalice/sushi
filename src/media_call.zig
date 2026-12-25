@@ -31,6 +31,12 @@ pub const Sigs = struct {
 
     // vision.VisionEncoder
     pub const visionEncoder_init = fn (std.mem.Allocator, model_mod.ModelConfig, *model_weights.Weights) anyerror!mt.VisionEncoder;
+    pub const visionInitDynamic = fn (std.Io, std.mem.Allocator, []const u8, model_mod.ModelConfig, u64) anyerror!mt.VisionEncoder;
+    pub const visionAttach = fn (*mt.VisionEncoder) anyerror!void;
+    pub const visionDetach = fn (*mt.VisionEncoder) void;
+    pub const visionIsDynamic = fn (*const mt.VisionEncoder) bool;
+    pub const visionIsAttached = fn (*const mt.VisionEncoder) bool;
+    pub const visionAttachBytes = fn (*const mt.VisionEncoder) u64;
     pub const visionEncoder_deinit = fn (*mt.VisionEncoder) void;
     pub const visionEncoder_forwardPatches = fn (*mt.VisionEncoder, mlx.mlx_array, u32, u32) anyerror!mlx.mlx_array;
     pub const visionEncoder_writesMedia = fn (*const mt.VisionEncoder) bool;
@@ -111,6 +117,30 @@ pub fn pastPlanRefusal(config: *const model_mod.ModelConfig, images: []const cha
 
 pub fn visionEncoderInit(allocator: std.mem.Allocator, config: model_mod.ModelConfig, weights: *model_weights.Weights) anyerror!mt.VisionEncoder {
     return call("visionEncoder_init", .{ allocator, config, weights });
+}
+
+pub fn visionInitDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model_mod.ModelConfig, attach_bytes: u64) anyerror!mt.VisionEncoder {
+    return call("visionInitDynamic", .{ io, allocator, model_dir, config, attach_bytes });
+}
+
+pub fn visionAttach(self: *mt.VisionEncoder) anyerror!void {
+    return call("visionAttach", .{self});
+}
+
+pub fn visionDetach(self: *mt.VisionEncoder) void {
+    return call("visionDetach", .{self});
+}
+
+pub fn visionIsDynamic(self: *const mt.VisionEncoder) bool {
+    return call("visionIsDynamic", .{self});
+}
+
+pub fn visionIsAttached(self: *const mt.VisionEncoder) bool {
+    return call("visionIsAttached", .{self});
+}
+
+pub fn visionAttachBytes(self: *const mt.VisionEncoder) u64 {
+    return call("visionAttachBytes", .{self});
 }
 
 pub fn visionEncoderDeinit(self: *mt.VisionEncoder) void {

@@ -274,6 +274,16 @@ pub const MediaVTable = struct {
     preproc: *const fn (*const ModelConfig) chat.VisionPreproc,
     init_tower: *const fn (std.mem.Allocator, ModelConfig, *model_weights_types.WeightsOpaque) err_name.Result(*anyopaque),
     deinit_tower: *const fn (*anyopaque, std.mem.Allocator) void,
+    /// Optional zero-I/O check against the open `CheckpointCatalog` for whether the pack ships vision weights.
+    /// Null on un-migrated arches (treated as `true` so existing loads fall back to `init_tower` error handling).
+    has_vision_weights: ?*const fn (*const catalog_mod.CheckpointCatalog, *const ModelConfig) bool = null,
+    /// Optional peak attach bytes `B_attach` (weights + BF16 upcast / attach scratch) for dynamic vision mode.
+    vision_attach_bytes: ?*const fn (*const catalog_mod.CheckpointCatalog, *const ModelConfig, bool) ?u64 = null,
+    /// Optional dynamic on-demand tower attach (arch loads vision-only weights via unpinned loader and owns them
+    /// inside its `Tower`, freeing them inside `deinit_tower` so `media.o` never imports `model_weights.zig` for attach).
+    attach_tower: ?*const fn (std.Io, std.mem.Allocator, []const u8, ModelConfig) err_name.Result(*anyopaque) = null,
+    /// Optional zero-weight dry tower for load-time Cooler encode-plan recording when dynamic vision is detached.
+    init_dry_tower_for_plan: ?*const fn (std.mem.Allocator, ModelConfig) err_name.Result(*anyopaque) = null,
     tower_own_stream: ?*const fn (*const anyopaque) ?mlx.mlx_stream = null,
     tower_forward: *const fn (*anyopaque, mlx.mlx_array, u32, u32) err_name.Result(mlx.mlx_array),
     tower_writes_media: ?*const fn (*const anyopaque) bool = null,

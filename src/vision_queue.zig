@@ -487,7 +487,13 @@ pub const EncodeRun = struct {
     /// A tower that writes the request's rows into the request's own buffer takes it sized from every image's grid,
     /// and writes each image into it in turn: no image's rows are joined after.
     media: ?mlx.mlx_array = null,
+    uses_media: bool = false,
+    total_media_rows: usize = 0,
     media_row: usize = 0,
+    /// True while this `EncodeRun` holds a refcounted dynamic-attach lease on `vision_enc`.
+    holds_tower_lease: bool = false,
+    /// Effective bill persisted across steps (`req.bill_bytes` plus `vision_attach_bytes` when dynamic).
+    effective_bill: u64 = 0,
     n_vision: usize = 0,
     n_video: usize = 0,
     cached_images: usize = 0,
@@ -510,6 +516,25 @@ pub const EncodeRun = struct {
         return .{ .ctx = ctx, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = ctx.vision.image_decode, .images = req.images, .emb_cache = emb_cache } };
     }
 
+    fn releaseTowerLease(self: *EncodeRun) void {
+        if (!self.holds_tower_lease) return;
+        self.holds_tower_lease = false;
+        if (self.req.model.vision_encoder) |ve_raw| {
+            const vision_enc: *VisionEncoder = @ptrCast(@alignCast(ve_raw));
+            vision_enc.releaseLease();
+        }
+    }
+
+    /// Ensures the vision tower is attached for this `EncodeRun` (acquiring a refcounted dynamic lease once).
+    /// Idempotent across steps; guarantees `vision_enc.tower != null` unless running under a unit-test hook.
+    fn ensureTowerAttached(self: *EncodeRun, vision_enc: *VisionEncoder, hooked: bool) !void {
+        if (vision_enc.isDynamic() and !self.holds_tower_lease) {
+            try vision_enc.acquireLease();
+            self.holds_tower_lease = true;
+        }
+        if (!hooked and vision_enc.tower == null) return error.VisionEncoderNotLoaded;
+    }
+
     pub fn end(self: *EncodeRun) void {
         const turn = arch_serve.turnFor(self.req.model.handle, self.req.model.config);
         defer turn.end();
@@ -519,6 +544,7 @@ pub const EncodeRun = struct {
         if (self.media) |md| freeVisionArray(md);
         self.media = null;
         self.window.deinit();
+        self.releaseTowerLease();
         self.state = .over;
     }
 
@@ -528,6 +554,7 @@ pub const EncodeRun = struct {
         if (self.media) |md| freeVisionArray(md);
         self.media = null;
         self.window.deinit();
+        self.releaseTowerLease();
         finishVisionRequest(self.ctx, self.req, name);
         self.state = .over;
         return .done;
@@ -545,16 +572,18 @@ pub const EncodeRun = struct {
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         if (self.state == .opening) {
             if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
-            if (req.bill_bytes > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
+            const extra_attach: u64 = if (req.model.config) |cfg| if (cfg.vision_dynamic) cfg.vision_attach_bytes else 0 else 0;
+            self.effective_bill = req.bill_bytes +| extra_attach;
+            if (self.effective_bill > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
                 const available = available_fn(cfg);
-                if (req.bill_bytes > available) {
+                if (self.effective_bill > available) {
                     req.available_bytes = available;
                     return self.fail(vision_headroom_error);
                 }
             };
             if (req.order.len > 0 and req.order.len != req.images.len + req.videos.len) return self.fail("MediaOrderMismatch");
         }
-        if (req.model.config) |cfg| arch_serve.enterVision(req.bill_bytes, cfg);
+        if (req.model.config) |cfg| arch_serve.enterVision(self.effective_bill, cfg);
         defer if (req.model.config) |cfg| arch_serve.leaveVision(cfg);
         if (self.state == .opening) {
             self.state = .stepping;
@@ -566,7 +595,14 @@ pub const EncodeRun = struct {
                 var rows: usize = 0;
                 for (req.images) |img| rows += arch_media.imageRows(cfg, merge, img.grid_h, img.grid_w);
                 for (req.videos) |vid| rows += @as(usize, vid.grid_t) * arch_media.imageRows(cfg, merge, vid.grid_h, vid.grid_w);
-                self.media = vision_enc.tower.?.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
+                self.uses_media = true;
+                self.total_media_rows = rows;
+                // Resident towers allocate `media` up front; dynamic towers allocate lazily on first cache hit
+                // (from cached dtype/out_dim with 0 attach) or on first cache miss (after `ensureTowerAttached`).
+                if (!vision_enc.isDynamic()) {
+                    const tw = if (vision_enc.tower) |*t| t else return self.fail("VisionEncoderNotLoaded");
+                    self.media = tw.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
+                }
             }
         }
         const block = self.next_image + self.next_video;
@@ -586,6 +622,7 @@ pub const EncodeRun = struct {
             if (self.next_image + self.next_video < req.images.len + req.videos.len) return .more;
         }
         self.state = .over;
+        self.releaseTowerLease();
         if (self.media) |md| {
             self.media = null;
             self.finishWith(md);
@@ -651,10 +688,15 @@ pub const EncodeRun = struct {
     }
 
     fn applyCachedImage(self: *EncodeRun, vision_enc: *VisionEncoder, hit: vision_emb_cache.CachedImage, expected_rows: ?usize) !bool {
-        if (self.media) |*md| {
+        if (self.uses_media) {
             const rows = expected_rows orelse return false;
             if (hit.rows != rows) return false;
-            if (!try encode_media.writeRowsBytes(md.*, self.media_row, rows, hit.out_dim, hit.dtype_raw, hit.bytes)) return false;
+            if (self.media == null) {
+                const dt_raw = std.math.cast(c_int, hit.dtype_raw) orelse return false;
+                const dt = std.enums.fromInt(mlx.mlx_dtype, dt_raw) orelse return false;
+                self.media = try encode_media.makeMedia(hit.out_dim, self.total_media_rows, dt);
+            }
+            if (!try encode_media.writeRowsBytes(self.media.?, self.media_row, rows, hit.out_dim, hit.dtype_raw, hit.bytes)) return false;
             self.media_row += rows;
             self.n_vision += rows;
             self.cached_images += 1;
@@ -698,7 +740,7 @@ pub const EncodeRun = struct {
             else
                 null;
             if (raw_key) |rk| {
-                const expected_rows: ?usize = if (self.media != null)
+                const expected_rows: ?usize = if (self.uses_media)
                     arch_media.imageRows(req.model.config.?, arch_media.preproc(req.model.config.?).merge, im.grid_h, im.grid_w)
                 else
                     null;
@@ -721,7 +763,7 @@ pub const EncodeRun = struct {
                 const key = if (use_raw) raw_key.? else vision_emb_cache.keyDecoded(px.grid_h, px.grid_w, px.pixels);
                 image_cache_key = key;
                 if (!use_raw) {
-                    const expected_rows: ?usize = if (self.media != null)
+                    const expected_rows: ?usize = if (self.uses_media)
                         arch_media.imageRows(req.model.config.?, arch_media.preproc(req.model.config.?).merge, px.grid_h, px.grid_w)
                     else
                         null;
@@ -731,9 +773,15 @@ pub const EncodeRun = struct {
                     }
                 }
             }
-            if (self.media) |*md| {
+            self.ensureTowerAttached(vision_enc, hooked) catch |err| return mlx.settledErrorName(err);
+            if (self.uses_media) {
+                const tw = if (vision_enc.tower) |*t| t else return "VisionEncoderNotLoaded";
+                if (self.media == null) {
+                    self.media = tw.makeMedia(self.total_media_rows) catch |err| return mlx.settledErrorName(err);
+                }
+                const md = &self.media.?;
                 const rows = arch_media.imageRows(req.model.config.?, arch_media.preproc(req.model.config.?).merge, px.grid_h, px.grid_w);
-                vision_enc.tower.?.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, px.pixels, px.grid_h, px.grid_w) catch |err| return mlx.settledErrorName(err);
+                tw.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, px.pixels, px.grid_h, px.grid_w) catch |err| return mlx.settledErrorName(err);
                 if (image_cache_key) |key| {
                     if (std.math.cast(u32, rows)) |rows_u32| {
                         if (encode_media.readRowsBytes(vision_enc.emb_cache.allocator, md.*, self.media_row, rows, vision_enc.emb_cache.max_bytes) catch |err| return mlx.settledErrorName(err)) |r| {
@@ -748,11 +796,17 @@ pub const EncodeRun = struct {
             break :blk encodeImageBlock(vision_enc, px);
         } else blk: {
             const vid = req.videos[self.next_video];
-            if (self.media) |*md| {
+            self.ensureTowerAttached(vision_enc, hooked) catch |err| return mlx.settledErrorName(err);
+            if (self.uses_media) {
+                const tw = if (vision_enc.tower) |*t| t else return "VisionEncoderNotLoaded";
+                if (self.media == null) {
+                    self.media = tw.makeMedia(self.total_media_rows) catch |err| return mlx.settledErrorName(err);
+                }
+                const md = &self.media.?;
                 const bytes = vid.pixels.len / vid.grid_t;
                 const group_pixels = vid.pixels[self.group * bytes ..][0..bytes];
                 const rows = arch_media.imageRows(req.model.config.?, arch_media.preproc(req.model.config.?).merge, vid.grid_h, vid.grid_w);
-                vision_enc.tower.?.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| return mlx.settledErrorName(err);
+                tw.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| return mlx.settledErrorName(err);
                 self.media_row += rows;
                 self.n_video += rows;
                 return null;

@@ -75,12 +75,12 @@ pub fn warmJoinedNeeded(c: *const @import("model.zig").ModelConfig) bool {
 
 /// True when `warmServed` needs to run the vision `imageRequest` warm stage.
 pub fn warmImageNeeded(c: *const @import("model.zig").ModelConfig) bool {
-    return c.keeps_tower and c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0;
+    return c.visionEnabled() and c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0;
 }
 
 /// True when `warmServed` needs to run the vision `spliceAhead` warm stage.
 pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
-    return c.keeps_tower and c.image_token_id != 0;
+    return c.visionEnabled() and c.image_token_id != 0;
 }
 
 /// The checkpoint stride `warmServed`'s longest request and `warmMarker` use: the load's resolved launch stride,

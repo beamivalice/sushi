@@ -135,6 +135,40 @@ pub const VisionChoice = struct {
     }
 };
 
+/// 3-state vision tower residency mode resolved from CLI flags, `model-settings.json`, and arch defaults.
+pub const VisionMode = enum(u8) { off = 0, resident = 1, dynamic = 2 };
+
+pub const VisionModeChoice = struct {
+    mode: VisionMode,
+    source: Source,
+    /// When `source == .flag` and `mode == .resident`, distinguishes `--no-vision-dynamic` from `--vision`.
+    negated_dynamic_flag: bool = false,
+
+    pub fn on(self: VisionModeChoice) bool {
+        return self.mode != .off;
+    }
+
+    pub fn isDynamic(self: VisionModeChoice) bool {
+        return self.mode == .dynamic;
+    }
+
+    pub fn modeName(self: VisionModeChoice) []const u8 {
+        return @tagName(self.mode);
+    }
+
+    pub fn sourceName(self: VisionModeChoice) []const u8 {
+        return switch (self.source) {
+            .flag => switch (self.mode) {
+                .off => "--no-vision",
+                .dynamic => "--vision-dynamic",
+                .resident => if (self.negated_dynamic_flag) "--no-vision-dynamic" else "--vision",
+            },
+            .model_settings => "model-settings.json",
+            .default => "default",
+        };
+    }
+};
+
 test "model_settings: a Hugging Face snapshot reads the section keyed by its repo id, at any revision; its own path's section first" {
     const t = std.testing;
     var s = try parse(t.allocator,

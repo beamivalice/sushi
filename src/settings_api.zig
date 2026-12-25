@@ -110,6 +110,8 @@ pub const ModelRow = struct {
     kv_offload: KvOffloadRates = .{},
     /// Live streaming budget breakdown for a ready streamed model (null for resident or unloaded models).
     streaming_plan: ?StreamingPlanView = null,
+    /// Known dynamic vision attach footprint (or resident vision tower bytes) for `limits.vision_dynamic.attach_bytes`.
+    vision_attach_bytes: u64 = 0,
 };
 
 pub const ServerView = struct {
@@ -193,6 +195,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .engram_resident_scales = config.overrides.engram_resident_scales,
         .preserve_thinking = config.overrides.preserve_thinking,
         .vision = config.overrides.vision,
+        .vision_dynamic = config.overrides.vision_dynamic,
         .max_tokens = config.overrides.max_tokens,
         .temperature = config.overrides.temperature,
         .top_p = config.overrides.top_p,
@@ -236,6 +239,7 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .ssd_prefetch = bare.ssdPrefetchMode(),
         .preserve_thinking = model_settings.default_preserve_thinking,
         .vision = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming)).on,
+        .vision_dynamic = arch_config.fact(&bare, "vision_dynamic_default"),
         .max_tokens = request_policy.filledMaxTokensWith(0, bare.defaultMaxTokens()),
         .temperature = cleanF64FromF32(bare.gen_temperature orelse 1.0),
         .top_p = cleanF64FromF32(bare.gen_top_p orelse 1.0),
@@ -319,7 +323,7 @@ fn writeKey(jw: *JsonWriter, spec: model_settings.KeySpec, file_value: ?std.json
 
 /// What a model's keys may be set to, for every key with a constraint: `disabled` (the key does nothing), `choices` (the
 /// subset it stores), `max` and `unset` (keys that must stay unset), each with a `why`.
-fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
+fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit, vision_attach_bytes: u64) !void {
     try jw.beginObject();
     for (model_settings.model_keys) |k| {
         const l = model_settings.limit(k.name, fit);
@@ -336,7 +340,8 @@ fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
         const narrowed = k.choices.len > 0 and n_kept < k.choices.len;
         const rows = fit.has_engram and std.mem.eql(u8, k.name, "engram_cache_rows");
         const scales = fit.has_engram_scales and std.mem.eql(u8, k.name, "engram_resident_scales");
-        if (l.isEmpty() and !narrowed and !rows and !scales) continue;
+        const dyn_attach = fit.has_vision and vision_attach_bytes > 0 and std.mem.eql(u8, k.name, "vision_dynamic");
+        if (l.isEmpty() and !narrowed and !rows and !scales and !dyn_attach) continue;
         try jw.beginObjectField(k.name);
         const geo = fit.engram_geometry;
         if (rows) {
@@ -363,13 +368,16 @@ fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
             try jw.fieldInt("on_bytes", geo.scale_bytes);
             try jw.fieldBool("auto_on", geo.autoScales(geo.auto_rows));
         }
+        if (dyn_attach) {
+            try jw.fieldInt("attach_bytes", vision_attach_bytes);
+        }
         if (l.disabled) try jw.fieldBool("disabled", true);
         if (narrowed) try jw.fieldValue("choices", kept[0..n_kept]);
         if (l.max > 0) try jw.fieldInt("max", l.max);
         if (l.unset.len > 0) try jw.fieldValue("unset", l.unset);
         var buf: [96]u8 = undefined;
         const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else model_settings.narrowedWhy(k.name);
-        if (!rows and !scales) try jw.fieldStr("why", why);
+        if (!rows and !scales and !dyn_attach) try jw.fieldStr("why", why);
         try jw.endObject();
     }
     try jw.endObject();
@@ -780,7 +788,7 @@ pub fn render(
                 for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) try jw.elemStr(k.name);
                 try jw.endArray();
                 try jw.key("limits");
-                try writeLimits(jw, row.fit);
+                try writeLimits(jw, row.fit, row.vision_attach_bytes);
                 if (row.rope.native == 0) {
                     try jw.fieldNull("rope");
                 } else {
@@ -1246,6 +1254,7 @@ fn heldRow(allocator: std.mem.Allocator, e: *model_registry_mod.LoadedModel) !Mo
         row.hidden_size = std.math.cast(u32, c.hidden_size) orelse 0;
         row.loop = models_api.loopPropsFor(c);
         row.kv_offload = kvOffloadRatesFromConfig(c);
+        row.vision_attach_bytes = if (c.vision_attach_bytes > 0) c.vision_attach_bytes else c.expert_vision_tower_bytes;
         row.streaming_plan = streamingPlanFor(c, e.bytes_resident);
         if (e.chat_config) |cc| {
             row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(cc);
@@ -1730,7 +1739,7 @@ fn savesSsdTier(plan: Plan, model_disk_settled: bool) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "vision_dynamic", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache", "download_connections" }) |key| {
@@ -1750,7 +1759,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "vision_dynamic", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }

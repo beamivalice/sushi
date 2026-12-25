@@ -64,6 +64,7 @@ pub const Options = struct {
     kv_quant_flag: ?kv_quant.KVQuantConfig = null,
     mtp_head_kv_quant: bool = false,
     vision_flag: ?bool = null,
+    vision_dynamic_flag: ?bool = null,
     vision_bf16: bool = false,
     mtp_flag: ?bool = null,
     prefill_chunk_max: ?u32 = null,
@@ -205,8 +206,8 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         const wflag: []const u8 = if (flags.weight_from_legacy_ssd) "--ssd-budget-gb / --memory-budget-gb" else "--weight-budget-gb / --memory-budget-gb";
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = wflag, .detail = streaming_budget.weight_exceeds_memory_msg } };
     }
-    if (flags.vision_on and flags.vision_off) {
-        return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--vision / --no-vision", .detail = "pass one of --vision or --no-vision" } };
+    if (flags.visionConflict()) |c| {
+        return .{ .err = .{ .code = error.ConflictingFlags, .flag = c.flag, .detail = c.detail } };
     }
     if (flags.mtp_on and flags.mtp_off) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--mtp / --no-mtp", .detail = "pass one of --mtp or --no-mtp" } };
@@ -222,6 +223,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     opts.kv_quant_flag = flags.kv_quant_flag;
     opts.mtp_head_kv_quant = flags.mtp_head_kv_quant;
     opts.vision_flag = if (flags.vision_on) true else if (flags.vision_off) false else null;
+    opts.vision_dynamic_flag = flags.visionDynamicFlag() catch unreachable;
     opts.vision_bf16 = flags.vision_bf16;
     opts.mtp_flag = if (flags.mtp_on) true else if (flags.mtp_off) false else null;
     opts.prefill_chunk_max = flags.prefill_chunk_max;
@@ -348,6 +350,8 @@ pub const Report = struct {
     engine: EngineKind = .mlx,
     kv_bits: u64 = 16,
     vision_on: bool = false,
+    vision_dynamic: bool = false,
+    vision_attach_bytes: u64 = 0,
     mtp_on: bool = false,
     max_concurrent: u32 = 1,
 
@@ -923,7 +927,7 @@ fn planMemoryBudgetStreaming(
             report.weights_trunk_bytes = raw_split.trunk;
             report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
             report.weights_mtp_bytes = pack.split.mtp;
-            report.weights_vision_bytes = if (vision_on) pack.split.vision else 0;
+            report.weights_vision_bytes = if (vision_on and !config.vision_dynamic) pack.split.vision else 0;
             report.weights_resident_total_bytes = ts.floor.resident_bytes;
             report.expert_slots_per_layer = ts.floor.slots_per_layer;
             report.expert_cache_bytes = ts.floor.cache_bytes;
@@ -1028,7 +1032,7 @@ fn planWeightsAndExperts(
         report.weights_trunk_bytes = raw_split.trunk;
         report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
         report.weights_mtp_bytes = if (mtp_on) raw_split.mtp else 0;
-        report.weights_vision_bytes = if (vision_on) raw_split.vision else 0;
+        report.weights_vision_bytes = if (vision_on and !config.vision_dynamic) raw_split.vision else 0;
         report.weights_resident_total_bytes = pack.split.trunk +| report.weights_mtp_bytes +| report.weights_vision_bytes;
 
         if (opts.memory_budget_tenths == 0 and (opts.weight_budget_tenths > 0 or opts.ssd_budget_bytes > 0)) {
@@ -1067,7 +1071,8 @@ fn planWeightsAndExperts(
         }
     } else {
         // Non-streaming (resident dense or resident MoE when no budget flag forces streaming).
-        const split = try catalogResidentSplit(allocator, catalog, config, null, vision_on, mtp_on);
+        const resident_vision = vision_on and !config.vision_dynamic;
+        const split = try catalogResidentSplit(allocator, catalog, config, null, resident_vision, mtp_on);
         config.expert_resident = true;
         config.stream_mtp_head = mtp_on;
         arch_config.adoptPlan(config);
@@ -1076,8 +1081,8 @@ fn planWeightsAndExperts(
         report.weights_vision_bytes = split.vision;
         if (streaming_layout) |lay| {
             // Separate routed expert banks from trunk so resident MoE output matches the streamed breakdown layout.
-            const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, vision_on, mtp_on);
-            const routed_all = raw_split.expertCharge(vision_on, split.trunk -| raw_split.trunk);
+            const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, resident_vision, mtp_on);
+            const routed_all = raw_split.expertCharge(resident_vision, split.trunk -| raw_split.trunk);
             report.weights_trunk_bytes = if (raw_split.trunk <= split.trunk) raw_split.trunk else split.trunk;
             if (raw_split.resident_experts != null) {
                 report.weights_mtp_bytes = raw_split.mtp;
@@ -1496,12 +1501,25 @@ pub fn compute(
     else
         "machine planning ceiling";
 
-    // Vision default follows serve rules: on by default unless streaming without `vision_on_streamed`.
+    // Vision mode follows serve rules (3-state: off / resident / dynamic) with zero-I/O missing-weights degradation.
     const wants_stream_plan = streaming_layout != null and (opts.memory_budget_tenths > 0 or budget_choice.weight_cap_tenths > 0 or config.expertStreamingRequired());
-    const vision_default = config.has_vision and (!wants_stream_plan or arch_config.fact(&config, "vision_on_streamed"));
-    const vision_choice = model_settings.VisionChoice.resolve(opts.vision_flag, null, vision_default);
-    const vision_on = config.has_vision and vision_choice.on;
-    config.keeps_tower = vision_on;
+    const vision_mode = load_settings.visionModeForFlags(&config, wants_stream_plan, opts.vision_flag, opts.vision_dynamic_flag);
+    var vision_on = config.has_vision and vision_mode.on();
+    var vision_dynamic = vision_on and vision_mode.isDynamic();
+    if (vision_on and !arch_media.hasVisionWeights(&catalog, &config)) {
+        vision_on = false;
+        vision_dynamic = false;
+    }
+    var vision_attach_bytes: u64 = 0;
+    if (vision_dynamic) {
+        vision_attach_bytes = arch_media.visionAttachBytes(&catalog, &config, opts.vision_bf16) orelse blk: {
+            const split_est = catalogResidentSplit(allocator, &catalog, &config, streaming_layout, true, false) catch null;
+            break :blk if (split_est) |sp| sp.vision else 0;
+        };
+    }
+    config.keeps_tower = vision_on and !vision_dynamic;
+    config.vision_dynamic = vision_dynamic;
+    config.vision_attach_bytes = vision_attach_bytes;
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
     const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (budget_choice.weight_cap_bytes > 0) budget_choice.weight_cap_bytes else effective_budget;
@@ -1531,6 +1549,8 @@ pub fn compute(
         .engine = if (is_ledger) .cooler_static_bill else .mlx,
         .kv_bits = kv_bits,
         .vision_on = vision_on,
+        .vision_dynamic = vision_dynamic,
+        .vision_attach_bytes = vision_attach_bytes,
         .mtp_on = mtp_on,
         .max_concurrent = @max(1, config.max_concurrent),
         .shard_count = catalog.shards.len,
@@ -1711,7 +1731,7 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
     try w.print("  options:     kv-quant={s} ({d}-bit), vision={s}, mtp={s}, max-concurrent={d}\n", .{
         r.kv_quant_name,
         r.kv_bits,
-        if (r.vision_on) "on" else "off",
+        if (r.vision_dynamic) "dynamic" else if (r.vision_on) "on" else "off",
         if (r.mtp_on) "on" else "off",
         r.max_concurrent,
     });
@@ -1778,6 +1798,11 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
 
     if (r.host_restore_points_bytes > 0) {
         try w.print("  host restore points:  {s:>10}\n", .{fmtSize(&b1, r.host_restore_points_bytes)});
+    }
+    if (r.vision_dynamic and r.vision_attach_bytes > 0) {
+        try w.print("  vision attach peak:   {s:>10}  (dynamic; 0 B resident at rest, loaded on demand)\n", .{
+            fmtSize(&b1, r.vision_attach_bytes),
+        });
     }
     if (r.vision_on and r.vision_encode_bytes > 0) {
         try w.print("  vision encode peak:   {s:>10}  (largest single image; {s})\n", .{
@@ -1866,6 +1891,8 @@ pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
     try jw.fieldStr("kv_quant", r.kv_quant_name);
     try jw.fieldInt("kv_bits", r.kv_bits);
     try jw.fieldBool("vision", r.vision_on);
+    try jw.fieldBool("vision_dynamic", r.vision_dynamic);
+    try jw.fieldInt("vision_attach_bytes", r.vision_attach_bytes);
     try jw.fieldBool("mtp", r.mtp_on);
     try jw.fieldInt("max_concurrent", r.max_concurrent);
     try jw.fieldInt("shards", r.shard_count);

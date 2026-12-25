@@ -278,7 +278,7 @@ pub fn towerFitFault(config: *const model_mod.ModelConfig, images: []const chat_
     if (config.qv_heads == 0) return null;
     const bill = visionEncodeBill(config, images, videos, rows);
     const worst = bill.largest_group_patches;
-    const needed = bill.bytes;
+    const needed = bill.bytes +| (if (config.vision_dynamic) config.vision_attach_bytes else 0);
     if (needed <= available) return null;
     const u = bills_refusal.Mem.unitOf(needed, available);
     return MediaFault.init(false, "This image or video needs {f} of GPU memory to encode, and {f} is available (its largest block is {d} patches).\nTo send it:\n- Send a smaller image or a shorter video, or fewer at once.\n- Quit other apps or unload another model on the Models page, then retry.", .{ bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), worst });

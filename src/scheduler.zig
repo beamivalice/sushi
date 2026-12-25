@@ -206,6 +206,16 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.notePrefillProgress();
         }
+        fn releaseVisionAttach(raw: *anyopaque) void {
+            const s: *Slot = @ptrCast(@alignCast(raw));
+            const r = &(s.ledger orelse return);
+            if (r.vision_attach == 0) return;
+            r.vision_attach = 0;
+            const cfg = s.model.config orelse return;
+            const l = cfg.static_ledger orelse return;
+            l.releaseVisionAttach();
+            l.publish();
+        }
         fn pushToken(raw: *anyopaque, tok: u32) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.pushToken(tok);
@@ -267,6 +277,7 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .set_skip_prefix_cache = Callbacks.setSkipPrefixCache,
         .cancelled_prefill_sink = Callbacks.cancelledPrefillSink,
         .note_prefill_progress = Callbacks.notePrefillProgress,
+        .release_vision_attach = Callbacks.releaseVisionAttach,
         .push_token = Callbacks.pushToken,
         .mark_error = Callbacks.markError,
         .prefix_view = slotPrefixViewOpaque,

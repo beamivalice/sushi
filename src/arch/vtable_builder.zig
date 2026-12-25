@@ -929,6 +929,28 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
                 a.destroy(p);
             }
         }.call,
+        .has_vision_weights = if (@hasDecl(M, "hasVisionWeights")) &M.hasVisionWeights else null,
+        .vision_attach_bytes = if (@hasDecl(M, "visionAttachBytes")) &M.visionAttachBytes else null,
+        .attach_tower = if (!host_only and @hasDecl(M, "attachTower")) &struct {
+            fn call(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, cfg: ModelConfig) err_name.Result(*anyopaque) {
+                const p = a.create(TowerT) catch |e| return .fail(e);
+                p.* = M.attachTower(io, a, model_dir, cfg) catch |e| {
+                    a.destroy(p);
+                    return .fail(e);
+                };
+                return .of(@ptrCast(p));
+            }
+        }.call else null,
+        .init_dry_tower_for_plan = if (!host_only and @hasDecl(M, "initDryTowerForPlan")) &struct {
+            fn call(a: std.mem.Allocator, cfg: ModelConfig) err_name.Result(*anyopaque) {
+                const p = a.create(TowerT) catch |e| return .fail(e);
+                p.* = M.initDryTowerForPlan(a, cfg) catch |e| {
+                    a.destroy(p);
+                    return .fail(e);
+                };
+                return .of(@ptrCast(p));
+            }
+        }.call else null,
         .tower_own_stream = if (!host_only and @hasDecl(TowerT, "ownStream")) &struct {
             fn call(raw: *const anyopaque) ?mlx.mlx_stream {
                 const p: *const TowerT = @ptrCast(@alignCast(raw));
