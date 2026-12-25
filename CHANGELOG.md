@@ -4,6 +4,8 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## Unreleased
+
 ## v2.0.0-preview2 — Hy4.1-Flash STQ, B=8 DSpark & SLRU Expert Streaming (2026-12-25)
 
 ![Hy4.1 Flash on Sushi](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/hy41-flash-banner.jpg)
