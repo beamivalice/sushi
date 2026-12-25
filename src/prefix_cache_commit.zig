@@ -3079,7 +3079,7 @@ test "findReplaceTarget & replaceKeepLimit: reclaims own donated checkout across
     try t.expectEqual(@as(usize, 600), replaceKeepLimit(&donated_img1, &tok_full, 0x2222, 100, &chain2, dense));
     try t.expectEqual(@as(usize, 100), replaceKeepLimit(&donated_img1, tok_full[0..400], 0, null, &.{}, dense));
     try t.expectEqual(@as(usize, 400), replaceKeepLimit(&donated_text, tok_full[0..400], 0, null, &.{}, dense));
-    const q8: kv_quant.KVQuantConfig = .{ .bits = 8, .group_size = 64 };
+    const q8: kv_quant.KVQuantConfig = kv_quant.KVQuantConfig.affine(8);
     try t.expectEqual(@as(usize, 0), replaceKeepLimit(&donated_text, &tok_full, 0x1111, 600, &chain1, q8));
 
     // 6. Oversized trim (:1995): keeps replace_idx iff it is commit_slot's own donated checkout.
