@@ -214,6 +214,7 @@ pub const Sigs = struct {
     pub const es_stageScales = fn (*anyopaque, *anyopaque) anyerror!void;
     pub const es_startAsyncResidentLoad = fn (*anyopaque) anyerror!void;
     pub const es_startAsyncWarmCache = fn (*anyopaque) anyerror!void;
+    pub const es_startPrefetch = fn (*anyopaque, prefetch_plan.PrefetchCredit) anyerror!void;
     pub const es_startPrefetchWithProbe = fn (*anyopaque, []const u8, u8, bool, u8, bool, *anyopaque) bool;
     pub const es_startPrefillSplit = fn (*anyopaque, u16) anyerror!void;
     pub const es_swapGroupedMisses = fn (*anyopaque, u16, []u16, []const f32, f32, usize) anyerror!u32;
@@ -226,7 +227,8 @@ pub const Sigs = struct {
     pub const es_warmCache = fn (*anyopaque) anyerror!void;
     pub const es_logPrefetchStats = fn (*const anyopaque) void;
     pub const es_stopPrefetcher = fn (*anyopaque) void;
-    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) void;
+    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) bool;
+    pub const es_prefetchCredit = fn (*const anyopaque, *anyopaque) bool;
 };
 
 pub inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {

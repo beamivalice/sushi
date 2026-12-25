@@ -54,6 +54,7 @@ fn seedWarmReq(self: *Model, req_: *Request, need_handover: bool) !void {
     api.free(logits);
 }
 
+const KernelsCtx = struct { m: *Model, kv: kv_quant.KVQuantConfig };
 const JoinedCtx = struct { m: *Model, rows: usize, kv: kv_quant.KVQuantConfig };
 const DrafterCtx = struct { m: *Model, d: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig };
 const GroupsDraftCtx = struct { m: *Model, d: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig };
@@ -69,7 +70,11 @@ pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: u
         defer stage.deinit();
         const made0 = api.engine.pipelinesMade().count;
         const t0 = @import("../load_clock.zig").now();
-        try runDryStage(self, &stage, self, warmKernelsBody);
+        try runDryStage(self, &stage, KernelsCtx{ .m = self, .kv = kv }, struct {
+            fn run(c: KernelsCtx) !void {
+                try warmKernelsBody(c.m, c.kv);
+            }
+        }.run);
         try runDryStage(self, &stage, JoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
             fn run(c: JoinedCtx) !void {
                 try warmJoinedBody(c.m, c.rows, c.kv);
@@ -101,7 +106,7 @@ pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: u
         log.info("[hy4-warm] dry arch warm (sym_i8_gs16/DFly2.1): {d} pipelines in {d} ms\n", .{ api.engine.pipelinesMade().count - made0, ms });
         return;
     }
-    try warmKernelsBody(self);
+    try warmKernelsBody(self, kv);
     try warmJoinedBody(self, rows, kv);
     if (drafter) |d| {
         try warmDrafterBody(self, d, kv);
@@ -350,7 +355,7 @@ fn warmJoinedGroupsBody(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
     try warmJoinedGroupsExtendBody(self, rows, kv);
 }
 
-noinline fn warmKernelsBody(self: *Model) !void {
+noinline fn warmKernelsBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
     if (self.embed_gpu) |g| {
         var ids: [stq_embed.group_blocks]u32 = undefined;
         for (&ids, 0..) |*id, b| id.* = @intCast(b * 128);
@@ -394,7 +399,7 @@ noinline fn warmKernelsBody(self: *Model) !void {
         defer api.free(streams);
         try api.eval(streams);
     }
-    try warmSpanTails(self);
+    try warmSpanTails(self, kv);
     var size: c_int = 16;
     while (size <= 16384) : (size *= 2) {
         var o: Ops = .{ .s = self.s };
@@ -409,7 +414,7 @@ noinline fn warmKernelsBody(self: *Model) !void {
     }
 }
 
-noinline fn warmSpanTails(self: *Model) !void {
+noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
     const exact = api.engine.exactF32();
     defer exact.end();
     const TailKey = struct { in_dim: c_int, out_dim: c_int, packed_n: c_int, dtype: api.Dtype };
@@ -485,6 +490,7 @@ noinline fn warmSpanTails(self: *Model) !void {
         var seen_ring: [16]RingKey = undefined;
         var seen_ring_n: usize = 0;
         var warmed_v: [2]bool = .{ false, false };
+        var warmed_sm_hf: [2]bool = .{ false, false };
         for (self.layers[0..self.config.layers]) |*layer| {
             const kind: usize = @intFromBool(layer.indexer != null);
             if (!warmed_v[kind]) {
@@ -495,9 +501,24 @@ noinline fn warmSpanTails(self: *Model) !void {
                     if (!hy4_absorb.applies(self.s, layer.attn.kv_b, ag, rows)) break;
                     var o: Ops = .{ .s = self.s };
                     defer o.deinit();
+                    const q = try o.own(try api.zeros(&.{ ag.heads, rows, ag.nope }, .float32));
+                    const q_out = try o.own(try hy4_absorb.queryLatent(self.s, q, layer.attn.kv_b, ag));
+                    try api.eval(q_out);
                     const u = try o.own(try api.zeros(&.{ ag.heads, rows, ag.latent }, .float32));
                     const out = try o.own(try hy4_absorb.valueOut(self.s, u, layer.attn.kv_b, ag));
                     try api.eval(out);
+                }
+            }
+            const sink_dt = api.dtype(layer.attn.sinks);
+            if ((sink_dt == .float32 or sink_dt == .bfloat16) and std.mem.eql(c_int, api.getShape(layer.attn.sinks), &.{layer.geometry.heads})) {
+                const sink_dt_k: usize = @intFromBool(sink_dt == .bfloat16);
+                if (!warmed_sm_hf[sink_dt_k]) {
+                    warmed_sm_hf[sink_dt_k] = true;
+                    var os: Ops = .{ .s = self.s };
+                    defer os.deinit();
+                    const sc = try os.zeros(&.{ layer.geometry.heads, 1, 32 }, .float32);
+                    const p = try os.own(try hy4_chain.sinkSoftmaxCausalSingle(self.s, sc, layer.attn.sinks, 1.0, 31, 0, true));
+                    try api.eval(p);
                 }
             }
             const h = layer.geometry.heads;
@@ -601,6 +622,33 @@ noinline fn warmSpanTails(self: *Model) !void {
                         const keep = try o.zeros(&.{ t_tail, r_n }, .bool_);
                         const u = try fwd.rowsLatent(&o, ql, qp, c_g, pe_g, keep, layer.attn, layer.geometry);
                         try api.eval(u);
+                    }
+                    // Under BF16 KV (`--kv-quant off`), `soloCacheFits` is false so 1-row decode below the
+                    // window/selection threshold dispatches `sushi_hy4_steel_{scores,values}` across `NPART`
+                    // buckets. Warm every reachable `(NPART, PK)` bucket once so req=1 compiles zero PSOs.
+                    if (kv.scheme == .off) {
+                        for ([_]c_int{ 32, 64, 128, 256, 512, 1024, 2048 }) |sn| {
+                            if (sn > r_n) continue;
+                            var os: Ops = .{ .s = self.s };
+                            defer os.deinit();
+                            const ql1 = try os.zeros(&.{ h, 1, layer.geometry.latent }, .float32);
+                            const qp1 = try os.zeros(&.{ h, 1, layer.geometry.rope }, .float32);
+                            const c1 = try os.zeros(&.{ sn, layer.geometry.latent }, .float32);
+                            const pe1 = try os.zeros(&.{ sn, layer.geometry.rope }, .bfloat16);
+                            const u_out = try fwd.causalLatent(&os, ql1, qp1, c1, pe1, layer.attn, layer.geometry, .{ .causal = .{ .p0 = sn - 1, .window = if (is_sparse) 0 else r_n } });
+                            try api.eval(u_out);
+                        }
+                        if (is_sparse) {
+                            var os: Ops = .{ .s = self.s };
+                            defer os.deinit();
+                            const ql1 = try os.zeros(&.{ h, 1, layer.geometry.latent }, .float32);
+                            const qp1 = try os.zeros(&.{ h, 1, layer.geometry.rope }, .float32);
+                            const c1 = try os.zeros(&.{ r_n, layer.geometry.latent }, .float32);
+                            const pe1 = try os.zeros(&.{ r_n, layer.geometry.rope }, .bfloat16);
+                            const keep1 = try os.zeros(&.{ 1, r_n }, .bool_);
+                            const u_out = try fwd.rowsLatent(&os, ql1, qp1, c1, pe1, keep1, layer.attn, layer.geometry);
+                            try api.eval(u_out);
+                        }
                     }
                 }
             }

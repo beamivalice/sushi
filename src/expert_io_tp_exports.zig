@@ -949,6 +949,10 @@ pub const Impl = struct {
         return asEng(eng).startAsyncWarmCache();
     }
 
+    pub fn es_startPrefetch(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) anyerror!void {
+        return asEng(eng).startPrefetch(credit);
+    }
+
     pub fn es_startPrefetchWithProbe(eng: *anyopaque, tag: []const u8, pct: u8, auto: bool, lead_rows: u8, check_targets_zero: bool, out: *anyopaque) bool {
         const dst: *es_prefetch_mod.ProbeReading = @ptrCast(@alignCast(out));
         dst.* = asEng(eng).startPrefetchWithProbe(tag, pct, auto, lead_rows, check_targets_zero) orelse return false;
@@ -999,14 +1003,30 @@ pub const Impl = struct {
         asEng(eng).stopPrefetcher();
     }
 
-    pub fn es_setPrefetchCredit(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) void {
-        asEng(eng).setPrefetchCredit(credit);
+    pub fn es_setPrefetchCredit(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) bool {
+        return asEng(eng).setPrefetchCredit(credit);
+    }
+
+    pub fn es_prefetchCredit(eng: *const anyopaque, out: *anyopaque) bool {
+        const credit = asEngConst(eng).prefetchCredit() orelse return false;
+        const dst: *prefetch_plan.PrefetchCredit = @ptrCast(@alignCast(out));
+        dst.* = credit;
+        return true;
     }
 };
 
 const test_impl = struct {
     pub fn es_setIoPoolJobHook(eng: *anyopaque, hook: ?*const anyopaque) callconv(.c) void {
         asEng(eng).io_pool.?.job_hook = if (hook) |p| @ptrCast(@alignCast(p)) else null;
+    }
+
+    pub fn es_attachTestFillPool(eng: *anyopaque) callconv(.c) bool {
+        asEng(eng).attachTestFillPool() catch return false;
+        return true;
+    }
+
+    pub fn es_destroyTestFillPool(eng: *anyopaque) callconv(.c) void {
+        asEng(eng).destroyTestFillPool();
     }
 };
 
@@ -1016,6 +1036,8 @@ pub fn exportAll() void {
         unit_call.exportAll("sushi_expert_io_tp_", Impl);
         if (@import("build_options").test_seams) {
             @export(&test_impl.es_setIoPoolJobHook, .{ .name = "sushi_expert_io_tp_test_set_io_pool_job_hook", .visibility = .hidden });
+            @export(&test_impl.es_attachTestFillPool, .{ .name = "sushi_expert_io_tp_test_attach_fill_pool", .visibility = .hidden });
+            @export(&test_impl.es_destroyTestFillPool, .{ .name = "sushi_expert_io_tp_test_destroy_fill_pool", .visibility = .hidden });
         }
     }
 }

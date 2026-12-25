@@ -318,7 +318,7 @@ pub const SsdBudgetChoice = struct {
     tenths: u32 = 0,
     /// The `iogpu.wired_limit_mb` that earned a 128 GB Mac the larger default; 0 = none did.
     wired_limit_mb: u64 = 0,
-    /// The RAM default holds every routed expert resident (a 48, 64, 192, 256 or 512 GB Mac where it fits).
+    /// The RAM default holds every routed expert resident (a 32, 36, 48, 64, 192, 256 or 512 GB Mac where it fits).
     resident: bool = false,
     /// When non-null, `kv_offload_slab_bytes` was shrunk (never below `min_slab`) so resident
     /// experts stay resident instead of spilling to SSD expert streaming.
@@ -604,12 +604,7 @@ pub const RamTier = enum {
 
 /// The tier `ram_bytes` belongs to, within 3% of its nominal size, or null.
 pub fn ramTier(ram_bytes: u64) ?RamTier {
-    return ramTierForLayout(ram_bytes, false);
-}
-
-fn ramTierForLayout(ram_bytes: u64, pair1_w12: bool) ?RamTier {
     for (std.enums.values(RamTier)) |tier| {
-        if (!pair1_w12 and (tier == .gb32 or tier == .gb36)) continue;
         const nominal = tier.gib() << 30;
         if (ram_bytes *| 100 >= nominal * 97 and ram_bytes <= nominal * 103 / 100) return tier;
     }
@@ -619,7 +614,7 @@ fn ramTierForLayout(ram_bytes: u64, pair1_w12: bool) ?RamTier {
 /// The tier a load with no flag and no setting takes its default budget from: a model that asks for one, on a tiered Mac.
 pub fn ramDefaultTierFor(config: *const ModelConfig) ?RamTier {
     if (!config.serve_defaults.ram_budget) return null;
-    return ramTierForLayout(status.getTotalMemBytes(), config.expert_layout == .pair1_w12);
+    return ramTier(status.getTotalMemBytes());
 }
 
 /// A 128 GB Mac takes the larger default only with the wired limit raised to at least this (`iogpu.wired_limit_mb`).
@@ -650,7 +645,7 @@ fn stepDownByFree(d: RamDefault, limits: bills_machine.BudgetLimits, preflight: 
 
 /// PURE: the budget a load takes with no flag and no setting. A 96 GB Mac streams at 80 GiB and a 128 GB Mac at
 /// 96, or 108 once `iogpu.wired_limit_mb` is at least 120000;
-/// 48, 64, 192, 256 and 512 GB Macs load fully resident (`resident_need`, the planner's bytes for it, 0 = the pack cannot)
+/// 32, 36, 48, 64, 192, 256 and 512 GB Macs load fully resident (`resident_need`, the planner's bytes for it, 0 = the pack cannot)
 /// where the limits and the preflight hold it, else at the largest streamed budget they do.
 /// A budget the limits cannot hold beside `beside` (the 1M request bill and the image encode) steps down to the
 /// largest whole-GiB streamed budget they do, and one whose load needs more than `limits.free` (`preflight.needAt`,
@@ -1069,8 +1064,8 @@ pub fn stepDownLine(buf: []u8, d: RamDefault) []const u8 {
     }) catch "[expert-stream] default ssd budget stepped down";
 }
 
-/// The refusal for a load that needs a budget and has no default: names the flag, the setting and the two tiers' defaults.
-pub const budget_required_message = "This checkpoint streams its experts from SSD and needs --memory-budget-gb <n[.d]> or \"memory_budget_gb\" in model-settings.json; with neither, a 48, 64, 192, 256 or 512 GB Mac loads the pack fully resident where its memory holds it and else takes the largest budget that fits, a 96 GB Mac takes 80, and a 128 GB Mac 96 (108 with iogpu.wired_limit_mb at 120000 or more); a Mac of another memory size has no default.";
+/// The refusal for a load that needs a budget and has no default: names the flag, the setting and the tiered defaults.
+pub const budget_required_message = "This checkpoint streams its experts from SSD and needs --memory-budget-gb <n[.d]> or \"memory_budget_gb\" in model-settings.json; with neither, a 32, 36, 48, 64, 192, 256 or 512 GB Mac loads the pack fully resident where its memory holds it and else takes the largest budget that fits, a 96 GB Mac takes 80, and a 128 GB Mac 96 (108 with iogpu.wired_limit_mb at 120000 or more); a Mac of another memory size has no default.";
 
 /// The refusal of a streamed load with no flag, no setting and no RAM tier to take a default from.
 pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{ExpertStreamingRequired}!void {

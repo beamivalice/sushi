@@ -118,6 +118,7 @@ pub const Sigs = struct {
 
     // hy4_absorb
     pub const absorbApplies = fn (api.Stream, Arr, types.AbsorbGeometry, c_int) bool;
+    pub const absorbQueryLatent = fn (api.Stream, Arr, Arr, types.AbsorbGeometry) anyerror!Arr;
     pub const absorbValueOut = fn (api.Stream, Arr, Arr, types.AbsorbGeometry) anyerror!Arr;
     pub const absorbValueOutWideSgGated = fn (api.Stream, Arr, Arr, types.AbsorbGeometry, Arr) anyerror!Arr;
     pub const absorbValueOutWideSgGatedInto = fn (api.Stream, Arr, Arr, types.AbsorbGeometry, Arr, Arr, c_int) anyerror!void;
@@ -131,6 +132,7 @@ pub const Sigs = struct {
     pub const chainGatedIntoApplies = fn (api.Stream, Arr, Arr, Arr) bool;
     pub const chainGatedPreparedInto = fn (api.Stream, Arr, Arr, Arr, Arr, c_int) anyerror!void;
     pub const chainGatedPreparedIntoApplies = fn (api.Stream, Arr, Arr, Arr, Arr) bool;
+    pub const chainSinkSoftmaxCausalSingle = fn (api.Stream, Arr, Arr, f32, c_int, c_int, bool) anyerror!Arr;
     pub const chainSteelDirectKeysValid = fn (api.Stream, types.DirectKeys, c_int, c_int, c_int) bool;
     pub const chainSteelScoresGroupsFits = fn (c_int, c_int, c_int, c_int) bool;
     pub const chainSteelValuesGroupsFits = fn (c_int, c_int, c_int) bool;
@@ -499,6 +501,9 @@ pub const absorb = struct {
     pub fn applies(s: api.Stream, kv_b: Arr, g: Geometry, rows: c_int) bool {
         return call("absorbApplies", .{ s, kv_b, g, rows });
     }
+    pub fn queryLatent(s: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) anyerror!Arr {
+        return call("absorbQueryLatent", .{ s, q_nope, kv_b, g });
+    }
     pub fn valueOut(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry) anyerror!Arr {
         return call("absorbValueOut", .{ s, u_lat, kv_b, g });
     }
@@ -545,6 +550,9 @@ pub const chain = struct {
     }
     pub fn gatedPreparedIntoApplies(s: api.Stream, u: Arr, gate: Arr, suh: Arr, dst: Arr) bool {
         return call("chainGatedPreparedIntoApplies", .{ s, u, gate, suh, dst });
+    }
+    pub fn sinkSoftmaxCausalSingle(s: api.Stream, a: Arr, sinks: Arr, scale: f32, p0: c_int, window: c_int, heads_first: bool) anyerror!Arr {
+        return call("chainSinkSoftmaxCausalSingle", .{ s, a, sinks, scale, p0, window, heads_first });
     }
     pub fn steelDirectKeysValid(s: api.Stream, keys: DirectKeys, lat: c_int, rope: c_int, groups: c_int) bool {
         return call("chainSteelDirectKeysValid", .{ s, keys, lat, rope, groups });

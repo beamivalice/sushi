@@ -51,6 +51,7 @@ var cfgs: kcfg.Cache(Key) = .{};
 
 fn sinkSoftmaxGroup(n: c_int) c_int {
     const axis = n + 1;
+    // Callers enforce `1 <= n <= 4095` (single 4-wide element pass per thread, max 1024 threads/TG).
     return 32 * @divTrunc(@divTrunc(axis + 3, 4) + 31, 32);
 }
 
@@ -357,11 +358,12 @@ pub fn sinkSoftmaxCausalSingle(s: api.Stream, a: Arr, sinks: Arr, scale: f32, p0
 }
 
 fn sinkSoftmaxCausalImpl(s: api.Stream, a: Arr, b: Arr, sinks: Arr, scale: f32, p0: c_int, window: c_int, heads_first: bool, single: bool) !Arr {
-    const k = try getKernel(&sink_sm_causal_kernel, "sushi_hy4_sink_softmax_causal", &.{ "a", "b", "sinks", "meta" }, sink_softmax_causal_source);
     const sa = api.getShape(a);
     const h = if (heads_first) sa[0] else sa[1];
     const t = if (heads_first) sa[1] else sa[0];
     const n = sa[2];
+    if (h <= 0 or t <= 0 or n <= 0 or n >= 4096) return error.InvalidShape;
+    const k = try getKernel(&sink_sm_causal_kernel, "sushi_hy4_sink_softmax_causal", &.{ "a", "b", "sinks", "meta" }, sink_softmax_causal_source);
     const mv = [_]i32{ h, t, n, p0, window, kcfg.bits(scale) };
     const meta = try intsArr(&mv);
     defer api.free(meta);
@@ -381,11 +383,12 @@ pub fn sinkSoftmaxMaskSingle(s: api.Stream, a: Arr, mask: Arr, sinks: Arr, scale
 }
 
 fn sinkSoftmaxMaskImpl(s: api.Stream, a: Arr, b: Arr, mask: Arr, sinks: Arr, scale: f32, heads_first: bool, single: bool) !Arr {
-    const k = try getKernel(&sink_sm_mask_kernel, "sushi_hy4_sink_softmax_mask", &.{ "a", "b", "mask", "sinks", "meta" }, sink_softmax_mask_source);
     const sa = api.getShape(a);
     const h = if (heads_first) sa[0] else sa[1];
     const t = if (heads_first) sa[1] else sa[0];
     const n = sa[2];
+    if (h <= 0 or t <= 0 or n <= 0 or n >= 4096) return error.InvalidShape;
+    const k = try getKernel(&sink_sm_mask_kernel, "sushi_hy4_sink_softmax_mask", &.{ "a", "b", "mask", "sinks", "meta" }, sink_softmax_mask_source);
     const mask_bool = api.dtype(mask) == .bool_;
     const mv = [_]i32{ h, t, n, kcfg.bits(scale) };
     const meta = try intsArr(&mv);
@@ -1370,12 +1373,21 @@ test "hy4 chain: a decode row's score and value products as one launch each give
     const Case = struct { h: c_int, n: c_int, heads_lead: bool };
     const cases = [_]Case{
         .{ .h = 64, .n = 512, .heads_lead = true },
+        .{ .h = 64, .n = 320, .heads_lead = true },
         .{ .h = 64, .n = 256, .heads_lead = true },
         .{ .h = 64, .n = 128, .heads_lead = true },
+        .{ .h = 64, .n = 96, .heads_lead = true },
+        .{ .h = 64, .n = 80, .heads_lead = true },
         .{ .h = 64, .n = 64, .heads_lead = true },
+        .{ .h = 64, .n = 48, .heads_lead = true },
         .{ .h = 32, .n = 2048, .heads_lead = false },
+        .{ .h = 32, .n = 1280, .heads_lead = false },
+        .{ .h = 32, .n = 768, .heads_lead = false },
         .{ .h = 32, .n = 512, .heads_lead = false },
+        .{ .h = 32, .n = 384, .heads_lead = false },
         .{ .h = 32, .n = 128, .heads_lead = false },
+        .{ .h = 32, .n = 80, .heads_lead = false },
+        .{ .h = 32, .n = 48, .heads_lead = false },
     };
     for (cases, 0..) |cs, ci| {
         var o: Ops = .{ .s = es };
@@ -1417,6 +1429,56 @@ test "hy4 chain: a decode row's score and value products as one launch each give
         try expectSameBytesSlice(try f32Bytes(want2), try f32Bytes(got.s2));
         try expectSameBytesSlice(try f32Bytes(wantu), try f32Bytes(gu));
     }
+
+    // Dynamic `c_shape[CA]` must reuse the same Metal PSO across distinct `n` values within one `NPART` bucket.
+    {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const q_lat = try randomF32(&o, &.{ 64, 1, lat }, 7001, 1.5);
+        const q_pe = try randomF32(&o, &.{ 64, 1, rope }, 7002, 1.5);
+        const c_a = try randomF32(&o, &.{ 256, lat }, 7003, 1.0);
+        const pe_a = try o.cast(try randomF32(&o, &.{ 256, rope }, 7004, 1.0), .bfloat16);
+        const p_a = try randomF32(&o, &.{ 64, 1, 256 }, 7005, 0.01);
+        const c_b = try randomF32(&o, &.{ 320, lat }, 7006, 1.0);
+        const pe_b = try o.cast(try randomF32(&o, &.{ 320, rope }, 7007, 1.0), .bfloat16);
+        const p_b = try randomF32(&o, &.{ 64, 1, 320 }, 7008, 0.01);
+        try api.evalAll(&.{ q_lat, q_pe, c_a, pe_a, p_a, c_b, pe_b, p_b });
+
+        // Warm bucket `(H=64, NPART=2)` for scores and `(H=64, NPART=1)` for values at n=256.
+        const sa = try steelScores(es, q_lat, q_pe, c_a, pe_a);
+        _ = try o.own(sa.s1);
+        _ = try o.own(sa.s2);
+        const ua = try o.own(try steelValues(es, p_a, c_a));
+        try api.evalAll(&.{ sa.s1, sa.s2, ua });
+
+        const made_before = api.engine.pipelinesMade().count;
+        const sb = try steelScores(es, q_lat, q_pe, c_b, pe_b);
+        _ = try o.own(sb.s1);
+        _ = try o.own(sb.s2);
+        const ub = try o.own(try steelValues(es, p_b, c_b));
+        try api.evalAll(&.{ sb.s1, sb.s2, ub });
+        try testing.expectEqual(made_before, api.engine.pipelinesMade().count);
+    }
+}
+
+test "hy4 chain: sinkSoftmax rejects n >= 4096 instead of silently dropping the sink or tail columns" {
+    try testing.expectEqual(@as(c_int, 1024), sinkSoftmaxGroup(4095));
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const a = try o.zeros(&.{ 2, 1, 4096 }, .float32);
+    const sinks = try o.zeros(&.{2}, .float32);
+    const mask = try o.zeros(&.{ 1, 4096 }, .bool_);
+    try testing.expect(!sinkSoftmaxCausalApplies(es, a, a, sinks, true));
+    try testing.expect(!sinkSoftmaxMaskApplies(es, a, a, mask, sinks, true));
+    try expectError(error.InvalidShape, sinkSoftmaxCausal(es, a, a, sinks, 1.0, 4095, 0, true));
+    try expectError(error.InvalidShape, sinkSoftmaxMask(es, a, a, mask, sinks, 1.0, true));
 }
 
 test "hy4 chain: gatedPreparedInto fuses gatedInto and prepare_h128 in one launch per span, byte for byte" {

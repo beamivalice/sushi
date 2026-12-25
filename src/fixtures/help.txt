@@ -7,6 +7,7 @@ Commands:
   run <model>         Download if needed, serve it, and chat right here
                       (a local model name or a HuggingFace "org/repo")
                       --think <value>: Mistral 5 low|high|max (default high);
+                      Hy4.1 Flash off|low|medium|high|xhigh|max (default high);
                       Qwen off|low|medium|xhigh.
                       /think <effort> changes it in the chat;
                       --tool on (or /tool on) lets the model search the
@@ -25,10 +26,10 @@ Commands:
                       beamster into ~/.sushi/models: a short name
                       (qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag],
                       deepseek-v4.1-flash[:tag], nemochonk-nano[:tag],
-                      nemochonk-flash[:tag]) or beamster/<repo>. Warns
-                      when this Mac has less memory than the pack's
-                      documented tier, then pulls anyway. `sushi pull
-                      --help` for options
+                      nemochonk-flash[:tag], hy4.1-flash[:tag]) or
+                      beamster/<repo>. Warns when this Mac has less
+                      memory than the pack's documented tier, then pulls
+                      anyway. `sushi pull --help` for options
   list                Show the Sushi packs with their size, whether they
                       are downloaded and whether this Mac meets their
                       memory tier (the recommended one marked), then
@@ -311,7 +312,7 @@ Options:
                         compares sigmoid probabilities.
   --expert-cache-bias <level|n>
                       LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
-                        and Mistral 5 streamed packs only
+                        Mistral 5, and Hy4.1-Flash streamed packs only
                         (default: off = exact routing).
                         Accepts a calibrated preset (off, low, medium, high,
                         max, auto) or a raw flat router penalty (0..2);

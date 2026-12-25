@@ -123,14 +123,16 @@ pub const Engram = struct {
 
 /// Matches `engram_store.RowCache.WAYS`.
 pub const engram_cache_ways: u64 = engram_store.RowCache.WAYS;
-/// Auto reserves ~0.84 GiB across the four release BF16 tables.
-pub const engram_cache_rows_min: u64 = 1 << 20;
+/// Minimum manual `--engram-cache-rows` / `engram_cache_rows` tier (256K rows/table).
+pub const engram_cache_rows_min: u64 = 256 << 10;
+/// Auto reserves ~0.84 GiB across the four release BF16 tables on >=48 GiB hosts.
+pub const engram_cache_rows_auto: u64 = 1 << 20;
 pub const engram_cache_rows_max: u64 = 8 << 20;
 
 pub fn engramCacheRowsCapWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
     if (env.cache_rows) |forced| return forced;
     if (ram_bytes != 0 and ram_bytes < 48 << 30) return 0;
-    return engram_cache_rows_min;
+    return engram_cache_rows_auto;
 }
 
 pub fn engramCacheRowsCap(ram_bytes: u64) u64 {

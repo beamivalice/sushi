@@ -274,6 +274,9 @@ pub const fns = struct {
     pub fn absorbApplies(s: api.Stream, kv_b: Arr, g: types.AbsorbGeometry, rows: c_int) bool {
         return hy4_absorb.applies(s, kv_b, g, rows);
     }
+    pub fn absorbQueryLatent(s: api.Stream, q_nope: Arr, kv_b: Arr, g: types.AbsorbGeometry) anyerror!Arr {
+        return hy4_absorb.queryLatent(s, q_nope, kv_b, g);
+    }
     pub fn absorbValueOut(s: api.Stream, u_lat: Arr, kv_b: Arr, g: types.AbsorbGeometry) anyerror!Arr {
         return hy4_absorb.valueOut(s, u_lat, kv_b, g);
     }
@@ -308,6 +311,9 @@ pub const fns = struct {
     }
     pub fn chainGatedPreparedIntoApplies(s: api.Stream, u: Arr, gate: Arr, suh: Arr, dst: Arr) bool {
         return hy4_chain.gatedPreparedIntoApplies(s, u, gate, suh, dst);
+    }
+    pub fn chainSinkSoftmaxCausalSingle(s: api.Stream, a: Arr, sinks: Arr, scale: f32, p0: c_int, window: c_int, heads_first: bool) anyerror!Arr {
+        return hy4_chain.sinkSoftmaxCausalSingle(s, a, sinks, scale, p0, window, heads_first);
     }
     pub fn chainSteelDirectKeysValid(s: api.Stream, keys: types.DirectKeys, lat: c_int, rope: c_int, groups: c_int) bool {
         return hy4_chain.steelDirectKeysValid(s, keys, lat, rope, groups);

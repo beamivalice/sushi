@@ -49,6 +49,17 @@ pub fn normalizeCacheBiasChoice(v: std.json.Value) ?[]const u8 {
         else => null,
     };
 }
+
+/// String preset names for `ssd_prefetch` (`auto` adapts the prefetch credit from live claim outcomes).
+pub const ssd_prefetch_choices = [_][]const u8{"auto"};
+
+/// Normalizes string spellings for `ssd_prefetch`.
+pub fn normalizeSsdPrefetchChoice(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| if (std.mem.eql(u8, s, "auto")) "auto" else null,
+        else => null,
+    };
+}
 /// The six prefill chunk widths a model's two bounds take, as the settings page offers them.
 pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", "16384" };
 /// The LoopCD-Hidden reference pass choices.
@@ -249,6 +260,8 @@ pub const KeySpec = struct {
     choices: []const []const u8 = &.{},
     /// For a `.choice` key that also accepts a bounded JSON number in `[min, max]` (e.g. `expert_cache_bias`).
     allow_number: bool = false,
+    /// For a `.choice` key that also accepts a bounded JSON integer in `[min, max]` (e.g. `ssd_prefetch`).
+    allow_int: bool = false,
     /// Maps every spelling the loader reads to its choice name; null = not a value.
     normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
     /// Whether changing this key alters what a model load or its preflight reads (clears stored load failures).
@@ -465,7 +478,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ssd_budget_gb", .kind = .int, .min = 1, .max = 512, .reaches_load = true, .reaches_ssd_tier = true, .cli_flag = "--ssd-budget-gb" },
     .{ .name = "engram_cache_rows", .kind = .choice, .choices = &.{ "off", "256K", "512K", "1M", "2M", "4M", "8M", "16M" }, .normalize = engramChoice, .reaches_load = true, .cli_flag = "--engram-cache-rows" },
     .{ .name = "engram_resident_scales", .kind = .bool, .reaches_load = true, .cli_flag = "--engram-resident-scales" },
-    .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100, .reaches_load = true, .cli_flag = "--ssd-prefetch" },
+    .{ .name = "ssd_prefetch", .kind = .choice, .choices = &ssd_prefetch_choices, .min = 0, .max = 100, .allow_int = true, .normalize = normalizeSsdPrefetchChoice, .reaches_load = true, .cli_flag = "--ssd-prefetch" },
     .{ .name = "preserve_thinking", .kind = .bool, .reaches_load = false, .cli_flag = "--preserve-thinking" },
     .{ .name = "vision", .kind = .bool, .reaches_load = true, .cli_flag = "--vision", .cli_neg_flag = "--no-vision" },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32), .reaches_load = false, .cli_flag = "--max-tokens" },

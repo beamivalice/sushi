@@ -105,7 +105,113 @@ test "hy4 norm: FC-folded sushi_hy4_rms resolves all 64 f32/bf16 combinations to
         var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
         for (res_b.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
         const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res_b.n_flags], ints[0..res_b.n_ints]);
-        try testing.expect(pso.max_threads >= 1024);
+        // `hy4_norm` launches `32 * ceil(ceil(D / 4) / 32)` threads (`768` at D=3072).
+        const required_tg_threads: usize = 32 * @divFloor(@divFloor(3072 + 4 - 1, 4) + 31, 32);
+        try testing.expect(pso.max_threads >= required_tg_threads);
+    }
+}
+
+test "hy4 attn simd: all NSG buckets (L=64..512) specialize with pso.max_threads >= launched threads and steel scores/values ignore N/PK in hashKey" {
+    try api.requireGpu();
+    const catalog = @import("../metallib_catalog.zig");
+    const metal = @import("../metal.zig");
+    const stock = @import("../tensor/stock.zig");
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+
+    for ([_]struct { l: i32, r: i32, nsg: i32, req_threads: usize }{
+        .{ .l = 64, .r = 16, .nsg = 1, .req_threads = 128 },
+        .{ .l = 128, .r = 16, .nsg = 2, .req_threads = 128 },
+        .{ .l = 256, .r = 64, .nsg = 4, .req_threads = 128 },
+        .{ .l = 512, .r = 64, .nsg = 8, .req_threads = 256 },
+    }) |bucket| {
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "L", .value = .{ .int = bucket.l } },
+            .{ .name = "R", .value = .{ .int = bucket.r } },
+            .{ .name = "HB", .value = .{ .int = 8 } },
+            .{ .name = "KT", .value = .{ .int = 16 } },
+            .{ .name = "NSG", .value = .{ .int = bucket.nsg } },
+        };
+        for ([_]catalog.Dtype{ .float32, .bfloat16 }) |sink_dt| {
+            const range_ins = [_]catalog.RuntimeInput{
+                .{ .name = "ql", .dtype = .float32 },
+                .{ .name = "qp", .dtype = .float32 },
+                .{ .name = "kc", .dtype = .bfloat16 },
+                .{ .name = "kp", .dtype = .bfloat16 },
+                .{ .name = "sink", .dtype = sink_dt },
+                .{ .name = "meta", .dtype = .int32 },
+            };
+            const picks_ins = [_]catalog.RuntimeInput{
+                .{ .name = "ql", .dtype = .float32 },
+                .{ .name = "qp", .dtype = .float32 },
+                .{ .name = "kc", .dtype = .bfloat16 },
+                .{ .name = "kp", .dtype = .bfloat16 },
+                .{ .name = "rows", .dtype = .uint32 },
+                .{ .name = "keep", .dtype = .bool_ },
+                .{ .name = "sink", .dtype = sink_dt },
+                .{ .name = "meta", .dtype = .int32 },
+            };
+            inline for (.{ .{ "sushi_hy4_attn_simd_range", range_ins[0..] }, .{ "sushi_hy4_attn_simd_picks", picks_ins[0..] } }) |entry| {
+                var res: catalog.Resolved = undefined;
+                try testing.expect(catalog.resolve(entry[0], entry[1], &.{.float32}, &targs, &res));
+                var fbuf: [512]u8 = undefined;
+                const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res.fnName()}, 0);
+                var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+                for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+                var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+                for (res.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
+                const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res.n_flags], ints[0..res.n_ints]);
+                try testing.expect(pso.max_threads >= bucket.req_threads);
+            }
+        }
+    }
+
+    // Dynamic `N` in `sushi_hy4_steel_scores` and dynamic `PK` in `sushi_hy4_steel_values` must collapse to one PSO key.
+    {
+        const sc_ins = [_]catalog.RuntimeInput{
+            .{ .name = "ql", .dtype = .float32 },
+            .{ .name = "qp", .dtype = .float32 },
+            .{ .name = "c", .dtype = .float32 },
+            .{ .name = "pe", .dtype = .bfloat16 },
+        };
+        const sc_a = [_]catalog.RuntimeTarg{
+            .{ .name = "N", .value = .{ .int = 256 } },
+            .{ .name = "R", .value = .{ .int = 64 } },
+            .{ .name = "QA", .value = .{ .int = 0 } },
+            .{ .name = "PA", .value = .{ .int = 0 } },
+            .{ .name = "CA", .value = .{ .int = 0 } },
+            .{ .name = "EA", .value = .{ .int = 0 } },
+            .{ .name = "H", .value = .{ .int = 64 } },
+            .{ .name = "U", .value = .{ .int = 8 } },
+            .{ .name = "NPART", .value = .{ .int = 2 } },
+            .{ .name = "PK", .value = .{ .int = 256 } },
+        };
+        var sc_b = sc_a;
+        sc_b[0].value = .{ .int = 320 };
+        var ra: catalog.Resolved = undefined;
+        var rb: catalog.Resolved = undefined;
+        try testing.expect(catalog.resolve("sushi_hy4_steel_scores", &sc_ins, &.{ .float32, .float32 }, &sc_a, &ra));
+        try testing.expect(catalog.resolve("sushi_hy4_steel_scores", &sc_ins, &.{ .float32, .float32 }, &sc_b, &rb));
+        try testing.expectEqualStrings(ra.hashKey(), rb.hashKey());
+
+        const sv_ins = [_]catalog.RuntimeInput{
+            .{ .name = "pp", .dtype = .float32 },
+            .{ .name = "c", .dtype = .float32 },
+        };
+        const sv_a = [_]catalog.RuntimeTarg{
+            .{ .name = "W", .value = .{ .int = 512 } },
+            .{ .name = "PA", .value = .{ .int = 0 } },
+            .{ .name = "CA", .value = .{ .int = 0 } },
+            .{ .name = "H", .value = .{ .int = 64 } },
+            .{ .name = "U", .value = .{ .int = 16 } },
+            .{ .name = "NPART", .value = .{ .int = 1 } },
+            .{ .name = "PK", .value = .{ .int = 256 } },
+        };
+        var sv_b = sv_a;
+        sv_b[6].value = .{ .int = 320 };
+        try testing.expect(catalog.resolve("sushi_hy4_steel_values", &sv_ins, &.{.float32}, &sv_a, &ra));
+        try testing.expect(catalog.resolve("sushi_hy4_steel_values", &sv_ins, &.{.float32}, &sv_b, &rb));
+        try testing.expectEqualStrings(ra.hashKey(), rb.hashKey());
     }
 }
 
@@ -962,5 +1068,434 @@ test "hy4 kv: restoreDest rejects null sparse rows without panicking" {
     const test_expect = @import("../test_expect.zig");
     for ([_]usize{ 0, 1, 2 }) |field| {
         try test_expect.expectError(error.Hy4PointMismatch, hy4_kv.restoreDest(env, req, 0, field, 0, .uint8, &.{ 1, 512 }));
+    }
+}
+
+fn bf16RoundHost(x: f32) f32 {
+    const u: u32 = @bitCast(x);
+    return @bitCast((u +% 0x7fff +% ((u >> 16) & 1)) & 0xffff_0000);
+}
+
+fn f32ToBf16Host(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+}
+
+fn joinedCaseCheck(comptime ring: bool, comptime kv8: bool, es: api.Stream, sink_dt: api.Dtype, window: c_int) !void {
+    const joined_msl = @import("hy4_joined_msl.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const h: c_int = 4;
+    const rows_n: c_int = if (ring and kv8) 4 else 6;
+    const n_keys: usize = if (ring) @intCast(window) else 23;
+    const fresh_n: usize = 6;
+    const slots: usize = if (ring and kv8) joined_msl.ring_wave else joined_msl.wave;
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x901e_d512 ^ (@as(u64, @intFromBool(ring)) << 16) ^ (@as(u64, @intFromBool(kv8)) << 8) ^ @as(u64, @intCast(window)));
+    const rnd = prng.random();
+
+    const ql_h = try testing.allocator.alloc(f32, @intCast(rows_n * h * 512));
+    defer testing.allocator.free(ql_h);
+    const qp_h = try testing.allocator.alloc(f32, @intCast(rows_n * h * 64));
+    defer testing.allocator.free(qp_h);
+    for (ql_h) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.9);
+    for (qp_h) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.9);
+
+    var sinks_f32: [4]f32 = .{ 0.4, -0.7, -std.math.inf(f32), std.math.inf(f32) };
+    if (sink_dt == .bfloat16) {
+        sinks_f32[0] = bf16RoundHost(sinks_f32[0]);
+        sinks_f32[1] = bf16RoundHost(sinks_f32[1]);
+    }
+    const sinks = if (sink_dt == .bfloat16) blk: {
+        var b: [4]u16 = undefined;
+        for (sinks_f32, 0..) |sv, i| b[i] = f32ToBf16Host(sv);
+        break :blk try o.own(try api.newData(&b, &.{h}, .bfloat16));
+    } else try o.own(try api.newData(&sinks_f32, &.{h}, .float32));
+
+    const ql = try o.own(try api.newData(ql_h.ptr, &.{ rows_n, h, 512 }, .float32));
+    const qp = try o.own(try api.newData(qp_h.ptr, &.{ rows_n, h, 64 }, .float32));
+
+    // Per-slot host key buffers (latent decoded as f32 + rope bf16-rounded as f32) and device arrays.
+    const slot_c_f32 = try testing.allocator.alloc([]f32, slots);
+    defer {
+        for (slot_c_f32) |buf| testing.allocator.free(buf);
+        testing.allocator.free(slot_c_f32);
+    }
+    const slot_pe_f32 = try testing.allocator.alloc([]f32, slots);
+    defer {
+        for (slot_pe_f32) |buf| testing.allocator.free(buf);
+        testing.allocator.free(slot_pe_f32);
+    }
+    var dev_c: [8]api.Arr = undefined;
+    var dev_s: [8]api.Arr = undefined;
+    var dev_pe: [8]api.Arr = undefined;
+
+    for (0..slots) |si| {
+        slot_c_f32[si] = try testing.allocator.alloc(f32, n_keys * 512);
+        slot_pe_f32[si] = try testing.allocator.alloc(f32, n_keys * 64);
+        if (kv8) {
+            const codes = try testing.allocator.alloc(u8, n_keys * 512);
+            defer testing.allocator.free(codes);
+            const scales = try testing.allocator.alloc(f16, n_keys * 32);
+            defer testing.allocator.free(scales);
+            for (0..n_keys) |ki| {
+                for (0..32) |gi| {
+                    const sc_h: f16 = @floatCast(0.01 + rnd.float(f32) * 0.03);
+                    scales[ki * 32 + gi] = sc_h;
+                    const sc_f: f32 = @floatCast(sc_h);
+                    for (0..16) |ej| {
+                        const qv: i8 = @intCast(rnd.intRangeAtMost(i32, -120, 120));
+                        codes[ki * 512 + gi * 16 + ej] = @bitCast(qv);
+                        slot_c_f32[si][ki * 512 + gi * 16 + ej] = @as(f32, @floatFromInt(qv)) * sc_f;
+                    }
+                }
+            }
+            dev_c[si] = try o.own(try api.newData(codes.ptr, &.{ @intCast(n_keys), 512 }, .uint8));
+            dev_s[si] = try o.own(try api.newData(scales.ptr, &.{ @intCast(n_keys), 32 }, .float16));
+        } else {
+            const cb = try testing.allocator.alloc(u16, n_keys * 512);
+            defer testing.allocator.free(cb);
+            for (0..n_keys * 512) |i| {
+                const v: f32 = @floatCast(rnd.floatNorm(f64) * 0.8);
+                cb[i] = f32ToBf16Host(v);
+                slot_c_f32[si][i] = bf16RoundHost(v);
+            }
+            dev_c[si] = try o.own(try api.newData(cb.ptr, &.{ @intCast(n_keys), 512 }, .bfloat16));
+        }
+        const pb = try testing.allocator.alloc(u16, n_keys * 64);
+        defer testing.allocator.free(pb);
+        for (0..n_keys * 64) |i| {
+            const v: f32 = @floatCast(rnd.floatNorm(f64) * 0.8);
+            pb[i] = f32ToBf16Host(v);
+            slot_pe_f32[si][i] = bf16RoundHost(v);
+        }
+        dev_pe[si] = try o.own(try api.newData(pb.ptr, &.{ @intCast(n_keys), 64 }, .bfloat16));
+    }
+
+    var fresh_c_f32: []f32 = &.{};
+    var fresh_pe_f32: []f32 = &.{};
+    defer if (ring) {
+        testing.allocator.free(fresh_c_f32);
+        testing.allocator.free(fresh_pe_f32);
+    };
+    var dev_cf: api.Arr = api.none;
+    var dev_sf: api.Arr = api.none;
+    var dev_pf: api.Arr = api.none;
+    if (ring) {
+        fresh_c_f32 = try testing.allocator.alloc(f32, fresh_n * 512);
+        fresh_pe_f32 = try testing.allocator.alloc(f32, fresh_n * 64);
+        if (kv8) {
+            const codes = try testing.allocator.alloc(u8, fresh_n * 512);
+            defer testing.allocator.free(codes);
+            const scales = try testing.allocator.alloc(f16, fresh_n * 32);
+            defer testing.allocator.free(scales);
+            for (0..fresh_n) |ki| {
+                for (0..32) |gi| {
+                    const sc_h: f16 = @floatCast(0.01 + rnd.float(f32) * 0.03);
+                    scales[ki * 32 + gi] = sc_h;
+                    const sc_f: f32 = @floatCast(sc_h);
+                    for (0..16) |ej| {
+                        const qv: i8 = @intCast(rnd.intRangeAtMost(i32, -120, 120));
+                        codes[ki * 512 + gi * 16 + ej] = @bitCast(qv);
+                        fresh_c_f32[ki * 512 + gi * 16 + ej] = @as(f32, @floatFromInt(qv)) * sc_f;
+                    }
+                }
+            }
+            dev_cf = try o.own(try api.newData(codes.ptr, &.{ @intCast(fresh_n), 512 }, .uint8));
+            dev_sf = try o.own(try api.newData(scales.ptr, &.{ @intCast(fresh_n), 32 }, .float16));
+        } else {
+            const cb = try testing.allocator.alloc(u16, fresh_n * 512);
+            defer testing.allocator.free(cb);
+            for (0..fresh_n * 512) |i| {
+                const v: f32 = @floatCast(rnd.floatNorm(f64) * 0.8);
+                cb[i] = f32ToBf16Host(v);
+                fresh_c_f32[i] = bf16RoundHost(v);
+            }
+            dev_cf = try o.own(try api.newData(cb.ptr, &.{ @intCast(fresh_n), 512 }, .bfloat16));
+        }
+        const pb = try testing.allocator.alloc(u16, fresh_n * 64);
+        defer testing.allocator.free(pb);
+        for (0..fresh_n * 64) |i| {
+            const v: f32 = @floatCast(rnd.floatNorm(f64) * 0.8);
+            pb[i] = f32ToBf16Host(v);
+            fresh_pe_f32[i] = bf16RoundHost(v);
+        }
+        dev_pf = try o.own(try api.newData(pb.ptr, &.{ @intCast(fresh_n), 64 }, .bfloat16));
+    }
+
+    var meta: joined_msl.Meta = .{ .offset = 0, .total = rows_n };
+    var picks_host: [64]u32 = @splat(0);
+    var keep_host: [64]bool = @splat(false);
+    if (ring) {
+        // Exercise multiple slots, ring wrap (base > 0), fresh suffix (pos >= p0), and count > 8 (all 8 SGs active).
+        meta.rows[0] = joined_msl.Row.window(0, 0, window + 3, 2, window);
+        meta.rows[1] = joined_msl.Row.window(1, 2, window - 2, 3, window);
+        meta.rows[2] = joined_msl.Row.window(2, 1, 5, 4, window);
+        meta.rows[3] = joined_msl.Row.window(3, 0, window + 7, 1, window);
+        if (rows_n > 4) {
+            meta.rows[4] = joined_msl.Row.window(5, 3, window + 1, 2, window);
+            meta.rows[5] = joined_msl.Row.window(7, 1, 0, 0, window);
+        }
+    } else {
+        // Mix dense prefix (wrapped & unwrapped), sparse picks across all 8 SGs (count=19), and all-masked row.
+        meta.rows[0] = .{ .slot = 0, .count = 19, .base = 0, .pick = -1 };
+        meta.rows[1] = .{ .slot = 2, .count = @intCast(n_keys), .base = 7, .pick = -1 };
+        meta.rows[2] = .{ .slot = 4, .count = 19, .pick = 0 };
+        meta.rows[3] = .{ .slot = 7, .count = 17, .pick = 19 };
+        meta.rows[4] = .{ .slot = 1, .count = 10, .pick = 36 }; // all masked out
+        meta.rows[5] = .{ .slot = 6, .count = 0, .base = 0, .pick = -1 }; // zero keys
+        for (0..19) |i| {
+            keep_host[i] = (i % 5) != 2;
+            picks_host[i] = if (keep_host[i]) @intCast((i * 7 + 3) % n_keys) else 0xdead_beef;
+        }
+        for (0..17) |i| {
+            keep_host[19 + i] = (i % 3) != 0;
+            picks_host[19 + i] = if (keep_host[19 + i]) @intCast((i * 11 + 1) % n_keys) else 9999;
+        }
+        for (0..10) |i| {
+            keep_host[36 + i] = false;
+            picks_host[36 + i] = 0xffff_ffff;
+        }
+    }
+
+    const meta_arr = try o.own(try api.newData(&meta, &.{joined_msl.Meta.words(rows_n)}, .int32));
+    var ins: [30]api.Arr = undefined;
+    ins[0] = ql;
+    ins[1] = meta_arr;
+    ins[2] = sinks;
+    ins[3] = qp;
+    var at: usize = 4;
+    if (ring) {
+        ins[at] = dev_cf;
+        at += 1;
+        if (kv8) {
+            ins[at] = dev_sf;
+            at += 1;
+        }
+        ins[at] = dev_pf;
+        at += 1;
+    } else {
+        ins[at] = try o.own(try api.newData(&picks_host, &.{64}, .uint32));
+        at += 1;
+        ins[at] = try o.own(try api.newData(&keep_host, &.{64}, .bool_));
+        at += 1;
+    }
+    for (0..slots) |si| {
+        ins[at] = dev_c[si];
+        ins[at + 1] = dev_pe[si];
+        at += 2;
+        if (kv8) {
+            ins[at] = dev_s[si];
+            at += 1;
+        }
+    }
+
+    const k = try api.createKernel(joined_msl.name(ring, kv8), comptime joined_msl.inputs(ring, kv8), &.{"out"}, comptime joined_msl.source(ring, kv8), "", true, false);
+    defer api.destroyKernel(k);
+    var cfg: api.KernelConfig = .{ .grid = .{ h * 256, rows_n, 1 }, .group = .{ 256, 1, 1 } };
+    try cfg.addOutput(&.{ h, rows_n, 512 }, .float32);
+    try cfg.addTemplate("H", .{ .int = h });
+    if (ring) try cfg.addTemplate("W", .{ .int = window });
+    const out = try o.own(try api.launch1(k, ins[0..at], &cfg));
+    try api.eval(out);
+    const got = try api.data(f32, out);
+
+    // Exact f64 reference across every head, every row, and all 512 channels (both pass 0 sg={0,1} and pass 1 sg={2,3}).
+    var max_err: f64 = 0;
+    var max_ref: f64 = 0;
+    for (0..@as(usize, @intCast(h))) |hi| {
+        const sink_fin = std.math.isFinite(sinks_f32[hi]);
+        const sink_val: f64 = if (sink_fin) @as(f64, sinks_f32[hi]) else -std.math.inf(f64);
+        for (0..@as(usize, @intCast(rows_n))) |ri| {
+            const rm = meta.rows[ri];
+            const q_off = (ri * @as(usize, @intCast(h)) + hi) * 512;
+            const qp_off = (ri * @as(usize, @intCast(h)) + hi) * 64;
+            var scores: [64]f64 = undefined;
+            var valid: [64]bool = @splat(false);
+            var key_idx: [64]usize = undefined;
+            var key_fresh: [64]bool = @splat(false);
+            var top: f64 = sink_val;
+            const cnt: usize = @intCast(rm.count);
+            for (0..cnt) |i| {
+                const slot: usize = @intCast(rm.slot);
+                var j: usize = 0;
+                var is_fresh = false;
+                if (ring) {
+                    const pos: c_int = rm.base + @as(c_int, @intCast(i));
+                    is_fresh = pos >= rm.p0;
+                    j = if (is_fresh) @intCast(rm.fresh + pos - rm.p0) else @intCast(@rem(pos, window));
+                } else {
+                    if (rm.pick >= 0 and !keep_host[@intCast(rm.pick + @as(c_int, @intCast(i)))]) continue;
+                    const col: c_int = rm.base + @as(c_int, @intCast(i));
+                    j = if (rm.pick < 0) @intCast(if (col >= rm.count) col - rm.count else col) else @intCast(picks_host[@intCast(rm.pick + @as(c_int, @intCast(i)))]);
+                }
+                const c_src = if (is_fresh) fresh_c_f32[j * 512 ..][0..512] else slot_c_f32[slot][j * 512 ..][0..512];
+                const pe_src = if (is_fresh) fresh_pe_f32[j * 64 ..][0..64] else slot_pe_f32[slot][j * 64 ..][0..64];
+                var dot: f64 = 0;
+                for (0..512) |c| dot += @as(f64, ql_h[q_off + c]) * @as(f64, c_src[c]);
+                for (0..64) |c| dot += @as(f64, qp_h[qp_off + c]) * @as(f64, pe_src[c]);
+                const sc = dot * 0.0625;
+                scores[i] = sc;
+                valid[i] = true;
+                key_idx[i] = j;
+                key_fresh[i] = is_fresh;
+                if (sc > top) top = sc;
+            }
+            var denom: f64 = if (sink_fin) @exp(sink_val - top) else 0.0;
+            var acc: [512]f64 = @splat(0);
+            for (0..cnt) |i| {
+                if (!valid[i]) continue;
+                const w = @exp(scores[i] - top);
+                denom += w;
+                const slot: usize = @intCast(rm.slot);
+                const c_src = if (key_fresh[i]) fresh_c_f32[key_idx[i] * 512 ..][0..512] else slot_c_f32[slot][key_idx[i] * 512 ..][0..512];
+                for (0..512) |c| acc[c] += w * @as(f64, c_src[c]);
+            }
+            const out_off = (hi * @as(usize, @intCast(rows_n)) + ri) * 512;
+            for (0..512) |c| {
+                const want: f64 = if (denom > 0.0) acc[c] / denom else 0.0;
+                const gv: f64 = @as(f64, got[out_off + c]);
+                try testing.expect(std.math.isFinite(gv));
+                max_ref = @max(max_ref, @abs(want));
+                max_err = @max(max_err, @abs(gv - want));
+            }
+        }
+    }
+    try testing.expect(max_ref > 0.05);
+    try testing.expect(max_err < 1e-4);
+}
+
+test "hy4 joined: 2-pass partial[7*64] epilogue matches f64 reference across all 4 sparse/ring kv8/bf16 kernels, 512 channels, f32/bf16 and non-finite sinks, with TG SRAM <= 8 KiB" {
+    try api.requireGpu();
+    const catalog = @import("../metallib_catalog.zig");
+    const metal = @import("../metal.zig");
+    const stock = @import("../tensor/stock.zig");
+    const joined_msl = @import("hy4_joined_msl.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+    inline for (.{ false, true }) |ring| {
+        inline for (.{ false, true }) |kv8| {
+            for ([_]catalog.Dtype{ .float32, .bfloat16 }) |sink_dt| {
+                const names = comptime joined_msl.inputs(ring, kv8);
+                var ins: [names.len]catalog.RuntimeInput = undefined;
+                inline for (names, 0..) |n, i| {
+                    ins[i] = .{
+                        .name = n,
+                        .dtype = if (std.mem.eql(u8, n, "sinks")) sink_dt else switch (n[0]) {
+                            'q' => .float32,
+                            'm' => .int32,
+                            'k' => .bool_,
+                            'p' => if (std.mem.eql(u8, n, "picks")) .uint32 else .bfloat16,
+                            'c' => if (kv8) .uint8 else .bfloat16,
+                            's' => .float16,
+                            else => unreachable,
+                        },
+                    };
+                }
+                const targs: []const catalog.RuntimeTarg = if (ring) &.{
+                    .{ .name = "H", .value = .{ .int = 64 } },
+                    .{ .name = "W", .value = .{ .int = 512 } },
+                } else &.{
+                    .{ .name = "H", .value = .{ .int = 32 } },
+                };
+                var res: catalog.Resolved = undefined;
+                try testing.expect(catalog.resolve(joined_msl.name(ring, kv8), &ins, &.{.float32}, targs, &res));
+                var fbuf: [512]u8 = undefined;
+                const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res.fnName()}, 0);
+                var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+                for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+                var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+                for (res.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
+                const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res.n_flags], ints[0..res.n_ints]);
+                try testing.expect(pso.max_threads >= 256);
+                try testing.expect(pso.static_tg_mem <= 8192);
+            }
+            try joinedCaseCheck(ring, kv8, es, .float32, 16);
+            try joinedCaseCheck(ring, kv8, es, .bfloat16, if (ring) 12 else 16);
+        }
+    }
+}
+
+test "hy4 hc metallib: all 14 narrow and wide forms specialize at TG=512 D=3072 with pso.max_threads >= 512" {
+    try api.requireGpu();
+    const catalog = @import("../metallib_catalog.zig");
+    const metal = @import("../metal.zig");
+    const stock = @import("../tensor/stock.zig");
+    const hy4_hc = @import("hy4_hc.zig");
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+
+    inline for (std.enums.values(hy4_hc.Form)) |form| {
+        inline for (.{ false, true }) |wide| {
+            const name = switch (form) {
+                .plain => "sushi_hy4_hc_mix_norm",
+                .expand => "sushi_hy4_hc_mix_expand_norm",
+                .back => "sushi_hy4_hc_back_mix_norm",
+                .back_inner => "sushi_hy4_hc_back_inner_mix_norm",
+                .expand_norm => "sushi_hy4_hc_expand_norm_mix_norm",
+                .expand_parts => "sushi_hy4_hc_expand_parts_mix_norm",
+                .expand_rows => "sushi_hy4_hc_expand_rows_mix_norm",
+            } ++ (if (wide) "_wide" else "");
+            const ins: []const catalog.RuntimeInput = switch (form) {
+                .plain => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+                .expand => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "y", .dtype = .float32 }, .{ .name = "pin", .dtype = .float32 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+                .back => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "pin", .dtype = .float32 }, .{ .name = "a", .dtype = .float32 }, .{ .name = "b", .dtype = .bfloat16 }, .{ .name = "wn", .dtype = .bfloat16 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+                .back_inner => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "pin", .dtype = .float32 }, .{ .name = "a", .dtype = .float16 }, .{ .name = "asvh", .dtype = .float16 }, .{ .name = "b", .dtype = .float16 }, .{ .name = "bsvh", .dtype = .float16 }, .{ .name = "wn", .dtype = .bfloat16 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+                .expand_norm => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "pin", .dtype = .float32 }, .{ .name = "a", .dtype = .bfloat16 }, .{ .name = "wn", .dtype = .bfloat16 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+                .expand_parts => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "op", .dtype = .float32 }, .{ .name = "osvh", .dtype = .float16 }, .{ .name = "ow", .dtype = .bfloat16 }, .{ .name = "pin", .dtype = .float32 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+                .expand_rows => &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "oy", .dtype = .float32 }, .{ .name = "ow", .dtype = .bfloat16 }, .{ .name = "pin", .dtype = .float32 }, .{ .name = "fn", .dtype = .float32 }, .{ .name = "scale", .dtype = .float32 }, .{ .name = "base", .dtype = .float32 }, .{ .name = "eps", .dtype = .float32 }, .{ .name = "w", .dtype = .bfloat16 } },
+            };
+            const outs: []const catalog.Dtype = if (form == .plain) (if (wide) &.{ .float32, .float32, .uint32 } else &.{ .float32, .float32 }) else (if (wide) &.{ .float32, .float32, .float32, .uint32 } else &.{ .float32, .float32, .float32 });
+            var tbuf: [8]catalog.RuntimeTarg = undefined;
+            var nt: usize = 0;
+            tbuf[nt] = .{ .name = "TG", .value = .{ .int = 512 } };
+            nt += 1;
+            tbuf[nt] = .{ .name = "HC", .value = .{ .int = 4 } };
+            nt += 1;
+            tbuf[nt] = .{ .name = "MIXN", .value = .{ .int = 8 } };
+            nt += 1;
+            tbuf[nt] = .{ .name = "D", .value = .{ .int = 3072 } };
+            nt += 1;
+            if (wide) {
+                tbuf[nt] = .{ .name = "CTR", .value = .{ .int = @intCast(api.engine.counter_words) } };
+                nt += 1;
+            }
+            switch (form) {
+                .plain, .expand => {},
+                .back, .back_inner, .expand_norm => {
+                    tbuf[nt] = .{ .name = "EPS", .value = .{ .int = kcfg.bits(1e-5) } };
+                    nt += 1;
+                },
+                .expand_rows => {
+                    tbuf[nt] = .{ .name = "OEPS", .value = .{ .int = kcfg.bits(1e-5) } };
+                    nt += 1;
+                },
+                .expand_parts => {
+                    tbuf[nt] = .{ .name = "OSPLIT", .value = .{ .int = 32 } };
+                    nt += 1;
+                    tbuf[nt] = .{ .name = "OEPS", .value = .{ .int = kcfg.bits(1e-5) } };
+                    nt += 1;
+                },
+            }
+            var res: catalog.Resolved = undefined;
+            try testing.expect(catalog.resolve(name, ins, outs, tbuf[0..nt], &res));
+            var fbuf: [512]u8 = undefined;
+            const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res.fnName()}, 0);
+            var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+            for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+            var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+            for (res.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
+            const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res.n_flags], ints[0..res.n_ints]);
+            try testing.expect(pso.max_threads >= 512);
+        }
     }
 }

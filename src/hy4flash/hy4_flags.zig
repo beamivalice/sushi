@@ -12,7 +12,7 @@ const log = @import("../log.zig");
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
     const c = hy4_config.ofPtr(config) orelse return .{};
     const ram = @import("hy4_ledger.zig").engramCacheRamBytes(config);
-    return .{ .rows = c.engram.rows, .width = c.engram.rowBytes(), .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
+    return .{ .rows = c.engram.rows, .width = c.engram.rowBytes(), .min_rows = hy4_config.engram_cache_rows_min, .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
 }
 
 pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
@@ -21,7 +21,7 @@ pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
 }
 
 pub const think_rank = 1;
-pub const think_help = "Hy4 off|high;\n";
+pub const think_help = "Hy4.1 Flash off|low|medium|high|xhigh|max (default high);\n";
 
 /// Whether the latent cache stores `kv`: `sym_i8` gs=16 (the default, `--kv-quant 8`) or BF16 (`off`/`16`).
 pub fn storesKv(kv: kv_quant.KVQuantConfig) bool {

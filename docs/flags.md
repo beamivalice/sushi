@@ -162,7 +162,7 @@ Key files (`src/ablation.zig`, `src/adaptive_config.zig`) must be non-symlink re
 
 | Flag | Default / range | Effect |
 |---|---|---|
-| `--think <value>` | model default | Reasoning effort word per arch: DeepSeek-V4.1 `off\|low\|medium\|high\|xhigh\|max` (default `high`); Qwen3.8 (`qwen4_exp`) `off\|low\|medium\|xhigh` (default `medium`); Qwen4 (`qwen4_moe`) `off\|low\|high\|xhigh` (default `high`); Mistral 5 `low\|high\|max` (default `high`); Hy4.1-Flash `off\|high` (default `high`). |
+| `--think <value>` | model default | Reasoning effort word per arch: DeepSeek-V4.1 `off\|low\|medium\|high\|xhigh\|max` (default `high`); Qwen3.8 (`qwen4_exp`) `off\|low\|medium\|xhigh` (default `medium`); Qwen4 (`qwen4_moe`) `off\|low\|high\|xhigh` (default `high`); Mistral 5 `low\|high\|max` (default `high`); Hy4.1-Flash `off\|low\|medium\|high\|xhigh\|max` (default `high`). |
 | `--tool <on\|off>` | `off` | Enable read-only REPL tools (web search, fetch, read files in cwd). Valid only with `sushi run <model>`; refused with `--prompt`. |
 | `--edit <on\|off>` | `off` | Enable `write_file` and `edit_file` inside the cwd (also sets Web UI edit mode). |
 | `--prompt`, `-p <text>` | none | Run a single prompt against a private local listener and exit. Refused with `serve`, `--serve`, `--host`, `--port`, `--alias`, or `--tool on`. |

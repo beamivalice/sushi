@@ -26,7 +26,7 @@ const KEYS = [
   { name: 'mtp', type: 'bool' },
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'weight_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
-  { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
+  { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2, reaches_load: false },
@@ -330,10 +330,11 @@ async function main() {
       await context.close();
     }
 
-    for (const [id, choices, perM, expected] of [
-      ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M (4.6 GB)'],
-      ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K (0.1 GB)'],
-      ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M (1.1 GB)'],
+    for (const [id, choices, perM, pickVal, expected] of [
+      ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M', '8M (4.6 GB)'],
+      ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K', '256K (0.1 GB)'],
+      ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M', '4M (1.1 GB)'],
+      ['Hy4-Flash', ['256K', '512K', '1M', '2M', '4M', '8M'], 448 * 2 ** 20, '256K', '256K (0.1 GB)'],
     ]) {
       const server = makeServer({ limits: true });
       const m = server.state.models[2];
@@ -349,25 +350,25 @@ async function main() {
       }
       const { page, context } = await open(browser, server, '/models#' + id, { mode: 'advanced' });
       const rows = '.ui-domain-pane[data-domain="memory"] .ui-tuning-body ' + row('engram_cache_rows');
-      await page.waitForSelector(rows + ' .seg button');
-      const labels = await page.locator(rows + ' .seg button:visible').allTextContents();
+      await page.waitForSelector(rows + ' select');
+      const labels = await page.locator(rows + ' select option:not([hidden])').allTextContents();
       assert.equal(labels.length, choices.length + 2);
       if (id === 'Deep-C') assert.equal(labels[0], 'Auto (0.57 GB)');
       assert.ok(labels.includes(expected), labels.join(', '));
       assert.ok(labels.every(label => / \(.* GB\)$/.test(label)));
-      await page.click(rows + ' button:text-is("' + expected + '")');
+      await page.selectOption(rows + ' select', pickVal);
       if (id === 'Deep-C') {
         await page.click(row('engram_resident_scales') + ' button:text-is("On (1.5 GB)")');
-        await page.waitForSelector(rows + ' button:text-is("8M (4.4 GB)")');
+        await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((o) => o.textContent === '8M (4.4 GB)'), rows + ' select option:not([hidden])');
         await page.click(row('engram_resident_scales') + ' button:text-is("Off (0 GB)")');
-        await page.waitForSelector(rows + ' button:text-is("8M (4.6 GB)")');
+        await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((o) => o.textContent === '8M (4.6 GB)'), rows + ' select option:not([hidden])');
       } else assert.equal(await page.locator(row('engram_resident_scales') + ' button:visible').count(), 0);
-      await page.click(rows + ' button:text-is("Off (0 GB)")');
+      await page.selectOption(rows + ' select', 'off');
       await page.click('.savebar button:text-is("Save")');
       await settle(page);
       const post = server.calls.find((c) => c.path === '/v1/settings' && c.method === 'POST');
       assert.deepEqual(post.body, { model: id, set: { engram_cache_rows: 'off', ...(id === 'Deep-C' ? { engram_resident_scales: false } : {}) } });
-      assert.equal(await page.getAttribute(rows + ' button:text-is("Off (0 GB)")', 'aria-pressed'), 'true');
+      assert.equal(await page.locator(rows + ' select').inputValue(), 'off');
       await context.close();
     }
 
@@ -1717,6 +1718,51 @@ async function main() {
       await page.click('.savebar button:text-is("Save")');
       await page.waitForSelector('.toast');
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 'high' } });
+    });
+    await scenario('ssd_prefetch supports Auto toggle button, typed percent, inline float validation, and launch-flag lock', {
+      path: '/models#Deep-C',
+      open: { mode: 'advanced' },
+      setup: (s) => {
+        s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch'];
+      },
+    }, async ({ page, server }) => {
+      const pf = row('ssd_prefetch');
+      await page.waitForSelector(`${pf} .row-in input`);
+      const input = page.locator(`${pf} .row-in input`);
+      const autoBtn = page.locator(`${pf} .row-in button:text-is("Auto")`);
+      assert.equal(await autoBtn.getAttribute('aria-pressed'), 'false');
+      await autoBtn.click();
+      assert.equal(await input.inputValue(), 'auto');
+      assert.equal(await autoBtn.getAttribute('aria-pressed'), 'true');
+      assert.match(await page.textContent(`${pf} .hint`), /Adaptive \(starts at 65%\)/);
+      await page.click('.savebar button:text-is("Save")');
+      await settle(page);
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { ssd_prefetch: 'auto' } });
+      await input.fill('6.5');
+      assert.equal(await autoBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(await input.getAttribute('aria-invalid'), 'true');
+      assert.match(await page.textContent(`${pf} .bad`), /Enter auto or a whole number from 0 to 100/);
+      await input.fill('40');
+      assert.equal(await input.getAttribute('aria-invalid'), 'false');
+      await page.click('.savebar button:text-is("Save")');
+      await settle(page);
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { model: 'Deep-C', set: { ssd_prefetch: 40 } });
+    });
+    await scenario('--ssd-prefetch auto launch lock disables both input and Auto button', {
+      path: '/models#Deep-C',
+      open: { mode: 'advanced' },
+      setup: (s) => {
+        s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch'];
+        s.state.models[2].settings = allKeys({ ssd_prefetch: keyState({ flag: 'auto', source: 'flag', locked: true }) });
+      },
+    }, async ({ page }) => {
+      const pf = row('ssd_prefetch');
+      await page.waitForSelector(`${pf} .row-in input`);
+      assert.equal(await page.isDisabled(`${pf} .row-in input`), true);
+      assert.equal(await page.isDisabled(`${pf} .row-in button:text-is("Auto")`), true);
+      assert.equal(await page.locator(`${pf} .row-in input`).inputValue(), 'auto');
+      assert.equal(await page.getAttribute(`${pf} .row-in button:text-is("Auto")`, 'aria-pressed'), 'true');
+      assert.match(await page.textContent(pf), /--ssd-prefetch auto/);
     });
     await scenario('a refused model setting names a label, not a key, and raises no toast', { serverOpts: { limits: true }, path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
       await page.waitForSelector(`${row('max_concurrent')} input`);
